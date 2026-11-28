@@ -955,7 +955,7 @@ try {
     for (let index = 0; index < 4; ++index) {
       facets.push(await request(`/overlap-${index}?facet`, {method: 'POST', body: `facet ${index}`}));
     }
-    const quiet = await waitForAdmission(socketPath, 0);
+    const quiet = await waitForAdmission(socketPath, 0, 0, { running: 0 });
     const warm = await readProcessResources(processInfo.pid);
     const held = [];
     const bodyBytes = 16 * 1024;
@@ -1000,7 +1000,8 @@ try {
       assert.deepEqual(await request(`/overlap-${index}?facet`), facets[index]);
     }
     assert.deepEqual(await request('/overlap-neighbor'), neighbor);
-    const drained = await waitForAdmission(socketPath, 0);
+    // The home session count drops before its running event credit is returned.
+    const drained = await waitForAdmission(socketPath, 0, 0, { running: 0 });
     assert.equal(drained.running, 0);
     assert.equal(drained.reservedBytes, quiet.reservedBytes + 16 * 1024);
     assert.equal(drained.reservedDescriptors, quiet.reservedDescriptors + 4);
