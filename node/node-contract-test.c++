@@ -473,6 +473,7 @@ void eventLoopProgress() {
       ++polls;
       largestBatch = kj::max(largestBatch, callbacks - atLastPoll);
       atLastPoll = callbacks;
+      timer.advanceTo(timer.now() + 1 * kj::MILLISECONDS);
       return false;
     }
     kj::Promise<void> burst(unsigned remaining) {
@@ -482,6 +483,7 @@ void eventLoopProgress() {
         return burst(remaining - 1);
       });
     }
+    kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
     unsigned callbacks = 0, polls = 0, atLastPoll = 0, largestBatch = 0;
   } port;
   kj::EventLoop loop(port);
@@ -496,6 +498,12 @@ void eventLoopProgress() {
   // The interval itself: 32 to 128 turns, not the old 1 (a poll every other turn).
   KJ_REQUIRE(NODE_BUSY_POLL_INTERVAL >= 32 && NODE_BUSY_POLL_INTERVAL <= 128, NODE_BUSY_POLL_INTERVAL);
   KJ_REQUIRE(port.largestBatch >= 8, "ready I/O polls must leave room for a batch of continuations", port.largestBatch);
+
+  auto burst = port.burst(1000).eagerlyEvaluate(nullptr);
+  yieldForIngress(port.timer).wait(scope);
+  KJ_REQUIRE(port.callbacks > 1000 && port.callbacks < 2000,
+      "new ingress must resume while established connections are still runnable", port.callbacks);
+  burst.wait(scope);
 }
 
 // A line its server already cut (the threaded server forwards at most 4,096 bytes of a message, and its size) is
