@@ -214,6 +214,8 @@ eligible idle tree to retire. The router prefers homes ready to run retirement a
 by least recent use among them. This selection is process-wide. A new object can retire
 another tenant's idle object, which then reloads from confirmed storage on its next call.
 When a working set exceeds the available places, objects can retire and reopen repeatedly.
+A burst of first calls to many of a Worker's objects can queue while each home opens SQLite
+connections for its isolate copy one at a time.
 
 Retirement follows the existing facet and WebSocket hibernation rules. Queued calls, active
 events, tracked pending work, unconfirmed writes and unfinished handoffs keep their tree in place. When no
