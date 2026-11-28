@@ -21,24 +21,13 @@ series; Coworkerd adds what a shared, multi-tenant cluster needs around it:
 
 Accounts, billing and user interfaces are left to the platform on top. [Components and boundaries](docs/components.md) describes how the pieces fit together.
 
-## Status: 0.5.6 released
+## Status: 0.6.0
 
-[0.5.6](https://github.com/coworkerd/coworkerd/releases/tag/v0.5.6) (2026-11-15) is the current release. It updates
-the node daemon and workerd kernel. Durable Object files are rebuilt from replicated history at the first open
-after every daemon restart, with a configurable limit on concurrent rebuilds. It also protects objects held by
-requests or WebSocket connections, rechecks dispatch and replication channels, and removes the workerd SQLite
-parser's regression for repeated `WITH` references.
-There is no in-place upgrade for clusters that use Durable Objects or D1; install with new data directories
-and a new bucket, then move data at the application level. Read the
-[0.5.6 upgrade procedure and known issues](https://github.com/coworkerd/coworkerd/blob/v0.5.6/docs/guide/install.md#upgrading-to-056).
-Development continues on `main`. See the [CHANGELOG](CHANGELOG.md).
+Stateless Workers, Durable Objects and databases all use one backend, the threaded server. The package ships
+`coworkerd-threaded`, the node daemon, the control plane, the launcher and `cowctl`. Each architecture also has
+a container image and Compose files for one or three nodes. Install 0.6.0 with new data directories, a new bucket
+and new configuration. See the [0.6.0 release notes](docs/releases/0.6.0.md).
 
-0.5 runs stateless and stateful Workers. The 0.5.6 stateful installation requires new storage; stateless
-clusters can replace packages one node at a time. 0.3.x installations also require rebuilding their control
-plane because their state was in etcd.
-Each architecture comes as a package (the node daemon `coworkerd`, the control plane `coworkerd-apiserver`, the
-launcher `coworkerd-launcher`, the patched `workerd`, `cowctl`) and a container image, with compose files for one or
-three nodes, to which more nodes can be added while they run. [CHANGELOG.md](CHANGELOG.md) lists what it contains.
 The `/v1` API changes only by adding fields and endpoints until 1.0.
 
 Boundaries to know about:

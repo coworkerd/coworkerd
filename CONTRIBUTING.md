@@ -97,9 +97,8 @@ resolving to their original files.
 
 After the release gates are accepted, a maintainer dispatches
 [Prepare Coworkerd release](https://github.com/coworkerd/coworkerd/actions/workflows/product-release.yml)
-from `main` with the version in `cli/package.json`. Before dispatch, confirm the changelog date and the
-open issues named in `docs/releases/<version>.md`. For 0.6.0 the release gates are
-[#154](https://github.com/coworkerd/coworkerd/pull/154) and [#40](https://github.com/coworkerd/coworkerd/issues/40).
+from `main` with the version in `cli/package.json`. Before dispatch, confirm the open issues named in
+`docs/releases/<version>.md`.
 
 Each Linux runner builds once with `scripts/release.sh` and the dispatched commit's kernel pin. CTest uses
 the packaged threaded executable and checks that the toolchain daemons match the archive byte for byte.
