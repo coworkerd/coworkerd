@@ -1,0 +1,66 @@
+name: Forwarding design TSan baseline
+on:
+  push:
+    branches: [codex/95-forwarding-tsan]
+permissions:
+  contents: read
+jobs:
+  race-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CC: clang-19
+      CXX: clang++-19
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+      TSAN_OPTIONS: halt_on_error=1:exitcode=66
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prove that the runner detects a known in-process race
+        shell: bash
+        run: |
+          mkdir -p reports
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 libclang-rt-19-dev libstdc++-14-dev cmake ninja-build libssl-dev
+          sudo sysctl -w vm.mmap_rnd_bits=28 | tee reports/runner.txt
+          {
+            printf '%s %s %s\n' "$RUNNER_NAME" "$ImageOS" "$ImageVersion"
+            uname -a
+            git rev-parse HEAD
+            clang++-19 --version
+          } >> reports/runner.txt
+          cat > "$RUNNER_TEMP/known-race.c++" <<'CPP'
+          #include <thread>
+          volatile int shared;
+          int main() {
+            std::thread worker([] { shared = 1; });
+            shared = 2;
+            worker.join();
+          }
+          CPP
+          clang++-19 -O1 -g -pthread -fsanitize=thread "$RUNNER_TEMP/known-race.c++" -o "$RUNNER_TEMP/known-race"
+          code=0
+          "$RUNNER_TEMP/known-race" > reports/known-race.txt 2>&1 || code=$?
+          test "$code" = 66
+          rg 'ThreadSanitizer: data race' reports/known-race.txt
+      - name: Build the instrumented node and run a baseline smoke
+        shell: bash
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS='-fsanitize=thread -fno-omit-frame-pointer' \
+            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO='-O1 -g -DNDEBUG' \
+            -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread 2>&1 | tee reports/configure.txt
+          cmake --build build --target coworkerd coworkerd-node-contract-test 2>&1 | tee reports/build.txt
+          sha256sum build/coworkerd >> reports/runner.txt
+          build/coworkerd --version 2>&1 | tee reports/node-version.txt
+          ctest --test-dir build --no-tests=error --output-on-failure \
+            -R '^node-(compact-invocation-json|event-loop|peer-half-close|tree-lease|admission|placement|live-request-lease)$' \
+            2>&1 | tee reports/ctest.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: forwarding-tsan-${{ github.run_attempt }}
+          path: reports/
+          retention-days: 90
