@@ -289,6 +289,22 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(!std::filesystem::exists(a.databasePath(tmp, 2)));
   }
 
+  static void recoveryLocalTailSlice() {
+    auto io = kj::setupAsyncIo();
+    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+    MembershipView membership;
+    DurableLog log({"node", "instance", {}, {}}, {}, io.provider->getNetwork(), clock,
+        *io.lowLevelProvider, membership, {});
+    auto canceled = log.waitForLocalTailSlice();
+    auto pending = log.waitForLocalTailSlice();
+    KJ_REQUIRE(!canceled.poll(io.waitScope) && !pending.poll(io.waitScope),
+        "an exhausted slice must return control before servicing another page");
+    canceled = nullptr;
+    clock.advanceTo(clock.now() + 1 * kj::MICROSECONDS);
+    pending.wait(io.waitScope);
+    KJ_REQUIRE(!log.nextLocalTailSlice, "the shared timer is released after its last turn");
+  }
+
   static void recoveryAdmission() {
     auto io = kj::setupAsyncIo();
     kj::TimerImpl clock(kj::origin<kj::TimePoint>());
@@ -3160,6 +3176,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "threaded-alarms") coworkerd::DurableLogChannelTest::threadedAlarms();
   else if (mode == "publish-gate") coworkerd::DurableLogChannelTest::publishGate();
   else if (mode == "recovery-admission") coworkerd::DurableLogChannelTest::recoveryAdmission();
+  else if (mode == "recovery-local-tail-slice") coworkerd::DurableLogChannelTest::recoveryLocalTailSlice();
   else if (mode == "recovery-completion") coworkerd::DurableLogChannelTest::recoveryCompletion();
   else if (mode == "recovery-file-shutdown") coworkerd::DurableLogChannelTest::recoveryFileShutdown();
 #ifdef __linux__

@@ -1014,6 +1014,7 @@ private:
       bool preparingLocally);
   kj::Promise<ObjectResponse> readRecoveryMetadata(std::string key, uint32_t timeoutMs);
   kj::Promise<void> recoveryWake();
+  kj::Promise<void> waitForLocalTailSlice();
   kj::Promise<TailRecovery> fetchTails(ObjectIdentity identity, const std::optional<ObjectManifest>& manifest,
       double startedMs, RebuildRun&, kj::Own<kj::PromiseFulfiller<bool>> localPreparation = {});
   void noteLateTail(const std::string& objectName, const LogRecord& record, uint64_t cutEpoch);
@@ -1187,6 +1188,8 @@ private:
   std::function<std::shared_ptr<const ObjectResponse>(const std::string&, uint32_t, uint64_t, uint64_t)> predecessorEpochHook;
   uint64_t reusedPredecessorEpochs = 0;
   RecoveryGate tailPages{timer, settings.config.recoverParallelism};
+  double localTailSliceEndMs = 0;
+  std::optional<kj::ForkedPromise<void>> nextLocalTailSlice;
   struct OwnerRead {
     kj::ForkedPromise<OwnerHeartbeat> answer;
     std::shared_ptr<double> settledAtMs;
