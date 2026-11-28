@@ -1064,6 +1064,7 @@ async function durableHomeReuse(cluster) {
     assert.deepEqual(retained, roots.get('home-second-b'), 'the other home was preserved');
     await eventually('one retirement returned both roots on the same child', async () => {
       const state = await onlyProtectedSession();
+      assert.equal(state.residentRoots, 3, 'the publication includes the newcomer and both protected roots');
       assert.equal(state.workerThreads, 2);
       assert.equal(state.homeRetirements, 1);
       assert.equal(state.admissionRetirements, 2);
