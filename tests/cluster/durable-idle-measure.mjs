@@ -6,6 +6,7 @@ import { join, parse, resolve } from 'node:path';
 import { setInterval as interval, setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { Cluster, eventually, json, request } from './cluster.mjs';
+import { matchesKernelPin, readKernelPin } from './kernel-provenance.mjs';
 
 const [kernelArg, reportArg, mode, ...extra] = process.argv.slice(2);
 assert.ok(kernelArg && reportArg && [undefined, '--sequential', '--residency'].includes(mode) && !extra.length,
@@ -167,14 +168,14 @@ async function measureResidency(cluster, node, record, call, onSameChild, child)
 }
 
 async function measure(cluster, node, record, residencyOnly) {
-  const pins = JSON.parse(await readFile(join(root, 'patches/workerd/artifacts.json'), 'utf8'));
+  const pins = await readKernelPin(root);
   const manifest = JSON.parse(await readFile(join(kernel, 'kernel.json'), 'utf8'));
-  assert.equal(manifest.patchSeriesSha256, pins.patchSeriesSha256);
+  assert.ok(matchesKernelPin(manifest, pins), 'kernel source differs from the checkout pin');
   const binaryHash = createHash('sha256').update(await readFile(join(kernel, 'coworkerd-threaded'))).digest('hex');
   assert.equal(binaryHash, manifest.files['coworkerd-threaded']);
   const run = (program, args) => cluster.command(program, args, { cwd: root });
   await record('provenance', { commit: await run('git', ['rev-parse', 'HEAD']),
-    kernelRelease: pins.releaseTag, archiveSha256: pins.archives[manifest.architecture],
+    kernelRelease: pins.releaseTag, archiveSha256: pins.archives[manifest.architecture], workerdCommit: pins.workerdCommit,
     architecture: manifest.architecture, binaryHash, os: await run('uname', ['-a']),
     cpu: await run('lscpu', []), node: process.version,
     ...(residencyOnly ? { residentTarget, concurrency: residencyConcurrency, residencyBatchSize, residencyRetainMs }

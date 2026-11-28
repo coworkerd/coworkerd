@@ -25,4 +25,4 @@ The guide is for running Coworkerd and deploying to it; the design documents exp
 ## Interfaces and patches
 
 - [The launcher's interface](../launcher/PROTOCOL.md): how a node starts each workerd through `coworkerd-launcher` -- options, descriptors, status records and exit statuses.
-- [Patch notes](../patches/README.md): the workerd patch series -- what it contains, how the fork is maintained and how it follows upstream.
+- [Workerd kernel](kernel.md) records the source pin, release archives and contribution workflow.

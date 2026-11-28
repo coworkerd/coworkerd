@@ -162,19 +162,16 @@ const std::string& launcherSha256() {
   return value;
 }
 
-// What `--version` prints and the state endpoint shows: this release, the source it was built
-// from, and the workerd it expects -- the upstream version and the hash of the patch series (the
-// concatenated patch files in the order of patches/workerd/series); also the launcher's hash.
+// Release provenance for `--version` and the state endpoint.
 std::string versionJson() {
   return std::string("{\"server\":\"") + jsonEscape(COWORKERD_VERSION) + "\",\"source\":\"" + jsonEscape(COWORKERD_SOURCE) +
-      "\",\"workerdUpstream\":\"" + jsonEscape(COWORKERD_WORKERD_UPSTREAM) + "\",\"patchSeries\":\"" +
-      jsonEscape(COWORKERD_PATCH_SERIES) + "\",\"patchSeriesSha256\":\"" + jsonEscape(COWORKERD_PATCH_SERIES_SHA256) +
-      "\",\"launcherSha256\":\"" + jsonEscape(launcherSha256()) + "\"}";
+      "\",\"workerdCommit\":\"" + jsonEscape(COWORKERD_WORKERD_COMMIT) +
+      "\",\"workerdUpstream\":null,\"patchSeries\":null,\"patchSeriesSha256\":null"
+      ",\"launcherSha256\":\"" + jsonEscape(launcherSha256()) + "\"}";
 }
 std::string versionText(const char* name) {
-  return std::string(name) + " " + COWORKERD_VERSION + "\nsource " + COWORKERD_SOURCE + "\nworkerd " +
-      COWORKERD_WORKERD_UPSTREAM + "\npatch series sha256 " +
-      COWORKERD_PATCH_SERIES_SHA256 + "\nlauncher sha256 " + launcherSha256() + "\n";
+  return std::string(name) + " " + COWORKERD_VERSION + "\nsource " + COWORKERD_SOURCE +
+      "\nworkerd commit " + COWORKERD_WORKERD_COMMIT + "\nlauncher sha256 " + launcherSha256() + "\n";
 }
 
 std::vector<std::string> rendezvousOrder(const std::string& worker, const std::vector<std::string>& ids) {

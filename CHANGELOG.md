@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Kernel provenance now identifies the pinned workerd fork commit in both daemons' `--version` output
+  and in the product release record alongside the kernel archive digest. The node state endpoint and
+  `/v1` version objects report it as `workerdCommit` wherever they expose kernel provenance. The legacy
+  `workerdUpstream`, `patchSeries` and `patchSeriesSha256` keys remain in the responses that previously included
+  them and return `null` from current daemons. The control plane forwards values reported by older nodes.
+  The published 0.6.0 kernel archives are reused. [Kernel contribution and release workflow](docs/kernel.md)
+
 ## 0.6.0 (2026-11-29)
 
 Stateless Workers, Durable Objects and databases all run on the threaded server. It is the only backend.

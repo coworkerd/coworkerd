@@ -48,9 +48,8 @@ Boundaries to know about:
 - **The object store must hold its promises.** For more than one writer of the desired state at a time, create-if-absent
   has to hold under concurrency: the compose files pin SeaweedFS 4.48, whose concurrent create-if-absent behavior was verified; `coworkerd check storage`
   measures it. Durable Object ownership also requires atomic create-if-absent on a single-node cluster; otherwise requests fail with `DO_UNSUPPORTED_STORE`.
-- **The upstream runtime** is workerd `v1.20261114.1` with the patch series in [patches/workerd/](patches/workerd/);
-  the patched workerd is the fork [coworkerd/workerd](https://github.com/coworkerd/workerd), and
-  [patches/README.md](patches/README.md) describes how it follows upstream.
+- **The execution kernel** comes from a commit of [coworkerd/workerd](https://github.com/coworkerd/workerd).
+  See the [kernel pin and contribution workflow](docs/kernel.md).
 
 ## Trying it
 
@@ -90,7 +89,8 @@ the error codes in [docs/guide/errors.md](docs/guide/errors.md).
 | `launcher/` | `coworkerd-launcher` and its protocol |
 | `cli/` | `cowctl` and its wrangler adapter |
 | `runtime/` | The bridge module that runs inside workerd |
-| `patches/` | The workerd patch series and the Cap'n Proto change the build applies |
+| `kernel/` | The pinned workerd fork commit and Linux archive digests |
+| `patches/` | The Cap'n Proto changes the build applies |
 | `docker/`, `examples/` | The image, compose files and example projects shipped in the release package |
 | `docs/` | Design documents and the user guide ([docs/README.md](docs/README.md) lists them) |
 | `scripts/` | Build, release, patch and system call allowlist tools; the Linux toolchain image (`scripts/toolchain/`) |

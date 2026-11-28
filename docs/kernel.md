@@ -1,0 +1,55 @@
+# Workerd kernel
+
+[Coworkerd's workerd fork](https://github.com/coworkerd/workerd) owns the kernel source and history. The
+product's [kernel pin](../kernel/artifacts.json) records the full fork commit, its Git tree, the GitHub
+pre-release tag and the SHA-256 of each published Linux archive.
+
+## Send a kernel change
+
+1. Branch from the fork's default branch and open a PR there. Review the kernel code in that PR. Keep
+   the fork PR and companion product PR linked when the change also needs product code or tests.
+2. After review, dispatch **Build Linux kernel archives** from product `main` with the workerd PR
+   number and its full reviewed head SHA. The build checks the head, builds and tests both Linux
+   architectures, profiles the threaded executable and packages the same binaries. Use the optional
+   product source SHA to test a companion product change. Use `full_cluster` to run the product suite
+   on both architectures. [Build workflow](https://github.com/coworkerd/coworkerd/actions/workflows/kernel-build.yml)
+3. Merge the workerd PR with a merge commit. The reviewed head stays in the default branch's history,
+   so its archive can be used as built. After a successful build and the merge, dispatch **Publish
+   Linux kernel archives** from product `main` with the run ID, attempt, product SHA and fork SHA from
+   the build summary. Publication checks both archives against the run and the fork commit and tree.
+   [Publish workflow](https://github.com/coworkerd/coworkerd/actions/workflows/kernel-publish.yml)
+4. Open or update the product PR with the digest from each published archive, the release tag, fork
+   commit and Git tree in `kernel/artifacts.json`, plus the product changes and tests. Product CI
+   checks the fork's current default branch history and verifies the archive bytes and their build
+   records before running the product tests. An architecture without a published archive has a null
+   digest. A product release requires archives for both architectures.
+
+The hosted tag takes the form `kernel-<commit-prefix>-run-<id>-<attempt>`. Each build attempt has its
+own tag and the publisher resumes interrupted drafts using the exact same archive bytes. The scheduled
+Bazel cache jobs compile for reuse and create no release assets. They skip the first pin, which already
+has both 0.6.0 archives. A product PR moving the pin uses the published archives.
+
+For local builds and profiles, see [Building the kernel from source](../CONTRIBUTING.md#building-the-kernel-from-source).
+`scripts/package-kernel.py` writes the base tag `kernel-<commit-prefix>` for a local build, the
+archive, and `SHA256SUMS`. The package, install and release commands verify the expected commit and
+tree for that archive. To install from a local mirror, use the published asset of the selected pin
+with `scripts/fetch-kernel.py --local-dir DIR` or `scripts/release.sh --kernel-dir DIR`.
+
+## The first pin
+
+The 0.6.0 archives predate the commit field in `kernel.json`. Both name workerd tree
+`d848093334e390d73876f1d3a1c33e9ba0c4775e` and product build source
+`6e2f1f67fc71f080be30738fe735e3506303eaba`. Replaying the complete series at that product
+revision gives the same Git tree as fork commit `0066610062c54d89c5cc4166665039fcb999c6e0`.
+The fetcher accepts that mapping for the original release tag and both original archive digests.
+[Build attempt](https://github.com/coworkerd/coworkerd/actions/runs/46151891893/attempts/1)
+· [Published archives and SHA256SUMS](https://github.com/coworkerd/coworkerd/releases/tag/kernel-v1.20261114.1-74e5fd2112ec-run-46151891893-1)
+· [Fork commit](https://github.com/coworkerd/workerd/commit/0066610062c54d89c5cc4166665039fcb999c6e0)
+
+To reproduce the tree check, check out the linked fork commit, fetch upstream tag `v1.20261114.1`
+into that checkout and run the
+[original replay checker](https://github.com/coworkerd/coworkerd/blob/6e2f1f67fc71f080be30738fe735e3506303eaba/scripts/workerd-patches.py)
+from the product build-source checkout with `check --checkout PATH_TO_FORK`. Its `expectedTree`
+and `actualTree` match the `workerdTree` in the two archives' `kernel.json` records.
+
+The previous source layout and kernel design notes are available in the [0.6.0 patch notes](https://github.com/coworkerd/coworkerd/blob/6e2f1f67fc71f080be30738fe735e3506303eaba/patches/README.md).

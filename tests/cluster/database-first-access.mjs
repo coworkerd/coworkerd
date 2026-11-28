@@ -4,7 +4,9 @@ import { mkdtemp, readFile } from 'node:fs/promises';
 import { arch, cpus, loadavg, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { Cluster, eventually, json, request } from './cluster.mjs';
+import { matchesKernelPin, readKernelPin } from './kernel-provenance.mjs';
 
 const [kernel, mode, countArg, ...extra] = process.argv.slice(2);
 const count = mode === 'cold' ? 200 : Number(countArg);
@@ -260,7 +262,9 @@ async function runLoss(databases) {
 
 try {
   const metadata = JSON.parse(await readFile(join(resolve(kernel), 'kernel.json'), 'utf8'));
-  write('conditions', { mode, count, architecture: metadata.architecture, patchSeries: metadata.patchSeriesSha256,
+  const pins = await readKernelPin(fileURLToPath(new URL('../../', import.meta.url)));
+  const workerdCommit = metadata.workerdCommit ?? (matchesKernelPin(metadata, pins) ? pins.workerdCommit : null);
+  write('conditions', { mode, count, architecture: metadata.architecture, workerdCommit, workerdTree: metadata.workerdTree,
     client: { node: process.version, arch: arch(), cpu: cpus()[0].model, cores: cpus().length },
     docker: await cluster.command('docker', ['info', '--format',
       '{{.ServerVersion}} {{.OSType}}/{{.Architecture}} {{.NCPU}} CPU {{.MemTotal}} bytes']) });

@@ -9,7 +9,7 @@ This document is for operators and contributors who need to know what runs where
 | `coworkerd` | The node daemon, one per stack directory | The ingress and the management endpoints; placement per call and forwarding to peers; the pool of workerd processes with its watchdog, limits, suspects, quarantine, eviction and rotation; per-tenant logs and usage; its membership, suspects and usage in the object store; following the desired state | Writing tenants, credentials or deployments; talking to `cowctl` |
 | `coworkerd-apiserver` | The control plane, an executable of its own | The `/v1` API; tenants and credentials; validation and trial loads of new versions; publishing code packages to object storage; writing the desired state; collecting state and logs from the nodes and summing usage from the object store; the operations tool `coworkerd-apiserver tool` | Running tenant code; serving tenant requests |
 | `coworkerd-launcher` | A small C program, built only for Linux | Setting up the least-privilege environment of one workerd process and installing its system call filter, then executing workerd | Anything else |
-| `coworkerd-threaded` | Built from the pinned workerd source and patch series | Loading Worker packages and environments, dispatching HTTP and RPC, running Durable Objects on home threads and enforcing execution limits | Placement, state, policy |
+| `coworkerd-threaded` | Built from the pinned workerd fork commit | Loading Worker packages and environments, dispatching HTTP and RPC, running Durable Objects on home threads and enforcing execution limits | Placement, state, policy |
 | `cowctl` | A Node.js command line, with the wrangler adapter `cli/adapter.mjs` | Converting wrangler projects and deploying them; the developer's and the administrator's commands, all through `/v1` | Talking to object storage or the nodes |
 | Object storage | External, an S3-compatible service reached over plain HTTP with path-style requests | Membership and the desired state (tenants, credentials, deployments, sealed secrets), version definitions, code packages, modules and static assets, suspects, usage, Durable Object shard ownership, uploaded WAL segments, manifests, snapshots, alarm hints and durable-usage hints ([cluster state](cluster-state.md), section 2) | -- |
 
@@ -106,17 +106,16 @@ Durable objects run in a separate category of workerd processes, `d0`, `d1`, …
 | `launcher/` | `coworkerd-launcher` and the description of its protocol with the node |
 | `cli/` | `cowctl` and the wrangler adapter |
 | `runtime/` | The platform D1 request handler embedded in the node and the source for local bindings such as R2 |
-| `patches/` | The workerd patch series with its upstream tag, and the Cap'n Proto change the build applies |
+| `kernel/` | The pinned workerd fork commit and Linux archive digests |
+| `patches/` | The Cap'n Proto changes the build applies |
 | `docker/`, `examples/` | The image, the compose files and the example projects of the release package |
 | `scripts/` | Build, release, patch, allowlist and compatibility-flag tools, and the Linux toolchain image |
 | `docs/` | The user guide and these design documents |
 
 - **Building.** CMake (3.24 or newer) builds the static library `common` and the executables `coworkerd` and `coworkerd-apiserver`, plus two libraries from Cap'n Proto's own sources: `capnp-http-over`, which `common` links, and `kj-tls-local`, KJ's TLS layer against the system OpenSSL, which only `coworkerd` links, for egress. On Linux it also builds `coworkerd-launcher`, which `coworkerd` depends on. `scripts/build.sh` builds the two daemons, and through that dependency the launcher.
 - **Cap'n Proto** is fetched by CMake from GitHub at a pinned commit, which needs network access and Git.
-  CMake applies `patches/kj-http-abort.diff` and `patches/capnp-http-upload.diff`. `CMakeLists.txt`
-  records the pin aligned with workerd `v1.20260827.1`. The shipped kernel's upstream tag is recorded in
-  `patches/workerd/UPSTREAM`.
-- **workerd** is not built here: build it from the tag in `patches/workerd/UPSTREAM` plus every patch in `patches/workerd/series`; and the release takes a prebuilt binary and refuses one whose SHA-256 is not the one pinned for its architecture. [patches/README.md](../patches/README.md) describes the series and how it follows upstream.
+  CMake applies the [Cap'n Proto patches](../patches/README.md). `CMakeLists.txt` records that dependency's pin.
+- **workerd** is built from the [pinned fork commit](kernel.md). The product release takes the prebuilt kernel archive and checks the SHA-256 pinned for its architecture.
 
 ## 8. The release package
 
@@ -125,4 +124,4 @@ Each architecture (`linux/amd64`, `linux/arm64`) has a package and an image.
 - The package's `bin/` holds `coworkerd`, `coworkerd-apiserver`, `coworkerd-launcher`, `workerd`, the startup and steady-state system call tables of this workerd with `coworkerd-syscalls.json`, the record of how they were made, and the `cowctl` wrapper, which runs it with the `node` on `PATH`; the wrangler `cowctl` pins declares Node.js 22 or newer.
 - `lib/cowctl/` holds `cowctl` and the adapter with their dependencies; `docker/`, `examples/`, six packaged guide pages in `docs/` (`quickstart`, `install`, `compat`, `errors`, `databases`, `durable-objects`), `INSTALL.md`, `VERSION` (the `--version` output) and `SHA256SUMS` of every file complete it. The tarball is reproducible: sorted entries, the source commit's time, no owners, normalised modes.
 - The image is built from the unpacked package, compiles nothing, and holds the four executables and the two tables, without `cowctl`, which needs Node.js.
-- A release record per architecture lists the version, the source, the workerd build with its patch series, the allowlist and the hashes of the package and the image.
+- A release record per architecture lists the version, the source, the workerd build with its fork commit, the allowlist and the hashes of the package and the image.

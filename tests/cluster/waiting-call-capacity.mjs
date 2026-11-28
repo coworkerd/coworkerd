@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Cluster, eventually } from './cluster.mjs';
+import { matchesKernelPin, readKernelPin } from './kernel-provenance.mjs';
 
 const { positionals: [kernelDirectory, outputPath, ...extra], values: options } = parseArgs({
   allowPositionals: true,
@@ -199,8 +200,8 @@ async function run() {
   const hashes = Object.fromEntries(await Promise.all(Object.entries(files).map(async ([role, path]) =>
     [role, createHash('sha256').update(await readFile(path)).digest('hex')])));
   const kernelRecord = JSON.parse(await readFile(join(kernel, 'kernel.json'), 'utf8'));
-  const pins = JSON.parse(await readFile(join(projectRoot, 'patches/workerd/artifacts.json'), 'utf8'));
-  assert.equal(kernelRecord.patchSeriesSha256, pins.patchSeriesSha256);
+  const pins = await readKernelPin(projectRoot);
+  assert.ok(matchesKernelPin(kernelRecord, pins), 'kernel source differs from the checkout pin');
   assert.ok(pins.archives[kernelRecord.architecture], 'use the published kernel pinned by this checkout');
   assert.equal(hashes.workerd, kernelRecord.files.workerd);
   assert.equal(hashes.threaded, kernelRecord.files['coworkerd-threaded']);
@@ -211,7 +212,7 @@ async function run() {
     cluster.command('docker', ['info', '--format', '{{json .}}']).then(JSON.parse),
   ]);
   await record({ type: 'provenance', at: new Date().toISOString(), productCommit, fixtureCommit, hashes, kernel: kernelRecord,
-    publishedPin: { releaseTag: pins.releaseTag, sha256: pins.archives[kernelRecord.architecture] },
+    publishedPin: { releaseTag: pins.releaseTag, sha256: pins.archives[kernelRecord.architecture], workerdCommit: pins.workerdCommit },
     linux: { architecture: engine.Architecture, release: engine.KernelVersion, cpus: engine.NCPU,
       memoryBytes: engine.MemTotal, os: engine.OperatingSystem, dockerVersion: engine.ServerVersion },
     fixture: { peerImage, plan, rampMs, waitMs, recoveryMs, nodeResources, peerResources, rootLimit, nestedLimit, processLimit } });

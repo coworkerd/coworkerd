@@ -1,24 +1,18 @@
 name: Build Linux kernel archives
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/kernel-build.yml'
-      - 'scripts/build-kernel.sh'
-      - 'scripts/find-kernel-cache.sh'
-      - 'patches/workerd/UPSTREAM'
-      - 'patches/workerd/series'
-      - 'patches/workerd/*.patch'
   schedule:
     - cron: '17 3,15 * * *'
   workflow_dispatch:
     inputs:
       pull_request:
-        description: 'Pull request number, including a fork PR.'
+        description: 'Reviewed pull request number in coworkerd/workerd.'
+        type: string
+      workerd_commit:
+        description: 'Full fork commit SHA. Required for a fork PR. Defaults to the product pin.'
         type: string
       source_commit:
-        description: 'Full source commit SHA. Required for a PR. Defaults to the selected branch head.'
+        description: 'Product commit to test with the kernel. Defaults to the selected product branch head.'
         type: string
       cold:
         description: 'Build without reading a previous Bazel action cache.'
@@ -40,41 +34,68 @@ jobs:
       (github.event_name == 'workflow_dispatch' ||
        github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pull-requests: read
     outputs:
+      product: ${{ steps.source.outputs.product }}
       sha: ${{ steps.source.outputs.sha }}
+      tree: ${{ steps.source.outputs.tree }}
     steps:
-      - name: Resolve source
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve product and workerd source
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pull_request }}
+          WORKERD_COMMIT: ${{ inputs.workerd_commit }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
         run: |
-          sha=${SOURCE_COMMIT:-$GITHUB_SHA}
+          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
+            tag=$(jq -r '.releaseTag // ""' kernel/artifacts.json)
+            if [[ $tag == kernel-v* ]]; then
+              echo 'The pinned 0.6.0 archives already supply this kernel. Skipping the cache build.' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          product=${SOURCE_COMMIT:-$GITHUB_SHA}
+          if [[ ! $product =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Provide a full lowercase product commit SHA.' >&2
+            exit 1
+          fi
+          if [[ -n $WORKERD_COMMIT ]]; then
+            sha=$WORKERD_COMMIT
+          elif [[ $product == "$GITHUB_SHA" ]]; then
+            sha=$(python3 scripts/workerd-source.py pin)
+          else
+            git fetch --quiet --no-tags --depth=1 origin "$product"
+            sha=$(git show "$product:kernel/artifacts.json" | jq -er .workerdCommit)
+          fi
           if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
-            echo 'Provide a full lowercase source commit SHA.' >&2
+            echo 'Provide a full lowercase workerd commit SHA.' >&2
             exit 1
           fi
           if [[ -n $PR ]]; then
-            if [[ ! $PR =~ ^[1-9][0-9]*$ || -z $SOURCE_COMMIT ]]; then
-              echo 'Provide the pull request number and its full lowercase head SHA.' >&2
+            if [[ ! $PR =~ ^[1-9][0-9]*$ || -z $WORKERD_COMMIT ]]; then
+              echo 'Provide a workerd pull request number and its full lowercase head SHA.' >&2
               exit 1
             fi
-            head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)
-            if [[ $sha != "$head" ]]; then
-              echo 'The pull request head changed. Review its current SHA before building.' >&2
+            head=$(git ls-remote --exit-code https://github.com/coworkerd/workerd.git "refs/pull/$PR/head")
+            if [[ $sha != "${head%%$'\t'*}" ]]; then
+              echo 'The workerd pull request head changed. Review its current SHA before building.' >&2
               exit 1
             fi
-            printf 'Pull request #%s\n\n' "$PR" >> "$GITHUB_STEP_SUMMARY"
+            printf 'Workerd pull request https://github.com/coworkerd/workerd/pull/%s\n\n' "$PR" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ -n $WORKERD_COMMIT ]]; then
+            python3 scripts/workerd-source.py default-tree --commit "$sha" >/dev/null
           fi
-          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
-          printf 'Coworkerd source commit %s\n' "$sha" >> "$GITHUB_STEP_SUMMARY"
+          tree=$(gh api "repos/coworkerd/workerd/git/commits/$sha" --jq .tree.sha)
+          [[ $tree =~ ^[0-9a-f]{40}$ ]]
+          printf 'product=%s\nsha=%s\ntree=%s\n' "$product" "$sha" "$tree" >> "$GITHUB_OUTPUT"
+          printf 'Product commit %s\n\nWorkerd fork commit %s, tree %s\n' "$product" "$sha" "$tree" >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: source
+    if: needs.source.outputs.sha != ''
     name: Build kernel (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 330
@@ -85,7 +106,9 @@ jobs:
       BAZELISK_ARCH: ${{ matrix.bazelisk }}
       BAZELISK_SHA256: ${{ matrix.bazelisk-sha256 }}
       KERNEL_ARCH: ${{ matrix.arch }}
+      PRODUCT_COMMIT: ${{ needs.source.outputs.product }}
       KERNEL_COMMIT: ${{ needs.source.outputs.sha }}
+      KERNEL_TREE: ${{ needs.source.outputs.tree }}
     strategy:
       fail-fast: false
       matrix:
@@ -105,10 +128,10 @@ jobs:
           ref: ${{ github.workflow_sha }}
           path: control
           persist-credentials: false
-      - name: Check out the source commit
+      - name: Check out the product commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.source.outputs.sha }}
+          ref: ${{ needs.source.outputs.product }}
           path: source
           persist-credentials: false
       - name: Install Node.js
@@ -119,15 +142,13 @@ jobs:
           package-manager-cache: false
       - name: Identify compatible Bazel action outputs
         id: cache-key
-        env:
-          SERIES: ${{ hashFiles('source/patches/workerd/series', 'source/patches/workerd/*.patch') }}
         run: |
           fingerprint=$({
-            sha256sum control/scripts/build-kernel.sh source/patches/workerd/UPSTREAM
+            sha256sum control/scripts/build-kernel.sh
             printf '%s\n' "$BAZELISK_SHA256"
           } | sha256sum | cut -c1-24)
-          prefix="bazel-actions-v1-$KERNEL_ARCH-$ImageVersion-$fingerprint-"
-          printf 'prefix=%s\nname=%s%s\n' "$prefix" "$prefix" "$SERIES" >> "$GITHUB_OUTPUT"
+          prefix="bazel-actions-v2-$KERNEL_ARCH-$ImageVersion-$fingerprint-"
+          printf 'prefix=%s\nname=%s%s\n' "$prefix" "$prefix" "$KERNEL_COMMIT" >> "$GITHUB_OUTPUT"
       - name: Find a seed from a verified workflow run
         id: seed
         if: inputs.cold != true
@@ -166,12 +187,12 @@ jobs:
           rm -rf "$RUNNER_TEMP/kernel-cache-download"
       - name: Build the default-branch seed
         id: seed-build
-        if: github.event_name == 'push' || (github.event_name == 'schedule' && steps.seed.outputs.fresh != 'true')
+        if: github.event_name == 'schedule' && steps.seed.outputs.fresh != 'true'
         working-directory: source
         env:
           KERNEL_COMPILE_TESTS_ONLY: 'true'
         run: |
-          test "$(git rev-parse HEAD)" = "$KERNEL_COMMIT"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_COMMIT"
           bash ../control/scripts/measure-kernel-build.sh bash ../control/scripts/build-kernel.sh
       - name: Build, profile and test the kernel archive
         if: github.event_name == 'workflow_dispatch'
@@ -179,7 +200,7 @@ jobs:
         env:
           FULL_CLUSTER: ${{ inputs.full_cluster }}
         run: |
-          test "$(git rev-parse HEAD)" = "$KERNEL_COMMIT"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_COMMIT"
           bash ../control/scripts/measure-kernel-build.sh bash ../control/scripts/test-hosted-kernel.sh
       - name: Pack the Bazel action cache
         id: seed-pack
@@ -234,8 +255,12 @@ jobs:
           merge-multiple: true
       - name: Verify source, provenance, profiles and checksums
         env:
+          PRODUCT_COMMIT: ${{ needs.source.outputs.product }}
           KERNEL_COMMIT: ${{ needs.source.outputs.sha }}
-        run: python3 scripts/kernel-release.py assemble release --commit "$KERNEL_COMMIT"
+          KERNEL_TREE: ${{ needs.source.outputs.tree }}
+        run: |
+          python3 scripts/kernel-release.py assemble release --commit "$PRODUCT_COMMIT" \
+            --workerd-commit "$KERNEL_COMMIT" --workerd-tree "$KERNEL_TREE"
       - name: Upload the release files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

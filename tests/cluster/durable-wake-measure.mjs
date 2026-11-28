@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Cluster, eventually, json, request } from './cluster.mjs';
+import { matchesKernelPin, readKernelPin } from './kernel-provenance.mjs';
 
 const [kernelArg, reportArg, ...extra] = process.argv.slice(2);
 assert.ok(kernelArg && reportArg && extra.length === 0,
@@ -276,10 +277,9 @@ async function measure(kernelHashes) {
 }
 
 await writeFile(report, '', { flag: 'wx' });
-const pins = JSON.parse(await readFile(join(root, 'patches/workerd/artifacts.json'), 'utf8'));
+const pins = await readKernelPin(root);
 const manifest = JSON.parse(await readFile(join(kernel, 'kernel.json'), 'utf8'));
-assert.equal(manifest.patchSeriesSha256, pins.patchSeriesSha256);
-assert.equal(manifest.upstreamCommit, pins.upstreamCommit);
+assert.ok(matchesKernelPin(manifest, pins), 'kernel source differs from the checkout pin');
 const kernelHashes = {
   upstream: await sha256(join(kernel, 'workerd')),
   threaded: await sha256(join(kernel, 'coworkerd-threaded')),
@@ -288,8 +288,8 @@ assert.equal(kernelHashes.upstream, manifest.files.workerd);
 assert.equal(kernelHashes.threaded, manifest.files['coworkerd-threaded']);
 await record('provenance', {
   commit: await exec('git', ['rev-parse', 'HEAD']),
-  kernelRelease: pins.releaseTag, upstream: pins.upstream, architecture: manifest.architecture,
-  patchSeriesSha256: pins.patchSeriesSha256, archiveSha256: pins.archives[manifest.architecture], kernelHashes,
+  kernelRelease: pins.releaseTag, architecture: manifest.architecture,
+  workerdCommit: pins.workerdCommit, archiveSha256: pins.archives[manifest.architecture], kernelHashes,
   daemons: Object.fromEntries(await Promise.all(['coworkerd', 'coworkerd-apiserver', 'coworkerd-launcher']
     .map(async file => [file, await sha256(join(binaries, file))]))),
   os: await exec('uname', ['-a']), cpu: await exec('lscpu', []),

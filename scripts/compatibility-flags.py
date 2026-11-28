@@ -1,12 +1,22 @@
 """Generate the non-experimental flag allowlist from the pinned workerd schema."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
 import re
-import sys
 
-root = Path(__file__).resolve().parents[1]
-source = root / "workerd/src/workerd/io/compatibility-date.capnp"
+from kernel_artifacts import ROOT, checkout_identity, pins
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("output", nargs="?", type=Path, default=ROOT / "common/generated")
+parser.add_argument("--checkout", type=Path, default=ROOT / "workerd")
+args = parser.parse_args()
+pin = pins()
+identity = checkout_identity(args.checkout, pin["workerdCommit"])
+if identity["workerdTree"] != pin["workerdTree"]:
+    parser.error("the workerd checkout does not match the pinned tree")
+io = args.checkout / "src/workerd/io"
+source = io / "compatibility-date.capnp"
 raw = source.read_bytes()
 schema = re.sub(r"#[^\n]*", "", raw.decode())
 flags = set()
@@ -15,12 +25,10 @@ for field in re.findall(r"\w+\s+@\d+\s*:\s*Bool\b[^;]*;", schema):
         flags.update(re.findall(r'\$compat(?:Enable|Disable)Flag\("([^"\n]+)"\)', field))
 flags = sorted(flags)
 assert flags and "nodejs_compat" in flags and "enable_request_signal" in flags
-upstream = dict(line.split("=", 1) for line in (root / "patches/workerd/UPSTREAM").read_text().splitlines() if line)
-version = upstream["commit"]
-value = {"workerdVersion": upstream["tag"], "workerdCommit": version,
+value = {"workerdCommit": identity["workerdCommit"],
     "sourceSha256": hashlib.sha256(raw).hexdigest(), "maximumCompatibilityDate":
-    (root / "workerd/src/workerd/io/maximum-compatibility-date.txt").read_text().strip(), "flags": flags}
-output = Path(sys.argv[1]) if len(sys.argv) > 1 else root / "common/generated"
+    (io / "maximum-compatibility-date.txt").read_text().strip(), "flags": flags}
+output = args.output
 output.mkdir(parents=True, exist_ok=True)
 (output / "compatibility-flags.json").write_text(json.dumps(value, indent=2) + "\n")
 (output / "compatibility-flags.h").write_text('#pragma once\n#include <array>\nnamespace coworkerd {\n'

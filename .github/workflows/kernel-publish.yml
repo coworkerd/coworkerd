@@ -12,7 +12,11 @@ on:
         required: true
         type: string
       source_commit:
-        description: Full reviewed source commit SHA from the build summary
+        description: Full product commit SHA from the build summary
+        required: true
+        type: string
+      workerd_commit:
+        description: Full reviewed workerd fork commit SHA from the build summary
         required: true
         type: string
 
@@ -31,6 +35,7 @@ jobs:
       artifact: ${{ steps.candidate.outputs.artifact }}
       workflow_commit: ${{ steps.candidate.outputs.workflow_commit }}
       tag: ${{ steps.archive.outputs.tag }}
+      tree: ${{ steps.archive.outputs.tree }}
     steps:
       - name: Identify the finished build
         id: candidate
@@ -40,9 +45,11 @@ jobs:
           RUN_ID: ${{ inputs.run_id }}
           RUN_ATTEMPT: ${{ inputs.run_attempt }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
+          WORKERD_COMMIT: ${{ inputs.workerd_commit }}
         run: |
-          if [[ ! $RUN_ID =~ ^[1-9][0-9]*$ || ! $RUN_ATTEMPT =~ ^[1-9][0-9]*$ || ! $SOURCE_COMMIT =~ ^[0-9a-f]{40}$ ]]; then
-            echo 'Provide a run ID, attempt number and full lowercase source commit SHA.' >&2
+          if [[ ! $RUN_ID =~ ^[1-9][0-9]*$ || ! $RUN_ATTEMPT =~ ^[1-9][0-9]*$ ||
+                ! $SOURCE_COMMIT =~ ^[0-9a-f]{40}$ || ! $WORKERD_COMMIT =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Provide a run ID, attempt number and both full lowercase commit SHAs.' >&2
             exit 1
           fi
           workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/kernel-build.yml" --jq .id)
@@ -77,9 +84,13 @@ jobs:
           RUN_ID: ${{ inputs.run_id }}
           RUN_ATTEMPT: ${{ inputs.run_attempt }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
+          WORKERD_COMMIT: ${{ inputs.workerd_commit }}
           WORKFLOW_COMMIT: ${{ steps.candidate.outputs.workflow_commit }}
         run: |
+          tree=$(python3 scripts/workerd-source.py default-tree --commit "$WORKERD_COMMIT")
+          printf 'tree=%s\n' "$tree" >> "$GITHUB_OUTPUT"
           python3 scripts/kernel-release.py verify release --commit "$SOURCE_COMMIT" \
+            --workerd-commit "$WORKERD_COMMIT" --workerd-tree "$tree" \
             --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT" --workflow-commit "$WORKFLOW_COMMIT"
 
   publish:
@@ -104,6 +115,8 @@ jobs:
           RUN_ID: ${{ inputs.run_id }}
           RUN_ATTEMPT: ${{ inputs.run_attempt }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
+          WORKERD_COMMIT: ${{ inputs.workerd_commit }}
           WORKFLOW_COMMIT: ${{ needs.verify.outputs.workflow_commit }}
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          WORKERD_TREE: ${{ needs.verify.outputs.tree }}
         run: python3 scripts/publish-kernel.py release

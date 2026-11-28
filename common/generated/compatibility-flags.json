@@ -1,6 +1,5 @@
 {
-  "workerdVersion": "v1.20261114.1",
-  "workerdCommit": "3d3093c8f01b9b53f4d36d20a8e4ea0a39787992",
+  "workerdCommit": "0066610062c54d89c5cc4166665039fcb999c6e0",
   "sourceSha256": "56b06afaa9c128a53b7fab26a3c0f92cebeade9d4984f06dffe970bbfac3e202",
   "maximumCompatibilityDate": "2026-11-21",
   "flags": [
