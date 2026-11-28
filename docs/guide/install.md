@@ -613,7 +613,7 @@ Before upgrading, remove `ingress.webSocketsPerTenant` from any configuration fi
 | `durableObjects` key | Default | Meaning |
 | --- | --- | --- |
 | `processes` | `1` | Number of durable workerd slots, not per tenant |
-| `maxHomes` | `0` (derived) | Safety ceiling for home threads in each threaded durable process. At 0, use one home per MiB of process memory, with a minimum of 512 and a maximum of 16,384. An explicit ceiling accepts 1–16,384. |
+| `maxHomes` | `0` (derived) | Safety ceiling for home threads in each threaded durable process. At 0, request one home per MiB of process memory, from 512 to 16,384. An explicit ceiling accepts 1–16,384. Host task limits may lower either ceiling. |
 | `peers` | `2` | Reachable peers that hold committed frames in memory; at most 8; fewer reachable peers reduce K; an empty selected list uses a local flush, but an entirely unreachable nonempty list waits / times out |
 | `confirmTimeoutMs` | `5000` | Confirmation deadline; range 100–29000 ms |
 | `recoverTimeoutMs` | `30000` | How long an object request waits for recovery; at least 1000 ms |
@@ -635,8 +635,10 @@ Before upgrading, remove `ingress.webSocketsPerTenant` from any configuration fi
 | `residentObjects` | `4096` | Target idle object-tree eviction per durable process; `0` unlimited; active trees can exceed the target |
 | `usagePublishMs` | `3600000` | Publish this node's estimated tenant object bytes every hour |
 
-The node checks the host's task limits against the home ceilings of its durable processes and
-a replacement generation. Each created home reserves one thread, five descriptors and
+The node plans for as many homes as each durable process and a replacement generation can
+fit in their admission memory. If the host has fewer tasks available, the startup log reports
+the reduced home ceiling. These threads are counted before sizing default ordinary call slots.
+Each created home reserves one thread, five descriptors and
 256 KiB for its loop. A new isolate copy also reserves 2.5 MiB to begin loading, then charges
 the process for its allocated heap, SQLite and other tracked memory. A root reserves four
 descriptors and 16 KiB for routing. Objects of one Worker definition can share a copy.

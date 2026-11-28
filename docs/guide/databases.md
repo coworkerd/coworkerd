@@ -17,11 +17,11 @@ by `durableObjectBytes` (10 GiB by default).
 
 The shard owner serves both D1 bindings and HTTP SQL on the threaded server. Each open database has its own isolate copy and
 home. Memory, native threads and descriptors determine how many stay open in each durable
-process. The node includes the home ceiling in its host task-limit check. The home reserves
+process. The node includes the homes that can fit in its host task-limit check. The home reserves
 one thread, five descriptors and 256 KiB for the native loop. Its root reserves four
 descriptors and 16 KiB for routing. The isolate and SQLite allocations also count toward
 the process's memory share. The safety ceiling `durableObjects.maxHomes` defaults to one home
-per MiB of the process budget, from 512 to 16,384.
+per MiB of the process budget, from 512 to 16,384. The node reports any lower ceiling set by the host task limit.
 
 When a new database needs a home, the process can reuse the least recently used eligible
 idle home. An active call, queued call, or pending storage confirmation keeps its home in

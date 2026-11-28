@@ -117,8 +117,8 @@ async function empty() {
   const before = sample(await child());
   const { processes: { configuration } } = await cluster.state(owner);
   const defaultCeiling = Math.max(512, Math.min(16384, Math.floor(configuration.threadedMemoryBytes / 1048576)));
-  assert.equal(before.admission.maxHomes, defaultCeiling);
-  assert.equal(configuration.durableMaxHomes, defaultCeiling);
+  assert.ok(configuration.durableMaxHomes > 0 && configuration.durableMaxHomes <= defaultCeiling);
+  assert.equal(before.admission.maxHomes, configuration.durableMaxHomes);
   assert.equal(before.admission.workerThreads, 0);
   await record('empty', { ...before, configuration });
   return before;

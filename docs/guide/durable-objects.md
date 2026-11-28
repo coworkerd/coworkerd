@@ -209,11 +209,12 @@ A threaded durable process starts home threads as placements need them. Each hom
 one version isolate copy, which can hold up to 1,024 object trees. Available process memory,
 native threads and file descriptors bound how many homes the process can run. Each home
 reserves one thread, five file descriptors and 256 KiB for its native loop. The node includes
-the home ceiling in its host task-limit check. The isolate's heap, SQLite and other
+the homes that can fit in its host task-limit check. The isolate's heap, SQLite and other
 allocations also count toward process memory. Each root reserves four descriptors and
 16 KiB for routing. The safety ceiling `durableObjects.maxHomes` defaults to one home per MiB
-of the process budget, with a minimum of 512 and a maximum of 16,384. The home returns its
-thread and reservations once its copy and calls have settled.
+of the process budget, from 512 to 16,384. The node reports any lower ceiling set by the host
+task limit. The home returns its thread and reservations once its copy, calls and WAL
+registrations have settled.
 
 Placement first looks for a compatible copy. An eligible idle tree can give up its place
 when a compatible copy or the process's resident-object budget is full. When an incoming

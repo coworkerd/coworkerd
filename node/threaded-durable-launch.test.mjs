@@ -543,7 +543,8 @@ try {
     value.startsWith('COWORKERD_THREADED_MEMORY_BYTES='))?.split('=')[1]);
   assert.ok(Number.isSafeInteger(memoryBudget) && memoryBudget > 0);
   const defaultCeiling = Math.max(512, Math.min(16384, Math.floor(memoryBudget / 1048576)));
-  assert.equal(empty.maxHomes, maxHomes ?? defaultCeiling);
+  assert.ok(empty.maxHomes > 0 && empty.maxHomes <= (maxHomes ?? defaultCeiling));
+  assert.ok(environment.includes(`COWORKERD_DO_MAX_HOMES=${empty.maxHomes}`));
   assert.equal(empty.workerThreads, 0);
   assert.equal(empty.homeReservedBytes, 0);
   assert.equal(empty.homeReservedDescriptors, 0);
@@ -651,7 +652,7 @@ try {
       assert.deepEqual(await homeThreads(), originalThreads, 'refusal must not create another home thread');
       assert.equal(bounded.lastHomeRefusal, homeResource ? 'home-descriptors' : 'home-ceiling');
       if (homeResource) {
-        assert.equal(bounded.maxHomes, defaultCeiling);
+        assert.equal(bounded.maxHomes, empty.maxHomes);
         assert.equal(bounded.descriptorBudget, 65);
       }
     } finally {

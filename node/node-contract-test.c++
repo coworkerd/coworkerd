@@ -67,6 +67,15 @@ void eagerCallAdmission() {
   const auto effectiveWebSockets = planIngressDescriptors(0, 49152, poolDescriptors(4, 1, descriptorLimited.slots, 512), 0);
   KJ_REQUIRE(legacyWebSockets.webSockets == effectiveWebSockets.webSockets);
   KJ_REQUIRE(plan(3276 * MiB, 3).slots == 0 && plan(3276 * MiB, UINT64_MAX, 256).slots == 0);
+
+  const auto smallHomes = planDurableHomes(327 * MiB, 0, 200);
+  KJ_REQUIRE(smallHomes.requested == 512 && smallHomes.ceiling == 512 && smallHomes.threadsPerGeneration == 163);
+  const auto taskLimitedHomes = planDurableHomes(2621 * MiB, 0, 400);
+  KJ_REQUIRE(taskLimitedHomes.requested == 2621 && taskLimitedHomes.ceiling == 400 &&
+      taskLimitedHomes.threadsPerGeneration == 400);
+  const auto configuredHomes = planDurableHomes(327 * MiB, 6, 200);
+  KJ_REQUIRE(configuredHomes.ceiling == 6 && configuredHomes.threadsPerGeneration == 6);
+  KJ_REQUIRE(planDurableHomes(327 * MiB, 6, 5).ceiling == 5);
 }
 
 void peerHalfClose() {
