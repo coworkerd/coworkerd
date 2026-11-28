@@ -334,9 +334,8 @@ the restored data. `env.DB.dump()` remains unsupported; export is a CLI operatio
 cowctl d1 delete books --yes
 ```
 
-The database is marked deleting: no Binding to it works and no new statement reaches it, and it stops counting against
-the tenant's storage. Its data stays in the object store (there is no data reclamation in 0.5), so the name cannot
-be used again in this release.
+A database marked deleting stops accepting queries and stops counting against the tenant's storage quota. In this
+release, deletion leaves its data in the object store and reserves its name.
 
 ## 10. Failure and consistency
 

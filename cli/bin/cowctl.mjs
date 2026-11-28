@@ -698,6 +698,8 @@ async function d1(args) {
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)) throw usage(`not a database name: ${name}`);
   if (operation === "create") {
     const answer = (await call(config, "POST", `${tenantPath(tenant)}/databases/${name}`, { expect: [200, 201] })).json;
+    if (!options.json)
+      console.log(`database ${tenant}/${name}: namespace ${answer.database.namespaceId.slice(0, 12)}, ${answer.database.status}`);
     // Wait for the catalog to reach the nodes, then check that the database can serve a query.
     if (!options["no-wait"]) {
       await waitForNodes(config, Number(answer.tenantIndexRevision ?? 0), { quiet: options.json });
@@ -717,7 +719,6 @@ async function d1(args) {
       }
     }
     if (options.json) return show(answer);
-    console.log(`database ${tenant}/${name}: namespace ${answer.database.namespaceId.slice(0, 12)}, ${answer.database.status}`);
     console.log(`  bind it with d1_databases = [{ binding = "DB", database_name = "${name}" }] in the Wrangler configuration`);
     return;
   }
@@ -1018,7 +1019,7 @@ async function credential(args) {
     // The only time the credential is shown: the control plane keeps its hash.
     console.log(answer.credential);
     console.error(`credential ${answer.keyId} of tenant ${tenant}${answer.expiresAtUnixMs ? `, expires ${new Date(answer.expiresAtUnixMs).toISOString()}` : ""}: ` +
-      "shown once; store it (for example in ~/.cowctl/token, mode 600)");
+      "shown once. Save it to a new file with mode 600 and pass the file path to cowctl init --token-file.");
     return;
   }
   if (operation === "list") {
