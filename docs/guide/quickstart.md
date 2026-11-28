@@ -38,12 +38,14 @@ Two startup warnings are expected with the default single-node Compose setup:
 
 ```bash
 mkdir -p ~/.cowctl
-(cd "$COWORKERD_PACKAGE/docker" && docker compose run --rm tool admin-credential) > ~/.cowctl/admin
-chmod 600 ~/.cowctl/admin
+(umask 077; set -C; cd "$COWORKERD_PACKAGE/docker" && docker compose run --rm tool admin-credential > ~/.cowctl/admin)
 COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl tenant create acme
-COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl credential create --tenant acme > ~/.cowctl/token
-chmod 600 ~/.cowctl/token
+(umask 077; set -C; COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl credential create --tenant acme > ~/.cowctl/token)
 ```
+
+These commands create credential files with mode 600 and refuse to overwrite existing files. If a path is already
+in use, choose a new path and use it in the commands that read the credential. For a tenant credential saved outside
+the default path, give its path to `cowctl init --token-file FILE`.
 
 The cluster generated an **admin credential** on its first start (for the platform itself: it can create tenants, issue credentials, and see all nodes and all usage). `cowctl credential create` issues the tenant `acme`
 a **tenant credential**: it can act only within tenant `acme` (its Workers, its usage and record, and revoking its credentials) and, like every credential, read the cluster's status (`cowctl status`), its value appears only in this one output, and the control plane stores only its hash -- if you lose it, issue a new one and revoke the old one.
@@ -152,8 +154,7 @@ Each node records, per hour and per tenant: requests, CPU milliseconds, egress b
 
 ```bash
 COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl tenant create beta
-COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl credential create --tenant beta > ~/.cowctl/beta-token
-chmod 600 ~/.cowctl/beta-token
+(umask 077; set -C; COWCTL_TOKEN=$(cat ~/.cowctl/admin) cowctl credential create --tenant beta > ~/.cowctl/beta-token)
 cp -R "$COWORKERD_PACKAGE/examples/hello-world" ~/hello-world-beta
 cd ~/hello-world-beta
 cowctl init --tenant beta --token-file ~/.cowctl/beta-token
@@ -260,7 +261,7 @@ with the admin credential it also shows each node's processes and the revision o
 | Symptom | Remedy |
 | --- | --- |
 | `cannot reach the control plane at http://127.0.0.1:18090` | The cluster is not up, or the control plane's port differs: `docker compose ps`; after changing `COWORKERD_CONTROL_PORT` in `.env`, `cowctl init --tenant T --url http://127.0.0.1:<port> --force` (it writes the whole `cowctl.json` again), or set `COWCTL_CONTROL_PLANE` |
-| `no credential` / `refused the credential` | Step 2: put the tenant credential into `~/.cowctl/token`, or `export COWCTL_TOKEN=...`; a revoked credential no longer works |
+| `no credential` / `refused the credential` | Check that `cowctl.json` points to the correct tenant credential file (see step 2), or set `COWCTL_TOKEN` for the command |
 | `FORBIDDEN` | A tenant credential acts only on its own tenant; `tenant` (except reading its own record), `credential create` and `credential list`, `node` and `usage --all` need the admin credential |
 | `TENANT_NOT_FOUND` | The tenant has not been created yet (`cowctl tenant create`), or the name is misspelled |
 | `the project does not convert: Unsupported Wrangler configuration: ...` | The listed settings are not supported by this platform, see the [compatibility scope](compat.md) |

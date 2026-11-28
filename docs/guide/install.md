@@ -23,6 +23,10 @@ Each version comes in two architectures (`linux/amd64`, `linux/arm64`), three fi
 | `coworkerd-0.6.0-linux-<arch>.json` | The release record: which sources and binaries this architecture's package was built from, each with its SHA-256 and the required GLIBC version of each binary |
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
+In the 0.6.0 release record, `image.id` is the digest of the image configuration in the saved archive. Docker's containerd
+image store (the default on new Docker Engine 29 installations) can show an image manifest or index digest as the
+loaded image ID. Verify the downloaded image archive against `SHA256SUMS`.
+
 The package:
 
 | Entry | Contents |
@@ -102,6 +106,11 @@ relies on must hold -- create-if-absent, a listing's `Date` and `LastModified`, 
 Then `coworkerd-apiserver tool init` writes the cluster's marker `cluster/format/1` and empty tenant and credentials indexes into the bucket when they are not there (`[init] {"operation":"init",...,"format":"created",...}`, and `"present"` on a later start);
 nodes and the control plane refuse to start on a bucket without the marker. Every later `up` runs `secrets` and `init` again and leaves existing credentials and state untouched.
 
+On a fresh start, SeaweedFS can log `InvalidAccessKeyId` (`attempted key … not found`) if `init` reaches it before
+the first node's storage identity has loaded. The message shows the access key ID. The startup check retries while
+the store initializes. If the warnings persist after startup, check the node's storage identity and the store's
+`[storage-hotload]` logs.
+
 Common operations:
 
 | What | Command |
@@ -116,6 +125,10 @@ Common operations:
 | Stop (keep the data) | `docker compose down` |
 | Stop and delete all data | `docker compose down -v` |
 | Show the version | `docker run --rm coworkerd:0.6.0 version` |
+
+Allow about 30 seconds for `docker compose down` with the bundled SeaweedFS. The filer's gRPC drain can take
+15 seconds, followed by the volume server's 10-second heartbeat wait. A later `up -d --wait` on retained volumes
+can also take around 30 seconds while the `init` storage checks and the service health checks run.
 
 To change ports, tokens or the project directory, copy `.env.example` to `.env` and edit it (every entry may be left out):
 
