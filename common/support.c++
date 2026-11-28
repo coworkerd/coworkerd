@@ -166,7 +166,8 @@ const std::string& launcherSha256() {
 std::string versionJson() {
   return std::string("{\"server\":\"") + jsonEscape(COWORKERD_VERSION) + "\",\"source\":\"" + jsonEscape(COWORKERD_SOURCE) +
       "\",\"workerdCommit\":\"" + jsonEscape(COWORKERD_WORKERD_COMMIT) +
-      "\",\"launcherSha256\":\"" + jsonEscape(launcherSha256()) + "\"}";
+      "\",\"workerdUpstream\":null,\"patchSeries\":null,\"patchSeriesSha256\":null"
+      ",\"launcherSha256\":\"" + jsonEscape(launcherSha256()) + "\"}";
 }
 std::string versionText(const char* name) {
   return std::string(name) + " " + COWORKERD_VERSION + "\nsource " + COWORKERD_SOURCE +

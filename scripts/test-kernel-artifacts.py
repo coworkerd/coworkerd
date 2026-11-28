@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from kernel_artifacts import ARCHITECTURES, BINARIES, PROFILED, ROOT, LEGACY_RELEASE, archive_name, fork_default_tree, sha256
+from kernel_artifacts import ARCHITECTURES, BINARIES, PROFILED, ROOT, LEGACY_RELEASE, archive_name, fork_default_tree, git, sha256
 
 
 class KernelArtifactsTest(unittest.TestCase):
@@ -183,6 +183,30 @@ class KernelArtifactsTest(unittest.TestCase):
             self.assertNotEqual(branch, "new-default")
             with self.assertRaisesRegex(ValueError, "outside the history"):
                 fork_default_tree(other)
+
+    def test_default_branch_fetch_retries_two_transient_errors(self):
+        self.git(self.checkout, "config", "uploadpack.allowFilter", "true")
+        failures = [subprocess.CalledProcessError(128, "git fetch"), subprocess.TimeoutExpired("git fetch", 60)]
+
+        def flaky_git(directory, *args, **kwargs):
+            if "fetch" in args and failures:
+                raise failures.pop(0)
+            return git(directory, *args, **kwargs)
+
+        with patch("kernel_artifacts.WORKERD_REPO", self.checkout.as_uri()), \
+                patch("kernel_artifacts.git", side_effect=flaky_git) as calls, \
+                patch("kernel_artifacts.time.sleep") as sleep:
+            self.assertEqual(fork_default_tree(self.commit), self.tree)
+        self.assertEqual([call.kwargs["timeout"] for call in calls.call_args_list if "fetch" in call.args], [60] * 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+
+    def test_default_branch_fetch_fails_closed_after_three_attempts(self):
+        failure = subprocess.CalledProcessError(128, "git fetch")
+        with patch("kernel_artifacts.git", side_effect=[None, failure, failure, failure]) as calls, \
+                patch("kernel_artifacts.time.sleep"):
+            with self.assertRaisesRegex(ValueError, "could not fetch the workerd default branch after 3 attempts"):
+                fork_default_tree(self.commit)
+        self.assertEqual(sum("fetch" in call.args for call in calls.call_args_list), 3)
 
     def test_bundle_requires_one_run_and_a_profile_of_the_threaded_binary(self):
         commit = self.git(self.root, "rev-parse", "HEAD").decode().strip()

@@ -982,11 +982,12 @@ private:
     } catch (const kj::Exception&) {}
   }
 
-  static std::string pick(capnp::JsonValue::Reader object, std::initializer_list<const char*> names) {
+  static std::string pick(capnp::JsonValue::Reader object, std::initializer_list<const char*> names,
+      bool includeNull = false) {
     std::string picked = "{";
     if (object.isObject()) for (auto name : names) {
       auto value = coworkerd::json::field(object, name);
-      if (value.isNull()) continue;
+      if (value.isNull() && !includeNull) continue;
       picked += std::string(picked.size() > 1 ? "," : "") + "\"" + name + "\":" + capnp::JsonCodec().encodeRaw(value).cStr();
     }
     return picked + "}";
@@ -1007,8 +1008,10 @@ private:
       capnp::JsonCodec().decodeRaw(kj::arrayPtr(state.body.data(), state.body.size()), json);
       auto reader = json.asReader();
       using coworkerd::json::field;
-      out += ",\"version\":" + pick(field(reader, "version"), tenantView ? std::initializer_list<const char*>{"server"}
-          : std::initializer_list<const char*>{"server", "source", "workerdCommit", "workerdUpstream", "patchSeriesSha256"});
+      auto version = field(reader, "version");
+      // Keep the retired version fields in /v1, including the nulls reported by current nodes.
+      out += ",\"version\":" + (tenantView ? pick(version, {"server"})
+          : pick(version, {"server", "source", "workerdCommit", "workerdUpstream", "patchSeriesSha256"}, true));
       // The tenant index's revision the node has applied (what cowctl waits for after a deployment), for every caller.
       out += ",\"storage\":" + pick(field(reader, "storage"), {"appliedTenantsRevision"});
       if (tenantView) return out + "}";

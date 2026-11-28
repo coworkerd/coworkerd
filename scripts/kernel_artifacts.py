@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,8 +67,8 @@ def is_commit(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
 
 
-def git(directory, *args):
-    return subprocess.check_output(["git", "-C", str(directory), *args], text=True).strip()
+def git(directory, *args, timeout=None):
+    return subprocess.check_output(["git", "-C", str(directory), *args], text=True, timeout=timeout).strip()
 
 
 def checkout_identity(directory, commit):
@@ -84,12 +85,24 @@ def fork_default_tree(commit):
     with tempfile.TemporaryDirectory(prefix="workerd-history-") as scratch:
         git(scratch, "init", "--bare", "--quiet")
         # Fetch commit history only. HEAD follows the fork's current default branch.
-        git(scratch, "-c", "protocol.version=2", "fetch", "--quiet", "--no-tags", "--filter=tree:0",
-            WORKERD_REPO, "HEAD")
+        for attempt in range(1, 4):
+            try:
+                git(scratch, "-c", "protocol.version=2", "fetch", "--quiet", "--no-tags", "--filter=tree:0",
+                    WORKERD_REPO, "HEAD", timeout=60)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                if attempt == 3:
+                    raise ValueError(f"could not fetch the workerd default branch after {attempt} attempts") from error
+                print(f"workerd default branch fetch attempt {attempt} failed ({error}); retrying",
+                      file=sys.stderr)
+                time.sleep(attempt)
+            else:
+                break
         if subprocess.run(["git", "-C", scratch, "merge-base", "--is-ancestor", commit, "FETCH_HEAD"],
                           stderr=subprocess.DEVNULL).returncode != 0:
             raise ValueError(f"{commit} is outside the history of the default branch of {WORKERD_REPO}")
-        return git(scratch, "show", "-s", "--format=%T", commit)
+        # Read the commit header directly so a missing tree cannot trigger a lazy fetch.
+        raw = subprocess.check_output(["git", "-C", scratch, "cat-file", "commit", commit])
+        return raw.split(b"\n", 1)[0].removeprefix(b"tree ").decode("ascii")
 
 
 def release_tag(commit):
