@@ -280,7 +280,8 @@ python3 tests/cluster/main-thread-profile/tables.py --paired-release docs/node-m
 
 ### Reproduce the dispatch comparison
 
-Use a quiet Ubuntu 24.04 x86-64 host with the [build dependencies](../CONTRIBUTING.md#building), Docker Compose and Node.js 22. Make two checkouts of the recorded revisions. The measurement driver lives in the candidate checkout and uses the same bare forwarder binary with both revisions.
+Use a quiet Ubuntu 24.04 x86-64 host with the [build dependencies](../CONTRIBUTING.md#building), Docker Compose and Node.js 22. Make two checkouts of the recorded revisions. Both revisions predate the fork pin and store their archive pins under `patches/workerd/`.
+The measurement driver lives in the candidate checkout and uses the same bare forwarder binary with both revisions.
 
 ```bash
 git fetch origin refs/pull/151/head

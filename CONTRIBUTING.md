@@ -11,7 +11,7 @@
 - **The Linux kernel binaries**: `python3 scripts/fetch-kernel.py` fetches and verifies the matching
   `workerd`, `coworkerd-threaded` and system call allowlist. It prints the installation directory under
   `build/kernel/`. It requires Python 3.9 or newer and uses curl for public GitHub Releases downloads. The checkout pins
-  archive SHA-256 values in [patches/workerd/artifacts.json](patches/workerd/artifacts.json). Use `--local-dir DIR`
+  the fork commit and archive SHA-256 values in [kernel/artifacts.json](kernel/artifacts.json). Use `--local-dir DIR`
   for a local release mirror. Fetch verifies the same SHA-256 for a download, a local archive, or a cached archive.
   For an architecture with no published archive, see [Building the kernel from source](#building-the-kernel-from-source).
 - **Linux binaries, a release package and its image**: `scripts/release.sh <version>` builds `coworkerd`,
@@ -26,11 +26,10 @@
 On Linux, install Bazelisk as `bazel`, Git, Python 3 and the libxml2 runtime library (`libxml2.so.2`).
 Bazel downloads the compiler, linker and sysroot. The downloaded linker loads libxml2 from the host.
 
-Clone and apply the exact upstream tag and series using the commands in [patches/README.md](patches/README.md).
-On Linux, run from the repository root:
+On Linux, run from the repository root to check out and build the pinned fork commit:
 
 ```bash
-python3 scripts/workerd-patches.py check
+python3 scripts/workerd-source.py checkout
 (cd workerd && bazel build --config=release //src/workerd/server:workerd //src/workerd/threaded:coworkerd-threaded)
 ```
 
@@ -64,34 +63,6 @@ export KERNEL_DIR="$PWD/build/local-kernel"
 
 The executables are siblings, with the three generated files in `allowlist/` and a `kernel.json` build record
 alongside them. Use `-DCOWORKERD_TEST_WORKERD="$KERNEL_DIR/workerd"` to test the local build.
-
-### Publishing a changed kernel series
-
-The author of a kernel change builds, profiles, and tests the Linux x86_64 binaries, packages those same binaries,
-and publishes the archive and `SHA256SUMS` as a [GitHub pre-release](https://github.com/coworkerd/coworkerd/releases).
-Verify the public download, post the release link and archive SHA-256 on the PR, and record the upstream, full
-series SHA-256, and verified pin in `patches/workerd/artifacts.json` on the same PR. Use a null pin for arm64
-until that architecture is built, tested, and pinned before a product release.
-
-Follow the local build instructions above or dispatch
-[Build Linux kernel archives](https://github.com/coworkerd/coworkerd/actions/workflows/kernel-build.yml) from
-`main` to build both architectures. For a PR, including a fork PR, enter its number and full head SHA. After
-checking a successful run, dispatch
-[Publish Linux kernel archives](https://github.com/coworkerd/coworkerd/actions/workflows/kernel-publish.yml)
-from `main` with the run ID, attempt number, and source SHA in the build summary.
-
-On both Linux architectures the hosted build runs the factory and threaded Bazel tests and the upstream test files
-extended by our patches. The tests reuse the release build's outputs. A test failure stops that architecture job
-before packaging. The build summary records the elapsed time of the Bazel test invocation. The hosted build also
-builds `coworkerd-threaded-fatal-test` for the `fatal-attribution` cluster case. This executable is used only by
-that case. The required PR check runs the production cluster suite on the pinned x86-64 archive. Set
-`full_cluster` when dispatching a release build to run that suite on both architectures. See the
-[hosted archive build notes](patches/README.md#hosted-linux-archive-builds) for timing and reuse.
-
-Use the series tag printed by `package-kernel.py` for a local publication. When adding an architecture to a
-local release, update `SHA256SUMS` to include every published archive. For hosted builds, record the published
-`releaseTag` in the pin file. The hosted tag adds `-run-<id>-<attempt>` to the series tag, so earlier pins keep
-resolving to their original files.
 
 ### Preparing a product release
 
@@ -250,14 +221,4 @@ runner to check all cases, one case or a shard on Linux.
 
 ## Sending a kernel change
 
-1. Read `tag=` in [patches/workerd/UPSTREAM](patches/workerd/UPSTREAM) on product `main`. The per-tag base on
-   [coworkerd/workerd](https://github.com/coworkerd/workerd) is `coworkerd-<tag>`, including the `v` in the tag.
-   Start your topic branch from that base and open the kernel PR against it. Keep the implementation in our own
-   files and upstream hooks within the [documented patch scope](patches/README.md#how-the-series-is-maintained).
-2. Open a companion PR against `main` of [coworkerd/coworkerd](https://github.com/coworkerd/coworkerd). Record
-   new patch names in `patches/workerd/series` in replay order and export the corresponding fork changes to
-   `patches/workerd/` using the [series tools](patches/README.md#working-on-the-series). Put a link to the other PR
-   in each description.
-3. [Verify the fork tree](patches/README.md#verifying-a-kernel-pull-request) from the product PR checkout. Record
-   the full fork commit SHA and matching tree ID on the product PR, and rerun the check if either revision changes.
-   Follow the [kernel publishing steps](#publishing-a-changed-kernel-series) for the changed series and its archive pins.
+See the [kernel contribution and archive workflow](docs/kernel.md#send-a-kernel-change).

@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Cluster, eventually, json, request } from './cluster.mjs';
 import { checksumFor } from './hot-worker-checksum.mjs';
+import { matchesKernelPin, readKernelPin } from './kernel-provenance.mjs';
 
 const [mode, productArg, kernelArg, reportArg, iterationsArg, hotRateArg, option, ...extra] = process.argv.slice(2);
 const iterations = Number(iterationsArg);
@@ -68,10 +69,10 @@ async function waitForHomes() {
 }
 
 async function measure() {
-  const pins = JSON.parse(await readFile(join(productRoot, 'patches/workerd/artifacts.json'), 'utf8'));
+  const pins = await readKernelPin(productRoot);
   const manifest = JSON.parse(await readFile(join(kernel, 'kernel.json'), 'utf8'));
   const sha256 = async path => createHash('sha256').update(await readFile(path)).digest('hex');
-  assert.equal(manifest.patchSeriesSha256, pins.patchSeriesSha256);
+  assert.ok(matchesKernelPin(manifest, pins), 'kernel source differs from the checkout pin');
   assert.ok(pins.archives[manifest.architecture], 'the product must pin a published archive for this architecture');
   const kernels = ['workerd', 'coworkerd-threaded'];
   const kernelHashes = Object.fromEntries(await Promise.all(kernels.map(async name => [name, await sha256(join(kernel, name))])));
@@ -82,7 +83,8 @@ async function measure() {
     cliVersion: JSON.parse(await readFile(join(productRoot, 'cli/package.json'), 'utf8')).version,
     productBinarySha256: await sha256(join(binaries, 'coworkerd')),
     kernelRelease: pins.releaseTag, archiveSha256: pins.archives[manifest.architecture], kernelHashes,
-    architecture: manifest.architecture, patchSeriesSha256: pins.patchSeriesSha256 });
+    architecture: manifest.architecture, ...(pins.workerdCommit ? { workerdCommit: pins.workerdCommit }
+      : { patchSeriesSha256: pins.patchSeriesSha256 }) });
   await cluster.start();
   if (!singleNode) await waitForHomes();
   const hotTenant = await cluster.tenant('hot-placement');

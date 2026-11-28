@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Cluster, eventually, json, request } from './cluster.mjs';
 import { profileOperations, runProfile, traceInContainer } from './main-thread-profile/profile.mjs';
+import { matchesKernelPin, readKernelPin } from './kernel-provenance.mjs';
 
 const [side, checkoutArg, kernelArg, outputArg, mode, ...extra] = process.argv.slice(2);
 const memoryAdmission = mode === '--idle-admission-memory';
@@ -160,22 +161,24 @@ const productFiles = ['docker/Dockerfile', 'docker/docker-compose.yml', 'docker/
 
 async function provenance() {
   const commit = await cluster.command('git', ['rev-parse', 'HEAD'], { cwd: checkout });
-  const pins = await jsonFile(join(kernelCheckout, 'patches/workerd/artifacts.json'));
+  const pins = await readKernelPin(kernelCheckout);
   const metadata = await jsonFile(join(kernel, 'kernel.json'));
-  const pinned = metadata.patchSeriesSha256 === pins.patchSeriesSha256 && metadata.upstream === pins.upstream;
-  if (idleWindow || threadedSqlThroughput) {
-    // A kernel may be profiled before its release pin lands. Match the actual patch bytes.
+  const matchesPin = matchesKernelPin(metadata, pins);
+  const pinned = matchesPin && Boolean(pins.archives[metadata.architecture]);
+  if ((idleWindow || threadedSqlThroughput) && pins.workerdCommit === undefined) {
+    // Verify a historical checkout using the original comparison method.
     const series = await cluster.command('python3', ['-B', '-c',
       'import json, sys; sys.path.insert(0, "scripts"); from kernel_artifacts import series_identity; print(json.dumps(series_identity()))'],
     { cwd: kernelCheckout });
     const [identity, names] = JSON.parse(series);
     for (const [key, value] of Object.entries(identity)) assert.equal(metadata[key], value, key);
     assert.deepEqual(metadata.patchSeries, names);
+  } else if (idleWindow || threadedSqlThroughput) {
+    assert.ok(matchesPin, 'the kernel source matches the checkout pin');
   } else {
-    assert.ok(pinned, 'the kernel matches the checkout pin');
+    assert.ok(pinned, 'the kernel matches a published archive pin');
   }
   const archiveSha256 = pinned ? pins.archives[metadata.architecture] : null;
-  if (pinned) assert.ok(archiveSha256, 'checkout has a pinned release for ' + metadata.architecture);
   const hashes = {};
   for (const file of ['workerd', 'coworkerd-threaded', 'allowlist/coworkerd-syscalls-startup.txt',
     'allowlist/coworkerd-syscalls-steady.txt']) {
@@ -194,8 +197,9 @@ async function provenance() {
   await record('provenance', {
     commit, archive: pinned ? pins.releaseTag : null, architecture: metadata.architecture, archiveSha256,
     hashes, productHashes, kernelBuildCommit: metadata.coworkerdCommit, kernelRun: metadata.githubActions?.url,
-    ...((idleWindow || threadedSqlThroughput) && {
-      kernelPatchSeries: metadata.patchSeriesSha256, workerdTree: metadata.workerdTree,
+    workerdCommit: metadata.workerdCommit ?? (matchesPin ? pins.workerdCommit : null), workerdTree: metadata.workerdTree,
+    ...(pins.workerdCommit === undefined && (idleWindow || threadedSqlThroughput) && {
+      kernelPatchSeries: metadata.patchSeriesSha256,
     }),
     ...(idleWindow && { reopenRounds, profileCopyIdleMs }),
     ...(threadedSqlThroughput && { databaseMapping: 'threaded-platform' }),

@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Cluster, eventually } from './cluster.mjs';
+import { matchesKernelPin, readKernelPin } from './kernel-provenance.mjs';
 
 const { positionals: [kernelArg, outputArg, ...extra], values: options } = parseArgs({
   allowPositionals: true,
@@ -223,9 +224,11 @@ async function phase(name, threadIdleMs, phaseBursts) {
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const kernelRecord = JSON.parse(await readFile(join(resolve(kernelArg), 'kernel.json'), 'utf8'));
-await record({ type: 'provenance', at: new Date().toISOString(), kernelPatchSeries: kernelRecord.patchSeriesSha256,
+const pins = await readKernelPin(root);
+const workerdCommit = kernelRecord.workerdCommit ?? (matchesKernelPin(kernelRecord, pins) ? pins.workerdCommit : null);
+await record({ type: 'provenance', at: new Date().toISOString(), workerdCommit, workerdTree: kernelRecord.workerdTree,
   threadedSha256: kernelRecord.files?.['coworkerd-threaded'],
-  pins: JSON.parse(await readFile(join(root, 'patches/workerd/artifacts.json'), 'utf8')).releaseTag });
+  pins: pins.releaseTag });
 const turnover = await phase('turnover', idleMs, bursts);
 const control = await phase('control', controlIdleMs, controlBursts);
 const excess = metric => turnover[metric].slope - control[metric].slope;

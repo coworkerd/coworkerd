@@ -50,11 +50,12 @@ node tests/cluster/run.mjs "$raw" syscalls-observe 2>&1 | tee -a "$stage/cluster
 node tests/cluster/run.mjs "$raw" syscalls-enforce 2>&1 | tee -a "$stage/cluster.log"
 
 python3 "$control/package-kernel.py" --github-run --toolchain "$RUNNER_TEMP/kernel-toolchain.json" \
-  --arch "$KERNEL_ARCH" --source "$PWD" --checkout workerd \
+  --arch "$KERNEL_ARCH" --workerd-commit "$KERNEL_COMMIT" --source "$PWD" --checkout workerd \
   --workerd "$raw/workerd" --threaded "$raw/coworkerd-threaded" --allowlist "$stage/allowlist" --out "$stage/archive"
 (cd "$stage/archive" && sha256sum --check --strict SHA256SUMS)
 kernel="$PWD/$stage/unpacked"
-python3 "$control/kernel-release.py" unpack "$stage/archive" --commit "$KERNEL_COMMIT" \
+python3 "$control/kernel-release.py" unpack "$stage/archive" --commit "$PRODUCT_COMMIT" \
+  --workerd-commit "$KERNEL_COMMIT" --workerd-tree "$KERNEL_TREE" \
   --arch "$KERNEL_ARCH" --destination "$kernel"
 bash scripts/build.sh -DCOWORKERD_TEST_WORKERD="$kernel/workerd" -DCOWORKERD_TEST_JUNIT="$PWD/build/test-results.xml"
 cmake --build build --target check

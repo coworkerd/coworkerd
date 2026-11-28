@@ -2,17 +2,31 @@
 
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import platform
 import re
 import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCHES = ROOT / "patches" / "workerd"
+WORKERD_REPO = "https://github.com/coworkerd/workerd.git"
+PIN_FILE = "kernel/artifacts.json"
+# The 0.6.0 archives predate the fork pin. Their exact bytes and recorded tree are
+# bound to this one commit by the replay documented in docs/kernel.md.
+LEGACY_RELEASE = {
+    "workerdCommit": "0066610062c54d89c5cc4166665039fcb999c6e0",
+    "workerdTree": "d848093334e390d73876f1d3a1c33e9ba0c4775e",
+    "releaseTag": "kernel-v1.20261114.1-74e5fd2112ec-run-46151891893-1",
+    "archives": {
+        "linux-x86_64": "682c150fe4d7019caef236dadc798a7f7b01d18d73ef896b66e4826ce0b46cf6",
+        "linux-arm64": "d726b95ab9204e4ca6ae47acb45a9c29904bdec9f1bcd9259571bc47534fd552",
+    },
+}
 RELEASES = "https://github.com/coworkerd/coworkerd/releases"
 ARCHITECTURES = {"linux-x86_64": ("x86_64", 62), "linux-arm64": ("aarch64", 183)}
 ALIASES = {"x86_64": "linux-x86_64", "amd64": "linux-x86_64",
@@ -30,9 +44,8 @@ FILES = (*BINARIES, *(f"allowlist/{name}" for name in ALLOWLIST))
 MODES = {path: 0o755 if path in BINARIES else 0o644 for path in (*FILES, RECORD)}
 
 
-def sha256(path, digest=None):
-    if digest is None:
-        digest = hashlib.sha256()
+def sha256(path):
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1 << 20), b""):
             digest.update(block)
@@ -50,25 +63,52 @@ def architecture(value):
     return result
 
 
-def series_identity(patches=PATCHES):
-    upstream = dict(line.split("=", 1) for line in (patches / "UPSTREAM").read_text().splitlines() if line)
-    tag, commit = upstream["tag"], upstream["commit"]
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tag) or not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise ValueError("invalid upstream tag or commit in patches/workerd/UPSTREAM")
-    names = [line for line in (patches / "series").read_text().splitlines() if line and not line.startswith("#")]
-    if not names or len(names) != len(set(names)) or any(
-        PurePosixPath(name).name != name or not name.endswith(".patch") for name in names
-    ):
-        raise ValueError("invalid patch names in patches/workerd/series")
-    # Preserve the release.sh algorithm: hash the concatenated patch bytes in series order.
-    digest = hashlib.sha256()
-    for name in names:
-        sha256(patches / name, digest)
-    return {"upstream": tag, "upstreamCommit": commit, "patchSeriesSha256": digest.hexdigest()}, names
+def is_commit(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
 
 
-def release_tag(identity):
-    return f"kernel-{identity['upstream']}-{identity['patchSeriesSha256'][:12]}"
+def git(directory, *args, timeout=None):
+    return subprocess.check_output(["git", "-C", str(directory), *args], text=True, timeout=timeout).strip()
+
+
+def checkout_identity(directory, commit):
+    if not is_commit(commit) or git(directory, "rev-parse", "HEAD") != commit:
+        raise ValueError(f"{directory}: check out the expected workerd commit {commit}")
+    if git(directory, "status", "--porcelain", "--untracked-files=all"):
+        raise ValueError(f"{directory}: workerd checkout must be clean")
+    return {"workerdCommit": commit, "workerdTree": git(directory, "show", "-s", "--format=%T", "HEAD")}
+
+
+def fork_default_tree(commit):
+    if not is_commit(commit):
+        raise ValueError("expected a full lowercase workerd commit SHA")
+    with tempfile.TemporaryDirectory(prefix="workerd-history-") as scratch:
+        git(scratch, "init", "--bare", "--quiet")
+        # Fetch commit history only. HEAD follows the fork's current default branch.
+        for attempt in range(1, 4):
+            try:
+                git(scratch, "-c", "protocol.version=2", "fetch", "--quiet", "--no-tags", "--filter=tree:0",
+                    WORKERD_REPO, "HEAD", timeout=60)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                if attempt == 3:
+                    raise ValueError(f"could not fetch the workerd default branch after {attempt} attempts") from error
+                print(f"workerd default branch fetch attempt {attempt} failed ({error}); retrying",
+                      file=sys.stderr)
+                time.sleep(attempt)
+            else:
+                break
+        if subprocess.run(["git", "-C", scratch, "merge-base", "--is-ancestor", commit, "FETCH_HEAD"],
+                          stderr=subprocess.DEVNULL).returncode != 0:
+            raise ValueError(f"{commit} is outside the history of the default branch of {WORKERD_REPO}")
+        # Read the commit header directly so a missing tree cannot trigger a lazy fetch.
+        raw = subprocess.check_output(["git", "-C", scratch, "cat-file", "commit", commit])
+        return raw.split(b"\n", 1)[0].removeprefix(b"tree ").decode("ascii")
+
+
+def release_tag(commit):
+    if not is_commit(commit):
+        raise ValueError("expected a full lowercase workerd commit SHA")
+    return f"kernel-{commit[:12]}"
 
 
 def run_identity(repository, run_id, attempt, workflow_commit):
@@ -81,32 +121,44 @@ def run_identity(repository, run_id, attempt, workflow_commit):
             "url": f"https://github.com/{repository}/actions/runs/{run_id}/attempts/{attempt}"}
 
 
-def hosted_release_tag(identity, run):
-    return f"{release_tag(identity)}-run-{run['runId']}-{run['runAttempt']}"
+def hosted_release_tag(commit, run):
+    return f"{release_tag(commit)}-run-{run['runId']}-{run['runAttempt']}"
 
 
 def archive_name(arch):
     return f"coworkerd-kernel-{arch}.tar.gz"
 
 
-def pins(identity):
-    path = PATCHES / "artifacts.json"
-    record = json.loads(path.read_text())
-    if any(record[key] != value for key, value in identity.items()):
-        raise ValueError(f"kernel pins in {path.name} do not match this upstream and patch series")
+def pins(source=ROOT):
+    record = json.loads((source / PIN_FILE).read_text())
+    if not all(is_commit(record[key]) for key in ("workerdCommit", "workerdTree")):
+        raise ValueError(f"invalid workerd commit or tree in {PIN_FILE}")
     archives = record["archives"]
     if not isinstance(archives, dict) or archives.keys() != ARCHITECTURES.keys() or any(
         value is not None and (not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value))
         for value in archives.values()
     ):
-        raise ValueError(f"invalid archive pins in {path.name}")
-    tag = release_tag(identity)
-    download_tag = record.get("releaseTag", tag)
-    if not isinstance(download_tag, str) or (download_tag != tag and not re.fullmatch(
+        raise ValueError(f"invalid archive pins in {PIN_FILE}")
+    tag = release_tag(record["workerdCommit"])
+    download_tag = record.setdefault("releaseTag", tag)
+    if download_tag == LEGACY_RELEASE["releaseTag"]:
+        if any(record[key] != value for key, value in LEGACY_RELEASE.items()):
+            raise ValueError("the 0.6.0 kernel archive pins must match the recorded fork commit, tree and digests")
+    elif not isinstance(download_tag, str) or (download_tag != tag and not re.fullmatch(
         re.escape(tag) + r"-run-[1-9][0-9]*-[1-9][0-9]*", download_tag
     )):
-        raise ValueError(f"invalid release tag in {path.name}")
-    return archives, download_tag
+        raise ValueError(f"invalid release tag for workerd commit in {PIN_FILE}")
+    return record
+
+
+def archive_identity(pin):
+    expected = {
+        "releaseTag": pin["releaseTag"].split("-run-", 1)[0],
+        "workerdTree": pin["workerdTree"],
+    }
+    if pin["releaseTag"] != LEGACY_RELEASE["releaseTag"]:
+        expected["workerdCommit"] = pin["workerdCommit"]
+    return expected
 
 
 def check_binary(path, arch):
@@ -146,7 +198,7 @@ def metadata(archive, expected):
     with archive.extractfile(member) as stream:
         data = stream.read()
     record = json.loads(data)
-    if any(record[key] != value for key, value in expected.items()) or set(record["files"]) != set(FILES):
+    if any(record.get(key) != value for key, value in expected.items()) or set(record["files"]) != set(FILES):
         raise ValueError("kernel build record does not match this checkout, architecture or layout")
     return data, record["files"]
 

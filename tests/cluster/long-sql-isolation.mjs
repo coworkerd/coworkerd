@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Cluster, eventually } from './cluster.mjs';
+import { matchesKernelPin, readKernelPin } from './kernel-provenance.mjs';
 
 const [kernel, output, ...extra] = process.argv.slice(2);
 assert.ok(kernel && output && extra.length === 0,
@@ -118,17 +119,16 @@ function summarizeWindows(windows) {
 }
 
 async function run() {
-  const pins = JSON.parse(await readFile(join(root, 'patches/workerd/artifacts.json'), 'utf8'));
+  const pins = await readKernelPin(root);
   const manifest = JSON.parse(await readFile(join(cluster.kernel, 'kernel.json'), 'utf8'));
-  assert.equal(manifest.patchSeriesSha256, pins.patchSeriesSha256);
-  assert.equal(manifest.upstreamCommit, pins.upstreamCommit);
+  assert.ok(matchesKernelPin(manifest, pins), 'kernel source differs from the checkout pin');
   const sha256 = async path => createHash('sha256').update(await readFile(path)).digest('hex');
   const kernelHash = await sha256(join(cluster.kernel, 'coworkerd-threaded'));
   assert.equal(kernelHash, manifest.files['coworkerd-threaded']);
   await record('provenance', {
     commit: await cluster.command('git', ['rev-parse', 'HEAD'], { cwd: root }),
     architecture: manifest.architecture, kernelRelease: pins.releaseTag,
-    archiveSha256: pins.archives[manifest.architecture], kernelHash,
+    archiveSha256: pins.archives[manifest.architecture], workerdCommit: pins.workerdCommit, kernelHash,
     daemonSha256: await sha256(join(binaries, 'coworkerd')),
     apiServerSha256: await sha256(join(binaries, 'coworkerd-apiserver')),
     docker: await cluster.command('docker', ['info', '--format',

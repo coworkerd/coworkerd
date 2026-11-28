@@ -16,14 +16,8 @@
 #ifndef COWORKERD_SOURCE
 #define COWORKERD_SOURCE "unknown"
 #endif
-#ifndef COWORKERD_WORKERD_UPSTREAM
-#define COWORKERD_WORKERD_UPSTREAM "unknown"
-#endif
-#ifndef COWORKERD_PATCH_SERIES
-#define COWORKERD_PATCH_SERIES "unknown"
-#endif
-#ifndef COWORKERD_PATCH_SERIES_SHA256
-#define COWORKERD_PATCH_SERIES_SHA256 "unknown"
+#ifndef COWORKERD_WORKERD_COMMIT
+#define COWORKERD_WORKERD_COMMIT "unknown"
 #endif
 
 // Helpers both daemons use.

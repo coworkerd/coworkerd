@@ -20,6 +20,31 @@ async function assertStreamingStatus(response, status, description) {
   assertStatus({ status: response.status, text }, status, description);
 }
 
+async function versionProvenance(cluster) {
+  const status = await cluster.api('/v1/status');
+  const legacy = { workerdUpstream: null, patchSeries: null, patchSeriesSha256: null };
+  const controlVersion = status.apiserver.version;
+  assert.match(controlVersion.workerdCommit, /^(unknown|[0-9a-f]{40})$/);
+  for (const [key, value] of Object.entries(legacy)) assert.equal(controlVersion[key], value);
+
+  for (const node of status.nodes) {
+    assert.equal(node.reachable, true, node.nodeId);
+    const { version } = await cluster.state(node.nodeId);
+    assert.equal(version.workerdCommit, controlVersion.workerdCommit);
+    for (const [key, value] of Object.entries(legacy)) assert.equal(version[key], value);
+    const { version: detail } = await cluster.api(`/v1/nodes/${node.nodeId}`);
+    for (const summary of [node.version, detail]) {
+      assert.equal(summary.workerdCommit, version.workerdCommit);
+      assert.equal(summary.workerdUpstream, null);
+      assert.equal(summary.patchSeriesSha256, null);
+    }
+  }
+
+  const { token } = await cluster.tenant('version-test');
+  const tenantStatus = await cluster.api('/v1/status', { token });
+  for (const node of tenantStatus.nodes) assert.deepEqual(Object.keys(node.version), ['server']);
+}
+
 async function deployment(cluster) {
   const tenant = await cluster.tenant('deploy-test');
   const path = `/${tenant.name}/hello`;
@@ -5134,7 +5159,7 @@ async function threadedSocketRetirement(cluster) {
 }
 
 // The profiler uses the standard cluster. Its node-level fault runs last.
-export const cases = { deployment, 'sql-atomicity': sqlAtomicity,
+export const cases = { 'version-provenance': versionProvenance, deployment, 'sql-atomicity': sqlAtomicity,
   'invocation-budgets': invocationBudgets, 'd1-invocation-budgets': d1InvocationBudgets, 'cpu-isolation': cpuIsolation,
   'process-replacement': processReplacement, 'log-quota': logQuota,
   'durable-takeover': durableTakeover };

@@ -29,12 +29,12 @@ arms a 10 s shutdown for an evictable namespace. Patch 0020 registers shipped ro
 `evictable: true` and adapts their retirement. Separately, its `ResidencyCoordinator` runs the process-wide
 LRU pass introduced by patch 0014. The proposal replaces the old idle path with explicit blocker deadlines,
 home-thread release and node-owned sockets. [Pinned upstream actor implementation](https://github.com/cloudflare/workerd/blob/3d3093c8f01b9b53f4d36d20a8e4ea0a39787992/src/workerd/server/server/actor.rs#L1480-L1513) ·
-[Shipped root loader](../patches/workerd/0020-root-loader.patch).
+[Shipped root loader](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0020-root-loader.patch).
 
 The new child reuses threaded process supervision, private ingress and node binding channels from
-[patch 0042](../patches/workerd/0042-threaded-server-s1a.patch), the per-isolate V8 groups from
-[patch 0043](../patches/workerd/0043-v8-sandbox-per-isolate.patch) and the interrupt and reservation work in
-[patch 0044](../patches/workerd/0044-s1e-node-cost-and-long-operations.patch).
+[patch 0042](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0042-threaded-server-s1a.patch), the per-isolate V8 groups from
+[patch 0043](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0043-v8-sandbox-per-isolate.patch) and the interrupt and reservation work in
+[patch 0044](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0044-s1e-node-cost-and-long-operations.patch).
 The ordinary rule of one program's isolate per process and the selection of a call thread for each invocation
 do not give a resident actor a stable home. Introduce a durable role and a separate dispatcher inside the
 threaded child. The node chooses the same slot and generation as today. The child chooses a home thread and
@@ -93,7 +93,7 @@ The node declares the byte charge as the encoded invocation descriptor size plus
 of a node-delivered WebSocket message, when present. HTTP bodies stream separately after admission.
 Delivered events, including those suspended at an `await` or waiting at an actor input gate, can
 still hold process resources. The input and output gates govern execution and allow supported
-interleaving across awaits. See [kernel admission](../patches/workerd/0045-threaded-durable-admission.patch)
+interleaving across awaits. See [kernel admission](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0045-threaded-durable-admission.patch)
 and [node routing](../node/main.c++).
 
 The count matches the default ceiling of 512 calls per durable process, across its objects. The byte limit budgets
@@ -205,7 +205,7 @@ test can prove it sampled during the statement.
 SQLite through the existing WAL and output-gate discipline, while the node controls the raw log, peer
 replication, fencing, immutable segments and manifests, snapshots, recovery and disk eviction.
 Reuse `DurableLogShipper`'s frame extraction, acknowledgement and checkpoint ordering from
-[patch 0013](../patches/workerd/0013-durable-object-log.patch) without using its actor-loop singleton from
+[patch 0013](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0013-durable-object-log.patch) without using its actor-loop singleton from
 multiple threads. Keep precisely which peers were selected, their positive record acknowledgements, the local
 flush and empty-selected-peer fallback, and the current confirmation deadline. With selected peers, the
 same positive acknowledgements of the individual record are required, including existing reachability
@@ -239,13 +239,13 @@ synchronous work in one object can delay the others whatever the CPU limit.
 | --- | --- |
 | 1. Home threads | The durable role in the threaded server replaces the upstream actor-loop execution of the definitions in `runtime.js` and the old single-loop use of its SQLite shipper. Actor creation, use and disposal stay on one home. Node WAL append, peer coordination and history stay node-owned. Blocking file and SQLite work runs on the relevant home or existing disk workers, and control coordination multiplexes completions. |
 | 2. Native databases | The durable child routes the existing database identity to a native C++ SQLite handler on a database home. It replaces `SqlDatabase` and its runtime root, using workerd's `util/sqlite` and shipped storage hooks. Keep node/API forwarding and the D1 binding's API and envelope. |
-| 3. Idle lifecycle | Replace the shipped actor residency path in [patch 0014](../patches/workerd/0014-durable-object-hibernation-alarms.patch) as amended by [patch 0020](../patches/workerd/0020-root-loader.patch). The latter coordinates residency across namespaces, orders idle trees by last access and can exceed the configured target while active trees are protected. The child enforces timed retirement and reserves root slots against the process-wide 4,096 backstop before allocation. The node owns parked hibernatable sockets. |
+| 3. Idle lifecycle | Replace the shipped actor residency path in [patch 0014](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0014-durable-object-hibernation-alarms.patch) as amended by [patch 0020](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0020-root-loader.patch). The latter coordinates residency across namespaces, orders idle trees by last access and can exceed the configured target while active trees are protected. The child enforces timed retirement and reserves root slots against the process-wide 4,096 backstop before allocation. The node owns parked hibernatable sockets. |
 | 4. Multiple isolates per Worker | Replace reuse of one isolate for the installed Worker definition with an affinity-aware set of independent copies. Key by the full pinned definition, binding and limit identity. Give each copy a V8 group, a home and a bounded placement budget. A cold placement never enters an isolate on the wrong thread. |
-| 5. Event and SQL limits | Replace the durable 200 ms default from [configuration](../common/config.h) and the SQL-specific accounting and interrupts of [patch 0021](../patches/workerd/0021-sql-execution-limit.patch). Preserve the event boundaries from [patch 0012](../patches/workerd/0012-event-cpu-top-up.patch), including delivered messages, RPC entry and alarms. Use an event-scoped interrupt and reset in place of the old [CPU watchdog](../patches/workerd/0002-cpu-limit.patch). Charge actor SQL to its event's CPU, including compilation and row steps. Give native D1 a 30 s wall-time deadline shared by a whole batch. Account for SQL and result encoding under that deadline, with queueing and replication tracked separately. |
-| 6. Isolate memory | Replace the version-wide reset under memory pressure in [patch 0005](../patches/workerd/0005-memory-limit.patch). Evict idle trees from the pressured isolate first and sample accounting again. If still over the placement threshold, mark that isolate closed to new trees. Reset only on continuing pressure at the hard threshold and after stopping admission. Wait for safe close where possible, keeping other isolates live. |
+| 5. Event and SQL limits | Replace the durable 200 ms default from [configuration](../common/config.h) and the SQL-specific accounting and interrupts of [patch 0021](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0021-sql-execution-limit.patch). Preserve the event boundaries from [patch 0012](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0012-event-cpu-top-up.patch), including delivered messages, RPC entry and alarms. Use an event-scoped interrupt and reset in place of the old [CPU watchdog](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0002-cpu-limit.patch). Charge actor SQL to its event's CPU, including compilation and row steps. Give native D1 a 30 s wall-time deadline shared by a whole batch. Account for SQL and result encoding under that deadline, with queueing and replication tracked separately. |
+| 6. Isolate memory | Replace the version-wide reset under memory pressure in [patch 0005](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0005-memory-limit.patch). Evict idle trees from the pressured isolate first and sample accounting again. If still over the placement threshold, mark that isolate closed to new trees. Reset only on continuing pressure at the hard threshold and after stopping admission. Wait for safe close where possible, keeping other isolates live. |
 | 7. Queue per object | `ServerCore::admission` currently checks tenant ingress/nested quotas for durable dispatch. The separate process-local tenant-execution quota already applies only to non-durable selection. Replace the durable path's tenant concurrency admission with a bounded mailbox per object, and count limits in events and queued bytes before reading unbounded bodies. An overflow receives a pre-execution `503 OVERLOADED`. Expiring or canceled entries release their reservations. Node, process, disk, storage quota and ordinary ingress bounds still protect shared resources. |
 | 8. Alarms | Keep `DurableLog`'s node scheduler, durable metadata and hint discovery. Move the handler to its object's mailbox and use a per-object firing token across awaits so a reschedule cannot start a second handler alongside the first. Remove `alarmFireConcurrency` as a dispatch cap. Keep fair bounded pumping and rebuild reservations. Treat object mailbox saturation as deferral, without closing the whole destination's gate or consuming a handler retry. |
-| 9. Shared-loop controls | Remove the legacy durable 200 ms budget, `sqlCpuLimitMs`, `sqlWallLimitMs`, shared-loop `stuckTimeoutMs` kill, `pausedAdmissionWaitMs`, and process-wide GC credit and clock for the migrated path. `ProcessPool::refresh` already skips stalled-probe kill for threaded children. Audit the other startup/request deadline and restart-backoff uses of that setting before deleting it. Retain real exit, containment and resource accounting. The GC credit and clock are in [patch 0011](../patches/workerd/0011-gc-pauses.patch) and the old idle collector is in [patch 0018](../patches/workerd/0018-idle-collector-lifecycle-gc.patch). |
+| 9. Shared-loop controls | Remove the legacy durable 200 ms budget, `sqlCpuLimitMs`, `sqlWallLimitMs`, shared-loop `stuckTimeoutMs` kill, `pausedAdmissionWaitMs`, and process-wide GC credit and clock for the migrated path. `ProcessPool::refresh` already skips stalled-probe kill for threaded children. Audit the other startup/request deadline and restart-backoff uses of that setting before deleting it. Retain real exit, containment and resource accounting. The GC credit and clock are in [patch 0011](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0011-gc-pauses.patch) and the old idle collector is in [patch 0018](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0018-idle-collector-lifecycle-gc.patch). |
 | 10. Storage and ownership | `DurableShards`, `DurableLog`, log/segment/manifest encodings and the confirmed-write contract above stay in force. Track the child backend independently of node and shard epochs. |
 
 ### Homes: one per isolate copy, a change to decision 1
@@ -415,7 +415,7 @@ through its progress callback. The proposal also identified the need for a SQL w
 deadline in addition to the Durable Object CPU budget. Its early cold-reopen baseline
 included a whole-process restart. [Original design](https://github.com/coworkerd/coworkerd/blob/7f0f6bb9a54d3cbf9c1bef2df5b2c171818eaa92/docs/threaded-durable-processes.md#databases-native-execution-not-an-isolate-per-database) ·
 [V8 sandbox notes](../CHANGELOG.md) ·
-[Original SQL execution limits](../patches/workerd/0021-sql-execution-limit.patch)
+[Original SQL execution limits](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0021-sql-execution-limit.patch)
 
 ### Lifecycle and alarms
 
@@ -588,8 +588,8 @@ decided.
   An isolate reset under hard memory pressure can reset the remaining objects of that isolate. Prove
   ordinary tenant allocation reaches the pressure policy before V8 fatal OOM, and settle which fatal
   runtime failures must still trigger the generation containment path.
-  [Residency coordinator](../patches/workerd/0020-root-loader.patch) ·
-  [Threaded allocations](../patches/workerd/0044-s1e-node-cost-and-long-operations.patch).
+  [Residency coordinator](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0020-root-loader.patch) ·
+  [Threaded allocations](https://github.com/coworkerd/coworkerd/blob/d411a6885c4af5bf949a21f3bca8ad74d6e57cd1/patches/workerd/0044-s1e-node-cost-and-long-operations.patch).
 
   **Decided.** An object home holds one isolate copy, as "Current execution and the proposed boundary" says,
   so an event can delay only objects of its own Worker in the same copy. The final gates check this across
@@ -735,7 +735,7 @@ counters and documentation for durable CPU, SQL, pause waiting, process-wide GC 
 `alarmFireConcurrency`. Split live readiness, startup and restart backoff settings from the obsolete
 `stuckTimeoutMs` before removing its remaining role as a shared-loop watchdog. Keep reusable Worker API
 shims, real process supervision, the public API, the ordinary threaded path, and launcher functionality
-that remains in use. Audit the workerd patch series and build/publish the matching verified kernels and
+that remains in use. Audit the workerd fork changes and build/publish the matching verified kernels and
 allowlists through the existing maintainer workflow. The guide says that objects of one class may share an
 isolate and that synchronous work should be short.
 
