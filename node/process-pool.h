@@ -39,6 +39,7 @@ class ProcessCall final {
 public:
   ~ProcessCall();
   void finish();
+  void markDurableResponseComplete();
   // Exceptional completion only: capture a dying generation before its calls are released.
   void snapshotAfterFailure() noexcept;
   void sqlClientDisconnected() noexcept;
@@ -66,6 +67,7 @@ private:
   std::shared_ptr<ProcessGeneration> process;
   std::string tenant;
   bool finished = false;
+  bool durableResponseComplete = false;
 };
 
 // The Server and its workerd processes talk only over descriptors the Server creates. Each

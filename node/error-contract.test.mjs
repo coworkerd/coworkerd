@@ -170,3 +170,15 @@ test('Worker HTTP error table ↔ node producers', () => {
     }
   }
 });
+
+test('a durable selection miss reports capacity only for a ready, full process', () => {
+  const open = section(node, '  OpenEvent openDurable(', '    if (process->threadedDurableRole()');
+  evidence(open, /if \(!process\) \{\s*throw ProcessUnavailable\{false, \{\}, false, runtime\.fullProcessLimit\(/);
+  const dispatch = section(node, '  kj::Promise<Ran> runHere(', '  // [do-shard] refused:');
+  evidence(dispatch, /catch \(const ProcessUnavailable& error\) \{\s*if \(error\.fullLimit\) co_return refused\(server\.processCapacityRefusal\(\*error\.fullLimit, false\)\);/);
+  evidence(dispatch, /server\.refusal\(coworkerd::durableNotSentCode\(error\.secretDictionary\)/);
+  const capacity = section(node, '  InvocationRejection processCapacityRefusal(', '  InvocationRejection processRefusal(');
+  evidence(capacity, /refusal\("OVERLOADED", "process call capacity reached", 503, root\)/);
+  evidence(capacity, /value\.category = "process-capacity";/);
+  evidence(capacity, /value\.notExecuted = value\.retryable = true;/);
+});

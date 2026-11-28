@@ -18,10 +18,10 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(capnproto)
 
-# Patch KJ's HTTP disconnect handling and the Cap'n Proto HTTP adapter's
-# ownership of borrowed request data through upload acknowledgment.
+# Patch HTTP disconnect handling, ownership through upload acknowledgment,
+# and the Cap'n Proto response completion hook used by durable admission.
 find_package(Git REQUIRED)
-foreach(patch IN ITEMS kj-http-abort.diff capnp-http-upload.diff kj-peer-half-close.diff)
+foreach(patch IN ITEMS kj-http-abort.diff capnp-http-upload.diff kj-peer-half-close.diff capnp-http-response-end.diff)
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"
     WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE patch_check

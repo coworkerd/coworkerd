@@ -2657,7 +2657,9 @@ public:
   OpenEvent openDurable(std::shared_ptr<const VersionDefinition> version, const DurableTarget& target,
       std::optional<ChildAllocation> allocation, std::shared_ptr<AdmissionSlot> slot, coworkerd::DurableLog& durableLog) {
     auto process = runtime.selectDurable(target.key());
-    if (!process) throw ProcessUnavailable{false};
+    if (!process) {
+      throw ProcessUnavailable{false, {}, false, runtime.fullProcessLimit(version->workerId, target.key())};
+    }
     if (process->threadedDurableRole() &&
         ((target.isDatabase() && !target.platformClass) || (process->threadedDurableTestRole() && target.alarmAtUnixMs))) {
       throw DurableDispatchRefused{{false, 501, "NOT_SUPPORTED", process->threadedDurableTestRole()
@@ -5139,8 +5141,14 @@ public:
     // now owns the invocation, so retaining the dispatcher here would keep
     // the old home alive if an outer relay still holds this membrane.
     if (slot->durable && slot->process && slot->process->threadedDurableRole()) inner = nullptr;
+    kj::Maybe<kj::Function<void()>> onResponseComplete;
+    if (slot->durable && slot->process && slot->process->threadedDurableRole() && !slot->threadedSql) {
+      onResponseComplete = kj::Function<void()>([process = slot->process] {
+        process->markDurableResponseComplete();
+      });
+    }
     context.initResults().setHttp(factory.kjToCapnp(kj::heap<AdmissionHttpService>(
-        factory.capnpToKj(call.getHttp()), slot, headers)));
+        factory.capnpToKj(call.getHttp(), {}, kj::mv(onResponseComplete)), slot, headers)));
     phaseTiming("in-flight-wrapper", started, slot->process);
     // Resolution failures travel through the pipelined service and are classified there.
     return kj::READY_NOW;
@@ -7684,6 +7692,7 @@ private:
     } catch (const DurableDispatchRefused& failure) {
       co_return refused(server.refusal(failure.result.code, failure.result.reason, failure.result.status));
     } catch (const ProcessUnavailable& error) {
+      if (error.fullLimit) co_return refused(server.processCapacityRefusal(*error.fullLimit, false));
       // Nothing was sent: the durable process is not ready, or the secret dictionary could not take the values.
       co_return refused(server.refusal(coworkerd::durableNotSentCode(error.secretDictionary), !error.reason.empty() ? error.reason : "the durable process of this object (" +
           server.durableProcessFor(target.key()) + ") is not ready", 503));

@@ -1,0 +1,111 @@
+diff --git a/c++/src/capnp/compat/http-over-capnp.c++ b/c++/src/capnp/compat/http-over-capnp.c++
+--- a/c++/src/capnp/compat/http-over-capnp.c++
++++ b/c++/src/capnp/compat/http-over-capnp.c++
+@@ -325,8 +325,9 @@
+     : public capnp::HttpService::ClientRequestContext::Server {
+ public:
+   ClientRequestContextImpl(HttpOverCapnpFactory& factory,
+-                           kj::HttpService::Response& kjResponse)
+-      : factory(factory), kjResponse(kjResponse) {}
++                           kj::HttpService::Response& kjResponse,
++                           kj::Maybe<kj::Function<void()>> onResponseComplete)
++      : factory(factory), kjResponse(kjResponse), onResponseComplete(kj::mv(onResponseComplete)) {}
+
+   ~ClientRequestContextImpl() noexcept(false) {
+     KJ_IF_SOME(ws, maybeWebSocket) {
+@@ -357,9 +358,29 @@
+     if (hasBody) {
+       auto pipe = kj::newOneWayPipe();
+       results.setBody(factory.streamFactory.kjToCapnp(kj::mv(pipe.out)));
+-      responsePumpTask = pipe.in->pumpTo(*bodyStream)
+-          .ignoreResult()
+-          .attach(kj::mv(bodyStream), kj::mv(pipe.in));
++      auto pump = [&](kj::AsyncInputStream& input,
++                         kj::AsyncOutputStream& output) -> kj::Promise<void> {
++        KJ_IF_SOME(complete, onResponseComplete) {
++          KJ_IF_SOME(size, expectedSize) {
++            // The receiver can consume the full fixed body before EOF is sent.
++            // Count only successfully relayed bytes, and preserve the final drain.
++            return input.pumpTo(output, size)
++                .then([&input, &output, size, complete = kj::mv(complete)](uint64_t written) mutable
++                      -> kj::Promise<void> {
++              if (written < size) return kj::READY_NOW;
++              complete();
++              return input.pumpTo(output).ignoreResult();
++            }).eagerlyEvaluate(nullptr);
++          }
++          return input.pumpTo(output).then([complete = kj::mv(complete)](uint64_t) mutable {
++            complete();
++          }).eagerlyEvaluate(nullptr);
++        }
++        return input.pumpTo(output).ignoreResult();
++      };
++      responsePumpTask = pump(*pipe.in, *bodyStream).attach(kj::mv(bodyStream), kj::mv(pipe.in));
++    } else {
++      KJ_IF_SOME(complete, onResponseComplete) complete();
+     }
+     return kj::READY_NOW;
+   }
+@@ -479,6 +500,7 @@
+   kj::Maybe<CapnpToKjWebSocketAdapter&> maybeWebSocket;
+
+   kj::HttpService::Response& kjResponse;
++  kj::Maybe<kj::Function<void()>> onResponseComplete;
+   bool sentResponse = false;
+   bool closingForOverload = false;
+
+@@ -547,8 +569,9 @@
+ class HttpOverCapnpFactory::KjToCapnpHttpServiceAdapter final: public kj::HttpService {
+ public:
+   KjToCapnpHttpServiceAdapter(HttpOverCapnpFactory& factory, capnp::HttpService::Client inner,
+-      kj::Own<void> nextRequestBodyOwner)
+-      : factory(factory), inner(kj::mv(inner)), nextRequestBodyOwner(kj::mv(nextRequestBodyOwner)) {}
++      kj::Own<void> nextRequestBodyOwner, kj::Maybe<kj::Function<void()>> nextResponseComplete)
++      : factory(factory), inner(kj::mv(inner)), nextRequestBodyOwner(kj::mv(nextRequestBodyOwner)),
++        nextResponseComplete(kj::mv(nextResponseComplete)) {}
+
+   kj::Promise<void> request(
+       kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+@@ -580,7 +603,7 @@
+       maybeRequestBody = requestBody;
+     }
+
+-    ClientRequestContextImpl context(factory, kjResponse);
++    ClientRequestContextImpl context(factory, kjResponse, kj::mv(nextResponseComplete));
+     RevocableServer<capnp::HttpService::ClientRequestContext> revocableContext(context);
+     KJ_DEFER({
+       if (!context.hasSentResponse()) {
+@@ -760,12 +783,14 @@
+   HttpOverCapnpFactory& factory;
+   capnp::HttpService::Client inner;
+   kj::Own<void> nextRequestBodyOwner;
++  kj::Maybe<kj::Function<void()>> nextResponseComplete;
+ };
+
+ kj::Own<kj::HttpService> HttpOverCapnpFactory::capnpToKj(
+-    capnp::HttpService::Client rpcService, kj::Own<void> nextRequestBodyOwner) {
++    capnp::HttpService::Client rpcService, kj::Own<void> nextRequestBodyOwner,
++    kj::Maybe<kj::Function<void()>> nextResponseComplete) {
+   return kj::heap<KjToCapnpHttpServiceAdapter>(
+-      *this, kj::mv(rpcService), kj::mv(nextRequestBodyOwner));
++      *this, kj::mv(rpcService), kj::mv(nextRequestBodyOwner), kj::mv(nextResponseComplete));
+ }
+
+ // =======================================================================================
+diff --git a/c++/src/capnp/compat/http-over-capnp.h b/c++/src/capnp/compat/http-over-capnp.h
+--- a/c++/src/capnp/compat/http-over-capnp.h
++++ b/c++/src/capnp/compat/http-over-capnp.h
+@@ -77,9 +77,12 @@
+   // can update all code in production to pass LEVEL_2 here.
+
+   kj::Own<kj::HttpService> capnpToKj(
+-      capnp::HttpService::Client rpcService, kj::Own<void> nextRequestBodyOwner = {});
++      capnp::HttpService::Client rpcService, kj::Own<void> nextRequestBodyOwner = {},
++      kj::Maybe<kj::Function<void()>> nextResponseComplete = kj::none);
+   // An optional owner for the next request's borrowed body. The upload holds
+   // it through the peer's ByteStream.end() acknowledgment or until canceled.
++  // nextResponseComplete observes successful body relay independently of the
++  // request RPC's return. WebSocket handshakes do not call it.
+   capnp::HttpService::Client kjToCapnp(kj::Own<kj::HttpService> service);
+
+   kj::HttpHeaders capnpToKj(capnp::List<capnp::HttpHeader>::Reader capnpHeaders) const;

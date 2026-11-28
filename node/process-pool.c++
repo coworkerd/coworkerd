@@ -1112,6 +1112,10 @@ struct ProcessGeneration {
   double spawnedAt = mono(), readyAt = 0, nextProbeAt = 0, exitedAt = 0;
   uint64_t spawnedAtUnixMs = wall(), readyAtUnixMs = 0, exitedAtUnixMs = 0;
   uint32_t inFlight = 0;
+  // Keep completed responses in inFlight until transport teardown for drain
+  // and crash accounting. They no longer occupy an admission slot.
+  uint32_t completedDurableResponses = 0;
+  uint32_t admissionInFlight() const { return inFlight - completedDurableResponses; }
   std::shared_ptr<TenantExecutionState> tenantExecution;
   uint64_t dispatched = 0;
   std::map<std::string, ProcessCall*> calls;
@@ -1495,12 +1499,19 @@ kj::Promise<void> ProcessCall::rejectAfterCrash(kj::Exception&& error) {
       .catch_([](kj::Exception&&) {})
       .then([error = kj::mv(error)]() mutable -> kj::Promise<void> { return kj::mv(error); });
 }
+void ProcessCall::markDurableResponseComplete() {
+  if (!process->durable || finished || durableResponseComplete) return;
+  durableResponseComplete = true;
+  ++process->completedDurableResponses;
+}
+
 void ProcessCall::finish() {
   if (finished) return;
   process->snapshotCrashCalls();
   finished = true;
   KJ_ASSERT(process->inFlight > 0);
   --process->inFlight;
+  if (durableResponseComplete) --process->completedDurableResponses;
   if (!tenant.empty()) process->tenantExecution->leave(tenant);
   if (dispatched) {
     if (process->recentDispatched.size() == 4096) process->recentDispatched.pop_front();
@@ -3181,7 +3192,7 @@ public:
         (!p.durableBudgets || p.durableBudgets->connected);
   }
   bool admitted(const ProcessGeneration& p) const {
-    return readyForDispatch(p) && p.inFlight < config.processInFlightLimit(p.durable);
+    return readyForDispatch(p) && p.admissionInFlight() < config.processInFlightLimit(p.durable);
   }
   bool admittedTenant(const ProcessGeneration& p, const std::string& worker) const {
     if (!admitted(p)) return false;
@@ -3913,7 +3924,7 @@ std::optional<uint32_t> ProcessPool::fullProcessLimit(const std::string& worker,
   for (const auto& slot : impl->slots) {
     if (objectKey.empty() ? slot.durable || slot.quarantine != quarantine : !slot.durable || slot.id != durableId) continue;
     if (!slot.current || !impl->readyForDispatch(*slot.current)) continue;
-    if (slot.current->inFlight < limit) return std::nullopt;
+    if (slot.current->admissionInFlight() < limit) return std::nullopt;
     ready = true;
   }
   return ready ? std::optional(limit) : std::nullopt;
@@ -4177,6 +4188,7 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
         << ",\"probeFailures\":" << (p ? p->probeFailures : 0)
         << ",\"lastExitedGeneration\":" << s.lastExitedGeneration << ",\"lastExitAtUnixMs\":" << s.lastExitAtUnixMs
         << ",\"lastReason\":\"" << escape(p && !p->lastReason.empty() ? p->lastReason : s.lastReason) << "\",\"inFlight\":" << (p ? p->inFlight : 0)
+        << ",\"admissionInFlight\":" << (p ? p->admissionInFlight() : 0)
         << ",\"lastExitCategory\":\"" << s.lastExitCategory << "\",\"memoryTerminatedRequests\":" << s.memoryTerminatedRequests
         << ",\"memoryInvalidatedIsolates\":" << s.memoryInvalidatedIsolates << ",\"memoryReloadedIsolates\":" << s.memoryReloadedIsolates
         << ",\"spawnedAtUnixMs\":" << (p ? p->spawnedAtUnixMs : 0) << ",\"readyElapsedMs\":" << (p && p->readyAt ? p->readyAt - p->spawnedAt : 0)

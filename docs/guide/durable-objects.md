@@ -229,13 +229,13 @@ larger than the available resources can cause repeated retirement and reopening.
 reset of a copy also discards every in-memory tree in that copy.
 
 A burst of first calls to many of a Worker's objects can queue while each home opens SQLite
-connections for its isolate copy one at a time. Under sustained load, some calls can still hold
-admission capacity while the node and home finish closing the call, even after the caller has
-read the response. Later calls can receive `503 OVERLOADED`, even when each caller waits for its
-previous response and the number of callers is below the process's call limit. Pace large sets of
-first calls. If a refusal is marked `dispatched: false` and `retryable: true`, back off before
-retrying the call.
-A client timeout on its own leaves the outcome uncertain.
+connections for its isolate copy one at a time. A Worker's completed Durable Object fetch
+stops counting toward the process call limit once the node relays the response body. The
+home keeps its session until transport cleanup finishes. If the home ceiling blocks placement
+while an otherwise idle home is settling answered calls, the node retries placement within
+the existing retirement retry window. Pace large sets of first calls. If a refusal is marked
+`dispatched: false` and `retryable: true`, back off before retrying the call. A client
+timeout on its own leaves the outcome uncertain.
 
 Retirement follows the existing facet and WebSocket hibernation rules. Queued calls, active
 events, tracked pending work, unconfirmed writes and unfinished handoffs keep their tree in place. When no
