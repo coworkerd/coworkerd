@@ -3,6 +3,7 @@
 #include <kj/async.h>
 #include <kj/async-unix.h>
 #include <kj/debug.h>
+#include <kj/timer.h>
 
 #include <csignal>
 #include <unistd.h>
@@ -21,6 +22,12 @@ namespace coworkerd {
 constexpr uint NODE_BUSY_POLL_INTERVAL = 64;
 inline void configureNodeEventLoop(kj::WaitScope& scope) {
   scope.setBusyPollInterval(NODE_BUSY_POLL_INTERVAL);
+}
+
+// Give established connections first use of ready I/O without requiring the
+// loop to become idle while they keep making progress.
+inline kj::Promise<void> yieldForIngress(kj::Timer& timer) {
+  return kj::yieldUntilWouldSleep().exclusiveJoin(timer.afterDelay(1 * kj::MILLISECONDS));
 }
 
 // True for the first call in a turn of the event loop and false for the later ones of the same turn: work that

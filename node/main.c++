@@ -2374,7 +2374,7 @@ public:
         co_await timer.timeoutAfter(remaining, pending->done.addBranch());
         // A completed load can release hundreds of waiters. Let ready I/O
         // and existing RPC continuations run before opening their calls.
-        co_await kj::yieldUntilWouldSleep();
+        co_await coworkerd::yieldForIngress(timer);
       } catch (const kj::Exception&) { expired = true; }
       if (expired || monotonicTimeMs() >= deadline) {
         LoadCheck result;
@@ -9729,7 +9729,7 @@ private:
     KJ_DEFER(server.endThreadedColdRoute(coldRoute));
     if (!coldRoute.empty()) {
       pathMark(timing, "cold-yield-start");
-      co_await kj::yieldUntilWouldSleep();
+      co_await coworkerd::yieldForIngress(server.clock());
       pathMark(timing, "cold-yield-end");
     }
     if (selected.version->assets && co_await assets.serve(*selected.version, AssetLayer::Source::INGRESS, method, path, headers,
@@ -10663,15 +10663,15 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
 
 class FairConnectionReceiver final: public kj::ConnectionReceiver {
 public:
-  FairConnectionReceiver(kj::Own<kj::ConnectionReceiver> inner, ServerConfig::TcpKeepalive keepalive)
-      : inner(kj::mv(inner)), keepalive(keepalive) {}
+  FairConnectionReceiver(kj::Own<kj::ConnectionReceiver> inner, ServerConfig::TcpKeepalive keepalive, kj::Timer& timer)
+      : inner(kj::mv(inner)), keepalive(keepalive), timer(timer) {}
   kj::Promise<kj::Own<kj::AsyncIoStream>> accept() override {
     auto connection = co_await inner->accept();
     applyKeepalive(*connection);
     const bool trace = std::getenv("COWORKERD_PATH_TIMING") != nullptr;
     const auto began = trace ? monotonicTimeMs() : 0;
     const auto wallBegan = trace ? wallTimeMsForTest() : 0;
-    co_await kj::yieldUntilWouldSleep();
+    co_await coworkerd::yieldForIngress(timer);
     if (trace) {
       const auto elapsed = monotonicTimeMs() - began;
       sockaddr_storage address;
@@ -10688,7 +10688,7 @@ public:
   kj::Promise<kj::AuthenticatedStream> acceptAuthenticated() override {
     auto connection = co_await inner->acceptAuthenticated();
     applyKeepalive(*connection.stream);
-    co_await kj::yieldUntilWouldSleep();
+    co_await coworkerd::yieldForIngress(timer);
     co_return kj::mv(connection);
   }
   uint getPort() override { return inner->getPort(); }
@@ -10714,6 +10714,7 @@ private:
   }
   kj::Own<kj::ConnectionReceiver> inner;
   ServerConfig::TcpKeepalive keepalive;
+  kj::Timer& timer;
 };
 
 // SIGTERM and SIGINT (main() sets this before run()).
@@ -11120,7 +11121,7 @@ int run(Launch launch) {
   auto peerAddress = io.provider->getNetwork()
       .parseAddress(peerAddressText.c_str()).wait(waitScope);
   auto httpListener = httpAddress->listen();
-  httpListener = kj::heap<FairConnectionReceiver>(kj::mv(httpListener), server.placementConfig().ingressKeepalive);
+  httpListener = kj::heap<FairConnectionReceiver>(kj::mv(httpListener), server.placementConfig().ingressKeepalive, timer);
   auto bindingListener = bindingAddress->listen();
   auto peerListener = peerAddress->listen();
   auto sourceListener = sourceAddress->listen();
