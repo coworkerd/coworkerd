@@ -19,7 +19,23 @@ sudo apt-get install -y --no-install-recommends clang-19 libstdc++-14-dev cmake 
 npm ci --prefix cli --registry=https://registry.npmjs.org
 bash scripts/build.sh -DCOWORKERD_TEST_WORKERD=
 
-node "$control/profile-kernel.mjs" "$raw" "$stage/traces"
+# Ubuntu may require an explicit AppArmor permission for unprivileged user namespaces.
+if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns &&
+      $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns) == 1 ]]; then
+  profile_file=$(mktemp)
+  cat > "$profile_file" <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+profile coworkerd-archive-launcher flags=(unconfined) {
+  userns,
+}
+EOF
+  sudo apparmor_parser -a "$profile_file"
+  trap 'sudo apparmor_parser -R "$profile_file"; unlink "$profile_file"' EXIT
+  export COWORKERD_SANDBOX_APPARMOR_PROFILE=coworkerd-archive-launcher
+fi
+
+node "$control/profile-kernel.mjs" "$raw" "$stage/traces" 2>&1 | tee "$stage/cluster.log"
 python3 "$control/summarise-kernel-profile.py" "$stage/traces" "$raw" "$stage/profiles"
 profiles=()
 for profile in "$stage/profiles/"*.json; do
@@ -27,6 +43,11 @@ for profile in "$stage/profiles/"*.json; do
 done
 python3 "$control/syscall-allowlist.py" \
   --workerd "$raw/coworkerd-threaded" --out "$stage/allowlist" "${profiles[@]}"
+
+# Gate the generated tables on the same binaries before assembling the archive.
+install -m 0644 "$stage/allowlist/coworkerd-syscalls-"{startup,steady}.txt "$raw/allowlist/"
+node tests/cluster/run.mjs "$raw" syscalls-observe 2>&1 | tee -a "$stage/cluster.log"
+node tests/cluster/run.mjs "$raw" syscalls-enforce 2>&1 | tee -a "$stage/cluster.log"
 
 python3 "$control/package-kernel.py" --github-run --toolchain "$RUNNER_TEMP/kernel-toolchain.json" \
   --arch "$KERNEL_ARCH" --source "$PWD" --checkout workerd \
@@ -53,7 +74,7 @@ if missing or failed or skipped:
     raise SystemExit(f"Expected all unit tests to pass with zero skips. Missing tests: {sorted(missing)}")
 PY
 if [[ ${FULL_CLUSTER:-false} == true ]]; then
-  node tests/cluster/run.mjs "$kernel" 2>&1 | tee "$stage/cluster.log"
+  node tests/cluster/run.mjs "$kernel" 2>&1 | tee -a "$stage/cluster.log"
 fi
 COWORKERD_CLUSTER_FATAL_TEST_BINARY="$fatal_test" \
   node tests/cluster/run.mjs "$kernel" fatal-attribution 2>&1 | tee -a "$stage/cluster.log"

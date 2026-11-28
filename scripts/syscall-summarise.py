@@ -49,12 +49,19 @@ for name in sorted(os.listdir(os.path.join(directory, 'traces'))):
         program = record.get('traceThreadedProgram') or program
     with open(os.path.join(directory, 'traces', name), errors='replace') as stream:
         attached = bool(record.get('stack'))  # stack runs attach after the processes are ready (all steady)
-        # The trace of a process begins at the execve of the workerd file the profile names, which is
-        # the program the record carries (the wrapper execs it); the default is of no use here.
-        summary = syscall_trace.summarise(stream, 0 if attached else ready.get(pid), windows,
-                                     demangle if record.get('stack') else None, attached,
-                                     program)
-    processes.append({'trace': name, 'pid': pid, **identity.get(pid, {}), 'readyUnixS': ready.get(pid), 'exit': exits.get(pid), **summary})
+        launcher = record.get('traceLauncher')
+        steady_from = 0 if attached else ready.get(pid)
+        if launcher:
+            # The first probe may return "starting" while the threaded process is still booting.
+            steady_from = syscall_trace.launcher_steady_start(stream, program, launcher)
+            if steady_from is None or ready.get(pid) is None or steady_from >= ready[pid] + 0.001:
+                raise ValueError(f'{name}: no steady filter boundary before readiness')
+            stream.seek(0)
+        # Count the threaded payload from execve onward, excluding the launcher's setup.
+        summary = syscall_trace.summarise(stream, steady_from, windows, demangle if attached else None,
+                                          attached, program, launcher)
+    processes.append({'trace': name, 'pid': pid, **identity.get(pid, {}), 'readyUnixS': ready.get(pid),
+                      'steadyFromUnixS': steady_from, 'exit': exits.get(pid), **summary})
 
 totals = collections.defaultdict(collections.Counter)
 users = collections.defaultdict(set)
@@ -70,7 +77,8 @@ print(json.dumps({'processes': len(processes), 'startupCalls': len(startup), 'st
 json.dump({'record': os.path.basename(record_path), 'run': record.get('run'), 'stack': record.get('stack'),
            'workerdSha256': record.get('binaries', {}).get('workerd'),
            'coworkerdThreadedSha256': record.get('binaries', {}).get('coworkerdThreaded'),
-           'program': record.get('traceProgram'), 'threadedProgram': record.get('traceThreadedProgram'),
+           'program': record.get('traceProgram'), 'launcher': record.get('traceLauncher'),
+           'threadedProgram': record.get('traceThreadedProgram'),
            'windows': [{'name': w['name'], 'startUnixMs': w['startUnixMs'], 'endUnixMs': w['endUnixMs']} for w in windows],
            'processes': processes,
            'totals': {k: dict(v) for k, v in totals.items()},

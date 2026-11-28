@@ -54,6 +54,18 @@ For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally l
 `COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
 from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
 
+The kernel archive build runs two launcher cases against the freshly generated system call tables. Both use the
+[sandbox Compose configuration](../../docker/docker-compose.sandbox.yml) and verify readiness of ordinary,
+quarantine and durable processes. Each serves a Worker, a Durable Object and a database query. The first uses the
+default startup `observe` and steady-state `off` settings and requires zero observations. The second installs both
+tables in `enforce` and requires zero denials and process exits. Run them explicitly on a host prepared for the
+launcher when checking an unpublished archive.
+
+```sh
+node tests/cluster/run.mjs "$kernel" syscalls-observe
+node tests/cluster/run.mjs "$kernel" syscalls-enforce
+```
+
 To measure what a warm ordinary process gains in memory for each call thread it starts:
 
 ```sh

@@ -5,9 +5,9 @@ A trace is one workerd process: `strace -f -ttt -qq -yy -s 200 [-k]` attached to
 then executes the workerd file the profile names (`program`). The default is COWORKERD_TRACE_PROGRAM
 if set, otherwise /opt/coworkerd/bin/profile-target/workerd. Only the main thread from that execve
 onward and the threads created by workerd (clone/clone3 results) count. Each call is put in a
-phase by its start time: startup (execve to the
-time the Server saw the process ready), steady (after that), and the steady phase is further split by
-the profile run's workload windows. With -k every call is followed by its stack (" > " frame lines).
+phase by its start time. For launcher profiles the steady phase starts at the first probe's dumpability
+change. Other profiles use the time the Server saw the process ready. The steady phase is split by the
+profile run's workload windows. With -k every call is followed by its stack (" > " frame lines).
 """
 import collections
 import re
@@ -31,10 +31,10 @@ DECODED_FD = re.compile(r'^[a-z0-9_]+\((-?\d+)<([^>]*)>')
 CONNECT_PATH = re.compile(r'sun_path="((?:[^"\\]|\\.)*)"')
 
 
-def calls(lines, attached=False, program=None):
+def calls(lines, attached=False, program=None, launcher=None):
     """Every traced call with its stack: a record is complete once the line after its last frame is read."""
     held = None
-    for record in _calls(lines, attached, program):
+    for record in _calls(lines, attached, program, launcher):
         if held is not None and held is not record:
             yield held
         held = record
@@ -42,13 +42,16 @@ def calls(lines, attached=False, program=None):
         yield held
 
 
-def _calls(lines, attached=False, program=None):
+def _calls(lines, attached=False, program=None, launcher=None):
     """Yields one record per traced call of workerd's threads: tid, time, name, body, result, errno, stack.
     `attached`: the trace comes from `strace -f -p <workerd>` (every thread counts from the first line).
-    `program`: the file whose execve starts the trace (default WORKERD)."""
+    `program`: the file whose execve starts the trace (default WORKERD).
+    `launcher`: match its execve and payload argument before looking for the payload execve.
+    The sandbox makes the launcher non-dumpable, so strace can only show pointers in that second execve."""
     program = program or WORKERD
     main = None          # the pid of the wrapper, which becomes workerd at its execve
     started = attached
+    launched = False
     threads = set()
     pending = {}         # tid -> (time, name, body) of an <unfinished ...> call
     last = None
@@ -85,25 +88,27 @@ def _calls(lines, attached=False, program=None):
             if body.endswith('<unfinished ...>'):
                 pending[tid] = (stamp, name, body[:-len('<unfinished ...>')].rstrip())
                 last = None
-                # An execve of the workerd binary by the main pid starts the trace even before it returns.
-                if not started and tid == main and name == 'execve' and f'"{program}"' in body:
-                    started = True
-                    threads.add(main)
                 continue
         if attached:
             threads.add(tid)
+        result = RESULT.search(body)
+        value = result.group(1) if result else None
         if not started:
-            if tid == main and name == 'execve' and f'"{program}"' in body and not body.rstrip().endswith('= -1'):
-                started = True
-                threads.add(main)
-            else:
+            if tid != main or name != 'execve' or value != '0':
                 last = None
                 continue
+            if launcher and not launched:
+                launched = body.startswith(f'execve("{launcher}", ') and f'"--", "{program}"' in body
+                last = None
+                continue
+            if not launcher and not body.startswith(f'execve("{program}", '):
+                last = None
+                continue
+            started = True
+            threads.add(main)
         if tid not in threads:
             last = None
             continue
-        result = RESULT.search(body)
-        value = result.group(1) if result else None
         errno = result.group(2) if result else None
         if name in ('clone', 'clone3', 'fork', 'vfork') and value and value.isdigit() and int(value) > 0:
             threads.add(int(value))
@@ -127,14 +132,26 @@ def fd_target(record):
     return (int(found.group(1)), found.group(2)) if found else None
 
 
-def phase_of(t, ready, windows):
-    """startup before `ready` (seconds); otherwise the name of the workload window holding t, else 'steady-other'."""
-    if ready is None or t < ready:
+def phase_of(t, steady_from, windows):
+    """Startup before the steady boundary, then the workload window holding t or 'steady-other'."""
+    if steady_from is None or t < steady_from:
         return 'startup'
     for window in windows:
         if window['startUnixMs'] / 1000 <= t <= window['endUnixMs'] / 1000:
             return window['name']
     return 'steady-other'
+
+
+def launcher_steady_start(lines, program, launcher):
+    """The first probe clears dumpability just before it would install the steady filter."""
+    records = calls(lines, program=program, launcher=launcher)
+    first = next(records, None)
+    if first is None:
+        return None
+    for row in records:
+        if row['tid'] == first['tid'] and row['body'].startswith('prctl(PR_SET_DUMPABLE,') and row['result'] == '0':
+            return row['t']
+    return None
 
 
 # Attribution of a call to the code that made it, from its stack (-k). Frames are "<object>(<symbol>+<offset>) [<address>]".
@@ -182,7 +199,7 @@ def attribution(stack, demangle=lambda s: s):
     return ('glibc', first_glibc or '?')
 
 
-def summarise(lines, ready, windows, demangle=None, attached=False, program=None):
+def summarise(lines, steady_from, windows, demangle=None, attached=False, program=None, launcher=None):
     """Counts per phase and call, the paths named, the directory descriptors used, thread names, errors."""
     counts = collections.defaultdict(collections.Counter)
     errors = collections.defaultdict(collections.Counter)
@@ -192,11 +209,11 @@ def summarise(lines, ready, windows, demangle=None, attached=False, program=None
     tids = collections.defaultdict(collections.Counter)
     stacks = collections.defaultdict(collections.Counter)
     first = last = None
-    for record in calls(lines, attached, program):
+    for record in calls(lines, attached, program, launcher):
         t = record['t']
         first = t if first is None else first
         last = t
-        phase = phase_of(t, ready, windows)
+        phase = phase_of(t, steady_from, windows)
         counts[phase][record['name']] += 1
         tids[phase][record['tid']] += 1
         if record['errno']:
