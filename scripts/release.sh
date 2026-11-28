@@ -175,9 +175,9 @@ cp "$ALLOWLIST/coworkerd-syscalls-startup.txt" "$ALLOWLIST/coworkerd-syscalls-st
 cp "$ALLOWLIST/allowlist.json" "$STAGE/bin/coworkerd-syscalls.json"
 chmod 0644 "$STAGE/bin/coworkerd-syscalls-startup.txt" "$STAGE/bin/coworkerd-syscalls-steady.txt" "$STAGE/bin/coworkerd-syscalls.json"
 VERSION_TEXT=$(docker exec "$CONTAINER" "$TREE/coworkerd" --version)
-grep -q "^coworkerd $VERSION$" <<<"$VERSION_TEXT" || { echo "the built binary reports another version: $VERSION_TEXT" >&2; exit 1; }
+grep -Fxq "coworkerd $VERSION" <<<"$VERSION_TEXT" || { echo "the built binary reports another version: $VERSION_TEXT" >&2; exit 1; }
 APISERVER_VERSION_TEXT=$(docker exec "$CONTAINER" "$TREE/coworkerd-apiserver" --version)
-grep -q "^coworkerd-apiserver $VERSION$" <<<"$APISERVER_VERSION_TEXT" || { echo "the built control plane reports another version: $APISERVER_VERSION_TEXT" >&2; exit 1; }
+grep -Fxq "coworkerd-apiserver $VERSION" <<<"$APISERVER_VERSION_TEXT" || { echo "the built control plane reports another version: $APISERVER_VERSION_TEXT" >&2; exit 1; }
 
 # ---- The package --------------------------------------------------------------------------------------------
 cp "$ROOT/docker/Dockerfile" "$ROOT/docker/docker-compose.yml" "$ROOT/docker/docker-compose.sandbox.yml" "$ROOT/docker/.env.example" "$STAGE/docker/"
@@ -295,8 +295,13 @@ if $IMAGE; then
   IMAGE_TAR="$OUT/$NAME-image.tar.gz"
   docker save "coworkerd:$VERSION" | gzip -n -6 >"$IMAGE_TAR.next"
   mv "$IMAGE_TAR.next" "$IMAGE_TAR"
-  docker run --rm --entrypoint coworkerd "coworkerd:$VERSION" --version | grep -q "^coworkerd $VERSION$"
-  docker run --rm --entrypoint coworkerd-apiserver "coworkerd:$VERSION" --version | grep -q "^coworkerd-apiserver $VERSION$"
+  for binary in coworkerd coworkerd-apiserver; do
+    image_version=$(docker run --rm --entrypoint "$binary" "coworkerd:$VERSION" --version)
+    grep -Fxq "$binary $VERSION" <<<"$image_version" || {
+      log "the image's $binary reports another version: $image_version"
+      exit 1
+    }
+  done
 fi
 
 # ---- The record and the sums --------------------------------------------------------------------------------
