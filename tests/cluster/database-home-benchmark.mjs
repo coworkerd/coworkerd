@@ -53,6 +53,9 @@ assert.ok(!threadedSqlThroughput || (!native && throughput && !mainThreadProfile
   'the threaded SQL benchmark requires object throughput mode');
 const useD1Binding = native || idleWindow || threadedSqlThroughput;
 const checkout = resolve(checkoutArg);
+const checkoutSchema = await readFile(join(checkout, 'common/schema/coworkerd.capnp'), 'utf8');
+const hasMaxHomes = /^\s*maxHomes\s+@/m.test(checkoutSchema);
+const hasThreadedOptIn = /^\s*threadedStorage\s+@/m.test(checkoutSchema);
 const kernelCheckout = threadedSqlThroughput && process.env.COWORKERD_BENCHMARK_KERNEL_CHECKOUT
   ? resolve(process.env.COWORKERD_BENCHMARK_KERNEL_CHECKOUT) : checkout;
 const kernel = resolve(kernelArg);
@@ -107,14 +110,18 @@ const cluster = new BenchmarkCluster(directory, kernel, controller.signal, {
     // Raise the planning budget while keeping an explicit, equal process cap.
     ...(!defaultAdmission && !idleWindow && { memoryBudgetBytes: 16 * 1024 ** 3 }),
     processPool: { count: 1, ...(!unpacedAdmission && !mixedAdmission && !busyProcesses && {
-      inFlightLimit: throughput ? throughputInFlightLimit : 128,
+      inFlightLimit: Math.max(hasMaxHomes ? settings.homes : 0, throughput ? throughputInFlightLimit : 128),
     }),
       ...(memoryAdmission && { threadedMemoryBytes: 448 * 1024 ** 2 }),
       ...(!defaultAdmission && !idleWindow && { threadedMemoryBytes: 3 * 1024 ** 3 }) },
-    durableObjects: { processes: busyProcesses ?? 1, peers: 0, residentObjects },
+    durableObjects: {
+      processes: busyProcesses ?? 1, peers: 0, residentObjects,
+      ...(hasThreadedOptIn && { threadedStorage: true }),
+      ...(hasMaxHomes && { maxHomes: settings.homes }),
+    },
   }),
   nodeEnvironment: () => ({
-    ...(!defaultHomes && { COWORKERD_DO_TEST_HOME_COUNT: String(settings.homes) }),
+    ...(!hasMaxHomes && !defaultHomes && { COWORKERD_DO_TEST_HOME_COUNT: String(settings.homes) }),
     // Keep both mailbox limits above the offered concurrency and its routing bytes.
     ...(!unpacedAdmission && !mixedAdmission && !busyProcesses && {
       COWORKERD_DO_TEST_MAILBOX_EVENTS: String(throughput ? throughputMailbox.events : 32),
@@ -342,7 +349,7 @@ async function identify(kernelHash) {
     const snapshot = await durableProcesses();
     for (const entry of snapshot.entries) {
       assert.equal(entry.binarySha256, kernelHash);
-      assert.equal(entry.lifecycle.durableAdmission.workerThreads, settings.homes);
+      assert.equal(entry.lifecycle.durableAdmission.maxHomes, settings.homes);
     }
     return snapshot;
   }, { timeout: 30000 });

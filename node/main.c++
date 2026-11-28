@@ -10368,9 +10368,17 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
   KJ_REQUIRE((pool.count + pool.quarantineProcesses + pool.durableProcesses == 0) ||
       (pool.threadedMemoryBytes > 0 && pool.threadedMemoryBytes <= memoryShare),
       "native process memory budget exceeds its node share", memorySource.c_str());
-  if (pool.count + pool.quarantineProcesses > 0) {
-    const auto nativeGenerations = uint64_t(pool.count) + pool.quarantineProcesses + 1;
-    const auto fixedThreads = 32 + nativeGenerations * 27 + uint64_t(pool.durableProcesses) * 8;
+  if (pool.durableProcesses != 0 && pool.durableMaxHomes == 0) {
+    pool.durableMaxHomes = uint32_t(std::clamp<uint64_t>(pool.threadedMemoryBytes >> 20, 512, 16384));
+  }
+  const auto ordinaryProcesses = uint64_t(pool.count) + pool.quarantineProcesses;
+  const auto nativeGenerations = ordinaryProcesses == 0 ? 0 : ordinaryProcesses + 1;
+  if (nativeGenerations != 0 || pool.durableProcesses != 0) {
+    // Reserve room for the durable children and a replacement before sizing ordinary call slots.
+    const auto durableThreads = pool.durableProcesses != 0
+        ? (uint64_t(pool.durableProcesses) + 1) * (uint64_t(pool.durableMaxHomes) + 32)
+        : 0;
+    const auto fixedThreads = 32 + nativeGenerations * 27 + durableThreads;
     uint64_t uidThreads = 0;
 #ifdef __linux__
     // RLIMIT_NPROC counts every existing thread of the real UID, including
@@ -10410,7 +10418,7 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
       }
     }
 #endif
-    if (!pool.inFlightLimitGiven) {
+    if (nativeGenerations != 0 && !pool.inFlightLimitGiven) {
       rlimit descriptors;
       KJ_SYSCALL(getrlimit(RLIMIT_NOFILE, &descriptors));
       const auto plan = coworkerd::planEagerCalls(pool.threadedMemoryBytes,
@@ -10436,6 +10444,8 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
       processLimit.rlim_cur = uidRequired;
       KJ_SYSCALL(setrlimit(RLIMIT_NPROC, &processLimit), "cannot set thread soft limit", uidRequired);
     }
+  }
+  if (nativeGenerations != 0) {
     const auto minimumMemory = (64ull << 20) + (uint64_t(pool.inFlightLimit) + 16) * (256ull << 10) + (2ull << 20);
     KJ_REQUIRE(pool.threadedMemoryBytes - std::min<uint64_t>(pool.threadedMemoryBytes / 10, std::max<uint64_t>(8ull << 20, uint64_t(pool.inFlightLimit) << 20)) > minimumMemory,
         "native process memory budget leaves no active Worker", minimumMemory, pool.threadedMemoryBytes);
