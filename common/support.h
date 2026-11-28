@@ -8,11 +8,8 @@
 #include <string_view>
 #include <vector>
 
-// Release metadata: scripts/release.sh writes coworkerd-version.h into the build's generated
-// directory before it builds; a development build has none.
-#if __has_include("coworkerd-version.h")
+// scripts/release.sh sets the release metadata. The development header is empty.
 #include "coworkerd-version.h"
-#endif
 #ifndef COWORKERD_VERSION
 #define COWORKERD_VERSION "0.0.0-dev"
 #endif

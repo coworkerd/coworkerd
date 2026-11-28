@@ -8,7 +8,6 @@ import { createRequire } from 'node:module';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
 import { assertStatus, eventually, json, request } from './cluster.mjs';
 
 function respondWith(value) {
@@ -322,9 +321,8 @@ async function threadedSqlCliParity(cluster) {
   const cwd = join(cluster.directory, 'd1-cli');
   await mkdir(cwd);
   await writeFile(join(cwd, 'cowctl.json'), JSON.stringify({ tenant: tenant.name, controlPlane: cluster.urls.apiserver }));
-  const cowctl = fileURLToPath(new URL('../../cli/bin/cowctl.mjs', import.meta.url));
-  const cli = async (...args) => JSON.parse(await cluster.command(process.execPath,
-    [cowctl, 'd1', ...args, '--json'], { cwd, token: tenant.token, env: { HOME: cwd } }));
+  const cli = async (...args) => JSON.parse(await cluster.runCowctl(
+    ['d1', ...args, '--json'], { cwd, token: tenant.token, env: { HOME: cwd } }));
 
   // Let the fixture wait on the tenant index before any SQL claims the shard.
   const { database: source } = await cli('create', 'books', '--no-wait');

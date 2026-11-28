@@ -1,6 +1,6 @@
 # Installing and running Coworkerd
 
-> For release 0.5.6.
+> For release 0.6.0.
 > For platform operators meeting Coworkerd for the first time: follow this page to start a cluster on your own machine, create a tenant, deploy a Worker and send the first request.
 > Tenants, credentials, deployments, logs, new versions, rollbacks, secrets and usage are done with the command line `cowctl`, see the [quickstart](quickstart.md); this page covers installation, startup, configuration and operations.
 
@@ -13,13 +13,14 @@ nodes keep recovered SQLite files and an append log, while the control plane mir
 and runs on that node or another one according to the placement rules. The **control plane** `coworkerd-apiserver` and its operations tool, with the same identity, are the only writers of the desired state (tenants, credentials, deployments), and `cowctl` talks only to the control plane;
 nodes read desired state and write their own membership, suspects, usage and WAL segments, plus shared Durable Object ownership and history, each with an object storage identity of its own (section 4, "Object storage identities").
 
+Download the files for your architecture from [release v0.6.0](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.0).
 Each version comes in two architectures (`linux/amd64`, `linux/arm64`), three files each, plus one checksum file:
 
 | File | Contents |
 | --- | --- |
-| `coworkerd-0.5.6-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.5.6-linux-<arch>/` (the next table) |
-| `coworkerd-0.5.6-linux-<arch>-image.tar.gz` | The image `coworkerd:0.5.6`, for `docker load` |
-| `coworkerd-0.5.6-linux-<arch>.json` | The release record: which sources and binaries this architecture's package was built from, each with its SHA-256 and the required GLIBC version of each binary |
+| `coworkerd-0.6.0-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.6.0-linux-<arch>/` (the next table) |
+| `coworkerd-0.6.0-linux-<arch>-image.tar.gz` | The image `coworkerd:0.6.0`, for `docker load` |
+| `coworkerd-0.6.0-linux-<arch>.json` | The release record: which sources and binaries this architecture's package was built from, each with its SHA-256 and the required GLIBC version of each binary |
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
 The package:
@@ -67,9 +68,9 @@ maintain. Coworkerd only measures and reports: it does not change the driver, ke
 ```bash
 # 1. Verify, unpack, load the image (amd64 as the example)
 sha256sum -c --ignore-missing SHA256SUMS      # skips the other architecture's lines when you downloaded only one; on a Mac: shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.5.6-linux-amd64.tar.gz
-docker load -i coworkerd-0.5.6-linux-amd64-image.tar.gz
-cd coworkerd-0.5.6-linux-amd64/docker
+tar -xzf coworkerd-0.6.0-linux-amd64.tar.gz
+docker load -i coworkerd-0.6.0-linux-amd64-image.tar.gz
+cd coworkerd-0.6.0-linux-amd64/docker
 
 # 2. Start the cluster: the object store, initialization, one node and the control plane; --wait waits until the ingress is ready (usually 10-30 seconds)
 docker compose up -d --wait
@@ -114,13 +115,13 @@ Common operations:
 | Rotate the cluster key | `docker compose run --rm secrets rotate-cluster-key add`, then `promote`, then `retire` (section 12) |
 | Stop (keep the data) | `docker compose down` |
 | Stop and delete all data | `docker compose down -v` |
-| Show the version | `docker run --rm coworkerd:0.5.6 version` |
+| Show the version | `docker run --rm coworkerd:0.6.0 version` |
 
 To change ports, tokens or the project directory, copy `.env.example` to `.env` and edit it (every entry may be left out):
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `COWORKERD_VERSION` | `0.5.6` | The tag of the image the services start |
+| `COWORKERD_VERSION` | `0.6.0` | The tag of the image the services start |
 | `COWORKERD_BIND` | `127.0.0.1` | The local address the ingress ports and the control plane's port bind to; set `0.0.0.0` to let other machines reach them |
 | `COWORKERD_HTTP_PORT` (`_2`, `_3`) | `18080` (`18081`, `18082`) | The local port of node-1's (node-2's, node-3's) ingress |
 | `COWORKERD_CONTROL_PORT` | `18090` | The local port of the control plane (the API `cowctl` connects to) |
@@ -142,7 +143,7 @@ docker compose run --rm secrets add-node node-4
 cat > docker-compose.node-4.yml <<'YAML'
 services:
   node-4:
-    image: coworkerd:${COWORKERD_VERSION:-0.5.6}
+    image: coworkerd:${COWORKERD_VERSION:-0.6.0}
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
@@ -272,7 +273,9 @@ At startup the node prints a line `[sandbox] {...}`: `active` being `true` means
 read from `/proc`. `sandbox.mode` defaults to `auto`: when the prerequisites are not met, workerd starts without the sandbox and a separate warning line is printed; `launcher` refuses to start when the prerequisites are not met (recommended for production);
 `off` turns it off.
 
-**System call allowlist**: the last layer of the sandbox. Before handing the process to workerd, the launcher installs a system call allowlist, and the allowlist **is generated by the build from profiles of this workerd**
+### System call allowlist
+
+Before handing the process to workerd, the launcher installs the last layer of the sandbox. The system call allowlist **is generated by the build from profiles of this workerd**
 (`bin/coworkerd-syscalls-startup.txt` and `coworkerd-syscalls-steady.txt`, shipped in the package; the `syscalls` section of the release record `.json` holds their hashes and the hash of the
 workerd they belong to), not written into the code -- following upstream, changing the compiler or changing build options can all change the set. The comment at the top of the file says which workerd it was generated for, and the node checks the pair itself when it starts: with a list that does not name its workerd, `sandbox.mode` `launcher` refuses to start,
 and `auto` runs workerd without the filter (every other layer in effect, a `[sandbox]` warning line, `processes.sandbox.syscalls.active` false with the reason); a binary replaced while the node runs that the list does not cover
@@ -557,6 +560,7 @@ The node's call ceilings are an overload fuse, with new roots stopped before nes
 that admitted trees can continue. An ordinary or quarantine process defaults to one slot
 per MiB of its assigned memory, between 512 and 16,384 before any task or descriptor reduction,
 and the node defaults to all ordinary slots for nested calls and three quarters for roots.
+A large node under load can start thousands of native call threads, up to the resolved ceiling in each process.
 A Worker that waits on an upstream for a long time can reach the fuse first on a small node, and
 operators can raise it by adding memory and OS capacity or explicitly setting
 `processPool.inFlightLimit` after checking the budgets.
@@ -778,8 +782,9 @@ Changing the token: edit `.env` (or the environment file), then start the nodes 
 
 ## 9. Upgrades and draining
 
-Clusters using Durable Objects or D1 require a new installation for 0.5.6; see [Upgrading to 0.5.6](#upgrading-to-056) below.
-Clusters using neither Durable Objects nor D1 can replace packages one node at a time: stop one node, replace its complete package, then start it and wait until it is ready before proceeding to the next.
+Install 0.6.0 with new data directories, a new bucket and new configuration. Coworkerd does not carry forward
+0.5 data or configuration, including for clusters that run only stateless Workers. The rolling procedure below
+applies to compatible releases of an existing cluster.
 Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless placement can try a different node on the same revision. A Durable Object whose shard owner has the other revision is unavailable from that node until the upgrade restores compatible peers.
 
 - **One node exits**: `SIGTERM` (`docker compose stop`, `systemctl stop`) or `coworkerd-apiserver tool drain --server http://<ingress> --wait`
@@ -794,13 +799,7 @@ Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless pla
   which attaches by path, stop the node first, then replace the file: a running node keeps executing the launcher it opened at startup, which after a replacement is no longer at the profile's path (how the profile then applies has not been tested).
 - **Version**: `coworkerd --version` (`coworkerd-apiserver --version` in the same format) prints the version, the source it was built from, and the workerd it expects: the upstream version and the SHA-256 of the patch series; the state endpoint's `version` says the same.
 
-### Upgrading to 0.5.6
-
-There is no in-place upgrade to 0.5.6 for clusters that use Durable Objects or D1. A 0.5.6 node does not reuse the local Durable Object files of an earlier version: at its first start it discards them and rebuilds every object from the object store and the replicated log, and state that an earlier version held only in local files (see the known issues of 0.5.3, 0.5.4 and 0.5.5) is not recovered. Install 0.5.6 with new data directories and a new bucket, and move data at the application level. Clusters that use neither Durable Objects nor D1 can replace the packages one node at a time as described above.
-
-### Known issues in 0.5.6
-
-0.5.6 no longer reuses local database files after a restart, which removes known issues 1, 2 and 10 of 0.5.5, and it fixes known issues 11, 12 and 13 and the SQLite `WITH` regression of the 0.5.4 kernel. These conditions and consequences remain.
+### Recovery limits
 
 1. **A short or damaged log or sidecar tail**, such as after a short write on a full disk or a power loss, keeps that node's earlier logs on disk indefinitely. The first open of each affected object then waits for the tails its peers hold (up to 25 seconds with defaults) and publishes a full snapshot.
 2. **A continuously written large object** can repeatedly abandon periodic snapshots. Abandoned attempts can leave unreferenced snapshot parts in storage.

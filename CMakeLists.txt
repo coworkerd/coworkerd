@@ -36,6 +36,11 @@ endforeach()
 
 set(GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${GENERATED_DIR}")
+# Keep the header in the compiler's dependency list even for a development build.
+# scripts/release.sh replaces it with release metadata before building.
+if(NOT EXISTS "${GENERATED_DIR}/coworkerd-version.h")
+  file(WRITE "${GENERATED_DIR}/coworkerd-version.h" "")
+endif()
 
 set(CAPNPC_OUTPUT_DIR "${GENERATED_DIR}")
 set(CAPNPC_SRC_PREFIX "${capnproto_SOURCE_DIR}/c++/src")

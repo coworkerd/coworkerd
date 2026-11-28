@@ -50,6 +50,9 @@ node tests/cluster/run.mjs "$kernel" --shard 1/4
 
 Each case that holds peer acknowledgements starts a fresh Compose project. Durable slots run the threaded server in every project.
 Set `COWORKERD_CLUSTER_BIN_DIR` to use daemons and a launcher from a different build directory.
+For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally loaded release image and
+`COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
+from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
 
 To measure the transport cost of 10,000 idle, open HTTP requests across two execution nodes:
 

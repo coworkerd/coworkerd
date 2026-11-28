@@ -127,6 +127,10 @@ Use `ctx.getWebSockets(tag?)`, `ctx.getTags(ws)` and `ctx.setWebSocketAutoRespon
 
 Inbound upgrades use the [WebSocket ceiling shared by all tenants on the ingress node](install.md#inbound-websocket-capacity). Compression is disabled. CPU is charged as message handlers execute.
 
+With the default [home mailbox](#threaded-object-admission), an incoming message over 2 MiB that reaches
+home admission is refused and the socket closes with `1013`. The mailbox's remaining capacity can also
+refuse a smaller message. See [#61](https://github.com/coworkerd/coworkerd/issues/61).
+
 An eligible tree retires after about ten seconds from its last event or the end of its last blocker. An otherwise idle tree with a standard `ws.accept()` connection has a deadline between 70 and 140 seconds. An I/O or wait-until operation can protect the tree for up to 15 minutes from that operation's start. The home checks for queued and live requests before retiring a tree and closes its idle standard sockets on retirement.
 
 When a threaded tree retires, the node parks the upgraded hibernatable WebSockets accepted by its root and facets. The home transfers them before canceling expired work or closing ordinary sockets. While parking is in progress, changes to hibernatable sockets such as `send()`, `close()`, `serializeAttachment()` and `ctx.setWebSocketAutoResponse()` throw `InvalidStateError`. The node answers WebSocket pings and matching auto-responses while the tree sleeps. An application message or a close requiring a handler opens the tree on its current shard owner and reaches the root or facet that accepted the socket. Each actor gets its sockets, tags, serialized attachments and automatic response configuration before its constructor runs.
@@ -300,11 +304,10 @@ Simultaneous loss of the owner and all confirming peers can lose the tail not ye
 
 A failed confirmation returns `STORAGE_UNAVAILABLE`. The node synchronizes its repair/exclusion before replacing files, publishing exclusions or writing on a repaired image. Peers receive drops, including on reopened sessions; manifests carry the exclusions before the repaired object becomes LOCAL. Another node can still adopt an uncertain write before it receives that exclusion, but later history must remain consistent with that choice. A log append, short-write or flush failure freezes that epoch's append/confirmation: every later DO write
 on this node is refused, even after disk space is freed. Restart the node daemon to begin a new node epoch
-before retrying writes. A sidecar failure similarly freezes DO service until restart. If an open marker cannot be written, even a first read is unavailable. [Installation](install.md#upgrading-to-056) describes the required new stateful installation and stateless package replacement; [cluster state](../cluster-state.md), sections 11–12, explains the fences and recovery gates. Use application operation IDs or inspect state before retrying uncertain increments.
+before retrying writes. A sidecar failure similarly freezes DO service until restart. If an open marker cannot be written, even a first read is unavailable. [Cluster state](../cluster-state.md), sections 11–12, explains the fences and recovery gates. Use application operation IDs or inspect state before retrying uncertain increments.
 
-The remaining WAL, recovery and resource limitations in
-[Known issues in 0.5.6](install.md#known-issues-in-056) apply to DO and D1 data. There is no in-place stateful
-upgrade: use new data directories and a new bucket, and move data at the application level.
+The [installation guide](install.md#recovery-limits) lists the remaining WAL, recovery and resource limitations
+for Durable Objects and D1. Use new data directories, a new bucket and new configuration when moving from 0.5.
 
 ## 8. Checked differences from Cloudflare
 
