@@ -8,7 +8,7 @@ on:
         type: choice
         required: true
         default: all
-        options: [all, wake, cpu, idle, capacity, takeover]
+        options: [all, wake, cpu, idle, capacity, takeover, threads]
 
 permissions:
   contents: read
@@ -17,7 +17,8 @@ jobs:
   wake:
     name: Durable acceptance gates on Linux x86-64
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    # Two phases of call-thread turnover take about 35 minutes on top of the build.
+    timeout-minutes: ${{ inputs.scope == 'threads' && 90 || 50 }}
     env:
       CC: clang-19
       CXX: clang++-19
@@ -77,6 +78,13 @@ jobs:
       - name: Run early-answer control and release takeover
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.scope == 'all' || inputs.scope == 'takeover') }}
         run: bash tests/cluster/durable-takeover-control.sh "$KERNEL_DIR" build/durable-acceptance/takeover
+      - name: Measure memory per call-thread start
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && inputs.scope == 'threads' }}
+        run: |
+          test -z "$(docker ps -q)"
+          node tests/cluster/thread-turnover-measure.mjs "$KERNEL_DIR" build/durable-acceptance/threads.jsonl \
+            2>&1 | tee build/durable-acceptance/threads.log
+        shell: bash
       - name: Upload measurements
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
