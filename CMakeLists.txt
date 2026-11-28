@@ -199,6 +199,9 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
 )
 target_include_directories(coworkerd-durable-channel-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
 target_link_libraries(coworkerd-durable-channel-test PRIVATE common kj-tls-local)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(coworkerd-durable-channel-test PRIVATE "LINKER:--wrap=fsync")
+endif()
 
 # This gate runs the already built unit/component tests without starting a cluster.
 enable_testing()
@@ -262,6 +265,9 @@ add_test(NAME durable-threaded-alarms COMMAND coworkerd-durable-channel-test thr
 add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME durable-recovery-replacement COMMAND coworkerd-durable-channel-test recovery-replacement)
+endif()
 foreach(case admission completion requeue final-round final-per-object live-owner local-restart)
   add_test(NAME durable-recovery-${case} COMMAND coworkerd-durable-channel-test recovery-${case})
 endforeach()

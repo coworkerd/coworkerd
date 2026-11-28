@@ -10,13 +10,31 @@
 #include <kj/async-io.h>
 #include <kj/timer.h>
 #include <sys/socket.h>
+#ifdef __linux__
+#include <csignal>
+#include <sys/wait.h>
+#endif
 #include <unistd.h>
 
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <optional>
 #include <random>
+#include <thread>
+
+#ifdef __linux__
+namespace {
+std::function<void(int)> observeFsync;
+}
+extern "C" int __real_fsync(int fd);
+extern "C" int __wrap_fsync(int fd) {
+  const int result = __real_fsync(fd);
+  if (result == 0 && observeFsync) observeFsync(fd);
+  return result;
+}
+#endif
 
 namespace coworkerd {
 
@@ -61,6 +79,124 @@ struct DurableLogChannelTest {
     const auto result = firstOpen.wait(io.waitScope);
     KJ_REQUIRE(result.ready, result.code.c_str(), result.reason.c_str());
   }
+
+#ifdef __linux__
+  static void recoveryReplacement() {
+    using Step = DurableLog::RebuildFileStep;
+    auto scratch = (std::filesystem::temp_directory_path() / "coworkerd-recovery-files-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(scratch.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(scratch, ignored); });
+    const auto root = makeRootStorageRef(std::string(64, '1'), std::string(64, '2'), 1);
+    const auto name = durableHostName(root.namespaceId, root.objectId, root.dataEpoch);
+    const std::string stage = ".rebuild-1-1";
+
+    const auto write = [](const std::filesystem::path& path, std::string_view bytes) {
+      std::ofstream file(path, std::ios::binary | std::ios::trunc);
+      file << bytes;
+      file.close();
+      KJ_REQUIRE(file.good(), path.c_str());
+    };
+    const auto initialize = [&](const std::filesystem::path& disk) {
+      std::filesystem::create_directories(root.directory(disk));
+      for (uint32_t id : {0, 1}) {
+        write(root.databasePath(disk, id), "old database");
+        write(root.databasePath(disk, id, "-wal"), "old WAL");
+        write(root.databasePath(disk, id, "-shm"), "old shared memory");
+      }
+      write(root.databasePath(disk, 2), "obsolete database");
+      write(root.facetIndexPath(disk), "old facet index");
+    };
+
+    const std::vector<std::string> expected = {"sync-0", "sync-1", "wal-0", "shm-0", "wal-1", "shm-1",
+      "install-0", "install-1", "obsolete-2", "index-open", "index-write", "index-sync"};
+    const auto run = [&](const std::filesystem::path& disk, bool audit, size_t crashAfter) {
+      auto io = kj::setupAsyncIo();
+      ObjectStoreConfig store;
+      store.backend = "directory"; store.directory = disk; store.endpoint = "unused";
+      MembershipView membership;
+      DurableLog log({"node", "instance", disk, {}}, store, io.provider->getNetwork(), io.provider->getTimer(),
+          *io.lowLevelProvider, membership, {});
+      const auto eventThread = std::this_thread::get_id();
+      size_t observed = 0;
+      auto step = [&](std::string operation) {
+        KJ_REQUIRE(std::this_thread::get_id() != eventThread, "recovery files must use the worker");
+        KJ_REQUIRE(observed < expected.size() && operation == expected[observed],
+            "unexpected recovery file order", observed, operation.c_str());
+        if (++observed == crashAfter) ::raise(SIGKILL);
+      };
+      KJ_DEFER(observeFsync = {});
+      if (audit) {
+        observeFsync = [&](int fd) {
+          // Observe the real syscall, so deleting an fsync cannot satisfy the sequence.
+          const auto path = std::filesystem::read_symlink("/proc/self/fd/" + std::to_string(fd));
+          if (path == root.databasePath(disk, 0, "", stage)) step("sync-0");
+          else if (path == root.databasePath(disk, 1, "", stage)) step("sync-1");
+          else if (path == root.facetIndexPath(disk)) step("index-sync");
+        };
+        log.observeRebuildFileStep = [&](Step kind, uint32_t id) {
+          switch (kind) {
+            case Step::WAL_REMOVED: step("wal-" + std::to_string(id)); break;
+            case Step::SHM_REMOVED: step("shm-" + std::to_string(id)); break;
+            case Step::DATABASE_INSTALLED: step("install-" + std::to_string(id)); break;
+            case Step::OBSOLETE_DATABASE_REMOVED: step("obsolete-" + std::to_string(id)); break;
+            case Step::INDEX_OPENED: step("index-open"); break;
+            case Step::INDEX_WRITTEN: step("index-write"); break;
+          }
+        };
+      }
+      // Simulate the same authoritative snapshot on every attempt. Force the
+      // WAL replayer to open and synchronize both files without changing them.
+      write(root.databasePath(disk, 0, "", stage), "confirmed root");
+      write(root.databasePath(disk, 1, "", stage), "confirmed facet");
+      std::vector<ManifestFacet> facets(2);
+      facets[1].facetId = 1;
+      facets[1].name = "facet";
+      std::vector<LogRecord> records(2);
+      for (uint32_t id : {0, 1}) {
+        records[id].kind = LogRecordKind::SEAL;
+        records[id].shardEpoch = 1;
+        records[id].nodeSeq = id + 1;
+        records[id].facetId = id;
+      }
+      auto rebuilt = log.replayRebuildFiles(name, root, 1, stage, std::move(records), std::move(facets), 1,
+          {}, [] {}, [](double) {}).wait(io.waitScope);
+      std::set<uint32_t> stagingFacets{0, 1};
+      const auto gap = log.replaceRebuiltFiles(name, root, stage, stagingFacets, rebuilt).wait(io.waitScope);
+      KJ_REQUIRE(!gap && stagingFacets.empty() && log.pendingRebuildFiles.empty());
+      if (audit) KJ_REQUIRE(observed == expected.size(), observed);
+    };
+
+    const auto control = std::filesystem::path(scratch) / "control";
+    initialize(control);
+    run(control, true, 0);
+    const auto index = readFile(root.facetIndexPath(control));
+    for (size_t boundary = 1; boundary <= expected.size(); ++boundary) {
+      const auto disk = std::filesystem::path(scratch) / std::to_string(boundary);
+      initialize(disk);
+      const auto pid = ::fork();
+      KJ_REQUIRE(pid >= 0);
+      if (pid == 0) {
+        try { run(disk, true, boundary); } catch (const kj::Exception& error) {
+          std::cerr << error.getDescription().cStr() << std::endl;
+        }
+        ::_exit(1);
+      }
+      int status = 0;
+      KJ_REQUIRE(::waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+          "child must die at the requested recovery boundary", boundary, status);
+      run(disk, false, 0);
+      KJ_REQUIRE(readFile(root.databasePath(disk, 0)) == "confirmed root");
+      KJ_REQUIRE(readFile(root.databasePath(disk, 1)) == "confirmed facet");
+      KJ_REQUIRE(readFile(root.facetIndexPath(disk)) == index);
+      KJ_REQUIRE(!std::filesystem::exists(root.databasePath(disk, 2)));
+      for (uint32_t id : {0, 1}) {
+        KJ_REQUIRE(!std::filesystem::exists(root.databasePath(disk, id, "-wal")));
+        KJ_REQUIRE(!std::filesystem::exists(root.databasePath(disk, id, "-shm")));
+        KJ_REQUIRE(!std::filesystem::exists(root.databasePath(disk, id, "", stage)));
+      }
+    }
+  }
+#endif
 
   static void recoveryAdmission() {
     auto io = kj::setupAsyncIo();
@@ -2841,6 +2977,9 @@ int main(int argc, char* argv[]) {
   else if (mode == "publish-gate") coworkerd::DurableLogChannelTest::publishGate();
   else if (mode == "recovery-admission") coworkerd::DurableLogChannelTest::recoveryAdmission();
   else if (mode == "recovery-completion") coworkerd::DurableLogChannelTest::recoveryCompletion();
+#ifdef __linux__
+  else if (mode == "recovery-replacement") coworkerd::DurableLogChannelTest::recoveryReplacement();
+#endif
   else if (mode == "recovery-requeue") coworkerd::DurableLogChannelTest::recoveryRequeue();
   else if (mode == "recovery-final-per-object") coworkerd::DurableLogChannelTest::recoveryFinalPerObject();
   else if (mode == "recovery-final-round" || mode == "recovery-live-owner" || mode == "recovery-local-restart")

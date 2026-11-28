@@ -118,6 +118,9 @@ private:
 kj::Promise<std::vector<LogRecord>> readRecoverySegmentsDecoded(SegmentDecodeCache& cache, HistoryGet get,
     const ObjectManifest& manifest, const std::string& objectName, uint32_t parallelism, HistoryLog log = {},
     SegmentReadStats* stats = nullptr);
+kj::Promise<std::string> fetchRecoveryPart(HistoryGet get, const ObjectManifest& manifest,
+    uint32_t facetId, uint64_t part, HistoryCheck check = {});
+void writeRecoveryPart(int fd, off_t offset, std::string_view bytes);
 kj::Promise<void> downloadRecoveryPart(HistoryGet get, const ObjectManifest& manifest,
     uint32_t facetId, uint64_t part, int fd, off_t offset, HistoryCheck check = {});
 kj::Promise<void> downloadRecoverySnapshot(HistoryGet get, const ObjectManifest& manifest,

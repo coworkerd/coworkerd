@@ -14,6 +14,7 @@
 #include <capnp/message.h>
 #include <fcntl.h>
 #include <kj/debug.h>
+#include <kj/io.h>
 #include <openssl/evp.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -768,6 +769,14 @@ bool DatabaseReplay::apply(const LogRecord& record, std::string* error) {
   return true;
 }
 
+bool DatabaseReplay::finish() {
+  if (fd < 0) return true;
+  const bool synced = ::fsync(fd) == 0;
+  ::close(fd);
+  fd = -1;
+  return synced;
+}
+
 kj::Promise<bool> DatabaseReplay::finishAsync() {
   if (fd < 0) co_return true;
   const bool synced = co_await synchronizeRecoveryFile(fd);
@@ -921,12 +930,12 @@ EarlierSegmentBuild buildEarlierSegment(SegmentHeader header, EarlierSegmentInpu
   return out;
 }
 
-// Only this thread owns the current append descriptor. Jobs run in order and hold
-// their own inputs so canceling a caller never closes an fd under a syscall.
-class DurableLog::LogWorker {
+// Jobs run in order and own their inputs even if a caller stops waiting.
+// The append queue also keeps its current descriptor on its worker.
+class DurableLog::FileWorker {
 public:
-  LogWorker(): thread([this] { run(); }) {}
-  ~LogWorker() {
+  FileWorker(): thread([this] { run(); }) {}
+  ~FileWorker() {
     {
       std::lock_guard lock(mutex);
       stopping = true;
@@ -935,23 +944,27 @@ public:
     thread.join();
   }
 
+  void enqueue(kj::Function<void(int&)> work) {
+    {
+      std::lock_guard lock(mutex);
+      jobs.push_back(kj::mv(work));
+    }
+    ready.notify_one();
+  }
+
   template <typename Function>
   auto submit(Function work) {
     using Result = std::invoke_result_t<Function, int&>;
     auto pair = kj::newPromiseAndCrossThreadFulfiller<Result>();
-    {
-      std::lock_guard lock(mutex);
-      jobs.emplace_back([work = std::move(work), fulfiller = kj::mv(pair.fulfiller)](int& fd) mutable {
-        try {
-          fulfiller->fulfill(work(fd));
-        } catch (kj::Exception& error) {
-          fulfiller->reject(kj::mv(error));
-        } catch (...) {
-          fulfiller->reject(KJ_EXCEPTION(FAILED, "durable log I/O job failed"));
-        }
-      });
-    }
-    ready.notify_one();
+    enqueue([work = std::move(work), fulfiller = kj::mv(pair.fulfiller)](int& fd) mutable {
+      try {
+        fulfiller->fulfill(work(fd));
+      } catch (kj::Exception& error) {
+        fulfiller->reject(kj::mv(error));
+      } catch (...) {
+        fulfiller->reject(KJ_EXCEPTION(FAILED, "durable file I/O job failed"));
+      }
+    });
     return kj::mv(pair.promise);
   }
 
@@ -1125,7 +1138,7 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
   struct OpenResult { int error = 0; bool directorySynced = false; };
   OpenResult opened;
   if (logWorker || !path.empty()) {
-    if (!logWorker) logWorker = std::make_unique<LogWorker>();
+    if (!logWorker) logWorker = std::make_unique<FileWorker>();
     opened = co_await logWorker->submit([path, directory](int& fd) {
       if (fd >= 0) ::close(std::exchange(fd, -1));
       if (path.empty()) return OpenResult{};
@@ -1507,7 +1520,7 @@ kj::Promise<void> DurableLog::start() {
     auto space = std::filesystem::space(settings.stackDirectory, code);
     diskLimitBytes = code ? (8ull << 30) : space.capacity / 2;
   }
-  if (!logWorker) logWorker = std::make_unique<LogWorker>();
+  if (!logWorker) logWorker = std::make_unique<FileWorker>();
   const auto logBytes = co_await logWorker->submit([path = logPath](int&) -> std::optional<uintmax_t> {
     std::error_code error;
     const auto size = std::filesystem::file_size(path, error);
@@ -1596,7 +1609,7 @@ kj::Promise<void> DurableLog::readOwnLog(bool slice) {
   std::string fileNames = "[";
   for (const auto& file : files) {
     const auto epoch = decimal(file.stem().string());
-    if (!logWorker) logWorker = std::make_unique<LogWorker>();
+    if (!logWorker) logWorker = std::make_unique<FileWorker>();
     auto fileBytes = co_await logWorker->submit([file](int&) { return readLocalHistory(file); });
     if (!fileBytes) {
       recoveryReadIncomplete = true;
@@ -1968,7 +1981,7 @@ kj::Promise<void> DurableLog::stop(double deadlineMonotonicMs) {
     bool complete = false;
     std::vector<std::pair<std::string, int>> failures;
   };
-  if (!logWorker) logWorker = std::make_unique<LogWorker>();
+  if (!logWorker) logWorker = std::make_unique<FileWorker>();
   auto drained = co_await logWorker->submit([directory = logDirectory()](int&) {
     DrainResult result;
     std::error_code code;
@@ -5128,6 +5141,10 @@ kj::Promise<void> DurableLog::rebuild(std::string objectName, std::string reason
   co_await acquireRebuildSlot(objectName, run);
   if (run.reservedBackground) ++backgroundRebuilds;
   else ++foregroundRebuilds;
+  // A superseded rebuild can stop waiting for the worker. The new attempt
+  // must wait for the old job to finish before touching the same files.
+  if (auto pending = pendingRebuildFiles.find(objectName); pending != pendingRebuildFiles.end())
+    co_await pending->second.addBranch();
   auto* object = objectOf(objectName);
   KJ_REQUIRE(object != nullptr, "the recovery object disappeared");
   const auto targetEpoch = object->shardEpoch, targetDataEpoch = object->dataEpoch;
@@ -5248,6 +5265,23 @@ kj::Promise<bool> DurableLog::closeThreadedObject(const std::string& objectName)
   }
 }
 
+template <typename Function>
+auto DurableLog::runRebuildFileJob(const std::string& objectName, Function work) {
+  if (!rebuildFileWorker) rebuildFileWorker = std::make_unique<FileWorker>();
+  KJ_REQUIRE(!pendingRebuildFiles.contains(objectName));
+  auto completion = kj::newPromiseAndFulfiller<void>();
+  pendingRebuildFiles.emplace(objectName, completion.promise.fork());
+  auto release = kj::defer([this, objectName, done = kj::mv(completion.fulfiller)]() mutable {
+    done->fulfill();
+    pendingRebuildFiles.erase(objectName);
+  });
+  auto result = rebuildFileWorker->submit([work = std::move(work)](int&) mutable { return work(); })
+      .attach(kj::mv(release)).fork();
+  // Keep the completion gate alive when ownership cancels the caller's branch.
+  tasks.add(result.addBranch().ignoreResult().catch_([](kj::Exception&&) {}));
+  return result.addBranch();
+}
+
 kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string reason, RebuildRun& run) {
   KJ_REQUIRE(run.reserved);
   setRebuildPhase(run, RebuildPhase::PREPARING);
@@ -5315,19 +5349,31 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
         !ownerFenced(object->namespaceId, object->shard, targetEpoch) && !recoveryWriteFailed,
         "ownership changed during object recovery");
   };
-  std::error_code directoryError;
-  std::filesystem::create_directories(object->directory(settings.stackDirectory), directoryError);
-  KJ_REQUIRE(!directoryError, "the object's recovery directory could not be created");
   const RootStorageRef storage = *object;
   const auto staging = ".rebuild-" + std::to_string(nodeEpoch) + "-" + std::to_string(targetEpoch);
+  co_await runRebuildFileJob(objectName, [directory = storage.directory(settings.stackDirectory)]() {
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    KJ_REQUIRE(!error, "the object's recovery directory could not be created");
+    return true;
+  }).ignoreResult();
+  check();
   std::set<uint32_t> stagingFacets;
-  const auto cleanupStaging = kj::defer([this, storage, staging, &stagingFacets]() noexcept {
-    for (auto facetId : stagingFacets) {
-      try {
-        std::error_code ignored;
-        std::filesystem::remove(databasePath(storage, facetId, "", staging), ignored);
-      } catch (...) {}
-    }
+  const auto cleanupStaging = kj::defer([&]() noexcept {
+    if (stagingFacets.empty()) return;
+    try {
+      // The next attempt also starts by queuing work on this worker, so
+      // cancellation cannot delete files under a still-running replay.
+      rebuildFileWorker->enqueue([stack = settings.stackDirectory, storage, staging,
+          facets = std::move(stagingFacets)](int&) noexcept {
+        for (auto id : facets) {
+          try {
+            std::error_code ignored;
+            std::filesystem::remove(storage.databasePath(stack, id, "", staging), ignored);
+          } catch (...) {}
+        }
+      });
+    } catch (...) {}
   });
   lap(laps.setup);
   auto manifest = co_await readManifest(object->namespaceId, object->objectId);
@@ -5370,7 +5416,7 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
     object->snapshotAtUnixMs = manifest->snapshotAtUnixMs;
     if (manifest->hasSnapshot) {
       for (const auto& facet : manifest->facets) stagingFacets.insert(facet.facetId);
-      co_await downloadSnapshot(*manifest, storage, staging, check, [this, objectName](double ms) {
+      co_await downloadSnapshot(objectName, *manifest, storage, staging, check, [this, objectName](double ms) {
         log("recovery-fsync", "\"object\":" + quote(objectName) + ",\"stage\":\"download\",\"ms\":" + std::to_string(ms));
       });
       check();
@@ -5457,7 +5503,7 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
     object->snapshotAtUnixMs = manifest->snapshotAtUnixMs;
     if (manifest->hasSnapshot) {
       for (const auto& facet : manifest->facets) stagingFacets.insert(facet.facetId);
-      co_await downloadSnapshot(*manifest, storage, staging, check);
+      co_await downloadSnapshot(objectName, *manifest, storage, staging, check);
       check();
       facets = manifest->facets;
     }
@@ -5529,40 +5575,18 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
   // Finish and synchronize the new image before touching any original file or facet entry.
   for (const auto& record : history) stagingFacets.insert(record.facetId);
   lap(laps.prepare);
-  auto rebuilt = co_await replayToAsync(storage, objectName, targetEpoch, staging, std::move(history), facets,
-      snapshotShardEpoch, drop, {}, check, [this, objectName](double ms) {
+  auto rebuilt = co_await replayRebuildFiles(objectName, storage, targetEpoch, staging, std::move(history),
+      facets, snapshotShardEpoch, drop, check, [this, objectName](double ms) {
         log("recovery-fsync", "\"object\":" + quote(objectName) + ",\"stage\":\"replay\",\"ms\":" + std::to_string(ms));
       });
   check();
   lap(laps.replay);
   KJ_REQUIRE(!recoveryWriteFailed, "a held or unfenced local image cannot be deleted");
   object->facets.clear();
-  auto removeFile = [&](const std::filesystem::path& path) {
-    std::error_code code;
-    std::filesystem::remove(path, code);
-    KJ_REQUIRE(!code, "cannot remove an old Durable Object file during replacement",
-        path.string().c_str(), code.message().c_str());
-  };
-  std::set<uint32_t> sidecars;
-  for (uint32_t id = 0; id < 64; ++id) sidecars.insert(id);
-  for (const auto& [id, facet] : rebuilt) sidecars.insert(id);
-  // No new database moves until every old WAL and shared-memory file is gone.
-  for (auto id : sidecars)
-    for (const char* suffix : {"-wal", "-shm"}) removeFile(databasePath(*object, id, suffix));
-  for (const auto& [id, facet] : rebuilt) {
-    std::error_code code;
-    std::filesystem::rename(databasePath(storage, id, "", staging), databasePath(*object, id), code);
-    KJ_REQUIRE(!code, "a completed recovery image could not replace the cache", id, code.message().c_str());
-  }
-  for (uint32_t id = 0; id < 64; ++id)
-    if (!rebuilt.contains(id)) removeFile(databasePath(*object, id));
-  std::vector<ManifestFacet> index;
-  for (const auto& [id, facet] : rebuilt) {
-    ManifestFacet entry;
-    entry.facetId = id; entry.parentFacetId = facet.parentFacetId; entry.name = facet.facetName;
-    index.push_back(std::move(entry));
-  }
-  writeFacetIndex(*object, index);
+  const auto indexGap = co_await replaceRebuiltFiles(objectName, storage, staging, stagingFacets, rebuilt);
+  check();
+  if (indexGap) log("facet-index-gap", "\"storageId\":" + quote(storage.storageId) +
+      ",\"facet\":" + std::to_string(*indexGap));
   object->facets = std::move(rebuilt);
   dirtyCacheSizes.insert(objectName);
   lap(laps.files);
@@ -5612,6 +5636,16 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
       std::to_string(tails.collectionMs) + ",\"writeMs\":" +
       std::to_string(monotonicTimeMs() - publishingStarted) + ",\"cut\":" + (tails.cut ? "true" : "false") +
       ",\"adoptedRecords\":" + std::to_string(adopted.size()));
+  if (!object->storageId.empty()) {
+    // Keep dispatch closed until the same best-effort position write has
+    // finished. Later position writes must not race this one's .new file.
+    const bool written = co_await runRebuildFileJob(objectName,
+        [path = object->positionPath(settings.stackDirectory), bytes = encodePosition(*object)]() {
+      return atomicLocalFile(path, bytes, false);
+    });
+    check();
+    if (written) ++positionWrites;
+  }
   object->state = ObjectState::LOCAL;
   object->recoveryStartedMs = 0;
   object->recoveryTails.clear();
@@ -5623,7 +5657,6 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
   lastRebuildMs = monotonicTimeMs() - start;
   lastRebuildLoopDelayMs = *loopDelay;
   object->lastRebuildMs = lastRebuildMs;
-  writePosition(*object);
   lap(laps.markers);
   log("rebuilt", "\"object\":" + quote(objectName) + ",\"ms\":" + std::to_string(lastRebuildMs) + ",\"manifest\":\"" +
           std::to_string(object->manifestRevision) + "\",\"snapshot\":\"" + std::to_string(object->snapshotSequence) +
@@ -5646,17 +5679,46 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
 
 // A snapshot's parts, at most durableObjects.recoverParallelism at a time (a volume server of SeaweedFS 3.97
 // answered 7 of 1000 reads with an error at 32 at once), each written where it belongs in its facet's file.
-kj::Promise<void> DurableLog::downloadSnapshot(const ObjectManifest& manifest, const RootStorageRef& ref,
-    const std::string& staging, std::function<void()> check, std::function<void(double)> observeFsync) {
-  return downloadRecoverySnapshot([this](std::string key) { return store->get(std::move(key)); }, manifest,
-      ref, settings.stackDirectory, staging, settings.config.snapshotPartBytes, settings.config.recoverParallelism,
-      std::move(check), [this]() { return timer.afterDelay(0 * kj::MILLISECONDS); }, std::move(observeFsync));
-}
-
-kj::Promise<void> DurableLog::downloadSnapshotPart(const ObjectManifest& manifest, uint32_t facetId, uint64_t part,
-    int fd, off_t offset) {
-  return downloadRecoveryPart([this](std::string key) { return store->get(std::move(key)); }, manifest, facetId,
-      part, fd, offset);
+kj::Promise<void> DurableLog::downloadSnapshot(const std::string& objectName, const ObjectManifest& manifest,
+    const RootStorageRef& ref, const std::string& staging, std::function<void()> check,
+    std::function<void(double)> observeFsync) {
+  const auto partBytes = settings.config.snapshotPartBytes;
+  const auto parallel = std::max<uint32_t>(1, settings.config.recoverParallelism);
+  for (const auto& facet : manifest.facets) {
+    const auto path = ref.databasePath(settings.stackDirectory, facet.facetId, "", staging);
+    auto file = co_await runRebuildFileJob(objectName, [path]() {
+      const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      KJ_REQUIRE(fd >= 0, "cannot write a Durable Object database", path.string().c_str());
+      return std::make_shared<kj::AutoCloseFd>(fd);
+    });
+    check();
+    for (uint64_t first = 0; first < facet.parts;) {
+      const auto end = first + std::min<uint64_t>(parallel, facet.parts - first);
+      kj::Vector<kj::Promise<std::string>> parts;
+      for (auto part = first; part < end; ++part)
+        parts.add(fetchRecoveryPart([this](std::string key) { return store->get(std::move(key)); },
+            manifest, facet.facetId, part, check));
+      auto bytes = co_await kj::joinPromises(parts.releaseAsArray());
+      check();
+      co_await runRebuildFileJob(objectName, [file, first, partBytes, bytes = kj::mv(bytes)]() {
+        for (size_t i = 0; i < bytes.size(); ++i)
+          writeRecoveryPart(file->get(), off_t((first + i) * partBytes), bytes[i]);
+        return true;
+      }).ignoreResult();
+      check();
+      first = end;
+    }
+    auto digest = co_await runRebuildFileJob(objectName, [file = std::move(file), path]() {
+      const auto started = monotonicTimeMs();
+      KJ_REQUIRE(::fsync(file->get()) == 0, "cannot synchronize a Durable Object snapshot", path.string().c_str());
+      const auto ms = monotonicTimeMs() - started;
+      return std::make_pair(recoveryFileDigest(path), ms);
+    });
+    check();
+    if (observeFsync) observeFsync(digest.second);
+    KJ_REQUIRE(digest.first.bytes == facet.bytes && digest.first.sha256 == facet.sha256,
+        "a snapshot of a Durable Object does not add up", path.string().c_str(), facet.bytes, digest.first.bytes);
+  }
 }
 
 // The segments a manifest names, in order, at most recoverParallelism downloads at a time; only the records of this
@@ -6640,11 +6702,11 @@ kj::Promise<void> DurableLog::healLoop() {
 // checksums never reset when the seed yields to membership and tenant requests.
 class DurableLog::ReplayState {
 public:
-  ReplayState(DurableLog& log, RootStorageRef destination, std::string historyName,
+  ReplayState(std::filesystem::path stack, RootStorageRef destination, std::string historyName,
       uint64_t bookkeepingEpoch, std::string staging, std::vector<ManifestFacet> facets,
       uint64_t snapshotShardEpoch, std::set<std::pair<uint64_t, uint64_t>> drop,
       std::function<void(const LogRecord&)> beforeWrite)
-      : log(log), destination(std::move(destination)), historyName(std::move(historyName)),
+      : stack(std::move(stack)), destination(std::move(destination)), historyName(std::move(historyName)),
         bookkeepingEpoch(bookkeepingEpoch), staging(std::move(staging)), facets(std::move(facets)),
         snapshotShardEpoch(snapshotShardEpoch), drop(std::move(drop)), beforeWrite(std::move(beforeWrite)) {
     for (const auto& facet : this->facets) covered[facet.facetId] = facet.upToSeq;
@@ -6654,18 +6716,18 @@ public:
     if (!record.ownerSealed && drop.contains({record.shardEpoch, record.nodeSeq})) return;
     ordered.insert({{record.shardEpoch, record.nodeSeq}, std::move(record)});
   }
-  void apply(const LogRecord& record) {
+  bool apply(const LogRecord& record) {
     auto found = covered.find(record.facetId);
     const bool inSnapshot = record.shardEpoch < snapshotShardEpoch ||
         (found != covered.end() && record.shardEpoch == snapshotShardEpoch && record.nodeSeq <= found->second);
     if (inSnapshot) {
       ++skipped;
-      return;
+      return true;
     }
     auto& replay = replays[record.facetId];
     if (!replay) {
       // A facet the snapshot brought goes on from its file; one it did not starts from nothing.
-      replay = std::make_unique<DatabaseReplay>(log.databasePath(destination, record.facetId, "", staging),
+      replay = std::make_unique<DatabaseReplay>(destination.databasePath(stack, record.facetId, "", staging),
           covered.find(record.facetId) == covered.end());
     }
     if (beforeWrite) beforeWrite(record);
@@ -6674,15 +6736,8 @@ public:
       // The records of an object are a chain: one that does not follow the last means the history is not whole, and
       // an object is never served with less of it than it had. The rebuild fails and the request gets an answer it
       // can act on.
-      ++log.replayStops;
-      log.log("replay-stopped", "\"object\":" + quote(historyName) + ",\"facet\":" +
-              std::to_string(record.facetId) + ",\"shardEpoch\":\"" + std::to_string(record.shardEpoch) +
-              "\",\"nodeSeq\":\"" + std::to_string(record.nodeSeq) + "\",\"applied\":" + std::to_string(applied) +
-              ",\"records\":" + std::to_string(ordered.size()) + ",\"reason\":" + quote(error));
-      // Invalid staging is never used. Destruction closes it and the caller
-      // removes it; synchronizing an image that is about to be discarded is unnecessary.
-      KJ_FAIL_REQUIRE("the replicated history of a Durable Object is not whole", historyName.c_str(),
-          record.nodeSeq, error.c_str());
+      failure = Failure{record.facetId, record.shardEpoch, record.nodeSeq, ordered.size(), std::move(error)};
+      return false;
     }
     ++applied;
     if (record.shardEpoch == bookkeepingEpoch)
@@ -6694,21 +6749,43 @@ public:
       facet.parentFacetId = record.parentFacetId;
     }
     facet.txn = record.txn + (record.commits ? record.commits - 1 : 0);
+    return true;
   }
-  kj::Promise<std::map<uint32_t, Facet>> finishAsync(std::function<void()> check,
-      std::function<void(double)> observeFsync) {
+  void requireComplete(DurableLog& log) const {
+    if (!failure) return;
+    ++log.replayStops;
+    log.log("replay-stopped", "\"object\":" + quote(historyName) + ",\"facet\":" +
+            std::to_string(failure->facet) + ",\"shardEpoch\":\"" + std::to_string(failure->epoch) +
+            "\",\"nodeSeq\":\"" + std::to_string(failure->sequence) + "\",\"applied\":" + std::to_string(applied) +
+            ",\"records\":" + std::to_string(failure->records) + ",\"reason\":" + quote(failure->reason));
+    KJ_FAIL_REQUIRE("the replicated history of a Durable Object is not whole", historyName.c_str(),
+        failure->sequence, failure->reason.c_str());
+  }
+  kj::Promise<void> finishAsync(std::function<void()> check, std::function<void(double)> observeFsync) {
     for (auto& [facetId, replay] : replays) {
-      if (!replay) continue;
       const auto began = monotonicTimeMs();
       const bool synced = co_await replay->finishAsync();
       if (observeFsync) observeFsync(monotonicTimeMs() - began);
       check();
-      KJ_REQUIRE(synced, "cannot synchronize a rebuilt Durable Object database",
-          log.databasePath(destination, facetId, "", staging).string().c_str());
+      requireSynced(facetId, synced);
     }
-    co_return finishMetadata();
   }
-  std::map<uint32_t, Facet> finishMetadata() {
+  void replayAll(std::vector<LogRecord>& history) {
+    for (auto& record : history) add(std::move(record));
+    history.clear();
+    for (const auto& [position, record] : ordered)
+      if (!apply(record)) break;
+    if (!failure) {
+      for (auto& [facetId, replay] : replays) {
+        const auto began = monotonicTimeMs();
+        requireSynced(facetId, replay->finish());
+        fsyncTimes.push_back(monotonicTimeMs() - began);
+      }
+    }
+    ordered.clear();
+    replays.clear();
+  }
+  std::map<uint32_t, Facet> finishMetadata(DurableLog& log) {
     for (const auto& facet : facets) {
       auto& entry = rebuilt[facet.facetId];
       entry.facetId = facet.facetId;
@@ -6728,8 +6805,15 @@ public:
     return std::move(rebuilt);
   }
   std::map<std::pair<uint64_t, uint64_t>, LogRecord> ordered;
+  std::vector<double> fsyncTimes;
 private:
-  DurableLog& log;
+  void requireSynced(uint32_t facetId, bool synced) {
+    KJ_REQUIRE(synced, "cannot synchronize a rebuilt Durable Object database",
+        destination.databasePath(stack, facetId, "", staging).string().c_str());
+  }
+  struct Failure { uint32_t facet; uint64_t epoch, sequence; size_t records; std::string reason; };
+  std::optional<Failure> failure;
+  std::filesystem::path stack;
   RootStorageRef destination;
   std::string historyName;
   uint64_t bookkeepingEpoch;
@@ -6748,7 +6832,7 @@ kj::Promise<std::map<uint32_t, DurableLog::Facet>> DurableLog::replayToAsync(Roo
     std::vector<ManifestFacet> facets, uint64_t snapshotShardEpoch,
     std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void(const LogRecord&)> beforeWrite,
     std::function<void()> check, std::function<void(double)> observeFsync) {
-  ReplayState state(*this, std::move(destination), std::move(historyName), bookkeepingEpoch,
+  ReplayState state(settings.stackDirectory, std::move(destination), std::move(historyName), bookkeepingEpoch,
       std::move(staging), std::move(facets), snapshotShardEpoch, std::move(drop), std::move(beforeWrite));
   auto began = monotonicTimeMs();
   for (auto& record : history) {
@@ -6759,12 +6843,34 @@ kj::Promise<std::map<uint32_t, DurableLog::Facet>> DurableLog::replayToAsync(Roo
   }
   history.clear();
   for (const auto& [position, record] : state.ordered) {
-    state.apply(record);
+    if (!state.apply(record)) state.requireComplete(*this);
     if (monotonicTimeMs() - began >= 2) {
       co_await timer.afterDelay(0 * kj::MILLISECONDS); check(); began = monotonicTimeMs();
     }
   }
-  check(); co_return co_await state.finishAsync(std::move(check), std::move(observeFsync));
+  check();
+  co_await state.finishAsync(std::move(check), std::move(observeFsync));
+  co_return state.finishMetadata(*this);
+}
+
+kj::Promise<std::map<uint32_t, DurableLog::Facet>> DurableLog::replayRebuildFiles(const std::string& objectName,
+    RootStorageRef storage, uint64_t targetEpoch, std::string staging, std::vector<LogRecord> history,
+    std::vector<ManifestFacet> facets, uint64_t snapshotShardEpoch,
+    std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void()> check,
+    std::function<void(double)> observeFsync) {
+  auto work = runRebuildFileJob(objectName, [stack = settings.stackDirectory, objectName,
+      storage = std::move(storage), targetEpoch, staging = std::move(staging), history = std::move(history),
+      facets = std::move(facets), snapshotShardEpoch, drop = std::move(drop)]() mutable {
+    auto result = std::make_shared<ReplayState>(std::move(stack), std::move(storage), objectName, targetEpoch,
+        std::move(staging), std::move(facets), snapshotShardEpoch, std::move(drop), nullptr);
+    result->replayAll(history);
+    return result;
+  });
+  auto result = co_await kj::mv(work);
+  check();
+  for (const auto ms : result->fsyncTimes) observeFsync(ms);
+  result->requireComplete(*this);
+  co_return result->finishMetadata(*this);
 }
 
 kj::Promise<void> DurableLog::measureRecoveryLoop() {
@@ -6777,10 +6883,70 @@ kj::Promise<void> DurableLog::measureRecoveryLoop() {
   measuringRecovery = false;
 }
 
+kj::Promise<std::optional<uint32_t>> DurableLog::replaceRebuiltFiles(const std::string& objectName,
+    RootStorageRef storage, std::string staging, std::set<uint32_t>& stagingFacets,
+    const std::map<uint32_t, Facet>& rebuilt) {
+  std::vector<ManifestFacet> index;
+  for (const auto& [id, facet] : rebuilt) {
+    ManifestFacet entry;
+    entry.facetId = id;
+    entry.parentFacetId = facet.parentFacetId;
+    entry.name = facet.facetName;
+    index.push_back(std::move(entry));
+  }
+  auto result = runRebuildFileJob(objectName, [stack = settings.stackDirectory, storage = std::move(storage),
+      staging = std::move(staging), cleanup = stagingFacets, index = std::move(index),
+      observe = observeRebuildFileStep]() {
+    const auto removeStaging = kj::defer([&]() noexcept {
+      for (auto id : cleanup) {
+        try {
+          std::error_code ignored;
+          std::filesystem::remove(storage.databasePath(stack, id, "", staging), ignored);
+        } catch (...) {}
+      }
+    });
+    auto removeFile = [](const std::filesystem::path& path) {
+      std::error_code code;
+      const auto removed = std::filesystem::remove(path, code);
+      KJ_REQUIRE(!code, "cannot remove an old Durable Object file during replacement",
+          path.string().c_str(), code.message().c_str());
+      return removed;
+    };
+    std::set<uint32_t> sidecars;
+    for (uint32_t id = 0; id < 64; ++id) sidecars.insert(id);
+    for (const auto& facet : index) sidecars.insert(facet.facetId);
+    // Every staged database has been synchronized. Remove every sidecar
+    // before installing any new database, then remove obsolete databases.
+    for (auto id : sidecars) {
+      if (removeFile(storage.databasePath(stack, id, "-wal")) && observe)
+        observe(RebuildFileStep::WAL_REMOVED, id);
+      if (removeFile(storage.databasePath(stack, id, "-shm")) && observe)
+        observe(RebuildFileStep::SHM_REMOVED, id);
+    }
+    std::set<uint32_t> installed;
+    for (const auto& facet : index) {
+      const auto id = facet.facetId;
+      std::error_code code;
+      std::filesystem::rename(storage.databasePath(stack, id, "", staging),
+          storage.databasePath(stack, id), code);
+      KJ_REQUIRE(!code, "a completed recovery image could not replace the cache", id, code.message().c_str());
+      installed.insert(id);
+      if (observe) observe(RebuildFileStep::DATABASE_INSTALLED, id);
+    }
+    for (uint32_t id = 0; id < 64; ++id)
+      if (!installed.contains(id) && removeFile(storage.databasePath(stack, id)) && observe)
+        observe(RebuildFileStep::OBSOLETE_DATABASE_REMOVED, id);
+    return writeFacetIndex(storage.facetIndexPath(stack), index, observe);
+  });
+  // The worker owns cleanup once queued, including on cancellation and partial failure.
+  stagingFacets.clear();
+  return result;
+}
+
 // Workerd writes the facet tree index beside the object's databases outside the database transaction.
 // A rebuild recreates the index from the facet names and parent IDs carried in the recovered history.
-void DurableLog::writeFacetIndex(const RootStorageRef& ref, const std::vector<ManifestFacet>& facets) {
-  const auto path = ref.facetIndexPath(settings.stackDirectory);
+std::optional<uint32_t> DurableLog::writeFacetIndex(const std::filesystem::path& path,
+    const std::vector<ManifestFacet>& facets, const RebuildFileObserver& observe) {
   auto removeIndex = [&]() {
     std::error_code code;
     std::filesystem::remove(path, code);
@@ -6791,7 +6957,7 @@ void DurableLog::writeFacetIndex(const RootStorageRef& ref, const std::vector<Ma
     if (facet.facetId == 0 || facet.name.empty()) continue;
     entries.push_back(facet);
   }
-  if (entries.empty()) { removeIndex(); return; }
+  if (entries.empty()) { removeIndex(); return std::nullopt; }
   std::sort(entries.begin(), entries.end(), [](const ManifestFacet& a, const ManifestFacet& b) {
     return a.facetId < b.facetId;
   });
@@ -6801,9 +6967,8 @@ void DurableLog::writeFacetIndex(const RootStorageRef& ref, const std::vector<Ma
   for (const auto& facet : entries) {
     // The ids are the positions of the entries: a gap would give the next facet another id than it had.
     if (facet.facetId != expected) {
-      log("facet-index-gap", "\"storageId\":" + quote(ref.storageId) + ",\"facet\":" + std::to_string(facet.facetId));
       removeIndex();
-      return;
+      return facet.facetId;
     }
     ++expected;
     bytes.push_back(char(facet.parentFacetId & 0xff));
@@ -6815,6 +6980,7 @@ void DurableLog::writeFacetIndex(const RootStorageRef& ref, const std::vector<Ma
   const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
   KJ_REQUIRE(fd >= 0, "cannot open a Durable Object facet index", path.string().c_str());
   const auto close = kj::defer([fd]() { ::close(fd); });
+  if (observe) observe(RebuildFileStep::INDEX_OPENED, 0);
   size_t done = 0;
   while (done < bytes.size()) {
     auto written = ::write(fd, bytes.data() + done, bytes.size() - done);
@@ -6822,7 +6988,9 @@ void DurableLog::writeFacetIndex(const RootStorageRef& ref, const std::vector<Ma
     KJ_REQUIRE(written > 0, "cannot write a Durable Object facet index", path.string().c_str());
     done += size_t(written);
   }
+  if (observe) observe(RebuildFileStep::INDEX_WRITTEN, 0);
   KJ_REQUIRE(::fsync(fd) == 0, "cannot synchronize a Durable Object facet index", path.string().c_str());
+  return std::nullopt;
 }
 
 // ---- Alarms ----
@@ -7361,6 +7529,12 @@ void DurableLog::shardTaken(const std::string& namespaceId, uint32_t shard, uint
 // authorizes reuse after a machine reboot.
 bool DurableLog::writePosition(const Object& object) {
   if (object.state != ObjectState::LOCAL || object.storageId.empty()) return false;
+  if (!atomicLocalFile(object.positionPath(settings.stackDirectory), encodePosition(object), false)) return false;
+  ++positionWrites;
+  return true;
+}
+
+std::string DurableLog::encodePosition(const Object& object) const {
   std::ostringstream out;
   out << "{\"objectName\":" << quote(object.objectName) << ",\"namespaceId\":" << quote(object.namespaceId)
       << ",\"objectId\":" << quote(object.objectId) << ",\"tenant\":" << quote(object.tenant)
@@ -7388,11 +7562,7 @@ bool DurableLog::writePosition(const Object& object) {
     first = false;
   }
   out << "]}\n";
-  const auto path = object.positionPath(settings.stackDirectory);
-  const auto bytes = out.str();
-  if (!atomicLocalFile(path, bytes, false)) return false;
-  ++positionWrites;
-  return true;
+  return out.str();
 }
 
 bool DurableLog::channelHasOpenObject(const Channel& channel, const Object& object) const {
