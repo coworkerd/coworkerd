@@ -227,8 +227,15 @@ home whose trees are all idle. This can retire several trees from another tenant
 Each retired tree reloads from confirmed SQLite storage on its next call. A working set
 larger than the available resources can cause repeated retirement and reopening. A memory
 reset of a copy also discards every in-memory tree in that copy.
+
 A burst of first calls to many of a Worker's objects can queue while each home opens SQLite
-connections for its isolate copy one at a time.
+connections for its isolate copy one at a time. Under sustained load, some calls can still hold
+admission capacity while the node and home finish closing the call, even after the caller has
+read the response. Later calls can receive `503 OVERLOADED`, even when each caller waits for its
+previous response and the number of callers is below the process's call limit. Pace large sets of
+first calls. If a refusal is marked `dispatched: false` and `retryable: true`, back off before
+retrying the call.
+A client timeout on its own leaves the outcome uncertain.
 
 Retirement follows the existing facet and WebSocket hibernation rules. Queued calls, active
 events, tracked pending work, unconfirmed writes and unfinished handoffs keep their tree in place. When no
