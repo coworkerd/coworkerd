@@ -1,0 +1,53 @@
+name: KJ forwarding prototype
+on:
+  push:
+    branches: [codex/95-forwarding-prototype]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CC: clang-19
+      CXX: clang++-19
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+      GOMAXPROCS: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build the existing test-only KJ forwarder and fixture
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 libstdc++-14-dev cmake ninja-build libssl-dev
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target coworkerd-bench-http-forwarder
+          go build -o build/forwarding-load tests/cluster/main-thread-profile/forwarding-load.go
+      - name: Hold the client, upstream and runner constant across all cells
+        run: |
+          mkdir -p reports
+          {
+            printf 'Runner %s / %s %s\n' "$RUNNER_NAME" "$ImageOS" "$ImageVersion"
+            git rev-parse HEAD
+            git rev-parse HEAD^
+            uname -a
+            lscpu
+            go version
+            clang++-19 --version
+            nproc
+            taskset -pc "$$"
+            cat /proc/self/cgroup /sys/fs/cgroup/cpu.max
+            sha256sum build/coworkerd-bench-http-forwarder build/forwarding-load
+          } > reports/runner.txt
+          python3 -B tests/cluster/main-thread-profile/measure-forwarding.py reports/windows.jsonl \
+            --forwarder build/coworkerd-bench-http-forwarder --load build/forwarding-load \
+            | tee reports/summary.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: kj-forwarding-prototype-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 90
