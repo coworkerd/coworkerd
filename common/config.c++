@@ -1,5 +1,4 @@
 #include "config.h"
-#include "call-admission.h"
 #include "coworkerd.capnp.h"
 #include "json.h"
 #include "support.h"
@@ -60,35 +59,27 @@ void DurableLogConfig::validate() const {
       "durableObjects.recoverParallelism is between 1 and 16");
   KJ_REQUIRE(rebuildConcurrency > 0 && rebuildConcurrency <= 64,
       "durableObjects.rebuildConcurrency is between 1 and 64");
-  KJ_REQUIRE(alarmFireConcurrency > 0 && alarmFireConcurrency <= 512,
-      "durableObjects.alarmFireConcurrency is between 1 and 512");
   KJ_REQUIRE(uploadRetryMs > 0 && uploadRetryMaxMs >= uploadRetryMs,
       "durableObjects.uploadRetryMaxMs is at least uploadRetryMs");
 }
 
 void ServerConfig::validatePlacementLimits() const {
-  KJ_REQUIRE(rootLimit > 0 && nestedLimit > rootLimit, "placement.nestedLimit must exceed placement.rootLimit",
-      rootLimit, nestedLimit);
+  KJ_REQUIRE(rootLimit > 0, "placement.rootLimit must be positive");
+  KJ_REQUIRE(nestedLimit > rootLimit, "placement.nestedLimit must exceed placement.rootLimit", rootLimit, nestedLimit);
   KJ_REQUIRE(tenantRootLimit <= rootLimit && tenantNestedLimit <= nestedLimit,
       "per-tenant placement limits must not exceed their effective node-wide limits",
       tenantRootLimit, rootLimit, tenantNestedLimit, nestedLimit);
 }
 
-void ServerConfig::resolveCallAdmission(uint32_t ordinaryDefault) {
-  auto& pool = processPool;
-  pool.demandDrivenCalls = ordinaryDefault != 0;
-  if (pool.demandDrivenCalls) {
-    pool.inFlightLimit = pool.ordinaryInFlightLimit.value_or(pool.sharedInFlightLimit.value_or(ordinaryDefault));
-    // A single-slot explicit pool can still make a nested call on another role or node.
-    const auto automaticNested = std::max(2u, pool.inFlightLimit * std::max(1u, pool.count));
-    if (!nestedLimitGiven) nestedLimit = automaticNested;
-    if (!rootLimitGiven) {
-      const auto available = std::min(automaticNested, nestedLimit);
-      rootLimit = available - nestedCallReserve(available);
-    }
+void ServerConfig::resolvePlacementLimits() {
+  const auto ordinarySlots = processPool.processInFlightLimit(false) * processPool.count;
+  // A durable-only node has no ordinary capacity from which to derive placement defaults.
+  if (ordinarySlots > 0) {
+    KJ_REQUIRE(ordinarySlots > 1 || (rootLimitGiven && nestedLimitGiven),
+        "one ordinary call slot needs explicit placement.rootLimit and placement.nestedLimit");
+    if (!nestedLimitGiven) nestedLimit = ordinarySlots;
+    if (!rootLimitGiven) rootLimit = std::min(ordinarySlots, nestedLimit) * 3 / 4;
   }
-  KJ_REQUIRE(pool.demandDrivenCalls || !pool.ordinaryInFlightLimit.has_value(),
-      "processPool.ordinaryInFlightLimit requires the demand-driven kernel");
   validatePlacementLimits();
 }
 
@@ -97,12 +88,10 @@ void ProcessPoolConfig::validate() const {
       "invalid process pool capacity");
   KJ_REQUIRE(ordinaryServer == "threaded",
       "processPool.ordinaryServer must be threaded; the ordinary upstream backend has been removed");
-  KJ_REQUIRE(sharedInFlightLimit.value_or(1) > 0 && sharedInFlightLimit.value_or(1) <= 16384,
-      "explicit threaded process inFlightLimit must be between 1 and 16384");
+  KJ_REQUIRE(ordinaryServer != "threaded" || inFlightLimit <= 16384,
+      "threaded process inFlightLimit must not exceed 16384");
   KJ_REQUIRE(ordinaryInFlightLimit.value_or(1) > 0 && ordinaryInFlightLimit.value_or(1) <= MAX_ORDINARY_CALL_CEILING,
       "processPool.ordinaryInFlightLimit must be between 1 and 1048576");
-  KJ_REQUIRE(inFlightLimit <= (demandDrivenCalls ? MAX_ORDINARY_CALL_CEILING : 16384u),
-      "effective threaded process inFlightLimit exceeds the kernel call ceiling");
   KJ_REQUIRE(tenantInFlightLimit <= 16384,
       "processPool.tenantInFlightLimit must be between 0 and 16384");
   KJ_REQUIRE(tenantAdmissionWaitMs <= 60000, "processPool.tenantAdmissionWaitMs is at most 60000");
@@ -110,24 +99,14 @@ void ProcessPoolConfig::validate() const {
       "processPool.threadedResidentLimit must be between 1 and 1840");
   KJ_REQUIRE(quarantineProcesses <= 256, "invalid quarantine process capacity");
   KJ_REQUIRE(durableProcesses <= 64, "durableObjects.processes is at most 64");
-  KJ_REQUIRE(sqlCpuLimitMs > 0 && sqlCpuLimitMs <= 60000,
-      "processPool.sqlCpuLimitMs is between 1 and 60000");
-  KJ_REQUIRE(sqlWallLimitMs > 0 && sqlWallLimitMs <= 60000,
-      "processPool.sqlWallLimitMs is between 1 and 60000");
   // One spare port beyond the slots: a rotation's next generation listens there while the
   // previous one drains on its own port.
   KJ_REQUIRE(basePort > 0 && uint64_t(basePort) + count + quarantineProcesses + 1 <= 65536, "invalid process port range");
-  KJ_REQUIRE(probeIntervalMs > 0 && probeOverdueMs > probeIntervalMs && stuckTimeoutMs > probeOverdueMs,
-      "probe interval < overdue threshold < stuck timeout is required");
-  KJ_REQUIRE(pausedAdmissionWaitMs < stuckTimeoutMs,
-      "processPool.pausedAdmissionWaitMs must be less than stuckTimeoutMs (0 disables waiting)");
+  KJ_REQUIRE(probeIntervalMs > 0 && stuckTimeoutMs > probeIntervalMs,
+      "probe interval must be below the probe timeout");
   KJ_REQUIRE(restartBackoffMs > 0 && restartMaxMs >= restartBackoffMs, "invalid restart backoff");
-  KJ_REQUIRE(idleDestroyIntervalMs > 0, "idleDestroyIntervalMs must be positive");
   KJ_REQUIRE(idleEvictMs == 0 || idleEvictMs > heatIdleMs, "idleEvictMs must exceed placement.idleMs");
   KJ_REQUIRE(rotationDrainTimeoutMs > 0 && rotationTermGraceMs > 0 && rotationRetryMs > 0, "rotation periods must be positive");
-  KJ_REQUIRE(gcRuntimeHeapMiB == 0 || (gcRuntimeHeapMiB >= 16 && gcRuntimeHeapMiB <= 65536),
-      "gc.runtimeHeapMiB must be 0 (V8's own) or 16 to 65536");
-  KJ_REQUIRE(gcInitialOldSpaceMiB <= 65536 && gcIdleCollectMinGrowthMiB <= 65536, "gc sizes are at most 65536 MiB");
   KJ_REQUIRE(sandboxMode == "off" || sandboxMode == "launcher" || sandboxMode == "auto",
       "sandbox.mode must be off, launcher or auto", sandboxMode.c_str());
   KJ_REQUIRE(protectionKeys == "auto" || protectionKeys == "off" || protectionKeys == "required",
@@ -259,14 +238,11 @@ ServerConfig ServerConfig::load(const fs::path& path) {
       "invalid loadBandForTest");
   auto pool = root.getProcessPool();
   result.processPool = {pool.getCount(), pool.getInFlightLimit(), pool.getBasePort(),
-    pool.getProbeIntervalMs(), pool.getProbeOverdueMs(), pool.getStuckTimeoutMs(),
+    pool.getProbeIntervalMs(), pool.getStuckTimeoutMs(),
     pool.getRestartBackoffMs(), pool.getRestartMaxMs(), pool.getWatchdog()};
-  if (given({"processPool", "inFlightLimit"})) result.processPool.sharedInFlightLimit = pool.getInFlightLimit();
+  result.processPool.inFlightLimitGiven = given({"processPool", "inFlightLimit"}).has_value();
   if (given({"processPool", "ordinaryInFlightLimit"}))
     result.processPool.ordinaryInFlightLimit = pool.getOrdinaryInFlightLimit();
-  result.processPool.pausedAdmissionWaitMs = pool.getPausedAdmissionWaitMs();
-  result.processPool.sqlCpuLimitMs = pool.getSqlCpuLimitMs();
-  result.processPool.sqlWallLimitMs = pool.getSqlWallLimitMs();
   result.processPool.ordinaryServer = pool.getOrdinaryServer().cStr();
   result.processPool.threadedExecutable = pool.getThreadedExecutable().cStr();
   if (given({"processPool", "tenantInFlightLimit"})) result.processPool.tenantInFlightLimit = pool.getTenantInFlightLimit();
@@ -275,7 +251,6 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.processPool.threadedResidentLimit = pool.getThreadedResidentLimit();
   result.processPool.threadedThreadIdleMs = pool.getThreadedThreadIdleMs();
   result.processPool.cpuLimitMs = root.getCpuLimitMs();
-  if (given({"cpuLimitMs"})) result.processPool.durableCpuLimitMs = root.getCpuLimitMs();
   result.processPool.memoryLimitMiB = root.getMemoryLimitMiB();
   // A limit of 0 leaves the isolates of this node without one, and with it the culprit a stuck or exhausted process
   // names, the suspect it makes and the quarantine processes it would run in: a configuration file alone cannot turn a
@@ -313,15 +288,12 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.durableLog.uploadRetryMaxMs = durable.getUploadRetryMaxMs();
   result.durableLog.recoverParallelism = durable.getRecoverParallelism();
   result.durableLog.rebuildConcurrency = durable.getRebuildConcurrency();
-  result.durableLog.alarmFireConcurrency = durable.getAlarmFireConcurrency();
   result.durableLog.residentObjects = durable.getResidentObjects();
   result.processPool.threadedDurableTestStorage = durable.getThreadedTestStorage();
-  result.processPool.threadedDurableStorage = durable.getThreadedStorage();
   result.durableLog.usagePublishMs = durable.getUsagePublishMs();
   result.durableLog.alarmDiscoveryIntervalMs = durable.getAlarmDiscoveryIntervalMs();
   result.durableLog.alarmTakeoverConcurrency = durable.getAlarmTakeoverConcurrency();
   result.processPool.idleEvictMs = root.getIdleEvictMs();
-  result.processPool.idleDestroyIntervalMs = root.getIdleDestroyIntervalMs();
   result.processPool.heatIdleMs = result.idleMs;
   result.suspectBaseMs = root.getSuspectBaseMs();
   result.suspectMaxMs = root.getSuspectMaxMs();
@@ -343,14 +315,6 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.processPool.rotationResidentBytes = rotation.getResidentBytes();
   result.processPool.rotationResidentBytesDefault = !given({"rotation", "residentBytes"}).has_value();
   result.processPool.rotationRetryMs = rotation.getRetryMs();
-  auto gc = root.getGc();
-  result.processPool.gcBudgetMs = gc.getBudgetMs();
-  result.processPool.gcRefillMsPerSecond = gc.getRefillMsPerSecond();
-  result.processPool.gcLongPauseMs = gc.getLongPauseMs();
-  result.processPool.gcIdleCollectAfterMs = gc.getIdleCollectAfterMs();
-  result.processPool.gcIdleCollectMinGrowthMiB = gc.getIdleCollectMinGrowthMiB();
-  result.processPool.gcInitialOldSpaceMiB = gc.getInitialOldSpaceMiB();
-  result.processPool.gcRuntimeHeapMiB = gc.getRuntimeHeapMiB();
   auto sandbox = root.getSandbox();
   result.processPool.sandboxMode = sandbox.getMode().cStr();
   result.processPool.launcherPath = sandbox.getLauncherPath().cStr();
@@ -411,12 +375,9 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   // The paths and addresses of `serve`, and the shortcuts. A shortcut and the nested field it
   // fills may both appear only with the same value.
   result.stackDirectory = root.getStackDirectory().cStr();
-  result.workerdPath = root.getWorkerdPath().cStr();
-  result.runtimePath = root.getRuntimePath().cStr();
   result.listenAddress = root.getListenAddress().cStr();
   if (result.processPool.threadedDurableTestStorage) {
-    KJ_REQUIRE(!result.processPool.threadedDurableStorage &&
-        !given({"storage"}) && !given({"desiredState", "objectStore"}) &&
+    KJ_REQUIRE(!given({"storage"}) && !given({"desiredState", "objectStore"}) &&
         result.membership.backend == "file" && result.desiredState.backend == "file" &&
         result.peers.empty() && !result.servePathsGiven(),
         "durableObjects.threadedTestStorage requires the positional single-node fixture and disposable local storage");
@@ -482,13 +443,6 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   {
     const auto& m = result.membership;
     KJ_REQUIRE(m.backend == "file" || m.backend == "objectStore", "membership.backend must be file or objectStore", m.backend.c_str());
-    if (result.processPool.threadedDurableStorage) {
-#ifdef __linux__
-      KJ_REQUIRE(m.backend == "objectStore", "durableObjects.threadedStorage requires object-store membership");
-#else
-      KJ_FAIL_REQUIRE("durableObjects.threadedStorage requires Linux");
-#endif
-    }
     if (m.backend == "objectStore") {
       KJ_REQUIRE(result.desiredState.objectStore.backend == "s3" && !result.desiredState.objectStore.endpoint.empty(),
           "membership.backend objectStore keeps the members in the object store: it needs the storage block (or "

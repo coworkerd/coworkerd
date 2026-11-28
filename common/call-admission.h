@@ -17,6 +17,7 @@ inline constexpr uint64_t nestedCallReserve(uint64_t available) {
 
 inline constexpr uint32_t MAX_ORDINARY_CALL_CEILING = 1048576;
 inline constexpr uint64_t CALL_THREAD_STACK_BYTES = 256ull << 10;
+inline constexpr uint64_t CALL_NODE_DESCRIPTORS = 4;
 
 enum class CallResource {
   NodeMemory, NodeTasks, NodeDescriptors, ProcessMemory, ProcessTasks, ProcessDescriptors, ProcessCeiling,
@@ -96,6 +97,14 @@ inline std::optional<CallResourceLevel> callResourceRefusal(
   const auto current = std::max(accounted, observed);
   if (current <= limit && budget.perCall <= limit - current) return std::nullopt;
   return CallResourceLevel{budget.resource, current, limit, budget.capacity};
+}
+
+// The memory band permits a root to execute where it arrived, even under pressure.
+// The native process still charges the call and can reclaim idle Workers.
+inline std::optional<CallResourceLevel> nodeCallMemoryRefusal(
+    const CallResourceBudget& budget, bool root, bool forwardedRoot) {
+  if (root && !forwardedRoot) return std::nullopt;
+  return callResourceRefusal(budget, 0, root, false);
 }
 
 }  // namespace coworkerd

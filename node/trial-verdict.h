@@ -1,5 +1,7 @@
 #pragma once
 
+#include "call-admission.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -15,6 +17,14 @@ struct TrialVerdict {
   std::string limit;     // "cpu" or "memory" for LIMIT_EXCEEDED
   std::string message;
 };
+inline std::optional<TrialVerdict> trialAdmissionRefusal(
+    const std::optional<CallResourceLevel>& resource, bool capacityRefused) {
+  if (resource) return TrialVerdict{"UNAVAILABLE", "",
+      "the trial could not start: " + std::string(callResourceName(resource->resource)) + " admission budget reached"};
+  if (capacityRefused) return TrialVerdict{"UNAVAILABLE", "", "the trial could not start: the process call queue is full"};
+  return std::nullopt;
+}
+
 inline TrialVerdict classifyTrialFailure(const std::string& stage, const std::string& name, const std::string& raw,
     bool cpuExceeded, bool memoryExceeded, uint32_t cpuLimitMs, uint32_t memoryLimitMiB) {
   if (stage == "bridge") return {"LOAD_FAILED", "",

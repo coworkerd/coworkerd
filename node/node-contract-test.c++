@@ -4,7 +4,7 @@
 #include "invocation-contract.h"
 #include "peer-liveness.h"
 #include "request-lease.h"
-#include "ingress-descriptors.h"
+#include "eager-call-admission.h"
 #include "call-admission.h"
 #include "event-loop.h"
 #include "memory-events.h"
@@ -69,6 +69,23 @@ void callResourceAdmission() {
   KJ_REQUIRE(!callResourceRefusal(memory, 27, true, false));
   const auto bytes = callResourceRefusal(memory, 28, true, false);
   KJ_REQUIRE(bytes.has_value() && bytes->limit == (22ull << 20) && bytes->current == (22ull << 20));
+  auto underPressure = memory;
+  underPressure.observed = 28 * (1ull << 20);
+  KJ_REQUIRE(!nodeCallMemoryRefusal(underPressure, true, false), "a local root can reach the native process");
+  KJ_REQUIRE(nodeCallMemoryRefusal(underPressure, true, true).has_value(), "a forwarded root keeps the guard");
+  KJ_REQUIRE(nodeCallMemoryRefusal(underPressure, false, false).has_value(), "nested calls keep the full guard");
+
+  constexpr auto fixed = poolDescriptors(4, 1, 0, 512);
+  constexpr auto baseline = fixed + OTHER_INGRESS_DESCRIPTORS + DESCRIPTORS_PER_WEBSOCKET;
+  KJ_REQUIRE(planIngressDescriptors(0, baseline, fixed, 1).webSockets == 1);
+  KJ_REQUIRE(planIngressDescriptors(0, baseline + CALL_NODE_DESCRIPTORS - 1, fixed, 1,
+      CALL_NODE_DESCRIPTORS).webSockets == 0, "startup must reject a limit below one call charge");
+  constexpr auto minimum = baseline + CALL_NODE_DESCRIPTORS;
+  const auto exact = planIngressDescriptors(0, minimum, fixed, 0, CALL_NODE_DESCRIPTORS);
+  KJ_REQUIRE(exact.webSockets == 1 && exact.softLimit == minimum);
+  constexpr CallResourceBudget minimumBudget{Resource::NodeDescriptors, baseline, minimum, CALL_NODE_DESCRIPTORS};
+  KJ_REQUIRE(!callResourceRefusal(minimumBudget, 0, true, false));
+  KJ_REQUIRE(callResourceRefusal(minimumBudget, 1, false, false).has_value());
   KJ_REQUIRE(callResourceRefusal({Resource::NodeTasks, 2, 1, 1}, 0, false, false).has_value());
   KJ_REQUIRE(!callResourceRefusal({Resource::NodeTasks, 2, 0, 1}, 100, true, false));
   KJ_REQUIRE(!callResourceRefusal({Resource::NodeTasks, 2, 3, 1}, 0, true, false));
@@ -89,6 +106,29 @@ void callResourceAdmission() {
   wire = {'T'};
   parsed = parseOrdinaryResourceRefusal(wire);
   KJ_REQUIRE(parsed.has_value() && parsed->resource == Resource::ProcessTasks && parsed->limit == 0);
+}
+
+void eagerCallAdmission() {
+  constexpr uint64_t MiB = 1ull << 20;
+  const auto plan = [](uint64_t memory, uint64_t tasks = UINT64_MAX, uint64_t descriptors = UINT64_MAX) {
+    return planEagerCalls(memory, tasks, descriptors, 4, 1, 512, 0);
+  };
+  const auto small = plan(327 * MiB);
+  const auto standard = plan(2621 * MiB);
+  const auto large = plan(10485 * MiB);
+  KJ_REQUIRE(small.slots == 512 && standard.slots == 2621 && large.slots == 10485);
+  KJ_REQUIRE(plan(22000 * MiB).slots == 16384);
+  const auto taskLimited = plan(3276 * MiB, 10000);
+  KJ_REQUIRE(taskLimited.slots == 2500 && taskLimited.taskLimited && !taskLimited.descriptorLimited);
+  const auto descriptorLimited = plan(3276 * MiB, UINT64_MAX, 49152);
+  KJ_REQUIRE(descriptorLimited.slots == 2616 && descriptorLimited.descriptorLimited && !descriptorLimited.taskLimited,
+      descriptorLimited.slots);
+  const auto tied = plan(3276 * MiB, 4 * 2616, 49152);
+  KJ_REQUIRE(tied.taskLimited && tied.descriptorLimited);
+  const auto legacyWebSockets = planIngressDescriptors(0, 49152, poolDescriptors(4, 1, 512, 512), 0);
+  const auto effectiveWebSockets = planIngressDescriptors(0, 49152, poolDescriptors(4, 1, descriptorLimited.slots, 512), 0);
+  KJ_REQUIRE(legacyWebSockets.webSockets == effectiveWebSockets.webSockets);
+  KJ_REQUIRE(plan(3276 * MiB, 3).slots == 0 && plan(3276 * MiB, UINT64_MAX, 256).slots == 0);
 }
 
 void peerHalfClose() {
@@ -316,12 +356,15 @@ void nativeConfig() {
     KJ_REQUIRE(config->ingressKeepalive.idleSeconds == 30 && config->ingressKeepalive.intervalSeconds == 10 &&
         config->ingressKeepalive.probes == 3);
     KJ_REQUIRE(config->processPool.tenantAdmissionWaitMs == 1000);
-    KJ_REQUIRE(config->processPool.cpuLimitMs == 30000 && config->processPool.durableCpuLimitMs == 200);
+    KJ_REQUIRE(config->processPool.cpuLimitMs == 30000 && config->processPool.processCpuLimitMs(true) == 30000);
   }
   write(directory / "limits.json", "{\"cpuLimitMs\":200,\"memoryLimitMiB\":64}");
   const auto overridden = ServerConfig::load(directory / "limits.json");
-  KJ_REQUIRE(overridden.processPool.cpuLimitMs == 200 && overridden.processPool.durableCpuLimitMs == 200 &&
+  KJ_REQUIRE(overridden.processPool.cpuLimitMs == 200 && overridden.processPool.processCpuLimitMs(true) == 200 &&
       overridden.processPool.memoryLimitMiB == 64);
+  write(directory / "limits.json", R"({"cpuLimitMs":45000})");
+  const auto capped = ServerConfig::load(directory / "limits.json").processPool;
+  KJ_REQUIRE(capped.processCpuLimitMs(false) == 45000 && capped.processCpuLimitMs(true) == 30000);
   write(directory / "keepalive.json", R"({"ingress":{"tcpKeepalive":{"idleSeconds":2,"intervalSeconds":1,"probes":2}}})");
   const auto keepalive = ServerConfig::load(directory / "keepalive.json").ingressKeepalive;
   KJ_REQUIRE(keepalive.idleSeconds == 2 && keepalive.intervalSeconds == 1 && keepalive.probes == 2);
@@ -530,9 +573,8 @@ void tenantLineTruncation() {
 void durableNotSent() {
   KJ_REQUIRE(std::string_view(durableNotSentCode(true)) == "SECRET_UNAVAILABLE");
   KJ_REQUIRE(std::string_view(durableNotSentCode(false)) == "DO_UNAVAILABLE");
-  KJ_REQUIRE(acceptsForwardedAlarm(true, 0));
-  KJ_REQUIRE(acceptsForwardedAlarm(false, 1));
-  KJ_REQUIRE(!acceptsForwardedAlarm(true, 1));
+  KJ_REQUIRE(acceptsForwardedAlarm(0));
+  KJ_REQUIRE(!acceptsForwardedAlarm(1));
 }
 
 // The process pool refreshes once per turn: the first call of a turn does the work, the later ones of that turn
@@ -589,6 +631,13 @@ void shutdownSignals() {
 }
 
 void trialVerdicts() {
+  const auto admission = trialAdmissionRefusal(
+      CallResourceLevel{CallResource::ProcessMemory, 1023, 1024, 0}, false);
+  KJ_REQUIRE(admission.has_value() && admission->category == "UNAVAILABLE" && admission->limit.empty() &&
+      admission->message.find("process-memory") != std::string::npos);
+  const auto full = trialAdmissionRefusal(std::nullopt, true);
+  KJ_REQUIRE(full.has_value() && full->category == "UNAVAILABLE");
+  KJ_REQUIRE(!trialAdmissionRefusal(std::nullopt, false), "an unproved failure keeps the existing classification");
   auto bridge = classifyTrialFailure("bridge", "Error", "Missing trusted ordinary worker plan", false, false, 30000, 128);
   KJ_REQUIRE(bridge.category == "LOAD_FAILED" && bridge.limit.empty() &&
       bridge.message == "the trial could not reach the runtime: remote exception: remote.jsg.Error: Missing trusted ordinary worker plan");
@@ -1111,6 +1160,7 @@ int main(int argc, char* argv[]) {
   const std::string_view name(argv[1]);
   if (name == "native-config") nativeConfig();
   else if (name == "call-resource-admission") callResourceAdmission();
+  else if (name == "eager-call-admission") eagerCallAdmission();
   else if (name == "ingress-descriptor-plan") ingressDescriptorPlan();
   else if (name == "peer-half-close") { peerHalfClose(); httpReadBeforeFin(); }
   else if (name == "peer-session-liveness") peerSessionLiveness();

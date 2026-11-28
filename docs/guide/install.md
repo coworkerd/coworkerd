@@ -26,9 +26,8 @@ The package:
 
 | Entry | Contents |
 | --- | --- |
-| `bin/` | `coworkerd` (the node daemon; `coworkerd check` is its self-check, `coworkerd check storage` the object store's), `coworkerd-apiserver` (the control plane, and the operations tool `coworkerd-apiserver tool`), `coworkerd-launcher` (starts workerd in a least-privilege environment, see "Sandbox" in section 4), `workerd`, `coworkerd-threaded` (the server for ordinary Worker processes), `cowctl` (the command line; it runs `lib/cowctl` with the machine's Node.js), and `coworkerd-syscalls-startup.txt`, `coworkerd-syscalls-steady.txt` and `coworkerd-syscalls.json` (the system call allowlist of this workerd and the record of how it was generated, see "System call allowlist" in section 4) |
+| `bin/` | `coworkerd` (the node daemon; `coworkerd check` is its self-check, `coworkerd check storage` the object store's), `coworkerd-apiserver` (the control plane, and the operations tool `coworkerd-apiserver tool`), `coworkerd-launcher` (starts the kernel in a least-privilege environment, see "Sandbox" in section 4), `coworkerd-threaded` (the server for ordinary, quarantine and durable processes), `cowctl` (the command line; it runs `lib/cowctl` with the machine's Node.js), and `coworkerd-syscalls-startup.txt`, `coworkerd-syscalls-steady.txt` and `coworkerd-syscalls.json` (the system call allowlist of this workerd and the record of how it was generated, see "System call allowlist" in section 4) |
 | `lib/` | `lib/cowctl/`: `cowctl` and the wrangler adapter with their dependencies |
-| `runtime/` | `runtime.js`, the runtime bridge every workerd process loads |
 | `docker/` | The compose file `docker-compose.yml`, `docker-compose.sandbox.yml` (section 3), `entrypoint.sh` for the Coworkerd services, `storage-entrypoint.sh` for storage, the `Dockerfile`, `.env.example`, and `examples/hello/`: the example project the compose `tool` service mounts by default |
 | `examples/` | `hello-world`, `durable-counter` (the quickstart's Durable Object counter with one D1 query, section 9 of the quickstart) and two official Cloudflare templates |
 | `docs/` | This document, the quickstart, the compatibility scope, the error codes, the databases guide and the Durable Objects guide |
@@ -235,7 +234,7 @@ For running the nodes and the control plane directly on Linux hosts, with your o
   (it creates the bucket, writes a probe object and reads it back with the node's identity, expects unsigned requests to be refused, and checks the contract: create-if-absent, a listing's `Date` and `LastModified`, this machine's clock within 2 s of the store's;
   it prints one line for each request of the signature probe -- the bucket, the probe object's write, its two signed reads and the three unsigned requests -- and then `{"contract":{...}}`, exits 0 when the contract holds, and reports without requiring them `conditionalPutAtomic`, the node identity's `policy` and whether the bucket holds the cluster's marker).
 - The cluster's **secrets key**, one file for the control plane and every node: `printf '{"key":"%s"}\n' "$(openssl rand -hex 32)" > secrets-key.json`, then copy it to each of them as `/etc/coworkerd/secrets-key.json`, owned by coworkerd, mode 0600.
-- An ordinary user, for example `useradd --system --home-dir /var/lib/coworkerd coworkerd`; the programs go into `/opt/coworkerd` (the unpacked `bin/` and `runtime/`).
+- An ordinary user, for example `useradd --system --home-dir /var/lib/coworkerd coworkerd`; the programs go into `/opt/coworkerd` (the unpacked `bin/`).
 - **The sandbox's prerequisites** (see "Sandbox" below): Linux allows unprivileged user namespaces; `kernel.yama.ptrace_scope` is 1 (Ubuntu's default) or stricter.
 - Clocks within 2 seconds of the store's (NTP): a node refuses to start beyond that.
 
@@ -285,9 +284,13 @@ Three modes (`sandbox.syscalls.mode`, default `observe`):
 | --- | --- | --- |
 | `off` | No filter is installed | Temporarily, while investigating a sandbox problem |
 | `observe` | A call outside the allowlist **is first reported to the server, then executed as usual**; the process behaves the same (the kernel's "notify the supervisor, then allow", from 5.5; the supervisor is the local node process) | The default. Run a new allowlist this way first |
-| `enforce` | A call outside the allowlist **kills the whole process**; the server classifies such an exit as `syscall-denied` and counts it into that slot's restart backoff, and the tenant requests in flight at the time get 503 | After the observations are confirmed to be zero |
+| `enforce` | A call outside the allowlist **kills the whole process**; the server classifies such an exit as `syscall-denied` and counts it into that slot's restart backoff, and the tenant requests in flight at the time get 503 | With a locally generated table after the checks below |
 
-**Before switching from `observe` to `enforce`**, do two things:
+**For 0.6.0, do not use `enforce` with either published table.** With both tables set to `enforce`, a child process
+can be killed before it is ready. Keep the defaults of `observe` for the startup table (`sandbox.syscalls.mode`)
+and `off` for the steady-state table (`sandbox.syscalls.steady.mode`). See [#163](https://github.com/coworkerd/coworkerd/issues/163).
+
+**Before switching a locally generated startup table from `observe` to `enforce`**, run both checks below.
 
 1. run a complete regression (not just a core subset), with zero observations;
 2. soak with real traffic for a while (for example 2 hours of mixed load), still with zero observations.
@@ -331,7 +334,11 @@ Two details: the **launcher reads** the allowlist **at every start**, so step 1 
 
 The launcher installs the startup table, which has to contain the calls used only during startup (the filter stays in force after `execve`). The narrower steady-state table is installed by workerd itself at its first request, with its own mode:
 `sandbox.syscalls.steady.mode` (`off`/`observe`/`enforce`, default `off`; environment variable `COWORKERD_SANDBOX_SYSCALLS_STEADY`); workerd writes a line `[coworkerd-seccomp]` into `logs/workerd.log` saying what it installed; the state endpoint's
-`processes.sandbox.syscalls.steady` reports the mode and the table's hash, each process's `sandbox.syscalls.steadyMode` its mode and `sandbox.observed.layers.steadySyscalls` whether the second filter is on. Switch it in the same order as the startup table: `observe` first, `enforce` after zero records. Steady `observe` also requires the startup table to be in `enforce`: each process has only one seccomp notification listener, which startup `observe` holds, so the node rejects steady `observe` under startup `observe` with an `EBUSY` reason (`auto` warns and leaves steady off; `launcher` refuses to start); steady `enforce` is unaffected.
+`processes.sandbox.syscalls.steady` reports the mode and the table's hash, each process's `sandbox.syscalls.steadyMode` its mode and `sandbox.observed.layers.steadySyscalls` whether the second filter is on.
+
+Leave the published steady-state table `off` in 0.6.0. For locally generated tables, run the steady-state table in
+`observe` first and switch it to `enforce` only after the checks above produce zero steady-state reports in `logs/workerd.log`.
+Steady `observe` also requires the startup table to be in `enforce`: each process has only one seccomp notification listener, which startup `observe` holds, so the node rejects steady `observe` under startup `observe` with an `EBUSY` reason (`auto` warns and leaves steady off; `launcher` refuses to start); steady `enforce` is unaffected.
 It is part of a workerd upgrade too: workerd reads only the table's call numbers, without a digest check, and the node checks it against the binary only at its own start, so replace it in the same order as the startup table.
 
 **The V8 sandbox and memory protection keys**: the V8 sandbox per isolate is an optional build configuration of the workerd kernel (`--config=coworkerd-sandbox` in the fork's `.bazelrc`, kernel patch 0043), off by default: the release's `workerd` and `coworkerd-threaded` are built without it, the node reports `mode` `off` (below) and keeps `processPool.threadedResidentLimit` as configured, and what follows about sandboxes, guard regions, per-process limits and buffers applies only to a kernel built with it. In such a build every Worker's isolate in an ordinary process has its own V8 sandbox of 8 GiB (4 GiB for its objects, 4 GiB for its buffers): a bug in V8 that lets a Worker corrupt memory reaches no further than its own sandbox -- not the process's own memory, not another Worker's. Around each sandbox there must be either memory protection keys (the hardware fence Cloudflare uses) or V8's guard regions, 64 GiB of unmapped address space in front and behind. The configuration has the guard-region mode only. Guard regions make one isolate reserve 136 GiB of address space (virtual, not memory: monitoring shows a large virtual size, which is not a leak), so a process with 48-bit addresses (128 TiB for user space) holds about 720 Workers; the node computes the per-process limit at startup from the address space and `vm.max_map_count`, keeps 10% below it, and lowers each ordinary process's resident limit (`processPool.threadedResidentLimit`) to it. The number of ordinary processes stays `processPool.count`, so the node holds `processPool.count` x the lowered limit resident Workers in them (one process, the default, holds about 650 on our test machine instead of 1,840); for more, raise `processPool.count` -- every process gets its share of the memory budget (`processPool.threadedMemoryBytes`, section 5). A Worker beyond the limit is refused (`OVERLOADED`), never the end of the process. Inside its sandbox one Worker's ArrayBuffers together take at most 2 GiB (a pool reserved and committed when the isolate is created: on a host with strict overcommit, `vm.overcommit_memory=2`, or a data limit for the node, `ulimit -d` or systemd's `LimitDATA=`, every resident Worker counts 2 GiB of commit, so leave those off), one Wasm memory at most 1 GiB; one buffer larger than the pool (or a resizable buffer whose maximum is) is a `RangeError` the Worker can catch, and any other buffer counts against the Worker's memory limit as without the sandbox (above it the request ends with `MEMORY_LIMIT_EXCEEDED`).
@@ -462,29 +469,25 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `storage.timeoutMs` | `30000` | How long a prefetch waits for one object |
 | `secrets.keyFile` | required | The cluster's secrets key `{"key":"<64 lowercase hexadecimal characters>"}` (that field only), readable by its owner only; the same file on the control plane and every node. The environment variable `COWORKERD_SECRETS_KEY_FILE` overrides it |
 | `storage.cacheDirectory` / `storage.cacheMaxBytes` | `<stack directory>/cache` / 64 MiB | The local caches of code (bundles, `packages/`, `modules/`), each of the three bounded by `cacheMaxBytes` |
-| `stackDirectory` | `/var/lib/coworkerd` | The stack directory: `logs/`, `run/` (the Unix sockets shared with workerd, mode 0700; a stack directory whose path is too long for those sockets stops the start), `cache/`, `processes/`, and on Linux with the sandbox not `off` `sandbox/` (0700) |
-| `workerdPath` | `workerd` in the directory of `coworkerd` | The workerd executable |
-| `runtimePath` | `../runtime/runtime.js` (relative to the directory of `coworkerd`) | The durable processes' runtime script. Ordinary and quarantine processes do not load it |
+| `stackDirectory` | `/var/lib/coworkerd` | The stack directory: `logs/`, `run/` (the Unix sockets shared with workerd, mode 0700; a stack directory whose path is too long for those sockets stops the start), `cache/`, and on Linux with the sandbox not `off` `sandbox/` (0700) |
 | `listenAddress` | `0.0.0.0:8930` | The ingress (also the management endpoints) |
 | `peerListenAddress` | `0.0.0.0:8934` | The peer listener (calls from other nodes, trial loads during deployment) |
 | `advertisedAddress` | `<hostname>:<peer port>` | The address other nodes use to reach this node; they must be able to connect to it |
 | `management.token` | required | The management token (see section 8); the environment variable `COWORKERD_MANAGEMENT_TOKEN` takes precedence. A node without one refuses to start |
 | `management.allowWithoutToken` | `false` | `true` lets a development node start without a token: its management endpoints are then open to whoever reaches its ingress or peer port, and it warns at startup |
 | `processPool.count` | `1` | The number of ordinary workerd processes |
-| `processPool.inFlightLimit` | omitted | An explicit ceiling from 1 to 16,384 calls per ordinary, quarantine and durable process. When omitted, durable processes keep 512 and ordinary and quarantine processes derive their ceiling from the native process memory share |
-| `processPool.ordinaryInFlightLimit` | omitted | Optional ceiling from 1 to 1,048,576 calls per ordinary or quarantine process. Overrides the shared setting for those processes. Requires the demand-driven kernel |
-| `processPool.ordinaryServer` | `threaded` | C++ backend for ordinary and quarantine processes: HTTP, JS RPC, outbound calls, logs, bindings, object stubs, CPU and memory limits, eviction and generation draining. `upstream` is refused for this setting. Durable processes use the Rust backend |
-| `processPool.threadedExecutable` | `coworkerd-threaded` beside `workerdPath` | Executable used when the ordinary backend is `threaded`. Build it with `//src/workerd/threaded:coworkerd-threaded` in the matching workerd fork |
+| `processPool.inFlightLimit` | derived for ordinary and quarantine processes; 512 for durable processes | An explicit value sets the ceiling on each process. See [waiting-call capacity](#waiting-call-capacity). |
+| `processPool.ordinaryInFlightLimit` | omitted | An optional ceiling from 1 to 1,048,576 for each ordinary or quarantine process, available with the demand-driven kernel. It overrides the shared ceiling for those two roles. |
+| `processPool.ordinaryServer` | `threaded` | The execution backend for ordinary and quarantine processes. Use `threaded` when specifying this field |
+| `processPool.threadedExecutable` | `coworkerd-threaded` beside `coworkerd` | Executable for ordinary, quarantine and durable processes. Build it with `//src/workerd/threaded:coworkerd-threaded` in the matching workerd fork |
 | `processPool.threadedMemoryBytes` | `0` | Native process memory budget in bytes. `0` divides 80% of the node's actual memory budget among ordinary, quarantine and durable processes plus one replacement generation. An explicit value cannot exceed this share |
 | `processPool.threadedResidentLimit` | `1840` | Maximum resident Worker versions in a native process, from `1` to `1840` for this shared pointer-space build. Memory and address budgets can refuse earlier. Idle versions are evicted before a new version is admitted |
-| `processPool.threadedThreadIdleMs` | `60000` | Used by the earlier kernel to release native call threads above its warm pool. The demand-driven kernel releases its per-call thread when the call settles |
-| `processPool.sqlCpuLimitMs` | `200` | Cumulative native SQL CPU per object event, shared by statements, batches and ingest segments. Short segments use a random sample estimate; long segments are measured. Integer from `1` to `60000` |
-| `processPool.sqlWallLimitMs` | `800` | Cumulative active SQL wall time as a fallback, excluding time outside SQL. Integer from `1` to `60000`. The 3000 ms process watchdog remains the fallback for operations without SQLite progress callbacks |
-| `processPool.pausedAdmissionWaitMs` | `1000` | Admission wait for a live paused process when no ready process or candidate node can take the call; bounded by the lease and concurrency limits. `0` disables it; must be less than `processPool.stuckTimeoutMs` |
+| `processPool.threadedThreadIdleMs` | `60000` | Native call threads above the warm pool of 32 are released after this idle interval. `0` keeps them. The pool grows up to `inFlightLimit`; eight separate control loops maintain state and return pre-execution refusals |
 | `quarantineProcesses` | `2` | The number of quarantine processes. A **tenant** identified as the culprit (all its Workers) is kept here for an observation period, assigned to one of them by the tenant's hash, so that a tenant crashing a quarantine process does not affect the tenants in another shard; deployment **trial loads** run here too (in the target tenant's shard), so that a new version crashing a process does not take the in-flight requests of the ordinary processes with it. `0`: no quarantine processes; suspects and trial loads both fall back to the ordinary processes (not recommended) |
 | `suspectBaseMs` / `suspectMaxMs` | `600000` / `3600000` | Initial and maximum suspicion periods. Another offense while suspected or in local probation doubles the previous duration, capped by the maximum |
 | `suspectProbation` | `true` | After the deadline, keep stateless calls in quarantine until one invocation dispatched there after expiry fully completes without killing or crashing the process. Each node releases independently; probation is local and lost on restart. `false` restores release at expiry; no effect with `quarantineProcesses: 0`. See [process isolation](../process-isolation.md), section 7 |
-| `cpuLimitMs` / `memoryLimitMiB` | `30000` / `128` | CPU milliseconds per ordinary request and memory MiB per isolate; Worker or tenant limits take precedence. CPU limits can be configured up to `300000` ms (5 minutes). Durable processes retain a 200 ms CPU default; an explicitly configured node CPU limit applies to both backends |
+| `cpuLimitMs` | `30000` | Default CPU milliseconds per Worker request, Durable Object event or database event, with Worker and tenant limits taking precedence for the invocation and `COWORKERD_CPU_LIMIT_MS` overriding the file, while values above 30,000 ms raise only the stateless Worker default up to 300,000 ms |
+| `memoryLimitMiB` | `128` | Memory MiB per isolate by default. Worker or tenant limits take precedence |
 | `hostCheck.intervalMs` | `60000` | Independent first-touch check at startup and once per interval; `0` disables it, otherwise `1000` to `86400000` ms. A yellow or red memory band skips the round. No measurement process or sample mapping remains between rounds |
 | `hostCheck.sampleMiB` | `16` | Fresh anonymous memory touched per round, `1` to `4096` MiB; larger samples increase both detection probability and cost. A failed helper is reported in `state.host` and retried at the next interval; service continues |
 | `idleEvictMs` | `300000` | How long a Worker may stay idle before it is evicted |
@@ -493,7 +496,6 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `ingress.webSocketsPerNode` | `0` (use the default) | Ceiling shared by all tenants on this ingress node, capped by the available descriptors. See [inbound WebSocket capacity](#inbound-websocket-capacity) |
 | `durableObjects.socketFrameBytesPerNode` | `134217728` (128 MiB) | Budget shared by all tenants for text and binary payloads in transit to threaded homes on this node. Each message reserves twice its payload size. `0` refuses all nonempty data messages that need home delivery. See [Durable Object WebSockets](durable-objects.md#4-websockets-and-hibernation) |
 | `rotation.*` | see the schema | Process rotation, which replaces a process by a new generation with in-flight requests completing in the old one: `binaryCheckMs` (rotate when the workerd file changes, default 1000), `residentBytes` (rotate a process whose resident memory reaches it; left out, 70% of the node's memory -- its container's `memory.max`, else `memoryBudgetBytes`, else the machine's), `maxAgeMs` (default `0`, off; a value replaces every process after that long, as releases before 0.4.1 did every hour), `maxRequests`, `drainTimeoutMs` and others |
-| `gc.*` | see the schema | Garbage collection in the workerd processes ([process isolation](../process-isolation.md), section 4): `budgetMs` / `refillMsPerSecond` (`2000` / `100`: each Worker's budget of full-collection CPU the CPU limit does not charge to the request it runs in; `0` charges every collection), `longPauseMs` (`100`: a collection that pauses a process that long is named in `logs/workerd.log`; `0`: none), `idleCollectAfterMs` / `idleCollectMinGrowthMiB` (`50` / `4`: an idle Worker's isolate is collected between its requests; `0` turns it off), `initialOldSpaceMiB` (`8`: V8's initial old generation), `runtimeHeapMiB` (`128`: the runtime's heap; `0` leaves V8's own) |
 | `sandbox.mode` | `auto` | The least-privilege environment of workerd ("Sandbox" in section 4): `auto` turns it on when the prerequisites are met, otherwise runs without it and warns; `launcher` refuses to start without them; `off` turns it off |
 | `sandbox.launcherPath` | `coworkerd-launcher` in the directory of `coworkerd` | The launcher. The node checks and fixes it at startup: replacing the file while running triggers no rotation, and the state endpoint's `processes.sandbox.pendingRestart` says the new one is used only after a restart |
 | `sandbox.protectionKeys` | `auto` | The V8 sandbox's fence ("The V8 sandbox and memory protection keys" in section 4): `auto` and `off` run with guard regions in this release, `required` refuses to start without memory protection keys. The environment variable `COWORKERD_SANDBOX_PROTECTION_KEYS` overrides it |
@@ -513,8 +515,8 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `membership.clockSkewToleranceMs` / `membership.createSettleMs` | `2000` / `1000` | How far this machine's clock may be from the store's `Date` (more refuses the start, and is only warned of while running); how long a new epoch's registration settles before it is read back |
 | `membership.backend` / `desiredState.backend` | `objectStore` with the `storage` block | Where the members and the desired state are kept: a node started with `--config` requires `objectStore` for both, and `file` is only the command line's test form (a 0.3 `etcd` backend is refused, section 9) |
 | `desiredState.pollIntervalMs` | `5000` | How often the node reads the tenant index's hint, and what changed (50 to 3600000) |
-| `placement.tenantRootLimit` | `0` | Per-tenant share for concurrent root calls on this node. `0` disables this check; the node-wide `rootLimit` still applies. |
-| `placement.tenantNestedLimit` | `0` | Per-tenant share for concurrent nested calls on this node. `0` disables this check; the node-wide `nestedLimit` still applies. |
+| `placement.tenantRootLimit` | `0` | Per-tenant share for concurrent root calls on this node, excluding Durable Object and database calls. At `0` only the node-wide `rootLimit` applies. |
+| `placement.tenantNestedLimit` | `0` | Per-tenant share for concurrent nested calls on this node, excluding Durable Object and database calls. At `0` only the node-wide `nestedLimit` applies. |
 | `placement.tenantBorrowBelowPercent` | `0` | Integer between `0` and `100`. `0` keeps enabled per-tenant limits hard. Otherwise, a tenant beyond its share can borrow while total node occupancy (roots plus nested calls) is strictly below this percentage of `rootLimit` for a root or `nestedLimit` for a nested call. At or above that threshold, new calls beyond a tenant’s share get the existing retryable `503 OVERLOADED` tenant refusal. Calls already admitted may finish. Node state at `placement.tenantAdmission` shows current `borrowed` occupancy and cumulative `busyRejections` by tenant and call type. |
 | `placement.subcalls` | `local` | Stateless Service Binding fetch / method placement: `local` tries the caller's node first and falls back to the normal warm/home policy on refusal. Select `home` to use that policy directly for memory-first deployments or large caller fan-out. Object calls follow their shard owner |
 | `placement.*`, `membership.*`, `desiredState.*` | see the schema | Detailed parameters of placement, membership and the desired state; `storage` is the shorthand of `desiredState.objectStore` (they cannot both be given) and puts the desired state and the membership on the object store, which a node requires. Entries in `placements` use `nodeId`, and Workers their full name `tenant/Worker` |
@@ -536,8 +538,7 @@ All fields are in `ServerConfig` of the source `common/schema/coworkerd.capnp`. 
 **Nodes apply them per Worker**: each isolate in the same workerd process uses its own Worker's limits (the state endpoint's `workerLimits` shows the value in effect as `applied`, for each Worker whose own or tenant's limits apply, at most 256 per tenant); a Worker for which neither it nor its tenant names a limit uses the node's configuration. The process-wide WebAssembly memory limit of a generation is the largest memory limit named for any Worker of the deployment (its own, else its tenant's default), or the node's `memoryLimitMiB` if that is larger; a newly started generation starts with it.
 
 **Environment variable overrides** (take precedence over the configuration file): `COWORKERD_MANAGEMENT_TOKEN`, `COWORKERD_ADMIN_CREDENTIAL` (control plane), `COWORKERD_SECRETS_KEY_FILE`, `COWORKERD_PEER_KEY_FILE`, `COWORKERD_DRAIN_TIMEOUT_MS`, `COWORKERD_LOAD_CHECK` (`0`/`1`),
-`COWORKERD_CPU_LIMIT_MS`, `COWORKERD_MEMORY_LIMIT_MIB`, `COWORKERD_QUARANTINE_PROCESSES`, `COWORKERD_IDLE_EVICT_MS`, `COWORKERD_IDLE_DESTROY_INTERVAL_MS`, `COWORKERD_MEMORY_WATERMARK_ENABLED`, `COWORKERD_ROTATION_*`, `COWORKERD_RUNTIME_FILE`,
-`COWORKERD_GC_BUDGET_MS`, `COWORKERD_GC_REFILL_MS_PER_S`, `COWORKERD_GC_LONG_PAUSE_MS`, `COWORKERD_IDLE_GC_MS`, `COWORKERD_IDLE_GC_MIN_MIB`, `COWORKERD_GC_INITIAL_OLD_SPACE_MIB`, `COWORKERD_STATIC_HEAP_MIB` (the `gc` fields, in that order),
+`COWORKERD_CPU_LIMIT_MS`, `COWORKERD_MEMORY_LIMIT_MIB`, `COWORKERD_QUARANTINE_PROCESSES`, `COWORKERD_IDLE_EVICT_MS`, `COWORKERD_MEMORY_WATERMARK_ENABLED`, `COWORKERD_ROTATION_*`,
 `COWORKERD_SANDBOX_MODE`, `COWORKERD_SANDBOX_SYSCALLS`, `COWORKERD_SANDBOX_ALLOWLIST`, `COWORKERD_SANDBOX_SYSCALLS_STEADY`, `COWORKERD_SANDBOX_STEADY_ALLOWLIST`, `COWORKERD_EGRESS_MODE`, `COWORKERD_EGRESS_DEFAULT_POLICY`,
 and for the Workers' logs `COWORKERD_TENANT_LOG_BUFFER_BYTES`, `COWORKERD_WORKER_LOG_TOTAL_BYTES`, `COWORKERD_WORKER_LOG_LINES_PER_SECOND`, `COWORKERD_WORKER_LOG_MAX_LINE_BYTES`, `COWORKERD_WORKERD_LOG_MAX_BYTES`, `COWORKERD_WORKERD_LOG_FILES`.
 Some settings have no field in the file and are set only this way: `COWORKERD_LEASE_TTL_MS` for preparation, WebSocket message leases and bounded actor-originated trees (default `30000`) and the legacy overrides described under [invocation budgets](#invocation-budgets);
@@ -553,36 +554,22 @@ with `COWORKERD_CONFIG=<file>` set, that file is used directly. Both ways give t
 
 ### Waiting-call capacity
 
-On the demand-driven kernel, the node admits ordinary calls against its memory, task and
-descriptor budgets. An ordinary process also checks its own live resource budget before
-starting a call. In-flight calls acquire their memory charge, native thread and descriptors as
-they need them. A higher idle ceiling leaves the process budget available for Workers. The node
-and each ordinary process leave one eighth of the applicable resource allowance for nested
-work after new roots stop. The memory watermark still protects a node approaching its memory limit.
+The node's call ceilings are an overload fuse, with new roots stopped before nested calls so
+that admitted trees can continue. An ordinary or quarantine process defaults to one slot
+per MiB of its assigned memory, between 512 and 16,384 before any task or descriptor reduction,
+and the node defaults to all ordinary slots for nested calls and three quarters for roots.
+A Worker that waits on an upstream for a long time can reach the fuse first on a small node, and
+operators can raise it by adding memory and OS capacity or explicitly setting
+`processPool.inFlightLimit` after checking the budgets.
 
-| Scope | Ceiling and resource accounting |
-| --- | --- |
-| Node | `placement.rootLimit` and `placement.nestedLimit` count all root and nested calls on the node. An omitted nested ceiling is the ordinary process count times the effective ordinary ceiling, with a minimum of two. An omitted root ceiling leaves one eighth of that count for nested work and respects an explicit nested ceiling. An explicit root ceiling must be smaller than the effective nested ceiling. |
-| Ordinary or quarantine process | The automatic ceiling is twice the number of 256 KiB stacks that fit in the process memory share, bounded by the kernel's accepted range. Live resource checks come first in normal operation. Each extra ordinary process adds its own ceiling and shares the node's memory and descriptor budgets. The memory share may shrink as more ordinary, quarantine or durable processes are configured. |
-| Durable process | The default is 512 calls per process across its objects. `processPool.inFlightLimit` applies when explicitly configured. The per-object mailbox has its own limit. |
+An explicit setting is taken as given. An omitted placement ceiling stays within the
+ordinary slots, and an omitted root ceiling leaves room below an explicit nested ceiling.
+A one-slot ordinary pool needs both placement limits set explicitly. Durable processes
+keep a default of 512 calls per process. [Historical readings and reproduction](../waiting-call-capacity.md)
 
-The daemon uses the node's descriptor hard limit after reserving for ingress WebSockets, other
-ingress traffic and process generations. It accounts up to four daemon descriptors per admitted
-call, as observed in [#149](../waiting-call-capacity.md#resource-cost). It also budgets one task
-per admitted ordinary call from the tightest startup task allowance, after reserving for the
-daemon and process generations. The kernel checks its actual resource allocation as the call
-starts. Startup and node state show the effective ceilings and the node's budget inputs.
-The per-tenant settings, if named, are checked against the effective placement ceilings.
-
-A resource refusal returns `503 OVERLOADED` before execution. The `resource` object names the
-scope and resource in `kind` and shows the `current` level and applicable `limit`. Memory is
-reported in bytes, other resources in counts. For a node resource, `capacity` includes the
-allowance for nested work. `placement.callResources.firstRefusal` records the first resource
-refusal since startup. Ordinary process lifecycle records show their live accounting in
-`ordinaryAdmission`. Placement can try another node after a confirmed refusal.
-
-An older kernel uses the earlier eager startup sizing and omitted ceilings of 128 roots,
-384 nested calls and 512 calls per process. [Historical measurements and reproduction](../waiting-call-capacity.md)
+With the demand-driven kernel, in-flight calls share the process memory budget with warm isolates, so
+many waiting calls from one tenant can make other tenants' next requests start cold.
+Use `processPool.tenantInFlightLimit` and the tenant placement limits to bound individual tenants' shares.
 
 
 ### Invocation budgets
@@ -606,7 +593,7 @@ A Durable Object's outgoing `fetch()` between incoming events has no invocation 
 
 ### Inbound HTTP capacity
 
-A connected Worker request holds a concurrent root slot on its execution node for the duration of the response, including idle streaming time. New roots can receive `503 OVERLOADED` before dispatch when an admission resource or the combined occupancy reaches its root boundary. Set `placement.tenantRootLimit` to reserve room for other tenants.
+A connected Worker request holds a concurrent root slot on its execution node for the duration of the response, including idle streaming time. The node refuses new roots when its combined root and nested occupancy reaches `placement.rootLimit`. Set `placement.tenantRootLimit` to reserve room for other tenants. A new root that reaches either limit receives `503 OVERLOADED` before dispatch.
 
 ### Inbound WebSocket capacity
 
@@ -626,12 +613,11 @@ Before upgrading, remove `ingress.webSocketsPerTenant` from any configuration fi
 
 ### Durable Objects and local storage
 
-`durableObjects.processes` defaults to `1` (`d0`), accepts `0`–`64`, and is independent of `processPool.count`. At `0` a node still receives and forwards object / database calls but acquires no shards. Its membership advertises that count. The durable settings below belong in the JSON configuration (`COWORKERD_CONFIG` uses that file directly).
+`durableObjects.processes` defaults to `1` (`d0`), accepts `0`–`64`, and is independent of `processPool.count`. At `0` a node still receives and forwards object / database calls but acquires no shards. Its membership advertises that count. Durable slots run the threaded server on Linux with object-store membership. The same server runs Worker object calls and [HTTP SQL and D1](databases.md#threaded-database-capacity) on the shard owner. The durable settings below belong in the JSON configuration (`COWORKERD_CONFIG` uses that file directly).
 
 | `durableObjects` key | Default | Meaning |
 | --- | --- | --- |
 | `processes` | `1` | Number of durable workerd slots, not per tenant |
-| `threadedStorage` | `false` | Experimental Linux opt-in with object-store membership. Serves Worker Durable Object HTTP requests and JavaScript RPC. When this node owns a database shard, it serves [HTTP SQL and D1](databases.md#threaded-database-capacity) on the threaded backend. Persistent facet cloning is refused as `NOT_SUPPORTED`. Keep the default upstream backend for product deployments. |
 | `peers` | `2` | Reachable peers that hold committed frames in memory; at most 8; fewer reachable peers reduce K; an empty selected list uses a local flush, but an entirely unreachable nonempty list waits / times out |
 | `confirmTimeoutMs` | `5000` | Confirmation deadline; range 100–29000 ms |
 | `recoverTimeoutMs` | `30000` | How long an object request waits for recovery; at least 1000 ms |
@@ -649,13 +635,11 @@ Before upgrading, remove `ingress.webSocketsPerTenant` from any configuration fi
 | `rebuildConcurrency` | `4` | Concurrent rebuilds doing work per node, range 1–64. Foreground and alarm recoveries share the slots. Collecting evidence or waiting for a holder releases the rebuild slot |
 | `alarmDiscoveryIntervalMs` | `60000` | How often a node with durable processes looks for shards of stopped members that have pending alarms (it also looks at each membership change); at least 200 |
 | `alarmTakeoverConcurrency` | `4` | Such shards a node takes over at once; range 1–4 |
-| `alarmFireConcurrency` | `2` | Dispatching or executing background alarms per upstream node; range 1–512. Queued cold rebuilds wait separately, and ordinary admission remains in force |
 | `versionDrainTimeoutMs` | `30000` | Time from the first refused request for the new definition to a targeted reset of the old threaded tree. The node can replace an unresponsive durable process after a further `confirmTimeoutMs` |
 | `residentObjects` | `4096` | Target idle object-tree eviction per durable process; `0` unlimited; active trees can exceed the target |
 | `usagePublishMs` | `3600000` | Publish this node's estimated tenant object bytes every hour |
 
-See [threaded object admission](durable-objects.md#threaded-object-admission) for the experimental
-backend's per-object waiting limits.
+See [threaded object admission](durable-objects.md#threaded-object-admission) for the per-object waiting limits.
 
 A single encoded WAL record is limited to `min(64 MiB, 256 MiB, peerBufferBytes, UInt32 message limit) - 4 KiB`
 (67,104,768 bytes with defaults), so an acknowledged record fits the existing peer recovery RPC. The normal
@@ -712,7 +696,7 @@ Failure detection, the number of surviving nodes, object-store latency, and the 
 tails also affect recovery time.
 [Measurement commands and conditions](../../tests/cluster/README.md#database-first-access-and-node-loss)
 
-The stack directory holds `cache/` for verified code and assets, `do/` for object databases and facet indexes, and `do/log/` for append logs and local recovery metadata, alongside `processes/`, `run/` and `logs/`. Each namespace stores object files by their hashed storage ids under `do/coworkerd-do-root-v1-<namespace>/`; facet zero is the root database. Keep the volume writable and leave room for SQLite WAL, logs and snapshot staging. `diskBytes` is an eviction target, not a limit on all disk use. Active, incomplete and power-loss-crossed logs can exceed it after every eligible cache has been evicted; filesystem capacity is the ultimate limit, and a full disk refuses writes. Complete, released predecessor logs can be replaced by small `.closed` summaries after their recovery state is carried forward. Do not manually remove a cache or log that may hold the only surviving tail.
+The stack directory holds `cache/` for verified code and assets, `do/` for object databases and facet indexes, and `do/log/` for append logs and local recovery metadata, alongside `run/` and `logs/`. Each namespace stores object files by their hashed storage ids under `do/coworkerd-do-root-v1-<namespace>/`; facet zero is the root database. Keep the volume writable and leave room for SQLite WAL, logs and snapshot staging. `diskBytes` is an eviction target, not a limit on all disk use. Active, incomplete and power-loss-crossed logs can exceed it after every eligible cache has been evicted; filesystem capacity is the ultimate limit, and a full disk refuses writes. Complete, released predecessor logs can be replaced by small `.closed` summaries after their recovery state is carried forward. Do not manually remove a cache or log that may hold the only surviving tail.
 
 Every daemon restart discards local Durable Object database, WAL, SHM, facet-index and staging files; no object reuses its database files, even within the same Linux boot. Each object is rebuilt from stored history and surviving logs at its first request. While the object store is unreachable, objects of a restarted node answer `503`. Startup first synchronizes `clean:false`; failure gates all DO/D1 service without changing object files. A trusted startup retains position files, while an untrusted startup removes them too. The boot identity still determines whether predecessor logs can prove that no records are missing; it never authorizes database reuse. Original log prefixes and persistent exclusions survive an untrusted startup; epochs crossed by power loss never become absence proofs on a later same-boot restart. Each handoff also needs a writable open marker, so disk exhaustion can refuse a first read. A durable process failure invalidates its open objects. Rebuilding an object with a live request or connection, including a hibernating WebSocket, first resets the node's durable processes and closes their connections. See [cluster state](../cluster-state.md), section 12.
 
@@ -767,7 +751,7 @@ these ports either (section 11).
 | --- | --- | --- |
 | `GET /__coworkerd/ready` | Readiness (503 while draining, and while an ordinary process slot is not ready -- the quarantine shards, where trial loads and suspect tenants run, do not count, and `state` shows them under `readiness`; load balancers take the node out on it) | Not needed |
 | `GET /__coworkerd/probe` | Liveness (200 as long as the process is there) | Not needed |
-| `GET /__coworkerd/state` | State: `nodeId`, members (`membership`), the object store (`storage`: its create-if-absent measurement, the clock check and `appliedTenantsRevision`, the tenant index revision it serves), tenants (`tenants`), per-tenant usage (`usage`), processes (including the quarantine shards and the per-tenant suspects), deployment, version (`version`), effective configuration (`configuration`), the Durable Object shards it holds, its takeovers, releases and refusals and its owner cache (`durableShards`), the objects' log -- the confirmation latency, what is not confirmed and not sealed, the segments and uploads, the peers, the rebuilds, this machine's files, the resident objects of each durable process with its evictions and wakes, the alarms it has to fire, the namespaces it holds objects of and what each tenant's objects hold (`durableLog`) --, counters; on both the ingress and the peer port | Needed |
+| `GET /__coworkerd/state` | State: `nodeId`, members (`membership`), the object store (`storage`: its create-if-absent measurement, the clock check and `appliedTenantsRevision`, the tenant index revision it serves), tenants (`tenants`), per-tenant usage (`usage`), processes (including the quarantine shards, per-tenant suspects and durable admission counts), deployment, version (`version`), effective configuration (`configuration`), the Durable Object shards it holds, its takeovers, releases and refusals and its owner cache (`durableShards`), the objects' log -- the confirmation latency, what is not confirmed and not sealed, the segments and uploads, the peers, the rebuilds, this machine's files, the alarms it has to fire, the namespaces it holds objects of and what each tenant's objects hold (`durableLog`) --, counters; on both the ingress and the peer port | Needed |
 | `state.processes.entries[].lifecycle.residentWorkers[].isolateBusy` | For a ready threaded stateless isolate, wall time under its lock after initialization in the latest 3,000 ms window, in nanoseconds and thousandths. Each row identifies the Worker, version and isolate instance within its process generation. See [stateless isolate busy time](../cluster-state.md#7-placement) for the time base and what counts. | Needed |
 | `state.host` | First-touch diagnostics: whether enabled/available, completed and skipped rounds, total MiB, counts of chunks at least 20/100 ms, the maximum chunk's wall and system CPU, last stall time, last result/error and balloon features | Needed |
 | `state.memory.daemon` | Daemon RSS/PSS/anonymous/swap and `anonHugeBytes` (Linux smaps; macOS RSS), glibc allocator in-use/free/mmap bytes, and retained container entries/payload bytes (including the log drainer's tenant buffers); unavailable measurements are `null` | Needed |
@@ -796,7 +780,7 @@ Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless pla
   (with the token). The node first announces its exit (readiness turns 503, its drain marker appears in the object store, and the other nodes stop placing new calls on it at their next listing), waits for the in-flight calls to complete (at most `drainTimeoutMs`), closes workerd,
   writes out the current hour's usage, removes its heartbeat and drain marker, then exits. A second SIGTERM exits immediately. compose allows 45 seconds (`stop_grace_period`).
 - **Upgrading nodes**: one at a time: load the new image, `docker compose up -d node-1` (recreates that one), wait until it is ready, then the next. Keep at least two nodes in the membership table and have the clients' front load balancer take a node out when its readiness turns 503. Clients must still handle refusals and connection failures: a request that still reaches the leaving node gets `503 SERVER_DRAINING`, to be sent to another node, and its port refuses connections once it has exited.
-- **Replacing workerd**: replace the file `workerdPath` points to; the node notices within a second and rotates process by process, with in-flight requests completing in the old process;
+- To replace the execution kernel, replace the file selected by `processPool.threadedExecutable`. The node notices within a second and rotates process by process, allowing in-flight requests to complete in the old generation.
   `coworkerd-apiserver tool rotate --server ... --all` rotates by hand as well.
 - **Replacing workerd** (only workerd, not the whole package): first put in an allowlist covering both the old and the new bytes, then replace the binary, finally switch to the allowlist covering only the new bytes -- the order and the reasons are in "System call allowlist" in section 4.
 - **Replacing the launcher** (`bin/coworkerd-launcher`, upgraded together with the node): the node checks and fixes it at startup, so replacing the file while running triggers no rotation, and the state endpoint's
@@ -865,7 +849,7 @@ including other tenants' affected calls. An empty list is `[]`; `dispatched` dis
 | Startup reports `sandbox.mode is launcher, and the launcher cannot set up ...` | As above, refused in `launcher` mode |
 | A process's `lastExitCategory` in the state endpoint is `launch-failed` | The launcher failed before handing over to workerd (`lastLaunchFailure.reason`, with the matching `[coworkerd-launcher]` line in `workerd.log`); retried with the usual backoff |
 | The log has `[syscall-observed] {...}` | In observe mode a call is outside the allowlist; see "What to do about an observation" in section 4; the process's behaviour is not affected |
-| A process's `lastExitCategory` in the state endpoint is `syscall-denied` | In enforce mode the process made a call outside the allowlist and the filter killed it (`processes.sandbox.syscalls.recentDenials` has the record, and the kernel log a seccomp audit record with `sig=31`); the slot restarts with the usual backoff. Switch back to `observe` first, attribute the call and add it to the allowlist |
+| A process's `lastExitCategory` in the state endpoint is `syscall-denied` | In enforce mode the process made a call outside the allowlist and the filter killed it (`processes.sandbox.syscalls.recentDenials` has the record, and the kernel log a seccomp audit record with `sig=31`); the slot restarts with the usual backoff. With the published tables, restore startup `observe` and steady-state `off`. For locally generated tables, see the observation and allowlist checks in section 4 |
 | A startup failure reason contains `allowlist ... was generated for workerd ...` | The allowlist and this machine's workerd are not a pair (workerd was replaced without the allowlist, or the other way round). Generate it again as in section 4, or take both files from the same release package |
 | `fetch` throws `EGRESS_DENIED: <rule>` / `EGRESS_FAILED: <category>` | The outgoing request was refused by policy or could not connect, see section 11 and section 4 of the [error codes](errors.md); the node log's `[egress]` lines have the destination and the reason |
 | The log has `[peer-auth] {...,"event":"refused",...}` and cross-node calls get `PEER_UNAVAILABLE` | The peer connection is unsigned or its signature is not accepted: `reason` `unknown-key` (the two key files differ; a rotation is not finished), `expired` (the two clocks differ by more than 30 seconds: install NTP), `missing` (the other side has no cluster key configured), `bad-signature` (the same key id with another secret: the two files differ in a secret), `wrong-target`, `malformed`, `replayed` or `replay-cache-full`. See section 12 |

@@ -48,9 +48,8 @@ const idleWorkerCount = options['idle-worker-count'] === undefined ? undefined :
 assert.ok(idleWorkerCount === undefined || (ordinaryLimit !== undefined && options.batches === undefined),
   'the idle comparison needs an explicit ordinary ceiling and no batches');
 assert.ok(!options['expect-first-resource'] ||
-    (options.batches !== undefined && !expectFull && rootLimit === undefined && nestedLimit === undefined &&
-     processLimit === undefined && ordinaryLimit === undefined && idleWorkerCount === undefined),
-  'the first-resource check uses an explicit offer plan and default admission');
+    (options.batches !== undefined && !expectFull && idleWorkerCount === undefined),
+  'the first-resource check needs an explicit offer plan and no idle comparison');
 
 assert.ok((rootLimit === undefined && nestedLimit === undefined) ||
   (rootLimit !== undefined && nestedLimit !== undefined && nestedLimit > rootLimit),

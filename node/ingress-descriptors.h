@@ -17,9 +17,9 @@ inline constexpr uint64_t DESCRIPTORS_PER_WEBSOCKET = 2;
 
 // The inputs are effective OS limits. UINT64_MAX represents unlimited. The pool has already been validated.
 inline constexpr IngressDescriptorPlan planIngressDescriptors(uint64_t soft, uint64_t hard,
-    uint64_t poolDescriptors, uint32_t configured) {
+    uint64_t poolDescriptors, uint32_t configured, uint64_t callDescriptors = 0) {
   const auto requested = configured == 0 ? DEFAULT_INGRESS_WEBSOCKETS : configured;
-  const auto reserve = poolDescriptors + OTHER_INGRESS_DESCRIPTORS;
+  const auto reserve = poolDescriptors + OTHER_INGRESS_DESCRIPTORS + callDescriptors;
   const auto available = (hard - std::min(hard, reserve)) / DESCRIPTORS_PER_WEBSOCKET;
   const auto sockets = static_cast<uint32_t>(std::min<uint64_t>(requested, available));
   const auto needed = sockets > 0 ? reserve + sockets * DESCRIPTORS_PER_WEBSOCKET : 0;

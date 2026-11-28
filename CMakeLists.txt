@@ -248,8 +248,8 @@ add_executable(coworkerd-node-contract-test EXCLUDE_FROM_ALL
 target_include_directories(coworkerd-node-contract-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apiserver")
 target_link_libraries(coworkerd-node-contract-test PRIVATE common)
 add_test(NAME durable-channel COMMAND coworkerd-durable-channel-test)
-add_test(NAME durable-upstream-channel-eof COMMAND coworkerd-durable-channel-test upstream-channel-eof)
 add_test(NAME durable-threaded-channel COMMAND coworkerd-durable-channel-test threaded-channel)
+add_test(NAME durable-threaded-channel-eof COMMAND coworkerd-durable-channel-test threaded-channel-eof)
 add_test(NAME durable-parked-websocket COMMAND coworkerd-durable-channel-test parked-websocket)
 add_test(NAME durable-websocket-frame-budget COMMAND coworkerd-durable-channel-test websocket-frame-budget)
 add_test(NAME durable-websocket-upload-budget COMMAND coworkerd-durable-channel-test websocket-upload-budget)
@@ -257,7 +257,7 @@ add_test(NAME durable-threaded-alarms COMMAND coworkerd-durable-channel-test thr
 add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)
-foreach(case admission requeue final-round final-per-object live-owner local-restart)
+foreach(case admission completion requeue final-round final-per-object live-owner local-restart)
   add_test(NAME durable-recovery-${case} COMMAND coworkerd-durable-channel-test recovery-${case})
 endforeach()
 add_test(NAME durable-segment-equivalence COMMAND coworkerd-durable-channel-test segment)
@@ -289,6 +289,7 @@ foreach(case native-config tenant-execution deadlines event-loop shutdown-signal
   add_test(NAME node-${case} COMMAND coworkerd-node-contract-test ${case})
 endforeach()
 add_test(NAME node-call-resource-admission COMMAND coworkerd-node-contract-test call-resource-admission)
+add_test(NAME node-eager-call-admission COMMAND coworkerd-node-contract-test eager-call-admission)
 add_test(NAME node-ingress-descriptor-plan COMMAND coworkerd-node-contract-test ingress-descriptor-plan)
 add_test(NAME node-peer-half-close COMMAND coworkerd-node-contract-test peer-half-close)
 add_test(NAME node-peer-session-liveness COMMAND coworkerd-node-contract-test peer-session-liveness)
@@ -308,6 +309,7 @@ add_test(NAME node-config-call-admission COMMAND coworkerd-config-test admission
 add_test(NAME node-config-memory COMMAND coworkerd-config-test memory)
 add_test(NAME node-config-tenant-borrow COMMAND coworkerd-config-test tenant-borrow)
 add_test(NAME node-config-websocket COMMAND coworkerd-config-test websocket)
+add_test(NAME node-config-durable COMMAND coworkerd-config-test durable)
 add_test(NAME node-config-egress COMMAND coworkerd-config-test egress)
 add_test(NAME node-config-liveness-grace COMMAND coworkerd-config-test liveness-grace)
 add_executable(coworkerd-v8-sandbox-test EXCLUDE_FROM_ALL node/v8-sandbox-test.c++ node/v8-sandbox.c++)
@@ -344,96 +346,101 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
     "${CMAKE_CURRENT_SOURCE_DIR}/node/workerd-configuration.test.mjs" "${COWORKERD_TEST_WORKERD_PATH}")
   set_tests_properties(workerd-configuration PROPERTIES TIMEOUT 15)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    get_filename_component(TEST_KERNEL_DIRECTORY "${COWORKERD_TEST_WORKERD_PATH}" DIRECTORY)
+    set(COWORKERD_TEST_THREADED_PATH "${TEST_KERNEL_DIRECTORY}/coworkerd-threaded")
+    if(NOT EXISTS "${COWORKERD_TEST_THREADED_PATH}")
+      message(FATAL_ERROR "The threaded test kernel does not exist: ${COWORKERD_TEST_THREADED_PATH}")
+    endif()
     add_test(NAME node-child-memory COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/node-child-memory.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js")
+      "${COWORKERD_TEST_THREADED_PATH}")
     set_tests_properties(node-child-memory PROPERTIES TIMEOUT 15)
     add_test(NAME node-threaded-durable-storage-lifecycle COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-storage-lifecycle.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js")
+      "${COWORKERD_TEST_THREADED_PATH}")
     set_tests_properties(node-threaded-durable-storage-lifecycle PROPERTIES TIMEOUT 35)
     add_test(NAME node-threaded-durable-process-memory COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-process-memory.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js")
+      "${COWORKERD_TEST_THREADED_PATH}")
     set_tests_properties(node-threaded-durable-process-memory PROPERTIES TIMEOUT 30)
     add_test(NAME node-threaded-durable-process-heap COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-process-memory.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" heap)
+      "${COWORKERD_TEST_THREADED_PATH}" heap)
     set_tests_properties(node-threaded-durable-process-heap PROPERTIES TIMEOUT 30)
     add_test(NAME node-threaded-durable-reset-progress COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-reset-progress.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js")
+      "${COWORKERD_TEST_THREADED_PATH}")
     set_tests_properties(node-threaded-durable-reset-progress PROPERTIES TIMEOUT 25)
     add_test(NAME node-threaded-durable-cpu-events COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" cpu-events)
+      "${COWORKERD_TEST_THREADED_PATH}" cpu-events)
     set_tests_properties(node-threaded-durable-cpu-events PROPERTIES TIMEOUT 30)
     add_test(NAME node-threaded-durable-launch COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js")
+      "${COWORKERD_TEST_THREADED_PATH}")
     set_tests_properties(node-threaded-durable-launch PROPERTIES TIMEOUT 20)
     add_test(NAME node-threaded-durable-home-reservation COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" home-reservation)
+      "${COWORKERD_TEST_THREADED_PATH}" home-reservation)
     set_tests_properties(node-threaded-durable-home-reservation PROPERTIES TIMEOUT 20)
     add_test(NAME node-threaded-durable-warm-copies COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" warm-copies)
+      "${COWORKERD_TEST_THREADED_PATH}" warm-copies)
     set_tests_properties(node-threaded-durable-warm-copies PROPERTIES TIMEOUT 30)
     add_test(NAME node-threaded-durable-load-cancel COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" load-cancel)
+      "${COWORKERD_TEST_THREADED_PATH}" load-cancel)
     set_tests_properties(node-threaded-durable-load-cancel PROPERTIES TIMEOUT 30)
     add_test(NAME node-threaded-durable-rpc-events COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" events)
+      "${COWORKERD_TEST_THREADED_PATH}" events)
     set_tests_properties(node-threaded-durable-rpc-events PROPERTIES TIMEOUT 40)
     add_test(NAME node-threaded-durable-rpc-output-gate COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" rpc-output-gate)
+      "${COWORKERD_TEST_THREADED_PATH}" rpc-output-gate)
     set_tests_properties(node-threaded-durable-rpc-output-gate PROPERTIES TIMEOUT 20)
     add_test(NAME node-threaded-durable-rpc-cpu COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" rpc-cpu-events)
+      "${COWORKERD_TEST_THREADED_PATH}" rpc-cpu-events)
     set_tests_properties(node-threaded-durable-rpc-cpu PROPERTIES TIMEOUT 30)
     add_test(NAME node-threaded-durable-http-isolation COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" http-isolation)
+      "${COWORKERD_TEST_THREADED_PATH}" http-isolation)
     set_tests_properties(node-threaded-durable-http-isolation PROPERTIES TIMEOUT 45)
     add_test(NAME node-threaded-durable-http-output-gate COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" http-output-gate)
+      "${COWORKERD_TEST_THREADED_PATH}" http-output-gate)
     set_tests_properties(node-threaded-durable-http-output-gate PROPERTIES TIMEOUT 20)
     add_test(NAME node-threaded-durable-http-overlap COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" http-overlap)
+      "${COWORKERD_TEST_THREADED_PATH}" http-overlap)
     set_tests_properties(node-threaded-durable-http-overlap PROPERTIES TIMEOUT 20)
     add_test(NAME node-threaded-durable-group-refusal COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" group-refusal)
+      "${COWORKERD_TEST_THREADED_PATH}" group-refusal)
     set_tests_properties(node-threaded-durable-group-refusal PROPERTIES TIMEOUT 20)
     add_test(NAME node-threaded-durable-http-memory COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" http-memory 4 64 64)
+      "${COWORKERD_TEST_THREADED_PATH}" http-memory 4 64 64)
     set_tests_properties(node-threaded-durable-http-memory PROPERTIES TIMEOUT 30)
     add_test(NAME node-threaded-durable-http COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" http 4 64)
+      "${COWORKERD_TEST_THREADED_PATH}" http 4 64)
     set_tests_properties(node-threaded-durable-http PROPERTIES TIMEOUT 75)
     add_test(NAME node-threaded-durable-placement COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" placement 4 64 3000)
+      "${COWORKERD_TEST_THREADED_PATH}" placement 4 64 3000)
     set_tests_properties(node-threaded-durable-placement PROPERTIES TIMEOUT 30)
     add_test(NAME node-threaded-durable-queues COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" queues 4 64)
+      "${COWORKERD_TEST_THREADED_PATH}" queues 4 64)
     add_test(NAME node-threaded-durable-fd-limit COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" queue-limit 4 64)
+      "${COWORKERD_TEST_THREADED_PATH}" queue-limit 4 64)
     set_tests_properties(node-threaded-durable-queues node-threaded-durable-fd-limit PROPERTIES TIMEOUT 30)
     add_test(NAME node-threaded-durable-memory-reservation COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_WORKERD_PATH}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime.js" queue-memory 4 256)
+      "${COWORKERD_TEST_THREADED_PATH}" queue-memory 4 256)
     set_tests_properties(node-threaded-durable-memory-reservation PROPERTIES TIMEOUT 30)
     add_dependencies(check coworkerd)
   endif()
