@@ -12,6 +12,7 @@ assert.ok(kernelArg && reportArg && [undefined, '--sequential', '--residency'].i
   'Usage: node tests/cluster/durable-idle-measure.mjs <verified-kernel-directory> <new-report.jsonl> [--sequential|--residency]');
 const residentTarget = 4096;
 const residencyConcurrency = 48;
+const residencyBatchSize = 256;
 const residencyRetainMs = 60_000;
 const maxWarmupRounds = 3;
 assert.equal(process.platform, 'linux');
@@ -105,34 +106,39 @@ async function measureResidency(cluster, node, record, call, onSameChild, child)
   const readings = [];
   const errors = [];
   const copies = new Set();
+  const settled = () => eventually('residency calls returned their session credits', async () => {
+    const row = await sample();
+    assert.equal(unsettled(row), 0);
+  }, { timeout: 5000 });
   try {
     // Each read starts a short Worker timer. Early objects stay live while the
     // rest open, even when loading the set takes longer than the idle interval.
-    await offerRolling(residentTarget, async index => {
-      const began = performance.now();
-      try {
-        const result = await call(index);
-        assert.match(result.actorId, /^[a-f0-9-]{36}$/);
-        assert.equal(result.value, undefined);
-        copies.add(result.moduleId);
-        readings.push({ ms: performance.now() - began });
-      } catch (error) {
-        const failure = { index, ms: performance.now() - began, error: error.message };
-        readings.push(failure);
-        errors.push(failure);
-      }
-    });
+    // The client can finish reading before the home returns a session credit.
+    // Drain between batches so this measures live trees and SQLite connections.
+    for (let from = 0; from < residentTarget; from += residencyBatchSize) {
+      await offerRolling(Math.min(residencyBatchSize, residentTarget - from), async offset => {
+        const index = from + offset;
+        const began = performance.now();
+        try {
+          const result = await call(index);
+          assert.match(result.actorId, /^[a-f0-9-]{36}$/);
+          assert.equal(result.value, undefined);
+          copies.add(result.moduleId);
+          readings.push({ ms: performance.now() - began });
+        } catch (error) {
+          const failure = { index, ms: performance.now() - began, error: error.message };
+          readings.push(failure);
+          errors.push(failure);
+        }
+      });
+      await settled();
+    }
   } finally {
     stopSampling.abort();
-    await record('simultaneous-residency-offers', { ...summary(readings), elapsedMs: performance.now() - started, errors });
+    await record('simultaneous-residency-offers', { ...summary(readings), elapsedMs: performance.now() - started,
+      failures: errors });
     await sampling;
   }
-  const settleError = await eventually('the full residency publication is settled', async () => {
-    const row = await sample();
-    assert.equal(row.residentRoots, residentTarget);
-    assert.equal(row.objectSqliteConnections, residentTarget);
-    assert.equal(unsettled(row), 0);
-  }, { timeout: 5000 }).then(() => null, error => error);
   const limits = await cluster.compose(['exec', '-T', '--user', '0', node, 'cat', `/proc/${child.pid}/limits`]);
   const resets = {
     actor: peak.actorResets - initial.actorResets,
@@ -143,15 +149,14 @@ async function measureResidency(cluster, node, record, call, onSameChild, child)
       row.resettingHomes !== 0 || row.copies.some(copy => copy.resetting)),
     replacedCopies: [...copyInstances.values()].filter(instances => instances.size > 1).length,
   };
-  const result = { child, residentTarget, observedWorkerCopies: copies.size, peak, limits, resets, errors,
-    ...(settleError && { settleError: settleError.message }) };
+  const result = { child, residentTarget, observedWorkerCopies: copies.size, peak, limits, resets, errors };
   await record('simultaneous-residency-samples', { child, samples });
   await record('simultaneous-residency-summary', result);
   console.log(JSON.stringify({ ...result, errors: errors.length }));
   assert.equal(errors.length, 0, 'each offered residency probe succeeded');
-  if (settleError) throw settleError;
   assert.equal(peak.residentRoots, residentTarget, 'simultaneously resident ordinary root trees');
   assert.equal(peak.objectSqliteConnections, residentTarget, 'simultaneously open ordinary SQLite connections');
+  assert.equal(unsettled(peak), 0, 'the full publication had no running or queued calls or home sessions');
   assert.ok(peak.sqliteHeapReservedBytes > 0, 'the live SQLite heap was charged');
   assert.deepEqual([initial.actorResets, initial.treeResets, initial.isolateResets], [0, 0, 0]);
   assert.equal(resets.observedAfterBaseline, false, 'no actor, tree or isolate reset during the run');
@@ -172,7 +177,7 @@ async function measure(cluster, node, record, residencyOnly) {
     kernelRelease: pins.releaseTag, archiveSha256: pins.archives[manifest.architecture],
     architecture: manifest.architecture, binaryHash, os: await run('uname', ['-a']),
     cpu: await run('lscpu', []), node: process.version,
-    ...(residencyOnly ? { residentTarget, concurrency: residencyConcurrency, residencyRetainMs }
+    ...(residencyOnly ? { residentTarget, concurrency: residencyConcurrency, residencyBatchSize, residencyRetainMs }
       : { cohorts: 2, cohortSize, batchSize, concurrency: 1, offerPeriodMs }),
     residencyPollMs, placements: 'One durable child, one shard, no peers' });
   await cluster.start();

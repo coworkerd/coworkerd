@@ -2373,7 +2373,7 @@ public:
         co_await timer.timeoutAfter(remaining, pending->done.addBranch());
         // A completed load can release hundreds of waiters. Let ready I/O
         // and existing RPC continuations run before opening their calls.
-        co_await kj::yieldUntilWouldSleep();
+        co_await coworkerd::yieldForIngress(timer);
       } catch (const kj::Exception&) { expired = true; }
       if (expired || monotonicTimeMs() >= deadline) {
         LoadCheck result;
