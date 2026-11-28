@@ -75,6 +75,8 @@ export class Cluster {
       TMPDIR: directory,
     };
     this.image = `coworkerd:${this.project}`;
+    this.releaseImage = process.env.COWORKERD_CLUSTER_RELEASE_IMAGE;
+    this.cowctl = process.env.COWORKERD_CLUSTER_COWCTL;
     this.override = join(directory, 'compose.json');
     this.peerAckGate = holdPeerAcks ? join(directory, 'peer-acks') : null;
     this.fatalTestBinary = fatalTestBinary;
@@ -123,13 +125,28 @@ export class Cluster {
     return this.command('docker', this.composeArgs(args), options);
   }
 
-  async start() {
+  async prepareImage() {
+    const fixture = this.platformFixture || this.databaseAlarmFixture || this.alarmWallMs !== undefined;
+    const binaries = this.binariesDirectory ?? process.env.COWORKERD_CLUSTER_BIN_DIR ?? join(this.productRoot, 'build');
+    if (this.releaseImage && !this.fatalTestBinary) {
+      if (!fixture) {
+        await this.command('docker', ['tag', this.releaseImage, this.image]);
+        return;
+      }
+      // Keep the shipped image layers and substitute only the node with test hooks.
+      const context = join(this.directory, 'image');
+      await mkdir(context);
+      await copyFile(join(binaries, 'coworkerd-platform-test'), join(context, 'coworkerd'));
+      await writeFile(join(context, 'Dockerfile'), 'ARG RELEASE_IMAGE\nFROM ${RELEASE_IMAGE}\nCOPY coworkerd /opt/coworkerd/bin/coworkerd\n');
+      await this.command('docker', ['build', '--tag', this.image, '--build-arg',
+        `RELEASE_IMAGE=${this.releaseImage}`, context], { timeout: 240000 });
+      return;
+    }
     const context = join(this.directory, 'image');
     await Promise.all(['bin', 'docker'].map(dir => mkdir(join(context, dir), { recursive: true })));
-    const binaries = this.binariesDirectory ?? process.env.COWORKERD_CLUSTER_BIN_DIR ?? join(this.productRoot, 'build');
     const files = Object.fromEntries(['coworkerd', 'coworkerd-apiserver', 'coworkerd-launcher']
       .map(file => [`bin/${file}`, join(binaries, file)]));
-    if (this.platformFixture || this.databaseAlarmFixture || this.alarmWallMs !== undefined) {
+    if (fixture) {
       files['bin/coworkerd'] = join(binaries, 'coworkerd-platform-test');
     }
     for (const file of ['workerd', 'coworkerd-threaded']) files[`bin/${file}`] = join(this.kernel, file);
@@ -140,6 +157,10 @@ export class Cluster {
     }
     for (const file of ['docker/Dockerfile', 'docker/entrypoint.sh']) files[file] = join(this.productRoot, file);
     await Promise.all(Object.entries(files).map(([file, source]) => copyFile(source, join(context, file))));
+    await this.command('docker', ['build', '--tag', this.image, '-f', join(context, 'docker/Dockerfile'), context], { timeout: 240000 });
+  }
+
+  async start() {
     if (this.peerAckGate) await mkdir(this.peerAckGate, { mode: 0o755 });
     if (this.fatalControl) await mkdir(this.fatalControl, { mode: 0o755 });
     if (this.durableLifecycleGate) await mkdir(this.durableLifecycleGate, { mode: 0o755 });
@@ -244,8 +265,8 @@ export class Cluster {
       }
     }
     await writeFile(this.override, JSON.stringify({ services: overrides }));
-    console.log(`Building ${this.image}`);
-    await this.command('docker', ['build', '--tag', this.image, '-f', join(context, 'docker/Dockerfile'), context], { timeout: 240000 });
+    console.log(`Preparing ${this.image}`);
+    await this.prepareImage();
     this.built = true;
     console.log(`Starting Compose project ${this.project}`);
     this.started = true;
@@ -301,11 +322,14 @@ export class Cluster {
         tenant: tenant.name, controlPlane: this.urls.apiserver, ingress: this.urls[nodes[0]], worker: name,
       })),
     ]);
-    const args = [join(root, 'cli/bin/cowctl.mjs'), 'deploy', '--version', version];
+    const args = ['deploy', '--version', version];
     if (!activate) args.push('--no-activate');
-    console.log(await this.command(process.execPath, args, {
-      cwd, token: tenant.token,
-    }));
+    console.log(await this.runCowctl(args, { cwd, token: tenant.token }));
+  }
+
+  runCowctl(args, options) {
+    if (this.cowctl) return this.command(this.cowctl, args, options);
+    return this.command(process.execPath, [join(root, 'cli/bin/cowctl.mjs'), ...args], options);
   }
 
   async diagnostics(name = 'suite', failure) {

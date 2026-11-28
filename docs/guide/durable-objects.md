@@ -64,7 +64,7 @@ budget and process count. At 128 KiB per idle connection, 4,096 root objects res
 live heaps also draw from this budget. Current default placement holds up to 256 ordinary
 object trees per process.
 
-After a declared secret or binding changes, the object's next request selects the updated definition. This uses the same bounded drain as a code update. Other objects reopen on their own next requests. Stateless Workers keep their loaded values until their isolates are evicted.
+After a declared secret or binding changes, or the Worker's CPU or memory limit, the object's next request selects the updated definition. This uses the same bounded drain as a code update. Other objects reopen on their own next requests. Stateless Workers keep their loaded values until their isolates are evicted.
 
 ## 2. Declare the namespace
 
@@ -126,6 +126,10 @@ webSocketError(ws, error) { console.error(String(error)); }
 Use `ctx.getWebSockets(tag?)`, `ctx.getTags(ws)` and `ctx.setWebSocketAutoResponse()` to manage accepted connections. An idle object's eviction leaves hibernatable connections open; the next delivered message constructs the object again with those connections and the same storage. Reconstruct in-memory state from storage in the constructor. Calling `ws.accept()` instead uses the ordinary WebSocket API and does not opt into this hibernation path.
 
 Inbound upgrades use the [WebSocket ceiling shared by all tenants on the ingress node](install.md#inbound-websocket-capacity). Compression is disabled. CPU is charged as message handlers execute.
+
+With the default [home mailbox](#threaded-object-admission), an incoming message over 2 MiB that reaches
+home admission is refused and the socket closes with `1013`. The mailbox's remaining capacity can also
+refuse a smaller message. See [#61](https://github.com/coworkerd/coworkerd/issues/61).
 
 An eligible tree retires after about ten seconds from its last event or the end of its last blocker. An otherwise idle tree with a standard `ws.accept()` connection has a deadline between 70 and 140 seconds. An I/O or wait-until operation can protect the tree for up to 15 minutes from that operation's start. The home checks for queued and live requests before retiring a tree and closes its idle standard sockets on retirement.
 
@@ -205,21 +209,30 @@ An acknowledged alarm whose hint or owner marker has not published before its no
 | Tenant bytes | 10 GiB by default (`durableObjectBytes`), using lagging per-node summaries; deleting namespaces / databases stop counting |
 | Logs | 256 KiB per event before truncation; the tenant's line rate, line size and buffer limits also apply |
 
-By default, a threaded durable process has four homes. Each version isolate copy can
-hold up to 1,024 object trees. A memory reset of a copy discards the in-memory instances
-of every tree it holds. Their confirmed SQLite state is available on reopen.
+A threaded durable process starts home threads as placements need them. Each home owns
+one version isolate copy, which can hold up to 1,024 object trees. Available process memory,
+native threads and file descriptors bound how many homes the process can run. Each home
+reserves one thread, five file descriptors and 256 KiB for its native loop. The node includes
+the homes that can fit in its host task-limit check. The isolate's heap, SQLite and other
+allocations also count toward process memory. Each root reserves four descriptors and
+16 KiB for routing. The safety ceiling `durableObjects.maxHomes` defaults to one home per MiB
+of the process budget, from 512 to 16,384. The node reports any lower ceiling set by the host
+task limit. The home returns its thread and reservations once its copy, calls and WAL
+registrations have settled.
 
-When a new ordinary object needs a place in a threaded durable process, it waits for an
-eligible idle tree to retire. The router prefers homes ready to run retirement and chooses
-by least recent use among them. This selection is process-wide. A new object can retire
-another tenant's idle object, which then reloads from confirmed storage on its next call.
-When a working set exceeds the available places, objects can retire and reopen repeatedly.
+Placement first looks for a compatible copy. An eligible idle tree can give up its place
+when a compatible copy or the process's resident-object budget is full. When an incoming
+definition needs a home and the process cannot start one, it reuses the least recently used
+home whose trees are all idle. This can retire several trees from another tenant at once.
+Each retired tree reloads from confirmed SQLite storage on its next call. A working set
+larger than the available resources can cause repeated retirement and reopening. A memory
+reset of a copy also discards every in-memory tree in that copy.
 A burst of first calls to many of a Worker's objects can queue while each home opens SQLite
 connections for its isolate copy one at a time.
 
 Retirement follows the existing facet and WebSocket hibernation rules. Queued calls, active
 events, tracked pending work, unconfirmed writes and unfinished handoffs keep their tree in place. When no
-eligible tree can make room, the call receives `OVERLOADED` with `dispatched: false` and
+eligible tree or home can make room, the call receives `OVERLOADED` with `dispatched: false` and
 `retryable: true`. If the node's five-second retirement retry window runs out, it returns
 the same capacity refusal. Per-copy placement, memory and descriptor limits also apply.
 An ordinary class exception leaves the instance available; fetch returns `500 EXECUTION_FAILED` with its message. CPU or memory termination resets the affected object tree, which is reconstructed on its next event. A durable slot does not move a suspect tenant into quarantine.
@@ -291,11 +304,10 @@ Simultaneous loss of the owner and all confirming peers can lose the tail not ye
 
 A failed confirmation returns `STORAGE_UNAVAILABLE`. The node synchronizes its repair/exclusion before replacing files, publishing exclusions or writing on a repaired image. Peers receive drops, including on reopened sessions; manifests carry the exclusions before the repaired object becomes LOCAL. Another node can still adopt an uncertain write before it receives that exclusion, but later history must remain consistent with that choice. A log append, short-write or flush failure freezes that epoch's append/confirmation: every later DO write
 on this node is refused, even after disk space is freed. Restart the node daemon to begin a new node epoch
-before retrying writes. A sidecar failure similarly freezes DO service until restart. If an open marker cannot be written, even a first read is unavailable. [Installation](install.md#upgrading-to-056) describes the required new stateful installation and stateless package replacement; [cluster state](../cluster-state.md), sections 11–12, explains the fences and recovery gates. Use application operation IDs or inspect state before retrying uncertain increments.
+before retrying writes. A sidecar failure similarly freezes DO service until restart. If an open marker cannot be written, even a first read is unavailable. [Cluster state](../cluster-state.md), sections 11–12, explains the fences and recovery gates. Use application operation IDs or inspect state before retrying uncertain increments.
 
-The remaining WAL, recovery and resource limitations in
-[Known issues in 0.5.6](install.md#known-issues-in-056) apply to DO and D1 data. There is no in-place stateful
-upgrade: use new data directories and a new bucket, and move data at the application level.
+The [installation guide](install.md#recovery-limits) lists the remaining WAL, recovery and resource limitations
+for Durable Objects and D1. Use new data directories, a new bucket and new configuration when moving from 0.5.
 
 ## 8. Checked differences from Cloudflare
 

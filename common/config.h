@@ -34,6 +34,8 @@ struct ProcessPoolConfig {
   // The durable processes d0, d1, ... (durableObjects.processes): each object runs in one of them, by its id. They are
   // not replaced with age or with requests; a rotation of one drains it before its next generation starts.
   uint32_t durableProcesses = 1;
+  // 0 derives the threaded home ceiling from the per-process memory budget.
+  uint32_t durableMaxHomes = 0;
   uint32_t idleEvictMs = 300000;
   uint32_t heatIdleMs = 30000;
   // The memory band's shared memory (MemoryWatermark), passed to every workerd; -1 when off.

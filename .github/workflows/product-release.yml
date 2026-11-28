@@ -1,0 +1,201 @@
+name: Prepare Coworkerd release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Product version without the v prefix (must match cli/package.json)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: product-release-${{ inputs.version }}
+
+env:
+  VERSION: ${{ inputs.version }}
+  COWORKERD_BUILD_CONTAINER: coworkerd-release-toolchain
+  COWORKERD_BUILD_JOBS: '4'
+  WRANGLER_SEND_METRICS: 'false'
+
+jobs:
+  package:
+    if: github.repository == 'coworkerd/coworkerd' && github.ref == 'refs/heads/main'
+    name: Build and test ${{ matrix.kernel-arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, kernel-arch: linux-x86_64, runner: ubuntu-24.04}
+          - {arch: arm64, kernel-arch: linux-arm64, runner: ubuntu-24.04-arm}
+    env:
+      ARCH: ${{ matrix.arch }}
+      KERNEL_ARCH: ${{ matrix.kernel-arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Check release inputs and pin
+        id: pin
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$VERSION" == "$(node -p 'require("./cli/package.json").version')" ]]
+          test -s "docs/releases/$VERSION.md"
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(docker info --format '{{.Architecture}}')" == "$(uname -m)" ]]
+          printf 'OUT=%s/product-release\nUNPACK=%s/unpacked-product-release\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          digest=$(python3 scripts/fetch-kernel.py --arch "$KERNEL_ARCH" --sha256)
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Cache the pinned kernel archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/kernel/${{ steps.pin.outputs.sha256 }}
+          key: kernel-${{ matrix.kernel-arch }}-${{ steps.pin.outputs.sha256 }}
+      - name: Prepare the Linux toolchain
+        run: |
+          mkdir -p "$OUT" "$UNPACK"
+          docker build --tag coworkerd-release-toolchain scripts/toolchain
+          docker run -d --init --name "$COWORKERD_BUILD_CONTAINER" \
+            -v "$PWD:/repo:ro" -v "$UNPACK:/release:ro" coworkerd-release-toolchain tail -f /dev/null
+          docker exec "$COWORKERD_BUILD_CONTAINER" bash -c \
+            'apt-get update -qq && apt-get install -y -qq --no-install-recommends ninja-build'
+          docker exec "$COWORKERD_BUILD_CONTAINER" cmake -S /repo -B /work/coworkerd-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCOWORKERD_TEST_WORKERD=
+      - name: Build the package and image
+        run: scripts/release.sh "$VERSION" --arch "$ARCH" --out "$OUT"
+      - name: Verify and test the packaged binaries
+        run: |
+          npm ci --prefix cli --registry=https://registry.npmjs.org
+          name="coworkerd-$VERSION-linux-$ARCH"
+          tar -xzf "$OUT/$name.tar.gz" -C "$UNPACK"
+          kernel=$(python3 scripts/fetch-kernel.py --arch "$KERNEL_ARCH" --installed)
+          # The pinned workerd is a test input. The sibling threaded executable comes from the package.
+          test -x "$kernel/workerd"
+          ln -s "/repo/${kernel#"$PWD/"}/workerd" "$UNPACK/$name/bin/workerd"
+          docker exec -i "$COWORKERD_BUILD_CONTAINER" bash -s -- "$name" "$COWORKERD_BUILD_JOBS" <<'SH'
+          set -euo pipefail
+          tree=/work/coworkerd-build
+          package="/release/$1"
+          compare_daemons() {
+            for file in coworkerd coworkerd-apiserver coworkerd-launcher; do
+              cmp "$tree/$file" "$package/bin/$file"
+            done
+          }
+          compare_daemons
+          cmake -S /repo -B "$tree" -DCOWORKERD_TEST_WORKERD="$package/bin/workerd" \
+            -DCOWORKERD_TEST_JUNIT="$tree/test-results.xml"
+          cmake --build "$tree" --target check --parallel "$2"
+          compare_daemons
+          SH
+      - name: Check the unit test report and collect the cluster fixture
+        run: |
+          docker cp "$COWORKERD_BUILD_CONTAINER:/work/coworkerd-build/test-results.xml" "$RUNNER_TEMP/test-results.xml"
+          python3 - "$RUNNER_TEMP/test-results.xml" <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse(sys.argv[1]).findall('.//testcase')
+          required = {'node-log-redaction', 'workerd-configuration', 'node-child-memory', 'node-threaded-durable-launch'}
+          missing = required - {case.get('name') for case in cases}
+          if missing or any(case.find(tag) is not None for case in cases for tag in ('failure', 'error', 'skipped')):
+              raise SystemExit(f'Expected all unit tests to pass. Missing: {sorted(missing)}')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print(f'CTest: {len(cases)} passed', file=summary)
+          PY
+          mkdir -p "$RUNNER_TEMP/cluster-fixtures"
+          docker cp "$COWORKERD_BUILD_CONTAINER:/work/coworkerd-build/coworkerd-platform-test" \
+            "$RUNNER_TEMP/cluster-fixtures/"
+      - name: Run the cluster suite against the saved release image
+        id: cluster
+        env:
+          COWORKERD_CLUSTER_BIN_DIR: ${{ runner.temp }}/cluster-fixtures
+        run: |
+          name="coworkerd-$VERSION-linux-$ARCH"
+          image="coworkerd:$VERSION"
+          docker load -i "$OUT/$name-image.tar.gz"
+          [[ "$(docker image inspect "$image" --format '{{.Id}}')" == "$(jq -er .image.id "$OUT/$name.json")" ]]
+          [[ "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" == "linux/$ARCH" ]]
+          container=$(docker create "$image")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir -p "$RUNNER_TEMP/image-files"
+          docker cp "$container:/opt/coworkerd/bin/." "$RUNNER_TEMP/image-files/"
+          for file in coworkerd coworkerd-apiserver coworkerd-launcher coworkerd-threaded coworkerd-syscalls-{startup,steady}.txt; do
+            cmp "$UNPACK/$name/bin/$file" "$RUNNER_TEMP/image-files/$file"
+          done
+          export COWORKERD_CLUSTER_RELEASE_IMAGE="$image"
+          export COWORKERD_CLUSTER_COWCTL="$UNPACK/$name/bin/cowctl"
+          kernel=$(python3 scripts/fetch-kernel.py --arch "$KERNEL_ARCH" --installed)
+          node tests/cluster/run.mjs "$kernel" | tee "$RUNNER_TEMP/cluster-results.log"
+          tail -n 2 "$RUNNER_TEMP/cluster-results.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload cluster failure diagnostics
+        if: failure() && steps.cluster.outcome == 'failure' && hashFiles('build/cluster-diagnostics/**') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: product-cluster-failure-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: build/cluster-diagnostics/
+          if-no-files-found: error
+      - name: Verify the tested assets before uploading
+        working-directory: ${{ runner.temp }}/product-release
+        run: sha256sum --check --strict SHA256SUMS
+      - name: Upload the tested assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: product-release-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/product-release/coworkerd-${{ inputs.version }}-linux-${{ matrix.arch }}.tar.gz
+            ${{ runner.temp }}/product-release/coworkerd-${{ inputs.version }}-linux-${{ matrix.arch }}-image.tar.gz
+            ${{ runner.temp }}/product-release/coworkerd-${{ inputs.version }}-linux-${{ matrix.arch }}.json
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  draft:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: product-release-*
+          path: ${{ runner.temp }}/tested
+      - name: Verify both architectures and write a single checksum file
+        run: python3 scripts/assemble-product-release.py "$VERSION" "$RUNNER_TEMP/tested" "$RUNNER_TEMP/draft"
+      - name: Create the draft release for the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$VERSION"
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
+          if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<< "$refs" > /dev/null; then
+            echo "Tag $tag already exists; use a new version or resolve the existing tag before retrying." >&2
+            exit 1
+          fi
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          if jq -es --arg tag "$tag" 'any(.[][]; .tag_name == $tag)' <<< "$releases" > /dev/null; then
+            echo "A release for $tag already exists. Check its draft and assets before retrying." >&2
+            exit 1
+          fi
+          url=$(gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+            --title "Coworkerd $VERSION" --notes-file "docs/releases/$VERSION.md" "$RUNNER_TEMP/draft/"*)
+          printf '[Draft %s](%s) from %s.\n' "$tag" "$url" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
+
+Stateless Workers, Durable Objects and databases all run on the threaded server. It is the only backend.
+Install 0.6.0 with fresh data directories, a new bucket and new configuration. Coworkerd does not carry
+forward 0.5 state or configuration. See the [0.6.0 release notes](docs/releases/0.6.0.md).
 
 - **Behavior change.** Durable Objects and databases always use the threaded server. Threaded alarms use request admission. The node rejects these configuration fields as unknown: `durableObjects.threadedStorage`, `durableObjects.alarmFireConcurrency`, `workerdPath`, `runtimePath`, `gc`, `idleDestroyIntervalMs`, `processPool.probeOverdueMs`, `processPool.pausedAdmissionWaitMs`, `processPool.sqlCpuLimitMs` and `processPool.sqlWallLimitMs`. Set `processPool.threadedExecutable` to select a different executable path. The release package ships `coworkerd-threaded` and checks both syscall tables against its digest. `placement.tenantRootLimit` and `placement.tenantNestedLimit` exclude Durable Object and database calls. See the [configuration reference](docs/guide/install.md#5-configuration-reference).
 

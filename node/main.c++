@@ -10368,9 +10368,11 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
   KJ_REQUIRE((pool.count + pool.quarantineProcesses + pool.durableProcesses == 0) ||
       (pool.threadedMemoryBytes > 0 && pool.threadedMemoryBytes <= memoryShare),
       "native process memory budget exceeds its node share", memorySource.c_str());
-  if (pool.count + pool.quarantineProcesses > 0) {
-    const auto nativeGenerations = uint64_t(pool.count) + pool.quarantineProcesses + 1;
-    const auto fixedThreads = 32 + nativeGenerations * 27 + uint64_t(pool.durableProcesses) * 8;
+  const auto ordinaryProcesses = uint64_t(pool.count) + pool.quarantineProcesses;
+  const auto nativeGenerations = ordinaryProcesses == 0 ? 0 : ordinaryProcesses + 1;
+  if (nativeGenerations != 0 || pool.durableProcesses != 0) {
+    const auto durableGenerations = pool.durableProcesses == 0 ? 0 : uint64_t(pool.durableProcesses) + 1;
+    auto fixedThreads = 32 + nativeGenerations * 27 + durableGenerations * 32;
     uint64_t uidThreads = 0;
 #ifdef __linux__
     // RLIMIT_NPROC counts every existing thread of the real UID, including
@@ -10410,13 +10412,48 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
       }
     }
 #endif
-    if (!pool.inFlightLimitGiven) {
+    const auto taskHeadroom = std::min(uidHeadroom, cgroupHeadroom);
+    const bool deriveOrdinarySlots = nativeGenerations != 0 && !pool.inFlightLimitGiven;
+    uint64_t hardDescriptors = 0;
+    if (deriveOrdinarySlots) {
       rlimit descriptors;
       KJ_SYSCALL(getrlimit(RLIMIT_NOFILE, &descriptors));
-      const auto plan = coworkerd::planEagerCalls(pool.threadedMemoryBytes,
-          coworkerd::remainingBudget(std::min(uidHeadroom, cgroupHeadroom), fixedThreads),
-          nodeHardDescriptorLimit(descriptors.rlim_max), nativeGenerations, pool.durableProcesses,
-          pool.durableInFlightLimit(), config.webSocketsPerNode);
+      hardDescriptors = nodeHardDescriptorLimit(descriptors.rlim_max);
+    }
+    const auto planOrdinary = [&](uint64_t tasks) {
+      return coworkerd::planEagerCalls(pool.threadedMemoryBytes, tasks, hardDescriptors,
+          nativeGenerations, pool.durableProcesses, pool.durableInFlightLimit(), config.webSocketsPerNode);
+    };
+    if (durableGenerations != 0) {
+      // Keep enough ordinary slots to resolve placement defaults and honor
+      // explicit limits when dividing the remaining tasks among generations.
+      uint64_t minimumOrdinarySlots = 1;
+      if (pool.inFlightLimitGiven) {
+        minimumOrdinarySlots = pool.inFlightLimit;
+      } else if (pool.count != 0) {
+        const auto forRoots = config.rootLimitGiven ? 0 :
+            (uint64_t(std::max(config.tenantRootLimit, 1u)) * 4 + 2) / 3;
+        const auto forNested = config.nestedLimitGiven ? 0 : std::max({uint64_t{2},
+            uint64_t(config.tenantNestedLimit), config.rootLimitGiven ? uint64_t(config.rootLimit) + 1 : 0});
+        const auto nodeSlots = std::max({uint64_t{1}, forRoots, forNested});
+        minimumOrdinarySlots = (nodeSlots + pool.count - 1) / pool.count;
+      }
+      const auto ordinaryCeiling = deriveOrdinarySlots ? planOrdinary(UINT64_MAX).slots : pool.inFlightLimit;
+      const auto homeTasks = coworkerd::shareDurableHomeTasks(
+          coworkerd::remainingBudget(taskHeadroom, fixedThreads), nativeGenerations,
+          durableGenerations, ordinaryCeiling, minimumOrdinarySlots);
+      const auto plan = coworkerd::planDurableHomes(
+          pool.threadedMemoryBytes, pool.durableMaxHomes, homeTasks);
+      KJ_REQUIRE(plan.ceiling > 0, "insufficient host task capacity for one home per durable generation");
+      pool.durableMaxHomes = plan.ceiling;
+      fixedThreads += durableGenerations * plan.threadsPerGeneration;
+      if (plan.ceiling < plan.requested) {
+        std::cout << "[server] {\"event\":\"warning\",\"subject\":\"durable-home-capacity\",\"requested\":"
+            << plan.requested << ",\"effective\":" << plan.ceiling << ",\"taskLimited\":true}" << std::endl;
+      }
+    }
+    if (deriveOrdinarySlots) {
+      const auto plan = planOrdinary(coworkerd::remainingBudget(taskHeadroom, fixedThreads));
       KJ_REQUIRE(plan.slots > 0, "insufficient host task or descriptor capacity for one ordinary call slot");
       pool.inFlightLimit = plan.slots;
       if (plan.slots < plan.requested) {
@@ -10436,6 +10473,8 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
       processLimit.rlim_cur = uidRequired;
       KJ_SYSCALL(setrlimit(RLIMIT_NPROC, &processLimit), "cannot set thread soft limit", uidRequired);
     }
+  }
+  if (nativeGenerations != 0) {
     const auto minimumMemory = (64ull << 20) + (uint64_t(pool.inFlightLimit) + 16) * (256ull << 10) + (2ull << 20);
     KJ_REQUIRE(pool.threadedMemoryBytes - std::min<uint64_t>(pool.threadedMemoryBytes / 10, std::max<uint64_t>(8ull << 20, uint64_t(pool.inFlightLimit) << 20)) > minimumMemory,
         "native process memory budget leaves no active Worker", minimumMemory, pool.threadedMemoryBytes);

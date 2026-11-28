@@ -56,10 +56,8 @@
 #define SECCOMP_FILTER_FLAG_NEW_LISTENER (1UL << 3)
 #endif
 
-// Release metadata: scripts/release.sh writes coworkerd-version.h into the build's generated directory.
-#if __has_include("coworkerd-version.h")
+// scripts/release.sh sets the release metadata. The development header is empty.
 #include "coworkerd-version.h"
-#endif
 #ifndef COWORKERD_VERSION
 #define COWORKERD_VERSION "0.0.0-dev"
 #endif

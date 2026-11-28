@@ -50,6 +50,9 @@ node tests/cluster/run.mjs "$kernel" --shard 1/4
 
 Each case that holds peer acknowledgements starts a fresh Compose project. Durable slots run the threaded server in every project.
 Set `COWORKERD_CLUSTER_BIN_DIR` to use daemons and a launcher from a different build directory.
+For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally loaded release image and
+`COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
+from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
 
 To measure the transport cost of 10,000 idle, open HTTP requests across two execution nodes:
 
@@ -113,6 +116,18 @@ the confirmed value. It prints the elapsed time from setting the report to the f
 the times recorded by the rotation supervisor. The old report stays in place. The fixture also leaves
 a second report queued behind another rotation while the reported process exits. Once the queue
 advances, the node skips the stale request and the ready replacement keeps serving.
+
+### Threaded durable home capacity
+
+The driver starts one durable process with the default home policy. It gives Workers of
+different tenants one object apiece, keeps each accepted object busy through a tracked
+background operation, and reads it periodically to check that its copy stays resident.
+It records the admitted and refused counts in the first batch with a capacity refusal,
+the pre-execution refusal replies and the exhausted resource.
+
+```sh
+node tests/cluster/durable-home-capacity-measure.mjs "$kernel" build/worker-homes.jsonl
+```
 
 ### Single-node waiting calls
 
@@ -303,8 +318,8 @@ displaced database and reads its previously confirmed row. It then holds all thr
 checks the capacity refusal and recovery. A test fixture holds the final reservation past the
 one-second deadline so the case also verifies that the refusal is counted and the home is reusable.
 
-`durable-threaded-database-admission-mixed` fills the four default homes and runs a serial SQL scan
-while tenant objects from six definitions compete for the released homes in the same process.
+`durable-threaded-database-admission-mixed` configures four homes and runs a serial SQL scan while
+tenant objects from six definitions compete for the released homes in the same process.
 
 The database placement case checks HTTP SQL and D1 in both directions, batch rollback, two
 same-tenant databases in separate isolate copies of the same process generation before and after

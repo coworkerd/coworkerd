@@ -93,6 +93,21 @@ local release, update `SHA256SUMS` to include every published archive. For hoste
 `releaseTag` in the pin file. The hosted tag adds `-run-<id>-<attempt>` to the series tag, so earlier pins keep
 resolving to their original files.
 
+### Preparing a product release
+
+After the release gates are accepted, a maintainer dispatches
+[Prepare Coworkerd release](https://github.com/coworkerd/coworkerd/actions/workflows/product-release.yml)
+from `main` with the version in `cli/package.json`. Before dispatch, confirm the open issues named in
+`docs/releases/<version>.md`.
+
+Each Linux runner builds once with `scripts/release.sh` and the dispatched commit's kernel pin. CTest uses
+the packaged threaded executable and checks that the toolchain daemons match the archive byte for byte.
+The cluster suite uses the saved image and the packaged `cowctl`. Cases that require test hooks replace
+only the node daemon with `coworkerd-platform-test` in an image derived from the saved image.
+After both architectures pass, the workflow verifies and attaches the six assets and one `SHA256SUMS`
+to a draft for the tested commit. Check the draft and its assets before publishing it. If an upload fails
+after GitHub creates the draft, inspect the draft before retrying.
+
 ## CI and local unit tests
 
 The `CI` workflow runs on every pull request and on pushes to `main`, on GitHub-hosted Ubuntu 24.04 x86_64
@@ -147,6 +162,7 @@ Linux CI caches the archive by its pinned SHA-256 and verifies it before registe
 | `node-threaded-durable-cpu-events` (Linux only) | Both kernel binaries, for actual per-event CPU attribution during interleaved HTTP awaits and cumulative CPU enforcement on the original event |
 | `node-threaded-durable-launch` (Linux only) | Both kernel binaries, for durable test-role negotiation and storage refusal |
 | `node-threaded-durable-home-reservation` (Linux only) | Both kernel binaries, for home reservation before acknowledgement, refusal with all homes occupied, and credit return on cancellation |
+| `node-threaded-durable-home-resource` (Linux only) | Both kernel binaries, for dynamic growth to six busy homes at the default ceiling, descriptor refusal, and return of home threads and their reservations |
 | `node-threaded-durable-warm-copies` (Linux only) | Both kernel binaries, for reusing matching warm copies after idle retirement in reverse definition order while preserving stored state |
 | `node-threaded-durable-load-cancel` (Linux only) | Both kernel binaries, for a cold load whose only HTTP caller disconnects: the load ends, and a different definition placed on that home runs its own code |
 | `node-threaded-durable-http` (Linux only) | Both kernel binaries, for HTTP writes/reads, brief idle re-entry, and first requests after three idle retirement/wake cycles |

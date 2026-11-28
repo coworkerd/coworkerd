@@ -36,6 +36,11 @@ endforeach()
 
 set(GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${GENERATED_DIR}")
+# Keep the header in the compiler's dependency list even for a development build.
+# scripts/release.sh replaces it with release metadata before building.
+if(NOT EXISTS "${GENERATED_DIR}/coworkerd-version.h")
+  file(WRITE "${GENERATED_DIR}/coworkerd-version.h" "")
+endif()
 
 set(CAPNPC_OUTPUT_DIR "${GENERATED_DIR}")
 set(CAPNPC_SRC_PREFIX "${capnproto_SOURCE_DIR}/c++/src")
@@ -382,6 +387,10 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}" home-reservation)
     set_tests_properties(node-threaded-durable-home-reservation PROPERTIES TIMEOUT 20)
+    add_test(NAME node-threaded-durable-home-resource COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
+      "${COWORKERD_TEST_THREADED_PATH}" home-resource)
+    set_tests_properties(node-threaded-durable-home-resource PROPERTIES TIMEOUT 20)
     add_test(NAME node-threaded-durable-warm-copies COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}" warm-copies)

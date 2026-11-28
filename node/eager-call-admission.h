@@ -13,6 +13,35 @@ inline constexpr uint64_t remainingBudget(uint64_t budget, uint64_t used) {
   return budget - std::min(budget, used);
 }
 
+struct DurableHomePlan {
+  uint32_t requested, ceiling, threadsPerGeneration;
+};
+
+// Match the child's one-eighth admission pool and 256 KiB home reservation.
+// Memory already bounds the count in the child. Only a smaller task budget
+// needs to lower its ceiling.
+inline constexpr DurableHomePlan planDurableHomes(uint64_t processMemory,
+    uint32_t configured, uint64_t tasksPerGeneration) {
+  const auto requested = configured != 0 ? configured : static_cast<uint32_t>(
+      std::clamp<uint64_t>(processMemory >> 20, 512, 16384));
+  const auto reachable = std::min<uint64_t>(requested, processMemory / 8 / (256u << 10));
+  if (tasksPerGeneration < reachable) {
+    const auto ceiling = static_cast<uint32_t>(tasksPerGeneration);
+    return {requested, ceiling, ceiling};
+  }
+  return {requested, requested, static_cast<uint32_t>(reachable)};
+}
+
+// Give each generation an even share after fixed threads. An ordinary share
+// unused due to memory or descriptors is available to durable homes. The
+// caller sizes ordinary slots again after reserving the homes that can fit.
+inline constexpr uint64_t shareDurableHomeTasks(uint64_t tasks, uint64_t ordinaryGenerations,
+    uint64_t durableGenerations, uint32_t ordinaryCeiling, uint64_t ordinaryMinimum) {
+  const auto evenShare = tasks / (ordinaryGenerations + durableGenerations);
+  const auto ordinaryShare = std::min<uint64_t>(ordinaryCeiling, std::max(evenShare, ordinaryMinimum));
+  return remainingBudget(tasks, ordinaryGenerations * ordinaryShare) / durableGenerations;
+}
+
 inline constexpr uint64_t poolDescriptors(uint64_t nativeGenerations, uint64_t durableProcesses,
     uint32_t ordinarySlots, uint32_t durableSlots) {
   const auto child = uint64_t(ordinarySlots) * 8 + 256;

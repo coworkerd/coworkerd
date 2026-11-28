@@ -1,6 +1,6 @@
 # Coworkerd quickstart
 
-> For release 0.5.6.
+> For release 0.6.0.
 > From a wrangler project to the first request: start the cluster -> the administrator creates a tenant and a credential -> `cowctl init --tenant` -> `cowctl deploy` -> `curl` ->
 > `cowctl logs` -> a new version -> `cowctl rollback` -> `cowctl secret put` -> `cowctl usage`.
 > Installation details, bare-metal deployment and configuration are in [installing and running](install.md); which wrangler features work is in the [compatibility scope](compat.md); errors are in [error codes](errors.md).
@@ -13,16 +13,16 @@ a Worker's full name is `tenant/Worker`, so two tenants can each have a Worker c
 - **Docker Engine 28 or newer** and the Docker Compose plugin (Docker Desktop on the Mac has both; on Linux take a Compose that supports volume `subpath` and the healthcheck's `start_interval`, which the compose file uses; this page was run with Docker 29.2 and Compose 5.1);
 - **Node.js 22.5 or newer** (`node --version`): the wrangler that `cowctl deploy` runs requires Node.js 22, and `cowctl`'s adapter uses `path.matchesGlob`, which Node.js has since 22.5;
 - `curl`;
-- your architecture's two files from the release and the checksums: `coworkerd-0.5.6-linux-<arch>.tar.gz`, `coworkerd-0.5.6-linux-<arch>-image.tar.gz`,
+- your architecture's two files from [release v0.6.0](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.0) and the checksums: `coworkerd-0.6.0-linux-<arch>.tar.gz`, `coworkerd-0.6.0-linux-<arch>-image.tar.gz`,
   `SHA256SUMS`. A Mac (Apple silicon) uses `arm64`; most Linux servers use `amd64`.
 
 ## 1. Start the cluster (well under a minute)
 
 ```bash
 shasum -a 256 -c --ignore-missing SHA256SUMS        # on Linux: sha256sum -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.5.6-linux-arm64.tar.gz
-docker load -i coworkerd-0.5.6-linux-arm64-image.tar.gz
-cd coworkerd-0.5.6-linux-arm64
+tar -xzf coworkerd-0.6.0-linux-arm64.tar.gz
+docker load -i coworkerd-0.6.0-linux-arm64-image.tar.gz
+cd coworkerd-0.6.0-linux-arm64
 export COWORKERD_PACKAGE="$PWD" PATH="$PWD/bin:$PATH"
 (cd docker && docker compose up -d --wait)
 ```
@@ -218,8 +218,8 @@ cowctl status                                                       # the contro
 
 ```text
 $ cowctl status
-control plane http://127.0.0.1:18090: coworkerd-apiserver 0.5.6 (source <package source>), tenants revision 11, credentials revision 3; tenant acme
-node-1  active  coworkerd 0.5.6
+control plane http://127.0.0.1:18090: coworkerd-apiserver 0.6.0 (source <package source>), tenants revision 11, credentials revision 3; tenant acme
+node-1  active  coworkerd 0.6.0
 ```
 
 `cowctl status` names the control plane -- its `source` is the commit its binaries were built from, an example above --, the revisions of the tenant index and the credentials index it holds (each change of the desired state is a new revision in the object store), and the nodes;
@@ -248,8 +248,6 @@ with the admin credential it also shows each node's processes and the revision o
 `COWCTL_CONTROL_PLANE` overrides the control plane's address. On failure it prints one sentence plus the reason the control plane gave (cleaned: no secret values or absolute paths) and exits with 1; a usage error exits with 2, an interrupted command with 130.
 
 ## 13. Troubleshooting
-
-`COWORKERD_STATIC_HEAP_MIB` also bounds ordinary Worker preparation: the large-package lane reserves at most 21/32 of this heap. It charges eight times the v2 code bytes, or twice the v1 source bytes plus twice their actual JSON-escaped size, then four times the invocation descriptor. The default 128 MiB fits the maximum 10 MiB v2 code package with a descriptor up to 1 MiB, and ordinary ASCII v1 source of the same size. A v1 package with many characters requiring long JSON escapes can exceed this budget; lowering the heap can also make a package fail with non-retryable `409 LOAD_FAILED`. Startup logs and node state report this check. A separate lane admits up to four small preparations (about 126 KiB of v2 code each under the default heap); a slow startup holds its lane's slot until startup finishes, and medium packages queue behind a large preparation when the byte budget is full.
 
 | Symptom | Remedy |
 | --- | --- |
