@@ -48,8 +48,7 @@ node tests/cluster/run.mjs --list --shard 1/4
 node tests/cluster/run.mjs "$kernel" --shard 1/4
 ```
 
-Each case that holds peer acknowledgements starts a fresh Compose project. `durable-peer-ack` uses upstream durable processes.
-Cases beginning with `durable-threaded-` enable the experimental backend on the nodes specified by the case.
+Each case that holds peer acknowledgements starts a fresh Compose project. Durable slots run the threaded server in every project.
 Set `COWORKERD_CLUSTER_BIN_DIR` to use daemons and a launcher from a different build directory.
 
 To measure the transport cost of 10,000 idle, open HTTP requests across two execution nodes:
@@ -62,17 +61,58 @@ Run the capacity case explicitly on a Linux Docker host that can sustain 5,000 c
 execution node. It verifies both the forwarded and executing counts, then compares peer RPC messages per second
 and Linux main-thread CPU for each node before and during the held requests.
 
+### Expected failures with threaded durable storage
+
+The list is empty. The runner requires every case to pass.
+
 ### Threaded admission refusal
 
-`durable-threaded-admission-refusal` uses a single resident object slot on one owner and a one-event database
+`durable-threaded-admission-refusal` holds the single resident object slot busy on one owner and uses a one-event database
 mailbox on another. It checks Worker and object calls through fetch and RPC, plus public HTTP SQL and the D1
-binding. The child records the refusals without dispatching the writes. After capacity returns, each caller
-retries once and the stored counter or row confirms one write per retry.
+binding. The child records the refusals without dispatching the writes. Closing the held invocation lets admission retire the idle tree. Once capacity returns, each caller
+retries once and the stored counter or row confirms one write per retry. The object slot also
+stays occupied while a timer and an unawaited scheduler promise finish their writes.
+The case checks that both stored values survive subsequent admission retirement and reopen.
+It then holds peer WAL acknowledgements for a write issued after the response. The oldest
+resident object has no running event and keeps its slot until confirmation. Admission then
+retires it and a reopen verifies the committed value. The case requires zero
+`admissionWalTimeouts`.
 
 `durable-threaded-copy-reservation-refusal` consumes a one-shot marker at the cold-copy reservation step
 after mailbox admission. Fetch, RPC, public SQL, and D1 `run()` and `exec()` each confirm that the write
 did not start and that one retry applies it once. A Durable Object exception after writing and a SQL
 constraint failure retain their ordinary error results.
+
+### Threaded object residency
+
+Run the acceptance fixture in residency mode with a verified kernel that reports
+`objectSqliteConnections`. It probes 4,096 ordinary roots with bounded concurrency and
+checks the resident count and open SQLite count in the same publication from one child.
+The JSONL records each resident copy's V8 heap, external bytes and instance ID, plus SQLite
+reservations, process limits, reset counters and refused probes. The run requires every
+copy to retain its instance and all tree and isolate reset counts to stay at zero.
+Use `--sequential` to run only the sequential seed and reopen passes. The hosted idle job runs both
+workloads in separate clusters and uploads `idle.jsonl` and `idle-residency.jsonl`.
+The sequential report includes the cumulative `admissionWalTimeouts` and the change in each
+5,000-call seed or reopen pass.
+
+```sh
+node tests/cluster/durable-idle-measure.mjs "$kernel" build/durable-residency.jsonl --residency
+```
+
+### Threaded unconfirmed close recovery
+
+```sh
+node tests/cluster/run.mjs "$kernel" durable-threaded-unconfirmed-close
+```
+
+The fixture supplies an unconfirmed-close lifecycle count for one threaded generation while both
+replication peers hold a write's acknowledgements. It checks the pre-execution refusal during drain,
+releases the acknowledgements, and observes the old process exit before the successor starts and reads
+the confirmed value. It prints the elapsed time from setting the report to the first successful read and
+the times recorded by the rotation supervisor. The old report stays in place. The fixture also leaves
+a second report queued behind another rotation while the reported process exits. Once the queue
+advances, the node skips the stale request and the ready replacement keeps serving.
 
 ### Single-node waiting calls
 
@@ -266,22 +306,10 @@ one-second deadline so the case also verifies that the refusal is counted and th
 `durable-threaded-database-admission-mixed` fills the four default homes and runs a serial SQL scan
 while tenant objects from six definitions compete for the released homes in the same process.
 
-`durable-threaded-database-placement` uses the release daemon on the threaded owner and the upstream
-database backend on the other nodes. It checks HTTP SQL and D1 in both directions, batch rollback, two
-same-tenant databases in separate isolate copies of the same threaded process generation before and after
-idle release, and acknowledged writes recovered at a later shard epoch after either build's owner is killed.
-`durable-threaded-database-release` checks that a public SQL query succeeds through the platform
-database in the threaded owner's release daemon. To run the placement test with an actual older node build,
-point the runner at a checkout containing its built Linux `build/coworkerd` and its original `runtime/runtime.js`.
-
-```sh
-COWORKERD_CLUSTER_PREVIOUS_PRODUCT=/path/to/previous-checkout \
-  node tests/cluster/run.mjs "$kernel" durable-threaded-database-placement
-```
-
-The runner uses the older daemon and runtime on node 2 and records the SHA-256 of both node binaries.
-Set `COWORKERD_CLUSTER_PREVIOUS_KERNEL` to the older build's verified kernel directory when testing
-across a change to the node-to-kernel protocol.
+The database placement case checks HTTP SQL and D1 in both directions, batch rollback, two
+same-tenant databases in separate isolate copies of the same process generation before and after
+idle release, and acknowledged writes recovered at a later shard epoch after either owner is killed.
+The database release case checks public SQL on the release daemon with the default durable backend.
 
 To measure idle WebSocket memory on fresh clusters:
 
@@ -359,8 +387,9 @@ network. It uses one node, one ordinary workerd process and one threaded durable
 with a fresh cluster. Run the trial on an otherwise quiet Linux machine with the build tools above.
 The [Linux throughput report](../../docs/database-throughput.md) records the exact product revisions and raw runs.
 
-Build the current Object product and the two products from [the original comparison](../../docs/database-home-benchmark.md).
-The native SQLite experiment was built separately in #59. Its daemon and kernel pin come from that checkout.
+Build the current Object product to measure current throughput. The two products from
+[the original comparison](../../docs/database-home-benchmark.md) use the archived driver
+that prepared their Worker fixture. Their daemons and kernel pins come from their own checkouts.
 
 ```sh
 # Run from the checkout containing this benchmark. Use absolute paths for the product checkouts.
@@ -368,18 +397,20 @@ object_main=$PWD
 git fetch origin refs/pull/59/head
 git worktree add --detach ../object-84 3cd208d51ebe78d1c19c7e7e7ec7e85cbf29e2dd
 git worktree add --detach ../native-84 e88acea9a3630c67388dbccdd994b4d843a953eb
+git worktree add --detach ../database-benchmark-driver 6f0c75fa55447c1a519a45de4a6d4a018f24254b
+archived_driver=$(cd ../database-benchmark-driver && pwd)
 
 measure() {
-  local side=$1 checkout=$2 report=$3 kernel
+  local driver=$1 side=$2 checkout=$3 report=$4 kernel
   (cd "$checkout" && bash scripts/build.sh) || return
   kernel=$(cd "$checkout" && python3 scripts/fetch-kernel.py) || return
-  COWORKERD_CLUSTER_BIN_DIR="$checkout/build" node tests/cluster/database-home-benchmark.mjs \
+  COWORKERD_CLUSTER_BIN_DIR="$checkout/build" node "$driver/tests/cluster/database-home-benchmark.mjs" \
     "$side" "$checkout" "$kernel" "$report" --throughput
 }
 
-measure object "$object_main" "$PWD/throughput-object-main.jsonl"
-measure object "$(cd ../object-84 && pwd)" "$PWD/throughput-object-84.jsonl"
-measure native "$(cd ../native-84 && pwd)" "$PWD/throughput-native-84.jsonl"
+measure "$object_main" object "$object_main" "$PWD/throughput-object-main.jsonl"
+measure "$archived_driver" object "$(cd ../object-84 && pwd)" "$PWD/throughput-object-84.jsonl"
+measure "$archived_driver" native "$(cd ../native-84 && pwd)" "$PWD/throughput-native-84.jsonl"
 ```
 
 Finish builds and other CPU or I/O work before starting a timed trial. Use `--throughput-smoke` in place of
@@ -551,19 +582,19 @@ get those files and the cluster runner's combined output in `cluster.log`.
 | `bounded-child-request-leases` | Three batches release their HTTP, JavaScript RPC, and Durable Object leases across nodes while the root stays live. Each batch also covers a thrown RPC, a canceled response and a fixture failure before dispatch. |
 | `peer-partition-request-lease` | A paused peer with an open TCP connection produces `RESULT_UNCERTAIN` within the watchdog window. The resumed callee releases its old call and cannot write. |
 | `silent-request-lease` | A client isolated at the network layer is released by the configured TCP keepalive. |
-| `actor-request-lease`, `threaded-actor-request-lease` | An object timer between events can fetch and start a fresh object call tree. The upstream role also exercises D1. A callback taken over by a newer event uses that event's lease. |
-| `alarm-wall-time`, `threaded-alarm-wall-time` | Both Durable Object backends end and retry an alarm at the test-shortened wall limit. The legacy case also attempts to replace the private alarm method. |
+| `actor-request-lease`, `threaded-actor-request-lease` | An object timer between events can fetch and start a fresh object call tree. The first variant includes a D1 call. A callback taken over by a newer event uses that event's lease. |
+| `threaded-alarm-wall-time` | The threaded dispatcher ends and retries an alarm at the test-shortened wall limit. |
 | `sql-atomicity` | A successful SQL batch loses a write, or a write from a failed batch is visible after the duplicate-key error. |
 | `cpu-isolation` | A CPU-bound Worker escapes the CPU watchdog, returns an error other than `503 CPU_LIMIT_EXCEEDED`, or makes another Worker in the same process wait for it. |
 | `process-replacement` | Killing an ordinary workerd process marks a tenant without evidence, leaves its slot unavailable, or prevents the replacement from serving the next Worker request. |
 | `fatal-attribution` (test kernel) | A confirmed fatal exit fails to route the tenant's next call to quarantine, a peer fails to apply the suspect mark, a repeat exit affects the ordinary process, an unrelated tenant fails to recover, shared-cage exhaustion marks the last allocator, an exit through V8's own API check or one during the load stays unattributed, or V8's diagnostic is missing. |
 | `log-quota` | A node keeps too many log lines per second, discards another tenant's lines, keeps an older line over the tenant's byte budget, or returns a shortened line without `truncated: true`. |
-| `durable-peer-ack` | An HTTP reply or a JS RPC result from a Durable Object escapes while both replication peers hold positive append acknowledgements, or the write fails to return and read back its value after those acknowledgements are released. The run also checks a separate object's read during the hold. |
+| `durable-peer-ack` | An HTTP reply and a JS RPC result wait while both replication peers hold positive append acknowledgements. After the acknowledgements are released, each write completes and reads back its value. A separate object serves reads during the hold. |
 | `durable-takeover` | After the owner is killed during concurrent writes, another live node must take ownership in a later epoch and recover every write for which the client received a complete success response. Writes without such a response may survive or be lost. The case detects premature acknowledgements that lead to lost writes in the run. It measures neither a recovery deadline nor survival after multiple node losses. |
 | `durable-slow-holder` | A TCP relay delays the previous holder's peer replies past the recovery deadline while the holder keeps its lease. The successor reports the waiting object and holder, then reads the confirmed value after the relay releases the replies. |
-| `durable-threaded-mixed` | HTTP and RPC replies on a threaded owner wait for upstream peer acknowledgements while another home serves a read. Rotation waits for a gated write, and clean rotation, a cut WAL socket, and rotation of a stopped child must reopen confirmed data. A due alarm survives the threaded node's drain and fires upstream. The restarted threaded node then confirms a write as a peer and recovers it in a later ownership epoch. |
-| `durable-threaded-database-alarm` | The upstream request and the native threaded event each clear a real alarm on `SqlDatabase`. After the owner's durable process rotates, the database still reads its saved SQL row, holds no alarm and receives no further dispatches for it. The test executable supplies the setup and observation requests. |
-| `durable-threaded-database-accounting` | Public SQL on upstream and threaded owners is attributed to the same database Worker in admitted executions, dispatch logs and native metering. A non-database platform object on the threaded owner uses the same tenant's platform Worker. |
+| `durable-threaded-rotation-recovery` | HTTP and RPC replies on a threaded owner wait for peer acknowledgements while another home serves a read. Rotation waits for a gated write, and clean rotation, a cut WAL socket, and rotation of a stopped child must reopen confirmed data. A due alarm survives its owner's drain and fires on a successor. The restarted threaded node then confirms a write as a peer and recovers it in a later ownership epoch. |
+| `durable-threaded-database-alarm` | Two shard owners each clear a real alarm on `SqlDatabase`. After the owner's durable process rotates, the database still reads its saved SQL row, holds no alarm and receives no further dispatches for it. The test executable supplies the setup and observation requests. |
+| `durable-threaded-database-accounting` | Public SQL on two shard owners is attributed to the same database Worker in admitted executions, dispatch logs and native metering. A non-database platform object on the threaded owner uses the same tenant's platform Worker. |
 | `durable-threaded-takeover` | The owner-loss workload runs on three threaded nodes, with positive peer acknowledgements held at the moment of owner loss. Every fully acknowledged write must survive takeover. |
 | `durable-platform-definition` | A separate node executable installs fixture definitions for two tenants. Ordinary bindings reach the shard owner's build across two builds. Copy tokens show warm reuse within a tenant and isolation across tenants. A platform object runs an alarm, reopens after idle release, and recovers every acknowledged SQL write after owner loss. |
 | `durable-threaded-fence` | A paused old owner has positive acknowledgements withheld until a live node acquires a higher shard epoch. Releasing the acknowledgements before the confirmation deadline must never return success to that old owner's write. The next owner still reads the earlier confirmed value. |

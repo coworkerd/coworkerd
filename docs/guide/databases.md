@@ -1,6 +1,6 @@
 # Databases (D1's shape)
 
-> For release 0.5.6. A database is a Durable Object: it gets the same replication, the same rebuild
+> A database is a Durable Object: it gets the same replication, the same rebuild
 > after its owner changes and the same limits ([compatibility scope](compat.md), [durable objects](durable-objects.md)).
 > The API is D1's, so an application written for D1 runs unchanged within the subset below.
 
@@ -15,8 +15,7 @@ by `durableObjectBytes` (10 GiB by default).
 
 ### Threaded database capacity
 
-A Linux shard owner with [`durableObjects.threadedStorage`](install.md#durable-objects-and-local-storage)
-enabled serves both D1 bindings and HTTP SQL. Each open database has its own isolate copy and
+The shard owner serves both D1 bindings and HTTP SQL on the threaded server. Each open database has its own isolate copy and
 home. At the default home count, one durable process handled four busy databases at once.
 Two processes handled eight when the database keys were distributed across both. Each process
 receives a share of the node's memory budget, and a smaller resource budget can lower capacity.
@@ -339,39 +338,23 @@ be used again in this release.
 
 ### SQL deadlines
 
-On a threaded owner, an HTTP SQL query or D1 query has a 30-second wall deadline, including
+An HTTP SQL query or D1 query has a 30-second wall deadline, including
 placement, queueing, storage recovery and SQL work. A whole batch shares one deadline. A deadline
 returns HTTP `503 SQL_LIMIT_EXCEEDED` or D1 `D1_ERROR: SQL_LIMIT_EXCEEDED: …`. A full HTTP SQL
 disconnect also cancels the running statement. In either case, the transaction rolls back and the next
 query can use the same open database. WAL confirmation runs under its own timeout after SQL execution.
 
-On an upstream owner, each database event has a cumulative native SQL CPU budget of 200 ms by default
-and an 800 ms active SQL wall-time fallback. Statements in the event share that budget across awaits.
-Configure `processPool.sqlCpuLimitMs` and `processPool.sqlWallLimitMs` in the [node configuration](install.md).
-Each native compilation or row step is sampled randomly with probability 1/16. A sampled segment without
-a SQLite progress callback contributes its first 250 microseconds of CPU multiplied by 16, plus any
-excess at its actual value. Segments invoking the progress callback are measured directly.
-
-How much work fits in a budget depends on the node's CPU. Split large updates and scans into bounded
-requests, for example by key range. On an upstream owner, a running statement blocks the shared event
-loop. Keep any raised upstream SQL limits below `processPool.stuckTimeoutMs` (3000 ms by default).
-
-An upstream SQL limit ends the current database object and returns `503 SQL_LIMIT_EXCEEDED`, naming
-the cause and configured limit. A batch, one ingest segment, or one migration file including its
-`d1_migrations` row fails as a whole. Earlier confirmed segments and files remain. Concurrent
-`STORAGE_UNAVAILABLE` and `RESULT_UNCERTAIN` retain their confirmation meaning and priority.
-
-For a tenant's own `ctx.storage.sql`, an interrupted write rolls back the transaction even if caught. A read error escaping `transactionSync` rolls back; if caught, earlier complete statements may commit, while later SQL in the event is refused. See [Durable Objects](durable-objects.md). A smaller Worker CPU allowance does not replace the SQL budget inside a native statement. With a 50 ms Worker CPU allowance and the default 200 ms SQL budget, a long SQL test returned `503 CPU_LIMIT_EXCEEDED` after about 220 ms; the Worker allowance took effect when native execution returned.
-
-SQL interruption is cooperative. A costly function or blocking I/O without SQLite progress callbacks
-can exceed the SQL limit. On upstream owners, a sequence of callback-free segments each taking more
-than 250 microseconds is undercounted by the sampled estimate. The process watchdog is the fallback.
+Each ingest segment and migration file uses its own transaction. If a deadline expires, earlier confirmed
+segments or files remain. Concurrent `STORAGE_UNAVAILABLE` and `RESULT_UNCERTAIN` retain their
+confirmation meaning. Split work that can exceed the deadline into smaller key ranges or transactions.
+SQLite checks for interruption as it runs. A costly function or blocking I/O without progress callbacks
+can run beyond the deadline.
 
 ### Storage and transaction limits
 
 Each SQL HTTP request is one event of the database object; statements in a batch share that event's limits. The same durability and estimated tenant storage quota apply as to other objects. A failed `exec()` keeps earlier successful lines; `batch()` rolls back on a statement failure. SQL errors use D1 error prefixes. HTTP SQL preserves the node's status and body, including `success:false` with status 200 and platform errors such as `STORAGE_UNAVAILABLE`, `DO_OBJECT_TOO_LARGE` and `QUOTA_EXCEEDED`. It tries another member only when connection establishment failed or the node returned a refusal known to precede execution ([errors](errors.md), section 4). Losing the reply after connecting returns `503 RESULT_UNCERTAIN` without replaying the request. A confirmation failure can leave changes readable locally until the object is reopened and repaired: do not blindly repeat a non-idempotent statement. Simultaneous loss of the owner and all confirming peers may lose the unuploaded tail. Deletions and other transactions that do not grow the database remain permitted over a byte limit. No read replicas or Sessions API provide another consistency mode.
 
-On threaded database homes, one transaction must fit in one
+One database transaction must fit in one
 recoverable WAL record. With default node settings, the encoded record can hold 67,104,768 bytes.
 The frame budget reserves the record's identity fields, length fields, checksum and WAL generation
 header. Each SQLite frame counts its page and its 24-byte frame header. Lowering
