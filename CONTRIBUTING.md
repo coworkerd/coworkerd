@@ -93,6 +93,22 @@ local release, update `SHA256SUMS` to include every published archive. For hoste
 `releaseTag` in the pin file. The hosted tag adds `-run-<id>-<attempt>` to the series tag, so earlier pins keep
 resolving to their original files.
 
+### Preparing a product release
+
+After the release gates are accepted, a maintainer dispatches
+[Prepare Coworkerd release](https://github.com/coworkerd/coworkerd/actions/workflows/product-release.yml)
+from `main` with the version in `cli/package.json`. Before dispatch, confirm the changelog date and the
+open issues named in `docs/releases/<version>.md`. For 0.6.0 the release gates are
+[#154](https://github.com/coworkerd/coworkerd/pull/154) and [#40](https://github.com/coworkerd/coworkerd/issues/40).
+
+Each Linux runner builds once with `scripts/release.sh` and the dispatched commit's kernel pin. CTest uses
+the packaged threaded executable and checks that the toolchain daemons match the archive byte for byte.
+The cluster suite uses the saved image and the packaged `cowctl`. Cases that require test hooks replace
+only the node daemon with `coworkerd-platform-test` in an image derived from the saved image.
+After both architectures pass, the workflow verifies and attaches the six assets and one `SHA256SUMS`
+to a draft for the tested commit. Check the draft and its assets before publishing it. If an upload fails
+after GitHub creates the draft, inspect the draft before retrying.
+
 ## CI and local unit tests
 
 The `CI` workflow runs on every pull request and on pushes to `main`, on GitHub-hosted Ubuntu 24.04 x86_64

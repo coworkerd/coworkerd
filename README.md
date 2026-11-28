@@ -30,7 +30,7 @@ requests or WebSocket connections, rechecks dispatch and replication channels, a
 parser's regression for repeated `WITH` references.
 There is no in-place upgrade for clusters that use Durable Objects or D1; install with new data directories
 and a new bucket, then move data at the application level. Read the
-[upgrade procedure and known issues](docs/guide/install.md#upgrading-to-056).
+[0.5.6 upgrade procedure and known issues](https://github.com/coworkerd/coworkerd/blob/v0.5.6/docs/guide/install.md#upgrading-to-056).
 Development continues on `main`. See the [CHANGELOG](CHANGELOG.md).
 
 0.5 runs stateless and stateful Workers. The 0.5.6 stateful installation requires new storage; stateless

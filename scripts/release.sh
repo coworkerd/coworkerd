@@ -354,4 +354,4 @@ PY
 log "assets in $OUT:"
 (cd "$OUT" && ls -l coworkerd-"$VERSION"-* SHA256SUMS | sed 's/^/[release]   /' >&2)
 log "upload (once both architectures are in $OUT):"
-log "  gh release create v$VERSION --repo coworkerd/coworkerd --title 'Coworkerd $VERSION' --notes-file <notes> $OUT/coworkerd-$VERSION-linux-*.tar.gz $OUT/coworkerd-$VERSION-linux-*.json $OUT/SHA256SUMS"
+log "  gh release create v$VERSION --repo coworkerd/coworkerd --draft --target '$(git -C "$ROOT" rev-parse HEAD)' --title 'Coworkerd $VERSION' --notes-file <notes> $OUT/coworkerd-$VERSION-linux-*.tar.gz $OUT/coworkerd-$VERSION-linux-*.json $OUT/SHA256SUMS"
