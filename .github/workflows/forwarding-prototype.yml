@@ -26,19 +26,24 @@ jobs:
           cmake --build build --target coworkerd-bench-http-forwarder
           go build -o build/forwarding-load tests/cluster/main-thread-profile/forwarding-load.go
       - name: Hold the client, upstream and runner constant across all cells
+        shell: bash
         run: |
           mkdir -p reports
           {
             printf 'Runner %s / %s %s\n' "$RUNNER_NAME" "$ImageOS" "$ImageVersion"
             git rev-parse HEAD
-            git rev-parse HEAD^
+            git cat-file -p HEAD | sed -n 's/^parent /measurement source /p'
             uname -a
             lscpu
             go version
             clang++-19 --version
             nproc
             taskset -pc "$$"
-            cat /proc/self/cgroup /sys/fs/cgroup/cpu.max
+            cat /proc/self/cgroup
+            group=$(sed -n 's/^0:://p' /proc/self/cgroup)
+            if [[ -r "/sys/fs/cgroup$group/cpu.max" ]]; then
+              cat "/sys/fs/cgroup$group/cpu.max"
+            fi
             sha256sum build/coworkerd-bench-http-forwarder build/forwarding-load
           } > reports/runner.txt
           python3 -B tests/cluster/main-thread-profile/measure-forwarding.py reports/windows.jsonl \
