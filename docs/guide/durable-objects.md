@@ -64,7 +64,7 @@ budget and process count. At 128 KiB per idle connection, 4,096 root objects res
 live heaps also draw from this budget. Current default placement holds up to 256 ordinary
 object trees per process.
 
-After a declared secret or binding changes, the object's next request selects the updated definition. This uses the same bounded drain as a code update. Other objects reopen on their own next requests. Stateless Workers keep their loaded values until their isolates are evicted.
+After a declared secret or binding changes, or the Worker's CPU or memory limit, the object's next request selects the updated definition. This uses the same bounded drain as a code update. Other objects reopen on their own next requests. Stateless Workers keep their loaded values until their isolates are evicted.
 
 ## 2. Declare the namespace
 
