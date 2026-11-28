@@ -7,6 +7,10 @@ The source and baseline use main at `dfc8803731a33feaaf8796313a0053d403f5ba8a`.
 The node continues to own placement and durable history. The threaded child hosts object events and native database
 operations. Billing and separation by trust level are outside this design.
 
+The threaded-only product switch and its acceptance were carried out on main at `4dd9d58`.
+The final record includes the five correctness gates for 0.6.0, their source revisions and the
+measurements. [Acceptance record](threaded-durable-acceptance.md)
+
 ## Original baseline and proposed boundary
 
 `ProcessPool` in [node/process-pool.c++](../node/process-pool.c++) maps an object key to a durable slot, explicitly
@@ -754,6 +758,9 @@ upgrades with process and node failures. Test downgrade via confirmed close or p
 fallback is still available. Maintenance completes the switch only after those gates pass.
 
 ## Final acceptance gates
+
+The table records the original design criteria. The release acceptance records the five
+correctness gates selected in #40. [Release acceptance results](threaded-durable-acceptance.md#gate-results)
 
 All latency measurements use monotonic clocks and report nearest-rank p50/p99, sample counts, failures
 and process generation. Record engine and CPU configuration, test load and prewarming. Use the public
