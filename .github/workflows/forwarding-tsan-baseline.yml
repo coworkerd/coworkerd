@@ -12,7 +12,7 @@ jobs:
       CC: clang-19
       CXX: clang++-19
       CMAKE_BUILD_PARALLEL_LEVEL: 4
-      TSAN_OPTIONS: halt_on_error=1:exitcode=66
+      TSAN_OPTIONS: halt_on_error=1:exitcode=66:external_symbolizer_path=/usr/bin/llvm-symbolizer-19
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -23,7 +23,7 @@ jobs:
           mkdir -p reports
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang-19 libclang-rt-19-dev libstdc++-14-dev cmake ninja-build libssl-dev
+            clang-19 llvm-19 libclang-rt-19-dev libstdc++-14-dev cmake ninja-build libssl-dev
           sudo sysctl -w vm.mmap_rnd_bits=28 | tee reports/runner.txt
           {
             printf '%s %s %s\n' "$RUNNER_NAME" "$ImageOS" "$ImageVersion"
@@ -44,7 +44,7 @@ jobs:
           code=0
           "$RUNNER_TEMP/known-race" > reports/known-race.txt 2>&1 || code=$?
           test "$code" = 66
-          rg 'ThreadSanitizer: data race' reports/known-race.txt
+          grep -F 'ThreadSanitizer: data race' reports/known-race.txt
       - name: Build the instrumented node and run a baseline smoke
         shell: bash
         run: |
