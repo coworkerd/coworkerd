@@ -1948,8 +1948,9 @@ async function invocationBudgets(cluster) {
     };
   `, { wrangler: { migrations: [{ tag: 'v1', new_sqlite_classes: ['BudgetActor'] }],
     durable_objects: { bindings: [{ name: 'OBJECT', class_name: 'BudgetActor' }] } } });
-  assert.deepEqual(json(await workerCall(cluster, node, tenant, 'budget-object'), 200, 'Durable Object subrequest budget'),
-    { completed: 200 });
+  // Tracing 200 serial calls across shard owners can exceed the ordinary harness timeout.
+  const objectBudget = await workerCall(cluster, node, tenant, 'budget-object', { timeout: 20000 });
+  assert.deepEqual(json(objectBudget, 200, 'Durable Object subrequest budget'), { completed: 200 });
 
   await cluster.api(tenant.path, { method: 'PATCH', body: { defaultLimits: { subrequests: 5, d1Queries: 2 } } });
   const lower = await eventually('tenant budget is visible', async () => {
