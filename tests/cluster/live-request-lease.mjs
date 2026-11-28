@@ -286,10 +286,14 @@ async function prepareLeaseWorker(cluster, tenantName, withD1 = false, withChild
   const path = `/${tenant.name}/lease-stream`;
   // In this fixture both lease Workers have a home other than the first node.
   assert.equal((await cluster.state(ingress)).placement.ingressPlacement, true);
-  await eventually('the version and CPU limit are visible at ingress', async () => {
-    const state = await cluster.state(ingress);
+  // A changed limit is a new definition for a resident object. A node that opened one before it applied
+  // the limit would refuse the later calls as draining, so no case calls before every node has applied it.
+  await eventually('the version and CPU limit are applied on every node', async () => {
     const status = await cluster.api('/v1/status');
-    assert.equal(String(state.storage.appliedTenantsRevision), String(status.storage.tenantsRevision));
+    for (const node of cluster.nodes) {
+      const state = await cluster.state(node);
+      assert.equal(String(state.storage.appliedTenantsRevision), String(status.storage.tenantsRevision));
+    }
     assert.deepEqual(await request(base, path), { status: 200, text: 'ready' });
   });
   return { ingress, base, path };
