@@ -5,7 +5,7 @@ Subject: [PATCH] Release a durable copy that never hosted a root
 
 
 diff --git a/src/workerd/threaded/threaded-server-test.c++ b/src/workerd/threaded/threaded-server-test.c++
-index 3e46519d85f9867aa18730da1bf31dd33effeac3..d9501cfe40c9a790434a7cc3c37ee0c5cf02bd3c 100644
+index a6ebd23db1fa5e3ed43996fda2687c6333b884bf..9225a9176fc8536aa17908845a5c7cb64bf8c5da 100644
 --- a/src/workerd/threaded/threaded-server-test.c++
 +++ b/src/workerd/threaded/threaded-server-test.c++
 @@ -183,14 +183,16 @@ KJ_TEST("platform databases use the database Worker and a copy pinned to the spe
@@ -32,10 +32,10 @@ index 3e46519d85f9867aa18730da1bf31dd33effeac3..d9501cfe40c9a790434a7cc3c37ee0c5
  
  KJ_TEST("above the admission ceiling a database replaces only a sufficient charge within the hard budget") {
 diff --git a/src/workerd/threaded/threaded-server.c++ b/src/workerd/threaded/threaded-server.c++
-index 7fad5a55bf7168dad391be0de317b1956c1fda57..9296d616928ac5b5d2f035443d5b79143ccb1953 100644
+index 10fe7d79b2375f9c09149e19f871d6e94132ef14..1b4925e81ff2fbec9e9c203240d47778fecd4bdf 100644
 --- a/src/workerd/threaded/threaded-server.c++
 +++ b/src/workerd/threaded/threaded-server.c++
-@@ -1580,6 +1580,8 @@ struct Slot {
+@@ -1582,6 +1582,8 @@ struct Slot {
    std::atomic<uint> active{0}, maxActive{0}, creates{0};
    std::function<void(bool)> homeTurn;
    std::function<void(Worker::Actor &)> resetDurableRoot;
@@ -44,7 +44,7 @@ index 7fad5a55bf7168dad391be0de317b1956c1fda57..9296d616928ac5b5d2f035443d5b7914
  };
  
  struct Entry {
-@@ -2341,11 +2343,11 @@ bool productPlatformPlan(Json::Reader plan) {
+@@ -2344,11 +2346,11 @@ bool productPlatformPlan(Json::Reader plan) {
  constexpr char PLATFORM_DATABASE_COPY_PREFIX[] = "platform-object-v1:";
  
  bool shouldReleaseDurableCopy(uint32_t reservedTrees, bool hasResidentRoots,
@@ -58,7 +58,7 @@ index 7fad5a55bf7168dad391be0de317b1956c1fda57..9296d616928ac5b5d2f035443d5b7914
  }
  
  std::string platformCopyKey(Json::Reader descriptor, Json::Reader plan,
-@@ -4169,7 +4171,7 @@ struct ThreadedServer {
+@@ -4210,7 +4212,7 @@ struct ThreadedServer {
        // tree retires so a new database can open on an unused home.
        releaseCopy = state.admissionWalClosing.empty() &&
            shouldReleaseDurableCopy(home.reservedTrees, !state.durableRoots.empty(),
@@ -66,8 +66,8 @@ index 7fad5a55bf7168dad391be0de317b1956c1fda57..9296d616928ac5b5d2f035443d5b7914
 +              state.durableSlot->planRevision, state.durableSlot->hasHostedDurableRoot,
                home.pressure.resetting() || (home.reclaiming && !closingForAdmission) ||
                    (idleMs && nowNs() - lastUse >= idleMs * 1000000));
-     }
-@@ -8038,6 +8040,7 @@ kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
+       // Reserved trees include starts still queued or preparing. The home owns the event loop,
+@@ -8101,6 +8103,7 @@ kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
                      })
                  .first;
      server.publishDurableRoot(state.durableHome, ticket.tree);

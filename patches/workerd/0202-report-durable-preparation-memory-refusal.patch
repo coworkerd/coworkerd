@@ -5,10 +5,10 @@ Subject: [PATCH] Confirm durable event preparation before opening a new actor
 
 
 diff --git a/src/workerd/threaded/threaded-server.c++ b/src/workerd/threaded/threaded-server.c++
-index ac892fbdb7b390dd98124f4c8a8dd12ce39b3ff1..d9f450accc546f75565344cb5bc46bf9c1ceaa20 100644
+index 6f8588c033700ed0813e7c90a253e8edac428fac..dbf315c0e94d8b1f884b51971a46031d2fef4756 100644
 --- a/src/workerd/threaded/threaded-server.c++
 +++ b/src/workerd/threaded/threaded-server.c++
-@@ -495,7 +495,8 @@ struct ResourceBudget {
+@@ -497,7 +497,8 @@ struct ResourceBudget {
        bool admission = false,
        bool observe = false,
        uint64_t *memoryBeforeRelease = nullptr,
@@ -18,7 +18,7 @@ index ac892fbdb7b390dd98124f4c8a8dd12ce39b3ff1..d9f450accc546f75565344cb5bc46bf9
      std::lock_guard lock(mutex);
      const auto reserved = memoryReserved.load();
      if (memoryBeforeRelease != nullptr) *memoryBeforeRelease = reserved;
-@@ -504,7 +505,13 @@ struct ResourceBudget {
+@@ -506,7 +507,13 @@ struct ResourceBudget {
      auto ceiling = admission ? admissionMaximum : memoryMaximum;
      const bool accepted = (!admission && newMemory <= oldMemory && newAddress <= oldAddress) ||
          fits(memory, newMemory, address, newAddress, ceiling);
@@ -33,7 +33,7 @@ index ac892fbdb7b390dd98124f4c8a8dd12ce39b3ff1..d9f450accc546f75565344cb5bc46bf9
      memoryReserved.store(memory + newMemory);
      addressReserved.store(address + newAddress);
      if (sqliteDelta != 0) sqliteMemoryReserved.fetch_add(sqliteDelta);
-@@ -548,12 +555,13 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
+@@ -550,12 +557,13 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
      std::lock_guard lock(mutex);
      return registered ? budget->replacementCeiling(memoryCharge, addressCharge) : std::nullopt;
    }
@@ -49,7 +49,7 @@ index ac892fbdb7b390dd98124f4c8a8dd12ce39b3ff1..d9f450accc546f75565344cb5bc46bf9
      if (fits || observe) {
        memoryCharge = memory;
        addressCharge = address;
-@@ -582,9 +590,9 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
+@@ -584,9 +592,9 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
      preparing = 1;
      return true;
    }
@@ -61,7 +61,7 @@ index ac892fbdb7b390dd98124f4c8a8dd12ce39b3ff1..d9f450accc546f75565344cb5bc46bf9
      ++preparing;
      return true;
    }
-@@ -600,12 +608,15 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
+@@ -602,12 +610,15 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
      otherExternal = stats.external_memory() > owned ? stats.external_memory() - owned : 0;
      return resize(false, true);
    }
@@ -80,7 +80,7 @@ index ac892fbdb7b390dd98124f4c8a8dd12ce39b3ff1..d9f450accc546f75565344cb5bc46bf9
      source = old;
      return false;
    }
-@@ -710,6 +721,12 @@ kj::Exception capacityError(CapacityScope scope = CapacityScope::PROCESS) {
+@@ -712,6 +723,12 @@ kj::Exception capacityError(CapacityScope scope = CapacityScope::PROCESS) {
    return error;
  }
  
@@ -93,7 +93,7 @@ index ac892fbdb7b390dd98124f4c8a8dd12ce39b3ff1..d9f450accc546f75565344cb5bc46bf9
  // Whether a finished load's failure stays out of the registry, so that the next request loads
  // the Worker again instead of receiving this failure: one before the source was fetched, a caller
  // failure (DISCONNECTED), memory pressure at startup (which becomes capacityError()), and any
-@@ -3139,10 +3156,15 @@ struct ThreadedServer {
+@@ -3143,10 +3160,15 @@ struct ThreadedServer {
    }
  
    std::shared_ptr<ResourcePreparation> prepareSlot(const std::shared_ptr<Slot> &slot) {
@@ -111,7 +111,7 @@ index ac892fbdb7b390dd98124f4c8a8dd12ce39b3ff1..d9f450accc546f75565344cb5bc46bf9
        }
      }
      return std::make_shared<ResourcePreparation>(slot->reservation);
-@@ -4655,10 +4677,12 @@ struct ThreadedServer {
+@@ -4718,10 +4740,12 @@ struct ThreadedServer {
      }
      auto length =
          KJ_REQUIRE_NONNULL(response.body->tryGetLength(), "Trusted source omitted its length");
@@ -127,7 +127,7 @@ index ac892fbdb7b390dd98124f4c8a8dd12ce39b3ff1..d9f450accc546f75565344cb5bc46bf9
        }
      }
      auto content = co_await response.body->readAllText(256u << 20);
-@@ -4962,9 +4986,8 @@ struct ThreadedServer {
+@@ -5025,9 +5049,8 @@ struct ThreadedServer {
        reservation = std::make_shared<ResourceReservation>(
            resources, workerLimit(input, "memoryLimitMiB", "COWORKERD_MEMORY_LIMIT_MIB"), platformDatabase);
      }
@@ -139,7 +139,7 @@ index ac892fbdb7b390dd98124f4c8a8dd12ce39b3ff1..d9f450accc546f75565344cb5bc46bf9
        auto error = capacityError();
        error.setDetail(DURABLE_COPY_RESERVATION_REFUSED, kj::heapArray<kj::byte>(0));
        kj::throwRecoverableException(kj::mv(error));
-@@ -7937,6 +7960,9 @@ kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
+@@ -8000,6 +8023,9 @@ kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
    auto slot = co_await server.getDurableWorker(state, descriptor, route.open.definition);
    KJ_REQUIRE(slot->actorClasses.contains(route.open.className),
        "durable class missing from pinned Worker");
@@ -149,7 +149,7 @@ index ac892fbdb7b390dd98124f4c8a8dd12ce39b3ff1..d9f450accc546f75565344cb5bc46bf9
    auto found = state.durableRoots.find(ticket.tree);
    // Keep sharing the preparation until a home publishes the root. There can
    // be new arrivals between the scanner's completion and opening SQLite.
-@@ -8111,7 +8137,7 @@ kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
+@@ -8174,7 +8200,7 @@ kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
    }
    if (entry.get() == nullptr) {
      checkSqlDeadline();

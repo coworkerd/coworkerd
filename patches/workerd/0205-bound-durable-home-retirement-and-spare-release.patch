@@ -1,0 +1,338 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: maslow <wangfugen@126.com>
+Date: Sat, 28 Nov 2026 20:52:12 +0800
+Subject: [PATCH] Bound durable home retirement and spare release
+
+
+diff --git a/src/workerd/server/factory/coworkerd-threaded-wal-test.c++ b/src/workerd/server/factory/coworkerd-threaded-wal-test.c++
+index ec74f2bf3a693a7d9b325851c40ffeed2dca73a9..a67a902f091ff310fad74a6ffff9baaaff6c53af 100644
+--- a/src/workerd/server/factory/coworkerd-threaded-wal-test.c++
++++ b/src/workerd/server/factory/coworkerd-threaded-wal-test.c++
+@@ -662,12 +662,14 @@ KJ_TEST("threaded WAL Home publishes its registration limit and closes its inbox
+   auto inbox = std::make_shared<Inbox>(1);
+   auto home = kj::heap<Home>(test.shared, [](uint64_t, CloseReason) {}, test.clock, full, inbox);
+   KJ_EXPECT(!full.load());
++  KJ_EXPECT(!home->hasRegistrations());
+   uint64_t openId;
+   {
+     TestRoot root(test, *home, "namespace/capacity/epoch"_kj);
+     openId = root.id();
+     acceptOpen(test, *home, root);
+     KJ_EXPECT(full.load());
++    KJ_EXPECT(home->hasRegistrations());
+     auto refusal = kj::runCatchingExceptions(
+         [&] { TestRoot rejected(test, *home, "namespace/refused/epoch"_kj); });
+     const auto& error = KJ_ASSERT_NONNULL(refusal);
+@@ -677,6 +679,7 @@ KJ_TEST("threaded WAL Home publishes its registration limit and closes its inbox
+   }
+   test.link.receive(MSG_CLOSED, openId);
+   KJ_EXPECT(!full.load());
++  KJ_EXPECT(!home->hasRegistrations());
+   home = nullptr;
+   KJ_EXPECT(full.load());
+   KJ_EXPECT(test.link.wait(inbox->next()) == kj::none);
+diff --git a/src/workerd/server/factory/coworkerd-threaded-wal.c++ b/src/workerd/server/factory/coworkerd-threaded-wal.c++
+index f2377e20899dfc1116577d8750268d52fee1c056..c47648e6ff38e32a6ea48f8fd9d4cbfdacb7e5a9 100644
+--- a/src/workerd/server/factory/coworkerd-threaded-wal.c++
++++ b/src/workerd/server/factory/coworkerd-threaded-wal.c++
+@@ -417,7 +417,7 @@ class Session {
+   }
+ };
+ 
+-class Home final: public DurableWalChannel, private kj::TaskSet::ErrorHandler {
++class Home final: public ThreadedWalLog::HomeChannel, private kj::TaskSet::ErrorHandler {
+  public:
+   Home(std::shared_ptr<Shared> shared,
+       kj::Function<void(uint64_t, ThreadedWalLog::CloseReason)> requestClose,
+@@ -440,6 +440,7 @@ class Home final: public DurableWalChannel, private kj::TaskSet::ErrorHandler {
+   }
+ 
+   bool enabled() const override { return true; }
++  bool hasRegistrations() const override { return !shippers.empty(); }
+   uint64_t nextRequest() override { return ++shared->nextId; }
+ 
+   uint64_t registerShipper(DurableLogShipper& shipper) override {
+@@ -705,7 +706,7 @@ uint64_t ThreadedWalLog::unconfirmedCloseIdentities() const {
+   return impl->shared->unconfirmedCloseIdentities.load(std::memory_order_relaxed);
+ }
+ 
+-kj::Own<DurableWalChannel> ThreadedWalLog::attachHome(
++kj::Own<ThreadedWalLog::HomeChannel> ThreadedWalLog::attachHome(
+     kj::Function<void(uint64_t, CloseReason)> requestClose, kj::Maybe<std::atomic<bool>&> walFull) {
+   return kj::heap<Home>(
+       impl->shared, kj::mv(requestClose), kj::systemPreciseMonotonicClock(), walFull);
+diff --git a/src/workerd/server/factory/coworkerd-threaded-wal.h b/src/workerd/server/factory/coworkerd-threaded-wal.h
+index e4b514269b2e43a60f2e5b5d41e0cf6a8ced4d3f..2418fd6d63e8633a9ae9e57d57c4cc785174ff48 100644
+--- a/src/workerd/server/factory/coworkerd-threaded-wal.h
++++ b/src/workerd/server/factory/coworkerd-threaded-wal.h
+@@ -23,8 +23,13 @@ class ThreadedWalLog {
+   static constexpr kj::Exception::DetailTypeId CLOSE_UNCONFIRMED_DETAIL = 0x997a5d73b0e11893ull;
+   static constexpr kj::Exception::DetailTypeId HOME_CAPACITY_DETAIL = 0xb81762c5823219dfull;
+   enum class CloseReason { DRAIN, CODE_UPDATED };
++  class HomeChannel: public DurableWalChannel {
++   public:
++    // The owner thread must keep pumping while a shipper holds this channel.
++    virtual bool hasRegistrations() const = 0;
++  };
+   // If supplied, the routing flag outlives the Home and is updated on its owning thread.
+-  kj::Own<DurableWalChannel> attachHome(kj::Function<void(uint64_t, CloseReason)> requestClose,
++  kj::Own<HomeChannel> attachHome(kj::Function<void(uint64_t, CloseReason)> requestClose,
+       kj::Maybe<std::atomic<bool>&> walFull = kj::none);
+ 
+   class PreparedOpen {
+diff --git a/src/workerd/threaded/threaded-server-test.c++ b/src/workerd/threaded/threaded-server-test.c++
+index 9225a9176fc8536aa17908845a5c7cb64bf8c5da..c6dae9e93d52741298a59a3e89153d1e14c56cf9 100644
+--- a/src/workerd/threaded/threaded-server-test.c++
++++ b/src/workerd/threaded/threaded-server-test.c++
+@@ -506,7 +506,7 @@ KJ_TEST("an event on any selected home tree cancels the whole home retirement")
+   KJ_EXPECT(!test.server.fenceHome(picked, test.now));
+ }
+ 
+-KJ_TEST("a fenced home stays selected while its trees finish closing") {
++KJ_TEST("a fenced home yields the selection at the deadline without resuming its trees") {
+   using Status = ObjectAdmissionFixture::Status;
+   ObjectAdmissionFixture test(0);
+   auto& server = test.server;
+@@ -523,8 +523,32 @@ KJ_TEST("a fenced home stays selected while its trees finish closing") {
+     KJ_REQUIRE(server.fenceHome(chosen, test.now));
+   }
+   server.expireDurableAdmissions(chosen.deadline);
++  KJ_EXPECT(!server.homeVictim);
++  KJ_EXPECT(server.durableHomes.at(chosen.home)->home->reclaiming);
+   KJ_EXPECT(server.queueDurable(incoming, 0, test.lease, chosen.deadline).status == Status::RETIRING);
+-  KJ_EXPECT(server.homeVictim == chosen);
++  KJ_REQUIRE(server.homeVictim.has_value());
++  KJ_EXPECT(server.homeVictim->home != chosen.home);
++  for (const auto tree: server.durableHomes.at(chosen.home)->home->resident) {
++    KJ_EXPECT(!server.durableAdmission->isIdleTree(tree, chosen.home));
++    KJ_EXPECT(server.durableAdmission->homeFor(tree) == chosen.home);
++  }
++}
++
++KJ_TEST("a mismatched warm spare is released before retiring another Worker's home") {
++  using Status = ObjectAdmissionFixture::Status;
++  ObjectAdmissionFixture test(0);
++  auto& server = test.server;
++  test.finish(test.start(test.route("idle")), test.now);
++  test.start(test.route("busy"));
++  auto& spare = *server.durableHomes.at(3)->home;
++  spare.definition = spare.warmDefinition = "warm";
++
++  KJ_EXPECT(test.queue(test.route("incoming")).status == Status::RETIRING);
++  KJ_EXPECT(spare.releaseWarmCopy);
++  KJ_EXPECT(!server.homeVictim);
++  KJ_EXPECT(test.queue(test.route("warm")).status == Status::RETIRING);
++  KJ_EXPECT(spare.reservedTrees == 0);
++  KJ_EXPECT(!server.homeVictim);
+ }
+ 
+ KJ_TEST("ordinary admission selects the least recently used eligible tree across homes") {
+@@ -3073,23 +3097,28 @@ KJ_TEST("a call thread cancels background work that outlives the drain limit") {
+   KJ_EXPECT(BACKGROUND_BACKSTOP > WAIT_UNTIL_LIMIT);
+ }
+ 
+-class TeardownWalChannel final: public server::DurableWalChannel {
++class TeardownWalChannel final: public server::ThreadedWalLog::HomeChannel {
+  public:
+   kj::Vector<kj::StringPtr> events;
+ 
+   bool enabled() const override {
+     return true;
+   }
++  bool hasRegistrations() const override {
++    return registrations != 0;
++  }
+   uint64_t nextRequest() override {
+     return ++request;
+   }
+ 
+   uint64_t registerShipper(server::DurableLogShipper&) override {
++    ++registrations;
+     return nextRequest();
+   }
+   void unregisterShipper(server::DurableLogShipper& shipper) override {
+     auto openId = shipper.getOpenId();
+     KJ_REQUIRE(openId == 1 || openId == 2);
++    --registrations;
+     events.add(openId == 1 ? "unregister root"_kj : "unregister facet"_kj);
+   }
+   void send(uint64_t openId, kj::Array<kj::byte> message) override {
+@@ -3117,6 +3146,7 @@ class TeardownWalChannel final: public server::DurableWalChannel {
+ 
+  private:
+   uint64_t request = 0;
++  size_t registrations = 0;
+ };
+ 
+ KJ_TEST("a thread home cancels actor tasks and closes SQLite before releasing the WAL Home") {
+@@ -3286,6 +3316,7 @@ KJ_TEST("normal retirement collects actor handles after live and queued work dra
+           .stopFacets = [](const kj::Exception*) {},
+         });
+     server.publishDurableRoot(1, tree->tree);
++    slot.hasHostedDurableRoot = true;
+     if (!keepEventActive) {
+       KJ_REQUIRE(admission.complete(*ticket, 1));
+     }
+diff --git a/src/workerd/threaded/threaded-server.c++ b/src/workerd/threaded/threaded-server.c++
+index 1b4925e81ff2fbec9e9c203240d47778fecd4bdf..576061e1e98172ee40734a810b1cb5b11ba68d91 100644
+--- a/src/workerd/threaded/threaded-server.c++
++++ b/src/workerd/threaded/threaded-server.c++
+@@ -2040,7 +2040,7 @@ struct ThreadState {
+   uint64_t durableHome = 0;
+   // Shippers and SQLite's deferred close callbacks borrow this channel. Keep it alive
+   // until the home has canceled its tasks and destroyed its actors and isolate copy.
+-  kj::Own<server::DurableWalChannel> wal;
++  kj::Own<server::ThreadedWalLog::HomeChannel> wal;
+   std::shared_ptr<Slot> durableSlot;
+   // The cold load in flight on this home. Its waiters all want its definition, and it
+   // ends with the last of them, so a canceled load is never left for a later tree.
+@@ -2872,6 +2872,7 @@ struct ThreadedServer {
+       uint64_t memory = 0, heapBytes = 0, copyInstance = 0;
+       bool admissionTurnDelayed = false;
+       bool reclaiming = false;
++      bool releaseWarmCopy = false;
+       bool stopping = false;
+       uint64_t activity = 0;
+       server::DurableAdmission::Time lastUse{};
+@@ -3436,8 +3437,9 @@ struct ThreadedServer {
+       finishDatabaseRetirement(databaseVictim->outcome(now, false, false), now);
+     }
+     reapDurableHomes(now);
+-    if (homeVictim && now >= homeVictim->deadline &&
+-        !durableHomes.at(homeVictim->home)->home->reclaiming) {
++    if (homeVictim && now >= homeVictim->deadline) {
++      // Release the shared selection. The owner's fence still protects
++      // in-flight parking and WAL work in the original home.
+       durableHomes.at(homeVictim->home)->home->admissionTurnDelayed = true;
+       homeVictim.reset();
+     }
+@@ -3493,7 +3495,9 @@ struct ThreadedServer {
+               (home.definition.empty() && !durableHomes.at(spare)->home->definition.empty()))) {
+         spare = id;
+       }
+-      if (!home.definition.empty()) candidates.push_back(durableCopyCandidate(id, now));
++      if (!home.definition.empty() && !home.releaseWarmCopy) {
++        candidates.push_back(durableCopyCandidate(id, now));
++      }
+     }
+     if (auto warm = server::chooseDurableCopy(candidates, route.open.definition, durablePlacement)) {
+       return warm;
+@@ -3541,8 +3545,8 @@ struct ThreadedServer {
+   // fences the set, since the router only has each loop's idle snapshot.
+   bool canReclaimHome(const Thread& thread) const {
+     const auto& home = *thread.home;
+-    if (home.definition.empty() || home.stopping || home.reclaiming || home.pressure.resetting() ||
+-        home.admissionTurnDelayed || home.load.hasRunningTurn() ||
++    if (home.definition.empty() || home.stopping || home.reclaiming || home.releaseWarmCopy ||
++        home.pressure.resetting() || home.admissionTurnDelayed || home.load.hasRunningTurn() ||
+         home.reservedTrees != home.resident.size()) return false;
+     const bool database = home.warmDefinition.starts_with(PLATFORM_DATABASE_COPY_PREFIX);
+     if (database ? (home.reservedTrees != 0 && !home.databaseCanRetire)
+@@ -3592,32 +3596,45 @@ struct ThreadedServer {
+     return true;
+   }
+ 
++  enum class HomePlacement { PLACED, RELEASING_WARM_COPY, REFUSED };
++
+   // The accept loop holds placement and admission together before acknowledging a connection.
+-  bool reserveDurableHome(
++  HomePlacement reserveDurableHome(
+       const DurableRoute &route, server::DurableAdmission::Ticket ticket, bool database,
+       server::DurableAdmission::Time now, const char*& refusal) {
+     auto assigned = durableAdmission->homeFor(ticket.tree);
+     if (!assigned) {
+       assigned = findDurableHome(route, database, now);
+-      const bool cold = !assigned ||
+-          (durableHomes.at(*assigned)->home->reservedTrees == 0 &&
+-              durableHomes.at(*assigned)->home->warmDefinition != route.open.definition);
++      bool cold = true;
++      if (assigned) {
++        auto& thread = *durableHomes.at(*assigned);
++        auto& home = *thread.home;
++        cold = home.reservedTrees == 0 && home.warmDefinition != route.open.definition;
++        if (home.releaseWarmCopy || (cold && !home.warmDefinition.empty())) {
++          // Drop the old isolate on its owner before charging its replacement.
++          if (!home.releaseWarmCopy) {
++            home.releaseWarmCopy = true;
++            wake(thread.wake);
++          }
++          return HomePlacement::RELEASING_WARM_COPY;
++        }
++      }
+       std::shared_ptr<ResourceReservation> preparation;
+       if (maxDurableHomes != 0 && cold) {
+-        if (!assigned && !canStartDurableHome(database, now, refusal)) return false;
++        if (!assigned && !canStartDurableHome(database, now, refusal)) return HomePlacement::REFUSED;
+         preparation = std::make_shared<ResourceReservation>(resources, 0, database);
+         if (!preparation->registerPreparation(nullptr, &refusal)) {
+           if (!database || !databaseRoutingReplacement ||
+               now >= databaseRoutingReplacementUntil ||
+               !preparation->registerPreparation(databaseRoutingReplacement.get(), &refusal)) {
+-            return false;
++            return HomePlacement::REFUSED;
+           }
+         }
+       }
+       if (!assigned) {
+-        if (maxDurableHomes == 0) return false;
++        if (maxDurableHomes == 0) return HomePlacement::REFUSED;
+         assigned = startDurableHome(refusal);
+-        if (!assigned) return false;
++        if (!assigned) return HomePlacement::REFUSED;
+       }
+       auto& home = *durableHomes.at(*assigned)->home;
+       if (preparation) home.preparation = std::move(preparation);
+@@ -3627,9 +3644,9 @@ struct ThreadedServer {
+       ++home.reservedTrees;
+     }
+     auto& home = *durableHomes.at(*assigned)->home;
+-    if (home.pressure.resetting() || home.reclaiming) return false;
++    if (home.pressure.resetting() || home.reclaiming) return HomePlacement::REFUSED;
+     ++home.activity;
+-    return true;
++    return HomePlacement::PLACED;
+   }
+ 
+   server::DurableAdmission::Result queueDurable(
+@@ -3648,10 +3665,15 @@ struct ThreadedServer {
+         route.key, route.open, bytes, deadline, now, database, true);
+     bool needsPlacement = false;
+     const char* refusal = nullptr;
+-    if (result.ticket && !reserveDurableHome(route, *result.ticket, database, now, refusal)) {
++    const auto placement = result.ticket ? reserveDurableHome(route, *result.ticket, database, now, refusal)
++                                         : HomePlacement::PLACED;
++    if (placement != HomePlacement::PLACED) {
+       needsPlacement = result.needsHome;
+       KJ_ASSERT(durableAdmission->refuseWaiting(*result.ticket, !needsPlacement));
+       durableAdmission->releaseUnassigned(result.ticket->tree);
++      if (placement == HomePlacement::RELEASING_WARM_COPY) {
++        return {.status = Admission::Status::RETIRING};
++      }
+       result = {.status = Admission::Status::OVERLOADED, .newTreeCapacityRefused = result.needsHome,
+         .refusal = refusal != nullptr ? refusal : "home-placement"};
+     } else if (database && result.ticket && result.needsHome) {
+@@ -4213,7 +4235,7 @@ struct ThreadedServer {
+       releaseCopy = state.admissionWalClosing.empty() &&
+           shouldReleaseDurableCopy(home.reservedTrees, !state.durableRoots.empty(),
+               state.durableSlot->planRevision, state.durableSlot->hasHostedDurableRoot,
+-              home.pressure.resetting() || (home.reclaiming && !closingForAdmission) ||
++              home.releaseWarmCopy || home.pressure.resetting() || (home.reclaiming && !closingForAdmission) ||
+                   (idleMs && nowNs() - lastUse >= idleMs * 1000000));
+       // Reserved trees include starts still queued or preparing. The home owns the event loop,
+       // so no new JavaScript can enter before this maintenance turn ends.
+@@ -4259,6 +4281,7 @@ struct ThreadedServer {
+       auto &home = *durableHomes.at(homeId)->home;
+       home.memory = home.heapBytes = home.copyInstance = 0;
+       home.warmDefinition.clear();
++      home.releaseWarmCopy = false;
+       home.databaseReservation.reset();
+       if (home.reservedTrees == 0) home.definition.clear();
+       if (home.pressure.resetting()) durableIsolateResets.fetch_add(1);
+@@ -4640,6 +4663,7 @@ struct ThreadedServer {
+         std::lock_guard lock(durableRoutingMutex);
+         if (!state.durableSlot && !state.durableLoad && state.durableSessions.empty() &&
+             state.admissionWalClosing.empty() && thread.home->reservedTrees == 0 &&
++            (!state.wal || !state.wal->hasRegistrations()) &&
+             !(databaseVictim && databaseVictim->home == thread.homeId)) {
+           thread.home->stopping = true;
+           break;

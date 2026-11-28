@@ -166,7 +166,7 @@ index 6e81cbd37b6122927bc9af98ae7441cc0d5f9f08..8c33cfb117e719bf58e9da27602c6b99
    void releaseAuxiliary(Resources amount);
  
 diff --git a/src/workerd/threaded/threaded-server-test.c++ b/src/workerd/threaded/threaded-server-test.c++
-index 62c5a2ad52b948402ee356ff08b6289850ed61a6..08b7bea57495a20543e32fedc8a24a0c3aa2cb3f 100644
+index 6b98c71607c3b59e03509ad357d19f2d03d3820c..82cf51bd1d66b93b8ac046e1f40e523f567a58e2 100644
 --- a/src/workerd/threaded/threaded-server-test.c++
 +++ b/src/workerd/threaded/threaded-server-test.c++
 @@ -399,13 +399,13 @@ struct ObjectAdmissionFixture {
@@ -372,11 +372,29 @@ index 62c5a2ad52b948402ee356ff08b6289850ed61a6..08b7bea57495a20543e32fedc8a24a0c
    auto replacement = test.queue(test.neighbor, test.now).ticket;
    KJ_REQUIRE(replacement.has_value());
    KJ_EXPECT(table.homeFor(replacement->tree) == 2u);
+@@ -3139,7 +3190,7 @@ KJ_TEST("normal retirement collects actor handles after live and queued work dra
+   home->homeId = 1;
+   home->home.emplace();
+   home->home->warmDefinition = "definition";
+-  server.threads.push_back(std::move(home));
++  server.durableHomes.emplace(1, std::move(home));
+   server.ready.store(true);
+ 
+   ThreadState state;
+@@ -3252,7 +3303,7 @@ KJ_TEST("normal retirement collects actor handles after live and queued work dra
+   auto retainedCopy = state.durableSlot;
+   Marker dropped;
+   open("dropped"_kj, dropped, false);
+-  auto& pressure = server.threads.front()->home->pressure;
++  auto& pressure = server.durableHomes.at(1)->home->pressure;
+   using Action = server::DurablePressure::Action;
+   KJ_REQUIRE(pressure.sample(true, true, false) == Action::CLOSE_PLACEMENT);
+   KJ_REQUIRE(pressure.sample(true, true, false) == Action::RESET);
 diff --git a/src/workerd/threaded/threaded-server.c++ b/src/workerd/threaded/threaded-server.c++
-index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12ce39b3ff1 100644
+index 4a939ce8c25cb925ed7da37e3b3e998baaab35f9..6f8588c033700ed0813e7c90a253e8edac428fac 100644
 --- a/src/workerd/threaded/threaded-server.c++
 +++ b/src/workerd/threaded/threaded-server.c++
-@@ -2713,6 +2713,7 @@ struct HomeRetirement {
+@@ -2716,6 +2716,7 @@ struct HomeRetirement {
    uint64_t home;
    uint64_t activity;
    server::DurableAdmission::Time deadline;
@@ -384,7 +402,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
    bool operator==(const HomeRetirement&) const = default;
  };
  
-@@ -2788,13 +2789,16 @@ struct ThreadedServer {
+@@ -2791,13 +2792,16 @@ struct ThreadedServer {
    std::optional<ObjectRetirement> objectVictim;
    std::optional<HomeRetirement> homeVictim;
    const char* lastHomeRefusal = nullptr;
@@ -403,7 +421,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
    std::vector<kj::Own<kj::CrossThreadPromiseFulfiller<DatabaseReplacement>>> databaseCapacityWaiters;
    std::atomic<uint64_t> durableHomeSessions{0};
    std::atomic<uint64_t> durableIdleRetirements{0}, durablePressureRetirements{0};
-@@ -2841,6 +2845,7 @@ struct ThreadedServer {
+@@ -2844,6 +2848,7 @@ struct ThreadedServer {
        uint64_t memory = 0, heapBytes = 0, copyInstance = 0;
        bool admissionTurnDelayed = false;
        bool reclaiming = false;
@@ -411,7 +429,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
        uint64_t activity = 0;
        server::DurableAdmission::Time lastUse{};
        std::shared_ptr<ResourceReservation> preparation;
-@@ -2865,6 +2870,9 @@ struct ThreadedServer {
+@@ -2868,6 +2873,9 @@ struct ThreadedServer {
      }
    };
    std::vector<std::unique_ptr<Thread>> threads;
@@ -421,7 +439,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
    int managerWake = -1;
    const int parent;
    std::mutex budgetReleaseMutex;
-@@ -2920,7 +2928,10 @@ struct ThreadedServer {
+@@ -2924,7 +2932,10 @@ struct ThreadedServer {
          pending(this->durableStorage ? 0 : limit * 2),
          limit(limit),
          maxDurableHomes(this->durableStorage
@@ -433,7 +451,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
              : 0),
          resources(std::make_shared<ResourceBudget>(
              configuredCount("COWORKERD_THREADED_MEMORY_BYTES", 2ull << 30) -
-@@ -2961,7 +2972,7 @@ struct ThreadedServer {
+@@ -2965,7 +2976,7 @@ struct ThreadedServer {
        constexpr uint64_t defaultMailboxBytes = uint64_t(defaultMailboxDepth) * 4096;
        durableAdmission.emplace(
            server::DurableAdmission::Limits{
@@ -442,7 +460,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
                .descriptors = durableDescriptorBudget,
                .memory = configuredCount("COWORKERD_THREADED_MEMORY_BYTES", 2ull << 30) / 8},
              .tree = {.descriptors = 4, .memory = 16 * 1024},
-@@ -3263,7 +3274,7 @@ struct ThreadedServer {
+@@ -3301,7 +3312,7 @@ struct ThreadedServer {
      if (databaseVictim) {
        if (!needsPreparationBudget) databaseVictim->preferDatabase = true;
        if (needsPreparationBudget && !databaseVictim->preparationCeiling) {
@@ -451,7 +469,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
          if (!reservation) return false;
          databaseVictim->preparationCeiling = reservation->replacementCeiling();
          if (!databaseVictim->preparationCeiling) return false;
-@@ -3272,7 +3283,7 @@ struct ThreadedServer {
+@@ -3310,7 +3321,7 @@ struct ThreadedServer {
      }
      const auto deadline = now + std::chrono::seconds(1);
      std::shared_ptr<ResourceReservation> retiringReservation;
@@ -460,7 +478,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
        const auto& home = *thread->home;
        if ((selectedHome && *selectedHome != thread->homeId) || home.reclaiming ||
            (homeVictim && homeVictim->home == thread->homeId) || !home.databaseCanRetire || home.reservedTrees != 1 || home.resident.size() != 1 ||
-@@ -3285,8 +3296,7 @@ struct ThreadedServer {
+@@ -3323,8 +3334,7 @@ struct ThreadedServer {
            (databaseVictim && home.databaseLastUse >= databaseVictim->lastUse)) continue;
        auto reservation = home.databaseReservation.lock();
        if (!reservation) continue;
@@ -470,7 +488,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
        if (needsPreparationBudget && !preparationCeiling) continue;
        databaseVictim =
            DatabaseRetirement{thread->homeId, tree, home.databaseLastUse, reservation->returned,
-@@ -3297,7 +3307,7 @@ struct ThreadedServer {
+@@ -3335,7 +3345,7 @@ struct ThreadedServer {
      // Both routing and cold-load retirement leave the returned preparation
      // credit for a database. Hold the reservation until the preference is set.
      resources->preferDatabasePreparation(deadline + DATABASE_ADMISSION_GRACE);
@@ -479,7 +497,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      return true;
    }
  
-@@ -3306,7 +3316,7 @@ struct ThreadedServer {
+@@ -3344,7 +3354,7 @@ struct ThreadedServer {
        server::DurableAdmission::Time now) {
      using Outcome = DatabaseRetirement::Outcome;
      if (outcome == Outcome::PENDING) return;
@@ -488,7 +506,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      if (outcome == Outcome::RELEASED && databaseVictim->preferDatabase) {
        // Leave time for the native preface retry, whose backoff is capped at 50 ms.
        home.databasePreferredUntil = now + DATABASE_ADMISSION_GRACE;
-@@ -3333,6 +3343,10 @@ struct ThreadedServer {
+@@ -3371,6 +3381,10 @@ struct ThreadedServer {
                  kj::min(*databaseVictim->preparationCeiling, returned.memoryBeforeRelease));
        replacement = std::make_shared<DatabasePreparationReplacement>(ceiling);
      }
@@ -499,7 +517,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      databaseVictim.reset();
      for (const auto &waiter: databaseCapacityWaiters) {
        if (waiter->isWaiting()) waiter->fulfill(DatabaseReplacement(replacement));
-@@ -3347,8 +3361,10 @@ struct ThreadedServer {
+@@ -3385,8 +3399,10 @@ struct ThreadedServer {
      if (databaseVictim && now >= databaseVictim->deadline) {
        finishDatabaseRetirement(databaseVictim->outcome(now, false, false), now);
      }
@@ -512,7 +530,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
        homeVictim.reset();
      }
      if (objectVictim && now >= objectVictim->deadline) {
-@@ -3359,7 +3375,7 @@ struct ThreadedServer {
+@@ -3397,7 +3413,7 @@ struct ThreadedServer {
          releaseDurableTree(objectVictim->tree, objectVictim->home, true);
        } else {
          // Do not choose the same home again until its loop shows progress.
@@ -521,7 +539,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
          objectVictim.reset();
        }
      }
-@@ -3381,7 +3397,7 @@ struct ThreadedServer {
+@@ -3419,7 +3435,7 @@ struct ThreadedServer {
  
    server::DurableCopyCandidate durableCopyCandidate(uint64_t id,
        server::DurableAdmission::Time now) const {
@@ -530,7 +548,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      return {id, home.definition, home.reservedTrees, home.memory, home.load.busyFor(now),
        home.pressure.accepting()};
    }
-@@ -3391,17 +3407,16 @@ struct ThreadedServer {
+@@ -3429,17 +3445,16 @@ struct ThreadedServer {
        server::DurableAdmission::Time now) const {
      std::vector<server::DurableCopyCandidate> candidates;
      uint64_t spare = 0;
@@ -553,7 +571,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
          spare = id;
        }
        if (!home.definition.empty()) candidates.push_back(durableCopyCandidate(id, now));
-@@ -3417,8 +3432,7 @@ struct ThreadedServer {
+@@ -3455,8 +3470,7 @@ struct ThreadedServer {
      if (objectVictim) return true;
      const auto deadline = now + std::chrono::seconds(1);
      bool selectedRunning = false;
@@ -563,7 +581,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
        const auto& home = *thread->home;
        if (home.reclaiming || (homeVictim && homeVictim->home == id) ||
            (matchingOnly && home.definition != route.open.definition) ||
-@@ -3445,7 +3459,7 @@ struct ThreadedServer {
+@@ -3483,7 +3497,7 @@ struct ThreadedServer {
        }
      }
      if (!objectVictim) return false;
@@ -572,7 +590,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      return true;
    }
  
-@@ -3453,7 +3467,7 @@ struct ThreadedServer {
+@@ -3491,7 +3505,7 @@ struct ThreadedServer {
    // fences the set, since the router only has each loop's idle snapshot.
    bool canReclaimHome(const Thread& thread) const {
      const auto& home = *thread.home;
@@ -581,7 +599,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
          home.admissionTurnDelayed || home.load.hasRunningTurn() ||
          home.reservedTrees != home.resident.size()) return false;
      const bool database = home.warmDefinition.starts_with(PLATFORM_DATABASE_COPY_PREFIX);
-@@ -3464,11 +3478,13 @@ struct ThreadedServer {
+@@ -3502,11 +3516,13 @@ struct ThreadedServer {
      });
    }
  
@@ -599,7 +617,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
        if ((databaseVictim && databaseVictim->home == id) ||
            (objectVictim && objectVictim->home == id) ||
            now < thread->home->databasePreferredUntil || !canReclaimHome(*thread)) continue;
-@@ -3480,15 +3496,18 @@ struct ThreadedServer {
+@@ -3518,15 +3534,18 @@ struct ThreadedServer {
      // Reuse the database replacement path when the oldest home is already a
      // database. It preserves the preference given to the retiring copy's credit.
      if (database && oldest->home->warmDefinition.starts_with(PLATFORM_DATABASE_COPY_PREFIX) &&
@@ -621,7 +639,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      auto& home = *thread.home;
      if (homeVictim != selected || now >= selected.deadline ||
          selected.activity != home.activity || !canReclaimHome(thread)) return false;
-@@ -3507,26 +3526,33 @@ struct ThreadedServer {
+@@ -3545,26 +3564,33 @@ struct ThreadedServer {
      if (!assigned) {
        assigned = findDurableHome(route, database, now);
        const bool cold = !assigned ||
@@ -660,7 +678,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      if (home.pressure.resetting() || home.reclaiming) return false;
      ++home.activity;
      return true;
-@@ -3536,11 +3562,14 @@ struct ThreadedServer {
+@@ -3574,11 +3600,14 @@ struct ThreadedServer {
        const DurableRoute &route, uint64_t bytes, server::DurableAdmission::Time deadline,
        std::optional<server::DurableAdmission::Time> at = std::nullopt) {
      using Admission = server::DurableAdmission;
@@ -676,7 +694,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      auto result = durableAdmission->queue(
          route.key, route.open, bytes, deadline, now, database, true);
      bool needsPlacement = false;
-@@ -3549,17 +3578,20 @@ struct ThreadedServer {
+@@ -3587,17 +3616,20 @@ struct ThreadedServer {
        needsPlacement = result.needsHome;
        KJ_ASSERT(durableAdmission->refuseWaiting(*result.ticket, !needsPlacement));
        durableAdmission->releaseUnassigned(result.ticket->tree);
@@ -700,7 +718,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
        }
        if (refusal != nullptr) {
          lastHomeRefusal = refusal;
-@@ -3567,6 +3599,7 @@ struct ThreadedServer {
+@@ -3605,6 +3637,7 @@ struct ThreadedServer {
        }
        durableAdmission->recordOverload();
      }
@@ -708,7 +726,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      return result;
    }
  
-@@ -3580,7 +3613,7 @@ struct ThreadedServer {
+@@ -3618,7 +3651,7 @@ struct ThreadedServer {
      if (deadline <= server::DurableAdmission::Clock::now()) return false;
      auto assigned = durableAdmission->homeFor(ticket.tree);
      if (!assigned) return false;
@@ -717,7 +735,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      if (thread.home->pressure.resetting()) return false;
      thread.home->incoming.push_back({kj::AutoCloseFd(fd), std::move(route), ticket, deadline});
      wake(thread.wake);
-@@ -3590,7 +3623,7 @@ struct ThreadedServer {
+@@ -3628,7 +3661,7 @@ struct ThreadedServer {
    void publishDurableRoot(uint64_t homeId, uint64_t tree) {
      std::lock_guard lock(durableRoutingMutex);
      KJ_ASSERT(durableAdmission->homeFor(tree) == homeId);
@@ -726,7 +744,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
    }
  
    void markDurableSocket(ThreadState& state, server::DurableAdmission::Ticket ticket,
-@@ -3613,7 +3646,7 @@ struct ThreadedServer {
+@@ -3651,7 +3684,7 @@ struct ThreadedServer {
        return false;
      }
      const auto finished = durableAdmission->complete(ticket, *assigned);
@@ -735,7 +753,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      if (home.resident.contains(ticket.tree)) {
        if (finished) {
          home.lastUse = kj::max(home.lastUse,
-@@ -3795,7 +3828,7 @@ struct ThreadedServer {
+@@ -3833,7 +3866,7 @@ struct ThreadedServer {
          (!databaseVictim || databaseVictim->tree != tree ||
              databaseVictim->deadline != selected->deadline ||
              (at ? *at : server::DurableAdmission::Clock::now()) >= selected->deadline ||
@@ -744,7 +762,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
              !durableAdmission->isIdleTree(tree, homeId))) {
        return false;
      }
-@@ -3808,7 +3841,7 @@ struct ThreadedServer {
+@@ -3846,7 +3879,7 @@ struct ThreadedServer {
    bool stopObjectAdmissionVictim(const ObjectRetirement& selected,
        server::DurableAdmission::Time now) {
      if (objectVictim != selected || now >= selected.deadline) return false;
@@ -753,7 +771,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      const auto found = idle.find(selected.tree);
      return found != idle.end() && found->second == selected.lastUse &&
          durableAdmission->isIdleTree(selected.tree, selected.home) &&
-@@ -3826,14 +3859,17 @@ struct ThreadedServer {
+@@ -3864,14 +3897,17 @@ struct ThreadedServer {
        durableAdmission->preferDatabaseTree(databaseVictim->deadline + DATABASE_ADMISSION_GRACE);
        databaseVictim->treePreferred = true;
      }
@@ -773,7 +791,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      return home.resident.empty();
    }
  
-@@ -3877,7 +3913,7 @@ struct ThreadedServer {
+@@ -3916,7 +3952,7 @@ struct ThreadedServer {
      const auto homeId = state.durableHome;
      const auto [victim, selectedObject, homeWake] = [&] {
        std::lock_guard lock(durableRoutingMutex);
@@ -782,7 +800,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
        auto& home = *thread.home;
        home.admissionTurnDelayed = false;
        if (homeVictim && homeVictim->home == homeId && !home.reclaiming) {
-@@ -3913,15 +3949,7 @@ struct ThreadedServer {
+@@ -3952,15 +3988,7 @@ struct ThreadedServer {
              victim->outcome(now, hasTree, hasTree && root->second.admissionClosing), now);
        }
      });
@@ -796,11 +814,11 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
 -      return;
 -    }
 +    if (!state.durableSlot) return;
-     const auto now = durableIdleNow();
      auto &memory = *state.durableSlot->limits->memory;
      const auto accounted = [&] { return memory.heap.load() + memory.external.load(); };
-@@ -4086,7 +4114,7 @@ struct ThreadedServer {
-     bool releaseCopy;
+     const auto placementLimit = kj::min(durablePlacement.placementBytes, memory.maximum * 3 / 4);
+@@ -4130,7 +4158,7 @@ struct ThreadedServer {
+     bool drained;
      {
        std::lock_guard lock(durableRoutingMutex);
 -      auto &home = *threads[homeId - 1]->home;
@@ -808,7 +826,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
        home.databaseCanRetire = databaseCanRetire;
        home.idleObjects = std::move(idleObjects);
        for (const auto& [_, lastUse]: home.idleObjects) home.lastUse = kj::max(home.lastUse, lastUse);
-@@ -4105,10 +4133,11 @@ struct ThreadedServer {
+@@ -4146,10 +4174,11 @@ struct ThreadedServer {
        const auto lastUse = state.durableSlot->lastUseNs.load();
        // An empty database copy still charges the process budget. Release it when its
        // tree retires so a new database can open on an unused home.
@@ -821,10 +839,19 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
 +              state.durableSlot->planRevision,
 +              home.pressure.resetting() || (home.reclaiming && !closingForAdmission) ||
 +                  (idleMs && nowNs() - lastUse >= idleMs * 1000000));
+       // Reserved trees include starts still queued or preparing. The home owns the event loop,
+       // so no new JavaScript can enter before this maintenance turn ends.
+       drained = state.retiredActors && state.durableRoots.empty() &&
+@@ -4167,7 +4196,7 @@ struct ThreadedServer {
+       std::lock_guard lock(durableRoutingMutex);
+       // Idle collection can reopen placement after relieving pressure. A still-pressured copy
+       // keeps the decision already made for this turn.
+-      pressureAction = samplePressure(*threads[homeId - 1]->home, !reclaimed);
++      pressureAction = samplePressure(*durableHomes.at(homeId)->home, !reclaimed);
      }
      if (pressureAction == server::DurablePressure::Action::RESET) {
        for (auto &[tree, root]: state.durableRoots) {
-@@ -4132,16 +4161,11 @@ struct ThreadedServer {
+@@ -4191,16 +4220,11 @@ struct ThreadedServer {
        }
        state.durableSlot.reset();
        std::lock_guard lock(durableRoutingMutex);
@@ -839,10 +866,10 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
 -        ++homeRetirements;
 -        if (homeVictim && homeVictim->home == homeId) homeVictim.reset();
 -      }
-       if (home.pressure.resetting()) {
-         home.pressure.closed();
-         durableIsolateResets.fetch_add(1);
-@@ -4152,7 +4176,7 @@ struct ThreadedServer {
+       if (home.pressure.resetting()) durableIsolateResets.fetch_add(1);
+       home.pressure.closed();
+     }
+@@ -4215,7 +4239,7 @@ struct ThreadedServer {
    void trackDurableTurn(
        uint64_t homeId, bool entering, uint64_t heapBytes = 0, uint64_t externalBytes = 0) {
      std::lock_guard lock(durableRoutingMutex);
@@ -851,7 +878,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      const auto now = server::DurableHomeLoad::Clock::now();
      if (entering) {
        ++home.activity;
-@@ -4172,7 +4196,7 @@ struct ThreadedServer {
+@@ -4235,7 +4259,7 @@ struct ThreadedServer {
      uint64_t maxHomeMemory = 0;
      std::string copies;
      if (ready.load(std::memory_order_acquire)) {
@@ -860,7 +887,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
          const auto &home = *thread->home;
          homes += !home.definition.empty();
          placementClosedHomes += !home.pressure.accepting();
-@@ -4181,7 +4205,7 @@ struct ThreadedServer {
+@@ -4244,7 +4268,7 @@ struct ThreadedServer {
          resident += home.resident.size();
          if (home.copyInstance != 0) {
            if (!copies.empty()) copies += ',';
@@ -869,7 +896,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
                ",\"instance\":" + std::to_string(home.copyInstance) +
                ",\"residentRoots\":" + std::to_string(home.resident.size()) +
                ",\"heapBytes\":" + std::to_string(home.heapBytes) +
-@@ -4190,7 +4214,8 @@ struct ThreadedServer {
+@@ -4253,7 +4277,8 @@ struct ThreadedServer {
          }
        }
      }
@@ -879,7 +906,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      auto row = ",\"durableAdmission\":{\"trees\":" + std::to_string(state.trees) +
          ",\"residentRoots\":" + std::to_string(resident) + ",\"homes\":" + std::to_string(homes) +
          ",\"placementClosedHomes\":" + std::to_string(placementClosedHomes) +
-@@ -4202,14 +4227,16 @@ struct ThreadedServer {
+@@ -4265,14 +4290,16 @@ struct ThreadedServer {
          std::to_string(durableStorage->getSqlSpillBudget().getCapacity()) +
          ",\"workerThreads\":" + std::to_string(liveThreads.load()) +
          ",\"maxHomes\":" + std::to_string(maxDurableHomes) +
@@ -898,7 +925,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
          ",\"waiting\":" + std::to_string(state.waiting) +
          ",\"running\":" + std::to_string(state.active) +
          ",\"waitingBytes\":" + std::to_string(state.waitingBytes) +
-@@ -4226,7 +4253,7 @@ struct ThreadedServer {
+@@ -4289,7 +4316,7 @@ struct ThreadedServer {
          ",\"treeResets\":" + std::to_string(durableTreeResets.load()) +
          ",\"isolateResets\":" + std::to_string(durableIsolateResets.load()) +
          ",\"reservedDescriptors\":" + std::to_string(state.reserved.descriptors - homeDescriptors) +
@@ -907,7 +934,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
          ",\"sqliteHeapReservedBytes\":" + std::to_string(resources->sqliteMemoryReserved.load()) +
          ",\"objectSqliteConnections\":" + std::to_string(objectSqliteConnections.load()) +
          ",\"copyMemoryReservedBytes\":" + std::to_string(resources->memoryReserved.load()) +
-@@ -4248,30 +4275,62 @@ struct ThreadedServer {
+@@ -4311,30 +4338,62 @@ struct ThreadedServer {
      }
    }
  
@@ -986,7 +1013,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
        growthFailures.fetch_add(1);
        refusal = "home-loop-start";
      });
-@@ -4279,23 +4338,24 @@ struct ThreadedServer {
+@@ -4342,23 +4401,24 @@ struct ThreadedServer {
        auto item = std::make_unique<Thread>(false, false);
        kj::AutoCloseFd wakeFd(item->wake);
        item->home.emplace();
@@ -1019,7 +1046,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      } catch (...) {
        return std::nullopt;
      }
-@@ -4478,7 +4538,18 @@ struct ThreadedServer {
+@@ -4541,7 +4601,18 @@ struct ThreadedServer {
            state.tasks.add(startDurableSession(state, std::move(call)));
          }
          retireIdleDurableRoots(state);
@@ -1038,7 +1065,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      }
      runOrdinaryThread(thread, state);
      storage.reset();
-@@ -4884,7 +4955,7 @@ struct ThreadedServer {
+@@ -4947,7 +5018,7 @@ struct ThreadedServer {
      std::shared_ptr<ResourceReservation> reservation;
      {
        std::lock_guard lock(durableRoutingMutex);
@@ -1047,7 +1074,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
      }
      const bool registered = bool(reservation);
      if (!registered) {
-@@ -4950,7 +5021,7 @@ struct ThreadedServer {
+@@ -5013,7 +5084,7 @@ struct ThreadedServer {
      state.durableSlot.reset();
      {
        std::lock_guard lock(durableRoutingMutex);
@@ -1056,7 +1083,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
        home.warmDefinition.clear();
        home.memory = home.heapBytes = home.copyInstance = 0;
        home.databaseReservation.reset();
-@@ -4982,7 +5053,7 @@ struct ThreadedServer {
+@@ -5045,7 +5116,7 @@ struct ThreadedServer {
      state.durableSlot = loaded;
      {
        std::lock_guard lock(durableRoutingMutex);
@@ -1065,7 +1092,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
        home.warmDefinition = loaded->planRevision;
        home.copyInstance = loaded->instance;
        if (loaded->reservation->returned) home.databaseReservation = loaded->reservation;
-@@ -8453,6 +8524,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
+@@ -8516,6 +8587,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
          if (!close && server.durableAdmission && connection.input.starts_with('D') &&
              connection.input.ends_with('\n')) {
            char receipt = 'S';
@@ -1073,7 +1100,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
            auto error = kj::runCatchingExceptions([&] {
              JsonDoc frame(kj::StringPtr(connection.input.c_str() + 1, connection.input.size() - 1));
              auto input = frame.get();
-@@ -8464,6 +8536,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
+@@ -8527,6 +8599,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
              auto deadline = Admission::Time(std::chrono::duration_cast<Admission::Clock::duration>(
                  std::chrono::nanoseconds(deadlineNs)));
              auto result = server.queueDurable(route, durableNumber(input, "queuedBytes"), deadline);
@@ -1081,7 +1108,7 @@ index ac1d730b55df239929cb8e640dca4157a823f540..ac892fbdb7b390dd98124f4c8a8dd12c
              if (result.ticket) {
                receipt = 'A';
                connection.durableCredit = *result.ticket;
-@@ -8478,7 +8551,16 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
+@@ -8541,7 +8614,16 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
                receipt = 'I';
              }
            });

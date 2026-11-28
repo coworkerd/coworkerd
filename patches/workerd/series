@@ -135,8 +135,9 @@
 0192-bound-admission-wal-return.patch
 0193-scope-wal-admission-test-event-loops.patch
 0199-reclaim-retired-durable-memory.patch
-0194-reserve-durable-homes-on-demand.patch
-0195-report-durable-home-admission-pressure.patch
-0196-report-durable-preparation-memory-refusal.patch
-0197-preserve-durable-root-copy-credit.patch
-0198-release-durable-copies-without-a-root.patch
+0200-reserve-durable-homes-on-demand.patch
+0201-report-durable-home-admission-pressure.patch
+0202-report-durable-preparation-memory-refusal.patch
+0203-preserve-durable-root-copy-credit.patch
+0204-release-durable-copies-without-a-root.patch
+0205-bound-durable-home-retirement-and-spare-release.patch
