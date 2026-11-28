@@ -88,6 +88,9 @@ constraint failure retain their ordinary error results.
 Run the acceptance fixture in residency mode with a verified kernel that reports
 `objectSqliteConnections`. It probes 4,096 ordinary roots with bounded concurrency and
 checks the resident count and open SQLite count in the same publication from one child.
+Each probe reads SQLite and retains its actor with a 60-second Worker timer. This keeps
+the first roots in place while later roots open under the default server settings.
+The full snapshot has no running or queued requests or home sessions.
 The JSONL records each resident copy's V8 heap, external bytes and instance ID, plus SQLite
 reservations, process limits, reset counters and refused probes. The run requires every
 copy to retain its instance and all tree and isolate reset counts to stay at zero.

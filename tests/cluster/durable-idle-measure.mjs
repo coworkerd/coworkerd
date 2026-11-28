@@ -12,6 +12,8 @@ assert.ok(kernelArg && reportArg && [undefined, '--sequential', '--residency'].i
   'Usage: node tests/cluster/durable-idle-measure.mjs <verified-kernel-directory> <new-report.jsonl> [--sequential|--residency]');
 const residentTarget = 4096;
 const residencyConcurrency = 48;
+const residencyRetainMs = 60_000;
+const residencyRequestTimeoutMs = 20_000;
 assert.equal(process.platform, 'linux');
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const kernel = resolve(kernelArg);
@@ -33,7 +35,12 @@ const worker = `
     async fetch(request) {
       moduleId ??= crypto.randomUUID();
       if (request.method === 'POST') await this.ctx.storage.put('saved', await request.json());
-      return Response.json({ actorId: this.actorId, moduleId, value: await this.ctx.storage.get('saved') });
+      const value = await this.ctx.storage.get('saved');
+      if (new URL(request.url).searchParams.has('retain') && !this.retained) {
+        this.retained = true;
+        setTimeout(() => { this.retained = false; }, ${residencyRetainMs});
+      }
+      return Response.json({ actorId: this.actorId, moduleId, value });
     }
   }
   export default { fetch(request, env) {
@@ -59,6 +66,7 @@ async function measureResidency(cluster, node, record, call, onSameChild, child)
   const samples = [];
   let peak;
   const started = performance.now();
+  const unsettled = row => row.running + row.waiting + row.homeSessions;
   const sample = async () => {
     const admission = await onSameChild();
     for (const copy of admission.copies) {
@@ -68,9 +76,11 @@ async function measureResidency(cluster, node, record, call, onSameChild, child)
     const row = { elapsedMs: performance.now() - started, ...admission };
     samples.push(row);
     const simultaneous = Math.min(row.residentRoots, row.objectSqliteConnections);
-    if (!peak || simultaneous > Math.min(peak.residentRoots, peak.objectSqliteConnections)) {
+    const previous = peak && Math.min(peak.residentRoots, peak.objectSqliteConnections);
+    if (!peak || simultaneous > previous || (simultaneous === previous && unsettled(row) < unsettled(peak))) {
       peak = row;
     }
+    return row;
   };
   await sample();
   const stopSampling = new AbortController();
@@ -89,8 +99,8 @@ async function measureResidency(cluster, node, record, call, onSameChild, child)
   const errors = [];
   const copies = new Set();
   try {
-    // A bounded rolling load keeps earlier opens within the normal idle timeout. A successful
-    // run needs a single publication with both full counts, regardless of total replies.
+    // A short Worker timer guards each open from idle expiry while the whole set is loaded.
+    // Measure both counts in one process publication after the probes have settled.
     for (let round = 1; round <= 3; ++round) {
       let next = 0;
       let successes = 0;
@@ -115,6 +125,14 @@ async function measureResidency(cluster, node, record, call, onSameChild, child)
       await sample();
       if (peak.residentRoots === residentTarget && peak.objectSqliteConnections === residentTarget) break;
     }
+    if (peak.residentRoots === residentTarget && peak.objectSqliteConnections === residentTarget) {
+      await eventually('the full residency sample has no running or queued calls', async () => {
+        const row = await sample();
+        assert.equal(row.residentRoots, residentTarget);
+        assert.equal(row.objectSqliteConnections, residentTarget);
+        assert.equal(unsettled(row), 0);
+      }, { timeout: 5000 }).catch(error => errors.push({ step: 'settled-snapshot', error: error.message }));
+    }
   } finally {
     stopSampling.abort();
     await sampling;
@@ -136,6 +154,7 @@ async function measureResidency(cluster, node, record, call, onSameChild, child)
   assert.equal(errors.length, 0, 'each offered residency probe succeeded');
   assert.equal(peak.residentRoots, residentTarget, 'simultaneously resident ordinary root trees');
   assert.equal(peak.objectSqliteConnections, residentTarget, 'simultaneously open ordinary SQLite connections');
+  assert.equal(unsettled(peak), 0, 'the full snapshot has no running or queued calls or home sessions');
   assert.ok(peak.sqliteHeapReservedBytes > 0, 'the live SQLite heap was charged');
   assert.deepEqual([initial.actorResets, initial.treeResets, initial.isolateResets], [0, 0, 0]);
   assert.equal(resets.observedAfterBaseline, false, 'no actor, tree or isolate reset during the run');
@@ -156,7 +175,8 @@ async function measure(cluster, node, record, residencyOnly) {
     kernelRelease: pins.releaseTag, archiveSha256: pins.archives[manifest.architecture],
     architecture: manifest.architecture, binaryHash, os: await run('uname', ['-a']),
     cpu: await run('lscpu', []), node: process.version,
-    ...(residencyOnly ? { residentTarget, concurrency: residencyConcurrency }
+    ...(residencyOnly ? { residentTarget, concurrency: residencyConcurrency,
+      retainMs: residencyRetainMs, requestTimeoutMs: residencyRequestTimeoutMs }
       : { cohorts: 2, cohortSize, batchSize, concurrency: 1, offerPeriodMs }),
     residencyPollMs, placements: 'One durable child, one shard, no peers' });
   await cluster.start();
@@ -167,9 +187,10 @@ async function measure(cluster, node, record, residencyOnly) {
   } });
   const objectId = index => index.toString(16).padStart(64, '0');
   const call = async (index, value) => {
-    const path = `/${tenant.name}/objects/${objectId(index)}`;
+    const path = `/${tenant.name}/objects/${objectId(index)}${residencyOnly ? '?retain' : ''}`;
+    const timeout = residencyOnly ? residencyRequestTimeoutMs : 7000;
     return json(await request(cluster.urls[node], path, value === undefined
-      ? { timeout: 7000 } : { method: 'POST', body: value, timeout: 7000 }), 200, path);
+      ? { timeout } : { method: 'POST', body: value, timeout }), 200, path);
   };
   const first = await eventually('deployed record', () => call(0));
   const state = async () => {
