@@ -1,0 +1,80 @@
+name: Verify durable HTTP overlap 50 times
+
+on:
+  push:
+    branches: [codex/169-overlap-verify]
+
+permissions:
+  contents: read
+
+jobs:
+  overlap-50:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SOURCE_HEAD: 671d82104d4f1d118b856daa1508348b4b0395e2
+      KERNEL_ARCHIVE_SHA: 9dfd6b090f81e98046d226017a1d6fcbfb4995ea9ac4a70470b929d97bb774d2
+      CC: clang-19
+      CXX: clang++-19
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_HEAD }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install Ubuntu build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3
+      - name: Verify the incident kernel pin and build the exact PR head
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          test "$(python3 scripts/fetch-kernel.py --arch linux-x86_64 --sha256)" = "$KERNEL_ARCHIVE_SHA"
+          kernel=$(python3 scripts/fetch-kernel.py --arch linux-x86_64)
+          mkdir -p evidence
+          {
+            git log -1 --format='head=%H%nparent=%P%ntree=%T'
+            uname -sm
+            node --version
+            ctest --version
+            printf 'kernel_archive_sha256=%s\n' "$KERNEL_ARCHIVE_SHA"
+            cat "$kernel/kernel.json"
+            sha256sum "$kernel/workerd" "$kernel/coworkerd-threaded"
+          } | tee evidence/provenance.txt
+          bash scripts/build.sh -DCOWORKERD_TEST_WORKERD="$kernel/workerd"
+          sha256sum build/coworkerd | tee -a evidence/provenance.txt
+      - name: Run the registered overlap test 50 times without retries
+        shell: bash
+        run: |
+          ctest --test-dir build --no-tests=error --repeat until-fail:50 -VV \
+            -R '^node-threaded-durable-http-overlap$' | tee evidence/ctest-overlap-50.log
+          python3 - <<'PY' | tee evidence/result.txt
+          import json
+          import re
+          from pathlib import Path
+
+          log = Path('evidence/ctest-overlap-50.log').read_text()
+          passes = re.findall(r'Test\s+#\d+: node-threaded-durable-http-overlap\s+\.\.+\s+Passed', log)
+          samples = [json.loads(line.split(': ', 1)[1]) for line in log.splitlines()
+                     if re.match(r'^\d+: \{"scenario":"http-overlap",', line)]
+          if len(passes) != 50 or len(samples) != 50:
+              raise SystemExit(f'Expected 50 CTest passes and 50 actual fixture receipts, got {len(passes)} and {len(samples)}')
+          for index, sample in enumerate(samples, 1):
+              if (sample['events'], sample['confirmedBodies'], sample['loaded']['running'],
+                  sample['quiet']['running'], sample['drained']['running']) != (16, 16, 16, 0, 0):
+                  raise SystemExit(f'Unexpected fixture receipt in run {index}')
+          print(f'{len(passes)} consecutive passes, {len(samples)} fixture receipts, 0 failures')
+          PY
+          cat evidence/result.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload raw overlap evidence
+        if: always() && hashFiles('evidence/provenance.txt') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: issue-169-overlap-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
