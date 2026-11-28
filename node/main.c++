@@ -3316,8 +3316,9 @@ public:
   }
 
   kj::Promise<std::string> stateJson(std::string peerConnectionsJson, std::string avoidanceJson,
-      std::string peerConnectBudgetJson) {
+      std::string peerConnectBudgetJson, SharedPathTiming timing = {}) {
     while (buildingState) co_await timer.afterDelay(1 * kj::MILLISECONDS);
+    pathMark(timing, "snapshot-start");
     buildingState = true;
     const auto release = kj::defer([this]() { buildingState = false; });
     const auto started = coworkerd::eventLoopTrace::trace ? coworkerd::eventLoopTrace::clockNs(CLOCK_MONOTONIC) : 0;
@@ -3356,9 +3357,11 @@ public:
     co_await timer.afterDelay(1 * kj::MICROSECONDS);
     auto processes = co_await runtime.stateJson(serverConfig.idleMs, timer);
     output << ",\"processes\":" << processes;
+    pathMark(timing, "processes");
     co_await timer.afterDelay(1 * kj::MICROSECONDS);
     auto memorySection = co_await memoryStateJson();
     output << ",\"memory\":" << memorySection;
+    pathMark(timing, "memory");
     co_await timer.afterDelay(1 * kj::MICROSECONDS);
     coworkerd::eventLoopTrace::Span coreFields(coworkerd::eventLoopTrace::STATE_CORE_FIELDS);
     output << ",\"logging\":" << coworkerd::AsyncLog::stateJson()
@@ -3431,6 +3434,7 @@ public:
            << ",\"proxyingIngress\":" << proxyingIngress
            << ",\"leases\":[";
     coreFields.finish(static_cast<uint64_t>(output.tellp()));
+    pathMark(timing, "core");
     co_await timer.afterDelay(1 * kj::MICROSECONDS);
     constexpr size_t RECORD_SLICE = 32;
     for (size_t begin = 0; begin < stateLeases.size(); begin += RECORD_SLICE) {
@@ -9597,9 +9601,15 @@ private:
       co_return co_await logs.serve(method, url, response);
     }
     if (url == "/__coworkerd/state") {
-      co_return co_await sendText(
-          response, 200, "OK",
-          co_await server.stateJson(peerForwarder.stateJson(), peerForwarder.avoidanceJson(), peerForwarder.connectBudgetJson()), "application/json");
+      auto timing = pathTiming("state");
+      if (timing) timing->target = headerValue(headers, "x-residency-state");
+      auto trace = kj::defer([&] { if (timing) timing->emit(); });
+      auto body = co_await server.stateJson(peerForwarder.stateJson(), peerForwarder.avoidanceJson(),
+          peerForwarder.connectBudgetJson(), timing);
+      pathMark(timing, "snapshot-end");
+      co_await sendText(response, 200, "OK", std::move(body), "application/json");
+      pathMark(timing, "write-end");
+      co_return;
     }
     {
       // Process rotation. POST /__coworkerd/rotate?all=1 or ?process=p0&process=p1;

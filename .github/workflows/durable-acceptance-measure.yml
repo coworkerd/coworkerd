@@ -64,7 +64,7 @@ jobs:
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.scope == 'all' || inputs.scope == 'idle') }}
         run: |
           test -z "$(docker ps -q)"
-          node tests/cluster/durable-idle-measure.mjs "$KERNEL_DIR" build/durable-acceptance/idle.jsonl \
+          COWORKERD_RESIDENCY_TRACE=1 node tests/cluster/durable-idle-measure.mjs "$KERNEL_DIR" build/durable-acceptance/idle-residency.jsonl --residency \
             2>&1 | tee build/durable-acceptance/idle.log
         shell: bash
       - name: Record capacity and reset component results

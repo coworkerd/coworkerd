@@ -20,6 +20,7 @@ const report = resolve(reportArg);
 const cohortSize = 5000;
 const batchSize = 250;
 const residencyPollMs = 50;
+const traceResidency = process.env.COWORKERD_RESIDENCY_TRACE === '1';
 const offerPeriodMs = Number(process.env.COWORKERD_ACCEPTANCE_IDLE_PERIOD_MS ?? 0);
 assert.ok(Number.isFinite(offerPeriodMs) && offerPeriodMs >= 0);
 const controller = new AbortController();
@@ -98,6 +99,7 @@ async function measureResidency(cluster, node, record, call, onSameChild, child)
   void sampling.catch(() => {});
   const rounds = [];
   const errors = [];
+  const timings = [];
   const copies = new Set();
   try {
     // A bounded rolling load keeps earlier opens within the normal idle timeout. A successful
@@ -106,13 +108,17 @@ async function measureResidency(cluster, node, record, call, onSameChild, child)
       let successes = 0;
       const roundStarted = performance.now();
       await offerRolling(residentTarget, async index => {
+        const offeredAt = Date.now();
+        const began = performance.now();
         try {
           const result = await call(index);
           assert.match(result.actorId, /^[a-f0-9-]{36}$/);
           copies.add(result.moduleId);
           ++successes;
         } catch (error) {
-          errors.push({ round, index, error: error.message });
+          errors.push({ round, index, error: error.message, name: error.name });
+        } finally {
+          if (traceResidency) timings.push({ round, index, offeredAt, ms: performance.now() - began });
         }
       });
       rounds.push({ round, successes, errors: residentTarget - successes,
@@ -122,6 +128,7 @@ async function measureResidency(cluster, node, record, call, onSameChild, child)
     }
   } finally {
     stopSampling.abort();
+    if (traceResidency) await record('object-driver-timing', { timings, rounds, errors });
     await sampling;
   }
   const limits = await cluster.compose(['exec', '-T', '--user', '0', node, 'cat', `/proc/${child.pid}/limits`]);
@@ -177,8 +184,35 @@ async function measure(cluster, node, record, residencyOnly) {
       ? { timeout: 7000 } : { method: 'POST', body: value, timeout: 7000 }), 200, path);
   };
   const first = await eventually('deployed record', () => call(0));
+  let stateId = 0;
+  const stateTimings = [];
   const state = async () => {
-    const { processes } = await cluster.state(node);
+    let snapshot;
+    if (traceResidency && residencyOnly) {
+      const id = String(++stateId);
+      const startedAt = Date.now();
+      const start = performance.now();
+      let headersMs, bodyMs, bytes, error;
+      const signal = AbortSignal.timeout(5000);
+      try {
+        const response = await fetch(cluster.urls[node] + '/__coworkerd/state', {
+          headers: { authorization: `Bearer ${cluster.management}`, 'x-residency-state': id }, signal,
+        });
+        headersMs = performance.now() - start;
+        const body = await response.text();
+        bodyMs = performance.now() - start;
+        bytes = Buffer.byteLength(body);
+        snapshot = json({ status: response.status, text: body }, 200, `${node} state`);
+      } catch (failure) {
+        error = failure.name;
+        throw failure;
+      } finally {
+        stateTimings.push({ id, startedAt, headersMs, bodyMs, bytes, endMs: performance.now() - start, error });
+      }
+    } else {
+      snapshot = await cluster.state(node);
+    }
+    const { processes } = snapshot;
     const slots = processes.entries.filter(slot => slot.processClass === 'durable');
     assert.equal(slots.length, 1);
     const { processId, pid, generation, binarySha256, sandbox, lifecycle, state: status } = slots[0];
@@ -204,7 +238,11 @@ async function measure(cluster, node, record, residencyOnly) {
     return reading.admission;
   };
   if (residencyOnly) {
-    return measureResidency(cluster, node, record, call, onSameChild, initial.child);
+    try {
+      return await measureResidency(cluster, node, record, call, onSameChild, initial.child);
+    } finally {
+      if (traceResidency) await record('state-driver-timing', { stateTimings });
+    }
   }
   // Placement packs live trees into an existing copy first. Open read-only
   // warmup IDs outside both measured cohorts to fill every home with this Worker.
@@ -384,6 +422,7 @@ async function runMeasurement(output, residencyOnly) {
   const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-durable-idle-')), kernel, controller.signal, {
     singleNode: true, durableFixtureNodes: ['node-1'],
     configureNode: () => ({ durableObjects: { processes: 1, peers: 0, maxHomes: 4 } }),
+    nodeEnvironment: () => traceResidency ? { COWORKERD_PATH_TIMING: '1' } : {},
   });
   const [node] = cluster.nodes;
   try {
@@ -393,6 +432,7 @@ async function runMeasurement(output, residencyOnly) {
     await cluster.diagnostics(residencyOnly ? 'residency-measurement' : 'idle-measurement', error);
     throw error;
   } finally {
+    if (traceResidency) await cluster.diagnostics('residency-trace');
     await cluster.close();
   }
 }

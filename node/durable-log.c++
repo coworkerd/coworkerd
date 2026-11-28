@@ -2227,9 +2227,10 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
       const auto walBytes = in.u64();
       const auto databaseBytes = in.u64();
       if (!in.ok) return;
+      uint64_t childOpenNs = 0, localOpenNs = 0;
       if (message.size() - in.at >= 16) {
-        in.u64();  // child's monotonic time
-        const auto localOpenNs = in.u64();
+        childOpenNs = in.u64();
+        localOpenNs = in.u64();
         ++threadedHomeOpenSamples;
         threadedHomeOpenMaxNs = std::max(threadedHomeOpenMaxNs, localOpenNs);
       }
@@ -2287,6 +2288,12 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
       putU64(opened, openId);
       putU8(opened, authorized ? ACK_OK : ACK_UNAVAILABLE);
       sendToChannel(channel, std::move(opened));
+      if (facetId == 0 && std::getenv("COWORKERD_PATH_TIMING")) {
+        fprintf(stderr, "[durable-wal-open-time] {\"objectId\":\"%s\",\"childOpenNs\":%llu,"
+            "\"localOpenNs\":%llu,\"ackNs\":%llu}\n", object->objectId.c_str(),
+            static_cast<unsigned long long>(childOpenNs), static_cast<unsigned long long>(localOpenNs),
+            static_cast<unsigned long long>(eventLoopTrace::clockNs(CLOCK_MONOTONIC)));
+      }
       if (fenced && facetId == 0) {
         if (const auto deadline = object->definitionDrainDeadline;
             deadline != kj::none && timer.now() >= KJ_ASSERT_NONNULL(deadline)) {

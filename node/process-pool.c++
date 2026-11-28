@@ -409,6 +409,18 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     // No Cap'n Proto bytes may precede this raw routing prefix.
     auto prefix = kj::str("T");
     kj::String invocation;
+    kj::String object;
+    const bool traceOpen = threadedDurable && std::getenv("COWORKERD_PATH_TIMING");
+    const auto openStarted = traceOpen ? mono() : 0;
+    double firstSend = 0, lastSend = 0, receipt = 0, dispatcherAt = 0;
+    unsigned retries = 0;
+    auto trace = kj::defer([&] {
+      if (!traceOpen) return;
+      fprintf(stderr, "[durable-open-time] {\"invocationId\":\"%s\",\"objectId\":\"%s\","
+          "\"start\":%.3f,\"firstSend\":%.3f,\"lastSend\":%.3f,\"receipt\":%.3f,"
+          "\"dispatcher\":%.3f,\"end\":%.3f,\"retries\":%u}\n", invocation.cStr(), object.cStr(),
+          openStarted, firstSend, lastSend, receipt, dispatcherAt, mono(), retries);
+    });
     if (threadedDurable) {
       capnp::MallocMessageBuilder builder;
       capnp::JsonCodec codec;
@@ -418,6 +430,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       if (id.isString()) invocation = kj::str(id.getString());
       const auto route = json::field(root.asReader(), "durableTestRoute");
       KJ_REQUIRE(route.isObject(), "missing durable test routing identity");
+      if (traceOpen) {
+        auto name = json::field(route, "objectId");
+        if (name.isString()) object = kj::str(name.getString());
+      }
       prefix = kj::str("D", codec.encodeRaw(route), "\n");
       KJ_REQUIRE(prefix.size() <= 4096, "durable routing preface is too large");
     }
@@ -451,6 +467,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       if (sqlCall && sqlCall->sqlClientGone)
         kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "SQL client disconnected before dispatch"));
       co_await connection->stream->write(prefix.asBytes());
+      if (traceOpen) {
+        lastSend = mono();
+        if (!firstSend) firstSend = lastSend;
+      }
       char decision;
       auto acknowledged = co_await connection->stream->tryRead(&decision, 1, 1);
       KJ_REQUIRE(acknowledged == 1, "native admission connection closed before dispatch");
@@ -467,6 +487,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
             KJ_EXCEPTION(OVERLOADED, "durable routing identity is stale"), "DO_UNAVAILABLE"));
       }
       if (threadedDurable && decision == 'I') {
+        ++retries;
         // Idle trees may be closing to return a tree or an entire home.
         // Retry the preface so this invocation can enter after the close settles.
         if (timer->now() + retryDelay >= waitUntil) {
@@ -479,6 +500,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         continue;
       }
       KJ_REQUIRE(decision == 'A', "invalid native admission response");
+      if (traceOpen) receipt = mono();
       break;
     }
     onDispatched();
@@ -547,6 +569,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       if (threadedDurable) dispatcher = co_await receiveDurableDispatcher(kj::mv(response));
       else dispatcher = response.getDispatcher();
     }
+    if (traceOpen) dispatcherAt = mono();
     auto result = capnp::membrane(dispatcher, kj::refcounted<InvocationConnection>(connection));
     if (refused.get() != nullptr) refused->fulfill(PreExecutionRefusal::NONE);
     if (threadedDurable) ready->fulfill();
