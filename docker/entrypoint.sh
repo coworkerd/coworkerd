@@ -79,9 +79,8 @@
 #                `tool upsert --manifest /work/manifest.json` (the default tenant; --tenant T for another);
 #                `tool token` prints the management token, `tool admin-credential` the administrator's credential
 #                of the API (what cowctl's administrator commands take), `tool version` coworkerd-apiserver --version.
-#   healthcheck [node|apiserver]  node (default): exit 0 when this container's node is ready (GET
-#                /__coworkerd/ready); apiserver: exit 0 when its control plane answers HTTP (a request without the
-#                token gets its 401).
+#   healthcheck [node|apiserver]  exit 0 when this container's node (default) or control plane answers
+#                GET /__coworkerd/ready with HTTP 200.
 #   version      coworkerd --version.
 set -euo pipefail
 
@@ -498,15 +497,9 @@ healthcheck() {
     *) fail "healthcheck takes node or apiserver, not $role" ;;
   esac
   exec 3<>"/dev/tcp/127.0.0.1/${listen##*:}" || exit 1
-  if [[ $role == apiserver ]]; then
-    printf 'GET /v1/status HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
-    IFS= read -r -t 5 status <&3 || exit 1
-    [[ $status == *" 401 "* ]]
-  else
-    printf 'GET /__coworkerd/ready HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
-    IFS= read -r -t 5 status <&3 || exit 1
-    [[ $status == *" 200 "* ]]
-  fi
+  printf 'GET /__coworkerd/ready HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
+  IFS= read -r -t 5 status <&3 || exit 1
+  [[ $status == *" 200 "* ]]
 }
 
 case ${1:-node} in

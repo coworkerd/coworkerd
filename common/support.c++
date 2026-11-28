@@ -173,7 +173,7 @@ std::string versionJson() {
 }
 std::string versionText(const char* name) {
   return std::string(name) + " " + COWORKERD_VERSION + "\nsource " + COWORKERD_SOURCE + "\nworkerd " +
-      COWORKERD_WORKERD_UPSTREAM + " + patches " + COWORKERD_PATCH_SERIES + "\npatch series sha256 " +
+      COWORKERD_WORKERD_UPSTREAM + "\npatch series sha256 " +
       COWORKERD_PATCH_SERIES_SHA256 + "\nlauncher sha256 " + launcherSha256() + "\n";
 }
 

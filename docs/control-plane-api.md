@@ -130,6 +130,8 @@ Class namespaces are created by deploying migrations, not by a separate create e
 
 `POST /v1/tenants/{t}/databases/{d}` creates a tenant-scoped database (an already active database is returned unchanged). `GET` of that path reads its record, `GET .../databases` lists records, and `DELETE` marks it deleting. `POST .../databases/{d}/query` routes SQL to its object; bodies and answers use the D1 SQL protocol with row objects. `/execute` is not a public route, and `resultsFormat` is ignored. See the [database guide](guide/databases.md). The namespace quota includes databases and deleting namespaces. Deleting data is made unreachable and excluded from byte accounting; it is retained in the object store, and the name cannot be reused.
 
+Create and delete return `tenantIndexRevision`, the decimal string compared to each node's `storage.appliedTenantsRevision` in `/v1/status`. The existing numeric `revision` is the tenant manifest revision and is omitted when create returns an already active database.
+
 | Failure | HTTP / code | Meaning |
 | --- | --- | --- |
 | Missing Worker, class namespace or database record | 404 `NOT_FOUND` | No such resource in this tenant |

@@ -188,7 +188,12 @@ async function waitForDatabaseCatalog(cluster) {
 async function sqlAtomicity(cluster) {
   const { path, token } = await cluster.tenant('sql-test');
   const database = `${path}/databases/ledger`;
-  const { database: created } = await cluster.api(database, { method: 'POST', token });
+  const { database: created, revision, tenantIndexRevision } = await cluster.api(database, { method: 'POST', token });
+  const { storage } = await cluster.api('/v1/status');
+  assert.equal(tenantIndexRevision, storage.tenantsRevision);
+  assert.equal(revision, created.createdRevision);
+  const retried = await cluster.api(database, { method: 'POST', token });
+  assert.deepEqual(retried, { tenant: 'sql-test', tenantIndexRevision, database: created });
   await waitForDatabaseCatalog(cluster);
   const query = (body) => cluster.api(`${database}/query`, { method: 'POST', token, body, timeout: 35000 });
   // The database's namespace can take time to become visible on the nodes.

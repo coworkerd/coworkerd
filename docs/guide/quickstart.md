@@ -27,7 +27,12 @@ export COWORKERD_PACKAGE="$PWD" PATH="$PWD/bin:$PATH"
 (cd docker && docker compose up -d --wait)
 ```
 
-This starts one node (`node-1`, ingress `18080`), the object store and the control plane (`apiserver`, API `18090`). It is the single-node form used throughout this page. For three nodes, add `--profile cluster` to `up`; the other ingresses are `18081` and `18082`. `bin/cowctl` is the CLI (`cowctl --help` lists its commands). A single node flushes durable writes locally when there are no peers; keep its data volume across restarts.
+This starts one node (`node-1`, ingress `18080`), the object store and the control plane (`apiserver`, API `18090`). It is the single-node form used throughout this page. For three nodes, add `--profile cluster` to `up`; the other ingresses are `18081` and `18082`. `bin/cowctl` is the CLI (`cowctl --help` lists its commands).
+
+Two startup warnings are expected with the default single-node Compose setup:
+
+- **Sandbox unavailable.** Docker's default security profile blocks the launcher's namespace setup. In `auto` mode the node runs Workers without launcher isolation. See the [Compose sandbox instructions](install.md#3-option-two-compose-three-nodes) for the host requirements and the overlay that requires isolation.
+- **No peer to confirm Durable Object writes.** The node waits for a local disk flush, which can add latency. Keep its data volume across restarts. Losing that disk can lose writes that have yet to reach the object store. See [Durable Objects and local storage](install.md#durable-objects-and-local-storage).
 
 ## 2. Administrator: create a tenant and its credential
 
@@ -126,6 +131,8 @@ cowctl deploy --secret API_KEY
 curl http://127.0.0.1:18080/acme/hello-world/secret   # API_KEY has 15 characters
 ```
 
+The deploy uses the edited source from step 5, so the Worker's root path serves `Hello again!` again. The rollback changed the active version, while the edited local file stayed in place.
+
 A secret's value is read only from standard input (run directly in a terminal, it prompts for it without echoing) or from `--from-file`, with trailing whitespace removed; the secret-management responses show only its name, its length and when it was set. Worker code receives the plaintext and can print it in application logs; do not log secret values.
 In the cluster it is stored sealed with the cluster's secrets key: the control plane seals it, and opens it only to check that it opens, each time it evaluates or lists the tenant's Workers (a deployment, a rollback, `versions`, `secret list`); the nodes open it to hand it to the Worker.
 A version has to **declare** which secrets it reads: wrangler's convention is to list them in the project's `.dev.vars.example` (only the names are taken; `.dev.vars` and `.env` are never read),
@@ -151,8 +158,9 @@ cp -R "$COWORKERD_PACKAGE/examples/hello-world" ~/hello-world-beta
 cd ~/hello-world-beta
 cowctl init --tenant beta --token-file ~/.cowctl/beta-token
 cowctl deploy
-curl http://127.0.0.1:18080/beta/hello-world
-curl http://127.0.0.1:18080/acme/hello-world/secret   # acme's Worker is unchanged
+curl http://127.0.0.1:18080/beta/hello-world          # Hello from Coworkerd!
+curl http://127.0.0.1:18080/acme/hello-world          # Hello again! (from step 6)
+curl http://127.0.0.1:18080/acme/hello-world/secret   # API_KEY has 15 characters
 cd ~/hello-world
 cowctl versions --tenant beta                          # acme's credential: FORBIDDEN
 ```
