@@ -32,6 +32,16 @@ inline constexpr DurableHomePlan planDurableHomes(uint64_t processMemory,
   return {requested, requested, static_cast<uint32_t>(reachable)};
 }
 
+// Give each generation an even share after fixed threads. An ordinary share
+// unused due to memory or descriptors is available to durable homes. The
+// caller sizes ordinary slots again after reserving the homes that can fit.
+inline constexpr uint64_t shareDurableHomeTasks(uint64_t tasks, uint64_t ordinaryGenerations,
+    uint64_t durableGenerations, uint32_t ordinaryCeiling, uint64_t ordinaryMinimum) {
+  const auto evenShare = tasks / (ordinaryGenerations + durableGenerations);
+  const auto ordinaryShare = std::min<uint64_t>(ordinaryCeiling, std::max(evenShare, ordinaryMinimum));
+  return remainingBudget(tasks, ordinaryGenerations * ordinaryShare) / durableGenerations;
+}
+
 inline constexpr uint64_t poolDescriptors(uint64_t nativeGenerations, uint64_t durableProcesses,
     uint32_t ordinarySlots, uint32_t durableSlots) {
   const auto child = uint64_t(ordinarySlots) * 8 + 256;

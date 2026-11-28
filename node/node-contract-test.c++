@@ -76,6 +76,17 @@ void eagerCallAdmission() {
   const auto configuredHomes = planDurableHomes(327 * MiB, 6, 200);
   KJ_REQUIRE(configuredHomes.ceiling == 6 && configuredHomes.threadsPerGeneration == 6);
   KJ_REQUIRE(planDurableHomes(327 * MiB, 6, 5).ceiling == 5);
+
+  constexpr uint64_t sharedTasks = 4800;
+  const auto largeHomeShare = shareDurableHomeTasks(sharedTasks, 4, 2, 10240, 2);
+  const auto largeHomes = planDurableHomes(10240 * MiB, 0, largeHomeShare);
+  KJ_REQUIRE(largeHomes.ceiling == 800 &&
+      plan(10240 * MiB, sharedTasks - 2 * largeHomes.threadsPerGeneration).slots == 800);
+  KJ_REQUIRE(shareDurableHomeTasks(sharedTasks, 4, 2, 600, 2) == 1200);
+  KJ_REQUIRE(shareDurableHomeTasks(sharedTasks, 4, 2, 1000, 1000) == 400);
+  KJ_REQUIRE(shareDurableHomeTasks(sharedTasks, 0, 2, 0, 0) == 2400);
+  const auto fewHomes = planDurableHomes(10240 * MiB, 100, largeHomeShare);
+  KJ_REQUIRE(plan(10240 * MiB, sharedTasks - 2 * fewHomes.threadsPerGeneration).slots == 1150);
 }
 
 void peerHalfClose() {

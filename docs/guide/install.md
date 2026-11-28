@@ -635,9 +635,10 @@ Before upgrading, remove `ingress.webSocketsPerTenant` from any configuration fi
 | `residentObjects` | `4096` | Target idle object-tree eviction per durable process; `0` unlimited; active trees can exceed the target |
 | `usagePublishMs` | `3600000` | Publish this node's estimated tenant object bytes every hour |
 
-The node plans for as many homes as each durable process and a replacement generation can
-fit in their admission memory. If the host has fewer tasks available, the startup log reports
-the reduced home ceiling. These threads are counted before sizing default ordinary call slots.
+For default startup sizing, ordinary and durable generations share the host's remaining
+tasks evenly after fixed threads are counted. Capacity a generation cannot use for its
+homes or ordinary slots is available to the other kind. The startup log reports any reduced
+home ceiling or default ordinary slot count.
 Each created home reserves one thread, five descriptors and
 256 KiB for its loop. A new isolate copy also reserves 2.5 MiB to begin loading, then charges
 the process for its allocated heap, SQLite and other tracked memory. A root reserves four
