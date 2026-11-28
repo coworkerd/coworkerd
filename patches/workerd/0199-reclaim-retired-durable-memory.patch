@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: maslow <wangfugen@126.com>
-Date: Sat, 28 Nov 2026 11:57:56 +0800
+Date: Sat, 28 Nov 2026 20:49:39 +0800
 Subject: [PATCH] Reclaim memory after durable object retirement
 
 Collect retired actor handles once the home drains. Return free allocator pages once the durable process drains.
@@ -8,10 +8,10 @@ Collect retired actor handles once the home drains. Return free allocator pages 
 Team cow-a
 
 diff --git a/src/workerd/threaded/BUILD.bazel b/src/workerd/threaded/BUILD.bazel
-index b2d1c524acd9ca2f1aaddbde51c2ebda230add16..5649a4bbc463a5fee35eefbf8c90bc476fdca8da 100644
+index 826470760ed770ebdfea1ed21f6faf92aea3f71c..95c45235bb510919b59c5000739628f8a88cbda9 100644
 --- a/src/workerd/threaded/BUILD.bazel
 +++ b/src/workerd/threaded/BUILD.bazel
-@@ -26,12 +26,14 @@ THREADED_DEPS = [
+@@ -27,12 +27,14 @@ THREADED_DEPS = [
      "//src/workerd/util:autogate",
      "//src/workerd/util:entropy",
      "//src/workerd/util:sqlite-metering",
@@ -27,10 +27,10 @@ index b2d1c524acd9ca2f1aaddbde51c2ebda230add16..5649a4bbc463a5fee35eefbf8c90bc47
  
  wd_cc_library(
 diff --git a/src/workerd/threaded/threaded-server-test.c++ b/src/workerd/threaded/threaded-server-test.c++
-index 37b1e2c9be4859eb2adafee54c865d433b527140..c896145750c5adbae4b73ac360d66dc9b7af0b57 100644
+index c3cf00ccbd9049dc730a0de76077561e4140266e..027b8ab0791bea487d52c3fb3d6faa44a3ae343a 100644
 --- a/src/workerd/threaded/threaded-server-test.c++
 +++ b/src/workerd/threaded/threaded-server-test.c++
-@@ -2535,6 +2535,126 @@ KJ_TEST("a thread home cancels actor tasks and closes SQLite before releasing th
+@@ -3060,6 +3060,139 @@ KJ_TEST("a thread home cancels actor tasks and closes SQLite before releasing th
    KJ_EXPECT(events.asPtr() == expected.asPtr());
  }
  
@@ -152,16 +152,29 @@ index 37b1e2c9be4859eb2adafee54c865d433b527140..c896145750c5adbae4b73ac360d66dc9
 +  KJ_EXPECT(server.releaseDurableMemoryRequested.load());
 +  auto reopened = server.durableStorage->open(oldTree->uniqueKey, oldTree->storageId);
 +  KJ_EXPECT(reopened->run("SELECT value FROM saved").getInt(0) == 29);
++
++  // Keep the copy observable after the home drops it. The drop needs no collection first.
++  auto retainedCopy = state.durableSlot;
++  Marker dropped;
++  open("dropped"_kj, dropped, false);
++  auto& pressure = server.threads.front()->home->pressure;
++  using Action = server::DurablePressure::Action;
++  KJ_REQUIRE(pressure.sample(true, true, false) == Action::CLOSE_PLACEMENT);
++  KJ_REQUIRE(pressure.sample(true, true, false) == Action::RESET);
++  server.releaseDurableMemoryRequested.store(false);
++  server.retireIdleDurableRoots(state, later);
++  KJ_EXPECT(state.durableSlot == nullptr && retainedCopy->worker != kj::none);
++  KJ_EXPECT(!dropped.collected && server.releaseDurableMemoryRequested.load());
 +}
 +
  KJ_TEST("a reclaim requested during maintenance never waits for that pass") {
    initializeV8();
    auto budget = std::make_shared<ResourceBudget>(2ull << 30, 4, 1);
 diff --git a/src/workerd/threaded/threaded-server.c++ b/src/workerd/threaded/threaded-server.c++
-index cfe75f0372931bccee40b3b3e45a2c80df8eb321..bc973f6f68440dcbd103627674edc31cbf7976f5 100644
+index bf488e29856b8e1b3c45d15b9242abfe136552b5..5e53c0563964d3e8497cfbc04700a3cea99b40fc 100644
 --- a/src/workerd/threaded/threaded-server.c++
 +++ b/src/workerd/threaded/threaded-server.c++
-@@ -40,6 +40,7 @@
+@@ -41,6 +41,7 @@
  #include <workerd/util/sqlite-metering.h>
  #include <workerd/util/stream-utils.h>
  
@@ -169,7 +182,7 @@ index cfe75f0372931bccee40b3b3e45a2c80df8eb321..bc973f6f68440dcbd103627674edc31c
  #include <arpa/inet.h>
  #include <fcntl.h>
  #include <limits.h>
-@@ -57,6 +58,7 @@
+@@ -58,6 +59,7 @@
  #include <sys/stat.h>
  #include <sys/syscall.h>
  #include <sys/un.h>
@@ -177,15 +190,15 @@ index cfe75f0372931bccee40b3b3e45a2c80df8eb321..bc973f6f68440dcbd103627674edc31c
  #include <time.h>
  #include <unistd.h>
  
-@@ -2039,6 +2041,7 @@ struct ThreadState {
+@@ -2054,6 +2056,7 @@ struct ThreadState {
    };
    std::map<Worker::Actor *, uint64_t> durableActorTrees;
    std::map<uint64_t, DurableRoot> durableRoots;
 +  bool retiredActors = false;
-   kj::TaskSet tasks{errors};
- 
-   ~ThreadState() noexcept(false) {
-@@ -2793,6 +2796,7 @@ struct ThreadedServer {
+   // A retired actor can still have a reference held by a settling facet or task.
+   struct AdmissionWalClose {
+     std::shared_ptr<DurableTreeContext> context;
+@@ -2840,6 +2843,7 @@ struct ThreadedServer {
    const int parent;
    std::mutex budgetReleaseMutex;
    std::deque<uint64_t> budgetReleases;
@@ -193,14 +206,13 @@ index cfe75f0372931bccee40b3b3e45a2c80df8eb321..bc973f6f68440dcbd103627674edc31c
    std::atomic<bool> ready{false};
    std::atomic<uint32_t> liveThreads{0};
    std::atomic<uint64_t> growthFailures{0};
-@@ -3124,10 +3128,38 @@ struct ThreadedServer {
+@@ -3172,10 +3176,39 @@ struct ThreadedServer {
      budgetReleases.push_back(ticket);
      if (needsWake) wake(managerWake);
    }
 -  // The durable pool manager already sets up the homes. After readiness it can drain the
 -  // per-process mailbox without blocking a home or keeping a per-invocation connection open.
 -  void serveBudgetReleases() {
--    if (parent < 0) return;
 +  void requestDurableMemoryRelease() {
 +    if (!releaseDurableMemoryRequested.exchange(true)) wake(managerWake);
 +  }
@@ -231,12 +243,13 @@ index cfe75f0372931bccee40b3b3e45a2c80df8eb321..bc973f6f68440dcbd103627674edc31c
 +  // The durable pool manager drains the budget mailbox and returns free allocator pages.
 +  // Neither operation holds a home, isolate, or routing lock.
 +  void manageDurable() {
+     if (parent < 0) return;
 +    constexpr uint64_t MIN_RELEASE_INTERVAL_NS = 1000000000;
 +    auto nextRelease = nowNs();
      size_t offset = 0;
      for (;;) {
        bool pending;
-@@ -3153,6 +3185,10 @@ struct ThreadedServer {
+@@ -3201,6 +3234,10 @@ struct ThreadedServer {
          }
          pending = !budgetReleases.empty();
        }
@@ -247,7 +260,7 @@ index cfe75f0372931bccee40b3b3e45a2c80df8eb321..bc973f6f68440dcbd103627674edc31c
        // Keep a partially sent ticket at the front until the parent receives it.
        if (retry) {
          (void)poll(nullptr, 0, 10);
-@@ -3160,8 +3196,9 @@ struct ThreadedServer {
+@@ -3208,8 +3245,9 @@ struct ThreadedServer {
        }
        pollfd waits[] = {{managerWake, POLLIN, 0}, {parent, short(pending ? POLLOUT : 0), 0}};
        int result;
@@ -258,17 +271,17 @@ index cfe75f0372931bccee40b3b3e45a2c80df8eb321..bc973f6f68440dcbd103627674edc31c
        } while (result < 0 && errno == EINTR);
        if (result >= 0 && (waits[1].revents & POLLHUP)) return;
        if (result < 0 || (waits[1].revents & (POLLERR | POLLNVAL))) (void)poll(nullptr, 0, 10);
-@@ -3578,7 +3615,8 @@ struct ThreadedServer {
-     return home.resident.empty();
+@@ -3752,7 +3790,8 @@ struct ThreadedServer {
+     }
    }
  
 -  void retireIdleDurableRoots(ThreadState &state) {
 +  void retireIdleDurableRoots(
 +      ThreadState &state, server::DurableIdleLifecycle::Time now = durableIdleNow()) {
      const auto homeId = state.durableHome;
-     const auto victim = [&]() -> std::optional<DatabaseRetirement> {
+     const auto [victim, selectedObject] = [&] {
        std::lock_guard lock(durableRoutingMutex);
-@@ -3597,7 +3635,6 @@ struct ThreadedServer {
+@@ -3779,7 +3818,6 @@ struct ThreadedServer {
        }
      });
      if (!state.durableSlot) return;
@@ -276,7 +289,7 @@ index cfe75f0372931bccee40b3b3e45a2c80df8eb321..bc973f6f68440dcbd103627674edc31c
      auto &memory = *state.durableSlot->limits->memory;
      const auto accounted = [&] { return memory.heap.load() + memory.external.load(); };
      const auto placementLimit = kj::min(durablePlacement.placementBytes, memory.maximum * 3 / 4);
-@@ -3707,6 +3744,9 @@ struct ThreadedServer {
+@@ -3911,6 +3949,9 @@ struct ThreadedServer {
          }
        }
        if (current->second.resetting && memory.durableProcessPressure.load()) reclaimed = true;
@@ -286,36 +299,98 @@ index cfe75f0372931bccee40b3b3e45a2c80df8eb321..bc973f6f68440dcbd103627674edc31c
        current->second.stopFacets(nullptr);
        actor.shutdown(0);
        state.durableRoots.erase(current);
-@@ -3716,7 +3756,14 @@ struct ThreadedServer {
-           state.durableSlot->lastUseNs.store(nowNs());
+@@ -3923,30 +3964,30 @@ struct ThreadedServer {
        }
      }
+     releaseClosedAdmissionTrees(state);
 -    if (reclaimed) {
-+    bool drained = false;
-+    if (state.retiredActors && state.durableRoots.empty() && state.durableActorTrees.empty()) {
-+      std::lock_guard lock(durableRoutingMutex);
+-      // Actor teardown outside the isolate lock defers JSG handle destruction.
+-      // Take the Worker lock to drop those roots before collecting their memory.
+-      auto &worker = *KJ_REQUIRE_NONNULL(state.durableSlot->worker);
+-      worker.runInLockScope(Worker::Lock::TakeSynchronously(kj::none), [&](Worker::Lock &lock) {
+-        lock.getIsolate()->LowMemoryNotification();
+-        memory.observe(true);
+-      });
+-    }
+     const bool databaseCanRetire = database && state.durableRoots.size() == 1 &&
+         canRetireAtAdmission(state.durableRoots.begin()->second);
+-    server::DurablePressure::Action pressureAction;
++    using Action = server::DurablePressure::Action;
++    const auto samplePressure = [&](auto &home, bool onlyIfRelieved) {
++      home.heapBytes = memory.heap.load();
++      home.memory = home.heapBytes + memory.external.load();
++      const bool rejectedGrowth =
++          memory.cause->load() == LimitCause::MEMORY || memory.durableProcessPressure.load();
++      const bool abovePlacement = home.memory >= placementLimit || rejectedGrowth;
++      if (onlyIfRelieved && abovePlacement) return Action::WAIT;
++      return home.pressure.sample(abovePlacement,
++          home.memory >= memory.maximum - memory.maximum / 10 || rejectedGrowth, reclaimed);
++    };
++    Action pressureAction = Action::WAIT;
+     bool releaseCopy;
++    bool drained;
+     {
+       std::lock_guard lock(durableRoutingMutex);
+       auto &home = *threads[homeId - 1]->home;
+       home.databaseCanRetire = databaseCanRetire;
+       home.idleObjects = std::move(idleObjects);
+-      home.heapBytes = memory.heap.load();
+-      home.memory = home.heapBytes + memory.external.load();
+-      const bool rejectedGrowth =
+-          memory.cause->load() == LimitCause::MEMORY || memory.durableProcessPressure.load();
+-      pressureAction = home.pressure.sample(home.memory >= placementLimit || rejectedGrowth,
+-          home.memory >= memory.maximum - memory.maximum / 10 || rejectedGrowth, reclaimed);
++      // A pressure reclamation can reopen placement or request another eviction. It cannot
++      // start a reset, so a retained copy can be sampled after its collection.
++      if (!reclaimed) pressureAction = samplePressure(home, false);
+       const auto idleMs = configuredCount("COWORKERD_THREADED_IDLE_EVICT_MS", 300000);
+       const auto lastUse = state.durableSlot->lastUseNs.load();
+       // An empty database copy still charges the process budget. Release it when its
+@@ -3954,6 +3995,24 @@ struct ThreadedServer {
+       releaseCopy = shouldReleaseDurableCopy(home.reservedTrees, !state.durableRoots.empty(),
+           state.durableSlot->planRevision,
+           home.pressure.resetting() || (idleMs && nowNs() - lastUse >= idleMs * 1000000));
 +      // Reserved trees include starts still queued or preparing. The home owns the event loop,
 +      // so no new JavaScript can enter before this maintenance turn ends.
-+      drained = threads[homeId - 1]->home->reservedTrees == 0;
++      drained = state.retiredActors && state.durableRoots.empty() &&
++          state.durableActorTrees.empty() && state.admissionWalClosing.empty() &&
++          home.reservedTrees == 0;
 +    }
-+    if (reclaimed || drained) {
-       // Actor teardown outside the isolate lock defers JSG handle destruction.
-       // Take the Worker lock to drop those roots before collecting their memory.
-       auto &worker = *KJ_REQUIRE_NONNULL(state.durableSlot->worker);
-@@ -3778,6 +3825,12 @@ struct ThreadedServer {
-         durableIsolateResets.fetch_add(1);
-       }
++    if (!releaseCopy && (reclaimed || drained)) {
++      // Actor teardown outside the isolate lock defers JSG handle destruction.
++      // Take the Worker lock to drop those roots before collecting their memory.
++      auto &worker = *KJ_REQUIRE_NONNULL(state.durableSlot->worker);
++      worker.runInLockScope(Worker::Lock::TakeSynchronously(kj::none), [&](Worker::Lock &lock) {
++        lock.getIsolate()->LowMemoryNotification();
++        memory.observe(true);
++      });
++      std::lock_guard lock(durableRoutingMutex);
++      // Idle collection can reopen placement after relieving pressure. A still-pressured copy
++      // keeps the decision already made for this turn.
++      pressureAction = samplePressure(*threads[homeId - 1]->home, !reclaimed);
      }
+     if (pressureAction == server::DurablePressure::Action::RESET) {
+       for (auto &[tree, root]: state.durableRoots) {
+@@ -3982,10 +4041,14 @@ struct ThreadedServer {
+       home.warmDefinition.clear();
+       home.databaseReservation.reset();
+       if (home.reservedTrees == 0) home.definition.clear();
+-      if (home.pressure.resetting()) {
+-        home.pressure.closed();
+-        durableIsolateResets.fetch_add(1);
+-      }
++      if (home.pressure.resetting()) durableIsolateResets.fetch_add(1);
++      home.pressure.closed();
++    }
 +    if (drained || releaseCopy) {
 +      state.retiredActors = false;
 +      // Return the freed allocations in this thread's cache before returning process pages.
 +      tcmalloc::MallocExtension::MarkThreadIdle();
 +      requestDurableMemoryRelease();
-+    }
+     }
    }
  
-   void trackDurableTurn(uint64_t homeId, bool entering, uint64_t memory = 0) {
-@@ -3874,7 +3927,7 @@ struct ThreadedServer {
+@@ -4099,7 +4162,7 @@ struct ThreadedServer {
      for (auto &item: threads)
        while (item->descriptor.load(std::memory_order_acquire) != -1) usleep(1000);
      ready.store(true, std::memory_order_release);

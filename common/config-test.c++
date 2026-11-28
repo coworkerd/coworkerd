@@ -36,13 +36,12 @@ struct Fixture {
   fs::path directory;
 };
 
-struct IdleCase { const char* name; unsigned threshold, interval; const char* diagnostic; };
+struct IdleCase { const char* name; unsigned threshold; const char* diagnostic; };
 constexpr std::array idleCases{
-  IdleCase{"off", 0, 10, ""},
-  IdleCase{"valid", 101, 10, ""},
-  IdleCase{"equal", 100, 10, "idleEvictMs"},
-  IdleCase{"below", 99, 10, "idleEvictMs"},
-  IdleCase{"interval-zero", 101, 0, "idleDestroyIntervalMs"},
+  IdleCase{"off", 0, ""},
+  IdleCase{"valid", 101, ""},
+  IdleCase{"equal", 100, "idleEvictMs"},
+  IdleCase{"below", 99, "idleEvictMs"},
 };
 
 void idleConfiguration(Fixture& fixture) {
@@ -50,16 +49,52 @@ void idleConfiguration(Fixture& fixture) {
     std::string reason;
     try {
       const auto config = fixture.load("{\"placement\":{\"idleMs\":100},\"idleEvictMs\":" +
-          std::to_string(row.threshold) + ",\"idleDestroyIntervalMs\":" + std::to_string(row.interval) + "}");
+          std::to_string(row.threshold) + "}");
       config.processPool.validate();
-      KJ_REQUIRE(config.processPool.heatIdleMs == 100 && config.processPool.idleEvictMs == row.threshold &&
-          config.processPool.idleDestroyIntervalMs == row.interval, "idle settings not mapped", row.name);
+      KJ_REQUIRE(config.processPool.heatIdleMs == 100 && config.processPool.idleEvictMs == row.threshold, "idle settings not mapped", row.name);
     } catch (const kj::Exception& error) { reason = error.getDescription().cStr(); }
     if (*row.diagnostic) {
       KJ_REQUIRE(reason.find(row.diagnostic) != std::string::npos, "expected a named refusal", row.name, reason.c_str());
     } else {
       KJ_REQUIRE(reason.empty(), "valid configuration refused", row.name, reason.c_str());
     }
+  }
+}
+
+void admissionConfiguration(Fixture& fixture) {
+  struct Case { const char* json; uint32_t ordinary, durable, roots, nested; };
+  constexpr Case cases[] = {
+    {R"({})", 3200, 512, 2400, 3200},
+    {R"({"placement":{"rootLimit":64}})", 3200, 512, 64, 3200},
+    {R"({"placement":{"nestedLimit":256}})", 3200, 512, 192, 256},
+    {R"({"placement":{"rootLimit":64,"nestedLimit":256}})", 3200, 512, 64, 256},
+    {R"({"processPool":{"inFlightLimit":400}})", 400, 400, 300, 400},
+    {R"({"processPool":{"inFlightLimit":400},"placement":{"rootLimit":64}})", 400, 400, 64, 400},
+    {R"({"processPool":{"inFlightLimit":400},"placement":{"nestedLimit":800}})", 400, 400, 300, 800},
+    {R"({"processPool":{"inFlightLimit":400},"placement":{"rootLimit":500,"nestedLimit":800}})", 400, 400, 500, 800},
+    {R"({"processPool":{"count":2,"inFlightLimit":400}})", 400, 400, 600, 800},
+  };
+  for (const auto& row : cases) {
+    auto config = fixture.load(row.json);
+    if (!config.processPool.inFlightLimitGiven) config.processPool.inFlightLimit = 3200;
+    config.resolvePlacementLimits();
+    KJ_REQUIRE(config.rootLimit == row.roots && config.nestedLimit == row.nested, row.json, config.rootLimit, config.nestedLimit);
+    KJ_REQUIRE(config.processPool.inFlightLimit == row.ordinary && config.processPool.durableInFlightLimit() == row.durable,
+        row.json, config.processPool.inFlightLimit, config.processPool.durableInFlightLimit());
+  }
+  for (const auto& [json, diagnostic] : std::array{
+      std::pair{R"({"placement":{"rootLimit":10,"nestedLimit":10,"equalLimitsForTest":true}})", "nestedLimit"},
+      std::pair{R"({"processPool":{"inFlightLimit":100},"placement":{"rootLimit":100}})", "nestedLimit"},
+      std::pair{R"({"processPool":{"inFlightLimit":100},"placement":{"tenantNestedLimit":101}})", "per-tenant placement"},
+      std::pair{R"({"placement":{"tenantRootLimit":76}})", "per-tenant placement"},
+      std::pair{R"({"placement":{"rootLimit":0}})", "rootLimit"}}) {
+    std::string refused;
+    try {
+      auto config = fixture.load(json);
+      if (!config.processPool.inFlightLimitGiven) config.processPool.inFlightLimit = 100;
+      config.resolvePlacementLimits();
+    } catch (const kj::Exception& error) { refused = error.getDescription().cStr(); }
+    KJ_REQUIRE(refused.find(diagnostic) != std::string::npos, json, refused.c_str());
   }
 }
 
@@ -102,6 +137,46 @@ void webSocketConfiguration(Fixture& fixture) {
     KJ_REQUIRE(refusal.find("ingress.webSocketsPerTenant was removed") != std::string::npos &&
         refusal.find("ingress.webSocketsPerNode") != std::string::npos, refusal.c_str());
   }
+}
+
+void durableConfiguration(Fixture& fixture) {
+  KJ_REQUIRE(fixture.load("{}").processPool.durableProcesses == 1);
+  KJ_REQUIRE(fixture.load(R"({"durableObjects":{"processes":0}})").processPool.durableProcesses == 0);
+  for (const auto& [name, config] : std::array{
+      std::pair{"threadedStorage", R"({"durableObjects":{"threadedStorage":true}})"},
+      std::pair{"threadedStorage", R"({"durableObjects":{"threadedStorage":false}})"},
+      std::pair{"alarmFireConcurrency", R"({"durableObjects":{"alarmFireConcurrency":2}})"},
+      std::pair{"runtimePath", R"({"runtimePath":"retired.js"})"},
+      std::pair{"workerdPath", R"({"workerdPath":"retired-workerd"})"},
+      std::pair{"sqlCpuLimitMs", R"({"processPool":{"sqlCpuLimitMs":200}})"},
+      std::pair{"sqlWallLimitMs", R"({"processPool":{"sqlWallLimitMs":800}})"},
+      std::pair{"probeOverdueMs", R"({"processPool":{"probeOverdueMs":400}})"},
+      std::pair{"pausedAdmissionWaitMs", R"({"processPool":{"pausedAdmissionWaitMs":1000}})"},
+      std::pair{"gc", R"({"gc":{"budgetMs":2000}})"},
+      std::pair{"idleDestroyIntervalMs", R"({"idleDestroyIntervalMs":10})"}
+  }) {
+    std::string refusal;
+    try { fixture.load(config); }
+    catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
+    KJ_REQUIRE(refusal.find("Unknown field") != std::string::npos &&
+        refusal.find(name) != std::string::npos, name, refusal.c_str());
+  }
+}
+
+void egressConfiguration(Fixture& fixture) {
+  const auto defaults = fixture.load("{}").egress;
+  KJ_REQUIRE(defaults.concurrency == 0 && defaults.requestsPerSecond == 0);
+  const auto disabled = fixture.load(R"({"egress":{"concurrency":0,"requestsPerSecond":0}})").egress;
+  KJ_REQUIRE(disabled.concurrency == 0 && disabled.requestsPerSecond == 0);
+  const auto explicitLimits = fixture.load(R"({"egress":{"concurrency":32,"requestsPerSecond":100,
+    "tenants":[{"tenant":"shop","concurrency":64,"requestsPerSecond":200}]}})").egress;
+  KJ_REQUIRE(explicitLimits.concurrency == 32 && explicitLimits.requestsPerSecond == 100);
+  const auto& shop = explicitLimits.tenants.at("shop");
+  KJ_REQUIRE(shop.concurrency == 64 && shop.requestsPerSecond == 200);
+  std::string refusal;
+  try { fixture.load(R"({"egress":{"timeoutMs":0}})"); }
+  catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
+  KJ_REQUIRE(refusal.find("egress.timeoutMs") != std::string::npos);
 }
 
 // With the object store's membership the grace must exceed the heartbeat interval by more than 1,150 ms; the
@@ -156,9 +231,12 @@ int main(int argc, char** argv) {
     Fixture fixture;
     const std::string_view label = argv[1];
     if (label == "idle") idleConfiguration(fixture);
+    else if (label == "admission") admissionConfiguration(fixture);
     else if (label == "memory") memoryConfiguration(fixture);
     else if (label == "tenant-borrow") tenantBorrowConfiguration(fixture);
     else if (label == "websocket") webSocketConfiguration(fixture);
+    else if (label == "durable") durableConfiguration(fixture);
+    else if (label == "egress") egressConfiguration(fixture);
     else if (label == "liveness-grace") livenessGraceConfiguration(fixture);
     else KJ_FAIL_REQUIRE("unknown configuration test case", argv[1]);
   } catch (const kj::Exception& error) {

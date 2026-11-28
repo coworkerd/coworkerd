@@ -56,10 +56,10 @@ export async function eventually(description, probe, { timeout = 30000, interval
 
 export class Cluster {
   constructor(directory, kernel, signal, {
-    holdPeerAcks = false, threadedNodes = [], membership, confirmTimeoutMs, versionDrainTimeoutMs,
+    holdPeerAcks = false, durableFixtureNodes = [], membership, confirmTimeoutMs, versionDrainTimeoutMs,
     controlDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
-    budgetLifetime, nodeEnvironment, nodeVolumes, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
-    databaseFixtureNodes = [], databaseAlarmFixture = false, previousProduct, previousKernel,
+    budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
+    databaseAlarmFixture = false, alarmWallMs,
   } = {}) {
     this.directory = directory;
     this.kernel = kernel;
@@ -81,7 +81,7 @@ export class Cluster {
     this.fatalControl = fatalTestBinary ? join(directory, 'fatal-control') : null;
     this.durableLifecycleGate = controlDurableLifecycle ? join(directory, 'durable-lifecycle') : null;
     this.recoveryRelayGate = delayRecoveryPeers ? join(directory, 'recovery-relay') : null;
-    this.threadedNodes = new Set(threadedNodes);
+    this.durableFixtureNodes = new Set(durableFixtureNodes);
     this.membership = membership;
     this.confirmTimeoutMs = confirmTimeoutMs;
     this.versionDrainTimeoutMs = versionDrainTimeoutMs;
@@ -90,14 +90,13 @@ export class Cluster {
     this.configureNode = configureNode;
     this.nodeEnvironment = nodeEnvironment;
     this.nodeVolumes = nodeVolumes;
+    this.nodeComposeResources = nodeComposeResources;
     this.binariesDirectory = binariesDirectory;
     this.productRoot = productRoot;
     this.publishPeerPorts = publishPeerPorts;
     this.platformFixture = platformFixture;
-    this.databaseFixtureNodes = new Set(databaseFixtureNodes);
     this.databaseAlarmFixture = databaseAlarmFixture;
-    this.previousProduct = previousProduct;
-    this.previousKernel = previousKernel;
+    this.alarmWallMs = alarmWallMs;
   }
 
   async command(program, args, { cwd = this.directory, token, env, cleanup = false, timeout = 60000,
@@ -126,11 +125,11 @@ export class Cluster {
 
   async start() {
     const context = join(this.directory, 'image');
-    await Promise.all(['bin', 'docker', 'runtime'].map(dir => mkdir(join(context, dir), { recursive: true })));
+    await Promise.all(['bin', 'docker'].map(dir => mkdir(join(context, dir), { recursive: true })));
     const binaries = this.binariesDirectory ?? process.env.COWORKERD_CLUSTER_BIN_DIR ?? join(this.productRoot, 'build');
     const files = Object.fromEntries(['coworkerd', 'coworkerd-apiserver', 'coworkerd-launcher']
       .map(file => [`bin/${file}`, join(binaries, file)]));
-    if (this.platformFixture || this.databaseAlarmFixture) {
+    if (this.platformFixture || this.databaseAlarmFixture || this.alarmWallMs !== undefined) {
       files['bin/coworkerd'] = join(binaries, 'coworkerd-platform-test');
     }
     for (const file of ['workerd', 'coworkerd-threaded']) files[`bin/${file}`] = join(this.kernel, file);
@@ -139,7 +138,7 @@ export class Cluster {
       const file = `coworkerd-syscalls-${phase}.txt`;
       files[`bin/${file}`] = join(this.kernel, 'allowlist', file);
     }
-    for (const file of ['docker/Dockerfile', 'docker/entrypoint.sh', 'runtime/runtime.js']) files[file] = join(this.productRoot, file);
+    for (const file of ['docker/Dockerfile', 'docker/entrypoint.sh']) files[file] = join(this.productRoot, file);
     await Promise.all(Object.entries(files).map(([file, source]) => copyFile(source, join(context, file))));
     if (this.peerAckGate) await mkdir(this.peerAckGate, { mode: 0o755 });
     if (this.fatalControl) await mkdir(this.fatalControl, { mode: 0o755 });
@@ -184,9 +183,9 @@ export class Cluster {
         ...(node === nodes[0] && this.webSocketsPerNode ? { ingress: { webSocketsPerNode: this.webSocketsPerNode } } : {}),
         ...(this.fatalControl ? { quarantineProcesses: 1 } : {}),
         membership: this.membership,
-        ...(this.threadedNodes.has(node) ? {
+        ...(this.durableFixtureNodes.has(node) ? {
           durableObjects: {
-            threadedStorage: true, checkpointBytes: 65536, confirmTimeoutMs: this.confirmTimeoutMs,
+            checkpointBytes: 65536, confirmTimeoutMs: this.confirmTimeoutMs,
             versionDrainTimeoutMs: this.versionDrainTimeoutMs,
           },
           rotation: { drainTimeoutMs: 3000, termGraceMs: 1000 },
@@ -197,6 +196,7 @@ export class Cluster {
         ...this.configureNode?.(node),
       }));
       overrides[node] = {
+        ...this.nodeComposeResources,
         ...(this.publishPeerPorts && { ports: ['127.0.0.1:0:8934'] }),
         ...(this.webSocketsPerNode ? { ulimits: { nofile: { soft: 1024, hard: 524288 } } } : {}),
         // Keep a killed owner down so that only a different node can recover the object.
@@ -205,34 +205,14 @@ export class Cluster {
         volumes: [{ type: 'bind', source: config, target, read_only: true }, ...(this.nodeVolumes?.(node) ?? [])],
       };
       if (this.budgetLifetime) overrides[node].environment.COWORKERD_LEASE_TTL_MS = String(this.budgetLifetime.leaseMs);
-      // The database benchmark can run archived product binaries that require the placement fixture.
-      if (this.databaseFixtureNodes.has(node)) {
-        overrides[node].environment.COWORKERD_TEST_THREADED_DATABASES = '1';
-        if (!this.databaseAlarmFixture) {
-          overrides[node].volumes.push({ type: 'bind', source: join(binaries, 'coworkerd-platform-test'),
-            target: '/opt/coworkerd/bin/coworkerd', read_only: true });
-        }
+      if (this.alarmWallMs !== undefined) {
+        overrides[node].environment.COWORKERD_TEST_ALARM_WALL_MS = String(this.alarmWallMs);
       }
       if (this.databaseAlarmFixture) {
         const target = '/tmp/coworkerd-database-alarm-fixture.js';
         overrides[node].environment.COWORKERD_TEST_DATABASE_ALARM_FIXTURE = target;
         overrides[node].volumes.push({ type: 'bind', source: join(root, 'tests/cluster/database-alarm-fixture.js'),
           target, read_only: true });
-      }
-      if (node === nodes[1] && this.previousProduct) {
-        for (const [file, source] of [
-          ['bin/coworkerd', join(this.previousProduct, 'build/coworkerd')],
-          ['runtime/runtime.js', join(this.previousProduct, 'runtime/runtime.js')],
-        ]) {
-          overrides[node].volumes.push({ type: 'bind', source, target: `/opt/coworkerd/${file}`, read_only: true });
-        }
-        if (this.previousKernel) {
-          for (const file of ['workerd', 'coworkerd-threaded', 'coworkerd-syscalls-startup.txt', 'coworkerd-syscalls-steady.txt']) {
-            const source = file.endsWith('.txt')
-              ? join(this.previousKernel, 'allowlist', file) : join(this.previousKernel, file);
-            overrides[node].volumes.push({ type: 'bind', source, target: `/opt/coworkerd/bin/${file}`, read_only: true });
-          }
-        }
       }
       if (platformSource) {
         const directory = join(this.directory, `${node}-platform`);
@@ -245,7 +225,7 @@ export class Cluster {
         overrides[node].environment.COWORKERD_PLATFORM_FIXTURE = `${target}/config.json`;
         overrides[node].volumes.push({ type: 'bind', source: directory, target, read_only: true });
       }
-      if (this.durableLifecycleGate && this.threadedNodes.has(node)) {
+      if (this.durableLifecycleGate && this.durableFixtureNodes.has(node)) {
         const gate = '/tmp/cluster-test-durable-lifecycle';
         overrides[node].environment.COWORKERD_DO_TEST_LIFECYCLE_DIR = gate;
         overrides[node].volumes.push({ type: 'bind', source: this.durableLifecycleGate, target: gate, read_only: true });
@@ -253,7 +233,7 @@ export class Cluster {
       if (this.peerAckGate) {
         const gate = '/tmp/cluster-test-peer-acks';
         overrides[node].environment.COWORKERD_HOLD_PEER_ACK_FOR_TEST = `${gate}/hold`;
-        if (this.threadedNodes.has(node)) {
+        if (this.durableFixtureNodes.has(node)) {
           overrides[node].environment.COWORKERD_CUT_DURABLE_CHANNEL_FOR_TEST = `${gate}/loss-${node}`;
         }
         overrides[node].volumes.push({ type: 'bind', source: this.peerAckGate, target: gate, read_only: true });

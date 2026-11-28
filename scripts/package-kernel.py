@@ -15,7 +15,7 @@ import tarfile
 import tempfile
 
 from kernel_artifacts import (
-    ALLOWLIST, ARCHITECTURES, BINARIES, MODES, RECORD, ROOT, archive_name,
+    ALLOWLIST, ARCHITECTURES, BINARIES, MODES, PROFILED, RECORD, ROOT, archive_name,
     architecture, check_allowlist, check_binary, json_text, release_tag, run_identity, series_identity, sha256,
 )
 
@@ -37,6 +37,8 @@ def package(args):
             os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"],
             os.environ["GITHUB_RUN_ATTEMPT"], os.environ["GITHUB_WORKFLOW_SHA"],
         )
+    if args.toolchain is not None:
+        provenance["toolchain"] = json.loads(args.toolchain.read_text())
     paths = {name: args.checkout / path for name, path in BINARIES.items()}
     if args.workerd is not None:
         paths["workerd"] = args.workerd
@@ -56,7 +58,7 @@ def package(args):
                 raise ValueError(f"{path} is not a regular file")
             shutil.copyfile(path, stage / name)
         hashes = {name: sha256(stage / name) for name in paths}
-        check_allowlist(stage / "allowlist", hashes["workerd"], arch)
+        check_allowlist(stage / "allowlist", hashes[PROFILED[0]], arch)
         record = json_text({**identity, **provenance, "patchSeries": series, "releaseTag": tag, "architecture": arch,
                             "coworkerdCommit": source, "workerdTree": tree, "files": hashes}).encode()
 
@@ -93,6 +95,7 @@ def main():
     parser.add_argument("--source", type=Path, default=ROOT, help="Coworkerd checkout containing the patch series")
     parser.add_argument("--checkout", type=Path, default=ROOT / "workerd", help="patched workerd checkout with Bazel outputs")
     parser.add_argument("--github-run", action="store_true", help="record provenance from the GitHub Actions environment")
+    parser.add_argument("--toolchain", type=Path, help="JSON record of the kernel build toolchain")
     parser.add_argument("--workerd", type=Path, help="path to the built workerd (default: the Bazel output in --checkout)")
     parser.add_argument("--threaded", type=Path, help="path to the built coworkerd-threaded (default: the Bazel output in --checkout)")
     parser.add_argument("--allowlist", required=True, type=Path, help="directory written by syscall-allowlist.py")

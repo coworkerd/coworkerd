@@ -12,7 +12,7 @@ Egress and authentication depend on each other: opening the network to tenants w
 
 ## 2. The policy point
 
-A tenant isolate's global outbound -- where its `fetch()` goes -- is an entry point of the runtime bridge, bound when the isolate loads to the Worker's full name and version taken from the call, never from tenant code. It forwards the request to the node's egress service on the Unix socket `<stack>/run/egress.sock`, adding a header with its process's egress token; the node opens the connection itself, TLS included, and relays the answer.
+The threaded kernel binds an isolate's global outbound to the Worker's full name and version when the isolate loads. Tenant code uses it through `fetch()`. It forwards the request to the node's egress service on the Unix socket `<stack>/run/egress.sock`, adding a header with its process's egress token; the node opens the connection itself, TLS included, and relays the answer.
 
 - **Attribution.** Every workerd generation has its own random egress token. The node accepts a request only with a live process's token and a valid Worker name, and the tenant is the first part of that name; anything else is refused as `unknown-source`.
 - **No identity leaves the node.** The node adds no header of its own and drops its egress headers and the hop-by-hop ones in both directions; a platform service that needs to recognise a tenant uses the tenant's own credentials.
@@ -37,7 +37,10 @@ A tenant isolate's global outbound -- where its `fetch()` goes -- is an entry po
 
 ### Limits and metering
 
-- Per tenant and node: `egress.concurrency` requests in flight (32) and `egress.requestsPerSecond` (100, a token bucket); beyond them `EGRESS_DENIED: concurrency-limit` or `rate-limit`, without affecting other tenants. A request counts as in flight until its body or WebSocket session ends.
+- `egress.concurrency` limits requests in flight per tenant and node. A request counts as in flight until its body or WebSocket session ends.
+  `egress.requestsPerSecond` limits request starts per tenant and node with a token bucket. Both are off at their default of `0`.
+  A positive value enables that limit independently and exceeding it returns `EGRESS_DENIED: concurrency-limit` or `EGRESS_DENIED: rate-limit`.
+  In `egress.tenants[]`, a positive value overrides the corresponding node setting, while an omitted or zero value inherits it.
 - `egress.timeoutMs` (30 s) bounds resolution, connecting, TLS and the response headers together, and then each read of either body; WebSocket messages have no timeout.
 - The bytes of request and response bodies, and of WebSocket messages, count into the tenant's usage as egress bytes.
 - Every request has an `[egress]` line in the node's log -- tenant, Worker, host, port, address, result, rule, status, bytes, duration -- outside the tenant's log; refusals for concurrency and rate are logged at most once per second per tenant, while the counters miss none.
