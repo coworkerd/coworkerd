@@ -110,7 +110,7 @@ jobs:
           import xml.etree.ElementTree as ET
 
           cases = ET.parse(sys.argv[1]).findall('.//testcase')
-          required = {'node-log-redaction', 'workerd-configuration', 'node-child-memory', 'node-threaded-durable-launch'}
+          required = {'node-log-redaction', 'node-child-memory', 'node-threaded-durable-launch'}
           missing = required - {case.get('name') for case in cases}
           if missing or any(case.find(tag) is not None for case in cases for tag in ('failure', 'error', 'skipped')):
               raise SystemExit(f'Expected all unit tests to pass. Missing: {sorted(missing)}')

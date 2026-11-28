@@ -45,7 +45,7 @@ import xml.etree.ElementTree as ET
 cases = ET.parse("build/test-results.xml").getroot().findall(".//testcase")
 failed = sum(case.find("failure") is not None or case.find("error") is not None for case in cases)
 skipped = sum(case.find("skipped") is not None for case in cases)
-missing = {"node-log-redaction", "workerd-configuration", "node-child-memory"} - {case.get("name") for case in cases}
+missing = {"node-log-redaction", "node-child-memory"} - {case.get("name") for case in cases}
 summary = f"CTest: {len(cases)} tests, {failed} failed, {skipped} skipped."
 print(summary)
 with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:

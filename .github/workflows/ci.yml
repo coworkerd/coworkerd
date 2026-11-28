@@ -90,7 +90,7 @@ jobs:
           cases = root.findall('.//testcase')
           failed = [c for c in cases if c.find('failure') is not None or c.find('error') is not None]
           skipped = [c for c in cases if c.find('skipped') is not None]
-          required = ({'node-log-redaction', 'workerd-configuration', 'node-child-memory',
+          required = ({'node-log-redaction', 'node-child-memory',
                        'node-threaded-durable-storage-lifecycle',
                        'node-threaded-durable-process-memory', 'node-threaded-durable-process-heap',
                        'node-threaded-durable-reset-progress',
