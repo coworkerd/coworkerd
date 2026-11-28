@@ -254,7 +254,7 @@ async function measure(cluster, node, record, residencyOnly) {
       try {
         const response = await fetch(cluster.urls[node] + '/__coworkerd/state', {
           headers: { authorization: `Bearer ${cluster.management}`, 'x-residency-state': id,
-            ...(closeConnections && { connection: 'close' }) }, signal,
+            connection: 'close' }, signal,
         });
         headersMs = performance.now() - start;
         const body = await response.text();

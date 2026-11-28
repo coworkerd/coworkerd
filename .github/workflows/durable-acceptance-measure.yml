@@ -65,13 +65,9 @@ jobs:
         run: |
           test -z "$(docker ps -q)"
           export COWORKERD_RESIDENCY_TRACE=1
-          for mode in pooled fresh; do
-            test -z "$(docker ps -q)"
-            close=0
-            test "$mode" = pooled || close=1
-            COWORKERD_RESIDENCY_CLOSE=$close node tests/cluster/durable-idle-measure.mjs "$KERNEL_DIR" \
-              "build/durable-acceptance/$mode.jsonl" --residency 2>&1 | tee "build/durable-acceptance/$mode.log" || true
-          done
+          test -z "$(docker ps -q)"
+          node tests/cluster/durable-idle-measure.mjs "$KERNEL_DIR" \
+            build/durable-acceptance/idle-residency.jsonl --residency 2>&1 | tee build/durable-acceptance/idle.log
         shell: bash
       - name: Record capacity and reset component results
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.scope == 'all' || inputs.scope == 'capacity') }}

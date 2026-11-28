@@ -10668,7 +10668,21 @@ public:
   kj::Promise<kj::Own<kj::AsyncIoStream>> accept() override {
     auto connection = co_await inner->accept();
     applyKeepalive(*connection);
+    const bool trace = std::getenv("COWORKERD_PATH_TIMING") != nullptr;
+    const auto began = trace ? monotonicTimeMs() : 0;
+    const auto wallBegan = trace ? wallTimeMsForTest() : 0;
     co_await kj::yieldUntilWouldSleep();
+    if (trace) {
+      const auto elapsed = monotonicTimeMs() - began;
+      sockaddr_storage address;
+      uint size = sizeof(address);
+      connection->getpeername(reinterpret_cast<sockaddr*>(&address), &size);
+      const auto port = address.ss_family == AF_INET
+          ? ntohs(reinterpret_cast<const sockaddr_in*>(&address)->sin_port)
+          : address.ss_family == AF_INET6 ? ntohs(reinterpret_cast<const sockaddr_in6*>(&address)->sin6_port) : 0;
+      std::cout << "[ingress-accept-time] {\"peerPort\":" << port << ",\"startedAtUnixMs\":"
+                << wallBegan << ",\"yieldMs\":" << elapsed << "}" << std::endl;
+    }
     co_return kj::mv(connection);
   }
   kj::Promise<kj::AuthenticatedStream> acceptAuthenticated() override {
