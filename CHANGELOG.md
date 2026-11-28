@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0
+## 0.6.0 (2026-11-29)
 
 Stateless Workers, Durable Objects and databases all run on the threaded server. It is the only backend.
 Install 0.6.0 with fresh data directories, a new bucket and new configuration. Coworkerd does not carry
