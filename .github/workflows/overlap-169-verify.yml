@@ -12,8 +12,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      SOURCE_HEAD: 671d82104d4f1d118b856daa1508348b4b0395e2
-      KERNEL_ARCHIVE_SHA: 9dfd6b090f81e98046d226017a1d6fcbfb4995ea9ac4a70470b929d97bb774d2
+      SOURCE_HEAD: 63c2b316d01fbe267d5dda6de84b946e07466a52
+      KERNEL_ARCHIVE_SHA: 7bf138192a2b7abeb99b464df25e479bc432ec9176c2edea75ffae66bd5a973d
       CC: clang-19
       CXX: clang++-19
       CMAKE_BUILD_PARALLEL_LEVEL: 4
@@ -31,7 +31,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang-19 libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3
-      - name: Verify the incident kernel pin and build the exact PR head
+      - name: Verify the current kernel pin and build the exact PR head
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
           test "$(python3 scripts/fetch-kernel.py --arch linux-x86_64 --sha256)" = "$KERNEL_ARCHIVE_SHA"
