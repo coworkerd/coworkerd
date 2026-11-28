@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 68101dadbcc3dffbb359f76937ce8d636ff47974
+          ref: 0fc7def0ac73edae2be6f4067c986d0e0bc7263e
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
@@ -88,6 +88,15 @@ jobs:
           grep -F 'new ingress must resume while established connections are still runnable' build/durable-acceptance/event-loop-negative.log
           cp build/event-loop.fixed.h node/event-loop.h
           git diff --exit-code
+      - name: Verify durable home reuse after session credit return
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && inputs.scope == 'idle' }}
+        run: |
+          for run in 1 2 3; do
+            test -z "$(docker ps -q)"
+            node tests/cluster/run.mjs "$KERNEL_DIR" durable-threaded-home-reuse \
+              2>&1 | tee "build/durable-acceptance/home-reuse-$run.log"
+          done
+        shell: bash
       - name: Record capacity and reset component results
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.scope == 'all' || inputs.scope == 'capacity') }}
         run: |
