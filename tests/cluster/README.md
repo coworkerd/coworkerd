@@ -54,6 +54,17 @@ For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally l
 `COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
 from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
 
+To measure what a warm ordinary process gains in memory for each call thread it starts:
+
+```sh
+node tests/cluster/thread-turnover-measure.mjs "$kernel" build/threads.jsonl
+```
+
+It runs on a Linux Docker host, because it reads the child's `/proc` entries from the host. Bursts of concurrent
+calls make the process start call threads, and a pause lets them leave; a second phase makes the same calls on
+threads that stay. The summary row gives the bytes for each thread start. The `threads` scope of the
+`Durable acceptance measurement` workflow runs it on a hosted runner in about 30 minutes.
+
 To measure the transport cost of 10,000 idle, open HTTP requests across two execution nodes:
 
 ```sh
