@@ -1841,6 +1841,10 @@ async function threadedDatabaseAccounting(cluster) {
 
 async function threadedSqlDeadline(cluster) {
   const [owner, ingress] = cluster.nodes;
+  // The client that sends the TCP reset starts between two timed steps. Fetch its image first, so that
+  // a pull cannot outlast the databases' idle time there.
+  await cluster.command('docker', ['image', 'inspect', '--format', '{{.Id}}', 'node:22-trixie'])
+    .catch(() => cluster.command('docker', ['pull', 'node:22-trixie'], { timeout: 240000 }));
   const tenant = await cluster.tenant('sql-deadline', { durableObjectNamespaces: 48 });
   const { databases: homes } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 4]]));
   const databases = homes.get(owner);
