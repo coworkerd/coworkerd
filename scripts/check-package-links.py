@@ -8,8 +8,11 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 
-# Inline links/images and reference definitions. A destination with spaces can use angle brackets.
-LINK = re.compile(r"(?:\]\(\s*|^ {0,3}\[[^\]\n]+\]:[ \t]*)(?:<([^>\n]+)>|([^\s)<>]+))", re.M)
+# Reference destinations can start on the following line, with no intervening blank line.
+LINK = re.compile(
+    r"(?:\]\(\s*|^ {0,3}\[[^\]\n]+\]:[ \t]*(?:\n[ \t]*)?)(?:<([^>\n]+)>|([^\s)<>]+))",
+    re.M,
+)
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
@@ -19,6 +22,7 @@ def prose(text):
         marker = FENCE.match(line)
         if not fence and marker:
             fence = marker[1]
+            yield "\n"  # Keep destinations from matching across a fenced block.
         elif fence and marker and marker[1].startswith(fence) and not marker[2].strip():
             fence = ""
         elif not fence:
