@@ -55,12 +55,12 @@ Boundaries to know about:
 ## Trying it
 
 With Docker Engine 28 or newer, Docker Compose v2 and Node.js 22.5 or newer, a cluster, a tenant and a first deployed
-Worker from the current 0.5.6 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
+Worker from the current 0.6.0 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
 
 ```bash
-tar -xzf coworkerd-0.5.6-linux-arm64.tar.gz
-docker load -i coworkerd-0.5.6-linux-arm64-image.tar.gz
-cd coworkerd-0.5.6-linux-arm64 && export PATH="$PWD/bin:$PATH"
+tar -xzf coworkerd-0.6.0-linux-arm64.tar.gz
+docker load -i coworkerd-0.6.0-linux-arm64-image.tar.gz
+cd coworkerd-0.6.0-linux-arm64 && export PATH="$PWD/bin:$PATH"
 (cd docker && docker compose --profile cluster up -d --wait)
 ```
 
