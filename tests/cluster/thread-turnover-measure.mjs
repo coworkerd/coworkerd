@@ -1,4 +1,4 @@
-// Memory of one warm ordinary process per call-thread start (issue 170). Two phases, each on a fresh
+// Memory of one warm ordinary process per call-thread start. Two phases, each on a fresh
 // single-node cluster with one stateless Worker: "turnover" lets call threads exit between bursts,
 // "control" makes the same calls on threads that stay. Linux only: the child's /proc is read from the host.
 import assert from 'node:assert/strict';
