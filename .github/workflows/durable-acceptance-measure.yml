@@ -28,6 +28,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: bb79485a23734713f2654023698408781d50bc7c
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
@@ -64,9 +65,29 @@ jobs:
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.scope == 'all' || inputs.scope == 'idle') }}
         run: |
           test -z "$(docker ps -q)"
-          node tests/cluster/durable-idle-measure.mjs "$KERNEL_DIR" build/durable-acceptance/idle.jsonl \
-            2>&1 | tee build/durable-acceptance/idle.log
+          git diff --exit-code
+          node tests/cluster/durable-idle-measure.mjs "$KERNEL_DIR" build/durable-acceptance/idle-residency.jsonl --residency \
+            2>&1 | tee build/durable-acceptance/residency.log
         shell: bash
+      - name: Check the ingress scheduler and its unbounded-yield control
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && inputs.scope == 'idle' }}
+        run: |
+          cmake --build build --target coworkerd-node-contract-test
+          ctest --test-dir build --no-tests=error -V -R '^node-event-loop$' 2>&1 | tee build/durable-acceptance/event-loop.log
+          cp node/event-loop.h build/event-loop.fixed.h
+          trap 'cp build/event-loop.fixed.h node/event-loop.h' EXIT
+          sed -i 's/return kj::yieldUntilWouldSleep().exclusiveJoin(timer.afterDelay(1 \* kj::MILLISECONDS));/return kj::yieldUntilWouldSleep();/' node/event-loop.h
+          grep -F 'return kj::yieldUntilWouldSleep();' node/event-loop.h
+          git diff -- node/event-loop.h > build/durable-acceptance/event-loop-negative.patch
+          cmake --build build --target coworkerd-node-contract-test
+          ulimit -c 0
+          if ctest --test-dir build --no-tests=error -V -R '^node-event-loop$' > build/durable-acceptance/event-loop-negative.log 2>&1; then
+            echo 'The regression test must fail with the unbounded yield' >&2
+            exit 1
+          fi
+          grep -F 'new ingress must resume while established connections are still runnable' build/durable-acceptance/event-loop-negative.log
+          cp build/event-loop.fixed.h node/event-loop.h
+          git diff --exit-code
       - name: Record capacity and reset component results
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.scope == 'all' || inputs.scope == 'capacity') }}
         run: |
