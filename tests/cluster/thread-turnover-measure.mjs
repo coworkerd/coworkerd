@@ -90,7 +90,8 @@ async function phase(name, threadIdleMs, phaseBursts) {
   const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-thread-turnover-')), resolve(kernelArg), controller.signal, {
     singleNode: true,
     nodeEnvironment: () => ({ COWORKERD_THREADED_THREAD_IDLE_MS: String(threadIdleMs) }),
-    configureNode: () => ({ processPool: { count: 1, inFlightLimit } }),
+    // The node's default root limit (128) would refuse part of each burst before it reaches the process.
+    configureNode: () => ({ processPool: { count: 1, inFlightLimit }, placement: { rootLimit: 1024, nestedLimit: 2048 } }),
   });
   const [node] = cluster.nodes;
   let stop = false, poller, pollError;
@@ -109,6 +110,7 @@ async function phase(name, threadIdleMs, phaseBursts) {
     assert.equal(initial.ordinary.sandbox.ordinaryServer, 'threaded');
     assert.equal(initial.state.processes.configuration.threadedThreadIdleMs, threadIdleMs);
     assert.equal(initial.state.processes.configuration.inFlightLimit, inFlightLimit);
+    assert.equal(initial.state.placement.rootLimit, 1024);
     const { pid, generation, processId } = initial.ordinary;
     const host = await hostPid(cluster, node, pid);
 
@@ -130,7 +132,7 @@ async function phase(name, threadIdleMs, phaseBursts) {
       try {
         const response = await fetch(target, { signal: AbortSignal.timeout(15000) });
         const text = await response.text();
-        if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
+        if (response.status !== 200) throw new Error(`HTTP ${response.status} ${text.slice(0, 120)}`);
         const reply = JSON.parse(text);
         isolates.add(reply.isolateId);
         lastCall = Math.max(lastCall, reply.call);
@@ -199,6 +201,11 @@ async function phase(name, threadIdleMs, phaseBursts) {
       end: { vmRssKiB: last.vmRssKiB, rssAnonKiB: last.rssAnonKiB, threads: last.threads },
       vmRssBytesPerCall: fit(samples.map(row => [row.calls, row.vmRssKiB * 1024])),
       rssAnonBytesPerCall: fit(samples.map(row => [row.calls, row.rssAnonKiB * 1024])),
+      // RSS climbs over the first part of both phases (calls, not threads); the later half shows the steady slope.
+      rssAnonBytesPerCallSecondHalf: fit(samples.filter(row => row.burst >= phaseBursts / 2)
+        .map(row => [row.calls, row.rssAnonKiB * 1024])),
+      vmRssBytesPerCallSecondHalf: fit(samples.filter(row => row.burst >= phaseBursts / 2)
+        .map(row => [row.calls, row.vmRssKiB * 1024])),
       rssAnonBytesPerDistinctThread: last.distinctThreads ? fit(samples.map(row => [row.distinctThreads, row.rssAnonKiB * 1024])) : null };
     await record(result);
     console.log(JSON.stringify(result));
@@ -230,6 +237,8 @@ const summary = { type: 'summary',
   controlCalls: control.calls,
   rssAnonBytesPerThreadStart: excess('rssAnonBytesPerCall') * turnover.calls / starts,
   vmRssBytesPerThreadStart: excess('vmRssBytesPerCall') * turnover.calls / starts,
+  rssAnonBytesPerThreadStartSecondHalf: excess('rssAnonBytesPerCallSecondHalf') * turnover.calls / starts,
+  vmRssBytesPerThreadStartSecondHalf: excess('vmRssBytesPerCallSecondHalf') * turnover.calls / starts,
   estimate: 'thread starts = distinct task ids of the child seen by a 10 ms poll of /proc/<pid>/task after the baseline; ' +
     'bytes per start = (turnover least-squares slope per call - control slope per call) * turnover calls / thread starts' };
 await record(summary);
