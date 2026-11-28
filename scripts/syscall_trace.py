@@ -5,9 +5,10 @@ A trace is one workerd process: `strace -f -ttt -qq -yy -s 200 [-k]` attached to
 then executes the workerd file the profile names (`program`). The default is COWORKERD_TRACE_PROGRAM
 if set, otherwise /opt/coworkerd/bin/profile-target/workerd. Only the main thread from that execve
 onward and the threads created by workerd (clone/clone3 results) count. Each call is put in a
-phase by its start time. For launcher profiles the steady phase starts when the first probe disables
-dumpability. Other profiles use the time the Server saw the process ready. The steady phase is split by the
-profile run's workload windows. With -k every call is followed by its stack (" > " frame lines).
+phase by its start time. For launcher profiles the steady phase starts when the threaded server's main
+thread disables dumpability before the accept loop. Other profiles use the time the Server saw the
+process ready. The steady phase is split by the profile run's workload windows. With -k every call
+is followed by its stack (" > " frame lines).
 """
 import collections
 import re
@@ -144,7 +145,7 @@ def phase_of(t, steady_from, windows):
 
 
 def launcher_steady_start(lines, program, launcher):
-    """The first probe clears dumpability just before it would install the steady filter."""
+    """The threaded server clears dumpability in main() just before installing the steady filter."""
     records = calls(lines, program=program, launcher=launcher)
     first = next(records, None)
     if first is None:

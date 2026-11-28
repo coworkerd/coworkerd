@@ -52,7 +52,7 @@ for name in sorted(os.listdir(os.path.join(directory, 'traces'))):
         launcher = record.get('traceLauncher')
         steady_from = 0 if attached else ready.get(pid)
         if launcher:
-            # The first probe may return "starting" while the threaded process is still booting.
+            # The threaded server narrows in main() before accepting probes. Readiness can come later.
             steady_from = syscall_trace.launcher_steady_start(stream, program, launcher)
             if steady_from is None or ready.get(pid) is None or steady_from >= ready[pid] + 0.001:
                 raise ValueError(f'{name}: no steady filter boundary before readiness')

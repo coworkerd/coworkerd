@@ -201,6 +201,9 @@ jobs:
           FULL_CLUSTER: ${{ inputs.full_cluster }}
         run: |
           test "$(git rev-parse HEAD)" = "$PRODUCT_COMMIT"
+          control_commit=$(git -C ../control rev-parse HEAD)
+          test "$control_commit" = "$GITHUB_WORKFLOW_SHA"
+          printf 'Workflow ref %s\n\nControl commit %s\n\n' "$GITHUB_WORKFLOW_REF" "$control_commit" >> "$GITHUB_STEP_SUMMARY"
           bash ../control/scripts/measure-kernel-build.sh bash ../control/scripts/test-hosted-kernel.sh
       - name: Pack the Bazel action cache
         id: seed-pack

@@ -231,6 +231,11 @@ docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d --wait
 # or write COMPOSE_FILE=docker-compose.yml:docker-compose.sandbox.yml into .env, and every later compose command takes it
 ```
 
+The sandbox Compose file selects AppArmor `unconfined` for the node containers by default. On a Docker host
+that restricts unprivileged user namespaces, load a named AppArmor profile with the `userns` permission and set
+`COWORKERD_SANDBOX_APPARMOR_PROFILE` in `.env` to that profile's name. Compose applies it to the three node
+containers. See the host prerequisites in section 4.
+
 ## 4. Option three: bare metal (Linux, systemd)
 
 Bare-metal Linux requires **glibc ≥ 2.38**: Debian 13 or Ubuntu 24.04 and later; Ubuntu 22.04 and Debian 12 report `GLIBC_2.38 not found`. Compose users are unaffected because the image includes its Debian trixie base.
