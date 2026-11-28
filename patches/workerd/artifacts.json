@@ -1,10 +1,10 @@
 {
   "upstream": "v1.20261114.1",
   "upstreamCommit": "3d3093c8f01b9b53f4d36d20a8e4ea0a39787992",
-  "patchSeriesSha256": "5dc1d4001fa990917f71d2f3ba3c13d703a20c59e2424642134308ade35fe62a",
-  "releaseTag": "kernel-v1.20261114.1-5dc1d4001fa9-run-46141045193-1",
+  "patchSeriesSha256": "349608b2da2021af7210f2620a98b4303eecb68972f5ee84eedf48be15a66680",
+  "releaseTag": "kernel-v1.20261114.1-349608b2da20-run-46147021294-1",
   "archives": {
-    "linux-x86_64": "9dfd6b090f81e98046d226017a1d6fcbfb4995ea9ac4a70470b929d97bb774d2",
-    "linux-arm64": "acf6290505f06d63f007aa15413b5e76f6366a4dc83b3b01d2ccb70fb5bb2076"
+    "linux-x86_64": "7bf138192a2b7abeb99b464df25e479bc432ec9176c2edea75ffae66bd5a973d",
+    "linux-arm64": "ec48f2ee751a08f5b7e81a90f94a5969e70661c8277627eed8a393742aebfd49"
   }
 }

@@ -12,6 +12,7 @@ assert.ok(kernelArg && reportArg && [undefined, '--sequential', '--residency'].i
   'Usage: node tests/cluster/durable-idle-measure.mjs <verified-kernel-directory> <new-report.jsonl> [--sequential|--residency]');
 const residentTarget = 4096;
 const residencyConcurrency = 48;
+const maxOpenRounds = 3;
 assert.equal(process.platform, 'linux');
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const kernel = resolve(kernelArg);
@@ -47,6 +48,16 @@ function summary(rows) {
   return { successes: times.length, errors: rows.length - times.length,
     p50Ms: times[Math.ceil(0.50 * times.length) - 1] ?? null,
     p99Ms: times[Math.ceil(0.99 * times.length) - 1] ?? null };
+}
+
+async function offerRolling(count, offer, moreNeeded = () => true) {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(count, residencyConcurrency) }, async () => {
+    while (next < count && moreNeeded()) {
+      controller.signal.throwIfAborted();
+      await offer(next++);
+    }
+  }));
 }
 
 async function measureResidency(cluster, node, record, call, onSameChild, child) {
@@ -91,25 +102,19 @@ async function measureResidency(cluster, node, record, call, onSameChild, child)
   try {
     // A bounded rolling load keeps earlier opens within the normal idle timeout. A successful
     // run needs a single publication with both full counts, regardless of total replies.
-    for (let round = 1; round <= 3; ++round) {
-      let next = 0;
+    for (let round = 1; round <= maxOpenRounds; ++round) {
       let successes = 0;
       const roundStarted = performance.now();
-      await Promise.all(Array.from({ length: residencyConcurrency }, async () => {
-        for (;;) {
-          controller.signal.throwIfAborted();
-          const index = next++;
-          if (index >= residentTarget) return;
-          try {
-            const result = await call(index);
-            assert.match(result.actorId, /^[a-f0-9-]{36}$/);
-            copies.add(result.moduleId);
-            ++successes;
-          } catch (error) {
-            errors.push({ round, index, error: error.message });
-          }
+      await offerRolling(residentTarget, async index => {
+        try {
+          const result = await call(index);
+          assert.match(result.actorId, /^[a-f0-9-]{36}$/);
+          copies.add(result.moduleId);
+          ++successes;
+        } catch (error) {
+          errors.push({ round, index, error: error.message });
         }
-      }));
+      });
       rounds.push({ round, successes, errors: residentTarget - successes,
         elapsedMs: performance.now() - roundStarted });
       await sample();
@@ -207,21 +212,19 @@ async function measure(cluster, node, record, residencyOnly) {
   const warmCopies = new Map([[first.moduleId, 1]]);
   let warmupCalls = 1;
   let warmupErrors = 0;
-  const warmupBatchSize = residencyConcurrency;
-  while (warmCopies.size < expectedCopies && warmupCalls < cohortSize) {
-    controller.signal.throwIfAborted();
-    const size = Math.min(warmupBatchSize, cohortSize - warmupCalls);
-    const probes = await Promise.allSettled(Array.from({ length: size }, (_, offset) =>
-      call(2 * cohortSize + warmupCalls + offset)));
-    for (const probe of probes) {
-      if (probe.status === 'rejected') {
+  const needsCopies = () => warmCopies.size < expectedCopies;
+  // Keep opening warmup IDs while requests are in flight. A batch barrier lets earlier
+  // IDs retire before there are enough resident trees to open all copies.
+  for (let round = 0; round < maxOpenRounds && needsCopies(); ++round) {
+    await offerRolling(cohortSize - 1, async offset => {
+      ++warmupCalls;
+      try {
+        const { moduleId } = await call(2 * cohortSize + offset + 1);
+        warmCopies.set(moduleId, (warmCopies.get(moduleId) ?? 0) + 1);
+      } catch {
         ++warmupErrors;
-        continue;
       }
-      const { moduleId } = probe.value;
-      warmCopies.set(moduleId, (warmCopies.get(moduleId) ?? 0) + 1);
-    }
-    warmupCalls += size;
+    }, needsCopies);
   }
   const allCopiesWarmed = warmCopies.size === expectedCopies;
   const warmed = await eventually('the warmed copies appear in the same durable child', async () => {
