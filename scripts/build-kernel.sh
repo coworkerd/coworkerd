@@ -12,10 +12,9 @@ curl --fail --silent --show-error --location --retry 3 \
 printf '%s  %s\n' "$BAZELISK_SHA256" "$bazelisk" | sha256sum --check --strict
 chmod 0755 "$bazelisk"
 
-tag=$(sed -n 's/^tag=//p' patches/workerd/UPSTREAM)
-git clone --depth 1 --single-branch --branch "$tag" https://github.com/cloudflare/workerd.git workerd
-python3 scripts/workerd-patches.py import
-python3 scripts/workerd-patches.py check
+control=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+python3 "$control/workerd-source.py" checkout --commit "$KERNEL_COMMIT"
+test "$(git -C workerd show -s --format=%T HEAD)" = "$KERNEL_TREE"
 
 cd workerd
 function bazel() {
@@ -49,7 +48,7 @@ time bazel "${bazel_startup[@]}" build "${build_options[@]}" \
   //src/workerd/server:workerd //src/workerd/threaded:coworkerd-threaded \
   //src/workerd/threaded:coworkerd-threaded-fatal-test
 
-# Each explicit upstream label corresponds to a test source modified by the series.
+# Each explicit upstream label corresponds to a test source extended in the fork.
 test_targets=(//src/workerd/server/factory/... //src/workerd/threaded/... \
   //src/workerd/io:actor-sqlite-test@ //src/workerd/io:actor-sqlite-test@all-autogates \
   //src/workerd/util:sqlite-test@ \

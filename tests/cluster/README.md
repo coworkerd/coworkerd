@@ -467,7 +467,7 @@ test executable. The client uses D1 bindings and checks that each seeded
 database has its own threaded home before measuring. To compare kernel builds, run both
 `object --throughput` trials in one job with the same product checkout and binaries and
 a fresh stack and report for each kernel. Point `COWORKERD_BENCHMARK_KERNEL_CHECKOUT` at
-the checkout with the tested kernel's patch series when it differs from the product checkout.
+the product checkout with the tested kernel source pin when it differs from the product checkout.
 
 ### Threaded SQL process memory
 

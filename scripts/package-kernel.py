@@ -16,21 +16,16 @@ import tempfile
 
 from kernel_artifacts import (
     ALLOWLIST, ARCHITECTURES, BINARIES, MODES, PROFILED, RECORD, ROOT, archive_name,
-    architecture, check_allowlist, check_binary, json_text, release_tag, run_identity, series_identity, sha256,
+    architecture, check_allowlist, check_binary, checkout_identity, git, json_text, pins, release_tag, run_identity, sha256,
 )
 
 
 def package(args):
     arch = architecture(args.arch)
-    patches = args.source / "patches/workerd"
-    identity, series = series_identity(patches)
-    tag = release_tag(identity)
-    source = subprocess.check_output(["git", "-C", str(args.source), "rev-parse", "HEAD"], text=True).strip()
-    checked = subprocess.check_output(
-        [sys.executable, str(args.source / "scripts/workerd-patches.py"), "check", "--checkout", str(args.checkout)],
-        text=True,
-    )
-    tree = json.loads(checked)["actualTree"]
+    commit = args.workerd_commit or pins(args.source)["workerdCommit"]
+    identity = checkout_identity(args.checkout, commit)
+    tag = release_tag(commit)
+    source = git(args.source, "rev-parse", "HEAD")
     provenance = {}
     if args.github_run:
         provenance["githubActions"] = run_identity(
@@ -59,8 +54,8 @@ def package(args):
             shutil.copyfile(path, stage / name)
         hashes = {name: sha256(stage / name) for name in paths}
         check_allowlist(stage / "allowlist", hashes[PROFILED[0]], arch)
-        record = json_text({**identity, **provenance, "patchSeries": series, "releaseTag": tag, "architecture": arch,
-                            "coworkerdCommit": source, "workerdTree": tree, "files": hashes}).encode()
+        record = json_text({**identity, **provenance, "releaseTag": tag, "architecture": arch,
+                            "coworkerdCommit": source, "files": hashes}).encode()
 
         pending = stage / archive_path.name
         with pending.open("wb") as target, gzip.GzipFile(
@@ -92,8 +87,9 @@ def package(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=ARCHITECTURES, help="Linux target (default: this machine's architecture)")
-    parser.add_argument("--source", type=Path, default=ROOT, help="Coworkerd checkout containing the patch series")
-    parser.add_argument("--checkout", type=Path, default=ROOT / "workerd", help="patched workerd checkout with Bazel outputs")
+    parser.add_argument("--source", type=Path, default=ROOT, help="Coworkerd checkout containing the kernel pin")
+    parser.add_argument("--checkout", type=Path, default=ROOT / "workerd", help="workerd fork checkout with Bazel outputs")
+    parser.add_argument("--workerd-commit", help="full reviewed fork commit (default: the product pin)")
     parser.add_argument("--github-run", action="store_true", help="record provenance from the GitHub Actions environment")
     parser.add_argument("--toolchain", type=Path, help="JSON record of the kernel build toolchain")
     parser.add_argument("--workerd", type=Path, help="path to the built workerd (default: the Bazel output in --checkout)")
@@ -102,7 +98,7 @@ def main():
     parser.add_argument("--out", required=True, type=Path, help="local release directory for the archive and SHA256SUMS")
     try:
         package(parser.parse_args())
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"package-kernel: {error}\n")
 
 

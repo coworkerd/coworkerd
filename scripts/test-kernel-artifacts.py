@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the packaging and fetch commands with small archive fixtures."""
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,8 +10,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from kernel_artifacts import ARCHITECTURES, BINARIES, PROFILED, ROOT, archive_name, sha256
+from kernel_artifacts import ARCHITECTURES, BINARIES, PROFILED, ROOT, LEGACY_RELEASE, archive_name, fork_default_tree, sha256
 
 
 class KernelArtifactsTest(unittest.TestCase):
@@ -23,30 +23,25 @@ class KernelArtifactsTest(unittest.TestCase):
         scripts = self.root / "scripts"
         scripts.mkdir()
         for name in ("kernel_artifacts.py", "package-kernel.py", "fetch-kernel.py", "kernel-release.py",
-                     "workerd-patches.py", "syscall-allowlist-check.py"):
+                     "syscall-allowlist-check.py"):
             shutil.copyfile(ROOT / "scripts" / name, scripts / name)
         self.checkout = self.root / "workerd"
         self.checkout.mkdir()
-        self.patches = self.root / "patches" / "workerd"
-        self.patches.mkdir(parents=True)
+        self.pin = self.root / "kernel" / "artifacts.json"
+        self.pin.parent.mkdir()
         for directory in (self.checkout, self.root):
             self.git(directory, "init", "-q")
             self.git(directory, "commit", "--allow-empty", "-qm", "Fixture base")
         with (self.checkout / ".git/info/exclude").open("a") as stream:
             stream.write("/bazel-bin/\n")
-        self.tag = "v1-fixture"
-        self.commit = self.git(self.checkout, "rev-parse", "HEAD").decode().strip()
-        self.git(self.checkout, "tag", self.tag)
-        source = self.checkout / "src/workerd/server/fixture.c++"
-        source.parent.mkdir(parents=True)
+        source = self.checkout / "fixture.c++"
         source.write_text("// Kernel artifact test fixture\n")
         self.git(self.checkout, "add", ".")
-        patch = self.git(self.checkout, "diff", "--cached", "--binary")
         self.git(self.checkout, "commit", "-qm", "Fixture kernel change")
-        (self.patches / "UPSTREAM").write_text(f"tag={self.tag}\ncommit={self.commit}\n")
-        (self.patches / "series").write_text("# Fixture series\n\n0001-fixture.patch\n")
-        (self.patches / "0001-fixture.patch").write_bytes(patch)
-        self.series_sha = hashlib.sha256(patch).hexdigest()
+        self.commit = self.git(self.checkout, "rev-parse", "HEAD").decode().strip()
+        self.tree = self.git(self.checkout, "rev-parse", "HEAD^{tree}").decode().strip()
+        self.tag = f"kernel-{self.commit[:12]}"
+        self.write_pins(dict.fromkeys(ARCHITECTURES))
         self.out = self.root / "local release"
         self.allowlist = self.root / "allowlist"
         self.allowlist.mkdir()
@@ -84,8 +79,8 @@ class KernelArtifactsTest(unittest.TestCase):
         (self.allowlist / "allowlist.json").write_text(json.dumps(record))
 
     def write_pins(self, archives, **fields):
-        (self.patches / "artifacts.json").write_text(json.dumps({
-            "upstream": self.tag, "upstreamCommit": self.commit, "patchSeriesSha256": self.series_sha,
+        self.pin.write_text(json.dumps({
+            "workerdCommit": self.commit, "workerdTree": self.tree,
             "archives": archives, **fields,
         }))
 
@@ -142,19 +137,58 @@ class KernelArtifactsTest(unittest.TestCase):
         self.assertIn("allowlist.json says", mismatch.stderr)
         self.assertFalse(self.out.exists() and list(self.out.glob("*.tar.gz")))
 
-    def test_missing_pin_and_stale_series(self):
+    def test_missing_pin_and_stale_checkout(self):
         arch = "linux-arm64"
-        self.write_pins(dict.fromkeys(ARCHITECTURES))
         self.assertEqual(self.fetch(arch, "--installed").stdout, "")
         self.assertIn("Building the kernel from source", self.fetch(arch, ok=False).stderr)
-        with (self.patches / "0001-fixture.patch").open("a") as stream:
-            stream.write("\n")
-        self.assertIn("do not match this upstream and patch series", self.fetch(arch, ok=False).stderr)
+        self.write_build(arch)
+        (self.checkout / "fixture.c++").write_text("// Changed after checkout\n")
+        self.assertIn("workerd checkout must be clean", self.package(arch, ok=False).stderr)
+
+    def test_refuse_archive_for_a_different_workerd_commit_or_tree(self):
+        arch = "linux-arm64"
+        self.write_build(arch)
+        self.package(arch)
+        digests = {arch: sha256(self.out / archive_name(arch)), "linux-x86_64": None}
+        # Keep the tag prefix and exact archive bytes. The full commit in the record must still match.
+        other_commit = self.commit[:12] + ("0" if self.commit[12] != "0" else "1") + self.commit[13:]
+        for fields in ({"workerdCommit": other_commit}, {"workerdTree": "0" * 40}):
+            with self.subTest(fields=fields):
+                self.write_pins(digests, **fields)
+                result = self.fetch(arch, "--local-dir", str(self.out), ok=False)
+                self.assertIn("kernel build record does not match", result.stderr)
+
+    def test_legacy_release_mapping_is_fixed(self):
+        legacy = LEGACY_RELEASE
+        self.pin.write_text(json.dumps(legacy))
+        arch = "linux-arm64"
+        self.assertEqual(self.fetch(arch, "--sha256").stdout.strip(), legacy["archives"][arch])
+        for fields in ({"workerdCommit": self.commit}, {"workerdTree": self.tree},
+                       {"archives": dict.fromkeys(ARCHITECTURES)}):
+            with self.subTest(fields=fields):
+                self.pin.write_text(json.dumps({**legacy, **fields}))
+                result = self.fetch(arch, "--sha256", ok=False)
+                self.assertIn("must match the recorded fork commit, tree and digests", result.stderr)
+
+    def test_default_branch_requires_ancestry(self):
+        self.git(self.checkout, "config", "uploadpack.allowFilter", "true")
+        branch = self.git(self.checkout, "branch", "--show-current").decode().strip()
+        self.git(self.checkout, "branch", "new-default")
+        self.git(self.checkout, "commit", "--allow-empty", "-qm", "New default tip")
+        with patch("kernel_artifacts.WORKERD_REPO", self.checkout.as_uri()):
+            self.assertEqual(fork_default_tree(self.commit), self.tree)
+            other = self.git(self.checkout, "rev-parse", "HEAD").decode().strip()
+            # Keep the non-default commit visible in the repository.
+            self.git(self.checkout, "checkout", "-q", "new-default")
+            self.assertNotEqual(branch, "new-default")
+            with self.assertRaisesRegex(ValueError, "outside the history"):
+                fork_default_tree(other)
 
     def test_bundle_requires_one_run_and_a_profile_of_the_threaded_binary(self):
         commit = self.git(self.root, "rev-parse", "HEAD").decode().strip()
         env = {**os.environ, "GITHUB_REPOSITORY": "example/kernel", "GITHUB_RUN_ID": "42",
                "GITHUB_RUN_ATTEMPT": "1", "GITHUB_WORKFLOW_SHA": commit}
+        verify_args = ("--commit", commit, "--workerd-commit", self.commit, "--workerd-tree", self.tree)
         pins = {}
         for arch in ARCHITECTURES:
             self.write_build(arch)
@@ -171,19 +205,20 @@ class KernelArtifactsTest(unittest.TestCase):
             self.run_script("package-kernel.py", "--github-run", "--arch", arch, "--allowlist", str(self.allowlist),
                             "--out", str(self.out), env=env)
             pins[arch] = sha256(self.out / archive_name(arch))
-        self.run_script("kernel-release.py", "assemble", str(self.out), "--commit", commit, env=env)
-        self.run_script("kernel-release.py", "verify", str(self.out), "--commit", commit, env=env)
-        wrong_attempt = self.run_script("kernel-release.py", "verify", str(self.out), "--commit", commit,
+        self.run_script("kernel-release.py", "assemble", str(self.out), *verify_args, env=env)
+        self.run_script("kernel-release.py", "verify", str(self.out), *verify_args, env=env)
+        wrong_attempt = self.run_script("kernel-release.py", "verify", str(self.out), *verify_args,
                                         "--attempt", "2", env=env, ok=False)
         self.assertIn("kernel build record does not match", wrong_attempt.stderr)
 
-        tag = f"kernel-{self.tag}-{self.series_sha[:12]}-run-42-1"
+        tag = f"{self.tag}-run-42-1"
         self.write_pins(pins, releaseTag=tag)
         arch = "linux-arm64"
         installed = Path(self.fetch(arch, "--local-dir", str(self.out)).stdout.strip())
         self.assertEqual(installed.parent.parent.name, tag)
         expected = {"path": str(installed), "archive": {
             "releaseTag": tag, "archiveAsset": archive_name(arch), "archiveSha256": pins[arch],
+            "workerdCommit": self.commit, "workerdTree": self.tree,
         }}
         mirrored = self.fetch(arch, "--local-dir", str(self.out), "--json")
         self.assertEqual(json.loads(mirrored.stdout), expected)
@@ -193,7 +228,7 @@ class KernelArtifactsTest(unittest.TestCase):
         allowlist.write_text(json.dumps(record))
         self.run_script("package-kernel.py", "--github-run", "--arch", arch, "--allowlist", str(self.allowlist),
                         "--out", str(self.out), env=env)
-        wrong_profile = self.run_script("kernel-release.py", "assemble", str(self.out), "--commit", commit,
+        wrong_profile = self.run_script("kernel-release.py", "assemble", str(self.out), *verify_args,
                                         env=env, ok=False)
         self.assertIn("syscall profiles must cover the threaded executable", wrong_profile.stderr)
 
@@ -207,7 +242,7 @@ class KernelArtifactsTest(unittest.TestCase):
             allowlist.write_text(json.dumps(record))
             self.run_script("package-kernel.py", "--github-run", "--arch", each, "--allowlist", str(self.allowlist),
                             "--out", str(self.out), env=env)
-        self.run_script("kernel-release.py", "assemble", str(self.out), "--commit", commit, env=env)
+        self.run_script("kernel-release.py", "assemble", str(self.out), *verify_args, env=env)
 
 
 if __name__ == "__main__":

@@ -1008,7 +1008,7 @@ private:
       auto reader = json.asReader();
       using coworkerd::json::field;
       out += ",\"version\":" + pick(field(reader, "version"), tenantView ? std::initializer_list<const char*>{"server"}
-          : std::initializer_list<const char*>{"server", "source", "workerdUpstream", "patchSeriesSha256"});
+          : std::initializer_list<const char*>{"server", "source", "workerdCommit", "workerdUpstream", "patchSeriesSha256"});
       // The tenant index's revision the node has applied (what cowctl waits for after a deployment), for every caller.
       out += ",\"storage\":" + pick(field(reader, "storage"), {"appliedTenantsRevision"});
       if (tenantView) return out + "}";

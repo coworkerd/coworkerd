@@ -29,7 +29,7 @@
 
 // A Durable Object's data does not stay on the node that owns it (docs/cluster-state.md, section 12). The durable
 // processes ship the WAL frames of every committed transaction to this node's replicator over the descriptor they
-// inherit (patches/workerd 0013); the replicator sends each record to K peers over the signed peer session and the
+// inherit (see coworkerd-wal-shipper.h in workerd); the replicator sends each record to K peers over the signed peer session and the
 // object's answer waits for their confirmation, merges the records of all its objects into segments of about 16 MiB
 // on the object store (nodes/<id>/wal/<epoch>/<segment>), and keeps each object's manifest
 // (do/<ns>/objects/<id>/manifest/<rev>) naming its latest snapshot and the segments after it. A node that takes a
@@ -229,7 +229,7 @@ std::string shardAlarmKey(const std::string& namespaceId, uint32_t shard, const 
 // every hour and reads the others' for the durableObjectBytes quota.
 std::string nodeDurableUsageKey(const std::string& nodeId);
 
-// One database's alarm, as the durable process reports it (patches/workerd 0014).
+// One database's alarm, as the durable process reports it.
 struct DurableAlarm {
   std::string namespaceId, objectId, tenant;
   uint32_t shard = 0, facetId = 0;

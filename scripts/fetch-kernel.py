@@ -13,14 +13,16 @@ import tempfile
 
 from kernel_artifacts import (
     ARCHITECTURES, RELEASES, ROOT, archive_name, architecture, check_install, metadata,
-    pins, release_tag, series_identity, unpack, verify_archive,
+    archive_identity, pins, unpack, verify_archive,
 )
 
 CACHE = ROOT / ".cache" / "kernel"
 INSTALL = ROOT / "build" / "kernel"
 
 
-def install(args, arch, expected, digest, asset, download_tag):
+def install(args, arch, pin, digest, asset):
+    download_tag = pin["releaseTag"]
+    expected = {**archive_identity(pin), "architecture": arch}
     destination = INSTALL / download_tag / arch / digest
     cached = CACHE / digest / asset
     if args.installed and (not destination.is_dir() or not cached.is_file()):
@@ -60,6 +62,7 @@ def install(args, arch, expected, digest, asset, download_tag):
     if args.json:
         print(json.dumps({"path": str(destination), "archive": {
             "releaseTag": download_tag, "archiveAsset": asset, "archiveSha256": digest,
+            "workerdCommit": pin["workerdCommit"], "workerdTree": pin["workerdTree"],
         }}))
     else:
         print(destination)
@@ -67,27 +70,20 @@ def install(args, arch, expected, digest, asset, download_tag):
 
 def fetch(args):
     arch = architecture(args.arch)
-    identity, series = series_identity()
-    tag = release_tag(identity)
-    asset = archive_name(arch)
+    pin = pins()
     if args.release_tag:
-        # The series tag can be computed before a changed series has any matching pins.
-        print(tag)
+        print(archive_identity(pin)["releaseTag"])
         return
-    if args.installed and not any(INSTALL.glob(f"{tag}*/{arch}")):
-        return
-    archives, download_tag = pins(identity)
-    digest = archives[arch]
+    digest = pin["archives"][arch]
     if digest is None:
         if args.installed:
             return
-        raise ValueError(f"no published kernel archive is pinned for {arch} ({download_tag}); "
+        raise ValueError(f"no published kernel archive is pinned for {arch} ({pin['releaseTag']}); "
                          "see 'Building the kernel from source' in CONTRIBUTING.md")
     if args.sha256:
         print(digest)
         return
-    expected = {**identity, "patchSeries": series, "releaseTag": tag, "architecture": arch}
-    install(args, arch, expected, digest, asset, download_tag)
+    install(args, arch, pin, digest, archive_name(arch))
 
 
 def main():
@@ -97,14 +93,14 @@ def main():
     mode.add_argument("--local-dir", type=Path, help="read the archive from a local release directory")
     mode.add_argument("--installed", action="store_true", help="print an existing verified install path without downloading")
     mode.add_argument("--sha256", action="store_true", help="print the pinned archive SHA-256")
-    mode.add_argument("--release-tag", action="store_true", help="print the release tag for the current series")
+    mode.add_argument("--release-tag", action="store_true", help="print the release tag for the pinned workerd commit")
     parser.add_argument("--json", action="store_true", help="report the verified installation path and archive provenance as JSON")
     args = parser.parse_args()
     if args.json and (args.sha256 or args.release_tag):
         parser.error("--json requires a verified installation")
     try:
         fetch(args)
-    except (OSError, EOFError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
+    except (OSError, EOFError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"fetch-kernel: {error}\n")
 
 

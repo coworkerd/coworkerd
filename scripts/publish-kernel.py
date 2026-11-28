@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from kernel_artifacts import ARCHITECTURES, archive_name, run_identity, sha256
+from kernel_artifacts import ARCHITECTURES, archive_name, hosted_release_tag, run_identity, sha256
 
 
 def gh(*args):
@@ -19,7 +19,13 @@ def publish(directory):
     run = run_identity(repository, os.environ["RUN_ID"], os.environ["RUN_ATTEMPT"], os.environ["WORKFLOW_COMMIT"])
     tag = os.environ["RELEASE_TAG"]
     commit = os.environ["SOURCE_COMMIT"]
-    notes = f"Coworkerd source `{commit}`\n\n[Verified build attempt]({run['url']})\n"
+    workerd = os.environ["WORKERD_COMMIT"]
+    tree = os.environ["WORKERD_TREE"]
+    if tag != hosted_release_tag(workerd, run):
+        raise ValueError("release tag does not match the verified workerd commit and run")
+    notes = (f"Coworkerd source `{commit}`\n\n"
+             f"[Workerd fork commit](https://github.com/coworkerd/workerd/commit/{workerd}) "
+             f"`{workerd}` · tree `{tree}`\n\n[Verified build attempt]({run['url']})\n")
 
     files = [directory / archive_name(arch) for arch in sorted(ARCHITECTURES)]
     hashes = {file.name: sha256(file) for file in files}

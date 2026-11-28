@@ -6,7 +6,7 @@
 # Builds coworkerd (the node daemon), coworkerd-apiserver (the control plane, with the deployment tool) and
 # coworkerd-launcher (the workerd processes' least-privilege environment) in a
 # Linux toolchain container with the version written into the binaries (`coworkerd --version`), takes
-# the verified Linux kernel of the current patch series (use --kernel-dir for a local release mirror),
+# the verified Linux kernel of the pinned workerd commit (use --kernel-dir for a local release mirror),
 # and produces in OUT (default
 # build/release/<version>):
 #   coworkerd-<version>-linux-<arch>.tar.gz        bin/ (the node daemon, the control plane, the launcher,
@@ -81,13 +81,11 @@ metadata=$(python3 - "$KERNEL/kernel.json" "$KERNEL_INFO" <<'PY'
 import json, sys
 from pathlib import Path
 record = json.loads(Path(sys.argv[1]).read_text())
-series = ",".join(name.removesuffix(".patch") for name in record["patchSeries"])
-print(record["upstream"], record["upstreamCommit"], series, record["patchSeriesSha256"],
-      record["files"]["coworkerd-threaded"],
-      json.dumps(json.loads(sys.argv[2])["archive"]), sep="\t")
+archive = json.loads(sys.argv[2])["archive"]
+print(archive["workerdCommit"], record["files"]["coworkerd-threaded"], json.dumps(archive), sep="\t")
 PY
 )
-IFS=$'\t' read -r UPSTREAM_TAG UPSTREAM_COMMIT SERIES_NAMES SERIES_SHA256 THREADED_SHA256 KERNEL_ARCHIVE <<< "$metadata"
+IFS=$'\t' read -r WORKERD_COMMIT THREADED_SHA256 KERNEL_ARCHIVE <<< "$metadata"
 ALLOWLIST_SUMMARY=$(python3 "$ROOT/scripts/syscall-allowlist-check.py" "$ALLOWLIST" "$THREADED_SHA256") || exit 1
 log "system call allowlist: $ALLOWLIST_SUMMARY"
 
@@ -113,11 +111,10 @@ EMPTY=$(printf '' | { if command -v sha256sum >/dev/null; then sha256sum; else s
 SOURCE=$COMMIT
 [[ $DIRTY == "$EMPTY" ]] || SOURCE="$COMMIT+$DIRTY"
 if $CHECK_ONLY; then
-  python3 - "$VERSION" "$ARCH" "$SOURCE" "$UPSTREAM_TAG" "$UPSTREAM_COMMIT" "$SERIES_NAMES" "$SERIES_SHA256" \
-      "$THREADED_SHA256" "$KERNEL_ARCHIVE" "$ALLOWLIST" "$GLIBC_FLOOR" "$(node --version)" "$(npm --version)" <<'PY'
+  python3 - "$VERSION" "$ARCH" "$SOURCE" "$THREADED_SHA256" "$KERNEL_ARCHIVE" "$ALLOWLIST" "$GLIBC_FLOOR" "$(node --version)" "$(npm --version)" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
-(version, arch, source, tag, commit, series, series_sha, threaded_sha, archive,
+(version, arch, source, threaded_sha, archive,
  allowlist, floor, node, npm) = sys.argv[1:]
 directory = Path(allowlist)
 record = json.loads((directory / "allowlist.json").read_text())
@@ -127,8 +124,7 @@ syscalls = {kind: {"file": record[kind]["file"], "calls": record[kind]["count"],
 syscalls["recordSha256"] = hashlib.sha256((directory / "allowlist.json").read_bytes()).hexdigest()
 syscalls["workerdSha256"] = threaded_sha
 print(json.dumps({"checkOnly": True, "version": version, "architecture": arch, "source": source,
-    "workerd": {"upstream": tag, "upstreamCommit": commit, "patchSeries": series.split(","),
-                "patchSeriesSha256": series_sha, "threadedSha256": threaded_sha, **json.loads(archive)},
+    "workerd": {"threadedSha256": threaded_sha, **json.loads(archive)},
     "syscalls": syscalls, "GLIBC_FLOOR": floor,
     "checks": {"threadedExecutable": True, "allowlist": True,
                "guides": ["install", "quickstart", "compat", "errors", "databases", "durable-objects"],
@@ -139,9 +135,7 @@ fi
 HEADER="// Written by scripts/release.sh; read by common/support.h (the daemons' --version).
 #define COWORKERD_VERSION \"$VERSION\"
 #define COWORKERD_SOURCE \"$SOURCE\"
-#define COWORKERD_WORKERD_UPSTREAM \"$UPSTREAM_TAG ($UPSTREAM_COMMIT)\"
-#define COWORKERD_PATCH_SERIES \"$SERIES_NAMES\"
-#define COWORKERD_PATCH_SERIES_SHA256 \"$SERIES_SHA256\"
+#define COWORKERD_WORKERD_COMMIT \"$WORKERD_COMMIT\"
 "
 
 # ---- Build in the toolchain container -------------------------------------------------------------------
@@ -301,18 +295,19 @@ if $IMAGE; then
   mv "$IMAGE_TAR.next" "$IMAGE_TAR"
   for binary in coworkerd coworkerd-apiserver; do
     image_version=$(docker run --rm --entrypoint "$binary" "coworkerd:$VERSION" --version)
-    grep -Fxq "$binary $VERSION" <<<"$image_version" || {
-      log "the image's $binary reports another version: $image_version"
+    if ! grep -Fxq "$binary $VERSION" <<<"$image_version" ||
+       ! grep -Fxq "workerd commit $WORKERD_COMMIT" <<<"$image_version"; then
+      log "the image's $binary reports unexpected version metadata: $image_version"
       exit 1
-    }
+    fi
   done
 fi
 
 # ---- The record and the sums --------------------------------------------------------------------------------
-python3 - "$OUT" "$NAME" "$ARCH" "$VERSION" "$SOURCE" "$SERIES_SHA256" "$SERIES_NAMES" "$UPSTREAM_TAG" "$UPSTREAM_COMMIT" \
+python3 - "$OUT" "$NAME" "$ARCH" "$VERSION" "$SOURCE" \
     "$KERNEL_ARCHIVE" "$BUILD_SECONDS" "$IMAGE_ID" "$IMAGE_TAR" "${COWORKERD_IMAGE_BASE:-}" "$GLIBC" "$ROOT" <<'PY'
 import hashlib, json, os, sys
-(out, name, arch, version, source, series_sha, series, tag, commit, archive,
+(out, name, arch, version, source, archive,
  seconds, image_id, image_tar, image_base, glibc, checkout) = sys.argv[1:]
 def sha(path):
     digest = hashlib.sha256()
@@ -325,8 +320,7 @@ threaded_sha = sha(os.path.join(stage, "bin/coworkerd-threaded"))
 record = {
     "version": version, "architecture": arch, "source": source,
     "glibc": json.loads(glibc),
-    "workerd": {"upstream": tag, "upstreamCommit": commit, "patchSeries": series.split(","), "patchSeriesSha256": series_sha,
-                "threadedSha256": threaded_sha, **json.loads(archive)},
+    "workerd": {"threadedSha256": threaded_sha, **json.loads(archive)},
     "binaries": {p: sha(os.path.join(stage, p)) for p in ("bin/coworkerd", "bin/coworkerd-apiserver", "bin/coworkerd-launcher", "bin/coworkerd-threaded",
                                                          "bin/cowctl", "lib/cowctl/bin/cowctl.mjs", "lib/cowctl/adapter.mjs",
                                                          "lib/cowctl/package-lock.json")},

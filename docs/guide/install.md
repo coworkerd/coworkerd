@@ -797,7 +797,7 @@ Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless pla
 - **Replacing the launcher** (`bin/coworkerd-launcher`, upgraded together with the node): the node checks and fixes it at startup, so replacing the file while running triggers no rotation, and the state endpoint's
   `processes.sandbox.pendingRestart` says the new one is used only after a restart; so replace it together with the node, then restart the node. When the prerequisites are met through an AppArmor profile (section 4),
   which attaches by path, stop the node first, then replace the file: a running node keeps executing the launcher it opened at startup, which after a replacement is no longer at the profile's path (how the profile then applies has not been tested).
-- **Version**: `coworkerd --version` (`coworkerd-apiserver --version` in the same format) prints the version, source, workerd upstream version, patch-series SHA-256 and launcher SHA-256. The full patch list is in the release JSON record and the state endpoint's `version.patchSeries`.
+- **Version**: `coworkerd --version` (`coworkerd-apiserver --version` in the same format) prints the version, product source revision, full workerd fork commit and launcher SHA-256. The release JSON record includes the matching kernel archive tag and digest. The state endpoint reports the fork commit as `version.workerdCommit`.
 
 ### Recovery limits
 

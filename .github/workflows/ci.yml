@@ -46,16 +46,28 @@ jobs:
         run: npm ci --prefix cli --registry=https://registry.npmjs.org
       - name: Test kernel archive verification
         run: python3 scripts/test-kernel-artifacts.py
-      - name: Read the Linux kernel pin
+      - name: Verify workerd commit and tree against the fork
+        run: python3 scripts/workerd-source.py verify-pin
+      - name: Read the Linux kernel pins
         id: kernel-pin
         run: |
           digest=$(python3 scripts/fetch-kernel.py --arch linux-x86_64 --sha256)
-          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          arm_digest=$(jq -r '.archives["linux-arm64"] // ""' kernel/artifacts.json)
+          printf 'sha256=%s\narm_sha256=%s\n' "$digest" "$arm_digest" >> "$GITHUB_OUTPUT"
       - name: Cache the Linux kernel archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/kernel/${{ steps.kernel-pin.outputs.sha256 }}
           key: kernel-linux-x86_64-${{ steps.kernel-pin.outputs.sha256 }}
+      - name: Cache the Linux arm64 kernel archive
+        if: steps.kernel-pin.outputs.arm_sha256 != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/kernel/${{ steps.kernel-pin.outputs.arm_sha256 }}
+          key: kernel-linux-arm64-${{ steps.kernel-pin.outputs.arm_sha256 }}
+      - name: Verify the Linux arm64 archive pin
+        if: steps.kernel-pin.outputs.arm_sha256 != ''
+        run: python3 scripts/fetch-kernel.py --arch linux-arm64
       - name: Fetch and verify the Linux kernel
         run: |
           kernel=$(python3 scripts/fetch-kernel.py --arch linux-x86_64)

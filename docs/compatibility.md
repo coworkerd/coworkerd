@@ -42,7 +42,7 @@ The threaded kernel loads a Worker version with its modules, compatibility date,
 | Loading | The version is trial-loaded: imports, top-level code, the entry point's export, the CPU and memory limits while loading | A deployment is a rare, watched moment, the cheapest place to find a load error |
 | Durable Objects and durability | SQLite classes of this Worker, 1024 shards per class namespace, one owner per shard. Objects run in durable processes; peers confirm frames before responses (local flush with an empty selected peer list), and segment / snapshot recovery preserves uploaded history and the surviving peer tail. Simultaneous loss of owner and all confirming peers can lose the unuploaded tail; 30 s is the normal segment interval, not a loss bound during an outage. `DO_RECOVERING`, `STORAGE_UNAVAILABLE`, object-size and tenant-quota failures are explicit. The object env contains variables, secrets, DO and D1 bindings, without Service Bindings; clone and jurisdiction are refused, location hints ignored. | [Durable Object guide](guide/durable-objects.md), [cluster state](cluster-state.md), sections 11–12 |
 
-The flags' list and the maximum date are generated from the workerd sources the patch series applies to (`scripts/compatibility-flags.py`, into `common/generated/`, which is committed): following upstream means running it again by hand, since no build step runs it.
+The flags' list and the maximum date are generated from the pinned workerd fork checkout (`scripts/compatibility-flags.py`, into `common/generated/`, which is committed): rerun it when the pin advances, since no build step runs it.
 
 ## 5. Configuration entries
 

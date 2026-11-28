@@ -6,7 +6,7 @@
 
 namespace coworkerd {
 // Assigned by the RPC error-detail contract. Keep in sync with workerd's
-// jsg/coworkerd-rpc-code.h in patches/workerd/0016-rpc-code-parent-death.patch.
+// src/workerd/jsg/coworkerd-rpc-code.h in the workerd fork.
 inline constexpr kj::Exception::DetailTypeId COWORKERD_CODE_DETAIL_ID = 0xc6f4a09d8b3e2175ull;
 
 inline kj::Exception tagRpcError(kj::Exception error, kj::StringPtr code) {

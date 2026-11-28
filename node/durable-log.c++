@@ -778,7 +778,7 @@ kj::Promise<bool> DatabaseReplay::finishAsync() {
 // ---- The replicator ----
 
 namespace {
-// Messages from a durable process (patches/workerd 0013, coworkerd-wal-shipper.h).
+// Messages from a durable process (coworkerd-wal-shipper.h in the workerd fork).
 constexpr uint8_t FROM_HELLO = 1, FROM_FRAMES = 2, FROM_OPEN = 3, FROM_CHECKPOINT = 4, FROM_RESET = 5,
                   FROM_DELETED = 6, FROM_CLOSED = 7, FROM_GAVE_UP = 8, FROM_ALARM = 9,
                   FROM_ACTOR_RESET = 11;
