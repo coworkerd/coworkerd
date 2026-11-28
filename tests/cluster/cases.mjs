@@ -1033,6 +1033,16 @@ async function durableHomeReuse(cluster) {
   const holdSecond = call(second, 'a', { op: 'hold' });
   void holdFirst.catch(() => {});
   void holdSecond.catch(() => {});
+  const onlyProtectedSession = async () => {
+    const child = await snapshot();
+    assert.equal(child.pid, initial.pid);
+    assert.equal(child.generation, initial.generation);
+    const { durableAdmission: state } = child.lifecycle;
+    assert.equal(state.running, 1);
+    assert.equal(state.waiting, 0);
+    assert.equal(state.homeSessions, 1);
+    return state;
+  };
   try {
     await eventually('both homes have a running event and an idle sibling', async () => {
       const { lifecycle: { durableAdmission: state } } = await snapshot();
@@ -1044,18 +1054,19 @@ async function durableHomeReuse(cluster) {
     assert.equal((await snapshot()).lifecycle.durableAdmission.homeRetirements, 0);
     json(await call(first, 'a', { op: 'release' }), 200, 'release the first home');
     json(await holdFirst, 200, 'first running event completed');
+    // The response can arrive before the home returns the event and session credits.
+    await eventually('only the protected home still has a session', onlyProtectedSession,
+      { timeout: 3000, interval: 25 });
 
     const newcomer = await read(third, 'a');
     assert.notEqual(newcomer.copy, roots.get('home-first-a').copy);
     const retained = await read(second, 'b');
     assert.deepEqual(retained, roots.get('home-second-b'), 'the other home was preserved');
     await eventually('one retirement returned both roots on the same child', async () => {
-      const state = await snapshot();
-      assert.equal(state.pid, initial.pid);
-      assert.equal(state.generation, initial.generation);
-      assert.equal(state.lifecycle.durableAdmission.workerThreads, 2);
-      assert.equal(state.lifecycle.durableAdmission.homeRetirements, 1);
-      assert.equal(state.lifecycle.durableAdmission.admissionRetirements, 2);
+      const state = await onlyProtectedSession();
+      assert.equal(state.workerThreads, 2);
+      assert.equal(state.homeRetirements, 1);
+      assert.equal(state.admissionRetirements, 2);
     }, { interval: 25 });
 
     const reopened = await read(first, 'a');
