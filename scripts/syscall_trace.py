@@ -5,8 +5,8 @@ A trace is one workerd process: `strace -f -ttt -qq -yy -s 200 [-k]` attached to
 then executes the workerd file the profile names (`program`). The default is COWORKERD_TRACE_PROGRAM
 if set, otherwise /opt/coworkerd/bin/profile-target/workerd. Only the main thread from that execve
 onward and the threads created by workerd (clone/clone3 results) count. Each call is put in a
-phase by its start time. For launcher profiles the steady phase starts at the first probe's dumpability
-change. Other profiles use the time the Server saw the process ready. The steady phase is split by the
+phase by its start time. For launcher profiles the steady phase starts when the first probe disables
+dumpability. Other profiles use the time the Server saw the process ready. The steady phase is split by the
 profile run's workload windows. With -k every call is followed by its stack (" > " frame lines).
 """
 import collections
@@ -18,6 +18,7 @@ CALL = re.compile(r'^([a-z0-9_]+)\(')
 RESUMED = re.compile(r'^<\.\.\. ([a-z0-9_]+) resumed>')
 RESULT = re.compile(r'\)\s+=\s+(-?\d+|\?|0x[0-9a-f]+)(?:\s+([A-Z][A-Z0-9_]+))?')
 FRAME = re.compile(r'^\s*> (.*)$')
+DISABLE_DUMPABILITY = re.compile(r'^prctl\(PR_SET_DUMPABLE,\s*(?:SUID_DUMP_DISABLE|0|0x0)\s*[,)]')
 import os
 WORKERD = os.environ.get('COWORKERD_TRACE_PROGRAM', '/opt/coworkerd/bin/profile-target/workerd')
 # Calls whose first string argument is a path (the path that the call names).
@@ -149,7 +150,7 @@ def launcher_steady_start(lines, program, launcher):
     if first is None:
         return None
     for row in records:
-        if row['tid'] == first['tid'] and row['body'].startswith('prctl(PR_SET_DUMPABLE,') and row['result'] == '0':
+        if row['tid'] == first['tid'] and row['result'] == '0' and DISABLE_DUMPABILITY.match(row['body']):
             return row['t']
     return None
 

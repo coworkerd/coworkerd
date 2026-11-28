@@ -44,6 +44,8 @@ jobs:
       - &install-cli
         name: Install CLI dependencies
         run: npm ci --prefix cli --registry=https://registry.npmjs.org
+      - name: Test syscall trace parsing
+        run: python3 scripts/test-syscall-trace.py
       - name: Test kernel archive verification
         run: python3 scripts/test-kernel-artifacts.py
       - name: Read the Linux kernel pin
