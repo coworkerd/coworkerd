@@ -698,10 +698,9 @@ async function d1(args) {
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)) throw usage(`not a database name: ${name}`);
   if (operation === "create") {
     const answer = (await call(config, "POST", `${tenantPath(tenant)}/databases/${name}`, { expect: [200, 201] })).json;
-    // A database is usable once every node has read it (the deployment poll), as a deployment is: waited for by
-    // asking the database itself, since the nodes read the tenant's manifest on their own poll.
+    // Wait for the catalog to reach the nodes, then check that the database can serve a query.
     if (!options["no-wait"]) {
-      await waitForNodes(config, Number(answer.revision ?? 0), { quiet: options.json });
+      await waitForNodes(config, Number(answer.tenantIndexRevision ?? 0), { quiet: options.json });
       const until = Date.now() + 15000;
       for (;;) {
         let served = false;
@@ -728,7 +727,7 @@ async function d1(args) {
       if (!/^y(es)?$/i.test(reply.trim())) throw new Failure("not deleted", { code: 1 });
     }
     const answer = (await call(config, "DELETE", `${tenantPath(tenant)}/databases/${name}`)).json;
-    if (!options["no-wait"]) await waitForNodes(config, Number(answer.revision ?? 0), { quiet: options.json });
+    if (!options["no-wait"]) await waitForNodes(config, Number(answer.tenantIndexRevision ?? 0), { quiet: options.json });
     if (options.json) return show(answer);
     console.log(`database ${tenant}/${name}: ${answer.database.status}`);
     return;

@@ -381,6 +381,9 @@ public:
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
+    // The listener starts after the initial mirror load. Check HTTP readiness without logging routine probes.
+    if (method == kj::HttpMethod::GET && url == "/__coworkerd/ready")
+      return sendJson(response, 200, "{\"ready\":true}");
     auto recorded = kj::heap<ControlResponse>(response);
     auto& tracked = *recorded;
     const auto started = monotonicTimeMs();
@@ -418,7 +421,7 @@ private:
     const auto segments = controlSegments(url.cStr());
     const auto query = controlQuery(url.cStr());
     if (segments.empty() || segments[0] != "v1") co_return co_await fail(response, 404, "NOT_FOUND", "no such endpoint");
-    // No credential at all: refused before anything else (the health check's probe).
+    // No credential at all: refused before dispatching to any /v1 endpoint.
     bool presented = false;
     headers.forEach([&](kj::StringPtr name, kj::StringPtr) { if (name.size() == 13 && strncasecmp(name.cStr(), "authorization", 13) == 0) presented = true; });
     if (!presented) {

@@ -184,11 +184,15 @@ cp "$ROOT/docker/Dockerfile" "$ROOT/docker/docker-compose.yml" "$ROOT/docker/doc
 cp "$ROOT/docker/entrypoint.sh" "$ROOT/docker/storage-entrypoint.sh" "$STAGE/docker/"
 chmod 0755 "$STAGE/docker/entrypoint.sh" "$STAGE/docker/storage-entrypoint.sh"
 cp -R "$ROOT/docker/examples/hello" "$STAGE/docker/examples/hello"
-cp "$ROOT/docs/guide/install.md" "$STAGE/INSTALL.md"
 for page in install quickstart compat errors databases durable-objects; do cp "$ROOT/docs/guide/$page.md" "$STAGE/docs/$page.md"; done
+# Guides are one directory closer to the examples in the package. INSTALL.md is another level up.
+sed -i.orig 's|](../../examples/durable-counter)|](../examples/durable-counter)|g' "$STAGE/docs/durable-objects.md"
+rm "$STAGE/docs/durable-objects.md.orig"
+sed -E 's|\]\(([a-z-]+\.md[)#])|](docs/\1|g' "$STAGE/docs/install.md" >"$STAGE/INSTALL.md"
 # The examples: hello-world and two official Cloudflare templates as they are (MIT, LICENSE beside them).
 cp -R "$ROOT/examples" "$STAGE/examples"
 find "$STAGE/examples" \( -name node_modules -o -name .wrangler -o -name dist \) -prune -exec rm -rf {} +
+python3 "$ROOT/scripts/check-package-links.py" "$STAGE"
 
 # ---- cowctl ------------------------------------------------------------------------------------------------
 # A directory with its node_modules (not one file: the Wrangler adapter reads its pinned Wrangler from beside

@@ -30,7 +30,7 @@ An eligible idle database releases its copy about 10 seconds after its last requ
 The home thread exits and returns its reservations once the copy and calls have settled.
 An explicit admission refusal returns HTTP `503 OVERLOADED` with `dispatched: false`
 and `retryable: true`.
-[Admission measurements and commands](../database-home-benchmark.md#database-admission-at-the-ceiling)
+[Admission measurements and commands](https://github.com/coworkerd/coworkerd/blob/main/docs/database-home-benchmark.md#database-admission-at-the-ceiling)
 
 ## 2. Make one
 

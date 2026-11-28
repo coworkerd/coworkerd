@@ -431,9 +431,9 @@ std::string namespaceRecordJson(const std::string& name, const ManifestNamespace
 kj::Promise<ApiAnswer> createDatabase(ManifestStore& state, std::string tenantName, std::string name) {
   std::optional<ApiAnswer> refused;
   ManifestNamespace made;
-  uint64_t revision = 0;
+  ManifestStore::Written written;
   try {
-    auto written = co_await state.writeTenant(tenantName, [&](TenantManifest& next) -> kj::Promise<void> {
+    written = co_await state.writeTenant(tenantName, [&](TenantManifest& next) -> kj::Promise<void> {
       if (!next.record) refuseWith(refused, notFound(tenantName));
       if (next.record->status != "active")
         refuseWith(refused, ApiAnswer::error(409, "CONFLICT", "tenant " + tenantName + " is being deleted"));
@@ -443,8 +443,7 @@ kj::Promise<ApiAnswer> createDatabase(ManifestStore& state, std::string tenantNa
           refuseWith(refused, ApiAnswer::error(409, "CONFLICT", "database " + name + " of tenant " + tenantName +
               " is being deleted"));
         made = found->second;
-        refuseWith(refused, ApiAnswer::ok("{\"tenant\":" + quote(tenantName) + ",\"database\":" +
-            namespaceRecordJson(name, made) + "}"));
+        co_return;
       }
       // Every namespace of the tenant counts, the deleting ones and the Workers' classes included.
       size_t namespaces = next.databases.size() + 1;
@@ -458,13 +457,14 @@ kj::Promise<ApiAnswer> createDatabase(ManifestStore& state, std::string tenantNa
       next.databases.emplace(name, made);
       co_return;
     }, false);
-    revision = written.manifest.revision;
   } catch (const kj::Exception& error) {
     if (refused) co_return *refused;
     co_return writeFailure(error, "the database");
   }
-  // The revision a caller waits for: a database is usable once every node has read it (the deployment poll).
-  co_return ApiAnswer::ok("{\"tenant\":" + quote(tenantName) + ",\"revision\":" + std::to_string(revision) +
+  // Keep the legacy manifest revision for a new database. Nodes report the separate tenant index revision.
+  co_return ApiAnswer::ok("{\"tenant\":" + quote(tenantName) +
+      (written.changed ? ",\"revision\":" + std::to_string(written.manifest.revision) : "") +
+      ",\"tenantIndexRevision\":" + quote(std::to_string(written.indexRevision)) +
       ",\"database\":" + namespaceRecordJson(name, made) + "}");
 }
 
@@ -496,9 +496,9 @@ ApiAnswer readDatabaseRecord(const ManifestStore& state, std::string tenantName,
 kj::Promise<ApiAnswer> deleteDatabase(ManifestStore& state, std::string tenantName, std::string name) {
   std::optional<ApiAnswer> refused;
   ManifestNamespace marked;
-  uint64_t revision = 0;
+  ManifestStore::Written written;
   try {
-    co_await state.writeTenant(tenantName, [&](TenantManifest& next) -> kj::Promise<void> {
+    written = co_await state.writeTenant(tenantName, [&](TenantManifest& next) -> kj::Promise<void> {
       if (!next.record) refuseWith(refused, notFound(tenantName));
       auto found = next.databases.find(name);
       if (found == next.databases.end())
@@ -506,12 +506,13 @@ kj::Promise<ApiAnswer> deleteDatabase(ManifestStore& state, std::string tenantNa
       found->second.status = "deleting";
       marked = found->second;
       co_return;
-    }, false).then([&](ManifestStore::Written written) { revision = written.manifest.revision; });
+    }, false);
   } catch (const kj::Exception& error) {
     if (refused) co_return *refused;
     co_return writeFailure(error, "the database");
   }
-  co_return ApiAnswer::ok("{\"tenant\":" + quote(tenantName) + ",\"revision\":" + std::to_string(revision) +
+  co_return ApiAnswer::ok("{\"tenant\":" + quote(tenantName) + ",\"revision\":" + std::to_string(written.manifest.revision) +
+      ",\"tenantIndexRevision\":" + quote(std::to_string(written.indexRevision)) +
       ",\"database\":" + namespaceRecordJson(name, marked) + "}");
 }
 
