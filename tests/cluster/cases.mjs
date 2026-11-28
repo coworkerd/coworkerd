@@ -2030,7 +2030,7 @@ async function threadedSqlDeadline(cluster) {
   }
 }
 
-async function invocationBudgets(cluster) {
+async function invocationBudgets(cluster, { timeout } = {}) {
   const [node] = cluster.nodes;
   const tenant = await cluster.tenant('invocation-budget');
   const bindings = [{ binding: 'CHILD', service: 'budget-child' }];
@@ -2060,7 +2060,7 @@ async function invocationBudgets(cluster) {
   await cluster.deploy(tenant, 'budget-one', runner,
     { wrangler: { services: bindings, limits: { subrequests: 1 } } });
   const call = async (worker, query) => json(
-    await workerCall(cluster, node, tenant, `${worker}?${query}`),
+    await workerCall(cluster, node, tenant, `${worker}?${query}`, { timeout }),
     200, 'the budget test Worker handled its request');
   const normal = await call('budget-root', 'count=100');
   assert.deepEqual(normal, { limit: 10_000, completed: 100, result: { limit: 10_000, completed: 1, result: 'ok' } });

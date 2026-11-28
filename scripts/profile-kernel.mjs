@@ -71,7 +71,11 @@ const windows = [];
 try {
   await cluster.start();
   await assertLauncherProcesses(cluster, 'off', 'off');
-  const workloads = { 'syscall-requests': syscallRequests, ...(selection ? {} : cases) };
+  const workloads = { 'syscall-requests': syscallRequests, ...(selection ? {} : {
+    ...cases,
+    // The profiled calls traverse hundreds of traced subrequests.
+    'invocation-budgets': cluster => cases['invocation-budgets'](cluster, { timeout: 30000 }),
+  }) };
   for (const [name, test] of Object.entries(workloads)) {
     controller.signal.throwIfAborted();
     const startUnixMs = Date.now();
