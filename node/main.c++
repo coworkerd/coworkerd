@@ -10646,12 +10646,14 @@ void applyNodeDescriptorLimit(ServerConfig& config) {
   soft = std::min(soft, hard);
   const auto plan = coworkerd::planIngressDescriptors(soft, hard, poolDescriptors,
       config.webSocketsPerNode, minimumCallDescriptors);
-  KJ_REQUIRE(plan.webSockets > 0, pool.demandDrivenCalls
-      ? "insufficient host descriptor hard limit for the node, one ingress WebSocket and one ordinary call"
-      : "insufficient host descriptor hard limit for the node and one ingress WebSocket",
-      "required", poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS + coworkerd::DESCRIPTORS_PER_WEBSOCKET +
-          minimumCallDescriptors,
-      "hard limit", hard);
+  if (plan.webSockets == 0) {
+    const auto required = poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS +
+        coworkerd::DESCRIPTORS_PER_WEBSOCKET + minimumCallDescriptors;
+    const auto* reason = pool.demandDrivenCalls
+        ? "insufficient host descriptor hard limit for the node, one ingress WebSocket and one ordinary call"
+        : "insufficient host descriptor hard limit for the node and one ingress WebSocket";
+    KJ_FAIL_REQUIRE(reason, required, hard);
+  }
   const auto targetSoft = pool.demandDrivenCalls ? hard : plan.softLimit;
   if (soft < targetSoft) {
     limits.rlim_cur = targetSoft == UINT64_MAX ? RLIM_INFINITY : static_cast<rlim_t>(targetSoft);
