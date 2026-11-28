@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
+import { once } from 'node:events';
+import { closeSync, openSync } from 'node:fs';
 import { appendFile, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
@@ -21,6 +25,37 @@ const cohortSize = 5000;
 const batchSize = 250;
 const residencyPollMs = 50;
 const traceResidency = process.env.COWORKERD_RESIDENCY_TRACE === '1';
+const closeConnections = process.env.COWORKERD_RESIDENCY_CLOSE === '1';
+const wire = [];
+const tracked = new WeakMap();
+const captureAt = () => Date.now();
+if (traceResidency) {
+  channel('undici:request:create').subscribe(({ request }) => {
+    const headers = Array.isArray(request.headers)
+      ? request.headers.join('\r\n') : request.headers;
+    const id = headers.match(/(?:^|\r\n)x-residency-(object|state)(?:: |\r\n)(\d+)/i);
+    if (id) {
+      const row = { kind: id[1], id: id[2], createdAt: captureAt(), sends: [] };
+      wire.push(row);
+      tracked.set(request, row);
+    }
+  });
+  channel('undici:client:sendHeaders').subscribe(({ request, socket }) => {
+    tracked.get(request)?.sends.push({ at: captureAt(), localPort: socket.localPort });
+  });
+  channel('undici:request:headers').subscribe(({ request }) => {
+    const row = tracked.get(request);
+    if (row) row.headersAt = captureAt();
+  });
+  channel('undici:request:trailers').subscribe(({ request }) => {
+    const row = tracked.get(request);
+    if (row) row.bodyAt = captureAt();
+  });
+  channel('undici:request:error').subscribe(({ request, error }) => {
+    const row = tracked.get(request);
+    if (row) { row.errorAt = captureAt(); row.error = error.code ?? error.name; }
+  });
+}
 const offerPeriodMs = Number(process.env.COWORKERD_ACCEPTANCE_IDLE_PERIOD_MS ?? 0);
 assert.ok(Number.isFinite(offerPeriodMs) && offerPeriodMs >= 0);
 const controller = new AbortController();
@@ -172,14 +207,36 @@ async function measure(cluster, node, record, residencyOnly) {
       : { cohorts: 2, cohortSize, batchSize, concurrency: 1, offerPeriodMs }),
     residencyPollMs, placements: 'One durable child, one shard, no peers' });
   await cluster.start();
+  if (traceResidency && residencyOnly) {
+    const port = new URL(cluster.urls[node]).port;
+    const fd = openSync(report + '.tcp.log', 'wx');
+    const capture = spawn('sudo', ['-n', 'tcpdump', '-i', 'any', '-nttl', '-s', '96',
+      'tcp', 'and', '(', 'port', port, 'or', 'port', '8930', ')'], { stdio: ['ignore', fd, fd] });
+    closeSync(fd);
+    const done = once(capture, 'close');
+    await new Promise(resolve => capture.once('spawn', resolve));
+    cluster.stopCapture = async () => {
+      capture.kill('SIGINT');
+      await done;
+    };
+  }
   const tenant = await cluster.tenant('acceptance-idle');
   await cluster.deploy(tenant, 'objects', worker, { wrangler: {
     durable_objects: { bindings: [{ name: 'RECORDS', class_name: 'Record' }] },
     migrations: [{ tag: 'v1', new_sqlite_classes: ['Record'] }],
   } });
   const objectId = index => index.toString(16).padStart(64, '0');
+  let objectRequestId = 0;
   const call = async (index, value) => {
     const path = `/${tenant.name}/objects/${objectId(index)}`;
+    if (traceResidency && residencyOnly) {
+      const id = String(++objectRequestId);
+      const response = await fetch(cluster.urls[node] + path, {
+        headers: { 'x-residency-object': id, ...(closeConnections && { connection: 'close' }) },
+        signal: AbortSignal.timeout(7000),
+      });
+      return json({ status: response.status, text: await response.text() }, 200, path);
+    }
     return json(await request(cluster.urls[node], path, value === undefined
       ? { timeout: 7000 } : { method: 'POST', body: value, timeout: 7000 }), 200, path);
   };
@@ -196,7 +253,8 @@ async function measure(cluster, node, record, residencyOnly) {
       const signal = AbortSignal.timeout(5000);
       try {
         const response = await fetch(cluster.urls[node] + '/__coworkerd/state', {
-          headers: { authorization: `Bearer ${cluster.management}`, 'x-residency-state': id }, signal,
+          headers: { authorization: `Bearer ${cluster.management}`, 'x-residency-state': id,
+            ...(closeConnections && { connection: 'close' }) }, signal,
         });
         headersMs = performance.now() - start;
         const body = await response.text();
@@ -432,6 +490,8 @@ async function runMeasurement(output, residencyOnly) {
     await cluster.diagnostics(residencyOnly ? 'residency-measurement' : 'idle-measurement', error);
     throw error;
   } finally {
+    if (cluster.stopCapture) await cluster.stopCapture();
+    if (traceResidency) await record('driver-wire', { closeConnections, wire });
     if (traceResidency) await cluster.diagnostics('residency-trace');
     await cluster.close();
   }

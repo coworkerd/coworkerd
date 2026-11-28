@@ -307,7 +307,7 @@ struct DurableDispatchRefused { coworkerd::DurableLog::ObjectReady result; };
 // Capture request stages without writing a log line at each measurement point.
 // All timestamps use the Server's monotonic clock; output is flushed as one line.
 struct PathTiming {
-  std::string kind, target, invocationId, treeId;
+  std::string kind, target, invocationId, treeId, traceId;
   double started = monotonicTimeMs();
   std::vector<std::pair<std::string, double>> stages;
   bool emitted = false;
@@ -319,7 +319,8 @@ struct PathTiming {
     std::ostringstream out;
     out << std::setprecision(17) << "[path-time] {\"kind\":\"" << kind
         << "\",\"target\":\"" << jsonEscape(target) << "\",\"invocationId\":\"" << invocationId
-        << "\",\"treeId\":\"" << treeId << "\",\"startedMonotonicMicros\":" << started * 1000
+        << "\",\"treeId\":\"" << treeId << "\",\"traceId\":\"" << jsonEscape(traceId)
+        << "\",\"startedMonotonicMicros\":" << started * 1000
         << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << ",\"stages\":[";
     for (size_t i = 0; i < stages.size(); ++i) {
       if (i) out << ',';
@@ -9683,6 +9684,13 @@ private:
     server.ingressBegin();
     KJ_DEFER(server.ingressEnd());
     auto timing = pathTiming("ingress");
+    if (timing) {
+      timing->traceId = headerValue(headers, "x-residency-object");
+      if (!timing->traceId.empty()) {
+        std::cout << "[residency-arrival] {\"id\":\"" << jsonEscape(timing->traceId)
+                  << "\",\"unixMs\":" << wallTimeMsForTest() << "}" << std::endl;
+      }
+    }
     auto hostHeader = headers.get(kj::HttpHeaderId::HOST);
     std::string host = "localhost";
     KJ_IF_SOME(value, hostHeader) {
