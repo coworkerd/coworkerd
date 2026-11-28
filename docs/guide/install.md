@@ -613,6 +613,7 @@ Before upgrading, remove `ingress.webSocketsPerTenant` from any configuration fi
 | `durableObjects` key | Default | Meaning |
 | --- | --- | --- |
 | `processes` | `1` | Number of durable workerd slots, not per tenant |
+| `maxHomes` | `0` (derived) | Safety ceiling for home threads in each threaded durable process. At 0, request one home per MiB of process memory, from 512 to 16,384. An explicit ceiling accepts 1–16,384. Host task limits may lower either ceiling. |
 | `peers` | `2` | Reachable peers that hold committed frames in memory; at most 8; fewer reachable peers reduce K; an empty selected list uses a local flush, but an entirely unreachable nonempty list waits / times out |
 | `confirmTimeoutMs` | `5000` | Confirmation deadline; range 100–29000 ms |
 | `recoverTimeoutMs` | `30000` | How long an object request waits for recovery; at least 1000 ms |
@@ -634,7 +635,17 @@ Before upgrading, remove `ingress.webSocketsPerTenant` from any configuration fi
 | `residentObjects` | `4096` | Target idle object-tree eviction per durable process; `0` unlimited; active trees can exceed the target |
 | `usagePublishMs` | `3600000` | Publish this node's estimated tenant object bytes every hour |
 
-See [threaded object admission](durable-objects.md#threaded-object-admission) for the per-object waiting limits.
+For default startup sizing, ordinary and durable generations share the host's remaining
+tasks evenly after fixed threads are counted. Capacity a generation cannot use for its
+homes or ordinary slots is available to the other kind. The startup log reports any reduced
+home ceiling or default ordinary slot count.
+Each created home reserves one thread, five descriptors and
+256 KiB for its loop. A new isolate copy also reserves 2.5 MiB to begin loading, then charges
+the process for its allocated heap, SQLite and other tracked memory. A root reserves four
+descriptors and 16 KiB for routing. Objects of one Worker definition can share a copy.
+Each open database owns a copy and a home. A home thread exits and returns its
+reservations after its copy and calls have settled. See [threaded object admission](durable-objects.md#threaded-object-admission)
+for per-object waiting limits.
 
 A single encoded WAL record is limited to `min(64 MiB, 256 MiB, peerBufferBytes, UInt32 message limit) - 4 KiB`
 (67,104,768 bytes with defaults), so an acknowledged record fits the existing peer recovery RPC. The normal

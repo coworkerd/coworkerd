@@ -97,6 +97,7 @@ void ProcessPoolConfig::validate() const {
       "processPool.threadedResidentLimit must be between 1 and 1840");
   KJ_REQUIRE(quarantineProcesses <= 256, "invalid quarantine process capacity");
   KJ_REQUIRE(durableProcesses <= 64, "durableObjects.processes is at most 64");
+  KJ_REQUIRE(durableMaxHomes <= 16384, "durableObjects.maxHomes is between 0 and 16384");
   // One spare port beyond the slots: a rotation's next generation listens there while the
   // previous one drains on its own port.
   KJ_REQUIRE(basePort > 0 && uint64_t(basePort) + count + quarantineProcesses + 1 <= 65536, "invalid process port range");
@@ -262,6 +263,7 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.processPool.quarantineProcesses = root.getQuarantineProcesses();
   auto durable = root.getDurableObjects();
   result.processPool.durableProcesses = durable.getProcesses();
+  result.processPool.durableMaxHomes = durable.getMaxHomes();
   result.durableSocketFrameBytesPerNode = durable.getSocketFrameBytesPerNode();
   result.durableLog.peers = durable.getPeers();
   result.durableLog.confirmTimeoutMs = durable.getConfirmTimeoutMs();
