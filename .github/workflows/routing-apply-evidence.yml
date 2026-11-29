@@ -1,0 +1,66 @@
+name: Incremental routing apply evidence
+on:
+  push:
+    branches: [codex/95-incremental-reader-timing]
+permissions:
+  contents: read
+jobs:
+  routing-apply:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CXX: clang++-19
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 48cbe4bf4e2a73fe84f41310ffd03bd57f6cfb7c
+          persist-credentials: false
+      - name: Install Release build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 libstdc++-14-dev cmake ninja-build libssl-dev
+      - name: Time the incremental apply and production publication
+        run: |
+          mkdir -p reports
+          test "$(git rev-parse HEAD)" = 48cbe4bf4e2a73fe84f41310ffd03bd57f6cfb7c
+          {
+            printf 'evidence=%s\n' "$GITHUB_SHA"
+            printf '%s %s %s\n' "$RUNNER_NAME" "$ImageOS" "$ImageVersion"
+            lscpu
+            clang++-19 --version
+          } > reports/runner.txt
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCOWORKERD_TEST_WORKERD= 2>&1 | tee reports/configure.log
+          cmake --build build --target coworkerd-bench-routing-apply 2>&1 | tee reports/benchmark-build.log
+          cat /proc/loadavg >> reports/runner.txt
+          python3 tests/cluster/main-thread-profile/measure-routing-apply.py build/coworkerd-bench-routing-apply reports
+          cat /proc/loadavg >> reports/runner.txt
+      - name: Check that missing incremental publication is detected
+        run: |
+          cmake --build build --target coworkerd-node-contract-test 2>&1 | tee reports/contract-build.log
+          ctest --test-dir build --no-tests=error --output-on-failure -R '^node-ingress-routing-' 2>&1 | tee reports/focused.log
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path('node/desired-state-store.c++')
+          code = source.read_text()
+          call = '    publishIngressRouting(current, std::move(owners));'
+          assert code.count(call) == 1
+          source.write_text(code.replace(call, '    if (full) publishIngressRouting(current, std::move(owners));'))
+          PY
+          trap 'git restore node/desired-state-store.c++' EXIT
+          git diff -- node/desired-state-store.c++ > reports/mutation.diff
+          cmake --build build --target coworkerd-node-contract-test 2>&1 | tee reports/mutation-build.log
+          code=0
+          ctest --test-dir build --no-tests=error --output-on-failure -R '^node-ingress-routing-incremental-reader$' > reports/mutation.log 2>&1 || code=$?
+          cat reports/mutation.log
+          test "$code" = 8
+          grep -F 'reader did not select the applied revision' reports/mutation.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: incremental-routing-apply
+          path: reports/
+          if-no-files-found: error
