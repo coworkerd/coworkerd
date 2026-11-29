@@ -1284,6 +1284,9 @@ async function durableProcessSelectionRefusal(cluster) {
   assert.deepEqual(json(await query('SELECT value FROM verification'), 200, 'the write ran once').results, [{ value: 1 }]);
 }
 
+// This load regression exercises callers that issue their next first open only
+// after receiving the current reply. The gated cases assert the credit and
+// replacement transitions deterministically.
 async function durableRollingFirstCalls(cluster) {
   const [owner] = cluster.nodes;
   const callers = 18;
@@ -1344,6 +1347,8 @@ async function threadedDatabaseAdmissionMixed(cluster) {
   const homes = 4;
   const count = 36;
   const competitorCount = 6;
+  // Leave time to receive a refusal after the node's five-second preface wait.
+  const requestTimeout = 7500;
   const sqlTenant = await cluster.tenant('sql-mixed', { durableObjectNamespaces: count });
   const objectTenant = await cluster.tenant('sql-mixed-objects', {
     workers: competitorCount, durableObjectNamespaces: competitorCount,
@@ -1361,7 +1366,7 @@ async function threadedDatabaseAdmissionMixed(cluster) {
   const { databases } = await createDatabaseHomes(cluster, sqlTenant, new Map([[owner, count]]));
   const names = databases.get(owner);
   const query = db => request(cluster.urls.apiserver, db.path + '/query', {
-    method: 'POST', token: sqlTenant.token, body: { sql: 'SELECT 1 AS value' },
+    method: 'POST', token: sqlTenant.token, body: { sql: 'SELECT 1 AS value' }, timeout: requestTimeout,
   });
   let capacityRefusals = 0;
   const expectQuery = async (db, retry = false) => {
@@ -1389,7 +1394,7 @@ async function threadedDatabaseAdmissionMixed(cluster) {
   let attempts = 0;
   const traffic = Promise.allSettled(workers.map(async name => {
     while (scanning) {
-      await request(cluster.urls[owner], '/' + objectTenant.name + '/' + name);
+      await request(cluster.urls[owner], '/' + objectTenant.name + '/' + name, { timeout: requestTimeout });
       ++attempts;
     }
   }));

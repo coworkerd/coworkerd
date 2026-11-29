@@ -5,6 +5,7 @@
 #include "peer-liveness.h"
 #include "request-lease.h"
 #include "eager-call-admission.h"
+#include "durable-admission-budget.h"
 #include "event-loop.h"
 #include "memory-events.h"
 #include "tenant-line.h"
@@ -87,6 +88,68 @@ void eagerCallAdmission() {
   KJ_REQUIRE(shareDurableHomeTasks(sharedTasks, 0, 2, 0, 0) == 2400);
   const auto fewHomes = planDurableHomes(10240 * MiB, 100, largeHomeShare);
   KJ_REQUIRE(plan(10240 * MiB, sharedTasks - 2 * fewHomes.threadsPerGeneration).slots == 1150);
+}
+
+void durableAdmissionBudget() {
+  constexpr uint32_t slots = 2;
+  // A completed reply returns logical admission. Its raw call still takes a
+  // planned descriptor share until teardown.
+  uint32_t raw = slots;
+  uint32_t admitted = slots;
+  KJ_REQUIRE(!processHasCallCapacity(raw, admitted, slots, true));
+  admitted = 0;
+  KJ_REQUIRE(!processHasCallCapacity(raw, admitted, slots, true));
+  --raw;
+  KJ_REQUIRE(processHasCallCapacity(raw, admitted, slots, true));
+  KJ_REQUIRE(poolDescriptors(0, 1, 0, slots) == 256 + 128 + 4 * slots);
+
+  constexpr auto settling = "home-response-settling";
+  constexpr auto retirement = "home-ceiling";
+  using Refusal = PreExecutionRefusal;
+  KJ_REQUIRE(settlingPlacementLimit(1) == 1);
+  KJ_REQUIRE(settlingPlacementLimit(32) == 2);
+  KJ_REQUIRE(settlingPlacementLimit(512) == 32);
+  uint32_t waiting = 0;
+  {
+    SettlingPlacementWait first(waiting, 1), second(waiting, 1);
+    KJ_REQUIRE(first.retry(retirement) == Refusal::NONE && waiting == 0);
+    KJ_REQUIRE(first.retry(settling) == Refusal::NONE && waiting == 1);
+    KJ_REQUIRE(first.retry(settling) == Refusal::NONE && waiting == 1);
+    auto refused = second.retry(settling);
+    KJ_REQUIRE(refused == Refusal::CAPACITY && waiting == 1);
+    const auto contract = durableStartRefusalContract(refused);
+    KJ_REQUIRE(contract.status == 503 && std::string_view(contract.code) == "OVERLOADED" &&
+        contract.notExecuted && contract.retryable);
+    KJ_REQUIRE(first.retry(retirement) == Refusal::NONE && waiting == 0);
+    KJ_REQUIRE(second.retry(settling) == Refusal::NONE && waiting == 1);
+  }
+  KJ_REQUIRE(waiting == 0);
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  auto place = [&](kj::Promise<void> result) -> kj::Promise<void> {
+    SettlingPlacementWait pending(waiting, 1);
+    KJ_REQUIRE(pending.retry(settling) == Refusal::NONE);
+    co_await result;
+  };
+  place(kj::READY_NOW).wait(waitScope);
+  KJ_REQUIRE(waiting == 0);
+  for (const auto type : {kj::Exception::Type::OVERLOADED, kj::Exception::Type::DISCONNECTED,
+           kj::Exception::Type::FAILED}) {
+    bool rejected = false;
+    try {
+      place(kj::Exception(type, __FILE__, __LINE__, kj::str("simulated placement exit"))).wait(waitScope);
+    } catch (const kj::Exception& error) {
+      KJ_REQUIRE(error.getType() == type);
+      rejected = true;
+    }
+    KJ_REQUIRE(rejected && waiting == 0);
+  }
+  {
+    auto canceled = place(kj::NEVER_DONE);
+    KJ_REQUIRE(!canceled.poll(waitScope) && waiting == 1);
+  }
+  KJ_REQUIRE(waiting == 0);
 }
 
 void peerHalfClose() {
@@ -1119,6 +1182,7 @@ int main(int argc, char* argv[]) {
   const std::string_view name(argv[1]);
   if (name == "native-config") nativeConfig();
   else if (name == "eager-call-admission") eagerCallAdmission();
+  else if (name == "durable-admission-budget") durableAdmissionBudget();
   else if (name == "ingress-descriptor-plan") ingressDescriptorPlan();
   else if (name == "peer-half-close") { peerHalfClose(); httpReadBeforeFin(); }
   else if (name == "peer-session-liveness") peerSessionLiveness();

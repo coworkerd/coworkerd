@@ -82,6 +82,30 @@ inline TenantAdmission tenantAdmission(uint32_t count, uint32_t limit, bool rese
   return TenantAdmission::Refused;
 }
 
+enum class PreExecutionRefusal { NONE, CAPACITY, STORAGE_CLOSE_UNCONFIRMED };
+
+struct DurableStartRefusal {
+  uint32_t status;
+  const char* code;
+  const char* reason;
+  bool notExecuted;
+  bool retryable;
+};
+
+inline constexpr DurableStartRefusal durableStartRefusalContract(PreExecutionRefusal refusal) {
+  if (refusal == PreExecutionRefusal::STORAGE_CLOSE_UNCONFIRMED) {
+    return {503, "DO_UNAVAILABLE",
+        "The previous storage connection did not confirm close. The object is unavailable in this process generation.",
+        true, true};
+  }
+  if (refusal == PreExecutionRefusal::CAPACITY) {
+    return {503, "OVERLOADED",
+        "The durable process refused the call before it started. The operation did not execute and can be retried.",
+        true, true};
+  }
+  return {503, "RESULT_UNCERTAIN", "execution result uncertain", false, false};
+}
+
 // A Durable Object call nothing was sent for: SECRET_UNAVAILABLE when the node's secret dictionary could not take
 // its values -- the code its admission gives when the values do not fit, whichever of the two finds it -- and
 // DO_UNAVAILABLE when the durable process is not ready.

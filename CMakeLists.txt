@@ -304,6 +304,7 @@ foreach(case native-config tenant-execution deadlines event-loop shutdown-signal
   add_test(NAME node-${case} COMMAND coworkerd-node-contract-test ${case})
 endforeach()
 add_test(NAME node-eager-call-admission COMMAND coworkerd-node-contract-test eager-call-admission)
+add_test(NAME node-durable-admission-budget COMMAND coworkerd-node-contract-test durable-admission-budget)
 add_test(NAME node-ingress-descriptor-plan COMMAND coworkerd-node-contract-test ingress-descriptor-plan)
 add_test(NAME node-peer-half-close COMMAND coworkerd-node-contract-test peer-half-close)
 add_test(NAME node-peer-session-liveness COMMAND coworkerd-node-contract-test peer-session-liveness)

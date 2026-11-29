@@ -1,5 +1,6 @@
 #include "process-culprit.h"
 #include "process-pool.h"
+#include "durable-admission-budget.h"
 #include "isolate-saturation.h"
 #include "request-lease.h"
 #include "rpc-clock.h"
@@ -302,6 +303,8 @@ public:
   RuntimeConnection(): tasks(*this) {}
   bool threadedDurable = false;
   uint32_t threadedProtocol = 0;
+  uint32_t settlingPlacements = 0;
+  uint32_t settlingLimit = 0;
   kj::TaskSet* deferredDeletes = nullptr;
   std::shared_ptr<DurableBudgetRegistry> durableBudgets;
   kj::Timer* timer = nullptr;
@@ -444,42 +447,50 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       })) co_return kj::str("unspecified");
       co_return kj::heapString(resource, size);
     };
-    for (;;) {
-      if (idle.empty()) connection->stream = co_await address->connect();
-      else { connection->stream = kj::mv(idle.back()); idle.pop_back(); }
-      replenish();
-      if (sqlCall && sqlCall->sqlClientGone)
-        kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "SQL client disconnected before dispatch"));
-      co_await connection->stream->write(prefix.asBytes());
-      char decision;
-      auto acknowledged = co_await connection->stream->tryRead(&decision, 1, 1);
-      KJ_REQUIRE(acknowledged == 1, "native admission connection closed before dispatch");
-      if (decision == 'R') {
-        if (threadedDurable) recordAdmissionRefusal(co_await readAdmissionResource());
-        refuseCapacity("native invocation queue is full; nothing executed");
-      }
-      if (threadedDurable && decision == 'E') {
-        kj::throwRecoverableException(tagRpcError(
-            KJ_EXCEPTION(OVERLOADED, "durable routing lease expired before dispatch"), "LEASE_EXPIRED"));
-      }
-      if (threadedDurable && decision == 'S') {
-        kj::throwRecoverableException(tagRpcError(
-            KJ_EXCEPTION(OVERLOADED, "durable routing identity is stale"), "DO_UNAVAILABLE"));
-      }
-      if (threadedDurable && decision == 'I') {
-        // Idle trees may be closing to return a tree or an entire home.
-        // Retry the preface so this invocation can enter after the close settles.
-        if (timer->now() + retryDelay >= waitUntil) {
-          recordAdmissionRefusal(co_await readAdmissionResource());
-          refuseCapacity("durable idle retirement did not settle; nothing executed");
+    {
+      SettlingPlacementWait settling(settlingPlacements, settlingLimit);
+      for (;;) {
+        if (idle.empty()) connection->stream = co_await address->connect();
+        else { connection->stream = kj::mv(idle.back()); idle.pop_back(); }
+        replenish();
+        if (sqlCall && sqlCall->sqlClientGone)
+          kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "SQL client disconnected before dispatch"));
+        co_await connection->stream->write(prefix.asBytes());
+        char decision;
+        auto acknowledged = co_await connection->stream->tryRead(&decision, 1, 1);
+        KJ_REQUIRE(acknowledged == 1, "native admission connection closed before dispatch");
+        if (decision == 'R') {
+          if (threadedDurable) recordAdmissionRefusal(co_await readAdmissionResource());
+          refuseCapacity("native invocation queue is full; nothing executed");
         }
-        connection->stream = nullptr;
-        co_await timer->afterDelay(retryDelay);
-        retryDelay = kj::min(retryDelay * 2, 50 * kj::MILLISECONDS);
-        continue;
+        if (threadedDurable && decision == 'E') {
+          kj::throwRecoverableException(tagRpcError(
+              KJ_EXCEPTION(OVERLOADED, "durable routing lease expired before dispatch"), "LEASE_EXPIRED"));
+        }
+        if (threadedDurable && decision == 'S') {
+          kj::throwRecoverableException(tagRpcError(
+              KJ_EXCEPTION(OVERLOADED, "durable routing identity is stale"), "DO_UNAVAILABLE"));
+        }
+        if (threadedDurable && decision == 'I') {
+          // Idle trees may be closing to return a tree or an entire home.
+          // Retry the preface so this invocation can enter after the close settles.
+          const auto resource = co_await readAdmissionResource();
+          if (timer->now() + retryDelay >= waitUntil) {
+            recordAdmissionRefusal(resource);
+            refuseCapacity("durable idle retirement did not settle; nothing executed");
+          }
+          if (settling.retry(std::string_view(resource.cStr(), resource.size())) == PreExecutionRefusal::CAPACITY) {
+            recordAdmissionRefusal("home-response-settling-limit");
+            refuseCapacity("durable home settling placement limit reached; nothing executed");
+          }
+          connection->stream = nullptr;
+          co_await timer->afterDelay(retryDelay);
+          retryDelay = kj::min(retryDelay * 2, 50 * kj::MILLISECONDS);
+          continue;
+        }
+        KJ_REQUIRE(decision == 'A', "invalid native admission response");
+        break;
       }
-      KJ_REQUIRE(decision == 'A', "invalid native admission response");
-      break;
     }
     onDispatched();
     if (!threadedDurable) ready->fulfill();
@@ -2858,6 +2869,7 @@ public:
         r->timer = &provider.getTimer();
         r->address = co_await provider.getNetwork().parseAddress(text.c_str());
         r->threadedDurable = p->durable;
+        if (p->durable) r->settlingLimit = settlingPlacementLimit(config.durableInFlightLimit());
         r->durableBudgets = p->durableBudgets;
         r->threadedProtocol = p->threadedProtocol;
         r->deferredDeletes = &tasks;
@@ -3191,8 +3203,11 @@ public:
     return p.pid > 0 && p.state == "ready" && p.runtime &&
         (!p.durableBudgets || p.durableBudgets->connected);
   }
+  bool hasCallCapacity(const ProcessGeneration& p) const {
+    return processHasCallCapacity(p.inFlight, p.admissionInFlight(), config.processInFlightLimit(p.durable), p.durable);
+  }
   bool admitted(const ProcessGeneration& p) const {
-    return readyForDispatch(p) && p.admissionInFlight() < config.processInFlightLimit(p.durable);
+    return readyForDispatch(p) && hasCallCapacity(p);
   }
   bool admittedTenant(const ProcessGeneration& p, const std::string& worker) const {
     if (!admitted(p)) return false;
@@ -3924,7 +3939,7 @@ std::optional<uint32_t> ProcessPool::fullProcessLimit(const std::string& worker,
   for (const auto& slot : impl->slots) {
     if (objectKey.empty() ? slot.durable || slot.quarantine != quarantine : !slot.durable || slot.id != durableId) continue;
     if (!slot.current || !impl->readyForDispatch(*slot.current)) continue;
-    if (slot.current->admissionInFlight() < limit) return std::nullopt;
+    if (impl->hasCallCapacity(*slot.current)) return std::nullopt;
     ready = true;
   }
   return ready ? std::optional(limit) : std::nullopt;

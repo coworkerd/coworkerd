@@ -4,6 +4,7 @@
 
 #include "coworkerd.capnp.h"
 #include "config.h"
+#include "invocation-contract.h"
 #include "egress.h"
 #include "suspects.h"
 #include "tenancy.h"
@@ -21,8 +22,6 @@
 #include <vector>
 
 namespace coworkerd {
-
-enum class PreExecutionRefusal { NONE, CAPACITY, STORAGE_CLOSE_UNCONFIRMED };
 
 struct OpenEvent {
   v1::rpc::EventDispatcher::Client dispatcher;
