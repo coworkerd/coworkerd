@@ -5614,7 +5614,7 @@ public:
   // A Durable Object log stream to one peer: the member's current epoch is addressed, and the stream stays on that
   // connection (a new one is opened when the session is replaced).
   kj::Promise<kj::Own<coworkerd::DurableLog::PeerSink>> openDurableLog(std::string targetServerId, uint64_t nodeEpoch,
-      std::string instance, uint64_t firstSeq) {
+      std::string instance, uint64_t firstSeq, bool persistent = false) {
     const auto& config = server.placementConfig();
     auto peer = server.member(targetServerId);
     KJ_REQUIRE(peer != nullptr, "the peer is not in the member table", targetServerId.c_str());
@@ -5629,7 +5629,9 @@ public:
     session.setInstance(instance.c_str());
     session.setDestinationEpoch(epoch.c_str());
     session.setFirstSeq(firstSeq);
+    if (persistent) session.setRequirePersistentAppend(true);
     auto response = co_await request.send();
+    KJ_REQUIRE(response.getPersistentAppend() == persistent, "the peer did not agree to the requested append mode");
     kj::Own<coworkerd::DurableLog::PeerSink> sink =
         kj::heap<DurableLogSinkClient>(connection.addRef(), response.getSink());
     co_return kj::mv(sink);
@@ -6345,7 +6347,8 @@ class DurableDispatch;
 // its shards over.
 class DurableLogSinkServer final: public rpc::DurableLogSink::Server {
 public:
-  DurableLogSinkServer(coworkerd::DurableLog& log, uint64_t streamId): log(log), streamId(streamId) {}
+  DurableLogSinkServer(coworkerd::DurableLog& log, uint64_t streamId, bool persistent)
+      : log(log), streamId(streamId), persistent(persistent) {}
 
   // Answered here, synchronously, in the order the calls arrive on the stream: the owner relies on getting the answers
   // to one stream's appends in the order it sent them (an answer then accounts only for its own record and those
@@ -6353,9 +6356,17 @@ public:
   kj::Promise<void> append(AppendContext context) override {
     auto records = context.getParams().getRecords();
     const bool partial = context.getParams().getPartial();
-    auto result = log.appendIncoming(streamId,
-        std::string_view(reinterpret_cast<const char*>(records.begin()), records.size()),
-        partial);
+    const std::string_view bytes(reinterpret_cast<const char*>(records.begin()), records.size());
+    if (persistent) {
+      auto receipt = log.appendPersistentIncoming(streamId, bytes, partial);
+      context.releaseParams();
+      return receipt.then(
+          [context = kj::mv(context)](coworkerd::DurableLog::AppendResult result) mutable {
+        context.getResults().setAccepted(result.accepted);
+        if (!result.refusal.empty()) context.getResults().setRefused(result.refusal.c_str());
+      });
+    }
+    auto result = log.appendIncoming(streamId, bytes, partial);
     context.getResults().setAccepted(result.accepted);
     if (!result.refusal.empty()) context.getResults().setRefused(result.refusal.c_str());
     const bool acceptedRecord = !partial && result.refusal.empty() && result.accepted != 0;
@@ -6376,10 +6387,12 @@ public:
     return KJ_ASSERT_NONNULL(testAckTail).addBranch();
   }
   kj::Promise<void> trim(TrimContext context) override {
+    KJ_REQUIRE(!persistent, "persistent peer trim is unavailable");
     log.trimIncoming(streamId, context.getParams().getUpTo());
     return kj::READY_NOW;
   }
   kj::Promise<void> drop(DropContext context) override {
+    KJ_REQUIRE(!persistent, "persistent peer drop is unavailable");
     std::vector<uint64_t> sequences;
     for (auto sequence : context.getParams().getSequences()) sequences.push_back(sequence);
     log.dropIncoming(streamId, sequences);
@@ -6389,6 +6402,7 @@ public:
 private:
   coworkerd::DurableLog& log;
   uint64_t streamId;
+  bool persistent;
   kj::Maybe<kj::ForkedPromise<void>> testAckTail;
   std::shared_ptr<size_t> pendingTestAcks;
 };
@@ -6418,11 +6432,13 @@ public:
   // A log stream another node opens here, and the tail this node holds of a previous owner's log for one shard.
   kj::Promise<void> openDurableLog(OpenDurableLogContext context) override {
     auto session = context.getParams().getSession();
+    const bool persistent = session.getRequirePersistentAppend();
     uint64_t streamId = 0;
     auto refusal = durableLog.openIncoming(session.getNodeId().cStr(), session.getNodeEpoch(),
-        session.getInstance().cStr(), session.getDestinationEpoch().cStr(), session.getFirstSeq(), streamId);
+        session.getInstance().cStr(), session.getDestinationEpoch().cStr(), session.getFirstSeq(), streamId, persistent);
     KJ_REQUIRE(refusal.empty(), "this node does not take that Durable Object log stream", refusal.c_str());
-    context.getResults().setSink(kj::heap<DurableLogSinkServer>(durableLog, streamId));
+    context.getResults().setSink(kj::heap<DurableLogSinkServer>(durableLog, streamId, persistent));
+    context.getResults().setPersistentAppend(persistent);
     return kj::READY_NOW;
   }
 
