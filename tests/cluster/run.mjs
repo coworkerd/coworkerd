@@ -8,6 +8,7 @@ import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementSatur
   ingressPlacementUnrelatedStreams, ingressPlacementLiveSaturation, placementStreamWorker } from './ingress-placement.mjs';
 import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
+import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
 import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connectedRequestLease,
   disconnectedRequestLease, gracefulCloseRequestLease, peerPartitionRequestLease, responseDrainRequestLease,
   silentRequestLease, upgradeRequestLease }
@@ -112,6 +113,9 @@ function defaultSuites() {
     { selected: [['dispatch-generation', dispatchGeneration]], options: {
       singleNode: true, platformFixture: () => [],
       nodeEnvironment: () => ({ COWORKERD_TEST_DISPATCH_GENERATION: dispatchGenerationWorker }),
+    } },
+    { selected: [['stateless-cpu-neighbor', statelessCpuNeighbor]], options: {
+      singleNode: true, platformFixture: () => [],
     } },
     ...Object.entries(leaseCases).map(([name, test]) => ({
       selected: [[name, test]], options: {

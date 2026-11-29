@@ -247,6 +247,7 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.processPool.threadedMemoryBytes = pool.getThreadedMemoryBytes();
   result.processPool.threadedResidentLimit = pool.getThreadedResidentLimit();
   result.processPool.threadedThreadIdleMs = pool.getThreadedThreadIdleMs();
+  result.processPool.ordinaryCopyLingerMs = pool.getOrdinaryCopyLingerMs();
   result.processPool.cpuLimitMs = root.getCpuLimitMs();
   result.processPool.memoryLimitMiB = root.getMemoryLimitMiB();
   // A limit of 0 leaves the isolates of this node without one, and with it the culprit a stuck or exhausted process

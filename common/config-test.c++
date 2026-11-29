@@ -45,6 +45,13 @@ constexpr std::array idleCases{
 };
 
 void idleConfiguration(Fixture& fixture) {
+  KJ_REQUIRE(fixture.load("{}").processPool.ordinaryCopyLingerMs == 1000,
+      "stateless copy threads should linger for one second by default");
+  const auto immediate = fixture.load(
+      R"({"processPool":{"ordinaryCopyLingerMs":0},"idleEvictMs":0})");
+  KJ_REQUIRE(immediate.processPool.ordinaryCopyLingerMs == 0 &&
+      immediate.processPool.idleEvictMs == 0,
+      "zero settings for thread linger and isolate idle eviction must be preserved");
   for (const auto& row : idleCases) {
     std::string reason;
     try {

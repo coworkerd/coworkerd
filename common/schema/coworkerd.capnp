@@ -757,6 +757,8 @@ struct ProcessPoolConfig {
   threadedThreadIdleMs @17 :UInt32 = 60000;
   # Node-side wait for this tenant's process share, bounded by the call's lease.
   tenantAdmissionWaitMs @18 :UInt32 = 1000;
+  # How long a stateless execution thread remains available after its last task drains.
+  ordinaryCopyLingerMs @19 :UInt32 = 1000;
 }
 
 struct RotationConfig {

@@ -2625,6 +2625,10 @@ public:
     childEnvironment.push_back("COWORKERD_THREADED_MEMORY_BYTES=" + std::to_string(config.threadedMemoryBytes));
     childEnvironment.push_back("COWORKERD_THREADED_RESIDENT_LIMIT=" + std::to_string(config.threadedResidentLimit));
     childEnvironment.push_back("COWORKERD_THREADED_THREAD_IDLE_MS=" + std::to_string(config.threadedThreadIdleMs));
+    if (!p->durable) {
+      childEnvironment.push_back(
+          "COWORKERD_ORDINARY_COPY_LINGER_MS=" + std::to_string(config.ordinaryCopyLingerMs));
+    }
     childEnvironment.push_back("COWORKERD_THREADED_WASM_MAX_MIB=" + std::to_string(p->wasmMemoryCapMiB));
     childEnvironment.push_back("COWORKERD_THREADED_IDLE_EVICT_MS=" + std::to_string(config.idleEvictMs));
     childEnvironment.push_back("COWORKERD_THREADED_BINDING_ADDRESS=" + bindingAddress);
@@ -4174,6 +4178,7 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"threadedMemoryBytes\":" << impl->config.threadedMemoryBytes
       << ",\"threadedResidentLimit\":" << impl->config.threadedResidentLimit
       << ",\"threadedThreadIdleMs\":" << impl->config.threadedThreadIdleMs
+      << ",\"ordinaryCopyLingerMs\":" << impl->config.ordinaryCopyLingerMs
       << ",\"wasmMemoryCapMiB\":" << impl->wasmMemoryCapMiB()
       << ",\"idleEvictMs\":" << impl->config.idleEvictMs
       << ",\"quarantineProcesses\":" << impl->config.quarantineProcesses
