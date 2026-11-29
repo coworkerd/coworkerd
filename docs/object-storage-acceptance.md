@@ -22,6 +22,11 @@ pattern used one warm-up followed by eight 6-second windows. The client sent eac
 checked the primary immediately after all replies for that round, and checked each gateway again after the schedule.
 [Workflow and rerun instructions](../tests/cluster/README.md#object-storage-compatibility)
 
+Sampling validity checks that the planned requests were dispatched and assigned sockets within their windows, and that their records are complete.
+Storage correctness checks identities, HTTP replies and read-back. CI requires both checks to pass. The six-second
+completion target measures replies and the end of primary verification. The report gives its own verdict, keeping
+late replies and target failures in the evidence. A valid sample can miss the completion target.
+
 The table includes every completed timed PUT, including HTTP 412 replies. The p95 is the nearest-rank percentile.
 The last column pair counts responses completed by their own window deadline.
 
@@ -74,6 +79,24 @@ For RustFS, the median from socket assignment to headers was 1,279.85 ms in the 
 1,282.71 ms. These client timestamps account for the elapsed time through the transport and the server as
 observed by the client. They leave the RustFS server's internal breakdown open.
 
+### Observations across the two hosted runs
+
+The second run used the same harness and schedule on its own four-vCPU Intel Xeon 6975P-C runner. Both runs passed
+normal compatibility on each store. Each store in each paired run retained 304 valid timed samples across all six
+patterns. The older job status included late PUT and verification completion in its schedule check. The following
+verdicts apply the separate checks to the unchanged request records.
+
+| Hosted run | Store | Sampling validity | Storage correctness | Shared-key create replies before deadline | Shared-key create target | p50 / p95 (s) |
+| --- | --- | --- | --- | ---: | --- | ---: |
+| 46231739582 | RustFS | Pass | Pass | 128/128 | Pass, 8/8 windows | 1.281 / 1.337 |
+| 46231739582 | SeaweedFS | Pass | Pass | 92/128 | Failed, 0/8 windows | 2.007 / 10.013 |
+| 46236187694 | RustFS | Pass | Pass | 128/128 | Pass, 8/8 windows | 1.286 / 1.347 |
+| 46236187694 | SeaweedFS | Pass | Pass | 92/128 | Failed, 1/8 windows | 2.007 / 11.013 |
+
+The second SeaweedFS run also had 36 late HTTP 412 responses, all late at headers. Its maximum PUT observation was
+14.018 s. The latest submission was 3.351 ms after its planned start. The request schedule, six-second target and
+both runs' observations are retained. [First paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46231739582/artifacts/15298404690) · [Second paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46236187694/artifacts/15299629697)
+
 ## Deployment and takeover
 
 There were five observations per row and backend. Deployment convergence required all three ingresses to
@@ -91,6 +114,10 @@ verification also checks the D1 response and a higher shard epoch.
 One RustFS successor verification took 51.223 s. All five recovered the expected counter and D1 value and
 confirmed a higher successor epoch. The timings include Compose and client polling.
 
+On the second runner, five deployments converged at a median of 4.938 s on RustFS and 5.050 s on SeaweedFS.
+Five graceful takeovers reached the first correct read at a median of 25.714 s and 25.635 s, respectively.
+[Second paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46236187694/artifacts/15299629697)
+
 ## Evidence and scope
 
 - The tested harness was `ebdcb5232cee192231d99e1f591bba378dcada7c`. The official release source was
@@ -104,6 +131,11 @@ confirmed a higher successor epoch. The timings include Compose and client polli
   The paired ZIP SHA-256 is `07daa961d37ee688ecdbcec232af0d2e511cb0e16c8f363379a8baeb45370c21`.
   [Compatibility artifact](https://github.com/coworkerd/coworkerd/actions/runs/46231739582/artifacts/15298587328)
   [Paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46231739582/artifacts/15298404690)
+- The second run used docs-only head `75e1d1afde04e3daa0f70ea0a6625d34aa8a8f44`. Its compatibility ZIP SHA-256
+  is `2b617bad1579b96b277ade7e57dc2b692ac50bf035a91427a968a8b29ca609fa`. Its paired ZIP SHA-256 is
+  `0eaa11429a9f4a3b08fe18bddc8d8e20950f1b523dc8b239087e6b532bdee5b5`.
+  [Second compatibility artifact](https://github.com/coworkerd/coworkerd/actions/runs/46236187694/artifacts/15299834233)
+  [Second paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46236187694/artifacts/15299629697)
 - Ordinary CI, including the four default cluster shards, passed at the tested head.
   [Ordinary CI](https://github.com/coworkerd/coworkerd/actions/runs/46231739517)
 - Cross-host RustFS deployment and storage faults during concurrent writes remain unverified. This includes a

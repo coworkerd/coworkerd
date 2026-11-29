@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, waitForDurableMembership } from './cases.mjs';
 import { assertStatus, Cluster, eventually, json, request } from './cluster.mjs';
+import { storageCorrectness, summarizeBenchmark } from './storage/benchmark.mjs';
 import { rustfsImage, seaweedImage, storeHosts, writeOverlay } from './storage/topology.mjs';
 
 const [packagePath, backend, outputPath, mode] = process.argv.slice(2);
@@ -279,17 +280,12 @@ async function s3(cluster) {
   const hosts = backend === 'rustfs' ? storeHosts : ['storage'];
   evidence.s3 = JSON.parse(await cluster.compose(['run', '--rm', '--no-deps', '-T', 'storage-client',
     backend, measure ? 'measure' : 'acceptance', ...hosts], { timeout: 420000 }));
-  assert.deepEqual([evidence.s3.identityFailure, ...evidence.s3.groups.map(group => group.failure)].filter(Boolean), [],
-    'direct storage checks failed');
+  assert.deepEqual(storageCorrectness(evidence.s3).failures, [], 'direct storage checks failed');
 }
 
-function s3Schedule() {
-  const failures = evidence.s3.groups.flatMap(group => group.windows?.flatMap(window =>
-    window.scheduleFailures.map(failure => `${group.name} round ${window.round}: ${failure}`)) ?? []);
-  for (const group of evidence.s3.groups) {
-    if (group.windows?.length !== group.rounds) failures.push(`${group.name}: no complete schedule record`);
-  }
-  assert.deepEqual(failures, [], 'the paired sampling schedule was missed');
+function s3SamplingValidity() {
+  evidence.benchmark = summarizeBenchmark(evidence.s3);
+  assert.deepEqual(evidence.benchmark.sampling.failures, [], 'the paired sampling schedule or record was invalid');
 }
 
 try {
@@ -303,7 +299,7 @@ try {
     await check('packaged-storage-contract', () => probes(cluster));
     await check('packaged-quickstart-and-graceful-takeover', () => quickstart(cluster));
     await check('s3-consistency-and-identities', () => s3(cluster));
-    if (measure && evidence.s3) await check('s3-request-window-schedule', s3Schedule);
+    if (measure && evidence.s3) await check('s3-sampling-validity', s3SamplingValidity);
     // The official 0.6.0 create response predates the revision fields tested on main.
     await check('sql-atomicity', () => cases['sql-atomicity'](cluster, { checkCreateRevision: false }));
     if (!measure) await check('durable-takeover', () => cases['durable-takeover'](cluster));

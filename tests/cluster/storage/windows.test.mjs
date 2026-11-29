@@ -1,42 +1,141 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
+import { storageCorrectness, summarizeBenchmark } from './benchmark.mjs';
 import { scheduleWindows } from './windows.mjs';
 
-test('slow verification cannot delay the next PUT window', async () => {
-  const secondRound = Promise.withResolvers();
-  const { windows } = await scheduleWindows(2, 150, async (index, start) => {
-    const dispatchMs = performance.now() - start;
+const intervalMs = 6000;
+
+function fakeClock() {
+  let time = 0;
+  let timers = [];
+  return {
+    now: () => time,
+    sleep: ms => new Promise(resolve => timers.push({ at: time + ms, resolve })),
+    async advanceTo(at) {
+      assert.ok(at >= time);
+      time = at;
+      const ready = timers.filter(timer => timer.at <= at);
+      timers = timers.filter(timer => timer.at > at);
+      ready.forEach(timer => timer.resolve());
+      await setImmediate();
+    },
+  };
+}
+
+function response(dispatchMs, putsSettledMs, primaryCheckFinishedMs = putsSettledMs) {
+  return { samples: [{ writer: 0, dispatchMs, totalMs: putsSettledMs - dispatchMs, status: 200 }],
+    putsSettledMs, primaryCheckFinishedMs };
+}
+
+function storageRecord(windows, failure) {
+  return { groups: [{ name: 'create-alone', width: 1, rounds: windows.length, intervalMs, windows, failure }] };
+}
+
+test('late replies retain valid samples and fail only the completion target', async () => {
+  const clock = fakeClock();
+  const submitted = [];
+  const run = scheduleWindows(2, intervalMs, async (index, start) => {
+    const dispatchMs = clock.now() - start;
+    submitted.push(dispatchMs);
     if (index === 0) {
-      await Promise.race([secondRound.promise, delay(500, undefined, { ref: false })]);
-    } else {
-      secondRound.resolve();
+      await clock.sleep(6500);
+      return response(dispatchMs, clock.now() - start, clock.now() - start + 1);
     }
-    const finishedMs = performance.now() - start;
-    return { samples: [{ dispatchMs, status: 200 }], putsSettledMs: dispatchMs, primaryCheckFinishedMs: finishedMs };
-  });
-  assert.equal(windows.length, 2);
-  assert.equal(windows[0].samples[0].status, 200);
-  assert.deepEqual(windows[0].scheduleFailures, ['primary verification finished after the window']);
-  assert.deepEqual(windows[1].scheduleFailures, []);
-  assert.ok(windows[1].samples[0].dispatchMs <= windows[0].primaryCheckFinishedMs);
+    return response(dispatchMs, dispatchMs + 2);
+  }, clock);
+  await clock.advanceTo(0);
+  await clock.advanceTo(6000);
+  assert.deepEqual(submitted, [0, 6000]);
+  await clock.advanceTo(6500);
+  await clock.advanceTo(12000);
+  const { windows } = await run;
+
+  assert.deepEqual(windows[0].scheduleFailures, []);
+  assert.deepEqual(windows[0].targetFailures, [
+    'PUT completion observed after the window', 'primary verification finished after the window',
+  ]);
+  assert.equal(windows[0].samples[0].totalMs, 6500);
+  assert.deepEqual(windows[1].targetFailures, []);
+  const report = summarizeBenchmark(storageRecord(windows));
+  assert.equal(report.sampling.status, 'pass');
+  assert.equal(report.correctness.status, 'pass');
+  assert.equal(report.completionTarget.status, 'fail');
+  const [group] = report.groups;
+  assert.equal(group.validSamples, 2);
+  assert.equal(group.onTimeResponses, 1);
+  assert.equal(group.windowsMeetingTarget, 1);
+  assert.equal(group.completionTarget.windowMs, 6000);
 });
 
-test('a missed timer retains the window and sends no catch-up PUT', async () => {
-  const called = [];
-  const { windows } = await scheduleWindows(3, 150, (index, start) => {
-    called.push(index);
-    const dispatchMs = performance.now() - start;
-    if (index === 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 360);
-    const finishedMs = performance.now() - start;
-    return { samples: [{ dispatchMs, status: 200 }], putsSettledMs: finishedMs, primaryCheckFinishedMs: finishedMs };
-  });
+test('a missed dispatch window fails sampling and preserves the empty window', async () => {
+  const clock = fakeClock();
+  const submitted = [];
+  const run = scheduleWindows(3, intervalMs, (index, start) => {
+    const dispatchMs = clock.now() - start;
+    submitted.push(index);
+    return response(dispatchMs, dispatchMs + 1);
+  }, clock);
+  await clock.advanceTo(0);
+  await clock.advanceTo(12001);
+  await clock.advanceTo(18000);
+  const { windows } = await run;
+
+  assert.deepEqual(submitted, [0, 2]);
   assert.equal(windows.length, 3);
-  assert.equal(windows[0].samples[0].status, 200);
-  assert.ok(windows[0].scheduleFailures.includes('PUT completion observed after the window'));
-  assert.equal(windows[1].plannedMs, 150);
-  assert.ok(windows[1].timerMs >= windows[1].deadlineMs);
   assert.deepEqual(windows[1].samples, []);
   assert.deepEqual(windows[1].scheduleFailures, ['timer missed the dispatch window']);
-  assert.ok(!called.includes(1));
+  const report = summarizeBenchmark(storageRecord(windows));
+  assert.equal(report.sampling.status, 'fail');
+  assert.match(report.sampling.failures[0], /timer missed the dispatch window/);
+  const [group] = report.groups;
+  assert.equal(group.scheduledRequests, 3);
+  assert.equal(group.validSamples, 2);
+  assert.equal(report.completionTarget.status, 'incomplete');
+});
+
+test('a wrong read-back fails correctness despite on-time sampling and completion', async () => {
+  const clock = fakeClock();
+  const run = scheduleWindows(1, intervalMs, () => response(0, 1), clock);
+  await clock.advanceTo(0);
+  await clock.advanceTo(6000);
+  const { windows } = await run;
+  const s3 = storageRecord(windows, 'round 1: acknowledged ETag differed on read-back');
+  const report = summarizeBenchmark(s3);
+
+  assert.equal(report.sampling.status, 'pass');
+  assert.equal(report.completionTarget.status, 'pass');
+  assert.equal(report.correctness.status, 'fail');
+  assert.deepEqual(report.correctness, storageCorrectness(s3));
+  assert.match(report.correctness.failures[0], /acknowledged ETag/);
+});
+
+test('duplicate writer records fail sampling even when the record count matches', () => {
+  const window = {
+    ...response(0, 1),
+    round: 1, plannedMs: 0, deadlineMs: intervalMs, scheduleFailures: [], targetFailures: [],
+    samples: [{ writer: 0, dispatchMs: 0, status: 200, totalMs: 1 },
+      { writer: 0, dispatchMs: 0, status: 412, totalMs: 1 }],
+  };
+  const s3 = { groups: [{ name: 'create-contended', width: 2, rounds: 1, intervalMs, windows: [window] }] };
+  const report = summarizeBenchmark(s3);
+  assert.match(report.sampling.failures[0], /each of 2 writers/);
+  assert.equal(report.groups[0].validSamples, 0);
+});
+
+test('a queued PUT that acquires a socket after its window is invalid sampling', async () => {
+  const clock = fakeClock();
+  const run = scheduleWindows(1, intervalMs, () => {
+    const result = response(0, 6501);
+    result.samples[0].socketMs = 6500;
+    return result;
+  }, clock);
+  await clock.advanceTo(0);
+  await clock.advanceTo(6000);
+  const { windows } = await run;
+  const report = summarizeBenchmark(storageRecord(windows));
+  assert.equal(report.sampling.status, 'fail');
+  assert.equal(report.groups[0].validSamples, 0);
+  assert.equal(report.groups[0].observedResponses, 1);
+  assert.equal(report.completionTarget.status, 'fail');
 });

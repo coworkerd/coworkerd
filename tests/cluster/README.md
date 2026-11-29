@@ -83,9 +83,11 @@ conditional request pattern, the client warms up once, then starts eight rounds 
 single endpoint. Each round has an independent timer anchored to the group start. Evidence includes the planned
 window, timer wake-up, each PUT's dispatch, HTTP outcome, socket assignment, new TCP connection, headers and
 completion. It also records the end of the immediate primary LIST/GET checks and rechecks acknowledged results
-at all gateways after the timed schedule. Missed windows and late phases fail the schedule check and stay in the
-artifact along with every attempted write. An expired timer leaves a window row with zero dispatches. HTTP timings
-describe what the client observed. The independent-key rounds use the same concurrency as the shared-key rounds.
+at all gateways after the timed schedule. CI checks sampling validity and storage correctness. An expired timer
+leaves a window row with zero dispatches and fails sampling. Unexpected HTTP outcomes or inconsistent read-back fail
+correctness. The job summary reports the six-second completion target separately with valid sample and window counts.
+Late replies and late verification remain target failures in the report and artifact alongside all attempted writes.
+HTTP timings describe what the client observed. The independent-key rounds use the same concurrency as the shared-key rounds.
 Start times for deployment and graceful takeover are the CLI invocation and Compose stop request, respectively. Output retains
 the CLI, trial-load and convergence times and the first recovered read and successor epoch. Use the workflow's
 `first_backend` input to reverse the order for a repeat.

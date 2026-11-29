@@ -46,7 +46,7 @@ jobs:
           node-version: '22'
           package-manager-cache: false
       - name: Check window handling
-        run: node --test tests/cluster/storage/windows.test.mjs
+        run: node --test tests/cluster/storage/*.test.mjs
       - name: Load and verify the official release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -105,6 +105,29 @@ jobs:
           done
           test -z "$(docker ps -q)"
           exit "$status"
+      - name: Report paired outcomes
+        if: always() && matrix.mode == 'paired-baseline'
+        run: |
+          for backend in rustfs seaweedfs; do
+            printf '### %s\n\n' "$backend"
+            file="build/storage-evidence/$backend.json"
+            if ! test -s "$file"; then
+              printf 'No measurement record.\n\n'
+              continue
+            fi
+            jq -r '
+              (.benchmark // {}) as $report |
+              "| Sampling validity | Storage correctness | Completion target |",
+              "| --- | --- | --- |",
+              "| \($report.sampling.status // "incomplete") | \($report.correctness.status // "incomplete") | \($report.completionTarget.status // "incomplete") |",
+              "",
+              "| Pattern | Valid samples | HTTP replies | Replies before deadline | Windows meeting target | Target |",
+              "| --- | ---: | ---: | ---: | ---: | --- |",
+              ($report.groups[]? |
+                "| \(.name) | \(.validSamples)/\(.scheduledRequests) | \(.observedResponses) | \(.onTimeResponses) | \(.windowsMeetingTarget)/\(.scheduledWindows) | \(.completionTarget.status) (\(.completionTarget.windowMs / 1000) s) |"),
+              ""
+            ' "$file"
+          done >> "$GITHUB_STEP_SUMMARY"
       - name: Preserve results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
