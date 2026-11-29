@@ -113,7 +113,7 @@ export async function statelessPlacementReceipt(cluster) {
     }
     const handedOff = json(await waiting, 200, 'local handoff resumes the same warm isolate');
     assert.equal(handedOff.calls, resumed.calls + 1);
-    for (const resource of ['memory', 'descriptors']) {
+    for (const resource of ['descriptors', 'memory']) {
       const decision = gate + '.' + resource;
       await writeFile(decision, '');
       try {
@@ -125,17 +125,21 @@ export async function statelessPlacementReceipt(cluster) {
       } finally {
         await rm(decision, { force: true });
       }
+      await cluster.compose(['exec', '-T', home, 'test', '!', '-e',
+        '/tmp/cluster-test-ordinary-join/hold.' + resource]);
     }
     const child = (await cluster.state(home)).processes.entries
       .find(entry => entry.processClass === 'ordinary');
-    await cluster.compose(['exec', '-T', home, 'kill', '-STOP', String(child.pid)]);
+    const signalChild = signal => cluster.compose(['exec', '-T', home, 'sh', '-c',
+      'kill "$1" "$2"', 'kill', signal, String(child.pid)]);
+    await signalChild('-STOP');
     try {
       const at = performance.now();
       const failure = json(await send(home), 503, 'native receipt timeout');
       assert.equal(failure.code, 'RESULT_UNCERTAIN');
       assert.ok(performance.now() - at < 4500, 'the node bounds the native receipt wait');
     } finally {
-      await cluster.compose(['exec', '-T', home, 'kill', '-CONT', String(child.pid)]);
+      await signalChild('-CONT');
     }
     const afterTimeout = json(await send(home), 200, 'the timed-out call did not replay');
     assert.equal(afterTimeout.calls, handedOff.calls + 1);

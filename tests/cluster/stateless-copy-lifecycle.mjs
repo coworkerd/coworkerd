@@ -21,6 +21,8 @@ export async function statelessWarmOwner(cluster) {
     let calls = 0;
     export default { fetch() { return new Response(String(++calls)); } };
   `);
+  const node = cluster.nodes[0];
+  const forwardsBefore = (await cluster.state(node)).httpForwarder.direct;
   const call = () => request(url, '/' + workerId);
   const first = await call();
   assert.equal(first.status, 200);
@@ -35,6 +37,7 @@ export async function statelessWarmOwner(cluster) {
   assert.deepEqual(await call(), { status: 200, text: String(Number(second.text) + 1) });
   await eventually('the new owner start appears in the node lifecycle snapshot', async () => {
     assert.equal((await ordinary(cluster)).child.lifecycle.copyThreadStarts, starts + 1);
+    assert.ok((await cluster.state(node)).httpForwarder.direct >= forwardsBefore + 3);
   }, { timeout: 5000, interval: 50 });
 }
 

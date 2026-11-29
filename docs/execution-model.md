@@ -19,7 +19,7 @@ The pinned fork already separates the evaluated Worker from the call thread. The
 
 ### Placement and parallel work
 
-Copy growth uses scheduled CPU of each owner thread over consecutive windows of at least 500 ms. The clock includes JS, GC, RPC and I/O processing on that thread. Waiting for I/O and time descheduled consume no CPU. The daemon passes capacity from its affinity and cgroup quota, including visible ancestor quotas. The child clamps it to its own affinity. The historical `isolateBusy` reading still describes time under the isolate lock for diagnostics.
+Copy growth uses scheduled CPU of each owner thread over consecutive windows of at least 500 ms. The clock includes JS, GC, RPC and I/O processing on that thread. Waiting for I/O and time descheduled consume no CPU. The daemon passes capacity from its affinity and cgroup quota, including visible ancestor quotas. The child clamps it to its own affinity. The `isolateBusy` wall-time reading remains available to the node's existing isolate-saturation policy.
 
 1. Choose the loaded, accepting owner with the fewest admitted calls still in flight. Rotate ties by last assignment. A cold owner takes one bootstrap call and serves no other calls until the Worker is loaded. Claims that have another loaded owner can proceed during the load.
 2. Consider another owner when the loaded copies average at least 700‰ of one core, the node reports CPU headroom, and the child has at least 700‰ of unused capacity. An outstanding start or detach holds off further growth for that route. Prefer a cached isolate for a new owner and check memory, descriptors and the generation start budget. Existing copies continue to take eligible calls during the transition.

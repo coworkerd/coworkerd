@@ -101,6 +101,12 @@ the CLI, trial-load and convergence times and the first recovered read and succe
 The release results include the SeaweedFS shared-key create rounds that exceeded the six-second completion target.
 They retain all HTTP responses and the window counts. [Coworkerd 0.6.0 object storage acceptance](../../docs/object-storage-acceptance.md)
 
+The stateless placement-receipt and thread-rotation cases use the kernel's
+`//src/workerd/threaded:coworkerd-threaded-ordinary-test` binary. Set
+`COWORKERD_CLUSTER_ORDINARY_TEST_BINARY` to that binary and select
+`stateless-placement-receipt` or `stateless-thread-rotation` explicitly. The
+fixtures use a local join barrier and small injected resource decisions.
+
 The kernel archive build runs two launcher cases against the freshly generated system call tables. Both use the
 [sandbox Compose configuration](../../docker/docker-compose.sandbox.yml) and verify readiness of ordinary,
 quarantine and durable processes. Each serves a Worker, a Durable Object and a database query. The first uses the
