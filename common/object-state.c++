@@ -15,6 +15,7 @@
 #include <ctime>
 #include <set>
 #include <sstream>
+#include <variant>
 
 namespace coworkerd {
 namespace {
@@ -311,17 +312,29 @@ std::string ConditionalPutMeasurement::json() const {
   out << "],\"statuses\":{";
   size_t index = 0;
   for (const auto& [status, count] : statuses) out << (index++ ? "," : "") << json::quote(status) << ":" << count;
-  out << "},\"elapsedMs\":" << elapsedMs << "}";
+  out << "},\"errors\":[";
+  for (size_t i = 0; i < errors.size(); ++i) {
+    const auto& [round, writer, failure] = errors[i];
+    out << (i ? "," : "") << "{\"round\":" << round << ",\"writer\":" << writer
+        << ",\"phase\":\"" << (failure.readBack ? "read-back" : "create") << "\"";
+    if (failure.status != 0) out << ",\"status\":" << failure.status;
+    if (!failure.code.empty()) out << ",\"code\":" << json::quote(failure.code);
+    if (!failure.category.empty()) out << ",\"category\":" << json::quote(failure.category);
+    out << "}";
+  }
+  out << "],\"elapsedMs\":" << elapsedMs << "}";
   return out.str();
 }
 
 namespace {
-kj::Promise<std::string> createStatus(ObjectStore& store, std::string key, std::string bytes) {
+using CreateOutcome = std::variant<uint, ObjectCreateFailure>;
+
+kj::Promise<CreateOutcome> createOutcome(ObjectStore& store, std::string key, std::string bytes) {
   try {
     auto result = co_await store.create(std::move(key), std::move(bytes));
-    co_return std::to_string(result.status);
-  } catch (const kj::Exception&) {
-    co_return std::string("error");
+    co_return result.status;
+  } catch (const kj::Exception& error) {
+    co_return describeObjectCreateFailure(error);
   }
 }
 kj::Promise<void> removeQuietly(ObjectStore& store, std::string key) {
@@ -338,10 +351,10 @@ kj::Promise<ConditionalPutMeasurement> measureConditionalPut(ObjectStore& store,
   for (auto byte : random) { run += "0123456789abcdef"[byte >> 4]; run += "0123456789abcdef"[byte & 15]; }
   const auto started = std::chrono::steady_clock::now();
   std::vector<std::string> keys;
-  kj::Vector<kj::Promise<std::string>> calls;
+  kj::Vector<kj::Promise<CreateOutcome>> calls;
   for (uint32_t round = 0; round < rounds; ++round) {
     keys.push_back(prefix + run + '-' + std::to_string(round));
-    for (uint32_t writer = 0; writer < writers; ++writer) calls.add(createStatus(store, keys.back(), std::to_string(writer)));
+    for (uint32_t writer = 0; writer < writers; ++writer) calls.add(createOutcome(store, keys.back(), std::to_string(writer)));
   }
   auto outcomes = co_await kj::joinPromises(calls.releaseAsArray());
   ConditionalPutMeasurement measurement;
@@ -350,9 +363,14 @@ kj::Promise<ConditionalPutMeasurement> measureConditionalPut(ObjectStore& store,
   for (uint32_t round = 0; round < rounds; ++round) {
     uint32_t created = 0;
     for (uint32_t writer = 0; writer < writers; ++writer) {
-      const auto& status = outcomes[round * writers + writer];
-      ++measurement.statuses[status];
-      if (status == "200") ++created;
+      auto& outcome = outcomes[round * writers + writer];
+      if (const auto* status = std::get_if<uint>(&outcome)) {
+        ++measurement.statuses[std::to_string(*status)];
+        if (*status == 200) ++created;
+      } else {
+        ++measurement.statuses["error"];
+        measurement.errors.push_back({round, writer, std::get<ObjectCreateFailure>(std::move(outcome))});
+      }
     }
     measurement.createdPerRound.push_back(created);
     if (created == 1) ++measurement.roundsWithExactlyOne;

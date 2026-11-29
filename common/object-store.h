@@ -140,6 +140,15 @@ struct CreateResult {
   bool readBack = false;
 };
 
+// The terminal failure of create(), with only the HTTP status, filtered S3 code and a fixed request category.
+// A failed read-back has its own phase because its status is the GET's, not the PUT's.
+struct ObjectCreateFailure {
+  uint status = 0;
+  std::string code, category;
+  bool readBack = false;
+};
+ObjectCreateFailure describeObjectCreateFailure(const kj::Exception& error);
+
 // Credentials are never included in diagnostics. This client deliberately uses
 // only path addressing and signed, single-chunk payloads, without an AWS SDK.
 // Keys: content by hash under bundles/, definitions/, modules/ and packages/ (lower-case hexadecimal paths), and
