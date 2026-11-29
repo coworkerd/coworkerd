@@ -1,17 +1,20 @@
 #pragma once
 
+#include "eager-call-admission.h"
 #include "invocation-contract.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace coworkerd {
 
-inline constexpr bool processHasCallCapacity(uint32_t raw, uint32_t admitted, uint32_t slots, bool durable) {
-  // poolDescriptors() budgets one raw call per durable slot. The fixed
-  // descriptor allowance also covers the generation's own connections.
-  return admitted < slots && (!durable || raw < slots);
+inline constexpr std::optional<uint32_t> processCallCapacityLimit(
+    uint32_t raw, uint32_t admitted, uint32_t slots, bool durable) {
+  if (admitted >= slots) return slots;
+  if (durable && raw >= durableRawCallLimit(slots)) return durableRawCallLimit(slots);
+  return std::nullopt;
 }
 
 inline constexpr uint32_t settlingPlacementLimit(uint32_t slots) {

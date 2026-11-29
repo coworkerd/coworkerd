@@ -42,11 +42,21 @@ inline constexpr uint64_t shareDurableHomeTasks(uint64_t tasks, uint64_t ordinar
   return remainingBudget(tasks, ordinaryGenerations * ordinaryShare) / durableGenerations;
 }
 
+// Extra raw calls can hold completed replies through transport teardown. Pay
+// for each at the same rate as an active call and preserve the fixed reserve.
+inline constexpr uint32_t durableRawCallLimit(uint32_t slots) {
+  return slots == 0 ? 0 : slots + std::clamp(slots / 16, 1u, 32u);
+}
+
+inline constexpr uint64_t durableProcessDescriptors(uint32_t slots) {
+  return uint64_t(durableRawCallLimit(slots)) * 4 + 128;
+}
+
 inline constexpr uint64_t poolDescriptors(uint64_t nativeGenerations, uint64_t durableProcesses,
     uint32_t ordinarySlots, uint32_t durableSlots) {
   const auto child = uint64_t(ordinarySlots) * 8 + 256;
   const auto node = 256 + nativeGenerations * (uint64_t(ordinarySlots) * 4 + 128) +
-      durableProcesses * (uint64_t(durableSlots) * 4 + 128);
+      durableProcesses * durableProcessDescriptors(durableSlots);
   return std::max(child, node);
 }
 
@@ -68,7 +78,7 @@ inline constexpr EagerCallPlan planEagerCalls(uint64_t processMemory, uint64_t t
       uint64_t(std::max(ingress.webSockets, 1u)) * DESCRIPTORS_PER_WEBSOCKET);
   const auto child = remainingBudget(usableDescriptors, 256) / 8;
   const auto node = remainingBudget(usableDescriptors,
-      256 + nativeGenerations * 128 + uint64_t(durableProcesses) * (uint64_t(durableSlots) * 4 + 128)) /
+      256 + nativeGenerations * 128 + uint64_t(durableProcesses) * durableProcessDescriptors(durableSlots)) /
       (nativeGenerations * 4);
   const auto byDescriptors = std::min(child, node);
   const auto slots = static_cast<uint32_t>(std::min({uint64_t(requested), byTasks, byDescriptors}));

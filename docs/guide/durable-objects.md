@@ -231,9 +231,11 @@ reset of a copy also discards every in-memory tree in that copy.
 A burst of first calls to many of a Worker's objects can queue while each home opens SQLite
 connections for its isolate copy one at a time. A Worker's completed Durable Object fetch
 returns its process and node admission credits once the node relays the complete response.
-The home keeps its session until transport cleanup finishes. The durable process limits
-these outstanding transports to the calls covered by its descriptor budget. If the home
-ceiling blocks a new object or database placement, an otherwise reclaimable object home can be treated as
+The home keeps its session until transport cleanup finishes. The node reserves descriptors
+for a small number of extra raw calls per durable process, so an open completed transport
+can coexist with a replacement. By default the limits are 512 admitted calls and 544 raw
+calls. Reaching either limit stops new admission to that process. If the home ceiling
+blocks a new object or database placement, an otherwise reclaimable object home can be treated as
 settling for up to one second after its response. Retrying placement uses the existing
 retirement deadline. The process permits at most one sixteenth of its slots, rounded down
 with a minimum of one, to wait on this settling path. An answered session still open after

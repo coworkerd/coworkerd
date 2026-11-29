@@ -1133,6 +1133,7 @@ function assertDefaultDurableLimits({ placement, processes }) {
   assert.equal(placement.rootLimit, Math.floor(ordinarySlots * 3 / 4));
   assert.equal(placement.nestedLimit, ordinarySlots);
   assert.equal(durableInFlightLimit, 512);
+  assert.equal(processes.configuration.durableRawInFlightLimit, 544);
 }
 
 // This case also runs on the pre-#183 kernel. Only the node release path is held.
@@ -1235,7 +1236,8 @@ async function durableProcessSelectionRefusal(cluster) {
   await cluster.deploy(tenant, 'worker', `
     import { DurableObject } from 'cloudflare:workers';
     export class Reply extends DurableObject {
-      fetch() {
+      fetch(request) {
+        if (new URL(request.url).pathname.endsWith('/completed')) return new Response('complete');
         const { readable, writable } = new FixedLengthStream(2);
         const writer = writable.getWriter();
         void writer.write(new Uint8Array([97])).catch(() => {});
@@ -1248,14 +1250,19 @@ async function durableProcessSelectionRefusal(cluster) {
     migrations: [{ tag: 'v1', new_sqlite_classes: ['Reply'] }],
   } });
   const gate = join(cluster.durableLifecycleGate, 'hold-durable-process-selection');
+  const waitForSelection = count => eventually('the SQL write is waiting to select its process', async () => {
+    const log = await cluster.compose(['logs', '--no-color', owner]);
+    assert.equal(log.split('[durable-process-test] selection held').length - 1, count);
+  }, { timeout: 5000, interval: 25 });
+  const releaseSelection = () => unlink(gate).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
   const abort = new AbortController();
   await writeFile(gate, '');
   const write = query('INSERT INTO verification VALUES (1)');
   void write.catch(() => {});
   try {
-    await eventually('the SQL write passed node admission and is waiting to select its process', async () => {
-      assert.match(await cluster.compose(['logs', '--no-color', owner]), /\[durable-process-test\] selection held/);
-    }, { timeout: 5000, interval: 25 });
+    await waitForSelection(1);
     const held = await fetch(cluster.urls[owner] + '/' + tenant.name + '/worker', {
       signal: AbortSignal.any([abort.signal, AbortSignal.timeout(8000)]),
     });
@@ -1271,9 +1278,7 @@ async function durableProcessSelectionRefusal(cluster) {
     assert.equal(refusal.retryable, true);
   } finally {
     abort.abort();
-    await unlink(gate).catch(error => {
-      if (error.code !== 'ENOENT') throw error;
-    });
+    await releaseSelection();
     await Promise.allSettled([write]);
   }
   await eventually('the process returns capacity after cancellation', async () => {
@@ -1282,6 +1287,55 @@ async function durableProcessSelectionRefusal(cluster) {
   assert.deepEqual(json(await query('SELECT value FROM verification'), 200, 'refused write did not execute').results, []);
   json(await query('INSERT INTO verification VALUES (1)'), 200, 'retry the refused write');
   assert.deepEqual(json(await query('SELECT value FROM verification'), 200, 'the write ran once').results, [{ value: 1 }]);
+
+  const rawCounts = (raw, admitted) => eventually('durable call and transport counts settle', async () => {
+    const { processes } = await cluster.state(owner);
+    assert.equal(processes.configuration.durableInFlightLimit, 1);
+    assert.equal(processes.configuration.durableRawInFlightLimit, 2);
+    const durable = processes.entries.find(entry => entry.processClass === 'durable');
+    const ordinary = processes.entries.find(entry => entry.processClass === 'ordinary');
+    assert.equal(durable.state, 'ready');
+    assert.equal(durable.inFlight, raw);
+    assert.equal(durable.admissionInFlight, admitted);
+    assert.equal(ordinary.inFlight, 0);
+  }, { timeout: 3000, interval: 25 });
+  await rawCounts(0, 0);
+  const holdRelease = join(cluster.durableLifecycleGate, 'hold-durable-http-release');
+  const completed = () => request(cluster.urls[owner], '/' + tenant.name + '/worker/completed');
+  await writeFile(holdRelease, '');
+  try {
+    const first = await completed();
+    assertStatus(first, 200, 'the first response completed');
+    assert.equal(first.text, 'complete');
+    await rawCounts(1, 0);
+
+    await writeFile(gate, '');
+    const writeAtRawCap = query('INSERT INTO verification VALUES (2)');
+    void writeAtRawCap.catch(() => {});
+    try {
+      await waitForSelection(2);
+      const replacement = await completed();
+      assertStatus(replacement, 200, 'the replacement used the returned logical credit');
+      assert.equal(replacement.text, 'complete');
+      await rawCounts(2, 0);
+
+      await unlink(gate);
+      const refusal = json(await writeAtRawCap, 503, 'raw transport fuse at process selection');
+      assert.equal(refusal.code, 'OVERLOADED');
+      assert.equal(refusal.dispatched, false);
+      assert.equal(refusal.retryable, true);
+      assert.equal(refusal.inFlight, 2);
+      assert.equal(refusal.limit, 2);
+    } finally {
+      await releaseSelection();
+      await Promise.allSettled([writeAtRawCap]);
+    }
+  } finally {
+    await unlink(holdRelease);
+  }
+  await rawCounts(0, 0);
+  assert.deepEqual(json(await query('SELECT value FROM verification'), 200, 'raw refusal did not execute').results,
+    [{ value: 1 }]);
 }
 
 // This load regression exercises callers that issue their next first open only

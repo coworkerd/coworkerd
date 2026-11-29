@@ -60,9 +60,9 @@ void eagerCallAdmission() {
   const auto taskLimited = plan(3276 * MiB, 10000);
   KJ_REQUIRE(taskLimited.slots == 2500 && taskLimited.taskLimited && !taskLimited.descriptorLimited);
   const auto descriptorLimited = plan(3276 * MiB, UINT64_MAX, 49152);
-  KJ_REQUIRE(descriptorLimited.slots == 2616 && descriptorLimited.descriptorLimited && !descriptorLimited.taskLimited,
+  KJ_REQUIRE(descriptorLimited.slots == 2608 && descriptorLimited.descriptorLimited && !descriptorLimited.taskLimited,
       descriptorLimited.slots);
-  const auto tied = plan(3276 * MiB, 4 * 2616, 49152);
+  const auto tied = plan(3276 * MiB, 4 * 2608, 49152);
   KJ_REQUIRE(tied.taskLimited && tied.descriptorLimited);
   const auto legacyWebSockets = planIngressDescriptors(0, 49152, poolDescriptors(4, 1, 512, 512), 0);
   const auto effectiveWebSockets = planIngressDescriptors(0, 49152, poolDescriptors(4, 1, descriptorLimited.slots, 512), 0);
@@ -92,16 +92,33 @@ void eagerCallAdmission() {
 
 void durableAdmissionBudget() {
   constexpr uint32_t slots = 2;
-  // A completed reply returns logical admission. Its raw call still takes a
-  // planned descriptor share until teardown.
+  KJ_REQUIRE(durableRawCallLimit(0) == 0);
+  KJ_REQUIRE(durableRawCallLimit(slots) == 3);
+  KJ_REQUIRE(durableRawCallLimit(512) == 544);
+  KJ_REQUIRE(durableRawCallLimit(16384) == 16416);
+  KJ_REQUIRE(poolDescriptors(0, 1, 0, slots) == 256 + 128 + 4 * 3);
+  KJ_REQUIRE(durableProcessDescriptors(512) == 2304);
+  const auto descriptors = poolDescriptors(0, 1, 0, 512);
+  const auto hardLimit = descriptors + OTHER_INGRESS_DESCRIPTORS + DESCRIPTORS_PER_WEBSOCKET;
+  KJ_REQUIRE(planIngressDescriptors(0, hardLimit - 1, descriptors, 0).webSockets == 0);
+  const auto minimal = planIngressDescriptors(0, hardLimit, descriptors, 0);
+  KJ_REQUIRE(minimal.webSockets == 1 && minimal.softLimit == hardLimit);
+
   uint32_t raw = slots;
   uint32_t admitted = slots;
-  KJ_REQUIRE(!processHasCallCapacity(raw, admitted, slots, true));
+  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots, true) == slots);
+  --admitted;
+  KJ_REQUIRE(!processCallCapacityLimit(raw, admitted, slots, true));
+  // The replacement uses the returned credit while the completed transport
+  // stays open. Returning every logical credit still leaves the raw fuse full.
+  ++raw;
+  ++admitted;
+  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots, true) == slots);
   admitted = 0;
-  KJ_REQUIRE(!processHasCallCapacity(raw, admitted, slots, true));
+  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots, true) == 3);
   --raw;
-  KJ_REQUIRE(processHasCallCapacity(raw, admitted, slots, true));
-  KJ_REQUIRE(poolDescriptors(0, 1, 0, slots) == 256 + 128 + 4 * slots);
+  KJ_REQUIRE(!processCallCapacityLimit(raw, admitted, slots, true));
+  KJ_REQUIRE(processCallCapacityLimit(slots, slots, slots, false) == slots);
 
   constexpr auto settling = "home-response-settling";
   constexpr auto retirement = "home-ceiling";

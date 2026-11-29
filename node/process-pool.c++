@@ -3203,11 +3203,11 @@ public:
     return p.pid > 0 && p.state == "ready" && p.runtime &&
         (!p.durableBudgets || p.durableBudgets->connected);
   }
-  bool hasCallCapacity(const ProcessGeneration& p) const {
-    return processHasCallCapacity(p.inFlight, p.admissionInFlight(), config.processInFlightLimit(p.durable), p.durable);
+  std::optional<uint32_t> callCapacityLimit(const ProcessGeneration& p) const {
+    return processCallCapacityLimit(p.inFlight, p.admissionInFlight(), config.processInFlightLimit(p.durable), p.durable);
   }
   bool admitted(const ProcessGeneration& p) const {
-    return readyForDispatch(p) && hasCallCapacity(p);
+    return readyForDispatch(p) && !callCapacityLimit(p);
   }
   bool admittedTenant(const ProcessGeneration& p, const std::string& worker) const {
     if (!admitted(p)) return false;
@@ -3934,15 +3934,14 @@ std::optional<uint32_t> ProcessPool::fullProcessLimit(const std::string& worker,
   impl->refresh();
   const auto quarantine = quarantined(worker);
   const auto durableId = objectKey.empty() ? std::string() : impl->durableSlotFor(objectKey);
-  const auto limit = impl->config.processInFlightLimit(!objectKey.empty());
-  bool ready = false;
+  std::optional<uint32_t> limit;
   for (const auto& slot : impl->slots) {
     if (objectKey.empty() ? slot.durable || slot.quarantine != quarantine : !slot.durable || slot.id != durableId) continue;
     if (!slot.current || !impl->readyForDispatch(*slot.current)) continue;
-    if (impl->hasCallCapacity(*slot.current)) return std::nullopt;
-    ready = true;
+    limit = impl->callCapacityLimit(*slot.current);
+    if (!limit) return std::nullopt;
   }
-  return ready ? std::optional(limit) : std::nullopt;
+  return limit;
 }
 bool ProcessPool::workerSaturated(const std::string& worker, std::string_view planRevision, double nowMs) const {
   if (planRevision.empty()) return false;
@@ -4181,7 +4180,9 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"durableProcesses\":" << impl->config.durableProcesses
       << ",\"durableMaxHomes\":" << impl->config.durableMaxHomes
       << ",\"inFlightLimit\":" << impl->config.inFlightLimit
-      << ",\"durableInFlightLimit\":" << impl->config.durableInFlightLimit() << ",\"probeIntervalMs\":" << impl->config.probeIntervalMs
+      << ",\"durableInFlightLimit\":" << impl->config.durableInFlightLimit()
+      << ",\"durableRawInFlightLimit\":" << durableRawCallLimit(impl->config.durableInFlightLimit())
+      << ",\"probeIntervalMs\":" << impl->config.probeIntervalMs
       << ",\"stuckTimeoutMs\":" << impl->config.stuckTimeoutMs
       << ",\"watchdog\":" << (impl->config.watchdog ? "true" : "false") << ",\"restartBackoffMs\":" << impl->config.restartBackoffMs
       << ",\"restartMaxMs\":" << impl->config.restartMaxMs
