@@ -142,6 +142,7 @@ constexpr int LAUNCHER_STATUS_FD = 7, LAUNCHER_PROGRAM_FD = 8;
 constexpr int DURABLE_LOG_FD = 9;
 // The node alone holds the write end; EOF on this read end ends workerd after node death.
 constexpr int PARENT_FD = 10;
+constexpr int ORDINARY_RSS_FD = 11;
 // The launcher's interface version (launcher/PROTOCOL.md) and its exit status for a failed launch.
 constexpr int LAUNCHER_PROTOCOL = 2, LAUNCH_FAILED_STATUS = 125;
 // A process the system call filter ended leaves this signal (the enforce mode).
@@ -299,26 +300,17 @@ struct DurableBudgetRegistry {
   std::map<uint64_t, capnp::Capability::Client> tokens;
 };
 
-// Owned by the node event loop. Charges follow the native socket and RPC
-// membrane, including the time after a response when capabilities still exist.
+// Owned by the node event loop. Credits follow the actual native sockets.
 struct OrdinaryNativeBudget {
-  OrdinaryNativeBudget(uint64_t descriptors, uint64_t memory)
-      : descriptorsRemaining(descriptors), memoryRemaining(memory) {}
+  explicit OrdinaryNativeBudget(uint64_t descriptors): descriptorsRemaining(descriptors) {}
   uint64_t descriptorsRemaining;
-  uint64_t memoryRemaining;
 
   struct Credit {
-    Credit(std::shared_ptr<OrdinaryNativeBudget> budget, uint64_t descriptors, uint64_t memory)
-        : budget(std::move(budget)), descriptors(descriptors), memory(memory) {
-      this->budget->descriptorsRemaining -= descriptors;
-      this->budget->memoryRemaining -= memory;
+    explicit Credit(std::shared_ptr<OrdinaryNativeBudget> budget): budget(std::move(budget)) {
+      --this->budget->descriptorsRemaining;
     }
-    ~Credit() {
-      budget->descriptorsRemaining += descriptors;
-      budget->memoryRemaining += memory;
-    }
+    ~Credit() { ++budget->descriptorsRemaining; }
     const std::shared_ptr<OrdinaryNativeBudget> budget;
-    const uint64_t descriptors, memory;
   };
 };
 
@@ -335,7 +327,6 @@ public:
   kj::Timer* timer = nullptr;
   static constexpr size_t IDLE_CONNECTIONS = 32;
   std::shared_ptr<OrdinaryNativeBudget> ordinaryBudget;
-  kj::Own<OrdinaryNativeBudget::Credit> ordinaryMemory;
   std::vector<kj::Own<kj::AsyncIoStream>> idle;
   bool filling = false;
   kj::Promise<void> fill() {
@@ -350,7 +341,7 @@ public:
   kj::Promise<kj::Own<kj::AsyncIoStream>> connectNative() {
     if (!ordinaryBudget) co_return co_await address->connect();
     KJ_REQUIRE(ordinaryBudget->descriptorsRemaining != 0);
-    auto credit = kj::heap<OrdinaryNativeBudget::Credit>(ordinaryBudget, 1, 0);
+    auto credit = kj::heap<OrdinaryNativeBudget::Credit>(ordinaryBudget);
     auto socket = co_await address->connect();
     co_return kj::mv(socket).attach(kj::mv(credit));
   }
@@ -481,7 +472,6 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     codec.decodeRaw(descriptor.asArray(), root);
     kj::String prefix;
     kj::String invocation;
-    uint64_t envelopeBytes = descriptor.size();
     if (threadedDurable) {
       const auto id = json::field(root.asReader(), "invocationId");
       if (id.isString()) invocation = kj::str(id.getString());
@@ -490,6 +480,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       prefix = kj::str("D", codec.encodeRaw(route), "\n");
       KJ_REQUIRE(prefix.size() <= 4096, "durable routing preface is too large");
     } else {
+      uint64_t envelopeBytes = descriptor.size();
       if (nativeProps) {
         for (auto segment : nativeProps->getSegmentsForOutput()) envelopeBytes += segment.asBytes().size();
       }
@@ -525,11 +516,6 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       })) co_return kj::str("unspecified");
       co_return kj::heapString(resource, size);
     };
-    if (ordinaryBudget) {
-      const auto ordinaryMemory = (uint64_t{256} << 10) + envelopeBytes * 2;
-      if (ordinaryMemory > ordinaryBudget->memoryRemaining) refuseCapacity("node memory");
-      connection->ordinaryMemory = kj::heap<OrdinaryNativeBudget::Credit>(ordinaryBudget, 0, ordinaryMemory);
-    }
     {
       SettlingPlacementWait settling(settlingPlacements, settlingLimit);
       for (;;) {
@@ -602,7 +588,11 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     }
     onDispatched();
     if (!threadedDurable) ready->fulfill();
-    connection->rpc = kj::heap<coworkerd::CoarseTwoPartyClient>(*connection->stream);
+    capnp::ReaderOptions options;
+    // Native ordinary traffic permits 32 MiB application messages. Preserve
+    // the whole-message allowance for the encoding and invocation envelope.
+    if (!threadedDurable) options.traversalLimitInWords = (64ull << 20) / sizeof(capnp::word);
+    connection->rpc = kj::heap<coworkerd::CoarseTwoPartyClient>(*connection->stream, options);
     connection->bootstrap = connection->rpc->bootstrap().castAs<v1::rpc::WorkerdBootstrap>();
     capnp::Capability::Client budgetToken = nullptr;
     uint64_t budgetTicket = 0;
@@ -1894,8 +1884,7 @@ public:
       kj::AsyncIoProvider& provider, kj::UnixEventPort& eventPort, const kj::HttpHeaderTable& headers,
       Suspects& suspects)
       : config(std::move(config)),
-        ordinaryBudget(std::make_shared<OrdinaryNativeBudget>(
-            this->config.ordinaryNodeDescriptors, this->config.ordinaryNodeMemoryBytes)),
+        ordinaryBudget(std::make_shared<OrdinaryNativeBudget>(this->config.ordinaryNodeDescriptors)),
         directory(std::move(directory)), runDirectory(this->directory + "/run"), bindingAddress(std::move(bindingAddress)),
         sourceAddress(std::move(sourceAddress)), provider(provider), eventPort(eventPort), headers(headers), suspects(suspects) {
     if (auto* text = std::getenv("COWORKERD_MEMORY_LIMIT_MIB")) {
@@ -2661,6 +2650,13 @@ public:
       inherit(actions, statusWrite, LAUNCHER_STATUS_FD);
       inherit(actions, program, LAUNCHER_PROGRAM_FD);
     }
+    if (!p->durable) {
+      // The new process opens its own statm before the launcher changes the
+      // mount namespace. Keep only that read-only descriptor in the child.
+      KJ_REQUIRE(posix_spawn_file_actions_addopen(
+          &actions, ORDINARY_RSS_FD, "/proc/self/statm", O_RDONLY, 0) == 0,
+          "cannot arrange the ordinary RSS descriptor");
+    }
 #endif
     posix_spawnattr_t attr; KJ_REQUIRE(posix_spawnattr_init(&attr) == 0);
     auto cleanupAttr = kj::defer([&] { posix_spawnattr_destroy(&attr); });
@@ -2731,6 +2727,9 @@ public:
     childEnvironment.push_back("COWORKERD_THREADED_MEMORY_BYTES=" + std::to_string(config.threadedMemoryBytes));
     childEnvironment.push_back("COWORKERD_THREADED_RESIDENT_LIMIT=" + std::to_string(config.threadedResidentLimit));
     if (!p->durable) {
+#ifdef __linux__
+      childEnvironment.push_back("COWORKERD_ORDINARY_RSS_FD=" + std::to_string(ORDINARY_RSS_FD));
+#endif
       childEnvironment.push_back(
           "COWORKERD_ORDINARY_COPY_LINGER_MS=" + std::to_string(config.ordinaryCopyLingerMs));
       childEnvironment.push_back("COWORKERD_ORDINARY_CPU_PERMILLE=" +
@@ -3459,11 +3458,14 @@ public:
       else if (config.rotationMaxAgeMs && now - p->readyAt >= double(config.rotationMaxAgeMs)) enqueueAutomatic(i, "age");
       else if (config.rotationMaxRequests && p->dispatched >= config.rotationMaxRequests) enqueueAutomatic(i, "requests");
     }
-    if (config.rotationResidentBytes && now >= nextMemoryCheck) {
+    if (now >= nextMemoryCheck) {
       nextMemoryCheck = now + 1000;
       for (size_t i = 0; i < slots.size(); ++i) {
         const auto& p = slots[i].current;
-        if (p && p->pid > 0 && p->readyAt > 0 && MemoryWatermark::rotationDue(p->pid, config.rotationResidentBytes))
+        const auto threshold = slots[i].durable ? config.rotationResidentBytes :
+            (config.rotationResidentBytes == 0 ? config.threadedMemoryBytes :
+                std::min(config.rotationResidentBytes, config.threadedMemoryBytes));
+        if (p && p->pid > 0 && p->readyAt > 0 && MemoryWatermark::rotationDue(p->pid, threshold))
           enqueueAutomatic(i, "memory");
       }
     }

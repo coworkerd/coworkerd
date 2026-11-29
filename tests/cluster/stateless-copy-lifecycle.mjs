@@ -255,13 +255,22 @@ export async function statelessStreamingBuffers(cluster) {
       assert.equal(active.length, 1);
       assert.equal(active[0].active, 2);
       assert.equal(lifecycle.resourceBudget.descriptors, 8);
+      assert.ok(lifecycle.resourceBudget.processRssBytes > 0);
+      const budget = lifecycle.resourceBudget;
+      assert.equal(budget.claimHeadroomBytes, budget.memoryMaximum - budget.admissionMaximum);
     }, { timeout: 4000, interval: 40 });
     assert.deepEqual(await request(url, path), { status: 200, text: 'ready' });
     for (const response of transfers) assert.deepEqual(Buffer.from(await response.arrayBuffer()), expected);
+    const interrupted = await fetch(url + path, { method: 'POST', body: expected, signal: abort.signal });
+    assert.equal(interrupted.status, 200);
+    const reader = interrupted.body.getReader();
+    assert.ok((await reader.read()).value.length > 0);
+    abort.abort();
     await eventually('the drained transport and owner returned all ordinary descriptor credits', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       assert.equal(lifecycle.copyThreads, 0);
       assert.equal(lifecycle.resourceBudget.descriptors, 0);
+      assert.ok(lifecycle.residentWorkers.every(copy => copy.active === 0));
     });
   } finally {
     abort.abort();

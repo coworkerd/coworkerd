@@ -45,13 +45,13 @@ module), `<stack>/run` (read-write: its listening socket and the two callback so
 than being fixed. Every path keeps its absolute name inside, so workerd's command
 line, its configuration (`embed`, the `unix:` callback addresses) and its descriptors are unchanged.
 
-Ordinary native processes receive `--nofile 8*inFlightLimit+256` and `--threaded`.
-The node's descriptor plan reserves four descriptors per call and a fixed allowance of 128
-per generation. It covers the replacement generation for ordinary and quarantine processes.
+Ordinary native processes receive `--threaded` and inherit the node's descriptor limit. The node
+reserves process-control descriptors, including a replacement generation, and budgets ordinary
+Unix connections against its available descriptors.
 Each durable process budgets four descriptors per raw call and keeps its 128-descriptor
 fixed allowance. Its raw limit is the configured durable call limit plus one sixteenth
 of that limit, rounded down and bounded to 1–32 extra calls. The node budgets this reserve
-before sizing ordinary slots and ingress WebSockets. It raises its soft limit within the
+before sizing the ordinary socket budget and ingress WebSockets. It raises its soft limit within the
 inherited hard limit and refuses startup if the plan cannot fit with one ingress WebSocket.
 
 ## Descriptors
@@ -62,6 +62,9 @@ inherited hard limit and refuses startup if the plan cannot fit with one ingress
   `--program-fd`): the launcher marks both close-on-exec before anything else, so the `execv` closes them and
   workerd's descriptor table is the one it has without the launcher. The observe mode's notification listener
   is closed the same way, right after it has been sent to the Server, so it never reaches workerd either.
+- **11 carries the ordinary RSS reading.** The spawn action opens the child's own `/proc/self/statm`
+  read-only before the launcher changes its mount namespace. The copy manager samples its resident pages
+  through that descriptor. The launched child needs no procfs mount.
 
 ## Status records and failures
 
