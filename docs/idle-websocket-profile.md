@@ -54,6 +54,24 @@ In both the local and forwarded tests with 64 ordinary slots and 32 sockets, 32 
 
 The first #186 delivery keeps the ordinary socket's native credit and loop for compatibility. The agreed follow-up is a socket owner that can multiplex many idle sockets on a small number of loops. [#186](https://github.com/coworkerd/coworkerd/issues/186) · [Maintainer decision](https://github.com/coworkerd/workerd/pull/41#issuecomment-7246343816).
 
+## Default stateless capacity on a 2 GiB node
+
+Two fresh Linux ARM64 nodes ran the pinned product with a cgroup v2 limit of 2,147,483,648 bytes and zero node swap. The Docker guest had 7.75 GiB of RAM. The configuration used product defaults for the ordinary process pool, quarantine and durable processes, placement, and WebSocket allowance. One ordinary workerd generation served the socket upgrades and the plain HTTP probes in each run.
+
+| Idle sockets | Plain HTTP to the same ordinary process |
+| --- | --- |
+| 511 | HTTP 200 in both runs |
+| 512 | Client deadline expired at 3 seconds in both runs |
+| 511 after closing one socket | HTTP 200 in both runs |
+
+Each node derived a 512-slot native invocation ceiling from the default planner and reported 2,048 ingress WebSocket places. The 513th attempted upgrade also hit the 3-second client deadline. With all 512 sockets open, node placement and node-side process in-flight counters were zero. The node cgroup used about 348 MiB with no memory-limit, OOM or task-limit events. The ordinary child and daemon stayed in the same generations throughout. The first limit was the ordinary process's native slots, sized at the planner's 512-slot floor for the measured 327.68 MiB process memory share. The timeout describes the client observation. [Raw readings](idle-websocket-profile/default-capacity-2gib.jsonl) · [Default ceiling planner](../node/eager-call-admission.h).
+
+Run the default-capacity fixture on a Linux Docker guest with enough physical RAM for the node cgroup. The second argument is the provisioned node size in GiB. It accepts 2 or 16. The fixture checks the actual cgroup limit and available guest RAM, opens idle sockets to the lower reported ceiling, probes the ordinary HTTP route at the boundary, and attempts one extra upgrade.
+
+```sh
+node tests/cluster/websocket-default-capacity.mjs "$kernel" 2 default-capacity-2gib.jsonl
+```
+
 ## Proposal
 
 1. Try a lazy 8 KiB initial read-ahead for each idle invocation stream, with bounded growth during I/O. The maximum requested-byte saving is 56 KiB per ordinary execution-side socket and 112 KiB on the two-stream local DO path. Target the long-lived promise graph next. Returning half of the measured 1 KiB class by retiring upgrade paths and reducing retained promise chains would leave about 145 KiB of requested daemon heap locally, 91 KiB at forwarded ingress, 79 KiB at forwarded execution and 208 KiB on the local DO route if the other classes held steady. Treat these as allocation budgets for a prototype. Measure actual RSS and throughput. Verify streaming HTTP, upgrades with pipelined bytes, fragmented input, ping/pong, close and abort, peer reuse, and memory after a close/drain wave.
