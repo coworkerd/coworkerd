@@ -807,28 +807,40 @@ to copies whose disks keep up. [Maintainer ruling](https://github.com/coworkerd/
 
   A holder registers and renews membership while restoring its journal. Advertise the journal's stable
   disk identity in membership records so discovery can match it across membership epochs. For a source
-  that may have used append-before-ACK, wait for a live holder that could have the last copy, including
-  a successor restoring the same disk. For an unanswered holder, refresh discovery and check its exact
-  heartbeat by the rule used for a silent owner. Treat it as lost for this recovery when the store
-  confirms the heartbeat is absent or the store's `Date` is more than
-  `membership.ttlSeconds * 1000 + membership.livenessGraceMs` past its `LastModified` (15 s plus 10 s
-  by default), with no live successor for that journal. Honor the section 3 recovery anchor for
-  still-listed heartbeats after a store outage. A failed read, missing clock evidence or peer RPC timeout
-  leaves coverage unknown. A new registration on a replacement disk cannot answer for the old journal.
+  that may have used append-before-ACK, keep the object recovering while an unresolved holder could
+  have the last copy. An absent or expired heartbeat leaves the journal's fate unknown. A peer RPC
+  timeout alone leaves coverage unknown and never declares a holder lost. Report the holder's node ID
+  and wait reason in `durableLog.recovery.scheduler`, in a log when the wait begins or changes, and in
+  the caller's `DO_RECOVERING` refusal. Continue discovery and probe a returning holder with the same
+  journal, even after the existing missing-evidence deadline and final round.
 
-  A lost holder stops holding the cut once the existing missing-evidence deadline has passed (25 s
-  from the first rebuild attempt by default). Still give known addresses the final bounded holder
-  round and recheck membership before publishing the existing snapshot cut. Report missing evidence
-  through `durableLog.recovery.bounded` and the `tail-recovery-bounded` log, with `ownerSilent` and
-  `owner-silent` when only the owner is missing. A tail on a disk that returns after the cut may have
-  been omitted.
+  By default, declaring a holder lost requires an operator declaration for the old journal or verified
+  evidence that the same node returned with a replacement journal. Extend the guide's `remove-node`
+  procedure to record a durable loss declaration, scoped to the node and journal, after the operator
+  confirms permanent loss, decommissions the node and revokes its store identity. Recovery nodes can
+  read the declaration and only the deploy identity can write it. Verify a replacement by matching the
+  current membership epoch and the distinct, initialized journal identity on the authenticated peer
+  session. A missing or unreadable identity leaves recovery waiting. Preserve registrations and log
+  objects for recovery. [Removing a node](guide/install.md#2-option-one-compose-one-node-one-command)
 
-  The guide should tell an operator who knows a disk is gone to stop and decommission the node and
-  revoke its store identity, using `secrets remove-node` in the bundled deployment. Once the identity
-  is revoked and the deployment can no longer recreate it, the deploy identity can end the remaining
-  membership grace by removing just the retired epoch's heartbeat at `members/<nodeId>/<epoch>`.
-  Preserve registrations and log objects for recovery. A verified 404 satisfies the membership check.
-  The recovery deadline and final round still apply. [Removing a node](guide/install.md#2-option-one-compose-one-node-one-command)
+  `durableObjects.holderLossGraceMs` defaults to `0` (off). A positive value opts in to treating a
+  journal as lost after that much time out of membership. Start the grace when recovery first verifies
+  that the holder's heartbeat is absent or has expired by the store's clock under the membership TTL,
+  grace and outage-anchor rules in section 3, with no live successor for that journal. Keep that start
+  across request retries and cancel it when the same journal returns. Recheck membership before using
+  the expiry. The guide must say that a confirmed write can be lost when a holder returns after this
+  bound and recovery has already cut without its tail.
+
+  Once every holder that could have the last copy has supplied complete evidence or been declared lost,
+  apply the existing missing-evidence deadline and final bounded holder round before the snapshot cut.
+  Revalidate the evidence before publishing the cut. Report missing evidence through
+  `durableLog.recovery.bounded` and the `tail-recovery-bounded` log. Use `ownerSilent` and `owner-silent`
+  when only the owner is missing.
+
+  A draining holder stops taking new records, settles admitted appends and serves tail pages while
+  connected. It attempts to sync pending data within the drain deadline and keeps unretired records
+  and floors on the original disk for restart. Its normal heartbeat removal leaves the journal pending
+  if recovery still needs it. For a planned permanent removal, first publish or recover the held tails.
 
   Persist the highest verified floor per namespace and shard. Raise it in memory as soon as the store
   verifies the epoch, serialize it with append completion and credit, and synchronize it before sending
@@ -889,23 +901,25 @@ to copies whose disks keep up. [Maintainer ruling](https://github.com/coworkerd/
   and any recovery snapshot must all stop at the same complete commit for that facet.
 
 - **Rolling upgrades from 0.6.1.** Keep peer protocol revision 2 and the existing record, segment and tail
-  page formats for #201. In 0.6.2, advertise append-before-ACK in membership registrations and
-  heartbeats and in both directions of peer CONNECT. A stream between capable nodes negotiates the
-  new behavior immediately. A stream involving a 0.6.1 owner or holder retains RAM ACKs.
+  page formats for #201. In the release that introduces persistent peer tails, advertise append-before-ACK
+  in membership registrations and heartbeats and in both directions of peer CONNECT. A stream between
+  capable nodes negotiates the new behavior immediately. A stream involving a 0.6.1 owner or holder
+  retains RAM ACKs.
   Owners switch automatically to requiring append-before-ACK for new confirmations when a fresh,
   complete membership view shows that every eligible Durable Object owner and holder advertises it.
   An incomplete membership read leaves the current policy in place. The authenticated stream must
   agree with the advertised membership epoch before its credit counts. Expose mixed and protected
-  operation in node state. A verified legacy member returning during 0.6.2 changes the view back to
-  mixed. Preserve the ACK requirement of in-flight writes and of streams already using append-before-ACK.
+  operation in node state. A verified legacy member returning during the compatibility release changes
+  the view back to mixed. Preserve the ACK requirement of in-flight writes and of streams already using
+  append-before-ACK.
   Legacy tails keep their old guarantees until published or recovered. Publish or recover protected
-  tails before a rollback
-  to 0.6.1 so that a legacy recovery cannot cut a tail while its holder is restoring.
+  tails before a rollback to 0.6.1 so that a legacy recovery cannot cut a tail while its holder is restoring.
   A refusal or missing capability on a selected peer cannot turn that write into an owner-only
   confirmation. Floor protection across restart applies to upgraded holders with their original storage.
 
-  The proposed retirement release is 0.6.3. Require the capability on peer CONNECT and delete the
-  RAM-ACK path in that release. Finish upgrading 0.6.1 nodes to 0.6.2 before rolling out 0.6.3.
+  In the release after the one this ships in, require the capability on peer CONNECT and delete the
+  RAM-ACK path. Finish upgrading 0.6.1 nodes to the compatibility release before rolling out that
+  requirement.
 
   Enable #71 separately after every eligible owner, holder and recovery reader, including the workerd
   children, supports the new record format. Maintain that minimum reader version for published history.
@@ -916,12 +930,16 @@ to copies whose disks keep up. [Maintainer ruling](https://github.com/coworkerd/
 **Implementation acceptance.** On three nodes, hold back upload, lose the owner and its disk, and kill
 both peer processes at arbitrary points with writes in flight. Restart peers on their intact filesystems
 and require every confirmed write after takeover. Also hold peers just before append and verify their
-pending records earn no credit. Delay a live restarted holder's journal scan past the first final
-round and check that takeover waits for its evidence. With a permanently lost holder, test expiry with
-the default grace and the operator's verified heartbeat removal. Verify the bounded cut and missing
-holder report. Repeat takeover after a store outage longer than a segment interval, restoring the store
-for ownership and manifest operations. For simultaneous power loss, verify every confirmed write covered
-by a completed sync and measure loss from per-copy sync coverage and admission times under healthy I/O.
+pending records earn no credit. Lose the owner with a delayed peer holding the last recoverable copy and
+another node available to take over. Restart that peer on the same journal after membership TTL plus
+grace and the recovery deadline have both elapsed. Until it returns, require the named holder in state,
+logs and `DO_RECOVERING`, with no snapshot cut. Once it returns, require every confirmed write to be
+served. Verify that a peer RPC timeout or a drain that removes the heartbeat leaves the needed journal
+pending. Test a bounded cut after an operator declaration, a verified replacement journal, and an
+opted-in loss grace. Verify the missing-holder report. Repeat takeover after a store outage longer
+than a segment interval, restoring the store for ownership and manifest operations. For simultaneous
+power loss, verify every confirmed write covered by a completed sync and measure loss from per-copy
+sync coverage and admission times under healthy I/O.
 Use a hosted fixture that drops unflushed pages and identify it in the implementation PR. Keep the
 process-only fixture for restart coverage. Stall sync beyond the budget to verify lag reporting,
 refusal and admission after catch-up. Exercise rotation, disk-full refusal, reclamation after
