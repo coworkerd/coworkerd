@@ -174,7 +174,9 @@ export class Cluster {
     if (this.budgetLifetime) {
       overrides['budget-origin'] = {
         image: 'node:22-trixie', networks: ['backend'],
-        command: ['node', '-e', 'require("node:http").createServer((_, res) => res.end("origin")).listen(8080, "0.0.0.0")'],
+        command: ['node', '-e', `require("node:http").createServer((_, res) => {
+          setTimeout(() => res.end("origin"), ${JSON.stringify(this.budgetLifetime.delayMs ?? 0)});
+        }).listen(8080, "0.0.0.0")`],
       };
     }
     const platformSource = this.platformFixture && await readFile(join(this.productRoot, 'tests/cluster/platform.js'), 'utf8');

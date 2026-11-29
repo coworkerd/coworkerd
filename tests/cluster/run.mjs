@@ -9,6 +9,7 @@ import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementSatur
 import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
+import { statelessOrigin, statelessRotation, statelessWaits } from './stateless-copy-lifecycle.mjs';
 import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connectedRequestLease,
   disconnectedRequestLease, gracefulCloseRequestLease, peerPartitionRequestLease, responseDrainRequestLease,
   silentRequestLease, upgradeRequestLease }
@@ -116,6 +117,14 @@ function defaultSuites() {
     } },
     { selected: [['stateless-cpu-neighbor', statelessCpuNeighbor]], options: {
       singleNode: true,
+    } },
+    { selected: [['stateless-waits', statelessWaits]], options: {
+      singleNode: true, budgetLifetime: statelessOrigin,
+    } },
+    { selected: [['stateless-thread-rotation', statelessRotation]], options: {
+      singleNode: true,
+      configureNode: () => ({ quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_TEST_ORDINARY_START_LIMIT: '4' }),
     } },
     ...Object.entries(leaseCases).map(([name, test]) => ({
       selected: [[name, test]], options: {

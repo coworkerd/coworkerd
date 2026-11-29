@@ -497,9 +497,6 @@ struct InvocationRejection {
 constexpr std::string_view TENANT_ADMISSION_LIMIT = "tenant-concurrency";
 constexpr std::string_view PROCESS_TENANT_LIMIT = "process-tenant-concurrency";
 constexpr const char* PROCESS_TENANT_REASON = "tenant execution concurrency limit reached in process";
-bool processTenantRefusal(const InvocationRejection& refusal) {
-  return refusal.code == "OVERLOADED" && refusal.category == PROCESS_TENANT_LIMIT;
-}
 bool tenantLimitRefusal(const InvocationRejection& refusal) {
   return refusal.code == "OVERLOADED" && refusal.category == TENANT_ADMISSION_LIMIT;
 }
@@ -526,8 +523,6 @@ struct AdmissionSlot {
   // connection (AdmissionHttpService), which gives the slot back at the 101.
   ServerCore* server = nullptr;
   bool root = false;
-  // Every pre-dispatch recheck shares this slot and the call's one paused-wait budget.
-  double processTenantWaitMs = 0;
   std::string ingressNodeId;
   // A request to a Durable Object (DurableDispatch): its response may become a WebSocket connection too, and its outcome
   // -- the response's status, or the code of a failure before it -- goes to `outcome` once.
@@ -1770,7 +1765,7 @@ public:
 
   std::optional<InvocationRejection> admission(const std::string& worker, const std::string& hash, bool root, double deadline,
       bool record = true, bool forwardedRoot = false, const DurableTarget* durable = nullptr,
-      bool reserved = false, bool checkProcess = true, bool checkMemoryBand = true, bool checkTenant = true,
+      bool reserved = false, bool checkProcess = true, bool checkMemoryBand = true, bool /* former tenant check */ = true,
       bool preferIdle = false) {
     auto started = monotonicTimeMs();
     auto timing = kj::defer([&] { phaseTiming("admission", started); });
@@ -1779,33 +1774,9 @@ public:
       if (record) observeRefusal(value, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
       return std::optional<InvocationRejection>(std::move(value));
     };
-    const auto initial = coworkerd::initialPlacementAdmission(remainingLeaseMs(deadline), admissionCredits.roots(),
-        admissionCredits.nested(), reserved, root, serverConfig.rootLimit, serverConfig.nestedLimit);
-    if (initial == coworkerd::InitialPlacementAdmission::Expired) {
+    if (remainingLeaseMs(deadline) <= 0) {
       if (record) rejectExpiredLease("lease expired before admission");
       return rejected("LEASE_EXPIRED", "lease expired before admission", 410);
-    }
-    if (initial == coworkerd::InitialPlacementAdmission::Saturated)
-      return rejected("OVERLOADED", "concurrency limit reached");
-    if (auto limit = root ? serverConfig.tenantRootLimit : serverConfig.tenantNestedLimit; checkTenant && limit) {
-      if (const auto* tenant = admissionCredits.tenant(admissionTenant(worker, durable))) {
-        const auto count = tenant->active(root);
-        KJ_ASSERT(!reserved || count > 0, "reserved admission must belong to the same tenant");
-        if (coworkerd::tenantAdmission(count, limit, reserved, admissionCredits.roots(), admissionCredits.nested(),
-                root ? serverConfig.rootLimit : serverConfig.nestedLimit,
-                serverConfig.tenantBorrowBelowPercent) == coworkerd::TenantAdmission::Refused) {
-          auto value = refusal("OVERLOADED", "tenant ingress concurrency limit reached", 503, root);
-          value.inFlight = count;
-          value.limit = limit;
-          value.avoidMs = 0;
-          value.category = TENANT_ADMISSION_LIMIT;
-          if (record) {
-            recordTenantLimitRefusal(worker, root, value, durable);
-            observeRefusal(value, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
-          }
-          return value;
-        }
-      }
     }
     const auto band = memory.effectiveBand();
     if (const auto* reason = coworkerd::placementBandRefusal(checkMemoryBand, root, forwardedRoot, band,
@@ -1832,14 +1803,6 @@ public:
         }
       }
       return std::nullopt;
-    }
-    if (!durable) if (const auto limited = runtime.tenantExecutionLimit(worker)) {
-      auto value = refusal("OVERLOADED", PROCESS_TENANT_REASON, 503, root);
-      value.category = PROCESS_TENANT_LIMIT;
-      value.inFlight = limited->inFlight; value.limit = limited->limit;
-      value.notExecuted = value.retryable = true;
-      if (record) observeRefusal(value, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
-      return value;
     }
     if (durable) if (auto value = durableCloseRecoveryRefusal(durable->key())) {
       if (record) observeRefusal(*value, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
@@ -1881,7 +1844,7 @@ public:
     std::shared_ptr<AdmissionSlot> slot;
   };
   kj::Promise<Admission> admit(const std::string& worker, const std::string& hash, bool root, double deadline,
-      bool record = true, bool forwardedRoot = false, const DurableTarget* durable = nullptr, bool wait = true,
+      bool record = true, bool forwardedRoot = false, const DurableTarget* durable = nullptr, bool /* former tenant wait */ = true,
       std::shared_ptr<AdmissionSlot> slot = {}, bool preferIdle = false) {
     auto check = [&] {
       return admission(worker, hash, root, deadline, false, forwardedRoot, durable, bool(slot),
@@ -1889,108 +1852,15 @@ public:
     };
     auto failure = check();
     if (!failure) co_return Admission{std::nullopt, slot ? std::move(slot) : reserve(root, worker, durable)};
-    auto reject = [&](InvocationRejection value) {
-      if (tenantLimitRefusal(value)) recordTenantLimitRefusal(worker, root, value, durable);
-      else if (processTenantRefusal(value) || coworkerd::placementSaturationRefusal(value.code)) value.avoidMs = 0;
-      else {
-        if (value.category != "process-capacity") value.category.clear();
-        value.avoidMs = std::min(serverConfig.rejectionAvoidMs, serverConfig.avoidMaxMs);
-      }
-      if (record) observeRefusal(value, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
-      return Admission{std::move(value), {}};
-    };
-    if (wait && processTenantRefusal(*failure)) {
-      const auto began = monotonicTimeMs();
-      const auto used = slot ? slot->processTenantWaitMs : 0;
-      const auto duration = std::max(0.0, std::min(deadline - began,
-          serverConfig.processPool.tenantAdmissionWaitMs - used));
-      const auto id = beginAdmissionWait("tenant-execution");
-      std::string outcome = "canceled";
-      auto done = kj::defer([&] { endAdmissionWait("tenant-execution", id, began, outcome); });
-      const auto until = began + duration;
-      while (true) {
-        auto current = check();
-        if (monotonicTimeMs() >= until) { outcome = "expired"; co_return reject(std::move(*failure)); }
-        if (!current) break;
-        if (!processTenantRefusal(*current)) { outcome = "unavailable"; co_return reject(std::move(*current)); }
-        const auto limited = runtime.tenantExecutionLimit(worker);
-        if (!limited) {
-          auto refreshed = check();
-          if (!refreshed) break;
-          outcome = "unavailable"; co_return reject(std::move(*refreshed));
-        }
-        const auto remaining = std::max(0.0, until - monotonicTimeMs());
-        const auto waited = co_await tenantExecutionQueue.wait(timer, static_cast<int64_t>(remaining * 1000) * kj::MICROSECONDS,
-            static_cast<uint32_t>(std::min<uint64_t>(uint64_t(serverConfig.rootLimit) + serverConfig.nestedLimit, 16384)),
-            coworkerd::tenantOf(worker), limited->states);
-        if (waited != coworkerd::TenantExecutionQueue::READY) {
-          outcome = waited == coworkerd::TenantExecutionQueue::FULL ? "full" : "expired";
-          co_return reject(std::move(*failure));
-        }
-      }
-      outcome = "resumed";
-      if (!slot) slot = reserve(root, worker, durable);
-      slot->processTenantWaitMs += monotonicTimeMs() - began;
-      co_return Admission{std::nullopt, std::move(slot)};
-    }
-    co_return reject(std::move(*failure));
-  }
-
-  uint64_t beginAdmissionWait(const std::string& kind) {
-    auto& count = pausedAdmissionCounts[kind];
-    ++count.count; ++count.active; count.maxActive = std::max(count.maxActive, count.active);
-    const auto id = nextAdmissionWaitId++;
-    std::cout << "[admission-wait] {\"nodeId\":\"" << serverConfig.serverId << "\",\"event\":\"begin\",\"id\":" << id
-              << ",\"class\":\"" << kind << "\",\"active\":" << count.active
-              << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
-    return id;
-  }
-  void endAdmissionWait(const std::string& kind, uint64_t id, double began, const std::string& outcome) {
-    auto& count = pausedAdmissionCounts[kind];
-    KJ_ASSERT(count.active > 0); --count.active; ++count.outcomes[outcome];
-    const auto elapsed = monotonicTimeMs() - began;
-    count.totalWaitMs += elapsed; count.maxWaitMs = std::max(count.maxWaitMs, elapsed);
-    std::cout << std::setprecision(17) << "[admission-wait] {\"nodeId\":\"" << serverConfig.serverId
-              << "\",\"event\":\"end\",\"id\":" << id << ",\"class\":\"" << kind << "\",\"outcome\":\"" << outcome
-              << "\",\"waitMs\":" << elapsed << ",\"active\":" << count.active
-              << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
-  }
-  std::string pausedAdmissionJson() const {
-    std::ostringstream out; out << std::setprecision(17) << '{';
-    bool first = true;
-    for (const auto* kind : {"tenant-execution"}) {
-      auto found = pausedAdmissionCounts.find(kind);
-      const auto count = found == pausedAdmissionCounts.end() ? PausedAdmissionCounts{} : found->second;
-      out << (first ? "" : ",") << '"' << kind << "\":{\"count\":" << count.count << ",\"active\":" << count.active
-          << ",\"maxActive\":" << count.maxActive << ",\"totalWaitMs\":" << count.totalWaitMs << ",\"maxWaitMs\":" << count.maxWaitMs;
-      first = false;
-      for (const auto* outcome : {"resumed", "expired", "unavailable", "canceled", "full"}) {
-        auto value = count.outcomes.find(outcome);
-        out << ",\"" << outcome << "\":" << (value == count.outcomes.end() ? 0 : value->second);
-      }
-      out << '}';
-    }
-    out << '}'; return out.str();
-  }
-
-  std::string_view admissionTenant(const std::string& worker, const DurableTarget* durable = nullptr) const {
-    // Worker identity comes from the selected deployment. Do not use an ingress header.
-    // The durable process accounts for its own admitted calls.
-    if (durable || !(serverConfig.tenantRootLimit || serverConfig.tenantNestedLimit)) return {};
-    auto slash = worker.find('/');
-    return slash == std::string::npos ? std::string_view() : std::string_view(worker).substr(0, slash);
-  }
-
-  void recordTenantLimitRefusal(const std::string& worker, bool root, const InvocationRejection& refusal,
-      const DurableTarget* durable = nullptr) {
-    if (!tenantLimitRefusal(refusal)) return;
-    admissionCredits.recordTenantRefusal(admissionTenant(worker, durable), root,
-        serverConfig.tenantBorrowBelowPercent != 0);
+    if (coworkerd::placementSaturationRefusal(failure->code)) failure->avoidMs = 0;
+    else if (failure->category != "process-capacity") failure->category.clear();
+    if (record) observeRefusal(*failure, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
+    co_return Admission{std::move(failure), {}};
   }
 
   std::shared_ptr<AdmissionSlot> reserve(bool root, const std::string& worker, const DurableTarget* durable = nullptr) {
     auto slot = std::make_shared<AdmissionSlot>(
-        admissionCredits.reserve(root, admissionTenant(worker, durable), durable ? nullptr : &worker));
+        admissionCredits.reserve(root, {}, durable ? nullptr : &worker));
     slot->server = this;
     slot->root = root;
     return slot;
@@ -2102,7 +1972,6 @@ public:
     counts("decisions", placementDecisions); counts("reroutes", placementReroutes); counts("rejections", placementRejections); counts("rejectionsByReason", placementRejectionReasons);
     out << ",\"ingressPlacement\":" << (serverConfig.ingressPlacement ? "true" : "false")
         << ",\"proxyingIngress\":" << proxyingIngress
-        << ",\"pausedAdmission\":" << pausedAdmissionJson()
         << ",\"observability\":" << countersJson()
         << ",\"coldStarts\":{";
     size_t coldIndex = 0;
@@ -3065,11 +2934,14 @@ private:
     }
     auto started = monotonicTimeMs();
     pathMark(timing, "execution-logs");
-    if (slot && !durable) process->onCapacityRejected = [this, lifetime = std::weak_ptr<int>(executionLifetime),
-        invocation = invocationId, receipt = slot->dispatchReceipt] {
-      if (!lifetime.expired()) confirmCapacityRejection(invocation, receipt, "capacity-rejected", "process admission budget is full");
+    if (slot && !durable) process->onNativeRefused = [this, lifetime = std::weak_ptr<int>(executionLifetime),
+        invocation = invocationId, receipt = slot->dispatchReceipt](auto reason, kj::StringPtr message) {
+      if (!lifetime.expired()) confirmCapacityRejection(invocation, receipt,
+          reason == coworkerd::PreExecutionRefusal::UNAVAILABLE ? "owner-unavailable" : "capacity-rejected",
+          std::string(message.cStr()));
     };
     const bool threadedSql = durable && durable->sqlDeadline && durable->platformClass && process->threadedDurableRole();
+    if (!durable) process->ordinaryCpuHeadroom = !nodeCpu.full(monotonicTimeMs());
     if (slot) slot->threadedSql = threadedSql;
     auto token = capnp::Capability::Client(kj::heap<InvocationBudgetLifetime>(
         [this, lifetime = std::weak_ptr<int>(executionLifetime), invocationId, generation] {
@@ -3121,8 +2993,9 @@ public:
     if (found == pendingDispatchDecisions.end()) return std::nullopt;
     auto slot = found->second.slot.lock();
     if (!slot || slot->decided || receipt != slot->dispatchReceipt ||
-        (state != "capacity-rejected" && state != "load-rejected")) return std::nullopt;
-    auto refused = refusal("OVERLOADED", "process admission budget is full", 503, slot->root);
+        (state != "capacity-rejected" && state != "load-rejected" && state != "owner-unavailable")) return std::nullopt;
+    auto refused = refusal(state == "owner-unavailable" ? "PROCESS_UNAVAILABLE" : "OVERLOADED",
+        reason, 503, slot->root);
     if (state == "capacity-rejected" && reason == PROCESS_TENANT_REASON) {
       refused.reason = PROCESS_TENANT_REASON;
       refused.category = PROCESS_TENANT_LIMIT;
@@ -3897,14 +3770,6 @@ private:
   uint64_t nextLoadCheckSequence = 1, loadChecks = 0, loadCheckColdLoads = 0, loadFailureReroutes = 0, lateBackendFailures = 0;
   std::map<std::string, uint64_t> loadFailures, loadFailureDetails;
   coworkerd::AdmissionCredits admissionCredits;
-  struct PausedAdmissionCounts {
-    uint64_t count = 0, active = 0, maxActive = 0;
-    double totalWaitMs = 0, maxWaitMs = 0;
-    std::map<std::string, uint64_t> outcomes;
-  };
-  std::map<std::string, PausedAdmissionCounts> pausedAdmissionCounts;
-  coworkerd::TenantExecutionQueue tenantExecutionQueue;
-  uint64_t nextAdmissionWaitId = 1;
   uint64_t nextPlacementSequence = 1;
   uint64_t nextTreeSequence = 1;
   uint64_t nextTrialSequence = 1;
@@ -6473,7 +6338,6 @@ public:
     if (auto refusal = server.admission(version->workerId, version->definitionHash, invocation.ingressRoot,
         invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, false,
         true, true, true, invocation.preferIdle)) {
-      server.recordTenantLimitRefusal(version->workerId, invocation.ingressRoot, *refusal);
       reject(*refusal); co_return;
     }
     auto slot = server.reserve(invocation.ingressRoot, version->workerId);
@@ -10336,9 +10200,7 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
 #endif
   KJ_REQUIRE(pool.count + pool.quarantineProcesses == 0 || pool.cpuLimitMs <= 300000,
       "ordinary cpuLimitMs is at most 300000 milliseconds");
-  pool.tenantInFlightLimit = static_cast<uint32_t>(environmentUnsigned("COWORKERD_TENANT_IN_FLIGHT_LIMIT", pool.tenantInFlightLimit, 16384));
   pool.threadedResidentLimit = static_cast<uint32_t>(environmentUnsigned("COWORKERD_THREADED_RESIDENT_LIMIT", pool.threadedResidentLimit, 1840));
-  pool.threadedThreadIdleMs = static_cast<uint32_t>(environmentUnsigned("COWORKERD_THREADED_THREAD_IDLE_MS", pool.threadedThreadIdleMs, UINT32_MAX));
   pool.ordinaryCopyLingerMs = static_cast<uint32_t>(environmentUnsigned(
       "COWORKERD_ORDINARY_COPY_LINGER_MS", pool.ordinaryCopyLingerMs, UINT32_MAX));
   pool.threadedMemoryBytes = environmentUnsigned("COWORKERD_THREADED_MEMORY_BYTES", pool.threadedMemoryBytes, UINT64_MAX);
@@ -10395,57 +10257,16 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
     }
 #endif
     const auto taskHeadroom = std::min(uidHeadroom, cgroupHeadroom);
-    const bool deriveOrdinarySlots = nativeGenerations != 0 && !pool.inFlightLimitGiven;
-    uint64_t hardDescriptors = 0;
-    if (deriveOrdinarySlots) {
-      rlimit descriptors;
-      KJ_SYSCALL(getrlimit(RLIMIT_NOFILE, &descriptors));
-      hardDescriptors = nodeHardDescriptorLimit(descriptors.rlim_max);
-    }
-    const auto planOrdinary = [&](uint64_t tasks) {
-      return coworkerd::planEagerCalls(pool.threadedMemoryBytes, tasks, hardDescriptors,
-          nativeGenerations, pool.durableProcesses, pool.durableInFlightLimit(), config.webSocketsPerNode);
-    };
     if (durableGenerations != 0) {
-      // Keep enough ordinary slots to resolve placement defaults and honor
-      // explicit limits when dividing the remaining tasks among generations.
-      uint64_t minimumOrdinarySlots = 1;
-      if (pool.inFlightLimitGiven) {
-        minimumOrdinarySlots = pool.inFlightLimit;
-      } else if (pool.count != 0) {
-        const auto forRoots = config.rootLimitGiven ? 0 :
-            (uint64_t(std::max(config.tenantRootLimit, 1u)) * 4 + 2) / 3;
-        const auto forNested = config.nestedLimitGiven ? 0 : std::max({uint64_t{2},
-            uint64_t(config.tenantNestedLimit), config.rootLimitGiven ? uint64_t(config.rootLimit) + 1 : 0});
-        const auto nodeSlots = std::max({uint64_t{1}, forRoots, forNested});
-        minimumOrdinarySlots = (nodeSlots + pool.count - 1) / pool.count;
-      }
-      const auto ordinaryCeiling = deriveOrdinarySlots ? planOrdinary(UINT64_MAX).slots : pool.inFlightLimit;
-      const auto homeTasks = coworkerd::shareDurableHomeTasks(
-          coworkerd::remainingBudget(taskHeadroom, fixedThreads), nativeGenerations,
-          durableGenerations, ordinaryCeiling, minimumOrdinarySlots);
+      const auto homeTasks = coworkerd::remainingBudget(taskHeadroom, fixedThreads) /
+          (nativeGenerations + durableGenerations);
       const auto plan = coworkerd::planDurableHomes(
           pool.threadedMemoryBytes, pool.durableMaxHomes, homeTasks);
       KJ_REQUIRE(plan.ceiling > 0, "insufficient host task capacity for one home per durable generation");
       pool.durableMaxHomes = plan.ceiling;
       fixedThreads += durableGenerations * plan.threadsPerGeneration;
-      if (plan.ceiling < plan.requested) {
-        std::cout << "[server] {\"event\":\"warning\",\"subject\":\"durable-home-capacity\",\"requested\":"
-            << plan.requested << ",\"effective\":" << plan.ceiling << ",\"taskLimited\":true}" << std::endl;
-      }
     }
-    if (deriveOrdinarySlots) {
-      const auto plan = planOrdinary(coworkerd::remainingBudget(taskHeadroom, fixedThreads));
-      KJ_REQUIRE(plan.slots > 0, "insufficient host task or descriptor capacity for one ordinary call slot");
-      pool.inFlightLimit = plan.slots;
-      if (plan.slots < plan.requested) {
-        std::cout << "[server] {\"event\":\"warning\",\"subject\":\"ordinary-call-capacity\",\"requested\":"
-            << plan.requested << ",\"effective\":" << plan.slots << ",\"taskLimited\":"
-            << (plan.taskLimited ? "true" : "false") << ",\"descriptorLimited\":"
-            << (plan.descriptorLimited ? "true" : "false") << '}' << std::endl;
-      }
-    }
-    const auto threadsRequired = fixedThreads + nativeGenerations * pool.inFlightLimit;
+    const auto threadsRequired = fixedThreads;
     KJ_REQUIRE(threadsRequired <= uidHeadroom, "insufficient host thread hard limit",
         threadsRequired, uidThreads, processLimit.rlim_max);
     KJ_REQUIRE(threadsRequired <= cgroupHeadroom, "insufficient cgroup thread headroom",
@@ -10457,11 +10278,11 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
     }
   }
   if (nativeGenerations != 0) {
-    const auto minimumMemory = (64ull << 20) + (uint64_t(pool.inFlightLimit) + 16) * (256ull << 10) + (2ull << 20);
-    KJ_REQUIRE(pool.threadedMemoryBytes - std::min<uint64_t>(pool.threadedMemoryBytes / 10, std::max<uint64_t>(8ull << 20, uint64_t(pool.inFlightLimit) << 20)) > minimumMemory,
-        "native process memory budget leaves no active Worker", minimumMemory, pool.threadedMemoryBytes);
+    constexpr uint64_t minimumMemory = 72ull << 20;
+    KJ_REQUIRE(pool.threadedMemoryBytes - std::min<uint64_t>(pool.threadedMemoryBytes / 10, 8ull << 20) > minimumMemory,
+        "native process memory budget leaves no room for a Worker", minimumMemory, pool.threadedMemoryBytes);
   }
-  config.resolvePlacementLimits();
+  pool.ordinaryNodeMemoryBytes = nodeBytes / 10;
   for (auto [name, field] : {std::pair{"COWORKERD_IDLE_EVICT_MS", &pool.idleEvictMs},
                              std::pair{"COWORKERD_ROTATION_DRAIN_TIMEOUT_MS", &pool.rotationDrainTimeoutMs},
                              std::pair{"COWORKERD_ROTATION_TERM_GRACE_MS", &pool.rotationTermGraceMs},
@@ -10510,7 +10331,7 @@ void applyNodeDescriptorLimit(ServerConfig& config) {
   const auto& pool = config.processPool;
   const auto nativeGenerations = uint64_t(pool.count) + pool.quarantineProcesses + 1;
   const auto poolDescriptors = coworkerd::poolDescriptors(nativeGenerations, pool.durableProcesses,
-      pool.inFlightLimit, pool.durableInFlightLimit());
+      0, pool.durableInFlightLimit());
   rlimit limits;
   KJ_SYSCALL(getrlimit(RLIMIT_NOFILE, &limits));
   auto soft = limits.rlim_cur == RLIM_INFINITY ? UINT64_MAX : uint64_t(limits.rlim_cur);
@@ -10520,9 +10341,15 @@ void applyNodeDescriptorLimit(ServerConfig& config) {
   KJ_REQUIRE(plan.webSockets > 0, "insufficient host descriptor hard limit for the node and one ingress WebSocket",
       "required", poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS + coworkerd::DESCRIPTORS_PER_WEBSOCKET,
       "hard limit", hard);
-  if (soft < plan.softLimit) {
-    limits.rlim_cur = static_cast<rlim_t>(plan.softLimit);
-    KJ_SYSCALL(setrlimit(RLIMIT_NOFILE, &limits), "cannot set node descriptor soft limit", plan.softLimit);
+  const auto fixedDescriptors = poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS +
+      uint64_t(plan.webSockets) * coworkerd::DESCRIPTORS_PER_WEBSOCKET;
+  const auto ordinaryDescriptors = std::min(coworkerd::remainingBudget(hard, fixedDescriptors),
+      pool.ordinaryNodeMemoryBytes / (uint64_t{256} << 10));
+  config.processPool.ordinaryNodeDescriptors = ordinaryDescriptors;
+  const auto desired = fixedDescriptors + ordinaryDescriptors;
+  if (soft < desired) {
+    limits.rlim_cur = static_cast<rlim_t>(desired);
+    KJ_SYSCALL(setrlimit(RLIMIT_NOFILE, &limits), "cannot set node descriptor soft limit", desired);
   }
   config.webSocketsPerNode = plan.webSockets;
   if (plan.webSockets < plan.requested) {

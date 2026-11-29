@@ -59,7 +59,8 @@ public:
   bool dispatched = false;
   PreExecutionRefusal preExecutionRefusal = PreExecutionRefusal::NONE;
   bool upgradedToWebSocket = false;
-  std::function<void()> onCapacityRejected;
+  std::function<void(PreExecutionRefusal, kj::StringPtr)> onNativeRefused;
+  bool ordinaryCpuHeadroom = true;
 private:
   friend class ProcessPool;
   explicit ProcessCall(std::shared_ptr<ProcessGeneration> process, std::string tenant = {});
