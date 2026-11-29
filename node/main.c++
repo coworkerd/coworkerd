@@ -562,7 +562,8 @@ struct AdmissionSlot {
 std::string refusalBody(const InvocationRejection& refusal, double deadline, bool d1Error = false);
 
 rpc::EventDispatcher::Client trackAdmission(rpc::EventDispatcher::Client dispatcher,
-    std::shared_ptr<AdmissionSlot> slot, capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers);
+    std::shared_ptr<AdmissionSlot> slot, capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
+    capnp::CapabilityServerSet<rpc::EventDispatcher>& localDispatchers);
 
 // The outcome of the load check before a dispatch (ServerCore::loadCheck).
 struct LoadCheck {
@@ -590,9 +591,9 @@ void phaseTiming(const char* stage, double started, const std::shared_ptr<cowork
 
 // ---- Inbound WebSocket connections (docs/compatibility.md, section 7) ----
 // A connection is a request whose Worker answered 101. It has a relay on the node whose ingress holds the client's
-// connection and one on the node that executes the Worker -- back to back when that is the same node --, each passing
-// messages and close frames on as they come (WebSocketRelay, below). The registry holds this node's relays: the drain and
-// a retiring process generation tell theirs to go away (1001). Ingress upgrades share one allowance across all tenants.
+// connection and one on the node that executes the Worker. When both roles are local, a single relay can serve both.
+// The registry lets a draining node or a retiring process generation tell its relays to go away (1001).
+// Ingress upgrades share one allowance across all tenants.
 class WebSocketRegistry final {
 public:
   enum class Role { INGRESS, EXECUTION };
@@ -605,6 +606,8 @@ public:
     virtual bool parked() const { return false; }
     virtual bool matchesDurableDefinition(const DurableTarget&, std::string_view) const { return false; }
     Role role = Role::INGRESS;
+    bool alsoIngress = false;
+    bool serves(Role requested) const { return role == requested || (alsoIngress && requested == Role::INGRESS); }
     std::string tenant, processId;
     uint64_t generation = 0;
   protected:
@@ -644,10 +647,13 @@ public:
       auto& object = *relay.durableIdentity();
       byObject[{object.namespaceId, object.objectId}].insert(&relay);
     }
-    ++open[index(relay.role)][relay.tenant];
-    ++openedTotal[index(relay.role)];
+    for (auto role : {Role::INGRESS, Role::EXECUTION}) {
+      if (!relay.serves(role)) continue;
+      ++open[index(role)][relay.tenant];
+      ++openedTotal[index(role)];
+    }
   }
-  void closed(Relay& relay, const Ended& ended) {
+  void closed(Relay& relay, const Ended& ended, const std::optional<Ended>& localIngress = {}) {
     relays.erase(&relay);
     if (const auto id = relay.managedId(); !id.empty()) {
       managed.erase(std::string(id));
@@ -656,13 +662,17 @@ public:
       found->second.erase(&relay);
       if (found->second.empty()) byObject.erase(found);
     }
-    auto& tenants = open[index(relay.role)];
-    if (auto found = tenants.find(relay.tenant); found != tenants.end() && --found->second == 0) tenants.erase(found);
-    auto& totals = closedTotals[index(relay.role)];
-    ++totals.codes[std::to_string(ended.code)];
-    if (!ended.cause.empty()) ++totals.causes[ended.cause];
-    totals.toWorker += ended.toWorker;
-    totals.toClient += ended.toClient;
+    for (auto role : {Role::INGRESS, Role::EXECUTION}) {
+      if (!relay.serves(role)) continue;
+      auto& tenants = open[index(role)];
+      if (auto found = tenants.find(relay.tenant); found != tenants.end() && --found->second == 0) tenants.erase(found);
+      auto& totals = closedTotals[index(role)];
+      const auto& result = role == Role::INGRESS && localIngress ? *localIngress : ended;
+      ++totals.codes[std::to_string(result.code)];
+      if (!result.cause.empty()) ++totals.causes[result.cause];
+      totals.toWorker += result.toWorker;
+      totals.toClient += result.toClient;
+    }
   }
   Relay* managedSocket(std::string_view id) {
     const auto found = managed.find(id);
@@ -691,7 +701,7 @@ public:
     });
   }
   // Every relay here (the drain), or those executing on one process generation (its rotation), told to go away.
-  uint32_t goAway(const std::string& cause) { return goAwayWhere(cause, [](const Relay&) { return true; }); }
+  uint32_t goAway(const std::string& cause) { return goAwayWhere(cause, [](const Relay&) { return true; }, true); }
   // Those executing on the durable processes (d0, ...): this node no longer owns their objects.
   uint32_t goAwayDurable(const std::string& cause) {
     return goAwayWhere(cause, [](const Relay& relay) { return relay.role == Role::EXECUTION && relay.processId.starts_with("d"); });
@@ -722,7 +732,7 @@ public:
   void recordSocketWake() { ++socketWakes; }
   size_t openCount() const { return relays.size(); }
   size_t openCount(Role role) const {
-    return static_cast<size_t>(std::count_if(relays.begin(), relays.end(), [role](const Relay* relay) { return relay->role == role; }));
+    return static_cast<size_t>(std::count_if(relays.begin(), relays.end(), [role](const Relay* relay) { return relay->serves(role); }));
   }
   std::string json() const {
     auto counts = [](const std::map<std::string, uint64_t>& values) {
@@ -754,12 +764,16 @@ public:
 private:
   static size_t index(Role role) { return role == Role::INGRESS ? 0 : 1; }
   template <typename Which>
-  uint32_t goAwayWhere(const std::string& cause, Which which) {
+  uint32_t goAwayWhere(const std::string& cause, Which which, bool countBothRoles = false) {
     std::vector<Relay*> chosen;
     for (auto* relay : relays) if (which(*relay)) chosen.push_back(relay);
-    for (auto* relay : chosen) relay->goAway(cause);
-    goneAway[cause] += chosen.size();
-    return static_cast<uint32_t>(chosen.size());
+    uint32_t notified = 0;
+    for (auto* relay : chosen) {
+      notified += 1 + (countBothRoles && relay->alsoIngress);
+      relay->goAway(cause);
+    }
+    goneAway[cause] += notified;
+    return notified;
   }
   struct Totals { std::map<std::string, uint64_t> codes, causes; uint64_t toWorker = 0, toClient = 0; };
   const uint32_t ingressLimit;
@@ -1423,6 +1437,7 @@ public:
 
   // ---- Inbound WebSocket connections ----
   WebSocketRegistry& webSockets() { return webSocketRegistry; }
+  kj::Own<kj::HttpService> openLocalWebSocket(rpc::EventDispatcher::Client& dispatcher, double receivedAt);
   void setDurableSocketDispatch(DurableSocketDispatch dispatch) { durableSocketDispatch = std::move(dispatch); }
   const DurableSocketDispatch& socketDispatch() const { return durableSocketDispatch; }
   const kj::HttpHeaderTable& responseHeaders() const { return headers; }
@@ -2936,7 +2951,8 @@ private:
     opened.ready = kj::mv(opened.ready).then([started, process, timing] {
       pathMark(timing, "open-runtime-response"); phaseTiming("open-runtime-response", started, process);
     });
-    if (slot) opened.dispatcher = trackAdmission(std::move(opened.dispatcher), std::move(slot), factory, headers);
+    if (slot) opened.dispatcher = trackAdmission(std::move(opened.dispatcher), std::move(slot), factory, headers,
+        localDispatchers);
     return opened;
   }
 
@@ -3717,6 +3733,7 @@ private:
   LeaseConfig leaseConfig;
   ServerConfig serverConfig;
   WebSocketRegistry webSocketRegistry{serverConfig.webSocketsPerNode, serverConfig.durableSocketFrameBytesPerNode};
+  capnp::CapabilityServerSet<rpc::EventDispatcher> localDispatchers;
   DurableSocketDispatch durableSocketDispatch;
   // What the forked log writers hide on this node, and which calls with secrets it starts
   // (node/secret-dictionary.h). Mutable: encodeDescriptor() records what each descriptor carries.
@@ -4114,7 +4131,7 @@ InvocationRejection readRefusal(rpc::InvocationRejection::Reader value) {
 // the client vanished, or the node the connection runs on can no longer be reached. On the executing node a Worker side
 // that fails -- a limit ended the request, its process exited -- closes the ingress side with 1011 and the code an HTTP
 // answer would carry (CPU_LIMIT_EXCEEDED, MEMORY_LIMIT_EXCEEDED, RESULT_UNCERTAIN). goAway() closes both sides with 1001.
-// One [websocket] line when the relay starts and one when it ends.
+// One [websocket] line per role when the relay starts and one when it ends.
 class WebSocketRelay final: public WebSocketRegistry::Relay {
 public:
   using ManagedSocket = coworkerd::ParkedWebSocket;
@@ -4135,6 +4152,7 @@ public:
     bool forwarded = false;
     std::string protocol;
     double handshakeMs = 0;
+    std::optional<double> ingressHandshakeMs;
   };
   struct ManagedInput {
     void abort() {
@@ -4155,6 +4173,7 @@ public:
       : registry(registry), timer(timer), identity(std::move(identity)), hooks(std::move(hooks)),
         outer(std::move(outerSocket)), inner(std::move(innerSocket)), outerWriter(*outer), innerWriter(*inner) {
     this->role = role;
+    alsoIngress = this->identity.ingressHandshakeMs.has_value();
     this->tenant = coworkerd::tenantOf(this->identity.workerId);
   }
   ~WebSocketRelay() noexcept(false) {
@@ -4168,8 +4187,10 @@ public:
       cause = role == WebSocketRegistry::Role::EXECUTION ? "ingress-lost" : "cancelled";
       if (direction.empty()) direction = "client";
     }
-    registry.closed(*this, ended());
-    log("close");
+    registry.closed(*this, ended(),
+        alsoIngress ? std::optional(ended(WebSocketRegistry::Role::INGRESS)) : std::nullopt);
+    log("close", role);
+    if (alsoIngress) log("close", WebSocketRegistry::Role::INGRESS);
     if (hooks.ended) hooks.ended();
   }
   void setPlace(std::string processId, uint64_t generation) { this->processId = std::move(processId); this->generation = generation; }
@@ -4289,7 +4310,8 @@ public:
     started = true;
     startedAt = monotonicTimeMs();
     registry.opened(*this);
-    log("open");
+    if (alsoIngress) log("open", WebSocketRegistry::Role::INGRESS);
+    log("open", role);
     if (managed) {
       try {
         co_await pumpManaged().exclusiveJoin(end.addBranch());
@@ -4319,6 +4341,8 @@ public:
     innerFailed = failure != kj::none;
     if (innerDoneFulfiller->isWaiting()) innerDoneFulfiller->fulfill();
   }
+  bool expiredCloseGrace() const { return closeGraceExpired; }
+  kj::Own<kj::WebSocket> releaseWorkerSocket() { return kj::mv(inner); }
 
 private:
   // Sends on one socket in order, one at a time (a pump and goAway() both send), nothing after its close.
@@ -4515,7 +4539,8 @@ private:
     // pipes so its node-owned socket gets an error event instead of a close.
     if (!innerSide && !innerBroken && hooks.propagateAbruptClose) inner->abort();
     if (cause.empty()) {
-      cause = innerSide ? (identity.forwarded ? "peer-lost" : "worker-lost") : (role == WebSocketRegistry::Role::INGRESS ? "client-lost" : "ingress-lost");
+      cause = innerSide ? (identity.forwarded ? "peer-lost" : "worker-lost") :
+          (role == WebSocketRegistry::Role::INGRESS ? "client-lost" : "ingress-lost");
       if (direction.empty()) direction = innerSide ? "worker" : "client";
     }
     finish();
@@ -4556,11 +4581,14 @@ private:
       };
       return kj::joinPromises(kj::arr(answer(outerWriter, outerBroken), answer(innerWriter, innerBroken)))
           .exclusiveJoin(timer.afterDelay(200 * kj::MILLISECONDS));
-    }).then([this]() { finish(); }).eagerlyEvaluate(nullptr);
+    }).then([this]() {
+      closeGraceExpired = true;
+      finish();
+    }).eagerlyEvaluate(nullptr);
   }
   void finish() { if (endFulfiller->isWaiting()) endFulfiller->fulfill(); }
 
-  WebSocketRegistry::Ended ended() const {
+  WebSocketRegistry::Ended ended(WebSocketRegistry::Role loggedRole = WebSocketRegistry::Role::EXECUTION) const {
     WebSocketRegistry::Ended out;
     // The code of the connection as the outer side has it: the one it sent first, else the one it was sent, else none.
     out.code = direction == "client" && outerClosed ? firstCode : outerWriter.hasClosed() ? outerWriter.sentCode() : 1006;
@@ -4569,21 +4597,35 @@ private:
     out.cause = cause;
     out.toWorker = toWorker;
     out.toClient = toClient;
+    // The ingress used to see the frame from the execution relay. Keep its
+    // view separate from the execution relay's generation and limit events.
+    if (alsoIngress && loggedRole == WebSocketRegistry::Role::INGRESS) {
+      if (cause == "ingress-lost") {
+        out.cause = runEnded ? "client-lost" : "cancelled";
+      } else if (cause == "rotation" || cause == "limit" || cause == "worker-lost") {
+        if (out.direction == "node") out.direction = "worker";
+        out.cause = closeGraceExpired && !outerClosed ? "grace" : "";
+      }
+    }
     return out;
   }
-  void log(const char* event) const {
+  void log(const char* event, WebSocketRegistry::Role loggedRole) const {
+    const bool execution = loggedRole == WebSocketRegistry::Role::EXECUTION;
     std::ostringstream out;
     out << std::setprecision(17) << "[websocket] {\"event\":\"" << event << "\",\"nodeId\":\"" << jsonEscape(identity.nodeId)
-        << "\",\"role\":\"" << WebSocketRegistry::roleName(role) << "\",\"tenant\":\"" << jsonEscape(tenant)
+        << "\",\"role\":\"" << WebSocketRegistry::roleName(loggedRole) << "\",\"tenant\":\"" << jsonEscape(tenant)
         << "\",\"workerId\":\"" << jsonEscape(identity.workerId) << "\",\"versionId\":\"" << jsonEscape(identity.versionId)
-        << "\",\"treeId\":\"" << jsonEscape(identity.treeId) << "\",\"invocationId\":\"" << jsonEscape(identity.invocationId)
-        << "\",\"peerNodeId\":\"" << jsonEscape(identity.peerNodeId) << "\",\"forwarded\":" << (identity.forwarded ? "true" : "false");
-    if (role == WebSocketRegistry::Role::EXECUTION)
+        << "\",\"treeId\":\"" << jsonEscape(identity.treeId) << "\",\"invocationId\":\""
+        << (execution ? jsonEscape(identity.invocationId) : "")
+        << "\",\"peerNodeId\":\"" << (execution || identity.forwarded ? jsonEscape(identity.peerNodeId) : "")
+        << "\",\"forwarded\":" << (identity.forwarded ? "true" : "false");
+    if (execution)
       out << ",\"processId\":\"" << jsonEscape(processId) << "\",\"processGeneration\":" << generation;
     if (std::string_view(event) == "open") {
-      out << ",\"protocol\":\"" << jsonEscape(identity.protocol) << "\",\"handshakeMs\":" << identity.handshakeMs;
+      const auto handshakeMs = execution ? identity.handshakeMs : identity.ingressHandshakeMs.value_or(identity.handshakeMs);
+      out << ",\"protocol\":\"" << jsonEscape(identity.protocol) << "\",\"handshakeMs\":" << handshakeMs;
     } else {
-      const auto e = ended();
+      const auto e = ended(loggedRole);
       const auto& reason = direction == "client" && outerClosed ? firstReason : outerWriter.hasClosed() ? outerWriter.sentReason() : std::string();
       out << ",\"direction\":\"" << e.direction << "\",\"code\":" << e.code << ",\"reason\":\"" << jsonEscape(cleanReason(reason))
           << "\",\"cause\":\"" << e.cause << "\",\"messages\":{\"toWorker\":" << e.toWorker
@@ -4624,7 +4666,7 @@ private:
   kj::ForkedPromise<void> end = fulfilledBy(endFulfiller), innerDone = fulfilledBy(innerDoneFulfiller);
   kj::Promise<void> grace = nullptr;
   bool started = false, runEnded = false, closing = false, outerClosed = false, innerClosed = false, outerBroken = false,
-      innerBroken = false, innerFailed = false;
+      innerBroken = false, innerFailed = false, closeGraceExpired = false;
   // A parked home may adopt only during delivery. Its close reply can arrive later in the grace period.
   enum class SyntheticClose { NONE, DELIVERING, SETTLED };
   SyntheticClose syntheticClose = SyntheticClose::NONE;
@@ -4696,10 +4738,17 @@ std::string headerValue(const kj::HttpHeaders& headers, std::string_view name) {
 // connection holds its call tree's lease, renewed at each message toward the Worker, and gives its admission slot back
 // at once -- between two messages it is not executing --; a limit that ends the request closes it with 1011 and the
 // limit's code. Otherwise it is an HTTP response like TrackingHttpResponse's.
+class LocalWebSocketResponse: public kj::HttpService::Response {
+public:
+  virtual void endLocalWebSocket() = 0;
+};
+
 class ExecutionResponse final: public kj::HttpService::Response {
 public:
-  ExecutionResponse(Response& inner, std::shared_ptr<AdmissionSlot> slot)
-      : inner(inner), slot(std::move(slot)), startedAt(monotonicTimeMs()) {}
+  ExecutionResponse(Response& inner, std::shared_ptr<AdmissionSlot> slot, std::optional<double> localIngressAt)
+      : inner(inner), slot(std::move(slot)), localIngressAt(localIngressAt), startedAt(monotonicTimeMs()) {
+    if (localIngressAt) localRelayClosed = kj::newPromiseAndFulfiller<bool>();
+  }
   ~ExecutionResponse() noexcept(false) {
     if (managedInput) managedInput->abort();
   }
@@ -4742,7 +4791,9 @@ public:
     identity.peerNodeId = slot->ingressNodeId;
     identity.forwarded = !slot->ingressNodeId.empty() && slot->ingressNodeId != identity.nodeId;
     identity.protocol = headerValue(headers, "sec-websocket-protocol");
-    identity.handshakeMs = monotonicTimeMs() - startedAt;
+    const auto answeredAt = monotonicTimeMs();
+    identity.handshakeMs = answeredAt - startedAt;
+    if (localIngressAt) identity.ingressHandshakeMs = answeredAt - *localIngressAt;
     const auto invocation = process->invocationId;
     WebSocketRelay::Hooks hooks;
     const auto leaseGeneration = slot->leaseGeneration;
@@ -4779,25 +4830,62 @@ public:
       server.webSockets().keepManagedTransport(runningTransport.addBranch());
       running = kj::mv(runningTransport);
     } else {
-      running = relay->run().fork();
+      auto transport = relay->run();
+      if (localIngressAt) {
+        transport = kj::mv(transport).then([this] {
+          localTransportEnded();
+        }, [this](kj::Exception&& failure) {
+          localTransportEnded();
+          kj::throwRecoverableException(kj::mv(failure));
+        });
+      }
+      running = kj::mv(transport).fork();
     }
     return kj::mv(pipe.ends[0]);
   }
   bool hasStarted() const { return started; }
   bool upgraded() const { return running != kj::none; }
   bool nodeOwned() const { return managedInput != nullptr; }
+  kj::Promise<void> allowLocalSettlement(kj::Promise<void> request) {
+    KJ_IF_SOME(closed, localRelayClosed) {
+      auto expiry = kj::mv(closed.promise).then([this](bool graceExpired) -> kj::Promise<void> {
+        if (!graceExpired) {
+          co_await slot->server->clock().afterDelay(WebSocketRelay::CLOSE_GRACE_MS * kj::MILLISECONDS);
+        }
+        phaseTiming("websocket-workerd-grace-expired", startedAt, slot->process);
+        kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "local WebSocket close grace expired"));
+      });
+      return kj::mv(request).exclusiveJoin(kj::mv(expiry));
+    }
+    return request;
+  }
   // The request toward workerd ended (its failure, if it failed): the relay may still be closing the connection.
   kj::Promise<void> settled(kj::Maybe<kj::Exception> failure) {
-    if (!nodeOwned()) relay->innerSettled(kj::mv(failure));
+    if (localIngressAt && failure == kj::none) phaseTiming("websocket-workerd-complete", startedAt, slot->process);
+    if (relay.get() != nullptr) relay->innerSettled(kj::mv(failure));
     return KJ_ASSERT_NONNULL(running).addBranch();
   }
 
 private:
+  void localTransportEnded() {
+    bool graceExpired = relay->expiredCloseGrace();
+    // The relay drops the borrowed client socket here. Keep the native pipe
+    // until its HTTP request settles so it can return after a normal close.
+    settlingSocket = relay->releaseWorkerSocket();
+    relay = nullptr;
+    kj::downcast<LocalWebSocketResponse>(inner).endLocalWebSocket();
+    auto& closed = KJ_ASSERT_NONNULL(localRelayClosed);
+    if (closed.fulfiller->isWaiting()) closed.fulfiller->fulfill(kj::mv(graceExpired));
+  }
+
   Response& inner;
   std::shared_ptr<AdmissionSlot> slot;
+  std::optional<double> localIngressAt;
   double startedAt;
   bool started = false;
+  kj::Maybe<kj::PromiseFulfillerPair<bool>> localRelayClosed;
   std::shared_ptr<WebSocketRelay::ManagedInput> managedInput;
+  kj::Own<kj::WebSocket> settlingSocket;
   kj::Own<WebSocketRelay> relay;
   kj::Maybe<kj::ForkedPromise<void>> running;  // destroyed before the relayed response
 };
@@ -4819,7 +4907,8 @@ private:
 class AdmissionHttpService final: public kj::HttpService {
 public:
   AdmissionHttpService(kj::Own<kj::HttpService> inner, std::shared_ptr<AdmissionSlot> slot,
-      const kj::HttpHeaderTable& headers): inner(std::move(inner)), slot(std::move(slot)), headers(headers) {}
+      const kj::HttpHeaderTable& headers, std::optional<double> localIngressAt)
+      : inner(std::move(inner)), slot(std::move(slot)), headers(headers), localIngressAt(localIngressAt) {}
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& requestHeaders,
       kj::AsyncInputStream& body, Response& response) override {
     auto finish = kj::defer([this, slot = slot] {
@@ -4887,7 +4976,7 @@ private:
   // ends normally after it, so that every node on the way keeps the connection until its close frames have passed.
   kj::Promise<void> webSocketRequest(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& requestHeaders,
       kj::AsyncInputStream& body, Response& response) {
-    auto tracked = kj::heap<ExecutionResponse>(response, slot);
+    auto tracked = kj::heap<ExecutionResponse>(response, slot, localIngressAt);
     kj::Maybe<kj::Exception> failed;
     std::string failure;
     try {
@@ -4904,7 +4993,7 @@ private:
           .catch_([process = slot->process](kj::Exception&& error) -> kj::Promise<void> {
         return process->rejectAfterCrash(kj::mv(error));
       });
-      co_await request;
+      co_await tracked->allowLocalSettlement(kj::mv(request));
     } catch (const kj::Exception& error) {
       if (slot->process) slot->process->snapshotAfterFailure();
       failed = error.clone();
@@ -4948,6 +5037,7 @@ private:
   kj::Own<kj::HttpService> inner;
   std::shared_ptr<AdmissionSlot> slot;
   const kj::HttpHeaderTable& headers;
+  std::optional<double> localIngressAt;
 };
 class AdmissionDispatcher final: public rpc::EventDispatcher::Server {
 public:
@@ -4955,6 +5045,24 @@ public:
       capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers)
       : inner(std::move(inner)), slot(std::move(slot)), factory(factory), headers(headers) {}
   kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
+    context.initResults().setHttp(factory.kjToCapnp(openHttpService()));
+    // Resolution failures travel through the pipelined service and are classified there.
+    return kj::READY_NOW;
+  }
+  kj::Own<kj::HttpService> openLocalWebSocket(double receivedAt) {
+    KJ_ASSERT(slot->root && !slot->durable);
+    return openHttpService(receivedAt);
+  }
+  // The same event as a JS RPC session: the slot is held for the session's life, as it is for a request's.
+  kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override {
+    auto opened = inner.jsRpcSessionRequest(capnp::MessageSize{4, 0}).send();
+    auto results = context.initResults(capnp::MessageSize{4, 2});
+    results.setTopLevel(opened.getTopLevel());
+    results.setSession(opened.getSession());
+    return kj::READY_NOW;
+  }
+private:
+  kj::Own<kj::HttpService> openHttpService(std::optional<double> localIngressAt = {}) {
     const auto started = monotonicTimeMs();
     pathMark(slot->timing, "http-service");
     auto call = inner.getHttpServiceRequest().send();
@@ -4968,29 +5076,29 @@ public:
         slot->markDurableResponseComplete();
       });
     }
-    context.initResults().setHttp(factory.kjToCapnp(kj::heap<AdmissionHttpService>(
-        factory.capnpToKj(call.getHttp(), {}, kj::mv(onResponseComplete)), slot, headers)));
+    auto service = kj::heap<AdmissionHttpService>(
+        factory.capnpToKj(call.getHttp(), {}, kj::mv(onResponseComplete)), slot, headers, localIngressAt);
     phaseTiming("in-flight-wrapper", started, slot->process);
-    // Resolution failures travel through the pipelined service and are classified there.
-    return kj::READY_NOW;
+    return service;
   }
-  // The same event as a JS RPC session: the slot is held for the session's life, as it is for a request's.
-  kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override {
-    auto opened = inner.jsRpcSessionRequest(capnp::MessageSize{4, 0}).send();
-    auto results = context.initResults(capnp::MessageSize{4, 2});
-    results.setTopLevel(opened.getTopLevel());
-    results.setSession(opened.getSession());
-    return kj::READY_NOW;
-  }
-private:
   rpc::EventDispatcher::Client inner;
   std::shared_ptr<AdmissionSlot> slot;
   capnp::HttpOverCapnpFactory& factory;
   const kj::HttpHeaderTable& headers;
 };
 rpc::EventDispatcher::Client trackAdmission(rpc::EventDispatcher::Client dispatcher,
-    std::shared_ptr<AdmissionSlot> slot, capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers) {
-  return rpc::EventDispatcher::Client(kj::heap<AdmissionDispatcher>(std::move(dispatcher), std::move(slot), factory, headers));
+    std::shared_ptr<AdmissionSlot> slot, capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
+    capnp::CapabilityServerSet<rpc::EventDispatcher>& localDispatchers) {
+  return localDispatchers.add(kj::heap<AdmissionDispatcher>(std::move(dispatcher), std::move(slot), factory, headers));
+}
+
+kj::Own<kj::HttpService> ServerCore::openLocalWebSocket(rpc::EventDispatcher::Client& dispatcher, double receivedAt) {
+  // Both successful local placement paths return the admitted dispatcher directly.
+  // Remote dispatchers, placement refusals and unresolved capabilities use the RPC bridge.
+  KJ_IF_SOME(local, localDispatchers.tryGetLocalServerSync(dispatcher)) {
+    return kj::downcast<AdmissionDispatcher>(local).openLocalWebSocket(receivedAt);
+  }
+  return {};
 }
 
 struct InvocationAttempt {
@@ -8791,11 +8899,17 @@ public:
       kj::AsyncInputStream& requestBody,
       kj::HttpService::Response& response, std::shared_ptr<coworkerd::RequestLease> requestLease,
       SharedPathTiming timing, std::string target, std::unique_ptr<IngressWebSocket> webSocket) {
+    auto workerService = webSocket ? server.openLocalWebSocket(opened.dispatcher, webSocket->receivedAtMonotonicMs)
+                                   : kj::Own<kj::HttpService>();
+    const bool localUpgrade = workerService.get() != nullptr;
+    capnp::RemotePromise<rpc::EventDispatcher::GetHttpServiceResults> getHttp = nullptr;
+    if (!localUpgrade) {
+      getHttp = opened.dispatcher.getHttpServiceRequest().send();
+      workerService = factory.capnpToKj(getHttp.getHttp());
+    }
     auto exchange = kj::heap<Exchange>(server, response, method, timing, std::move(target),
-        std::move(requestLease), std::move(webSocket));
+        std::move(requestLease), std::move(webSocket), localUpgrade);
     auto& ref = *exchange;
-    auto getHttp = opened.dispatcher.getHttpServiceRequest().send();
-    auto workerService = factory.capnpToKj(getHttp.getHttp());
     auto body = kj::newOneWayPipe(requestBody.tryGetLength());
     auto ownHeaders = kj::heap(kj::mv(headers));
     auto backend = workerService->request(method, url, *ownHeaders, *body.in, ref);
@@ -8818,13 +8932,13 @@ public:
 
 private:
   // The response the backend sends, relayed to the client as it arrives.
-  class Exchange final: public kj::HttpService::Response {
+  class Exchange final: public LocalWebSocketResponse {
   public:
     Exchange(ServerCore& server, kj::HttpService::Response& client, kj::HttpMethod method, SharedPathTiming timing,
         std::string target, std::shared_ptr<coworkerd::RequestLease> requestLease,
-        std::unique_ptr<IngressWebSocket> webSocket)
+        std::unique_ptr<IngressWebSocket> webSocket, bool localUpgrade)
         : server(server), client(client), method(method), timing(std::move(timing)), target(std::move(target)),
-          requestLease(std::move(requestLease)), webSocket(std::move(webSocket)) {
+          requestLease(std::move(requestLease)), localUpgrade(localUpgrade), webSocket(std::move(webSocket)) {
       auto paf = kj::newPromiseAndFulfiller<void>();
       done = kj::mv(paf.promise);
       doneFulfiller = kj::mv(paf.fulfiller);
@@ -8864,6 +8978,8 @@ private:
       started = true;
       auto socket = client.acceptWebSocket(headers);
       requestLease->beginDrain();
+      // The local execution relay owns the client socket through the close.
+      if (localUpgrade) return socket;
       WebSocketRelay::Identity identity;
       identity.nodeId = server.placementConfig().serverId;
       identity.workerId = webSocket->workerId; identity.versionId = webSocket->versionId; identity.treeId = webSocket->treeId;
@@ -8883,6 +8999,11 @@ private:
       relayTask = kj::none;
       relay = nullptr;
       webSocket.reset();
+    }
+    void endLocalWebSocket() override {
+      KJ_ASSERT(localUpgrade);
+      webSocket.reset();
+      complete();
     }
 
   private:
@@ -8956,6 +9077,7 @@ private:
     kj::Maybe<uint64_t> expected;
     uint64_t written = 0, completedAtUnixMs = 0;
     bool started = false, completed = false, isSettled = false;
+    const bool localUpgrade;
     std::unique_ptr<IngressWebSocket> webSocket;
     kj::Own<WebSocketRelay> relay;
     kj::Maybe<kj::Promise<void>> relayTask;  // destroyed before the relay
