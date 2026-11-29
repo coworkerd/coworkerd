@@ -5,6 +5,12 @@ RustFS uses four storage containers on one Docker Engine, with separate volumes.
 three-node quickstart, two isolated tenants, deployment and rollback, index convergence through control
 plane restart, SQL atomicity, Coworkerd ownership and recovery, and peer WAL acknowledgement.
 
+The manual hosted run completed both compatibility suites at **6/6**. Both backends passed paired
+sampling and direct S3 correctness. RustFS met every six-second completion window. SeaweedFS missed all
+eight windows in the 16-writer shared-key create pattern and met the other 56 windows. Both archives
+identify the tested checkout as `d0c94df6574a380613b1f5343264b38cadb035a9`.
+[Hosted run 46255571533](https://github.com/coworkerd/coworkerd/actions/runs/46255571533)
+
 ## What the revised suite checks
 
 - The packaged `coworkerd check storage` runs during init. A test relay retains only the synthetic round
@@ -23,13 +29,42 @@ plane restart, SQL atomicity, Coworkerd ownership and recovery, and peer WAL ack
   the original body and ETag. Protected objects include another node's keys, the confusable `node-10`
   prefix, cluster state, tenant state and code. [Versioned policies](guide/install.md#rustfs-evaluation)
 
+In both job modes all four product clients applied tenant-index revision 9. RustFS's control plane issued
+240 storage requests during the compatibility quickstart and 238 during the paired quickstart. SeaweedFS's
+control plane issued 246 in each mode. Its four product clients used the single `storage` gateway.
+The compatibility takeover preserved the confirmed counter and moved the owner to a higher epoch on
+each backend. [Compatibility artifact](https://github.com/coworkerd/coworkerd/actions/runs/46255571533/artifacts/15307658123)
+
+| Store | S3 gateways checked per job | Identity assertions per job | Protected PUT denials | Protected DELETE denials | No-prefix LIST denials |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RustFS | 4 | 524 | 84 | 84 | 12 |
+| SeaweedFS | 1 | 128 | 21 | 21 | 3 |
+
+All tabulated denials returned `403 AccessDenied`. The allowed, read-back and denied assertions ran on
+each listed gateway with a separate identity per Coworkerd node and a bucket-scoped deployment identity
+for RustFS. [Paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46255571533/artifacts/15308359172)
+
 ### Native storage probe and retry behavior
+
+The compatibility job traced two init fixtures per backend, including the peer-ack fixture. The paired
+job traced one per backend. Each of these six traces contained 160 PUTs with one `200` per key for 20
+keys and 140 `412 PreconditionFailed` replies. Each also recorded 20 `204` cleanup deletes. The native
+summaries and raw traces agree, with zero unclassified exceptions or observed transport failures.
+
+The init observer terminates HTTP and forwards requests through a separate upstream connection pool.
+It preserves the signed request target and Host and records only the synthetic probe ID, round, writer
+number, method, elapsed time and status, bounded S3 code or transport symptom. URLs, credentials and
+payloads are excluded from its output. The extra hop can change connection reuse, close propagation and
+timing, which can hide behavior seen by a direct client. Errors before a request reaches the relay are
+outside its view. The trace also has no native exception details or backend execution stages.
+Coworkerd nodes, the control plane and the timed S3 client connect directly to storage.
+[Init observer](https://github.com/coworkerd/coworkerd/blob/d0c94df6574a380613b1f5343264b38cadb035a9/tests/cluster/storage/probe-relay.mjs)
 
 Coworkerd 0.6.0 reports a create exception only as `concurrency.statuses.error`. Four of the six prior
 RustFS fixtures reported 6 or 7 errors out of 160 calls. All six SeaweedFS fixtures reported 20 successful
 creates and 140 precondition failures. The legacy archives have no per-request native response trace.
-Each RustFS fixture still counted one successful create per key. The legacy success status did not establish
-the HTTP outcome of the opaque exceptions. [Packaged probe source](https://github.com/coworkerd/coworkerd/blob/e949e6422e45c464ef2d678a717e7937541265fa/common/object-state.c%2B%2B#L319-L365)
+Each RustFS fixture still counted one successful create per key. The status and cause of those earlier
+exceptions remain unresolved. [Packaged probe source](https://github.com/coworkerd/coworkerd/blob/e949e6422e45c464ef2d678a717e7937541265fa/common/object-state.c%2B%2B#L319-L365)
 
 A first `200` succeeds and a first `409` or `412` reports that another writer owns the key. Any other HTTP
 status throws with its status and S3 code, with no create retry for that reply. On a transport exception,
@@ -40,9 +75,10 @@ DELETE, may retry an exchange exception once on a new connection. [Create and re
 
 ## Revised paired measurement
 
-The GitHub Actions workflow is manually dispatched. Both backends run sequentially on one dedicated Ubuntu
-runner with the same product package, request bodies, dataset, write schedule, product and client limits,
-and an aggregate storage limit of 2 CPUs and 3 GiB. Timed conditional writes go to one gateway per backend.
+The manually dispatched paired job ran RustFS then SeaweedFS on one dedicated Ubuntu 24.04 runner with
+four Intel Xeon 6975P-C vCPUs. Both used the same product package, request bodies, dataset, write schedule,
+product and client limits, and an aggregate storage limit of 2 CPUs and 3 GiB. Timed conditional writes go
+to one gateway per backend.
 For each pattern, one warm-up precedes eight rounds starting six seconds apart. The driver offers one,
 two or sixteen concurrent writes per start. Create-if-absent has equivalent independent-key and shared-key
 patterns at widths two and sixteen. `If-Match` rows cover an additional storage property. Coworkerd does
@@ -55,10 +91,65 @@ and may overlap in flight. Verification starts at the primary after the round's 
 gateways after the schedule. Sampling and storage correctness gate CI. The six-second reply and primary
 verification target has a separate verdict. The complete request record retains valid late replies.
 
-The latest completed hosted evidence below used the legacy harness. The revised comparison needs a hosted
-artifact from the revised harness before its two- and sixteen-writer timings can be reported.
+Each backend submitted and retained **336/336 valid HTTP replies** across 64 windows, excluding warm-ups.
+Both recorded zero timed PUTs in the Node HTTP Agent queue. The latest handoff to transport was 3.921 ms
+after the planned start on RustFS and 6.257 ms on SeaweedFS. This check covers the timed client's Agent.
+The latency distributions still include client, network and server time. Separate rounds can overlap in
+flight after a late reply.
 
-## Legacy hosted observations
+| Request pattern | Replies per store | RustFS p50 / p95 / max (ms) | SeaweedFS p50 / p95 / max (ms) |
+| --- | ---: | ---: | ---: |
+| Create, 1 writer | 8 | 10.759 / 35.335 / 35.335 | 2.573 / 2.711 / 2.711 |
+| Create, 2 writers on separate keys | 16 | 14.372 / 41.128 / 41.128 | 2.228 / 2.674 / 2.674 |
+| Create, 2 writers on one key | 16 | 13.266 / 1,319.486 / 1,319.486 | 2.379 / 2.951 / 2.951 |
+| Create, 16 writers on separate keys | 128 | 99.206 / 284.194 / 285.446 | 5.422 / 6.851 / 7.987 |
+| Create, 16 writers on one key | 128 | 1,282.973 / 1,350.785 / 1,368.312 | 6,010.804 / 13,020.241 / 14,019.450 |
+| If-Match, 1 writer | 8 | 11.402 / 12.114 / 12.114 | 2.292 / 2.566 / 2.566 |
+| If-Match, 2 writers on separate keys | 16 | 15.750 / 17.384 / 17.384 | 2.252 / 2.583 / 2.583 |
+| If-Match, 2 writers on one key | 16 | 13.974 / 1,278.776 / 1,278.776 | 2.307 / 2.871 / 2.871 |
+
+Percentiles use the median and nearest-rank p95, so p95 is the maximum for samples of eight or sixteen.
+Each shared-key round returned one `200`. Both two-writer create groups returned eight `412` replies,
+with median 12.991 ms on RustFS and 2.604 ms on SeaweedFS. Both sixteen-writer create groups returned
+120 `412` replies, with median 1,287.273 ms on RustFS and 6,013.308 ms on SeaweedFS. The 16-writer
+winners' medians were 51.841 ms and 4.512 ms, respectively. Both stores passed winner, ETag and read-back
+checks.
+
+| Store | Valid replies | Replies within six seconds | Windows meeting six seconds | Completion target |
+| --- | ---: | ---: | ---: | --- |
+| RustFS | 336/336 | 336/336 | 64/64 | Pass |
+| SeaweedFS | 336/336 | 269/336 | 56/64 | Fail |
+
+On the SeaweedFS shared-key 16-writer pattern, 61/128 replies met the target and 0/8 complete windows
+met it. All 67 late replies were `412 PreconditionFailed` and were already late when the client saw the
+headers. Late reply counts by round were 9, 9, 5, 9, 9, 9, 8 and 9. Up to 12 PUTs from earlier rounds
+were still in flight when a later round began. On RustFS, all 128 replies and all eight windows in that
+pattern met the target. Both stores met the target in all two-writer windows. At sixteen writers,
+the median interval from socket assignment or TCP connect, whichever came later, to response headers
+was 1,281.720 ms on RustFS and 6,009.961 ms on SeaweedFS. This interval still includes client and
+network time. The roughly 1.3 s contended RustFS observation recurred, and its internal cause remains
+unresolved.
+[Raw samples and per-window results](https://github.com/coworkerd/coworkerd/actions/runs/46255571533/artifacts/15308359172)
+
+### Deployment and graceful takeover
+
+There were five observations per metric and backend. Each deployment package contained three files
+and 4,608 bytes. Convergence required the new version on all three ingresses and the control plane's
+tenant-index revision. Takeover timing starts at the Compose stop request. The first correct read
+checks the acknowledged counter. Full successor verification also checks the D1 response and a higher
+shard epoch.
+
+| Client-observed path | RustFS p50 / max (s) | SeaweedFS p50 / max (s) |
+| --- | ---: | ---: |
+| Deploy command through activation | 2.307 / 2.325 | 2.126 / 2.146 |
+| Deployment through ingress and index convergence | 4.999 / 5.008 | 4.999 / 5.018 |
+| Owner stop request through first correct counter read | 25.735 / 25.921 | 25.618 / 25.729 |
+| Owner stop request through full successor verification | 25.773 / 51.121 | 50.873 / 50.966 |
+
+The recovery measurements include Compose and client polling and all five observations on each backend
+passed the data and epoch checks. [Deployment and takeover samples](https://github.com/coworkerd/coworkerd/actions/runs/46255571533/artifacts/15308359172)
+
+## Legacy queue-biased observations
 
 | Harness and hosted run | Normal compatibility RustFS / SeaweedFS | RustFS native errors, compatibility / paired | Shared-key create p50 / p95, RustFS | Shared-key create p50 / p95, SeaweedFS | Six-second windows, RustFS / SeaweedFS |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -103,7 +194,7 @@ create-if-absent comparison. These results are separate request patterns.
 | One writer | 8 | 10.08 / 10.72 / 14.66 | 2.34 / 2.55 / 2.93 |
 | Sixteen independent keys | 128 | 101.30 / 103.69 / 194.45 | 5.02 / 5.68 / 9.83 |
 
-### Deployment and graceful takeover
+### Legacy deployment and graceful takeover
 
 Five observations per metric and backend in each legacy run. Convergence included all three ingresses and
 the tenant-index revision. Takeover was measured from the Compose stop request. The first correct read
@@ -128,8 +219,21 @@ stores. The first run recovered all 77 acknowledged writes on RustFS and all 68 
   The RustFS 1.0.7 image index is `sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`.
   The SeaweedFS 4.48 index is `sha256:4e61d15fd35994cb1e43e1e553dff106794841fd9a99ade2fc8c8bfce4d7872d`.
   [Official release](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.0)
-- The artifacts contain both backends' raw request records, release checksums, runner and quota details,
-  and execution order. [First paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46231739582/artifacts/15298404690) · [Second paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46236187694/artifacts/15299629697) · [Latest legacy paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46240640985/artifacts/15302378080)
-- Cross-host RustFS operation, storage member loss, pause/resume, partition/healing and whole-store restart
-  during writes remain unverified. RustFS support remains undecided, and #190 stays open.
-  [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
+- Both current archives contain the exact checkout, raw data for both stores, runner details, store
+  order and the same verified amd64 release checksums. The downloaded ZIP sizes and SHA-256 receipts
+  match GitHub's artifact records.
+- Legacy raw request archives remain available. [First paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46231739582/artifacts/15298404690) · [Second paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46236187694/artifacts/15299629697) · [Latest legacy paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46240640985/artifacts/15302378080)
+
+| Artifact, run 46255571533 attempt 1 | ZIP bytes | ZIP SHA-256 |
+| --- | ---: | --- |
+| [Compatibility 15307658123](https://github.com/coworkerd/coworkerd/actions/runs/46255571533/artifacts/15307658123) | 11,658 | `978bdcf51d8a9951517c06b6b3d82b2ad20890e01a8c5beaf6363b9a1032347c` |
+| [Paired baseline 15308359172](https://github.com/coworkerd/coworkerd/actions/runs/46255571533/artifacts/15308359172) | 59,439 | `f1153e190360a86adc5eb390c4f6924d6335ecd218ccfe6d99e56c2044ff1aea` |
+
+## Remaining RustFS qualification
+
+Cross-host operation remains unverified. During ongoing writes, storage-member exit, member pause and
+resume, network partition and healing, and whole-store restart also remain unverified. The at-most-one
+winner, consistent winner read-back, preservation of acknowledged writes and same-topology native probe
+still need evidence for each of those conditions. The earlier opaque native exceptions and the cause of
+the approximately 1.3 s contended create also remain unresolved. RustFS support remains undecided, and
+#190 stays open. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
