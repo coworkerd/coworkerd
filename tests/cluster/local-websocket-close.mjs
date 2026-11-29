@@ -35,6 +35,7 @@ export async function localWebSocketClose(cluster) {
   const next = (socket, event) => once(socket, event, { signal: AbortSignal.timeout(10000) });
   const rows = async tag => (await cluster.compose(['logs', '--no-color', '--no-log-prefix', node]))
     .split('\n').filter(line => line.startsWith(tag + ' ')).map(line => JSON.parse(line.slice(tag.length + 1)));
+  const observedOpens = new Set();
 
   async function withSocket(scenario, run) {
     const url = new URL(path + '/' + scenario, cluster.urls[node]);
@@ -42,9 +43,13 @@ export async function localWebSocketClose(cluster) {
     const socket = new WebSocket(url);
     try {
       await next(socket, 'open');
-      const open = (await rows('[websocket]')).filter(row =>
-        row.event === 'open' && row.role === 'execution' && row.workerId === worker).at(-1);
-      assert.ok(open?.invocationId);
+      const open = await eventually(`the ${scenario} execution open row is visible`, async () => {
+        const match = (await rows('[websocket]')).find(row => row.event === 'open' &&
+          row.role === 'execution' && row.workerId === worker && !observedOpens.has(row.invocationId));
+        assert.ok(match?.invocationId);
+        return match;
+      });
+      observedOpens.add(open.invocationId);
       const closed = next(socket, 'close').then(([code, reason]) => [code, reason.toString()]);
       closed.catch(() => {});
       await run(socket, open, closed);
