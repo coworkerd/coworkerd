@@ -202,6 +202,7 @@ public:
   ~DatabaseReplay();
   // Applies one record; false (with the reason) when its frames do not check out, which ends the replay there.
   bool apply(const LogRecord& record, std::string* error);
+  bool finish();
   kj::Promise<bool> finishAsync();
   uint64_t appliedRecords() const { return records; }
   uint64_t appliedFrames() const { return framesApplied; }
@@ -582,6 +583,8 @@ private:
     double lastAccessMs = 0, lastCheckpointAskMs = 0;
     double checkpointDueMs = 0;
     uint64_t cachedDiskBytes = 0;
+    // Files that may survive an interrupted replacement, even without live facet metadata.
+    std::set<uint32_t> replacementDiskFacets;
     bool manifestDirty = false;
     std::string repairReason;
     std::pair<uint64_t, uint64_t> repairGeneration, rebuildGeneration, imageRepairGeneration;
@@ -778,7 +781,8 @@ private:
 
   // ---- the log ----
   Object* objectOf(const std::string& objectName);
-  class LogWorker;
+  class FileWorker;
+  class RebuildFileWorkers;
   struct LogAppend {
     std::shared_ptr<const std::string> encoded;
     uint64_t sequence;  // Zero for a seal marker, which does not advance the record watermark.
@@ -941,6 +945,7 @@ private:
   };
 
   // ---- what this machine's files are at, so the same boot reuses them ----
+  std::string encodePosition(const Object& object) const;
   bool writePosition(const Object& object);
   kj::Promise<void> readPositions(bool slice);
   std::optional<std::string> prepareOpen(Object& object, const std::string* targetChannel = nullptr);
@@ -986,10 +991,9 @@ private:
   kj::Promise<std::optional<ObjectManifest>> readManifest(std::string namespaceId, std::string objectId);
   kj::Promise<uint64_t> recoveryLowerBound(const ObjectIdentity&, const std::optional<ObjectManifest>&,
       bool preparingLocally);
-  kj::Promise<void> downloadSnapshot(const ObjectManifest& manifest, const RootStorageRef& ref,
-      const std::string& staging, std::function<void()> check = {}, std::function<void(double)> observeFsync = {});
-  kj::Promise<void> downloadSnapshotPart(const ObjectManifest& manifest, uint32_t facetId, uint64_t part, int fd,
-      off_t offset);
+  kj::Promise<void> downloadSnapshot(const std::string& objectName, const ObjectManifest& manifest,
+      const RootStorageRef& ref, const std::string& staging, std::function<void()> check,
+      std::function<void(double)> observeFsync = {});
   kj::Promise<std::vector<LogRecord>> readSegments(const ObjectManifest& manifest, const std::string& objectName,
       SegmentReadStats* stats = nullptr);
   struct TailRecovery {
@@ -1010,6 +1014,7 @@ private:
       bool preparingLocally);
   kj::Promise<ObjectResponse> readRecoveryMetadata(std::string key, uint32_t timeoutMs);
   kj::Promise<void> recoveryWake();
+  kj::Promise<void> waitForLocalTailSlice();
   kj::Promise<TailRecovery> fetchTails(ObjectIdentity identity, const std::optional<ObjectManifest>& manifest,
       double startedMs, RebuildRun&, kj::Own<kj::PromiseFulfiller<bool>> localPreparation = {});
   void noteLateTail(const std::string& objectName, const LogRecord& record, uint64_t cutEpoch);
@@ -1024,9 +1029,22 @@ private:
       std::vector<ManifestFacet> facets, uint64_t snapshotShardEpoch,
       std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void(const LogRecord&)> beforeWrite,
       std::function<void()> check, std::function<void(double)> observeFsync = {});
+  kj::Promise<std::map<uint32_t, Facet>> replayRebuildFiles(const std::string& objectName, RootStorageRef storage,
+      uint64_t targetEpoch, std::string staging, std::vector<LogRecord> history, std::vector<ManifestFacet> facets,
+      uint64_t snapshotShardEpoch, std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void()> check,
+      std::function<void(double)> observeFsync);
   kj::Promise<void> measureRecoveryLoop();
   kj::Promise<void> sweepSegmentCache();
-  void writeFacetIndex(const RootStorageRef& ref, const std::vector<ManifestFacet>& facets);
+  kj::Promise<std::optional<uint32_t>> replaceRebuiltFiles(const std::string& objectName, RootStorageRef storage,
+      std::string staging, std::set<uint32_t>& stagingFacets, const std::map<uint32_t, Facet>& rebuilt);
+  enum class RebuildFileStep { WAL_REMOVED, SHM_REMOVED, DATABASE_INSTALLED,
+    OBSOLETE_DATABASE_REMOVED, INDEX_OPENED, INDEX_WRITTEN };
+  using RebuildFileObserver = std::function<void(RebuildFileStep, uint32_t)>;
+  RebuildFileObserver observeRebuildFileStep;  // Test checkpoints within the real file sequence.
+  static std::optional<uint32_t> writeFacetIndex(const std::filesystem::path& path,
+      const std::vector<ManifestFacet>& facets, const RebuildFileObserver& observe);
+  template <typename Function>
+  auto runRebuildFileJob(const std::string& objectName, Function work, bool measureInstalledFiles = false);
 
   Settings settings;
   std::optional<ObjectStore> store;
@@ -1043,7 +1061,8 @@ private:
   uint64_t nextSeq = 0;             // the node sequence of the next record
   uint64_t sealedSeq = 0;           // every record up to here is in a segment
   uint64_t segmentNumber = 0;
-  std::unique_ptr<LogWorker> logWorker;
+  std::unique_ptr<FileWorker> logWorker;
+  std::unique_ptr<RebuildFileWorkers> rebuildFileWorkers;
   bool epochChanging = false, logWriting = false, logFlushRequested = false;
   bool logAppendFailed = false;     // no more appends after a possibly partial record
   uint64_t appendedSeq = 0, flushedSeq = 0;
@@ -1169,6 +1188,8 @@ private:
   std::function<std::shared_ptr<const ObjectResponse>(const std::string&, uint32_t, uint64_t, uint64_t)> predecessorEpochHook;
   uint64_t reusedPredecessorEpochs = 0;
   RecoveryGate tailPages{timer, settings.config.recoverParallelism};
+  double localTailSliceEndMs = 0;
+  std::optional<kj::ForkedPromise<void>> nextLocalTailSlice;
   struct OwnerRead {
     kj::ForkedPromise<OwnerHeartbeat> answer;
     std::shared_ptr<double> settledAtMs;
@@ -1242,6 +1263,7 @@ private:
 
   // The promises' cancellation callbacks use the gate and settled maps: both
   // must outlive the last pending operation during process shutdown.
+  std::map<std::string, kj::ForkedPromise<void>> pendingRebuildFiles;
   std::set<std::string> settledRebuilds;
   std::map<std::string, kj::ForkedPromise<void>> rebuilding;
   std::map<std::string, std::unique_ptr<kj::Canceler>> rebuildCancelers;

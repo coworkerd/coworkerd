@@ -486,23 +486,31 @@ kj::Promise<void> downloadRecoverySnapshot(HistoryGet get, const ObjectManifest&
   co_return;
 }
 
-kj::Promise<void> downloadRecoveryPart(HistoryGet get, const ObjectManifest& manifest, uint32_t facetId, uint64_t part,
-    int fd, off_t offset, HistoryCheck check) {
+kj::Promise<std::string> fetchRecoveryPart(HistoryGet get, const ObjectManifest& manifest, uint32_t facetId,
+    uint64_t part, HistoryCheck check) {
   const auto key = objectSnapshotPartKey(manifest.namespaceId, manifest.objectId, manifest.snapshotSequence, facetId,
       part);
   auto object = co_await get(key);
   if (check) check();
   KJ_REQUIRE(object.status == 200, "a part of a Durable Object's snapshot is not on the store", key.c_str(),
       object.status);
+  co_return std::move(object.bytes);
+}
+
+void writeRecoveryPart(int fd, off_t offset, std::string_view bytes) {
   size_t written = 0;
-  while (written < object.bytes.size()) {
-    auto wrote = ::pwrite(fd, object.bytes.data() + written, object.bytes.size() - written, offset + off_t(written));
+  while (written < bytes.size()) {
+    auto wrote = ::pwrite(fd, bytes.data() + written, bytes.size() - written, offset + off_t(written));
     if (wrote < 0 && errno == EINTR) continue;
     KJ_REQUIRE(wrote > 0, "cannot write a part of a Durable Object's snapshot");
     written += size_t(wrote);
   }
-  co_return;
 }
 
+kj::Promise<void> downloadRecoveryPart(HistoryGet get, const ObjectManifest& manifest, uint32_t facetId, uint64_t part,
+    int fd, off_t offset, HistoryCheck check) {
+  auto bytes = co_await fetchRecoveryPart(std::move(get), manifest, facetId, part, std::move(check));
+  writeRecoveryPart(fd, offset, bytes);
+}
 
 } // namespace coworkerd
