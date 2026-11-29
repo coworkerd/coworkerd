@@ -676,9 +676,11 @@ void invocationLeaseLifecycle() {
   auto* held = leases.find("socket");
   KJ_REQUIRE(held->held && !held->requestLease && held->presents(100) && !held->presents(130));
   KJ_REQUIRE(held->budget.debit(true) == BudgetDebit::charged);
-  KJ_REQUIRE(!leases.renewSocket("socket", socket, 130) && held->budget.remaining == 4 && held->budget.d1Remaining == 2);
-  KJ_REQUIRE(leases.renewSocket("socket", socket, 140));
-  KJ_REQUIRE(leases.renewSocket("socket", socket, 160));
+  using SocketMessage = InvocationLeases::SocketMessage;
+  auto receive = [&](double deadline) { return leases.receiveSocketMessage("socket", socket, deadline, [] {}); };
+  KJ_REQUIRE(receive(130) == SocketMessage::ACCEPTED && held->budget.remaining == 4 && held->budget.d1Remaining == 2);
+  KJ_REQUIRE(receive(140) == SocketMessage::RENEWED);
+  KJ_REQUIRE(receive(160) == SocketMessage::RENEWED);
   KJ_REQUIRE(!leases.releaseBudget("socket", socket, 141) && leases.expire(140) == 0);
   leases.releaseSocket("socket", socket);
   KJ_REQUIRE(leases.expire(159) == 0 && leases.expire(160) == 1 && leases.records().empty());
@@ -720,7 +722,7 @@ void invocationLeaseGeneration(const std::string_view which) {
       leases.discard(key, old);
     } else {
       KJ_REQUIRE(which == "socket");
-      leases.renewSocket(key, old, 200);
+      leases.receiveSocketMessage(key, old, 200, [] {});
       leases.releaseSocket(key, old);
     }
     oldCredit.release();
@@ -769,6 +771,48 @@ void invocationLeaseGeneration(const std::string_view which) {
   KJ_REQUIRE(!leases.releaseBudget(key, current, 150) && !leases.find(key));
   newCredit.release();
   KJ_REQUIRE(credits.total() == 0 && credits.worker(worker) == 0 && !credits.tenant("alpha"));
+}
+
+void invocationLeaseSocketLogEvent() {
+  using SocketMessage = InvocationLeases::SocketMessage;
+  InvocationLeases leases;
+  const std::string key = "node.invocation";
+  auto open = [&](const char* tree) {
+    auto generation = leases.add(key, InvocationLeaseState{tree, {4, 2}, 0, 100, nullptr, "ingress"});
+    leases.holdSocket(key, generation, 100);
+    return generation;
+  };
+  // The log event under the invocation key currently belongs to whichever
+  // generation owns the key. A reset clears both the count and the warning.
+  struct LogEvent { uint64_t bytes; bool warned; };
+  constexpr LogEvent exhausted{256 * 1024, true};
+  LogEvent log = exhausted;
+  auto receive = [&](InvocationLeaseGeneration generation, double deadline) {
+    return leases.receiveSocketMessage(key, generation, deadline, [&] { log = {}; });
+  };
+  const auto old = open("old-tree");
+  KJ_REQUIRE(receive(old, 100) == SocketMessage::ACCEPTED && log.bytes == 0 && !log.warned,
+      "a current message starts a log event without advancing the deadline");
+  KJ_REQUIRE(leases.find(key)->expiresAtMonotonicMs == 100 && leases.expiryCount() == 1);
+
+  leases.releaseSocket(key, old);
+  KJ_REQUIRE(leases.expire(100) == 1);
+  const auto replacement = open("new-tree");
+  auto* current = leases.find(key);
+  KJ_REQUIRE(current && current->budget.debit(true) == BudgetDebit::charged);
+  log = exhausted;
+  const auto stale = receive(old, 200);
+  KJ_REQUIRE(log.bytes == exhausted.bytes && log.warned, "a stale message must not reset the replacement's log event");
+  KJ_REQUIRE(stale == SocketMessage::STALE && current->expiresAtMonotonicMs == 100 &&
+      current->budget.remaining == 3 && current->budget.d1Remaining == 1 && leases.expiryCount() == 1);
+  KJ_REQUIRE(receive(replacement, 120) == SocketMessage::RENEWED && log.bytes == 0 && !log.warned);
+  KJ_REQUIRE(current->expiresAtMonotonicMs == 120 && current->budget.remaining == 4);
+
+  leases.releaseSocket(key, replacement);
+  KJ_REQUIRE(leases.expire(120) == 1);
+  log = exhausted;
+  KJ_REQUIRE(receive(old, 250) == SocketMessage::STALE && log.bytes == exhausted.bytes && log.warned,
+      "an ordinary callback cannot reset a retained log event after the lease is gone");
 }
 
 void write(const std::filesystem::path& path, const std::string& bytes) {
@@ -1660,6 +1704,7 @@ int main(int argc, char* argv[]) {
   else if (name == "peer-session-liveness") peerSessionLiveness();
   else if (name == "live-request-lease") liveRequestLease();
   else if (name == "invocation-lease-lifecycle") invocationLeaseLifecycle();
+  else if (name == "invocation-lease-websocket-log-event") invocationLeaseSocketLogEvent();
   else if (name.starts_with("invocation-lease-generation-"))
     invocationLeaseGeneration(name.substr(std::string_view("invocation-lease-generation-").size()));
   else if (name == "tenant-execution") tenantExecution();

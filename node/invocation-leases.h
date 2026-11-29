@@ -122,16 +122,26 @@ public:
     }
   }
 
-  bool renewSocket(const std::string& id, InvocationLeaseGeneration generation, double deadline) {
+  enum class SocketMessage { STALE, ACCEPTED, RENEWED };
+
+  // The ordinary relay starts a log event only for the lease that owns the
+  // message. Managed object sockets open a fresh object event for delivery.
+  template <typename StartLogEvent>
+  SocketMessage receiveSocketMessage(const std::string& id, InvocationLeaseGeneration generation, double deadline,
+      StartLogEvent&& startLogEvent) {
     auto lease = current(id, generation);
-    if (lease == leases.end()) return false;
+    if (lease == leases.end()) return SocketMessage::STALE;
     auto& state = lease->second;
     state.budget.refill();
-    if (deadline <= state.expiresAtMonotonicMs) return false;
-    queueExpiry(lease, deadline);
-    if (state.presentedExpiresAtMonotonicMs == 0) state.presentedExpiresAtMonotonicMs = state.expiresAtMonotonicMs;
-    state.expiresAtMonotonicMs = deadline;
-    return true;
+    auto result = SocketMessage::ACCEPTED;
+    if (deadline > state.expiresAtMonotonicMs) {
+      queueExpiry(lease, deadline);
+      if (state.presentedExpiresAtMonotonicMs == 0) state.presentedExpiresAtMonotonicMs = state.expiresAtMonotonicMs;
+      state.expiresAtMonotonicMs = deadline;
+      result = SocketMessage::RENEWED;
+    }
+    startLogEvent();
+    return result;
   }
 
   void releaseSocket(const std::string& id, InvocationLeaseGeneration generation) {

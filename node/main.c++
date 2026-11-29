@@ -1506,8 +1506,10 @@ public:
   void holdLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
     leases.holdSocket(invocationId, generation, monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs));
   }
-  void renewLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
-    if (leases.renewSocket(invocationId, generation, monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs)))
+  void receiveSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation) {
+    const auto deadline = monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs);
+    if (leases.receiveSocketMessage(invocationId, generation, deadline, [&] { nextLogEvent(invocationId); }) ==
+        coworkerd::InvocationLeases::SocketMessage::RENEWED)
       ++renewedLeases;
   }
   // The connection ended: its lease expires as any other from here on.
@@ -4845,9 +4847,10 @@ public:
     const auto invocation = process->invocationId;
     WebSocketRelay::Hooks hooks;
     const auto leaseGeneration = slot->leaseGeneration;
-    hooks.message = [&server, invocation, leaseGeneration]() {
-      server.renewLease(invocation, leaseGeneration);
-      server.nextLogEvent(invocation);
+    // Managed frames use deliverDurableSocket(), which opens a fresh object
+    // log event on dispatch even after the upgrade's ordinary lease retires.
+    if (!nodeTransport) hooks.message = [&server, invocation, leaseGeneration]() {
+      server.receiveSocketMessage(invocation, leaseGeneration);
     };
     hooks.limitCode = [process]() -> std::string {
       if (process->processMemoryPressure()) return "PROCESS_MEMORY_PRESSURE";

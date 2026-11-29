@@ -302,6 +302,7 @@ add_test(NAME node-peer-half-close COMMAND coworkerd-node-contract-test peer-hal
 add_test(NAME node-peer-session-liveness COMMAND coworkerd-node-contract-test peer-session-liveness)
 add_test(NAME node-live-request-lease COMMAND coworkerd-node-contract-test live-request-lease)
 add_test(NAME node-invocation-lease-lifecycle COMMAND coworkerd-node-contract-test invocation-lease-lifecycle)
+add_test(NAME node-invocation-lease-websocket-log-event COMMAND coworkerd-node-contract-test invocation-lease-websocket-log-event)
 foreach(case budget discard socket expiry)
   add_test(NAME node-invocation-lease-generation-${case}
     COMMAND coworkerd-node-contract-test invocation-lease-generation-${case})
