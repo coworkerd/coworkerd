@@ -1176,7 +1176,9 @@ public:
   // The route and the root's closure come from one revision of the state; a hostname registered to a tenant is
   // routed among that tenant's routes only.
   coworkerd::DeploymentState::Selection route(const std::string& host, const std::string& path) const {
-    auto selection = ingressRouting.get()->select(host, path);
+    const auto* view = ingressRouting.get();
+    KJ_REQUIRE(view != nullptr, "ingress routing requires a published view");
+    auto selection = view->select(host, path);
     if (selection.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED) ++routeRejections[selection.kind];
     return selection;
   }

@@ -27,11 +27,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <capnp/compat/json.h>
 #include <capnp/message.h>
+#include <chrono>
 #include <cmath>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <kj/async-io.h>
@@ -1085,7 +1088,96 @@ void ingressRoutingPublication() {
       "a rejected reload must not change the publication");
 }
 
-void storeIngressRoutingPublication() {
+void checkIncrementalIngressReader(DesiredState& deployment, TenantView& tenants, auto&& stage,
+    kj::WaitScope& waitScope, const std::string& host) {
+  using Kind = DeploymentState::Selection::Kind;
+  constexpr uint64_t lastRevision = 33;
+  constexpr uint64_t failed = lastRevision + 1;
+  const auto routeKey = host + "/app";
+  deployment.onTenants([&](const auto& records, uint64_t revision, bool known) {
+    tenants.update(records, revision, known);
+    return tenants.hostOwners();
+  });
+  stage(1, "alpha");
+  deployment.start().wait(waitScope);
+
+  auto checkView = [&](const IngressRoutingView* view, uint64_t revision) {
+    KJ_REQUIRE(view != nullptr, revision);
+    const bool alpha = revision % 2 == 1;
+    const auto* worker = alpha ? "alpha/fixture" : "beta/fixture";
+    const auto selected = view->select(host, "/app");
+    KJ_REQUIRE(selected.kind == Kind::SELECTED && selected.routeKey == routeKey &&
+        selected.workerId == worker && selected.version && selected.version->versionId == "v1" &&
+        selected.pins && selected.pins->at(worker).definitionHash == selected.version->definitionHash, revision);
+    KJ_REQUIRE(view->select(host, "/probe").kind == (alpha ? Kind::SELECTED : Kind::NOT_FOUND), revision);
+  };
+
+  std::atomic<uint64_t> checked{0};
+  std::exception_ptr readerError;
+  std::jthread reader([&](std::stop_token stop) {
+    try {
+      auto anchor = deployment.ingressRoutingReader();
+      auto left = deployment.ingressRoutingReader();
+      auto right = deployment.ingressRoutingReader();
+      const auto* initial = anchor.get();
+      const auto* previous = left.get();
+      KJ_REQUIRE(anchor.revision() == 1 && left.revision() == 1);
+      checkView(previous, 1);
+      checked.store(1, std::memory_order_release);
+      for (uint64_t revision = 2; revision <= lastRevision; ++revision) {
+        auto& next = revision % 2 == 0 ? right : left;
+        // The writer waits for validation before staging another change. The
+        // reader keeps selecting while the next apply and publication run.
+        while (!stop.stop_requested()) {
+          checkView(initial, 1);
+          checkView(previous, revision - 1);
+          const auto* live = next.get();
+          const auto seen = next.revision();
+          KJ_REQUIRE(seen == revision - 1 || seen == revision, seen, revision);
+          checkView(live, seen);
+          if (seen == revision) {
+            checkView(previous, revision - 1);
+            previous = live;
+            checked.store(revision, std::memory_order_release);
+            break;
+          }
+          std::this_thread::yield();
+        }
+        if (stop.stop_requested()) return;
+      }
+    } catch (...) {
+      readerError = std::current_exception();
+      checked.store(failed, std::memory_order_release);
+    }
+  });
+  auto awaitReader = [&](uint64_t revision) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (auto seen = checked.load(std::memory_order_acquire); seen != revision;
+        seen = checked.load(std::memory_order_acquire)) {
+      if (seen == failed) std::rethrow_exception(readerError);
+      KJ_REQUIRE(std::chrono::steady_clock::now() < deadline, "reader did not select the applied revision", revision);
+      std::this_thread::yield();
+    }
+  };
+
+  awaitReader(1);
+  for (uint64_t revision = 2; revision <= lastRevision; ++revision) {
+    stage(revision, revision % 2 == 1 ? "alpha" : "beta");
+    deployment.refresh().wait(waitScope);
+    KJ_REQUIRE(deployment.state().revision() == revision, revision);
+    const auto status = deployment.json(false);
+    capnp::MallocMessageBuilder message;
+    auto root = message.initRoot<json::Json>();
+    capnp::JsonCodec().decodeRaw(kj::StringPtr(status.c_str()), root);
+    const auto apply = json::field(root.asReader(), "apply");
+    const auto full = json::field(apply, "lastFull");
+    KJ_REQUIRE(full.isBoolean() && !full.getBoolean() && json::field(apply, "count").getNumber() == revision &&
+        json::field(apply, "lastRoutes").getNumber() > 0, "expected a real incremental routing apply", revision);
+    awaitReader(revision);
+  }
+}
+
+void storeIngressRoutingPublication(bool incrementalReader) {
   using Kind = DeploymentState::Selection::Kind;
   TempDir directory;
   auto io = kj::setupAsyncIo();
@@ -1148,6 +1240,11 @@ void storeIngressRoutingPublication() {
 
   TenantView tenants;
   auto deployment = newDesiredState(config, {}, network, timer, headers);
+  if (incrementalReader) {
+    checkIncrementalIngressReader(*deployment, tenants, stage, io.waitScope, host);
+    return;
+  }
+
   auto observer = deployment->ingressRoutingReader();
   size_t sinkCalls = 0;
   bool intactThroughSink = true;
@@ -2074,7 +2171,8 @@ int main(int argc, char* argv[]) {
   else if (name == "ingress-descriptor-plan") ingressDescriptorPlan();
   else if (name == "ingress-routing-view") ingressRoutingView();
   else if (name == "ingress-routing-publication") ingressRoutingPublication();
-  else if (name == "ingress-routing-store-publication") storeIngressRoutingPublication();
+  else if (name == "ingress-routing-store-publication") storeIngressRoutingPublication(false);
+  else if (name == "ingress-routing-incremental-reader") storeIngressRoutingPublication(true);
   else if (name == "ingress-routing-differential") {
     for (uint32_t seed : {1, 2, 3, 7, 11, 42, 101, 2026}) ingressRoutingDifferential(seed);
   }
