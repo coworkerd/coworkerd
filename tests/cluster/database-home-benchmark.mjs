@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Cluster, eventually, json, request } from './cluster.mjs';
 import { profileOperations, runProfile, traceInContainer } from './main-thread-profile/profile.mjs';
+import { identifyHomeThreads, runHomeProfile } from './home-thread-profile/capture.mjs';
 import { matchesKernelPin, readKernelPin } from './kernel-provenance.mjs';
 
 const [side, checkoutArg, kernelArg, outputArg, mode, ...extra] = process.argv.slice(2);
@@ -25,24 +26,26 @@ const defaultHomes = mode === '--idle-admission-unpaced' || mixedCeiling === 'ho
 const defaultIdleWindow = mode === '--idle-window-default';
 const patchedIdleWindow = mode === '--idle-window-patched';
 const idleWindow = mode === '--idle-window' || defaultIdleWindow || patchedIdleWindow || idleAdmission;
+const homeThreadProfile = mode === '--home-thread-profile';
+const profilePlatform = homeThreadProfile && process.env.COWORKERD_HOME_PROFILE_PLATFORM === '1';
 const mainThreadProfile = mode === '--main-thread-profile' || mode === '--main-thread-profile-smoke';
 const profileControl = mainThreadProfile ? process.env.COWORKERD_PROFILE_CONTROL : undefined;
 assert.ok(profileControl === undefined || ['plain', 'traced', 'paired-release'].includes(profileControl));
-const modes = ['--main-thread-profile', '--main-thread-profile-smoke', '--smoke', '--default-admission', '--cold-follow-up', '--throughput', '--throughput-smoke',
+const modes = ['--home-thread-profile', '--main-thread-profile', '--main-thread-profile-smoke', '--smoke', '--default-admission', '--cold-follow-up', '--throughput', '--throughput-smoke',
   '--idle-window', '--idle-window-default', '--idle-window-patched', '--idle-window-admission',
   '--idle-admission-unpaced', '--idle-admission-memory', '--idle-admission-mixed',
   '--idle-admission-mixed-memory', '--idle-admission-mixed-resident',
   '--idle-admission-busy-one', '--idle-admission-busy-two'];
 if (!['object', 'native'].includes(side) || !checkoutArg || !kernelArg || !outputArg ||
-    (mode !== undefined && !modes.includes(mode)) || ((idleWindow || mainThreadProfile) && side !== 'object') || extra.length) {
+    (mode !== undefined && !modes.includes(mode)) || ((idleWindow || mainThreadProfile || homeThreadProfile) && side !== 'object') || extra.length) {
   console.error('Usage: node tests/cluster/database-home-benchmark.mjs <object|native> <product-checkout> <kernel-directory> <new-report.jsonl> [' + modes.join('|') + ']');
   process.exit(2);
 }
-const throughput = mainThreadProfile || mode === '--throughput' || mode === '--throughput-smoke';
+const throughput = homeThreadProfile || mainThreadProfile || mode === '--throughput' || mode === '--throughput-smoke';
 const smoke = mode === '--smoke' || mode === '--throughput-smoke' || mode === '--main-thread-profile-smoke';
 const clientImage = 'node:22-trixie@sha256:f92a4668ece057eff6b83ed531b5f6277892b5c8fa8c1df4ea4ef470bf92b91e';
 const throughputSettings = { warmMs: smoke ? 200 : 1500,
-  measureMs: smoke ? 500 : mainThreadProfile ? 6000 : 10000 };
+  measureMs: smoke ? 500 : mainThreadProfile || homeThreadProfile ? 6000 : 10000 };
 const throughputMailbox = { events: 64, bytes: 1024 * 1024 };
 const throughputPlacement = { rootLimit: 512, nestedLimit: 1024 };
 const throughputInFlightLimit = 512;
@@ -52,7 +55,7 @@ const native = side === 'native';
 const threadedSqlThroughput = process.env.COWORKERD_BENCHMARK_THREADED_SQL === '1';
 assert.ok(!threadedSqlThroughput || (!native && throughput && !mainThreadProfile),
   'the threaded SQL benchmark requires object throughput mode');
-const useD1Binding = native || idleWindow || threadedSqlThroughput;
+const useD1Binding = native || idleWindow || threadedSqlThroughput || profilePlatform;
 const checkout = resolve(checkoutArg);
 const checkoutSchema = await readFile(join(checkout, 'common/schema/coworkerd.capnp'), 'utf8');
 const hasMaxHomes = /^\s*maxHomes\s+@/m.test(checkoutSchema);
@@ -207,6 +210,7 @@ async function provenance() {
       placement: throughputPlacement, inFlightLimit: throughputInFlightLimit, ...throughputSettings } : settings,
     mode: mode ?? 'full', node: process.version,
     ...(profileControl && { profileControl }),
+    ...(homeThreadProfile && { homeProfilePath: profilePlatform ? 'platform' : 'fixture' }),
     ...(throughput && { clientImage,
       runner: process.env.GITHUB_ACTIONS === 'true' ? {
         runId: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT,
@@ -235,19 +239,20 @@ async function workerSource() {
   assert.ok(!database.includes('sqlite.prepare('), 'adapt all platform-only prepare calls');
   const fixture = await readFile(new URL('./database-home-worker.js', import.meta.url), 'utf8');
   return 'import { DurableObject } from "cloudflare:workers";\n' + alarmHeader + '\n' +
-    'const useD1Binding = ' + useD1Binding + ';\n' + database + fixture;
+    'const useD1Binding = ' + useD1Binding + ';\n' +
+    'const homeThreadProfile = ' + homeThreadProfile + ';\n' + database + fixture;
 }
 
-async function setup() {
-  const targets = idleWindow ? databases : [workload, ...databases];
-  const tenant = await cluster.tenant(tenantName, { workers: targets.length,
+async function setup(nameOfTenant = tenantName,
+  targets = idleWindow ? databases : [workload, ...databases], expectedWorkers = targets.length) {
+  const tenant = await cluster.tenant(nameOfTenant, { workers: targets.length,
     durableObjectNamespaces: targets.length + Number(throughput) });
   if (useD1Binding) {
     for (const name of targets) {
       await cluster.api(tenant.path + '/databases/' + name, { method: 'POST', token: tenant.token });
     }
   }
-  const packageDir = join(directory, 'workers');
+  const packageDir = join(directory, 'workers-' + nameOfTenant);
   const source = await workerSource();
   const workerSourceSha256 = sha256(source);
   const codePackage = JSON.stringify({ modules: [
@@ -272,27 +277,27 @@ async function setup() {
     workers.push({ workerId: name, activeVersion: 'v1', versions: [{ versionId: 'v1', format: 'v2',
       compatibilityDate: '2026-10-01', mainModule: 'index.js', contentHash, durableObjects,
       ...(classes.length > 0 && { classes: { declared: classes } }) }] });
-    routes.push({ host: '*', pathPrefix: '/' + tenantName + '/' + name, workerId: name });
+    routes.push({ host: '*', pathPrefix: '/' + nameOfTenant + '/' + name, workerId: name });
   }
   await writeFile(join(packageDir, 'manifest.json'),
     JSON.stringify({ compatibilityDate: '2026-10-01', routes, workers }));
   cluster.env.COWORKERD_PROJECT_DIR = packageDir;
   // One desired-state update leaves deployment and trial loading outside all timing windows.
   await cluster.compose(['run', '--rm', '-T', '--no-deps', 'tool', 'upsert', '--manifest', '/work/manifest.json',
-    '--tenant', tenantName, '--no-trial'], { timeout: 240000 });
+    '--tenant', nameOfTenant, '--no-trial'], { timeout: 240000 });
   await eventually('all Worker routes applied on the owner', async () => {
     const state = await cluster.state(owner);
-    assert.equal(state.deployment.validWorkerCount, targets.length);
-    assert.equal(state.deployment.effectiveRouteCount, targets.length);
+    assert.equal(state.deployment.validWorkerCount, expectedWorkers);
+    assert.equal(state.deployment.effectiveRouteCount, expectedWorkers);
     const members = state.membership.members.filter(member => member.state === 'active');
     assert.deepEqual(members.map(member => member.nodeId).sort(), [...cluster.nodes].sort());
     assert.deepEqual(members.filter(member => member.durableProcesses > 0).map(member => member.nodeId), [owner]);
   }, { timeout: 120000 });
-  await record('deployment', { workers: targets.length, workerSourceSha256 });
+  await record('deployment', { tenant: nameOfTenant, workers: targets.length, workerSourceSha256 });
 }
 
-async function call(target, operation, query = '') {
-  const url = cluster.urls[owner] + '/' + tenantName + '/' + target + '/' + operation + query;
+async function call(target, operation, query = '', nameOfTenant = tenantName) {
+  const url = cluster.urls[owner] + '/' + nameOfTenant + '/' + target + '/' + operation + query;
   const start = performance.now();
   const response = await fetch(url, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(40000)]) });
   const body = await response.text();
@@ -531,7 +536,32 @@ async function runNetworkThroughput() {
   const source = fileURLToPath(new URL('./database-throughput-client.mjs', import.meta.url));
   await cluster.command('docker', ['pull', clientImage], { timeout: 240000 });
   const nodeCpuMax = await execOwner('if test -r /sys/fs/cgroup/cpu.max; then cat /sys/fs/cgroup/cpu.max; fi');
-  await seed(mainThreadProfile ? [workload] : [workload, ...databases]);
+  const beforeHomes = homeThreadProfile ? await identifyHomeThreads(cluster, container, child.pid) : [];
+  await seed(mainThreadProfile || homeThreadProfile ? [workload] : [workload, ...databases]);
+  let home;
+  if (homeThreadProfile) {
+    const homes = await identifyHomeThreads(cluster, container, child.pid);
+    const opened = homes.filter(thread => !beforeHomes.some(old => old.tid === thread.tid));
+    assert.equal(opened.length, 1, 'seeding one database creates one home thread');
+    [home] = opened;
+    await record('home-thread', { beforeHomes, homes, home });
+    if (!profilePlatform) {
+      const otherTenant = tenantName + '-other';
+      await setup(otherTenant, [workload], databases.length + 2);
+      assert.equal((await call(workload, 'create', '', otherTenant)).body, 0);
+      assert.equal((await call(workload, 'insertOther', '', otherTenant)).body, 1);
+      for (const operation of ['read', 'fixed-read']) {
+        assert.deepEqual((await call(workload, operation)).body, [{ value: 1 }]);
+        assert.deepEqual((await call(workload, operation, '', otherTenant)).body, [{ value: 73 }]);
+      }
+      const afterHomes = await identifyHomeThreads(cluster, container, child.pid);
+      assert.equal(afterHomes.filter(thread => !homes.some(old => old.tid === thread.tid)).length, 1);
+      assert.deepEqual(afterHomes.find(thread => thread.tid === home.tid), home);
+      await record('reference-isolation', { tenants: [tenantName, otherTenant],
+        worker: workload, objectName: 'db', operations: ['read', 'fixed-read'],
+        values: [1, 73], afterHomes });
+    }
+  }
   const rows = new Map([workload, ...databases].map(name => [name, 1]));
   const cells = [];
   if (threadedSqlThroughput) {
@@ -557,7 +587,9 @@ async function runNetworkThroughput() {
     extraPids = {}, profileMode, round, observe }) {
     const ids = targets.map(name => rows.get(name));
     const args = JSON.stringify({ operation, clients, targets, ids, ...throughputSettings,
-      pids: { ...pids, ...extraPids }, ...(mainThreadProfile && { host: owner + ':8930', clockWindow: true }) });
+      pids: { ...pids, ...extraPids },
+      ...((mainThreadProfile || homeThreadProfile) && { host: owner + ':8930', clockWindow: true }),
+      ...(home && { home }) });
     const writes = operation === 'insert';
     const before = await cluster.state(owner);
     assert.deepEqual(throughputProcesses(before), processes);
@@ -573,7 +605,7 @@ async function runNetworkThroughput() {
       ...(writes && { confirm: { before: before.durableLog.confirm, after: after.durableLog.confirm } }) });
     assert.deepEqual(throughputProcesses(after), processes, 'same server and children throughout the window');
     assert.equal(result.measurement.failures, 0, 'all timed requests succeeded');
-    if (writes || mainThreadProfile) assert.equal(result.warmup.failures, 0, 'all warm-up requests succeeded');
+    if (writes || mainThreadProfile || homeThreadProfile) assert.equal(result.warmup.failures, 0, 'all warm-up requests succeeded');
     assert.ok(result.n > 0);
     if (writes) {
       let acknowledged = 0;
@@ -594,7 +626,12 @@ async function runNetworkThroughput() {
     }
     return result;
   }
-  if (profileControl === 'plain') {
+  if (homeThreadProfile) {
+    await runHomeProfile({ home, runCell, platform: profilePlatform });
+    const finalHomes = await identifyHomeThreads(cluster, container, child.pid);
+    assert.deepEqual(finalHomes.find(thread => thread.tid === home.tid), home);
+    await record('home-thread-end', { finalHomes });
+  } else if (profileControl === 'plain') {
     for (const operation of profileOperations) {
       await runCell({ operation, clients: 16, profileMode: 'plain', round: 1 });
     }

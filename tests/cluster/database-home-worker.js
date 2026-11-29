@@ -10,11 +10,20 @@ const statements = {
   large: ['SELECT value FROM large_result'],
   noop: ['SELECT NULL AS value WHERE 0'],
 };
-const writes = new Set(['create', 'insert', 'createLarge', 'seedLarge']);
+const writes = new Set(['create', 'insert', 'createLarge', 'seedLarge', 'insertOther']);
 let copy;
 
 export class BenchmarkDatabase extends SqlDatabase {
   async fetch(request) {
+    if (homeThreadProfile && request.method === 'GET') {
+      if (request.url.endsWith('/constant')) return Response.json([{ value: 1 }]);
+      if (request.url.endsWith('/fixed')) {
+        const cursor = this.ctx.storage.sql.exec('SELECT value FROM sample WHERE id = 1');
+        const [row] = cursor.toArray();
+        return Response.json([row]);
+      }
+      throw new Error('Unexpected reference request');
+    }
     const response = await super.fetch(request);
     if (request.headers.has('x-benchmark-identify-copy')) {
       copy ??= crypto.randomUUID();
@@ -47,8 +56,16 @@ export default { async fetch(request, { DB, NOOP }) {
     return Response.json(await response.json(), { status: response.status });
   }
 
+  if (homeThreadProfile && (operation === 'fixed-read' || operation === 'constant')) {
+    const target = DB.get(DB.idFromName('db'));
+    const path = operation === 'fixed-read' ? 'fixed' : 'constant';
+    const response = await target.fetch('http://d1/' + path);
+    return Response.json(await response.json(), { status: response.status });
+  }
+
   const empty = operation === 'emptyBatch';
-  const [sql] = statements[operation] ?? [];
+  const [sql] = operation === 'insertOther' && homeThreadProfile
+    ? ['INSERT INTO sample VALUES (1, 73)'] : statements[operation] ?? [];
   const params = operation === 'insert' ? [Number(url.searchParams.get('id'))] : [];
   const write = writes.has(operation);
   if (useD1Binding) {

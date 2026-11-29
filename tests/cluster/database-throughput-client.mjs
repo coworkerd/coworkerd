@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { Agent, request } from 'node:http';
 
 const [base, input] = process.argv.slice(2);
-const { operation, clients, targets, ids, warmMs, measureMs, pids, host, clockWindow } = JSON.parse(input);
+const { operation, clients, targets, ids, warmMs, measureMs, pids, host, clockWindow, home } = JSON.parse(input);
 const hz = Number(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }));
 assert.ok(hz > 0);
 const agent = new Agent({ keepAlive: true, maxSockets: clients });
@@ -95,6 +95,16 @@ function cpuDelta(before, after, elapsedMs) {
     busyPercent: 100 * host.busy / Object.values(host).reduce((a, b) => a + b, 0) } };
 }
 
+function homeSample() {
+  const path = '/proc/' + pids.durable + '/task/' + home.tid;
+  const { start, ticks } = stat(path + '/stat');
+  const [cpuNs, waitNs, timeslices] = readFileSync(path + '/schedstat', 'utf8').trim().split(/\s+/).map(Number);
+  assert.equal(readFileSync(path + '/comm', 'utf8').trim(), 'cwkd-home');
+  assert.equal(start, home.start, 'same home TID and start time');
+  assert.ok(cpuNs > 0);
+  return { ticks, cpuNs, waitNs, timeslices };
+}
+
 async function drive(durationMs, samples, start) {
   const completed = targets.map(() => 0);
   let failures = 0;
@@ -122,17 +132,23 @@ try {
   const warmup = await drive(warmMs, null, performance.now());
   const clientCpuMax = optionalFile('/sys/fs/cgroup/cpu.max');
   const before = cpuSample();
+  const homeBeforeNs = home && process.hrtime.bigint();
+  const homeBefore = home && homeSample();
   const beginNs = process.hrtime.bigint();
   const start = performance.now();
   const samples = [];
   const measurement = await drive(measureMs, samples, start);
   const endNs = process.hrtime.bigint();
   const elapsedMs = performance.now() - start;
+  const homeAfter = home && homeSample();
+  const homeAfterNs = home && process.hrtime.bigint();
   const after = cpuSample();
   samples.sort((a, b) => a - b);
   const percentile = fraction => samples[Math.ceil(samples.length * fraction) - 1] ?? null;
   console.log(JSON.stringify({
     clientNode: process.version, clientCpuMax, clients, targets, elapsedMs,
+    ...(home && { homeCpu: { ...home, before: homeBefore, after: homeAfter,
+      sampleBoundsNs: [homeBeforeNs.toString(), homeAfterNs.toString()] } }),
     ...(clockWindow && { windowNs: [beginNs.toString(), endNs.toString()] }),
     n: samples.length, perSecond: samples.length * 1000 / elapsedMs,
     p50Ms: percentile(0.5), p99Ms: percentile(0.99),
