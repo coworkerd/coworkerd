@@ -76,6 +76,7 @@ public:
       if (key.starts_with("packages/") || key.starts_with("modules/")) objects.emplace(key, std::move(bytes));
     }
     current = std::move(next);
+    publishIngressRouting(*current);
     std::cout << "[deployment] file generation=" << current->generation()
               << " definitions=" << current->definitions().size() << std::endl;
   }

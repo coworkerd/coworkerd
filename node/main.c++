@@ -1,7 +1,6 @@
 #include "invocation-contract.h"
 #include "invocation-leases.h"
 #include "admission-credits.h"
-#include "ingress-routing.h"
 #include "tenant-execution.h"
 #include "event-loop.h"
 #include "rpc-clock.h"
@@ -1162,7 +1161,7 @@ public:
   // The route and the root's closure come from one revision of the state; a hostname registered to a tenant is
   // routed among that tenant's routes only.
   coworkerd::DeploymentState::Selection route(const std::string& host, const std::string& path) const {
-    auto selection = coworkerd::IngressRoutingView(desiredState.state(), tenants).select(host, path);
+    auto selection = desiredState.ingressRouting()->select(host, path);
     if (selection.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED) ++routeRejections[selection.kind];
     return selection;
   }
@@ -10765,7 +10764,10 @@ int run(Launch launch) {
   // manifests, at every revision it applies.
   coworkerd::TenantView tenantView;
   desiredState->onTenants([&tenantView](const std::map<std::string, std::optional<coworkerd::TenantRecord>>& records,
-      uint64_t revision, bool known) { tenantView.update(records, revision, known); });
+      uint64_t revision, bool known) {
+    tenantView.update(records, revision, known);
+    return tenantView.hostOwners();
+  });
   struct QuotaTasks final: kj::TaskSet::ErrorHandler {
     void taskFailed(kj::Exception&& error) override {
       std::cerr << "[tenant] log quota not handed to the drainer: " << error.getDescription().cStr() << std::endl;

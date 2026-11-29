@@ -207,7 +207,7 @@ Keep the follow-up on the existing loop. Use a deterministic barrier to hold a c
 
 ### Step 2 entry checks
 
-- Publish the routing view with explicit ordering between the control loop and its forwarding readers. Cover a reader retaining the previous view during publication. The current `use_count()` check works within a single loop.
+- Publish the routing view with explicit ordering between the control loop and its forwarding readers. Cover a reader retaining the previous view during publication. The publication pairs routes with hostname ownership. The mutex protects the handle transfer, and a reader can select from its retained view after releasing the mutex.
 - Keep reservations and their map iterators on their owning loop. Route completions to that owner or use an explicitly synchronized representation.
 - Take a coherent admission count and combine the limit decision with the reservation. The current `reserve()` assumes its caller already checked the limits. Cover simultaneous last-credit attempts and rechecks of an existing reservation against node and tenant limits.
 - Before moving dispatch, pin the observable `AdmissionSlot::finish()` order with a deterministic test. Check execution decision, lease close, process completion, durable notification, credit return and object activity cleanup. Include duplicate completion.

@@ -1386,14 +1386,13 @@ std::string defaultHostPrefix(const std::string& tenant, const std::string& path
 
 void DeploymentState::updateRouting(const std::set<std::string>& keys) {
   if (keys.empty()) return;
-  // A retained view is immutable. With no readers the normal single-loop
-  // apply can update just the routes it re-evaluated, including closure flips.
-  if (routing.use_count() != 1) routing = std::make_shared<RoutingView>(*routing);
-  routing->slotLengths = slotLengths;
+  // Only the unpublished copy is mutable. Readers may still own any earlier view.
+  auto next = std::make_shared<RoutingView>(*routing);
+  next->slotLengths = slotLengths;
   for (const auto& key : keys) {
     auto found = routeMap.find(key);
     if (found == routeMap.end()) {
-      routing->routes.erase(key);
+      next->routes.erase(key);
       continue;
     }
     const auto& route = found->second;
@@ -1412,10 +1411,11 @@ void DeploymentState::updateRouting(const std::set<std::string>& keys) {
       selection.reason = route.reason;
     }
     const auto tenant = selection.workerId.empty() ? std::string() : tenantOf(selection.workerId);
-    routing->routes.insert_or_assign(key, RoutingView::Entry{
+    next->routes.insert_or_assign(key, RoutingView::Entry{
       route.slotHost, route.slotPrefix, tenant, std::move(selection)
     });
   }
+  routing = std::move(next);
 }
 
 DeploymentState::Selection DeploymentState::RoutingView::select(

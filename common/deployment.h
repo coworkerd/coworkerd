@@ -380,7 +380,7 @@ private:
   std::map<std::string, std::set<std::string>> binders;        // target -> own-usable Workers binding it
   std::map<std::string, std::map<std::string, DurableObjectNamespace>> databaseMap;  // tenant -> name -> namespace
   std::map<size_t, size_t> slotLengths;                        // prefix length -> slots
-  std::shared_ptr<RoutingView> routing = std::make_shared<RoutingView>();
+  std::shared_ptr<const RoutingView> routing = std::make_shared<const RoutingView>();
   std::map<size_t, size_t> closureSizes;                       // closure size -> valid Workers
   std::set<std::string> invalidWorkers, invalidRoutes, invalidDefinitions;
   std::set<std::string> unknownKeys, binderKeys;

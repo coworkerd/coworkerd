@@ -5,6 +5,7 @@
 #include "invocation-leases.h"
 #include "admission-credits.h"
 #include "ingress-routing.h"
+#include "desired-state.h"
 #include "peer-liveness.h"
 #include "request-lease.h"
 #include "eager-call-admission.h"
@@ -26,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <capnp/compat/json.h>
 #include <capnp/message.h>
 #include <cmath>
 #include <deque>
@@ -33,11 +35,13 @@
 #include <iostream>
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
+#include <latch>
 #include <limits>
 #include <random>
 #include <set>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -125,9 +129,18 @@ void ingressRoutingView() {
   KJ_REQUIRE(invalid.kind == Kind::WORKER_INVALID && !invalid.reason.empty());
   KJ_REQUIRE(read(second, "/app").kind == Kind::SELECTED);
 
+  IngressRoutingPublication publication;
+  publication.publish(IngressRoutingView(deployment, &tenants));
+  const auto beforeSharing = publication.acquire();
   beta.hostnames = alpha.hostnames;
   tenants.update({{alpha.name, alpha}, {beta.name, beta}}, 3, true);
   const IngressRoutingView shared(deployment, &tenants);
+  publication.publish(shared);
+  const auto afterSharing = publication.acquire();
+  KJ_REQUIRE(read(*beforeSharing, "/app").kind == Kind::WORKER_INVALID);
+  KJ_REQUIRE(read(*afterSharing, "/app").kind == Kind::NOT_FOUND, "a hostname-only change must publish");
+  publication.publish(shared);
+  KJ_REQUIRE(publication.acquire() == afterSharing, "unchanged routing inputs keep the same view");
   KJ_REQUIRE(read(shared, "/app").kind == Kind::NOT_FOUND);
   KJ_REQUIRE(read(first, "/app").kind == Kind::SELECTED);
   tenants.update({{beta.name, beta}}, 2, true);
@@ -921,6 +934,87 @@ void invocationLeaseSocketLogEvent() {
 void write(const std::filesystem::path& path, const std::string& bytes) {
   std::ofstream file(path, std::ios::binary);
   KJ_REQUIRE(bool(file << bytes), path.c_str());
+}
+
+void ingressRoutingPublication() {
+  using Kind = DeploymentState::Selection::Kind;
+  TempDir directory;
+  const auto manifestPath = directory / "manifest.json";
+  const std::string source = "export default { fetch() { return new Response('fixture'); } };";
+  const auto hash = deploymentSha256(source);
+  for (const auto* relative : {"root/v1", "child/v1", "child/v2"}) {
+    const auto code = std::filesystem::path(directory.path) / relative;
+    std::filesystem::create_directories(code);
+    write(code / "index.js", source);
+  }
+  auto writeManifest = [&](const char* childVersion) {
+    capnp::MallocMessageBuilder message;
+    auto manifest = message.initRoot<v1::rpc::Manifest>();
+    manifest.setCompatibilityDate("2025-01-01");
+    auto workers = manifest.initWorkers(2);
+    auto root = workers[0], child = workers[1];
+    root.setWorkerId("root");
+    root.setActiveVersion("v1");
+    child.setWorkerId("child");
+    child.setActiveVersion(childVersion);
+    auto rootVersion = root.initVersions(1)[0];
+    auto childVersions = child.initVersions(2);
+    auto setVersion = [&](auto&& version, const char* name) {
+      version.setVersionId(name);
+      version.setMainModule("index.js");
+      version.setContentHash(hash.c_str());
+    };
+    setVersion(rootVersion, "v1");
+    setVersion(childVersions[0], "v1");
+    setVersion(childVersions[1], "v2");
+    auto binding = rootVersion.initBindings(1)[0];
+    binding.setName("CHILD");
+    binding.setWorkerId("child");
+    auto route = manifest.initRoutes(1)[0];
+    route.setHost("*");
+    route.setPathPrefix("/app");
+    route.setWorkerId("root");
+    write(manifestPath, capnp::JsonCodec().encode(manifest.asReader()).cStr());
+  };
+  writeManifest("v1");
+  auto io = kj::setupAsyncIo();
+  kj::HttpHeaderTable headers;
+  DesiredStateConfig config;
+  config.backend = "file";
+  auto deployment = newDesiredState(config, manifestPath, io.provider->getNetwork(), io.provider->getTimer(), headers);
+  deployment->start().wait(io.waitScope);
+  const auto child = workerFullId(DEFAULT_TENANT, "child");
+
+  std::latch retained(1), published(1);
+  DeploymentState::Selection oldSelection, newSelection;
+  std::jthread reader([&] {
+    const auto old = deployment->ingressRouting();
+    retained.count_down();
+    published.wait();
+    const auto current = deployment->ingressRouting();
+    if (old) oldSelection = old->select("Tenant.Example.", "/app/child");
+    if (current) newSelection = current->select("Tenant.Example.", "/app/child");
+  });
+  retained.wait();
+  {
+    // Release the reader even if reload throws. It acquired the old view
+    // before this write and retains it until after the next view is acquired.
+    auto unblock = kj::defer([&] { published.count_down(); });
+    writeManifest("v2");
+    deployment->reload();
+  }
+  reader.join();
+  KJ_REQUIRE(oldSelection.kind == Kind::SELECTED && oldSelection.pins->at(child).versionId == "v1",
+      "the retained reader must still route with the old Binding pin");
+  KJ_REQUIRE(newSelection.kind == Kind::SELECTED && newSelection.pins->at(child).versionId == "v2",
+      "a new reader must route with the published Binding pin");
+  KJ_REQUIRE(oldSelection.version->definitionHash == newSelection.version->definitionHash,
+      "the root was not changed by the Binding flip");
+
+  const auto beforeReject = deployment->ingressRouting();
+  write(manifestPath, "{");
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { deployment->reload(); }) != kj::none);
+  KJ_REQUIRE(deployment->ingressRouting() == beforeReject, "a rejected reload must not change the publication");
 }
 
 void nodeCpuUse() {
@@ -1800,6 +1894,7 @@ int main(int argc, char* argv[]) {
   else if (name == "durable-admission-budget") durableAdmissionBudget();
   else if (name == "ingress-descriptor-plan") ingressDescriptorPlan();
   else if (name == "ingress-routing-view") ingressRoutingView();
+  else if (name == "ingress-routing-publication") ingressRoutingPublication();
   else if (name == "ingress-routing-differential") {
     for (uint32_t seed : {1, 2, 3, 7, 11, 42, 101, 2026}) ingressRoutingDifferential(seed);
   }
