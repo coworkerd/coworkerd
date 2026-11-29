@@ -69,9 +69,9 @@ node tests/cluster/storage-acceptance.mjs "$COWORKERD_PACKAGE" seaweedfs build/s
 The suite uses the release's three nodes, control plane, examples and `cowctl`. It checks the storage contract,
 the packaged quickstart, tenant isolation and index convergence across a control-plane restart, SQL atomicity,
 Coworkerd owner loss and recovery, and WAL peer acknowledgements. The direct S3 checks cover scoped identities,
-unsigned and presigned reads, list and read after write, and one acknowledged winner per contended key. In the main
-RustFS compatibility fixture the packaged init probe connects directly to the gateway and the suite requires zero
-unattributed create errors. The separate peer-ack fixture saves a redacted relay trace. RustFS uses four gateways with separate volumes
+unsigned and presigned reads, list and read after write, and one acknowledged winner per contended key. For
+both backends, the main compatibility fixture runs the packaged init probe directly against the gateway and
+requires zero unattributed create errors. The separate peer-ack fixture saves a redacted relay trace. RustFS uses four gateways with separate volumes
 on one Docker Engine. Each Coworkerd node and the control plane uses a distinct gateway during quickstart.
 All four participate in direct S3 rounds and read back the acknowledged value. The suite keeps the store on its project network
 and discards the project, volumes and test credentials on exit. Its compatibility scope is normal S3 operations

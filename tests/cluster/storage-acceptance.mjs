@@ -336,7 +336,6 @@ try {
   process.env.COWORKERD_CLUSTER_COWCTL = join(productRoot, 'bin', 'cowctl');
   evidence.source = (await readFile(join(productRoot, 'VERSION'), 'utf8')).match(/^source ([0-9a-f]+)$/m)?.[1];
   assert.ok(evidence.source);
-  const direct = backend === 'rustfs' && !measure;
   await fixture(async (cluster, probe) => {
     evidence.image = await cluster.command('docker', ['image', 'inspect', '--format', '{{.Id}}', cluster.image]);
     evidence.containers = await storeFacts(cluster);
@@ -347,7 +346,7 @@ try {
     // The official 0.6.0 create response predates the revision fields tested on main.
     await check('sql-atomicity', () => cases['sql-atomicity'](cluster, { checkCreateRevision: false }));
     if (!measure) await check('durable-takeover', () => cases['durable-takeover'](cluster));
-  }, direct ? { probeMode: 'direct', probeKey: 'directStorageCheck' } : {});
+  }, measure ? {} : { probeMode: 'direct', probeKey: 'directStorageCheck' });
   if (!measure) await fixture((cluster, probe) => check('durable-peer-ack', async () => {
     checkNativeProbe(probe);
     await durableGatedCases['durable-peer-ack'].test(cluster);

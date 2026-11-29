@@ -33,19 +33,21 @@ test('startup diagnostics keep only known categories and numeric HTTP statuses',
   assert.deepEqual(diagnosis, { lines: 2, httpErrors: { 503: 1 }, categories: { 'request-timeout': 1 } });
 });
 
-test('the direct RustFS fixture has the gateway endpoint and no relay service', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'coworkerd-storage-overlay-'));
-  try {
-    const direct = await readFile(await writeOverlay(directory, 'rustfs', false, 'direct'), 'utf8');
-    assert.match(direct, /"COWORKERD_STORAGE_ENDPOINT":"http:\/\/storage:8333"/);
-    assert.doesNotMatch(direct, /storage-probe/);
-    const traced = await readFile(await writeOverlay(directory, 'rustfs', false, 'relay'), 'utf8');
-    assert.match(traced, /"COWORKERD_STORAGE_ENDPOINT":"http:\/\/storage-probe:8333"/);
-    assert.match(traced, /\n  storage-probe:\n/);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
+for (const backend of ['rustfs', 'seaweedfs']) {
+  test(`the direct ${backend} fixture has the gateway endpoint and no relay service`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'coworkerd-storage-overlay-'));
+    try {
+      const direct = await readFile(await writeOverlay(directory, backend, false, 'direct'), 'utf8');
+      assert.match(direct, /"COWORKERD_STORAGE_ENDPOINT":"http:\/\/storage:8333"/);
+      assert.doesNotMatch(direct, /storage-probe/);
+      const traced = await readFile(await writeOverlay(directory, backend, false, 'relay'), 'utf8');
+      assert.match(traced, /"COWORKERD_STORAGE_ENDPOINT":"http:\/\/storage-probe:8333"/);
+      assert.match(traced, /\n  storage-probe:\n/);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+}
 
 test('the native create path names non-contract HTTP answers and does not retry them', () => {
   const result = classifyNativeProbe({ writers: 2, rounds: 1, statuses: { 200: 1, error: 1 } }, [

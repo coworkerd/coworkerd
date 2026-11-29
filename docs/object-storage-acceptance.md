@@ -7,7 +7,7 @@ plane restart, SQL atomicity, Coworkerd ownership and recovery, and peer WAL ack
 
 The hosted compatibility-only run at `c84b0be06af86d90c9f25f5b6fb16566e8c71eed` **failed**. The direct
 RustFS probe reported 11 unattributed exceptions in 160 creates. A separate RustFS relay fixture
-failed on three named HTTP 503 responses. SeaweedFS passed all six cases.
+failed on three named HTTP 503 responses. SeaweedFS passed all six cases with relay-based init probes.
 [Hosted run 46271987162](https://github.com/coworkerd/coworkerd/actions/runs/46271987162)
 
 The previous hosted run completed both relay-based compatibility suites at **6/6**. Both backends passed paired
@@ -18,10 +18,11 @@ identify the tested checkout as `d0c94df6574a380613b1f5343264b38cadb035a9`.
 
 ## What the revised suite checks
 
-- In the main RustFS compatibility fixture, the unmodified packaged `coworkerd check storage` runs during
-  init against the `storage` gateway. The fixture has no relay. The suite checks the effective endpoint,
-  preserves the native status counts and fails if any create exception is unattributed, even when every key
-  has one winner. A separate fixture retains the HTTP relay trace for comparison.
+- In each backend's main compatibility fixture, the unmodified packaged `coworkerd check storage` runs
+  during init directly against the `storage` gateway. The hosted compatibility job runs both backends
+  sequentially on the same runner. The suite checks the effective endpoint, preserves the native counts
+  and fails if any create exception is unattributed, even when every key has one winner. The separate
+  peer-ack fixture retains its HTTP relay trace for each backend.
 - The quickstart checks the effective endpoint and the same newly deployed tenant-index revision on each
   RustFS client. Nodes 1–3 use `storage`, `rustfs-2` and `rustfs-3`; the control plane uses `rustfs-4`.
   The suite also verifies that the control plane issued storage requests during the quickstart and that all
@@ -66,8 +67,8 @@ so the direct result does not give wire-level PUT response counts. Both fixtures
 release for their architecture. The records do not establish why the local and hosted outcomes
 differed. Both local compatibility suites passed **6/6**. Hosted RustFS also passed the quickstart with
 graceful takeover, S3 consistency and identities, SQL atomicity, and Coworkerd owner-loss recovery.
-Its peer-ack test stopped at the separate relay fixture's init gate, before evaluating WAL peer
-acknowledgement. [Hosted compatibility artifact](https://github.com/coworkerd/coworkerd/actions/runs/46271987162/artifacts/15314896070)
+In its separate relay fixture, packaged init also completed. The suite's probe assertion then failed,
+so the WAL peer-ack test did not run. [Hosted compatibility artifact](https://github.com/coworkerd/coworkerd/actions/runs/46271987162/artifacts/15314896070)
 
 The redacted direct-fixture logs counted a `request-timeout` match and a `permission-denied` match
 in four init lines. The setup and four gateway summaries had no allowlisted category or HTTP error
@@ -83,6 +84,10 @@ In the separate hosted RustFS peer-ack fixture, the relay recorded 20 HTTP `200`
 were on synthetic round index 12, for writers 2, 6 and 7. They match that fixture's three native
 exceptions. The relay establishes the replies on its own path and provides no attribution for the
 11 direct exceptions. [Hosted compatibility artifact](https://github.com/coworkerd/coworkerd/actions/runs/46271987162/artifacts/15314896070)
+
+A deployment that needs a contended conditional create can fail when RustFS returns a complete
+`503 ServiceUnavailable` like the relay observed, because Coworkerd 0.6.0 reports that create as
+failed without retrying that response.
 
 In run 46255571533 the compatibility job traced two init fixtures per backend, including the peer-ack fixture. The paired
 job traced one per backend. Each of these six traces contained 160 PUTs with one `200` per key for 20
@@ -122,6 +127,7 @@ which response it produced when an existing request identifier can be correlated
 records can use synthetic IDs and fixed categories and omit URLs, signing headers, object contents
 and raw exception messages. These diagnostics would keep the direct connection and the zero-error
 acceptance gate.
+Packaged probe output and its init and validate checks are tracked separately in [#215](https://github.com/coworkerd/coworkerd/issues/215).
 
 ## Revised paired measurement
 

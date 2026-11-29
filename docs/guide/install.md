@@ -413,8 +413,8 @@ deployment, SQL and Coworkerd process recovery passed in this topology. The host
 storage check failed the zero-error gate with 11 unattributed create exceptions out of 160. The local
 direct check recorded zero exceptions. [Compatibility and latency results](../object-storage-acceptance.md)
 
-Cross-host RustFS operation and storage-member loss, pause, partition and whole-store restart during concurrent
-writes remain unverified. The decision to list RustFS as a supported store remains open. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
+RustFS is currently unsupported because the hosted direct check failed on a healthy store and cross-host
+operation and storage faults during writes remain unverified. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
 
 For evaluation, create an IAM user for the control plane and a separate IAM user for each Coworkerd node. Use the
 [deploy policy](../../tests/cluster/storage/rustfs-deploy-policy.json) for the control plane and the
@@ -430,7 +430,7 @@ into the service's credential file with restricted permissions. The control plan
 identity and each node uses its own `server.json`. Configure the external endpoint and bucket in each service's
 `storage` settings. The packaged `secrets` and `storage` services manage the bundled SeaweedFS identities.
 
-Run the storage self-check directly against the endpoint with the deploy credential and one node
+When evaluating the 0.6.0 package, run the storage self-check directly against the endpoint with the deploy credential and one node
 credential at a time. Require `contract.ok`, `conditionalPutAtomic` and `policy.ok` to be true and the
 count in `concurrency.statuses.error` to be zero or absent. A nonzero count is a failed check even
 when each key had one winner. It counts create exceptions whose details the release does not report.
