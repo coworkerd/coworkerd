@@ -50,13 +50,13 @@ int main(int argc, char** argv) {
   }};
   const auto owners = std::make_shared<const TenantView::HostOwners>(TenantView::HostOwners{{host, "tenant-0"}});
   IngressRoutingPublication publication;
-  publication.publish(IngressRoutingView(state, owners));
+  publication.publish(IngressRoutingView(state.routingView(), owners));
   IngressRoutingPublication::Reader previous(publication), latest(publication);
   for (size_t step = 1; step <= warmup + samples; ++step) {
     const auto* retained = previous.get();
     const auto start = std::chrono::steady_clock::now();
     const auto stats = state.apply(deltas[step % 2], false, step + 1);
-    publication.publish(IngressRoutingView(state, owners));
+    publication.publish(IngressRoutingView(state.routingView(), owners));
     const auto elapsed = std::chrono::steady_clock::now() - start;
     const auto* current = latest.get();
     KJ_REQUIRE(stats.keys == 1 && stats.routes == 1);
