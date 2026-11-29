@@ -748,6 +748,16 @@ pages. The SQL payload is below the effective encoded limit and may hit CPU/memo
 This proposal covers the peer tail in [#201](https://github.com/coworkerd/coworkerd/issues/201)
 and the record and commit boundaries it shares with [#71](https://github.com/coworkerd/coworkerd/issues/71).
 
+**Durability acceptance pending.** #201 requires every confirmed write to survive the loss of its owner
+and the restart of both peer processes before upload. With the proposed reply-before-append order, both
+peers can ACK from RAM, the owner can confirm the write and lose its disk, and both peers can crash before
+either appends it. The restarted nodes have no copy. The proposed process-restart guarantee begins when
+at least one surviving peer completes its filesystem append. #201 also expects recovery through the last
+background flush after a cluster-wide power failure, with any loss within the configured interval.
+The proposed bound applies under healthy I/O.
+Both proposed changes to the acceptance criteria await the maintainer's decision.
+[Decision request](https://github.com/coworkerd/coworkerd/issues/201#issuecomment-7252183438)
+
 - **Append and flush.** A peer validates a whole record, reserves space for it and answers from memory
   in stream order. It hands the retained bytes to a background writer after the reply is queued.
   The writer appends length- and CRC-framed records under `<stack>/do/peer-log/`, keyed by source node,
@@ -760,16 +770,18 @@ and the record and commit boundaries it shares with [#71](https://github.com/cow
 
   `durableObjects.tailFlushIntervalMs` (proposed default 1,000 ms) sets the background durability budget
   on both owner and peers. Their workers continuously append pending data and schedule batch syncs in time
-  to meet that budget, including directory sync when establishing a journal. Track the appended and
-  successfully synced prefixes separately, and the age of the oldest acknowledged record outside each
-  prefix. Under healthy I/O, a confirmed write reaches a flushed copy within the configured interval.
-  A power loss with the disks intact can lose writes newer than that interval. An overdue or failed writer
-  reports the actual lag and stops admitting new records to that copy until it catches up. Already
-  acknowledged records remain at risk for as long as I/O is stalled. The interval is a healthy-I/O bound.
-  A process restart keeps records whose append reached the surviving filesystem, even before sync. A
-  graceful restart drains the writer and reports a failed drain. Simultaneous crashes of all remaining
-  processes before any surviving peer appends can still lose an acknowledged record. These guarantees
-  also apply while segment uploads are stalled.
+  to meet that budget, including directory sync when establishing a journal. Measure each record's lag
+  on the local monotonic clock, from local log admission on the owner and from queueing the RAM ACK on
+  a peer, through completion of a successful sync that covers the record. Both start events precede
+  client confirmation. Track the appended and synced prefixes separately and expose the oldest pending
+  sync age. An overdue or failed writer refuses new records on that copy until it catches up. Previously
+  acknowledged records remain exposed while I/O is stalled.
+
+  A process restart on a surviving filesystem preserves records after append, even before sync. A
+  graceful restart drains pending appends and reports a failed drain. For simultaneous power loss,
+  the guarantee covers records included in a successful sync on a surviving disk. Under healthy I/O,
+  only writes confirmed within the last configured interval remain at risk. Both proposed guarantees
+  apply while segment uploads are stalled.
 
 - **Recovery and fencing.** Restore and validate the journal and its control entries before enabling peer
   streams or restored tail answers. Keep the valid prefix after a torn final entry. Missing or unreadable
@@ -850,14 +862,15 @@ and the record and commit boundaries it shares with [#71](https://github.com/cow
   Activation requires all old processes to drain and to be excluded from rejoining or taking ownership.
   Require format support when admitting a node that can read those manifests.
 
-**Implementation acceptance.** On three nodes, hold back segment upload, lose the owner, restart both
-holders with their disks and check every confirmed write after their append boundary. Exercise the
-pre-append crash window as well. On simultaneous power loss, verify every write covered by a completed
-flush and measure the missing interval. Power-loss verification requires a fixture that drops unflushed
-pages. Label results from a process-kill fixture that preserves dirty pages as restart coverage. Repeat
-takeover with the store unavailable for longer than a segment interval, restoring it for the ownership
-and manifest operations. Verify disk-full refusal, reclamation after publication, and rejection of
-old-epoch records after restarting a fenced holder.
+**Implementation acceptance.** The following restart and power-loss criteria assume the proposed
+boundaries are accepted. On three nodes, hold back segment upload, lose the owner and restart both
+holders with their disks. Check every confirmed record whose append reached a surviving peer's
+filesystem. Exercise the pre-append crash sequence separately. On simultaneous power loss, verify
+every write covered by a completed flush and measure the missing interval. Power-loss verification
+requires a fixture that drops unflushed pages. Label results from a process-kill fixture that preserves
+dirty pages as restart coverage. Repeat takeover with the store unavailable for longer than a segment
+interval, restoring it for the ownership and manifest operations. Verify disk-full refusal, reclamation
+after publication, and rejection of old-epoch records after restarting a fenced holder.
 Exercise both directions of a mixed 0.6.1 rollout. Compare confirmed insert latency on the same runner
 before and after (no regression), and report disk bytes per owner and peer. For #71, confirm and recover a
 multi-record write that exceeds the memory window, kill the owner between records and read the preceding
