@@ -135,6 +135,11 @@ function observed503s(probe, records) {
     errors.length === (probe.concurrency.statuses.error ?? 0) &&
     new Set((groups.get(last) ?? []).map(writer)).size === probe.concurrency.writers * probe.concurrency.rounds;
   const terminalByWriter = new Map(errors.map(error => [writer(error), error]));
+  const putAttempts = new Map();
+  for (const row of groups.get(last) ?? []) {
+    const id = writer(row);
+    putAttempts.set(id, (putAttempts.get(id) ?? 0) + 1);
+  }
   return {
     completePut503RepliesAcrossTracedAttempts: records.filter(row => row.method === 'PUT' && row.status === 503 && !row.cause).length,
     tracedProbeAttempts: groups.size, finalProbe: last ?? null, finalTerminalOutcomesMatched: Boolean(canMatchTerminal),
@@ -142,7 +147,9 @@ function observed503s(probe, records) {
       const error = terminalByWriter.get(id);
       const outcome = !canMatchTerminal ? 'unknown' : !error ? 'recovered' :
         error.status === 503 ? 'terminal-503' : 'other-terminal-error';
-      return { writer: id, outcome, ...(error && { error }) };
+      return { writer: id, outcome, observedPutAttempts: putAttempts.get(id),
+        recoveredWithoutAnotherPut: outcome === 'recovered' && putAttempts.get(id) === 1,
+        ...(error && { error }) };
     }),
   };
 }
@@ -183,8 +190,9 @@ const evidence = {};
 for (const backend of ['rustfs', 'seaweedfs']) {
   const directResult = { path: 'direct packaged product', status: 'fail' };
   const result = evidence[backend] = { storeImage: backend === 'rustfs' ? rustfsImage : seaweedImage, direct: directResult };
-  const cluster = await makeCluster(backend, 'direct');
+  let cluster;
   try {
+    cluster = await makeCluster(backend, 'direct');
     await direct(backend, cluster, directResult);
     if (cluster.built) {
       // Release normal application containers before starting the separate probe fixture.
@@ -200,8 +208,9 @@ for (const backend of ['rustfs', 'seaweedfs']) {
     }
   } catch {
     result.fixtureFailure = true;
+    directResult.failedStage ??= cluster ? 'fixture setup or cleanup' : 'prepare fixture';
   } finally {
-    if (cluster.built || cluster.started) {
+    if (cluster && (cluster.built || cluster.started)) {
       await cluster.close().catch(() => { result.cleanupFailed = true; });
     }
     await writeFile(join(output, backend + '.json'), JSON.stringify(result, null, 2) + '\n');

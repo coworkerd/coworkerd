@@ -2,6 +2,19 @@ name: Object storage acceptance
 
 on:
   workflow_dispatch:
+    inputs:
+      product_head:
+        description: Exact product commit to exercise
+        required: true
+        type: string
+      ci_run:
+        description: Existing CI run that built the candidate
+        required: true
+        type: string
+      ci_job:
+        description: Successful Linux build job in that run
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -13,15 +26,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      PRODUCT_HEAD: 5bfbfe74d8ab451d4d98c441633f54bf2683a8b5
-      PRODUCT_TREE: beb04a2b732208114ac878069e6ba3ff5d1b4adc
-      CI_CHECKOUT: 44359d88264fab1244cbcea6da30222ebd2117ed
-      CI_RUN: '46317220162'
-      CI_JOB: '141516767923'
+      PRODUCT_HEAD: ${{ inputs.product_head }}
+      CI_RUN: ${{ inputs.ci_run }}
+      CI_JOB: ${{ inputs.ci_job }}
       WRANGLER_SEND_METRICS: 'false'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.product_head }}
+          path: candidate-product
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
@@ -35,60 +51,25 @@ jobs:
           out="$GITHUB_WORKSPACE/build/candidate-evidence"
           mkdir -p "$out" "$RUNNER_TEMP/cluster-inputs"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C candidate-product rev-parse HEAD)" = "$PRODUCT_HEAD"
           {
-            printf 'Product head: %s\nProduct tree: %s\nCI checkout: %s\nHarness head: %s\n' \
-              "$PRODUCT_HEAD" "$PRODUCT_TREE" "$CI_CHECKOUT" "$GITHUB_SHA"
+            printf 'Product head: %s\nProduct tree: %s\nHarness head: %s\n' \
+              "$PRODUCT_HEAD" "$(git -C candidate-product rev-parse HEAD^{tree})" "$GITHUB_SHA"
             uname -sm
             docker version --format 'Docker {{.Server.Version}}'
             docker compose version
           } >"$out/provenance.txt"
-          gh api "repos/$GITHUB_REPOSITORY/git/commits/$PRODUCT_HEAD" |
-            jq -e --arg tree "$PRODUCT_TREE" '.tree.sha == $tree' >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/git/commits/$CI_CHECKOUT" |
-            jq -e --arg tree "$PRODUCT_TREE" --arg head "$PRODUCT_HEAD" '.tree.sha == $tree and any(.parents[]; .sha == $head)' >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN" |
-            jq -e --arg head "$PRODUCT_HEAD" '.head_sha == $head and .run_attempt == 1' >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$CI_JOB" |
-            jq -e --arg run "$CI_RUN" --arg head "$PRODUCT_HEAD" \
-              '(.run_id|tostring) == $run and .head_sha == $head and .conclusion == "success"' >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$CI_JOB/logs" >"$RUNNER_TEMP/ci-linux.log"
-          python3 - "$RUNNER_TEMP/ci-linux.log" "$CI_CHECKOUT" <<'PY'
-          import re, sys
-          from pathlib import Path
-          lines = Path(sys.argv[1]).read_text().splitlines()
-          observed = {
-              value.group(1) for index, line in enumerate(lines) if "git log -1 --format=%H" in line
-              for following in lines[index + 1:index + 4]
-              if (value := re.search(r'\b([a-f0-9]{40})\s*$', following))
-          }
-          if sys.argv[2] not in observed:
-              raise SystemExit("CI checkout SHA missing from the Linux job log")
-          PY
-          rm "$RUNNER_TEMP/ci-linux.log"
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN/artifacts" |
-            jq -e '.artifacts | map(select(.name == "cluster-inputs" and (.expired | not))) |
-              if length == 1 then .[0] | {id, digest, size_in_bytes, archive_download_url} else error("expected one cluster-inputs artifact") end' \
-            >"$out/ci-artifact.json"
-          id="$(jq -r '.id' "$out/ci-artifact.json")"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" >"$RUNNER_TEMP/cluster-inputs.zip"
-          test "$(wc -c <"$RUNNER_TEMP/cluster-inputs.zip")" -eq "$(jq -r '.size_in_bytes' "$out/ci-artifact.json")"
-          digest="$(jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$")) | split(":")[1]' "$out/ci-artifact.json")"
-          printf '%s  %s\n' "$digest" "$RUNNER_TEMP/cluster-inputs.zip" | sha256sum -c --strict
-          unzip -p "$RUNNER_TEMP/cluster-inputs.zip" cluster-inputs.tar >"$RUNNER_TEMP/cluster-inputs.tar"
-          tar -xf "$RUNNER_TEMP/cluster-inputs.tar" -C "$RUNNER_TEMP/cluster-inputs"
-          (
-            cd "$RUNNER_TEMP/cluster-inputs"
-            sha256sum coworkerd coworkerd-apiserver coworkerd-launcher coworkerd-threaded \
-              allowlist/coworkerd-syscalls-startup.txt allowlist/coworkerd-syscalls-steady.txt
-            file coworkerd coworkerd-apiserver coworkerd-launcher coworkerd-threaded
-          ) >"$out/runtime-binaries.txt"
-          sha256sum cli/package-lock.json >>"$out/runtime-binaries.txt"
+          python3 tests/cluster/storage/candidate-artifacts.py "$GITHUB_REPOSITORY" "$PRODUCT_HEAD" "$CI_RUN" "$CI_JOB" \
+            "$out/ci-input-receipt.json" "$RUNNER_TEMP/cluster-inputs.zip" --unpack "$RUNNER_TEMP/cluster-inputs"
+          test "$(jq -er '.productTree' "$out/ci-input-receipt.json")" = "$(git -C candidate-product rev-parse HEAD^{tree})"
+          sha256sum candidate-product/cli/package-lock.json >"$out/cli-lockfile.sha256"
       - name: Install the candidate CLI
-        run: npm ci --prefix cli --registry=https://registry.npmjs.org
+        run: npm ci --prefix candidate-product/cli --registry=https://registry.npmjs.org
       - name: Compare bounded healthy operation
         run: |
           test -z "$(docker ps -q)"
-          node tests/cluster/storage/candidate-healthy.mjs "$RUNNER_TEMP/cluster-inputs" "$PWD/build/candidate-evidence"
+          cp tests/cluster/storage/candidate-healthy.mjs candidate-product/tests/cluster/storage/candidate-healthy.mjs
+          node candidate-product/tests/cluster/storage/candidate-healthy.mjs "$RUNNER_TEMP/cluster-inputs" "$PWD/build/candidate-evidence"
       - name: Preserve results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
