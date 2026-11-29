@@ -1,0 +1,100 @@
+name: WebSocket close and tenant delivery regression (#222)
+
+on:
+  push:
+    branches: [codex/222-hosted-targeted]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  BUILD_RUN: '46317157035'
+  BUILD_ATTEMPT: '1'
+  WORKFLOW_HEAD: eb6e2699ab095a7e3059f37df97e39d6bf6dac0a
+  PRODUCT_HEAD: 7c1b4f8138672901ad33caa1bb2eeb525b176b9b
+  KERNEL_HEAD: dfc32881542c25533a426a546dea1cbb98428704
+  KERNEL_TREE: fc8b876a26a8eaa1bcfe280a19ffd2941ded9d48
+  WRANGLER_SEND_METRICS: 'false'
+
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Prepare exact product build and verified kernel pair
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_HEAD"
+          name="kernel-linux-x86_64-$BUILD_ATTEMPT"
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/attempts/$BUILD_ATTEMPT")
+          jq -e --arg head "$WORKFLOW_HEAD" '
+            .head_branch == "main" and .head_sha == $head and .event == "workflow_dispatch" and
+            .path == ".github/workflows/kernel-build.yml" and .status == "completed" and .conclusion == "success"
+          ' <<< "$run"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/artifacts?name=$name" |
+            jq -er --arg name "$name" '
+              [.artifacts[] | select(.name == $name and .expired == false)]
+              | select(length == 1) | .[0] | [.id, .digest] | @tsv
+            ' > "$RUNNER_TEMP/kernel-artifact.tsv"
+          read -r artifact digest < "$RUNNER_TEMP/kernel-artifact.tsv"
+          [[ $artifact =~ ^[0-9]+$ && $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > "$RUNNER_TEMP/kernel.zip"
+          printf '%s  %s\n' "${digest#sha256:}" "$RUNNER_TEMP/kernel.zip" | sha256sum --check -
+          unzip -q "$RUNNER_TEMP/kernel.zip" -d "$RUNNER_TEMP/archive"
+          candidate="$RUNNER_TEMP/candidate"
+          python3 scripts/kernel-release.py unpack "$RUNNER_TEMP/archive" --commit "$PRODUCT_HEAD" \
+            --workerd-commit "$KERNEL_HEAD" --workerd-tree "$KERNEL_TREE" --repository "$GITHUB_REPOSITORY" \
+            --run-id "$BUILD_RUN" --attempt "$BUILD_ATTEMPT" --workflow-commit "$WORKFLOW_HEAD" \
+            --arch linux-x86_64 --destination "$candidate"
+          stock=$(python3 scripts/fetch-kernel.py --arch linux-x86_64)
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 libstdc++-14-dev cmake ninja-build libssl-dev
+          npm ci --prefix cli --registry=https://registry.npmjs.org
+          git worktree add --detach "$RUNNER_TEMP/product" "$PRODUCT_HEAD"
+          CC=clang-19 CXX=clang++-19 CMAKE_BUILD_PARALLEL_LEVEL=4 bash "$RUNNER_TEMP/product/scripts/build.sh"
+          printf 'COWORKERD_CLUSTER_BIN_DIR=%s\nSTOCK_KERNEL=%s\nCANDIDATE_KERNEL=%s\n' \
+            "$RUNNER_TEMP/product/build" "$stock" "$candidate" >> "$GITHUB_ENV"
+          sha256sum "$RUNNER_TEMP/product/build/"{coworkerd,coworkerd-apiserver,coworkerd-launcher} \
+            "$stock/coworkerd-threaded" "$candidate/coworkerd-threaded"
+      - name: Compare the two pins with a 300 ms POST delay
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          status=0
+          node tests/cluster/close-222/source-regression.mjs "$STOCK_KERNEL" stock-delay |& tee "$RUNNER_TEMP/stock-delay.log" || status=1
+          node tests/cluster/close-222/source-regression.mjs "$CANDIDATE_KERNEL" candidate-delay |& tee "$RUNNER_TEMP/candidate-delay.log" || status=1
+          exit "$status"
+      - name: Check ordinary drain cutoff and active cancellation with a held POST
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          node tests/cluster/close-222/source-regression.mjs "$CANDIDATE_KERNEL" never |& tee "$RUNNER_TEMP/never.log"
+      - name: Run existing request abort, actor and WebSocket cases
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          status=0
+          for case in disconnected-request-lease threaded-actor-request-lease websocket-local-placement; do
+            node tests/cluster/run.mjs "$CANDIDATE_KERNEL" "$case" |& tee "$RUNNER_TEMP/$case.log" || status=1
+          done
+          exit "$status"
+      - name: Upload exact pair results
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: close-222-targeted-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/*.log
+            build/cluster-diagnostics
+          if-no-files-found: error
