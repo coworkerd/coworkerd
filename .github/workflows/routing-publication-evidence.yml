@@ -1,0 +1,88 @@
+name: Routing publication focused evidence
+on:
+  push:
+    branches: [codex/95-routing-publication-evidence]
+permissions:
+  contents: read
+env:
+  CC: clang-19
+  CXX: clang++-19
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
+jobs:
+  paired-apply:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 libstdc++-14-dev cmake ninja-build libssl-dev
+      - name: Measure one-route applications
+        run: bash validation/routing-publication/build-measure.sh
+      - uses: actions/upload-artifact@cf430e30ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: routing-publication-apply
+          path: reports/
+          if-no-files-found: error
+  focused-tsan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      TSAN_OPTIONS: halt_on_error=1:exitcode=66:external_symbolizer_path=/usr/bin/llvm-symbolizer-19
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify the TSan runtime
+        run: |
+          mkdir -p reports
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 llvm-19 libclang-rt-19-dev libstdc++-14-dev cmake ninja-build libssl-dev
+          sudo sysctl -w vm.mmap_rnd_bits=28 | tee reports/runner.txt
+          {
+            printf '%s %s %s\n' "$RUNNER_NAME" "$ImageOS" "$ImageVersion"
+            uname -a
+            git rev-parse HEAD
+            cat validation/routing-publication/candidate-sha.txt
+            clang++-19 --version
+          } >> reports/runner.txt
+          cat > "$RUNNER_TEMP/known-race.c++" <<'CPP'
+          #include <thread>
+          volatile int shared;
+          int main() {
+            std::thread worker([] { shared = 1; });
+            shared = 2;
+            worker.join();
+          }
+          CPP
+          clang++-19 -O1 -g -pthread -fsanitize=thread "$RUNNER_TEMP/known-race.c++" -o "$RUNNER_TEMP/known-race"
+          code=0
+          "$RUNNER_TEMP/known-race" > reports/known-race.log 2>&1 || code=$?
+          test "$code" = 66
+          grep -F 'ThreadSanitizer: data race' reports/known-race.log
+      - name: Build and run the routing CTests with TSan
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS='-fsanitize=thread -fno-omit-frame-pointer' \
+            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO='-O1 -g -DNDEBUG' \
+            -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCOWORKERD_TEST_WORKERD= 2>&1 | tee reports/configure.log
+          cmake --build build --target coworkerd-node-contract-test 2>&1 | tee reports/build.log
+          sha256sum build/coworkerd-node-contract-test > reports/binary.sha256
+          ctest --test-dir build --no-tests=error -V -R '^node-ingress-routing-(view|publication|store-publication)$' 2>&1 | tee reports/focused.log
+      - uses: actions/upload-artifact@cf430e30ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: routing-publication-tsan
+          path: reports/
+          if-no-files-found: error
