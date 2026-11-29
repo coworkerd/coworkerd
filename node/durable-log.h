@@ -583,6 +583,8 @@ private:
     double lastAccessMs = 0, lastCheckpointAskMs = 0;
     double checkpointDueMs = 0;
     uint64_t cachedDiskBytes = 0;
+    // Files that may survive an interrupted replacement, even without live facet metadata.
+    std::set<uint32_t> replacementDiskFacets;
     bool manifestDirty = false;
     std::string repairReason;
     std::pair<uint64_t, uint64_t> repairGeneration, rebuildGeneration, imageRepairGeneration;
@@ -780,6 +782,7 @@ private:
   // ---- the log ----
   Object* objectOf(const std::string& objectName);
   class FileWorker;
+  class RebuildFileWorkers;
   struct LogAppend {
     std::shared_ptr<const std::string> encoded;
     uint64_t sequence;  // Zero for a seal marker, which does not advance the record watermark.
@@ -1040,7 +1043,7 @@ private:
   static std::optional<uint32_t> writeFacetIndex(const std::filesystem::path& path,
       const std::vector<ManifestFacet>& facets, const RebuildFileObserver& observe);
   template <typename Function>
-  auto runRebuildFileJob(const std::string& objectName, Function work);
+  auto runRebuildFileJob(const std::string& objectName, Function work, bool measureInstalledFiles = false);
 
   Settings settings;
   std::optional<ObjectStore> store;
@@ -1057,7 +1060,8 @@ private:
   uint64_t nextSeq = 0;             // the node sequence of the next record
   uint64_t sealedSeq = 0;           // every record up to here is in a segment
   uint64_t segmentNumber = 0;
-  std::unique_ptr<FileWorker> logWorker, rebuildFileWorker;
+  std::unique_ptr<FileWorker> logWorker;
+  std::unique_ptr<RebuildFileWorkers> rebuildFileWorkers;
   bool epochChanging = false, logWriting = false, logFlushRequested = false;
   bool logAppendFailed = false;     // no more appends after a possibly partial record
   uint64_t appendedSeq = 0, flushedSeq = 0;

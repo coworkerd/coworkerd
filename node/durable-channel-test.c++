@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <optional>
 #include <random>
@@ -197,6 +198,96 @@ struct DurableLogChannelTest {
     }
   }
 #endif
+
+  struct HeldFileStep {
+    kj::PromiseCrossThreadFulfillerPair<void> entered = kj::newPromiseAndCrossThreadFulfiller<void>();
+    std::promise<void> resume;
+    std::future<void> resumed = resume.get_future();
+    bool released = false;
+
+    void block() {
+      entered.fulfiller->fulfill();
+      resumed.wait();
+    }
+    void release() {
+      if (released) return;
+      released = true;
+      resume.set_value();
+    }
+  };
+
+  static void recoveryFileShutdown() {
+    using Step = DurableLog::RebuildFileStep;
+    auto tmp = (std::filesystem::temp_directory_path() / "coworkerd-recovery-stop-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(tmp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(tmp, ignored); });
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    ObjectStoreConfig store;
+    store.backend = "directory"; store.directory = tmp; store.endpoint = "unused";
+    MembershipView membership;
+    DurableLog::Settings settings{"node", "instance", tmp, {}};
+    settings.config.rebuildConcurrency = 1;
+    const std::string stage = ".rebuild-1-1";
+    HeldFileStep installed;
+    DurableLog log(settings, store, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, {});
+    KJ_DEFER(installed.release());
+    log.nodeEpoch = 1;
+    std::filesystem::create_directories(log.logDirectory());
+    KJ_REQUIRE(log.initializeRecovery());
+
+    auto prepare = [&](char digit) -> DurableLog::Object& {
+      const std::string ns(64, '1'), id(64, digit);
+      const auto name = durableHostName(ns, id, 1);
+      auto& object = log.objects[name];
+      object.objectName = name;
+      object.state = DurableLog::ObjectState::REBUILDING;
+      log.locate(object, ns, id, 1);
+      std::filesystem::create_directories(object.directory(tmp));
+      std::ofstream(object.databasePath(tmp, 0, "", stage)) << "new database";
+      return object;
+    };
+    auto& a = prepare('2');
+    auto& b = prepare('3');
+    std::ofstream(a.databasePath(tmp, 1, "", stage)) << "new facet";
+    std::ofstream(a.databasePath(tmp, 2)) << "obsolete";
+    a.facets.try_emplace(2);
+    log.accountCacheSize(a);
+    KJ_REQUIRE(a.cachedDiskBytes == 8);
+    log.observeRebuildFileStep = [&](Step step, uint32_t id) {
+      if (step == Step::DATABASE_INSTALLED && id == 0) installed.block();
+    };
+    std::map<uint32_t, DurableLog::Facet> rebuilt;
+    rebuilt.try_emplace(0);
+    rebuilt[1].facetName = "facet";
+    std::set<uint32_t> aStages{0, 1};
+    auto first = log.replaceRebuiltFiles(a.objectName, a, stage, aStages, rebuilt);
+    timer.timeoutAfter(3 * kj::SECONDS, kj::mv(installed.entered.promise)).wait(io.waitScope);
+    auto firstFinished = log.pendingRebuildFiles.at(a.objectName).addBranch();
+    first = nullptr;
+    // Scan after the first rename but before the second one. The latter
+    // database must be counted once it appears, despite cancelling the waiter.
+    log.accountCacheSize(a);
+    KJ_REQUIRE(a.facets.empty() && a.cachedDiskBytes == 20);
+    log.observeRebuildFileStep = {};
+    rebuilt.erase(1);
+    std::set<uint32_t> bStages{0};
+    auto queued = log.replaceRebuiltFiles(b.objectName, b, stage, bStages, rebuilt);
+    KJ_REQUIRE(!queued.poll(io.waitScope));
+    timer.timeoutAfter(3 * kj::SECONDS, log.stop(monotonicTimeMs() + 1000)).wait(io.waitScope);
+    KJ_REQUIRE(queued.poll(io.waitScope), "stop must discard queued file jobs while a worker is blocked");
+    KJ_REQUIRE(!queued.then([](std::optional<uint32_t>) { return true; }, [](kj::Exception&&) { return false; })
+        .wait(io.waitScope));
+    KJ_REQUIRE(!std::filesystem::exists(b.databasePath(tmp, 0)) &&
+        std::filesystem::exists(b.databasePath(tmp, 0, "", stage)));
+    KJ_REQUIRE(!firstFinished.poll(io.waitScope), "stop permits the running replacement to finish");
+    installed.release();
+    timer.timeoutAfter(3 * kj::SECONDS, kj::mv(firstFinished)).wait(io.waitScope);
+    KJ_REQUIRE(log.dirtyCacheSizes.contains(a.objectName), "the cancelled replacement must schedule accounting");
+    log.accountCacheSize(a);
+    KJ_REQUIRE(a.facets.empty() && a.cachedDiskBytes == 21 && log.cachedObjectDiskBytes == 21);
+    KJ_REQUIRE(!std::filesystem::exists(a.databasePath(tmp, 2)));
+  }
 
   static void recoveryAdmission() {
     auto io = kj::setupAsyncIo();
@@ -2400,6 +2491,99 @@ struct DurableLogChannelTest {
     kj::HttpHeaderId ifNoneMatch;
   };
 
+#ifdef __linux__
+  static void recoverySnapshotSuperseded() {
+    auto tmp = (std::filesystem::temp_directory_path() / "coworkerd-recovery-snapshot-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(tmp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(tmp, ignored); });
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    const auto eventThread = std::this_thread::get_id();
+    kj::HttpHeaderTable::Builder builder;
+    auto ifNoneMatch = builder.add("If-None-Match");
+    auto table = builder.build();
+    HeldStore store(*table, ifNoneMatch);
+    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+    kj::HttpServer server(timer, *table, store);
+    auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
+    ObjectStoreConfig config;
+    config.bucket = "b";
+    config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
+    config.accessKey = "test-only";
+    config.secretKey = "test-only";
+    MembershipView membership;
+    membership.heldEpochs.insert("1");
+    const std::string ns(64, 'a'), id(64, '1'), otherId(64, '2');
+    const size_t partBytes = 65536;
+    const std::string firstPart(partBytes, 'a'), secondPart = "snapshot second part";
+    const auto image = firstPart + secondPart;
+    const auto root = makeRootStorageRef(ns, id, 1);
+    const auto name = durableHostName(ns, id, 1);
+    const auto staged = root.databasePath(tmp, 0, "", ".rebuild-1-1");
+    ObjectManifest manifest;
+    manifest.namespaceId = ns;
+    manifest.objectId = id;
+    manifest.revision = 1;
+    manifest.shardEpoch = 1;
+    manifest.hasSnapshot = true;
+    manifest.snapshotSequence = 5;
+    manifest.snapshotParts = 2;
+    manifest.snapshotBytes = image.size();
+    manifest.snapshotNodeId = "node";
+    manifest.snapshotNodeEpoch = manifest.snapshotShardEpoch = 1;
+    manifest.facets.push_back({0, 0, "", objectSha256(image), image.size(), 2, 5});
+    store.objects[objectManifestKey(ns, id, 1)] = objectManifestJson(manifest);
+    store.objects[objectSnapshotPartKey(ns, id, 5, 0, 0)] = firstPart;
+    store.objects[objectSnapshotPartKey(ns, id, 5, 0, 1)] = secondPart;
+    store.objects[shardEpochKey(ns, 0, 1)] = shardEpochJson(
+        {ns, "node", "first", "instance", "nonce", "", 0, 1, 1, 1, 1});
+    store.objects[shardEpochKey(ns, 0, 2)] = shardEpochJson(
+        {ns, "node", "restart", "instance", "new-nonce", "node", 0, 2, 1, 1, 2, 1, 1});
+
+    HeldFileStep flushed;
+    KJ_DEFER(observeFsync = {});
+    DurableLog::Settings settings{"node", "instance", tmp, {}, true, 250, 100};
+    settings.config.rebuildConcurrency = 2;
+    settings.config.snapshotPartBytes = partBytes;
+    settings.config.recoverParallelism = 1;
+    DurableLog log(settings, config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, {});
+    KJ_DEFER(flushed.release());
+    log.nodeEpoch = 1;
+    std::filesystem::create_directories(log.logDirectory());
+    KJ_REQUIRE(log.initializeRecovery());
+    observeFsync = [&](int fd) {
+      const auto path = std::filesystem::read_symlink("/proc/self/fd/" + std::to_string(fd));
+      if (path != staged) return;
+      KJ_REQUIRE(std::this_thread::get_id() != eventThread, "the downloaded snapshot must be synced off-loop");
+      flushed.block();
+    };
+
+    const auto firstIdentity = DurableLog::ObjectIdentity{ns, id, "", 1, 1, 0};
+    auto first = log.openObject(firstIdentity, false).eagerlyEvaluate(nullptr);
+    timer.timeoutAfter(3 * kj::SECONDS, kj::mv(flushed.entered.promise)).wait(io.waitScope);
+    KJ_REQUIRE(readFile(staged) == image, "both snapshot parts must be at their respective offsets at fsync");
+    const auto generation = log.objects.at(name).rebuildGeneration;
+
+    auto nextIdentity = firstIdentity;
+    nextIdentity.shardEpoch = 2;
+    auto successor = log.openObject(nextIdentity, false).eagerlyEvaluate(nullptr);
+    auto independent = log.openObject({ns, otherId, "", 1, 1, 0}, false);
+    const auto other = timer.timeoutAfter(3 * kj::SECONDS, kj::mv(independent)).wait(io.waitScope);
+    KJ_REQUIRE(other.ready, "another object can finish while the first object's file lane is held", other.reason.c_str());
+    KJ_REQUIRE(!successor.poll(io.waitScope) && log.objects.at(name).rebuildGeneration == generation,
+        "the newer generation must wait for the superseded worker before beginning");
+    KJ_REQUIRE(readFile(staged) == image, "cancelled staging cleanup must wait for the ongoing fsync job");
+
+    flushed.release();
+    const auto result = timer.timeoutAfter(3 * kj::SECONDS, kj::mv(successor)).wait(io.waitScope);
+    KJ_REQUIRE(result.ready, result.code.c_str(), result.reason.c_str());
+    KJ_REQUIRE(log.objects.at(name).rebuildGeneration != generation && log.objects.at(name).rebuilds == 1,
+        "only the successor may complete recovery");
+    KJ_REQUIRE(!first.wait(io.waitScope).ready);
+    KJ_REQUIRE(!std::filesystem::exists(staged) && readFile(root.databasePath(tmp, 0)) == image);
+  }
+#endif
+
   static void recoveryRequeue() {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-recovery-queue-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -2977,8 +3161,10 @@ int main(int argc, char* argv[]) {
   else if (mode == "publish-gate") coworkerd::DurableLogChannelTest::publishGate();
   else if (mode == "recovery-admission") coworkerd::DurableLogChannelTest::recoveryAdmission();
   else if (mode == "recovery-completion") coworkerd::DurableLogChannelTest::recoveryCompletion();
+  else if (mode == "recovery-file-shutdown") coworkerd::DurableLogChannelTest::recoveryFileShutdown();
 #ifdef __linux__
   else if (mode == "recovery-replacement") coworkerd::DurableLogChannelTest::recoveryReplacement();
+  else if (mode == "recovery-snapshot-superseded") coworkerd::DurableLogChannelTest::recoverySnapshotSuperseded();
 #endif
   else if (mode == "recovery-requeue") coworkerd::DurableLogChannelTest::recoveryRequeue();
   else if (mode == "recovery-final-per-object") coworkerd::DurableLogChannelTest::recoveryFinalPerObject();

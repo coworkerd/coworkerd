@@ -992,6 +992,97 @@ private:
   std::thread thread;
 };
 
+// Different objects can write concurrently. An object's cleanup and file jobs
+// share one ordered lane, including cleanup queued by a cancelled recovery.
+class DurableLog::RebuildFileWorkers {
+public:
+  explicit RebuildFileWorkers(size_t concurrency): concurrency(concurrency) {}
+  ~RebuildFileWorkers() {
+    stop();
+    for (auto& thread : threads) thread.join();
+  }
+
+  void stop() {
+    std::list<Job> discarded;
+    {
+      std::lock_guard lock(mutex);
+      stopping = true;
+      discarded.swap(jobs);
+    }
+    ready.notify_all();
+    // Release the discarded jobs' cross-thread fulfillers outside the lock.
+  }
+
+  void enqueue(const std::string& objectName, kj::Function<void()> work) {
+    {
+      std::lock_guard lock(mutex);
+      KJ_REQUIRE(!stopping, "recovery file workers have stopped");
+      if (threads.size() < concurrency && threads.size() <= activeObjects.size() + jobs.size())
+        threads.emplace_back([this] { run(); });
+      jobs.push_back({objectName, kj::mv(work)});
+    }
+    ready.notify_one();
+  }
+
+  template <typename Function>
+  auto submit(const std::string& objectName, Function work) {
+    using Result = std::invoke_result_t<Function>;
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<Result>();
+    enqueue(objectName, [work = std::move(work), fulfiller = kj::mv(pair.fulfiller)]() mutable {
+      try {
+        fulfiller->fulfill(work());
+      } catch (kj::Exception& error) {
+        fulfiller->reject(kj::mv(error));
+      } catch (const std::exception& error) {
+        fulfiller->reject(KJ_EXCEPTION(FAILED, "recovery file I/O job failed", error.what()));
+      } catch (...) {
+        fulfiller->reject(KJ_EXCEPTION(FAILED, "recovery file I/O job failed"));
+      }
+    });
+    return kj::mv(pair.promise);
+  }
+
+private:
+  struct Job {
+    std::string objectName;
+    kj::Function<void()> work;
+  };
+
+  void run() {
+    for (;;) {
+      std::unique_lock lock(mutex);
+      const auto runnable = [this] {
+        return std::find_if(jobs.begin(), jobs.end(), [this](const Job& job) {
+          return !activeObjects.contains(job.objectName);
+        });
+      };
+      auto next = jobs.end();
+      ready.wait(lock, [&] { return stopping || (next = runnable()) != jobs.end(); });
+      if (stopping) return;
+      auto job = std::move(*next);
+      jobs.erase(next);
+      activeObjects.insert(job.objectName);
+      lock.unlock();
+      {
+        auto work = kj::mv(job.work);
+        work();
+      }
+      lock.lock();
+      activeObjects.erase(job.objectName);
+      lock.unlock();
+      ready.notify_all();
+    }
+  }
+
+  const size_t concurrency;
+  std::mutex mutex;
+  std::condition_variable ready;
+  std::list<Job> jobs;
+  std::set<std::string> activeObjects;
+  bool stopping = false;
+  std::vector<std::thread> threads;
+};
+
 DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeConfig, kj::Network& networkParam,
     kj::Timer& timerParam, kj::LowLevelAsyncIoProvider& lowLevelParam, const MembershipView& membershipParam,
     Hooks hooksParam)
@@ -1070,6 +1161,7 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
 
 DurableLog::~DurableLog() noexcept(false) {
   stopped = true;
+  if (rebuildFileWorkers) rebuildFileWorkers->stop();
   segmentCache.reset();
   alarmDiscovery.reset();
   alarmPublication.reset();
@@ -1957,6 +2049,9 @@ std::optional<std::string> DurableLog::cutBackWal(const Object& object, uint32_t
 
 kj::Promise<void> DurableLog::stop(double deadlineMonotonicMs) {
   stopped = true;
+  // Rebuild files are a cache and discarded on restart. Let only the jobs
+  // already running finish. The separate WAL append queue must still drain.
+  if (rebuildFileWorkers) rebuildFileWorkers->stop();
   sealDrainDeadlineMs = deadlineMonotonicMs;
   for (auto& [id, peer] : peers) retirePeer(peer);
   if (!enabled()) co_return;
@@ -4621,12 +4716,22 @@ void DurableLog::accountCacheSize(Object& object) {
   std::error_code code;
   uint64_t bytes = 0;
   eventLoopTrace::Span disk(eventLoopTrace::COLD_OBJECT_FILES);
-  for (const auto& [facetId, facet] : object.facets) {
+  auto accountFacet = [&](uint32_t facetId) {
     const auto database = std::filesystem::file_size(databasePath(object, facetId), code);
+    const bool databaseMissing = code == std::errc::no_such_file_or_directory;
     if (!code) bytes += database;
     const auto wal = std::filesystem::file_size(databasePath(object, facetId, "-wal"), code);
     if (!code) bytes += wal;
-  }
+    return databaseMissing && code == std::errc::no_such_file_or_directory;
+  };
+  for (const auto& [facetId, facet] : object.facets) accountFacet(facetId);
+  const bool replacing = pendingRebuildFiles.contains(object.objectName);
+  std::erase_if(object.replacementDiskFacets, [&](uint32_t id) {
+    if (object.facets.contains(id)) return true;
+    const bool missing = accountFacet(id);
+    // A queued or running replacement may still install a missing file.
+    return missing && !replacing;
+  });
   cachedObjectDiskBytes -= object.cachedDiskBytes;
   cachedObjectDiskBytes += bytes;
   object.cachedDiskBytes = bytes;
@@ -5145,6 +5250,7 @@ kj::Promise<void> DurableLog::rebuild(std::string objectName, std::string reason
   // must wait for the old job to finish before touching the same files.
   if (auto pending = pendingRebuildFiles.find(objectName); pending != pendingRebuildFiles.end())
     co_await pending->second.addBranch();
+  KJ_REQUIRE(!stopped, "the node is draining");
   auto* object = objectOf(objectName);
   KJ_REQUIRE(object != nullptr, "the recovery object disappeared");
   const auto targetEpoch = object->shardEpoch, targetDataEpoch = object->dataEpoch;
@@ -5266,17 +5372,19 @@ kj::Promise<bool> DurableLog::closeThreadedObject(const std::string& objectName)
 }
 
 template <typename Function>
-auto DurableLog::runRebuildFileJob(const std::string& objectName, Function work) {
-  if (!rebuildFileWorker) rebuildFileWorker = std::make_unique<FileWorker>();
+auto DurableLog::runRebuildFileJob(const std::string& objectName, Function work, bool measureInstalledFiles) {
+  KJ_REQUIRE(!stopped, "recovery file workers have stopped");
+  if (!rebuildFileWorkers)
+    rebuildFileWorkers = std::make_unique<RebuildFileWorkers>(settings.config.rebuildConcurrency);
   KJ_REQUIRE(!pendingRebuildFiles.contains(objectName));
   auto completion = kj::newPromiseAndFulfiller<void>();
   pendingRebuildFiles.emplace(objectName, completion.promise.fork());
-  auto release = kj::defer([this, objectName, done = kj::mv(completion.fulfiller)]() mutable {
+  auto release = kj::defer([this, objectName, measureInstalledFiles, done = kj::mv(completion.fulfiller)]() mutable {
+    if (measureInstalledFiles) dirtyCacheSizes.insert(objectName);
     done->fulfill();
     pendingRebuildFiles.erase(objectName);
   });
-  auto result = rebuildFileWorker->submit([work = std::move(work)](int&) mutable { return work(); })
-      .attach(kj::mv(release)).fork();
+  auto result = rebuildFileWorkers->submit(objectName, std::move(work)).attach(kj::mv(release)).fork();
   // Keep the completion gate alive when ownership cancels the caller's branch.
   tasks.add(result.addBranch().ignoreResult().catch_([](kj::Exception&&) {}));
   return result.addBranch();
@@ -5343,6 +5451,7 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
   const auto targetDataEpoch = object->dataEpoch;
   const auto generation = object->rebuildGeneration;
   auto check = [&]() {
+    KJ_REQUIRE(!stopped, "the node is draining");
     object = objectOf(objectName);
     KJ_REQUIRE(object != nullptr && object->state == ObjectState::REBUILDING &&
         object->shardEpoch == targetEpoch && object->dataEpoch == targetDataEpoch && object->rebuildGeneration == generation &&
@@ -5362,10 +5471,10 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
   const auto cleanupStaging = kj::defer([&]() noexcept {
     if (stagingFacets.empty()) return;
     try {
-      // The next attempt also starts by queuing work on this worker, so
+      // The next attempt queues its work under the same object name, so
       // cancellation cannot delete files under a still-running replay.
-      rebuildFileWorker->enqueue([stack = settings.stackDirectory, storage, staging,
-          facets = std::move(stagingFacets)](int&) noexcept {
+      rebuildFileWorkers->enqueue(objectName, [stack = settings.stackDirectory, storage, staging,
+          facets = std::move(stagingFacets)]() noexcept {
         for (auto id : facets) {
           try {
             std::error_code ignored;
@@ -5582,7 +5691,6 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
   check();
   lap(laps.replay);
   KJ_REQUIRE(!recoveryWriteFailed, "a held or unfenced local image cannot be deleted");
-  object->facets.clear();
   const auto indexGap = co_await replaceRebuiltFiles(objectName, storage, staging, stagingFacets, rebuilt);
   check();
   if (indexGap) log("facet-index-gap", "\"storageId\":" + quote(storage.storageId) +
@@ -6894,6 +7002,11 @@ kj::Promise<std::optional<uint32_t>> DurableLog::replaceRebuiltFiles(const std::
     entry.name = facet.facetName;
     index.push_back(std::move(entry));
   }
+  auto* object = objectOf(objectName);
+  if (object != nullptr) {
+    for (const auto& [id, facet] : object->facets) object->replacementDiskFacets.insert(id);
+    for (const auto& facet : index) object->replacementDiskFacets.insert(facet.facetId);
+  }
   auto result = runRebuildFileJob(objectName, [stack = settings.stackDirectory, storage = std::move(storage),
       staging = std::move(staging), cleanup = stagingFacets, index = std::move(index),
       observe = observeRebuildFileStep]() {
@@ -6937,9 +7050,10 @@ kj::Promise<std::optional<uint32_t>> DurableLog::replaceRebuiltFiles(const std::
       if (!installed.contains(id) && removeFile(storage.databasePath(stack, id)) && observe)
         observe(RebuildFileStep::OBSOLETE_DATABASE_REMOVED, id);
     return writeFacetIndex(storage.facetIndexPath(stack), index, observe);
-  });
+  }, true);
   // The worker owns cleanup once queued, including on cancellation and partial failure.
   stagingFacets.clear();
+  if (object != nullptr) object->facets.clear();
   return result;
 }
 
