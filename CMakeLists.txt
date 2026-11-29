@@ -133,6 +133,7 @@ add_library(coworkerd-node OBJECT
   node/membership.c++
   node/durable-shards.c++
   node/durable-log.c++
+  node/peer-journal.c++
   node/alarm-publication.c++
   node/alarm-discovery.c++
   node/recovery-history.c++
@@ -194,10 +195,12 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   node/durable-channel-test.c++
   node/durable-tail-test.c++
   node/durable-segment-test.c++
+  node/peer-journal-test.c++
   ${DURABLE_TAIL_TEST_SOURCES}
   ${DURABLE_TAIL_TEST_HEADERS}
   node/memory-watermark.c++
   node/durable-log.c++
+  node/peer-journal.c++
   node/alarm-publication.c++
   node/alarm-discovery.c++
   node/recovery-history.c++
@@ -275,6 +278,7 @@ add_test(NAME durable-threaded-alarms COMMAND coworkerd-durable-channel-test thr
 add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)
+add_test(NAME durable-peer-journal COMMAND coworkerd-durable-channel-test peer-journal)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME durable-recovery-replacement COMMAND coworkerd-durable-channel-test recovery-replacement)
   add_test(NAME durable-recovery-snapshot-superseded COMMAND coworkerd-durable-channel-test recovery-snapshot-superseded)

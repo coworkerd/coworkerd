@@ -3156,10 +3156,12 @@ struct DurableLogChannelTest {
 namespace coworkerd { void runDurableTailTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentCacheTests(); }
+namespace coworkerd { void runPeerJournalTests(); }
 
 int main(int argc, char* argv[]) {
   const std::string_view mode = argc >= 2 ? argv[1] : "";
   if (mode == "tail" || mode == "tail-negative") coworkerd::runDurableTailTests(mode == "tail-negative");
+  else if (mode == "peer-journal") coworkerd::runPeerJournalTests();
   else if (mode == "segment" || mode == "segment-negative") coworkerd::runDurableSegmentTests(mode == "segment-negative");
   else if (mode == "segment-cache") coworkerd::runDurableSegmentCacheTests();
   else if (mode == "lease-tracker") coworkerd::DurableLogChannelTest::leaseTracker();
