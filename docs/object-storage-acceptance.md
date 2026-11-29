@@ -5,12 +5,18 @@ RustFS uses four storage containers on one Docker Engine, with separate volumes.
 three-node quickstart, two isolated tenants, deployment and rollback, index convergence through control
 plane restart, SQL atomicity, Coworkerd ownership and recovery, and peer WAL acknowledgement.
 
-The hosted compatibility-only run at `c84b0be06af86d90c9f25f5b6fb16566e8c71eed` **failed**. The direct
-RustFS probe reported 11 unattributed exceptions in 160 creates. A separate RustFS relay fixture
-failed on three named HTTP 503 responses. SeaweedFS passed all six cases with relay-based init probes.
+The hosted compatibility-only run at `f9cf51f088056874e4065d849b01306241fba2f1` ran RustFS and
+SeaweedFS sequentially on the same runner. Both direct probes passed with 20 creates, 140 precondition
+outcomes and zero exceptions each. SeaweedFS passed **6/6** cases. RustFS passed **5/6** and the job
+**failed** after six named HTTP 503 responses in its separate relay fixture.
+[Hosted run 46288925547](https://github.com/coworkerd/coworkerd/actions/runs/46288925547)
+
+The earlier hosted compatibility-only run at `c84b0be06af86d90c9f25f5b6fb16566e8c71eed` also
+failed. The direct RustFS probe reported 11 unattributed exceptions in 160 creates. A separate RustFS
+relay fixture failed on three named HTTP 503 responses. SeaweedFS passed all six cases with relay-based init probes.
 [Hosted run 46271987162](https://github.com/coworkerd/coworkerd/actions/runs/46271987162)
 
-The previous hosted run completed both relay-based compatibility suites at **6/6**. Both backends passed paired
+The hosted paired baseline completed both relay-based compatibility suites at **6/6**. Both backends passed paired
 sampling and direct S3 correctness. RustFS met every six-second completion window. SeaweedFS missed all
 eight windows in the 16-writer shared-key create pattern and met the other 56 windows. Both archives
 identify the tested checkout as `d0c94df6574a380613b1f5343264b38cadb035a9`.
@@ -35,7 +41,7 @@ identify the tested checkout as `d0c94df6574a380613b1f5343264b38cadb035a9`.
   the original body and ETag. Protected objects include another node's keys, the confusable `node-10`
   prefix, cluster state, tenant state and code. [Versioned policies](guide/install.md#rustfs-evaluation)
 
-In both job modes of the earlier run, all four product clients applied tenant-index revision 9. RustFS's control plane issued
+In both job modes of run 46255571533, all four product clients applied tenant-index revision 9. RustFS's control plane issued
 240 storage requests during the compatibility quickstart and 238 during the paired quickstart. SeaweedFS's
 control plane issued 246 in each mode. Its four product clients used the single `storage` gateway.
 The compatibility takeover preserved the confirmed counter and moved the owner to a higher epoch on
@@ -52,23 +58,28 @@ for RustFS. [Paired artifact](https://github.com/coworkerd/coworkerd/actions/run
 
 ### Direct native storage probe
 
-The unmodified packaged init connected directly to `http://storage:8333` in both runs. The hosted
-fixture finished init on its first attempt and reported `contract.ok`, `conditionalPutAtomic` and
+In run 46288925547, both main fixtures used the same unmodified package on one Linux amd64 runner,
+RustFS first. Both connected directly to `http://storage:8333` and each reported one created outcome
+per key for all 20 keys.
+
+| Direct fixture | Native `200` | Native `412` | Unattributed exceptions | Gate |
+| --- | ---: | ---: | ---: | --- |
+| Run 46288925547, RustFS | 20 | 140 | 0 | Pass |
+| Run 46288925547, SeaweedFS | 20 | 140 | 0 | Pass |
+| Run 46271987162, RustFS | 20 | 129 | 11 | Fail |
+| Local arm64 at `c84b0be`, RustFS | 20 | 140 | 0 | Pass |
+
+In the earlier hosted run 46271987162, the direct RustFS fixture finished init on its first attempt
+and reported `contract.ok`, `conditionalPutAtomic` and
 `policy.ok` as true. It counted exactly one created outcome for each of the 20 keys. The suite's
 separate zero-error gate failed. [Packaged probe exit checks](https://github.com/coworkerd/coworkerd/blob/e949e6422e45c464ef2d678a717e7937541265fa/node/storage-probe.c%2B%2B#L152-L173)
 
-| RustFS direct fixture at `c84b0be` | Native `200` | Native `412` | Unattributed exceptions | Gate |
-| --- | ---: | ---: | ---: | --- |
-| Hosted Linux amd64, run 46271987162 | 20 | 129 | 11 | Fail |
-| Local arm64 | 20 | 140 | 0 | Pass |
-
 These are logical create outcomes. The product can return `200` or `412` after reading back a key,
-so the direct result does not give wire-level PUT response counts. Both fixtures used the official
-release for their architecture. The records do not establish why the local and hosted outcomes
-differed. Both local compatibility suites passed **6/6**. Hosted RustFS also passed the quickstart with
-graceful takeover, S3 consistency and identities, SQL atomicity, and Coworkerd owner-loss recovery.
-In its separate relay fixture, packaged init also completed. The suite's probe assertion then failed,
-so the WAL peer-ack test did not run. [Hosted compatibility artifact](https://github.com/coworkerd/coworkerd/actions/runs/46271987162/artifacts/15314896070)
+so the direct result does not give wire-level PUT response counts. Each fixture used the official
+release for its architecture. The 11 earlier exceptions remain unattributed. Both local compatibility
+suites at `c84b0be` passed **6/6**. In run 46288925547, RustFS also passed quickstart with graceful
+takeover, S3 consistency and identities, SQL atomicity, and Coworkerd owner-loss recovery.
+[Same-runner compatibility artifact](https://github.com/coworkerd/coworkerd/actions/runs/46288925547/artifacts/15321562324)
 
 The redacted direct-fixture logs counted a `request-timeout` match and a `permission-denied` match
 in four init lines. The setup and four gateway summaries had no allowlisted category or HTTP error
@@ -79,11 +90,19 @@ unresolved. [Diagnostic summary code](../tests/cluster/storage/native-probe.mjs)
 
 ### Relay traces and native retry behavior
 
-In the separate hosted RustFS peer-ack fixture, the relay recorded 20 HTTP `200` replies, 137 HTTP
+In run 46288925547, the separate RustFS peer-ack relay recorded 20 HTTP `200` replies, 134 HTTP
+`412 PreconditionFailed` replies and six HTTP `503 ServiceUnavailable` replies. The six 503s were on
+synthetic round index 12, for writers 0, 1, 2, 3, 4 and 6. Packaged init completed. The suite's own
+probe assertion then failed, so the WAL peer-ack assertions did not run. The SeaweedFS relay recorded
+20 HTTP `200` replies and 140 HTTP `412 PreconditionFailed` replies. Its WAL peer-ack case passed.
+[Same-runner compatibility artifact](https://github.com/coworkerd/coworkerd/actions/runs/46288925547/artifacts/15321562324)
+
+In the earlier run 46271987162, the separate RustFS peer-ack relay recorded 20 HTTP `200` replies, 137 HTTP
 `412 PreconditionFailed` replies and three HTTP `503 ServiceUnavailable` replies. All three 503s
-were on synthetic round index 12, for writers 2, 6 and 7. They match that fixture's three native
-exceptions. The relay establishes the replies on its own path and provides no attribution for the
-11 direct exceptions. [Hosted compatibility artifact](https://github.com/coworkerd/coworkerd/actions/runs/46271987162/artifacts/15314896070)
+were on synthetic round index 12, for writers 2, 6 and 7. Packaged init completed and the suite's
+probe assertion stopped the WAL case in that run too. The relay replies establish the HTTP status
+for their respective fixtures. The 11 direct exceptions remain unattributed.
+[Earlier compatibility artifact](https://github.com/coworkerd/coworkerd/actions/runs/46271987162/artifacts/15314896070)
 
 A deployment that needs a contended conditional create can fail when RustFS returns a complete
 `503 ServiceUnavailable` like the relay observed, because Coworkerd 0.6.0 reports that create as
@@ -282,6 +301,7 @@ stores. The first run recovered all 77 acknowledged writes on RustFS and all 68 
 
 | Hosted artifact, attempt 1 | ZIP bytes | ZIP SHA-256 |
 | --- | ---: | --- |
+| [46288925547 compatibility 15321562324 (failed)](https://github.com/coworkerd/coworkerd/actions/runs/46288925547/artifacts/15321562324) | 9,011 | `7b4111b1d45a3c53ac6faa518897af053ccb21a5e11c24040c0e4bf211ccc9b4` |
 | [46271987162 compatibility 15314896070 (failed)](https://github.com/coworkerd/coworkerd/actions/runs/46271987162/artifacts/15314896070) | 10,462 | `4143e4d373d04e43485ac48e6183a1de8c39e89b695a55a00d5843215f683581` |
 | [46255571533 relay compatibility 15307658123](https://github.com/coworkerd/coworkerd/actions/runs/46255571533/artifacts/15307658123) | 11,658 | `978bdcf51d8a9951517c06b6b3d82b2ad20890e01a8c5beaf6363b9a1032347c` |
 | [46255571533 paired baseline 15308359172](https://github.com/coworkerd/coworkerd/actions/runs/46255571533/artifacts/15308359172) | 59,439 | `f1153e190360a86adc5eb390c4f6924d6335ecd218ccfe6d99e56c2044ff1aea` |

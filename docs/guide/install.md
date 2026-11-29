@@ -409,11 +409,13 @@ and a read of `cluster/credentials/current`, must be refused with `AccessDenied`
 The packaged Coworkerd 0.6.0 has been evaluated on RustFS **1.0.7**, image index
 `sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`. The tested topology had
 three Coworkerd nodes and four RustFS containers on one Docker Engine. Quickstart, tenant isolation,
-deployment, SQL and Coworkerd process recovery passed in this topology. The hosted direct native
-storage check failed the zero-error gate with 11 unattributed create exceptions out of 160. The local
-direct check recorded zero exceptions. [Compatibility and latency results](../object-storage-acceptance.md)
+deployment, SQL and Coworkerd process recovery passed in this topology. The latest hosted direct
+check recorded zero create exceptions. The same run's separate RustFS relay fixture recorded six
+`503 ServiceUnavailable` replies and failed the compatibility suite. An earlier hosted direct
+check reported 11 unattributed create exceptions out of 160.
+[Compatibility and latency results](../object-storage-acceptance.md)
 
-RustFS is currently unsupported because the hosted direct check failed on a healthy store and cross-host
+RustFS is currently unsupported because healthy-store qualification has recorded failures and cross-host
 operation and storage faults during writes remain unverified. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
 
 For evaluation, create an IAM user for the control plane and a separate IAM user for each Coworkerd node. Use the
