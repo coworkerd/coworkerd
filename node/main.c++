@@ -560,7 +560,8 @@ bool rerouteAfter(const InvocationRejection& refusal) {
 
 class ServerCore;
 struct AdmissionSlot {
-  std::function<void()> release;
+  std::function<void()> releaseAdmission;
+  std::function<void()> releaseExecution;
   std::shared_ptr<coworkerd::ProcessCall> process;
   std::shared_ptr<coworkerd::RequestLease> requestLease;
   bool closeLeaseOnFinish = false;
@@ -595,13 +596,22 @@ struct AdmissionSlot {
     if (executionDecision) { auto callback = std::move(executionDecision); callback(executed); }
   }
   void report(uint status, const std::string& code) { if (outcome) { auto callback = std::move(outcome); outcome = {}; callback(status, code); } }
-  explicit AdmissionSlot(std::function<void()> release): release(std::move(release)) {}
+  AdmissionSlot(std::function<void()> releaseAdmission, std::function<void()> releaseExecution)
+      : releaseAdmission(std::move(releaseAdmission)), releaseExecution(std::move(releaseExecution)) {}
   ~AdmissionSlot() { decide(!process || process->dispatched); finish(); report(0, ""); }
   void finish() {
     decide(!process || process->dispatched);
     if (closeLeaseOnFinish && requestLease) requestLease->close();
     if (process) process->finish();
-    if (release) { auto callback = std::move(release); release = {}; callback(); }
+    returnAdmission();
+    if (releaseExecution) std::exchange(releaseExecution, {})();
+  }
+  void markDurableResponseComplete() {
+    process->markDurableResponseComplete();
+    returnAdmission();
+  }
+  void returnAdmission() {
+    if (releaseAdmission) std::exchange(releaseAdmission, {})();
   }
   NativeProps nativeProps;
 };
@@ -1669,12 +1679,12 @@ public:
   // POST /__coworkerd/drain: the same as the first SIGTERM.
   void requestDrain(const std::string& trigger) { if (drainRequested) drainRequested(trigger); }
   uint32_t ingressInFlight() const { return ingressRequests; }
-  uint32_t admittedInFlight() const { return inFlightRoots + inFlightNested; }
+  uint32_t executionInFlight() const { return activeRoots + activeNested; }
   void ingressBegin() { ++ingressRequests; }
   void ingressEnd() { KJ_ASSERT(ingressRequests > 0, "ingress count underflow"); --ingressRequests; }
   std::string inFlightJson(const std::string& processes) const {
     return "{\"ingress\":" + std::to_string(ingressRequests) + ",\"proxyingIngress\":" + std::to_string(proxyingIngress) +
-        ",\"roots\":" + std::to_string(inFlightRoots) + ",\"nested\":" + std::to_string(inFlightNested) +
+        ",\"roots\":" + std::to_string(activeRoots) + ",\"nested\":" + std::to_string(activeNested) +
         ",\"processes\":" + processes + "}";
   }
   void drainStep(const std::string& step, const std::string& detail = {}) {
@@ -2078,8 +2088,14 @@ public:
         KJ_ASSERT(workerCount->second > 0, "Worker admission count underflow");
         if (--workerCount->second == 0) statelessInFlight.erase(workerCount);
       }
+    }, [this, lifetime = std::weak_ptr<int>(executionLifetime), root]() {
+      if (lifetime.expired()) return;
+      auto& count = root ? activeRoots : activeNested;
+      KJ_ASSERT(count > 0, "execution count underflow");
+      --count;
     });
-    if (root) ++inFlightRoots; else ++inFlightNested;
+    ++(root ? inFlightRoots : inFlightNested);
+    ++(root ? activeRoots : activeNested);
     if (tenant != tenantAdmissions.end()) ++tenant->second.active(root);
     if (workerCount != statelessInFlight.end()) ++workerCount->second;
     slot->server = this;
@@ -2172,6 +2188,7 @@ public:
   std::string placementJson() const {
     std::ostringstream out; out << std::setprecision(17) << "{\"inFlight\":{\"roots\":" << inFlightRoots
         << ",\"nested\":" << inFlightNested << ",\"total\":" << inFlightRoots + inFlightNested
+        << "},\"active\":{\"roots\":" << activeRoots << ",\"nested\":" << activeNested
         << "},\"rootLimit\":" << serverConfig.rootLimit << ",\"nestedLimit\":" << serverConfig.nestedLimit
         << ",\"tenantAdmission\":" << tenantAdmissionJson()
         << ",\"loadBand\":\"" << memory.effectiveBand() << "\",\"loadBandForTest\":\"" << serverConfig.loadBandForTest << "\",\"p\":" << serverConfig.homeProbability
@@ -3966,6 +3983,8 @@ private:
   std::map<std::string, uint64_t> loadFailures, loadFailureDetails;
   uint32_t inFlightRoots = 0;
   uint32_t inFlightNested = 0;
+  // Response completion can return admission before execution/transport teardown.
+  uint32_t activeRoots = 0, activeNested = 0;
   std::map<std::string, coworkerd::TenantAdmissionCounts, std::less<>> tenantAdmissions;
   std::map<std::string, uint32_t> statelessInFlight;
   struct PausedAdmissionCounts {
@@ -5161,8 +5180,8 @@ public:
     if (slot->durable && slot->process && slot->process->threadedDurableRole()) inner = nullptr;
     kj::Maybe<kj::Function<void()>> onResponseComplete;
     if (slot->durable && slot->process && slot->process->threadedDurableRole() && !slot->threadedSql) {
-      onResponseComplete = kj::Function<void()>([process = slot->process] {
-        process->markDurableResponseComplete();
+      onResponseComplete = kj::Function<void()>([slot = slot] {
+        slot->markDurableResponseComplete();
       });
     }
     context.initResults().setHttp(factory.kjToCapnp(kj::heap<AdmissionHttpService>(
@@ -7676,14 +7695,26 @@ private:
     if (target.platformClass && target.sqlDeadline && monotonicTimeMs() >= *target.sqlDeadline)
       co_return refused(server.refusal("SQL_LIMIT_EXCEEDED", coworkerd::SQL_DEADLINE_REASON));
     try {
+      if (target.isDatabase()) {
+        if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
+          const auto gate = fs::path(test) / "hold-durable-process-selection";
+          std::error_code error;
+          if (fs::exists(gate, error)) {
+            std::cout << "[durable-process-test] selection held" << std::endl;
+            auto& timer = server.clock();
+            co_await timer.timeoutAfter(8 * kj::SECONDS, waitForSocketTestGate(timer, gate));
+          }
+        }
+      }
       auto opened = server.openDurable(version, target, std::move(request.allocation), slot, durableLog);
       if (!disposable) {
         durableLog.objectDispatched({target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
             target.dataEpoch, target.shardEpoch, target.shard}, slot->process->processId, slot->process->generation);
       }
-      // The object's request is in flight until its slot is released (its response complete, or its WebSocket answered).
+      // Drain and storage bookkeeping track teardown even after admission credit returns.
       server.objectBegin(target.key(), target.hops);
-      slot->release = [previous = std::move(slot->release), &server = server, key = target.key(), hops = target.hops,
+      slot->releaseExecution = [previous = std::move(slot->releaseExecution), &server = server,
+          key = target.key(), hops = target.hops,
           log = slot->durableLog, object = slot->durableObject, processId = slot->process->processId,
           generation = slot->process->generation]() {
         if (log != nullptr) log->objectRequestFinished(object, processId, generation);
@@ -10019,7 +10050,7 @@ private:
       auto state = runtime.drainState(startedAt, timeoutMs);
       const auto now = monotonicTimeMs();
       if (now - lastProgress >= 100) { r.progress = state.json; lastProgress = now; }
-      if (server.ingressInFlight() == 0 && server.admittedInFlight() == 0 && state.idle) {
+      if (server.ingressInFlight() == 0 && server.executionInFlight() == 0 && state.idle) {
         r.outcome = state.contextsVisible ? "drained" : "waited";
         r.progress = state.json;
         break;
@@ -10036,10 +10067,10 @@ private:
         // requests still waiting on another Server are cut. Both waits are bounded: the processes are
         // closed next anyway.
         auto until = monotonicTimeMs() + 2000;
-        while (server.admittedInFlight() > 0 && monotonicTimeMs() < until) co_await timer.afterDelay(5 * kj::MILLISECONDS);
+        while (server.executionInFlight() > 0 && monotonicTimeMs() < until) co_await timer.afterDelay(5 * kj::MILLISECONDS);
         if (server.ingressInFlight() > 0) server.cutIngress();
         until = monotonicTimeMs() + 2000;
-        while ((server.ingressInFlight() > 0 || server.admittedInFlight() > 0) && monotonicTimeMs() < until)
+        while ((server.ingressInFlight() > 0 || server.executionInFlight() > 0) && monotonicTimeMs() < until)
           co_await timer.afterDelay(5 * kj::MILLISECONDS);
         r.progress = runtime.drainState(startedAt, timeoutMs).json;
         break;

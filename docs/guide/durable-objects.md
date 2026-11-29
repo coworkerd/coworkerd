@@ -230,10 +230,11 @@ reset of a copy also discards every in-memory tree in that copy.
 
 A burst of first calls to many of a Worker's objects can queue while each home opens SQLite
 connections for its isolate copy one at a time. A Worker's completed Durable Object fetch
-stops counting toward the process call limit once the node relays the response body. The
-home keeps its session until transport cleanup finishes. If the home ceiling blocks placement
-while an otherwise idle home is settling answered calls, the node retries placement within
-the existing retirement retry window. Pace large sets of first calls. If a refusal is marked
+returns its process and node admission credits once the node relays the complete response.
+The home keeps its session until transport cleanup finishes. If the home ceiling blocks a
+new object or database placement, an otherwise reclaimable object home can be treated as
+settling for up to one second after its response. Retrying placement uses the existing
+retirement deadline. An answered session still open after one second counts as busy. Pace large sets of first calls. If a refusal is marked
 `dispatched: false` and `retryable: true`, back off before retrying the call. A client
 timeout on its own leaves the outcome uncertain.
 

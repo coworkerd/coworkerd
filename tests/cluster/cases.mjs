@@ -1081,18 +1081,25 @@ async function durableHomeReuse(cluster) {
     }, { interval: 25 });
     const refusal = json(await call(third, 'a'), 503, 'all homes are in use');
     assertDurableCapacityRefusal(refusal);
-    assert.equal((await snapshot()).lifecycle.durableAdmission.homeRetirements, 0);
+    const before = (await snapshot()).lifecycle.durableAdmission;
+    assert.equal(before.homeRetirements, 0);
     const settling = join(cluster.durableLifecycleGate, 'hold-response-session');
-    await writeFile(settling, '');
-    let newcomer;
+    await writeFile(settling, '1');
+    let replacement;
     try {
       json(await call(first, 'a', { op: 'release' }), 200, 'release the first home');
       json(await holdFirst, 200, 'first running event completed');
-      // Make the replacement the next request after the closing home's responses.
-      newcomer = await read(third, 'a');
+      replacement = read(third, 'a');
+      void replacement.catch(() => {});
+      await eventually('the replacement observes the held answered session', async () => {
+        const { lifecycle: { durableAdmission: state } } = await snapshot();
+        assert.equal(state.homeRetirements, before.homeRetirements);
+        assert.ok(state.homeResponseSettlingRetries > before.homeResponseSettlingRetries);
+      }, { timeout: 5000, interval: 25 });
     } finally {
       await unlink(settling);
     }
+    const newcomer = await replacement;
     assert.notEqual(newcomer.copy, roots.get('home-first-a').copy);
     const retained = await read(second, 'b');
     assert.deepEqual(retained, roots.get('home-second-b'), 'the other home was preserved');
@@ -1101,7 +1108,6 @@ async function durableHomeReuse(cluster) {
       assert.equal(state.residentRoots, 3, 'the publication includes the newcomer and both protected roots');
       assert.equal(state.workerThreads, 2);
       assert.equal(state.homeRetirements, 1);
-      assert.ok(state.homeResponseSettlingRetries > 0, 'the replacement waited for an answered session');
       assert.equal(state.admissionRetirements, 2);
     }, { interval: 25 });
 
@@ -1121,6 +1127,14 @@ async function durableHomeReuse(cluster) {
   }
 }
 
+function assertDefaultDurableLimits({ placement, processes }) {
+  const { count, inFlightLimit, durableInFlightLimit } = processes.configuration;
+  const ordinarySlots = count * inFlightLimit;
+  assert.equal(placement.rootLimit, Math.floor(ordinarySlots * 3 / 4));
+  assert.equal(placement.nestedLimit, ordinarySlots);
+  assert.equal(durableInFlightLimit, 512);
+}
+
 // This case also runs on the pre-#183 kernel. Only the node release path is held.
 async function durableResponseCredit(cluster) {
   const [owner] = cluster.nodes;
@@ -1131,6 +1145,7 @@ async function durableResponseCredit(cluster) {
       fetch(request) {
         const path = new URL(request.url).pathname;
         if (path.endsWith('/fixed')) return new Response('complete');
+        if (path.endsWith('/empty')) return new Response(null, { status: 204 });
         if (path.endsWith('/stream')) {
           return new Response(new ReadableStream({
             start(controller) {
@@ -1152,10 +1167,15 @@ async function durableResponseCredit(cluster) {
   } });
   const address = cluster.urls[owner] + '/' + tenant.name + '/worker/';
   const gate = join(cluster.durableLifecycleGate, 'hold-durable-http-release');
+  assertDefaultDurableLimits(await cluster.state(owner));
   const admissions = async (inFlight, admissionInFlight) => {
-    const process = await durableGeneration(cluster, owner);
-    assert.equal(process.inFlight, inFlight, 'transport count');
-    assert.equal(process.admissionInFlight, admissionInFlight, 'admission count');
+    const { placement, processes } = await cluster.state(owner);
+    const process = processes.entries.find(entry => entry.processClass === 'durable');
+    assert.equal(process.state, 'ready');
+    assert.equal(process.inFlight, inFlight, 'process transport count');
+    assert.equal(process.admissionInFlight, admissionInFlight, 'process admission count');
+    assert.equal(placement.active.nested, inFlight, 'node drain count');
+    assert.equal(placement.inFlight.nested, admissionInFlight, 'node admission count');
   };
   const waitForReleaseGate = count => eventually('node holds the transport release', async () => {
     const log = await cluster.compose(['logs', '--no-color', owner]);
@@ -1164,12 +1184,12 @@ async function durableResponseCredit(cluster) {
   }, { timeout: 5000, interval: 25 });
 
   let holds = 0;
-  for (const kind of ['fixed', 'stream']) {
+  for (const [kind, status, content] of [['fixed', 200, 'complete'], ['stream', 200, 'complete'], ['empty', 204, '']]) {
     await writeFile(gate, '');
     try {
       const response = await fetch(address + kind, { signal: AbortSignal.timeout(8000) });
-      assert.equal(response.status, 200);
-      assert.equal(await response.text(), 'complete');
+      assert.equal(response.status, status);
+      assert.equal(await response.text(), content);
       await waitForReleaseGate(++holds);
       await admissions(1, 0);
     } finally {
@@ -1201,6 +1221,67 @@ async function durableResponseCredit(cluster) {
   }
   await eventually('cancelled transport releases its admission count on teardown', () => admissions(0, 0),
     { timeout: 3000, interval: 25 });
+}
+
+async function durableProcessSelectionRefusal(cluster) {
+  const [owner] = cluster.nodes;
+  const tenant = await cluster.tenant('durable-selection-refusal');
+  const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
+  const [db] = databases.get(owner);
+  const query = sql => request(cluster.urls.apiserver, db.path + '/query', {
+    method: 'POST', token: tenant.token, body: { sql }, timeout: 12000,
+  });
+  json(await query('CREATE TABLE verification (value INT)'), 200, 'create verification table');
+  await cluster.deploy(tenant, 'worker', `
+    import { DurableObject } from 'cloudflare:workers';
+    export class Reply extends DurableObject {
+      fetch() {
+        const { readable, writable } = new FixedLengthStream(2);
+        const writer = writable.getWriter();
+        void writer.write(new Uint8Array([97])).catch(() => {});
+        return new Response(readable);
+      }
+    }
+    export default { fetch(request, env) { return env.OBJECT.getByName('held').fetch(request); } };
+  `, { wrangler: {
+    durable_objects: { bindings: [{ name: 'OBJECT', class_name: 'Reply' }] },
+    migrations: [{ tag: 'v1', new_sqlite_classes: ['Reply'] }],
+  } });
+  const gate = join(cluster.durableLifecycleGate, 'hold-durable-process-selection');
+  const abort = new AbortController();
+  await writeFile(gate, '');
+  const write = query('INSERT INTO verification VALUES (1)');
+  void write.catch(() => {});
+  try {
+    await eventually('the SQL write passed node admission and is waiting to select its process', async () => {
+      assert.match(await cluster.compose(['logs', '--no-color', owner]), /\[durable-process-test\] selection held/);
+    }, { timeout: 5000, interval: 25 });
+    const held = await fetch(cluster.urls[owner] + '/' + tenant.name + '/worker', {
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(8000)]),
+    });
+    assert.equal(held.status, 200);
+    assert.deepEqual([...(await held.body.getReader().read()).value], [97]);
+    const { admissionInFlight, state } = await durableGeneration(cluster, owner);
+    assert.equal(state, 'ready');
+    assert.equal(admissionInFlight, 1);
+    await unlink(gate);
+    const refusal = json(await write, 503, 'process became full before selection');
+    assert.equal(refusal.code, 'OVERLOADED');
+    assert.equal(refusal.dispatched, false);
+    assert.equal(refusal.retryable, true);
+  } finally {
+    abort.abort();
+    await unlink(gate).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    await Promise.allSettled([write]);
+  }
+  await eventually('the process returns capacity after cancellation', async () => {
+    assert.equal((await durableGeneration(cluster, owner)).admissionInFlight, 0);
+  }, { timeout: 5000, interval: 25 });
+  assert.deepEqual(json(await query('SELECT value FROM verification'), 200, 'refused write did not execute').results, []);
+  json(await query('INSERT INTO verification VALUES (1)'), 200, 'retry the refused write');
+  assert.deepEqual(json(await query('SELECT value FROM verification'), 200, 'the write ran once').results, [{ value: 1 }]);
 }
 
 async function durableRollingFirstCalls(cluster) {
@@ -1238,8 +1319,9 @@ async function durableRollingFirstCalls(cluster) {
     durable_objects: { bindings: [{ name: 'OBJECT', class_name: 'Record' }] },
     migrations: [{ tag: 'v1', new_sqlite_classes: ['Record'] }],
   } });
-  const { processes } = await cluster.state(owner);
-  assert.ok(callers < processes.configuration.durableInFlightLimit);
+  const { placement, processes } = await cluster.state(owner);
+  assertDefaultDurableLimits({ placement, processes });
+  assert.ok(callers < Math.min(placement.rootLimit, placement.nestedLimit, processes.configuration.durableInFlightLimit));
   const original = await durableGeneration(cluster, owner);
   const prefix = '/' + tenant.name + '/worker';
   const results = await Promise.allSettled(Array.from({ length: callers }, async (_, caller) => {
@@ -5347,13 +5429,18 @@ export const durableGatedCases = {
     controlDurableLifecycle: true,
     configureNode: () => ({ durableObjects: { peers: 0 } }),
   },
+  'durable-threaded-process-selection-refusal': {
+    test: durableProcessSelectionRefusal, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
+    controlDurableLifecycle: true,
+    configureNode: () => ({
+      processPool: { count: 1, inFlightLimit: 1 },
+      placement: { rootLimit: 4, nestedLimit: 8 },
+      durableObjects: { peers: 0 },
+    }),
+  },
   'durable-threaded-rolling-first-calls': {
     test: durableRollingFirstCalls, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
-    configureNode: () => ({
-      durableObjects: { peers: 0, maxHomes: 4 },
-      processPool: { count: 1, inFlightLimit: 64 },
-      placement: { rootLimit: 512, nestedLimit: 1024 },
-    }),
+    configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 4 } }),
   },
   'durable-threaded-database-admission-mixed': {
     test: threadedDatabaseAdmissionMixed, nodes: ['node-1'],
