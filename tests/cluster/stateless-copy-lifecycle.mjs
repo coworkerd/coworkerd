@@ -33,7 +33,9 @@ export async function statelessWarmOwner(cluster) {
     return lifecycle.copyThreadStarts;
   }, { timeout: 5000, interval: 50 });
   assert.deepEqual(await call(), { status: 200, text: String(Number(second.text) + 1) });
-  assert.equal((await ordinary(cluster)).child.lifecycle.copyThreadStarts, starts + 1);
+  await eventually('the new owner start appears in the node lifecycle snapshot', async () => {
+    assert.equal((await ordinary(cluster)).child.lifecycle.copyThreadStarts, starts + 1);
+  }, { timeout: 5000, interval: 50 });
 }
 
 export async function statelessWaits(cluster) {
