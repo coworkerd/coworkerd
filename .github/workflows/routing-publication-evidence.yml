@@ -43,34 +43,27 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Verify the TSan runtime
+      - name: Pin the source and install TSan
         run: |
           mkdir -p reports
+          candidate=$(cat validation/routing-publication/candidate-sha.txt)
+          evidence=$(git rev-parse HEAD)
+          printf 'candidate=%s\nevidence=%s\n' "$candidate" "$evidence" > reports/sources.txt
+          git merge-base --is-ancestor "$candidate" "$evidence"
+          git diff --exit-code "$candidate" "$evidence" -- . ':(exclude).github/workflows/routing-publication-evidence.yml' ':(exclude)validation/routing-publication'
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-19 llvm-19 libclang-rt-19-dev libstdc++-14-dev cmake ninja-build libssl-dev
-          sudo sysctl -w vm.mmap_rnd_bits=28 | tee reports/runner.txt
           {
             printf '%s %s %s\n' "$RUNNER_NAME" "$ImageOS" "$ImageVersion"
             uname -a
-            git rev-parse HEAD
-            cat validation/routing-publication/candidate-sha.txt
             clang++-19 --version
-          } >> reports/runner.txt
-          cat > "$RUNNER_TEMP/known-race.c++" <<'CPP'
-          #include <thread>
-          volatile int shared;
-          int main() {
-            std::thread worker([] { shared = 1; });
-            shared = 2;
-            worker.join();
-          }
-          CPP
-          clang++-19 -O1 -g -pthread -fsanitize=thread "$RUNNER_TEMP/known-race.c++" -o "$RUNNER_TEMP/known-race"
-          code=0
-          "$RUNNER_TEMP/known-race" > reports/known-race.log 2>&1 || code=$?
-          test "$code" = 66
-          grep -F 'ThreadSanitizer: data race' reports/known-race.log
+            sysctl vm.mmap_rnd_bits
+            sudo sysctl -w vm.mmap_rnd_bits=28
+          } | tee reports/runner.txt
+      - name: Verify the TSan runtime with racing and synchronized controls
+        run: bash validation/routing-publication/tsan-smoke.sh
       - name: Build and run the routing CTests with TSan
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -79,7 +72,7 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCOWORKERD_TEST_WORKERD= 2>&1 | tee reports/configure.log
           cmake --build build --target coworkerd-node-contract-test 2>&1 | tee reports/build.log
           sha256sum build/coworkerd-node-contract-test > reports/binary.sha256
-          ctest --test-dir build --no-tests=error -V -R '^node-ingress-routing-(view|publication|store-publication)$' 2>&1 | tee reports/focused.log
+          ctest --test-dir build --no-tests=error -V -R '^node-ingress-routing-' 2>&1 | tee reports/focused.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
