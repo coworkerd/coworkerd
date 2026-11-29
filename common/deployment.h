@@ -293,6 +293,23 @@ public:
     SharedVersionPins pins;
   };
 
+  class RoutingView {
+  public:
+    // The longest path prefix at a segment boundary wins, with the request
+    // host before * at each length. The caller supplies the canonical host
+    // and the owner from the tenant index, if registered.
+    Selection select(const std::string& host, const std::string& path, const std::string* owner) const;
+
+  private:
+    friend class DeploymentState;
+    struct Entry {
+      std::string host, prefix, tenant;
+      Selection selection;
+    };
+    std::map<std::string, Entry> routes;
+    std::map<size_t, size_t> slotLengths;
+  };
+
   ApplyStats apply(const std::vector<Change>& changes, bool full, uint64_t revision);
   // A manifest as a complete state; duplicate routes are rejected. A manifest
   // carries no secret values: without `requireSecretValues` declared secrets
@@ -302,12 +319,9 @@ public:
 
   uint64_t revision() const { return revisionValue; }
   uint64_t generation() const { return generationValue; }
-  // The route of a request: the longest prefix that covers the path at a segment boundary (/acme covers /acme and
-  // /acme/..., never /acme-corp/...), at each length the request's host before the default host *. `owner` is the
-  // tenant the host is registered to, when it is one's: then only that tenant's routes count -- its routes on the
-  // host, then its routes under * -- and another tenant's route never serves the host. A route without a readable
-  // owner counts for every host (it answers ROUTE_INVALID). The host is compared as requestHost() gives it.
-  Selection route(const std::string& host, const std::string& path, const std::string* owner = nullptr) const;
+  // Retaining this view keeps its route results, definitions and closure pins
+  // stable across later applications. The catalog stays on the control loop.
+  std::shared_ptr<const RoutingView> routingView() const { return routing; }
   const Worker* worker(const std::string& id) const;
   bool valid(const std::string& id) const;
   const std::map<std::string, Worker>& workers() const { return workerMap; }
@@ -366,6 +380,7 @@ private:
   std::map<std::string, std::set<std::string>> binders;        // target -> own-usable Workers binding it
   std::map<std::string, std::map<std::string, DurableObjectNamespace>> databaseMap;  // tenant -> name -> namespace
   std::map<size_t, size_t> slotLengths;                        // prefix length -> slots
+  std::shared_ptr<RoutingView> routing = std::make_shared<RoutingView>();
   std::map<size_t, size_t> closureSizes;                       // closure size -> valid Workers
   std::set<std::string> invalidWorkers, invalidRoutes, invalidDefinitions;
   std::set<std::string> unknownKeys, binderKeys;
@@ -381,6 +396,7 @@ private:
   void refreshOwn(const std::string& id);
   void evaluate(const std::string& id, ApplyStats& stats);
   void evaluateRoute(const std::string& key);
+  void updateRouting(const std::set<std::string>& keys);
   void setRoute(const std::string& key, const std::optional<std::string>& value);
 };
 

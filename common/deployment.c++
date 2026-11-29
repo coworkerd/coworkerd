@@ -1166,6 +1166,7 @@ DeploymentState::ApplyStats DeploymentState::apply(const std::vector<Change>& ch
     if (found != workerRoutes.end()) routeKeys.insert(found->second.begin(), found->second.end());
   }
   for (const auto& key : routeKeys) if (routeMap.contains(key)) { evaluateRoute(key); ++stats.routes; }
+  updateRouting(routeKeys);
   for (const auto& [id, old] : before) {
     auto found = workerMap.find(id);
     auto now = found != workerMap.end() && found->second.valid ? found->second.version : nullptr;
@@ -1383,41 +1384,58 @@ std::string defaultHostPrefix(const std::string& tenant, const std::string& path
   return pathPrefix == "/" + tenant ? pathPrefix + "/" : pathPrefix;
 }
 
-DeploymentState::Selection DeploymentState::route(const std::string& rawHost, const std::string& path, const std::string* owner) const {
-  Selection selection;
-  const auto host = requestHost(rawHost);
-  if (host.find('/') != std::string::npos) return selection;
+void DeploymentState::updateRouting(const std::set<std::string>& keys) {
+  if (keys.empty()) return;
+  // A retained view is immutable. With no readers the normal single-loop
+  // apply can update just the routes it re-evaluated, including closure flips.
+  if (routing.use_count() != 1) routing = std::make_shared<RoutingView>(*routing);
+  routing->slotLengths = slotLengths;
+  for (const auto& key : keys) {
+    auto found = routeMap.find(key);
+    if (found == routeMap.end()) {
+      routing->routes.erase(key);
+      continue;
+    }
+    const auto& route = found->second;
+    Selection selection;
+    selection.routeKey = key;
+    selection.workerId = route.value.workerId;
+    if (!route.error.empty()) {
+      selection.kind = Selection::Kind::ROUTE_INVALID;
+      selection.reason = route.error;
+    } else if (auto worker = workerMap.find(selection.workerId); worker != workerMap.end() && worker->second.valid) {
+      selection.kind = Selection::Kind::SELECTED;
+      selection.version = worker->second.version;
+      selection.pins = worker->second.closure;
+    } else {
+      selection.kind = Selection::Kind::WORKER_INVALID;
+      selection.reason = route.reason;
+    }
+    const auto tenant = selection.workerId.empty() ? std::string() : tenantOf(selection.workerId);
+    routing->routes.insert_or_assign(key, RoutingView::Entry{
+      route.slotHost, route.slotPrefix, tenant, std::move(selection)
+    });
+  }
+}
+
+DeploymentState::Selection DeploymentState::RoutingView::select(
+    const std::string& host, const std::string& path, const std::string* owner) const {
+  if (host.find('/') != std::string::npos) return {};
   for (auto length = slotLengths.rbegin(); length != slotLengths.rend(); ++length) {
     if (length->first > path.size()) continue;
     const auto prefix = path.substr(0, length->first);
     // By path segments: the prefix is the whole path, ends with '/', or the path goes on with a new segment.
     if (path.size() != prefix.size() && !prefix.ends_with('/') && path[prefix.size()] != '/') continue;
     for (const auto& candidate : {host, std::string("*")}) {
-      auto found = routeMap.find(candidate + prefix);
-      if (found == routeMap.end() || found->second.slotPrefix != prefix || found->second.slotHost != candidate) continue;
+      auto found = routes.find(candidate + prefix);
+      if (found == routes.end() || found->second.prefix != prefix || found->second.host != candidate) continue;
       const auto& route = found->second;
-      // A tenant's hostname is served by that tenant's routes only.
-      if (owner && !route.value.workerId.empty() && tenantOf(route.value.workerId) != *owner) continue;
-      selection.routeKey = found->first;
-      selection.workerId = route.value.workerId;
-      if (!route.error.empty()) {
-        selection.kind = Selection::Kind::ROUTE_INVALID;
-        selection.reason = route.error;
-        return selection;
-      }
-      auto worker = workerMap.find(route.value.workerId);
-      if (worker == workerMap.end() || !worker->second.valid) {
-        selection.kind = Selection::Kind::WORKER_INVALID;
-        selection.reason = route.reason;
-        return selection;
-      }
-      selection.kind = Selection::Kind::SELECTED;
-      selection.version = worker->second.version;
-      selection.pins = worker->second.closure;
-      return selection;
+      // An unreadable route counts for every tenant and returns its error.
+      if (owner && !route.selection.workerId.empty() && route.tenant != *owner) continue;
+      return route.selection;
     }
   }
-  return selection;
+  return {};
 }
 
 const DeploymentState::Worker* DeploymentState::worker(const std::string& id) const {

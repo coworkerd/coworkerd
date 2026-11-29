@@ -1,0 +1,14 @@
+Linux/arm64 GNU release builds with Clang 19.1.7 on Debian 13 (trixie).
+Source for current product targets fd09f9740ce1e4e303cf0b1f5cd9151c17be630a.
+Source for retired upstream targets 036cef216f1452b636a4604b79f8144d98af3a5f.
+73ab742af5a833a43b40f31f9046181248eaa29f0ed64254ea599d3a1fc1f891  current-bin/coworkerd
+cbc3e167340c7e756e7917583424f21fe37a3f94bb1d6d37e336932c88fda6f2  current-bin/coworkerd-apiserver
+9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4  current-bin/coworkerd-launcher
+dca6357210d014333f9664cceb24dd46527cbb18406d1ed3943d4043f47ff8c9  current-bin/coworkerd-platform-test
+ec61902843bf697f5740f3463171620a1cc2b0eee6d5c9c162dc168623d53e05  upstream-bin/coworkerd
+1e4748eaac61af17fc9c1d8145a1486132fbe80751a23977ffc54f4c34735c16  upstream-bin/coworkerd-apiserver
+9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4  upstream-bin/coworkerd-launcher
+Verified archive metadata.
+current {"releaseTag":"kernel-v1.20261114.1-74e5fd2112ec-run-46151891893-1","archiveAsset":"coworkerd-kernel-linux-arm64.tar.gz","archiveSha256":"d726b95ab9204e4ca6ae47acb45a9c29904bdec9f1bcd9259571bc47534fd552","workerdCommit":"0066610062c54d89c5cc4166665039fcb999c6e0","workerdTree":"d848093334e390d73876f1d3a1c33e9ba0c4775e"}
+upstream {"releaseTag":"kernel-v1.20261114.1-4e9c789c1785-run-46110351534-1","archiveAsset":"coworkerd-kernel-linux-arm64.tar.gz","archiveSha256":"27a736d13617f97c88a3e2b09558a55f5ed5ced21df1c60e5e98c511a652d5a8"}
+29f475ff61e8d2beca302ff4925c6b0648a9d50e9285af145cf2928ab68ff378  Debian libgoogle-perftools4t64 2.16-1 libtcmalloc.so.4

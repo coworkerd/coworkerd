@@ -2,6 +2,8 @@
 #include "config.h"
 #include "code-package.h"
 #include "invocation-contract.h"
+#include "admission-credits.h"
+#include "ingress-routing.h"
 #include "peer-liveness.h"
 #include "request-lease.h"
 #include "eager-call-admission.h"
@@ -20,14 +22,19 @@
 #include "process-culprit.h"
 #include "manifests.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <capnp/message.h>
 #include <cmath>
+#include <deque>
 #include <fstream>
+#include <iostream>
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
 #include <limits>
+#include <random>
+#include <set>
 #include <sstream>
 #include <string_view>
 #include <unistd.h>
@@ -38,7 +45,417 @@
 #endif
 
 namespace coworkerd {
+
+struct AdmissionCreditsTest {
+  static std::weak_ptr<const void> observeOwner(const AdmissionCredits& owner) { return owner.state; }
+};
+
 namespace {
+
+void ingressRoutingView() {
+  using Kind = DeploymentState::Selection::Kind;
+  DeploymentInput input;
+  auto version = [&](const char* worker, const char* revision, std::vector<BindingDefinition> bindings = {},
+                     std::vector<std::string> secrets = {}) {
+    auto value = std::make_shared<VersionDefinition>();
+    value->workerId = worker;
+    value->versionId = revision;
+    value->format = "v2";
+    value->compatibilityDate = "2026-01-01";
+    value->mainModule = "index.js";
+    value->contentHash = deploymentSha256(value->key());
+    value->bindings = std::move(bindings);
+    value->secrets = std::move(secrets);
+    value->definitionHash = deploymentSha256(definitionEncoding(*value));
+    input.versions.emplace(value->key(), value);
+    return versionPin(*value);
+  };
+  const auto root = version("alpha/root", "one", {{"API", "alpha/child", {}}});
+  const auto childOne = version("alpha/child", "one");
+  const auto childTwo = version("alpha/child", "two");
+  const auto other = version("beta/root", "one", {}, {"INPUT"});
+  input.active = {{root.workerId, root}, {childOne.workerId, childOne}, {other.workerId, other}};
+  input.routes = {{"tenant.example", "/app", other.workerId}, {"*", "/app", root.workerId},
+                  {"tenant.example", "/app/deep", root.workerId}};
+  uint64_t revision = 1;
+  auto deployment = DeploymentState::fromInput(input, revision, 1);
+  const auto secretKey = deploymentSecretKey(other.workerId, "INPUT");
+  deployment.apply({{secretKey, secretRecordJson("fixture-one", 1)}}, false, ++revision);
+  const auto read = [](const IngressRoutingView& view, const char* path) {
+    return view.select("Tenant.Example.", path);
+  };
+  const IngressRoutingView beforeRevocation(deployment, nullptr);
+  const auto direct = read(beforeRevocation, "/app");
+  KJ_REQUIRE(direct.kind == Kind::SELECTED && direct.workerId == other.workerId, direct.reason.c_str());
+  deployment.apply({{secretKey, secretRecordJson("fixture-two", 2)}}, false, ++revision);
+  const auto rotated = read(IngressRoutingView(deployment, nullptr), "/app");
+  KJ_REQUIRE(rotated.version == direct.version && rotated.pins == direct.pins);
+  const auto* liveSecret = deployment.secret(other.workerId, "INPUT");
+  KJ_REQUIRE(liveSecret && liveSecret->value == "fixture-two");
+  deployment.apply({{secretKey, std::nullopt}}, false, ++revision);
+  KJ_REQUIRE(read(IngressRoutingView(deployment, nullptr), "/app").kind == Kind::WORKER_INVALID);
+  KJ_REQUIRE(read(beforeRevocation, "/app").version == direct.version);
+  KJ_REQUIRE(deployment.missingSecrets(*direct.version) == std::vector<std::string>{"INPUT"},
+      "current secret checks must still see revocation for a retained definition");
+
+  TenantView tenants;
+  TenantRecord alpha, beta;
+  alpha.name = "alpha";
+  beta.name = "beta";
+  alpha.hostnames = {"tenant.example"};
+  tenants.update({{alpha.name, alpha}, {beta.name, beta}}, 1, true);
+  const IngressRoutingView first(deployment, &tenants);
+  const auto firstRoute = read(first, "/app");
+  KJ_REQUIRE(firstRoute.kind == Kind::SELECTED && firstRoute.workerId == root.workerId);
+  KJ_REQUIRE(firstRoute.pins->at(childOne.workerId) == childOne);
+  KJ_REQUIRE(read(first, "/app/deep/end").routeKey == "tenant.example/app/deep");
+  KJ_REQUIRE(read(first, "/app-other").kind == Kind::NOT_FOUND);
+  KJ_REQUIRE(first.select("tenant.example/invalid", "/app").kind == Kind::NOT_FOUND);
+
+  const auto key = deploymentActiveKey(childOne.workerId);
+  deployment.apply({{key, activePointerJson(childTwo.versionId, childTwo.definitionHash)}}, false, ++revision);
+  const IngressRoutingView second(deployment, &tenants);
+  KJ_REQUIRE(read(second, "/app").pins->at(childTwo.workerId) == childTwo);
+  KJ_REQUIRE(read(first, "/app").pins->at(childOne.workerId) == childOne,
+      "a retained route must still select the old transitive pins");
+
+  deployment.apply({{key, std::nullopt}}, false, ++revision);
+  const auto invalid = read(IngressRoutingView(deployment, &tenants), "/app");
+  KJ_REQUIRE(invalid.kind == Kind::WORKER_INVALID && !invalid.reason.empty());
+  KJ_REQUIRE(read(second, "/app").kind == Kind::SELECTED);
+
+  beta.hostnames = alpha.hostnames;
+  tenants.update({{alpha.name, alpha}, {beta.name, beta}}, 3, true);
+  const IngressRoutingView shared(deployment, &tenants);
+  KJ_REQUIRE(read(shared, "/app").kind == Kind::NOT_FOUND);
+  KJ_REQUIRE(read(first, "/app").kind == Kind::SELECTED);
+  tenants.update({{beta.name, beta}}, 2, true);
+  KJ_REQUIRE(read(IngressRoutingView(deployment, &tenants), "/app").kind == Kind::NOT_FOUND,
+      "a late tenant revision must not replace the hostname owners");
+
+  const auto damaged = deploymentRouteKey("tenant.example", "/app");
+  deployment.apply({{damaged, "{"}}, false, ++revision);
+  KJ_REQUIRE(read(IngressRoutingView(deployment, &tenants), "/app").kind == Kind::ROUTE_INVALID);
+  KJ_REQUIRE(read(shared, "/app").kind == Kind::NOT_FOUND);
+  deployment.apply({{damaged, std::nullopt}}, false, ++revision);
+  KJ_REQUIRE(read(IngressRoutingView(deployment, nullptr), "/app").kind == Kind::WORKER_INVALID);
+}
+
+// The pre-view DeploymentState::route() at f5bf5c4, using the live catalog's
+// public accessors. Rebuild its prefix lengths without the production view.
+class LegacyRoutingReference {
+public:
+  explicit LegacyRoutingReference(const DeploymentState& state): state(state) {
+    for (const auto& [key, route] : state.routes()) {
+      if (!route.slotPrefix.empty()) lengths.insert(route.slotPrefix.size());
+    }
+  }
+
+  DeploymentState::Selection select(const std::string& rawHost, const std::string& path,
+      const std::string* owner) const {
+    using Selection = DeploymentState::Selection;
+    const auto host = requestHost(rawHost);
+    if (host.find('/') != std::string::npos) return {};
+    for (auto length = lengths.rbegin(); length != lengths.rend(); ++length) {
+      if (*length > path.size()) continue;
+      const auto prefix = path.substr(0, *length);
+      if (path.size() != prefix.size() && !prefix.ends_with('/') && path[prefix.size()] != '/') continue;
+      for (const auto& candidate : {host, std::string("*")}) {
+        auto found = state.routes().find(candidate + prefix);
+        if (found == state.routes().end() || found->second.slotPrefix != prefix ||
+            found->second.slotHost != candidate) continue;
+        const auto& route = found->second;
+        if (owner && !route.value.workerId.empty() && tenantOf(route.value.workerId) != *owner) continue;
+        Selection result;
+        result.routeKey = found->first;
+        result.workerId = route.value.workerId;
+        if (!route.error.empty()) {
+          result.kind = Selection::Kind::ROUTE_INVALID;
+          result.reason = route.error;
+        } else if (const auto* worker = state.worker(result.workerId); !worker || !worker->valid) {
+          result.kind = Selection::Kind::WORKER_INVALID;
+          result.reason = route.reason;
+        } else {
+          result.kind = Selection::Kind::SELECTED;
+          result.version = worker->version;
+          result.pins = worker->closure;
+        }
+        return result;
+      }
+    }
+    return {};
+  }
+
+private:
+  const DeploymentState& state;
+  std::set<size_t> lengths;
+};
+
+bool sameRouteSelection(const DeploymentState::Selection& actual, const DeploymentState::Selection& expected) {
+  return actual.kind == expected.kind && actual.routeKey == expected.routeKey && actual.workerId == expected.workerId &&
+      actual.reason == expected.reason && actual.version == expected.version && actual.pins == expected.pins;
+}
+
+void ingressRoutingDifferential(uint32_t seed) {
+  using Selection = DeploymentState::Selection;
+  constexpr size_t steps = 4000;
+  constexpr size_t versionsPerWorker = 3;
+  const std::array<std::string, 3> tenantNames = {"alpha", "beta", "gamma"};
+  const std::array<std::string, 3> workerNames = {"w0", "w1", "w2"};
+  const std::array<std::string, 4> hosts = {"*", "a.example", "b.example", "c.example"};
+  const std::array<std::string, 8> prefixes = {"/", "/app", "/app/deep", "/app/deep/er", "/x", "/alpha", "/alpha/",
+      "/app-other"};
+  const std::array<std::string, 7> probeHosts = {"a.example", "A.Example.", "b.example", "c.example", "d.example",
+      "a.example/x", "*"};
+  const std::array<std::string, 15> probePaths = {"/", "/app", "/app/", "/app/deep", "/app/deep/end", "/app-other",
+      "/app-other/x", "/x", "/x/y", "/alpha", "/alpha/z", "/nothing", "/app/deep/er", "/app/deep/erx", ""};
+  std::mt19937 random(seed);
+  // Use the same mutation sequence with each standard library.
+  auto pick = [&](size_t n) { return random() % n; };
+  std::vector<std::string> workers;
+  std::vector<VersionDefinition> definitions;
+  for (const auto& tenant : tenantNames) for (const auto& name : workerNames) {
+    const auto& worker = workers.emplace_back(tenant + "/" + name);
+    for (size_t v = 0; v < versionsPerWorker; ++v) {
+      auto& definition = definitions.emplace_back();
+      definition.workerId = worker;
+      definition.versionId = "v" + std::to_string(v);
+      definition.format = "v2";
+      definition.compatibilityDate = "2026-01-01";
+      definition.mainModule = "index.js";
+      definition.contentHash = deploymentSha256(definition.key());
+      for (size_t b = 0, count = pick(3); b < count; ++b)
+        definition.bindings.push_back({"B" + std::to_string(b), tenant + "/" + workerNames[pick(workerNames.size())], {}});
+      if (pick(4) == 0) definition.secrets.push_back("S1");
+      definition.definitionHash = deploymentSha256(definitionEncoding(definition));
+    }
+  }
+
+  const auto wrongHash = deploymentSha256("wrong");
+  auto changeKey = [&]() -> DeploymentState::Change {
+    switch (pick(10)) {
+      case 0: case 1: {
+        const auto& definition = definitions[pick(definitions.size())];
+        auto key = deploymentDefinitionKey(definition.workerId, definition.versionId);
+        if (pick(4) == 0) return {key, std::nullopt};
+        return {key, pick(12) == 0 ? "{" : definitionJson(definition)};
+      }
+      case 2: case 3: case 4: {
+        const auto worker = pick(workers.size());
+        auto key = deploymentActiveKey(workers[worker]);
+        const auto& definition = definitions[worker * versionsPerWorker + pick(versionsPerWorker)];
+        switch (pick(12)) {
+          case 0: return {key, std::nullopt};
+          case 1: return {key, "{"};
+          case 2: return {key, activePointerJson(definition.versionId, wrongHash)};
+          default: return {key, activePointerJson(definition.versionId, definition.definitionHash)};
+        }
+      }
+      case 5: {
+        auto key = deploymentSecretKey(workers[pick(workers.size())], "S1");
+        switch (pick(6)) {
+          case 0: case 1: return {key, std::nullopt};
+          case 2: return {key, "{"};
+          default: return {key, secretRecordJson("fixture-" + std::to_string(pick(3)), 1)};
+        }
+      }
+      default: {
+        const auto hostIndex = pick(hosts.size());
+        const auto& host = hosts[hostIndex];
+        const auto& prefix = prefixes[pick(prefixes.size())];
+        auto key = deploymentRouteKey(host, prefix);
+        auto kind = pick(12);
+        if (kind < 3) return {key, std::nullopt};
+        if (kind == 3) return {key, "{"};
+        const auto& target = kind == 4 ? hosts[(hostIndex + 1) % hosts.size()] : host;
+        const auto worker = kind == 5 ? "delta/w0" : workers[pick(workers.size())];
+        return {key, routeValueJson({target, prefix, worker})};
+      }
+    }
+  };
+
+  struct Expected { Selection selection; VersionPins pins; };
+  struct Retained { IngressRoutingView view; std::vector<Expected> expected; };
+  std::deque<Retained> retained;
+  std::map<std::string, std::string> keys, owners;
+  DeploymentState deployment;
+  TenantView tenants;
+  uint64_t tenantRevision = 0;
+  size_t compared = 0, retainedCompared = 0, forkCompared = 0, fullApplies = 0, ownerChangedResult = 0;
+  size_t selected = 0, workerInvalid = 0, routeInvalid = 0, absent = 0, bindingPins = 0;
+  auto compare = [&](const Selection& actual, const Selection& expected, size_t step, const std::string& host,
+                     const std::string& path, const char* mode) {
+    KJ_REQUIRE(sameRouteSelection(actual, expected), mode, seed, step, host.c_str(), path.c_str(),
+        static_cast<int>(actual.kind), static_cast<int>(expected.kind), actual.routeKey.c_str(), expected.routeKey.c_str(),
+        actual.reason.c_str(), expected.reason.c_str());
+  };
+  for (size_t step = 1; step <= steps; ++step) {
+    std::vector<DeploymentState::Change> changes;
+    for (size_t i = 0, count = 1 + pick(3); i < count; ++i) {
+      auto change = changeKey();
+      if (change.value) keys[change.key] = *change.value;
+      else keys.erase(change.key);
+      changes.push_back(std::move(change));
+    }
+    const bool full = pick(40) == 0;
+    if (full) {
+      ++fullApplies;
+      changes.clear();
+      for (const auto& [key, value] : keys) changes.push_back({key, value});
+    }
+    deployment.apply(changes, full, step);
+    if (step == 1 || pick(6) == 0) {
+      std::map<std::string, std::optional<TenantRecord>> named;
+      for (const auto& name : tenantNames) {
+        TenantRecord record;
+        record.name = name;
+        for (size_t h = 1; h < hosts.size(); ++h) if (pick(4) == 0) record.hostnames.push_back(hosts[h]);
+        named.emplace(name, std::move(record));
+      }
+      owners.clear();
+      for (size_t h = 1; h < hosts.size(); ++h) {
+        std::vector<std::string> matches;
+        for (const auto& [name, record] : named) {
+          if (std::find(record->hostnames.begin(), record->hostnames.end(), hosts[h]) != record->hostnames.end())
+            matches.push_back(name);
+        }
+        // An explicitly shared host was indexed under the empty tenant.
+        if (!matches.empty()) owners.emplace(hosts[h], matches.size() == 1 ? matches.front() : "");
+      }
+      tenants.update(named, ++tenantRevision, true);
+    }
+    if (pick(50) == 0) {
+      DeploymentState fork = deployment;
+      fork.apply({changeKey()}, false, step + 1);
+      const LegacyRoutingReference reference(fork);
+      const IngressRoutingView forked(fork, nullptr);
+      for (const auto& host : probeHosts) for (const auto& path : probePaths) {
+        compare(forked.select(host, path), reference.select(host, path, nullptr), step, host, path, "fork");
+        ++forkCompared;
+      }
+    }
+
+    const LegacyRoutingReference reference(deployment);
+    const IngressRoutingView withTenants(deployment, &tenants), withoutTenants(deployment, nullptr);
+    const bool keep = step % 13 == 0;
+    Retained snapshot{withTenants, {}};
+    for (const auto& host : probeHosts) {
+      auto found = owners.find(requestHost(host));
+      const auto* owner = found == owners.end() ? nullptr : &found->second;
+      for (const auto& path : probePaths) {
+        const auto expected = reference.select(host, path, owner);
+        const auto plain = reference.select(host, path, nullptr);
+        compare(withTenants.select(host, path), expected, step, host, path, "with tenants");
+        compare(withoutTenants.select(host, path), plain, step, host, path, "without tenants");
+        compared += 2;
+        if (owner && !sameRouteSelection(expected, plain)) ++ownerChangedResult;
+        switch (expected.kind) {
+          case Selection::Kind::SELECTED:
+            ++selected;
+            if (expected.pins && expected.pins->size() > 1) ++bindingPins;
+            break;
+          case Selection::Kind::WORKER_INVALID: ++workerInvalid; break;
+          case Selection::Kind::ROUTE_INVALID: ++routeInvalid; break;
+          case Selection::Kind::NOT_FOUND: ++absent; break;
+        }
+        if (keep) snapshot.expected.push_back({expected, expected.pins ? *expected.pins : VersionPins{}});
+      }
+    }
+    for (const auto& old : retained) {
+      size_t i = 0;
+      for (const auto& host : probeHosts) for (const auto& path : probePaths) {
+        const auto actual = old.view.select(host, path);
+        const auto& expected = old.expected[i++];
+        compare(actual, expected.selection, step, host, path, "retained view");
+        KJ_REQUIRE(!actual.pins || *actual.pins == expected.pins, "retained Binding pins changed",
+            seed, step, host.c_str(), path.c_str());
+        ++retainedCompared;
+      }
+    }
+    if (keep) {
+      retained.push_back(std::move(snapshot));
+      if (retained.size() > 4) retained.pop_front();
+    }
+  }
+  KJ_REQUIRE(fullApplies && forkCompared && retainedCompared && ownerChangedResult && selected && workerInvalid &&
+      routeInvalid && absent && bindingPins, "routing differential coverage", seed);
+  std::cout << "seed=" << seed << " steps=" << steps << " current=" << compared << " forks=" << forkCompared
+            << " retained=" << retainedCompared << " fullApplies=" << fullApplies << " selected=" << selected
+            << " workerInvalid=" << workerInvalid << " routeInvalid=" << routeInvalid << " absent=" << absent
+            << " bindingPins=" << bindingPins << " ownerChangedResult=" << ownerChangedResult << std::endl;
+}
+
+void admissionCreditLifetime() {
+  const std::string worker = "alpha/root";
+  AdmissionCredits owner;
+  auto original = owner.reserve(true, "alpha", &worker);
+  auto root = std::move(original);
+  auto nested = owner.reserve(false, "alpha", &worker);
+  original.release();
+  KJ_REQUIRE(owner.roots() == 1 && owner.nested() == 1 && owner.worker(worker) == 2);
+  KJ_REQUIRE(owner.tenant("alpha")->roots == 1 && owner.tenant("alpha")->nested == 1);
+  KJ_REQUIRE(initialPlacementAdmission(100, owner.roots(), owner.nested(), false, true, 2, 3) ==
+      InitialPlacementAdmission::Saturated);
+  KJ_REQUIRE(initialPlacementAdmission(100, owner.roots(), owner.nested(), true, true, 2, 3) ==
+      InitialPlacementAdmission::Allowed);
+  root.release();
+  { auto replacement = owner.reserve(true, "alpha", &worker);
+    root.release();
+    KJ_REQUIRE(owner.roots() == 1 && owner.worker(worker) == 2, "duplicate completion debited a new credit"); }
+  KJ_REQUIRE(owner.total() == 1 && owner.worker(worker) == 1);
+  owner.recordTenantRefusal("alpha", false, true);
+  nested.release();
+  KJ_REQUIRE(owner.total() == 0 && owner.worker(worker) == 0);
+  KJ_REQUIRE(owner.tenant("alpha")->nestedRejections == 1 && owner.tenant("alpha")->nestedBusyRejections == 1);
+  { auto durable = owner.reserve(false, {}, nullptr);
+    KJ_REQUIRE(owner.nested() == 1 && owner.worker(worker) == 0 && owner.tenant("") == nullptr); }
+  KJ_REQUIRE(owner.total() == 0 && owner.activeTotal() == 0);
+
+  {
+    auto answered = owner.reserve(false, "beta", &worker);
+    answered.returnAdmission();
+    KJ_REQUIRE(owner.total() == 0 && owner.tenant("beta") == nullptr && owner.worker(worker) == 0,
+        "response completion returns node, tenant and Worker admission");
+    KJ_REQUIRE(owner.activeRoots() == 0 && owner.activeNested() == 1,
+        "the answered transport still counts as executing");
+
+    auto transport = std::move(answered);
+    auto replacement = owner.reserve(false, "beta", &worker);
+    answered.release();
+    transport.returnAdmission();
+    KJ_REQUIRE(owner.nested() == 1 && owner.activeNested() == 2 &&
+        owner.tenant("beta")->nested == 1 && owner.worker(worker) == 1,
+        "the replacement uses the returned credit while both transports are active");
+    transport.release();
+    transport.release();
+    KJ_REQUIRE(owner.nested() == 1 && owner.activeNested() == 1 &&
+        owner.tenant("beta")->nested == 1 && owner.worker(worker) == 1,
+        "teardown only returns the answered transport's execution count");
+  }
+  KJ_REQUIRE(owner.total() == 0 && owner.activeTotal() == 0);
+
+  {
+    AdmissionCredits retiring;
+    auto stopped = retiring.reserve(false, "alpha", &worker);
+    retiring.stop();
+    stopped.release();
+    KJ_REQUIRE(retiring.total() == 1 && retiring.activeTotal() == 1, "a stopped owner must ignore completion");
+  }
+
+  std::optional<AdmissionCredits::Reservation> late;
+  std::weak_ptr<const void> oldOwner;
+  {
+    AdmissionCredits retiring;
+    oldOwner = AdmissionCreditsTest::observeOwner(retiring);
+    late.emplace(retiring.reserve(true, "alpha", &worker));
+    KJ_REQUIRE(!oldOwner.expired() && retiring.total() == 1);
+  }
+  KJ_REQUIRE(oldOwner.expired(), "a live reservation must not extend its owner's lifetime");
+  auto live = owner.reserve(true, "alpha", &worker);
+  late->release();
+  KJ_REQUIRE(owner.total() == 1 && owner.worker(worker) == 1 && owner.tenant("alpha")->roots == 1,
+      "a late completion from the retired owner must not touch an identically named live slot");
+}
 
 struct TempDir {
   std::string path = (std::filesystem::temp_directory_path() / "coworkerd-contract-XXXXXX").string();
@@ -1201,6 +1618,11 @@ int main(int argc, char* argv[]) {
   else if (name == "eager-call-admission") eagerCallAdmission();
   else if (name == "durable-admission-budget") durableAdmissionBudget();
   else if (name == "ingress-descriptor-plan") ingressDescriptorPlan();
+  else if (name == "ingress-routing-view") ingressRoutingView();
+  else if (name == "ingress-routing-differential") {
+    for (uint32_t seed : {1, 2, 3, 7, 11, 42, 101, 2026}) ingressRoutingDifferential(seed);
+  }
+  else if (name == "admission-credit-lifetime") admissionCreditLifetime();
   else if (name == "peer-half-close") { peerHalfClose(); httpReadBeforeFin(); }
   else if (name == "peer-session-liveness") peerSessionLiveness();
   else if (name == "live-request-lease") liveRequestLease();

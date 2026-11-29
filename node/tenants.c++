@@ -38,7 +38,7 @@ void TenantView::update(const std::map<std::string, std::optional<TenantRecord>>
   revision = at;
   withoutRecord = bare;
   // Which tenant each hostname belongs to (the control plane keeps them unique; one listed twice belongs to no one).
-  std::map<std::string, std::string> hosts;
+  HostOwners hosts;
   uint64_t shared = 0;
   for (const auto& [name, record] : tenants) {
     for (const auto& hostname : record.hostnames) {
@@ -46,7 +46,7 @@ void TenantView::update(const std::map<std::string, std::optional<TenantRecord>>
       if (!added && !entry->second.empty()) { entry->second.clear(); ++shared; }
     }
   }
-  owners = std::move(hosts);
+  if (*owners != hosts) owners = std::make_shared<const HostOwners>(std::move(hosts));
   sharedHostnames = shared;
   // The log quotas the drainer holds follow the records.
   std::map<std::string, std::pair<uint64_t, uint64_t>> wanted;
@@ -79,15 +79,10 @@ std::string TenantView::unavailable(const std::string& name) const {
   return "tenant " + name + " does not exist";
 }
 
-const std::string* TenantView::owner(const std::string& hostname) const {
-  auto found = owners.find(hostname);
-  return found == owners.end() ? nullptr : &found->second;
-}
-
 std::string TenantView::json() const {
   std::ostringstream out;
   out << "{\"backend\":\"" << (hasRecords ? "objectStore" : "none") << "\",\"revision\":\"" << revision
-      << "\",\"tenantsWithoutRecord\":" << withoutRecord << ",\"hostnames\":" << owners.size()
+      << "\",\"tenantsWithoutRecord\":" << withoutRecord << ",\"hostnames\":" << owners->size()
       << ",\"sharedHostnames\":" << sharedHostnames << ",\"records\":{";
   size_t index = 0;
   for (const auto& [name, record] : tenants) {

@@ -21,6 +21,7 @@ namespace coworkerd {
 // file backend has no records: no hostname belongs to a tenant, and every tenant is served with the node's defaults.
 class TenantView final {
 public:
+  using HostOwners = std::map<std::string, std::string>;
   // Called for every tenant whose log quota a record sets or changed, and with (tenant, 0, 0) when it no longer does.
   void onQuota(std::function<void(const std::string&, uint64_t linesPerSecond, uint64_t bufferBytes)> callback);
   // The tenants the desired state names at `revision`, each with its record or none; `records` false: a backend
@@ -32,15 +33,15 @@ public:
   bool removedFromCatalog(const std::string& name) const { return removedTenants.contains(name); }
   // Why the tenant's Workers are not served here ("" when they are): its record says deleting, or it has none.
   std::string unavailable(const std::string& name) const;
-  // The tenant a hostname (as requestHost() gives it) is registered to, or null. A hostname that several records
-  // list belongs to none of them: the empty name, which no route's tenant has.
-  const std::string* owner(const std::string& hostname) const;
+  // A hostname that several records list has the empty owner, which matches
+  // no route's tenant. An absent key means the hostname is unregistered.
+  std::shared_ptr<const HostOwners> hostOwners() const { return owners; }
   std::string json() const;
 
 private:
   bool hasRecords = false;
   std::map<std::string, TenantRecord> tenants;
-  std::map<std::string, std::string> owners;  // hostname -> tenant ("" when several records list it)
+  std::shared_ptr<const HostOwners> owners = std::make_shared<const HostOwners>();
   uint64_t sharedHostnames = 0;
   std::map<std::string, std::pair<uint64_t, uint64_t>> quotas;  // tenant -> (lines per second, buffer bytes) handed over
   std::function<void(const std::string&, uint64_t, uint64_t)> quota;

@@ -1,4 +1,6 @@
 #include "invocation-contract.h"
+#include "admission-credits.h"
+#include "ingress-routing.h"
 #include "tenant-execution.h"
 #include "event-loop.h"
 #include "rpc-clock.h"
@@ -556,8 +558,7 @@ bool rerouteAfter(const InvocationRejection& refusal) {
 
 class ServerCore;
 struct AdmissionSlot {
-  std::function<void()> releaseAdmission;
-  std::function<void()> releaseExecution;
+  coworkerd::AdmissionCredits::Reservation credit;
   std::shared_ptr<coworkerd::ProcessCall> process;
   std::shared_ptr<coworkerd::RequestLease> requestLease;
   bool closeLeaseOnFinish = false;
@@ -576,6 +577,8 @@ struct AdmissionSlot {
   bool threadedSql = false;
   coworkerd::DurableLog::ObjectIdentity durableObject;
   coworkerd::DurableLog* durableLog = nullptr;
+  struct ObjectActivity { std::string key; uint16_t hops; };
+  std::optional<ObjectActivity> objectActivity;
   std::string durableDefinition;
   std::function<void(uint status, const std::string& code)> outcome;
   // Only the platform runtime receives this receipt. A tenant response cannot
@@ -592,23 +595,14 @@ struct AdmissionSlot {
     if (executionDecision) { auto callback = std::move(executionDecision); callback(executed); }
   }
   void report(uint status, const std::string& code) { if (outcome) { auto callback = std::move(outcome); outcome = {}; callback(status, code); } }
-  AdmissionSlot(std::function<void()> releaseAdmission, std::function<void()> releaseExecution)
-      : releaseAdmission(std::move(releaseAdmission)), releaseExecution(std::move(releaseExecution)) {}
-  ~AdmissionSlot() { decide(!process || process->dispatched); finish(); report(0, ""); }
-  void finish() {
-    decide(!process || process->dispatched);
-    if (closeLeaseOnFinish && requestLease) requestLease->close();
-    if (process) process->finish();
-    returnAdmission();
-    if (releaseExecution) std::exchange(releaseExecution, {})();
-  }
+  explicit AdmissionSlot(coworkerd::AdmissionCredits::Reservation credit): credit(std::move(credit)) {}
+  ~AdmissionSlot() { finish(); report(0, ""); }
+  void beginObjectActivity(std::string key, uint16_t hops);
   void markDurableResponseComplete() {
     process->markDurableResponseComplete();
-    returnAdmission();
+    credit.returnAdmission();
   }
-  void returnAdmission() {
-    if (releaseAdmission) std::exchange(releaseAdmission, {})();
-  }
+  void finish();
   NativeProps nativeProps;
 };
 
@@ -1077,6 +1071,7 @@ public:
   }
   ~ServerCore() noexcept(false) {
     executionLifetime.reset();
+    admissionCredits.stop();
     auto& redactions = secretRedactions();
     redactions.stamp = nullptr;
     redactions.values = nullptr;
@@ -1209,8 +1204,7 @@ public:
   // The route and the root's closure come from one revision of the state; a hostname registered to a tenant is
   // routed among that tenant's routes only.
   coworkerd::DeploymentState::Selection route(const std::string& host, const std::string& path) const {
-    const auto* owner = tenants ? tenants->owner(coworkerd::requestHost(host)) : nullptr;
-    auto selection = desiredState.state().route(host, path, owner);
+    auto selection = coworkerd::IngressRoutingView(desiredState.state(), tenants).select(host, path);
     if (selection.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED) ++routeRejections[selection.kind];
     return selection;
   }
@@ -1675,12 +1669,13 @@ public:
   // POST /__coworkerd/drain: the same as the first SIGTERM.
   void requestDrain(const std::string& trigger) { if (drainRequested) drainRequested(trigger); }
   uint32_t ingressInFlight() const { return ingressRequests; }
-  uint32_t executionInFlight() const { return activeRoots + activeNested; }
+  uint32_t executionInFlight() const { return admissionCredits.activeTotal(); }
   void ingressBegin() { ++ingressRequests; }
   void ingressEnd() { KJ_ASSERT(ingressRequests > 0, "ingress count underflow"); --ingressRequests; }
   std::string inFlightJson(const std::string& processes) const {
     return "{\"ingress\":" + std::to_string(ingressRequests) + ",\"proxyingIngress\":" + std::to_string(proxyingIngress) +
-        ",\"roots\":" + std::to_string(activeRoots) + ",\"nested\":" + std::to_string(activeNested) +
+        ",\"roots\":" + std::to_string(admissionCredits.activeRoots()) +
+        ",\"nested\":" + std::to_string(admissionCredits.activeNested()) +
         ",\"processes\":" + processes + "}";
   }
   void drainStep(const std::string& step, const std::string& detail = {}) {
@@ -1783,7 +1778,7 @@ public:
 
   InvocationRejection refusal(std::string code, std::string reason, uint status = 503, bool root = false) {
     return {status, std::move(code), std::move(reason), memory.effectiveBand(),
-        inFlightRoots + inFlightNested, root ? serverConfig.rootLimit : serverConfig.nestedLimit,
+        admissionCredits.total(), root ? serverConfig.rootLimit : serverConfig.nestedLimit,
         std::min(serverConfig.rejectionAvoidMs, serverConfig.avoidMaxMs)};
   }
 
@@ -1844,8 +1839,8 @@ public:
       if (record) observeRefusal(value, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
       return std::optional<InvocationRejection>(std::move(value));
     };
-    const auto initial = coworkerd::initialPlacementAdmission(remainingLeaseMs(deadline), inFlightRoots,
-        inFlightNested, reserved, root, serverConfig.rootLimit, serverConfig.nestedLimit);
+    const auto initial = coworkerd::initialPlacementAdmission(remainingLeaseMs(deadline), admissionCredits.roots(),
+        admissionCredits.nested(), reserved, root, serverConfig.rootLimit, serverConfig.nestedLimit);
     if (initial == coworkerd::InitialPlacementAdmission::Expired) {
       if (record) rejectExpiredLease("lease expired before admission");
       return rejected("LEASE_EXPIRED", "lease expired before admission", 410);
@@ -1853,11 +1848,10 @@ public:
     if (initial == coworkerd::InitialPlacementAdmission::Saturated)
       return rejected("OVERLOADED", "concurrency limit reached");
     if (auto limit = root ? serverConfig.tenantRootLimit : serverConfig.tenantNestedLimit; checkTenant && limit) {
-      auto found = tenantAdmissions.find(admissionTenant(worker, durable));
-      if (found != tenantAdmissions.end()) {
-        const auto count = found->second.active(root);
+      if (const auto* tenant = admissionCredits.tenant(admissionTenant(worker, durable))) {
+        const auto count = tenant->active(root);
         KJ_ASSERT(!reserved || count > 0, "reserved admission must belong to the same tenant");
-        if (coworkerd::tenantAdmission(count, limit, reserved, inFlightRoots, inFlightNested,
+        if (coworkerd::tenantAdmission(count, limit, reserved, admissionCredits.roots(), admissionCredits.nested(),
                 root ? serverConfig.rootLimit : serverConfig.nestedLimit,
                 serverConfig.tenantBorrowBelowPercent) == coworkerd::TenantAdmission::Refused) {
           auto value = refusal("OVERLOADED", "tenant ingress concurrency limit reached", 503, root);
@@ -1889,8 +1883,7 @@ public:
           value.avoidMs = 0;
           value.notExecuted = value.retryable = true;
           if (workerBusy) {
-            const auto count = statelessInFlight.find(worker);
-            const auto inFlight = count == statelessInFlight.end() ? 0 : count->second;
+            const auto inFlight = admissionCredits.worker(worker);
             KJ_ASSERT(!reserved || inFlight > 0, "reserved admission must belong to the same Worker");
             value.workerInFlight = inFlight - (reserved ? 1 : 0);
           }
@@ -2051,48 +2044,13 @@ public:
   void recordTenantLimitRefusal(const std::string& worker, bool root, const InvocationRejection& refusal,
       const DurableTarget* durable = nullptr) {
     if (!tenantLimitRefusal(refusal)) return;
-    auto found = tenantAdmissions.find(admissionTenant(worker, durable));
-    KJ_ASSERT(found != tenantAdmissions.end());
-    ++(root ? found->second.rootRejections : found->second.nestedRejections);
-    if (serverConfig.tenantBorrowBelowPercent != 0)
-      ++(root ? found->second.rootBusyRejections : found->second.nestedBusyRejections);
+    admissionCredits.recordTenantRefusal(admissionTenant(worker, durable), root,
+        serverConfig.tenantBorrowBelowPercent != 0);
   }
 
   std::shared_ptr<AdmissionSlot> reserve(bool root, const std::string& worker, const DurableTarget* durable = nullptr) {
-    const auto key = admissionTenant(worker, durable);
-    auto tenant = tenantAdmissions.end();
-    if (!key.empty()) {
-      tenant = tenantAdmissions.lower_bound(key);
-      if (tenant == tenantAdmissions.end() || tenant->first != key)
-        tenant = tenantAdmissions.try_emplace(tenant, std::string(key));
-    }
-    auto workerCount = durable ? statelessInFlight.end() : statelessInFlight.try_emplace(worker, 0).first;
     auto slot = std::make_shared<AdmissionSlot>(
-        [this, lifetime = std::weak_ptr<int>(executionLifetime), root, tenant, workerCount]() {
-      if (lifetime.expired()) return;
-      auto& count = root ? inFlightRoots : inFlightNested;
-      KJ_ASSERT(count > 0, "admission count underflow");
-      --count;
-      if (tenant != tenantAdmissions.end()) {
-        auto& active = tenant->second.active(root);
-        KJ_ASSERT(active > 0, "tenant admission count underflow");
-        --active;
-        if (tenant->second.empty()) tenantAdmissions.erase(tenant);
-      }
-      if (workerCount != statelessInFlight.end()) {
-        KJ_ASSERT(workerCount->second > 0, "Worker admission count underflow");
-        if (--workerCount->second == 0) statelessInFlight.erase(workerCount);
-      }
-    }, [this, lifetime = std::weak_ptr<int>(executionLifetime), root]() {
-      if (lifetime.expired()) return;
-      auto& count = root ? activeRoots : activeNested;
-      KJ_ASSERT(count > 0, "execution count underflow");
-      --count;
-    });
-    ++(root ? inFlightRoots : inFlightNested);
-    ++(root ? activeRoots : activeNested);
-    if (tenant != tenantAdmissions.end()) ++tenant->second.active(root);
-    if (workerCount != statelessInFlight.end()) ++workerCount->second;
+        admissionCredits.reserve(root, admissionTenant(worker, durable), durable ? nullptr : &worker));
     slot->server = this;
     slot->root = root;
     return slot;
@@ -2164,7 +2122,7 @@ public:
     out << "{\"rootLimit\":" << serverConfig.tenantRootLimit << ",\"nestedLimit\":" << serverConfig.tenantNestedLimit
         << ",\"borrowBelowPercent\":" << serverConfig.tenantBorrowBelowPercent << ",\"tenants\":[";
     bool first = true;
-    for (const auto& [id, count] : tenantAdmissions) {
+    for (const auto& [id, count] : admissionCredits.tenants()) {
       if (count.empty()) continue;
       if (!first) out << ',';
       first = false;
@@ -2181,9 +2139,10 @@ public:
   }
 
   std::string placementJson() const {
-    std::ostringstream out; out << std::setprecision(17) << "{\"inFlight\":{\"roots\":" << inFlightRoots
-        << ",\"nested\":" << inFlightNested << ",\"total\":" << inFlightRoots + inFlightNested
-        << "},\"active\":{\"roots\":" << activeRoots << ",\"nested\":" << activeNested
+    std::ostringstream out; out << std::setprecision(17) << "{\"inFlight\":{\"roots\":" << admissionCredits.roots()
+        << ",\"nested\":" << admissionCredits.nested() << ",\"total\":" << admissionCredits.total()
+        << "},\"active\":{\"roots\":" << admissionCredits.activeRoots()
+        << ",\"nested\":" << admissionCredits.activeNested()
         << "},\"rootLimit\":" << serverConfig.rootLimit << ",\"nestedLimit\":" << serverConfig.nestedLimit
         << ",\"tenantAdmission\":" << tenantAdmissionJson()
         << ",\"loadBand\":\"" << memory.effectiveBand() << "\",\"loadBandForTest\":\"" << serverConfig.loadBandForTest << "\",\"p\":" << serverConfig.homeProbability
@@ -3976,12 +3935,7 @@ private:
   double lastObjectPrune = 0;
   uint64_t nextLoadCheckSequence = 1, loadChecks = 0, loadCheckColdLoads = 0, loadFailureReroutes = 0, lateBackendFailures = 0;
   std::map<std::string, uint64_t> loadFailures, loadFailureDetails;
-  uint32_t inFlightRoots = 0;
-  uint32_t inFlightNested = 0;
-  // Response completion can return admission before execution/transport teardown.
-  uint32_t activeRoots = 0, activeNested = 0;
-  std::map<std::string, coworkerd::TenantAdmissionCounts, std::less<>> tenantAdmissions;
-  std::map<std::string, uint32_t> statelessInFlight;
+  coworkerd::AdmissionCredits admissionCredits;
   struct PausedAdmissionCounts {
     uint64_t count = 0, active = 0, maxActive = 0;
     double totalWaitMs = 0, maxWaitMs = 0;
@@ -4121,6 +4075,24 @@ private:
   coworkerd::TenantUsage* usage = nullptr;
   std::map<std::string, uint64_t> managementUnauthorized;
 };
+
+void AdmissionSlot::beginObjectActivity(std::string key, uint16_t hops) {
+  KJ_ASSERT(!objectActivity);
+  server->objectBegin(key, hops);
+  objectActivity.emplace(ObjectActivity{std::move(key), hops});
+}
+
+void AdmissionSlot::finish() {
+  decide(!process || process->dispatched);
+  if (closeLeaseOnFinish && requestLease) requestLease->close();
+  if (process) process->finish();
+  auto activity = std::exchange(objectActivity, {});
+  // Object activity stays with the transport and ends on teardown.
+  if (activity && durableLog)
+    durableLog->objectRequestFinished(durableObject, process->processId, process->generation);
+  credit.release();
+  if (activity) server->objectEnd(activity->key, activity->hops);
+}
 
 class LeaseRejectionHttpService final: public kj::HttpService {
 public:
@@ -7706,16 +7678,8 @@ private:
         durableLog.objectDispatched({target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
             target.dataEpoch, target.shardEpoch, target.shard}, slot->process->processId, slot->process->generation);
       }
-      // Drain and storage bookkeeping track teardown even after admission credit returns.
-      server.objectBegin(target.key(), target.hops);
-      slot->releaseExecution = [previous = std::move(slot->releaseExecution), &server = server,
-          key = target.key(), hops = target.hops,
-          log = slot->durableLog, object = slot->durableObject, processId = slot->process->processId,
-          generation = slot->process->generation]() {
-        if (log != nullptr) log->objectRequestFinished(object, processId, generation);
-        previous();
-        server.objectEnd(key, hops);
-      };
+      // A durable HTTP response can return admission before this activity ends.
+      slot->beginObjectActivity(target.key(), target.hops);
       slot->outcome = [this, line, target, process = slot->process, started](uint status, const std::string& code) {
         log(line, target, process.get(), status, code, started);
       };
