@@ -1,0 +1,185 @@
+#pragma once
+
+#include "deployment.h"
+#include "invocation-contract.h"
+#include "request-lease.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <queue>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace coworkerd {
+
+class PlatformDefinition;
+
+// Local identity for one publication of an invocation ID. The wire ID and
+// the generation of the process running the invocation are independent.
+enum class InvocationLeaseGeneration : uint64_t {};
+
+struct InvocationLeaseState {
+  std::string treeId;
+  InvocationBudget budget;
+  uint16_t depth;
+  double expiresAtMonotonicMs;
+  SharedVersionPins pins;
+  std::string ingressServerId;
+  // A held WebSocket presents the deadline given to the runtime even after
+  // renewal. Its handlers can expire between messages while the record stays.
+  double presentedExpiresAtMonotonicMs = 0;
+  bool held = false;
+  bool budgetHeld = false;
+  struct PlatformSource {
+    const PlatformDefinition* definition;
+    VersionPin pin;
+    std::string processId, generation;
+  };
+  std::optional<PlatformSource> platformSource;
+  std::shared_ptr<RequestLease> requestLease;
+  InvocationLeaseGeneration generation{};
+
+  bool presents(double value) const {
+    return presentsLease(value, expiresAtMonotonicMs, presentedExpiresAtMonotonicMs);
+  }
+  bool live(double now) const {
+    return requestLease ? requestLease->remainingMs() > 0 : expiresAtMonotonicMs > now;
+  }
+  double childDeadline(double now, double preparationLimitMs) const {
+    return requestLease ? now + std::min(preparationLimitMs, requestLease->remainingMs()) : expiresAtMonotonicMs;
+  }
+  bool hasActiveBudget(double now) const { return budgetHeld || held || live(now); }
+};
+
+// One owner on the existing node loop. Fresh protocol operations use the
+// invocation ID. Deferred operations also present the generation they began in.
+class InvocationLeases {
+  using Records = std::map<std::string, InvocationLeaseState>;
+
+public:
+  KJ_DISALLOW_COPY_AND_MOVE(InvocationLeases);
+  InvocationLeases() = default;
+
+  InvocationLeaseGeneration add(const std::string& id, InvocationLeaseState state) {
+    KJ_REQUIRE(nextGeneration != 0, "invocation lease generation exhausted");
+    state.generation = InvocationLeaseGeneration(nextGeneration++);
+    auto [lease, inserted] = leases.emplace(id, std::move(state));
+    KJ_ASSERT(inserted, "duplicate invocation lease");
+    KJ_ON_SCOPE_FAILURE(leases.erase(lease));
+    if (!lease->second.requestLease) queueExpiry(lease, lease->second.expiresAtMonotonicMs);
+    return lease->second.generation;
+  }
+
+  InvocationLeaseState* find(const std::string& id) {
+    auto lease = leases.find(id);
+    return lease == leases.end() ? nullptr : &lease->second;
+  }
+  const InvocationLeaseState* find(const std::string& id) const {
+    auto lease = leases.find(id);
+    return lease == leases.end() ? nullptr : &lease->second;
+  }
+  const Records& records() const { return leases; }
+  size_t expiryCount() const { return expiries.size(); }
+
+  void discard(const std::string& id, InvocationLeaseGeneration generation) {
+    auto lease = current(id, generation);
+    if (lease != leases.end()) leases.erase(lease);
+  }
+
+  void holdBudget(const std::string& id, InvocationLeaseGeneration generation) {
+    auto lease = current(id, generation);
+    KJ_ASSERT(lease != leases.end(), "holding a missing invocation budget");
+    lease->second.budgetHeld = true;
+  }
+
+  // Returns whether this completion removed an expired lease. A live caller
+  // watch is detached when its native event releases the budget.
+  bool releaseBudget(const std::string& id, InvocationLeaseGeneration generation, double now) {
+    auto lease = current(id, generation);
+    if (lease == leases.end() || !lease->second.budgetHeld) return false;
+    auto& state = lease->second;
+    state.budgetHeld = false;
+    const bool expired = !state.live(now);
+    if (state.held || (!state.requestLease && !expired)) return false;
+    leases.erase(lease);
+    return expired;
+  }
+
+  void holdSocket(const std::string& id, InvocationLeaseGeneration generation, double deadline) {
+    auto lease = current(id, generation);
+    if (lease == leases.end()) return;
+    auto& state = lease->second;
+    state.held = true;
+    if (state.requestLease) {
+      state.requestLease.reset();
+      state.presentedExpiresAtMonotonicMs = state.expiresAtMonotonicMs;
+      state.expiresAtMonotonicMs = deadline;
+    }
+  }
+
+  bool renewSocket(const std::string& id, InvocationLeaseGeneration generation, double deadline) {
+    auto lease = current(id, generation);
+    if (lease == leases.end()) return false;
+    auto& state = lease->second;
+    state.budget.refill();
+    if (deadline <= state.expiresAtMonotonicMs) return false;
+    queueExpiry(lease, deadline);
+    if (state.presentedExpiresAtMonotonicMs == 0) state.presentedExpiresAtMonotonicMs = state.expiresAtMonotonicMs;
+    state.expiresAtMonotonicMs = deadline;
+    return true;
+  }
+
+  void releaseSocket(const std::string& id, InvocationLeaseGeneration generation) {
+    auto lease = current(id, generation);
+    if (lease == leases.end()) return;
+    queueExpiry(lease, lease->second.expiresAtMonotonicMs);
+    lease->second.held = false;
+  }
+
+  size_t expire(double now) {
+    size_t removed = 0;
+    while (!expiries.empty() && expiries.top().deadline <= now) {
+      const auto& expiry = expiries.top();
+      auto lease = current(expiry.id, expiry.generation);
+      const auto deadline = expiry.deadline;
+      expiries.pop();
+      if (lease != leases.end() && !lease->second.held && !lease->second.budgetHeld &&
+          lease->second.expiresAtMonotonicMs == deadline) {
+        leases.erase(lease);
+        ++removed;
+      }
+    }
+    return removed;
+  }
+
+private:
+  struct Expiry {
+    double deadline;
+    std::string id;
+    InvocationLeaseGeneration generation;
+
+    bool operator>(const Expiry& other) const {
+      if (deadline != other.deadline) return deadline > other.deadline;
+      return id > other.id;
+    }
+  };
+
+  Records::iterator current(const std::string& id, InvocationLeaseGeneration generation) {
+    auto lease = leases.find(id);
+    return lease != leases.end() && lease->second.generation == generation ? lease : leases.end();
+  }
+  void queueExpiry(Records::const_iterator lease, double deadline) {
+    expiries.push({deadline, lease->first, lease->second.generation});
+  }
+
+  Records leases;
+  std::priority_queue<Expiry, std::vector<Expiry>, std::greater<Expiry>> expiries;
+  uint64_t nextGeneration = 1;
+};
+
+}  // namespace coworkerd
