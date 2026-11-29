@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,18 +35,20 @@ public:
   };
 
   struct Scan {
-    enum class End { COMPLETE, TORN, CORRUPT };
+    enum class End { COMPLETE, TORN, CORRUPT, RECORD_LIMIT };
     uint64_t through;
     End end;
   };
 
   class Closed {
   public:
-    // Discard any incomplete append before syncing the complete prefix. The
-    // caller can retry on the same closed file if repair or sync fails.
+    // A pre-sync failure can be retried. Once a sync syscall fails, this file
+    // cannot provide sync coverage. Keep its credited records readable and
+    // stop admitting new records on that journal pending operator repair.
     // The parent directory's entry must survive along with the file's bytes.
     // The caller persists any newly created ancestor directories.
     void sync();
+    bool hasSyncFailure() const { return syncFailed; }
 
   private:
     friend class PeerJournalFile;
@@ -53,20 +56,21 @@ public:
     std::filesystem::path path;
     kj::AutoCloseFd fd;
     std::optional<uint64_t> truncateTo;
+    bool syncFailed = false;
   };
 
   // Prepare the next file exclusively so no restart can overwrite a retained file.
   PeerJournalFile(std::filesystem::path path, uint32_t recordLimit);
 
-  // The receiver has validated the encoded LogRecord and bound it to this
-  // source. Return its position after the complete filesystem write. The
-  // write performs no sync.
+  // Validate the encoded record and return its position after the complete
+  // filesystem write. Appends and closure serialize on this file.
   Position append(const PeerJournalSource& source, std::string_view encoded);
   Closed closeForAppend() &&;
 
   // Scan a file that has stopped changing, such as one left by a process crash.
   // Visit only complete, valid records in order. A torn end yields the preceding
-  // valid extent. Complete malformed bytes or an I/O error cannot prove EOF.
+  // valid extent. Corruption, the reader's limit and I/O errors leave coverage
+  // incomplete.
   static Scan scan(const std::filesystem::path& path, uint32_t recordLimit,
       kj::FunctionParam<void(Entry&&)> visit);
 
@@ -74,6 +78,7 @@ private:
   std::filesystem::path path;
   kj::AutoCloseFd fd;
   uint32_t recordLimit;
+  std::mutex appendMutex;
   uint64_t through = 0;
   bool failed = false;
 };

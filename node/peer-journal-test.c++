@@ -8,6 +8,26 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cerrno>
+#include <future>
+
+#ifdef __linux__
+namespace {
+std::atomic<bool> failNextDataSync = false;
+std::atomic<unsigned> dataSyncCalls = 0;
+}
+extern "C" int __real_fdatasync(int fd);
+extern "C" int __wrap_fdatasync(int fd) {
+  ++dataSyncCalls;
+  if (failNextDataSync.exchange(false)) {
+    errno = EIO;
+    return -1;
+  }
+  return __real_fdatasync(fd);
+}
+#endif
+
 namespace coworkerd {
 namespace {
 
@@ -22,6 +42,42 @@ std::string encodedRecord(uint64_t ownerEpoch, uint64_t sequence) {
   record.shardEpoch = 1;
   record.objectName = std::string(64, 'a') + "/" + std::string(64, 'b');
   return encodeLogRecord(record);
+}
+
+void rejectsInvalidRecords(const std::filesystem::path& path) {
+  PeerJournalFile writer(path, RECORD_LIMIT);
+  const auto first = writer.append(SOURCE, encodedRecord(SOURCE.nodeEpoch, 1));
+  auto corrupt = encodedRecord(SOURCE.nodeEpoch, 2);
+  corrupt.back() ^= 1;
+  LogRecord seal;
+  seal.kind = LogRecordKind::SEAL;
+  seal.nodeEpoch = SOURCE.nodeEpoch;
+  seal.nodeSeq = 2;
+  for (const auto& invalid : {corrupt, encodeLogRecord(seal), encodedRecord(SOURCE.nodeEpoch + 1, 2)}) {
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.append(SOURCE, invalid); }) != nullptr);
+    KJ_REQUIRE(std::filesystem::file_size(path) == first.end);
+  }
+  const auto second = writer.append(SOURCE, encodedRecord(SOURCE.nodeEpoch, 2));
+  KJ_REQUIRE(second.offset == first.end);
+  unsigned entries = 0;
+  const auto scan = PeerJournalFile::scan(path, RECORD_LIMIT, [&](PeerJournalFile::Entry&&) { ++entries; });
+  KJ_REQUIRE(entries == 2 && scan.through == second.end && scan.end == PeerJournalFile::Scan::End::COMPLETE);
+}
+
+void serializesWriters(const std::filesystem::path& path) {
+  PeerJournalFile writer(path, RECORD_LIMIT);
+  auto append = [&](unsigned start) {
+    for (unsigned i = start; i < start + 8; ++i) writer.append(SOURCE, encodedRecord(SOURCE.nodeEpoch, i));
+  };
+  auto first = std::async(std::launch::async, append, 1);
+  auto second = std::async(std::launch::async, append, 9);
+  first.get();
+  second.get();
+  std::set<uint64_t> sequences;
+  const auto scan = PeerJournalFile::scan(path, RECORD_LIMIT, [&](PeerJournalFile::Entry&& entry) {
+    KJ_REQUIRE(sequences.insert(decodeLogRecord(entry.encoded)->nodeSeq).second);
+  });
+  KJ_REQUIRE(sequences.size() == 16 && scan.end == PeerJournalFile::Scan::End::COMPLETE);
 }
 
 void survivesProcessKill(const std::filesystem::path& path) {
@@ -116,20 +172,27 @@ void checksIncompleteAndCorruptFiles(const std::filesystem::path& directory) {
   const auto torn = PeerJournalFile::scan(truncated, RECORD_LIMIT, visit);
   KJ_REQUIRE(torn.end == PeerJournalFile::Scan::End::TORN && torn.through == firstEntry.end && visible == 1);
 
-  const auto corrupt = directory / "corrupt";
-  std::filesystem::copy_file(firstPath, corrupt);
-  int raw;
-  KJ_SYSCALL(raw = ::open(corrupt.c_str(), O_WRONLY | O_CLOEXEC));
-  const kj::AutoCloseFd fd(raw);
-  // Change the second entry's owner epoch while leaving all lengths intact.
-  KJ_REQUIRE(::pwrite(fd.get(), "\x01", 1, closedEntry.offset + 8) == 1);
-  visible = 0;
-  const auto bad = PeerJournalFile::scan(corrupt, RECORD_LIMIT, visit);
-  KJ_REQUIRE(bad.end == PeerJournalFile::Scan::End::CORRUPT && bad.through == firstEntry.end && visible == 1);
+  auto checkCorruption = [&](const char* name, uint64_t offset) {
+    const auto corrupt = directory / name;
+    std::filesystem::copy_file(firstPath, corrupt);
+    int raw;
+    KJ_SYSCALL(raw = ::open(corrupt.c_str(), O_RDWR | O_CLOEXEC));
+    const kj::AutoCloseFd fd(raw);
+    char byte;
+    KJ_REQUIRE(::pread(fd.get(), &byte, 1, offset) == 1);
+    byte ^= 1;
+    KJ_REQUIRE(::pwrite(fd.get(), &byte, 1, offset) == 1);
+    visible = 0;
+    const auto bad = PeerJournalFile::scan(corrupt, RECORD_LIMIT, visit);
+    KJ_REQUIRE(bad.end == PeerJournalFile::Scan::End::CORRUPT && bad.through == firstEntry.end && visible == 1);
+  };
+  checkCorruption("length-crc", closedEntry.offset + 5);  // Longer than the file, still within the read limit.
+  checkCorruption("identity-crc", closedEntry.offset + 32 + SOURCE.nodeId.size());  // An opaque instance byte.
+  checkCorruption("payload-crc", closedEntry.end - 5);  // Last payload byte before its CRC.
 
   visible = 0;
   const auto oversized = PeerJournalFile::scan(firstPath, record.size() - 1, visit);
-  KJ_REQUIRE(oversized.end == PeerJournalFile::Scan::End::CORRUPT && oversized.through == 0 && visible == 0);
+  KJ_REQUIRE(oversized.end == PeerJournalFile::Scan::End::RECORD_LIMIT && oversized.through == 0 && visible == 0);
 }
 
 void shortWritePreservesCreditedPrefix(const std::filesystem::path& path) {
@@ -179,6 +242,26 @@ void shortWritePreservesCreditedPrefix(const std::filesystem::path& path) {
   KJ_REQUIRE(std::filesystem::file_size(path) == scan.through);
 }
 
+#ifdef __linux__
+void failedSyncIsPermanent(const std::filesystem::path& path) {
+  PeerJournalFile writer(path, RECORD_LIMIT);
+  const auto record = encodedRecord(SOURCE.nodeEpoch, 1);
+  writer.append(SOURCE, record);
+  auto closed = std::move(writer).closeForAppend();
+  const auto before = dataSyncCalls.load();
+  failNextDataSync = true;
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { closed.sync(); }) != nullptr && closed.hasSyncFailure());
+  KJ_REQUIRE(!failNextDataSync.load() && dataSyncCalls.load() == before + 1);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { closed.sync(); }) != nullptr && closed.hasSyncFailure());
+  KJ_REQUIRE(dataSyncCalls.load() == before + 1, "a second kernel sync could mask the writeback failure");
+  unsigned entries = 0;
+  const auto scan = PeerJournalFile::scan(path, RECORD_LIMIT, [&](PeerJournalFile::Entry&& entry) {
+    KJ_REQUIRE(++entries == 1 && entry.encoded == record);
+  });
+  KJ_REQUIRE(entries == 1 && scan.end == PeerJournalFile::Scan::End::COMPLETE);
+}
+#endif
+
 }  // namespace
 
 void runPeerJournalTests() {
@@ -186,9 +269,14 @@ void runPeerJournalTests() {
   KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
   const std::filesystem::path directory(temp);
+  rejectsInvalidRecords(directory / "invalid");
+  serializesWriters(directory / "concurrent");
   survivesProcessKill(directory / "crash");
   checksIncompleteAndCorruptFiles(directory);
   shortWritePreservesCreditedPrefix(directory / "short-write");
+#ifdef __linux__
+  failedSyncIsPermanent(directory / "sync-error");
+#endif
 }
 
 }  // namespace coworkerd
