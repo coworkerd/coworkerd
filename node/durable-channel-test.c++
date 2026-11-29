@@ -1300,9 +1300,9 @@ struct DurableLogChannelTest {
       kj::Own<kj::PromiseFulfiller<Accepted>> fulfiller;
     };
     explicit FakeSink(std::deque<Call>& calls): calls(calls) {}
-    kj::Promise<Accepted> append(std::string records, bool partial) override {
+    kj::Promise<Accepted> append(std::string records, bool partial, uint32_t recordOffset) override {
       uint64_t sequence = 0;
-      if (records.size() >= 13 && records[4] >= 1 && records[4] <= 4)
+      if (recordOffset == 0 && records.size() >= 13 && records[4] >= 1 && records[4] <= 4)
         for (int i = 0; i < 8; ++i) sequence |= uint64_t(uint8_t(records[5 + i])) << (8 * i);
       auto paf = kj::newPromiseAndFulfiller<Accepted>();
       calls.push_back({sequence, partial, kj::mv(paf.fulfiller)});
@@ -1316,7 +1316,7 @@ struct DurableLogChannelTest {
   // A peer in this process for the "pair" scenarios: the real append path of another DurableLog.
   struct LocalSink final: DurableLog::PeerSink {
     LocalSink(DurableLog& peer, uint64_t stream): peer(peer), stream(stream) {}
-    kj::Promise<Accepted> append(std::string records, bool partial) override {
+    kj::Promise<Accepted> append(std::string records, bool partial, uint32_t) override {
       auto result = peer.appendIncoming(stream, records, partial);
       return Accepted{result.accepted, result.refusal};
     }
@@ -3173,7 +3173,7 @@ struct DurableLogChannelTest {
     DurableLog::Hooks hooks;
     hooks.knownShardEpoch = [&](const std::string&, uint32_t) { return known; };
     DurableLog::Settings settings{"peer", "receiver", temp, {}};
-    settings.config.peerBufferBytes = 1u << 20;
+    settings.config.peerBufferBytes = 6u << 20;
     const auto limit = settings.config.peerBufferBytes;
     const auto file = std::filesystem::path(temp) / "journal";
     PeerJournalFile writer(file, limit);
@@ -3220,33 +3220,33 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(stream != legacy && !log.appendIncoming(stream, firstBytes).refusal.empty());
 
     const auto splitAt = firstBytes.size() / 2;
-    auto fragment = log.appendPersistentIncoming(stream, std::string_view(firstBytes).substr(0, splitAt), true)
+    auto fragment = log.appendPersistentIncoming(stream, std::string_view(firstBytes).substr(0, splitAt), true, 0)
         .wait(io.waitScope);
     KJ_REQUIRE(fragment.accepted == 0 && fragment.refusal.empty() && submitted.empty());
-    auto first = log.appendPersistentIncoming(stream, std::string_view(firstBytes).substr(splitAt), false);
-    auto second = log.appendPersistentIncoming(stream, framed(2), false);
+    auto first = log.appendPersistentIncoming(stream, std::string_view(firstBytes).substr(splitAt), false, splitAt);
+    auto second = log.appendPersistentIncoming(stream, framed(2), false, 0);
     KJ_REQUIRE(!first.poll(io.waitScope) && !second.poll(io.waitScope));
     KJ_REQUIRE(submitted.size() == 1 && submitted.front() == 1 && std::filesystem::file_size(file) == 0);
-    auto full = log.appendPersistentIncoming(stream, std::string(limit, 'x'), true);
+    auto full = log.appendPersistentIncoming(stream, std::string(limit, 'x'), true, 0);
     KJ_REQUIRE(!full.poll(io.waitScope), "refusals wait behind earlier receipts");
     firstWrite.fulfiller->fulfill();
     KJ_REQUIRE(first.wait(io.waitScope).accepted == 1 && second.wait(io.waitScope).accepted == 2);
     const auto refused = full.wait(io.waitScope);
     KJ_REQUIRE(refused.accepted == 0 && refused.refusal.starts_with("full:"));
     KJ_REQUIRE(log.pendingPeerAppendBytes == 0 && log.pendingPeerAppendCalls == 0);
-    KJ_REQUIRE(log.appendPersistentIncoming(stream, firstBytes, false).wait(io.waitScope).accepted == 1);
+    KJ_REQUIRE(log.appendPersistentIncoming(stream, firstBytes, false, 0).wait(io.waitScope).accepted == 1);
     KJ_REQUIRE(submitted.size() == 2, "a duplicate with a receipt needs no new write");
-    KJ_REQUIRE(!log.appendPersistentIncoming(stream, framed(3), false).wait(io.waitScope).refusal.empty());
+    KJ_REQUIRE(!log.appendPersistentIncoming(stream, framed(3), false, 0).wait(io.waitScope).refusal.empty());
     KJ_REQUIRE(!log.incoming.at(stream).held.contains(3));
 
-    auto fourth = log.appendPersistentIncoming(stream, framed(4), false);
+    auto fourth = log.appendPersistentIncoming(stream, framed(4), false, 0);
     KJ_REQUIRE(!fourth.poll(io.waitScope) && submitted.back() == 4);
     known = 2;
     fencedWrite.fulfiller->fulfill();
     const auto fenced = fourth.wait(io.waitScope);
     KJ_REQUIRE(fenced.accepted == 2 && fenced.refusal.starts_with("fenced:") && !log.incoming.at(stream).held.contains(4));
     known = 1;
-    auto fifth = log.appendPersistentIncoming(stream, framed(5), false);
+    auto fifth = log.appendPersistentIncoming(stream, framed(5), false, 0);
     KJ_REQUIRE(!fifth.poll(io.waitScope) && submitted.back() == 5);
     const auto oldStream = stream;
     KJ_REQUIRE(log.openIncoming("sender", 7, "owner", "9", 1, stream, true).empty());
@@ -3254,7 +3254,7 @@ struct DurableLogChannelTest {
     retiredWrite.fulfiller->fulfill();
     const auto retired = fifth.wait(io.waitScope);
     KJ_REQUIRE(retired.accepted == 0 && !retired.refusal.empty() && !log.incoming.at(stream).held.contains(5));
-    KJ_REQUIRE(!log.appendPersistentIncoming(oldStream, framed(6), false).wait(io.waitScope).refusal.empty());
+    KJ_REQUIRE(!log.appendPersistentIncoming(oldStream, framed(6), false, 0).wait(io.waitScope).refusal.empty());
 
     std::vector<uint64_t> onDisk;
     const auto scanned = PeerJournalFile::scan(file, limit, [&](PeerJournalFile::Entry&& entry) {
@@ -3279,10 +3279,24 @@ struct DurableLogChannelTest {
     last.frames = (target - overhead) / frameBytes;
     last.frameBytes.resize(last.frames * frameBytes);
     last.facetName.resize(target - overhead - last.frameBytes.size(), 'x');
-    const auto atCapacity = frameRecords({encodeLogRecord(last)});
-    KJ_REQUIRE(atCapacity.size() == target + 4);
+    auto outgoingRecord = [&]() {
+      DurableLog::PeerStream outgoing;
+      log.sendOne(outgoing, last.nodeSeq, encodeLogRecord(last));
+      KJ_REQUIRE(outgoing.queuedBytes == target + 4 && outgoing.queue.size() == 2);
+      KJ_REQUIRE(outgoing.queue.front().partial && outgoing.queue.front().recordOffset == 0 &&
+          outgoing.queue.front().bytes.size() == (4u << 20));
+      KJ_REQUIRE(!outgoing.queue.back().partial && outgoing.queue.back().recordOffset == outgoing.queue.front().bytes.size());
+      return std::move(outgoing.queue);
+    };
+    auto forward = [&](const DurableLog::Queued& chunk) {
+      return log.appendPersistentIncoming(stream, chunk.bytes, chunk.partial, chunk.recordOffset);
+    };
+    const auto atCapacity = outgoingRecord();
     {
-      auto lostReply = log.appendPersistentIncoming(stream, atCapacity, false);
+      auto originalPrefix = forward(atCapacity.front());
+      auto lostReply = forward(atCapacity.back());
+      const auto prefixReply = originalPrefix.wait(io.waitScope);
+      KJ_REQUIRE(prefixReply.accepted == 0 && prefixReply.refusal.empty());
     }
     log.incoming.at(stream).appendTail->addBranch().wait(io.waitScope);
     KJ_REQUIRE(log.incoming.at(stream).held.contains(last.nodeSeq));
@@ -3291,30 +3305,59 @@ struct DurableLogChannelTest {
 
     KJ_REQUIRE(log.openIncoming("capacity", 7, "owner", "9", 1, stream, true).empty());
     const auto end = std::filesystem::file_size(file);
-    ++last.txn;
-    auto conflicting = frameRecords({encodeLogRecord(last)});
+    last.frameBytes.back() ^= 1;
+    const auto conflicting = outgoingRecord();
+    KJ_REQUIRE(conflicting.front().bytes == atCapacity.front().bytes && conflicting.back().bytes != atCapacity.back().bytes);
     std::vector<unsigned> replyOrder;
-    auto conflict = log.appendPersistentIncoming(stream, conflicting, false).then([&](DurableLog::AppendResult result) {
-      replyOrder.push_back(1);
-      return result;
-    }).eagerlyEvaluate(nullptr);
-    auto recovered = log.appendPersistentIncoming(stream, atCapacity, false).then([&](DurableLog::AppendResult result) {
-      replyOrder.push_back(2);
-      return result;
-    }).eagerlyEvaluate(nullptr);
+    auto observe = [&](const DurableLog::Queued& chunk, unsigned step) {
+      return forward(chunk).then([&, step](DurableLog::AppendResult result) {
+        replyOrder.push_back(step);
+        return result;
+      }).eagerlyEvaluate(nullptr);
+    };
+    auto conflictPrefix = observe(conflicting.front(), 1);
+    auto conflictEnd = observe(conflicting.back(), 2);
+    auto retryPrefix = observe(atCapacity.front(), 3);
+    auto recovered = observe(atCapacity.back(), 4);
     KJ_REQUIRE(log.pendingPeerAppendBytes == 0);
     const auto replayed = recovered.wait(io.waitScope);
-    const auto rejected = conflict.wait(io.waitScope);
-    const std::vector<unsigned> ordered{1, 2};
+    for (auto* reply : {&conflictPrefix, &retryPrefix}) {
+      const auto accepted = reply->wait(io.waitScope);
+      KJ_REQUIRE(accepted.accepted == 0 && accepted.refusal.empty(), "a prefix never grants credit for the record");
+    }
+    const auto rejected = conflictEnd.wait(io.waitScope);
+    const std::vector<unsigned> ordered{1, 2, 3, 4};
     KJ_REQUIRE(replayed.accepted == 1 && replayed.refusal.empty(), replayed.accepted, replayed.refusal.c_str());
-    KJ_REQUIRE(replyOrder == ordered, "the full refusal precedes the compact receipt");
-    KJ_REQUIRE(rejected.accepted == 0 && rejected.refusal.starts_with("full:"));
+    KJ_REQUIRE(replyOrder == ordered, "the conflict is refused before the good retry is credited");
+    KJ_REQUIRE(rejected.accepted == 0 && rejected.refusal.starts_with("conflicting"));
 
-    auto beforeFence = log.appendPersistentIncoming(stream, atCapacity, false);
+    auto truncated = atCapacity.back();
+    truncated.bytes.pop_back();
+    KJ_REQUIRE(forward(atCapacity.front()).wait(io.waitScope).refusal.empty());
+    const auto shortRetry = forward(truncated).wait(io.waitScope);
+    KJ_REQUIRE(shortRetry.accepted == 0 && shortRetry.refusal.starts_with("conflicting"));
+    const auto orphan = forward(atCapacity.back()).wait(io.waitScope);
+    KJ_REQUIRE(orphan.accepted == 0 && !orphan.refusal.empty());
+
+    KJ_REQUIRE(forward(atCapacity.front()).wait(io.waitScope).refusal.empty());
+    auto beforeFence = forward(atCapacity.back());
     known = 2;
     const auto fencedDuplicate = beforeFence.wait(io.waitScope);
     KJ_REQUIRE(fencedDuplicate.accepted == 0 && fencedDuplicate.refusal.starts_with("fenced:"));
     KJ_REQUIRE(log.incomingBytes == limit && log.pendingPeerAppendBytes == 0 && log.pendingPeerAppendCalls == 0);
+
+    known = 1;
+    KJ_REQUIRE(forward(atCapacity.front()).wait(io.waitScope).refusal.empty());
+    auto beforeTrim = forward(atCapacity.back());
+    log.trimIncoming(stream, last.nodeSeq);
+    const auto trimmedDuplicate = beforeTrim.wait(io.waitScope);
+    KJ_REQUIRE(trimmedDuplicate.accepted == 0 && trimmedDuplicate.refusal.find("retired") != std::string::npos);
+    KJ_REQUIRE(!log.incoming.at(stream).held.contains(last.nodeSeq));
+    // A terminal piece with space available still needs its own start, even
+    // if its bytes could parse as an independent record.
+    const auto misplaced = log.appendPersistentIncoming(stream, framed(2), false, atCapacity.back().recordOffset)
+        .wait(io.waitScope);
+    KJ_REQUIRE(misplaced.accepted == 0 && misplaced.refusal.starts_with("missing pieces"));
     KJ_REQUIRE(std::filesystem::file_size(file) == end);
   }
 };

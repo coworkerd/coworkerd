@@ -2958,11 +2958,11 @@ void DurableLog::sendOne(PeerStream& peer, uint64_t sequence, const std::string&
   const auto framed = frameRecords({encoded});
   size_t at = 0;
   while (framed.size() - at > APPEND_CHUNK_BYTES) {
-    peer.queue.push_back(Queued{sequence, framed.substr(at, APPEND_CHUNK_BYTES), true});
+    peer.queue.push_back(Queued{sequence, framed.substr(at, APPEND_CHUNK_BYTES), true, uint32_t(at)});
     peer.queuedBytes += APPEND_CHUNK_BYTES;
     at += APPEND_CHUNK_BYTES;
   }
-  peer.queue.push_back(Queued{sequence, framed.substr(at), false});
+  peer.queue.push_back(Queued{sequence, framed.substr(at), false, uint32_t(at)});
   peer.queuedBytes += framed.size() - at;
   pumpPeer(peer);
 }
@@ -3063,7 +3063,7 @@ void DurableLog::pumpPeer(PeerStream& peer) {
     const auto nodeId = peer.nodeId;
     const auto session = peer.session;
     auto& sink = KJ_ASSERT_NONNULL(peer.sink);
-    tasks.add(sink->value->append(std::move(item.bytes), item.partial)
+    tasks.add(sink->value->append(std::move(item.bytes), item.partial, item.recordOffset)
                   .then([this, nodeId, session, size, sequence, partial](PeerSink::Accepted accepted) {
       auto* current = currentPeer(nodeId, session);
       if (current == nullptr) return;
@@ -8115,6 +8115,7 @@ std::string DurableLog::openIncoming(const std::string& nodeId, uint64_t ownerEp
       // The pieces of a record the previous stream was carrying are not part of what this one sends.
       clearIncomingFragment(buffer);
       if (persistent) {
+        buffer.heldRetry.reset();
         // Keep the appended records and existing queue, while any delayed
         // completion from a retired sink loses the authority to grant credit.
         auto retained = incoming.extract(it);
@@ -8274,7 +8275,7 @@ DurableLog::AppendResult DurableLog::appendIncoming(uint64_t streamId, std::stri
 }
 
 kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
-    uint64_t streamId, std::string_view bytes, bool partial) {
+    uint64_t streamId, std::string_view bytes, bool partial, uint32_t recordOffset) {
   auto found = incoming.find(streamId);
   if (found == incoming.end() || !found->second.receiverEpoch) {
     return AppendResult{0, "this persistent stream is not open"};
@@ -8284,40 +8285,37 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
   constexpr size_t MAX_PENDING_APPEND_CALLS = 4096;
   KJ_REQUIRE(pendingPeerAppendCalls < MAX_PENDING_APPEND_CALLS, "too many persistent peer append calls are pending");
   const bool full = !incomingRoom(bytes.size());
-  std::optional<uint64_t> duplicate;
-  if (full && !partial) {
-    if (auto sequence = PeerBuffer::framedSequence(bytes)) {
-      const auto held = found->second.held.find(*sequence);
-      // Held bytes in this mode already have a filesystem receipt. They cannot
-      // change in place, and trim or drop permanently retires their sequence.
-      if (held != found->second.held.end() && held->second == bytes.substr(4)) duplicate = sequence;
-    }
-  }
-  std::string queued(full ? std::string_view() : bytes);
+  auto& buffer = found->second;
+  const bool continuingRetry = recordOffset != 0 && buffer.heldRetry.has_value();
+  const auto duplicate = buffer.matchHeldAppend(bytes, partial, recordOffset);
+  const bool conflictingRetry = continuingRetry && !duplicate;
+  std::string queued(full || duplicate || conflictingRetry ? std::string_view() : bytes);
   auto reply = kj::newPromiseAndFulfiller<AppendResult>();
   pendingPeerAppendBytes += queued.size();
   ++pendingPeerAppendCalls;
-  auto& tail = found->second.appendTail;
+  auto& tail = buffer.appendTail;
   kj::Promise<void> prior = tail ? tail->addBranch() : kj::Promise<void>(kj::READY_NOW);
-  tail.emplace(prior.then([this, streamId, partial, full, duplicate, queued = std::move(queued)]() mutable
-      -> kj::Promise<AppendResult> {
+  tail.emplace(prior.then([this, streamId, partial, recordOffset, full, duplicate, conflictingRetry,
+                            queued = std::move(queued)]() mutable -> kj::Promise<AppendResult> {
     pendingPeerAppendBytes -= queued.size();
-    if (full) {
+    if (duplicate || conflictingRetry || full) {
       auto* buffer = currentPersistentIncoming(streamId);
       if (!buffer) return AppendResult{0, "this persistent stream was retired"};
       // The compact reply waits behind earlier appends. Recheck the record
       // when its turn comes rather than granting a receipt at queue admission.
-      if (duplicate && buffer->fragment.empty()) {
+      if (recordOffset == 0 || !duplicate) clearIncomingFragment(*buffer);
+      if (duplicate) {
         auto position = buffer->positions.find(*duplicate);
         if (position == buffer->positions.end()) return AppendResult{0, "the persistent record was retired"};
         auto refusal = persistentRecordRefusal(*buffer, position->second);
-        return AppendResult{std::min(*duplicate, buffer->answeredSeq()), std::move(refusal)};
+        const auto through = partial ? *duplicate - 1 : *duplicate;
+        return AppendResult{std::min(through, buffer->answeredSeq()), std::move(refusal)};
       }
-      clearIncomingFragment(*buffer);
+      if (conflictingRetry) return AppendResult{0, "conflicting bytes or length for a persistent record"};
       ++bufferRefusals;
       return AppendResult{0, "full: the persistent peer append queue is full"};
     }
-    return appendPersistentRecord(streamId, std::move(queued), partial);
+    return appendPersistentRecord(streamId, std::move(queued), partial, recordOffset);
   }).catch_([this](kj::Exception&& error) {
     log("peer-journal-append-failed", "\"reason\":" + quote(error.getDescription().cStr()));
     return AppendResult{0, "the peer journal could not append"};
@@ -8352,9 +8350,13 @@ std::string DurableLog::persistentRecordRefusal(PeerBuffer& buffer, const LogRec
 }
 
 kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
-    uint64_t streamId, std::string bytes, bool partial) {
+    uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset) {
   auto* buffer = currentPersistentIncoming(streamId);
   if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
+  if (buffer->fragment.size() != recordOffset) {
+    clearIncomingFragment(*buffer);
+    if (recordOffset != 0) co_return AppendResult{0, "missing pieces of a persistent record"};
+  }
   std::string whole;
   std::string_view input(bytes);
   auto result = prepareIncoming(*buffer, input, partial, whole);
@@ -8406,18 +8408,51 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
   co_return AppendResult{std::min(sequence, buffer->answeredSeq()), {}};
 }
 
-// Read the sequence from the kind/sequence prefix of exactly one framed record.
-std::optional<uint64_t> DurableLog::PeerBuffer::framedSequence(std::string_view framed) {
+struct FramedRecordPrefix {
+  uint32_t length;
+  uint64_t sequence;
+};
+
+static std::optional<FramedRecordPrefix> framedRecordPrefix(std::string_view framed) {
   if (framed.size() < 13) return std::nullopt;
   Reader reader{framed};
-  if (reader.u32() != framed.size() - 4) return std::nullopt;
+  const auto length = reader.u32();
   reader.u8();
-  return reader.u64();
+  return FramedRecordPrefix{length, reader.u64()};
+}
+
+std::optional<uint64_t> DurableLog::PeerBuffer::matchHeldAppend(
+    std::string_view chunk, bool partial, uint32_t recordOffset) {
+  const auto retry = std::exchange(heldRetry, std::nullopt);
+  std::optional<FramedRecordPrefix> prefix;
+  uint64_t sequence;
+  size_t matched = 0;
+  if (recordOffset == 0) {
+    prefix = framedRecordPrefix(chunk);
+    if (!prefix) return std::nullopt;
+    sequence = prefix->sequence;
+    chunk.remove_prefix(4);
+  } else {
+    if (!retry || retry->nextOffset != recordOffset) return std::nullopt;
+    sequence = retry->sequence;
+    matched = recordOffset - 4;
+  }
+  // Held bytes already have a filesystem receipt. Trim or drop can remove a
+  // sequence, but its bytes cannot change in place.
+  const auto entry = held.find(sequence);
+  if (entry == held.end() || (prefix && prefix->length != entry->second.size())) return std::nullopt;
+  const std::string_view encoded = entry->second;
+  const auto remaining = encoded.size() - matched;
+  if (chunk.empty() || chunk.size() > remaining || partial != (chunk.size() < remaining) ||
+      encoded.substr(matched, chunk.size()) != chunk) return std::nullopt;
+  if (partial) heldRetry = HeldRetry{sequence, 4 + matched + chunk.size()};
+  return sequence;
 }
 
 bool DurableLog::PeerBuffer::holdsFramed(std::string_view framed) const {
-  const auto sequence = framedSequence(framed);
-  return sequence && (held.contains(*sequence) || *sequence <= droppedTo || isolated.contains(*sequence));
+  const auto prefix = framedRecordPrefix(framed);
+  return prefix && prefix->length == framed.size() - 4 &&
+      (held.contains(prefix->sequence) || prefix->sequence <= droppedTo || isolated.contains(prefix->sequence));
 }
 
 void DurableLog::PeerBuffer::forgetPosition(uint64_t sequence) {

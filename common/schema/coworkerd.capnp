@@ -201,7 +201,8 @@ interface DurableLogSink {
   # knows: the owner has been fenced). `partial` carries a piece of what the next calls complete --
   # one transaction's frames can be larger than a message may be -- and holds the bytes until the call that is not
   # partial; nothing of a record is held until it is whole.
-  append @0 (records :Data, partial :Bool) -> (accepted :UInt64, refused :Text);
+  # A persistent stream also carries the piece's byte offset in the length-prefixed record.
+  append @0 (records :Data, partial :Bool, recordOffset :UInt32) -> (accepted :UInt64, refused :Text);
   # Every record up to and including `upTo` is in a segment on the object store: this node drops them.
   trim @1 (upTo :UInt64) -> ();
   # Records the owner isolated: they were never confirmed and will never be in a segment, so they must not reach a

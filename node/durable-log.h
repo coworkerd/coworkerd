@@ -336,9 +336,9 @@ public:
       uint64_t sequence = 0;
       std::string refusal;
     };
-    // `partial`: a piece of a record the calls after it complete (one transaction's frames can be larger than one
-    // message may carry); the peer holds the pieces and takes the record whole at the call that is not partial.
-    virtual kj::Promise<Accepted> append(std::string records, bool partial) = 0;
+    // `partial` marks a piece whose record continues in a later call. `recordOffset` is measured from the length
+    // prefix and is used by protected streams. The peer takes the record whole at the call that is not partial.
+    virtual kj::Promise<Accepted> append(std::string records, bool partial, uint32_t recordOffset) = 0;
     virtual kj::Promise<void> trim(uint64_t upTo) = 0;
     virtual kj::Promise<void> drop(std::vector<uint64_t> sequences) = 0;
   };
@@ -510,7 +510,8 @@ public:
     std::string refusal;
   };
   AppendResult appendIncoming(uint64_t streamId, std::string_view records, bool partial = false);
-  kj::Promise<AppendResult> appendPersistentIncoming(uint64_t streamId, std::string_view records, bool partial);
+  kj::Promise<AppendResult> appendPersistentIncoming(
+      uint64_t streamId, std::string_view records, bool partial, uint32_t recordOffset);
   bool peerAckGateClosedForTest() const;
   kj::Promise<void> waitForPeerAckGateForTest();
   void trimIncoming(uint64_t streamId, uint64_t upTo);
@@ -674,6 +675,7 @@ private:
     uint64_t sequence = 0;
     std::string bytes;
     bool partial = false;
+    uint32_t recordOffset = 0;
   };
   struct PeerStream {
     // Requests retain their sink until they settle, even after this session has been retired.
@@ -705,6 +707,11 @@ private:
     uint64_t nodeEpoch = 0, streamId = 0;
     uint64_t receiverEpoch = 0;  // Nonzero only for an append-before-ACK stream.
     std::optional<kj::ForkedPromise<void>> appendTail;
+    // An uncompleted retry is compared at admission so pipelined calls can
+    // release their payloads before the ordered completion runs.
+    struct HeldRetry { uint64_t sequence; size_t nextOffset; };
+    std::optional<HeldRetry> heldRetry;
+    std::optional<uint64_t> matchHeldAppend(std::string_view chunk, bool partial, uint32_t recordOffset);
     uint64_t acceptedSeq = 0, droppedTo = 0, bytes = 0, records = 0, refusedRecords = 0;
     double openedAtMs = 0, lastAppendMs = 0;
     std::string fragment;                  // the pieces of a record whose last call has not come yet
@@ -718,7 +725,6 @@ private:
     // (an older implementation). Only the fence holds answers back: a full buffer does not, or one refusal would stall
     // every later record of the stream until the owner gives the refused one up.
     std::set<uint64_t> fencedSeqs;
-    static std::optional<uint64_t> framedSequence(std::string_view framed);
     bool holdsFramed(std::string_view framed) const;
     uint64_t answeredSeq() const {
       return fencedSeqs.empty() ? acceptedSeq : std::min(acceptedSeq, *fencedSeqs.begin() - 1);
@@ -731,7 +737,8 @@ private:
   void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded);
   PeerBuffer* currentPersistentIncoming(uint64_t streamId);
   std::string persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record);
-  kj::Promise<AppendResult> appendPersistentRecord(uint64_t streamId, std::string bytes, bool partial);
+  kj::Promise<AppendResult> appendPersistentRecord(
+      uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset);
 
   void taskFailed(kj::Exception&& error) override;
   void log(const std::string& event, const std::string& fields) const;

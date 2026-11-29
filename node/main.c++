@@ -5511,13 +5511,14 @@ private:
 // so that the records never queue behind an object's requests. The connection is held for the stream's life.
 class DurableLogSinkClient final: public coworkerd::DurableLog::PeerSink {
 public:
-  DurableLogSinkClient(kj::Rc<PeerConnection> connection, rpc::DurableLogSink::Client sink)
-      : connection(kj::mv(connection)), sink(kj::mv(sink)) {}
+  DurableLogSinkClient(kj::Rc<PeerConnection> connection, rpc::DurableLogSink::Client sink, bool persistent)
+      : connection(kj::mv(connection)), sink(kj::mv(sink)), persistent(persistent) {}
 
-  kj::Promise<Accepted> append(std::string records, bool partial) override {
+  kj::Promise<Accepted> append(std::string records, bool partial, uint32_t recordOffset) override {
     auto request = sink.appendRequest();
     request.setRecords(kj::arrayPtr(reinterpret_cast<const kj::byte*>(records.data()), records.size()));
     request.setPartial(partial);
+    if (persistent) request.setRecordOffset(recordOffset);
     return request.send().then([](capnp::Response<rpc::DurableLogSink::AppendResults> response) {
       return Accepted{response.getAccepted(), std::string(response.getRefused().cStr())};
     });
@@ -5537,6 +5538,7 @@ public:
 private:
   kj::Rc<PeerConnection> connection;
   rpc::DurableLogSink::Client sink;
+  bool persistent;
 };
 
 class PeerForwarder final {
@@ -5633,7 +5635,7 @@ public:
     auto response = co_await request.send();
     KJ_REQUIRE(response.getPersistentAppend() == persistent, "the peer did not agree to the requested append mode");
     kj::Own<coworkerd::DurableLog::PeerSink> sink =
-        kj::heap<DurableLogSinkClient>(connection.addRef(), response.getSink());
+        kj::heap<DurableLogSinkClient>(connection.addRef(), response.getSink(), persistent);
     co_return kj::mv(sink);
   }
 
@@ -6350,15 +6352,14 @@ public:
   DurableLogSinkServer(coworkerd::DurableLog& log, uint64_t streamId, bool persistent)
       : log(log), streamId(streamId), persistent(persistent) {}
 
-  // Answered here, synchronously, in the order the calls arrive on the stream: the owner relies on getting the answers
-  // to one stream's appends in the order it sent them (an answer then accounts only for its own record and those
-  // before it). Do not make this asynchronous without changing that accounting (DurableLog::pumpPeer).
+  // The owner accounts for replies in arrival order (DurableLog::pumpPeer). The persistent receiver queues
+  // replies in that order while waiting for each filesystem append.
   kj::Promise<void> append(AppendContext context) override {
     auto records = context.getParams().getRecords();
     const bool partial = context.getParams().getPartial();
     const std::string_view bytes(reinterpret_cast<const char*>(records.begin()), records.size());
     if (persistent) {
-      auto receipt = log.appendPersistentIncoming(streamId, bytes, partial);
+      auto receipt = log.appendPersistentIncoming(streamId, bytes, partial, context.getParams().getRecordOffset());
       context.releaseParams();
       return receipt.then(
           [context = kj::mv(context)](coworkerd::DurableLog::AppendResult result) mutable {
