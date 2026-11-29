@@ -8,6 +8,8 @@ function summarizeGroup({ name, width, rounds, intervalMs, windows = [] }) {
   const missedWindows = [];
   let submittedRequests = 0;
   let observedResponses = 0;
+  let agentQueuedRequests = 0;
+  let maxDispatchToSocketMs = 0;
   let validSamples = 0;
   let onTimeResponses = 0;
   let observedWindows = 0;
@@ -28,16 +30,24 @@ function summarizeGroup({ name, width, rounds, intervalMs, windows = [] }) {
     }
     const submitted = samples.filter(({ dispatchMs }) => Number.isFinite(dispatchMs));
     const responses = submitted.filter(sample => Number.isInteger(sample.status) && Number.isFinite(sample.totalMs));
+    agentQueuedRequests += samples.filter(sample => sample.agentQueued === true).length;
+    maxDispatchToSocketMs = Math.max(maxDispatchToSocketMs,
+      ...samples.map(sample => sample.socketMs).filter(Number.isFinite));
     if (submitted.length !== samples.length) failures.push('a PUT has no dispatch timestamp');
+    if (samples.some(sample => typeof sample.agentQueued !== 'boolean')) failures.push('a PUT has no HTTP Agent queue observation');
     if (samples.some(sample => !Number.isInteger(sample.status) && !sample.transportFailure)) {
       failures.push('a PUT has no recorded outcome');
     }
     if (samples.some(sample => Number.isInteger(sample.status) && !Number.isFinite(sample.totalMs))) {
       failures.push('an HTTP response has no elapsed time');
     }
-    const validResponses = responses.filter(({ writer, dispatchMs, socketMs }) =>
-      isWriter(writer) && writers.get(writer) === 1 && dispatchMs >= plannedMs && dispatchMs < deadlineMs &&
-      dispatchMs + (socketMs ?? 0) < deadlineMs);
+    if (responses.some(({ socketMs, sentMs }) => !Number.isFinite(socketMs) || !Number.isFinite(sentMs))) {
+      failures.push('an HTTP response has no socket or request-send timestamp');
+    }
+    const validResponses = responses.filter(({ writer, dispatchMs, socketMs, sentMs, agentQueued }) =>
+      isWriter(writer) && writers.get(writer) === 1 && agentQueued === false &&
+      dispatchMs >= plannedMs && dispatchMs < deadlineMs &&
+      dispatchMs + socketMs < deadlineMs && dispatchMs + sentMs < deadlineMs);
     submittedRequests += submitted.length;
     observedResponses += responses.length;
     validSamples += validResponses.length;
@@ -58,7 +68,8 @@ function summarizeGroup({ name, width, rounds, intervalMs, windows = [] }) {
 
   return {
     name, scheduledWindows: rounds, scheduledRequests: rounds * width, submittedRequests,
-    observedResponses, validSamples, onTimeResponses, windowsMeetingTarget, samplingFailures,
+    observedResponses, agentQueuedRequests, maxDispatchToSocketMs, validSamples, onTimeResponses,
+    windowsMeetingTarget, samplingFailures,
     completionTarget: {
       windowMs: intervalMs, observedWindows, missedWindows,
       status: missedWindows.length ? 'fail' : observedWindows === rounds ? 'pass' : 'incomplete',

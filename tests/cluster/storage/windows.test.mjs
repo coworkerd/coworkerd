@@ -24,7 +24,8 @@ function fakeClock() {
 }
 
 function response(dispatchMs, putsSettledMs, primaryCheckFinishedMs = putsSettledMs) {
-  return { samples: [{ writer: 0, dispatchMs, totalMs: putsSettledMs - dispatchMs, status: 200 }],
+  return { samples: [{ writer: 0, dispatchMs, agentQueued: false, socketMs: 0, sentMs: 0,
+    totalMs: putsSettledMs - dispatchMs, status: 200 }],
     putsSettledMs, primaryCheckFinishedMs };
 }
 
@@ -138,4 +139,35 @@ test('a queued PUT that acquires a socket after its window is invalid sampling',
   assert.equal(report.groups[0].validSamples, 0);
   assert.equal(report.groups[0].observedResponses, 1);
   assert.equal(report.completionTarget.status, 'fail');
+});
+
+test('Agent queuing invalidates an otherwise on-time request without dropping the response', async () => {
+  const clock = fakeClock();
+  const run = scheduleWindows(1, intervalMs, () => {
+    const result = response(0, 10);
+    Object.assign(result.samples[0], { agentQueued: true, socketMs: 5, sentMs: 6 });
+    return result;
+  }, clock);
+  await clock.advanceTo(0);
+  await clock.advanceTo(intervalMs);
+  const report = summarizeBenchmark(storageRecord((await run).windows));
+  assert.match(report.sampling.failures[0], /Agent request queue/);
+  assert.equal(report.correctness.status, 'pass');
+  assert.equal(report.groups[0].agentQueuedRequests, 1);
+  assert.equal(report.groups[0].observedResponses, 1);
+  assert.equal(report.groups[0].validSamples, 0);
+});
+
+test('a PUT handed to its socket after the deadline fails sampling', async () => {
+  const clock = fakeClock();
+  const run = scheduleWindows(1, intervalMs, () => {
+    const result = response(0, 6501);
+    Object.assign(result.samples[0], { socketMs: 2, sentMs: 6500 });
+    return result;
+  }, clock);
+  await clock.advanceTo(0);
+  await clock.advanceTo(intervalMs);
+  const report = summarizeBenchmark(storageRecord((await run).windows));
+  assert.match(report.sampling.failures[0], /reached the socket after/);
+  assert.equal(report.groups[0].validSamples, 0);
 });

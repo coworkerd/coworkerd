@@ -8,9 +8,22 @@ export const seaweedImage = 'chrislusf/seaweedfs:4.48@sha256:4e61d15fd35994cb1e4
 const clientImage = 'node:22-trixie-slim@sha256:f0960f8dc047f358e3fb428f36ccba21732194fa5f0cac849f401e63e62fb9e6';
 const assets = fileURLToPath(new URL('.', import.meta.url));
 export const storeHosts = ['storage', 'rustfs-2', 'rustfs-3', 'rustfs-4'];
+export const productGateways = {
+  'node-1': storeHosts[0], 'node-2': storeHosts[1], 'node-3': storeHosts[2], apiserver: storeHosts[3],
+};
 
 export async function writeOverlay(directory, backend, measure) {
   const services = {
+    'storage-probe': {
+      image: clientImage, user: '10001:10001', networks: ['backend'],
+      entrypoint: ['node', '/acceptance/probe-relay.mjs'],
+      volumes: [{ type: 'bind', source: assets, target: '/acceptance', read_only: true }],
+      depends_on: { storage: { condition: 'service_started' } },
+    },
+    init: {
+      environment: { COWORKERD_STORAGE_ENDPOINT: 'http://storage-probe:8333' },
+      depends_on: { 'storage-probe': { condition: 'service_started' } },
+    },
     'storage-client': {
       image: clientImage, user: '10001:10001', profiles: ['storage-check'],
       networks: ['backend'], entrypoint: ['node', '/acceptance/s3.mjs'],
@@ -29,6 +42,10 @@ export async function writeOverlay(directory, backend, measure) {
   }
   const storeLimits = backend === 'rustfs' ? { cpus: 0.5, mem_limit: '768m' } : { cpus: 2, mem_limit: '3072m' };
   if (backend === 'rustfs') {
+    for (const [service, gateway] of Object.entries(productGateways)) {
+      services[service] = { ...services[service],
+        environment: { COWORKERD_STORAGE_ENDPOINT: `http://${gateway}:8333` } };
+    }
     const credentials = join(directory, 'rustfs.env');
     await writeFile(credentials, [
       'RUSTFS_ACCESS_KEY=' + randomBytes(16).toString('hex'),
@@ -51,7 +68,7 @@ export async function writeOverlay(directory, backend, measure) {
       };
       if (index > 0) services[host].volumes = [`${volume}:/data`];
     }
-    services.init = { depends_on: { 'storage-setup': { condition: 'service_completed_successfully' } } };
+    services.init.depends_on['storage-setup'] = { condition: 'service_completed_successfully' };
     services['storage-setup'] = {
       image: rustfsImage, env_file: [credentials], user: '10001:10001',
       entrypoint: ['/bin/sh', '/acceptance/rustfs-setup.sh'], networks: ['backend'],

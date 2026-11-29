@@ -6,7 +6,8 @@ import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, waitForDurableMembership } from './cases.mjs';
 import { assertStatus, Cluster, eventually, json, request } from './cluster.mjs';
 import { storageCorrectness, summarizeBenchmark } from './storage/benchmark.mjs';
-import { rustfsImage, seaweedImage, storeHosts, writeOverlay } from './storage/topology.mjs';
+import { classifyNativeProbe } from './storage/native-probe.mjs';
+import { productGateways, rustfsImage, seaweedImage, storeHosts, writeOverlay } from './storage/topology.mjs';
 
 const [packagePath, backend, outputPath, mode] = process.argv.slice(2);
 if (!packagePath || !['seaweedfs', 'rustfs'].includes(backend) || !outputPath || (mode && mode !== '--measure')) {
@@ -38,6 +39,8 @@ async function fixture(test, { holdPeerAcks = false } = {}) {
     try {
       await cluster.start();
     } catch (error) {
+      const relay = await readProbeRelay(cluster).catch(() => []);
+      if (relay.length) evidence.startupProbeTrace = relay;
       for (const service of backend === 'rustfs' ? ['storage-setup', 'init'] : ['init']) {
         const logs = await cluster.compose(['logs', '--no-color', service]).catch(() => '');
         for (const line of logs.split('\n')) {
@@ -118,6 +121,7 @@ async function commonRevision(cluster, previous = 0n) {
 }
 
 async function quickstart(cluster) {
+  const initialControlRequests = (await cluster.api('/v1/status')).storage.client.requests;
   const token = await cliTenant(cluster, 'acme');
   const { cli, cwd } = await cliProject(cluster, 'hello-world', 'acme', token);
   const hello = '/acme/hello-world';
@@ -149,7 +153,8 @@ async function quickstart(cluster) {
   await assert.rejects(cli(['versions', '--tenant', 'beta']), /FORBIDDEN/i);
   const tenants = await cluster.api('/v1/tenants');
   assert.deepEqual(tenants.tenants.map(tenant => tenant.name).sort(), ['acme', 'beta']);
-  await commonRevision(cluster, beforeBeta);
+  const revision = await commonRevision(cluster, beforeBeta);
+  await recordProductGateways(cluster, revision, initialControlRequests);
   if (measure) {
     await measureDeployments(cluster, beta);
     await beta.cli(['rollback', 'v1']);
@@ -187,6 +192,25 @@ async function quickstart(cluster) {
   assert.equal((await cluster.api('/v1/status', { token: betaToken })).caller.tenant, 'beta');
   await serve(cluster, hello + '/secret', 'API_KEY has 15 characters');
   await serve(cluster, '/beta/hello-world', 'Hello from Coworkerd!');
+}
+
+async function recordProductGateways(cluster, revision, initialControlRequests) {
+  const status = await cluster.api('/v1/status');
+  const clients = { apiserver: { endpoint: status.apiserver.storageEndpoint,
+    revision: status.storage.tenantsRevision, requestsDuringQuickstart: status.storage.client.requests - initialControlRequests } };
+  for (const node of cluster.nodes) {
+    const { storage } = await cluster.state(node);
+    clients[node] = { endpoint: storage.endpoint, revision: storage.appliedTenantsRevision,
+      conditionalPutAtomic: storage.conditionalPutAtomic };
+  }
+  evidence.productGateways = clients;
+  for (const [service, state] of Object.entries(clients)) {
+    const host = backend === 'rustfs' ? productGateways[service] : 'storage';
+    assert.equal(state.endpoint, `http://${host}:8333`, service);
+    assert.equal(BigInt(state.revision), revision, service);
+    if (service !== 'apiserver') assert.equal(state.conditionalPutAtomic, true, service);
+  }
+  assert.ok(clients.apiserver.requestsDuringQuickstart > 0, 'the control plane used its storage client during quickstart');
 }
 
 async function measureDeployments(cluster, { cli, cwd }) {
@@ -249,19 +273,33 @@ async function stopAndRecover(cluster, path, token, owner, count) {
     stoppedMs, firstRecoveredReadMs, reOwnedMs };
 }
 
-async function probes(cluster) {
+async function readProbeRelay(cluster) {
+  const relayLogs = await cluster.compose(['logs', '--no-color', 'storage-probe']);
+  return relayLogs.split('\n').flatMap(line => {
+    const marker = line.indexOf('native-probe {');
+    return marker === -1 ? [] : [JSON.parse(line.slice(marker + 'native-probe '.length))];
+  });
+}
+
+async function probes(cluster, evidenceKey = 'packagedStorageCheck') {
   const logs = await cluster.compose(['logs', '--no-color', 'init']);
   const contractLine = logs.split('\n').find(line => line.includes('[init] {"contract":'));
   assert.ok(contractLine, 'the packaged storage check reported its contract');
   const { contract } = JSON.parse(contractLine.slice(contractLine.indexOf('{"contract":')));
   const { elapsedMs, ...concurrency } = contract.concurrency;
-  evidence.packagedStorageCheck = {
+  const relay = await readProbeRelay(cluster);
+  const diagnosis = classifyNativeProbe(concurrency, relay);
+  evidence[evidenceKey] = {
     ok: contract.ok, conditionalPutAtomic: contract.conditionalPutAtomic,
-    concurrency, policy: contract.policy?.ok,
+    concurrency, policy: contract.policy?.ok, diagnosis, relay,
   };
   assert.equal(contract.ok, true);
   assert.equal(contract.conditionalPutAtomic, true);
   assert.equal(contract.policy?.ok, true);
+  assert.equal(diagnosis.observedWriters, diagnosis.expectedWriters, 'incomplete redacted native probe responses');
+  assert.equal(diagnosis.unattributedErrors, 0, 'the native probe reported an unknown error');
+  assert.ok(diagnosis.unexpectedResponseCountMatches, 'native probe exceptions did not match the captured HTTP failures');
+  assert.deepEqual(diagnosis.namedErrors, [], 'the native probe reported unexpected S3 responses');
 }
 
 async function storeFacts(cluster) {
@@ -279,7 +317,7 @@ async function storeFacts(cluster) {
 async function s3(cluster) {
   const hosts = backend === 'rustfs' ? storeHosts : ['storage'];
   evidence.s3 = JSON.parse(await cluster.compose(['run', '--rm', '--no-deps', '-T', 'storage-client',
-    backend, measure ? 'measure' : 'acceptance', ...hosts], { timeout: 420000 }));
+    backend, measure ? 'measure' : 'acceptance', ...hosts], { timeout: 540000 }));
   assert.deepEqual(storageCorrectness(evidence.s3).failures, [], 'direct storage checks failed');
 }
 
@@ -304,8 +342,10 @@ try {
     await check('sql-atomicity', () => cases['sql-atomicity'](cluster, { checkCreateRevision: false }));
     if (!measure) await check('durable-takeover', () => cases['durable-takeover'](cluster));
   });
-  if (!measure) await fixture(cluster =>
-    check('durable-peer-ack', () => durableGatedCases['durable-peer-ack'].test(cluster)), { holdPeerAcks: true });
+  if (!measure) await fixture(cluster => check('durable-peer-ack', async () => {
+    await probes(cluster, 'peerAckStorageCheck');
+    await durableGatedCases['durable-peer-ack'].test(cluster);
+  }), { holdPeerAcks: true });
   assert.deepEqual(failures, [], 'all acceptance cases must pass');
   evidence.complete = true;
 } finally {

@@ -1,13 +1,6 @@
 name: Object storage acceptance
 
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/storage-acceptance.yml'
-      - 'tests/cluster/cases.mjs'
-      - 'tests/cluster/cluster.mjs'
-      - 'tests/cluster/storage-acceptance.mjs'
-      - 'tests/cluster/storage/**'
   workflow_dispatch:
     inputs:
       first_backend:
@@ -20,8 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: storage-acceptance-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: storage-acceptance-${{ github.ref }}
 
 env:
   PRODUCT_VERSION: '0.6.0'
@@ -54,6 +46,7 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/release"
           mkdir -p "$out" build/storage-evidence
+          git rev-parse HEAD >build/storage-evidence/candidate.sha
           name="coworkerd-$PRODUCT_VERSION-linux-amd64"
           tag="v$PRODUCT_VERSION"
           test "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)" = "$PRODUCT_COMMIT"
@@ -105,8 +98,8 @@ jobs:
           done
           test -z "$(docker ps -q)"
           exit "$status"
-      - name: Report paired outcomes
-        if: always() && matrix.mode == 'paired-baseline'
+      - name: Report storage outcomes
+        if: always()
         run: |
           for backend in rustfs seaweedfs; do
             printf '### %s\n\n' "$backend"
@@ -117,15 +110,23 @@ jobs:
             fi
             jq -r '
               (.benchmark // {}) as $report |
-              "| Sampling validity | Storage correctness | Completion target |",
+              "| Native probe | 200 | 409 | 412 | Exceptions | Unattributed |",
+              "| --- | ---: | ---: | ---: | ---: | ---: |",
+              (to_entries[] | select(.key == "packagedStorageCheck" or .key == "peerAckStorageCheck") |
+                .value.concurrency.statuses as $statuses |
+                "| \(.key) | \($statuses["200"] // 0) | \($statuses["409"] // 0) | \($statuses["412"] // 0) | \($statuses.error // 0) | \(.value.diagnosis.unattributedErrors // "unknown") |"),
+              "",
+              (if .mode == "hosted-measurement" then (
+              "| Sampling validity | Direct S3 correctness | Completion target |",
               "| --- | --- | --- |",
               "| \($report.sampling.status // "incomplete") | \($report.correctness.status // "incomplete") | \($report.completionTarget.status // "incomplete") |",
               "",
-              "| Pattern | Valid samples | HTTP replies | Replies before deadline | Windows meeting target | Target |",
-              "| --- | ---: | ---: | ---: | ---: | --- |",
+              "| Pattern | Agent-queued PUTs | Valid samples | HTTP replies | Replies before deadline | Windows meeting target | Target |",
+              "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
               ($report.groups[]? |
-                "| \(.name) | \(.validSamples)/\(.scheduledRequests) | \(.observedResponses) | \(.onTimeResponses) | \(.windowsMeetingTarget)/\(.scheduledWindows) | \(.completionTarget.status) (\(.completionTarget.windowMs / 1000) s) |"),
+                "| \(.name) | \(.agentQueuedRequests) | \(.validSamples)/\(.scheduledRequests) | \(.observedResponses) | \(.onTimeResponses) | \(.windowsMeetingTarget)/\(.scheduledWindows) | \(.completionTarget.status) (\(.completionTarget.windowMs / 1000) s) |"),
               ""
+              ) else empty end)
             ' "$file"
           done >> "$GITHUB_STEP_SUMMARY"
       - name: Preserve results

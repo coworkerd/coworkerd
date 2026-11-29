@@ -415,8 +415,8 @@ Cross-host RustFS operation and storage-member loss, pause, partition and whole-
 writes remain unverified. The decision to list RustFS as a supported store remains open. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
 
 For evaluation, create an IAM user for the control plane and a separate IAM user for each Coworkerd node. Use the
-[deploy policy](https://github.com/coworkerd/coworkerd/blob/main/tests/cluster/storage/rustfs-deploy-policy.json) for the control plane and the
-[node policy template](https://github.com/coworkerd/coworkerd/blob/main/tests/cluster/storage/rustfs-node-policy.json) for each node.
+[deploy policy](https://github.com/coworkerd/coworkerd/blob/a6c2d136a09fcf30538c4874ab04871582e6deb2/tests/cluster/storage/rustfs-deploy-policy.json) for the control plane and the
+[node policy template](https://github.com/coworkerd/coworkerd/blob/a6c2d136a09fcf30538c4874ab04871582e6deb2/tests/cluster/storage/rustfs-node-policy.json) for each node.
 Replace `coworkerd` in the bucket ARNs with your bucket name and `NODE_ID` with the literal node ID. Keep the slash
 between `NODE_ID` and `*` so that a user for `node-1` cannot write keys for `node-10`.
 
@@ -429,7 +429,8 @@ identity and each node uses its own `server.json`. Configure the external endpoi
 `storage` settings. The packaged `secrets` and `storage` services manage the bundled SeaweedFS identities.
 
 Run the storage self-check with the deploy credential and one node credential at a time. Check `contract.ok`,
-`conditionalPutAtomic`, and `policy.ok` in the final JSON. Then initialize the bucket with the operations tool as
+`conditionalPutAtomic`, `policy.ok`, and `concurrency.statuses.error` in the final JSON. An `error` is a create
+exception. Investigate it before relying on the result. Then initialize the bucket with the operations tool as
 described below. The self-check describes the tested conditions at the time it ran.
 
 **The configuration file** `/etc/coworkerd/config.json` (at minimum the nodeId, the object store and the secrets key; the rest in section 5):

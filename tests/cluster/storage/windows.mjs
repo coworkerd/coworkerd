@@ -35,6 +35,12 @@ export async function scheduleWindows(rounds, intervalMs, run, { now = () => per
       if (result.samples.some(({ dispatchMs, socketMs }) => dispatchMs + socketMs >= deadlineMs)) {
         scheduleFailures.push('a PUT acquired its socket after the dispatch window');
       }
+      if (result.samples.some(({ agentQueued }) => agentQueued === true)) {
+        scheduleFailures.push('a PUT waited in the HTTP Agent request queue');
+      }
+      if (result.samples.some(({ dispatchMs, sentMs }) => dispatchMs + sentMs >= deadlineMs)) {
+        scheduleFailures.push('a PUT reached the socket after the dispatch window');
+      }
       const targetFailures = [];
       if (result.putsSettledMs >= deadlineMs) targetFailures.push('PUT completion observed after the window');
       if (result.primaryCheckFinishedMs >= deadlineMs) targetFailures.push('primary verification finished after the window');

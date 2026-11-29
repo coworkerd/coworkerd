@@ -1,53 +1,17 @@
 import assert from 'node:assert/strict';
-import { createHash, createHmac } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { Agent, request } from 'node:http';
+import { hash, requestShape } from './s3-request.mjs';
 import { scheduleWindows } from './windows.mjs';
 
 const bucket = 'coworkerd';
-const agent = new Agent({ keepAlive: true, maxSockets: 16 });
-const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-const hmac = (key, bytes) => createHmac('sha256', key).update(bytes).digest();
+const agent = new Agent({ keepAlive: true });
+const timedAgent = new Agent({ keepAlive: true, maxSockets: Infinity, maxTotalSockets: Infinity });
 const credentials = file => readFile('/secrets/' + file, 'utf8').then(JSON.parse);
-const encode = value => encodeURIComponent(value).replace(/[!'()*]/g, char =>
-  '%' + char.charCodeAt(0).toString(16).toUpperCase());
-const queryString = query => Object.entries(query).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-  .map(([key, value]) => `${encode(key)}=${encode(value)}`).join('&');
 
-function signature({ method, path, query, headers, date, payloadHash, secretKey }) {
-  const day = date.slice(0, 8);
-  const scope = day + '/us-east-1/s3/aws4_request';
-  const signed = Object.keys(headers).sort();
-  const canonicalHeaders = signed.map(name => `${name}:${headers[name]}\n`).join('');
-  const canonical = [method, path, queryString(query), canonicalHeaders, signed.join(';'), payloadHash].join('\n');
-  const key = hmac(hmac(hmac(hmac('AWS4' + secretKey, day), 'us-east-1'), 's3'), 'aws4_request');
-  return { signed: signed.join(';'), scope,
-    digest: hmac(key, ['AWS4-HMAC-SHA256', date, scope, hash(canonical)].join('\n')).toString('hex') };
-}
-
-async function s3(host, method, key = '', { credential, query = {}, body = '', condition, presign = false,
-  container = bucket, windowStart } = {}) {
-  const path = '/' + container + (key ? '/' + key.split('/').map(encode).join('/') : '');
-  const address = host + ':8333';
-  const headers = { host: address };
-  const date = new Date().toISOString().replace(/[:-]|\.\d{3}/g, '');
-  if (credential && presign) {
-    query = { ...query, 'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
-      'X-Amz-Credential': credential.accessKey + '/' + date.slice(0, 8) + '/us-east-1/s3/aws4_request',
-      'X-Amz-Date': date, 'X-Amz-Expires': '60', 'X-Amz-SignedHeaders': 'host' };
-    query['X-Amz-Signature'] = signature({ method, path, query, headers, date, payloadHash: 'UNSIGNED-PAYLOAD',
-      secretKey: credential.secretKey }).digest;
-  } else if (credential) {
-    headers['x-amz-date'] = date;
-    headers['x-amz-content-sha256'] = hash(body);
-    if (condition) headers[condition.name] = condition.value;
-    const signed = signature({ method, path, query, headers, date, payloadHash: headers['x-amz-content-sha256'],
-      secretKey: credential.secretKey });
-    headers.authorization = `AWS4-HMAC-SHA256 Credential=${credential.accessKey}/${signed.scope}, ` +
-      `SignedHeaders=${signed.signed}, Signature=${signed.digest}`;
-  }
-  if (method === 'PUT') headers['content-length'] = Buffer.byteLength(body);
-  const search = queryString(query);
+async function s3(host, method, key = '', { body = '', timed = false, windowStart, ...options } = {}) {
+  const shape = requestShape(host, method, key, { body, ...options });
+  const connectionPool = timed ? timedAgent : agent;
   const start = performance.now();
   const timing = windowStart === undefined ? {} : { dispatchMs: start - windowStart };
   return new Promise((resolve, reject) => {
@@ -55,7 +19,7 @@ async function s3(host, method, key = '', { credential, query = {}, body = '', c
       timing.totalMs = performance.now() - start;
       reject(Object.assign(new Error(`${host} ${method}: ${description}`), { timing }));
     };
-    const req = request({ host, port: 8333, method, path: path + (search && '?' + search), headers, agent,
+    const req = request({ host, port: 8333, method, ...shape, agent: connectionPool,
       signal: AbortSignal.timeout(15000) }, response => {
       timing.headersMs = performance.now() - start;
       response.setEncoding('utf8');
@@ -67,6 +31,10 @@ async function s3(host, method, key = '', { credential, query = {}, body = '', c
         resolve({ status: response.statusCode, headers: response.headers, text, timing });
       });
     });
+    if (timed) {
+      timing.agentQueued = Object.values(connectionPool.requests).some(queue => queue.includes(req));
+      req.on('finish', () => { timing.sentMs = performance.now() - start; });
+    }
     req.on('socket', socket => {
       timing.socketMs = performance.now() - start;
       timing.reusedSocket = req.reusedSocket;
@@ -77,14 +45,21 @@ async function s3(host, method, key = '', { credential, query = {}, body = '', c
   });
 }
 
+const s3Code = response => response.text.match(/<Code>([A-Za-z][A-Za-z0-9]{0,63})<\/Code>/)?.[1];
+
 function expect(response, statuses, label) {
-  const code = response.text.match(/<Code>([A-Za-z0-9]+)<\/Code>/)?.[1];
+  const code = s3Code(response);
   assert.ok(statuses.includes(response.status), `${label}: HTTP ${response.status}${code ? ' ' + code : ''}`);
   return response;
 }
 
+function expectDenied(response, label) {
+  expect(response, [403], label);
+  assert.equal(s3Code(response), 'AccessDenied', label);
+}
+
 const list = (host, prefix, credential) => s3(host, 'GET', '', {
-  credential, query: { 'list-type': '2', prefix },
+  credential, query: { 'list-type': '2', 'max-keys': '1000', prefix },
 });
 
 async function verify(host, prefix, winners, credential) {
@@ -102,10 +77,28 @@ async function verify(host, prefix, winners, credential) {
   }));
 }
 
-async function checkIdentities(hosts, backend, deploy) {
+async function checkIdentities(hosts, backend, deploy, denials) {
   const prefix = 'check/storage-acceptance/';
   const bundle = 'bundles/' + hash('storage-acceptance');
+  const seeded = 'protected storage acceptance value';
+  const deniedDeletes = new Set();
+  const forbiddenWrites = (node, peer) => [
+    `members/${peer}/probe/storage-acceptance-denial`, `nodes/${peer}/probe/storage-acceptance-denial`,
+    `members/${node}0/probe/storage-acceptance-denial`, `nodes/${node}0/probe/storage-acceptance-denial`,
+    'cluster/storage-acceptance-denial', 'tenants/storage-acceptance-denial', 'bundles/storage-acceptance-denial',
+  ];
+  const nodes = ['node-1', 'node-2', 'node-3'];
+  const peerOf = node => nodes.find(peer => peer !== node);
+  for (const node of nodes) {
+    for (const key of forbiddenWrites(node, peerOf(node))) deniedDeletes.add(key);
+  }
+  const seedEtags = new Map();
   expect(await s3(hosts[0], 'PUT', bundle, { credential: deploy, body: 'storage-acceptance' }), [200], 'bundle seed');
+  for (const key of deniedDeletes) {
+    const seed = expect(await s3(hosts[0], 'PUT', key, { credential: deploy, body: seeded }), [200], 'denial seed');
+    assert.ok(seed.headers.etag, 'denial seed ETag');
+    seedEtags.set(key, seed.headers.etag);
+  }
   let checks = 0;
   for (const host of hosts) {
     const check = async (promise, statuses, label) => {
@@ -113,7 +106,7 @@ async function checkIdentities(hosts, backend, deploy) {
       return expect(await promise, statuses, `${host}: ${label}`);
     };
     await check(s3(host, 'GET', bundle), [403], 'unsigned read');
-    const presigned = await check(s3(host, 'GET', bundle, { credential: deploy, presign: true }), [200], 'presigned read');
+    const presigned = await check(s3(host, 'GET', bundle, { credential: deploy }), [200], 'presigned read');
     assert.equal(presigned.text, 'storage-acceptance');
     if (backend === 'rustfs') {
       await check(s3(host, 'PUT', '', { credential: deploy, container: 'coworkerd-acceptance-unrelated' }), [403],
@@ -127,9 +120,16 @@ async function checkIdentities(hosts, backend, deploy) {
       await check(s3(host, 'GET', '', { credential: deploy, container: 'coworkerd-acceptance-control',
         query: { 'list-type': '2' } }), [403], 'deploy cannot list a different bucket');
     }
-    for (const node of ['node-1', 'node-2', 'node-3']) {
+    for (const node of nodes) {
       const credential = await credentials(`nodes/${node}/server.json`);
-      const peer = node === 'node-1' ? 'node-2' : 'node-1';
+      const peer = peerOf(node);
+      const deny = async (method, key, options = {}) => {
+        const target = key || 'LIST without a prefix';
+        const response = await s3(host, method, key, { ...options, credential });
+        denials.push({ host, node, method, target, status: response.status, code: s3Code(response) });
+        expectDenied(response, `${host}: ${node} denied ${method} ${target}`);
+        ++checks;
+      };
       const shared = [`do/storage-acceptance/shards/0/probe-${node}`,
         `do/storage-acceptance/objects/probe-${node}`, `alarm-wake/by-owner/${peer}/probe-${node}`];
       await check(s3(host, 'GET', bundle, { credential }), [200], `${node} reads bundles`);
@@ -141,22 +141,29 @@ async function checkIdentities(hosts, backend, deploy) {
         await check(s3(host, 'PUT', own, { credential, body: 'acceptance' }), [200], `${node} writes its allowed key`);
         await check(s3(host, 'DELETE', own, { credential }), [204], `${node} deletes its allowed key`);
       }
-      for (const disallowed of [`members/${peer}/probe/storage-acceptance`, `nodes/${peer}/probe/storage-acceptance`,
-        `members/${node}0/probe/storage-acceptance`, `nodes/${node}0/probe/storage-acceptance`,
-        'cluster/storage-acceptance', 'tenants/storage-acceptance', 'bundles/storage-acceptance']) {
-        await check(s3(host, 'PUT', disallowed, { credential, body: 'denied' }), [403], `${node} denied write to ${disallowed}`);
+      for (const disallowed of forbiddenWrites(node, peer)) {
+        await deny('PUT', disallowed, { body: 'denied' });
+        await deny('DELETE', disallowed);
+        const remaining = await check(s3(host, 'GET', disallowed, { credential: deploy }), [200], 'protected object retained');
+        assert.equal(remaining.text, seeded, 'protected bytes retained');
+        assert.equal(remaining.headers.etag, seedEtags.get(disallowed), 'protected ETag retained');
       }
+      await deny('GET', '', { query: { 'list-type': '2', 'max-keys': '1000' } });
       await check(s3(host, 'GET', 'cluster/credentials/current', { credential }), [403], `${node} denied credential index`);
       await check(list(host, prefix, credential), [403], `${node} denied unrelated prefix`);
     }
+  }
+  for (const key of deniedDeletes) {
+    expect(await s3(hosts[0], 'DELETE', key, { credential: deploy }), [204], 'denial seed cleanup');
   }
   expect(await s3(hosts[0], 'DELETE', bundle, { credential: deploy }), [204], 'bundle cleanup');
   return checks;
 }
 
 const groups = [
-  { name: 'create-alone', width: 1 }, { name: 'create-independent', width: 16 },
-  { name: 'create-contended', width: 16, collide: true },
+  { name: 'create-alone', width: 1 },
+  { name: 'create-independent-2', width: 2 }, { name: 'create-contended-2', width: 2, collide: true },
+  { name: 'create-independent-16', width: 16 }, { name: 'create-contended-16', width: 16, collide: true },
   { name: 'match-alone', width: 1, match: true }, { name: 'match-independent', width: 2, match: true },
   { name: 'match-contended', width: 2, match: true, collide: true },
 ];
@@ -204,8 +211,8 @@ async function conditionalGroup(hosts, credential, { name, width, match, collide
       const condition = match ? { name: 'if-match', value: seeds.get(key) } : { name: 'if-none-match', value: '*' };
       const host = measure ? hosts[0] : hosts[(Math.max(0, index - 1) + writer) % hosts.length];
       try {
-        const put = await s3(host, 'PUT', key, { credential, body, condition, windowStart });
-        const code = put.text.match(/<Code>([A-Za-z0-9]+)<\/Code>/)?.[1];
+        const put = await s3(host, 'PUT', key, { credential, body, condition, timed: measure, windowStart });
+        const code = s3Code(put);
         return { key, body, etag: put.headers.etag, sample: { writer, status: put.status, code, ...put.timing } };
       } catch (error) {
         return { sample: { writer, transportFailure: error.message, ...error.timing } };
@@ -215,7 +222,10 @@ async function conditionalGroup(hosts, credential, { name, width, match, collide
     const samples = outcomes.map(outcome => outcome.sample);
     const winners = outcomes.filter(outcome => outcome.sample.status === 200);
     acknowledged.set(index, winners);
-    const failures = samples.filter(sample => ![200, 409, 412].includes(sample.status)).map(sample =>
+    const allowed = sample => sample.status === 200 ||
+      (sample.status === 409 && ['ConditionalRequestConflict', 'OperationAborted'].includes(sample.code)) ||
+      (sample.status === 412 && sample.code === 'PreconditionFailed');
+    const failures = samples.filter(sample => !allowed(sample)).map(sample =>
       sample.transportFailure ?? `writer ${sample.writer}: HTTP ${sample.status}${sample.code ? ' ' + sample.code : ''}`);
     if (winners.length !== (collide ? 1 : width)) {
       failures.push(`expected ${collide ? 1 : width} winners, got ${winners.length}`);
@@ -273,18 +283,20 @@ try {
   const [backend, mode, ...hosts] = process.argv.slice(2);
   const deploy = await credentials('apiserver/deploy.json');
   let identityChecks = null;
+  const identityDenials = [];
   let identityFailure;
   try {
-    identityChecks = await checkIdentities(hosts, backend, deploy);
+    identityChecks = await checkIdentities(hosts, backend, deploy, identityDenials);
   } catch (error) {
     identityFailure = error.message;
   }
   const groups = await conditionalWrites(hosts, deploy, mode === 'measure');
-  console.log(JSON.stringify({ endpoints: hosts.length, identityChecks, identityFailure, groups }));
+  console.log(JSON.stringify({ endpoints: hosts.length, identityChecks, identityDenials, identityFailure, groups }));
 } catch (error) {
   // Only explicit test labels, HTTP status codes and assertion messages leave the container.
   console.error('S3 acceptance failed:', error.message);
   process.exitCode = 1;
 } finally {
   agent.destroy();
+  timedAgent.destroy();
 }
