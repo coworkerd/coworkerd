@@ -153,17 +153,17 @@ constexpr int SYSCALL_DENIED_SIGNAL = SIGSYS;
 constexpr double SYSCALL_REPORT_INTERVAL_MS = 10000;
 // The distinct call numbers one generation reports; beyond it the counters go on but no new entry is kept.
 constexpr size_t SYSCALL_OBSERVED_CAP = 64;
-// A descriptor above PARENT_FD, close-on-exec: the numbers a child inherits (3-10) never collide
-// with one a spawn action still has to read.
+// Keep spawn sources, including the pinned launcher executable, above every child descriptor target.
+// File actions run before posix_spawn resolves /proc/self/fd/<launcherFd>.
 int raised(int fd) {
-  if (fd < 0 || fd > PARENT_FD) return fd;
-  int moved = fcntl(fd, F_DUPFD_CLOEXEC, PARENT_FD + 1);
+  if (fd < 0 || fd > ORDINARY_RSS_FD) return fd;
+  int moved = fcntl(fd, F_DUPFD_CLOEXEC, ORDINARY_RSS_FD + 1);
   ::close(fd);
   KJ_REQUIRE(moved >= 0, "cannot move a descriptor");
   return moved;
 }
 void inherit(posix_spawn_file_actions_t& actions, int source, int target) {
-  KJ_REQUIRE(source > PARENT_FD, "a spawn source must be above the inherited descriptor numbers", source, target);
+  KJ_REQUIRE(source > ORDINARY_RSS_FD, "a spawn source must be above the inherited descriptor numbers", source, target);
   KJ_REQUIRE(posix_spawn_file_actions_adddup2(&actions, source, target) == 0);
 }
 void closeOnExec(int fd) { fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC); }
@@ -1751,7 +1751,7 @@ public:
   kj::UnixEventPort& eventPort;
   const kj::HttpHeaderTable& headers;
   Suspects& suspects;
-  int bandFd = -1;  // the Server's own copy of the band's shared memory, above PARENT_FD
+  int bandFd = -1;  // the Server's own copy of the band's shared memory, above the child descriptor targets
   uint64_t quarantineDispatches = 0, trialDispatches = 0, durableDispatches = 0;
   // The Durable Object log channel of each durable generation (node/durable-log.h).
   std::function<int(const std::string&, uint64_t)> durableChannelOpen;
@@ -1978,7 +1978,7 @@ public:
       std::filesystem::remove(entry.path());
     }
     if (this->config.memoryBandFd >= 0) {
-      bandFd = fcntl(this->config.memoryBandFd, F_DUPFD_CLOEXEC, PARENT_FD + 1);
+      bandFd = fcntl(this->config.memoryBandFd, F_DUPFD_CLOEXEC, ORDINARY_RSS_FD + 1);
       KJ_REQUIRE(bandFd >= 0, "cannot keep the memory band descriptor");
     }
     setUpSandbox();
@@ -2610,7 +2610,7 @@ public:
     const int parentRead = parent.first;
     p->parentWrite = parent.second;
     auto closeParentRead = kj::defer([parentRead] { ::close(parentRead); });
-    // Sources are above PARENT_FD, checked by inherit, so no earlier action overwrites a later one's source.
+    // No action overwrites a later action's source or the pinned launcher executable.
     inherit(actions, eventWrite, EVENT_FD);
     inherit(actions, listener, LISTEN_FD);
     inherit(actions, lifecycle, LIFECYCLE_FD);
