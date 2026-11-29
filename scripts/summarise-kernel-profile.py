@@ -32,16 +32,25 @@ def summarise(profile_root, kernel, output):
                     match = re.fullmatch(re.escape(program) + r"-([0-9]+)", trace.stem)
                     if match and int(match[1]) in ready:
                         (traces / f"workerd-{match[1]}.trace").symlink_to(trace.resolve())
-                if not any(traces.iterdir()):
-                    continue
+                traced = {int(trace.stem.split("-")[1]) for trace in traces.iterdir()}
+                if traced != ready:
+                    raise ValueError(f"{name} has no trace for ready PIDs {sorted(ready - traced)}")
                 record = directory / "profile.json"
                 record.write_text(json.dumps({"run": name, "windows": windows, "processLines": events,
                                               "binaries": {"workerd": digest},
-                                              "traceProgram": f"/opt/coworkerd/bin/profile-target/{program}"}))
+                                              "traceLauncher": "/opt/coworkerd/bin/coworkerd-launcher",
+                                              "traceProgram": f"/opt/coworkerd/bin/{program}"}))
                 summary = output / f"{name}.json"
                 subprocess.run([sys.executable, str(ROOT / "scripts/syscall-summarise.py"),
                                 str(directory), str(record), str(summary)], check=True)
-            totals = json.loads(summary.read_text())["totals"]
+            data = json.loads(summary.read_text())
+            missing = [entry["pid"] for entry in data["processes"] if not entry["counts"].get("startup")]
+            if missing:
+                raise ValueError(f"{name} has no payload startup evidence for PIDs {missing}")
+            classes = {entry["processClass"] for entry in data["processes"]}
+            if classes != {"ordinary", "quarantine", "durable"}:
+                raise ValueError(f"{name} has startup evidence for {sorted(classes)}")
+            totals = data["totals"]
             if not totals.get("startup") or not any(counts for phase, counts in totals.items() if phase != "startup"):
                 raise ValueError(f"{name} has no startup or steady-state syscall evidence")
             summaries += 1

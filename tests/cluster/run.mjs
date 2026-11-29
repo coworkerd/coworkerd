@@ -12,6 +12,7 @@ import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connec
   silentRequestLease, upgradeRequestLease }
   from './live-request-lease.mjs';
 import { liveRequestCapacity } from './live-request-load.mjs';
+import { syscallRegression } from './syscall-cases.mjs';
 
 const leaseCases = {
   'live-request-lease': connectedRequestLease,
@@ -133,7 +134,7 @@ async function main(args) {
   const help = [
     'Usage: node tests/cluster/run.mjs <kernel-directory> [case-name | --shard INDEX/COUNT]',
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
-    `Cases: ${[...names, 'fatal-attribution', 'live-request-lease-capacity'].join('|')}`,
+    `Cases: ${[...names, 'fatal-attribution', 'live-request-lease-capacity', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
   ].join('\n');
   if (args[0] === '--help' && args.length === 1) return console.log(help);
   const invalid = () => {
@@ -164,6 +165,15 @@ async function main(args) {
           processPool: { count: 1, inFlightLimit: 5400 },
           quarantineProcesses: 0, durableObjects: { processes: 0 },
         }),
+      },
+    }];
+  } else if (args.length === 2 && !list && ['syscalls-observe', 'syscalls-enforce'].includes(selection)) {
+    const enforce = selection === 'syscalls-enforce';
+    suites = [{
+      selected: [[selection, cluster => syscallRegression(cluster, enforce)]],
+      options: {
+        launcherSandbox: true,
+        ...(enforce && { configureNode: () => ({ sandbox: { syscalls: { mode: 'enforce', steady: { mode: 'enforce' } } } }) }),
       },
     }];
   } else if (args.length === 2 && !list && selection === 'fatal-attribution') {
