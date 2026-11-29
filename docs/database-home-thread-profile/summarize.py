@@ -83,8 +83,63 @@ def classify(frames):
 RESIDUAL = {'Other resolved CPU', 'Unresolved sampled instruction', 'Allocation without a named stage'}
 UNWIND = re.compile(r'libunwind::|^_Unwind_')
 
+TRANSPORT_CALLS = {
+    'Socket writes and outgoing framing': (
+        r'AsyncStreamFd::write|capnp::writeMessages|BufferedMessageStream::writeMessages|'
+        r'TwoPartyVatNetwork::OutgoingMessageImpl::send'
+    ),
+    'Socket reads and incoming framing': (
+        r'AsyncStreamFd::tryRead|BufferedMessageStream::tryRead|TwoPartyVatNetwork::receiveIncomingMessage'
+    ),
+    'HTTP adapter, headers and byte streams': r'HttpOverCapnpFactory::|kj::HttpHeaders::|capnp::.*ByteStream',
+    'RPC dispatch and capability lifetime': (
+        r'RpcConnectionState::|RpcSystemBase::Impl::acceptLoop|'
+        r'(?:LocalClient|LocalRequest|QueuedClient|QueuedPipeline|RpcPipeline|Capability::Client|ClientHook)::'
+    ),
+    'Message storage and access': (
+        r'capnp::(?:_::)?(?:PointerReader|PointerBuilder|MessageReader|MessageBuilder|'
+        r'SegmentReader|SegmentBuilder|BuilderArena|ReaderArena|MallocMessageBuilder)::'
+    ),
+}
+OTHER_CALLS = {
+    'FD read continuations': r'AsyncStreamFd::tryReadInternal',
+    'Event-loop polling and wake-up': r'kj::(?:EventLoop::wait|UnixEventPort::(?:wait|poll))',
+}
+SESSION = 'ThreadedServer::startDurableSession'
+SESSION_FD = re.compile(r'wrapSocketFd|AsyncStreamFd::~AsyncStreamFd')
+PROMISE = re.compile(
+    r'kj::_::(?:ChainPromiseNode::fire|TransformPromiseNodeBase::get|Event::arm|'
+    r'ExclusiveJoinPromiseNode::Branch::fire|EagerPromiseNodeBase::fire|PromiseNode::OnReadyEvent::arm)'
+)
+DETAIL_PATTERNS = {
+    'Shared transport': [(key, re.compile(value)) for key, value in TRANSPORT_CALLS.items()],
+    'Other resolved CPU': [(key, re.compile(value)) for key, value in OTHER_CALLS.items()],
+}
 
-def account_sample(frames, samples, assigned, leaves, residual_dso, period):
+
+def detail_site(stage, frames):
+    leaf, dso = frames[0]
+    if stage == 'Other resolved CPU':
+        if UNWIND.search(leaf):
+            return 'Stack unwinding', leaf
+        if any(SESSION in symbol for symbol, _ in frames):
+            fd = next((symbol for symbol, _ in frames if SESSION_FD.search(symbol)), None)
+            if fd:
+                return 'Home-session socket setup and teardown', fd
+    for symbol, _ in frames:
+        for name, pattern in DETAIL_PATTERNS[stage]:
+            if pattern.search(symbol):
+                return name, symbol
+    if stage == 'Shared transport':
+        return 'Remaining shared transport', leaf
+    if PROMISE.search(leaf):
+        return 'KJ promise scheduling', leaf
+    if dso == '[kernel.kallsyms]':
+        return 'Other kernel work', leaf
+    return 'Remaining resolved CPU', leaf
+
+
+def account_sample(frames, samples, assigned, leaves, residual_dso, details, period):
     stage = classify(frames)
     assigned[stage].update(n=1, ns=period)
     leaf = frames[0] if frames else ('[unknown]', '[unknown]')
@@ -100,14 +155,20 @@ def account_sample(frames, samples, assigned, leaves, residual_dso, period):
         if UNWIND.search(symbol):
             dso = 'Stack unwinding (trigger unknown)'
         residual_dso[dso] += period
+    if details is not None and stage in DETAIL_PATTERNS:
+        name, site = detail_site(stage, frames)
+        counts, sites = details[stage][name]
+        counts.update(n=1, ns=period)
+        sites[site] += period
 
 
-def profile(path, interval, host_tid):
+def profile(path, interval, host_tid, *, frame_pointer):
     begin, end = map(int, interval)
     assigned = defaultdict(Counter)
     leaves = defaultdict(Counter)
     totals = Counter()
     residual_dso = Counter()
+    details = defaultdict(lambda: defaultdict(lambda: (Counter(), Counter()))) if frame_pointer else None
     selected = None
     frames = []
     earliest = latest = None
@@ -116,7 +177,7 @@ def profile(path, interval, host_tid):
             header = SAMPLE.search(line)
             if header:
                 if selected is not None:
-                    account_sample(frames, totals, assigned, leaves, residual_dso, selected)
+                    account_sample(frames, totals, assigned, leaves, residual_dso, details, selected)
                 tid, seconds, nanos, period = header.groups()
                 assert int(tid) == host_tid, (path, tid, host_tid)
                 stamp = int(seconds) * 10**9 + int(nanos.ljust(9, '0'))
@@ -130,10 +191,14 @@ def profile(path, interval, host_tid):
                 if frame:
                     frames.append(frame.groups())
         if selected is not None:
-            account_sample(frames, totals, assigned, leaves, residual_dso, selected)
+            account_sample(frames, totals, assigned, leaves, residual_dso, details, selected)
     assert totals['n'] > 0, (path, interval, earliest, latest)
     assert totals['ns'] == sum(count['ns'] for count in assigned.values())
     assert sum(residual_dso.values()) == sum(assigned[key]['ns'] for key in RESIDUAL)
+    if details is not None:
+        for stage, groups in details.items():
+            for unit in ('n', 'ns'):
+                assert sum(counts[unit] for counts, _ in groups.values()) == assigned[stage][unit]
     return {
         'samples': totals['n'],
         'samplesWithFrame': totals['withFrame'],
@@ -143,6 +208,13 @@ def profile(path, interval, host_tid):
         'firstSampleNs': earliest,
         'lastSampleNs': latest,
         'periodByStage': assigned,
+        **({'stageDetails': {
+            stage: {
+                name: {**counts, 'leadingSites': dict(sites.most_common(8))}
+                for name, (counts, sites) in groups.items()
+            }
+            for stage, groups in details.items()
+        }} if details is not None else {}),
         'leadingLeaves': {
             stage: [{'symbol': symbol, 'dso': dso, 'ns': period}
                     for (symbol, dso), period in entries.most_common(15)]
@@ -203,7 +275,8 @@ def window(row, stacks):
         perf_data = row['perfCapture']
         assert perf_data['tid'] == home['hostTid']
         result['callGraph'] = perf_data['callGraph']
-        result.update(profile(stacks / perf_data['stackFile'], row['windowNs'], home['hostTid']))
+        result.update(profile(stacks / perf_data['stackFile'], row['windowNs'], home['hostTid'],
+                              frame_pointer=perf_data['callGraph'] == 'fp'))
         result['periodUsPerReply'] = result['perfNs'] / 1000 / n
     return result
 
@@ -235,6 +308,23 @@ def pooled(rows):
         result['samplesWithFrame'] = sum(row['samplesWithFrame'] for row in rows)
         result['samplesWithNamedRuntimeFrame'] = sum(row['samplesWithNamedRuntimeFrame'] for row in rows)
         result['perfUsPerReply'] = sum(row['perfNs'] for row in rows) / 1000 / replies
+        if all('stageDetails' in row for row in rows):
+            breakdown = {}
+            for stage in DETAIL_PATTERNS:
+                names = sorted({name for row in rows for name in row['stageDetails'].get(stage, {})})
+                if not names:
+                    continue
+                estimates = {}
+                for name in names:
+                    periods = [row['stageDetails'].get(stage, {}).get(name, {}).get('ns', 0) for row in rows]
+                    cpu_ns = [period * row['cpuNs'] / row['perfNs'] for period, row in zip(periods, rows)]
+                    window_us = [ns / 1000 / row['replies'] for ns, row in zip(cpu_ns, rows)]
+                    estimates[name] = {'cpuUsPerReply': sum(cpu_ns) / 1000 / replies,
+                                       'roundUsPerReply': dict(zip((row['round'] for row in rows), window_us))}
+                assert abs(sum(entry['cpuUsPerReply'] for entry in estimates.values())
+                           - result['stagesUsPerReply'][stage]) < 1e-8
+                breakdown[stage] = estimates
+            result['stageDetails'] = breakdown
     return result
 
 
