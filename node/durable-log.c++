@@ -6018,6 +6018,27 @@ kj::Promise<std::shared_ptr<const DurableLog::TailDiscovery>> DurableLog::discov
   co_return state;
 }
 
+// Recoveries can all see the same predecessor become unavailable at once.
+// Give the loop a turn between batches of local peer pages. Keep each page's
+// selection, validation and commit together, with no borrowed bytes across
+// the yield. A recovering local owner's proof keeps its synchronous fast path.
+kj::Promise<void> DurableLog::waitForLocalTailSlice() {
+  constexpr double SLICE_MS = 1;
+  while (monotonicTimeMs() >= localTailSliceEndMs) {
+    const auto ended = localTailSliceEndMs;
+    if (!nextLocalTailSlice)
+      nextLocalTailSlice.emplace(timer.afterDelay(1 * kj::MICROSECONDS).fork());
+    co_await nextLocalTailSlice->addBranch();
+    if (localTailSliceEndMs == ended) {
+      localTailSliceEndMs = monotonicTimeMs() + SLICE_MS;
+      nextLocalTailSlice.reset();
+      co_return;
+    }
+    // Another waiter started the next slice. Check its deadline before
+    // doing work, since earlier waiters on the same timer may have used it up.
+  }
+}
+
 kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
     ObjectIdentity identity, const std::optional<ObjectManifest>& manifest, double startedMs, RebuildRun& run,
     kj::Own<kj::PromiseFulfiller<bool>> localPreparation) {
@@ -6176,6 +6197,10 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
         ask.objectId = identity.objectId;
         DurableTailAnswer answer;
         if (probe.target.nodeId == settings.nodeId) {
+          if (!owner) {
+            co_await waitForLocalTailSlice();
+            checkIdentity();
+          }
           std::string localRefusal;
           if (!membership.heldEpochs.contains(probe.target.destinationEpoch) &&
               probe.target.destinationEpoch != std::to_string(nodeEpoch) &&
