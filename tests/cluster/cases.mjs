@@ -225,10 +225,13 @@ export async function webSocketLocalPlacement(cluster) {
       const second = await env.CHILD.fetch('https://binding.test/');
       socket.send(JSON.stringify([number, await first.text(), (await second.json()).code]));
     });
-    socket.addEventListener('close', event => socket.close(event.code, event.reason));
+    if (!new URL(request.url).pathname.endsWith('/manual-close')) {
+      socket.addEventListener('close', event => socket.close(event.code, event.reason));
+    }
     return new Response(null, { status: 101, webSocket: client,
       headers: { 'sec-websocket-protocol': 'cow-echo' } });
-  } };`, { wrangler: { services: [{ binding: 'CHILD', service: 'child' }], limits: { subrequests: 1 } } });
+  } };`, { wrangler: { services: [{ binding: 'CHILD', service: 'child' }], limits: { subrequests: 1 },
+    compatibility_flags: ['web_socket_manual_reply_to_close'] } });
   const ready = () => workerCall(cluster, node, tenant, 'socket');
   await eventually('local Worker is ready', async () => {
     assert.deepEqual(await ready(), { status: 200, text: 'ready' });
@@ -264,6 +267,26 @@ export async function webSocketLocalPlacement(cluster) {
       const reply = next(socket, 'message');
       socket.send('budget');
       assert.deepEqual(JSON.parse((await reply)[0]), [number, 'child', 'SUBREQUEST_BUDGET_EXHAUSTED']);
+    }
+    const manualUrl = new URL(url);
+    manualUrl.pathname += '/manual-close';
+    const manual = new WebSocket(manualUrl, 'cow-echo');
+    try {
+      await next(manual, 'open');
+      const closed = next(manual, 'close');
+      manual.close(1000, 'manual');
+      const [code, reason] = await closed;
+      assert.equal(code, 1000);
+      assert.equal(reason.toString(), 'manual');
+      await eventually('the close grace returns the place when the Worker does not reply', async () => {
+        const { webSockets } = await cluster.state(node);
+        assert.equal(webSockets.inUse, 1);
+        assert.equal(webSockets.open, 1);
+        assert.equal(webSockets.ingress.closeCodes['1000'], 1);
+        assert.equal(webSockets.execution.closeCodes['1000'], 1);
+      }, { timeout: 6000 });
+    } finally {
+      manual.terminate();
     }
     assert.deepEqual(await ready(), { status: 200, text: 'ready' });
     const closed = next(socket, 'close');

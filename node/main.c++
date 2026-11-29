@@ -4825,7 +4825,9 @@ std::string headerValue(const kj::HttpHeaders& headers, std::string_view name) {
 class ExecutionResponse final: public kj::HttpService::Response {
 public:
   ExecutionResponse(Response& inner, std::shared_ptr<AdmissionSlot> slot, std::optional<double> localIngressAt)
-      : inner(inner), slot(std::move(slot)), localIngressAt(localIngressAt), startedAt(monotonicTimeMs()) {}
+      : inner(inner), slot(std::move(slot)), localIngressAt(localIngressAt), startedAt(monotonicTimeMs()) {
+    if (localIngressAt) localRelayClosed = kj::newPromiseAndFulfiller<void>();
+  }
   ~ExecutionResponse() noexcept(false) {
     if (managedInput) managedInput->abort();
   }
@@ -4907,13 +4909,28 @@ public:
       server.webSockets().keepManagedTransport(runningTransport.addBranch());
       running = kj::mv(runningTransport);
     } else {
-      running = relay->run().fork();
+      auto transport = relay->run();
+      KJ_IF_SOME(closed, localRelayClosed) {
+        transport = kj::mv(transport).attach(kj::defer([fulfiller = closed.fulfiller.get()] {
+          if (fulfiller->isWaiting()) fulfiller->fulfill();
+        }));
+      }
+      running = kj::mv(transport).fork();
     }
     return kj::mv(pipe.ends[0]);
   }
   bool hasStarted() const { return started; }
   bool upgraded() const { return running != kj::none; }
   bool nodeOwned() const { return managedInput != nullptr; }
+  kj::Promise<void> stopOnLocalClose(kj::Promise<void> request) {
+    KJ_IF_SOME(closed, localRelayClosed) {
+      // The old ingress relay returned its place when the close grace expired,
+      // even if the Worker left its end open. The combined relay now owns that
+      // boundary and releases the borrowed client socket before returning.
+      return kj::mv(request).exclusiveJoin(kj::mv(closed.promise));
+    }
+    return request;
+  }
   // The request toward workerd ended (its failure, if it failed): the relay may still be closing the connection.
   kj::Promise<void> settled(kj::Maybe<kj::Exception> failure) {
     if (!nodeOwned()) relay->innerSettled(kj::mv(failure));
@@ -4926,6 +4943,7 @@ private:
   std::optional<double> localIngressAt;
   double startedAt;
   bool started = false;
+  kj::Maybe<kj::PromiseFulfillerPair<void>> localRelayClosed;
   std::shared_ptr<WebSocketRelay::ManagedInput> managedInput;
   kj::Own<WebSocketRelay> relay;
   kj::Maybe<kj::ForkedPromise<void>> running;  // destroyed before the relayed response
@@ -5034,7 +5052,7 @@ private:
           .catch_([process = slot->process](kj::Exception&& error) -> kj::Promise<void> {
         return process->rejectAfterCrash(kj::mv(error));
       });
-      co_await request;
+      co_await tracked->stopOnLocalClose(kj::mv(request));
     } catch (const kj::Exception& error) {
       if (slot->process) slot->process->snapshotAfterFailure();
       failed = error.clone();
