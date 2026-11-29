@@ -1,0 +1,309 @@
+#include "forwarding-loop.h"
+#include "event-loop.h"
+
+#include <capnp/compat/http-over-capnp.h>
+#include <kj/compat/http.h>
+
+#include <array>
+#include <cstring>
+#include <fcntl.h>
+#include <future>
+#include <netdb.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <thread>
+
+namespace coworkerd {
+namespace {
+
+std::vector<kj::OwnFd> listenSockets(const std::string& address, unsigned count) {
+  const auto separator = address.rfind(':');
+  KJ_REQUIRE(separator != std::string::npos, "forwarding loops require a numeric TCP host and port", address.c_str());
+  auto host = address.substr(0, separator);
+  if (host.starts_with('[') && host.ends_with(']')) host = host.substr(1, host.size() - 2);
+  if (host == "*") host = "::";
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+  addrinfo* resolved = nullptr;
+  const int error = getaddrinfo(host.c_str(), address.c_str() + separator + 1, &hints, &resolved);
+  KJ_REQUIRE(error == 0, "forwarding loops require a numeric TCP host and port", address.c_str(), gai_strerror(error));
+  KJ_DEFER(freeaddrinfo(resolved));
+  sockaddr_storage bound{};
+  socklen_t length = resolved->ai_addrlen;
+  KJ_REQUIRE(length <= sizeof(bound));
+  std::memcpy(&bound, resolved->ai_addr, length);
+  auto* socketAddress = reinterpret_cast<sockaddr*>(&bound);
+  std::vector<kj::OwnFd> listeners;
+  for (unsigned i = 0; i < count; ++i) {
+    int fd;
+#ifdef __APPLE__
+    if (!listeners.empty()) {
+      KJ_SYSCALL(fd = fcntl(listeners.front().get(), F_DUPFD_CLOEXEC, 0));
+      listeners.emplace_back(fd);
+      continue;
+    }
+#endif
+#ifdef __linux__
+    KJ_SYSCALL(fd = socket(resolved->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0));
+#else
+    KJ_SYSCALL(fd = socket(resolved->ai_family, SOCK_STREAM, 0));
+#endif
+    kj::OwnFd listener(fd);
+#ifdef __APPLE__
+    KJ_SYSCALL(fcntl(fd, F_SETFD, FD_CLOEXEC));
+#endif
+    const int enabled = 1;
+    KJ_SYSCALL(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)));
+#ifdef __linux__
+    KJ_SYSCALL(setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)));
+#endif
+    KJ_SYSCALL(bind(fd, socketAddress, length), address.c_str());
+    KJ_SYSCALL(listen(fd, SOMAXCONN));
+    KJ_SYSCALL(getsockname(fd, socketAddress, &length));
+    listeners.push_back(kj::mv(listener));
+  }
+  return listeners;
+}
+
+class FairConnectionReceiver final: public kj::ConnectionReceiver {
+public:
+  FairConnectionReceiver(kj::Own<kj::ConnectionReceiver> inner, ServerConfig::TcpKeepalive keepalive, kj::Timer& timer)
+      : inner(kj::mv(inner)), keepalive(keepalive), timer(timer) {}
+  kj::Promise<kj::Own<kj::AsyncIoStream>> accept() override {
+    auto connection = co_await inner->accept();
+    applyKeepalive(*connection);
+    co_await yieldForIngress(timer);
+    co_return kj::mv(connection);
+  }
+  kj::Promise<kj::AuthenticatedStream> acceptAuthenticated() override {
+    auto connection = co_await inner->acceptAuthenticated();
+    applyKeepalive(*connection.stream);
+    co_await yieldForIngress(timer);
+    co_return kj::mv(connection);
+  }
+  uint getPort() override { return inner->getPort(); }
+  void getsockopt(int level, int option, void* value, uint* length) override { inner->getsockopt(level, option, value, length); }
+  void setsockopt(int level, int option, const void* value, uint length) override { inner->setsockopt(level, option, value, length); }
+  void getsockname(struct sockaddr* address, uint* length) override { inner->getsockname(address, length); }
+private:
+  void applyKeepalive(kj::AsyncIoStream& connection) const {
+    sockaddr_storage address;
+    uint size = sizeof(address);
+    connection.getsockname(reinterpret_cast<sockaddr*>(&address), &size);
+    if (address.ss_family != AF_INET && address.ss_family != AF_INET6) return;
+    const int enabled = 1;
+    connection.setsockopt(SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled));
+#if defined(__APPLE__)
+    constexpr int idleOption = TCP_KEEPALIVE;
+#else
+    constexpr int idleOption = TCP_KEEPIDLE;
+#endif
+    connection.setsockopt(IPPROTO_TCP, idleOption, &keepalive.idleSeconds, sizeof(keepalive.idleSeconds));
+    connection.setsockopt(IPPROTO_TCP, TCP_KEEPINTVL, &keepalive.intervalSeconds, sizeof(keepalive.intervalSeconds));
+    connection.setsockopt(IPPROTO_TCP, TCP_KEEPCNT, &keepalive.probes, sizeof(keepalive.probes));
+  }
+  kj::Own<kj::ConnectionReceiver> inner;
+  ServerConfig::TcpKeepalive keepalive;
+  kj::Timer& timer;
+};
+
+class ForwardingService final: public kj::HttpService, public kj::HttpServerCallbacks {
+public:
+  ForwardingService(kj::Own<kj::HttpService> owner, const std::atomic<bool>& draining,
+      kj::HttpHeaderId loopHeader, unsigned loop)
+      : owner(kj::mv(owner)), draining(draining), loopHeader(loopHeader), loopId(kj::str(loop)) {}
+
+  bool shouldClose() override { return draining.load(std::memory_order_acquire); }
+
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& body, Response& response) override {
+    // This endpoint is enabled only by the forwarding-loop test setting.
+    LoopResponse traced(response, loopHeader, loopId);
+    co_await owner->request(method, url, headers, body, traced);
+  }
+
+  kj::Promise<void> connect(kj::StringPtr host, const kj::HttpHeaders& headers, kj::AsyncIoStream& connection,
+      ConnectResponse& response, kj::HttpConnectSettings settings) override {
+    return owner->connect(host, headers, connection, response, settings);
+  }
+
+private:
+  class LoopResponse final: public Response {
+  public:
+    LoopResponse(Response& downstream, kj::HttpHeaderId header, kj::StringPtr loop)
+        : downstream(downstream), header(header), loop(loop) {}
+
+    kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
+        kj::Maybe<uint64_t> size) override {
+      auto tagged = headers.cloneShallow();
+      tagged.setPtr(header, loop);
+      return downstream.send(status, text, tagged, size);
+    }
+
+    kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+      auto tagged = headers.cloneShallow();
+      tagged.setPtr(header, loop);
+      return downstream.acceptWebSocket(tagged);
+    }
+
+  private:
+    Response& downstream;
+    kj::HttpHeaderId header;
+    kj::StringPtr loop;
+  };
+
+  kj::Own<kj::HttpService> owner;
+  const std::atomic<bool>& draining;
+  kj::HttpHeaderId loopHeader;
+  kj::String loopId;
+};
+
+std::array<kj::OwnFd, 2> ownerChannel() {
+  int descriptors[2];
+#ifdef __linux__
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors));
+#else
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, descriptors));
+#endif
+  std::array<kj::OwnFd, 2> channel{kj::OwnFd(descriptors[0]), kj::OwnFd(descriptors[1])};
+#ifdef __APPLE__
+  for (auto& end : channel) KJ_SYSCALL(fcntl(end.get(), F_SETFD, FD_CLOEXEC));
+#endif
+  return channel;
+}
+
+}  // namespace
+
+kj::Own<kj::ConnectionReceiver> newFairIngressListener(
+    kj::Own<kj::ConnectionReceiver> listener, ServerConfig::TcpKeepalive keepalive, kj::Timer& timer) {
+  return kj::heap<FairConnectionReceiver>(kj::mv(listener), keepalive, timer);
+}
+
+class ForwardingLoops::Loop {
+public:
+  Loop(kj::OwnFd socket, kj::OwnFd channel, unsigned id, ServerConfig::TcpKeepalive keepalive,
+      const std::atomic<bool>& draining) {
+    auto exit = kj::newPromiseAndCrossThreadFulfiller<void>();
+    auto drained = kj::newPromiseAndCrossThreadFulfiller<void>();
+    exited = kj::mv(exit.promise);
+    drainedConnection = kj::mv(drained.promise);
+    auto handoff = std::make_unique<Handoff>(Handoff{
+        kj::mv(socket), kj::mv(channel), {}, kj::mv(exit.fulfiller), kj::mv(drained.fulfiller)});
+    auto ready = handoff->started.get_future();
+    thread = std::thread([handoff = std::move(handoff), id, keepalive, &draining]() {
+      bool startedServing = false;
+      try {
+        const auto name = kj::str("cow-ingress-", id);
+#ifdef __APPLE__
+        pthread_setname_np(name.cStr());
+#else
+        pthread_setname_np(pthread_self(), name.cStr());
+#endif
+        auto io = kj::setupAsyncIo();
+        configureNodeEventLoop(io.waitScope);
+        auto& timer = io.provider->getTimer();
+        auto listener = newFairIngressListener(
+            io.lowLevelProvider->wrapListenSocketFd(kj::mv(handoff->socket)), keepalive, timer);
+        auto control = io.lowLevelProvider->wrapSocketFd(kj::mv(handoff->channel));
+        capnp::TwoPartyClient client(*control);
+        capnp::ByteStreamFactory bytes;
+        kj::HttpHeaderTable::Builder builder;
+        auto loopHeader = builder.add("X-Coworkerd-Forwarding-Loop");
+        capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+        auto headers = builder.build();
+        ForwardingService service(factory.capnpToKj(client.bootstrap().castAs<capnp::HttpService>()),
+            draining, loopHeader, id);
+        kj::HttpServer server(timer, *headers, service,
+            {.callbacks = service, .cancelHttpOnClientDisconnect = true});
+
+        auto close = kj::newPromiseAndCrossThreadFulfiller<void>();
+        auto drain = kj::newPromiseAndCrossThreadFulfiller<void>();
+        auto stop = kj::newPromiseAndCrossThreadFulfiller<void>();
+        auto accepting = server.listenHttp(*listener).exclusiveJoin(kj::mv(close.promise))
+            .then([&listener] { listener = nullptr; }).fork();
+        auto disconnect = client.onDisconnect().then([] {
+          KJ_FAIL_REQUIRE("the ingress loop lost its control channel");
+        });
+        auto drainingConnections = drain.promise.then([&accepting] { return accepting.addBranch(); })
+            .then([&server] { return server.drain(); })
+            .then([&]() -> kj::Promise<void> { handoff->drained->fulfill(); return kj::NEVER_DONE; });
+        handoff->started.set_value({kj::mv(close.fulfiller), kj::mv(drain.fulfiller), kj::mv(stop.fulfiller)});
+        startedServing = true;
+        accepting.addBranch().then([]() -> kj::Promise<void> { return kj::NEVER_DONE; })
+            .exclusiveJoin(kj::mv(disconnect)).exclusiveJoin(kj::mv(drainingConnections))
+            .exclusiveJoin(kj::mv(stop.promise)).wait(io.waitScope);
+        handoff->exit->fulfill();
+      } catch (...) {
+        if (startedServing) handoff->exit->reject(kj::getCaughtExceptionAsKj());
+        else handoff->started.set_exception(std::current_exception());
+      }
+    });
+    try {
+      commands = ready.get();
+    } catch (...) {
+      thread.join();
+      throw;
+    }
+  }
+
+  ~Loop() {
+    commands.stop->fulfill();
+    thread.join();
+  }
+
+  kj::Promise<void> exited = kj::NEVER_DONE;
+  kj::Promise<void> drainedConnection = kj::NEVER_DONE;
+  void stopAccepting() { commands.close->fulfill(); }
+  void drain() { commands.drain->fulfill(); }
+
+private:
+  struct Commands {
+    kj::Own<kj::CrossThreadPromiseFulfiller<void>> close, drain, stop;
+  };
+  struct Handoff {
+    kj::OwnFd socket, channel;
+    std::promise<Commands> started;
+    kj::Own<kj::CrossThreadPromiseFulfiller<void>> exit, drained;
+  };
+  Commands commands;
+  std::thread thread;
+};
+
+ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, capnp::Capability::Client gateway,
+    const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive)
+    : owner(kj::mv(gateway)) {
+  auto listeners = listenSockets(address, count);
+  for (unsigned i = 0; i < count; ++i) {
+    auto channel = ownerChannel();
+    owner.accept(provider.wrapSocketFd(kj::mv(channel[0])));
+    loops.push_back(std::make_unique<Loop>(kj::mv(listeners[i]), kj::mv(channel[1]), i, keepalive, draining));
+  }
+}
+
+ForwardingLoops::~ForwardingLoops() noexcept(false) = default;
+
+kj::Promise<void> ForwardingLoops::run() {
+  auto exits = kj::heapArrayBuilder<kj::Promise<void>>(loops.size());
+  for (auto& loop : loops) exits.add(kj::mv(loop->exited));
+  return kj::joinPromisesFailFast(exits.finish());
+}
+
+void ForwardingLoops::beginDrain() { draining.store(true, std::memory_order_release); }
+
+void ForwardingLoops::stopAccepting() {
+  for (auto& loop : loops) loop->stopAccepting();
+}
+
+kj::Promise<void> ForwardingLoops::drain() {
+  auto done = kj::heapArrayBuilder<kj::Promise<void>>(loops.size());
+  for (auto& loop : loops) {
+    loop->drain();
+    done.add(kj::mv(loop->drainedConnection));
+  }
+  return kj::joinPromisesFailFast(done.finish());
+}
+
+}  // namespace coworkerd

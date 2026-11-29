@@ -123,6 +123,7 @@ configure_file(node/platform-source.h.in "${GENERATED_DIR}/platform-source.h" @O
 
 add_library(coworkerd-node OBJECT
   node/main.c++
+  node/forwarding-loop.c++
   node/process-pool.c++
   node/isolate-saturation.c++
   node/secret-dictionary.c++
@@ -324,6 +325,11 @@ add_test(NAME node-ingress-routing-store-publication COMMAND coworkerd-node-cont
 add_test(NAME node-ingress-routing-incremental-reader COMMAND coworkerd-node-contract-test ingress-routing-incremental-reader)
 set_tests_properties(node-ingress-routing-incremental-reader PROPERTIES TIMEOUT 60)
 add_test(NAME node-ingress-routing-differential COMMAND coworkerd-node-contract-test ingress-routing-differential)
+add_executable(coworkerd-forwarding-loop-test EXCLUDE_FROM_ALL node/forwarding-loop-test.c++ node/forwarding-loop.c++)
+target_link_libraries(coworkerd-forwarding-loop-test PRIVATE common)
+add_test(NAME node-forwarding-loop-one COMMAND coworkerd-forwarding-loop-test 1)
+add_test(NAME node-forwarding-loop-two COMMAND coworkerd-forwarding-loop-test 2)
+set_tests_properties(node-forwarding-loop-one node-forwarding-loop-two PROPERTIES TIMEOUT 20)
 add_test(NAME node-admission-credit-lifetime COMMAND coworkerd-node-contract-test admission-credit-lifetime)
 add_test(NAME node-peer-half-close COMMAND coworkerd-node-contract-test peer-half-close)
 add_test(NAME node-peer-session-liveness COMMAND coworkerd-node-contract-test peer-session-liveness)
@@ -365,7 +371,7 @@ endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
-    coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd
+    coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd coworkerd-forwarding-loop-test
   USES_TERMINAL)
 
 # The CLI tests use the Wrangler and Miniflare versions pinned in cli/package-lock.json.

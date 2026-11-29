@@ -15,6 +15,7 @@ import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connec
 import { liveRequestCapacity } from './live-request-load.mjs';
 import { localWebSocketClose } from './local-websocket-close.mjs';
 import { configureLocalHttpRelay, localHttpRelay } from './local-http-relay.mjs';
+import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
 
 const leaseCases = {
@@ -99,6 +100,11 @@ function defaultSuites() {
     { selected: [['local-http-relay', localHttpRelay]], options: {
       singleNode: true, configureNode: configureLocalHttpRelay,
     } },
+    { selected: [['forwarding-loop-http', localHttpRelay], ['forwarding-loop-websocket', forwardingLoopWebSocket]],
+      options: {
+        singleNode: true, configureNode: configureLocalHttpRelay,
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+      } },
     ...Object.entries(durableGatedCases).map(([name, { test, nodes, membership, confirmTimeoutMs, versionDrainTimeoutMs,
       controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture, databaseAlarmFixture,
       publishPeerPorts, configureNode, nodeEnvironment, singleNode, holdPeerAcks = true }]) => {
