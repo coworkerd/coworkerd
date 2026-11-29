@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/storage-acceptance.yml'
+      - 'tests/cluster/cases.mjs'
+      - 'tests/cluster/cluster.mjs'
       - 'tests/cluster/storage-acceptance.mjs'
       - 'tests/cluster/storage/**'
   workflow_dispatch:
@@ -43,6 +45,8 @@ jobs:
         with:
           node-version: '22'
           package-manager-cache: false
+      - name: Check window handling
+        run: node --test tests/cluster/storage/windows.test.mjs
       - name: Load and verify the official release
         env:
           GH_TOKEN: ${{ github.token }}

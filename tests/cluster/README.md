@@ -80,9 +80,13 @@ Run **Object storage acceptance** in GitHub Actions for the paired latency basel
 on the same dedicated Linux job, with the same image, data, request schedule, client and product limits. The
 aggregate store limit is 2 CPUs and 3 GiB for either backend. RustFS divides it among four gateways. For each
 conditional request pattern, the client warms up once, then starts eight rounds six seconds apart through a
-single endpoint. It records HTTP outcome, socket assignment, new TCP connection, headers and completion for
-each PUT. The independent-key rounds use the same concurrency as the shared-key rounds. Start times for
-deployment and graceful takeover are the CLI invocation and Compose stop request, respectively. Output retains
+single endpoint. Each round has an independent timer anchored to the group start. Evidence includes the planned
+window, timer wake-up, each PUT's dispatch, HTTP outcome, socket assignment, new TCP connection, headers and
+completion. It also records the end of the immediate primary LIST/GET checks and rechecks acknowledged results
+at all gateways after the timed schedule. Missed windows and late phases fail the schedule check and stay in the
+artifact along with every attempted write. An expired timer leaves a window row with zero dispatches. HTTP timings
+describe what the client observed. The independent-key rounds use the same concurrency as the shared-key rounds.
+Start times for deployment and graceful takeover are the CLI invocation and Compose stop request, respectively. Output retains
 the CLI, trial-load and convergence times and the first recovered read and successor epoch. Use the workflow's
 `first_backend` input to reverse the order for a repeat.
 

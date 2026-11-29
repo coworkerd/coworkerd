@@ -283,6 +283,15 @@ async function s3(cluster) {
     'direct storage checks failed');
 }
 
+function s3Schedule() {
+  const failures = evidence.s3.groups.flatMap(group => group.windows?.flatMap(window =>
+    window.scheduleFailures.map(failure => `${group.name} round ${window.round}: ${failure}`)) ?? []);
+  for (const group of evidence.s3.groups) {
+    if (group.windows?.length !== group.rounds) failures.push(`${group.name}: no complete schedule record`);
+  }
+  assert.deepEqual(failures, [], 'the paired sampling schedule was missed');
+}
+
 try {
   process.env.COWORKERD_CLUSTER_RELEASE_IMAGE = process.env.COWORKERD_CLUSTER_RELEASE_IMAGE || 'coworkerd:0.6.0';
   process.env.COWORKERD_CLUSTER_COWCTL = join(productRoot, 'bin', 'cowctl');
@@ -294,6 +303,7 @@ try {
     await check('packaged-storage-contract', () => probes(cluster));
     await check('packaged-quickstart-and-graceful-takeover', () => quickstart(cluster));
     await check('s3-consistency-and-identities', () => s3(cluster));
+    if (measure && evidence.s3) await check('s3-request-window-schedule', s3Schedule);
     // The official 0.6.0 create response predates the revision fields tested on main.
     await check('sql-atomicity', () => cases['sql-atomicity'](cluster, { checkCreateRevision: false }));
     if (!measure) await check('durable-takeover', () => cases['durable-takeover'](cluster));

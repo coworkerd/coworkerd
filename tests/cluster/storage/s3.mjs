@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { Agent, request } from 'node:http';
-import { setTimeout as delay } from 'node:timers/promises';
+import { scheduleWindows } from './windows.mjs';
 
 const bucket = 'coworkerd';
 const agent = new Agent({ keepAlive: true, maxSockets: 16 });
@@ -26,7 +26,7 @@ function signature({ method, path, query, headers, date, payloadHash, secretKey 
 }
 
 async function s3(host, method, key = '', { credential, query = {}, body = '', condition, presign = false,
-  container = bucket } = {}) {
+  container = bucket, windowStart } = {}) {
   const path = '/' + container + (key ? '/' + key.split('/').map(encode).join('/') : '');
   const address = host + ':8333';
   const headers = { host: address };
@@ -49,15 +49,19 @@ async function s3(host, method, key = '', { credential, query = {}, body = '', c
   if (method === 'PUT') headers['content-length'] = Buffer.byteLength(body);
   const search = queryString(query);
   const start = performance.now();
-  const timing = {};
+  const timing = windowStart === undefined ? {} : { dispatchMs: start - windowStart };
   return new Promise((resolve, reject) => {
+    const fail = description => {
+      timing.totalMs = performance.now() - start;
+      reject(Object.assign(new Error(`${host} ${method}: ${description}`), { timing }));
+    };
     const req = request({ host, port: 8333, method, path: path + (search && '?' + search), headers, agent,
       signal: AbortSignal.timeout(15000) }, response => {
       timing.headersMs = performance.now() - start;
       response.setEncoding('utf8');
       let text = '';
       response.on('data', chunk => { text += chunk; });
-      response.on('error', () => reject(new Error(`${host} ${method}: response interrupted`)));
+      response.on('error', () => fail('response interrupted'));
       response.on('end', () => {
         timing.totalMs = performance.now() - start;
         resolve({ status: response.statusCode, headers: response.headers, text, timing });
@@ -68,7 +72,7 @@ async function s3(host, method, key = '', { credential, query = {}, body = '', c
       timing.reusedSocket = req.reusedSocket;
       if (socket.connecting) socket.once('connect', () => { timing.connectMs = performance.now() - start; });
     });
-    req.on('error', () => reject(new Error(`${host} ${method}: request failed`)));
+    req.on('error', error => fail(error.name === 'AbortError' ? 'request timed out' : 'request failed'));
     req.end(body);
   });
 }
@@ -162,17 +166,20 @@ async function conditionalWrites(hosts, credential, measure) {
   const intervalMs = measure ? 6000 : 0;
   const results = [];
   for (const group of groups) {
+    const result = { name: group.name, width: group.width, rounds, intervalMs };
     try {
-      results.push(await conditionalGroup(hosts, credential, { ...group, rounds, intervalMs, measure }));
+      await conditionalGroup(hosts, credential, group, result, measure);
     } catch (error) {
-      results.push({ name: group.name, width: group.width, rounds, intervalMs, failure: error.message });
+      result.failure = [result.failure, error.message].filter(Boolean).join(' | ');
     }
+    results.push(result);
   }
   return results;
 }
 
-async function conditionalGroup(hosts, credential, { name, width, match, collide, rounds, intervalMs, measure }) {
-  // Preparation is outside the write window, including the seed ETag for If-Match.
+async function conditionalGroup(hosts, credential, { name, width, match, collide }, result, measure) {
+  const { rounds, intervalMs } = result;
+  // Prepare the same keys and If-Match seed ETags before starting either write schedule.
   const work = [];
   for (let round = 0; round <= rounds; round++) {
     const prefix = `check/storage-acceptance/${name}/${round}/`;
@@ -187,48 +194,79 @@ async function conditionalGroup(hosts, credential, { name, width, match, collide
     }
     work.push({ prefix, keys, seeds });
   }
-  async function runRound({ prefix, keys, seeds }, index, start, verifyHosts) {
-    if (start !== undefined) {
-      await delay(Math.max(0, start + index * intervalMs - performance.now()));
-      assert.ok(performance.now() < start + (index + 1) * intervalMs, name + ' write missed its request window');
-    }
+
+  const acknowledged = new Map();
+  async function runRound(index, verifyHosts, windowStart) {
+    const { prefix, keys, seeds } = work[index];
+    const elapsed = () => windowStart === undefined ? undefined : performance.now() - windowStart;
     const outcomes = await Promise.all(keys.map(async (key, writer) => {
       const body = 'coworkerd acceptance writer ' + writer;
       const condition = match ? { name: 'if-match', value: seeds.get(key) } : { name: 'if-none-match', value: '*' };
-      const host = measure ? hosts[0] : hosts[(index + writer) % hosts.length];
-      const put = expect(await s3(host, 'PUT', key, { credential, body, condition }), [200, 409, 412], name);
-      return { key, body, etag: put.headers.etag, status: put.status, ...put.timing };
+      const host = measure ? hosts[0] : hosts[(Math.max(0, index - 1) + writer) % hosts.length];
+      try {
+        const put = await s3(host, 'PUT', key, { credential, body, condition, windowStart });
+        const code = put.text.match(/<Code>([A-Za-z0-9]+)<\/Code>/)?.[1];
+        return { key, body, etag: put.headers.etag, sample: { writer, status: put.status, code, ...put.timing } };
+      } catch (error) {
+        return { sample: { writer, transportFailure: error.message, ...error.timing } };
+      }
     }));
-    const winners = outcomes.filter(outcome => outcome.status === 200);
-    assert.equal(winners.length, collide ? 1 : width,
-      `${name} winner count (HTTP ${outcomes.map(outcome => outcome.status).join(', ')})`);
-    assert.ok(winners.every(winner => winner.etag), name + ' winner ETag');
-    await Promise.all(verifyHosts.map(host => verify(host, prefix, winners, credential)));
-    const samples = outcomes.map(({ status, socketMs, reusedSocket, connectMs, headersMs, totalMs }) =>
-      ({ status, socketMs, reusedSocket, connectMs, headersMs, totalMs }));
-    return { samples, winners };
+    const putsSettledMs = elapsed();
+    const samples = outcomes.map(outcome => outcome.sample);
+    const winners = outcomes.filter(outcome => outcome.sample.status === 200);
+    acknowledged.set(index, winners);
+    const failures = samples.filter(sample => ![200, 409, 412].includes(sample.status)).map(sample =>
+      sample.transportFailure ?? `writer ${sample.writer}: HTTP ${sample.status}${sample.code ? ' ' + sample.code : ''}`);
+    if (winners.length !== (collide ? 1 : width)) {
+      failures.push(`expected ${collide ? 1 : width} winners, got ${winners.length}`);
+    }
+    if (winners.some(winner => !winner.etag)) failures.push('acknowledged PUT lacked an ETag');
+
+    const primaryCheckStartedMs = elapsed();
+    const immediateFailures = await verificationFailures(verifyHosts, prefix, winners, credential);
+    const primaryCheckFinishedMs = elapsed();
+    failures.push(...immediateFailures);
+    return { samples, failures, putsSettledMs, primaryCheckStartedMs, primaryCheckFinishedMs };
   }
-  // Discard one warm-up round. The formal schedule admits the same writes at the same offsets on both backends.
-  await runRound(work[0], 0, undefined, hosts);
-  const started = measure ? performance.now() : undefined;
-  const completed = [];
-  for (let round = 0; round < rounds; round++) {
-    completed.push(await runRound(work[round + 1], round, started, measure ? [hosts[0]] : hosts));
-  }
+
+  // The warm-up checks the same contract, outside the measurement window.
+  const warmup = await runRound(0, hosts);
+  const failures = warmup.failures.map(failure => `warm-up: ${failure}`);
+  let windows;
   if (measure) {
-    // Complete the window first, then verify the other RustFS gateways away from timed writes.
-    await delay(Math.max(0, started + intervalMs * rounds - performance.now()));
-    for (const [round, { winners }] of completed.entries()) {
-      await Promise.all(hosts.map(host => verify(host, work[round + 1].prefix, winners, credential)));
+    const scheduled = await scheduleWindows(rounds, intervalMs, (index, start) => runRound(index + 1, [hosts[0]], start));
+    ({ windows } = scheduled);
+    Object.assign(result, scheduled, { warmup });
+  } else {
+    windows = [];
+    for (let index = 1; index <= rounds; index++) windows.push({ round: index, ...await runRound(index, hosts) });
+  }
+  for (const window of windows) {
+    failures.push(...(window.failures ?? []).map(failure => `round ${window.round}: ${failure}`));
+  }
+
+  const samples = windows.flatMap(window => window.samples);
+  result.statuses = Object.fromEntries([200, 409, 412].map(status =>
+    [status, samples.filter(sample => sample.status === status).length]));
+  if (measure) {
+    // Check every admitted round again at all gateways after the fixed request schedule.
+    for (const window of windows) {
+      if (!acknowledged.has(window.round)) continue;
+      window.postWindowFailures = await verificationFailures(hosts, work[window.round].prefix,
+        acknowledged.get(window.round), credential);
+      failures.push(...window.postWindowFailures.map(failure => `round ${window.round} after window: ${failure}`));
     }
   }
+
+  if (failures.length) result.failure = failures.join(' | ');
   for (const { keys } of work) {
     for (const key of new Set(keys)) expect(await s3(hosts[0], 'DELETE', key, { credential }), [204], name + ' cleanup');
   }
-  // Local runs retain only correctness counts. The dedicated runner retains per-request timings.
-  const samples = completed.map(round => round.samples);
-  return { name, width, rounds, intervalMs, statuses: Object.fromEntries([200, 409, 412].map(status =>
-    [status, samples.flat().filter(sample => sample.status === status).length])), ...(measure && { samples }) };
+}
+
+async function verificationFailures(hosts, prefix, winners, credential) {
+  const checks = await Promise.allSettled(hosts.map(host => verify(host, prefix, winners, credential)));
+  return checks.flatMap((check, index) => check.status === 'rejected' ? [`${hosts[index]}: ${check.reason.message}`] : []);
 }
 
 try {
