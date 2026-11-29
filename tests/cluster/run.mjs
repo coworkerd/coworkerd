@@ -7,6 +7,7 @@ import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementSaturation, ingressPlacementAllBusy,
   ingressPlacementUnrelatedStreams, ingressPlacementLiveSaturation, placementStreamWorker } from './ingress-placement.mjs';
 import { isolateBusy } from './isolate-busy.mjs';
+import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
 import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connectedRequestLease,
   disconnectedRequestLease, gracefulCloseRequestLease, peerPartitionRequestLease, responseDrainRequestLease,
   silentRequestLease, upgradeRequestLease }
@@ -126,6 +127,10 @@ function defaultSuites() {
       },
     })),
     { selected: [['egress-limits', egressLimits]], options: { configureNode: configureEgressLimits } },
+    { selected: [['dispatch-generation', dispatchGeneration]], options: {
+      singleNode: true, platformFixture: () => [],
+      nodeEnvironment: () => ({ COWORKERD_TEST_DISPATCH_GENERATION: dispatchGenerationWorker }),
+    } },
     ...Object.entries(leaseCases).map(([name, test]) => ({
       selected: [[name, test]], options: {
         configureNode: requestLeaseNode,

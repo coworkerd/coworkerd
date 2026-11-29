@@ -9,7 +9,10 @@ int main() {
   using namespace coworkerd;
   setenv("COWORKERD_PLATFORM_FIXTURE", "/unused-platform-fixture", 1);
   setenv("COWORKERD_TEST_DATABASE_ALARM_FIXTURE", "/unused-database-alarm-fixture", 1);
+  setenv("COWORKERD_TEST_DISPATCH_GENERATION", "alpha/test", 1);
   const auto installed = loadPlatformDefinitions();
+  KJ_REQUIRE(installed.dispatchGenerationWorkerForTest.empty(),
+      "the release executable ignores the dispatch-generation fixture");
   KJ_REQUIRE(!installed.fixture && installed.fixtureClasses.empty(),
       "the release executable ignores platform fixture settings");
 

@@ -2459,6 +2459,17 @@ public:
     expireLeases(nowMonotonicMs);
     auto sequence = check.sequence ? check.sequence : nextSequence++;
     auto id = invocationId(sequence);
+    if (slot && kind == "ingress" && version->workerId == platformDefinitions.dispatchGenerationWorkerForTest) {
+      if (dispatchGenerationFixture.oldSlot) {
+        id = dispatchGenerationFixture.id;
+        const auto* previous = leases.find(id);
+        KJ_REQUIRE(previous && !dispatchGenerationFixture.oldSlot->decided, "fixture needs the first dispatch pending");
+        leases.discard(id, previous->generation);
+      } else if (!dispatchGenerationFixture.id.empty()) {
+        KJ_REQUIRE(!pendingDispatchDecisions.contains(dispatchGenerationFixture.id),
+            "the replacement's normal decision must clear its pending dispatch");
+      }
+    }
     auto expires = deadline > 0 ? deadline : nowMonotonicMs + static_cast<double>(leaseConfig.ttlMs);
     KJ_REQUIRE(std::isfinite(expires), "lease deadline overflow");
     const auto budget = invocationBudget(*version);
@@ -3065,6 +3076,9 @@ private:
               << ",\"expiresAtMonotonicMs\":" << std::setprecision(17) << expiresAtMonotonicMs
               << ",\"ingressNodeId\":\"" << jsonEscape(ingressServerId) << "\",\"coldStart\":null"
               << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
+    if (slot && ingress && !peerIngress && version->workerId == platformDefinitions.dispatchGenerationWorkerForTest) {
+      if (auto held = dispatchGenerationForTest(invocationId, generation, slot)) return std::move(*held);
+    }
     auto started = monotonicTimeMs();
     pathMark(timing, "execution-logs");
     if (slot && !durable) process->onCapacityRejected = [this, lifetime = std::weak_ptr<int>(executionLifetime),
@@ -3091,6 +3105,29 @@ private:
     if (slot) opened.dispatcher = trackAdmission(std::move(opened.dispatcher), std::move(slot), factory, headers,
         localDispatchers);
     return opened;
+  }
+
+  // The fixture defers a real node decision before sending anything to the
+  // child. Only the replacement uses this invocation ID in the child.
+  std::optional<OpenEvent> dispatchGenerationForTest(const std::string& invocationId,
+      InvocationLeaseGeneration generation, const std::shared_ptr<AdmissionSlot>& slot) {
+    auto& fixture = dispatchGenerationFixture;
+    if (fixture.id.empty()) {
+      fixture.id = invocationId;
+      fixture.oldSlot = slot;
+      return OpenEvent{rpc::EventDispatcher::Client(kj::Promise<rpc::EventDispatcher::Client>(kj::NEVER_DONE)), kj::READY_NOW};
+    }
+    if (fixture.oldSlot) {
+      auto old = std::move(fixture.oldSlot);
+      old->finish();
+      auto pending = pendingDispatchDecisions.find(invocationId);
+      KJ_REQUIRE(invocationId == fixture.id && pending != pendingDispatchDecisions.end() &&
+          pending->second.generation == generation && pending->second.slot.lock() == slot,
+          "the stale decision must leave the replacement dispatch pending");
+      const auto* lease = leases.find(invocationId);
+      KJ_REQUIRE(lease && lease->generation == generation, "the stale decision must leave the replacement lease active");
+    }
+    return std::nullopt;
   }
 
 public:
@@ -3817,6 +3854,10 @@ private:
     std::weak_ptr<AdmissionSlot> slot;
   };
   std::map<std::string, PendingDispatchDecision> pendingDispatchDecisions;
+  struct DispatchGenerationFixture {
+    std::string id;
+    std::shared_ptr<AdmissionSlot> oldSlot;
+  } dispatchGenerationFixture;
   struct PreparationBytes { uint64_t bytes, used; };
   std::map<std::string, PreparationBytes> preparationBytes;
   mutable coworkerd::PlainPlanCache plainPlanCache;
