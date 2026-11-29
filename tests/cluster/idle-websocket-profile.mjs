@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { Cluster, eventually } from './cluster.mjs';
+import { Cluster, eventually, json, request } from './cluster.mjs';
 
 // The ordinary setup follows websocket-memory.mjs. The hibernating receiver and
 // residency checks follow websocket-frame-memory.mjs and durable-wake-measure.mjs.
@@ -41,7 +41,6 @@ await writeFile(output, '', { flag: 'wx' });
 const cluster = new ClusterClass(await mkdtemp(join(tmpdir(), 'coworkerd-idle-ws-')), resolve(kernel), signal, {
   singleNode: !forwarded,
   nodeEnvironment: node => ({
-    ...(forwarded && node !== 'node-2' && { COWORKERD_PROCESS_COUNT: '0' }),
     ...(profiler && {
       PATH: '/tmp/issue74-profile:/opt/coworkerd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
       ISSUE74_PROFILE_NODE: node,
@@ -287,6 +286,16 @@ try {
     wrangler: { migrations: [{ tag: 'v1', new_sqlite_classes: ['Receiver'] }],
       durable_objects: { bindings: [{ name: 'RECEIVER', class_name: 'Receiver' }] } },
   } : {});
+  if (forwarded) {
+    const workerId = tenant.name + '/' + name;
+    await eventually('ingress can place upgrades on their execution peer', async () => {
+      const result = await request(cluster.urls[ingress], '/__coworkerd/placement?workers=' + workerId,
+        { token: cluster.management });
+      const [placement] = json(result, 200, 'WebSocket placement');
+      assert.deepEqual([...placement.candidates].sort(), cluster.nodes);
+      assert.equal(placement.home, executing);
+    });
+  }
   const endpoint = new URL('/' + tenant.name + '/' + name + (durable ? '/' : ''), cluster.urls[ingress]);
   endpoint.protocol = 'ws:';
   await openTo(endpoint, warmCount);
