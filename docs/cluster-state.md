@@ -218,6 +218,8 @@ An uncertain outcome ends either pass. Soft refusals do not add node-wide avoida
 `[attempt]` log records `saturationFallback` and the state endpoint counts saturation refusals
 by code and successful second-pass placements under the `saturationFallback` decision.
 
+The authenticated node state (`GET /__coworkerd/state`) reports `httpForwarder.direct` and `httpForwarder.bridge`. They count ordinary public HTTP dispatches by the transport selected at ingress since the node started. Direct dispatch qualifies for a same-node GET or HEAD with a known-empty request body and a resolved local dispatcher. The bridge count includes remote dispatches and other requests handled by the forwarder. The counters are updated before settlement and exclude WebSocket upgrades.
+
 **Ordinary resource admission.** A node checks daemon RSS and descriptor headroom before a new call reaches the Worker. The child checks its own RSS and descriptor headroom before acknowledging ownership. A proven resource refusal is `503 OVERLOADED` with the resource named in its reason. The memory band also applies to placement. Yellow refuses cold forwarded roots and nested calls, and red refuses all forwarded roots and nested calls. The separate daemon memory check applies to local ingress too. The state endpoint reports the daemon memory observation and headroom under `memoryWatermark`, and tracked socket ownership under `processes.invocationDescriptors`.
 
 **Stateless isolate busy time.** The threaded kernel reports `isolateBusy` on each loaded stateless

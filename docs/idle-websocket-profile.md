@@ -23,6 +23,30 @@ The earlier #73 reading was 205 KiB of node RSS and 173 KiB of ordinary workerd 
 
 #155 measured peak memory during delivery of pairs of 512 KiB messages after eight sockets had parked. The frame reservation moved from 0 to 2 MiB and back for each pair. Those readings describe traffic-dependent reservation and transient RSS. The fixture here measures the slope of resident memory against open socket count with no application traffic. [#155 measurements](https://github.com/coworkerd/coworkerd/pull/155).
 
+## Same-node waiting HTTP
+
+The local HTTP bridge cut in #218 removes the in-process HTTP-over-Cap’n Proto adapters for GET and HEAD with known zero body length. The paired runs used corrected #212 head `b23428a19d3710daca6064757ab54c17cd5bbc36` and HTTP head `f5491254df136865e186716460daadd7539a7954`, with Workerd `0dc60056c344e6622317b082184035daa98ae096` on both sides. [#212](https://github.com/coworkerd/coworkerd/pull/212) · [#218](https://github.com/coworkerd/coworkerd/pull/218)
+
+| KiB per added wait | SSE base | SSE direct | Upstream headers base | Upstream headers direct |
+| --- | ---: | ---: | ---: | ---: |
+| Node RSS | 171.52 | 113.02 | 180.99 | 140.70 |
+| Ordinary Workerd RSS | 179.86 | 182.60 | 192.95 | 191.96 |
+| Node live requested heap | 226.10 | 169.13 | 236.08 | 196.64 |
+| 1 KiB allocation class | 106.00 | 71.00 | 98.00 | 79.00 |
+| Cap’n Proto message segments | 16.09 | 0.03 | 16.09 | 0.03 |
+
+Each route used one baseline/candidate pair per allocator. Node RSS dropped by 58.50 KiB per SSE stream and 40.29 KiB per upstream wait. The two 8 KiB local message segment stacks disappeared on both routes. The 64 KiB native transport read-ahead and 9.93 KiB gateway route coroutine remained. FD slopes held at about two in the node and one in Workerd for SSE, and four and two for upstream waits. Thread counts stayed fixed within each run. This was a Linux ARM64 Docker guest on the same Mac16,1, with unrelated Docker CPU at or below 0.01% in the reported runs.
+
+Build the two revisions as in [Cluster setup](../tests/cluster/README.md#requirements-and-commands), using the same verified kernel directory and toolchain. Pass each build's binaries to the same [waiting HTTP driver](../tests/cluster/waiting-http-profile.mjs), once per mode. Run sequentially on a quiet engine. The driver starts a fresh single-node project, checks a first event on every SSE stream or a matching count of real origin requests held before headers, and checks HTTP 200 on the loaded node. The slow route also verifies every released response. The driver samples five `smaps_rollup` readings at 32 and 512 waits and records the raw samples, process identities and median RSS deltas per added wait.
+
+```sh
+export COWORKERD_CLUSTER_BIN_DIR=/path/to/build
+node tests/cluster/waiting-http-profile.mjs "$kernel" sse sse-rss.jsonl
+node tests/cluster/waiting-http-profile.mjs "$kernel" slow slow-rss.jsonl
+```
+
+For each mode, rerun with `COWORKERD_74_HEAP_PROFILE` set to a fresh writable directory using the [gperftools wrapper below](#reproduction-and-uncertainty) and a new JSONL output name. The driver signals the daemon at both plateaus and records the live requested byte totals and checksums for `node-1.0001.heap` and `node-1.0002.heap`. The RSS slopes above use the production allocator runs.
+
 ## Where the daemon heap goes
 
 We took signal-triggered gperftools 2.16 profiles at 32 and 1,024 idle connections in separate runs and subtracted live allocation requests by stack. The table uses KiB per added connection. This profiler substitutes tcmalloc for the node's allocator, so these are requested bytes. The RSS table uses the uninstrumented shipping allocator, whose committed pages, rounding and retained free memory differ. [Allocation deltas and snapshot checksums](idle-websocket-profile/heap-attribution.jsonl) · [Heap snapshots](idle-websocket-profile/heap-profiles.tar.gz).
