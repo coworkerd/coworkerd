@@ -1,0 +1,121 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createRequire } from 'node:module';
+import { eventually, request } from './cluster.mjs';
+
+const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
+
+export async function localWebSocketClose(cluster) {
+  const [node] = cluster.nodes;
+  const tenant = await cluster.tenant('socket-close');
+  const worker = tenant.name + '/socket';
+  await cluster.deploy(tenant, 'socket', `export default { fetch(request, env, ctx) {
+    if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') return new Response('ready');
+    const scenario = new URL(request.url).pathname.split('/').at(-1);
+    const [client, socket] = Object.values(new WebSocketPair());
+    socket.accept();
+    socket.addEventListener('message', () => socket.close(1000, 'worker-first'));
+    socket.addEventListener('close', event => {
+      if (scenario === 'manual') return;
+      socket.close(event.code, event.reason);
+      if (scenario === 'worker-first' || scenario === 'client-first') {
+        ctx.waitUntil((async () => {
+          await scheduler.wait(75);
+          console.log('close-signal:' + scenario + ':' + request.signal.aborted);
+        })());
+      }
+    });
+    return new Response(null, { status: 101, webSocket: client });
+  } };`, { wrangler: { compatibility_flags: ['enable_request_signal', 'web_socket_manual_reply_to_close'] } });
+  const path = '/' + worker;
+  const ready = () => request(cluster.urls[node], path);
+  await eventually('the local socket Worker is ready', async () => {
+    assert.deepEqual(await ready(), { status: 200, text: 'ready' });
+  });
+  const next = (socket, event) => once(socket, event, { signal: AbortSignal.timeout(10000) });
+  const rows = async tag => (await cluster.compose(['logs', '--no-color', '--no-log-prefix', node]))
+    .split('\n').filter(line => line.startsWith(tag + ' ')).map(line => JSON.parse(line.slice(tag.length + 1)));
+
+  async function withSocket(scenario, run) {
+    const url = new URL(path + '/' + scenario, cluster.urls[node]);
+    url.protocol = 'ws:';
+    const socket = new WebSocket(url);
+    try {
+      await next(socket, 'open');
+      const open = (await rows('[websocket]')).filter(row =>
+        row.event === 'open' && row.role === 'execution' && row.workerId === worker).at(-1);
+      assert.ok(open?.invocationId);
+      const closed = next(socket, 'close').then(([code, reason]) => [code, reason.toString()]);
+      closed.catch(() => {});
+      await run(socket, open, closed);
+    } finally {
+      socket.terminate();
+    }
+  }
+  async function closure(open, execution, ingress) {
+    return eventually('both close rows have arrived', async () => {
+      const seen = (await rows('[websocket]')).filter(row => row.event === 'close' && row.treeId === open.treeId);
+      assert.deepEqual(Object.fromEntries(seen.map(row => [row.role, [row.code, row.direction, row.cause]])),
+        { execution, ingress });
+    });
+  }
+  const settlement = async open => (await rows('[phase-time]'))
+    .filter(row => row.invocationId === open.invocationId && row.stage.startsWith('websocket-workerd-'))
+    .map(row => row.stage);
+
+  for (const scenario of ['worker-first', 'client-first']) {
+    await withSocket(scenario, async (socket, open, closed) => {
+      if (scenario === 'worker-first') socket.send('close');
+      else socket.close(1000, scenario);
+      assert.deepEqual(await closed, [1000, scenario]);
+      const direction = scenario === 'worker-first' ? 'worker' : 'client';
+      await closure(open, [1000, direction, ''], [1000, direction, '']);
+      await eventually('the relay returns its place', async () => {
+        assert.equal((await cluster.state(node)).webSockets.inUse, 0);
+      });
+      // The pinned runtime can return its generic proxy error after a
+      // client-first close even with the old two-relay path.
+      if (scenario === 'worker-first') {
+        await eventually('the native request returns normally', async () => {
+          assert.deepEqual(await settlement(open), ['websocket-workerd-complete']);
+        });
+      }
+      await eventually('the Worker observes a non-aborted signal after the handshake', async () => {
+        const { lines } = await cluster.api(`${tenant.path}/workers/socket/logs`, { token: tenant.token });
+        const signals = lines.filter(row => row.message?.startsWith('close-signal:' + scenario));
+        assert.deepEqual(signals.map(row => row.message), ['close-signal:' + scenario + ':false']);
+      });
+      assert.ok(!(await settlement(open)).includes('websocket-workerd-grace-expired'));
+    });
+  }
+
+  await withSocket('manual', async (socket, open, closed) => {
+    socket.close(1000, 'manual');
+    assert.deepEqual(await closed, [1000, 'manual']);
+    await closure(open, [1000, 'client', 'grace'], [1000, 'client', 'grace']);
+    await eventually('the grace expiry cancels the unanswered native request', async () => {
+      assert.deepEqual(await settlement(open), ['websocket-workerd-grace-expired']);
+      assert.equal((await cluster.state(node)).webSockets.inUse, 0);
+    });
+  });
+
+  await withSocket('process-exit', async (_, open, closed) => {
+    const { processes } = await cluster.state(node);
+    const current = processes.entries.find(row => row.processId === open.processId && row.generation === open.processGeneration);
+    assert.ok(Number.isInteger(current?.pid) && current.pid > 1);
+    await cluster.compose(['exec', '-T', node, 'sh', '-c', 'kill -KILL "$1"', 'sh', String(current.pid)]);
+    assert.deepEqual(await closed, [1011, 'RESULT_UNCERTAIN']);
+    await closure(open, [1011, 'node', 'worker-lost'], [1011, 'worker', '']);
+  });
+  await eventually('the replacement serves requests', async () => {
+    assert.deepEqual(await ready(), { status: 200, text: 'ready' });
+  });
+
+  await withSocket('drain', async (_, open, closed) => {
+    const result = await request(cluster.urls[node], '/__coworkerd/drain', { method: 'POST', token: cluster.management });
+    assert.equal(result.status, 200);
+    assert.deepEqual(JSON.parse(result.text).webSockets, { ingress: 1, execution: 1, toldToGoAway: 2 });
+    assert.deepEqual(await closed, [1001, 'the node is draining']);
+    await closure(open, [1001, 'node', 'drain'], [1001, 'node', 'drain']);
+  });
+}

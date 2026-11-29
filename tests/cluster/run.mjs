@@ -12,6 +12,7 @@ import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connec
   silentRequestLease, upgradeRequestLease }
   from './live-request-lease.mjs';
 import { liveRequestCapacity } from './live-request-load.mjs';
+import { localWebSocketClose } from './local-websocket-close.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
 
 const leaseCases = {
@@ -85,6 +86,13 @@ function defaultSuites() {
       configureNode: () => ({
         ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
       }),
+    } },
+    { selected: [['websocket-local-close', localWebSocketClose]], options: {
+      singleNode: true,
+      configureNode: () => ({
+        ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+      }),
+      nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
     } },
     ...Object.entries(durableGatedCases).map(([name, { test, nodes, membership, confirmTimeoutMs, versionDrainTimeoutMs,
       controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture, databaseAlarmFixture,
