@@ -551,19 +551,19 @@ void durableAdmissionBudget() {
 
   uint32_t raw = slots;
   uint32_t admitted = slots;
-  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots, true) == slots);
+  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots) == slots);
   --admitted;
-  KJ_REQUIRE(!processCallCapacityLimit(raw, admitted, slots, true));
+  KJ_REQUIRE(!processCallCapacityLimit(raw, admitted, slots));
   // The replacement uses the returned credit while the completed transport
   // stays open. Returning every logical credit still leaves the raw fuse full.
   ++raw;
   ++admitted;
-  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots, true) == slots);
+  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots) == slots);
   admitted = 0;
-  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots, true) == 3);
+  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots) == 3);
   --raw;
-  KJ_REQUIRE(!processCallCapacityLimit(raw, admitted, slots, true));
-  KJ_REQUIRE(processCallCapacityLimit(slots, slots, slots, false) == slots);
+  KJ_REQUIRE(!processCallCapacityLimit(raw, admitted, slots));
+  KJ_REQUIRE(durableRawCallLimit(UINT32_MAX) == UINT32_MAX);
 
   constexpr auto settling = "home-response-settling";
   constexpr auto retirement = "home-ceiling";
@@ -1241,7 +1241,8 @@ void nativeConfig() {
   for (const auto [group, key] : {std::pair{"processPool", "tenantInFlightLimit"},
       {"processPool", "tenantAdmissionWaitMs"}, {"processPool", "threadedThreadIdleMs"},
       {"placement", "rootLimit"}, {"placement", "nestedLimit"}, {"placement", "tenantRootLimit"},
-      {"placement", "tenantNestedLimit"}, {"placement", "tenantBorrowBelowPercent"}}) {
+      {"placement", "tenantNestedLimit"}, {"placement", "tenantBorrowBelowPercent"},
+      {"placement", "equalLimitsForTest"}}) {
     auto path = directory / "removed-setting.json";
     write(path, std::string("{\"") + group + "\":{\"" + key + "\":0}}");
     auto error = kj::runCatchingExceptions([&] { ServerConfig::load(path); });

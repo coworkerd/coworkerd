@@ -11,9 +11,9 @@
 namespace coworkerd {
 
 inline constexpr std::optional<uint32_t> processCallCapacityLimit(
-    uint32_t raw, uint32_t admitted, uint32_t slots, bool durable) {
+    uint32_t raw, uint32_t admitted, uint32_t slots) {
   if (admitted >= slots) return slots;
-  if (durable && raw >= durableRawCallLimit(slots)) return durableRawCallLimit(slots);
+  if (raw >= durableRawCallLimit(slots)) return durableRawCallLimit(slots);
   return std::nullopt;
 }
 

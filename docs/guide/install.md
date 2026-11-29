@@ -580,7 +580,7 @@ descendants. When the first pass finds no candidate, ingress can retry soft refu
 fewer in-flight calls for that Worker among equally healthy nodes. For a CPU saturation refusal it
 uses the node-wide count. The usual limits still apply. [Cluster placement](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#7-placement)
 
-The configuration loader accepts the retired placement fields `rootLimit`, `nestedLimit`, `tenantRootLimit`, `tenantNestedLimit` and `tenantBorrowBelowPercent`, and the retired process-pool fields `tenantInFlightLimit`, `tenantAdmissionWaitMs` and `threadedThreadIdleMs`. Remove these fields from existing configurations. Ordinary and quarantine calls use resource-based admission.
+Remove `placement.rootLimit`, `placement.nestedLimit`, `placement.tenantRootLimit`, `placement.tenantNestedLimit`, `placement.tenantBorrowBelowPercent`, `processPool.tenantInFlightLimit`, `processPool.tenantAdmissionWaitMs` and `processPool.threadedThreadIdleMs` from existing configurations. Remove `COWORKERD_TENANT_IN_FLIGHT_LIMIT`, `COWORKERD_THREADED_TENANT_IN_FLIGHT_LIMIT` and `COWORKERD_THREADED_THREAD_IDLE_MS` from service environments. Startup names any retired setting it finds. Set `processPool.ordinaryCopyLingerMs` to control how long a quiet execution owner stays attached. Ordinary and quarantine admission uses measured memory and descriptors.
 
 All fields are in `ServerConfig` of the source `common/schema/coworkerd.capnp`. Fields with `ForTest` are for tests only; do not set them in production. A configuration that names `etcdEndpoint` or `etcdCredentialsFile`, or `etcd` as a backend, is refused with a sentence that says 0.4 has no etcd (section 9).
 

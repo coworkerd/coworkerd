@@ -514,8 +514,14 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     };
     auto readAdmissionResource = [&](kj::TimePoint deadline) -> kj::Promise<kj::String> {
       char resource[32];
-      const auto size = co_await timer->timeoutAt(deadline,
-          connection->stream->tryRead(resource, sizeof(resource), sizeof(resource)));
+      size_t size;
+      try {
+        size = co_await timer->timeoutAt(deadline,
+            connection->stream->tryRead(resource, sizeof(resource), sizeof(resource)));
+      } catch (const kj::Exception&) {
+        // The caller has already received the refusal byte.
+        co_return kj::str("unspecified");
+      }
       if (size == 0 || !std::all_of(resource, resource + size, [](char value) {
         return (value >= 'a' && value <= 'z') || value == '-';
       })) co_return kj::str("unspecified");
@@ -3322,7 +3328,7 @@ public:
   }
   std::optional<uint32_t> callCapacityLimit(const ProcessGeneration& p) const {
     if (!p.durable) return std::nullopt;
-    return processCallCapacityLimit(p.inFlight, p.admissionInFlight(), config.durableInFlightLimit(), true);
+    return processCallCapacityLimit(p.inFlight, p.admissionInFlight(), config.durableInFlightLimit());
   }
   bool admitted(const ProcessGeneration& p) const {
     return readyForDispatch(p) && !callCapacityLimit(p);
@@ -3465,11 +3471,13 @@ public:
     }
     if (now >= nextMemoryCheck) {
       nextMemoryCheck = now + 1000;
+      const auto ordinaryAdmissionLine = config.threadedMemoryBytes -
+          std::min<uint64_t>(config.threadedMemoryBytes / 10, 8ull << 20);
       for (size_t i = 0; i < slots.size(); ++i) {
         const auto& p = slots[i].current;
         const auto threshold = slots[i].durable ? config.rotationResidentBytes :
-            (config.rotationResidentBytes == 0 ? config.threadedMemoryBytes :
-                std::min(config.rotationResidentBytes, config.threadedMemoryBytes));
+            (config.rotationResidentBytes == 0 ? ordinaryAdmissionLine :
+                std::min(config.rotationResidentBytes, ordinaryAdmissionLine));
         if (p && p->pid > 0 && p->readyAt > 0 && MemoryWatermark::rotationDue(p->pid, threshold))
           enqueueAutomatic(i, "memory");
       }

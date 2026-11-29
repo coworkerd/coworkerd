@@ -54,6 +54,11 @@ of that limit, rounded down and bounded to 1–32 extra calls. The node budgets 
 before sizing the ordinary socket budget and ingress WebSockets. It raises its soft limit within the
 inherited hard limit and refuses startup if the plan cannot fit with one ingress WebSocket.
 
+The separate node-to-child invocation protocol is version 4 for ordinary and quarantine children.
+The node sends the fixed 75-byte routing preface before Cap’n Proto bytes and waits for the child's
+ownership receipt. A bounded local handoff can keep that socket waiting for an owner join. The node
+requires the protocol 4 kernel for these roles. Durable children retain protocol 3.
+
 ## Descriptors
 
 - **0–6 are workerd's and are never touched**: 1, 2 output pipes; 3 the limit event pipe; 4 the listening Unix
@@ -63,7 +68,7 @@ inherited hard limit and refuses startup if the plan cannot fit with one ingress
   workerd's descriptor table is the one it has without the launcher. The observe mode's notification listener
   is closed the same way, right after it has been sent to the Server, so it never reaches workerd either.
 - **11 carries the ordinary RSS reading.** The spawn action opens the child's own `/proc/self/statm`
-  read-only before the launcher changes its mount namespace. The copy manager samples its resident pages
+  read-only before the launcher changes its mount namespace. The ordinary sampler reads its resident pages
   through that descriptor. The launched child needs no procfs mount.
 
 ## Status records and failures

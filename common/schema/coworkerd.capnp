@@ -748,15 +748,13 @@ struct ProcessPoolConfig {
   ordinaryServer @12 :Text = "threaded";
   # Empty: coworkerd-threaded beside the node executable.
   threadedExecutable @13 :Text;
-  # Per-tenant calls while another tenant is in flight. Omitted or 0 disables it.
-  tenantInFlightLimit @14 :UInt32 = 0;
+  unused14 @14 :Void;
   # 0 derives a safe share from the node's cgroup/configured memory budget.
   threadedMemoryBytes @15 :UInt64 = 0;
   # Shared-pointer-space budget, below the measured fatal boundary.
   threadedResidentLimit @16 :UInt32 = 1840;
-  threadedThreadIdleMs @17 :UInt32 = 60000;
-  # Node-side wait for this tenant's process share, bounded by the call's lease.
-  tenantAdmissionWaitMs @18 :UInt32 = 1000;
+  unused17 @17 :Void;
+  unused18 @18 :Void;
   # How long a stateless execution thread remains available after its last task drains.
   ordinaryCopyLingerMs @19 :UInt32 = 1000;
 }
@@ -825,26 +823,22 @@ struct CpuReport {
 }
 
 struct PlacementConfig {
-  rootLimit @0 :UInt32 = 128;
-  nestedLimit @1 :UInt32 = 384;
+  unused0 @0 :Void;
+  unused1 @1 :Void;
   idleMs @2 :UInt32 = 30000;
   homeProbability @3 :Float64 = 0.05;
   avoidMaxMs @4 :UInt32 = 2000;
   rejectionAvoidMs @5 :UInt32 = 100;
   connectBackoffMs @6 :UInt32 = 100;
   loadBandForTest @7 :Text = "green";
-  equalLimitsForTest @8 :Bool = false;  # Deprecated; equality is always invalid.
+  unused8 @8 :Void;
   # Stateless Service Binding fetch and method calls try the caller's node first, then the ordinary warm/home policy.
   # Measurements found lower local p99 at both tested tenant counts and all three RTTs, at the cost of additional
   # svc replicas on caller nodes. Select "home" for memory-first deployments or large caller fan-out.
   subcalls @9 :Text = "local";
-  # Per-tenant limits for concurrent roots and nested calls, respectively, inside the node limits.
-  # Zero keeps the corresponding per-tenant limit disabled.
-  tenantRootLimit @10 :UInt32 = 0;
-  tenantNestedLimit @11 :UInt32 = 0;
-  # Below this percentage of the corresponding node-wide limit, a tenant can borrow beyond its limit.
-  # Zero preserves hard per-tenant limits.
-  tenantBorrowBelowPercent @12 :UInt32 = 0;
+  unused10 @10 :Void;
+  unused11 @11 :Void;
+  unused12 @12 :Void;
 }
 
 struct MembershipConfig {

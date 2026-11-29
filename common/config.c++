@@ -156,7 +156,8 @@ ServerConfig ServerConfig::load(const fs::path& path) {
     if (given({name})) refuse(std::string(name) + " is not a setting any more");
   for (auto name : {"membership", "desiredState"})
     if (given({name, "backend"}) == std::optional<std::string>("etcd")) refuse(std::string(name) + ".backend must be file or objectStore");
-  for (auto field : {"rootLimit", "nestedLimit", "tenantRootLimit", "tenantNestedLimit", "tenantBorrowBelowPercent"}) {
+  for (auto field : {"rootLimit", "nestedLimit", "tenantRootLimit", "tenantNestedLimit",
+                   "tenantBorrowBelowPercent", "equalLimitsForTest"}) {
     KJ_REQUIRE(!given({"placement", field}), kj::str("placement.", field,
         " is not a setting any more. Remove it. Ordinary admission uses measured memory and descriptors."));
   }

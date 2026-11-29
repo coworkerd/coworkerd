@@ -31,6 +31,9 @@ export async function statelessCpuNeighbor(cluster) {
       return new Response(null, { status: 101, webSocket: client });
     } };
   `);
+  const neighborPath = '/' + tenant.name + '/neighbor';
+  await cluster.deploy(tenant, 'neighbor', 'export default { fetch() { return new Response("neighbor"); } };');
+  assert.deepEqual(await request(ingress, neighborPath), { status: 200, text: 'neighbor' });
   await cluster.api(`${tenant.path}/workers/worker`, {
     token: tenant.token, method: 'PATCH', body: { limits: { cpuMs: 30 } },
   });
@@ -44,6 +47,7 @@ export async function statelessCpuNeighbor(cluster) {
   url.protocol = 'ws:';
   const socket = new WebSocket(url);
   socket.on('error', () => {});
+  const resting = [];
   const event = name => once(socket, name, { signal: AbortSignal.timeout(5000) });
   const read = async () => {
     const echoed = event('message');
@@ -53,7 +57,28 @@ export async function statelessCpuNeighbor(cluster) {
   try {
     await event('open');
     assert.equal(await read(), 'open');
-    const limited = await request(ingress, path + '?compute');
+    for (let i = 0; i < 5; ++i) {
+      const idle = new WebSocket(url);
+      idle.on('error', () => {});
+      resting.push(idle);
+      await once(idle, 'open', { signal: AbortSignal.timeout(5000) });
+    }
+    await eventually('six idle WebSockets share one owner', async () => {
+      const state = await cluster.state(node);
+      const ordinary = state.processes.entries.find(child => child.processClass === 'ordinary');
+      const copies = ordinary.lifecycle.residentWorkers.filter(copy =>
+        copy.workerId === tenant.name + '/worker' && copy.active > 0);
+      assert.equal(copies.length, 1);
+      assert.equal(copies[0].active, 6);
+      const owners = ordinary.lifecycle.copyOwners.filter(owner => owner.instance === copies[0].instance);
+      assert.equal(owners.length, 1);
+      assert.equal(owners[0].inFlight, 6);
+    }, { timeout: 4000, interval: 50 });
+    const compute = request(ingress, path + '?compute');
+    const neighborAt = performance.now();
+    assert.deepEqual(await request(ingress, neighborPath), { status: 200, text: 'neighbor' });
+    console.log('independent neighbor elapsed ms', performance.now() - neighborAt);
+    const limited = await compute;
     assert.equal(json(limited, 503, 'bounded stateless compute').code, 'CPU_LIMIT_EXCEEDED');
     // The socket has its own IoContext and no shared promise. The module
     // variable proves the surviving invocation used the very same isolate.
@@ -62,6 +87,7 @@ export async function statelessCpuNeighbor(cluster) {
     socket.close(1000);
     assert.equal((await closed)[0], 1000);
   } finally {
+    for (const idle of resting) idle.terminate();
     socket.terminate();
   }
 }

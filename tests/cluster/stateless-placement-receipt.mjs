@@ -72,7 +72,7 @@ export async function statelessPlacementReceipt(cluster) {
     assert.equal(attempts[0].nodeId, home);
     assert.equal(attempts[0].treeId, attempts[1].treeId);
     assert.equal(attempts[0].failure.code, 'PROCESS_UNAVAILABLE');
-    assert.equal(attempts[0].failure.reason, 'copy-detaching');
+    assert.equal(attempts[0].failure.reason, 'copy-handoff-timeout');
     assert.equal(attempts[0].failure.dispatched, false);
     assert.equal(attempts[0].retryable, true);
     assert.equal(attempts[1].nodeId, response.nodeId);
@@ -96,6 +96,49 @@ export async function statelessPlacementReceipt(cluster) {
     });
     const resumed = json(await send(home), 200, 'resume the home isolate after join');
     assert.equal(resumed.calls, warm.calls + 1, 'the refused attempt never entered the original isolate');
+    await writeFile(gate, '');
+    await eventually('the reattached warm owner reached its linger fence', async () => {
+      assert.equal((await lifecycle()).copyThreadsExitedAwaitingJoin, 1);
+    });
+    const waiting = send(home);
+    waiting.catch(() => {});
+    try {
+      await eventually('the original socket is queued locally during join', async () => {
+        const state = await lifecycle();
+        assert.equal(state.copyThreadsExitedAwaitingJoin, 1);
+        assert.equal(state.resourceBudget.descriptors, 7);
+      }, { timeout: 650, interval: 30 });
+    } finally {
+      await rm(gate, { force: true });
+    }
+    const handedOff = json(await waiting, 200, 'local handoff resumes the same warm isolate');
+    assert.equal(handedOff.calls, resumed.calls + 1);
+    for (const resource of ['memory', 'descriptors']) {
+      const decision = gate + '.' + resource;
+      await writeFile(decision, '');
+      try {
+        const refused = json(await send(home), 503, 'injected ordinary resource decision');
+        assert.equal(refused.code, 'OVERLOADED');
+        assert.equal(refused.reason, 'ordinary admission resource unavailable: ' + resource);
+        assert.equal(refused.dispatched, false);
+        assert.equal(refused.retryable, true);
+      } finally {
+        await rm(decision, { force: true });
+      }
+    }
+    const child = (await cluster.state(home)).processes.entries
+      .find(entry => entry.processClass === 'ordinary');
+    await cluster.compose(['exec', '-T', home, 'kill', '-STOP', String(child.pid)]);
+    try {
+      const at = performance.now();
+      const failure = json(await send(home), 503, 'native receipt timeout');
+      assert.equal(failure.code, 'RESULT_UNCERTAIN');
+      assert.ok(performance.now() - at < 4500, 'the node bounds the native receipt wait');
+    } finally {
+      await cluster.compose(['exec', '-T', home, 'kill', '-CONT', String(child.pid)]);
+    }
+    const afterTimeout = json(await send(home), 200, 'the timed-out call did not replay');
+    assert.equal(afterTimeout.calls, handedOff.calls + 1);
   } finally {
     await rm(gate, { force: true });
   }

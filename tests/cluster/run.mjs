@@ -141,7 +141,6 @@ function defaultSuites() {
       singleNode: true,
       configureNode: () => ({ quarantineProcesses: 0 }),
     } },
-    { selected: [['stateless-placement-receipt', statelessPlacementReceipt]], options: statelessPlacementOptions },
     { selected: [['stateless-copy-growth', statelessCopyGrowth]], options: {
       singleNode: true,
       configureNode: () => ({ quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 1500 } }),
@@ -151,11 +150,6 @@ function defaultSuites() {
       configureNode: () => ({ idleEvictMs: 2500, placement: { idleMs: 500 }, quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 100 } }),
     } },
     { selected: [['stateless-streaming-buffers', statelessStreamingBuffers]], options: { singleNode: true } },
-    { selected: [['stateless-thread-rotation', statelessRotation]], options: {
-      singleNode: true,
-      configureNode: () => ({ quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 0 } }),
-      nodeEnvironment: () => ({ COWORKERD_TEST_ORDINARY_START_LIMIT: '4' }),
-    } },
     ...Object.entries(leaseCases).map(([name, test]) => ({
       selected: [[name, test]], options: {
         configureNode: requestLeaseNode,
@@ -182,7 +176,8 @@ async function main(args) {
   const help = [
     'Usage: node tests/cluster/run.mjs <kernel-directory> [case-name | --shard INDEX/COUNT]',
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
-    `Cases: ${[...names, 'fatal-attribution', 'live-request-lease-capacity', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
+    `Cases: ${[...names, 'fatal-attribution', 'stateless-placement-receipt', 'stateless-thread-rotation',
+      'live-request-lease-capacity', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
   ].join('\n');
   if (args[0] === '--help' && args.length === 1) return console.log(help);
   const invalid = () => {
@@ -228,6 +223,22 @@ async function main(args) {
     const testBinary = process.env.COWORKERD_CLUSTER_FATAL_TEST_BINARY;
     if (!testBinary) throw new Error('fatal-attribution requires COWORKERD_CLUSTER_FATAL_TEST_BINARY');
     suites = [{ selected: [['fatal-attribution', fatalAttribution]], options: { fatalTestBinary: resolve(testBinary) } }];
+  } else if (args.length === 2 && !list &&
+      ['stateless-placement-receipt', 'stateless-thread-rotation'].includes(selection)) {
+    const testBinary = process.env.COWORKERD_CLUSTER_ORDINARY_TEST_BINARY;
+    if (!testBinary) throw new Error(`${selection} requires COWORKERD_CLUSTER_ORDINARY_TEST_BINARY`);
+    const ordinaryTestBinary = resolve(testBinary);
+    if (selection === 'stateless-placement-receipt') {
+      suites = [{ selected: [[selection, statelessPlacementReceipt]],
+        options: { ...statelessPlacementOptions, ordinaryTestBinary } }];
+    } else {
+      suites = [{ selected: [[selection, statelessRotation]], options: {
+        ordinaryTestBinary, singleNode: true,
+        configureNode: () => ({ quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 0 },
+          sandbox: { mode: 'off', syscalls: { mode: 'off' } } }),
+        nodeEnvironment: () => ({ COWORKERD_TEST_ORDINARY_START_LIMIT: '4' }),
+      } }];
+    }
   } else if (args.length !== 1) {
     return invalid();
   }

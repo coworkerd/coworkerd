@@ -33,7 +33,8 @@ inline constexpr DurableHomePlan planDurableHomes(uint64_t processMemory,
 // Extra raw calls can hold completed replies through transport teardown. Pay
 // for each at the same rate as an active call and preserve the fixed reserve.
 inline constexpr uint32_t durableRawCallLimit(uint32_t slots) {
-  return slots == 0 ? 0 : slots + std::clamp(slots / 16, 1u, 32u);
+  return slots == 0 ? 0 : std::min<uint64_t>(
+      uint64_t(slots) + std::clamp(slots / 16, 1u, 32u), UINT32_MAX);
 }
 
 inline constexpr uint64_t durableProcessDescriptors(uint32_t slots) {

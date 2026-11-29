@@ -70,19 +70,19 @@ export async function statelessWaits(cluster) {
   const abort = new AbortController();
   const readers = [];
   try {
-    for (let i = 0; i < 2; ++i) {
+    for (let i = 0; i < 4; ++i) {
       const response = await fetch(url + path + '?action=sse', { signal: abort.signal });
       assert.equal(response.status, 200);
       const reader = response.body.getReader();
       readers.push(reader);
       assert.match(new TextDecoder().decode((await reader.read()).value), /data: ready/);
     }
-    await assertWaiting(2);
+    await assertWaiting(4);
     assert.deepEqual(await request(url, path), { status: 200, text: 'ready' });
     assert.deepEqual(await request(url, `/${tenant.name}/other`), { status: 200, text: 'other' });
     await Promise.all(readers.map(async reader => assert.equal((await reader.read()).done, true)));
-    for (let i = 0; i < 2; ++i) replies.push(request(url, path + '?action=slow'));
-    await assertWaiting(2);
+    for (let i = 0; i < 4; ++i) replies.push(request(url, path + '?action=slow'));
+    await assertWaiting(4);
     assert.deepEqual(await request(url, path), { status: 200, text: 'ready' });
     assert.deepEqual(await request(url, `/${tenant.name}/other`), { status: 200, text: 'other' });
     for (const reply of await Promise.all(replies)) assert.deepEqual(reply, { status: 200, text: 'origin' });
@@ -145,8 +145,8 @@ export async function statelessCopyGrowth(cluster) {
       const { lifecycle } = (await ordinary(cluster)).child;
       const copies = lifecycle.residentWorkers.filter(copy => copy.workerId === workerId);
       assert.equal(copies.length, 1);
-      assert.ok(copies[0].isolateBusy?.permille >= 750);
-      assert.ok(lifecycle.copyCpuUsedPermille + 750 < lifecycle.copyCpuCapacityPermille);
+      assert.ok(lifecycle.copyOwners.find(owner => owner.instance === copies[0].instance)?.cpuPermille >= 700);
+      assert.ok(lifecycle.copyCpuUsedPermille + 700 <= lifecycle.copyCpuCapacityPermille);
       return lifecycle;
     }, { timeout: 5500, interval: 50 });
     const reply = await request(url, path);

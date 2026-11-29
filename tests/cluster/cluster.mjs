@@ -59,7 +59,7 @@ export class Cluster {
     holdPeerAcks = false, durableFixtureNodes = [], membership, confirmTimeoutMs, versionDrainTimeoutMs,
     controlDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
     budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
-    databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false, ordinaryJoinGateNode,
+    databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false, ordinaryJoinGateNode, ordinaryTestBinary,
     composeOverlay, useComposeNodeConfig = false,
   } = {}) {
     this.directory = directory;
@@ -88,6 +88,7 @@ export class Cluster {
     this.durableLifecycleGate = controlDurableLifecycle ? join(directory, 'durable-lifecycle') : null;
     this.ordinaryJoinGateNode = ordinaryJoinGateNode;
     this.ordinaryJoinGate = ordinaryJoinGateNode ? join(directory, 'ordinary-join') : null;
+    this.ordinaryTestBinary = ordinaryTestBinary;
     this.recoveryRelayGate = delayRecoveryPeers ? join(directory, 'recovery-relay') : null;
     this.durableFixtureNodes = new Set(durableFixtureNodes);
     this.membership = membership;
@@ -140,7 +141,7 @@ export class Cluster {
   async prepareImage() {
     const fixture = this.platformFixture || this.databaseAlarmFixture || this.alarmWallMs !== undefined;
     const binaries = this.binariesDirectory ?? process.env.COWORKERD_CLUSTER_BIN_DIR ?? join(this.productRoot, 'build');
-    if (this.releaseImage && !this.fatalTestBinary) {
+    if (this.releaseImage && !this.fatalTestBinary && !this.ordinaryTestBinary) {
       if (!fixture) {
         await this.command('docker', ['tag', this.releaseImage, this.image]);
         return;
@@ -163,6 +164,7 @@ export class Cluster {
     }
     for (const file of ['workerd', 'coworkerd-threaded']) files[`bin/${file}`] = join(this.kernel, file);
     if (this.fatalTestBinary) files['bin/coworkerd-threaded'] = this.fatalTestBinary;
+    if (this.ordinaryTestBinary) files['bin/coworkerd-threaded'] = this.ordinaryTestBinary;
     for (const phase of ['startup', 'steady']) {
       const file = `coworkerd-syscalls-${phase}.txt`;
       files[`bin/${file}`] = join(this.kernel, 'allowlist', file);

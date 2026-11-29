@@ -7112,10 +7112,17 @@ public:
         server.observeStaticAttempt(targetServerId, refusal);
         co_return Dispatched{rejectedDispatcher(factory, headerTable, refusal, expiresAtMonotonicMs)};
       }
-      auto opened = server.executeAllocated(std::move(version), "binding", std::move(allocation), std::move(slot), check);
+      auto opened = server.executeAllocated(std::move(version), "binding", std::move(allocation), slot, check);
+      try {
+        co_await kj::mv(opened.ready);
+      } catch (const kj::Exception& error) {
+        auto refusal = server.ordinaryOpenFailure(*slot, error);
+        server.observeStaticAttempt(targetServerId, refusal);
+        co_return Dispatched{rejectedDispatcher(factory, headerTable, refusal, expiresAtMonotonicMs)};
+      }
       server.observeStaticAttempt(targetServerId, std::nullopt);
       pathMark(timing, "attempt-logs");
-      co_return Dispatched{std::move(opened.dispatcher), std::move(opened.ready)};
+      co_return Dispatched{std::move(opened.dispatcher), kj::READY_NOW};
     } catch (const ProcessUnavailable& error) {
       server.observeLocalRefusal(server.processRefusal(error), "localBinding");
       server.observeStaticAttempt(server.placementConfig().serverId, server.processRefusal(error));
@@ -9763,16 +9770,18 @@ private:
     auto opening = slot;
     auto opened = server.open(std::move(selected.version), "ingress", std::move(selected.pins), deadline,
         std::move(slot), check, requestLease);
-    if (webSocket && opening->process) webSocket->treeId = opening->process->treeId;
-    auto forwardedUrl = kj::str("http://", host.c_str(), url);
-    auto forwardedHeaders = headers.clone();
-    co_return co_await forwarder.forward(
-        std::move(opened),
-        method,
-        std::move(forwardedUrl),
-        std::move(forwardedHeaders),
-        requestBody,
-        response, requestLease, timing, std::move(targetKey), std::move(webSocket));
+    try {
+      co_await kj::mv(opened.ready);
+    } catch (const kj::Exception& error) {
+      processFailure = server.ordinaryOpenFailure(*opening, error);
+    }
+    if (!processFailure) {
+      if (webSocket && opening->process) webSocket->treeId = opening->process->treeId;
+      opened.ready = kj::READY_NOW;
+      co_return co_await forwarder.forward(
+          std::move(opened), method, kj::str("http://", host.c_str(), url), headers.clone(),
+          requestBody, response, requestLease, timing, std::move(targetKey), std::move(webSocket));
+    }
     } catch (const ProcessUnavailable& error) {
       processFailure = server.processRefusal(error, true);
     }

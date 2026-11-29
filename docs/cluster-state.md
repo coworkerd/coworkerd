@@ -218,7 +218,7 @@ An uncertain outcome ends either pass. Soft refusals do not add node-wide avoida
 `[attempt]` log records `saturationFallback` and the state endpoint counts saturation refusals
 by code and successful second-pass placements under the `saturationFallback` decision.
 
-**Admission limits apply before any wait.** A node refuses new tree roots once `placement.rootLimit` (by default three quarters of the effective ordinary slots) calls are in flight and nested calls only at `placement.nestedLimit` (all the effective ordinary slots by default) (`503 OVERLOADED`): under overload new trees are held off first, while trees already admitted can finish. The memory band ([process isolation](process-isolation.md)) adds to it: in yellow a node refuses forwarded roots and nested calls for versions cold on it, in red all of them (`LOAD_BAND_REJECTED`); a request executing where it arrived is never refused by the band. A refusal carries the reason, the node's band and load and a suggested avoidance time.
+**Ordinary resource admission.** A node checks daemon RSS and descriptor headroom before a new call reaches the Worker. The child checks its own RSS and descriptor headroom before acknowledging ownership. A proven resource refusal is `503 OVERLOADED` with the resource named in its reason. The memory band also applies to placement. Yellow refuses cold forwarded roots and nested calls, and red refuses all forwarded roots and nested calls. The separate daemon memory check applies to local ingress too. The state endpoint reports the daemon memory observation and headroom under `memoryWatermark`, and tracked socket ownership under `processes.invocationDescriptors`.
 
 **Stateless isolate busy time.** The threaded kernel reports `isolateBusy` on each loaded stateless
 isolate in the node's lifecycle snapshot. The reading covers the 3,000 ms sliding window ending at
@@ -238,13 +238,6 @@ it leaves.
 The lifecycle publisher targets a 100 ms cadence. A busy maintenance thread can delay publication,
 and an exited process entry can still show its final snapshot. Use the process PID and sample
 timestamp to identify a live, recent reading. The field appears only on loaded stateless isolates.
-
-`placement.tenantRootLimit` and `placement.tenantNestedLimit` add independent per-tenant limits to those same calls. Both default to `0` (disabled); the node-wide limit is checked first. A tenant refusal is `503 OVERLOADED` with reason `tenant ingress concurrency limit reached` and reports that tenant's count and limit. It does not cause peers to avoid the node. `placement.tenantAdmission` lists only tenants that currently hold a slot or have received such a refusal since this node started; root and nested in-flight counts and refusals are separate. Scheduled background alarms still use node-wide admission.
-
-When the loaded process's per-tenant concurrency limit is reached, the node can wait within
-`processPool.tenantAdmissionWaitMs` and the request lease. The state endpoint reports this queue
-under `placement.pausedAdmission.tenant-execution`, and `[admission-wait]` rows identify the
-wait and its outcome.
 
 **Forwarding.** A forwarded call carries its Worker and version, the lock table, the call tree's identity and the remaining time -- a duration, so clocks need not agree -- but never secrets or request bytes. The receiver resolves the invocation's own budget, records a forwarded request as the tree's root, executes or refuses it, and never forwards it again. The request body flows only after the receiver accepted the call, so a refused call goes to the next candidate as it is. A call is addressed to the epoch the sender's table names: a process accepts every epoch it has held, expired ones included, while a process that started again holds only its new epoch and refuses calls addressed to its previous life.
 

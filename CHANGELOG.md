@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Ordinary and quarantine calls use resource-based admission. Remove `placement.rootLimit`,
+  `placement.nestedLimit`, `placement.tenantRootLimit`, `placement.tenantNestedLimit`,
+  `placement.tenantBorrowBelowPercent`, `processPool.tenantInFlightLimit`,
+  `processPool.tenantAdmissionWaitMs` and `processPool.threadedThreadIdleMs`. Startup also
+  refuses the retired environment overrides. Use `processPool.ordinaryCopyLingerMs` for
+  owner linger and keep `processPool.inFlightLimit` for durable admission.
+  [Configuration reference](docs/guide/install.md#5-configuration-reference)
+
 - Kernel provenance now identifies the pinned workerd fork commit in both daemons' `--version` output
   and in the product release record alongside the kernel archive digest. The node state endpoint and
   `/v1` version objects report it as `workerdCommit` wherever they expose kernel provenance. The legacy
