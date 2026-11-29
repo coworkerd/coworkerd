@@ -1093,6 +1093,10 @@ async function durableHomeReuse(cluster) {
     try {
       json(await call(first, 'a', { op: 'release' }), 200, 'release the first home');
       json(await holdFirst, 200, 'first running event completed');
+      await eventually('the answered home is eligible to settle', async () => {
+        const { lifecycle: { durableAdmission: state } } = await snapshot();
+        assert.equal(state.homeResponseSettlingReadyForTest, true);
+      }, { timeout: 3000, interval: 25 });
       replacement = read(third, 'a');
       void replacement.catch(() => {});
       await eventually('the replacement observes the held answered session', async () => {
