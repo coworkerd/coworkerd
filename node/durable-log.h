@@ -718,6 +718,7 @@ private:
     // (an older implementation). Only the fence holds answers back: a full buffer does not, or one refusal would stall
     // every later record of the stream until the owner gives the refused one up.
     std::set<uint64_t> fencedSeqs;
+    static std::optional<uint64_t> framedSequence(std::string_view framed);
     bool holdsFramed(std::string_view framed) const;
     uint64_t answeredSeq() const {
       return fencedSeqs.empty() ? acceptedSeq : std::min(acceptedSeq, *fencedSeqs.begin() - 1);
@@ -728,6 +729,8 @@ private:
   void clearIncomingFragment(PeerBuffer& buffer);
   AppendResult prepareIncoming(PeerBuffer& buffer, std::string_view& bytes, bool partial, std::string& reassembled);
   void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded);
+  PeerBuffer* currentPersistentIncoming(uint64_t streamId);
+  std::string persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record);
   kj::Promise<AppendResult> appendPersistentRecord(uint64_t streamId, std::string bytes, bool partial);
 
   void taskFailed(kj::Exception&& error) override;
