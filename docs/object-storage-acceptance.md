@@ -298,5 +298,5 @@ resume, network partition and healing, and whole-store restart also remain unver
 winner, consistent winner read-back, preservation of acknowledged writes and same-topology native probe
 still need evidence for each of those conditions. The direct-path exceptions, their relationship to
 earlier untraced exceptions and the cause of the approximately 1.3 s contended create also remain
-unresolved. RustFS support remains undecided, and
-#190 stays open. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
+unresolved. RustFS is currently unsupported. #190 stays open for qualification and a future support
+decision. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
