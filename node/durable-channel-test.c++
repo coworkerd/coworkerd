@@ -3360,6 +3360,140 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(misplaced.accepted == 0 && misplaced.refusal.starts_with("missing pieces"));
     KJ_REQUIRE(std::filesystem::file_size(file) == end);
   }
+
+  static void persistentPeerAppendQueueLimit() {
+    auto temp = (std::filesystem::temp_directory_path() / "persistent-peer-queue-limit-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    ObjectStoreConfig store;
+    store.backend = "directory";
+    store.directory = temp;
+    store.endpoint = "unused";
+    MembershipView membership;
+    membership.heldEpochs.insert("9");
+    auto& member = membership.members["receiver"];
+    member.id = "receiver";
+    member.address = "unused:1";
+    member.epoch = "9";
+
+    const auto file = std::filesystem::path(temp) / "journal";
+    constexpr uint32_t recordLimit = 1 << 20;
+    PeerJournalFile writer(file, recordLimit);
+    auto firstWrite = kj::newPromiseAndFulfiller<void>();
+    auto firstGate = firstWrite.promise.fork();
+    DurableLog::Hooks hooks;
+    hooks.appendPeerJournal = [&](PeerJournalSource source, std::shared_ptr<const std::string> encoded)
+        -> kj::Promise<PeerJournalFile::Position> {
+      if (source.nodeId == "sender" && decodeLogRecord(*encoded)->nodeSeq == 1) co_await firstGate.addBranch();
+      co_return writer.append(source, *encoded);
+    };
+    DurableLog receiver({"receiver", "peer", temp, {}}, store, io.provider->getNetwork(), timer,
+        *io.lowLevelProvider, membership, std::move(hooks));
+    receiver.nodeEpoch = 9;
+    auto open = [&](const char* node, uint64_t epoch = 7) {
+      uint64_t stream = 0;
+      KJ_REQUIRE(receiver.openIncoming(node, epoch, "instance", "9", 1, stream, true).empty());
+      return stream;
+    };
+    auto encoded = [](uint64_t sequence) {
+      LogRecord record;
+      record.kind = LogRecordKind::RESET;
+      record.nodeEpoch = 7;
+      record.nodeSeq = sequence;
+      record.shardEpoch = 1;
+      record.objectName = std::string(64, 'a') + "/" + std::string(64, 'b');
+      return encodeLogRecord(record);
+    };
+
+    struct Sink final: DurableLog::PeerSink {
+      Sink(DurableLog& receiver, uint64_t stream, bool& fullArrived)
+          : receiver(receiver), stream(stream), fullArrived(fullArrived) {}
+      bool usesPersistentAppend() const override { return true; }
+      kj::Promise<Accepted> append(std::string bytes, bool partial, uint32_t recordOffset) override {
+        return receiver.appendPersistentIncoming(stream, bytes, partial, recordOffset).then(
+            [this](DurableLog::AppendResult result) {
+          if (result.refusal.starts_with("full:")) fullArrived = true;
+          return Accepted{result.accepted, std::move(result.refusal)};
+        }).eagerlyEvaluate(nullptr);
+      }
+      kj::Promise<void> trim(uint64_t) override { return kj::READY_NOW; }
+      kj::Promise<void> drop(std::vector<uint64_t>) override { return kj::READY_NOW; }
+      DurableLog& receiver;
+      uint64_t stream;
+      bool& fullArrived;
+    };
+
+    const auto senderStream = open("sender");
+    const auto otherStream = open("other");
+    bool fullArrived = false;
+    DurableLog owner({"sender", "instance", temp, {}}, store, io.provider->getNetwork(), timer,
+        *io.lowLevelProvider, membership, {});
+    owner.nodeEpoch = 7;
+    auto& peer = owner.peers["receiver"];
+    peer.nodeId = "receiver";
+    peer.identity = owner.peerIdentity(peer.nodeId);
+    peer.ownerEpoch = owner.nodeEpoch;
+    const auto session = peer.session = ++owner.nextPeerSession;
+    peer.sink = kj::rc<DurableLog::PeerStream::Sink>(kj::heap<Sink>(receiver, senderStream, fullArrived));
+    owner.sendOne(peer, 1, encoded(1));
+
+    constexpr auto ownerLimit = DurableLog::MAX_PENDING_PEER_APPEND_CALLS_PER_OWNER;
+    constexpr auto nodeLimit = DurableLog::MAX_PENDING_PEER_APPEND_CALLS;
+    std::vector<kj::Promise<DurableLog::AppendResult>> padding;
+    auto fill = [&](uint64_t stream, size_t calls) {
+      for (size_t i = 0; i < calls; ++i) padding.push_back(receiver.appendPersistentIncoming(stream, {}, false, 0));
+    };
+    fill(senderStream, ownerLimit - 1);
+    const auto bytesBefore = receiver.pendingPeerAppendBytes;
+    owner.sendOne(peer, 2, encoded(2));
+    KJ_REQUIRE(receiver.pendingPeerAppendCalls == ownerLimit && receiver.pendingPeerAppendBytes == bytesBefore);
+    io.waitScope.poll();
+    KJ_REQUIRE(fullArrived && peer.ackedSeq == 0 && peer.refusals == 0 && peer.inFlightBytes > 0,
+        "the wire refusal arrived early and still waits for the first receipt at the owner");
+
+    const auto sameOwner = receiver.appendPersistentIncoming(open("sender", 8), {}, false, 0).wait(io.waitScope);
+    KJ_REQUIRE(sameOwner.accepted == 0 && sameOwner.refusal.starts_with("full:"));
+    const auto credited = receiver.appendPersistentIncoming(otherStream, frameRecords({encoded(1)}), false, 0)
+        .wait(io.waitScope);
+    KJ_REQUIRE(credited.accepted == 1 && credited.refusal.empty() && peer.ackedSeq == 0,
+        "another owner's stream appends and earns credit while the first owner is saturated");
+
+    const auto thirdStream = open("third");
+    const auto fourthStream = open("fourth");
+    for (const auto stream : {otherStream, thirdStream, fourthStream}) fill(stream, ownerLimit);
+    KJ_REQUIRE(receiver.pendingPeerAppendCalls == nodeLimit);
+    const auto bytesAtNodeLimit = receiver.pendingPeerAppendBytes;
+    auto overNodeLimit = receiver.appendPersistentIncoming(open("fifth"), frameRecords({encoded(1)}), false, 0);
+    KJ_REQUIRE(receiver.pendingPeerAppendCalls == nodeLimit && receiver.pendingPeerAppendBytes == bytesAtNodeLimit);
+    const auto refused = overNodeLimit.wait(io.waitScope);
+    KJ_REQUIRE(refused.accepted == 0 && refused.refusal.starts_with("full:"));
+
+    firstWrite.fulfiller->fulfill();
+    for (const auto stream : {senderStream, otherStream, thirdStream, fourthStream}) {
+      receiver.incoming.at(stream).appendTail->addBranch().wait(io.waitScope);
+    }
+    io.waitScope.poll();
+    KJ_REQUIRE(peer.session == session && !peer.broken && owner.peerSwitches == 0 && peer.inFlightBytes == 0);
+    KJ_REQUIRE(peer.ackedSeq == 1 && peer.refusals == 1 && peer.refusedSeqs.contains(2));
+    KJ_REQUIRE(receiver.pendingPeerAppendCalls == 0 && receiver.pendingPeerAppendCallsByOwner.empty());
+
+    const auto orphan = receiver.appendPersistentIncoming(senderStream, frameRecords({encoded(2)}), false, 4)
+        .wait(io.waitScope);
+    KJ_REQUIRE(orphan.accepted == 0 && orphan.refusal.starts_with("full:") && receiver.pendingPeerAppendCalls == 0);
+    owner.sendOne(peer, 3, encoded(3));
+    KJ_REQUIRE(peer.appendReplyTail.has_value());
+    peer.appendReplyTail->addBranch().wait(io.waitScope);
+    KJ_REQUIRE(peer.ackedSeq == 3 && peer.refusedSeqs.contains(2) && peer.session == session);
+
+    std::vector<std::pair<std::string, uint64_t>> journal;
+    const auto scan = PeerJournalFile::scan(file, recordLimit, [&](PeerJournalFile::Entry&& entry) {
+      journal.emplace_back(entry.source.nodeId, decodeLogRecord(entry.encoded)->nodeSeq);
+    });
+    const std::vector<std::pair<std::string, uint64_t>> expected{{"other", 1}, {"sender", 1}, {"sender", 3}};
+    KJ_REQUIRE(scan.end == PeerJournalFile::Scan::End::COMPLETE && journal == expected);
+  }
 };
 
 }  // namespace coworkerd
@@ -3374,6 +3508,7 @@ int main(int argc, char* argv[]) {
   if (mode == "tail" || mode == "tail-negative") coworkerd::runDurableTailTests(mode == "tail-negative");
   else if (mode == "peer-journal") coworkerd::runPeerJournalTests();
   else if (mode == "persistent-peer-append") coworkerd::DurableLogChannelTest::persistentPeerAppend();
+  else if (mode == "persistent-peer-append-queue-limit") coworkerd::DurableLogChannelTest::persistentPeerAppendQueueLimit();
   else if (mode == "segment" || mode == "segment-negative") coworkerd::runDurableSegmentTests(mode == "segment-negative");
   else if (mode == "segment-cache") coworkerd::runDurableSegmentCacheTests();
   else if (mode == "lease-tracker") coworkerd::DurableLogChannelTest::leaseTracker();

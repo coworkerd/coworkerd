@@ -330,6 +330,7 @@ public:
   class PeerSink {
   public:
     virtual ~PeerSink() noexcept(false) = default;
+    virtual bool usesPersistentAppend() const { return false; }
     // The records, each behind its length: the answer is the highest sequence the peer holds of this stream, or a
     // refusal (its buffer is full, or this owner has been fenced).
     struct Accepted {
@@ -691,6 +692,7 @@ private:
     std::string lastRefusal;
     double openedAtMs = 0, lastAckMs = 0, attemptedAtMs = 0;
     std::deque<Queued> queue;
+    std::optional<kj::ForkedPromise<void>> appendReplyTail;
     uint64_t inFlightBytes = 0, queuedBytes = 0;
     // The records this session's peer refused, for any reason, and has not taken since. An answer to a later
     // append carries the peer's highest sequence, which can be above them: a record counts as held by a peer only
@@ -711,6 +713,7 @@ private:
     // release their payloads before the ordered completion runs.
     struct HeldRetry { uint64_t sequence; size_t nextOffset; };
     std::optional<HeldRetry> heldRetry;
+    bool needsAppendStart = false;
     std::optional<uint64_t> matchHeldAppend(std::string_view chunk, bool partial, uint32_t recordOffset);
     uint64_t acceptedSeq = 0, droppedTo = 0, bytes = 0, records = 0, refusedRecords = 0;
     double openedAtMs = 0, lastAppendMs = 0;
@@ -1255,7 +1258,10 @@ private:
   bool stopped = false;
   std::map<uint64_t, InFlight> inFlight;         // nodeSeq -> what waits for its peers
   uint64_t nextStreamId = 0, incomingBytes = 0, pendingPeerAppendBytes = 0;
+  static constexpr size_t MAX_PENDING_PEER_APPEND_CALLS = 4096;
+  static constexpr size_t MAX_PENDING_PEER_APPEND_CALLS_PER_OWNER = MAX_PENDING_PEER_APPEND_CALLS / 4;
   size_t pendingPeerAppendCalls = 0;
+  std::map<std::string, size_t, std::less<>> pendingPeerAppendCallsByOwner;
   std::map<uint64_t, PeerBuffer> incoming;       // streamId -> what this node buffers as a peer
   // Healing pins this logical object's manifest revision. Existing local
   // background writes finish first; new ones keep their records for resealing.

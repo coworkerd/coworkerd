@@ -5514,6 +5514,8 @@ public:
   DurableLogSinkClient(kj::Rc<PeerConnection> connection, rpc::DurableLogSink::Client sink, bool persistent)
       : connection(kj::mv(connection)), sink(kj::mv(sink)), persistent(persistent) {}
 
+  bool usesPersistentAppend() const override { return persistent; }
+
   kj::Promise<Accepted> append(std::string records, bool partial, uint32_t recordOffset) override {
     auto request = sink.appendRequest();
     request.setRecords(kj::arrayPtr(reinterpret_cast<const kj::byte*>(records.data()), records.size()));
@@ -6352,8 +6354,8 @@ public:
   DurableLogSinkServer(coworkerd::DurableLog& log, uint64_t streamId, bool persistent)
       : log(log), streamId(streamId), persistent(persistent) {}
 
-  // The owner accounts for replies in arrival order (DurableLog::pumpPeer). The persistent receiver queues
-  // replies in that order while waiting for each filesystem append.
+  // Admitted persistent calls reply in request order. Queue saturation can
+  // refuse immediately. The persistent owner accounts for replies in send order.
   kj::Promise<void> append(AppendContext context) override {
     auto records = context.getParams().getRecords();
     const bool partial = context.getParams().getPartial();

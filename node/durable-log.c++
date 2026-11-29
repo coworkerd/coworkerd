@@ -2988,6 +2988,7 @@ void DurableLog::retirePeer(PeerStream& peer) {
   peer.connecting = false;
   peer.broken = true;
   peer.queue.clear();
+  peer.appendReplyTail.reset();
   peer.queuedBytes = peer.inFlightBytes = 0;
   peer.firstSeq = peer.ackedSeq = peer.sentSeq = 0;
   peer.refusedSeqs.clear();
@@ -3063,8 +3064,14 @@ void DurableLog::pumpPeer(PeerStream& peer) {
     const auto nodeId = peer.nodeId;
     const auto session = peer.session;
     auto& sink = KJ_ASSERT_NONNULL(peer.sink);
-    tasks.add(sink->value->append(std::move(item.bytes), item.partial, item.recordOffset)
-                  .then([this, nodeId, session, size, sequence, partial](PeerSink::Accepted accepted) {
+    const bool persistent = sink->value->usesPersistentAppend();
+    auto reply = sink->value->append(std::move(item.bytes), item.partial, item.recordOffset);
+    if (persistent && peer.appendReplyTail) {
+      // An immediate full refusal can overtake an earlier receipt on the wire.
+      // Hold the send-window charge until the reply is accounted for in order.
+      reply = peer.appendReplyTail->addBranch().then([reply = kj::mv(reply)]() mutable { return kj::mv(reply); });
+    }
+    auto handled = reply.then([this, nodeId, session, size, sequence, partial](PeerSink::Accepted accepted) {
       auto* current = currentPeer(nodeId, session);
       if (current == nullptr) return;
       current->inFlightBytes -= std::min(current->inFlightBytes, uint64_t(size));
@@ -3113,7 +3120,13 @@ void DurableLog::pumpPeer(PeerStream& peer) {
       ++peerSwitches;
       log("peer-lost", "\"peer\":" + quote(nodeId) + ",\"session\":\"" + std::to_string(session) +
               "\",\"error\":" + quote(std::string(error.getDescription().cStr())));
-    }).attach(sink.addRef()));
+    }).attach(sink.addRef());
+    if (persistent) {
+      peer.appendReplyTail.emplace(handled.fork());
+      tasks.add(peer.appendReplyTail->addBranch());
+    } else {
+      tasks.add(kj::mv(handled));
+    }
   }
 }
 
@@ -8116,6 +8129,7 @@ std::string DurableLog::openIncoming(const std::string& nodeId, uint64_t ownerEp
       clearIncomingFragment(buffer);
       if (persistent) {
         buffer.heldRetry.reset();
+        buffer.needsAppendStart = false;
         // Keep the appended records and existing queue, while any delayed
         // completion from a retired sink loses the authority to grant credit.
         auto retained = incoming.extract(it);
@@ -8280,17 +8294,34 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
   if (found == incoming.end() || !found->second.receiverEpoch) {
     return AppendResult{0, "this persistent stream is not open"};
   }
-  // Bound completion entries separately so empty frames and refusals cannot
-  // form an unbounded queue when there is no room to retain their payloads.
-  constexpr size_t MAX_PENDING_APPEND_CALLS = 4096;
-  KJ_REQUIRE(pendingPeerAppendCalls < MAX_PENDING_APPEND_CALLS, "too many persistent peer append calls are pending");
-  const bool full = !incomingRoom(bytes.size());
   auto& buffer = found->second;
+  // Count completion entries even when they carry no payload. Share the owner
+  // quota across its epochs, instances and reconnects while their calls drain.
+  auto owner = pendingPeerAppendCallsByOwner.find(buffer.nodeId);
+  if (pendingPeerAppendCalls >= MAX_PENDING_PEER_APPEND_CALLS ||
+      (owner != pendingPeerAppendCallsByOwner.end() && owner->second >= MAX_PENDING_PEER_APPEND_CALLS_PER_OWNER)) {
+    buffer.heldRetry.reset();
+    buffer.needsAppendStart = true;
+    ++bufferRefusals;
+    return AppendResult{0, "full: too many persistent peer append calls are pending"};
+  }
+  // A rejected piece leaves a gap. Previously admitted calls keep their place
+  // in the chain, but new continuations cannot use their reassembly state.
+  if (buffer.needsAppendStart && recordOffset != 0) {
+    ++bufferRefusals;
+    return AppendResult{0, "full: retry the persistent record from its first piece"};
+  }
+  buffer.needsAppendStart = false;
+  const bool full = !incomingRoom(bytes.size());
   const bool continuingRetry = recordOffset != 0 && buffer.heldRetry.has_value();
   const auto duplicate = buffer.matchHeldAppend(bytes, partial, recordOffset);
   const bool conflictingRetry = continuingRetry && !duplicate;
   std::string queued(full || duplicate || conflictingRetry ? std::string_view() : bytes);
   auto reply = kj::newPromiseAndFulfiller<AppendResult>();
+  if (owner == pendingPeerAppendCallsByOwner.end()) {
+    owner = pendingPeerAppendCallsByOwner.try_emplace(buffer.nodeId, 0).first;
+  }
+  ++owner->second;
   pendingPeerAppendBytes += queued.size();
   ++pendingPeerAppendCalls;
   auto& tail = buffer.appendTail;
@@ -8319,8 +8350,9 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
   }).catch_([this](kj::Exception&& error) {
     log("peer-journal-append-failed", "\"reason\":" + quote(error.getDescription().cStr()));
     return AppendResult{0, "the peer journal could not append"};
-  }).then([this, reply = kj::mv(reply.fulfiller)](AppendResult result) mutable {
+  }).then([this, owner, reply = kj::mv(reply.fulfiller)](AppendResult result) mutable {
     --pendingPeerAppendCalls;
+    if (--owner->second == 0) pendingPeerAppendCallsByOwner.erase(owner);
     reply->fulfill(std::move(result));
   }).fork());
   // The file job and its accounting finish even when an RPC is cancelled.
