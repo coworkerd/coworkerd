@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { once } from 'node:events';
+import { on, once } from 'node:events';
 import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { get } from 'node:http';
 import { createRequire } from 'node:module';
@@ -143,6 +143,9 @@ async function webSocketAdmission(cluster) {
     const b = await open(node, second);
     const full = await state();
     assert.equal(full.inUse, 2);
+    assert.equal(full.open, 2, 'one relay per same-node connection');
+    assert.equal(full.ingress.open, 2);
+    assert.equal(full.execution.open, 2);
     assert.deepEqual(full.places, { [first.name]: 1, [second.name]: 1 });
     const denied = await decline();
     assert.equal(denied.statusCode, 503);
@@ -200,6 +203,87 @@ async function webSocketAdmission(cluster) {
     await inUse(2);
   } finally {
     for (const socket of sockets) socket.terminate();
+  }
+}
+
+export async function webSocketLocalPlacement(cluster) {
+  const [node] = cluster.nodes;
+  const tenant = await cluster.tenant('socket-local');
+  await cluster.deploy(tenant, 'child', respondWith('child'));
+  await cluster.deploy(tenant, 'socket', `export default { fetch(request, env) {
+    if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') return new Response('ready');
+    const [client, socket] = Object.values(new WebSocketPair());
+    socket.accept();
+    let sequence = 0;
+    socket.addEventListener('message', async ({ data }) => {
+      const number = ++sequence;
+      if (data !== 'budget') {
+        socket.send(number + ':' + data);
+        return;
+      }
+      const first = await env.CHILD.fetch('https://binding.test/');
+      const second = await env.CHILD.fetch('https://binding.test/');
+      socket.send(JSON.stringify([number, await first.text(), (await second.json()).code]));
+    });
+    socket.addEventListener('close', event => socket.close(event.code, event.reason));
+    return new Response(null, { status: 101, webSocket: client,
+      headers: { 'sec-websocket-protocol': 'cow-echo' } });
+  } };`, { wrangler: { services: [{ binding: 'CHILD', service: 'child' }], limits: { subrequests: 1 } } });
+  const ready = () => workerCall(cluster, node, tenant, 'socket');
+  await eventually('local Worker is ready', async () => {
+    assert.deepEqual(await ready(), { status: 200, text: 'ready' });
+  });
+  const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
+  const url = new URL(`/${tenant.name}/socket`, cluster.urls[node]);
+  url.protocol = 'ws:';
+  const next = (socket, event) => once(socket, event, { signal: AbortSignal.timeout(10000) });
+  const socket = new WebSocket(url, 'cow-echo');
+  try {
+    await next(socket, 'open');
+    assert.equal(socket.protocol, 'cow-echo');
+    await eventually('one relay counts in both roles after local placement', async () => {
+      const { webSockets, placement } = await cluster.state(node);
+      assert.equal(placement.proxyingIngress, 0);
+      assert.equal(webSockets.open, 1);
+      assert.equal(webSockets.inUse, 1);
+      assert.equal(webSockets.ingress.open, 1);
+      assert.equal(webSockets.execution.open, 1);
+    });
+    const burst = on(socket, 'message', { signal: AbortSignal.timeout(10000) });
+    try {
+      socket.send('one');
+      socket.send('two');
+      for (const expected of ['1:one', '2:two']) {
+        const { value: [bytes] } = await burst.next();
+        assert.equal(bytes.toString(), expected);
+      }
+    } finally {
+      await burst.return();
+    }
+    for (const number of [3, 4]) {
+      const reply = next(socket, 'message');
+      socket.send('budget');
+      assert.deepEqual(JSON.parse((await reply)[0]), [number, 'child', 'SUBREQUEST_BUDGET_EXHAUSTED']);
+    }
+    assert.deepEqual(await ready(), { status: 200, text: 'ready' });
+    const closed = next(socket, 'close');
+    await rotationRequest(cluster, node, 'p0');
+    const [code, reason] = await closed;
+    assert.equal(code, 1001);
+    assert.equal(reason.toString(), 'the process is being replaced');
+    await eventually('rotation returns the place and both role counts', async () => {
+      const { webSockets } = await cluster.state(node);
+      assert.equal(webSockets.open, 0);
+      assert.equal(webSockets.inUse, 0);
+      for (const role of [webSockets.ingress, webSockets.execution]) {
+        assert.equal(role.open, 0);
+        assert.equal(role.closeCodes['1001'], 1);
+        assert.deepEqual(role.messages, { toWorker: 4, toClient: 4 });
+      }
+      assert.deepEqual(await ready(), { status: 200, text: 'ready' });
+    });
+  } finally {
+    socket.terminate();
   }
 }
 
