@@ -59,7 +59,7 @@ export class Cluster {
     holdPeerAcks = false, durableFixtureNodes = [], membership, confirmTimeoutMs, versionDrainTimeoutMs,
     controlDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
     budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
-    databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false,
+    databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false, composeOverlay, useComposeNodeConfig = false,
   } = {}) {
     this.directory = directory;
     this.kernel = kernel;
@@ -103,6 +103,8 @@ export class Cluster {
     this.databaseAlarmFixture = databaseAlarmFixture;
     this.alarmWallMs = alarmWallMs;
     this.launcherSandbox = launcherSandbox;
+    this.composeOverlay = composeOverlay;
+    this.useComposeNodeConfig = useComposeNodeConfig;
   }
 
   async command(program, args, { cwd = this.directory, token, env, cleanup = false, timeout = 60000,
@@ -123,6 +125,7 @@ export class Cluster {
       ...(this.nodes.length > 1 ? ['--profile', 'cluster'] : []),
       '-f', join(this.productRoot, 'docker/docker-compose.yml'),
       ...(this.launcherSandbox ? ['-f', join(this.productRoot, 'docker/docker-compose.sandbox.yml')] : []),
+      ...(this.composeOverlay ? ['-f', this.composeOverlay] : []),
       '-f', this.override, ...args,
     ];
   }
@@ -195,7 +198,7 @@ export class Cluster {
       const secrets = '/var/lib/coworkerd-secrets';
       const config = join(this.directory, `${node}.json`);
       const target = '/tmp/cluster-test-node.json';
-      await writeFile(config, JSON.stringify({
+      if (!this.useComposeNodeConfig) await writeFile(config, JSON.stringify({
         nodeId: node, stackDirectory: '/var/lib/coworkerd', listenAddress: '0.0.0.0:8930',
         advertisedAddress: this.recoveryRelayGate ? `recovery-relay:${18001 + nodes.indexOf(node)}` : peer,
         peerListenAddress: this.publishPeerPorts ? '0.0.0.0:8934' : peer,
@@ -228,8 +231,11 @@ export class Cluster {
         ...(this.webSocketsPerNode ? { ulimits: { nofile: { soft: 1024, hard: 524288 } } } : {}),
         // Keep a killed owner down so that only a different node can recover the object.
         restart: 'no',
-        environment: { ...this.nodeEnvironment?.(node), COWORKERD_CONFIG: target },
-        volumes: [{ type: 'bind', source: config, target, read_only: true }, ...(this.nodeVolumes?.(node) ?? [])],
+        environment: { ...this.nodeEnvironment?.(node), ...(!this.useComposeNodeConfig && { COWORKERD_CONFIG: target }) },
+        volumes: [
+          ...(!this.useComposeNodeConfig ? [{ type: 'bind', source: config, target, read_only: true }] : []),
+          ...(this.nodeVolumes?.(node) ?? []),
+        ],
       };
       if (this.budgetLifetime) overrides[node].environment.COWORKERD_LEASE_TTL_MS = String(this.budgetLifetime.leaseMs);
       if (this.alarmWallMs !== undefined) {

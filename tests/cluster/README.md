@@ -54,6 +54,53 @@ For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally l
 `COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
 from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
 
+### Object storage compatibility
+
+Download the [Coworkerd release](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.0), verify its
+`SHA256SUMS`, unpack the product archive and load the supplied image as in the [quickstart](../../docs/guide/quickstart.md).
+Run either backend from the repository root with Node.js 22.5 or newer and Docker Compose with `subpath`
+and `!override` support.
+
+```sh
+node tests/cluster/storage-acceptance.mjs "$COWORKERD_PACKAGE" rustfs build/storage/rustfs.json
+node tests/cluster/storage-acceptance.mjs "$COWORKERD_PACKAGE" seaweedfs build/storage/seaweedfs.json
+```
+
+The suite uses the release's three nodes, control plane, examples and `cowctl`. It checks the storage contract,
+the packaged quickstart, tenant isolation and index convergence across a control-plane restart, SQL atomicity,
+Coworkerd owner loss and recovery, and WAL peer acknowledgements. The direct S3 checks cover scoped identities,
+unsigned and presigned reads, list and read after write, and one acknowledged winner per contended key. For
+both backends, the main compatibility fixture runs the packaged init probe directly against the gateway and
+requires zero unattributed create errors. The separate peer-ack fixture saves a redacted relay trace. RustFS uses four gateways with separate volumes
+on one Docker Engine. Each Coworkerd node and the control plane uses a distinct gateway during quickstart.
+All four participate in direct S3 rounds and read back the acknowledged value. The suite keeps the store on its project network
+and discards the project, volumes and test credentials on exit. Its compatibility scope is normal S3 operations
+and recovery of Coworkerd processes. See [#190](https://github.com/coworkerd/coworkerd/issues/190) for distributed
+RustFS fault qualification.
+
+Manually dispatch **Object storage acceptance** with `scope=compatibility` for a normal-path run, or select
+`scope=both` to include the paired latency baseline. Each backend runs in turn
+on the same dedicated Linux job, with the same image, data, request schedule, client and product limits. The
+aggregate store limit is 2 CPUs and 3 GiB for either backend. RustFS divides it among four gateways. For each
+conditional request pattern, the client warms up once, then starts eight rounds six seconds apart through a
+single endpoint. Each round has an independent timer anchored to the group start. Evidence includes the planned
+window, timer wake-up, each PUT's dispatch, Agent queue admission, socket assignment, new TCP connection, request
+handoff, HTTP outcome, headers and
+completion. It also records the end of the immediate primary LIST/GET checks and rechecks acknowledged results
+at all gateways after the timed schedule. CI checks sampling validity and storage correctness. An expired timer
+leaves a window row with zero dispatches and fails sampling. Unexpected HTTP outcomes or inconsistent read-back fail
+correctness. The job summary reports the six-second completion target separately with valid sample and window counts.
+Late replies and late verification remain target failures in the report and artifact alongside all attempted writes.
+The timed PUTs use a separate connection pool without an active-socket limit. Any detected Agent queue invalidates
+sampling. HTTP timings describe what the client observed. Both stores receive the same offered work at each width.
+Create-if-absent reports separate 2-writer and 16-writer results, with an independent-key control at each width.
+Start times for deployment and graceful takeover are the CLI invocation and Compose stop request, respectively. Output retains
+the CLI, trial-load and convergence times and the first recovered read and successor epoch. Use the workflow's
+`first_backend` input to reverse the order for a repeat.
+
+The release results include the SeaweedFS shared-key create rounds that exceeded the six-second completion target.
+They retain all HTTP responses and the window counts. [Coworkerd 0.6.0 object storage acceptance](../../docs/object-storage-acceptance.md)
+
 The kernel archive build runs two launcher cases against the freshly generated system call tables. Both use the
 [sandbox Compose configuration](../../docker/docker-compose.sandbox.yml) and verify readiness of ordinary,
 quarantine and durable processes. Each serves a Worker, a Durable Object and a database query. The first uses the

@@ -321,15 +321,17 @@ async function waitForDatabaseCatalog(cluster) {
   });
 }
 
-async function sqlAtomicity(cluster) {
+async function sqlAtomicity(cluster, { checkCreateRevision = true } = {}) {
   const { path, token } = await cluster.tenant('sql-test');
   const database = `${path}/databases/ledger`;
   const { database: created, revision, tenantIndexRevision } = await cluster.api(database, { method: 'POST', token });
-  const { storage } = await cluster.api('/v1/status');
-  assert.equal(tenantIndexRevision, storage.tenantsRevision);
-  assert.equal(revision, created.createdRevision);
-  const retried = await cluster.api(database, { method: 'POST', token });
-  assert.deepEqual(retried, { tenant: 'sql-test', tenantIndexRevision, database: created });
+  if (checkCreateRevision) {
+    const { storage } = await cluster.api('/v1/status');
+    assert.equal(tenantIndexRevision, storage.tenantsRevision);
+    assert.equal(revision, created.createdRevision);
+    const retried = await cluster.api(database, { method: 'POST', token });
+    assert.deepEqual(retried, { tenant: 'sql-test', tenantIndexRevision, database: created });
+  }
   await waitForDatabaseCatalog(cluster);
   const query = (body) => cluster.api(`${database}/query`, { method: 'POST', token, body, timeout: 35000 });
   // The database's namespace can take time to become visible on the nodes.
@@ -432,7 +434,7 @@ async function databaseDispatches(cluster, db, owner) {
     .filter(row => row.nodeId === owner && row.namespaceId === db.namespaceId.slice(0, 12) && row.status === 200);
 }
 
-async function waitForDurableMembership(cluster, candidates = cluster.nodes) {
+export async function waitForDurableMembership(cluster, candidates = cluster.nodes) {
   // An early call can claim a shard or confirm a write using an incomplete
   // membership view.
   const expected = candidates.toSorted();

@@ -179,6 +179,12 @@ cp "$ROOT/docker/entrypoint.sh" "$ROOT/docker/storage-entrypoint.sh" "$STAGE/doc
 chmod 0755 "$STAGE/docker/entrypoint.sh" "$STAGE/docker/storage-entrypoint.sh"
 cp -R "$ROOT/docker/examples/hello" "$STAGE/docker/examples/hello"
 for page in install quickstart compat errors databases durable-objects; do cp "$ROOT/docs/guide/$page.md" "$STAGE/docs/$page.md"; done
+# The packaged guide links to these repository files at the release source.
+release_docs="https://github.com/coworkerd/coworkerd/blob/$COMMIT"
+sed -i.orig \
+  -e "s|](../object-storage-acceptance.md)|]($release_docs/docs/object-storage-acceptance.md)|g" \
+  -e "s|](../../tests/cluster/storage/|]($release_docs/tests/cluster/storage/|g" "$STAGE/docs/install.md"
+rm "$STAGE/docs/install.md.orig"
 # Guides are one directory closer to the examples in the package. INSTALL.md is another level up.
 sed -i.orig 's|](../../examples/durable-counter)|](../examples/durable-counter)|g' "$STAGE/docs/durable-objects.md"
 rm "$STAGE/docs/durable-objects.md.orig"
