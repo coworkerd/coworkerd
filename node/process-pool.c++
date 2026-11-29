@@ -1232,6 +1232,8 @@ struct ProcessGeneration {
   // Lifecycle snapshot shared memory.
   LifecycleView lifecycle;
   uint64_t lastCloseCheckPublication = 0;
+  uint64_t lastThreadStartPublication = 0;
+  bool rotateForThreadStarts = false;
   bool storageCloseUnconfirmed = false;
   SaturatedPlans saturatedPlans;
   // Tenant request contexts. workerd writes a `completed` row when a request's context
@@ -1729,6 +1731,7 @@ public:
   std::map<std::string, uint64_t> rotationCounts, rotationReasons;
   uint64_t nextRotationId = 1, nextRequestId = 1;
   double automaticRetryAt = 0, nextMemoryCheck = 0, nextBinaryCheck = 0, nextLauncherCheck = 0;
+  double nextThreadStartCheck = 0;
   uint64_t automaticBackoffMs = 0;
   BinaryHasher hasher;
   // The limits each Worker names, as the node resolves them (the Worker's own, else its tenant's
@@ -3388,12 +3391,17 @@ public:
     if (config.rotationBinaryCheckMs) {
       for (size_t i = 0; i < slots.size(); ++i) if (binaryMismatch(i)) enqueueAutomatic(i, "binary");
     }
+    const bool checkThreadStarts = now >= nextThreadStartCheck;
+    if (checkThreadStarts) nextThreadStartCheck = now + 500;
     for (size_t i = 0; i < slots.size(); ++i) {
       const auto& p = slots[i].current;
       // A durable process is never replaced for its age or its requests: its objects would all start again.
       if (!p || p->pid == 0 || p->readyAt == 0 || slots[i].durable) continue;
-      if (p->lifecycle.read().find("\"rotateForThreadStarts\":true") != std::string::npos)
-        enqueueAutomatic(i, "thread-starts");
+      if (checkThreadStarts && !p->rotateForThreadStarts) {
+        const auto snapshot = p->lifecycle.read(&p->lastThreadStartPublication);
+        p->rotateForThreadStarts = snapshot.find("\"rotateForThreadStarts\":true") != std::string::npos;
+      }
+      if (p->rotateForThreadStarts) enqueueAutomatic(i, "thread-starts");
       else if (config.rotationMaxAgeMs && now - p->readyAt >= double(config.rotationMaxAgeMs)) enqueueAutomatic(i, "age");
       else if (config.rotationMaxRequests && p->dispatched >= config.rotationMaxRequests) enqueueAutomatic(i, "requests");
     }
