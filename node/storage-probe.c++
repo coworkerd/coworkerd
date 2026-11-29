@@ -92,8 +92,9 @@ int runStorageCheck(int argc, char** argv) {
       auto members = reader.list(coworkerd::MEMBERS_PREFIX).wait(io.waitScope);
       membersListed = "\"objects\":" + std::to_string(members.objects.size()) + ",\"ok\":true";
     } catch (const kj::Exception& error) {
-      membersListed = "\"ok\":false,\"reason\":\"" + std::string(error.getDescription().cStr()).substr(0, 200) + "\"";
-      for (auto& c : membersListed) if (c == '\n') c = ' ';
+      auto reason = std::string(error.getDescription().cStr()).substr(0, 200);
+      for (auto& c : reason) if (c == '\n') c = ' ';
+      membersListed = "\"ok\":false,\"reason\":" + json::quote(reason);
     }
     // The read identity's prefix policy, when it names its node (reported, not required).
     std::string policy = "{\"checked\":false,\"reason\":\"COWORKERD_READ_NODE_ID names no node: the read identity's prefix policy "
