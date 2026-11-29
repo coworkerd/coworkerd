@@ -63,26 +63,6 @@ void DurableLogConfig::validate() const {
       "durableObjects.uploadRetryMaxMs is at least uploadRetryMs");
 }
 
-void ServerConfig::validatePlacementLimits() const {
-  KJ_REQUIRE(rootLimit > 0, "placement.rootLimit must be positive");
-  KJ_REQUIRE(nestedLimit > rootLimit, "placement.nestedLimit must exceed placement.rootLimit", rootLimit, nestedLimit);
-  KJ_REQUIRE(tenantRootLimit <= rootLimit && tenantNestedLimit <= nestedLimit,
-      "per-tenant placement limits must not exceed their effective node-wide limits",
-      tenantRootLimit, rootLimit, tenantNestedLimit, nestedLimit);
-}
-
-void ServerConfig::resolvePlacementLimits() {
-  const auto ordinarySlots = processPool.inFlightLimit * processPool.count;
-  // A durable-only node has no ordinary capacity from which to derive placement defaults.
-  if (ordinarySlots > 0) {
-    KJ_REQUIRE(ordinarySlots > 1 || (rootLimitGiven && nestedLimitGiven),
-        "one ordinary call slot needs explicit placement.rootLimit and placement.nestedLimit");
-    if (!nestedLimitGiven) nestedLimit = ordinarySlots;
-    if (!rootLimitGiven) rootLimit = std::min(ordinarySlots, nestedLimit) * 3 / 4;
-  }
-  validatePlacementLimits();
-}
-
 void ProcessPoolConfig::validate() const {
   KJ_REQUIRE((count > 0 || threadedDurableTestStorage) && count <= 256 && inFlightLimit > 0,
       "invalid process pool capacity");
@@ -90,9 +70,6 @@ void ProcessPoolConfig::validate() const {
       "processPool.ordinaryServer must be threaded; the ordinary upstream backend has been removed");
   KJ_REQUIRE(ordinaryServer != "threaded" || inFlightLimit <= 16384,
       "threaded process inFlightLimit must not exceed 16384");
-  KJ_REQUIRE(tenantInFlightLimit <= 16384,
-      "processPool.tenantInFlightLimit must be between 0 and 16384");
-  KJ_REQUIRE(tenantAdmissionWaitMs <= 60000, "processPool.tenantAdmissionWaitMs is at most 60000");
   KJ_REQUIRE(threadedResidentLimit > 0 && threadedResidentLimit <= 1840,
       "processPool.threadedResidentLimit must be between 1 and 1840");
   KJ_REQUIRE(quarantineProcesses <= 256, "invalid quarantine process capacity");
@@ -206,13 +183,6 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.peerTimeoutMs = root.getPeerTimeoutMs();
   result.clockOffsetMsForTest = root.getClockOffsetMsForTest();
   auto placement = root.getPlacement();
-  result.rootLimit = placement.getRootLimit();
-  result.nestedLimit = placement.getNestedLimit();
-  result.rootLimitGiven = given({"placement", "rootLimit"}).has_value();
-  result.nestedLimitGiven = given({"placement", "nestedLimit"}).has_value();
-  result.tenantRootLimit = placement.getTenantRootLimit();
-  result.tenantNestedLimit = placement.getTenantNestedLimit();
-  result.tenantBorrowBelowPercent = placement.getTenantBorrowBelowPercent();
   result.idleMs = placement.getIdleMs();
   result.homeProbability = placement.getHomeProbability();
   result.avoidMaxMs = placement.getAvoidMaxMs();
@@ -222,13 +192,6 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.subcalls = placement.getSubcalls().cStr();
   KJ_REQUIRE(result.subcalls == "home" || result.subcalls == "local",
       "placement.subcalls is \"home\" or \"local\"", result.subcalls.c_str());
-  KJ_REQUIRE(!result.rootLimitGiven || result.rootLimit > 0, "placement.rootLimit must be positive");
-  KJ_REQUIRE(!result.nestedLimitGiven || result.nestedLimit > 1, "placement.nestedLimit must be at least 2");
-  if (result.rootLimitGiven && result.nestedLimitGiven) result.validatePlacementLimits();
-  KJ_REQUIRE((!result.rootLimitGiven || result.tenantRootLimit <= result.rootLimit) &&
-      (!result.nestedLimitGiven || result.tenantNestedLimit <= result.nestedLimit),
-      "per-tenant placement limits must not exceed their node-wide limits");
-  KJ_REQUIRE(result.tenantBorrowBelowPercent <= 100, "placement.tenantBorrowBelowPercent must be in [0, 100]");
   KJ_REQUIRE(result.idleMs > 0 && result.avoidMaxMs > 0 && result.connectBackoffMs > 0,
       "placement durations must be positive");
   KJ_REQUIRE(std::isfinite(result.homeProbability) && result.homeProbability >= 0 && result.homeProbability <= 1,
@@ -242,11 +205,8 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.processPool.inFlightLimitGiven = given({"processPool", "inFlightLimit"}).has_value();
   result.processPool.ordinaryServer = pool.getOrdinaryServer().cStr();
   result.processPool.threadedExecutable = pool.getThreadedExecutable().cStr();
-  if (given({"processPool", "tenantInFlightLimit"})) result.processPool.tenantInFlightLimit = pool.getTenantInFlightLimit();
-  result.processPool.tenantAdmissionWaitMs = pool.getTenantAdmissionWaitMs();
   result.processPool.threadedMemoryBytes = pool.getThreadedMemoryBytes();
   result.processPool.threadedResidentLimit = pool.getThreadedResidentLimit();
-  result.processPool.threadedThreadIdleMs = pool.getThreadedThreadIdleMs();
   result.processPool.ordinaryCopyLingerMs = pool.getOrdinaryCopyLingerMs();
   result.processPool.cpuLimitMs = root.getCpuLimitMs();
   result.processPool.memoryLimitMiB = root.getMemoryLimitMiB();

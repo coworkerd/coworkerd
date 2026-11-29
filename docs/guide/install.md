@@ -497,12 +497,11 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `management.token` | required | The management token (see section 8); the environment variable `COWORKERD_MANAGEMENT_TOKEN` takes precedence. A node without one refuses to start |
 | `management.allowWithoutToken` | `false` | `true` lets a development node start without a token: its management endpoints are then open to whoever reaches its ingress or peer port, and it warns at startup |
 | `processPool.count` | `1` | The number of ordinary workerd processes |
-| `processPool.inFlightLimit` | derived for ordinary and quarantine processes; 512 for durable processes | An explicit value sets the ceiling on each process. See [waiting-call capacity](#waiting-call-capacity). |
+| `processPool.inFlightLimit` | `512` | Per-process admission limit for durable calls. See [waiting-call admission](#waiting-call-admission) for ordinary and quarantine processes. |
 | `processPool.ordinaryServer` | `threaded` | The execution backend for ordinary and quarantine processes. Use `threaded` when specifying this field |
 | `processPool.threadedExecutable` | `coworkerd-threaded` beside `coworkerd` | Executable for ordinary, quarantine and durable processes. Build it with `//src/workerd/threaded:coworkerd-threaded` in the matching workerd fork |
 | `processPool.threadedMemoryBytes` | `0` | Native process memory budget in bytes. `0` divides 80% of the node's actual memory budget among ordinary, quarantine and durable processes plus one replacement generation. An explicit value cannot exceed this share |
 | `processPool.threadedResidentLimit` | `1840` | Maximum resident Worker versions in a native process, from `1` to `1840` for this shared pointer-space build. Memory and address budgets can refuse earlier. Idle versions are evicted before a new version is admitted |
-| `processPool.threadedThreadIdleMs` | `60000` | Native call threads above the warm pool of 32 are released after this idle interval. `0` keeps them. The pool grows up to `inFlightLimit`; eight separate control loops maintain state and return pre-execution refusals |
 | `processPool.ordinaryCopyLingerMs` | `1000` | How long a quiet stateless copy keeps its execution thread after its last task drains. `0` releases the thread when work drains. The warm isolate stays eligible for reuse under the existing idle and memory rules. `COWORKERD_ORDINARY_COPY_LINGER_MS` overrides this setting |
 | `quarantineProcesses` | `2` | The number of quarantine processes. A **tenant** identified as the culprit (all its Workers) is kept here for an observation period, assigned to one of them by the tenant's hash, so that a tenant crashing a quarantine process does not affect the tenants in another shard; deployment **trial loads** run here too (in the target tenant's shard), so that a new version crashing a process does not take the in-flight requests of the ordinary processes with it. `0`: no quarantine processes; suspects and trial loads both fall back to the ordinary processes (not recommended) |
 | `suspectBaseMs` / `suspectMaxMs` | `600000` / `3600000` | Initial and maximum suspicion periods. Another offense while suspected or in local probation doubles the previous duration, capped by the maximum |
@@ -536,9 +535,6 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `membership.clockSkewToleranceMs` / `membership.createSettleMs` | `2000` / `1000` | How far this machine's clock may be from the store's `Date` (more refuses the start, and is only warned of while running); how long a new epoch's registration settles before it is read back |
 | `membership.backend` / `desiredState.backend` | `objectStore` with the `storage` block | Where the members and the desired state are kept: a node started with `--config` requires `objectStore` for both, and `file` is only the command line's test form (a 0.3 `etcd` backend is refused, section 9) |
 | `desiredState.pollIntervalMs` | `5000` | How often the node reads the tenant index's hint, and what changed (50 to 3600000) |
-| `placement.tenantRootLimit` | `0` | Per-tenant share for concurrent root calls on this node, excluding Durable Object and database calls. At `0` only the node-wide `rootLimit` applies. |
-| `placement.tenantNestedLimit` | `0` | Per-tenant share for concurrent nested calls on this node, excluding Durable Object and database calls. At `0` only the node-wide `nestedLimit` applies. |
-| `placement.tenantBorrowBelowPercent` | `0` | Integer between `0` and `100`. `0` keeps enabled per-tenant limits hard. Otherwise, a tenant beyond its share can borrow while total node occupancy (roots plus nested calls) is strictly below this percentage of `rootLimit` for a root or `nestedLimit` for a nested call. At or above that threshold, new calls beyond a tenant’s share get the existing retryable `503 OVERLOADED` tenant refusal. Calls already admitted may finish. Node state at `placement.tenantAdmission` shows current `borrowed` occupancy and cumulative `busyRejections` by tenant and call type. |
 | `placement.subcalls` | `local` | Stateless Service Binding fetch / method placement: `local` tries the caller's node first and falls back to the normal warm/home policy on refusal. Select `home` to use that policy directly for memory-first deployments or large caller fan-out. Object calls follow their shard owner |
 | `placement.*`, `membership.*`, `desiredState.*` | see the schema | Detailed parameters of placement, membership and the desired state; `storage` is the shorthand of `desiredState.objectStore` (they cannot both be given) and puts the desired state and the membership on the object store, which a node requires. Entries in `placements` use `nodeId`, and Workers their full name `tenant/Worker` |
 | `control.*` | see "The control plane" in section 4 | Used only by `coworkerd-apiserver` (`listenAddress`, `adminCredential`, `pathRouting`, `maxUploadBytes`, `serverTimeoutMs`, `pollIntervalMs`, `temporaryDirectory`), but every daemon validates the section: a malformed `control` section stops a node too |
@@ -550,7 +546,7 @@ descendants. When the first pass finds no candidate, ingress can retry soft refu
 fewer in-flight calls for that Worker among equally healthy nodes. For a CPU saturation refusal it
 uses the node-wide count. The usual limits still apply. [Cluster placement](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#7-placement)
 
-The experimental `processPool.tenantInFlightLimit` is disabled by default (`0`). When omitted, it creates no tenant execution counters or waiters and imposes no per-tenant call limit. It is not recommended for use; CPU-share fairness remains under evaluation. Explicit nonzero settings retain the experimental borrowable limit and `tenantAdmissionWaitMs` wait setting for development only. Per-request CPU and memory limits, process memory admission, node watermarks, and total process safety limits still apply.
+The configuration loader accepts the retired placement fields `rootLimit`, `nestedLimit`, `tenantRootLimit`, `tenantNestedLimit` and `tenantBorrowBelowPercent`, and the retired process-pool fields `tenantInFlightLimit`, `tenantAdmissionWaitMs` and `threadedThreadIdleMs`. Remove these fields from existing configurations. Ordinary and quarantine calls use resource-based admission.
 
 All fields are in `ServerConfig` of the source `common/schema/coworkerd.capnp`. Fields with `ForTest` are for tests only; do not set them in production. A configuration that names `etcdEndpoint` or `etcdCredentialsFile`, or `etcd` as a backend, is refused with a sentence that says 0.4 has no etcd (section 9).
 
@@ -575,22 +571,11 @@ Names ending in `_FOR_TEST` are for tests only.
 `COWORKERD_PROCESS_COUNT`, `COWORKERD_STACK_DIR`, and `COWORKERD_CONTROL_ADDRESS` (the control plane's address, written into `egress.clusterAddresses`, default `apiserver:8940`);
 with `COWORKERD_CONFIG=<file>` set, that file is used directly. Both ways give the same configuration. The secrets directory is `COWORKERD_SECRETS_DIR` (default `/var/lib/coworkerd-secrets`); either way the management token, `COWORKERD_MANAGEMENT_TOKEN` or else the secrets directory's `management-token`, reaches the node through its environment, so it takes precedence over a file's `management.token`.
 
-### Waiting-call capacity
+### Waiting-call admission
 
-The node's call ceilings are an overload fuse, with new roots stopped before nested calls so
-that admitted trees can continue. An ordinary or quarantine process defaults to one slot
-per MiB of its assigned memory, between 512 and 16,384 before any task or descriptor reduction,
-and the node defaults to all ordinary slots for nested calls and three quarters for roots.
-A large node under load can start thousands of native call threads, up to the resolved ceiling in each process.
-A Worker that waits on an upstream for a long time can reach the fuse first on a small node, and
-operators can raise it by adding memory and OS capacity or explicitly setting
-`processPool.inFlightLimit` after checking the budgets.
+Ordinary and quarantine processes start execution threads on demand for stateless Worker copies. Calls waiting for upstream I/O, streaming or WebSocket events keep their contexts and can share a copy with other calls. The last task starts the thread's linger interval. The evaluated isolate remains available for a new owner according to its idle and memory rules.
 
-An explicit setting is taken as given. An omitted placement ceiling stays within the
-ordinary slots, and an omitted root ceiling leaves room below an explicit nested ceiling.
-A one-slot ordinary pool needs both placement limits set explicitly. Durable processes
-keep a default of 512 calls per process. [Historical readings and reproduction](https://github.com/coworkerd/coworkerd/blob/main/docs/waiting-call-capacity.md)
-
+The node and native process budget their own socket descriptors and outstanding call memory. The native process also reserves memory and descriptors when it starts an owner. A pre-dispatch resource refusal names the limiting resource when known. CPU headroom governs growth to additional copies, and per-invocation limits continue to apply. [Execution model](../execution-model.md)
 
 ### Invocation budgets
 
@@ -613,13 +598,13 @@ A Durable Object's outgoing `fetch()` between incoming events has no invocation 
 
 ### Inbound HTTP capacity
 
-A connected Worker request holds a concurrent root slot on its execution node for the duration of the response, including idle streaming time. The node refuses new roots when its combined root and nested occupancy reaches `placement.rootLimit`. Set `placement.tenantRootLimit` to reserve room for other tenants. A new root that reaches either limit receives `503 OVERLOADED` before dispatch.
+An ordinary HTTP call keeps its execution transport until the response and attached work finish. Admission uses the node and process descriptor and memory budgets. A confirmed shortage can return `503 OVERLOADED` before dispatch.
 
 ### Inbound WebSocket capacity
 
 The ingress node counts pending upgrades and open WebSockets together across all tenants. When the ceiling is full, the node sends `503 WEBSOCKET_NODE_CAPACITY` before dispatch. Ordinary HTTP requests use their own admission rules.
 
-At startup the node reserves the process pool's descriptor budget and 256 extra descriptors for HTTP, listeners, storage and other files. It budgets two descriptors for each WebSocket place, allowing for the client socket and an upstream socket. The node raises its soft `RLIMIT_NOFILE` to cover the sum when needed. It fits as many places as the hard limit allows, also respecting `kern.maxfilesperproc` on macOS. If the requested number does not fit, startup logs `ingress-websocket-capacity` with the requested and effective places and the hard limit. If there is no room for one place, the node refuses to start.
+At startup the node reserves descriptors for process control and durable calls, plus 256 for HTTP, listeners, storage and other files. The ordinary transport and ingress upgrades draw on the remaining descriptor budget. It budgets two descriptors for each WebSocket place, allowing for the client socket and an upstream socket. The node raises its soft `RLIMIT_NOFILE` to cover the sum when needed. It fits as many places as the hard limit allows, also respecting `kern.maxfilesperproc` on macOS. If the requested number does not fit, startup logs `ingress-websocket-capacity` with the requested and effective places and the hard limit. If there is no room for one place, the node refuses to start.
 
 The default request is **2,048 places**. Set a positive `ingress.webSocketsPerNode` to choose a different ceiling. The node reports the effective ceiling in its startup configuration and in `webSockets.limitPerNode` on `/__coworkerd/state`. The same state section reports `inUse` for the number of held places and `places` and `refused` for the per-tenant counts.
 

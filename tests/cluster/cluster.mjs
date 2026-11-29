@@ -175,7 +175,9 @@ export class Cluster {
       overrides['budget-origin'] = {
         image: 'node:22-trixie', networks: ['backend'],
         command: ['node', '-e', `require("node:http").createServer((_, res) => {
-          setTimeout(() => res.end("origin"), ${JSON.stringify(this.budgetLifetime.delayMs ?? 0)});
+          const delay = ${JSON.stringify(this.budgetLifetime.delayMs ?? 0)};
+          if (delay > 0) setTimeout(() => res.end("origin"), delay);
+          else res.end("origin");
         }).listen(8080, "0.0.0.0")`],
       };
     }

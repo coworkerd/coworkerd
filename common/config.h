@@ -84,13 +84,9 @@ struct ProcessPoolConfig {
   std::string ordinaryServer = "threaded";
   std::string threadedExecutable;
   bool threadedDurableTestStorage = false;
-  // Experimental per-tenant calls per native process; disabled unless explicitly configured.
-  uint32_t tenantInFlightLimit = 0;
-  uint32_t tenantAdmissionWaitMs = 1000;
   // 0 derives a process share from the node's actual memory budget, including a spare generation.
   uint64_t threadedMemoryBytes = 0;
   uint32_t threadedResidentLimit = 1840;
-  uint32_t threadedThreadIdleMs = 60000;
   uint32_t ordinaryCopyLingerMs = 1000;
   uint64_t ordinaryNodeMemoryBytes = 16ull << 20;
   uint64_t ordinaryNodeDescriptors = 256;
@@ -107,7 +103,6 @@ struct ProcessPoolConfig {
   std::string sandboxPlanJson, sandboxWarning;
   bool inFlightLimitGiven = false;
   uint32_t durableInFlightLimit() const { return inFlightLimitGiven ? inFlightLimit : 512; }
-  uint32_t processInFlightLimit(bool durable) const { return durable ? durableInFlightLimit() : inFlightLimit; }
   uint32_t processCpuLimitMs(bool durable) const {
     return durable ? std::min(cpuLimitMs, DURABLE_CPU_CEILING_MS) : cpuLimitMs;
   }
@@ -263,15 +258,6 @@ struct ServerConfig {
   bool disableAlreadyPlacedForTest = false;
   uint32_t peerTimeoutMs = 2000;
   int64_t clockOffsetMsForTest = 0;
-  uint32_t rootLimit = 128;
-  uint32_t nestedLimit = 384;
-  bool rootLimitGiven = false;
-  bool nestedLimitGiven = false;
-  void resolvePlacementLimits();
-  void validatePlacementLimits() const;
-  uint32_t tenantRootLimit = 0;
-  uint32_t tenantNestedLimit = 0;
-  uint32_t tenantBorrowBelowPercent = 0;
   uint32_t idleMs = 30000;
   double homeProbability = 0.05;
   uint32_t avoidMaxMs = 2000;

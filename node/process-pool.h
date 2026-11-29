@@ -63,9 +63,8 @@ public:
   bool ordinaryCpuHeadroom = true;
 private:
   friend class ProcessPool;
-  explicit ProcessCall(std::shared_ptr<ProcessGeneration> process, std::string tenant = {});
+  explicit ProcessCall(std::shared_ptr<ProcessGeneration> process);
   std::shared_ptr<ProcessGeneration> process;
-  std::string tenant;
   bool finished = false;
   bool durableResponseComplete = false;
 };
@@ -91,11 +90,6 @@ public:
   ~ProcessPool() noexcept(false);
   kj::Promise<void> run();
   bool available(const std::string& worker);
-  struct TenantExecutionLimit {
-    uint32_t inFlight = 0, limit = 0;
-    std::vector<std::shared_ptr<TenantExecutionState>> states;
-  };
-  std::optional<TenantExecutionLimit> tenantExecutionLimit(const std::string& worker);
   bool quarantined(const std::string& worker) const;
   // Ready to take work: every ordinary process (a quarantine shard's state does not decide it).
   bool ready() const;

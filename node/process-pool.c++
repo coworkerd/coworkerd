@@ -341,7 +341,8 @@ public:
     filling = true;
     auto done = kj::defer([this] { filling = false; });
     while (idle.size() < IDLE_CONNECTIONS) {
-      if (ordinaryBudget && ordinaryBudget->descriptorsRemaining == 0) break;
+      // Keep a descriptor available for demand-driven connects to other generations.
+      if (ordinaryBudget && ordinaryBudget->descriptorsRemaining <= 1) break;
       idle.push_back(co_await connectNative());
     }
   }
@@ -479,6 +480,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     codec.decodeRaw(descriptor.asArray(), root);
     kj::String prefix;
     kj::String invocation;
+    uint64_t envelopeBytes = descriptor.size();
     if (threadedDurable) {
       const auto id = json::field(root.asReader(), "invocationId");
       if (id.isString()) invocation = kj::str(id.getString());
@@ -487,7 +489,6 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       prefix = kj::str("D", codec.encodeRaw(route), "\n");
       KJ_REQUIRE(prefix.size() <= 4096, "durable routing preface is too large");
     } else {
-      uint64_t envelopeBytes = descriptor.size();
       if (nativeProps) {
         for (auto segment : nativeProps->getSegmentsForOutput()) envelopeBytes += segment.asBytes().size();
       }
@@ -524,7 +525,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       co_return kj::heapString(resource, size);
     };
     if (ordinaryBudget) {
-      const auto ordinaryMemory = (uint64_t{256} << 10) + uint64_t(descriptor.size()) * 2;
+      const auto ordinaryMemory = (uint64_t{256} << 10) + envelopeBytes * 2;
       if (ordinaryMemory > ordinaryBudget->memoryRemaining) refuseCapacity("node memory");
       connection->ordinaryMemory = kj::heap<OrdinaryNativeBudget::Credit>(ordinaryBudget, 0, ordinaryMemory);
     }
@@ -1237,7 +1238,6 @@ struct ProcessGeneration {
   // and crash accounting. They no longer occupy an admission slot.
   uint32_t completedDurableResponses = 0;
   uint32_t admissionInFlight() const { return inFlight - completedDurableResponses; }
-  std::shared_ptr<TenantExecutionState> tenantExecution;
   uint64_t dispatched = 0;
   std::map<std::string, ProcessCall*> calls;
   // RPC failure may finish the calls before waitpid observes the crash. This is
@@ -1591,11 +1591,9 @@ struct ProcessGeneration {
     contextsDropped += before - openContexts.size();
   }
 };
-ProcessCall::ProcessCall(std::shared_ptr<ProcessGeneration> process, std::string tenant)
-    : processId(process->id), generation(process->generation), process(std::move(process)),
-      tenant(this->process->tenantExecution ? std::move(tenant) : std::string()) {
+ProcessCall::ProcessCall(std::shared_ptr<ProcessGeneration> process)
+    : processId(process->id), generation(process->generation), process(std::move(process)) {
   ++this->process->inFlight;
-  if (!this->tenant.empty()) this->process->tenantExecution->enter(this->tenant);
 }
 ProcessCall::~ProcessCall() { finish(); }
 void ProcessCall::sqlClientDisconnected() noexcept {
@@ -1635,7 +1633,6 @@ void ProcessCall::finish() {
   KJ_ASSERT(process->inFlight > 0);
   --process->inFlight;
   if (durableResponseComplete) --process->completedDurableResponses;
-  if (!tenant.empty()) process->tenantExecution->leave(tenant);
   if (dispatched) {
     if (process->recentDispatched.size() == 4096) process->recentDispatched.pop_front();
     process->recentDispatched.push_back({workerId, versionId, invocationId});
@@ -1911,9 +1908,7 @@ public:
       this->config.quarantineProcesses = static_cast<uint32_t>(parsed);
     }
     for (const auto& setting : {std::pair{"COWORKERD_IDLE_EVICT_MS", &this->config.idleEvictMs},
-                               std::pair{"COWORKERD_TENANT_IN_FLIGHT_LIMIT", &this->config.tenantInFlightLimit},
                                std::pair{"COWORKERD_THREADED_RESIDENT_LIMIT", &this->config.threadedResidentLimit},
-                               std::pair{"COWORKERD_THREADED_THREAD_IDLE_MS", &this->config.threadedThreadIdleMs},
                                std::pair{"COWORKERD_ROTATION_DRAIN_TIMEOUT_MS", &this->config.rotationDrainTimeoutMs},
                                std::pair{"COWORKERD_ROTATION_TERM_GRACE_MS", &this->config.rotationTermGraceMs},
                                std::pair{"COWORKERD_ROTATION_BINARY_CHECK_MS", &this->config.rotationBinaryCheckMs},
@@ -3327,12 +3322,6 @@ public:
   bool admitted(const ProcessGeneration& p) const {
     return readyForDispatch(p) && !callCapacityLimit(p);
   }
-  bool admittedTenant(const ProcessGeneration& p, const std::string& worker) const {
-    if (!admitted(p)) return false;
-    if (!p.tenantExecution) return true;
-    return !p.tenantExecution->limited(tenantOf(worker));
-  }
-
   // ---- Rotation ----
   void track(uint64_t id, const std::string& status, uint64_t rotationId = 0) {
     rotationRequests[id] = {status, rotationId};
@@ -3881,27 +3870,8 @@ bool ProcessPool::quarantined(const std::string& worker) const {
 bool ProcessPool::available(const std::string& worker) {
   impl->refresh();
   const auto quarantine = quarantined(worker);
-  for (const auto& s : impl->slots) if (!s.durable && s.quarantine == quarantine && s.current && impl->admittedTenant(*s.current, worker)) return true;
+  for (const auto& s : impl->slots) if (!s.durable && s.quarantine == quarantine && s.current && impl->admitted(*s.current)) return true;
   return false;
-}
-std::optional<ProcessPool::TenantExecutionLimit> ProcessPool::tenantExecutionLimit(const std::string& worker) {
-  if (impl->config.tenantInFlightLimit == 0) return std::nullopt;
-  impl->refresh();
-  const auto quarantine = quarantined(worker);
-  const auto tenant = tenantOf(worker);
-  TenantExecutionLimit result;
-  for (const auto& s : impl->slots) if (!s.durable && s.quarantine == quarantine && s.current &&
-      impl->admitted(*s.current)) {
-    if (s.current->tenantExecution->limited(tenant)) {
-      if (result.states.empty()) {
-        result.inFlight = s.current->tenantExecution->count(tenant);
-        result.limit = impl->config.tenantInFlightLimit;
-      }
-      result.states.push_back(s.current->tenantExecution);
-    }
-  }
-  if (result.states.empty()) return std::nullopt;
-  return result;
 }
 uint32_t ProcessPool::durableProcesses() const { return impl->config.durableProcesses; }
 bool ProcessPool::durableHot(const std::string& hash) const {
@@ -4043,7 +4013,7 @@ std::shared_ptr<ProcessGeneration> ProcessPool::ordinaryProcess(const std::strin
   std::vector<std::string> ids;
   for (const auto& s : impl->slots) if (!s.durable && s.quarantine == quarantine && s.current && s.current->pid > 0) ids.push_back(s.id);
   for (const auto& id : rendezvousOrder(placementKey(worker, quarantine), ids)) for (const auto& s : impl->slots) {
-    if (s.id == id && s.current && impl->admittedTenant(*s.current, worker)) return s.current;
+    if (s.id == id && s.current && impl->admitted(*s.current)) return s.current;
   }
   return {};
 }
@@ -4053,7 +4023,7 @@ std::shared_ptr<ProcessCall> ProcessPool::select(const std::string& worker) {
   auto process = ordinaryProcess(worker, quarantine);
   if (!process) return {};
   if (quarantine) ++impl->quarantineDispatches;
-  return std::shared_ptr<ProcessCall>(new ProcessCall(process, process->tenantExecution ? tenantOf(worker) : std::string()));
+  return std::shared_ptr<ProcessCall>(new ProcessCall(process));
 }
 std::optional<uint32_t> ProcessPool::fullProcessLimit(const std::string& worker, const std::string& objectKey) {
   impl->refresh();
@@ -4080,11 +4050,11 @@ std::optional<std::pair<std::string, uint64_t>> ProcessPool::threadedGenerationH
     if (!s.durable && s.quarantine == quarantine && s.current && s.current->pid > 0) ids.push_back(s.id);
   if (ids.size() == 1) {
     for (const auto& s : impl->slots)
-      if (s.id == ids.front() && s.current && impl->admittedTenant(*s.current, worker)) return std::pair{s.id, s.current->generation};
+      if (s.id == ids.front() && s.current && impl->admitted(*s.current)) return std::pair{s.id, s.current->generation};
     return std::nullopt;
   }
   for (const auto& id : rendezvousOrder(placementKey(worker, quarantine), ids)) for (const auto& s : impl->slots) {
-    if (s.id == id && s.current && impl->admittedTenant(*s.current, worker)) return std::pair{s.id, s.current->generation};
+    if (s.id == id && s.current && impl->admitted(*s.current)) return std::pair{s.id, s.current->generation};
   }
   return std::nullopt;
 }
@@ -4097,9 +4067,9 @@ std::shared_ptr<ProcessCall> ProcessPool::selectTrial(const std::string& worker)
   std::vector<std::string> ids;
   for (const auto& s : impl->slots) if (s.quarantine && s.current && s.current->pid > 0) ids.push_back(s.id);
   for (const auto& id : rendezvousOrder(placementKey(worker, true), ids)) for (const auto& s : impl->slots) {
-    if (s.id == id && s.current && impl->admittedTenant(*s.current, worker)) {
+    if (s.id == id && s.current && impl->admitted(*s.current)) {
       ++impl->trialDispatches;
-      return std::shared_ptr<ProcessCall>(new ProcessCall(s.current, s.current->tenantExecution ? tenantOf(worker) : std::string()));
+      return std::shared_ptr<ProcessCall>(new ProcessCall(s.current));
     }
   }
   return {};
@@ -4294,11 +4264,8 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
   std::ostringstream out; out << std::setprecision(17) << "{\"configuration\":{\"count\":" << impl->config.count
       << ",\"cpuLimitMs\":" << impl->config.cpuLimitMs
       << ",\"memoryLimitMiB\":" << impl->config.memoryLimitMiB
-      << ",\"tenantInFlightLimit\":" << impl->config.tenantInFlightLimit
-      << ",\"tenantAdmissionWaitMs\":" << impl->config.tenantAdmissionWaitMs
       << ",\"threadedMemoryBytes\":" << impl->config.threadedMemoryBytes
       << ",\"threadedResidentLimit\":" << impl->config.threadedResidentLimit
-      << ",\"threadedThreadIdleMs\":" << impl->config.threadedThreadIdleMs
       << ",\"ordinaryCopyLingerMs\":" << impl->config.ordinaryCopyLingerMs
       << ",\"wasmMemoryCapMiB\":" << impl->wasmMemoryCapMiB()
       << ",\"idleEvictMs\":" << impl->config.idleEvictMs

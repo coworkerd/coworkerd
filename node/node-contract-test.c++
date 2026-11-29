@@ -988,10 +988,8 @@ void nativeConfig() {
   const auto decoded = ServerConfig::load(directory / "default.json");
   for (const auto* config : {&direct, &decoded}) {
     KJ_REQUIRE(config->processPool.ordinaryServer == "threaded");
-    KJ_REQUIRE(config->processPool.tenantInFlightLimit == 0);
     KJ_REQUIRE(config->ingressKeepalive.idleSeconds == 30 && config->ingressKeepalive.intervalSeconds == 10 &&
         config->ingressKeepalive.probes == 3);
-    KJ_REQUIRE(config->processPool.tenantAdmissionWaitMs == 1000);
     KJ_REQUIRE(config->processPool.cpuLimitMs == 30000 && config->processPool.processCpuLimitMs(true) == 30000);
   }
   write(directory / "limits.json", "{\"cpuLimitMs\":200,\"memoryLimitMiB\":64}");
@@ -1008,7 +1006,6 @@ void nativeConfig() {
   KJ_REQUIRE(kj::runCatchingExceptions([&] { ServerConfig::load(directory / "keepalive-invalid.json"); }) != kj::none);
   write(directory / "disabled.json", "{\"processPool\":{\"tenantInFlightLimit\":0,\"tenantAdmissionWaitMs\":25}}");
   const auto disabled = ServerConfig::load(directory / "disabled.json");
-  KJ_REQUIRE(disabled.processPool.tenantInFlightLimit == 0 && disabled.processPool.tenantAdmissionWaitMs == 25);
   disabled.processPool.validate();
 }
 

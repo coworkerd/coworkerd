@@ -10,6 +10,32 @@ async function ordinary(cluster) {
   return { child, rotation: processes.rotation };
 }
 
+export async function statelessWarmOwner(cluster) {
+  const url = cluster.urls[cluster.nodes[0]];
+  await eventually('the initial process has no ordinary copy owners', async () => {
+    assert.equal((await ordinary(cluster)).child.lifecycle.copyThreads, 0);
+  });
+  const tenant = await cluster.tenant('stateless-warm');
+  const workerId = `${tenant.name}/counter`;
+  await cluster.deploy(tenant, 'counter', `
+    let calls = 0;
+    export default { fetch() { return new Response(String(++calls)); } };
+  `);
+  const call = () => request(url, '/' + workerId);
+  const first = await call();
+  assert.equal(first.status, 200);
+  const second = await call();
+  assert.deepEqual(second, { status: 200, text: String(Number(first.text) + 1) });
+  const starts = await eventually('the owner exited and the evaluated isolate stayed warm', async () => {
+    const { lifecycle } = (await ordinary(cluster)).child;
+    assert.equal(lifecycle.copyThreads, 0);
+    assert.ok(lifecycle.residentWorkers.some(copy => copy.workerId === workerId));
+    return lifecycle.copyThreadStarts;
+  }, { timeout: 5000, interval: 50 });
+  assert.deepEqual(await call(), { status: 200, text: String(Number(second.text) + 1) });
+  assert.equal((await ordinary(cluster)).child.lifecycle.copyThreadStarts, starts + 1);
+}
+
 export async function statelessWaits(cluster) {
   const url = cluster.urls[cluster.nodes[0]];
   const tenant = await cluster.tenant(statelessOrigin.tenant);
@@ -18,9 +44,15 @@ export async function statelessWaits(cluster) {
     const action = new URL(request.url).searchParams.get('action');
     if (action === 'slow') return new Response(await (await fetch('http://budget-origin:8080/')).text());
     if (action === 'sse') {
-      return new Response(new ReadableStream({ start(controller) {
-        controller.enqueue(new TextEncoder().encode('data: ready\\n\\n'));
-      }}), { headers: { 'content-type': 'text/event-stream' } });
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: ready\\n\\n'));
+        },
+        async pull(controller) {
+          await scheduler.wait(3000);
+          controller.close();
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } });
     }
     return new Response('ready');
   } };`);
@@ -46,7 +78,7 @@ export async function statelessWaits(cluster) {
     await assertWaiting(2);
     assert.deepEqual(await request(url, path), { status: 200, text: 'ready' });
     assert.deepEqual(await request(url, `/${tenant.name}/other`), { status: 200, text: 'other' });
-    for (const reader of readers.splice(0)) await reader.cancel();
+    await Promise.all(readers.map(async reader => assert.equal((await reader.read()).done, true)));
     for (let i = 0; i < 2; ++i) replies.push(request(url, path + '?action=slow'));
     await assertWaiting(2);
     assert.deepEqual(await request(url, path), { status: 200, text: 'ready' });

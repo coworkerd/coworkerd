@@ -1711,9 +1711,9 @@ public:
     return call;
   }
 
-  InvocationRejection refusal(std::string code, std::string reason, uint status = 503, bool root = false) {
+  InvocationRejection refusal(std::string code, std::string reason, uint status = 503, bool = false) {
     return {status, std::move(code), std::move(reason), memory.effectiveBand(),
-        admissionCredits.total(), root ? serverConfig.rootLimit : serverConfig.nestedLimit,
+        admissionCredits.total(), 0,
         std::min(serverConfig.rejectionAvoidMs, serverConfig.avoidMaxMs)};
   }
 
@@ -1927,34 +1927,12 @@ public:
     out << "]"; return out.str();
   }
 
-  std::string tenantAdmissionJson() const {
-    std::ostringstream out;
-    out << "{\"rootLimit\":" << serverConfig.tenantRootLimit << ",\"nestedLimit\":" << serverConfig.tenantNestedLimit
-        << ",\"borrowBelowPercent\":" << serverConfig.tenantBorrowBelowPercent << ",\"tenants\":[";
-    bool first = true;
-    for (const auto& [id, count] : admissionCredits.tenants()) {
-      if (count.empty()) continue;
-      if (!first) out << ',';
-      first = false;
-      out << "{\"tenant\":\"" << jsonEscape(id) << "\",\"inFlight\":{\"roots\":" << count.roots
-          << ",\"nested\":" << count.nested << "},\"rejections\":{\"roots\":" << count.rootRejections
-          << ",\"nested\":" << count.nestedRejections
-          << "},\"borrowed\":{\"roots\":" << count.borrowed(true, serverConfig.tenantRootLimit)
-          << ",\"nested\":" << count.borrowed(false, serverConfig.tenantNestedLimit)
-          << "},\"busyRejections\":{\"roots\":" << count.rootBusyRejections
-          << ",\"nested\":" << count.nestedBusyRejections << "}}";
-    }
-    out << "]}";
-    return out.str();
-  }
-
   std::string placementJson() const {
     std::ostringstream out; out << std::setprecision(17) << "{\"inFlight\":{\"roots\":" << admissionCredits.roots()
         << ",\"nested\":" << admissionCredits.nested() << ",\"total\":" << admissionCredits.total()
         << "},\"active\":{\"roots\":" << admissionCredits.activeRoots()
         << ",\"nested\":" << admissionCredits.activeNested()
-        << "},\"rootLimit\":" << serverConfig.rootLimit << ",\"nestedLimit\":" << serverConfig.nestedLimit
-        << ",\"tenantAdmission\":" << tenantAdmissionJson()
+        << "}"
         << ",\"loadBand\":\"" << memory.effectiveBand() << "\",\"loadBandForTest\":\"" << serverConfig.loadBandForTest << "\",\"p\":" << serverConfig.homeProbability
         << ",\"idleMs\":" << serverConfig.idleMs << ",\"hotVersions\":[";
     size_t n = 0;
@@ -10337,16 +10315,19 @@ void applyNodeDescriptorLimit(ServerConfig& config) {
   auto soft = limits.rlim_cur == RLIM_INFINITY ? UINT64_MAX : uint64_t(limits.rlim_cur);
   const auto hard = nodeHardDescriptorLimit(limits.rlim_max);
   soft = std::min(soft, hard);
-  const auto plan = coworkerd::planIngressDescriptors(soft, hard, poolDescriptors, config.webSocketsPerNode);
+  const uint64_t minimumOrdinaryDescriptors = pool.count + pool.quarantineProcesses;
+  const auto plan = coworkerd::planIngressDescriptors(
+      soft, hard, poolDescriptors + minimumOrdinaryDescriptors, config.webSocketsPerNode);
   KJ_REQUIRE(plan.webSockets > 0, "insufficient host descriptor hard limit for the node and one ingress WebSocket",
-      "required", poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS + coworkerd::DESCRIPTORS_PER_WEBSOCKET,
+      "required", poolDescriptors + minimumOrdinaryDescriptors +
+          coworkerd::OTHER_INGRESS_DESCRIPTORS + coworkerd::DESCRIPTORS_PER_WEBSOCKET,
       "hard limit", hard);
   const auto fixedDescriptors = poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS +
       uint64_t(plan.webSockets) * coworkerd::DESCRIPTORS_PER_WEBSOCKET;
-  const auto ordinaryDescriptors = std::min(coworkerd::remainingBudget(hard, fixedDescriptors),
+  const auto wanted = std::min(coworkerd::remainingBudget(hard, fixedDescriptors),
       pool.ordinaryNodeMemoryBytes / (uint64_t{256} << 10));
-  config.processPool.ordinaryNodeDescriptors = ordinaryDescriptors;
-  const auto desired = fixedDescriptors + ordinaryDescriptors;
+  const auto desired = fixedDescriptors + std::max(wanted, minimumOrdinaryDescriptors);
+  config.processPool.ordinaryNodeDescriptors = std::max(soft, desired) - fixedDescriptors;
   if (soft < desired) {
     limits.rlim_cur = static_cast<rlim_t>(desired);
     KJ_SYSCALL(setrlimit(RLIMIT_NOFILE, &limits), "cannot set node descriptor soft limit", desired);
@@ -10413,9 +10394,7 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
       << ",\"v8Sandbox\":" << (p.sandboxPlanJson.empty() ? std::string("null") : p.sandboxPlanJson)
       << ",\"syscalls\":{\"mode\":" << q(p.syscallsMode) << ",\"allowlistPath\":" << q(p.allowlistPath)
       << ",\"steady\":{\"mode\":" << q(p.steadySyscallsMode) << ",\"allowlistPath\":" << q(p.steadyAllowlistPath) << "}}"
-      << "},\"placement\":{\"ingressPlacement\":" << b(c.ingressPlacement) << ",\"rootLimit\":" << c.rootLimit << ",\"nestedLimit\":" << c.nestedLimit
-      << ",\"tenantRootLimit\":" << c.tenantRootLimit << ",\"tenantNestedLimit\":" << c.tenantNestedLimit
-      << ",\"tenantBorrowBelowPercent\":" << c.tenantBorrowBelowPercent
+      << "},\"placement\":{\"ingressPlacement\":" << b(c.ingressPlacement)
       << ",\"subcalls\":" << q(c.subcalls)
       << ",\"idleMs\":" << c.idleMs << ",\"homeProbability\":" << shortestNumber(c.homeProbability) << ",\"avoidMaxMs\":" << c.avoidMaxMs
       << ",\"rejectionAvoidMs\":" << c.rejectionAvoidMs << ",\"connectBackoffMs\":" << c.connectBackoffMs

@@ -1135,11 +1135,8 @@ async function durableHomeReuse(cluster) {
   }
 }
 
-function assertDefaultDurableLimits({ placement, processes }) {
-  const { count, inFlightLimit, durableInFlightLimit } = processes.configuration;
-  const ordinarySlots = count * inFlightLimit;
-  assert.equal(placement.rootLimit, Math.floor(ordinarySlots * 3 / 4));
-  assert.equal(placement.nestedLimit, ordinarySlots);
+function assertDefaultDurableLimits({ processes }) {
+  const { durableInFlightLimit } = processes.configuration;
   assert.equal(durableInFlightLimit, 512);
   assert.equal(processes.configuration.durableRawInFlightLimit, 544);
 }
@@ -1384,9 +1381,9 @@ async function durableRollingFirstCalls(cluster) {
     durable_objects: { bindings: [{ name: 'OBJECT', class_name: 'Record' }] },
     migrations: [{ tag: 'v1', new_sqlite_classes: ['Record'] }],
   } });
-  const { placement, processes } = await cluster.state(owner);
-  assertDefaultDurableLimits({ placement, processes });
-  assert.ok(callers < Math.min(placement.rootLimit, placement.nestedLimit, processes.configuration.durableInFlightLimit));
+  const state = await cluster.state(owner);
+  assertDefaultDurableLimits(state);
+  assert.ok(callers < state.processes.configuration.durableInFlightLimit);
   const original = await durableGeneration(cluster, owner);
   const prefix = '/' + tenant.name + '/worker';
   let attempted = 0;
