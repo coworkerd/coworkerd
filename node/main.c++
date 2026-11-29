@@ -2440,6 +2440,10 @@ public:
               << "\",\"reason\":\"" << jsonEscape(cleanReason(failure.reason)) << "\",\"source\":\"" << source
               << "\",\"rerouted\":" << (rerouted ? "true" : "false") << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
   }
+  void recordHttpForward(bool direct) {
+    ++(direct ? directHttpRequests : bridgedHttpRequests);
+  }
+
   // A backend result that arrived after its ingress response was complete: recorded only.
   void lateBackendFailure(const std::string& target, const kj::Exception& error, uint64_t completedAtUnixMs) {
     ++lateBackendFailures;
@@ -3372,6 +3376,8 @@ public:
            << ",\"budgetRejections\":" << budgetRejections
            << ",\"orderRejections\":" << orderRejections
            << ",\"forwardedInvocations\":" << forwardedInvocations
+           << ",\"httpForwarder\":{\"direct\":" << directHttpRequests
+           << ",\"bridge\":" << bridgedHttpRequests << "}"
            << ",\"peerUnavailableRejections\":" << peerUnavailableRejections
            << ",\"placement\":" << [&]() { auto value = placementJson(); value.pop_back(); return value + ",\"avoidance\":" + avoidanceJson + "}"; }()
            << ",\"peerConnections\":" << peerConnectionsJson
@@ -3913,6 +3919,7 @@ private:
   std::shared_ptr<const std::vector<std::string>> rootMaintenanceList;
   double lastObjectPrune = 0;
   uint64_t nextLoadCheckSequence = 1, loadChecks = 0, loadCheckColdLoads = 0, loadFailureReroutes = 0, lateBackendFailures = 0;
+  uint64_t directHttpRequests = 0, bridgedHttpRequests = 0;
   std::map<std::string, uint64_t> loadFailures, loadFailureDetails;
   coworkerd::AdmissionCredits admissionCredits;
   struct PausedAdmissionCounts {
@@ -9049,12 +9056,14 @@ public:
       auto upgradeAt = webSocket ? std::optional(webSocket->receivedAtMonotonicMs) : std::nullopt;
       workerService = server.openLocalRootHttp(opened.dispatcher, upgradeAt);
     }
-    const bool localUpgrade = webSocket && workerService.get() != nullptr;
+    const bool direct = workerService.get() != nullptr;
+    const bool localUpgrade = webSocket && direct;
     capnp::RemotePromise<rpc::EventDispatcher::GetHttpServiceResults> getHttp = nullptr;
-    if (workerService.get() == nullptr) {
+    if (!direct) {
       getHttp = opened.dispatcher.getHttpServiceRequest().send();
       workerService = factory.capnpToKj(getHttp.getHttp());
     }
+    if (!webSocket) server.recordHttpForward(direct);
     auto exchange = kj::heap<Exchange>(server, response, method, timing, std::move(target),
         std::move(requestLease), std::move(webSocket), localUpgrade);
     auto& ref = *exchange;

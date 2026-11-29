@@ -218,6 +218,8 @@ An uncertain outcome ends either pass. Soft refusals do not add node-wide avoida
 `[attempt]` log records `saturationFallback` and the state endpoint counts saturation refusals
 by code and successful second-pass placements under the `saturationFallback` decision.
 
+The authenticated node state (`GET /__coworkerd/state`) reports `httpForwarder.direct` and `httpForwarder.bridge`. They count ordinary public HTTP dispatches by the transport selected at ingress since the node started. Direct dispatch qualifies for a same-node GET or HEAD with a known-empty request body and a resolved local dispatcher. The bridge count includes remote dispatches and other requests handled by the forwarder. The counters are updated before settlement and exclude WebSocket upgrades.
+
 **Admission limits apply before any wait.** A node refuses new tree roots once `placement.rootLimit` (by default three quarters of the effective ordinary slots) calls are in flight and nested calls only at `placement.nestedLimit` (all the effective ordinary slots by default) (`503 OVERLOADED`): under overload new trees are held off first, while trees already admitted can finish. The memory band ([process isolation](process-isolation.md)) adds to it: in yellow a node refuses forwarded roots and nested calls for versions cold on it, in red all of them (`LOAD_BAND_REJECTED`); a request executing where it arrived is never refused by the band. A refusal carries the reason, the node's band and load and a suggested avoidance time.
 
 **Stateless isolate busy time.** The threaded kernel reports `isolateBusy` on each loaded stateless
