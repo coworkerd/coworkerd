@@ -7,6 +7,7 @@
 #include "coworkerd.capnp.h"
 #include "membership.h"
 #include "object-store.h"
+#include "peer-journal.h"
 #include "recovery-gate.h"
 #include "root-objects.h"
 
@@ -329,15 +330,16 @@ public:
   class PeerSink {
   public:
     virtual ~PeerSink() noexcept(false) = default;
+    virtual bool usesPersistentAppend() const { return false; }
     // The records, each behind its length: the answer is the highest sequence the peer holds of this stream, or a
     // refusal (its buffer is full, or this owner has been fenced).
     struct Accepted {
       uint64_t sequence = 0;
       std::string refusal;
     };
-    // `partial`: a piece of a record the calls after it complete (one transaction's frames can be larger than one
-    // message may carry); the peer holds the pieces and takes the record whole at the call that is not partial.
-    virtual kj::Promise<Accepted> append(std::string records, bool partial) = 0;
+    // `partial` marks a piece whose record continues in a later call. `recordOffset` is measured from the length
+    // prefix and is used by protected streams. The peer takes the record whole at the call that is not partial.
+    virtual kj::Promise<Accepted> append(std::string records, bool partial, uint32_t recordOffset) = 0;
     virtual kj::Promise<void> trim(uint64_t upTo) = 0;
     virtual kj::Promise<void> drop(std::vector<uint64_t> sequences) = 0;
   };
@@ -367,6 +369,10 @@ public:
     // not served and stop counting against the tenant's storage.
     std::function<bool(const std::string& namespaceId)> namespaceActive;
     std::function<kj::Promise<std::shared_ptr<DurableTailConnection>>(DurableTailTarget, DurableTailRound)> connectTail;
+    // Install only when the journal can be recovered and retired. The promise owns
+    // its bytes until the append worker returns a complete filesystem receipt.
+    std::function<kj::Promise<PeerJournalFile::Position>(PeerJournalSource, std::shared_ptr<const std::string>)>
+        appendPeerJournal;
   };
   DurableLog(Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
       kj::LowLevelAsyncIoProvider& lowLevel, const MembershipView& membership, Hooks hooks);
@@ -499,12 +505,14 @@ public:
   // ---- As a peer ----
   // A log stream another node opens here: "" and a stream id, or the refusal.
   std::string openIncoming(const std::string& nodeId, uint64_t nodeEpoch, const std::string& instance,
-      const std::string& destinationEpoch, uint64_t firstSeq, uint64_t& streamId);
+      const std::string& destinationEpoch, uint64_t firstSeq, uint64_t& streamId, bool persistent = false);
   struct AppendResult {
     uint64_t accepted = 0;
     std::string refusal;
   };
   AppendResult appendIncoming(uint64_t streamId, std::string_view records, bool partial = false);
+  kj::Promise<AppendResult> appendPersistentIncoming(
+      uint64_t streamId, std::string_view records, bool partial, uint32_t recordOffset);
   bool peerAckGateClosedForTest() const;
   kj::Promise<void> waitForPeerAckGateForTest();
   void trimIncoming(uint64_t streamId, uint64_t upTo);
@@ -668,6 +676,7 @@ private:
     uint64_t sequence = 0;
     std::string bytes;
     bool partial = false;
+    uint32_t recordOffset = 0;
   };
   struct PeerStream {
     // Requests retain their sink until they settle, even after this session has been retired.
@@ -683,6 +692,7 @@ private:
     std::string lastRefusal;
     double openedAtMs = 0, lastAckMs = 0, attemptedAtMs = 0;
     std::deque<Queued> queue;
+    std::optional<kj::ForkedPromise<void>> appendReplyTail;
     uint64_t inFlightBytes = 0, queuedBytes = 0;
     // The records this session's peer refused, for any reason, and has not taken since. An answer to a later
     // append carries the peer's highest sequence, which can be above them: a record counts as held by a peer only
@@ -697,6 +707,14 @@ private:
   struct PeerBuffer {
     std::string nodeId, instance;
     uint64_t nodeEpoch = 0, streamId = 0;
+    uint64_t receiverEpoch = 0;  // Nonzero only for an append-before-ACK stream.
+    std::optional<kj::ForkedPromise<void>> appendTail;
+    // An uncompleted retry is compared at admission so pipelined calls can
+    // release their payloads before the ordered completion runs.
+    struct HeldRetry { uint64_t sequence; size_t nextOffset; };
+    std::optional<HeldRetry> heldRetry;
+    bool needsAppendStart = false;
+    std::optional<uint64_t> matchHeldAppend(std::string_view chunk, bool partial, uint32_t recordOffset);
     uint64_t acceptedSeq = 0, droppedTo = 0, bytes = 0, records = 0, refusedRecords = 0;
     double openedAtMs = 0, lastAppendMs = 0;
     std::string fragment;                  // the pieces of a record whose last call has not come yet
@@ -715,6 +733,15 @@ private:
       return fencedSeqs.empty() ? acceptedSeq : std::min(acceptedSeq, *fencedSeqs.begin() - 1);
     }
   };
+
+  bool incomingRoom(uint64_t bytes) const;
+  void clearIncomingFragment(PeerBuffer& buffer);
+  AppendResult prepareIncoming(PeerBuffer& buffer, std::string_view& bytes, bool partial, std::string& reassembled);
+  void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded);
+  PeerBuffer* currentPersistentIncoming(uint64_t streamId);
+  std::string persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record);
+  kj::Promise<AppendResult> appendPersistentRecord(
+      uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset);
 
   void taskFailed(kj::Exception&& error) override;
   void log(const std::string& event, const std::string& fields) const;
@@ -1230,8 +1257,12 @@ private:
   uint64_t nextPeerSession = 0;
   bool stopped = false;
   std::map<uint64_t, InFlight> inFlight;         // nodeSeq -> what waits for its peers
+  uint64_t nextStreamId = 0, incomingBytes = 0, pendingPeerAppendBytes = 0;
+  static constexpr size_t MAX_PENDING_PEER_APPEND_CALLS = 4096;
+  static constexpr size_t MAX_PENDING_PEER_APPEND_CALLS_PER_OWNER = MAX_PENDING_PEER_APPEND_CALLS / 4;
+  size_t pendingPeerAppendCalls = 0;
+  std::map<std::string, size_t, std::less<>> pendingPeerAppendCallsByOwner;
   std::map<uint64_t, PeerBuffer> incoming;       // streamId -> what this node buffers as a peer
-  uint64_t nextStreamId = 0, incomingBytes = 0;
   // Healing pins this logical object's manifest revision. Existing local
   // background writes finish first; new ones keep their records for resealing.
   struct ManifestGate {
