@@ -1,7 +1,7 @@
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { cases, durableGatedCases, fatalAttribution, webSocketCases } from './cases.mjs';
+import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementSaturation, ingressPlacementAllBusy,
@@ -13,6 +13,7 @@ import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connec
   silentRequestLease, upgradeRequestLease }
   from './live-request-lease.mjs';
 import { liveRequestCapacity } from './live-request-load.mjs';
+import { localWebSocketClose } from './local-websocket-close.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
 
 const leaseCases = {
@@ -80,6 +81,19 @@ function defaultSuites() {
       webSocketsPerNode: 2,
       // Keep the pool fixed so this case can check the exact descriptor reserve.
       configureNode: () => ({ processPool: { count: 1, inFlightLimit: 512 } }),
+    } },
+    { selected: [['websocket-local-placement', webSocketLocalPlacement]], options: {
+      singleNode: true,
+      configureNode: () => ({
+        ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+      }),
+    } },
+    { selected: [['websocket-local-close', localWebSocketClose]], options: {
+      singleNode: true,
+      configureNode: () => ({
+        ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+      }),
+      nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
     } },
     ...Object.entries(durableGatedCases).map(([name, { test, nodes, membership, confirmTimeoutMs, versionDrainTimeoutMs,
       controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture, databaseAlarmFixture,
