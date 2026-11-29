@@ -219,7 +219,7 @@ public:
     return out.str();
   }
   const DesiredStateConfig& config() const override { return settings; }
-  void onTenants(std::function<void(const std::map<std::string, std::optional<TenantRecord>>&, uint64_t, bool)> sink) override {
+  void onTenants(TenantSink sink) override {
     tenantSink = std::move(sink);
   }
 
@@ -409,7 +409,7 @@ private:
   // Labels (tenant/Worker@version) the index forgot because no applied revision named them any more.
   uint64_t labelsForgotten = 0;
   std::set<std::string> undecryptable;  // <tenant>/<worker>/<name>
-  std::function<void(const std::map<std::string, std::optional<TenantRecord>>&, uint64_t, bool)> tenantSink;
+  TenantSink tenantSink;
   bool lastPollOk = false;
   std::string lastPollError;
   struct {
@@ -781,12 +781,16 @@ private:
     routeConflicts = conflicts;
     undecryptable = std::move(nextUndecryptable);
     if (!changes.empty()) polls.lastChangeAtUnixMs = nowUnixMs();
-    // The tenants' records: deletion, log quotas, default limits, hostnames (node/tenants.h).
+    // Apply the tenants' records before publishing the combined routing view.
+    // A throwing sink leaves the previous complete view. The catalog already
+    // advanced, so a same-revision poll may skip and a later revision can publish.
+    std::shared_ptr<const TenantView::HostOwners> owners;
     if (tenantSink) {
       std::map<std::string, std::optional<TenantRecord>> records;
       for (const auto& [tenant, manifest] : tenants) records.emplace(tenant, manifest.record);
-      tenantSink(records, revision, true);
+      owners = tenantSink(records, revision, true);
     }
+    publishIngressRouting(current, std::move(owners));
     // Background prefetch of the served code, as after every applied revision.
     std::vector<std::string> bundles;
     bundles.reserve(servedBundles.size());
