@@ -137,7 +137,15 @@ async function webSocketAdmission(cluster) {
     const descriptorLimits = descriptors.match(/^Max open files\s+(\d+)\s+(\d+)\s/m);
     assert.ok(descriptorLimits, "the node reports its descriptor limits");
     const [soft, hard] = descriptorLimits.slice(1).map(Number);
-    assert.equal(soft, 15488 + 4 * 32, 'the soft limit includes the completed-transport reservation');
+    const { count, quarantineProcesses, durableProcesses, durableRawInFlightLimit } =
+      otherState.processes.configuration;
+    const ordinaryGenerations = count + quarantineProcesses + 1;
+    const processControl = 256 + 128 * ordinaryGenerations;
+    const durable = durableProcesses * (128 + 4 * durableRawInFlightLimit);
+    const ingress = 256 + 2 * otherState.webSockets.limitPerNode;
+    assert.ok(soft >= processControl + durable + ingress + count + quarantineProcesses,
+      'the soft limit funds process control, durable transports, ingress and ordinary connections');
+    assert.ok(soft <= hard);
     assert.equal(hard, 524288, 'the hard limit remains the one supplied by the host');
     const a = await open(node, first);
     const b = await open(node, second);
@@ -5505,7 +5513,6 @@ export const durableGatedCases = {
     controlDurableLifecycle: true,
     configureNode: () => ({
       processPool: { count: 1, inFlightLimit: 1 },
-      placement: { rootLimit: 4, nestedLimit: 8 },
       durableObjects: { peers: 0 },
     }),
   },

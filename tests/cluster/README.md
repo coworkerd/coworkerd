@@ -66,16 +66,16 @@ node tests/cluster/run.mjs "$kernel" syscalls-observe
 node tests/cluster/run.mjs "$kernel" syscalls-enforce
 ```
 
-To measure what a warm ordinary process gains in memory for each call thread it starts:
+To observe memory and threads as an evaluated ordinary copy changes owners:
 
 ```sh
 node tests/cluster/thread-turnover-measure.mjs "$kernel" build/threads.jsonl
 ```
 
-It runs on a Linux Docker host, because it reads the child's `/proc` entries from the host. Bursts of concurrent
-calls make the process start call threads, and a pause lets them leave; a second phase makes the same calls on
-threads that stay. The summary row gives the bytes for each thread start. The `threads` scope of the
-`Durable acceptance measurement` workflow runs it on a hosted runner in about 30 minutes.
+It runs on a Linux Docker host and records both process `/proc` samples and the child's copy-owner start counter.
+The turnover arm uses short owner linger. The control makes the same calls with an owner that stays attached.
+Use the individual samples when comparing small changes in RSS. The `threads` scope of the
+`Durable acceptance measurement` workflow can run this fixture on a hosted runner.
 
 To measure the transport cost of 10,000 idle, open HTTP requests across two execution nodes:
 
@@ -160,17 +160,12 @@ and 24 and checks that all requests wait at once and return the correct reply.
 
 ```sh
 node tests/cluster/waiting-call-capacity.mjs "$kernel" build/waiting-call-baseline.jsonl
-node tests/cluster/waiting-call-capacity.mjs "$kernel" build/waiting-call-defaults.jsonl \
-  --node-memory-gib 20 --batches 2000 --ramp-ms 300 --expect-full
 ```
 
 Use a new output path for each run. Custom batches record refusals and partial overlap. Add
-`--expect-full` to require every request in each batch to overlap and succeed. For a controlled
-comparison, set `--root-limit` and `--nested-limit` on the node or `--process-limit` on its sole
-ordinary process. `--ramp-ms` spreads each batch's offers over a fixed interval while the upstream
-delay stays at two seconds. Set `--wait-ms` only for a separate capacity probe with a longer
-hold, which lets larger batches overlap even when they take more than two seconds to reach the
-upstream. Run the fixture with the repository's verified release kernel.
+`--expect-full` to require every request in a custom batch to overlap and succeed. `--ramp-ms`
+spreads each batch's offers over a fixed interval. `--wait-ms` sets the upstream hold duration.
+The fixture records the native budget and the measured process state. Use the repository's verified release kernel.
 
 The JSONL includes per-call offers, replies and upstream hold intervals, sampled node occupancy and
 refusals, and per-process RSS, threads and open descriptors. The client and upstream run in separate

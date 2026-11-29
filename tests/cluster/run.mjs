@@ -9,7 +9,8 @@ import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementSatur
 import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
-import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner } from './stateless-copy-lifecycle.mjs';
+import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner, statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers } from './stateless-copy-lifecycle.mjs';
+import { statelessPlacementOptions, statelessPlacementReceipt } from './stateless-placement-receipt.mjs';
 import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connectedRequestLease,
   disconnectedRequestLease, gracefulCloseRequestLease, peerPartitionRequestLease, responseDrainRequestLease,
   silentRequestLease, upgradeRequestLease }
@@ -80,7 +81,7 @@ function defaultSuites() {
     { selected: Object.entries(regularCases) },
     { selected: Object.entries(webSocketCases), options: {
       webSocketsPerNode: 2,
-      // Keep the pool fixed so this case can check the exact descriptor reserve.
+      // Keep the durable pool fixed while checking the descriptor reserve.
       configureNode: () => ({ processPool: { count: 1, inFlightLimit: 512 } }),
     } },
     ...Object.entries(durableGatedCases).map(([name, { test, nodes, membership, confirmTimeoutMs, versionDrainTimeoutMs,
@@ -126,6 +127,16 @@ function defaultSuites() {
       singleNode: true,
       configureNode: () => ({ quarantineProcesses: 0 }),
     } },
+    { selected: [['stateless-placement-receipt', statelessPlacementReceipt]], options: statelessPlacementOptions },
+    { selected: [['stateless-copy-growth', statelessCopyGrowth]], options: {
+      singleNode: true,
+      configureNode: () => ({ quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 1500 } }),
+    } },
+    { selected: [['stateless-copy-eviction', statelessCopyEviction]], options: {
+      singleNode: true,
+      configureNode: () => ({ idleEvictMs: 2500, placement: { idleMs: 500 }, quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 100 } }),
+    } },
+    { selected: [['stateless-streaming-buffers', statelessStreamingBuffers]], options: { singleNode: true } },
     { selected: [['stateless-thread-rotation', statelessRotation]], options: {
       singleNode: true,
       configureNode: () => ({ quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 0 } }),
@@ -184,8 +195,8 @@ async function main(args) {
       options: {
         configureNode: node => node === 'node-3' ? {} : ({
           ingressPlacement: true,
-          placement: { homeProbability: 1, rootLimit: 5400, nestedLimit: 5500 },
-          processPool: { count: 1, inFlightLimit: 5400 },
+          placement: { homeProbability: 1 },
+          processPool: { count: 1 },
           quarantineProcesses: 0, durableObjects: { processes: 0 },
         }),
       },

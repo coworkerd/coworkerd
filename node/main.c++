@@ -505,7 +505,7 @@ bool tenantLimitRefusal(const InvocationRejection& refusal) {
 // this Server could not get or verify, which another Server (another cache) may have.
 using coworkerd::PACKAGE_UNAVAILABLE;
 bool rerouteAfter(const InvocationRejection& refusal) {
-  if (coworkerd::placementSaturationRefusal(refusal.code))
+  if (refusal.code == "PROCESS_UNAVAILABLE" || coworkerd::placementSaturationRefusal(refusal.code))
     return refusal.status == 503 && refusal.notExecuted && refusal.retryable;
   return refusal.code != "PROCESS_MEMORY_PRESSURE" && coworkerd::placementRetryable(refusal.code, refusal.category);
 }
@@ -2999,6 +2999,17 @@ public:
     slot->capacityRejected = state == "capacity-rejected";
     slot->decide(false);
     return refusalBody(refused, slot->deadline);
+  }
+
+  InvocationRejection ordinaryOpenFailure(const AdmissionSlot& slot, const kj::Exception& error) {
+    if (!slot.notExecuted || slot.rejectionCode.empty())
+      return refusal("RESULT_UNCERTAIN", error.getDescription().cStr());
+    auto value = refusal(slot.rejectionCode, slot.rejectionReason);
+    value.category = slot.rejectionCategory;
+    value.notExecuted = true;
+    value.retryable = slot.rejectionCode == "PROCESS_UNAVAILABLE" || slot.rejectionCode == "OVERLOADED" ||
+        slot.rejectionCategory == PACKAGE_UNAVAILABLE;
+    return value;
   }
 
   void reload() {
@@ -5756,13 +5767,16 @@ public:
             co_return InvocationAttempt{nullptr, server.refusal("LEASE_EXPIRED", "lease expired before execution", 410), true};
           }
           try {
-            auto opened = server.executeAllocated(version, allocation.ingressRoot ? "ingress" : "binding", allocation, std::move(slot), check);
-            // Dispatch is committed. Pipeline HTTP now; its wrapper reports uncertainty.
+            auto opened = server.executeAllocated(version, allocation.ingressRoot ? "ingress" : "binding", allocation, slot, check);
+            // Commit placement only after the native admission decision.
+            co_await kj::mv(opened.ready);
             result = {std::move(opened.dispatcher), std::nullopt, false};
           } catch (const ProcessUnavailable& error) {
             result = {nullptr, server.processRefusal(error), true};
           } catch (const kj::Exception& error) {
-            result = {nullptr, server.refusal("RESULT_UNCERTAIN", error.getDescription().cStr()), false};
+            auto refusal = server.ordinaryOpenFailure(*slot, error);
+            const bool retry = refusal.notExecuted && rerouteAfter(refusal);
+            result = {nullptr, std::move(refusal), retry};
           }
         }
       }
@@ -6350,13 +6364,17 @@ public:
     try {
       auto opened = server.openForwarded(std::move(version), invocation.treeId, invocation.parentInvocationId,
           invocation.depth, invocation.expiresAtMonotonicMs, invocation.callSequence,
-          invocation.orderSequence, invocation.pins, std::move(slot), invocation.ingressRoot, invocation.ingressServerId, check,
+          invocation.orderSequence, invocation.pins, slot, invocation.ingressRoot, invocation.ingressServerId, check,
           invocation.requestLease);
-      context.initResults().initResult().setAccepted(opened.dispatcher);
-      // Acceptance commits dispatch; later failures travel through AdmissionHttpService.
+      // A refused owner never received RPC bytes. Propagate that proof on the
+      // peer open before exporting a dispatcher and committing this placement.
+      co_await kj::mv(opened.ready);
+      context.initResults().initResult().setAccepted(kj::mv(opened.dispatcher));
       co_return;
     } catch (const ProcessUnavailable& error) {
       reject(server.processRefusal(error));
+    } catch (const kj::Exception& error) {
+      reject(server.ordinaryOpenFailure(*slot, error));
     }
   }
 

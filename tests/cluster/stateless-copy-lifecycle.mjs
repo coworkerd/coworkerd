@@ -113,3 +113,157 @@ export async function statelessRotation(cluster) {
   });
   assert.deepEqual(await request(url, path), { status: 200, text: 'ready' });
 }
+
+export async function statelessCopyGrowth(cluster) {
+  const url = cluster.urls[cluster.nodes[0]];
+  const tenant = await cluster.tenant('stateless-growth');
+  const workerId = `${tenant.name}/busy`;
+  const path = '/' + workerId;
+  await cluster.deploy(tenant, 'busy', `
+    let calls = 0;
+    export default { async fetch(request) {
+      const call = ++calls;
+      if (new URL(request.url).searchParams.has('busy')) {
+        const until = Date.now() + 6500;
+        let checksum = call;
+        for (let chunk = 0; chunk < 80 && Date.now() < until; ++chunk) {
+          for (let i = 0; i < 200_000_000; ++i) {
+            checksum = Math.imul(checksum ^ i, 1664525) + 1013904223 | 0;
+          }
+          await scheduler.wait(1);
+        }
+        return Response.json({ call, checksum });
+      }
+      return Response.json({ call });
+    } };
+  `);
+  assert.equal((await request(url, path)).status, 200);
+  const busy = request(url, path + '?busy', { timeout: 15000 });
+  busy.catch(() => {});
+  try {
+    const before = await eventually('one busy copy on a node with spare scheduled CPU', async () => {
+      const { lifecycle } = (await ordinary(cluster)).child;
+      const copies = lifecycle.residentWorkers.filter(copy => copy.workerId === workerId);
+      assert.equal(copies.length, 1);
+      assert.ok(copies[0].isolateBusy?.permille >= 750);
+      assert.ok(lifecycle.copyCpuUsedPermille + 750 < lifecycle.copyCpuCapacityPermille);
+      return lifecycle;
+    }, { timeout: 5500, interval: 50 });
+    const reply = await request(url, path);
+    assert.equal(reply.status, 200);
+    assert.equal(JSON.parse(reply.text).call, 1);
+    const grown = await eventually('the busy logical Worker got exactly one additional copy', async () => {
+      const { lifecycle } = (await ordinary(cluster)).child;
+      assert.equal(lifecycle.copyThreadStarts, before.copyThreadStarts + 1);
+      assert.equal(lifecycle.copyThreads, 2);
+      assert.equal(lifecycle.residentWorkers.filter(copy => copy.workerId === workerId).length, 2);
+      return lifecycle;
+    }, { timeout: 5000, interval: 50 });
+    assert.equal((await busy).status, 200);
+    const quiet = await eventually('both quiet owners return their descriptors and stack reserves', async () => {
+      const { lifecycle } = (await ordinary(cluster)).child;
+      assert.equal(lifecycle.copyThreads, 0);
+      assert.equal(lifecycle.resourceBudget.descriptors, 0);
+      assert.equal(lifecycle.residentWorkers.filter(copy => copy.workerId === workerId).length, 2);
+      assert.ok(grown.resourceBudget.memoryBytes - lifecycle.resourceBudget.memoryBytes >=
+        2 * grown.resourceBudget.copyThreadChargeBytes);
+      return lifecycle;
+    });
+    assert.equal((await request(url, path)).status, 200);
+    await eventually('quiet work reattaches exactly one retained copy', async () => {
+      const { lifecycle } = (await ordinary(cluster)).child;
+      assert.equal(lifecycle.copyThreadStarts, quiet.copyThreadStarts + 1);
+      assert.equal(lifecycle.createdIsolates, quiet.createdIsolates);
+    });
+  } finally {
+    await busy;
+  }
+}
+
+export async function statelessCopyEviction(cluster) {
+  const url = cluster.urls[cluster.nodes[0]];
+  const tenant = await cluster.tenant('stateless-eviction');
+  const workerId = `${tenant.name}/counter`;
+  const path = '/' + workerId;
+  const baseline = (await ordinary(cluster)).child;
+  await cluster.deploy(tenant, 'counter', `
+    let calls = 0;
+    export default { fetch() { return new Response(String(++calls)); } };
+  `);
+  assert.equal((await request(url, path)).status, 200);
+  const warm = await eventually('the last owner joined while its slot remained cached', async () => {
+    const { lifecycle } = (await ordinary(cluster)).child;
+    assert.equal(lifecycle.copyThreads, 0);
+    const slot = lifecycle.residentWorkers.find(copy => copy.workerId === workerId);
+    assert.ok(slot);
+    return { lifecycle, slot };
+  }, { timeout: 5000, interval: 50 });
+  await eventually('age expiry releases the cached slot and its reservation', async () => {
+    const { lifecycle } = (await ordinary(cluster)).child;
+    assert.ok(!lifecycle.residentWorkers.some(copy => copy.workerId === workerId));
+    assert.ok(lifecycle.resourceBudget.evicted > warm.lifecycle.resourceBudget.evicted);
+    assert.equal(lifecycle.resourceBudget.descriptors, 0);
+    assert.equal(lifecycle.resourceBudget.residents, baseline.lifecycle.resourceBudget.residents);
+    assert.equal(lifecycle.resourceBudget.memoryBytes, baseline.lifecycle.resourceBudget.memoryBytes);
+  }, { timeout: 7000, interval: 50 });
+  assert.deepEqual(await request(url, path), { status: 200, text: '1' });
+  await eventually('the evicted slot is replaced by a newly evaluated isolate', async () => {
+    const { lifecycle } = (await ordinary(cluster)).child;
+    const reload = lifecycle.residentWorkers.find(copy => copy.workerId === workerId);
+    assert.ok(reload);
+    assert.notEqual(reload.instance, warm.slot.instance);
+  });
+}
+
+export async function statelessStreamingBuffers(cluster) {
+  const url = cluster.urls[cluster.nodes[0]];
+  const tenant = await cluster.tenant('stateless-stream-bytes');
+  const workerId = `${tenant.name}/echo`;
+  const path = '/' + workerId;
+  await cluster.deploy(tenant, 'echo', `
+    export default { fetch(request) {
+      if (request.method === 'GET') return new Response('ready');
+      const reader = request.body.getReader();
+      let first = true;
+      return new Response(new ReadableStream({
+        async pull(controller) {
+          if (!first) await scheduler.wait(50);
+          first = false;
+          const { value, done } = await reader.read();
+          if (done) controller.close();
+          else controller.enqueue(value);
+        },
+        cancel(reason) { return reader.cancel(reason); },
+      }));
+    } };
+  `);
+  assert.equal((await request(url, path)).status, 200);
+  const expected = Buffer.alloc(512 * 1024, 0x61);
+  const transfers = [];
+  // Exercise ordinary upload and response beyond the fixed envelope floor.
+  // The flow checks use a fixed small payload and a deliberately slow reader.
+  const abort = new AbortController();
+  try {
+    for (let index = 0; index < 2; ++index) {
+      const response = await fetch(url + path, { method: 'POST', body: expected, signal: abort.signal });
+      assert.equal(response.status, 200);
+      transfers.push(response);
+    }
+    await eventually('both native streaming contexts and their socket credits are live', async () => {
+      const { lifecycle } = (await ordinary(cluster)).child;
+      const active = lifecycle.residentWorkers.filter(copy => copy.workerId === workerId && copy.active);
+      assert.equal(active.length, 1);
+      assert.equal(active[0].active, 2);
+      assert.equal(lifecycle.resourceBudget.descriptors, 8);
+    }, { timeout: 4000, interval: 40 });
+    assert.deepEqual(await request(url, path), { status: 200, text: 'ready' });
+    for (const response of transfers) assert.deepEqual(Buffer.from(await response.arrayBuffer()), expected);
+    await eventually('the drained transport and owner returned all ordinary descriptor credits', async () => {
+      const { lifecycle } = (await ordinary(cluster)).child;
+      assert.equal(lifecycle.copyThreads, 0);
+      assert.equal(lifecycle.resourceBudget.descriptors, 0);
+    });
+  } finally {
+    abort.abort();
+  }
+}

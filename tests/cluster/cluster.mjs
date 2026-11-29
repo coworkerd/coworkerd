@@ -59,7 +59,7 @@ export class Cluster {
     holdPeerAcks = false, durableFixtureNodes = [], membership, confirmTimeoutMs, versionDrainTimeoutMs,
     controlDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
     budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
-    databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false,
+    databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false, ordinaryJoinGateNode,
   } = {}) {
     this.directory = directory;
     this.kernel = kernel;
@@ -85,6 +85,8 @@ export class Cluster {
     this.fatalTestBinary = fatalTestBinary;
     this.fatalControl = fatalTestBinary ? join(directory, 'fatal-control') : null;
     this.durableLifecycleGate = controlDurableLifecycle ? join(directory, 'durable-lifecycle') : null;
+    this.ordinaryJoinGateNode = ordinaryJoinGateNode;
+    this.ordinaryJoinGate = ordinaryJoinGateNode ? join(directory, 'ordinary-join') : null;
     this.recoveryRelayGate = delayRecoveryPeers ? join(directory, 'recovery-relay') : null;
     this.durableFixtureNodes = new Set(durableFixtureNodes);
     this.membership = membership;
@@ -170,6 +172,7 @@ export class Cluster {
     if (this.peerAckGate) await mkdir(this.peerAckGate, { mode: 0o755 });
     if (this.fatalControl) await mkdir(this.fatalControl, { mode: 0o755 });
     if (this.durableLifecycleGate) await mkdir(this.durableLifecycleGate, { mode: 0o755 });
+    if (this.ordinaryJoinGate) await mkdir(this.ordinaryJoinGate, { mode: 0o755 });
     const overrides = {};
     if (this.budgetLifetime) {
       overrides['budget-origin'] = {
@@ -268,6 +271,11 @@ export class Cluster {
           overrides[node].environment.COWORKERD_CUT_DURABLE_CHANNEL_FOR_TEST = `${gate}/loss-${node}`;
         }
         overrides[node].volumes.push({ type: 'bind', source: this.peerAckGate, target: gate, read_only: true });
+      }
+      if (node === this.ordinaryJoinGateNode) {
+        const gate = '/tmp/cluster-test-ordinary-join';
+        overrides[node].environment.COWORKERD_TEST_ORDINARY_JOIN_GATE = `${gate}/hold`;
+        overrides[node].volumes.push({ type: 'bind', source: this.ordinaryJoinGate, target: gate, read_only: true });
       }
       if (this.fatalControl && node === nodes[0]) {
         overrides[node].volumes.push({ type: 'bind', source: this.fatalControl,
