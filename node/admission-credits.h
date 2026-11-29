@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -13,7 +14,8 @@
 namespace coworkerd {
 
 // One owner on the current event loop. A dispatch may have several observers
-// but owns exactly one reservation for its node, tenant and Worker credits.
+// but owns exactly one reservation for its node, tenant and Worker credits
+// and its execution count.
 class AdmissionCredits {
   using Tenants = std::map<std::string, TenantAdmissionCounts, std::less<>>;
   using Workers = std::map<std::string, uint32_t>;
@@ -21,6 +23,7 @@ class AdmissionCredits {
     Tenants tenants;
     Workers workers;
     uint32_t roots = 0, nested = 0;
+    uint32_t activeRoots = 0, activeNested = 0;
     bool stopped = false;
   };
 
@@ -30,35 +33,61 @@ public:
 
   class Reservation {
   public:
-    Reservation(Reservation&&) noexcept = default;
+    Reservation(Reservation&& other) noexcept
+        : owner(std::move(other.owner)), root(other.root) {
+      if (!owner.expired()) admission = std::move(other.admission);
+      other.admission.reset();
+    }
     ~Reservation() { release(); }
+
+    // A complete durable reply can return admission while its transport is still active.
+    void returnAdmission() {
+      auto active = owner.lock();
+      if (active && !active->stopped) releaseAdmission(*active);
+    }
 
     void release() {
       auto active = std::exchange(owner, {}).lock();
-      if (!active || active->stopped) return;
-      auto& count = root ? active->roots : active->nested;
-      KJ_ASSERT(count > 0, "admission count underflow");
+      if (!active || active->stopped) {
+        admission.reset();
+        return;
+      }
+      releaseAdmission(*active);
+      auto& count = root ? active->activeRoots : active->activeNested;
+      KJ_ASSERT(count > 0, "execution count underflow");
       --count;
-      if (tenant != active->tenants.end()) {
-        auto& charged = tenant->second.active(root);
-        KJ_ASSERT(charged > 0, "tenant admission count underflow");
-        --charged;
-        if (tenant->second.empty()) active->tenants.erase(tenant);
-      }
-      if (worker != active->workers.end()) {
-        KJ_ASSERT(worker->second > 0, "Worker admission count underflow");
-        if (--worker->second == 0) active->workers.erase(worker);
-      }
     }
 
   private:
     friend class AdmissionCredits;
+    struct Charge {
+      Tenants::iterator tenant;
+      Workers::iterator worker;
+    };
     Reservation(const std::shared_ptr<State>& owner, bool root, Tenants::iterator tenant, Workers::iterator worker)
-        : owner(owner), root(root), tenant(tenant), worker(worker) {}
+        : owner(owner), root(root), admission(Charge{tenant, worker}) {}
+
+    void releaseAdmission(State& active) {
+      auto charge = std::exchange(admission, std::nullopt);
+      if (!charge) return;
+      auto& count = root ? active.roots : active.nested;
+      KJ_ASSERT(count > 0, "admission count underflow");
+      --count;
+      if (charge->tenant != active.tenants.end()) {
+        auto& charged = charge->tenant->second.active(root);
+        KJ_ASSERT(charged > 0, "tenant admission count underflow");
+        --charged;
+        if (charge->tenant->second.empty()) active.tenants.erase(charge->tenant);
+      }
+      if (charge->worker != active.workers.end()) {
+        KJ_ASSERT(charge->worker->second > 0, "Worker admission count underflow");
+        if (--charge->worker->second == 0) active.workers.erase(charge->worker);
+      }
+    }
+
     std::weak_ptr<State> owner;
     bool root;
-    Tenants::iterator tenant;
-    Workers::iterator worker;
+    std::optional<Charge> admission;
   };
 
   Reservation reserve(bool root, std::string_view tenant, const std::string* worker) {
@@ -71,6 +100,7 @@ public:
     }
     auto workerCount = worker ? state->workers.try_emplace(*worker, 0).first : state->workers.end();
     ++(root ? state->roots : state->nested);
+    ++(root ? state->activeRoots : state->activeNested);
     if (tenantCount != state->tenants.end()) ++tenantCount->second.active(root);
     if (workerCount != state->workers.end()) ++workerCount->second;
     return Reservation(state, root, tenantCount, workerCount);
@@ -80,6 +110,9 @@ public:
   uint32_t roots() const { return state->roots; }
   uint32_t nested() const { return state->nested; }
   uint32_t total() const { return roots() + nested(); }
+  uint32_t activeRoots() const { return state->activeRoots; }
+  uint32_t activeNested() const { return state->activeNested; }
+  uint32_t activeTotal() const { return activeRoots() + activeNested(); }
 
   const TenantAdmissionCounts* tenant(std::string_view name) const {
     auto found = state->tenants.find(name);

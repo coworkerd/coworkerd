@@ -18,10 +18,20 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(capnproto)
 
-# Patch KJ's HTTP disconnect handling and the Cap'n Proto HTTP adapter's
-# ownership of borrowed request data through upload acknowledgment.
+# Patch HTTP disconnect handling, ownership through upload acknowledgment,
+# and the Cap'n Proto response completion hook used by durable admission.
 find_package(Git REQUIRED)
-foreach(patch IN ITEMS kj-http-abort.diff capnp-http-upload.diff kj-peer-half-close.diff)
+# The response patch extends the upload patch's adapter signatures. Once the
+# response patch is installed, the upload patch cannot be reversed on its own.
+set(capnp_http_patches capnp-http-upload.diff capnp-http-response-end.diff)
+execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
+  "${CMAKE_CURRENT_SOURCE_DIR}/patches/capnp-http-response-end.diff"
+  WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE capnp_response_patch
+  OUTPUT_QUIET ERROR_QUIET)
+if(capnp_response_patch EQUAL 0)
+  set(capnp_http_patches)
+endif()
+foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff ${capnp_http_patches})
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"
     WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE patch_check
@@ -301,6 +311,7 @@ foreach(case native-config tenant-execution deadlines event-loop shutdown-signal
   add_test(NAME node-${case} COMMAND coworkerd-node-contract-test ${case})
 endforeach()
 add_test(NAME node-eager-call-admission COMMAND coworkerd-node-contract-test eager-call-admission)
+add_test(NAME node-durable-admission-budget COMMAND coworkerd-node-contract-test durable-admission-budget)
 add_test(NAME node-ingress-descriptor-plan COMMAND coworkerd-node-contract-test ingress-descriptor-plan)
 add_test(NAME node-ingress-routing-view COMMAND coworkerd-node-contract-test ingress-routing-view)
 add_test(NAME node-ingress-routing-differential COMMAND coworkerd-node-contract-test ingress-routing-differential)

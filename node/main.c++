@@ -496,10 +496,6 @@ struct InvocationRejection {
 
 constexpr std::string_view TENANT_ADMISSION_LIMIT = "tenant-concurrency";
 constexpr std::string_view PROCESS_TENANT_LIMIT = "process-tenant-concurrency";
-constexpr const char* DURABLE_CAPACITY_REASON =
-    "The durable process refused the call before it started. The operation did not execute and can be retried.";
-constexpr const char* DURABLE_CLOSE_UNCONFIRMED_REASON =
-    "The previous storage connection did not confirm close. The object is unavailable in this process generation.";
 constexpr const char* PROCESS_TENANT_REASON = "tenant execution concurrency limit reached in process";
 bool processTenantRefusal(const InvocationRejection& refusal) {
   return refusal.code == "OVERLOADED" && refusal.category == PROCESS_TENANT_LIMIT;
@@ -560,6 +556,10 @@ struct AdmissionSlot {
   explicit AdmissionSlot(coworkerd::AdmissionCredits::Reservation credit): credit(std::move(credit)) {}
   ~AdmissionSlot() { finish(); report(0, ""); }
   void beginObjectActivity(std::string key, uint16_t hops);
+  void markDurableResponseComplete() {
+    process->markDurableResponseComplete();
+    credit.returnAdmission();
+  }
   void finish();
   NativeProps nativeProps;
 };
@@ -1609,12 +1609,13 @@ public:
   // POST /__coworkerd/drain: the same as the first SIGTERM.
   void requestDrain(const std::string& trigger) { if (drainRequested) drainRequested(trigger); }
   uint32_t ingressInFlight() const { return ingressRequests; }
-  uint32_t admittedInFlight() const { return admissionCredits.total(); }
+  uint32_t executionInFlight() const { return admissionCredits.activeTotal(); }
   void ingressBegin() { ++ingressRequests; }
   void ingressEnd() { KJ_ASSERT(ingressRequests > 0, "ingress count underflow"); --ingressRequests; }
   std::string inFlightJson(const std::string& processes) const {
     return "{\"ingress\":" + std::to_string(ingressRequests) + ",\"proxyingIngress\":" + std::to_string(proxyingIngress) +
-        ",\"roots\":" + std::to_string(admissionCredits.roots()) + ",\"nested\":" + std::to_string(admissionCredits.nested()) +
+        ",\"roots\":" + std::to_string(admissionCredits.activeRoots()) +
+        ",\"nested\":" + std::to_string(admissionCredits.activeNested()) +
         ",\"processes\":" + processes + "}";
   }
   void drainStep(const std::string& step, const std::string& detail = {}) {
@@ -1722,11 +1723,10 @@ public:
   }
 
   InvocationRejection durableStartRefusal(coworkerd::PreExecutionRefusal reason) {
-    const bool closeUnconfirmed = reason == coworkerd::PreExecutionRefusal::STORAGE_CLOSE_UNCONFIRMED;
-    auto value = closeUnconfirmed
-        ? refusal("DO_UNAVAILABLE", DURABLE_CLOSE_UNCONFIRMED_REASON)
-        : refusal("OVERLOADED", DURABLE_CAPACITY_REASON);
-    value.notExecuted = value.retryable = true;
+    const auto contract = coworkerd::durableStartRefusalContract(reason);
+    auto value = refusal(contract.code, contract.reason, contract.status);
+    value.notExecuted = contract.notExecuted;
+    value.retryable = contract.retryable;
     return value;
   }
 
@@ -2081,6 +2081,8 @@ public:
   std::string placementJson() const {
     std::ostringstream out; out << std::setprecision(17) << "{\"inFlight\":{\"roots\":" << admissionCredits.roots()
         << ",\"nested\":" << admissionCredits.nested() << ",\"total\":" << admissionCredits.total()
+        << "},\"active\":{\"roots\":" << admissionCredits.activeRoots()
+        << ",\"nested\":" << admissionCredits.activeNested()
         << "},\"rootLimit\":" << serverConfig.rootLimit << ",\"nestedLimit\":" << serverConfig.nestedLimit
         << ",\"tenantAdmission\":" << tenantAdmissionJson()
         << ",\"loadBand\":\"" << memory.effectiveBand() << "\",\"loadBandForTest\":\"" << serverConfig.loadBandForTest << "\",\"p\":" << serverConfig.homeProbability
@@ -2566,7 +2568,9 @@ public:
   OpenEvent openDurable(std::shared_ptr<const VersionDefinition> version, const DurableTarget& target,
       std::optional<ChildAllocation> allocation, std::shared_ptr<AdmissionSlot> slot, coworkerd::DurableLog& durableLog) {
     auto process = runtime.selectDurable(target.key());
-    if (!process) throw ProcessUnavailable{false};
+    if (!process) {
+      throw ProcessUnavailable{false, {}, false, runtime.fullProcessLimit(version->workerId, target.key())};
+    }
     if (process->threadedDurableRole() &&
         ((target.isDatabase() && !target.platformClass) || (process->threadedDurableTestRole() && target.alarmAtUnixMs))) {
       throw DurableDispatchRefused{{false, 501, "NOT_SUPPORTED", process->threadedDurableTestRole()
@@ -4003,7 +4007,7 @@ void AdmissionSlot::finish() {
   if (closeLeaseOnFinish && requestLease) requestLease->close();
   if (process) process->finish();
   auto activity = std::exchange(objectActivity, {});
-  // The durable owner observes completion before the node returns the credit.
+  // Object activity stays with the transport and ends on teardown.
   if (activity && durableLog)
     durableLog->objectRequestFinished(durableObject, process->processId, process->generation);
   credit.release();
@@ -4923,7 +4927,25 @@ public:
       const kj::HttpHeaderTable& headers): inner(std::move(inner)), slot(std::move(slot)), headers(headers) {}
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& requestHeaders,
       kj::AsyncInputStream& body, Response& response) override {
-    auto finish = kj::defer([slot = slot] { slot->finish(); });
+    auto finish = kj::defer([this, slot = slot] {
+      if (slot->durable && slot->server != nullptr) {
+        if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
+          const auto gate = fs::path(test) / "hold-durable-http-release";
+          std::error_code error;
+          if (fs::exists(gate, error)) {
+            auto& timer = slot->server->clock();
+            // Keep the one-shot transport alive when the caller drops the HTTP
+            // request after the last byte or cancels a partial response.
+            std::cout << "[durable-http-test] release held" << std::endl;
+            timer.timeoutAfter(10 * kj::SECONDS, waitForSocketTestGate(timer, gate))
+                .attach(kj::mv(inner), kj::defer([slot] { slot->finish(); }))
+                .detach([](kj::Exception&&) {});
+            return;
+          }
+        }
+      }
+      slot->finish();
+    });
     // An ingress root's upgrade, or one to a Durable Object, may become a WebSocket connection relayed here.
     if ((slot->root || slot->durable) && slot->server != nullptr && method == kj::HttpMethod::GET && requestHeaders.isWebSocket())
       co_return co_await webSocketRequest(method, url, requestHeaders, body, response);
@@ -5045,8 +5067,14 @@ public:
     // now owns the invocation, so retaining the dispatcher here would keep
     // the old home alive if an outer relay still holds this membrane.
     if (slot->durable && slot->process && slot->process->threadedDurableRole()) inner = nullptr;
+    kj::Maybe<kj::Function<void()>> onResponseComplete;
+    if (slot->durable && slot->process && slot->process->threadedDurableRole() && !slot->threadedSql) {
+      onResponseComplete = kj::Function<void()>([slot = slot] {
+        slot->markDurableResponseComplete();
+      });
+    }
     context.initResults().setHttp(factory.kjToCapnp(kj::heap<AdmissionHttpService>(
-        factory.capnpToKj(call.getHttp()), slot, headers)));
+        factory.capnpToKj(call.getHttp(), {}, kj::mv(onResponseComplete)), slot, headers)));
     phaseTiming("in-flight-wrapper", started, slot->process);
     // Resolution failures travel through the pipelined service and are classified there.
     return kj::READY_NOW;
@@ -7556,12 +7584,23 @@ private:
     if (target.platformClass && target.sqlDeadline && monotonicTimeMs() >= *target.sqlDeadline)
       co_return refused(server.refusal("SQL_LIMIT_EXCEEDED", coworkerd::SQL_DEADLINE_REASON));
     try {
+      if (target.isDatabase()) {
+        if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
+          const auto gate = fs::path(test) / "hold-durable-process-selection";
+          std::error_code error;
+          if (fs::exists(gate, error)) {
+            std::cout << "[durable-process-test] selection held" << std::endl;
+            auto& timer = server.clock();
+            co_await timer.timeoutAfter(8 * kj::SECONDS, waitForSocketTestGate(timer, gate));
+          }
+        }
+      }
       auto opened = server.openDurable(version, target, std::move(request.allocation), slot, durableLog);
       if (!disposable) {
         durableLog.objectDispatched({target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
             target.dataEpoch, target.shardEpoch, target.shard}, slot->process->processId, slot->process->generation);
       }
-      // The object's request is in flight until its slot is released (its response complete, or its WebSocket answered).
+      // A durable HTTP response can return admission before this activity ends.
       slot->beginObjectActivity(target.key(), target.hops);
       slot->outcome = [this, line, target, process = slot->process, started](uint status, const std::string& code) {
         log(line, target, process.get(), status, code, started);
@@ -7583,6 +7622,7 @@ private:
     } catch (const DurableDispatchRefused& failure) {
       co_return refused(server.refusal(failure.result.code, failure.result.reason, failure.result.status));
     } catch (const ProcessUnavailable& error) {
+      if (error.fullLimit) co_return refused(server.processCapacityRefusal(*error.fullLimit, false));
       // Nothing was sent: the durable process is not ready, or the secret dictionary could not take the values.
       co_return refused(server.refusal(coworkerd::durableNotSentCode(error.secretDictionary), !error.reason.empty() ? error.reason : "the durable process of this object (" +
           server.durableProcessFor(target.key()) + ") is not ready", 503));
@@ -9891,7 +9931,7 @@ private:
       auto state = runtime.drainState(startedAt, timeoutMs);
       const auto now = monotonicTimeMs();
       if (now - lastProgress >= 100) { r.progress = state.json; lastProgress = now; }
-      if (server.ingressInFlight() == 0 && server.admittedInFlight() == 0 && state.idle) {
+      if (server.ingressInFlight() == 0 && server.executionInFlight() == 0 && state.idle) {
         r.outcome = state.contextsVisible ? "drained" : "waited";
         r.progress = state.json;
         break;
@@ -9908,10 +9948,10 @@ private:
         // requests still waiting on another Server are cut. Both waits are bounded: the processes are
         // closed next anyway.
         auto until = monotonicTimeMs() + 2000;
-        while (server.admittedInFlight() > 0 && monotonicTimeMs() < until) co_await timer.afterDelay(5 * kj::MILLISECONDS);
+        while (server.executionInFlight() > 0 && monotonicTimeMs() < until) co_await timer.afterDelay(5 * kj::MILLISECONDS);
         if (server.ingressInFlight() > 0) server.cutIngress();
         until = monotonicTimeMs() + 2000;
-        while ((server.ingressInFlight() > 0 || server.admittedInFlight() > 0) && monotonicTimeMs() < until)
+        while ((server.ingressInFlight() > 0 || server.executionInFlight() > 0) && monotonicTimeMs() < until)
           co_await timer.afterDelay(5 * kj::MILLISECONDS);
         r.progress = runtime.drainState(startedAt, timeoutMs).json;
         break;

@@ -229,13 +229,19 @@ larger than the available resources can cause repeated retirement and reopening.
 reset of a copy also discards every in-memory tree in that copy.
 
 A burst of first calls to many of a Worker's objects can queue while each home opens SQLite
-connections for its isolate copy one at a time. Under sustained load, some calls can still hold
-admission capacity while the node and home finish closing the call, even after the caller has
-read the response. Later calls can receive `503 OVERLOADED`, even when each caller waits for its
-previous response and the number of callers is below the process's call limit. Pace large sets of
-first calls. If a refusal is marked `dispatched: false` and `retryable: true`, back off before
-retrying the call.
-A client timeout on its own leaves the outcome uncertain.
+connections for its isolate copy one at a time. A Worker's completed Durable Object fetch
+returns its process and node admission credits once the node relays the complete response.
+The home keeps its session until transport cleanup finishes. The node reserves descriptors
+for a small number of extra raw calls per durable process, so an open completed transport
+can coexist with a replacement. By default the limits are 512 admitted calls and 544 raw
+calls. Reaching either limit stops new admission to that process. If the home ceiling
+blocks a new object or database placement, an otherwise reclaimable object home can be treated as
+settling for up to one second after its response. Retrying placement uses the existing
+retirement deadline. The process permits at most one sixteenth of its slots, rounded down
+with a minimum of one, to wait on this settling path. An answered session still open after
+one second counts as busy. Pace large sets of first calls. If a refusal is marked
+`dispatched: false` and `retryable: true`, back off before retrying the call. A client
+timeout on its own leaves the outcome uncertain.
 
 Retirement follows the existing facet and WebSocket hibernation rules. Queued calls, active
 events, tracked pending work, unconfirmed writes and unfinished handoffs keep their tree in place. When no

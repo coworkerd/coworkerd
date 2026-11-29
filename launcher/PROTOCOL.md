@@ -45,11 +45,14 @@ module), `<stack>/run` (read-write: its listening socket and the two callback so
 than being fixed. Every path keeps its absolute name inside, so workerd's command
 line, its configuration (`embed`, the `unix:` callback addresses) and its descriptors are unchanged.
 
-Native processes receive `--nofile 8*inFlightLimit+256` and `--threaded`. Before spawning,
-the Server checks its own inherited hard descriptor limit against both this child requirement and
-`256 + (ordinary + quarantine + durable + 1) * (4*inFlightLimit + 128)` for its connections,
-including a replacement generation. It raises only its soft limit and refuses startup with the
-required, available and missing counts if the hard limit is insufficient.
+Ordinary native processes receive `--nofile 8*inFlightLimit+256` and `--threaded`.
+The node's descriptor plan reserves four descriptors per call and a fixed allowance of 128
+per generation. It covers the replacement generation for ordinary and quarantine processes.
+Each durable process budgets four descriptors per raw call and keeps its 128-descriptor
+fixed allowance. Its raw limit is the configured durable call limit plus one sixteenth
+of that limit, rounded down and bounded to 1–32 extra calls. The node budgets this reserve
+before sizing ordinary slots and ingress WebSockets. It raises its soft limit within the
+inherited hard limit and refuses startup if the plan cannot fit with one ingress WebSocket.
 
 ## Descriptors
 

@@ -4,6 +4,7 @@
 
 #include "coworkerd.capnp.h"
 #include "config.h"
+#include "invocation-contract.h"
 #include "egress.h"
 #include "suspects.h"
 #include "tenancy.h"
@@ -22,8 +23,6 @@
 
 namespace coworkerd {
 
-enum class PreExecutionRefusal { NONE, CAPACITY, STORAGE_CLOSE_UNCONFIRMED };
-
 struct OpenEvent {
   v1::rpc::EventDispatcher::Client dispatcher;
   kj::Promise<void> ready;
@@ -39,6 +38,7 @@ class ProcessCall final {
 public:
   ~ProcessCall();
   void finish();
+  void markDurableResponseComplete();
   // Exceptional completion only: capture a dying generation before its calls are released.
   void snapshotAfterFailure() noexcept;
   void sqlClientDisconnected() noexcept;
@@ -66,6 +66,7 @@ private:
   std::shared_ptr<ProcessGeneration> process;
   std::string tenant;
   bool finished = false;
+  bool durableResponseComplete = false;
 };
 
 // The Server and its workerd processes talk only over descriptors the Server creates. Each

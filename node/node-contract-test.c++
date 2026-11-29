@@ -8,6 +8,7 @@
 #include "peer-liveness.h"
 #include "request-lease.h"
 #include "eager-call-admission.h"
+#include "durable-admission-budget.h"
 #include "event-loop.h"
 #include "memory-events.h"
 #include "tenant-line.h"
@@ -409,14 +410,37 @@ void admissionCreditLifetime() {
   KJ_REQUIRE(owner.tenant("alpha")->nestedRejections == 1 && owner.tenant("alpha")->nestedBusyRejections == 1);
   { auto durable = owner.reserve(false, {}, nullptr);
     KJ_REQUIRE(owner.nested() == 1 && owner.worker(worker) == 0 && owner.tenant("") == nullptr); }
-  KJ_REQUIRE(owner.total() == 0);
+  KJ_REQUIRE(owner.total() == 0 && owner.activeTotal() == 0);
+
+  {
+    auto answered = owner.reserve(false, "beta", &worker);
+    answered.returnAdmission();
+    KJ_REQUIRE(owner.total() == 0 && owner.tenant("beta") == nullptr && owner.worker(worker) == 0,
+        "response completion returns node, tenant and Worker admission");
+    KJ_REQUIRE(owner.activeRoots() == 0 && owner.activeNested() == 1,
+        "the answered transport still counts as executing");
+
+    auto transport = std::move(answered);
+    auto replacement = owner.reserve(false, "beta", &worker);
+    answered.release();
+    transport.returnAdmission();
+    KJ_REQUIRE(owner.nested() == 1 && owner.activeNested() == 2 &&
+        owner.tenant("beta")->nested == 1 && owner.worker(worker) == 1,
+        "the replacement uses the returned credit while both transports are active");
+    transport.release();
+    transport.release();
+    KJ_REQUIRE(owner.nested() == 1 && owner.activeNested() == 1 &&
+        owner.tenant("beta")->nested == 1 && owner.worker(worker) == 1,
+        "teardown only returns the answered transport's execution count");
+  }
+  KJ_REQUIRE(owner.total() == 0 && owner.activeTotal() == 0);
 
   {
     AdmissionCredits retiring;
     auto stopped = retiring.reserve(false, "alpha", &worker);
     retiring.stop();
     stopped.release();
-    KJ_REQUIRE(retiring.total() == 1, "a stopped owner must ignore completion");
+    KJ_REQUIRE(retiring.total() == 1 && retiring.activeTotal() == 1, "a stopped owner must ignore completion");
   }
 
   std::optional<AdmissionCredits::Reservation> late;
@@ -454,9 +478,9 @@ void eagerCallAdmission() {
   const auto taskLimited = plan(3276 * MiB, 10000);
   KJ_REQUIRE(taskLimited.slots == 2500 && taskLimited.taskLimited && !taskLimited.descriptorLimited);
   const auto descriptorLimited = plan(3276 * MiB, UINT64_MAX, 49152);
-  KJ_REQUIRE(descriptorLimited.slots == 2616 && descriptorLimited.descriptorLimited && !descriptorLimited.taskLimited,
+  KJ_REQUIRE(descriptorLimited.slots == 2608 && descriptorLimited.descriptorLimited && !descriptorLimited.taskLimited,
       descriptorLimited.slots);
-  const auto tied = plan(3276 * MiB, 4 * 2616, 49152);
+  const auto tied = plan(3276 * MiB, 4 * 2608, 49152);
   KJ_REQUIRE(tied.taskLimited && tied.descriptorLimited);
   const auto legacyWebSockets = planIngressDescriptors(0, 49152, poolDescriptors(4, 1, 512, 512), 0);
   const auto effectiveWebSockets = planIngressDescriptors(0, 49152, poolDescriptors(4, 1, descriptorLimited.slots, 512), 0);
@@ -482,6 +506,85 @@ void eagerCallAdmission() {
   KJ_REQUIRE(shareDurableHomeTasks(sharedTasks, 0, 2, 0, 0) == 2400);
   const auto fewHomes = planDurableHomes(10240 * MiB, 100, largeHomeShare);
   KJ_REQUIRE(plan(10240 * MiB, sharedTasks - 2 * fewHomes.threadsPerGeneration).slots == 1150);
+}
+
+void durableAdmissionBudget() {
+  constexpr uint32_t slots = 2;
+  KJ_REQUIRE(durableRawCallLimit(0) == 0);
+  KJ_REQUIRE(durableRawCallLimit(slots) == 3);
+  KJ_REQUIRE(durableRawCallLimit(512) == 544);
+  KJ_REQUIRE(durableRawCallLimit(16384) == 16416);
+  KJ_REQUIRE(poolDescriptors(0, 1, 0, slots) == 256 + 128 + 4 * 3);
+  KJ_REQUIRE(durableProcessDescriptors(512) == 2304);
+  const auto descriptors = poolDescriptors(0, 1, 0, 512);
+  const auto hardLimit = descriptors + OTHER_INGRESS_DESCRIPTORS + DESCRIPTORS_PER_WEBSOCKET;
+  KJ_REQUIRE(planIngressDescriptors(0, hardLimit - 1, descriptors, 0).webSockets == 0);
+  const auto minimal = planIngressDescriptors(0, hardLimit, descriptors, 0);
+  KJ_REQUIRE(minimal.webSockets == 1 && minimal.softLimit == hardLimit);
+
+  uint32_t raw = slots;
+  uint32_t admitted = slots;
+  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots, true) == slots);
+  --admitted;
+  KJ_REQUIRE(!processCallCapacityLimit(raw, admitted, slots, true));
+  // The replacement uses the returned credit while the completed transport
+  // stays open. Returning every logical credit still leaves the raw fuse full.
+  ++raw;
+  ++admitted;
+  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots, true) == slots);
+  admitted = 0;
+  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots, true) == 3);
+  --raw;
+  KJ_REQUIRE(!processCallCapacityLimit(raw, admitted, slots, true));
+  KJ_REQUIRE(processCallCapacityLimit(slots, slots, slots, false) == slots);
+
+  constexpr auto settling = "home-response-settling";
+  constexpr auto retirement = "home-ceiling";
+  using Refusal = PreExecutionRefusal;
+  KJ_REQUIRE(settlingPlacementLimit(1) == 1);
+  KJ_REQUIRE(settlingPlacementLimit(32) == 2);
+  KJ_REQUIRE(settlingPlacementLimit(512) == 32);
+  uint32_t waiting = 0;
+  {
+    SettlingPlacementWait first(waiting, 1), second(waiting, 1);
+    KJ_REQUIRE(first.retry(retirement) == Refusal::NONE && waiting == 0);
+    KJ_REQUIRE(first.retry(settling) == Refusal::NONE && waiting == 1);
+    KJ_REQUIRE(first.retry(settling) == Refusal::NONE && waiting == 1);
+    auto refused = second.retry(settling);
+    KJ_REQUIRE(refused == Refusal::CAPACITY && waiting == 1);
+    const auto contract = durableStartRefusalContract(refused);
+    KJ_REQUIRE(contract.status == 503 && std::string_view(contract.code) == "OVERLOADED" &&
+        contract.notExecuted && contract.retryable);
+    KJ_REQUIRE(first.retry(retirement) == Refusal::NONE && waiting == 0);
+    KJ_REQUIRE(second.retry(settling) == Refusal::NONE && waiting == 1);
+  }
+  KJ_REQUIRE(waiting == 0);
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  auto place = [&](kj::Promise<void> result) -> kj::Promise<void> {
+    SettlingPlacementWait pending(waiting, 1);
+    KJ_REQUIRE(pending.retry(settling) == Refusal::NONE);
+    co_await result;
+  };
+  place(kj::READY_NOW).wait(waitScope);
+  KJ_REQUIRE(waiting == 0);
+  for (const auto type : {kj::Exception::Type::OVERLOADED, kj::Exception::Type::DISCONNECTED,
+           kj::Exception::Type::FAILED}) {
+    bool rejected = false;
+    try {
+      place(kj::Exception(type, __FILE__, __LINE__, kj::str("simulated placement exit"))).wait(waitScope);
+    } catch (const kj::Exception& error) {
+      KJ_REQUIRE(error.getType() == type);
+      rejected = true;
+    }
+    KJ_REQUIRE(rejected && waiting == 0);
+  }
+  {
+    auto canceled = place(kj::NEVER_DONE);
+    KJ_REQUIRE(!canceled.poll(waitScope) && waiting == 1);
+  }
+  KJ_REQUIRE(waiting == 0);
 }
 
 void peerHalfClose() {
@@ -1694,6 +1797,7 @@ int main(int argc, char* argv[]) {
   const std::string_view name(argv[1]);
   if (name == "native-config") nativeConfig();
   else if (name == "eager-call-admission") eagerCallAdmission();
+  else if (name == "durable-admission-budget") durableAdmissionBudget();
   else if (name == "ingress-descriptor-plan") ingressDescriptorPlan();
   else if (name == "ingress-routing-view") ingressRoutingView();
   else if (name == "ingress-routing-differential") {

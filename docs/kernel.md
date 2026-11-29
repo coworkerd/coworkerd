@@ -24,6 +24,9 @@ pre-release tag and the SHA-256 of each published Linux archive.
    records before running the product tests. An architecture without a published archive has a null
    digest. A product release requires archives for both architectures.
 
+When companion product code relies on the new kernel behavior, land that code and the published pin
+in the same product change. Roll back the pin and the dependent product code together.
+
 The hosted tag takes the form `kernel-<commit-prefix>-run-<id>-<attempt>`. Each build attempt has its
 own tag and the publisher resumes interrupted drafts using the exact same archive bytes. The scheduled
 Bazel cache jobs compile for reuse and create no release assets. They skip the first pin, which already

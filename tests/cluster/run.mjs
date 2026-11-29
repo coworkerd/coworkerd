@@ -183,6 +183,12 @@ async function main(args) {
   } else if (args.length !== 1) {
     return invalid();
   }
+  if (!list && args.length === 1 && process.env.FULL_CLUSTER === 'true' && process.env.KERNEL_ARCH) {
+    // Hosted archives run the mixed admission workload three times per architecture.
+    // Each repetition uses a fresh cluster and the same unpacked archive.
+    const mixed = suites.find(({ selected }) => selected[0][0] === 'durable-threaded-database-admission-mixed');
+    suites.push(mixed, mixed);
+  }
   const selectedNames = suites.flatMap(({ selected }) => selected.map(([name]) => name));
   if (list) return console.log(selectedNames.join('\n'));
 
