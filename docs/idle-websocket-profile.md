@@ -1,0 +1,101 @@
+# Idle WebSocket memory and invocation ownership
+
+Measurements and proposal by Team cow-b for issue #74. [Issue and scope](https://github.com/coworkerd/coworkerd/issues/74).
+
+## Readings
+
+The ordinary path added about **403 KiB** locally or **438 KiB** across the two daemons and the ordinary child when forwarded. A parked threaded DO used about **578 KiB** along the full Worker route. Most of that cost sat in the node and the ordinary intermediary. Parked sockets on one threaded object added about **6 KiB** each in the durable child, compared with **153 KiB** in the retired upstream child.
+
+| Route | Ingress daemon | Executing daemon | Ordinary child | Durable child |
+| --- | ---: | ---: | ---: | ---: |
+| Local stateless | 216 | same daemon | 187 | |
+| Forwarded stateless | 140 | 123 | 175 | |
+| Local parked DO, threaded | 310 | same daemon | 261 | 6 |
+| Local hibernated DO, retired upstream | 343 | same daemon | 277 | 153 |
+
+Values are incremental RSS in KiB per socket. Each large population adds 3,040 sockets to 32 warmed connections. The ordinary local and forwarded children each gain one live JS context and one FD per socket. The local daemon gains two FDs. The forwarded ingress and execution daemons each gain one FD. The peer connection is shared. Both DO routes gain about three FDs per socket in the daemon and two in the ordinary child. The durable child's FD and thread totals stay fixed at both plateaus. The current DO route reports one ingress relay, two execution relays and one parked transport per socket. The former host reports zero live actors after hibernation. The old and new products use their respective kernel pins, so this is a comparison of complete backends.
+
+The two fresh 3,072-socket runs per route agreed within 0.3 KiB per socket for the daemon and durable-child slopes. Ordinary-child slopes differed by 0.45 KiB locally, 0.04 KiB forwarded, and at most 1.97 KiB on the DO routes. Anonymous PSS followed RSS to within 1.4 KiB per socket across the measured sides. These ranges describe repeatability on this machine and workload.
+
+Three waves of 128 binary 1 KiB messages produced 384 threaded wakes and 384 checked replies. Each wave woke the same 128 objects from retirement. Each reply gave a new actor identity and the original byte length and boundary bytes. Quiet-rate-adjusted process CPU was **0.29–0.37 ms per wake in the daemon**, **0.38–0.47 ms in the durable child** and **about 0.08 ms in the ordinary child**. The 100 Hz process counters have 10 ms resolution per counter, equivalent to 0.078 ms per message per tick in a 128-message wave. Treat the ordinary-child result as roughly one tick per wave. The application reply, transport work and ordinary intermediary are included. The fixture returns a short text acknowledgement and sends up to 16 messages at once. [Byte delivery in #124](https://github.com/coworkerd/coworkerd/pull/124).
+
+The earlier #73 reading was 205 KiB of node RSS and 173 KiB of ordinary workerd RSS per local socket. Its forwarded slopes were 129 KiB at ingress, 112 KiB on the execution node and 162 KiB in workerd. The #149 waiting HTTP control reached 11,250 overlapping requests and added about 171 KiB of node RSS, 267 KiB of ordinary workerd RSS, four node FDs, five child FDs and one native thread per wait. That control used a different kernel, a live upstream HTTP request and a growing thread pool. It shows that a long-lived non-WebSocket exchange can have a similarly large standing cost. [#73](https://github.com/coworkerd/coworkerd/pull/73) · [#149 readings](waiting-call-capacity.md) · [Maintainer comparison](https://github.com/coworkerd/coworkerd/issues/74#issuecomment-7234117666).
+
+#155 measured peak memory during delivery of pairs of 512 KiB messages after eight sockets had parked. The frame reservation moved from 0 to 2 MiB and back for each pair. Those readings describe traffic-dependent reservation and transient RSS. The fixture here measures the slope of resident memory against open socket count with no application traffic. [#155 measurements](https://github.com/coworkerd/coworkerd/pull/155).
+
+## Where the daemon heap goes
+
+We took signal-triggered gperftools 2.16 profiles at 32 and 1,024 idle connections in separate runs and subtracted live allocation requests by stack. The table uses KiB per added connection. This profiler substitutes tcmalloc for the node's allocator, so these are requested bytes. The RSS table uses the uninstrumented shipping allocator, whose committed pages, rounding and retained free memory differ. [Allocation deltas and snapshot checksums](idle-websocket-profile/heap-attribution.jsonl) · [Heap snapshots](idle-websocket-profile/heap-profiles.tar.gz).
+
+| Live allocation path or class | Local stateless | Forwarded ingress | Forwarded execution | Parked threaded DO |
+| --- | ---: | ---: | ---: | ---: |
+| 1 KiB allocation class, chiefly KJ promise arenas | 139.0 | 92.0 | 89.0 | 200.0 |
+| Cap'n Proto buffered stream read-ahead | 64.0 | 0.0 | 64.0 | 128.0 |
+| Cap'n Proto message segments | 16.1 | 8.1 | 0.2 | 16.3 |
+| KJ HTTP input buffers | 4.0 | 4.0 | 0.0 | 8.0 |
+| Public gateway route coroutine | 9.9 | 9.9 | 0.0 | 9.9 |
+| `WebSocketRelay` objects | 3.0 | 1.5 | 1.5 | 4.6 |
+| Other live allocations | 34.0 | 21.0 | 24.9 | 53.4 |
+| **Total live allocation increase** | **270.1** | **136.5** | **179.7** | **420.3** |
+
+The 1 KiB class includes long-lived promise chains in the HTTP-over-Cap'n Proto upgrade, two-way pumps, cancellation and capability adapters. KJ allocates a 1 KiB arena for many of these chains. The relay objects themselves are 1,560 bytes each, while the pipes, pump branches and surrounding RPC promises occupy the larger classes. The client HTTP reader's 4 KiB input buffer and the 10,168-byte gateway coroutine appear only at the public entry point. The local DO path adds a second HTTP input buffer on the Binding path. [KJ promise arenas](https://github.com/capnproto/capnproto/blob/59cc025fa0c04d083aafb57604a28e72eb506037/c%2B%2B/src/kj/async-inl.h#L149-L184).
+
+Each ordinary invocation's Unix stream holds one 64 KiB `BufferedMessageStream` read-ahead allocation at the node endpoint. The additional read-ahead for the DO route comes from the reverse connection accepted by `BindingRpcService::connect()`. The forwarded ingress amortizes its peer connection's read-ahead buffer across sockets, while each execution relay has its own connection to workerd. Per-call state also appears as message segments, HTTP request state and Cap'n Proto connection state. The profile includes about 2.5 KiB per ordinary child-facing native connection in Cap'n Proto connection-state bookkeeping. [Stream constructor](https://github.com/capnproto/capnproto/blob/59cc025fa0c04d083aafb57604a28e72eb506037/c%2B%2B/src/capnp/serialize-async.c%2B%2B#L581-L594) · [Invocation setup](../node/process-pool.c++).
+
+The child figures come from process samples and ownership checks. The ordinary child retains transport and invocation state, including the live JS handler on the stateless route. On the DO route it holds two socket FDs per connection even after its JS context count returns to baseline. The threaded durable child drops its resident root and home session and the node retains the parked transport. The upstream child keeps the hibernation socket transport inside workerd while evicting the actor. The child measurements group these costs at process level.
+
+## Which calls and threads stay live
+
+An ingress upgrade holds its inbound WebSocket place until the relay ends. At 101, the execution response calls `AdmissionSlot::finish()`. It returns the node placement slot and calls `ProcessCall::finish()`, which returns the node's process in-flight count and tenant permit. `InvocationConnection` keeps the native RPC connection alive while the returned HTTP/WebSocket capabilities are still referenced. The relay holds the invocation lease and generation identity for message renewals, limits, close and drain. [Upgrade and relay](../node/main.c++) · [Native RPC connection](../node/process-pool.c++).
+
+In the ordinary kernel, `Response::send()` couples the returned WebSocket to the response transport. A stateless Worker can run a message or close handler against state captured by fetch. `runOrdinaryThread()` serves one accepted Cap'n Proto session on the thread's event loop through session end and background settlement. An idle socket therefore holds one native invocation slot and exclusive call loop. On this pin the ordinary process creates the configured call loops at startup, so a fixed-limit comparison can show zero extra Linux threads while a socket makes one existing thread unavailable for other invocations. The 256 KiB per-slot memory reservation is configured separately and is already present at both memory plateaus. [Response coupling](https://github.com/coworkerd/workerd/blob/0066610062c54d89c5cc4166665039fcb999c6e0/src/workerd/api/http.c%2B%2B#L1348-L1365) · [Eager pool and invocation loop](https://github.com/coworkerd/workerd/blob/0066610062c54d89c5cc4166665039fcb999c6e0/src/workerd/threaded/threaded-server.c%2B%2B#L4486-L4513) · [Session settlement](https://github.com/coworkerd/workerd/blob/0066610062c54d89c5cc4166665039fcb999c6e0/src/workerd/threaded/threaded-server.c%2B%2B#L4706-L4746).
+
+In both the local and forwarded tests with 64 ordinary slots and 32 sockets, 32 of the process's `cwkd-call` threads waited in epoll and 32 in the idle mailbox. With 64 idle sockets all 64 loops waited in epoll, even though node placement and its ordinary process in-flight count were zero. An ordinary HTTP request timed out at the fixture's three-second deadline in each case. After a WebSocket closed normally, HTTP returned 200 and the call-loop sample again found one thread in the idle mailbox. Two messages on a surviving connection confirmed that the Worker retained handler state and order.
+
+The first #186 delivery keeps the ordinary socket's native credit and loop for compatibility. The agreed follow-up is a socket owner that can multiplex many idle sockets on a small number of loops. [#186](https://github.com/coworkerd/coworkerd/issues/186) · [Maintainer decision](https://github.com/coworkerd/workerd/pull/41#issuecomment-7246343816).
+
+## Proposal
+
+1. Try a lazy 8 KiB initial read-ahead for each idle invocation stream, with bounded growth during I/O. The maximum requested-byte saving is 56 KiB per ordinary execution-side socket and 112 KiB on the two-stream local DO path. Target the long-lived promise graph next. Returning half of the measured 1 KiB class by retiring upgrade paths and reducing retained promise chains would leave about 145 KiB of requested daemon heap locally, 91 KiB at forwarded ingress, 79 KiB at forwarded execution and 208 KiB on the local DO route if the other classes held steady. Treat these as allocation budgets for a prototype. Measure actual RSS and throughput. Verify streaming HTTP, upgrades with pipelined bytes, fragmented input, ping/pong, close and abort, peer reuse, and memory after a close/drain wave.
+2. Give stateless upgrades a socket session owner with a separate capacity budget for socket memory, native descriptors and active callbacks. Start the upgrade on the chosen socket loop so the live KJ and JS contexts keep their affinity. At 101, after successful ownership handoff and settlement of fetch-owned work, return the ordinary execution credit and exclusive-loop claim. Keep the per-socket transport and handler state, lease, limits, generation identity and close/drain semantics charged through terminal cleanup. Apply backpressure to active message work and keep order within each socket. A bounded socket executor can multiplex idle loops while retaining JS handler state across messages.
+3. Verify the split locally and across a peer. At a fixed ordinary limit, fill the ingress with idle sockets and send a normal HTTP request into the same ordinary generation. Check ingress places, node admission, native credits, loop states and FDs independently. Exercise message state and order after an idle timeout, normal close, abrupt disconnect and 1001 on rotation. Observe once-only resource return. Measure scaling over at least two socket populations. Keep the 2,048 ingress default through that work. A 4,096-place candidate with a 432 MiB incremental daemon budget needs at most 108 KiB per socket in an all-local case. The current stateless route takes about 432 MiB at 2,048, and the current parked DO route would take about 621 MiB. A higher shared ceiling needs evidence for the supported socket mix, including routed execution load on the same node. Continue to budget FDs, kernel socket memory and in-progress frames.
+
+## Reproduction and uncertainty
+
+The measurements ran on an Apple M4 Mac16,1 with 24 GiB RAM and macOS 26.6.2 (25G83). Docker Desktop used a Linux 6.12.76-linuxkit ARM64 guest with ten vCPUs and 7.75 GiB RAM, Engine 29.5.3 and Compose 5.1.4. The client ran on the Mac with Node.js 26.2.0. Runs were sequential. Existing idle containers stayed running. Other-container CPU was below the 5% preflight threshold. The raw readings include host load averages and anonymous CPU utilization samples for host processes and other Docker containers before and after each run. [Raw readings](idle-websocket-profile/measurements.jsonl).
+
+The current daemon, control plane and launcher are Release builds of `fd09f9740ce1e4e303cf0b1f5cd9151c17be630a` with Clang 19.1.7, Debian 13 and Cap'n Proto `59cc025fa0c04d083aafb57604a28e72eb506037`. The measurement checkout also includes `f5bf5c4118f75d031fa667631e7c86916b841b5a`, whose CMake change only affects the separate forwarding microbenchmark executable. The kernel archive SHA-256 is `d726b95ab9204e4ca6ae47acb45a9c29904bdec9f1bcd9259571bc47534fd552` for workerd `0066610062c54d89c5cc4166665039fcb999c6e0`. The retired upstream comparison used the same toolchain on `036cef216f1452b636a4604b79f8144d98af3a5f`, the parent of #161, and that revision's ARM64 archive `27a736d13617f97c88a3e2b09558a55f5ed5ced21df1c60e5e98c511a652d5a8`. Both archives passed the checkout's archive verification. [Binary and archive checksums](idle-websocket-profile/build-receipt.txt) · [#161](https://github.com/coworkerd/coworkerd/pull/161).
+
+The driver uses the existing cluster package build, deployment and teardown. It reuses the WebSocket receiver behavior and residency proof. Only node 2 has an ordinary process in the forwarded fixture, which pins execution away from ingress. The large runs set the ordinary call ceiling to 3,104. The driver records five `smaps_rollup` readings at each population and uses the median. RSS includes shared resident pages. PSS and anonymous PSS are cross-checks. The slopes exclude the client's process, kernel socket buffers, fixed child startup costs and TLS. [Ordinary fixture](../tests/cluster/websocket-memory.mjs) · [DO frame fixture](../tests/cluster/websocket-frame-memory.mjs) · [DO wake fixture](../tests/cluster/durable-wake-measure.mjs).
+
+A hibernating DO memory run uses one object for all connections, in a single-node cluster. It verifies that every threaded socket has parked, with zero resident roots and home sessions. On the historical checkout it waits for zero resident actors on the upstream host. A post-sample message must observe a different actor identity. The CPU run uses a different object per socket so each 1 KiB message can be checked as a wake from a retired root. It records process CPU ticks for the node, ordinary process and durable process during each wake wave and a quiet window before it. Those ticks cover the wake, handling and small ACK through the public Worker route.
+
+Separate x86-64 wake-latency results are available for both backends. [Historical upstream baseline](threaded-durable-baseline.md) · [Threaded acceptance](threaded-durable-acceptance.md).
+
+Build each checkout and install its CLI dependencies. Set `COWORKERD_CLUSTER_BIN_DIR` if the binaries are outside that checkout's build directory. Run the current modes in the report checkout, passing the matching verified kernel directory. [Cluster setup](../tests/cluster/README.md#requirements-and-commands).
+
+```sh
+node tests/cluster/idle-websocket-profile.mjs "$kernel" local local.jsonl 3072
+node tests/cluster/idle-websocket-profile.mjs "$kernel" forwarded forwarded.jsonl 3072
+node tests/cluster/idle-websocket-profile.mjs "$kernel" threaded threaded.jsonl 3072
+node tests/cluster/idle-websocket-profile.mjs "$kernel" wake-cpu wake-cpu.jsonl 128
+node tests/cluster/idle-websocket-profile.mjs "$kernel" local-slots local-slots.jsonl 64
+node tests/cluster/idle-websocket-profile.mjs "$kernel" forwarded-slots forwarded-slots.jsonl 64
+COWORKERD_74_UPSTREAM_CHECKOUT="$upstream_checkout" \
+COWORKERD_CLUSTER_BIN_DIR="$upstream_checkout/build" \
+  node tests/cluster/idle-websocket-profile.mjs "$upstream_kernel" upstream upstream.jsonl 3072
+```
+
+For the heap runs, use gperftools 2.16 for the architecture of the Linux containers. On Debian 13 ARM64, the full tcmalloc in `libgoogle-perftools4t64` version `2.16-1` supplies the profiler. Put `libtcmalloc.so.4` and any missing runtime dependencies in `$profile/lib`. Create an executable `$profile/coworkerd` wrapper that the node can read and that writes to the mounted directory.
+
+```sh
+#!/bin/sh
+set -eu
+folder=/tmp/issue74-profile
+exec env LD_LIBRARY_PATH="$folder/lib" LD_PRELOAD="$folder/lib/libtcmalloc.so.4" \
+  HEAPPROFILE="$folder/$ISSUE74_PROFILE_NODE" HEAPPROFILESIGNAL=12 \
+  HEAP_PROFILE_ALLOCATION_INTERVAL=1000000000000 HEAP_PROFILE_INUSE_INTERVAL=1000000000000 \
+  TCMALLOC_STACKTRACE_METHOD=generic_fp /opt/coworkerd/bin/coworkerd "$@"
+```
+
+Use a fresh writable profile directory per run. Set `COWORKERD_74_HEAP_PROFILE="$profile"` and use `local`, `forwarded` or `threaded` with 1,024 connections. For each measured node, the driver signals the daemon at the two plateaus. Diff the live bytes in `node-N.0001.heap` and `node-N.0002.heap` and resolve addresses against the exact daemon ELF and the mappings in each profile. An initial Heaptrack preload attempt exited during ARM64 node startup. The reported heap snapshots come from the successful gperftools runs.
