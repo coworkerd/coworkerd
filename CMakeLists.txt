@@ -461,6 +461,7 @@ add_test(NAME node-compact-invocation-json COMMAND coworkerd-node-contract-test 
 add_executable(coworkerd-bench-http-forwarder EXCLUDE_FROM_ALL
   tests/cluster/main-thread-profile/http-forwarder.c++)
 target_link_libraries(coworkerd-bench-http-forwarder PRIVATE kj-http)
+target_compile_features(coworkerd-bench-http-forwarder PRIVATE cxx_std_20)
 
 set(COWORKERD_NATIVE_TEST_LOG "" CACHE FILEPATH "Output of the native KJ contract test")
 set(COWORKERD_NATIVE_TEST_RECEIPT "" CACHE FILEPATH "Native test source and result receipt")
