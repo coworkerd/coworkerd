@@ -199,6 +199,22 @@ Set `TSAN_OPTIONS=halt_on_error=1` in the job before running any tests. Collect 
 
 The design preflight built the current node and its instrumented C++ dependencies with Clang 19 on a separate Ubuntu 24.04 x86-64 VM. The deliberately racy program returned 66 with a symbolized race, the node ran `--version`, and all seven selected CTests passed. Those cover the event loop, tree lease, admission, placement, peer half-close, live lease and descriptor JSON on the existing node. The production multi-loop race and cluster gates apply once those paths exist. [TSan baseline job and logs](https://github.com/coworkerd/coworkerd/actions/runs/46203967338/artifacts/15286568149)
 
+### Step 1 follow-up
+
+The next Step 1 PR under [#95](https://github.com/coworkerd/coworkerd/issues/95), **Extract invocation lease records and fence stale completions**, owns the generation tests. The ingress and admission increment provides the routing differential and tests for duplicate credit release and owner teardown. [Ingress and admission PR](https://github.com/coworkerd/coworkerd/pull/199)
+
+Keep the follow-up on the existing loop. Use a deterministic barrier to hold a completion from the old invocation tree or process generation, publish a replacement under the same logical key, then deliver the old completion and its duplicate. Check that the replacement's lease stays open and its counters stay charged until its own completion, when they return exactly once. Repeat with cancellation or teardown before the delayed completion. Run the tests with the generation check removed and require a failure before considering Step 1 complete.
+
+### Step 2 entry checks
+
+- Publish the routing view with explicit ordering between the control loop and its forwarding readers. Cover a reader retaining the previous view during publication. The current `use_count()` check works within a single loop.
+- Keep reservations and their map iterators on their owning loop. Route completions to that owner or use an explicitly synchronized representation.
+- Take a coherent admission count and combine the limit decision with the reservation. The current `reserve()` assumes its caller already checked the limits. Cover simultaneous last-credit attempts and rechecks of an existing reservation against node and tenant limits.
+- Before moving dispatch, pin the observable `AdmissionSlot::finish()` order with a deterministic test. Check execution decision, lease close, process completion, durable notification, credit return and object activity cleanup. Include duplicate completion.
+- Serve namespace ownership through an owner-thread lookup or an immutable projection. Cover a dispatch during a namespace update. The catalog's `namespaceOwnerIndex` performs lazy mutation.
+
+These checks came from the review of the single-loop increment. The 0.6.3 implementation merges after 0.6.2 is released. [Maintainer review](https://github.com/coworkerd/coworkerd/pull/199#issuecomment-7251831099)
+
 ## Relationship to #22
 
 Moving blocking file work away from today's loop remains necessary. Retain the file-only change, including its crash checks, order of side-file deletion, file and directory syncs and atomic replacements. Recovery workers return immutable results to the durability owner. They leave request threads available and avoid blocking that owner while it decides confirmation. The observed 24.308 and 37.767 ms candidate pauses on the busy-disk run occurred during predecessor tail collection. The 21.730 ms traced repeat implicated `fetchTails` and record decoding/encoding. It still belongs to #22's CPU slicing work or a separately reviewed handoff to a worker. [#22 file-I/O PR](https://github.com/coworkerd/coworkerd/pull/191) · [#22 measurements](https://github.com/coworkerd/coworkerd/issues/22#issuecomment-7247010993) · [Maintainer sequencing](https://github.com/coworkerd/coworkerd/issues/22#issuecomment-7247025497)
