@@ -1,0 +1,45 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadShared",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": [
+        "arn:aws:s3:::coworkerd/cluster/format/*",
+        "arn:aws:s3:::coworkerd/cluster/tenants/*",
+        "arn:aws:s3:::coworkerd/tenants/*",
+        "arn:aws:s3:::coworkerd/definitions/*",
+        "arn:aws:s3:::coworkerd/packages/*",
+        "arn:aws:s3:::coworkerd/modules/*",
+        "arn:aws:s3:::coworkerd/bundles/*",
+        "arn:aws:s3:::coworkerd/members/*",
+        "arn:aws:s3:::coworkerd/do/*",
+        "arn:aws:s3:::coworkerd/nodes/*"
+      ]
+    },
+    {
+      "Sid": "ListShared",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::coworkerd"],
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": ["members/*", "cluster/tenants/*", "tenants/*", "do/*", "nodes/*", "alarm-wake/by-owner/*"]
+        }
+      }
+    },
+    {
+      "Sid": "WriteOwnAndShared",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:DeleteObject"],
+      "Resource": [
+        "arn:aws:s3:::coworkerd/members/NODE_ID/*",
+        "arn:aws:s3:::coworkerd/nodes/NODE_ID/*",
+        "arn:aws:s3:::coworkerd/do/*/shards/*",
+        "arn:aws:s3:::coworkerd/do/*/objects/*",
+        "arn:aws:s3:::coworkerd/alarm-wake/by-owner/*"
+      ]
+    }
+  ]
+}

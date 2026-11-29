@@ -321,7 +321,7 @@ async function databaseDispatches(cluster, db, owner) {
     .filter(row => row.nodeId === owner && row.namespaceId === db.namespaceId.slice(0, 12) && row.status === 200);
 }
 
-async function waitForDurableMembership(cluster, candidates = cluster.nodes) {
+export async function waitForDurableMembership(cluster, candidates = cluster.nodes) {
   // An early call can claim a shard or confirm a write using an incomplete
   // membership view.
   const expected = candidates.toSorted();

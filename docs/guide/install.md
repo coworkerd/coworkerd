@@ -404,6 +404,29 @@ A running SeaweedFS takes a new identity at once with `weed shell`'s `s3.configu
 `coworkerd check storage` with `COWORKERD_READ_NODE_ID` reports whether a node's identity is held to the policy: the `policy` part of its last line, where writes below another node's `members/` and `nodes/` and below `cluster/`,
 and a read of `cluster/credentials/current`, must be refused with `AccessDenied`, while the node's own prefixes take a write and a removal, and a read of `cluster/format/1` and a listing of `members/` succeed. It also writes and removes an empty marker under its own `alarm-wake/by-owner/<nodeId>/` prefix and lists that prefix. These three policy items are reported, not required for the storage contract. The items try no write below `tenants/` or the code's prefixes, so an identity that may write those still reports `policy.ok: true`.
 
+#### RustFS evaluation
+
+The compatibility suite uses RustFS **1.0.7**, image index `sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`.
+It exercises Coworkerd on four RustFS processes on the same Docker Engine. Distributed fault qualification and the support decision are tracked in [#190](https://github.com/coworkerd/coworkerd/issues/190).
+
+For evaluation, create an IAM user for the control plane and a separate IAM user for each Coworkerd node. Use the
+[deploy policy](https://github.com/coworkerd/coworkerd/blob/main/tests/cluster/storage/rustfs-deploy-policy.json) for the control plane and the
+[node policy template](https://github.com/coworkerd/coworkerd/blob/main/tests/cluster/storage/rustfs-node-policy.json) for each node.
+Replace `coworkerd` in the bucket ARNs with your bucket name and `NODE_ID` with the literal node ID. Keep the slash
+between `NODE_ID` and `*` so that a user for `node-1` cannot write keys for `node-10`.
+
+In RustFS IAM, create one custom policy from each document, create the users, and attach only the corresponding policy
+to each user. With the RustFS `rc` CLI on a trusted administration machine, the operations are `rc admin policy create`,
+`rc admin user add`, and `rc admin policy attach --user`. The [RustFS IAM guide](https://docs.rustfs.com/en/security-compliance/iam)
+describes the same setup. Use the root credential for provisioning only. Write the generated `accessKey` and `secretKey`
+into the service's credential file with restricted permissions. The control plane and operations tool use the deploy
+identity and each node uses its own `server.json`. Configure the external endpoint and bucket in each service's
+`storage` settings. The packaged `secrets` and `storage` services manage the bundled SeaweedFS identities.
+
+Run the storage self-check with the deploy credential and one node credential at a time. Check `contract.ok`,
+`conditionalPutAtomic`, and `policy.ok` in the final JSON. Then initialize the bucket with the operations tool as
+described below. The self-check describes the tested conditions at the time it ran.
+
 **The configuration file** `/etc/coworkerd/config.json` (at minimum the nodeId, the object store and the secrets key; the rest in section 5):
 
 ```json

@@ -54,6 +54,38 @@ For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally l
 `COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
 from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
 
+### Object storage compatibility
+
+Download the [Coworkerd release](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.0), verify its
+`SHA256SUMS`, unpack the product archive and load the supplied image as in the [quickstart](../../docs/guide/quickstart.md).
+Run either backend from the repository root with Node.js 22.5 or newer and Docker Compose with `subpath`
+and `!override` support:
+
+```sh
+node tests/cluster/storage-acceptance.mjs "$COWORKERD_PACKAGE" rustfs build/storage/rustfs.json
+node tests/cluster/storage-acceptance.mjs "$COWORKERD_PACKAGE" seaweedfs build/storage/seaweedfs.json
+```
+
+The suite uses the release's three nodes, control plane, examples and `cowctl`. It checks the storage contract,
+the packaged quickstart, tenant isolation and index convergence across a control-plane restart, SQL atomicity,
+Coworkerd owner loss and recovery, and WAL peer acknowledgements. The direct S3 checks cover scoped identities,
+unsigned and presigned reads, list and read after write, and one acknowledged winner per contended key.
+The RustFS variant starts four gateways with separate volumes on the same Docker Engine. All four participate in
+normal acceptance rounds and read back the acknowledged value. The suite keeps the store on its project network
+and discards the project, volumes and test credentials on exit. Its compatibility scope is normal S3 operations
+and recovery of Coworkerd processes. See [#190](https://github.com/coworkerd/coworkerd/issues/190) for distributed
+RustFS fault qualification.
+
+Run **Object storage acceptance** in GitHub Actions for the paired latency baseline. Each backend runs in turn
+on the same dedicated Linux job, with the same image, data, request schedule, client and product limits. The
+aggregate store limit is 2 CPUs and 3 GiB for either backend. RustFS divides it among four gateways. For each
+conditional request pattern, the client warms up once, then starts eight rounds six seconds apart through a
+single endpoint. It records HTTP outcome, socket assignment, new TCP connection, headers and completion for
+each PUT. The independent-key rounds use the same concurrency as the shared-key rounds. Start times for
+deployment and graceful takeover are the CLI invocation and Compose stop request, respectively. Output retains
+the CLI, trial-load and convergence times and the first recovered read and successor epoch. Use the workflow's
+`first_backend` input to reverse the order for a repeat.
+
 The kernel archive build runs two launcher cases against the freshly generated system call tables. Both use the
 [sandbox Compose configuration](../../docker/docker-compose.sandbox.yml) and verify readiness of ordinary,
 quarantine and durable processes. Each serves a Worker, a Durable Object and a database query. The first uses the
