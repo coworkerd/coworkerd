@@ -53,9 +53,12 @@
 namespace coworkerd {
 
 struct RoutingViewTest {
-  static const void* tenantTable(const DeploymentState::RoutingView& view, const std::string& tenant) {
-    auto found = view.tenantRoutes.find(tenant);
-    return found == view.tenantRoutes.end() ? nullptr : found->second.get();
+  static size_t bucketIndex(const std::string& key) { return DeploymentState::RoutingView::slotBucket(key); }
+  static const void* bucket(const DeploymentState::RoutingView& view, const std::string& key) {
+    return view.bucket(bucketIndex(key));
+  }
+  static const void* entry(const DeploymentState::RoutingView& view, const std::string& key) {
+    return view.find(key);
   }
 };
 
@@ -90,6 +93,22 @@ void ingressRoutingView() {
   input.active = {{root.workerId, root}, {childOne.workerId, childOne}, {other.workerId, other}};
   input.routes = {{"tenant.example", "/app", other.workerId}, {"*", "/app", root.workerId},
                   {"tenant.example", "/app/deep", root.workerId}};
+  // Find two beta routes that exercise both kinds of sharing, regardless of the
+  // standard library's string hash. Only the two alpha slots change on the flip.
+  const std::string changedSlot = "*/app";
+  const auto changedBucket = RoutingViewTest::bucketIndex(changedSlot);
+  const auto deepBucket = RoutingViewTest::bucketIndex("tenant.example/app/deep");
+  const std::string sharingHost = "sharing.example";
+  std::string collidingPath, separatePath;
+  for (size_t i = 0; i < 65536 && (collidingPath.empty() || separatePath.empty()); ++i) {
+    auto path = "/sharing/" + std::to_string(i);
+    auto index = RoutingViewTest::bucketIndex(sharingHost + path);
+    if (index == changedBucket && collidingPath.empty()) collidingPath = std::move(path);
+    else if (index != changedBucket && index != deepBucket && separatePath.empty()) separatePath = std::move(path);
+  }
+  KJ_REQUIRE(!collidingPath.empty() && !separatePath.empty());
+  input.routes.push_back({sharingHost, collidingPath, other.workerId});
+  input.routes.push_back({sharingHost, separatePath, other.workerId});
   uint64_t revision = 1;
   auto deployment = DeploymentState::fromInput(input, revision, 1);
   const auto secretKey = deploymentSecretKey(other.workerId, "INPUT");
@@ -129,13 +148,25 @@ void ingressRoutingView() {
   const auto key = deploymentActiveKey(childOne.workerId);
   deployment.apply({{key, activePointerJson(childTwo.versionId, childTwo.definitionHash)}}, false, ++revision);
   const auto afterFlip = deployment.routingView();
-  const auto* alphaTable = RoutingViewTest::tenantTable(*beforeFlip, "alpha");
-  const auto* betaTable = RoutingViewTest::tenantTable(*beforeFlip, "beta");
-  KJ_REQUIRE(alphaTable && betaTable);
-  KJ_REQUIRE(RoutingViewTest::tenantTable(*afterFlip, "alpha") != alphaTable,
-      "the changed tenant must receive a new route table");
-  KJ_REQUIRE(RoutingViewTest::tenantTable(*afterFlip, "beta") == betaTable,
-      "the untouched tenant must retain the same route table");
+  const auto* oldAlpha = RoutingViewTest::entry(*beforeFlip, changedSlot);
+  const auto* newAlpha = RoutingViewTest::entry(*afterFlip, changedSlot);
+  KJ_REQUIRE(oldAlpha && newAlpha && oldAlpha != newAlpha, "the changed route must get a new entry");
+  KJ_REQUIRE(RoutingViewTest::bucket(*beforeFlip, changedSlot) != RoutingViewTest::bucket(*afterFlip, changedSlot),
+      "the changed slot must get a new bucket");
+  for (const auto& path : {collidingPath, separatePath}) {
+    const auto slot = sharingHost + path;
+    const auto* oldBeta = RoutingViewTest::entry(*beforeFlip, slot);
+    KJ_REQUIRE(oldBeta && RoutingViewTest::entry(*afterFlip, slot) == oldBeta,
+        "an unchanged route must share its lookup entry even if its bucket was copied");
+    for (const auto& view : {beforeFlip, afterFlip}) {
+      const auto selected = view->select(sharingHost, path, nullptr);
+      KJ_REQUIRE(selected.kind == Kind::WORKER_INVALID && selected.routeKey == slot &&
+          selected.workerId == other.workerId);
+    }
+  }
+  const auto separateSlot = sharingHost + separatePath;
+  KJ_REQUIRE(RoutingViewTest::bucket(*beforeFlip, separateSlot) == RoutingViewTest::bucket(*afterFlip, separateSlot),
+      "an untouched slot bucket must be shared");
   const IngressRoutingView second(deployment, &tenants);
   KJ_REQUIRE(read(second, "/app").pins->at(childTwo.workerId) == childTwo);
   KJ_REQUIRE(read(first, "/app").pins->at(childOne.workerId) == childOne,

@@ -1406,29 +1406,17 @@ void DeploymentState::updateRouting(const std::set<std::string>& keys) {
   next->slotLengths = slotLengths;
   using Table = RoutingView::RouteTable;
   constexpr auto fanout = RoutingView::SLOT_FANOUT;
-  std::map<std::string, std::shared_ptr<Table>> changedTenants;
   std::map<size_t, std::shared_ptr<Table>> changedBuckets;
-  auto tenantTable = [&](const std::string& tenant) -> Table& {
-    auto [it, inserted] = changedTenants.try_emplace(tenant);
-    if (inserted) {
-      auto previous = routing->tenantRoutes.find(tenant);
-      it->second = previous == routing->tenantRoutes.end() ?
-          std::make_shared<Table>() : std::make_shared<Table>(*previous->second);
-    }
-    return *it->second;
-  };
   for (const auto& key : keys) {
-    const auto* before = routing->find(key);
     auto found = routeMap.find(key);
-    if (!before && found == routeMap.end()) continue;
     const auto index = RoutingView::slotBucket(key);
+    const auto* previous = routing->bucket(index);
+    if (found == routeMap.end() && (!previous || !previous->contains(key))) continue;
     auto [bucket, inserted] = changedBuckets.try_emplace(index);
     if (inserted) {
-      const auto* previous = routing->bucket(index);
       bucket->second = previous ? std::make_shared<Table>(*previous) : std::make_shared<Table>();
     }
     if (found == routeMap.end()) {
-      tenantTable(before->tenant).erase(key);
       bucket->second->erase(key);
       continue;
     }
@@ -1447,16 +1435,10 @@ void DeploymentState::updateRouting(const std::set<std::string>& keys) {
       selection.kind = Selection::Kind::WORKER_INVALID;
       selection.reason = route.reason;
     }
-    const auto tenant = selection.workerId.empty() ? std::string() : tenantOf(selection.workerId);
-    if (before && before->tenant != tenant) tenantTable(before->tenant).erase(key);
+    auto tenant = selection.workerId.empty() ? std::string() : tenantOf(selection.workerId);
     auto entry = std::make_shared<const RoutingView::Entry>(
-        RoutingView::Entry{route.slotHost, route.slotPrefix, tenant, std::move(selection)});
-    tenantTable(tenant).insert_or_assign(key, entry);
+        RoutingView::Entry{route.slotHost, route.slotPrefix, std::move(tenant), std::move(selection)});
     bucket->second->insert_or_assign(key, std::move(entry));
-  }
-  for (auto& [tenant, table] : changedTenants) {
-    if (table->empty()) next->tenantRoutes.erase(tenant);
-    else next->tenantRoutes.insert_or_assign(tenant, std::move(table));
   }
   std::map<size_t, std::shared_ptr<RoutingView::SlotPage>> changedPages;
   for (auto& [index, table] : changedBuckets) {
