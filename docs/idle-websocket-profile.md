@@ -66,6 +66,8 @@ Two fresh Linux ARM64 nodes ran the pinned product with a cgroup v2 limit of 2,1
 
 Each node derived a 512-slot native invocation ceiling from the default planner and reported 2,048 ingress WebSocket places. The 513th attempted upgrade also hit the 3-second client deadline. With all 512 sockets open, node placement and node-side process in-flight counters were zero. The node cgroup used about 348 MiB with no memory-limit, OOM or task-limit events. The ordinary child and daemon stayed in the same generations throughout. The first limit was the ordinary process's native slots, sized at the planner's 512-slot floor for the measured 327.68 MiB process memory share. The timeout describes the client observation. [Raw readings](idle-websocket-profile/default-capacity-2gib.jsonl) · [Default ceiling planner](../node/eager-call-admission.h).
 
+By planner arithmetic, a 16 GiB node with default settings and sufficient host task and descriptor headroom starts with **2,621 native call slots per ordinary process** and **2,048 ingress WebSocket places**, so the ingress ceiling is reached first.
+
 Run the default-capacity fixture on a Linux Docker guest with enough physical RAM for the node cgroup. The second argument is the provisioned node size in GiB. It accepts 2 or 16. The fixture checks the actual cgroup limit and available guest RAM, opens idle sockets to the lower reported ceiling, probes the ordinary HTTP route at the boundary, and attempts one extra upgrade.
 
 ```sh
