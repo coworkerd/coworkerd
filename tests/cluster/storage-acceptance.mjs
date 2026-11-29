@@ -163,7 +163,8 @@ async function quickstart(cluster) {
   assert.match(await counter.cli(['do', 'list']), /Counter/);
   assert.match(await counter.cli(['do', 'inspect', 'Counter']), /Counter/);
   const owner = await eventually('the counter has an owner', () => currentOwner(cluster, token));
-  await stopAndRecover(cluster, path, token, owner, 1);
+  const { from, to, beforeEpoch, afterEpoch } = await stopAndRecover(cluster, path, token, owner, 1);
+  evidence.gracefulRecovery = { from, to, beforeEpoch, afterEpoch, confirmedCount: 1 };
   if (measure) {
     for (let count = 2; count <= 6; count++) {
       assert.deepEqual(json(await request(cluster.urls['node-1'], path, { method: 'POST', timeout: 20000 }), 200,
@@ -234,7 +235,7 @@ async function stopAndRecover(cluster, path, token, owner, count) {
   }, { timeout: 100000, interval: 250 });
   assert.ok(successor, 'an HTTP 200 returned data different from the acknowledged counter or D1 value');
   const reOwnedMs = performance.now() - started;
-  await cluster.compose(['start', owner.nodeId]);
+  await cluster.compose(['up', '-d', '--no-deps', owner.nodeId]);
   await cluster.refreshUrl(owner.nodeId);
   await commonRevision(cluster);
   await waitForDurableMembership(cluster);
@@ -247,13 +248,26 @@ async function probes(cluster) {
   const contractLine = logs.split('\n').find(line => line.includes('[init] {"contract":'));
   assert.ok(contractLine, 'the packaged storage check reported its contract');
   const { contract } = JSON.parse(contractLine.slice(contractLine.indexOf('{"contract":')));
+  const { elapsedMs, ...concurrency } = contract.concurrency;
   evidence.packagedStorageCheck = {
     ok: contract.ok, conditionalPutAtomic: contract.conditionalPutAtomic,
-    concurrency: contract.concurrency, policy: contract.policy?.ok,
+    concurrency, policy: contract.policy?.ok,
   };
   assert.equal(contract.ok, true);
   assert.equal(contract.conditionalPutAtomic, true);
   assert.equal(contract.policy?.ok, true);
+}
+
+async function storeFacts(cluster) {
+  const hosts = backend === 'rustfs' ? storeHosts : ['storage'];
+  const services = measure ? [...hosts, ...cluster.nodes, 'apiserver'] : hosts;
+  return Object.fromEntries(await Promise.all(services.map(async service => {
+    const id = await cluster.compose(['ps', '-q', service]);
+    const output = await cluster.command('docker', ['inspect', '--format',
+      '{{.Image}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}', id]);
+    const [image, nanoCpus, memoryBytes] = output.split(' ');
+    return [service, { image, nanoCpus: Number(nanoCpus), memoryBytes: Number(memoryBytes) }];
+  })));
 }
 
 async function s3(cluster) {
@@ -271,10 +285,12 @@ try {
   assert.ok(evidence.source);
   await fixture(async cluster => {
     evidence.image = await cluster.command('docker', ['image', 'inspect', '--format', '{{.Id}}', cluster.image]);
+    evidence.containers = await storeFacts(cluster);
     await check('packaged-storage-contract', () => probes(cluster));
     await check('packaged-quickstart-and-graceful-takeover', () => quickstart(cluster));
     await check('s3-consistency-and-identities', () => s3(cluster));
-    await check('sql-atomicity', () => cases['sql-atomicity'](cluster));
+    // The official 0.6.0 create response predates the revision fields tested on main.
+    await check('sql-atomicity', () => cases['sql-atomicity'](cluster, { checkCreateRevision: false }));
     if (!measure) await check('durable-takeover', () => cases['durable-takeover'](cluster));
   });
   if (!measure) await fixture(cluster =>
