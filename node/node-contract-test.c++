@@ -9,13 +9,13 @@
 #include "tenant-manifest.h"
 #include "peer-liveness.h"
 #include "request-lease.h"
-#include "eager-call-admission.h"
+#include "native-resource-plan.h"
+#include "memory-watermark.h"
 #include "durable-admission-budget.h"
 #include "event-loop.h"
 #include "memory-events.h"
 #include "tenant-line.h"
 #include "trial-verdict.h"
-#include "tenant-execution.h"
 #include "process-heat.h"
 #include "cpu-capacity.h"
 #include "node-cpu.h"
@@ -455,55 +455,46 @@ void ingressRoutingDifferential(uint32_t seed) {
 void admissionCreditLifetime() {
   const std::string worker = "alpha/root";
   AdmissionCredits owner;
-  auto original = owner.reserve(true, "alpha", &worker);
+  auto original = owner.reserve(true, &worker);
   auto root = std::move(original);
-  auto nested = owner.reserve(false, "alpha", &worker);
+  auto nested = owner.reserve(false, &worker);
   original.release();
   KJ_REQUIRE(owner.roots() == 1 && owner.nested() == 1 && owner.worker(worker) == 2);
-  KJ_REQUIRE(owner.tenant("alpha")->roots == 1 && owner.tenant("alpha")->nested == 1);
-  KJ_REQUIRE(initialPlacementAdmission(100, owner.roots(), owner.nested(), false, true, 2, 3) ==
-      InitialPlacementAdmission::Saturated);
-  KJ_REQUIRE(initialPlacementAdmission(100, owner.roots(), owner.nested(), true, true, 2, 3) ==
-      InitialPlacementAdmission::Allowed);
   root.release();
-  { auto replacement = owner.reserve(true, "alpha", &worker);
+  { auto replacement = owner.reserve(true, &worker);
     root.release();
     KJ_REQUIRE(owner.roots() == 1 && owner.worker(worker) == 2, "duplicate completion debited a new credit"); }
   KJ_REQUIRE(owner.total() == 1 && owner.worker(worker) == 1);
-  owner.recordTenantRefusal("alpha", false, true);
   nested.release();
   KJ_REQUIRE(owner.total() == 0 && owner.worker(worker) == 0);
-  KJ_REQUIRE(owner.tenant("alpha")->nestedRejections == 1 && owner.tenant("alpha")->nestedBusyRejections == 1);
-  { auto durable = owner.reserve(false, {}, nullptr);
-    KJ_REQUIRE(owner.nested() == 1 && owner.worker(worker) == 0 && owner.tenant("") == nullptr); }
+  { auto durable = owner.reserve(false, nullptr);
+    KJ_REQUIRE(owner.nested() == 1 && owner.worker(worker) == 0); }
   KJ_REQUIRE(owner.total() == 0 && owner.activeTotal() == 0);
 
   {
-    auto answered = owner.reserve(false, "beta", &worker);
+    auto answered = owner.reserve(false, &worker);
     answered.returnAdmission();
-    KJ_REQUIRE(owner.total() == 0 && owner.tenant("beta") == nullptr && owner.worker(worker) == 0,
-        "response completion returns node, tenant and Worker admission");
+    KJ_REQUIRE(owner.nested() == 0 && owner.worker(worker) == 0,
+        "response completion returns node and Worker admission");
     KJ_REQUIRE(owner.activeRoots() == 0 && owner.activeNested() == 1,
         "the answered transport still counts as executing");
 
     auto transport = std::move(answered);
-    auto replacement = owner.reserve(false, "beta", &worker);
+    auto replacement = owner.reserve(false, &worker);
     answered.release();
     transport.returnAdmission();
     KJ_REQUIRE(owner.nested() == 1 && owner.activeNested() == 2 &&
-        owner.tenant("beta")->nested == 1 && owner.worker(worker) == 1,
         "the replacement uses the returned credit while both transports are active");
     transport.release();
     transport.release();
     KJ_REQUIRE(owner.nested() == 1 && owner.activeNested() == 1 &&
-        owner.tenant("beta")->nested == 1 && owner.worker(worker) == 1,
         "teardown only returns the answered transport's execution count");
   }
   KJ_REQUIRE(owner.total() == 0 && owner.activeTotal() == 0);
 
   {
     AdmissionCredits retiring;
-    auto stopped = retiring.reserve(false, "alpha", &worker);
+    auto stopped = retiring.reserve(false, &worker);
     retiring.stop();
     stopped.release();
     KJ_REQUIRE(retiring.total() == 1 && retiring.activeTotal() == 1, "a stopped owner must ignore completion");
@@ -514,13 +505,13 @@ void admissionCreditLifetime() {
   {
     AdmissionCredits retiring;
     oldOwner = AdmissionCreditsTest::observeOwner(retiring);
-    late.emplace(retiring.reserve(true, "alpha", &worker));
+    late.emplace(retiring.reserve(true, &worker));
     KJ_REQUIRE(!oldOwner.expired() && retiring.total() == 1);
   }
   KJ_REQUIRE(oldOwner.expired(), "a live reservation must not extend its owner's lifetime");
-  auto live = owner.reserve(true, "alpha", &worker);
+  auto live = owner.reserve(true, &worker);
   late->release();
-  KJ_REQUIRE(owner.total() == 1 && owner.worker(worker) == 1 && owner.tenant("alpha")->roots == 1,
+  KJ_REQUIRE(owner.total() == 1 && owner.worker(worker) == 1,
       "a late completion from the retired owner must not touch an identically named live slot");
 }
 
@@ -531,28 +522,8 @@ struct TempDir {
   std::filesystem::path operator/(const char* file) const { return std::filesystem::path(path) / file; }
 };
 
-void eagerCallAdmission() {
+void durableHomePlan() {
   constexpr uint64_t MiB = 1ull << 20;
-  const auto plan = [](uint64_t memory, uint64_t tasks = UINT64_MAX, uint64_t descriptors = UINT64_MAX) {
-    return planEagerCalls(memory, tasks, descriptors, 4, 1, 512, 0);
-  };
-  const auto small = plan(327 * MiB);
-  const auto standard = plan(2621 * MiB);
-  const auto large = plan(10485 * MiB);
-  KJ_REQUIRE(small.slots == 512 && standard.slots == 2621 && large.slots == 10485);
-  KJ_REQUIRE(plan(22000 * MiB).slots == 16384);
-  const auto taskLimited = plan(3276 * MiB, 10000);
-  KJ_REQUIRE(taskLimited.slots == 2500 && taskLimited.taskLimited && !taskLimited.descriptorLimited);
-  const auto descriptorLimited = plan(3276 * MiB, UINT64_MAX, 49152);
-  KJ_REQUIRE(descriptorLimited.slots == 2608 && descriptorLimited.descriptorLimited && !descriptorLimited.taskLimited,
-      descriptorLimited.slots);
-  const auto tied = plan(3276 * MiB, 4 * 2608, 49152);
-  KJ_REQUIRE(tied.taskLimited && tied.descriptorLimited);
-  const auto legacyWebSockets = planIngressDescriptors(0, 49152, poolDescriptors(4, 1, 512, 512), 0);
-  const auto effectiveWebSockets = planIngressDescriptors(0, 49152, poolDescriptors(4, 1, descriptorLimited.slots, 512), 0);
-  KJ_REQUIRE(legacyWebSockets.webSockets == effectiveWebSockets.webSockets);
-  KJ_REQUIRE(plan(3276 * MiB, 3).slots == 0 && plan(3276 * MiB, UINT64_MAX, 256).slots == 0);
-
   const auto smallHomes = planDurableHomes(327 * MiB, 0, 200);
   KJ_REQUIRE(smallHomes.requested == 512 && smallHomes.ceiling == 512 && smallHomes.threadsPerGeneration == 163);
   const auto taskLimitedHomes = planDurableHomes(2621 * MiB, 0, 400);
@@ -562,16 +533,6 @@ void eagerCallAdmission() {
   KJ_REQUIRE(configuredHomes.ceiling == 6 && configuredHomes.threadsPerGeneration == 6);
   KJ_REQUIRE(planDurableHomes(327 * MiB, 6, 5).ceiling == 5);
 
-  constexpr uint64_t sharedTasks = 4800;
-  const auto largeHomeShare = shareDurableHomeTasks(sharedTasks, 4, 2, 10240, 2);
-  const auto largeHomes = planDurableHomes(10240 * MiB, 0, largeHomeShare);
-  KJ_REQUIRE(largeHomes.ceiling == 800 &&
-      plan(10240 * MiB, sharedTasks - 2 * largeHomes.threadsPerGeneration).slots == 800);
-  KJ_REQUIRE(shareDurableHomeTasks(sharedTasks, 4, 2, 600, 2) == 1200);
-  KJ_REQUIRE(shareDurableHomeTasks(sharedTasks, 4, 2, 1000, 1000) == 400);
-  KJ_REQUIRE(shareDurableHomeTasks(sharedTasks, 0, 2, 0, 0) == 2400);
-  const auto fewHomes = planDurableHomes(10240 * MiB, 100, largeHomeShare);
-  KJ_REQUIRE(plan(10240 * MiB, sharedTasks - 2 * fewHomes.threadsPerGeneration).slots == 1150);
 }
 
 void durableAdmissionBudget() {
@@ -580,9 +541,9 @@ void durableAdmissionBudget() {
   KJ_REQUIRE(durableRawCallLimit(slots) == 3);
   KJ_REQUIRE(durableRawCallLimit(512) == 544);
   KJ_REQUIRE(durableRawCallLimit(16384) == 16416);
-  KJ_REQUIRE(poolDescriptors(0, 1, 0, slots) == 256 + 128 + 4 * 3);
+  KJ_REQUIRE(poolDescriptors(0, 1, slots) == 256 + 128 + 4 * 3);
   KJ_REQUIRE(durableProcessDescriptors(512) == 2304);
-  const auto descriptors = poolDescriptors(0, 1, 0, 512);
+  const auto descriptors = poolDescriptors(0, 1, 512);
   const auto hardLimit = descriptors + OTHER_INGRESS_DESCRIPTORS + DESCRIPTORS_PER_WEBSOCKET;
   KJ_REQUIRE(planIngressDescriptors(0, hardLimit - 1, descriptors, 0).webSockets == 0);
   const auto minimal = planIngressDescriptors(0, hardLimit, descriptors, 0);
@@ -882,7 +843,7 @@ void invocationLeaseGeneration(const std::string_view which) {
   previous.requestLease = oldRequest;
   const auto old = leases.add(key, std::move(previous));
   leases.holdBudget(key, old);
-  auto oldCredit = credits.reserve(true, "alpha", &worker);
+  auto oldCredit = credits.reserve(true, &worker);
   auto ready = kj::newPromiseAndFulfiller<void>();
   auto finishOld = [&] {
     if (which == "budget") {
@@ -911,7 +872,7 @@ void invocationLeaseGeneration(const std::string_view which) {
   if (which == "socket") leases.holdSocket(key, current, 150);
   auto* lease = leases.find(key);
   KJ_REQUIRE(lease && lease->budget.debit(true) == BudgetDebit::charged);
-  auto newCredit = credits.reserve(true, "alpha", &worker);
+  auto newCredit = credits.reserve(true, &worker);
   KJ_REQUIRE(credits.roots() == 2);
 
   ready.fulfiller->fulfill();
@@ -923,7 +884,7 @@ void invocationLeaseGeneration(const std::string_view which) {
     KJ_REQUIRE(live->budget.remaining == 3 && live->budget.d1Remaining == 1 && !currentRequest->isClosed(),
         "the old completion must leave the replacement balance and request untouched");
     KJ_REQUIRE(live->held == (which == "socket") && live->expiresAtMonotonicMs == (which == "socket" ? 150 : 100));
-    KJ_REQUIRE(credits.roots() == 1 && credits.worker(worker) == 1 && credits.tenant("alpha")->roots == 1);
+    KJ_REQUIRE(credits.roots() == 1 && credits.worker(worker) == 1);
   };
   checkReplacement();
   finishOld();
@@ -939,7 +900,7 @@ void invocationLeaseGeneration(const std::string_view which) {
   newCredit.release();
   KJ_REQUIRE(!leases.releaseBudget(key, current, 150) && !leases.find(key));
   newCredit.release();
-  KJ_REQUIRE(credits.total() == 0 && credits.worker(worker) == 0 && !credits.tenant("alpha"));
+  KJ_REQUIRE(credits.total() == 0 && credits.worker(worker) == 0);
 }
 
 void invocationLeaseSocketLogEvent() {
@@ -1277,9 +1238,41 @@ void nativeConfig() {
   KJ_REQUIRE(keepalive.idleSeconds == 2 && keepalive.intervalSeconds == 1 && keepalive.probes == 2);
   write(directory / "keepalive-invalid.json", R"({"ingress":{"tcpKeepalive":{"probes":0}}})");
   KJ_REQUIRE(kj::runCatchingExceptions([&] { ServerConfig::load(directory / "keepalive-invalid.json"); }) != kj::none);
-  write(directory / "disabled.json", "{\"processPool\":{\"tenantInFlightLimit\":0,\"tenantAdmissionWaitMs\":25}}");
-  const auto disabled = ServerConfig::load(directory / "disabled.json");
-  disabled.processPool.validate();
+  for (const auto [group, key] : {std::pair{"processPool", "tenantInFlightLimit"},
+      {"processPool", "tenantAdmissionWaitMs"}, {"processPool", "threadedThreadIdleMs"},
+      {"placement", "rootLimit"}, {"placement", "nestedLimit"}, {"placement", "tenantRootLimit"},
+      {"placement", "tenantNestedLimit"}, {"placement", "tenantBorrowBelowPercent"}}) {
+    auto path = directory / "removed-setting.json";
+    write(path, std::string("{\"") + group + "\":{\"" + key + "\":0}}");
+    auto error = kj::runCatchingExceptions([&] { ServerConfig::load(path); });
+    KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains(
+        kj::str(group, ".", key, " is not a setting any more")));
+  }
+  setenv("COWORKERD_TENANT_IN_FLIGHT_LIMIT", "0", 1);
+  KJ_DEFER(unsetenv("COWORKERD_TENANT_IN_FLIGHT_LIMIT"));
+  auto error = kj::runCatchingExceptions([] { ServerConfig::load({}); });
+  KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains("is not a setting any more"));
+}
+
+void ordinaryResourceAdmission() {
+  constexpr uint64_t MiB = 1ull << 20;
+  constexpr uint64_t budget = 200 * MiB;
+  KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 8) * MiB, budget) == nullptr);
+  KJ_REQUIRE(kj::StringPtr(MemoryWatermark::ordinaryDaemonRefusal((200 - 8) * MiB + 1, budget)) == "node memory");
+  KJ_REQUIRE(kj::StringPtr(MemoryWatermark::ordinaryDaemonRefusal(0, budget)) == "node memory sample unavailable");
+
+  constexpr auto fixed = poolDescriptors(4, 1, 512) + OTHER_INGRESS_DESCRIPTORS;
+  KJ_REQUIRE(invocationSocketLimit(65536, fixed) == 62208);
+  InvocationSocketBudget sockets(3);
+  sockets.open(InvocationSocket::INGRESS);
+  sockets.open(InvocationSocket::BINDING);
+  sockets.open(InvocationSocket::NATIVE);
+  KJ_REQUIRE(sockets.remaining() == 0);
+  sockets.close(InvocationSocket::BINDING);
+  KJ_REQUIRE(sockets.remaining() == 1 && sockets.owned(InvocationSocket::NATIVE) == 1);
+  sockets.close(InvocationSocket::INGRESS);
+  sockets.close(InvocationSocket::NATIVE);
+  KJ_REQUIRE(sockets.remaining() == 3);
 }
 
 void ingressDescriptorPlan() {
@@ -1307,11 +1300,7 @@ void ingressDescriptorPlan() {
   }
 }
 
-void tenantExecution() {
-  KJ_REQUIRE(makeTenantExecutionState(0) == nullptr);
-  KJ_REQUIRE(makeTenantExecutionState(2) != nullptr);
-  for (const auto [cpus, expected] : {std::pair{0u, 1u}, {1u, 1u}, {2u, 1u}, {3u, 2u}, {4u, 2u},
-      {5u, 3u}, {16u, 13u}, {64u, 61u}}) KJ_REQUIRE(tenantExecutionShare(cpus) == expected);
+void cpuAffinityAndProcessHeat() {
   KJ_REQUIRE(quotaCpuCount(150000, 100000) == 2 && quotaCpuCount(200000, 100000) == 2);
   KJ_REQUIRE(quotaCpuCount(UINT64_MAX, 1) == UINT32_MAX && quotaCpuCount(1, 0) == 0);
   TempDir directory;
@@ -1324,10 +1313,6 @@ void tenantExecution() {
   KJ_REQUIRE(cpusWithinQuota(1, leaf, directory.path) == 1);
   write(leaf / "cpu.max", "100000 100000\n");
   KJ_REQUIRE(cpusWithinQuota(16, leaf, directory.path) == 1);
-  KJ_REQUIRE(!tenantExecutionLimited(100, 1, 13));
-  KJ_REQUIRE(tenantExecutionLimited(100, 2, 13));
-  KJ_REQUIRE(!tenantExecutionLimited(12, 2, 13));
-  KJ_REQUIRE(!tenantExecutionLimited(100, 2, 0));
 #ifdef __linux__
   const auto child = fork(); KJ_REQUIRE(child >= 0);
   if (!child) {
@@ -1343,65 +1328,6 @@ void tenantExecution() {
   }
   int status = 0; KJ_REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 #endif
-  kj::EventLoop loop; kj::WaitScope scope(loop);
-  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
-  TenantExecutionQueue queue;
-  auto state = std::make_shared<TenantExecutionState>(2);
-  state->enter("x"); state->enter("x"); state->enter("y");
-  KJ_REQUIRE(state->active() == 2 && state->count("x") == 2 && state->limited("x"));
-  auto first = queue.wait(timer, 1000 * kj::MILLISECONDS, 2, "x", {state});
-  auto second = queue.wait(timer, 1000 * kj::MILLISECONDS, 2, "x", {state});
-  KJ_REQUIRE(!first.poll(scope) && !second.poll(scope) && queue.active() == 2 && state->queued() == 2);
-  auto full = queue.wait(timer, 1000 * kj::MILLISECONDS, 2, "x", {state});
-  KJ_REQUIRE(full.wait(scope) == TenantExecutionQueue::FULL && queue.active() == 2);
-  timer.advanceTo(timer.now() + 5 * kj::MILLISECONDS);
-  KJ_REQUIRE(!first.poll(scope) && !second.poll(scope));
-  state->leave("x");
-  KJ_REQUIRE(first.poll(scope) && !second.poll(scope));
-  KJ_REQUIRE(first.wait(scope) == TenantExecutionQueue::READY && queue.active() == 1);
-  state->enter("x");
-  second = nullptr;
-  KJ_REQUIRE(queue.active() == 0 && state->queued() == 0 && state->count("x") == 2);
-
-  auto borrowed = std::make_shared<TenantExecutionState>(2);
-  for (unsigned i = 0; i < 4; ++i) borrowed->enter("x");
-  KJ_REQUIRE(borrowed->active() == 1 && !borrowed->limited("x"));
-  borrowed->enter("y");
-  auto allFirst = queue.wait(timer, 1000 * kj::MILLISECONDS, 2, "x", {borrowed});
-  auto allSecond = queue.wait(timer, 1000 * kj::MILLISECONDS, 2, "x", {borrowed});
-  KJ_REQUIRE(!allFirst.poll(scope) && !allSecond.poll(scope));
-  borrowed->leave("y");
-  KJ_REQUIRE(borrowed->active() == 1 && borrowed->count("x") == 4);
-  KJ_REQUIRE(allFirst.poll(scope) && allSecond.poll(scope));
-  KJ_REQUIRE(allFirst.wait(scope) == TenantExecutionQueue::READY && allSecond.wait(scope) == TenantExecutionQueue::READY);
-  KJ_REQUIRE(queue.active() == 0 && borrowed->queued() == 0);
-
-  auto other = std::make_shared<TenantExecutionState>(2);
-  other->enter("x"); other->enter("x"); other->enter("y");
-  auto either = queue.wait(timer, 1000 * kj::MILLISECONDS, 2, "x", {state, other});
-  KJ_REQUIRE(!either.poll(scope) && state->queued() == 1 && other->queued() == 1);
-  other->leave("x");
-  KJ_REQUIRE(either.poll(scope) && either.wait(scope) == TenantExecutionQueue::READY);
-  KJ_REQUIRE(queue.active() == 0 && state->queued() == 0 && other->queued() == 0);
-
-  auto expired = queue.wait(timer, 10 * kj::MILLISECONDS, 2, "x", {state});
-  KJ_REQUIRE(!expired.poll(scope) && state->count("x") == 2);
-  timer.advanceTo(timer.now() + 11 * kj::MILLISECONDS);
-  KJ_REQUIRE(expired.poll(scope) && expired.wait(scope) == TenantExecutionQueue::EXPIRED);
-  KJ_REQUIRE(queue.active() == 0 && state->queued() == 0 && state->count("x") == 2);
-  auto late = queue.wait(timer, 10 * kj::MILLISECONDS, 2, "x", {state});
-  KJ_REQUIRE(!late.poll(scope));
-  timer.advanceTo(timer.now() + 11 * kj::MILLISECONDS); state->leave("x");
-  KJ_REQUIRE(late.poll(scope) && late.wait(scope) == TenantExecutionQueue::EXPIRED);
-  KJ_REQUIRE(queue.active() == 0 && state->queued() == 0);
-
-  auto disabled = std::make_shared<TenantExecutionState>(0);
-  for (unsigned i = 0; i < 100; ++i) disabled->enter("x");
-  disabled->enter("y");
-  KJ_REQUIRE(disabled->active() == 2 && !disabled->limited("x"));
-  KJ_REQUIRE(queue.wait(timer, 1000 * kj::MILLISECONDS, 2, "x", {disabled}).wait(scope) == TenantExecutionQueue::READY);
-  KJ_REQUIRE(queue.active() == 0 && disabled->queued() == 0);
-
   ProcessHeat heat;
   heat.touch("a", 0); heat.touch("b", 1); heat.touch("c", 2); heat.touch("a", 3);
   heat.expire(4, 2);
@@ -1658,37 +1584,6 @@ void identity() {
   KJ_REQUIRE(invocationName("n1", "epoch-9", "-invocation-", 12) == "n1.epoch-9-invocation-12");
   KJ_REQUIRE(invocationName("n1", "epoch-9", "-tree-", 13) != invocationName("n1", "epoch-9", "-tree-", 12));
   KJ_REQUIRE(invocationName("n2", "epoch-9", "-tree-", 12) != invocationName("n1", "epoch-9", "-tree-", 12));
-}
-void admission() {
-  TenantAdmissionCounts tenant, other;
-  KJ_REQUIRE(tenant.empty());
-  ++tenant.active(true);
-  ++tenant.active(true);
-  ++tenant.active(false);
-  KJ_REQUIRE(tenant.roots == 2 && tenant.nested == 1 && other.empty());
-  using Decision = TenantAdmission;
-  KJ_REQUIRE(tenantAdmission(tenant.active(true), 2, false, 2, 1, 128, 0) == Decision::Refused);
-  KJ_REQUIRE(tenantAdmission(tenant.active(true), 2, true, 2, 1, 128, 0) == Decision::Allowed);
-  --tenant.active(true);
-  KJ_REQUIRE(tenantAdmission(tenant.active(true), 2, false, 2, 1, 128, 0) == Decision::Allowed);
-  KJ_REQUIRE(tenantAdmission(16, 0, false, 128, 0, 128, 0) == Decision::Allowed);
-  KJ_REQUIRE(tenantAdmission(16, 16, false, 85, 10, 128, 75) == Decision::Borrowed);
-  KJ_REQUIRE(tenantAdmission(16, 16, false, 86, 10, 128, 75) == Decision::Refused);
-  KJ_REQUIRE(tenantAdmission(19, 16, true, 100, 10, 128, 75) == Decision::Allowed);
-  KJ_REQUIRE(tenantAdmission(16, 16, false, 76, 211, 384, 75) == Decision::Borrowed);
-  KJ_REQUIRE(tenantAdmission(16, 16, false, 76, 212, 384, 75) == Decision::Refused);
-  KJ_REQUIRE(tenantAdmission(16, 16, false, UINT32_MAX - 1, 0, UINT32_MAX, 100) == Decision::Borrowed);
-  KJ_REQUIRE(tenantAdmission(16, 16, false, UINT32_MAX - 1, 1, UINT32_MAX, 100) == Decision::Refused);
-  TenantAdmissionCounts borrowed{.roots = 20, .nested = 12};
-  KJ_REQUIRE(borrowed.borrowed(true, 16) == 4 && borrowed.borrowed(false, 16) == 0);
-  KJ_REQUIRE(borrowed.borrowed(true, 0) == 0);
-  --borrowed.active(true);
-  KJ_REQUIRE(borrowed.borrowed(true, 16) == 3);
-  --tenant.active(false);
-  --tenant.active(true);
-  KJ_REQUIRE(tenant.empty());
-  ++tenant.rootRejections;
-  KJ_REQUIRE(!tenant.empty(), "idle tenants keep their refusal counters");
 }
 void cpuCulpritCurrentBehavior() {
   const auto matches = [](bool live, uint32_t pid, uint32_t limit, uint64_t used,
@@ -2066,9 +1961,10 @@ int main(int argc, char* argv[]) {
   KJ_REQUIRE(argc == 2);
   const std::string_view name(argv[1]);
   if (name == "native-config") nativeConfig();
-  else if (name == "eager-call-admission") eagerCallAdmission();
+  else if (name == "durable-home-plan") durableHomePlan();
   else if (name == "durable-admission-budget") durableAdmissionBudget();
   else if (name == "ingress-descriptor-plan") ingressDescriptorPlan();
+  else if (name == "ordinary-resource-admission") ordinaryResourceAdmission();
   else if (name == "ingress-routing-view") ingressRoutingView();
   else if (name == "ingress-routing-publication") ingressRoutingPublication();
   else if (name == "ingress-routing-store-publication") storeIngressRoutingPublication();
@@ -2083,7 +1979,7 @@ int main(int argc, char* argv[]) {
   else if (name == "invocation-lease-websocket-log-event") invocationLeaseSocketLogEvent();
   else if (name.starts_with("invocation-lease-generation-"))
     invocationLeaseGeneration(name.substr(std::string_view("invocation-lease-generation-").size()));
-  else if (name == "tenant-execution") tenantExecution();
+  else if (name == "cpu-affinity-and-process-heat") cpuAffinityAndProcessHeat();
   else if (name == "deadlines") deadlines();
   else if (name == "event-loop") eventLoopProgress();
   else if (name == "shutdown-signals") shutdownSignals();
@@ -2096,7 +1992,6 @@ int main(int argc, char* argv[]) {
   else if (name == "tree-lease") treeLease();
   else if (name == "budget") budget();
   else if (name == "identity") identity();
-  else if (name == "admission") admission();
   else if (name == "placement") placementContracts();
   else if (name == "cpu-saturation") nodeCpuUse();
   else if (name == "isolate-saturation") isolateSaturation();

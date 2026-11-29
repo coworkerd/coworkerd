@@ -262,7 +262,7 @@ set_tests_properties(node-log-stream node-log-many-values PROPERTIES TIMEOUT 30)
 set_tests_properties(node-log-generations node-secret-rotations node-secret-limits node-secret-share
   node-secret-pinned-rotation node-secret-rotation-cooldown node-log-stale PROPERTIES TIMEOUT 60)
 add_executable(coworkerd-node-contract-test EXCLUDE_FROM_ALL
-  node/node-contract-test.c++ node/bundle-cache.c++ node/isolate-saturation.c++ node/tenants.c++
+  node/node-contract-test.c++ node/memory-watermark.c++ node/bundle-cache.c++ node/isolate-saturation.c++ node/tenants.c++
   node/desired-state.c++ node/desired-state-store.c++ apiserver/manifests.c++)
 target_include_directories(coworkerd-node-contract-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apiserver")
 target_link_libraries(coworkerd-node-contract-test PRIVATE common)
@@ -307,12 +307,13 @@ foreach(case fenced full cut-short limit corrupt fenced-reconnect full-reconnect
     reacquired unreachable)
   add_test(NAME durable-refused-owner-${case} COMMAND coworkerd-durable-channel-test refused-owner ${case})
 endforeach()
-foreach(case native-config tenant-execution deadlines event-loop shutdown-signals once-per-turn memory-events durable-not-sent tenant-line-truncation trial-verdicts leases tree-lease budget identity admission placement cpu-saturation isolate-saturation package module-types cache
+foreach(case native-config cpu-affinity-and-process-heat deadlines event-loop shutdown-signals once-per-turn memory-events durable-not-sent tenant-line-truncation trial-verdicts leases tree-lease budget identity placement cpu-saturation isolate-saturation package module-types cache
     cache-unavailable cache-deadline cache-capacity cache-single-flight cpu-culprit-current-behavior memory-culprit rejected-manifest)
   add_test(NAME node-${case} COMMAND coworkerd-node-contract-test ${case})
 endforeach()
-add_test(NAME node-eager-call-admission COMMAND coworkerd-node-contract-test eager-call-admission)
+add_test(NAME node-durable-home-plan COMMAND coworkerd-node-contract-test durable-home-plan)
 add_test(NAME node-durable-admission-budget COMMAND coworkerd-node-contract-test durable-admission-budget)
+add_test(NAME node-ordinary-resource-admission COMMAND coworkerd-node-contract-test ordinary-resource-admission)
 add_test(NAME node-ingress-descriptor-plan COMMAND coworkerd-node-contract-test ingress-descriptor-plan)
 add_test(NAME node-ingress-routing-view COMMAND coworkerd-node-contract-test ingress-routing-view)
 add_test(NAME node-ingress-routing-publication COMMAND coworkerd-node-contract-test ingress-routing-publication)

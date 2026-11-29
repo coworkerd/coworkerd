@@ -69,8 +69,7 @@ void idleConfiguration(Fixture& fixture) {
 }
 
 void admissionConfiguration(Fixture& fixture) {
-  const auto config = fixture.load(R"({"processPool":{"inFlightLimit":400,"tenantInFlightLimit":1},
-    "placement":{"rootLimit":1,"nestedLimit":1,"tenantRootLimit":1,"tenantBorrowBelowPercent":90}})");
+  const auto config = fixture.load(R"({"processPool":{"inFlightLimit":400}})");
   KJ_REQUIRE(config.processPool.durableInFlightLimit() == 400);
   KJ_REQUIRE(fixture.load("{}").processPool.durableInFlightLimit() == 512);
 }

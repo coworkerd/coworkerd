@@ -68,8 +68,6 @@ void ProcessPoolConfig::validate() const {
       "invalid process pool capacity");
   KJ_REQUIRE(ordinaryServer == "threaded",
       "processPool.ordinaryServer must be threaded; the ordinary upstream backend has been removed");
-  KJ_REQUIRE(ordinaryServer != "threaded" || inFlightLimit <= 16384,
-      "threaded process inFlightLimit must not exceed 16384");
   KJ_REQUIRE(threadedResidentLimit > 0 && threadedResidentLimit <= 1840,
       "processPool.threadedResidentLimit must be between 1 and 1840");
   KJ_REQUIRE(quarantineProcesses <= 256, "invalid quarantine process capacity");
@@ -125,6 +123,11 @@ std::pair<std::string, std::string> ServerConfig::readCredentials(const fs::path
 }
 
 ServerConfig ServerConfig::load(const fs::path& path) {
+  for (auto name : {"COWORKERD_TENANT_IN_FLIGHT_LIMIT", "COWORKERD_THREADED_TENANT_IN_FLIGHT_LIMIT",
+                   "COWORKERD_THREADED_THREAD_IDLE_MS"}) {
+    KJ_REQUIRE(std::getenv(name) == nullptr, name,
+        "is not a setting any more. Remove it. Set processPool.ordinaryCopyLingerMs for ordinary owner linger.");
+  }
   if (path.empty()) return {};
   auto text = readFile(path);
   // The file as plain JSON first: whether a field appears is read from the file itself (a reader returns a field's
@@ -153,6 +156,14 @@ ServerConfig ServerConfig::load(const fs::path& path) {
     if (given({name})) refuse(std::string(name) + " is not a setting any more");
   for (auto name : {"membership", "desiredState"})
     if (given({name, "backend"}) == std::optional<std::string>("etcd")) refuse(std::string(name) + ".backend must be file or objectStore");
+  for (auto field : {"rootLimit", "nestedLimit", "tenantRootLimit", "tenantNestedLimit", "tenantBorrowBelowPercent"}) {
+    KJ_REQUIRE(!given({"placement", field}), kj::str("placement.", field,
+        " is not a setting any more. Remove it. Ordinary admission uses measured memory and descriptors."));
+  }
+  for (auto field : {"tenantInFlightLimit", "tenantAdmissionWaitMs", "threadedThreadIdleMs"}) {
+    KJ_REQUIRE(!given({"processPool", field}), kj::str("processPool.", field,
+        " is not a setting any more. Remove it. Set processPool.ordinaryCopyLingerMs for ordinary owner linger."));
+  }
   KJ_REQUIRE(!given({"ingress", "webSocketsPerTenant"}),
       "ingress.webSocketsPerTenant was removed. Delete it to use the default node limit, "
       "or set ingress.webSocketsPerNode to a shared limit.");

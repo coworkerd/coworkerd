@@ -88,7 +88,6 @@ struct ProcessPoolConfig {
   uint64_t threadedMemoryBytes = 0;
   uint32_t threadedResidentLimit = 1840;
   uint32_t ordinaryCopyLingerMs = 1000;
-  uint64_t ordinaryNodeMemoryBytes = 16ull << 20;
   uint64_t ordinaryNodeDescriptors = 256;
   // The V8 sandbox's memory protection keys (ServerConfig.sandbox.protectionKeys): auto (keys when
   // this machine has them, else guard regions), off (guard regions) or required (no start without

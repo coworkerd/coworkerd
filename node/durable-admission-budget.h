@@ -1,6 +1,6 @@
 #pragma once
 
-#include "eager-call-admission.h"
+#include "native-resource-plan.h"
 #include "invocation-contract.h"
 
 #include <algorithm>

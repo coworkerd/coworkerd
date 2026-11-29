@@ -1,7 +1,6 @@
 #include "invocation-contract.h"
 #include "invocation-leases.h"
 #include "admission-credits.h"
-#include "tenant-execution.h"
 #include "event-loop.h"
 #include "rpc-clock.h"
 #include "tenant-line.h"
@@ -15,7 +14,7 @@
 #include "rpc-error.h"
 #include "coworkerd.capnp.h"
 #include "config.h"
-#include "eager-call-admission.h"
+#include "native-resource-plan.h"
 #include "code-package.h"
 #include "log-cleaning.h"
 #include "log-sink.h"
@@ -492,13 +491,6 @@ struct InvocationRejection {
     return out.str();
   }
 };
-
-constexpr std::string_view TENANT_ADMISSION_LIMIT = "tenant-concurrency";
-constexpr std::string_view PROCESS_TENANT_LIMIT = "process-tenant-concurrency";
-constexpr const char* PROCESS_TENANT_REASON = "tenant execution concurrency limit reached in process";
-bool tenantLimitRefusal(const InvocationRejection& refusal) {
-  return refusal.code == "OVERLOADED" && refusal.category == TENANT_ADMISSION_LIMIT;
-}
 
 // A load failure is the version's own and the same everywhere -- except a code package
 // this Server could not get or verify, which another Server (another cache) may have.
@@ -1732,6 +1724,14 @@ public:
         std::min(serverConfig.rejectionAvoidMs, serverConfig.avoidMaxMs)};
   }
 
+  std::optional<InvocationRejection> ordinaryNodeMemoryRefusal(bool root) {
+    const auto* reason = memory.ordinaryDaemonRefusal();
+    if (reason == nullptr) return std::nullopt;
+    auto value = refusal("OVERLOADED", reason, 503, root);
+    value.notExecuted = value.retryable = true;
+    return value;
+  }
+
   InvocationRejection durableStartRefusal(coworkerd::PreExecutionRefusal reason) {
     const auto contract = coworkerd::durableStartRefusalContract(reason);
     auto value = refusal(contract.code, contract.reason, contract.status);
@@ -1780,7 +1780,7 @@ public:
 
   std::optional<InvocationRejection> admission(const std::string& worker, const std::string& hash, bool root, double deadline,
       bool record = true, bool forwardedRoot = false, const DurableTarget* durable = nullptr,
-      bool reserved = false, bool checkProcess = true, bool checkMemoryBand = true, bool /* former tenant check */ = true,
+      bool reserved = false, bool checkProcess = true, bool checkMemoryBand = true,
       bool preferIdle = false) {
     auto started = monotonicTimeMs();
     auto timing = kj::defer([&] { phaseTiming("admission", started); });
@@ -1792,6 +1792,10 @@ public:
     if (remainingLeaseMs(deadline) <= 0) {
       if (record) rejectExpiredLease("lease expired before admission");
       return rejected("LEASE_EXPIRED", "lease expired before admission", 410);
+    }
+    if (!durable) if (auto value = ordinaryNodeMemoryRefusal(root)) {
+      if (record) observeRefusal(*value, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
+      return value;
     }
     const auto band = memory.effectiveBand();
     if (const auto* reason = coworkerd::placementBandRefusal(checkMemoryBand, root, forwardedRoot, band,
@@ -1859,11 +1863,11 @@ public:
     std::shared_ptr<AdmissionSlot> slot;
   };
   kj::Promise<Admission> admit(const std::string& worker, const std::string& hash, bool root, double deadline,
-      bool record = true, bool forwardedRoot = false, const DurableTarget* durable = nullptr, bool /* former tenant wait */ = true,
+      bool record = true, bool forwardedRoot = false, const DurableTarget* durable = nullptr,
       std::shared_ptr<AdmissionSlot> slot = {}, bool preferIdle = false) {
     auto check = [&] {
       return admission(worker, hash, root, deadline, false, forwardedRoot, durable, bool(slot),
-          true, true, true, preferIdle);
+          true, true, preferIdle);
     };
     auto failure = check();
     if (!failure) co_return Admission{std::nullopt, slot ? std::move(slot) : reserve(root, worker, durable)};
@@ -1875,7 +1879,7 @@ public:
 
   std::shared_ptr<AdmissionSlot> reserve(bool root, const std::string& worker, const DurableTarget* durable = nullptr) {
     auto slot = std::make_shared<AdmissionSlot>(
-        admissionCredits.reserve(root, {}, durable ? nullptr : &worker));
+        admissionCredits.reserve(root, durable ? nullptr : &worker));
     slot->server = this;
     slot->root = root;
     return slot;
@@ -2990,10 +2994,6 @@ public:
         (state != "capacity-rejected" && state != "load-rejected" && state != "owner-unavailable")) return std::nullopt;
     auto refused = refusal(state == "owner-unavailable" ? "PROCESS_UNAVAILABLE" : "OVERLOADED",
         reason, 503, slot->root);
-    if (state == "capacity-rejected" && reason == PROCESS_TENANT_REASON) {
-      refused.reason = PROCESS_TENANT_REASON;
-      refused.category = PROCESS_TENANT_LIMIT;
-    }
     if (state == "load-rejected") {
       refused.code = "LOAD_FAILED";
       if (stage == "code") {
@@ -5839,11 +5839,11 @@ public:
     pathMark(allocation.timing, "placement-logs");
     std::string failures = "["; size_t attempted = 0;
     bool packagesUnavailable = true;  // every candidate tried failed to load the package
-    auto attemptHere = [&](bool wait, bool preferIdle) -> kj::Promise<InvocationAttempt> {
+    auto attemptHere = [&](bool preferIdle) -> kj::Promise<InvocationAttempt> {
       InvocationAttempt result;
       pathMark(allocation.timing, "admission-start");
       auto admitted = co_await server.admit(version->workerId, version->definitionHash, allocation.ingressRoot,
-          allocation.expiresAtMonotonicMs, false, false, nullptr, wait, {}, preferIdle);
+          allocation.expiresAtMonotonicMs, false, false, nullptr, {}, preferIdle);
       pathMark(allocation.timing, "admission-end");
       if (admitted.refused) result = {nullptr, std::move(admitted.refused), true};
       else {
@@ -5859,7 +5859,7 @@ public:
         } else if (auto missing = server.secretRefusal(*version, allocation.ingressRoot)) {
           result = {nullptr, std::move(missing), true};
         } else if (auto current = co_await server.admit(version->workerId, version->definitionHash,
-                       allocation.ingressRoot, allocation.expiresAtMonotonicMs, false, false, nullptr, wait, slot, preferIdle);
+                       allocation.ingressRoot, allocation.expiresAtMonotonicMs, false, false, nullptr, slot, preferIdle);
                    current.refused) {
           result = {nullptr, std::move(current.refused), true};
         } else if (auto check = co_await server.loadCheck(version, allocation.entrypoint, allocation.expiresAtMonotonicMs,
@@ -5869,7 +5869,7 @@ public:
           result = {nullptr, std::move(check.refusal), retry};
         } else {
           auto finalAdmission = co_await server.admit(version->workerId, version->definitionHash,
-              allocation.ingressRoot, allocation.expiresAtMonotonicMs, false, false, nullptr, wait, slot, preferIdle);
+              allocation.ingressRoot, allocation.expiresAtMonotonicMs, false, false, nullptr, slot, preferIdle);
           if (finalAdmission.refused) co_return InvocationAttempt{nullptr, std::move(finalAdmission.refused), true};
           if (requestLeaseEnded(allocation.requestLease)) {
             server.rejectExpiredLease("lease expired before execution");
@@ -5899,9 +5899,7 @@ public:
           allocation.pins, pin.definitionHash, allocation.ingressRoot, allocation.ingressServerId, allocation.entrypoint,
           allocation.nativeProps, preferIdle, allocation.requestLease};
     };
-    bool allTenantLimited = true;
     bool allNotExecuted = true;
-    std::optional<InvocationRejection> tenantRefusal;
     size_t finalRefusals = 0;
     const auto firstPassSize = std::min<size_t>(ordered.size(), hops);
     std::vector<coworkerd::SaturatedPlacementCandidate> saturated;
@@ -5922,7 +5920,7 @@ public:
       const bool preferIdle = !fallback && allocation.ingressRoot && firstPassSize > 1;
       InvocationAttempt result;
       const auto startedAt = wallTimeMsForTest();
-      if (id == config.serverId) result = co_await attemptHere(ordered.size() == 1, preferIdle);
+      if (id == config.serverId) result = co_await attemptHere(preferIdle);
       else result = co_await tryOpen(id, invocationFor(hops, preferIdle));
       server.observeAttempt(id, allocation.ingressRoot, result.failure);
       if (id == config.serverId && result.failure && result.retryable)
@@ -5979,23 +5977,15 @@ public:
         allNotExecuted = allNotExecuted && refusal.notExecuted;
         packagesUnavailable = packagesUnavailable && refusal.code == "LOAD_FAILED" &&
             refusal.category == PACKAGE_UNAVAILABLE;
-        if (tenantLimitRefusal(refusal)) {
-          // This candidate can still accept other tenants. Do not touch shared node avoidance.
-          tenantRefusal = refusal;
-        } else {
-          allTenantLimited = false;
-          if (!coworkerd::placementSaturationRefusal(refusal.code)) {
-            auto& avoid = avoidance[id];
-            const auto delay = coworkerd::advancePlacementAvoidance(avoid.failures, refusal.avoidMs,
-                result.connectionFailure, config.connectBackoffMs, config.avoidMaxMs);
-            avoid.until = monotonicTimeMs() + delay;
-          }
+        if (!coworkerd::placementSaturationRefusal(refusal.code)) {
+          auto& avoid = avoidance[id];
+          const auto delay = coworkerd::advancePlacementAvoidance(avoid.failures, refusal.avoidMs,
+              result.connectionFailure, config.connectBackoffMs, config.avoidMaxMs);
+          avoid.until = monotonicTimeMs() + delay;
         }
       }
       if (i + 1 < firstPassSize + saturated.size()) server.reroute(result.failure->code);
     }
-    if (allTenantLimited && tenantRefusal)
-      co_return rejectedDispatcher(factory, headerTable, *tenantRefusal, allocation.expiresAtMonotonicMs);
     failures += ']';
     auto refusal = server.refusal("PLACEMENT_EXHAUSTED", coworkerd::placementExhaustionReason(hops), 503, allocation.ingressRoot);
     // Preserve explicit pre-execution proof through placement aggregation. A failed
@@ -6438,7 +6428,7 @@ public:
     }
     if (auto refusal = server.admission(version->workerId, version->definitionHash, invocation.ingressRoot,
         invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, false,
-        true, true, true, invocation.preferIdle)) {
+        true, true, invocation.preferIdle)) {
       reject(*refusal); co_return;
     }
     auto slot = server.reserve(invocation.ingressRoot, version->workerId);
@@ -6455,14 +6445,14 @@ public:
     }
     if (auto missing = server.secretRefusal(*version, invocation.ingressRoot)) { reject(*missing); co_return; }
     auto current = co_await server.admit(version->workerId, version->definitionHash, invocation.ingressRoot,
-        invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, false, slot, invocation.preferIdle);
+        invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, slot, invocation.preferIdle);
     if (current.refused) { reject(*current.refused); co_return; }
     // The load check: a version that does not load here is refused before acceptance; the sender
     // decides whether another candidate follows (only for a package this Server lacks).
     auto check = co_await server.loadCheck(version, invocation.entrypoint, invocation.expiresAtMonotonicMs, invocation.ingressRoot);
     if (check.refusal) { reject(*check.refusal); co_return; }
     current = co_await server.admit(version->workerId, version->definitionHash, invocation.ingressRoot,
-        invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, false, slot, invocation.preferIdle);
+        invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, slot, invocation.preferIdle);
     if (current.refused) { reject(*current.refused); co_return; }
     slot->nativeProps = invocation.nativeProps;
     if (requestLeaseEnded(invocation.requestLease)) {
@@ -7098,7 +7088,7 @@ public:
         co_return Dispatched{rejectedDispatcher(factory, headerTable, *missing, expiresAtMonotonicMs)};
       }
       auto current = co_await server.admit(version->workerId, version->definitionHash, false,
-          expiresAtMonotonicMs, true, false, nullptr, true, slot);
+          expiresAtMonotonicMs, true, false, nullptr, slot);
       if (current.refused) {
         server.observeStaticAttempt(targetServerId, current.refused);
         co_return Dispatched{rejectedDispatcher(factory, headerTable, *current.refused, expiresAtMonotonicMs)};
@@ -7111,7 +7101,7 @@ public:
         co_return Dispatched{rejectedDispatcher(factory, headerTable, *check.refusal, expiresAtMonotonicMs)};
       }
       current = co_await server.admit(version->workerId, version->definitionHash, false,
-          expiresAtMonotonicMs, true, false, nullptr, true, slot);
+          expiresAtMonotonicMs, true, false, nullptr, slot);
       if (current.refused) {
         server.observeStaticAttempt(targetServerId, current.refused);
         co_return Dispatched{rejectedDispatcher(factory, headerTable, *current.refused, expiresAtMonotonicMs)};
@@ -7555,7 +7545,7 @@ private:
       co_await server.clock().afterDelay(10 * kj::MILLISECONDS);
     }
     auto admitted = co_await server.admit(version->workerId, version->definitionHash, false, deadline, false, false,
-        &target, target.alarmAtUnixMs == 0);
+        &target);
     if (admitted.refused) co_return refused(*admitted.refused);
     auto slot = std::move(admitted.slot);
     slot->durable = true;
@@ -7576,7 +7566,7 @@ private:
     if (request.allocation && !request.allocation->pins)
       request.allocation->pins = std::make_shared<const VersionPins>(VersionPins{{version->workerId, coworkerd::versionPin(*version)}});
     auto current = co_await server.admit(version->workerId, version->definitionHash, false,
-        deadline, false, false, &target, target.alarmAtUnixMs == 0, slot);
+        deadline, false, false, &target, slot);
     if (current.refused) co_return refused(*current.refused);
     if (alarm) {
       if (shards.heldShardEpoch(target.namespaceId, target.shard) != target.shardEpoch ||
@@ -8477,6 +8467,11 @@ public:
         context.initResults().setDispatcher(rpc::EventDispatcher::Client(kj::heap<AssetFirstDispatcher>(factory,
             kj::heap<AssetFirstHttpService>(assets, dispatcher, factory, std::move(version), std::nullopt, workerId,
                 expiresAtMonotonicMs))));
+        co_return;
+      }
+      if (auto refused = server.ordinaryNodeMemoryRefusal(false)) {
+        server.observeLocalRefusal(*refused, "localBinding");
+        context.initResults().setDispatcher(rejectedDispatcher(factory, headerTable, *refused, expiresAtMonotonicMs));
         co_return;
       }
       auto allocation = server.allocateChild(
@@ -9681,6 +9676,10 @@ private:
         response, deadline)) co_return;
     if (timing) timing->target = selected.version->key();
     pathMark(timing, "route");
+    if (auto refused = server.ordinaryNodeMemoryRefusal(true)) {
+      server.observeLocalRefusal(*refused, "localIngress");
+      co_return co_await sendText(response, 503, "Service Unavailable", refusalBody(*refused, deadline), "application/json");
+    }
     // Only the node holding the client socket charges a place. Refuse a full node before dispatch.
     std::unique_ptr<IngressWebSocket> webSocket;
     if (method == kj::HttpMethod::GET && headers.isWebSocket()) {
@@ -9743,7 +9742,7 @@ private:
           rejectionJson(missing->code, missing->reason, deadline), "application/json");
     }
     auto current = co_await server.admit(selected.version->workerId, selected.version->definitionHash, true,
-        deadline, true, false, nullptr, true, slot);
+        deadline, true, false, nullptr, slot);
     if (current.refused) co_return co_await sendText(response, current.refused->status, statusText(current.refused->status),
         refusalBody(*current.refused, deadline), "application/json");
     auto check = co_await server.loadCheck(selected.version, "", deadline, true);
@@ -9755,7 +9754,7 @@ private:
           refusalBody(*check.refusal, deadline), "application/json");
     }
     current = co_await server.admit(selected.version->workerId, selected.version->definitionHash, true,
-        deadline, true, false, nullptr, true, slot);
+        deadline, true, false, nullptr, slot);
     if (current.refused) co_return co_await sendText(response, current.refused->status, statusText(current.refused->status),
         refusalBody(*current.refused, deadline), "application/json");
     std::optional<InvocationRejection> processFailure;
@@ -10401,7 +10400,6 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
     KJ_REQUIRE(pool.threadedMemoryBytes - std::min<uint64_t>(pool.threadedMemoryBytes / 10, 8ull << 20) > minimumMemory,
         "native process memory budget leaves no room for a Worker", minimumMemory, pool.threadedMemoryBytes);
   }
-  pool.ordinaryNodeMemoryBytes = nodeBytes / 10;
   for (auto [name, field] : {std::pair{"COWORKERD_IDLE_EVICT_MS", &pool.idleEvictMs},
                              std::pair{"COWORKERD_ROTATION_DRAIN_TIMEOUT_MS", &pool.rotationDrainTimeoutMs},
                              std::pair{"COWORKERD_ROTATION_TERM_GRACE_MS", &pool.rotationTermGraceMs},
@@ -10450,7 +10448,7 @@ void applyNodeDescriptorLimit(ServerConfig& config) {
   const auto& pool = config.processPool;
   const auto nativeGenerations = uint64_t(pool.count) + pool.quarantineProcesses + 1;
   const auto poolDescriptors = coworkerd::poolDescriptors(nativeGenerations, pool.durableProcesses,
-      0, pool.durableInFlightLimit());
+      pool.durableInFlightLimit());
   rlimit limits;
   KJ_SYSCALL(getrlimit(RLIMIT_NOFILE, &limits));
   auto soft = limits.rlim_cur == RLIM_INFINITY ? UINT64_MAX : uint64_t(limits.rlim_cur);
@@ -10463,12 +10461,10 @@ void applyNodeDescriptorLimit(ServerConfig& config) {
       "required", poolDescriptors + minimumOrdinaryDescriptors +
           coworkerd::OTHER_INGRESS_DESCRIPTORS + coworkerd::DESCRIPTORS_PER_WEBSOCKET,
       "hard limit", hard);
-  const auto fixedDescriptors = poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS +
-      uint64_t(plan.webSockets) * coworkerd::DESCRIPTORS_PER_WEBSOCKET;
-  const auto wanted = std::min(coworkerd::remainingBudget(hard, fixedDescriptors),
-      pool.ordinaryNodeMemoryBytes / (uint64_t{256} << 10));
-  const auto desired = fixedDescriptors + std::max(wanted, minimumOrdinaryDescriptors);
-  config.processPool.ordinaryNodeDescriptors = std::max(soft, desired) - fixedDescriptors;
+  const auto fixedDescriptors = poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS;
+  const auto desired = std::max(soft, fixedDescriptors + minimumOrdinaryDescriptors +
+      uint64_t(plan.webSockets) * coworkerd::DESCRIPTORS_PER_WEBSOCKET);
+  config.processPool.ordinaryNodeDescriptors = coworkerd::invocationSocketLimit(desired, fixedDescriptors);
   if (soft < desired) {
     limits.rlim_cur = static_cast<rlim_t>(desired);
     KJ_SYSCALL(setrlimit(RLIMIT_NOFILE, &limits), "cannot set node descriptor soft limit", desired);
@@ -10574,18 +10570,24 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
 
 class FairConnectionReceiver final: public kj::ConnectionReceiver {
 public:
-  FairConnectionReceiver(kj::Own<kj::ConnectionReceiver> inner, ServerConfig::TcpKeepalive keepalive, kj::Timer& timer)
-      : inner(kj::mv(inner)), keepalive(keepalive), timer(timer) {}
+  FairConnectionReceiver(kj::Own<kj::ConnectionReceiver> inner, coworkerd::ProcessPool& runtime,
+      std::optional<ServerConfig::TcpKeepalive> keepalive, kj::Timer& timer)
+      : inner(kj::mv(inner)), runtime(runtime), keepalive(keepalive), timer(timer) {}
   kj::Promise<kj::Own<kj::AsyncIoStream>> accept() override {
-    auto connection = co_await inner->accept();
-    applyKeepalive(*connection);
-    co_await coworkerd::yieldForIngress(timer);
+    auto connection = track(co_await inner->accept());
+    if (keepalive) {
+      applyKeepalive(*connection);
+      co_await coworkerd::yieldForIngress(timer);
+    }
     co_return kj::mv(connection);
   }
   kj::Promise<kj::AuthenticatedStream> acceptAuthenticated() override {
     auto connection = co_await inner->acceptAuthenticated();
-    applyKeepalive(*connection.stream);
-    co_await coworkerd::yieldForIngress(timer);
+    connection.stream = track(kj::mv(connection.stream));
+    if (keepalive) {
+      applyKeepalive(*connection.stream);
+      co_await coworkerd::yieldForIngress(timer);
+    }
     co_return kj::mv(connection);
   }
   uint getPort() override { return inner->getPort(); }
@@ -10593,6 +10595,10 @@ public:
   void setsockopt(int level, int option, const void* value, uint length) override { inner->setsockopt(level, option, value, length); }
   void getsockname(struct sockaddr* address, uint* length) override { inner->getsockname(address, length); }
 private:
+  kj::Own<kj::AsyncIoStream> track(kj::Own<kj::AsyncIoStream> socket) {
+    return runtime.trackInvocationSocket(kj::mv(socket),
+        keepalive ? coworkerd::InvocationSocket::INGRESS : coworkerd::InvocationSocket::BINDING);
+  }
   void applyKeepalive(kj::AsyncIoStream& connection) const {
     sockaddr_storage address;
     uint size = sizeof(address);
@@ -10605,12 +10611,13 @@ private:
 #else
     constexpr int idleOption = TCP_KEEPIDLE;
 #endif
-    connection.setsockopt(IPPROTO_TCP, idleOption, &keepalive.idleSeconds, sizeof(keepalive.idleSeconds));
-    connection.setsockopt(IPPROTO_TCP, TCP_KEEPINTVL, &keepalive.intervalSeconds, sizeof(keepalive.intervalSeconds));
-    connection.setsockopt(IPPROTO_TCP, TCP_KEEPCNT, &keepalive.probes, sizeof(keepalive.probes));
+    connection.setsockopt(IPPROTO_TCP, idleOption, &keepalive->idleSeconds, sizeof(keepalive->idleSeconds));
+    connection.setsockopt(IPPROTO_TCP, TCP_KEEPINTVL, &keepalive->intervalSeconds, sizeof(keepalive->intervalSeconds));
+    connection.setsockopt(IPPROTO_TCP, TCP_KEEPCNT, &keepalive->probes, sizeof(keepalive->probes));
   }
   kj::Own<kj::ConnectionReceiver> inner;
-  ServerConfig::TcpKeepalive keepalive;
+  coworkerd::ProcessPool& runtime;
+  std::optional<ServerConfig::TcpKeepalive> keepalive;
   kj::Timer& timer;
 };
 
@@ -11021,8 +11028,10 @@ int run(Launch launch) {
   auto peerAddress = io.provider->getNetwork()
       .parseAddress(peerAddressText.c_str()).wait(waitScope);
   auto httpListener = httpAddress->listen();
-  httpListener = kj::heap<FairConnectionReceiver>(kj::mv(httpListener), server.placementConfig().ingressKeepalive, timer);
+  httpListener = kj::heap<FairConnectionReceiver>(
+      kj::mv(httpListener), runtime, server.placementConfig().ingressKeepalive, timer);
   auto bindingListener = bindingAddress->listen();
+  bindingListener = kj::heap<FairConnectionReceiver>(kj::mv(bindingListener), runtime, std::nullopt, timer);
   auto peerListener = peerAddress->listen();
   auto sourceListener = sourceAddress->listen();
   kj::Own<kj::ConnectionReceiver> egressListener;

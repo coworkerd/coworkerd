@@ -71,6 +71,8 @@ public:
   bool requested, enabled = false;
   uint64_t budget = 0, current = 0, inactiveFile = 0, workingSet = 0, samples = 0, changes = 0;
   uint32_t band = 0, testBand = 0;
+  uint64_t daemonBudget = 0, daemonRss = 0;
+  double daemonSampleAt = 0;
   std::array<double, 3> durations{};
   double since = nowMs();
   std::string source = "none", cgroup = "/sys/fs/cgroup";
@@ -78,6 +80,8 @@ public:
   int channel = -1;
 
   Impl(bool requested, uint64_t configuredBudget): requested(requested) {
+    daemonBudget = MemoryWatermark::nodeMemory(configuredBudget).first / 5;
+    sampleDaemon();
 #ifdef __linux__
     cgroup = cgroupDirectory();
     if (readNumber(cgroup + "/memory.max", budget)) source = "memory.max";
@@ -108,6 +112,10 @@ public:
     if (channel >= 0) close(channel);
   }
   uint32_t effective() const { return std::max(band, testBand); }
+  void sampleDaemon() {
+    daemonRss = MemoryWatermark::residentBytes(getpid());
+    daemonSampleAt = nowMs();
+  }
   void publish() { if (shared) __atomic_store_n(shared, effective(), __ATOMIC_RELEASE); }
   void sample() {
     uint64_t nextCurrent, nextInactive = 0;
@@ -164,6 +172,7 @@ MemoryWatermark::~MemoryWatermark() = default;
 kj::Promise<void> MemoryWatermark::run(kj::Timer& timer) {
   while (true) {
     co_await timer.afterDelay(100 * kj::MILLISECONDS);
+    impl->sampleDaemon();
     if (impl->enabled) impl->sample();
 #ifdef __GLIBC__
     const auto now = nowMs();
@@ -184,12 +193,23 @@ void MemoryWatermark::noteDaemonAppend() {
 }
 void MemoryWatermark::setTestBand(const std::string& value) { impl->testBand = number(value); impl->publish(); }
 std::string MemoryWatermark::effectiveBand() const { return BANDS[impl->effective()]; }
+const char* MemoryWatermark::ordinaryDaemonRefusal() {
+  if (nowMs() - impl->daemonSampleAt > 500) impl->sampleDaemon();
+  return ordinaryDaemonRefusal(impl->daemonRss, impl->daemonBudget);
+}
+const char* MemoryWatermark::ordinaryDaemonRefusal(uint64_t residentBytes, uint64_t budgetBytes) {
+  if (residentBytes == 0 || budgetBytes == 0) return "node memory sample unavailable";
+  const auto headroom = std::min<uint64_t>(budgetBytes / 10, 8ull << 20);
+  return residentBytes > budgetBytes - headroom ? "node memory" : nullptr;
+}
 int MemoryWatermark::channelDescriptor() const { return impl->channel; }
 std::string MemoryWatermark::json() const {
   const auto& s = *impl;
   auto durations = s.durations; durations[s.band] += nowMs() - s.since;
   std::ostringstream out;
   out << "{\"enabled\":" << (s.enabled ? "true" : "false") << ",\"requested\":" << (s.requested ? "true" : "false")
+    << ",\"daemonRssBytes\":" << s.daemonRss << ",\"daemonBudgetBytes\":" << s.daemonBudget
+    << ",\"daemonClaimHeadroomBytes\":" << std::min<uint64_t>(s.daemonBudget / 10, 8ull << 20)
     << ",\"workingSetBytes\":" << s.workingSet << ",\"currentBytes\":" << s.current
     << ",\"inactiveFileBytes\":" << s.inactiveFile << ",\"budgetBytes\":" << s.budget
     << ",\"budgetSource\":\"" << s.source << "\",\"band\":\"" << BANDS[s.band]

@@ -19,6 +19,8 @@ public:
   kj::Promise<void> run(kj::Timer& timer);
   void setTestBand(const std::string& value);
   std::string effectiveBand() const;
+  const char* ordinaryDaemonRefusal();
+  static const char* ordinaryDaemonRefusal(uint64_t residentBytes, uint64_t budgetBytes);
   std::string json() const;
   // This process's smaps/task_info and allocator snapshot; unavailable measurements are null.
   // pid: Current daemon namespace PID; startTicks distinguishes PID reuse on Linux.

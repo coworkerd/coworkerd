@@ -1,6 +1,7 @@
 #include "process-culprit.h"
 #include "process-pool.h"
 #include "durable-admission-budget.h"
+#include "native-resource-plan.h"
 #include "isolate-saturation.h"
 #include "request-lease.h"
 #include "rpc-clock.h"
@@ -300,19 +301,22 @@ struct DurableBudgetRegistry {
   std::map<uint64_t, capnp::Capability::Client> tokens;
 };
 
-// Owned by the node event loop. Credits follow the actual native sockets.
-struct OrdinaryNativeBudget {
-  explicit OrdinaryNativeBudget(uint64_t descriptors): descriptorsRemaining(descriptors) {}
-  uint64_t descriptorsRemaining;
-
-  struct Credit {
-    explicit Credit(std::shared_ptr<OrdinaryNativeBudget> budget): budget(std::move(budget)) {
-      --this->budget->descriptorsRemaining;
-    }
-    ~Credit() { ++budget->descriptorsRemaining; }
-    const std::shared_ptr<OrdinaryNativeBudget> budget;
-  };
+struct InvocationSocketCredit {
+  InvocationSocketCredit(std::shared_ptr<InvocationSocketBudget> budget, InvocationSocket kind)
+      : budget(std::move(budget)), kind(kind) {
+    this->budget->open(kind);
+  }
+  ~InvocationSocketCredit() { budget->close(kind); }
+  const std::shared_ptr<InvocationSocketBudget> budget;
+  const InvocationSocket kind;
 };
+
+bool descriptorConnectFailure(const kj::Exception& error) {
+  // The pinned KJ maps these socket creation errors to OVERLOADED and
+  // appends the strerror for the original syscall, without exposing errno.
+  return error.getType() == kj::Exception::Type::OVERLOADED &&
+      (error.getDescription().contains(strerror(EMFILE)) || error.getDescription().contains(strerror(ENFILE)));
+}
 
 class RuntimeConnection final: private kj::TaskSet::ErrorHandler,
     public std::enable_shared_from_this<RuntimeConnection> {
@@ -326,7 +330,7 @@ public:
   std::shared_ptr<DurableBudgetRegistry> durableBudgets;
   kj::Timer* timer = nullptr;
   static constexpr size_t IDLE_CONNECTIONS = 32;
-  std::shared_ptr<OrdinaryNativeBudget> ordinaryBudget;
+  std::shared_ptr<InvocationSocketBudget> ordinaryBudget;
   std::vector<kj::Own<kj::AsyncIoStream>> idle;
   bool filling = false;
   kj::Promise<void> fill() {
@@ -334,14 +338,14 @@ public:
     auto done = kj::defer([this] { filling = false; });
     while (idle.size() < IDLE_CONNECTIONS) {
       // Keep a descriptor available for demand-driven connects to other generations.
-      if (ordinaryBudget && ordinaryBudget->descriptorsRemaining <= 1) break;
+      if (ordinaryBudget && ordinaryBudget->remaining() <= 1) break;
       idle.push_back(co_await connectNative());
     }
   }
   kj::Promise<kj::Own<kj::AsyncIoStream>> connectNative() {
     if (!ordinaryBudget) co_return co_await address->connect();
-    KJ_REQUIRE(ordinaryBudget->descriptorsRemaining != 0);
-    auto credit = kj::heap<OrdinaryNativeBudget::Credit>(ordinaryBudget);
+    KJ_REQUIRE(ordinaryBudget->remaining() != 0);
+    auto credit = kj::heap<InvocationSocketCredit>(ordinaryBudget, InvocationSocket::NATIVE);
     auto socket = co_await address->connect();
     co_return kj::mv(socket).attach(kj::mv(credit));
   }
@@ -508,9 +512,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       fprintf(stderr, "[durable-admission] {\"invocationId\":\"%s\",\"resource\":\"%s\"}\n",
           escape(invocation.cStr()).c_str(), resource.cStr());
     };
-    auto readAdmissionResource = [&]() -> kj::Promise<kj::String> {
+    auto readAdmissionResource = [&](kj::TimePoint deadline) -> kj::Promise<kj::String> {
       char resource[32];
-      const auto size = co_await connection->stream->tryRead(resource, sizeof(resource), sizeof(resource));
+      const auto size = co_await timer->timeoutAt(deadline,
+          connection->stream->tryRead(resource, sizeof(resource), sizeof(resource)));
       if (size == 0 || !std::all_of(resource, resource + size, [](char value) {
         return (value >= 'a' && value <= 'z') || value == '-';
       })) co_return kj::str("unspecified");
@@ -520,41 +525,41 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       SettlingPlacementWait settling(settlingPlacements, settlingLimit);
       for (;;) {
         if (idle.empty()) {
-          if (ordinaryBudget && ordinaryBudget->descriptorsRemaining == 0) refuseCapacity("node descriptors");
-          connection->stream = co_await connectNative();
+          if (ordinaryBudget && ordinaryBudget->remaining() == 0) refuseCapacity("node descriptors");
+          try {
+            connection->stream = co_await timer->timeoutAt(waitUntil + kj::SECONDS, connectNative());
+          } catch (const kj::Exception& error) {
+            if (threadedDurable) throw;
+            // There is no stream yet and none of this call's preface was sent.
+            if (descriptorConnectFailure(error)) refuseCapacity("node descriptors");
+            refuseOwner("native connection unavailable before dispatch");
+          }
         }
         else { connection->stream = kj::mv(idle.back()); idle.pop_back(); }
         replenish();
         if (sqlCall && sqlCall->sqlClientGone)
           kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "SQL client disconnected before dispatch"));
         const auto writeAt = trace ? mono() : 0;
-        co_await connection->stream->write(prefix.asBytes());
+        // After starting the write, transport loss or timeout cannot supply
+        // proof of non-execution. Only an explicit refusal can do that.
+        const auto receiptDeadline = waitUntil + kj::SECONDS;
+        co_await timer->timeoutAt(receiptDeadline, connection->stream->write(prefix.asBytes()));
         if (trace) writtenMs = mono() - writeAt;
         char decision;
-        auto acknowledged = co_await connection->stream->tryRead(&decision, 1, 1);
+        auto acknowledged = co_await timer->timeoutAt(receiptDeadline,
+            connection->stream->tryRead(&decision, 1, 1));
         if (trace) receiptMs = mono() - writeAt;
         KJ_REQUIRE(acknowledged == 1, "native admission connection closed before dispatch");
         if (decision == 'R') {
-          auto resource = co_await readAdmissionResource();
+          auto resource = co_await readAdmissionResource(receiptDeadline);
           if (threadedDurable) {
             recordAdmissionRefusal(resource);
             refuseCapacity("native invocation queue is full");
           }
           refuseCapacity(kj::str("ordinary admission resource unavailable: ", resource));
         }
-        if (!threadedDurable && decision == 'I') {
-          auto resource = co_await readAdmissionResource();
-          KJ_REQUIRE(resource == "copy-detaching", "invalid ordinary routing refusal");
-          // This receipt proves the child has not accepted the socket. Keep
-          // the same placement while its warm owner is being joined.
-          if (timer->now() + retryDelay >= waitUntil) refuseOwner(resource);
-          connection->stream = nullptr;
-          co_await timer->afterDelay(retryDelay);
-          retryDelay = kj::min(retryDelay * 2, 50 * kj::MILLISECONDS);
-          continue;
-        }
         if (!threadedDurable && (decision == 'S' || decision == 'G')) {
-          auto reason = co_await readAdmissionResource();
+          auto reason = co_await readAdmissionResource(receiptDeadline);
           refuseOwner(reason);
         }
         if (threadedDurable && decision == 'E') {
@@ -568,7 +573,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         if (threadedDurable && decision == 'I') {
           // Idle trees may be closing to return a tree or an entire home.
           // Retry the preface so this invocation can enter after the close settles.
-          const auto resource = co_await readAdmissionResource();
+          const auto resource = co_await readAdmissionResource(receiptDeadline);
           if (timer->now() + retryDelay >= waitUntil) {
             recordAdmissionRefusal(resource);
             refuseCapacity("durable idle retirement did not settle; nothing executed");
@@ -1733,7 +1738,7 @@ public:
   // callback returns (set by the node, setRetiring).
   std::function<uint32_t(const std::string&, uint64_t)> retiring;
   ProcessPoolConfig config;
-  std::shared_ptr<OrdinaryNativeBudget> ordinaryBudget;
+  std::shared_ptr<InvocationSocketBudget> ordinaryBudget;
   std::string directory, runDirectory, bindingAddress, sourceAddress;
   std::string egressAddress;  // empty while tenant Workers have no network
   kj::AsyncIoProvider& provider;
@@ -1884,7 +1889,7 @@ public:
       kj::AsyncIoProvider& provider, kj::UnixEventPort& eventPort, const kj::HttpHeaderTable& headers,
       Suspects& suspects)
       : config(std::move(config)),
-        ordinaryBudget(std::make_shared<OrdinaryNativeBudget>(this->config.ordinaryNodeDescriptors)),
+        ordinaryBudget(std::make_shared<InvocationSocketBudget>(this->config.ordinaryNodeDescriptors)),
         directory(std::move(directory)), runDirectory(this->directory + "/run"), bindingAddress(std::move(bindingAddress)),
         sourceAddress(std::move(sourceAddress)), provider(provider), eventPort(eventPort), headers(headers), suspects(suspects) {
     if (auto* text = std::getenv("COWORKERD_MEMORY_LIMIT_MIB")) {
@@ -3870,6 +3875,11 @@ kj::Promise<void> ProcessPool::run() {
 bool ProcessPool::quarantined(const std::string& worker) const {
   return impl->config.quarantineProcesses > 0 && impl->suspects.contains(tenantOf(worker));
 }
+kj::Own<kj::AsyncIoStream> ProcessPool::trackInvocationSocket(
+    kj::Own<kj::AsyncIoStream> socket, InvocationSocket kind) const {
+  return kj::mv(socket).attach(kj::heap<InvocationSocketCredit>(impl->ordinaryBudget, kind));
+}
+
 bool ProcessPool::available(const std::string& worker) {
   impl->refresh();
   const auto quarantine = quarantined(worker);
@@ -4283,7 +4293,11 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"watchdog\":" << (impl->config.watchdog ? "true" : "false") << ",\"restartBackoffMs\":" << impl->config.restartBackoffMs
       << ",\"restartMaxMs\":" << impl->config.restartMaxMs
       << ",\"v8Sandbox\":" << (impl->config.sandboxPlanJson.empty() ? std::string("null") : impl->config.sandboxPlanJson)
-      << "},\"entries\":[";
+      << "},\"invocationDescriptors\":{\"limit\":" << impl->ordinaryBudget->limit
+      << ",\"native\":" << impl->ordinaryBudget->owned(InvocationSocket::NATIVE)
+      << ",\"ingress\":" << impl->ordinaryBudget->owned(InvocationSocket::INGRESS)
+      << ",\"binding\":" << impl->ordinaryBudget->owned(InvocationSocket::BINDING)
+      << ",\"remaining\":" << impl->ordinaryBudget->remaining() << "},\"entries\":[";
   size_t i = 0;
   for (const auto& s : impl->slots) {
     eventLoopTrace::Span span(eventLoopTrace::STATE_POOL);

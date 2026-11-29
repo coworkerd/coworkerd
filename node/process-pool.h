@@ -1,5 +1,7 @@
 #pragma once
 
+#include "native-resource-plan.h"
+
 #include <capnp/message.h>
 
 #include "coworkerd.capnp.h"
@@ -8,7 +10,6 @@
 #include "egress.h"
 #include "suspects.h"
 #include "tenancy.h"
-#include "tenant-execution.h"
 #include "secret-dictionary.h"
 #include <kj/async-io.h>
 #include <kj/async-unix.h>
@@ -116,6 +117,8 @@ public:
   WorkerLimits effectiveLimits(const std::string& workerId, bool durable = false) const;
   bool hot(const std::string& worker, const std::string& hash, uint32_t idleMs) const;
   std::shared_ptr<ProcessCall> select(const std::string& worker);
+  kj::Own<kj::AsyncIoStream> trackInvocationSocket(
+      kj::Own<kj::AsyncIoStream> socket, InvocationSocket kind) const;
   std::optional<uint32_t> fullProcessLimit(const std::string& worker, const std::string& objectKey = "");
   kj::Promise<void> sampleWorkerSaturation();
   bool workerSaturated(const std::string& worker, std::string_view planRevision, double nowMs) const;
