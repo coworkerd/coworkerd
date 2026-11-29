@@ -5,6 +5,11 @@ RustFS uses four storage containers on one Docker Engine, with separate volumes.
 three-node quickstart, two isolated tenants, deployment and rollback, index convergence through control
 plane restart, SQL atomicity, Coworkerd ownership and recovery, and peer WAL acknowledgement.
 
+The hosted compatibility-only run at `c84b0be06af86d90c9f25f5b6fb16566e8c71eed` **failed**. The direct
+RustFS probe reported 11 unattributed exceptions in 160 creates. A separate RustFS relay fixture
+failed on three named HTTP 503 responses. SeaweedFS passed all six cases.
+[Hosted run 46271987162](https://github.com/coworkerd/coworkerd/actions/runs/46271987162)
+
 The previous hosted run completed both relay-based compatibility suites at **6/6**. Both backends passed paired
 sampling and direct S3 correctness. RustFS met every six-second completion window. SeaweedFS missed all
 eight windows in the 16-writer shared-key create pattern and met the other 56 windows. Both archives
@@ -29,7 +34,7 @@ identify the tested checkout as `d0c94df6574a380613b1f5343264b38cadb035a9`.
   the original body and ETag. Protected objects include another node's keys, the confusable `node-10`
   prefix, cluster state, tenant state and code. [Versioned policies](guide/install.md#rustfs-evaluation)
 
-In both job modes all four product clients applied tenant-index revision 9. RustFS's control plane issued
+In both job modes of the earlier run, all four product clients applied tenant-index revision 9. RustFS's control plane issued
 240 storage requests during the compatibility quickstart and 238 during the paired quickstart. SeaweedFS's
 control plane issued 246 in each mode. Its four product clients used the single `storage` gateway.
 The compatibility takeover preserved the confirmed counter and moved the owner to a higher epoch on
@@ -46,13 +51,38 @@ for RustFS. [Paired artifact](https://github.com/coworkerd/coworkerd/actions/run
 
 ### Direct native storage probe
 
-The direct gate records the RustFS gateway endpoint, packaged init attempt count and native status totals.
-On failure, the artifact also retains counts of allowlisted diagnostic categories and HTTP status numbers
-from the init and gateway logs. Those log counts cover fixture activity without identifying the requests
-behind the packaged probe's aggregate exception count. The direct fixture uses normal storage operations.
-The paired performance data below come from the earlier run.
+The unmodified packaged init connected directly to `http://storage:8333` in both runs. The hosted
+fixture finished init on its first attempt and reported `contract.ok`, `conditionalPutAtomic` and
+`policy.ok` as true. It counted exactly one created outcome for each of the 20 keys. The suite's
+separate zero-error gate failed. [Packaged probe exit checks](https://github.com/coworkerd/coworkerd/blob/e949e6422e45c464ef2d678a717e7937541265fa/node/storage-probe.c%2B%2B#L152-L173)
+
+| RustFS direct fixture at `c84b0be` | Native `200` | Native `412` | Unattributed exceptions | Gate |
+| --- | ---: | ---: | ---: | --- |
+| Hosted Linux amd64, run 46271987162 | 20 | 129 | 11 | Fail |
+| Local arm64 | 20 | 140 | 0 | Pass |
+
+These are logical create outcomes. The product can return `200` or `412` after reading back a key,
+so the direct result does not give wire-level PUT response counts. Both fixtures used the official
+release for their architecture. The records do not establish why the local and hosted outcomes
+differed. Both local compatibility suites passed **6/6**. Hosted RustFS also passed the quickstart with
+graceful takeover, S3 consistency and identities, SQL atomicity, and Coworkerd owner-loss recovery.
+Its peer-ack test stopped at the separate relay fixture's init gate, before evaluating WAL peer
+acknowledgement. [Hosted compatibility artifact](https://github.com/coworkerd/coworkerd/actions/runs/46271987162/artifacts/15314896070)
+
+The redacted direct-fixture logs counted a `request-timeout` match and a `permission-denied` match
+in four init lines. The setup and four gateway summaries had no allowlisted category or HTTP error
+matches. These summaries count fixture-wide text matches. The packaged init JSON records expected
+policy denials, which can match the permission category. The artifact provides no request or phase
+correlation for either label. The direct exceptions' HTTP status, transport stage and cause remain
+unresolved. [Diagnostic summary code](../tests/cluster/storage/native-probe.mjs) · [Packaged policy check](https://github.com/coworkerd/coworkerd/blob/e949e6422e45c464ef2d678a717e7937541265fa/node/storage-probe.c%2B%2B#L105-L125)
 
 ### Relay traces and native retry behavior
+
+In the separate hosted RustFS peer-ack fixture, the relay recorded 20 HTTP `200` replies, 137 HTTP
+`412 PreconditionFailed` replies and three HTTP `503 ServiceUnavailable` replies. All three 503s
+were on synthetic round index 12, for writers 2, 6 and 7. They match that fixture's three native
+exceptions. The relay establishes the replies on its own path and provides no attribution for the
+11 direct exceptions. [Hosted compatibility artifact](https://github.com/coworkerd/coworkerd/actions/runs/46271987162/artifacts/15314896070)
 
 In run 46255571533 the compatibility job traced two init fixtures per backend, including the peer-ack fixture. The paired
 job traced one per backend. Each of these six traces contained 160 PUTs with one `200` per key for 20
@@ -68,18 +98,30 @@ outside its view. The trace also has no native exception details or backend exec
 Coworkerd nodes, the control plane and the timed S3 client connect directly to storage.
 [Init observer](../tests/cluster/storage/probe-relay.mjs)
 
-Coworkerd 0.6.0 reports a create exception only as `concurrency.statuses.error`. Four of the six prior
+Coworkerd 0.6.0's concurrent probe catches a `kj::Exception` from `ObjectStore::create` and reports
+only `error`. Four of the six earlier untraced
 RustFS fixtures reported 6 or 7 errors out of 160 calls. All six SeaweedFS fixtures reported 20 successful
 creates and 140 precondition failures. The legacy archives have no per-request native response trace.
 Each RustFS fixture still counted one successful create per key. The status and cause of those earlier
 exceptions remain unresolved. [Packaged probe source](https://github.com/coworkerd/coworkerd/blob/e949e6422e45c464ef2d678a717e7937541265fa/common/object-state.c%2B%2B#L319-L365)
 
 A first `200` succeeds and a first `409` or `412` reports that another writer owns the key. Any other HTTP
-status throws with its status and S3 code, with no create retry for that reply. On a transport exception,
+status throws with its status and S3 code, when present, with no create retry for that reply. On a transport exception,
 the client reads the key back. A `200` read-back compares the bytes to decide who wrote it. A `404` after
 the first attempt allows one more create on a new connection. After an unanswered or conflicting second
 attempt, read-back decides again, and a still-absent key fails. The read-back's GET, like other reads and
 DELETE, may retry an exchange exception once on a new connection. [Create and read-back source](https://github.com/coworkerd/coworkerd/blob/e949e6422e45c464ef2d678a717e7937541265fa/common/object-store.c%2B%2B#L637-L678) · [Exchange retry source](https://github.com/coworkerd/coworkerd/blob/e949e6422e45c464ef2d678a717e7937541265fa/common/object-store.c%2B%2B#L318-L337)
+
+Direct-path attribution needs per-attempt evidence. An opt-in diagnostic in the product could record
+the operation and attempt by synthetic round and writer, whether the connection was fresh or reused,
+the failure phase (connect, write, response headers, response body or read-back), the HTTP status
+seen at headers, whether the body completed, and an allowlisted S3 code. Recording the read-back
+outcome and final create classification before the probe collapses exceptions would distinguish a
+rejected PUT, a lost or incomplete response, and a failed recovery read. A gateway can corroborate
+which response it produced when an existing request identifier can be correlated in memory. Retained
+records can use synthetic IDs and fixed categories and omit URLs, signing headers, object contents
+and raw exception messages. These diagnostics would keep the direct connection and the zero-error
+acceptance gate.
 
 ## Revised paired measurement
 
@@ -227,21 +269,28 @@ stores. The first run recovered all 77 acknowledged writes on RustFS and all 68 
   The RustFS 1.0.7 image index is `sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`.
   The SeaweedFS 4.48 index is `sha256:4e61d15fd35994cb1e43e1e553dff106794841fd9a99ade2fc8c8bfce4d7872d`.
   [Official release](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.0)
-- Both current archives contain the exact checkout, raw data for both stores, runner details, store
+- The hosted archives contain the exact checkout, raw data for both stores, runner details, store
   order and the same verified amd64 release checksums. The downloaded ZIP sizes and SHA-256 receipts
   match GitHub's artifact records.
 - Legacy raw request archives remain available. [First paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46231739582/artifacts/15298404690) · [Second paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46236187694/artifacts/15299629697) · [Latest legacy paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46240640985/artifacts/15302378080)
 
-| Artifact, run 46255571533 attempt 1 | ZIP bytes | ZIP SHA-256 |
+| Hosted artifact, attempt 1 | ZIP bytes | ZIP SHA-256 |
 | --- | ---: | --- |
-| [Compatibility 15307658123](https://github.com/coworkerd/coworkerd/actions/runs/46255571533/artifacts/15307658123) | 11,658 | `978bdcf51d8a9951517c06b6b3d82b2ad20890e01a8c5beaf6363b9a1032347c` |
-| [Paired baseline 15308359172](https://github.com/coworkerd/coworkerd/actions/runs/46255571533/artifacts/15308359172) | 59,439 | `f1153e190360a86adc5eb390c4f6924d6335ecd218ccfe6d99e56c2044ff1aea` |
+| [46271987162 compatibility 15314896070 (failed)](https://github.com/coworkerd/coworkerd/actions/runs/46271987162/artifacts/15314896070) | 10,462 | `4143e4d373d04e43485ac48e6183a1de8c39e89b695a55a00d5843215f683581` |
+| [46255571533 relay compatibility 15307658123](https://github.com/coworkerd/coworkerd/actions/runs/46255571533/artifacts/15307658123) | 11,658 | `978bdcf51d8a9951517c06b6b3d82b2ad20890e01a8c5beaf6363b9a1032347c` |
+| [46255571533 paired baseline 15308359172](https://github.com/coworkerd/coworkerd/actions/runs/46255571533/artifacts/15308359172) | 59,439 | `f1153e190360a86adc5eb390c4f6924d6335ecd218ccfe6d99e56c2044ff1aea` |
+
+The supervised local RustFS artifact has SHA-256
+`e98353d64fff55dd8ee2f10a5ef634284b9dd7b0ac0360417c4ec94bd9c3b35a`.
+The local SeaweedFS artifact has SHA-256
+`9278465314fbdb0a42ce17a014b6eac45bc43a01accfe9b621fe7102acd754cd`.
 
 ## Remaining RustFS qualification
 
 Cross-host operation remains unverified. During ongoing writes, storage-member exit, member pause and
 resume, network partition and healing, and whole-store restart also remain unverified. The at-most-one
 winner, consistent winner read-back, preservation of acknowledged writes and same-topology native probe
-still need evidence for each of those conditions. The earlier opaque native exceptions and the cause of
-the approximately 1.3 s contended create also remain unresolved. RustFS support remains undecided, and
+still need evidence for each of those conditions. The direct-path exceptions, their relationship to
+earlier untraced exceptions and the cause of the approximately 1.3 s contended create also remain
+unresolved. RustFS support remains undecided, and
 #190 stays open. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)

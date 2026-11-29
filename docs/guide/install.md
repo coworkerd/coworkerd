@@ -408,8 +408,10 @@ and a read of `cluster/credentials/current`, must be refused with `AccessDenied`
 
 The packaged Coworkerd 0.6.0 has been evaluated on RustFS **1.0.7**, image index
 `sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`. The tested topology had
-three Coworkerd nodes and four RustFS containers on one Docker Engine. The verified paths cover quickstart,
-tenant isolation, deployment, SQL and Coworkerd process recovery. [Compatibility and latency results](../object-storage-acceptance.md)
+three Coworkerd nodes and four RustFS containers on one Docker Engine. Quickstart, tenant isolation,
+deployment, SQL and Coworkerd process recovery passed in this topology. The hosted direct native
+storage check failed the zero-error gate with 11 unattributed create exceptions out of 160. The local
+direct check recorded zero exceptions. [Compatibility and latency results](../object-storage-acceptance.md)
 
 Cross-host RustFS operation and storage-member loss, pause, partition and whole-store restart during concurrent
 writes remain unverified. The decision to list RustFS as a supported store remains open. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
@@ -428,10 +430,11 @@ into the service's credential file with restricted permissions. The control plan
 identity and each node uses its own `server.json`. Configure the external endpoint and bucket in each service's
 `storage` settings. The packaged `secrets` and `storage` services manage the bundled SeaweedFS identities.
 
-Run the storage self-check with the deploy credential and one node credential at a time. Check `contract.ok`,
-`conditionalPutAtomic`, `policy.ok`, and `concurrency.statuses.error` in the final JSON. An `error` is a create
-exception. Investigate it before relying on the result. Then initialize the bucket with the operations tool as
-described below. The self-check describes the tested conditions at the time it ran.
+Run the storage self-check directly against the endpoint with the deploy credential and one node
+credential at a time. Require `contract.ok`, `conditionalPutAtomic` and `policy.ok` to be true and the
+count in `concurrency.statuses.error` to be zero or absent. A nonzero count is a failed check even
+when each key had one winner. It counts create exceptions whose details the release does not report.
+After the check passes, initialize the bucket with the operations tool as described below.
 
 **The configuration file** `/etc/coworkerd/config.json` (at minimum the nodeId, the object store and the secrets key; the rest in section 5):
 
