@@ -321,6 +321,8 @@ add_test(NAME node-ingress-descriptor-plan COMMAND coworkerd-node-contract-test 
 add_test(NAME node-ingress-routing-view COMMAND coworkerd-node-contract-test ingress-routing-view)
 add_test(NAME node-ingress-routing-publication COMMAND coworkerd-node-contract-test ingress-routing-publication)
 add_test(NAME node-ingress-routing-store-publication COMMAND coworkerd-node-contract-test ingress-routing-store-publication)
+add_test(NAME node-ingress-routing-incremental-reader COMMAND coworkerd-node-contract-test ingress-routing-incremental-reader)
+set_tests_properties(node-ingress-routing-incremental-reader PROPERTIES TIMEOUT 60)
 add_test(NAME node-ingress-routing-differential COMMAND coworkerd-node-contract-test ingress-routing-differential)
 add_test(NAME node-admission-credit-lifetime COMMAND coworkerd-node-contract-test admission-credit-lifetime)
 add_test(NAME node-peer-half-close COMMAND coworkerd-node-contract-test peer-half-close)
@@ -501,6 +503,11 @@ add_executable(coworkerd-bench-http-forwarder EXCLUDE_FROM_ALL
   tests/cluster/main-thread-profile/http-forwarder.c++)
 target_link_libraries(coworkerd-bench-http-forwarder PRIVATE kj-http)
 target_compile_features(coworkerd-bench-http-forwarder PRIVATE cxx_std_20)
+
+add_executable(coworkerd-bench-routing-apply EXCLUDE_FROM_ALL
+  tests/cluster/main-thread-profile/routing-apply.c++)
+target_include_directories(coworkerd-bench-routing-apply PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
+target_link_libraries(coworkerd-bench-routing-apply PRIVATE common)
 
 set(COWORKERD_NATIVE_TEST_LOG "" CACHE FILEPATH "Output of the native KJ contract test")
 set(COWORKERD_NATIVE_TEST_RECEIPT "" CACHE FILEPATH "Native test source and result receipt")

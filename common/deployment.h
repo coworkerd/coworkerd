@@ -313,6 +313,8 @@ public:
 
     // A slot is global even when the hostname is unregistered. Views share
     // untouched pages and buckets, and keep unchanged entries in copied buckets.
+    // The tenant-controlled keys hash into 64 * 64 buckets with no occupancy
+    // cap. One bucket can contain every route slot in the catalog.
     static size_t slotBucket(const std::string& key);
     const RouteTable* bucket(size_t index) const;
     const Entry* find(const std::string& key) const;
