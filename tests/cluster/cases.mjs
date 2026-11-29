@@ -1121,6 +1121,88 @@ async function durableHomeReuse(cluster) {
   }
 }
 
+// This case also runs on the pre-#183 kernel. Only the node release path is held.
+async function durableResponseCredit(cluster) {
+  const [owner] = cluster.nodes;
+  const tenant = await cluster.tenant('response-credit');
+  await cluster.deploy(tenant, 'worker', `
+    import { DurableObject } from 'cloudflare:workers';
+    export class Reply extends DurableObject {
+      fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path.endsWith('/fixed')) return new Response('complete');
+        if (path.endsWith('/stream')) {
+          return new Response(new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('complete'));
+              controller.close();
+            }
+          }));
+        }
+        const { readable, writable } = new FixedLengthStream(2);
+        const writer = writable.getWriter();
+        void writer.write(new Uint8Array([97])).catch(() => {});
+        return new Response(readable);
+      }
+    }
+    export default { fetch(request, env) { return env.OBJECT.getByName('reply').fetch(request); } };
+  `, { wrangler: {
+    durable_objects: { bindings: [{ name: 'OBJECT', class_name: 'Reply' }] },
+    migrations: [{ tag: 'v1', new_sqlite_classes: ['Reply'] }],
+  } });
+  const address = cluster.urls[owner] + '/' + tenant.name + '/worker/';
+  const gate = join(cluster.durableLifecycleGate, 'hold-durable-http-release');
+  const admissions = async (inFlight, admissionInFlight) => {
+    const process = await durableGeneration(cluster, owner);
+    assert.equal(process.inFlight, inFlight, 'transport count');
+    assert.equal(process.admissionInFlight, admissionInFlight, 'admission count');
+  };
+  const waitForReleaseGate = count => eventually('node holds the transport release', async () => {
+    const log = await cluster.compose(['logs', '--no-color', owner]);
+    const holds = log.split('[durable-http-test] release held').length - 1;
+    assert.equal(holds, count);
+  }, { timeout: 5000, interval: 25 });
+
+  let holds = 0;
+  for (const kind of ['fixed', 'stream']) {
+    await writeFile(gate, '');
+    try {
+      const response = await fetch(address + kind, { signal: AbortSignal.timeout(8000) });
+      assert.equal(response.status, 200);
+      assert.equal(await response.text(), 'complete');
+      await waitForReleaseGate(++holds);
+      await admissions(1, 0);
+    } finally {
+      await unlink(gate);
+    }
+    await eventually('completed transport releases its remaining count', () => admissions(0, 0),
+      { timeout: 3000, interval: 25 });
+  }
+
+  await writeFile(gate, '');
+  const abort = new AbortController();
+  try {
+    const response = await fetch(address + 'partial', {
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(8000)]),
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-length'), '2');
+    const reader = response.body.getReader();
+    const { value, done } = await reader.read();
+    assert.equal(done, false);
+    assert.deepEqual([...value], [97]);
+    await admissions(1, 1);
+    abort.abort();
+    await waitForReleaseGate(++holds);
+    await admissions(1, 1);
+  } finally {
+    abort.abort();
+    await unlink(gate);
+  }
+  await eventually('cancelled transport releases its admission count on teardown', () => admissions(0, 0),
+    { timeout: 3000, interval: 25 });
+}
+
 async function durableRollingFirstCalls(cluster) {
   const [owner] = cluster.nodes;
   const callers = 18;
@@ -5259,6 +5341,11 @@ export const durableGatedCases = {
     test: durableHomeReuse, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     controlDurableLifecycle: true,
     configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 2 } }),
+  },
+  'durable-threaded-response-credit': {
+    test: durableResponseCredit, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
+    controlDurableLifecycle: true,
+    configureNode: () => ({ durableObjects: { peers: 0 } }),
   },
   'durable-threaded-rolling-first-calls': {
     test: durableRollingFirstCalls, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,

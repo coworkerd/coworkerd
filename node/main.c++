@@ -5019,7 +5019,25 @@ public:
       const kj::HttpHeaderTable& headers): inner(std::move(inner)), slot(std::move(slot)), headers(headers) {}
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& requestHeaders,
       kj::AsyncInputStream& body, Response& response) override {
-    auto finish = kj::defer([slot = slot] { slot->finish(); });
+    auto finish = kj::defer([this, slot = slot] {
+      if (slot->durable && slot->server != nullptr) {
+        if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
+          const auto gate = fs::path(test) / "hold-durable-http-release";
+          std::error_code error;
+          if (fs::exists(gate, error)) {
+            auto& timer = slot->server->clock();
+            // Keep the one-shot transport alive when the caller drops the HTTP
+            // request after the last byte or cancels a partial response.
+            std::cout << "[durable-http-test] release held" << std::endl;
+            timer.timeoutAfter(10 * kj::SECONDS, waitForSocketTestGate(timer, gate))
+                .attach(kj::mv(inner), kj::defer([slot] { slot->finish(); }))
+                .detach([](kj::Exception&&) {});
+            return;
+          }
+        }
+      }
+      slot->finish();
+    });
     // An ingress root's upgrade, or one to a Durable Object, may become a WebSocket connection relayed here.
     if ((slot->root || slot->durable) && slot->server != nullptr && method == kj::HttpMethod::GET && requestHeaders.isWebSocket())
       co_return co_await webSocketRequest(method, url, requestHeaders, body, response);
