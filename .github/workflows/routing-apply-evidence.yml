@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 48cbe4bf4e2a73fe84f41310ffd03bd57f6cfb7c
+          ref: 17c8ae8022b3aac5007edbb988e672f1a6ae82a7
           persist-credentials: false
       - name: Install Release build dependencies
         run: |
@@ -26,7 +26,7 @@ jobs:
       - name: Time the incremental apply and production publication
         run: |
           mkdir -p reports
-          test "$(git rev-parse HEAD)" = 48cbe4bf4e2a73fe84f41310ffd03bd57f6cfb7c
+          test "$(git rev-parse HEAD)" = 17c8ae8022b3aac5007edbb988e672f1a6ae82a7
           {
             printf 'evidence=%s\n' "$GITHUB_SHA"
             printf '%s %s %s\n' "$RUNNER_NAME" "$ImageOS" "$ImageVersion"
