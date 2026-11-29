@@ -163,11 +163,16 @@ kj::Promise<std::vector<StoreMember>> readStoreMembers(ObjectStore& store, uint3
 // `writers` concurrent creates of one key, in `rounds` rounds over as many keys under `prefix` (every round at once:
 // a store that serializes the writers of one key lets them in one by one, and the rounds do not wait for each other),
 // then every key removed. Atomic when every round had exactly one writer told "created".
+struct ConditionalPutError {
+  uint32_t round, writer;
+  ObjectCreateFailure failure;
+};
 struct ConditionalPutMeasurement {
   uint32_t writers = 0, rounds = 0;
   uint32_t roundsWithExactlyOne = 0, roundsWithMore = 0, roundsWithNone = 0;
   std::vector<uint32_t> createdPerRound;
   std::map<std::string, uint64_t> statuses;  // "200", "412", "409", "error"
+  std::vector<ConditionalPutError> errors;
   uint64_t elapsedMs = 0;
   bool atomic() const { return rounds > 0 && roundsWithExactlyOne == rounds; }
   std::string json() const;

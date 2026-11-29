@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <sstream>
@@ -78,6 +79,8 @@ bool stateSegment(std::string_view segment) {
         return std::isalnum(c) || c == '.' || c == '_' || c == '-';
       });
 }
+constexpr kj::Exception::DetailTypeId S3_REQUEST_DETAIL = 0x636f776b2d733372ull;
+
 // One phase of a request bounded in time: its timeout counted and named (connect, write, answer, read).
 template <typename T>
 kj::Promise<T> within(kj::Timer& timer, uint32_t ms, kj::Promise<T> promise, uint64_t& timeouts, const char* phase) {
@@ -85,8 +88,14 @@ kj::Promise<T> within(kj::Timer& timer, uint32_t ms, kj::Promise<T> promise, uin
       .catch_([&timeouts, phase](kj::Exception&& error) -> kj::Promise<T> {
         if (error.getType() != kj::Exception::Type::OVERLOADED) return kj::mv(error);
         ++timeouts;
-        return kj::Exception(kj::Exception::Type::OVERLOADED, __FILE__, __LINE__,
+        // Preserve the category before applying the existing timeout accounting and description to OVERLOADED.
+        const auto description = error.getDescription();
+        const kj::StringPtr category = description == "operation timed out" || description.contains(std::strerror(ETIMEDOUT))
+            ? "timed-out" : "request-failed";
+        auto wrapped = kj::Exception(kj::Exception::Type::OVERLOADED, __FILE__, __LINE__,
             kj::str("object store request timeout (", phase, ")"));
+        wrapped.setDetail(S3_REQUEST_DETAIL, kj::heapArray(category.asBytes()));
+        return wrapped;
       });
 }
 // A key of the cluster's state; a listing's prefix may end with '/' or in the middle of a segment.
@@ -163,6 +172,33 @@ std::string errorCode(const std::string& body) {
   if (code.size() > 64 || !std::all_of(code.begin(), code.end(), [](unsigned char c) { return std::isalnum(c); })) return {};
   return code;
 }
+
+constexpr kj::Exception::DetailTypeId S3_HTTP_DETAIL = 0x636f776b2d733368ull;
+constexpr kj::Exception::DetailTypeId S3_READ_BACK_DETAIL = 0x636f776b2d733362ull;
+
+void setHttpFailure(kj::Exception& error, uint status, const std::string& code = {}) {
+  error.setDetail(S3_HTTP_DETAIL, kj::heapArray(kj::str(status, ' ', code.c_str()).asBytes()));
+}
+
+[[noreturn]] void failCreateHttp(std::string description, const ObjectResponse& response,
+    const std::string& code, bool readBack = false) {
+  auto error = storageFailure(kj::Exception::Type::FAILED, kj::str(description.c_str()));
+  setHttpFailure(error, response.status, code);
+  if (readBack) error.setDetail(S3_READ_BACK_DETAIL, kj::heapArray<kj::byte>(0));
+  kj::throwFatalException(kj::mv(error));
+}
+
+kj::StringPtr requestFailureCategory(const kj::Exception& error) {
+  // KJ groups all disconnected sockets together and does not expose errno. Its connect syscall diagnostic
+  // distinguishes ECONNREFUSED. Use it before sanitizing and never emit the diagnostic itself.
+  const auto description = error.getDescription();
+  if (error.getType() == kj::Exception::Type::DISCONNECTED) {
+    if (description.startsWith(kj::str("connect(): ", std::strerror(ECONNREFUSED)))) return "refused";
+    if (description.contains(std::strerror(ECONNRESET))) return "reset";
+    return "disconnected";
+  }
+  return "request-failed";
+}
 }  // namespace
 
 std::string objectErrorCode(const std::string& body) { return errorCode(body); }
@@ -176,6 +212,24 @@ void failStorage(const std::string& description) {
   kj::throwFatalException(storageFailure(kj::Exception::Type::FAILED, kj::str(description.c_str())));
 }
 bool isStorageFailure(const kj::Exception& error) { return error.getDetail(STORAGE_FAILURE_DETAIL) != kj::none; }
+ObjectCreateFailure describeObjectCreateFailure(const kj::Exception& error) {
+  ObjectCreateFailure failure;
+  KJ_IF_SOME(detail, error.getDetail(S3_HTTP_DETAIL)) {
+    const auto chars = detail.asChars();
+    const std::string_view value(chars.begin(), chars.size());
+    const auto space = value.find(' ');
+    if (space != std::string_view::npos) {
+      std::from_chars(value.data(), value.data() + space, failure.status);
+      failure.code = value.substr(space + 1);
+    }
+  }
+  KJ_IF_SOME(detail, error.getDetail(S3_REQUEST_DETAIL)) {
+    failure.category.assign(detail.asChars().begin(), detail.size());
+  }
+  if (failure.status == 0 && failure.category.empty()) failure.category = "request-failed";
+  failure.readBack = error.getDetail(S3_READ_BACK_DETAIL) != kj::none;
+  return failure;
+}
 void failConflict(const std::string& description) {
   kj::Exception error(kj::Exception::Type::FAILED, __FILE__, __LINE__, kj::str(description.c_str()));
   error.setDetail(WRITE_CONFLICT_DETAIL, kj::heapArray<kj::byte>(0));
@@ -307,12 +361,21 @@ std::string ObjectStoreStats::json() const {
 kj::Exception ObjectStore::sanitized(const kj::Exception& error) {
   // Presigned URLs contain an access-key identifier. Never propagate a KJ HTTP diagnostic containing that URL into logs
   // or status endpoints: only this client's own words.
-  if (error.getType() == kj::Exception::Type::OVERLOADED) {
-    const kj::StringPtr description = error.getDescription();
-    return storageFailure(kj::Exception::Type::OVERLOADED, description.startsWith("object store request timeout (")
-        ? kj::str(description) : kj::str("object store request timeout"));
+  const bool overloaded = error.getType() == kj::Exception::Type::OVERLOADED;
+  const auto description = error.getDescription();
+  kj::StringPtr message = overloaded ? "object store request timeout" : "object store request failed";
+  if (overloaded && description.startsWith("object store request timeout (")) message = description;
+  auto result = storageFailure(overloaded ? kj::Exception::Type::OVERLOADED : kj::Exception::Type::FAILED,
+      kj::str(message));
+  KJ_IF_SOME(detail, error.getDetail(S3_REQUEST_DETAIL)) {
+    result.setDetail(S3_REQUEST_DETAIL, kj::heapArray(detail));
+  } else {
+    result.setDetail(S3_REQUEST_DETAIL, kj::heapArray(requestFailureCategory(error).asBytes()));
   }
-  return storageFailure(kj::Exception::Type::FAILED, kj::str("object store request failed"));
+  KJ_IF_SOME(detail, error.getDetail(S3_HTTP_DETAIL)) {
+    result.setDetail(S3_HTTP_DETAIL, kj::heapArray(detail));
+  }
+  return result;
 }
 
 kj::Promise<ObjectResponse> ObjectStore::send(Call call) {
@@ -551,6 +614,7 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, bool fresh) 
     request.body = nullptr;
     auto response = co_await within(timer, call.ifNoneMatch ? settings.createTimeoutMs : settings.readTimeoutMs,
         kj::mv(request.response), statistics.readTimeouts, "answer");
+    result.status = response.statusCode;
     uint64_t date = 0, lastModified = 0;
     KJ_IF_SOME(value, response.headers->get(kj::HttpHeaderId::DATE)) {
       date = httpDateUnixMs(std::string_view(value.begin(), value.size()));
@@ -586,6 +650,8 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, bool fresh) 
     failure = kj::getCaughtExceptionAsKj();
   }
   KJ_IF_SOME(error, failure) {
+    // A connection can fail partway through the response body. Keep the status already received.
+    if (result.status != 0) setHttpFailure(error, result.status);
     if (reused && error.getType() != kj::Exception::Type::OVERLOADED) ++(write ? counts.reusedWriteFailures : counts.reusedReadFailures);
     sent = kj::none;
     client = nullptr;
@@ -651,8 +717,11 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
     }
     if (failure == kj::none) {
       if (response.status == 200) co_return CreateResult{true, response.status, response.dateUnixMs, attempt > 1};
-      requireStorage(response.status == 412 || response.status == 409, "object create failed: HTTP " +
-          std::to_string(response.status) + (errorCode(response.bytes).empty() ? std::string() : " " + errorCode(response.bytes)));
+      if (response.status != 412 && response.status != 409) {
+        const auto code = errorCode(response.bytes);
+        failCreateHttp("object create failed: HTTP " + std::to_string(response.status) +
+            (code.empty() ? std::string() : " " + code), response, code);
+      }
       // The first create was answered: the key was another writer's.
       if (attempt == 1) co_return CreateResult{false, response.status, response.dateUnixMs};
     } else {
@@ -660,17 +729,25 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
     }
     // No answer came back (or this is the second create, after one whose answer was lost): the key read back decides.
     ++statistics.createsReadBack;
-    auto back = co_await get(key);
+    ObjectResponse back;
+    try {
+      back = co_await get(key);
+    } catch (kj::Exception& error) {
+      error.setDetail(S3_READ_BACK_DETAIL, kj::heapArray<kj::byte>(0));
+      throw;
+    }
     if (back.status == 200) {
       const bool own = back.bytes == call.bytes;
       ++(own ? statistics.createsConfirmed : statistics.createsFoundOther);
       co_return CreateResult{own, own ? 200u : 412u, back.dateUnixMs, true};
     }
-    requireStorage(back.status == 404, "object store read failed: HTTP " + std::to_string(back.status));
+    if (back.status != 404) failCreateHttp("object store read failed: HTTP " + std::to_string(back.status),
+        back, errorCode(back.bytes), true);
     if (attempt >= 2) {
       ++statistics.createsUnknown;
       KJ_IF_SOME(error, failure) { kj::throwFatalException(sanitized(error)); }
-      failStorage("object create failed: the key is absent after a conflicting answer (HTTP " + std::to_string(response.status) + ")");
+      failCreateHttp("object create failed: the key is absent after a conflicting answer (HTTP " +
+          std::to_string(response.status) + ")", response, errorCode(response.bytes));
     }
     // Absent: the first create did not take effect. Once more, on a new connection.
     ++statistics.retries;
