@@ -3,6 +3,11 @@ name: Object storage acceptance
 on:
   workflow_dispatch:
     inputs:
+      scope:
+        description: Run normal compatibility only or include the paired latency baseline
+        type: choice
+        options: [both, compatibility]
+        default: both
       first_backend:
         description: Backend to run first in the paired baseline
         type: choice
@@ -26,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [compatibility, paired-baseline]
+        mode: ${{ fromJSON(inputs.scope == 'compatibility' && '["compatibility"]' || '["compatibility", "paired-baseline"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -110,11 +115,11 @@ jobs:
             fi
             jq -r '
               (.benchmark // {}) as $report |
-              "| Native probe | 200 | 409 | 412 | Exceptions | Unattributed |",
-              "| --- | ---: | ---: | ---: | ---: | ---: |",
-              (to_entries[] | select(.key == "packagedStorageCheck" or .key == "peerAckStorageCheck") |
+              "| Native probe | Path | 200 | 409 | 412 | Exceptions | Unattributed |",
+              "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+              (to_entries[] | select(.key == "directStorageCheck" or .key == "packagedStorageCheck" or .key == "peerAckStorageCheck") |
                 .value.concurrency.statuses as $statuses |
-                "| \(.key) | \($statuses["200"] // 0) | \($statuses["409"] // 0) | \($statuses["412"] // 0) | \($statuses.error // 0) | \(.value.diagnosis.unattributedErrors // "unknown") |"),
+                "| \(.key) | \(.value.mode) | \(if $statuses then ($statuses["200"] // 0) else "unknown" end) | \(if $statuses then ($statuses["409"] // 0) else "unknown" end) | \(if $statuses then ($statuses["412"] // 0) else "unknown" end) | \(.value.diagnosis.reportedErrors // "unknown") | \(.value.diagnosis.unattributedErrors // "unknown") |"),
               "",
               (if .mode == "hosted-measurement" then (
               "| Sampling validity | Direct S3 correctness | Completion target |",

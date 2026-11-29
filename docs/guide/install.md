@@ -406,17 +406,17 @@ and a read of `cluster/credentials/current`, must be refused with `AccessDenied`
 
 #### RustFS evaluation
 
-The packaged Coworkerd 0.6.0 passed the normal compatibility suite on RustFS **1.0.7**, image index
+The packaged Coworkerd 0.6.0 has been evaluated on RustFS **1.0.7**, image index
 `sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`. The tested topology had
 three Coworkerd nodes and four RustFS containers on one Docker Engine. The verified paths cover quickstart,
-tenant isolation, deployment, SQL and Coworkerd process recovery. [Compatibility and latency results](https://github.com/coworkerd/coworkerd/blob/main/docs/object-storage-acceptance.md)
+tenant isolation, deployment, SQL and Coworkerd process recovery. [Compatibility and latency results](../object-storage-acceptance.md)
 
 Cross-host RustFS operation and storage-member loss, pause, partition and whole-store restart during concurrent
 writes remain unverified. The decision to list RustFS as a supported store remains open. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
 
 For evaluation, create an IAM user for the control plane and a separate IAM user for each Coworkerd node. Use the
-[deploy policy](https://github.com/coworkerd/coworkerd/blob/a6c2d136a09fcf30538c4874ab04871582e6deb2/tests/cluster/storage/rustfs-deploy-policy.json) for the control plane and the
-[node policy template](https://github.com/coworkerd/coworkerd/blob/a6c2d136a09fcf30538c4874ab04871582e6deb2/tests/cluster/storage/rustfs-node-policy.json) for each node.
+[deploy policy](../../tests/cluster/storage/rustfs-deploy-policy.json) for the control plane and the
+[node policy template](../../tests/cluster/storage/rustfs-node-policy.json) for each node.
 Replace `coworkerd` in the bucket ARNs with your bucket name and `NODE_ID` with the literal node ID. Keep the slash
 between `NODE_ID` and `*` so that a user for `node-1` cannot write keys for `node-10`.
 

@@ -69,15 +69,17 @@ node tests/cluster/storage-acceptance.mjs "$COWORKERD_PACKAGE" seaweedfs build/s
 The suite uses the release's three nodes, control plane, examples and `cowctl`. It checks the storage contract,
 the packaged quickstart, tenant isolation and index convergence across a control-plane restart, SQL atomicity,
 Coworkerd owner loss and recovery, and WAL peer acknowledgements. The direct S3 checks cover scoped identities,
-unsigned and presigned reads, list and read after write, and one acknowledged winner per contended key. The native
-init probe saves redacted S3 statuses and fails on exceptions. RustFS uses four gateways with separate volumes
+unsigned and presigned reads, list and read after write, and one acknowledged winner per contended key. In the main
+RustFS compatibility fixture the packaged init probe connects directly to the gateway and the suite requires zero
+unattributed create errors. The separate peer-ack fixture saves a redacted relay trace. RustFS uses four gateways with separate volumes
 on one Docker Engine. Each Coworkerd node and the control plane uses a distinct gateway during quickstart.
 All four participate in direct S3 rounds and read back the acknowledged value. The suite keeps the store on its project network
 and discards the project, volumes and test credentials on exit. Its compatibility scope is normal S3 operations
 and recovery of Coworkerd processes. See [#190](https://github.com/coworkerd/coworkerd/issues/190) for distributed
 RustFS fault qualification.
 
-Manually dispatch **Object storage acceptance** in GitHub Actions for the paired latency baseline. Each backend runs in turn
+Manually dispatch **Object storage acceptance** with `scope=compatibility` for a normal-path run, or select
+`scope=both` to include the paired latency baseline. Each backend runs in turn
 on the same dedicated Linux job, with the same image, data, request schedule, client and product limits. The
 aggregate store limit is 2 CPUs and 3 GiB for either backend. RustFS divides it among four gateways. For each
 conditional request pattern, the client warms up once, then starts eight rounds six seconds apart through a

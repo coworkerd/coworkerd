@@ -6,8 +6,9 @@ import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, waitForDurableMembership } from './cases.mjs';
 import { assertStatus, Cluster, eventually, json, request } from './cluster.mjs';
 import { storageCorrectness, summarizeBenchmark } from './storage/benchmark.mjs';
-import { classifyNativeProbe } from './storage/native-probe.mjs';
-import { productGateways, rustfsImage, seaweedImage, storeHosts, writeOverlay } from './storage/topology.mjs';
+import { checkNativeProbe, classifyNativeProbe, readNativeProbeOutput, summarizeDirectProbe, summarizeProbeLogs }
+  from './storage/native-probe.mjs';
+import { nativeProbeEndpoint, productGateways, rustfsImage, seaweedImage, storeHosts, writeOverlay } from './storage/topology.mjs';
 
 const [packagePath, backend, outputPath, mode] = process.argv.slice(2);
 if (!packagePath || !['seaweedfs', 'rustfs'].includes(backend) || !outputPath || (mode && mode !== '--measure')) {
@@ -28,34 +29,28 @@ const failures = [];
 const signal = new AbortController();
 for (const name of ['SIGINT', 'SIGTERM']) process.once(name, () => signal.abort());
 
-async function fixture(test, { holdPeerAcks = false } = {}) {
+async function fixture(test, { holdPeerAcks = false, probeMode = 'relay', probeKey = 'packagedStorageCheck' } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'coworkerd-storage-'));
   let cluster;
   try {
-    const composeOverlay = await writeOverlay(directory, backend, measure);
+    const composeOverlay = await writeOverlay(directory, backend, measure, probeMode);
     cluster = new Cluster(directory, null, signal.signal, {
       productRoot, holdPeerAcks, composeOverlay, useComposeNodeConfig: true,
     });
     try {
       await cluster.start();
-    } catch (error) {
-      const relay = await readProbeRelay(cluster).catch(() => []);
-      if (relay.length) evidence.startupProbeTrace = relay;
-      for (const service of backend === 'rustfs' ? ['storage-setup', 'init'] : ['init']) {
-        const logs = await cluster.compose(['logs', '--no-color', service]).catch(() => '');
-        for (const line of logs.split('\n')) {
-          if (/RustFS (setup failed|S3 endpoint unavailable):|\[init\] \{"event":"(storage|ready)"/.test(line)) console.error(line);
-        }
-      }
+    } catch {
+      await collectProbe(cluster, probeMode, probeKey, true);
       for (const node of cluster.nodes) {
         const logs = await cluster.compose(['logs', '--no-color', node]).catch(() => '');
         const known = logs.match(/native process memory budget (leaves no active Worker|exceeds its node share)|insufficient host (task|thread)[^\n;]{0,60}|insufficient cgroup task capacity/g);
         if (known?.length) console.error(`${node}: ${[...new Set(known)].join(', ')}`);
       }
-      throw error;
+      throw new Error(`the ${probeMode} storage fixture did not start; see the redacted probe evidence`);
     }
+    const probe = await collectProbe(cluster, probeMode, probeKey);
     await waitForDurableMembership(cluster);
-    await test(cluster);
+    await test(cluster, probe);
   } finally {
     if (cluster) await cluster.close();
     else await rm(directory, { recursive: true, force: true });
@@ -281,25 +276,35 @@ async function readProbeRelay(cluster) {
   });
 }
 
-async function probes(cluster, evidenceKey = 'packagedStorageCheck') {
-  const logs = await cluster.compose(['logs', '--no-color', 'init']);
-  const contractLine = logs.split('\n').find(line => line.includes('[init] {"contract":'));
-  assert.ok(contractLine, 'the packaged storage check reported its contract');
-  const { contract } = JSON.parse(contractLine.slice(contractLine.indexOf('{"contract":')));
-  const { elapsedMs, ...concurrency } = contract.concurrency;
-  const relay = await readProbeRelay(cluster);
-  const diagnosis = classifyNativeProbe(concurrency, relay);
-  evidence[evidenceKey] = {
-    ok: contract.ok, conditionalPutAtomic: contract.conditionalPutAtomic,
-    concurrency, policy: contract.policy?.ok, diagnosis, relay,
-  };
-  assert.equal(contract.ok, true);
-  assert.equal(contract.conditionalPutAtomic, true);
-  assert.equal(contract.policy?.ok, true);
-  assert.equal(diagnosis.observedWriters, diagnosis.expectedWriters, 'incomplete redacted native probe responses');
-  assert.equal(diagnosis.unattributedErrors, 0, 'the native probe reported an unknown error');
-  assert.ok(diagnosis.unexpectedResponseCountMatches, 'native probe exceptions did not match the captured HTTP failures');
-  assert.deepEqual(diagnosis.namedErrors, [], 'the native probe reported unexpected S3 responses');
+async function collectProbe(cluster, mode, key, startupFailed = false) {
+  const endpoint = nativeProbeEndpoint(mode);
+  const logs = await cluster.compose(['logs', '--no-color', 'init']).catch(() => null);
+  const probe = { mode, endpoint, startupFailed, ...readNativeProbeOutput(logs ?? '') };
+  evidence[key] = probe;
+  const initId = await cluster.compose(['ps', '-a', '-q', 'init']).catch(() => '');
+  if (initId) {
+    const format = '{{range .Config.Env}}{{if eq (index (split . "=") 0) "COWORKERD_STORAGE_ENDPOINT"}}' +
+      '{{index (split . "=") 1}}{{end}}{{end}}';
+    const configured = await cluster.command('docker', ['inspect', '--format', format, initId]).catch(() => '');
+    probe.endpointMatches = configured === endpoint;
+  }
+  if (mode === 'relay') {
+    probe.relay = await readProbeRelay(cluster).catch(() => []);
+    if (probe.concurrency) probe.diagnosis = classifyNativeProbe(probe.concurrency, probe.relay);
+  } else {
+    probe.diagnosis = summarizeDirectProbe(probe.concurrency);
+  }
+  if (startupFailed || !probe.endpointMatches || !probe.concurrency?.validCounts || probe.diagnosis?.unattributedErrors) {
+    const services = backend === 'rustfs' ? ['storage-setup', ...storeHosts] : ['storage'];
+    probe.fixtureLogDiagnostics = {
+      init: logs === null ? null : summarizeProbeLogs(logs),
+      ...Object.fromEntries(await Promise.all(services.map(async service => {
+        const output = await cluster.compose(['logs', '--no-color', '--tail', '120', service]).catch(() => null);
+        return [service, output === null ? null : summarizeProbeLogs(output)];
+      }))),
+    };
+  }
+  return probe;
 }
 
 async function storeFacts(cluster) {
@@ -331,21 +336,22 @@ try {
   process.env.COWORKERD_CLUSTER_COWCTL = join(productRoot, 'bin', 'cowctl');
   evidence.source = (await readFile(join(productRoot, 'VERSION'), 'utf8')).match(/^source ([0-9a-f]+)$/m)?.[1];
   assert.ok(evidence.source);
-  await fixture(async cluster => {
+  const direct = backend === 'rustfs' && !measure;
+  await fixture(async (cluster, probe) => {
     evidence.image = await cluster.command('docker', ['image', 'inspect', '--format', '{{.Id}}', cluster.image]);
     evidence.containers = await storeFacts(cluster);
-    await check('packaged-storage-contract', () => probes(cluster));
+    await check('packaged-storage-contract', () => checkNativeProbe(probe));
     await check('packaged-quickstart-and-graceful-takeover', () => quickstart(cluster));
     await check('s3-consistency-and-identities', () => s3(cluster));
     if (measure && evidence.s3) await check('s3-sampling-validity', s3SamplingValidity);
     // The official 0.6.0 create response predates the revision fields tested on main.
     await check('sql-atomicity', () => cases['sql-atomicity'](cluster, { checkCreateRevision: false }));
     if (!measure) await check('durable-takeover', () => cases['durable-takeover'](cluster));
-  });
-  if (!measure) await fixture(cluster => check('durable-peer-ack', async () => {
-    await probes(cluster, 'peerAckStorageCheck');
+  }, direct ? { probeMode: 'direct', probeKey: 'directStorageCheck' } : {});
+  if (!measure) await fixture((cluster, probe) => check('durable-peer-ack', async () => {
+    checkNativeProbe(probe);
     await durableGatedCases['durable-peer-ack'].test(cluster);
-  }), { holdPeerAcks: true });
+  }), { holdPeerAcks: true, probeKey: 'peerAckStorageCheck' });
   assert.deepEqual(failures, [], 'all acceptance cases must pass');
   evidence.complete = true;
 } finally {

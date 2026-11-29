@@ -5,7 +5,7 @@ RustFS uses four storage containers on one Docker Engine, with separate volumes.
 three-node quickstart, two isolated tenants, deployment and rollback, index convergence through control
 plane restart, SQL atomicity, Coworkerd ownership and recovery, and peer WAL acknowledgement.
 
-The manual hosted run completed both compatibility suites at **6/6**. Both backends passed paired
+The previous hosted run completed both relay-based compatibility suites at **6/6**. Both backends passed paired
 sampling and direct S3 correctness. RustFS met every six-second completion window. SeaweedFS missed all
 eight windows in the 16-writer shared-key create pattern and met the other 56 windows. Both archives
 identify the tested checkout as `d0c94df6574a380613b1f5343264b38cadb035a9`.
@@ -13,10 +13,10 @@ identify the tested checkout as `d0c94df6574a380613b1f5343264b38cadb035a9`.
 
 ## What the revised suite checks
 
-- The packaged `coworkerd check storage` runs during init. A test relay retains only the synthetic round
-  and writer, method, status, bounded S3 error code or transport symptom. It forwards the signed request
-  and response. The control plane and nodes connect directly to their gateways. The suite compares the
-  native aggregate with observed replies and fails on an unidentified exception or an unexpected HTTP response.
+- In the main RustFS compatibility fixture, the unmodified packaged `coworkerd check storage` runs during
+  init against the `storage` gateway. The fixture has no relay. The suite checks the effective endpoint,
+  preserves the native status counts and fails if any create exception is unattributed, even when every key
+  has one winner. A separate fixture retains the HTTP relay trace for comparison.
 - The quickstart checks the effective endpoint and the same newly deployed tenant-index revision on each
   RustFS client. Nodes 1–3 use `storage`, `rustfs-2` and `rustfs-3`; the control plane uses `rustfs-4`.
   The suite also verifies that the control plane issued storage requests during the quickstart and that all
@@ -44,9 +44,17 @@ All tabulated denials returned `403 AccessDenied`. The allowed, read-back and de
 each listed gateway with a separate identity per Coworkerd node and a bucket-scoped deployment identity
 for RustFS. [Paired artifact](https://github.com/coworkerd/coworkerd/actions/runs/46255571533/artifacts/15308359172)
 
-### Native storage probe and retry behavior
+### Direct native storage probe
 
-The compatibility job traced two init fixtures per backend, including the peer-ack fixture. The paired
+The direct gate records the RustFS gateway endpoint, packaged init attempt count and native status totals.
+On failure, the artifact also retains counts of allowlisted diagnostic categories and HTTP status numbers
+from the init and gateway logs. Those log counts cover fixture activity without identifying the requests
+behind the packaged probe's aggregate exception count. The direct fixture uses normal storage operations.
+The paired performance data below come from the earlier run.
+
+### Relay traces and native retry behavior
+
+In run 46255571533 the compatibility job traced two init fixtures per backend, including the peer-ack fixture. The paired
 job traced one per backend. Each of these six traces contained 160 PUTs with one `200` per key for 20
 keys and 140 `412 PreconditionFailed` replies. Each also recorded 20 `204` cleanup deletes. The native
 summaries and raw traces agree, with zero unclassified exceptions or observed transport failures.
@@ -58,7 +66,7 @@ payloads are excluded from its output. The extra hop can change connection reuse
 timing, which can hide behavior seen by a direct client. Errors before a request reaches the relay are
 outside its view. The trace also has no native exception details or backend execution stages.
 Coworkerd nodes, the control plane and the timed S3 client connect directly to storage.
-[Init observer](https://github.com/coworkerd/coworkerd/blob/d0c94df6574a380613b1f5343264b38cadb035a9/tests/cluster/storage/probe-relay.mjs)
+[Init observer](../tests/cluster/storage/probe-relay.mjs)
 
 Coworkerd 0.6.0 reports a create exception only as `concurrency.statuses.error`. Four of the six prior
 RustFS fixtures reported 6 or 7 errors out of 160 calls. All six SeaweedFS fixtures reported 20 successful

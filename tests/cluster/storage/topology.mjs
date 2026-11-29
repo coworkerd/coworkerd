@@ -12,17 +12,11 @@ export const productGateways = {
   'node-1': storeHosts[0], 'node-2': storeHosts[1], 'node-3': storeHosts[2], apiserver: storeHosts[3],
 };
 
-export async function writeOverlay(directory, backend, measure) {
+export async function writeOverlay(directory, backend, measure, probeMode = 'relay') {
   const services = {
-    'storage-probe': {
-      image: clientImage, user: '10001:10001', networks: ['backend'],
-      entrypoint: ['node', '/acceptance/probe-relay.mjs'],
-      volumes: [{ type: 'bind', source: assets, target: '/acceptance', read_only: true }],
-      depends_on: { storage: { condition: 'service_started' } },
-    },
     init: {
-      environment: { COWORKERD_STORAGE_ENDPOINT: 'http://storage-probe:8333' },
-      depends_on: { 'storage-probe': { condition: 'service_started' } },
+      environment: { COWORKERD_STORAGE_ENDPOINT: nativeProbeEndpoint(probeMode) },
+      depends_on: {},
     },
     'storage-client': {
       image: clientImage, user: '10001:10001', profiles: ['storage-check'],
@@ -34,6 +28,15 @@ export async function writeOverlay(directory, backend, measure) {
       ...(measure && { cpus: 1, mem_limit: '512m' }),
     },
   };
+  if (probeMode === 'relay') {
+    services.init.depends_on['storage-probe'] = { condition: 'service_started' };
+    services['storage-probe'] = {
+      image: clientImage, user: '10001:10001', networks: ['backend'],
+      entrypoint: ['node', '/acceptance/probe-relay.mjs'],
+      volumes: [{ type: 'bind', source: assets, target: '/acceptance', read_only: true }],
+      depends_on: { storage: { condition: 'service_started' } },
+    };
+  }
   const volumes = {};
   if (measure) {
     // The packaged defaults derive call and generation budgets from the node's cgroup memory.
@@ -95,4 +98,10 @@ export async function writeOverlay(directory, backend, measure) {
   const file = join(directory, 'storage.yml');
   await writeFile(file, [...yaml, `volumes: ${JSON.stringify(volumes)}`, ''].join('\n'));
   return file;
+}
+
+export function nativeProbeEndpoint(probeMode) {
+  if (probeMode === 'direct') return `http://${storeHosts[0]}:8333`;
+  if (probeMode === 'relay') return 'http://storage-probe:8333';
+  throw new Error('unknown native probe mode');
 }

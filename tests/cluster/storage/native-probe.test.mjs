@@ -1,11 +1,51 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { classifyNativeProbe } from './native-probe.mjs';
+import { checkNativeProbe, classifyNativeProbe, readNativeProbeOutput, summarizeDirectProbe, summarizeProbeLogs }
+  from './native-probe.mjs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { writeOverlay } from './topology.mjs';
 
 const records = [
   { probe: '100-1', round: 0, method: 'PUT', writer: 0, status: 200 },
   { probe: '100-1', round: 0, method: 'PUT', writer: 1, status: 412, code: 'PreconditionFailed' },
 ];
+
+test('the direct native probe is gated on the released binary’s opaque error count', () => {
+  const read = statuses => {
+    const contract = { ok: true, conditionalPutAtomic: true, policy: { ok: true },
+      concurrency: { writers: 8, rounds: 20, statuses }, readIdentityLists: { reason: 'private detail' } };
+    const native = readNativeProbeOutput('init | [init] ' + JSON.stringify({ contract }));
+    assert.equal(JSON.stringify(native).includes('private detail'), false);
+    return { ...native, mode: 'direct', endpointMatches: true, diagnosis: summarizeDirectProbe(native.concurrency) };
+  };
+  assert.doesNotThrow(() => checkNativeProbe(read({ 200: 20, 412: 140 })));
+  const failure = read({ 200: 20, 412: 134, error: 6 });
+  assert.equal(failure.diagnosis.unattributedErrors, 6);
+  assert.throws(() => checkNativeProbe(failure), /direct native probe reported 6 unattributed errors/);
+  assert.throws(() => checkNativeProbe(read({ 200: 20, 412: 133 })), /incomplete or unexpected status counts/);
+});
+
+test('startup diagnostics keep only known categories and numeric HTTP statuses', () => {
+  const diagnosis = summarizeProbeLogs('init | request timeout HTTP 503 on http://test/?X-Amz-Credential=private\n' +
+    'storage | unrelated message with another private value\n');
+  assert.deepEqual(diagnosis, { lines: 2, httpErrors: { 503: 1 }, categories: { 'request-timeout': 1 } });
+});
+
+test('the direct RustFS fixture has the gateway endpoint and no relay service', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coworkerd-storage-overlay-'));
+  try {
+    const direct = await readFile(await writeOverlay(directory, 'rustfs', false, 'direct'), 'utf8');
+    assert.match(direct, /"COWORKERD_STORAGE_ENDPOINT":"http:\/\/storage:8333"/);
+    assert.doesNotMatch(direct, /storage-probe/);
+    const traced = await readFile(await writeOverlay(directory, 'rustfs', false, 'relay'), 'utf8');
+    assert.match(traced, /"COWORKERD_STORAGE_ENDPOINT":"http:\/\/storage-probe:8333"/);
+    assert.match(traced, /\n  storage-probe:\n/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test('the native create path names non-contract HTTP answers and does not retry them', () => {
   const result = classifyNativeProbe({ writers: 2, rounds: 1, statuses: { 200: 1, error: 1 } }, [
