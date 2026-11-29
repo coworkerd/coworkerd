@@ -13,6 +13,7 @@ import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connec
   from './live-request-lease.mjs';
 import { liveRequestCapacity } from './live-request-load.mjs';
 import { localWebSocketClose } from './local-websocket-close.mjs';
+import { configureLocalHttpRelay, localHttpRelay } from './local-http-relay.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
 
 const leaseCases = {
@@ -93,6 +94,9 @@ function defaultSuites() {
         ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
       }),
       nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
+    } },
+    { selected: [['local-http-relay', localHttpRelay]], options: {
+      singleNode: true, configureNode: configureLocalHttpRelay,
     } },
     ...Object.entries(durableGatedCases).map(([name, { test, nodes, membership, confirmTimeoutMs, versionDrainTimeoutMs,
       controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture, databaseAlarmFixture,
