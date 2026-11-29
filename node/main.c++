@@ -983,6 +983,7 @@ public:
       coworkerd::Membership& membership,
       capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers, kj::Timer& timer)
       : desiredState(desiredState),
+        ingressRouting(desiredState.ingressRoutingReader()),
         runtime(runtime),
         memory(memory),
         leaseConfig(leaseConfig),
@@ -1161,7 +1162,7 @@ public:
   // The route and the root's closure come from one revision of the state; a hostname registered to a tenant is
   // routed among that tenant's routes only.
   coworkerd::DeploymentState::Selection route(const std::string& host, const std::string& path) const {
-    auto selection = desiredState.ingressRouting()->select(host, path);
+    auto selection = ingressRouting.get()->select(host, path);
     if (selection.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED) ++routeRejections[selection.kind];
     return selection;
   }
@@ -3823,6 +3824,7 @@ private:
   }
 
   coworkerd::DesiredState& desiredState;
+  mutable coworkerd::IngressRoutingPublication::Reader ingressRouting;
   coworkerd::ProcessPool& runtime;
   coworkerd::NodeCpuUse nodeCpu;
   const std::optional<bool> placementWorkerBusyForTest =

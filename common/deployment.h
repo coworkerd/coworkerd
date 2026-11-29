@@ -302,11 +302,22 @@ public:
 
   private:
     friend class DeploymentState;
+    friend struct RoutingViewTest;
     struct Entry {
       std::string host, prefix, tenant;
       Selection selection;
     };
-    std::map<std::string, Entry> routes;
+    using RouteTable = std::map<std::string, std::shared_ptr<const Entry>>;
+    static constexpr size_t SLOT_FANOUT = 64;
+    using SlotPage = std::array<std::shared_ptr<const RouteTable>, SLOT_FANOUT>;
+
+    // A slot is global even when the hostname is unregistered. Its index shares
+    // the tenant's immutable entry and copies only the affected bucket and page.
+    static size_t slotBucket(const std::string& key);
+    const RouteTable* bucket(size_t index) const;
+    const Entry* find(const std::string& key) const;
+    std::map<std::string, std::shared_ptr<const RouteTable>> tenantRoutes;
+    std::array<std::shared_ptr<const SlotPage>, SLOT_FANOUT> slots;
     std::map<size_t, size_t> slotLengths;
   };
 

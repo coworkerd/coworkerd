@@ -27,9 +27,9 @@ public:
   // The current revision's view. Callers use it synchronously; apply replaces
   // Worker entries in place between event-loop turns.
   virtual const DeploymentState& state() const = 0;
-  // Available after start(). Readers may retain this handle across later
-  // applies without touching the deployment catalog or tenant view.
-  std::shared_ptr<const IngressRoutingView> ingressRouting() const { return routing.acquire(); }
+  // Every forwarding loop keeps its own reader. Routing is available after
+  // start(), and a reader need not access the catalog or the tenant index.
+  IngressRoutingPublication::Reader ingressRoutingReader() const { return IngressRoutingPublication::Reader(routing); }
   virtual std::shared_ptr<const VersionDefinition> find(
       const VersionPin& pin, std::string& reason) const = 0;
   virtual std::shared_ptr<const VersionDefinition> exact(

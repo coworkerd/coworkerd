@@ -316,6 +316,7 @@ add_test(NAME node-durable-admission-budget COMMAND coworkerd-node-contract-test
 add_test(NAME node-ingress-descriptor-plan COMMAND coworkerd-node-contract-test ingress-descriptor-plan)
 add_test(NAME node-ingress-routing-view COMMAND coworkerd-node-contract-test ingress-routing-view)
 add_test(NAME node-ingress-routing-publication COMMAND coworkerd-node-contract-test ingress-routing-publication)
+add_test(NAME node-ingress-routing-store-publication COMMAND coworkerd-node-contract-test ingress-routing-store-publication)
 add_test(NAME node-ingress-routing-differential COMMAND coworkerd-node-contract-test ingress-routing-differential)
 add_test(NAME node-admission-credit-lifetime COMMAND coworkerd-node-contract-test admission-credit-lifetime)
 add_test(NAME node-peer-half-close COMMAND coworkerd-node-contract-test peer-half-close)

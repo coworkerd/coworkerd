@@ -782,6 +782,8 @@ private:
     undecryptable = std::move(nextUndecryptable);
     if (!changes.empty()) polls.lastChangeAtUnixMs = nowUnixMs();
     // Apply the tenants' records before publishing the combined routing view.
+    // A throwing sink leaves the previous complete view. The catalog already
+    // advanced, so a same-revision poll may skip and a later revision can publish.
     std::shared_ptr<const TenantView::HostOwners> owners;
     if (tenantSink) {
       std::map<std::string, std::optional<TenantRecord>> records;

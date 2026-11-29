@@ -3,6 +3,8 @@
 #include "deployment.h"
 #include "tenants.h"
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -35,25 +37,54 @@ private:
   std::shared_ptr<const TenantView::HostOwners> owners;
 };
 
-// One control-loop writer publishes a complete view. Readers copy a handle
-// under the mutex, then select or retain it independently of publication.
+// One control-loop writer publishes a complete view. Each reader belongs to
+// one loop and keeps a handle across callbacks.
 class IngressRoutingPublication {
 public:
-  std::shared_ptr<const IngressRoutingView> acquire() const {
-    std::lock_guard lock(mutex);
-    return current;
-  }
+  class Reader {
+  public:
+    explicit Reader(const IngressRoutingPublication& publication): publication(publication) {}
+    KJ_DISALLOW_COPY_AND_MOVE(Reader);
+
+    // The pointer is borrowed from this reader until its next refresh.
+    const IngressRoutingView* get() {
+      if (seen != publication.revision.load(std::memory_order_acquire)) {
+        std::shared_ptr<const IngressRoutingView> refreshed;
+        {
+          std::lock_guard lock(publication.mutex);
+          refreshed = publication.current;
+          seen = publication.revision.load(std::memory_order_relaxed);
+        }
+        cached = std::move(refreshed);
+      }
+      return cached.get();
+    }
+
+    uint64_t revision() const { return seen; }
+
+  private:
+    const IngressRoutingPublication& publication;
+    std::shared_ptr<const IngressRoutingView> cached;
+    uint64_t seen = 0;
+  };
 
   void publish(IngressRoutingView view) {
-    if (auto previous = acquire(); previous && *previous == view) return;
+    {
+      std::lock_guard lock(mutex);
+      if (current && *current == view) return;
+    }
     auto next = std::make_shared<const IngressRoutingView>(std::move(view));
     std::lock_guard lock(mutex);
+    const auto previous = revision.load(std::memory_order_relaxed);
+    KJ_REQUIRE(previous != UINT64_MAX, "ingress routing publication revision exhausted");
     current.swap(next);
+    revision.store(previous + 1, std::memory_order_release);
   }
 
 private:
   mutable std::mutex mutex;
   std::shared_ptr<const IngressRoutingView> current;
+  std::atomic<uint64_t> revision{0};
 };
 
 }  // namespace coworkerd
