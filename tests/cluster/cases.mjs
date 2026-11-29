@@ -134,7 +134,11 @@ async function webSocketAdmission(cluster) {
     const otherState = await cluster.state(otherNode);
     assert.equal(otherState.webSockets.limitPerNode, 2048);
     const descriptors = await cluster.compose(['exec', '-T', otherNode, 'cat', `/proc/${otherState.server.pid}/limits`]);
-    assert.match(descriptors, /^Max open files\s+15488\s+524288\s/m);
+    const descriptorLimits = descriptors.match(/^Max open files\s+(\d+)\s+(\d+)\s/m);
+    assert.ok(descriptorLimits, "the node reports its descriptor limits");
+    const [soft, hard] = descriptorLimits.slice(1).map(Number);
+    assert.equal(soft, 15488 + 4 * 32, 'the soft limit includes the completed-transport reservation');
+    assert.equal(hard, 524288, 'the hard limit remains the one supplied by the host');
     const a = await open(node, first);
     const b = await open(node, second);
     const full = await state();
@@ -1343,7 +1347,7 @@ async function durableProcessSelectionRefusal(cluster) {
 // replacement transitions deterministically.
 async function durableRollingFirstCalls(cluster) {
   const [owner] = cluster.nodes;
-  const callers = 18;
+  const callers = 48;
   const opensPerCaller = 96;
   const tenant = await cluster.tenant('rolling-first-calls');
   await cluster.deploy(tenant, 'worker', `
@@ -1381,14 +1385,21 @@ async function durableRollingFirstCalls(cluster) {
   assert.ok(callers < Math.min(placement.rootLimit, placement.nestedLimit, processes.configuration.durableInFlightLimit));
   const original = await durableGeneration(cluster, owner);
   const prefix = '/' + tenant.name + '/worker';
+  let attempted = 0;
+  let completed = 0;
+  let capacityRefusals = 0;
   const results = await Promise.allSettled(Array.from({ length: callers }, async (_, caller) => {
     for (let call = 0; call < opensPerCaller; ++call) {
       const path = `${prefix}/${caller}/${call}/${call % 2 ? 'stream' : 'fixed'}`;
+      ++attempted;
       const reply = await request(cluster.urls[owner], path, { timeout: 12000 });
+      if (reply.status === 503 && json(reply, 503, path).code === 'OVERLOADED') ++capacityRefusals;
       assertStatus(reply, 200, path);
       assert.equal(reply.text, path);
+      ++completed;
     }
   }));
+  console.log(`Rolling first calls with ${callers} callers: ${completed}/${attempted} complete, ${capacityRefusals} capacity refusals`);
   const errors = results.filter(result => result.status === 'rejected').map(result => result.reason);
   if (errors.length !== 0) throw new AggregateError(errors, errors[0].message);
   const after = await durableGeneration(cluster, owner);
