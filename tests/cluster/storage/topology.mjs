@@ -23,7 +23,9 @@ export async function writeOverlay(directory, backend, measure) {
   };
   const volumes = {};
   if (measure) {
-    for (const node of ['node-1', 'node-2', 'node-3', 'apiserver']) services[node] = { cpus: 1, mem_limit: '768m' };
+    // The packaged defaults derive call and generation budgets from the node's cgroup memory.
+    for (const node of ['node-1', 'node-2', 'node-3']) services[node] = { cpus: 1, mem_limit: '2g' };
+    services.apiserver = { cpus: 1, mem_limit: '768m' };
   }
   const storeLimits = backend === 'rustfs' ? { cpus: 0.5, mem_limit: '768m' } : { cpus: 2, mem_limit: '3072m' };
   if (backend === 'rustfs') {

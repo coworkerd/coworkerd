@@ -43,6 +43,11 @@ async function fixture(test, { holdPeerAcks = false } = {}) {
           if (/RustFS (setup failed|S3 endpoint unavailable):|\[init\] \{"event":"(storage|ready)"/.test(line)) console.error(line);
         }
       }
+      for (const node of cluster.nodes) {
+        const logs = await cluster.compose(['logs', '--no-color', node]).catch(() => '');
+        const known = logs.match(/native process memory budget (leaves no active Worker|exceeds its node share)|insufficient host (task|thread)[^\n;]{0,60}|insufficient cgroup task capacity/g);
+        if (known?.length) console.error(`${node}: ${[...new Set(known)].join(', ')}`);
+      }
       throw error;
     }
     await waitForDurableMembership(cluster);

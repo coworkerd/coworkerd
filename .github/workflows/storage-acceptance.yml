@@ -17,6 +17,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: storage-acceptance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   PRODUCT_VERSION: '0.6.0'
   PRODUCT_COMMIT: e949e6422e45c464ef2d678a717e7937541265fa

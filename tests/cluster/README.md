@@ -59,7 +59,7 @@ from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BI
 Download the [Coworkerd release](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.0), verify its
 `SHA256SUMS`, unpack the product archive and load the supplied image as in the [quickstart](../../docs/guide/quickstart.md).
 Run either backend from the repository root with Node.js 22.5 or newer and Docker Compose with `subpath`
-and `!override` support:
+and `!override` support.
 
 ```sh
 node tests/cluster/storage-acceptance.mjs "$COWORKERD_PACKAGE" rustfs build/storage/rustfs.json
