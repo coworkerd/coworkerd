@@ -20,9 +20,9 @@
 - Completed Durable Object fetches return admission credit after their replies are relayed. Nodes
   budget up to 128 extra descriptors per durable process for completed transports awaiting cleanup.
   At the default 512 logical calls per process, this adds 128 descriptors and sets a separate
-  hard ceiling of 544 raw calls. Tight hosts can see lower automatically sized ordinary or WebSocket
-  capacity. The node refuses startup if its inherited hard descriptor limit cannot fit the plan and
-  one ingress WebSocket. [Unreleased operator notes](docs/releases/unreleased.md)
+  hard ceiling of 544 raw calls. Tight hosts can have fewer descriptors available for ordinary
+  connections or a lower ingress WebSocket limit. The node refuses startup if its inherited hard
+  descriptor limit cannot fit the plan and one ingress WebSocket. [Unreleased operator notes](docs/releases/unreleased.md)
 
 ## 0.6.0 (2026-11-29)
 
