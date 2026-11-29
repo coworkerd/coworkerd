@@ -1,0 +1,49 @@
+name: Loaded forwarding mailbox prototype
+on:
+  push:
+    branches: [codex/95-mailbox-prototype]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compare inline dispatch with loaded mailbox round trips
+        shell: bash
+        run: |
+          mkdir reports
+          c++ -O3 -std=c++20 -Wall -Wextra -Werror -pthread \
+            tests/cluster/main-thread-profile/mailbox-prototype.c++ -o mailbox-prototype
+          {
+            printf 'Runner %s / %s %s\n' "$RUNNER_NAME" "$ImageOS" "$ImageVersion"
+            git rev-parse HEAD
+            git cat-file -p HEAD | sed -n 's/^parent /prototype source /p'
+            uname -a
+            lscpu
+            c++ --version
+            cat /proc/self/cgroup
+            taskset -pc "$$"
+            sha256sum mailbox-prototype tests/cluster/main-thread-profile/mailbox-prototype.c++
+          } > reports/runner.txt
+          for round in 1 2 3; do
+            case "$round" in
+              1) batches=(1 5 20); modes=(local queued) ;;
+              2) batches=(20 1 5); modes=(queued local) ;;
+              3) batches=(5 20 1); modes=(local queued) ;;
+            esac
+            for batch in "${batches[@]}"; do
+              for mode in "${modes[@]}"; do
+                ./mailbox-prototype "$mode" "$batch" 4 | jq -c --argjson round "$round" '.+{round:$round}'
+              done
+            done
+          done | tee reports/windows.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: forwarding-mailbox-${{ github.run_attempt }}
+          path: reports/
+          retention-days: 90
