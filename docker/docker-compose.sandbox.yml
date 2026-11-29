@@ -15,7 +15,7 @@
 x-sandbox: &sandbox
   security_opt:
     - seccomp=unconfined
-    - apparmor=unconfined
+    - apparmor=${COWORKERD_SANDBOX_APPARMOR_PROFILE:-unconfined}
     - no-new-privileges=true
   environment:
     COWORKERD_SANDBOX_MODE: launcher

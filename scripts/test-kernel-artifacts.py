@@ -137,6 +137,29 @@ class KernelArtifactsTest(unittest.TestCase):
         self.assertIn("allowlist.json says", mismatch.stderr)
         self.assertFalse(self.out.exists() and list(self.out.glob("*.tar.gz")))
 
+    def test_refuse_startup_only_calls_in_steady_table(self):
+        for arch, numbers in (("linux-x86_64", (59, 317, 322)), ("linux-arm64", (221, 277, 281))):
+            with self.subTest(arch=arch):
+                self.write_build(arch)
+                record_path = self.allowlist / "allowlist.json"
+                record = json.loads(record_path.read_text())
+                entries = [f"{number} # fixture\n" for number in numbers]
+                startup = self.allowlist / record["startup"]["file"]
+                startup.write_text(startup.read_text() + "".join(entries))
+                record["startup"].update(sha256=sha256(startup), count=4)
+                record_path.write_text(json.dumps(record))
+                self.package(arch)
+
+                steady = self.allowlist / record["steady"]["file"]
+                original = steady.read_text()
+                for number, call in zip(numbers, ("execve", "seccomp", "execveat")):
+                    # The numeric entry is authoritative even with an unrelated label or a preceding call.
+                    steady.write_text(f"{original}  1\t{number} # fixture\n")
+                    record["steady"].update(sha256=sha256(steady), count=3)
+                    record_path.write_text(json.dumps(record))
+                    result = self.package(arch, ok=False)
+                    self.assertIn(f"allows startup-only calls: {call} ({number})", result.stderr)
+
     def test_missing_pin_and_stale_checkout(self):
         arch = "linux-arm64"
         self.assertEqual(self.fetch(arch, "--installed").stdout, "")

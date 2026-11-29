@@ -59,7 +59,7 @@ export class Cluster {
     holdPeerAcks = false, durableFixtureNodes = [], membership, confirmTimeoutMs, versionDrainTimeoutMs,
     controlDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
     budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
-    databaseAlarmFixture = false, alarmWallMs,
+    databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false,
   } = {}) {
     this.directory = directory;
     this.kernel = kernel;
@@ -71,6 +71,9 @@ export class Cluster {
       ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(COMPOSE_|COWORKERD_|COWCTL_)/.test(name))),
       COWORKERD_VERSION: this.project,
       COWORKERD_HTTP_PORT: '0', COWORKERD_HTTP_PORT_2: '0', COWORKERD_HTTP_PORT_3: '0', COWORKERD_CONTROL_PORT: '0',
+      ...(launcherSandbox && process.env.COWORKERD_SANDBOX_APPARMOR_PROFILE && {
+        COWORKERD_SANDBOX_APPARMOR_PROFILE: process.env.COWORKERD_SANDBOX_APPARMOR_PROFILE,
+      }),
       WRANGLER_SEND_METRICS: 'false',
       TMPDIR: directory,
     };
@@ -99,6 +102,7 @@ export class Cluster {
     this.platformFixture = platformFixture;
     this.databaseAlarmFixture = databaseAlarmFixture;
     this.alarmWallMs = alarmWallMs;
+    this.launcherSandbox = launcherSandbox;
   }
 
   async command(program, args, { cwd = this.directory, token, env, cleanup = false, timeout = 60000,
@@ -117,7 +121,9 @@ export class Cluster {
     return [
       'compose', '--env-file', '/dev/null', '--project-name', this.project,
       ...(this.nodes.length > 1 ? ['--profile', 'cluster'] : []),
-      '-f', join(this.productRoot, 'docker/docker-compose.yml'), '-f', this.override, ...args,
+      '-f', join(this.productRoot, 'docker/docker-compose.yml'),
+      ...(this.launcherSandbox ? ['-f', join(this.productRoot, 'docker/docker-compose.sandbox.yml')] : []),
+      '-f', this.override, ...args,
     ];
   }
 
