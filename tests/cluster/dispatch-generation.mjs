@@ -19,6 +19,7 @@ export async function dispatchGeneration(cluster) {
       const [client, server] = Object.values(new WebSocketPair());
       server.accept();
       server.addEventListener('message', event => server.send(event.data));
+      server.addEventListener('close', event => server.close(event.code, event.reason));
       return new Response(null, { status: 101, webSocket: client });
     } };
   `);

@@ -3098,7 +3098,6 @@ private:
     }
     if (fixture.oldSlot) {
       auto old = std::move(fixture.oldSlot);
-      old->decide(false);
       old->finish();
       auto pending = pendingDispatchDecisions.find(invocationId);
       KJ_REQUIRE(invocationId == fixture.id && pending != pendingDispatchDecisions.end() &&
