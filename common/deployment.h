@@ -302,11 +302,21 @@ public:
 
   private:
     friend class DeploymentState;
+    friend struct RoutingViewTest;
     struct Entry {
       std::string host, prefix, tenant;
       Selection selection;
     };
-    std::map<std::string, Entry> routes;
+    using RouteTable = std::map<std::string, std::shared_ptr<const Entry>>;
+    static constexpr size_t SLOT_FANOUT = 64;
+    using SlotPage = std::array<std::shared_ptr<const RouteTable>, SLOT_FANOUT>;
+
+    // A slot is global even when the hostname is unregistered. Views share
+    // untouched pages and buckets, and keep unchanged entries in copied buckets.
+    static size_t slotBucket(const std::string& key);
+    const RouteTable* bucket(size_t index) const;
+    const Entry* find(const std::string& key) const;
+    std::array<std::shared_ptr<const SlotPage>, SLOT_FANOUT> slots;
     std::map<size_t, size_t> slotLengths;
   };
 
@@ -380,7 +390,7 @@ private:
   std::map<std::string, std::set<std::string>> binders;        // target -> own-usable Workers binding it
   std::map<std::string, std::map<std::string, DurableObjectNamespace>> databaseMap;  // tenant -> name -> namespace
   std::map<size_t, size_t> slotLengths;                        // prefix length -> slots
-  std::shared_ptr<RoutingView> routing = std::make_shared<RoutingView>();
+  std::shared_ptr<const RoutingView> routing = std::make_shared<const RoutingView>();
   std::map<size_t, size_t> closureSizes;                       // closure size -> valid Workers
   std::set<std::string> invalidWorkers, invalidRoutes, invalidDefinitions;
   std::set<std::string> unknownKeys, binderKeys;

@@ -1,7 +1,6 @@
 #include "invocation-contract.h"
 #include "invocation-leases.h"
 #include "admission-credits.h"
-#include "ingress-routing.h"
 #include "tenant-execution.h"
 #include "event-loop.h"
 #include "rpc-clock.h"
@@ -993,6 +992,7 @@ public:
       coworkerd::Membership& membership,
       capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers, kj::Timer& timer)
       : desiredState(desiredState),
+        ingressRouting(desiredState.ingressRoutingReader()),
         runtime(runtime),
         memory(memory),
         leaseConfig(leaseConfig),
@@ -1171,7 +1171,7 @@ public:
   // The route and the root's closure come from one revision of the state; a hostname registered to a tenant is
   // routed among that tenant's routes only.
   coworkerd::DeploymentState::Selection route(const std::string& host, const std::string& path) const {
-    auto selection = coworkerd::IngressRoutingView(desiredState.state(), tenants).select(host, path);
+    auto selection = ingressRouting.get()->select(host, path);
     if (selection.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED) ++routeRejections[selection.kind];
     return selection;
   }
@@ -3702,6 +3702,7 @@ private:
   }
 
   coworkerd::DesiredState& desiredState;
+  mutable coworkerd::IngressRoutingPublication::Reader ingressRouting;
   coworkerd::ProcessPool& runtime;
   coworkerd::NodeCpuUse nodeCpu;
   const std::optional<bool> placementWorkerBusyForTest =
@@ -10713,7 +10714,10 @@ int run(Launch launch) {
   // manifests, at every revision it applies.
   coworkerd::TenantView tenantView;
   desiredState->onTenants([&tenantView](const std::map<std::string, std::optional<coworkerd::TenantRecord>>& records,
-      uint64_t revision, bool known) { tenantView.update(records, revision, known); });
+      uint64_t revision, bool known) {
+    tenantView.update(records, revision, known);
+    return tenantView.hostOwners();
+  });
   struct QuotaTasks final: kj::TaskSet::ErrorHandler {
     void taskFailed(kj::Exception&& error) override {
       std::cerr << "[tenant] log quota not handed to the drainer: " << error.getDescription().cStr() << std::endl;

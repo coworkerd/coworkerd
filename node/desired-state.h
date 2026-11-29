@@ -12,6 +12,7 @@
 
 #include "config.h"
 #include "deployment.h"
+#include "ingress-routing.h"
 
 // The node's view of the desired state: a manifest file (the positional form), or the tenant index and the tenants'
 // manifests on the object store (desired-state-store.c++).
@@ -26,6 +27,9 @@ public:
   // The current revision's view. Callers use it synchronously; apply replaces
   // Worker entries in place between event-loop turns.
   virtual const DeploymentState& state() const = 0;
+  // Every forwarding loop keeps its own reader. Routing is available after
+  // start(), and a reader need not access the catalog or the tenant index.
+  IngressRoutingPublication::Reader ingressRoutingReader() const { return IngressRoutingPublication::Reader(routing); }
   virtual std::shared_ptr<const VersionDefinition> find(
       const VersionPin& pin, std::string& reason) const = 0;
   virtual std::shared_ptr<const VersionDefinition> exact(
@@ -50,8 +54,18 @@ public:
   virtual kj::Promise<void> refresh() { return kj::READY_NOW; }
   // The tenants the desired state names, each with its record (none: a tenant only the operations tool writes), at
   // every applied revision; `records` false when this backend has no records (the file backend never calls).
-  virtual void onTenants(std::function<void(const std::map<std::string, std::optional<TenantRecord>>&, uint64_t revision,
-      bool records)>) {}
+  using TenantSink = std::function<std::shared_ptr<const TenantView::HostOwners>(
+      const std::map<std::string, std::optional<TenantRecord>>&, uint64_t revision, bool records)>;
+  virtual void onTenants(TenantSink) {}
+
+protected:
+  void publishIngressRouting(const DeploymentState& deployment,
+      std::shared_ptr<const TenantView::HostOwners> owners = {}) {
+    routing.publish(IngressRoutingView(deployment.routingView(), std::move(owners)));
+  }
+
+private:
+  IngressRoutingPublication routing;
 };
 
 kj::Own<DesiredState> newDesiredState(

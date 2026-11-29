@@ -5,6 +5,8 @@
 #include "invocation-leases.h"
 #include "admission-credits.h"
 #include "ingress-routing.h"
+#include "desired-state.h"
+#include "tenant-manifest.h"
 #include "peer-liveness.h"
 #include "request-lease.h"
 #include "eager-call-admission.h"
@@ -26,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <capnp/compat/json.h>
 #include <capnp/message.h>
 #include <cmath>
 #include <deque>
@@ -33,11 +36,13 @@
 #include <iostream>
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
+#include <latch>
 #include <limits>
 #include <random>
 #include <set>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -46,6 +51,16 @@
 #endif
 
 namespace coworkerd {
+
+struct RoutingViewTest {
+  static size_t bucketIndex(const std::string& key) { return DeploymentState::RoutingView::slotBucket(key); }
+  static const void* bucket(const DeploymentState::RoutingView& view, const std::string& key) {
+    return view.bucket(bucketIndex(key));
+  }
+  static const void* entry(const DeploymentState::RoutingView& view, const std::string& key) {
+    return view.find(key);
+  }
+};
 
 struct AdmissionCreditsTest {
   static std::weak_ptr<const void> observeOwner(const AdmissionCredits& owner) { return owner.state; }
@@ -78,6 +93,22 @@ void ingressRoutingView() {
   input.active = {{root.workerId, root}, {childOne.workerId, childOne}, {other.workerId, other}};
   input.routes = {{"tenant.example", "/app", other.workerId}, {"*", "/app", root.workerId},
                   {"tenant.example", "/app/deep", root.workerId}};
+  // Find two beta routes that exercise both kinds of sharing, regardless of the
+  // standard library's string hash. Only the two alpha slots change on the flip.
+  const std::string changedSlot = "*/app";
+  const auto changedBucket = RoutingViewTest::bucketIndex(changedSlot);
+  const auto deepBucket = RoutingViewTest::bucketIndex("tenant.example/app/deep");
+  const std::string sharingHost = "sharing.example";
+  std::string collidingPath, separatePath;
+  for (size_t i = 0; i < 65536 && (collidingPath.empty() || separatePath.empty()); ++i) {
+    auto path = "/sharing/" + std::to_string(i);
+    auto index = RoutingViewTest::bucketIndex(sharingHost + path);
+    if (index == changedBucket && collidingPath.empty()) collidingPath = std::move(path);
+    else if (index != changedBucket && index != deepBucket && separatePath.empty()) separatePath = std::move(path);
+  }
+  KJ_REQUIRE(!collidingPath.empty() && !separatePath.empty());
+  input.routes.push_back({sharingHost, collidingPath, other.workerId});
+  input.routes.push_back({sharingHost, separatePath, other.workerId});
   uint64_t revision = 1;
   auto deployment = DeploymentState::fromInput(input, revision, 1);
   const auto secretKey = deploymentSecretKey(other.workerId, "INPUT");
@@ -113,8 +144,29 @@ void ingressRoutingView() {
   KJ_REQUIRE(read(first, "/app-other").kind == Kind::NOT_FOUND);
   KJ_REQUIRE(first.select("tenant.example/invalid", "/app").kind == Kind::NOT_FOUND);
 
+  const auto beforeFlip = deployment.routingView();
   const auto key = deploymentActiveKey(childOne.workerId);
   deployment.apply({{key, activePointerJson(childTwo.versionId, childTwo.definitionHash)}}, false, ++revision);
+  const auto afterFlip = deployment.routingView();
+  const auto* oldAlpha = RoutingViewTest::entry(*beforeFlip, changedSlot);
+  const auto* newAlpha = RoutingViewTest::entry(*afterFlip, changedSlot);
+  KJ_REQUIRE(oldAlpha && newAlpha && oldAlpha != newAlpha, "the changed route must get a new entry");
+  KJ_REQUIRE(RoutingViewTest::bucket(*beforeFlip, changedSlot) != RoutingViewTest::bucket(*afterFlip, changedSlot),
+      "the changed slot must get a new bucket");
+  for (const auto& path : {collidingPath, separatePath}) {
+    const auto slot = sharingHost + path;
+    const auto* oldBeta = RoutingViewTest::entry(*beforeFlip, slot);
+    KJ_REQUIRE(oldBeta && RoutingViewTest::entry(*afterFlip, slot) == oldBeta,
+        "an unchanged route must share its lookup entry even if its bucket was copied");
+    for (const auto& view : {beforeFlip, afterFlip}) {
+      const auto selected = view->select(sharingHost, path, nullptr);
+      KJ_REQUIRE(selected.kind == Kind::WORKER_INVALID && selected.routeKey == slot &&
+          selected.workerId == other.workerId);
+    }
+  }
+  const auto separateSlot = sharingHost + separatePath;
+  KJ_REQUIRE(RoutingViewTest::bucket(*beforeFlip, separateSlot) == RoutingViewTest::bucket(*afterFlip, separateSlot),
+      "an untouched slot bucket must be shared");
   const IngressRoutingView second(deployment, &tenants);
   KJ_REQUIRE(read(second, "/app").pins->at(childTwo.workerId) == childTwo);
   KJ_REQUIRE(read(first, "/app").pins->at(childOne.workerId) == childOne,
@@ -125,9 +177,23 @@ void ingressRoutingView() {
   KJ_REQUIRE(invalid.kind == Kind::WORKER_INVALID && !invalid.reason.empty());
   KJ_REQUIRE(read(second, "/app").kind == Kind::SELECTED);
 
+  IngressRoutingPublication publication;
+  IngressRoutingPublication::Reader retained(publication), latest(publication);
+  KJ_REQUIRE(latest.get() == nullptr && latest.revision() == 0);
+  publication.publish(IngressRoutingView(deployment, &tenants));
+  const auto* beforeSharing = retained.get();
+  KJ_REQUIRE(beforeSharing && retained.revision() == 1);
   beta.hostnames = alpha.hostnames;
   tenants.update({{alpha.name, alpha}, {beta.name, beta}}, 3, true);
   const IngressRoutingView shared(deployment, &tenants);
+  publication.publish(shared);
+  const auto* afterSharing = latest.get();
+  KJ_REQUIRE(afterSharing && latest.revision() == 2);
+  KJ_REQUIRE(read(*beforeSharing, "/app").kind == Kind::WORKER_INVALID);
+  KJ_REQUIRE(read(*afterSharing, "/app").kind == Kind::NOT_FOUND, "a hostname-only change must publish");
+  publication.publish(shared);
+  KJ_REQUIRE(latest.get() == afterSharing && latest.revision() == 2,
+      "unchanged routing inputs keep the same publication and cached handle");
   KJ_REQUIRE(read(shared, "/app").kind == Kind::NOT_FOUND);
   KJ_REQUIRE(read(first, "/app").kind == Kind::SELECTED);
   tenants.update({{beta.name, beta}}, 2, true);
@@ -921,6 +987,213 @@ void invocationLeaseSocketLogEvent() {
 void write(const std::filesystem::path& path, const std::string& bytes) {
   std::ofstream file(path, std::ios::binary);
   KJ_REQUIRE(bool(file << bytes), path.c_str());
+}
+
+void ingressRoutingPublication() {
+  using Kind = DeploymentState::Selection::Kind;
+  TempDir directory;
+  const auto manifestPath = directory / "manifest.json";
+  const std::string source = "export default { fetch() { return new Response('fixture'); } };";
+  const auto hash = deploymentSha256(source);
+  for (const auto* relative : {"root/v1", "child/v1", "child/v2"}) {
+    const auto code = std::filesystem::path(directory.path) / relative;
+    std::filesystem::create_directories(code);
+    write(code / "index.js", source);
+  }
+  auto writeManifest = [&](const char* childVersion, bool withRoute = true) {
+    capnp::MallocMessageBuilder message;
+    auto manifest = message.initRoot<v1::rpc::Manifest>();
+    manifest.setCompatibilityDate("2025-01-01");
+    auto workers = manifest.initWorkers(2);
+    auto root = workers[0], child = workers[1];
+    root.setWorkerId("root");
+    root.setActiveVersion("v1");
+    child.setWorkerId("child");
+    child.setActiveVersion(childVersion);
+    auto rootVersion = root.initVersions(1)[0];
+    auto childVersions = child.initVersions(2);
+    auto setVersion = [&](auto&& version, const char* name) {
+      version.setVersionId(name);
+      version.setMainModule("index.js");
+      version.setContentHash(hash.c_str());
+    };
+    setVersion(rootVersion, "v1");
+    setVersion(childVersions[0], "v1");
+    setVersion(childVersions[1], "v2");
+    auto binding = rootVersion.initBindings(1)[0];
+    binding.setName("CHILD");
+    binding.setWorkerId("child");
+    auto routes = manifest.initRoutes(withRoute ? 1 : 0);
+    if (withRoute) {
+      routes[0].setHost("*");
+      routes[0].setPathPrefix("/app");
+      routes[0].setWorkerId("root");
+    }
+    write(manifestPath, capnp::JsonCodec().encode(manifest.asReader()).cStr());
+  };
+  writeManifest("v1");
+  auto io = kj::setupAsyncIo();
+  kj::HttpHeaderTable headers;
+  DesiredStateConfig config;
+  config.backend = "file";
+  auto deployment = newDesiredState(config, manifestPath, io.provider->getNetwork(), io.provider->getTimer(), headers);
+  deployment->start().wait(io.waitScope);
+  const auto child = workerFullId(DEFAULT_TENANT, "child");
+
+  std::latch retained(1), published(1);
+  DeploymentState::Selection oldSelection, newSelection;
+  std::jthread reader([&] {
+    auto oldReader = deployment->ingressRoutingReader();
+    auto currentReader = deployment->ingressRoutingReader();
+    const auto* old = oldReader.get();
+    retained.count_down();
+    // Exercise the normal revision check while the control thread reloads.
+    while (!published.try_wait()) {
+      const auto* current = currentReader.get();
+      if (current && current != old) break;
+      std::this_thread::yield();
+    }
+    published.wait();
+    const auto* current = currentReader.get();
+    if (old) oldSelection = old->select("Tenant.Example.", "/app/child");
+    if (current) newSelection = current->select("Tenant.Example.", "/app/child");
+  });
+  retained.wait();
+  {
+    // Release the reader even if reload throws. It acquired the old view
+    // before this write and retains it until after the next view is acquired.
+    auto unblock = kj::defer([&] { published.count_down(); });
+    writeManifest("v2");
+    deployment->reload();
+  }
+  reader.join();
+  KJ_REQUIRE(oldSelection.kind == Kind::SELECTED && oldSelection.pins->at(child).versionId == "v1",
+      "the retained reader must still route with the old Binding pin");
+  KJ_REQUIRE(newSelection.kind == Kind::SELECTED && newSelection.pins->at(child).versionId == "v2",
+      "a new reader must route with the published Binding pin");
+  KJ_REQUIRE(oldSelection.version->definitionHash == newSelection.version->definitionHash,
+      "the root was not changed by the Binding flip");
+
+  auto current = deployment->ingressRoutingReader();
+  const auto* beforeReject = current.get();
+  const auto revision = current.revision();
+  writeManifest("v2", false);
+  auto failure = kj::runCatchingExceptions([&] { deployment->reload(); });
+  KJ_REQUIRE(std::string_view(KJ_ASSERT_NONNULL(failure).getDescription().cStr()).find("at least one route") !=
+      std::string_view::npos, "the valid manifest must be rejected after construction");
+  KJ_REQUIRE(current.get() == beforeReject && current.revision() == revision,
+      "a rejected reload must not change the publication");
+}
+
+void storeIngressRoutingPublication() {
+  using Kind = DeploymentState::Selection::Kind;
+  TempDir directory;
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  auto& network = io.provider->getNetwork();
+  kj::HttpHeaderTable headers;
+  DesiredStateConfig config;
+  config.backend = "objectStore";
+  config.cache.directory = directory / "cache";
+  config.secretsKeyFile = (directory / "secrets.json").string();
+  write(config.secretsKeyFile, SecretsKey::generateJson());
+  std::filesystem::permissions(config.secretsKeyFile, std::filesystem::perms::owner_read |
+      std::filesystem::perms::owner_write, std::filesystem::perm_options::replace);
+  config.objectStore.backend = "directory";
+  config.objectStore.directory = (directory / "store").string();
+  ObjectStore storage(config.objectStore, network, timer);
+  auto put = [&](const std::string& key, const std::string& bytes) { storage.put(key, bytes).wait(io.waitScope); };
+  put(CLUSTER_FORMAT_KEY, clusterFormatBytes(newWriter(newWriterInstance())));
+  put(DO_ROOT_FORMAT_KEY, DO_ROOT_FORMAT_BYTES);
+
+  const std::string host = "owned.example";
+  const std::string code = "export default { fetch() { return new Response('fixture'); } };";
+  const auto bundle = deploymentSha256(code);
+  put("bundles/" + bundle, code);
+  std::map<std::string, std::string> definitions;
+  for (const auto* tenant : {"alpha", "beta"}) {
+    VersionDefinition version;
+    version.workerId = workerFullId(tenant, "fixture");
+    version.versionId = "v1";
+    version.compatibilityDate = "2025-01-01";
+    version.mainModule = "index.js";
+    version.contentHash = bundle;
+    version.definitionHash = deploymentSha256(definitionEncoding(version));
+    put("definitions/" + version.definitionHash, definitionJson(version));
+    definitions.emplace(tenant, version.definitionHash);
+  }
+  auto stage = [&](uint64_t rev, const std::string& owner) {
+    TenantIndex index;
+    index.revision = rev;
+    for (const auto& [tenant, definition] : definitions) {
+      TenantManifest manifest;
+      manifest.tenant = tenant;
+      manifest.revision = manifest.generation = rev;
+      auto& record = manifest.record.emplace();
+      record.name = tenant;
+      auto& worker = manifest.workers["fixture"];
+      worker.active = ManifestPointer{"v1", definition};
+      worker.versions.emplace("v1", ManifestVersion{definition, 1});
+      if (tenant == "alpha") worker.routes.push_back({"*", "/probe"});
+      if (tenant == owner) {
+        record.hostnames.push_back(host);
+        worker.routes.push_back({host, "/app"});
+      }
+      index.tenants[tenant] = indexEntryOf(manifest);
+      put(revisionKey(tenantManifestPrefix(tenant), rev), tenantManifestJson(manifest));
+    }
+    put(revisionKey(TENANT_INDEX_PREFIX, rev), tenantIndexJson(index));
+    put(indexHintKey(TENANT_INDEX_PREFIX), hintJson(rev));
+  };
+
+  TenantView tenants;
+  auto deployment = newDesiredState(config, {}, network, timer, headers);
+  auto observer = deployment->ingressRoutingReader();
+  size_t sinkCalls = 0;
+  bool intactThroughSink = true;
+  deployment->onTenants([&](const auto& records, uint64_t rev, bool known) {
+    ++sinkCalls;
+    const auto* old = observer.get();
+    const auto before = observer.revision();
+    intactThroughSink &= before == (rev == 4 ? 2 : rev - 1);
+    tenants.update(records, rev, known);
+    intactThroughSink &= observer.get() == old && observer.revision() == before;
+    if (rev == 3) KJ_FAIL_REQUIRE("fixture tenant sink failure after its update");
+    return tenants.hostOwners();
+  });
+
+  stage(1, "alpha");
+  deployment->start().wait(io.waitScope);
+  auto retained = deployment->ingressRoutingReader();
+  const auto* first = retained.get();
+  KJ_REQUIRE(first && retained.revision() == 1);
+  KJ_REQUIRE(first->select(host, "/app").workerId == "alpha/fixture");
+  KJ_REQUIRE(first->select(host, "/probe").kind == Kind::SELECTED);
+
+  stage(2, "beta");
+  deployment->refresh().wait(io.waitScope);
+  const auto* second = observer.get();
+  KJ_REQUIRE(second && observer.revision() == 2 && intactThroughSink);
+  KJ_REQUIRE(second->select(host, "/app").workerId == "beta/fixture");
+  KJ_REQUIRE(second->select(host, "/probe").kind == Kind::NOT_FOUND);
+  KJ_REQUIRE(first->select(host, "/app").workerId == "alpha/fixture" &&
+      first->select(host, "/probe").kind == Kind::SELECTED);
+
+  stage(3, "alpha");
+  deployment->refresh().wait(io.waitScope);
+  KJ_REQUIRE(deployment->state().revision() == 3 && tenants.hostOwners()->at(host) == "alpha");
+  KJ_REQUIRE(observer.get() == second && observer.revision() == 2 && sinkCalls == 3);
+  KJ_REQUIRE(second->select(host, "/app").workerId == "beta/fixture" &&
+      second->select(host, "/probe").kind == Kind::NOT_FOUND);
+  deployment->refresh().wait(io.waitScope);
+  KJ_REQUIRE(observer.get() == second && sinkCalls == 3, "the same catalog revision is skipped");
+
+  stage(4, "alpha");
+  deployment->refresh().wait(io.waitScope);
+  const auto* recovered = observer.get();
+  KJ_REQUIRE(recovered && observer.revision() == 3 && sinkCalls == 4 && intactThroughSink);
+  KJ_REQUIRE(recovered->select(host, "/app").workerId == "alpha/fixture" &&
+      recovered->select(host, "/probe").kind == Kind::SELECTED);
 }
 
 void nodeCpuUse() {
@@ -1797,6 +2070,8 @@ int main(int argc, char* argv[]) {
   else if (name == "durable-admission-budget") durableAdmissionBudget();
   else if (name == "ingress-descriptor-plan") ingressDescriptorPlan();
   else if (name == "ingress-routing-view") ingressRoutingView();
+  else if (name == "ingress-routing-publication") ingressRoutingPublication();
+  else if (name == "ingress-routing-store-publication") storeIngressRoutingPublication();
   else if (name == "ingress-routing-differential") {
     for (uint32_t seed : {1, 2, 3, 7, 11, 42, 101, 2026}) ingressRoutingDifferential(seed);
   }

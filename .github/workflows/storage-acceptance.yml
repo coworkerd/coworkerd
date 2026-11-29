@@ -1,0 +1,143 @@
+name: Object storage acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Run normal compatibility only or include the paired latency baseline
+        type: choice
+        options: [both, compatibility]
+        default: both
+      first_backend:
+        description: Backend to run first in the paired baseline
+        type: choice
+        options: [rustfs, seaweedfs]
+        default: rustfs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: storage-acceptance-${{ github.ref }}
+
+env:
+  PRODUCT_VERSION: '0.6.0'
+  PRODUCT_COMMIT: e949e6422e45c464ef2d678a717e7937541265fa
+  WRANGLER_SEND_METRICS: 'false'
+
+jobs:
+  compare:
+    name: ${{ matrix.mode }}
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ${{ fromJSON(inputs.scope == 'compatibility' && '["compatibility"]' || '["compatibility", "paired-baseline"]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Check window handling
+        run: node --test tests/cluster/storage/*.test.mjs
+      - name: Load and verify the official release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$out" build/storage-evidence
+          git rev-parse HEAD >build/storage-evidence/candidate.sha
+          name="coworkerd-$PRODUCT_VERSION-linux-amd64"
+          tag="v$PRODUCT_VERSION"
+          test "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)" = "$PRODUCT_COMMIT"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$out" \
+            --pattern "$name.*" --pattern "$name-image.tar.gz" --pattern SHA256SUMS
+          (
+            cd "$out"
+            awk '/linux-amd64/' SHA256SUMS | tee "$GITHUB_WORKSPACE/build/storage-evidence/release.sha256" |
+              sha256sum -c --strict
+            tar -xzf "$name.tar.gz"
+            docker load -i "$name-image.tar.gz"
+            image="coworkerd:$PRODUCT_VERSION"
+            test "$(docker image inspect "$image" --format '{{.Id}}')" = "$(jq -er '.image.id' "$name.json")"
+            test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+            grep -Fx "source ${PRODUCT_COMMIT:0:12}" "$name/VERSION"
+          )
+          docker compose version
+          {
+            printf 'Source: %s\nRunner image: %s\n' "$PRODUCT_COMMIT" "${ImageVersion:-unknown}"
+            uname -srmo
+            lscpu
+            free -m
+            docker info --format 'Docker {{.ServerVersion}}, {{.NCPU}} CPUs, {{.MemTotal}} memory bytes'
+            printf 'Filesystem: '
+            df -T "$RUNNER_TEMP" | tail -1
+          } >build/storage-evidence/runner.txt
+          printf 'COWORKERD_PACKAGE=%s/%s\n' "$out" "$name" >>"$GITHUB_ENV"
+      - name: Run both stores sequentially
+        env:
+          MODE: ${{ matrix.mode }}
+          FIRST: ${{ inputs.first_backend || 'rustfs' }}
+        run: |
+          if test "$FIRST" = seaweedfs; then
+            stores=(seaweedfs rustfs)
+          else
+            stores=(rustfs seaweedfs)
+          fi
+          args=()
+          if test "$MODE" = paired-baseline; then
+            args=(--measure)
+          fi
+          printf '%s\n' "${stores[@]}" >build/storage-evidence/order.txt
+          status=0
+          for backend in "${stores[@]}"; do
+            # Each backend gets the runner to itself and the preceding project is torn down first.
+            test -z "$(docker ps -q)"
+            node tests/cluster/storage-acceptance.mjs "$COWORKERD_PACKAGE" "$backend" \
+              "build/storage-evidence/$backend.json" "${args[@]}" || status=1
+          done
+          test -z "$(docker ps -q)"
+          exit "$status"
+      - name: Report storage outcomes
+        if: always()
+        run: |
+          for backend in rustfs seaweedfs; do
+            printf '### %s\n\n' "$backend"
+            file="build/storage-evidence/$backend.json"
+            if ! test -s "$file"; then
+              printf 'No measurement record.\n\n'
+              continue
+            fi
+            jq -r '
+              (.benchmark // {}) as $report |
+              "| Native probe | Path | 200 | 409 | 412 | Exceptions | Unattributed |",
+              "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+              (to_entries[] | select(.key == "directStorageCheck" or .key == "packagedStorageCheck" or .key == "peerAckStorageCheck") |
+                .value.concurrency.statuses as $statuses |
+                "| \(.key) | \(.value.mode) | \(if $statuses then ($statuses["200"] // 0) else "unknown" end) | \(if $statuses then ($statuses["409"] // 0) else "unknown" end) | \(if $statuses then ($statuses["412"] // 0) else "unknown" end) | \(.value.diagnosis.reportedErrors // "unknown") | \(.value.diagnosis.unattributedErrors // "unknown") |"),
+              "",
+              (if .mode == "hosted-measurement" then (
+              "| Sampling validity | Direct S3 correctness | Completion target |",
+              "| --- | --- | --- |",
+              "| \($report.sampling.status // "incomplete") | \($report.correctness.status // "incomplete") | \($report.completionTarget.status // "incomplete") |",
+              "",
+              "| Pattern | Agent-queued PUTs | Valid samples | HTTP replies | Replies before deadline | Windows meeting target | Target |",
+              "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+              ($report.groups[]? |
+                "| \(.name) | \(.agentQueuedRequests) | \(.validSamples)/\(.scheduledRequests) | \(.observedResponses) | \(.onTimeResponses) | \(.windowsMeetingTarget)/\(.scheduledWindows) | \(.completionTarget.status) (\(.completionTarget.windowMs / 1000) s) |"),
+              ""
+              ) else empty end)
+            ' "$file"
+          done >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: storage-${{ matrix.mode }}-${{ github.run_attempt }}
+          path: build/storage-evidence/
+          if-no-files-found: error

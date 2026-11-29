@@ -1384,16 +1384,40 @@ std::string defaultHostPrefix(const std::string& tenant, const std::string& path
   return pathPrefix == "/" + tenant ? pathPrefix + "/" : pathPrefix;
 }
 
+size_t DeploymentState::RoutingView::slotBucket(const std::string& key) {
+  return std::hash<std::string>{}(key) % (SLOT_FANOUT * SLOT_FANOUT);
+}
+
+const DeploymentState::RoutingView::RouteTable* DeploymentState::RoutingView::bucket(size_t index) const {
+  const auto& page = slots[index / SLOT_FANOUT];
+  return page ? (*page)[index % SLOT_FANOUT].get() : nullptr;
+}
+
+const DeploymentState::RoutingView::Entry* DeploymentState::RoutingView::find(const std::string& key) const {
+  const auto* entries = bucket(slotBucket(key));
+  if (entries == nullptr) return nullptr;
+  auto found = entries->find(key);
+  return found == entries->end() ? nullptr : found->second.get();
+}
+
 void DeploymentState::updateRouting(const std::set<std::string>& keys) {
   if (keys.empty()) return;
-  // A retained view is immutable. With no readers the normal single-loop
-  // apply can update just the routes it re-evaluated, including closure flips.
-  if (routing.use_count() != 1) routing = std::make_shared<RoutingView>(*routing);
-  routing->slotLengths = slotLengths;
+  auto next = std::make_shared<RoutingView>(*routing);
+  next->slotLengths = slotLengths;
+  using Table = RoutingView::RouteTable;
+  constexpr auto fanout = RoutingView::SLOT_FANOUT;
+  std::map<size_t, std::shared_ptr<Table>> changedBuckets;
   for (const auto& key : keys) {
     auto found = routeMap.find(key);
+    const auto index = RoutingView::slotBucket(key);
+    const auto* previous = routing->bucket(index);
+    if (found == routeMap.end() && (!previous || !previous->contains(key))) continue;
+    auto [bucket, inserted] = changedBuckets.try_emplace(index);
+    if (inserted) {
+      bucket->second = previous ? std::make_shared<Table>(*previous) : std::make_shared<Table>();
+    }
     if (found == routeMap.end()) {
-      routing->routes.erase(key);
+      bucket->second->erase(key);
       continue;
     }
     const auto& route = found->second;
@@ -1411,11 +1435,24 @@ void DeploymentState::updateRouting(const std::set<std::string>& keys) {
       selection.kind = Selection::Kind::WORKER_INVALID;
       selection.reason = route.reason;
     }
-    const auto tenant = selection.workerId.empty() ? std::string() : tenantOf(selection.workerId);
-    routing->routes.insert_or_assign(key, RoutingView::Entry{
-      route.slotHost, route.slotPrefix, tenant, std::move(selection)
-    });
+    auto tenant = selection.workerId.empty() ? std::string() : tenantOf(selection.workerId);
+    auto entry = std::make_shared<const RoutingView::Entry>(
+        RoutingView::Entry{route.slotHost, route.slotPrefix, std::move(tenant), std::move(selection)});
+    bucket->second->insert_or_assign(key, std::move(entry));
   }
+  std::map<size_t, std::shared_ptr<RoutingView::SlotPage>> changedPages;
+  for (auto& [index, table] : changedBuckets) {
+    const auto pageIndex = index / fanout;
+    auto [page, inserted] = changedPages.try_emplace(pageIndex);
+    if (inserted) {
+      const auto& previous = routing->slots[pageIndex];
+      page->second = previous ? std::make_shared<RoutingView::SlotPage>(*previous) :
+          std::make_shared<RoutingView::SlotPage>();
+    }
+    (*page->second)[index % fanout] = table->empty() ? nullptr : std::move(table);
+  }
+  for (auto& [index, page] : changedPages) next->slots[index] = std::move(page);
+  routing = std::move(next);
 }
 
 DeploymentState::Selection DeploymentState::RoutingView::select(
@@ -1427,12 +1464,11 @@ DeploymentState::Selection DeploymentState::RoutingView::select(
     // By path segments: the prefix is the whole path, ends with '/', or the path goes on with a new segment.
     if (path.size() != prefix.size() && !prefix.ends_with('/') && path[prefix.size()] != '/') continue;
     for (const auto& candidate : {host, std::string("*")}) {
-      auto found = routes.find(candidate + prefix);
-      if (found == routes.end() || found->second.prefix != prefix || found->second.host != candidate) continue;
-      const auto& route = found->second;
+      const auto* route = find(candidate + prefix);
+      if (!route || route->prefix != prefix || route->host != candidate) continue;
       // An unreadable route counts for every tenant and returns its error.
-      if (owner && !route.selection.workerId.empty() && route.tenant != *owner) continue;
-      return route.selection;
+      if (owner && !route->selection.workerId.empty() && route->tenant != *owner) continue;
+      return route->selection;
     }
   }
   return {};
