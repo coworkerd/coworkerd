@@ -99,6 +99,7 @@ public:
   }
 
 private:
+  friend struct AdmissionCreditsTest;
   std::shared_ptr<State> state = std::make_shared<State>();
 };
 
