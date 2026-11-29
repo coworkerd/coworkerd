@@ -406,8 +406,13 @@ and a read of `cluster/credentials/current`, must be refused with `AccessDenied`
 
 #### RustFS evaluation
 
-The compatibility suite uses RustFS **1.0.7**, image index `sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`.
-It exercises Coworkerd on four RustFS processes on the same Docker Engine. Distributed fault qualification and the support decision are tracked in [#190](https://github.com/coworkerd/coworkerd/issues/190).
+The packaged Coworkerd 0.6.0 passed the normal compatibility suite on RustFS **1.0.7**, image index
+`sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`. The tested topology had
+three Coworkerd nodes and four RustFS containers on one Docker Engine. The verified paths cover quickstart,
+tenant isolation, deployment, SQL and Coworkerd process recovery. [Compatibility and latency results](https://github.com/coworkerd/coworkerd/blob/main/docs/object-storage-acceptance.md)
+
+Cross-host RustFS operation and storage-member loss, pause, partition and whole-store restart during concurrent
+writes remain unverified. The decision to list RustFS as a supported store remains open. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
 
 For evaluation, create an IAM user for the control plane and a separate IAM user for each Coworkerd node. Use the
 [deploy policy](https://github.com/coworkerd/coworkerd/blob/main/tests/cluster/storage/rustfs-deploy-policy.json) for the control plane and the

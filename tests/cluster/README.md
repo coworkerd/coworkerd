@@ -90,6 +90,9 @@ Start times for deployment and graceful takeover are the CLI invocation and Comp
 the CLI, trial-load and convergence times and the first recovered read and successor epoch. Use the workflow's
 `first_backend` input to reverse the order for a repeat.
 
+The release results include the SeaweedFS shared-key create rounds that exceeded the six-second completion target.
+They retain all HTTP responses and the window counts. [Coworkerd 0.6.0 object storage acceptance](../../docs/object-storage-acceptance.md)
+
 The kernel archive build runs two launcher cases against the freshly generated system call tables. Both use the
 [sandbox Compose configuration](../../docker/docker-compose.sandbox.yml) and verify readiness of ordinary,
 quarantine and durable processes. Each serves a Worker, a Durable Object and a database query. The first uses the
