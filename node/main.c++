@@ -1442,7 +1442,8 @@ public:
 
   // ---- Inbound WebSocket connections ----
   WebSocketRegistry& webSockets() { return webSocketRegistry; }
-  kj::Own<kj::HttpService> openLocalWebSocket(rpc::EventDispatcher::Client& dispatcher, double receivedAt);
+  kj::Own<kj::HttpService> openLocalRootHttp(rpc::EventDispatcher::Client& dispatcher,
+      std::optional<double> localUpgradeAt);
   void setDurableSocketDispatch(DurableSocketDispatch dispatch) { durableSocketDispatch = std::move(dispatch); }
   const DurableSocketDispatch& socketDispatch() const { return durableSocketDispatch; }
   const kj::HttpHeaderTable& responseHeaders() const { return headers; }
@@ -2439,6 +2440,10 @@ public:
               << "\",\"reason\":\"" << jsonEscape(cleanReason(failure.reason)) << "\",\"source\":\"" << source
               << "\",\"rerouted\":" << (rerouted ? "true" : "false") << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
   }
+  void recordHttpForward(bool direct) {
+    ++(direct ? directHttpRequests : bridgedHttpRequests);
+  }
+
   // A backend result that arrived after its ingress response was complete: recorded only.
   void lateBackendFailure(const std::string& target, const kj::Exception& error, uint64_t completedAtUnixMs) {
     ++lateBackendFailures;
@@ -3371,6 +3376,8 @@ public:
            << ",\"budgetRejections\":" << budgetRejections
            << ",\"orderRejections\":" << orderRejections
            << ",\"forwardedInvocations\":" << forwardedInvocations
+           << ",\"httpForwarder\":{\"direct\":" << directHttpRequests
+           << ",\"bridge\":" << bridgedHttpRequests << "}"
            << ",\"peerUnavailableRejections\":" << peerUnavailableRejections
            << ",\"placement\":" << [&]() { auto value = placementJson(); value.pop_back(); return value + ",\"avoidance\":" + avoidanceJson + "}"; }()
            << ",\"peerConnections\":" << peerConnectionsJson
@@ -3913,6 +3920,7 @@ private:
   std::shared_ptr<const std::vector<std::string>> rootMaintenanceList;
   double lastObjectPrune = 0;
   uint64_t nextLoadCheckSequence = 1, loadChecks = 0, loadCheckColdLoads = 0, loadFailureReroutes = 0, lateBackendFailures = 0;
+  uint64_t directHttpRequests = 0, bridgedHttpRequests = 0;
   std::map<std::string, uint64_t> loadFailures, loadFailureDetails;
   coworkerd::AdmissionCredits admissionCredits;
   struct PausedAdmissionCounts {
@@ -5196,9 +5204,9 @@ public:
     // Resolution failures travel through the pipelined service and are classified there.
     return kj::READY_NOW;
   }
-  kj::Own<kj::HttpService> openLocalWebSocket(double receivedAt) {
+  kj::Own<kj::HttpService> openLocalRootHttp(std::optional<double> localUpgradeAt) {
     KJ_ASSERT(slot->root && !slot->durable);
-    return openHttpService(receivedAt);
+    return openHttpService(localUpgradeAt);
   }
   // The same event as a JS RPC session: the slot is held for the session's life, as it is for a request's.
   kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override {
@@ -5239,11 +5247,12 @@ rpc::EventDispatcher::Client trackAdmission(rpc::EventDispatcher::Client dispatc
   return localDispatchers.add(kj::heap<AdmissionDispatcher>(std::move(dispatcher), std::move(slot), factory, headers));
 }
 
-kj::Own<kj::HttpService> ServerCore::openLocalWebSocket(rpc::EventDispatcher::Client& dispatcher, double receivedAt) {
+kj::Own<kj::HttpService> ServerCore::openLocalRootHttp(rpc::EventDispatcher::Client& dispatcher,
+    std::optional<double> localUpgradeAt) {
   // Both successful local placement paths return the admitted dispatcher directly.
   // Remote dispatchers, placement refusals and unresolved capabilities use the RPC bridge.
   KJ_IF_SOME(local, localDispatchers.tryGetLocalServerSync(dispatcher)) {
-    return kj::downcast<AdmissionDispatcher>(local).openLocalWebSocket(receivedAt);
+    return kj::downcast<AdmissionDispatcher>(local).openLocalRootHttp(localUpgradeAt);
   }
   return {};
 }
@@ -9040,18 +9049,26 @@ public:
       kj::AsyncInputStream& requestBody,
       kj::HttpService::Response& response, std::shared_ptr<coworkerd::RequestLease> requestLease,
       SharedPathTiming timing, std::string target, std::unique_ptr<IngressWebSocket> webSocket) {
-    auto workerService = webSocket ? server.openLocalWebSocket(opened.dispatcher, webSocket->receivedAtMonotonicMs)
-                                   : kj::Own<kj::HttpService>();
-    const bool localUpgrade = workerService.get() != nullptr;
+    const auto requestLength = requestBody.tryGetLength();
+    const bool bodylessRead = (method == kj::HttpMethod::GET || method == kj::HttpMethod::HEAD) &&
+        requestLength.orDefault(1) == 0;
+    kj::Own<kj::HttpService> workerService;
+    if (webSocket || bodylessRead) {
+      auto upgradeAt = webSocket ? std::optional(webSocket->receivedAtMonotonicMs) : std::nullopt;
+      workerService = server.openLocalRootHttp(opened.dispatcher, upgradeAt);
+    }
+    const bool direct = workerService.get() != nullptr;
+    const bool localUpgrade = webSocket && direct;
     capnp::RemotePromise<rpc::EventDispatcher::GetHttpServiceResults> getHttp = nullptr;
-    if (!localUpgrade) {
+    if (!direct) {
       getHttp = opened.dispatcher.getHttpServiceRequest().send();
       workerService = factory.capnpToKj(getHttp.getHttp());
     }
+    if (!webSocket) server.recordHttpForward(direct);
     auto exchange = kj::heap<Exchange>(server, response, method, timing, std::move(target),
         std::move(requestLease), std::move(webSocket), localUpgrade);
     auto& ref = *exchange;
-    auto body = kj::newOneWayPipe(requestBody.tryGetLength());
+    auto body = kj::newOneWayPipe(requestLength);
     auto ownHeaders = kj::heap(kj::mv(headers));
     auto backend = workerService->request(method, url, *ownHeaders, *body.in, ref);
     ref.track(kj::mv(backend).attach(kj::mv(body.in), kj::mv(workerService), kj::mv(getHttp), kj::mv(url),
