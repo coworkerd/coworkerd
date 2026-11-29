@@ -236,9 +236,11 @@ The earlier #213 measurements timed apply only. The original pre-publication cod
 
 ### Dedicated ingress loops
 
-Functional tests set `COWORKERD_FORWARDING_LOOPS_FOR_TEST` to one or two on a numeric TCP listen address. The normal node continues to serve through its existing ingress until the forwarding path is ready for the product gates. Each test loop owns its KJ context, public HTTP server, listener and accepted client connections until close. Linux binds a reuse-port listener per thread. The macOS fallback registers duplicates of the same listening socket. Test responses carry `X-Coworkerd-Forwarding-Loop` so repeated requests can assert connection affinity.
+Component tests exercise one, two and four forwarding loops with a port assigned to the first listener by the kernel. The cluster tests set `COWORKERD_FORWARDING_LOOPS_FOR_TEST=2` on a numeric TCP listen address. The normal node continues to serve through its existing ingress until the forwarding path is ready for the product gates. Each test loop owns its KJ context, public HTTP server, listener and accepted client connections until close. Linux binds a reuse-port listener per thread. The macOS fallback registers duplicates of the same listening socket. Test responses carry `X-Coworkerd-Forwarding-Loop` so repeated requests can assert connection affinity.
 
 A private socket pair per loop adapts requests back to the control-owned Gateway. The Gateway still runs route selection, admission and the existing Worker and peer relay, including #218's local HTTP path. Each side constructs and destroys its own KJ streams and Cap’n Proto capabilities. The adapter moves public HTTP framing and client I/O onto the forwarding loop. While it is in use, dispatch still depends on control progress and streaming crosses the private channel. Native placement, generation-scoped execution connections and removal of the temporary adapter are separate steps. Drain closes every forwarding listener before draining the accepted HTTP connections, with the control loop still available to complete their requests.
+
+Combining this path with #207 requires counting forwarding-thread sockets in the shared ingress descriptor budget from accept through stream destruction. The control loop still owns the admission decision. [Descriptor interface discussion](https://github.com/coworkerd/coworkerd/issues/207#issuecomment-7263818304)
 
 ## Relationship to #22
 

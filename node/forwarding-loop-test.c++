@@ -56,11 +56,6 @@ void test(unsigned count) {
   auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
   auto& network = io.provider->getNetwork();
-  auto address = network.parseAddress("127.0.0.1:0").wait(io.waitScope);
-  auto reservation = address->listen();
-  auto addressText = kj::str("127.0.0.1:", reservation->getPort());
-  reservation = nullptr;
-  address = network.parseAddress(addressText).wait(io.waitScope);
 
   kj::HttpHeaderTable::Builder builder;
   auto loopHeader = builder.add("X-Coworkerd-Forwarding-Loop");
@@ -70,21 +65,25 @@ void test(unsigned count) {
   OwnerService owner(*table);
   coworkerd::ForwardingLoops forwarding(*io.lowLevelProvider,
       factory.kjToCapnp(kj::Own<kj::HttpService>(&owner, kj::NullDisposer::instance)),
-      addressText.cStr(), count, {});
+      "127.0.0.1:0", count, {});
+  KJ_REQUIRE(forwarding.port() != 0);
+  auto address = network.parseAddress("127.0.0.1", forwarding.port()).wait(io.waitScope);
   auto loopFailure = forwarding.run().eagerlyEvaluate(nullptr);
   kj::HttpHeaders headers(*table);
   headers.setPtr(kj::HttpHeaderId::HOST, "localhost");
-  std::set<std::string> seen;
+  std::set<unsigned> seen;
   // Bounded functional requests on fresh sockets. Each socket also proves
   // affinity through a HEAD and POST on its one HTTP connection.
-  for (unsigned i = 0; i < 48 && seen.size() != count; ++i) {
+  for (unsigned i = 0; i < 96 && seen.size() != count; ++i) {
     auto socket = address->connect().wait(io.waitScope);
     auto client = kj::newHttpClient(*table, *socket);
     auto head = client->request(kj::HttpMethod::HEAD, "/plain", headers).response.wait(io.waitScope);
     KJ_REQUIRE(head.statusCode == 200);
     const std::string first = KJ_ASSERT_NONNULL(head.headers->get(loopHeader)).cStr();
+    const auto loop = kj::StringPtr(first.c_str()).parseAs<unsigned>();
+    KJ_REQUIRE(loop < count);
     KJ_REQUIRE(head.body->readAllText(64).wait(io.waitScope).size() == 0);
-    seen.insert(first);
+    seen.insert(loop);
     const auto text = kj::str("upload ", i);
     auto request = client->request(kj::HttpMethod::POST, "/echo", headers, text.size());
     request.body->write(text.asBytes()).wait(io.waitScope);
@@ -95,7 +94,7 @@ void test(unsigned count) {
     KJ_REQUIRE(response.body->readAllText(64).wait(io.waitScope) == text);
   }
 #ifdef __linux__
-  KJ_REQUIRE(seen.size() == count, "both reuse-port listeners must serve traffic", count, seen.size());
+  KJ_REQUIRE(seen.size() == count, "every reuse-port listener must serve traffic", count, seen.size());
 #endif
   {
     auto socket = address->connect().wait(io.waitScope);
@@ -144,7 +143,7 @@ void test(unsigned count) {
 
 int main(int argc, char** argv) {
   KJ_REQUIRE(argc == 2);
-  const kj::StringPtr count(argv[1]);
-  KJ_REQUIRE(count == "1" || count == "2");
-  test(count == "1" ? 1 : 2);
+  const auto count = kj::StringPtr(argv[1]).parseAs<unsigned>();
+  KJ_REQUIRE(count == 1 || count == 2 || count == 4);
+  test(count);
 }

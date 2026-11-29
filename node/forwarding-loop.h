@@ -6,6 +6,7 @@
 #include <kj/async-io.h>
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,6 +25,7 @@ public:
   ~ForwardingLoops() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);
 
+  uint16_t port() const { return boundPort; }
   kj::Promise<void> run();
   void beginDrain();
   void stopAccepting();
@@ -32,6 +34,7 @@ public:
 private:
   class Loop;
   capnp::TwoPartyServer owner;
+  uint16_t boundPort = 0;
   std::atomic<bool> draining{false};
   std::vector<std::unique_ptr<Loop>> loops;
 };

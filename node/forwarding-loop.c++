@@ -4,6 +4,7 @@
 #include <capnp/compat/http-over-capnp.h>
 #include <kj/compat/http.h>
 
+#include <arpa/inet.h>
 #include <array>
 #include <cstring>
 #include <fcntl.h>
@@ -17,7 +18,13 @@
 namespace coworkerd {
 namespace {
 
-std::vector<kj::OwnFd> listenSockets(const std::string& address, unsigned count) {
+struct BoundListeners {
+  std::vector<kj::OwnFd> sockets;
+  uint16_t port;
+};
+
+BoundListeners listenSockets(const std::string& address, unsigned count) {
+  KJ_REQUIRE(count > 0);
   const auto separator = address.rfind(':');
   KJ_REQUIRE(separator != std::string::npos, "forwarding loops require a numeric TCP host and port", address.c_str());
   auto host = address.substr(0, separator);
@@ -62,10 +69,16 @@ std::vector<kj::OwnFd> listenSockets(const std::string& address, unsigned count)
 #endif
     KJ_SYSCALL(bind(fd, socketAddress, length), address.c_str());
     KJ_SYSCALL(listen(fd, SOMAXCONN));
-    KJ_SYSCALL(getsockname(fd, socketAddress, &length));
+    // Keep the first listener open and bind the other sockets to its port,
+    // including when the caller asked the kernel for an ephemeral port.
+    if (listeners.empty()) {
+      KJ_SYSCALL(getsockname(fd, socketAddress, &length));
+    }
     listeners.push_back(kj::mv(listener));
   }
-  return listeners;
+  const auto port = bound.ss_family == AF_INET ? reinterpret_cast<const sockaddr_in&>(bound).sin_port
+                                               : reinterpret_cast<const sockaddr_in6&>(bound).sin6_port;
+  return {kj::mv(listeners), ntohs(port)};
 }
 
 class FairConnectionReceiver final: public kj::ConnectionReceiver {
@@ -276,10 +289,11 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, capnp::C
     const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive)
     : owner(kj::mv(gateway)) {
   auto listeners = listenSockets(address, count);
+  boundPort = listeners.port;
   for (unsigned i = 0; i < count; ++i) {
     auto channel = ownerChannel();
     owner.accept(provider.wrapSocketFd(kj::mv(channel[0])));
-    loops.push_back(std::make_unique<Loop>(kj::mv(listeners[i]), kj::mv(channel[1]), i, keepalive, draining));
+    loops.push_back(std::make_unique<Loop>(kj::mv(listeners.sockets[i]), kj::mv(channel[1]), i, keepalive, draining));
   }
 }
 
