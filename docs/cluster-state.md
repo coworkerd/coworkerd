@@ -748,55 +748,71 @@ pages. The SQL payload is below the effective encoded limit and may hit CPU/memo
 This proposal covers the peer tail in [#201](https://github.com/coworkerd/coworkerd/issues/201)
 and the record and commit boundaries it shares with [#71](https://github.com/coworkerd/coworkerd/issues/71).
 
-**Durability acceptance pending.** #201 requires every confirmed write to survive the loss of its owner
-and the restart of both peer processes before upload. With the proposed reply-before-append order, both
-peers can ACK from RAM, the owner can confirm the write and lose its disk, and both peers can crash before
-either appends it. The restarted nodes have no copy. The proposed process-restart guarantee begins when
-at least one surviving peer completes its filesystem append. #201 also expects recovery through the last
-background flush after a cluster-wide power failure, with any loss within the configured interval.
-The proposed bound applies under healthy I/O.
-Both proposed changes to the acceptance criteria await the maintainer's decision.
-[Decision request](https://github.com/coworkerd/coworkerd/issues/201#issuecomment-7252183438)
+Every write confirmed through persistent peers must survive loss of the owner's machine and crashes of
+both peer processes at any point before upload, with the peer filesystems intact. A peer grants credit
+only after its filesystem append succeeds. Sync runs in the background. The power-loss interval applies
+to copies whose disks keep up. [Maintainer ruling](https://github.com/coworkerd/coworkerd/issues/201#issuecomment-7252208123)
 
-- **Append and flush.** A peer validates a whole record, reserves space for it and answers from memory
-  in stream order. It hands the retained bytes to a background writer after the reply is queued.
-  The writer appends length- and CRC-framed records under `<stack>/do/peer-log/`, keyed by source node,
-  membership epoch and instance, with the original receiver epoch in the journal metadata. Each record
-  retains its shard epoch, object, facet and owner sequence. A reconnect reuses this identity and uses
-  retained digests to recognize duplicates and refuse conflicting bytes without reading from disk. Only
-  complete records reach the journal. The owner keeps its existing unsynchronized append before dispatch
-  to peers. The normal append ACK and lease check add no disk I/O wait or peer round trip.
-  The empty-peer case keeps its required local flush.
+- **Append and confirmation.** A peer validates a whole record, reserves memory and journal space and
+  hands the framed bytes to its append worker. Only a complete write to the file earns replication
+  credit. If a short write cannot finish, refuse it and stop appending to that file until the torn end
+  is repaired. Send the receipt on the existing RPC in stream order. Refusals and transport fragments
+  leave the record uncredited.
+  Before granting credit, recheck the stream, shard floor, exclusions and sync lag gate. The owner
+  keeps its local unsynchronized append before dispatching to peers and checks its lease before replying
+  to the client. The protected peer path takes one peer round trip with the filesystem append on that
+  path. With an empty selected peer list, the owner still requests and waits for a local sync covering
+  the record.
 
-  `durableObjects.tailFlushIntervalMs` (proposed default 1,000 ms) sets the background durability budget
-  on both owner and peers. Their workers continuously append pending data and schedule batch syncs in time
-  to meet that budget, including directory sync when establishing a journal. Measure each record's lag
-  on the local monotonic clock, from local log admission on the owner and from queueing the RAM ACK on
-  a peer, through completion of a successful sync that covers the record. Both start events precede
-  client confirmation. Track the appended and synced prefixes separately and expose the oldest pending
-  sync age. An overdue or failed writer refuses new records on that copy until it catches up. Previously
-  acknowledged records remain exposed while I/O is stalled.
+  The peer journal lives under `<stack>/do/peer-log/`. Its length- and CRC-framed records retain source
+  node, membership epoch and instance, receiver epoch, shard epoch, object, facet and owner sequence.
+  A reconnect reuses the source identity and checks retained digests for duplicates or conflicts.
+  Only a matching, already appended record can earn duplicate credit, subject to the current fence and
+  admission checks.
 
-  A process restart on a surviving filesystem preserves records after append, even before sync. A
-  graceful restart drains pending appends and reports a failed drain. For simultaneous power loss,
-  the guarantee covers records included in a successful sync on a surviving disk. Under healthy I/O,
-  only writes confirmed within the last configured interval remain at risk. Both proposed guarantees
-  apply while segment uploads are stalled.
+- **Rotation, sync and admission.** Both owner and peer writers use rolling files with one active append
+  file per writer and a prepared next file. Rotate at a record boundary on size or early enough to sync
+  by the oldest record's deadline. Switch the append writer to the prepared file before handing the
+  closed-for-append file to a separate sync worker. Sync that file and the directory entries needed to
+  recover it after power loss. Keep sync and file creation off the append worker, and bound the space
+  for prepared, active and closed files. Refuse new admissions if there is no ready append file within
+  that budget. Rotation avoids syncing the same file that is being appended. The slow-disk test also
+  has to check interference through the shared storage device.
 
-- **Recovery and fencing.** Restore and validate the journal and its control entries before enabling peer
-  streams or restored tail answers. Keep the valid prefix after a torn final entry. Missing or unreadable
-  material gives a refusal where it prevents a complete page. Bind the journal to the local node and stack
-  identity and retain it across machine boots. A restarted holder answers on its current authenticated
-  membership epoch with indexed pages for the requested original owner and source epoch. Discovery must
-  probe a holder's current incarnation even when its old destination epoch is gone. The original owner's
-  proof still uses the original destination epoch and the existing owner checks. A holder's last page
-  only completes that holder's reply. Use the existing final holder round, exact source-epoch filtering,
-  conflict checks, manifest reread and recovery cut for disk and memory records alike. A flushed record
-  is positive evidence across boots. The same-boot restriction on a predecessor owner's absence proof
-  still applies.
+  `durableObjects.tailFlushIntervalMs` (proposed default 1,000 ms) is the healthy-disk budget. Start
+  each record's clock when the copy takes it into its append queue, on that copy's local monotonic
+  clock, including local log admission on the owner. Stop when a completed sync covers the record.
+  Track append and sync watermarks separately and expose the age of the oldest taken record still
+  without a completed sync. When a copy reaches its deadline with outstanding work or its writer fails,
+  it refuses new records and withholds fresh replication credit until it catches up. A lag refusal
+  counts as a refusal from a reachable peer. Already credited records remain exposed to power loss
+  while the copy is behind. Recovery after shared power loss covers every write with a complete copy
+  included in a successful sync on a surviving disk. While disks keep up, only writes confirmed in the
+  last configured interval can be at risk. Segment upload can be stalled throughout.
+
+- **Recovery and fencing.** Scan rolled and active files in journal order and restore their indexes and
+  control state before enabling peer streams or restored tail answers. Retain valid records from the
+  active file left by a process crash, including records appended before the last sync. Keep the valid
+  prefix after a torn final entry. Missing or unreadable material gives a refusal where it prevents a
+  complete page. If sync coverage is unknown after restart, sync the retained range before resuming
+  protected admission. The validated range is available for tail recovery during that catch-up. Bind
+  the journal to the local node and stack identity across machine boots. A restarted holder answers on
+  its current authenticated membership epoch with indexed pages for the requested original owner and
+  source epoch. Discovery must probe the current holder even when its old destination epoch is gone.
+  An original owner's proof still requires its original destination epoch and the existing owner checks.
+  A holder's last page
+  only completes that holder's reply. Use the existing holder discovery, final round, exact source-epoch
+  filtering, conflict checks and manifest reread. For a protected source, keep the object recovering
+  while an unresolved holder could have the last copy of a confirmed tail. A timeout or a holder still
+  restoring its journal leaves coverage unknown. Publish a cut after obtaining complete holder evidence
+  or equivalent coverage from published history or an owner proof. Valid appended records supply
+  positive evidence even if their replies were lost. The same-boot restriction on a predecessor owner's
+  absence proof still applies.
 
   Persist the highest verified floor per namespace and shard. Raise it in memory as soon as the store
-  verifies the epoch, then synchronize it before sending a page that relies on the raise. Restoring a
+  verifies the epoch, serialize it with append completion and credit, and synchronize it before sending
+  a page that relies on the raise. Include previously credited records in the eligible predecessor tail.
+  Completion of a pending append after the raise can never grant credit below the floor. Restoring a
   floor fences new replication credit below it, including on reconnected streams, while keeping the
   earlier records available to the successor. Pending or failed verification or synchronization makes a
   page that needs the raise unknown to the requester. An in-memory raise continues to fence appends if
@@ -807,17 +823,18 @@ Both proposed changes to the acceptance criteria await the maintainer's decision
   exist. Journal the authenticated owner's trim watermark (including a proven reconnect watermark), or
   verify coverage from the manifest when the old owner cannot send a trim. A published exclusion or
   snapshot cut may retire records it makes unreplayable. A floor advance alone preserves the tail. Store
-  `DROP` exclusions in the same ordered journal. Apply trim and drop to the live index immediately and
-  sync the journal before acknowledging those controls on a persistent stream. Owners continue to journal
-  exclusions locally and replay them before resending a tail. A definitive failure for a write already
-  admitted by a persistent holder requires a recovery-visible exclusion on every such copy or in an
-  authoritative manifest. Until then the outcome is uncertain.
+  `DROP` exclusions, trim watermarks and floors in a separate control journal ordered against the data
+  journal. Apply trim and drop to the live index immediately and sync the control entries before
+  acknowledging those controls on a persistent stream. Owners continue to journal exclusions locally
+  and replay them before resending a tail. When an append may have reached a persistent holder's file,
+  a definitive failure requires a recovery-visible exclusion on every such copy or in an authoritative
+  manifest. Until then the outcome is uncertain.
   Persist trim and exclusion state before compaction reuses space, and replace compacted files atomically
   with a bounded scratch area. Retain the floor independently of the retired payload.
 
   `durableObjects.peerBufferBytes` still caps buffered payload and in-flight fragments (256 MiB by default).
   `durableObjects.peerTailBytes` (proposed default 2 GiB per node) caps the journal, including indexes,
-  control records and compaction space. Reserve the queued framed bytes against the disk budget at
+  control records, rotation and compaction space. Charge queued framed bytes to the disk budget at
   admission and reserve room for control records. After a record is appended, discard its payload from
   memory as needed and serve it from a bounded disk read. Bounds apply across all incoming streams,
   including restored tails. A full or failed journal refuses new records through the existing retry and
@@ -828,10 +845,10 @@ Both proposed changes to the acceptance criteria await the maintainer's decision
 - **Multiple records in one transaction (#71).** Give the new record format a transaction identity within
   the source epoch, object and facet, a part number, and a final marker backed by SQLite's commit frame.
   Validate contiguous parts, WAL generation, salts and frame checksums. A legacy record still ends at a
-  commit. Earlier part ACKs only release transport credit. Confirm the transaction once the final part and
-  its complete prefix have been accepted by the required peers and the owner still holds its lease. Keep
-  the required holders for the group, and let a replacement count only after it accepts the prefix. Use a
-  single deadline for the group. Settlement, repair and exclusion cover the whole group, including earlier
+  commit. Earlier part ACKs grant only transport credit after append. Confirm the transaction once the final
+  part and its complete prefix have been appended by the required peers and the owner still holds its
+  lease. Keep the required holders for the group. A replacement counts only after appending the prefix.
+  Use one deadline for the group. Settlement, repair and exclusion cover the whole group, including earlier
   parts. Native SQL uses the database spill limit for transaction admission (default 1 GiB) and the
   recoverable record limit for each emitted part. Page unsealed parts from the owner's log for resend and
   sealing. Stream parts through the peer's bounded memory window and reserve disk space for the full
@@ -849,12 +866,13 @@ Both proposed changes to the acceptance criteria await the maintainer's decision
   and any recovery snapshot must all stop at the same complete commit for that facet.
 
 - **Rolling upgrades from 0.6.1.** Keep peer protocol revision 2 and the existing record, segment and tail
-  page formats for #201. A new owner opts in to persistent appends only on a new peer that advertises the
-  capability on CONNECT. A 0.6.1 owner or holder continues to use volatile appends on that stream. Both
-  versions can exchange ordinary records and tail pages. Claim restart protection only for records held by
-  a persistent copy that has appended them. During rollout use the existing durability expectation until
-  every node has upgraded and legacy unsealed tails have been published or recovered. Floor protection
-  across restart applies to upgraded holders with their original storage.
+  page formats for #201. A new owner negotiates append-before-ACK on a new peer that advertises the
+  capability on CONNECT. A stream involving a 0.6.1 owner or holder retains its RAM-ACK behavior.
+  Both versions can exchange ordinary records and tail pages. Enable protected confirmation cluster-wide
+  once all eligible nodes have upgraded and legacy unsealed tails have been published or recovered. In
+  protected operation a required peer contributes credit only on a stream that negotiated append-before-ACK.
+  A refusal or missing capability on a selected peer cannot turn that write into an owner-only confirmation.
+  Floor protection across restart applies to upgraded holders with their original storage.
 
   Enable #71 separately after every eligible owner, holder and recovery reader, including the workerd
   children, supports the new record format. Maintain that minimum reader version for published history.
@@ -862,17 +880,26 @@ Both proposed changes to the acceptance criteria await the maintainer's decision
   Activation requires all old processes to drain and to be excluded from rejoining or taking ownership.
   Require format support when admitting a node that can read those manifests.
 
-**Implementation acceptance.** The following restart and power-loss criteria assume the proposed
-boundaries are accepted. On three nodes, hold back segment upload, lose the owner and restart both
-holders with their disks. Check every confirmed record whose append reached a surviving peer's
-filesystem. Exercise the pre-append crash sequence separately. On simultaneous power loss, verify
-every write covered by a completed flush and measure the missing interval. Power-loss verification
-requires a fixture that drops unflushed pages. Label results from a process-kill fixture that preserves
-dirty pages as restart coverage. Repeat takeover with the store unavailable for longer than a segment
-interval, restoring it for the ownership and manifest operations. Verify disk-full refusal, reclamation
-after publication, and rejection of old-epoch records after restarting a fenced holder.
-Exercise both directions of a mixed 0.6.1 rollout. Compare confirmed insert latency on the same runner
-before and after (no regression), and report disk bytes per owner and peer. For #71, confirm and recover a
-multi-record write that exceeds the memory window, kill the owner between records and read the preceding
-complete commit, and build a native-home index larger than one record. Document the restart and flush
-guarantees in the durability guides and the spill limit when multi-record writes ship.
+**Implementation acceptance.** On three nodes, hold back upload, lose the owner and its disk, and kill
+both peer processes at arbitrary points with writes in flight. Restart peers on their intact filesystems
+and require every confirmed write after takeover. Also hold peers just before append and verify their
+pending records earn no credit. Delay a restarted holder's journal scan past the final recovery round
+and check that takeover waits for its evidence. Repeat takeover after the store is unavailable for
+longer than a segment interval, restoring it for ownership and manifest operations. For simultaneous
+power loss, verify every confirmed write covered by a completed sync and measure loss from per-copy sync coverage
+and admission times under healthy I/O. Power-loss verification requires dropping unflushed pages.
+A process-only fixture provides restart coverage. Stall sync beyond
+the budget to verify lag reporting, refusal and admission after catch-up. Exercise rotation, disk-full
+refusal, reclamation after publication, a restarted holder with a persisted floor, and mixed 0.6.1 streams
+in both directions.
+
+On the same runner and slow-disk fixture, compare confirmed-insert p50 and p99 against the current build
+at the same load, including inserts overlapping active background sync and rotation. Delay actual sync
+I/O and record the overlap and file identity, plus sample counts, refusals, timeouts and bytes written
+per node. Both percentiles must be at or below the baseline. Bring regressions and measurements back to
+the maintainer for a decision before relaxing the confirmation rule.
+
+For #71, confirm and recover a multi-record write exceeding the memory window, kill the owner between
+records and read the preceding complete commit, and build a native-home index larger than one record.
+Document the restart, flush and slow-disk admission guarantees in the durability guides and the spill
+limit when multi-record writes ship.
