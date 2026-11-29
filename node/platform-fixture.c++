@@ -47,6 +47,10 @@ PlatformDefinitions loadPlatformDefinitions() {
     KJ_REQUIRE(workerFullName(worker), "invalid target for the child-open fixture");
     result.failChildOpenForTest = worker;
   }
+  if (const auto* worker = std::getenv("COWORKERD_TEST_DISPATCH_GENERATION")) {
+    KJ_REQUIRE(workerFullName(worker), "invalid worker for the dispatch-generation fixture");
+    result.dispatchGenerationWorkerForTest = worker;
+  }
   const char* fixturePath = std::getenv("COWORKERD_PLATFORM_FIXTURE");
   if (fixturePath == nullptr) return result;
   const std::filesystem::path file(fixturePath);
