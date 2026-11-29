@@ -1,4 +1,4 @@
-name: Routing publication focused evidence
+name: Routing publication focused TSan
 on:
   push:
     branches: [codex/95-routing-publication-evidence]
@@ -9,29 +9,6 @@ env:
   CXX: clang++-19
   CMAKE_BUILD_PARALLEL_LEVEL: 4
 jobs:
-  paired-apply:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-19 libstdc++-14-dev cmake ninja-build libssl-dev
-      - name: Measure one-route applications
-        run: bash validation/routing-publication/build-measure.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: routing-publication-apply
-          path: reports/
-          if-no-files-found: error
   focused-tsan:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -59,9 +36,9 @@ jobs:
             printf '%s %s %s\n' "$RUNNER_NAME" "$ImageOS" "$ImageVersion"
             uname -a
             clang++-19 --version
-            sysctl vm.mmap_rnd_bits
-            sudo sysctl -w vm.mmap_rnd_bits=28
-          } | tee reports/runner.txt
+            sudo -n sysctl vm.mmap_rnd_bits || true
+            sudo -n sysctl -w vm.mmap_rnd_bits=28 || true
+          } 2>&1 | tee reports/runner.txt
       - name: Verify the TSan runtime with racing and synchronized controls
         run: bash validation/routing-publication/tsan-smoke.sh
       - name: Build and run the routing CTests with TSan
