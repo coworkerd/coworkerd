@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
-import { eventually, request } from './cluster.mjs';
+import { eventually, json, request } from './cluster.mjs';
 
 const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
 
@@ -12,6 +12,7 @@ export async function localWebSocketClose(cluster) {
   await cluster.deploy(tenant, 'socket', `export default { fetch(request, env, ctx) {
     if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') return new Response('ready');
     const scenario = new URL(request.url).pathname.split('/').at(-1);
+    const invocationId = request.cf.invocationId;
     const [client, socket] = Object.values(new WebSocketPair());
     socket.accept();
     socket.addEventListener('message', () => socket.close(1000, 'worker-first'));
@@ -21,11 +22,11 @@ export async function localWebSocketClose(cluster) {
       if (scenario === 'worker-first' || scenario === 'client-first') {
         ctx.waitUntil((async () => {
           await scheduler.wait(75);
-          console.log('close-signal:' + scenario + ':' + request.signal.aborted);
+          console.log('close-signal:' + scenario + ':' + invocationId + ':' + request.signal.aborted + ':' + Date.now());
         })());
       }
     });
-    return new Response(null, { status: 101, webSocket: client });
+    return new Response(null, { status: 101, webSocket: client, headers: { 'x-close-invocation': invocationId } });
   } };`, { wrangler: { compatibility_flags: ['enable_request_signal', 'web_socket_manual_reply_to_close'] } });
   const path = '/' + worker;
   const ready = () => request(cluster.urls[node], path);
@@ -35,21 +36,22 @@ export async function localWebSocketClose(cluster) {
   const next = (socket, event) => once(socket, event, { signal: AbortSignal.timeout(10000) });
   const rows = async tag => (await cluster.compose(['logs', '--no-color', '--no-log-prefix', node]))
     .split('\n').filter(line => line.startsWith(tag + ' ')).map(line => JSON.parse(line.slice(tag.length + 1)));
-  const observedOpens = new Set();
 
   async function withSocket(scenario, run) {
     const url = new URL(path + '/' + scenario, cluster.urls[node]);
     url.protocol = 'ws:';
     const socket = new WebSocket(url);
+    let invocationId;
+    socket.once('upgrade', response => { invocationId = response.headers['x-close-invocation']; });
     try {
       await next(socket, 'open');
+      assert.ok(invocationId, `the ${scenario} upgrade reports its invocation`);
       const open = await eventually(`the ${scenario} execution open row is visible`, async () => {
         const match = (await rows('[websocket]')).find(row => row.event === 'open' &&
-          row.role === 'execution' && row.workerId === worker && !observedOpens.has(row.invocationId));
-        assert.ok(match?.invocationId);
+          row.role === 'execution' && row.workerId === worker && row.invocationId === invocationId);
+        assert.ok(match, `execution open row for ${invocationId}`);
         return match;
       });
-      observedOpens.add(open.invocationId);
       const closed = next(socket, 'close').then(([code, reason]) => [code, reason.toString()]);
       closed.catch(() => {});
       await run(socket, open, closed);
@@ -68,6 +70,49 @@ export async function localWebSocketClose(cluster) {
     .filter(row => row.invocationId === open.invocationId && row.stage.startsWith('websocket-workerd-'))
     .map(row => row.stage);
 
+  async function closeSignal(open, scenario) {
+    const prefix = `close-signal:${scenario}:${open.invocationId}:`;
+    const nativeSignals = async () => {
+      const nativeLog = await cluster.compose(['exec', '-T', node, 'cat', '/var/lib/coworkerd/logs/workerd.log']);
+      return nativeLog.split('\n').filter(line => line.startsWith(prefix));
+    };
+    const route = `${tenant.path}/workers/socket/logs`;
+    let lastReply;
+    let lastPollAtUnixMs;
+    try {
+      const signal = await eventually(`the tenant log includes the ${scenario} close-signal for ${open.invocationId}`, async () => {
+        lastReply = await cluster.api(route, { token: tenant.token });
+        lastPollAtUnixMs = Date.now();
+        const matches = lastReply.lines.filter(row => row.message?.startsWith(prefix));
+        assert.equal(matches.length, 1);
+        const { nodeId, processId, workerId, versionId, message } = matches[0];
+        assert.deepEqual({ nodeId, processId, workerId, versionId },
+          { nodeId: node, processId: open.processId, workerId: worker, versionId: open.versionId });
+        assert.match(message.slice(prefix.length), /^false:\d+$/);
+        return message;
+      });
+      await eventually(`the native log includes the same ${scenario} close-signal`, async () => {
+        assert.deepEqual(await nativeSignals(), [signal]);
+      });
+    } catch (error) {
+      const directRoute = `/__coworkerd/logs?worker=${worker}`;
+      const [native, direct, state] = await Promise.allSettled([
+        nativeSignals(),
+        request(cluster.urls[node], directRoute, { token: cluster.management }).then(reply => json(reply, 200, directRoute)),
+        cluster.state(node).then(({ tenantLogPosts, processes }) => ({
+          tenantLogPosts, workerLogs: processes.output?.workerLogs,
+          processOutput: processes.entries.find(row => row.processId === open.processId)?.output,
+        })),
+      ]);
+      console.error('WebSocket close log evidence', JSON.stringify({
+        scenario, open, native: native.value ?? native.reason?.message,
+        api: lastReply, lastPollAtUnixMs, direct: direct.value ?? direct.reason?.message,
+        state: state.value ?? state.reason?.message, collectedAtUnixMs: Date.now(),
+      }));
+      throw error;
+    }
+  }
+
   for (const scenario of ['worker-first', 'client-first']) {
     await withSocket(scenario, async (socket, open, closed) => {
       if (scenario === 'worker-first') socket.send('close');
@@ -85,11 +130,7 @@ export async function localWebSocketClose(cluster) {
           assert.deepEqual(await settlement(open), ['websocket-workerd-complete']);
         });
       }
-      await eventually('the Worker observes a non-aborted signal after the handshake', async () => {
-        const { lines } = await cluster.api(`${tenant.path}/workers/socket/logs`, { token: tenant.token });
-        const signals = lines.filter(row => row.message?.startsWith('close-signal:' + scenario));
-        assert.deepEqual(signals.map(row => row.message), ['close-signal:' + scenario + ':false']);
-      });
+      await closeSignal(open, scenario);
       assert.ok(!(await settlement(open)).includes('websocket-workerd-grace-expired'));
     });
   }
