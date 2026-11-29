@@ -1,4 +1,5 @@
 #include "invocation-contract.h"
+#include "invocation-leases.h"
 #include "admission-credits.h"
 #include "ingress-routing.h"
 #include "tenant-execution.h"
@@ -76,7 +77,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <queue>
 #include <optional>
 #include <random>
 #include <netinet/in.h>
@@ -295,6 +295,8 @@ struct PlacementDefinition {
 };
 
 using coworkerd::OpenEvent;
+using coworkerd::InvocationLeaseGeneration;
+using coworkerd::InvocationLeaseState;
 // `reason`, when set, says why instead of "no ready ... process" (nothing was sent either way).
 struct ProcessUnavailable {
   bool quarantine = false;
@@ -354,6 +356,7 @@ struct ExecutionRecord {
   std::string ingressServerId;
   bool coldStart = false;
   bool dispatched = true;
+  InvocationLeaseGeneration leaseGeneration{};
 };
 
 struct DebitRecord {
@@ -366,40 +369,6 @@ struct DebitRecord {
   uint32_t remainingAfter;
   uint16_t depth;
   double expiresAtMonotonicMs;
-};
-
-struct InvocationLeaseState {
-  std::string treeId;
-  coworkerd::InvocationBudget budget;
-  uint16_t depth;
-  double expiresAtMonotonicMs;
-  SharedVersionPins pins;
-  std::string ingressServerId;
-  // A WebSocket connection's lease (ServerCore::renewLease): the deadline the runtime was given, which its Binding calls
-  // present, once the lease was renewed past it (0: never renewed), and whether the open connection holds the lease, so
-  // that its expiry refuses the calls of its handlers until the next message renews it but does not remove it.
-  double presentedExpiresAtMonotonicMs = 0;
-  bool held = false;
-  bool budgetHeld = false;
-  struct PlatformSource {
-    const coworkerd::PlatformDefinition* definition;
-    VersionPin pin;
-    std::string processId, generation;
-  };
-  std::optional<PlatformSource> platformSource;
-  std::shared_ptr<coworkerd::RequestLease> requestLease;
-  bool presents(double value) const {
-    return coworkerd::presentsLease(value, expiresAtMonotonicMs, presentedExpiresAtMonotonicMs);
-  }
-  bool live(double now) const {
-    return requestLease ? requestLease->remainingMs() > 0 : expiresAtMonotonicMs > now;
-  }
-  double childDeadline(double now, double preparationLimitMs) const {
-    return requestLease ? now + std::min(preparationLimitMs, requestLease->remainingMs()) : expiresAtMonotonicMs;
-  }
-  bool hasActiveBudget(double now) const {
-    return budgetHeld || held || live(now);
-  }
 };
 
 class InvocationBudgetLifetime final: public rpc::InvocationBudgetLifetime::Server {
@@ -499,18 +468,6 @@ constexpr uint16_t MAX_DURABLE_HOPS = 8;
 constexpr uint16_t MAX_BINDING_DEPTH = 8;
 enum class SubrequestKind { worker, object, d1 };
 
-struct LeaseExpiry {
-  double expiresAtMonotonicMs;
-  std::string invocationId;
-
-  bool operator>(const LeaseExpiry& other) const {
-    if (expiresAtMonotonicMs != other.expiresAtMonotonicMs) {
-      return expiresAtMonotonicMs > other.expiresAtMonotonicMs;
-    }
-    return invocationId > other.invocationId;
-  }
-};
-
 struct InvocationRejection {
   uint status = 503;
   std::string code;
@@ -563,6 +520,7 @@ bool rerouteAfter(const InvocationRejection& refusal) {
 class ServerCore;
 struct AdmissionSlot {
   coworkerd::AdmissionCredits::Reservation credit;
+  InvocationLeaseGeneration leaseGeneration{};
   std::shared_ptr<coworkerd::ProcessCall> process;
   std::shared_ptr<coworkerd::RequestLease> requestLease;
   bool closeLeaseOnFinish = false;
@@ -1093,14 +1051,14 @@ public:
     };
   }
   coworkerd::EgressDebit chargeEgress(const std::string& invocationId, bool fromDurableProcess) {
-    auto lease = leases.find(invocationId);
-    if (lease == leases.end() || !lease->second.hasActiveBudget(monotonicTimeMs())) {
+    auto* lease = leases.find(invocationId);
+    if (!lease || !lease->hasActiveBudget(monotonicTimeMs())) {
       // Actor work between incoming events still uses the node's egress policy.
       if (fromDurableProcess) return coworkerd::EgressDebit::charged;
       ++expiredLeaseRejections;
       return coworkerd::EgressDebit::expired;
     }
-    if (lease->second.budget.debit(false) == coworkerd::BudgetDebit::subrequestsExhausted) {
+    if (lease->budget.debit(false) == coworkerd::BudgetDebit::subrequestsExhausted) {
       ++budgetRejections;
       return coworkerd::EgressDebit::exhausted;
     }
@@ -1400,9 +1358,9 @@ public:
       double presentedExpiresAtMonotonicMs, double* deadline = nullptr) {
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
-    auto parent = leases.find(parentInvocationId);
-    if (parent == leases.end() || parent->second.treeId != treeId || !parent->second.live(nowMonotonicMs) ||
-        !parent->second.presents(presentedExpiresAtMonotonicMs)) {
+    auto* parent = leases.find(parentInvocationId);
+    if (!parent || parent->treeId != treeId || !parent->live(nowMonotonicMs) ||
+        !parent->presents(presentedExpiresAtMonotonicMs)) {
       ++expiredLeaseRejections;
       lastRejection = "lease expired before execution for parent=" + parentInvocationId + " tree=" + treeId +
           " (ASSETS Binding) nowMonotonicMs=" + std::to_string(nowMonotonicMs) +
@@ -1410,8 +1368,8 @@ public:
       std::cerr << "[server] reject " << cleanReason(lastRejection) << std::endl;
       KJ_FAIL_REQUIRE(lastRejection.c_str());
     }
-    if (deadline) *deadline = parent->second.childDeadline(nowMonotonicMs, leaseConfig.ttlMs);
-    return parent->second.pins;
+    if (deadline) *deadline = parent->childDeadline(nowMonotonicMs, leaseConfig.ttlMs);
+    return parent->pins;
   }
   kj::Promise<coworkerd::AssetRead> assetBytes(const coworkerd::CodeAsset& asset, double deadline) {
     return desiredState.assetBytes(asset, deadline - monotonicTimeMs());
@@ -1494,8 +1452,8 @@ public:
 
   // ---- JS RPC (docs/compatibility.md, section 7) ----
   std::shared_ptr<coworkerd::RequestLease> requestLeaseFor(const std::string& invocationId) const {
-    auto found = leases.find(invocationId);
-    return found == leases.end() ? nullptr : found->second.requestLease;
+    auto* found = leases.find(invocationId);
+    return found ? found->requestLease : nullptr;
   }
 
   // The call tree's lease, as a promise that fails when it runs out: a capability this node handed a caller for a
@@ -1545,36 +1503,18 @@ public:
   // The executing node holds the lease while the connection is open. Each message renews the deadline and refills
   // both balances to the invocation's own limits. Binding calls charge the current balance when callbacks for
   // different messages overlap. They present the deadline the runtime was given at the start (presents()).
-  void holdLease(const std::string& invocationId) {
-    auto lease = leases.find(invocationId);
-    if (lease == leases.end()) return;
-    auto& state = lease->second;
-    state.held = true;
-    if (state.requestLease) {
-      // The 101 ends the HTTP exchange. Later messages use the existing fixed, renewable lease.
-      state.requestLease.reset();
-      state.presentedExpiresAtMonotonicMs = state.expiresAtMonotonicMs;
-      state.expiresAtMonotonicMs = monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs);
-    }
+  void holdLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
+    leases.holdSocket(invocationId, generation, monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs));
   }
-  void renewLease(const std::string& invocationId) {
-    auto lease = leases.find(invocationId);
-    if (lease == leases.end()) return;
-    auto& state = lease->second;
-    state.budget.refill();
-    const auto renewed = monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs);
-    if (renewed <= state.expiresAtMonotonicMs) return;
-    if (state.presentedExpiresAtMonotonicMs == 0) state.presentedExpiresAtMonotonicMs = state.expiresAtMonotonicMs;
-    state.expiresAtMonotonicMs = renewed;
-    leaseExpiries.push({renewed, invocationId});
-    ++renewedLeases;
+  void receiveSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation) {
+    const auto deadline = monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs);
+    if (leases.receiveSocketMessage(invocationId, generation, deadline, [&] { nextLogEvent(invocationId); }) ==
+        coworkerd::InvocationLeases::SocketMessage::RENEWED)
+      ++renewedLeases;
   }
   // The connection ended: its lease expires as any other from here on.
-  void releaseLease(const std::string& invocationId) {
-    auto lease = leases.find(invocationId);
-    if (lease == leases.end()) return;
-    lease->second.held = false;
-    leaseExpiries.push({lease->second.expiresAtMonotonicMs, invocationId});
+  void releaseLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
+    leases.releaseSocket(invocationId, generation);
   }
 
   // ---- A Worker's log lines: 256 KB an event ----
@@ -1611,7 +1551,7 @@ public:
     std::erase_if(logEvents, [&](const auto& item) { return now - item.second.lastAt > 600000; });
     // A quiet held connection still needs its invocation-to-object attribution when its next message arrives.
     std::erase_if(logObjects, [&](const auto& item) {
-      return now - item.second.second > 600000 && !leases.contains(item.first);
+      return now - item.second.second > 600000 && !leases.find(item.first);
     });
   }
   // Whether a line of `bytes` fits in its event's budget; `warn` is set for the first line of an event that does not.
@@ -2506,7 +2446,7 @@ public:
     const auto budget = invocationBudget(*version);
     InvocationLeaseState lease{id, budget, 0, expires, pins, serverConfig.serverId};
     lease.requestLease = std::move(requestLease);
-    addLease(id, std::move(lease));
+    leases.add(id, std::move(lease));
     return execute(std::move(version), sequence, id, id, std::move(kind), {}, 0, 0,
         budget.subrequestLimit, 0, expires, pins, std::move(slot), std::move(process), serverConfig.serverId,
         check.coldLoaded);
@@ -2711,7 +2651,7 @@ public:
       InvocationLeaseState lease{allocation->treeId, budget, allocation->depth,
           allocation->expiresAtMonotonicMs, allocation->pins, allocation->ingressServerId};
       lease.requestLease = allocation->requestLease;
-      addLease(id, std::move(lease));
+      leases.add(id, std::move(lease));
       return execute(std::move(version), sequence, std::move(id), allocation->treeId, "durable", allocation->parentInvocationId,
           allocation->callSequence, allocation->orderSequence, budget.subrequestLimit, allocation->depth,
           allocation->expiresAtMonotonicMs, allocation->pins, std::move(slot), std::move(process), allocation->ingressServerId, false, &target,
@@ -2727,7 +2667,7 @@ public:
       lease.requestLease->startFixed(leaseConfig.alarmWallMs * kj::MILLISECONDS);
       if (slot) slot->closeLeaseOnFinish = true;
     }
-    addLease(id, std::move(lease));
+    leases.add(id, std::move(lease));
     return execute(std::move(version), sequence, std::move(id), tree, "durable", {}, 0, 0, budget.subrequestLimit,
         0, expires, pins, std::move(slot), std::move(process), serverConfig.serverId, false, &target,
         &*root);
@@ -2744,13 +2684,13 @@ public:
     // Coworkerd Servers are assumed to share one trust domain. The trusted runtime
     // descriptor and RemoteInvocation fields are accepted directly. Crossing a
     // trust-domain boundary requires a new authentication and authorization design.
-    auto parent = leases.find(parentInvocationId);
-    if (parent == leases.end() || parent->second.treeId != treeId ||
-        !parent->second.live(nowMonotonicMs) ||
-        !parent->second.presents(presentedExpiresAtMonotonicMs)) {
-      if (parent != leases.end() && !parent->second.live(nowMonotonicMs) &&
-          !parent->second.held && !parent->second.budgetHeld) {
-        leases.erase(parent);
+    auto* parent = leases.find(parentInvocationId);
+    if (!parent || parent->treeId != treeId ||
+        !parent->live(nowMonotonicMs) ||
+        !parent->presents(presentedExpiresAtMonotonicMs)) {
+      if (parent && !parent->live(nowMonotonicMs) &&
+          !parent->held && !parent->budgetHeld) {
+        leases.discard(parentInvocationId, parent->generation);
       }
       ++expiredLeaseRejections;
       lastRejection = "lease expired before execution for parent=" +
@@ -2760,13 +2700,13 @@ public:
       std::cerr << "[server] reject " << cleanReason(lastRejection) << std::endl;
       KJ_FAIL_REQUIRE(lastRejection.c_str());
     }
-    auto inherited = coworkerd::inheritLease(parent->second);
-    auto depth = static_cast<uint16_t>(parent->second.depth + 1);
-    KJ_REQUIRE(depth > parent->second.depth, "invocation depth overflow");
+    auto inherited = coworkerd::inheritLease(*parent);
+    auto depth = static_cast<uint16_t>(parent->depth + 1);
+    KJ_REQUIRE(depth > parent->depth, "invocation depth overflow");
     if (kind == SubrequestKind::worker && depth > MAX_BINDING_DEPTH) {
       KJ_FAIL_REQUIRE("Binding call depth exceeds the hop limit");
     }
-    auto& budget = parent->second.budget;
+    auto& budget = parent->budget;
     const auto parentRemainingBefore = budget.remaining;
     uint64_t* nextOrder = nullptr;
     if (leaseConfig.naive()) {
@@ -2795,21 +2735,21 @@ public:
       parentRemainingBefore - budget.remaining,
       budget.remaining,
       depth,
-      parent->second.childDeadline(nowMonotonicMs, leaseConfig.ttlMs),
-      parent->second.pins,
+      parent->childDeadline(nowMonotonicMs, leaseConfig.ttlMs),
+      parent->pins,
       false,
       inherited.ingressServerId,
     };
-    allocation.requestLease = parent->second.requestLease;
+    allocation.requestLease = parent->requestLease;
     return allocation;
   }
 
   std::optional<ChildAllocation> allocateActorChild(const std::string& treeId, const std::string& invocationId,
       double presentedDeadline, bool database) {
-    auto found = leases.find(invocationId);
+    auto* found = leases.find(invocationId);
     const auto now = monotonicTimeMs();
-    if (found == leases.end() || !found->second.hasActiveBudget(now)) return std::nullopt;
-    auto& parent = found->second;
+    if (!found || !found->hasActiveBudget(now)) return std::nullopt;
+    auto& parent = *found;
     if (parent.treeId != treeId || !parent.presents(presentedDeadline)) {
       ++expiredLeaseRejections;
       lastRejection = "lease expired before execution for parent=" + invocationId + " tree=" + treeId;
@@ -2843,7 +2783,7 @@ public:
       allocation.ingressServerId,
     };
     lease.requestLease = allocation.requestLease;
-    addLease(invocationId, std::move(lease));
+    leases.add(invocationId, std::move(lease));
     return execute(
         std::move(version),
         sequence,
@@ -2884,7 +2824,7 @@ public:
     const auto budget = invocationBudget(*version);
     InvocationLeaseState lease{treeId, budget, depth, expiresAtMonotonicMs, pins, ingressServerId};
     lease.requestLease = std::move(requestLease);
-    addLease(invocationId, std::move(lease));
+    leases.add(invocationId, std::move(lease));
     return execute(
         std::move(version),
         sequence,
@@ -2986,12 +2926,18 @@ private:
       std::string ingressServerId = {}, bool coldLoaded = false, const DurableTarget* durable = nullptr,
       const coworkerd::RootDispatch* root = nullptr) {
 
-    KJ_ON_SCOPE_FAILURE(leases.erase(invocationId));
+    auto* lease = leases.find(invocationId);
+    KJ_ASSERT(lease != nullptr, "execution requires a published invocation lease");
+    const auto generation = lease->generation;
+    KJ_ON_SCOPE_FAILURE(leases.discard(invocationId, generation));
     if (!parentInvocationId.empty() && version->workerId == platformDefinitions.failChildOpenForTest) {
       KJ_FAIL_REQUIRE("child-open fixture stopped dispatch");
     }
     auto timing = slot ? slot->timing : nullptr;
-    if (slot) slot->requestLease = requestLeaseFor(invocationId);
+    if (slot) {
+      slot->leaseGeneration = generation;
+      slot->requestLease = lease->requestLease;
+    }
     if (timing) { timing->invocationId = invocationId; timing->treeId = treeId; timing->target = version->key(); }
     pathMark(timing, "open-execution");
     if (slot && durable == nullptr) {
@@ -3004,7 +2950,7 @@ private:
     if (durable && durable->platformClass) {
       const auto* definition = platformDefinition(durable->platformClass->definition);
       KJ_REQUIRE(definition != nullptr, "the platform definition is unavailable");
-      leases.at(invocationId).platformSource = InvocationLeaseState::PlatformSource{
+      lease->platformSource = InvocationLeaseState::PlatformSource{
           definition, coworkerd::versionPin(*version), process->processId, std::to_string(process->generation)};
     }
     auto descriptor = encodeDescriptor(
@@ -3040,25 +2986,30 @@ private:
       ingressServerId,
       // The load check before this dispatch loaded the version: this call's cold start.
       coldLoaded,
+      true,
+      generation,
     }));
     const bool ingress = executions.back()->kind == "ingress";
     const bool peerIngress = ingress && !ingressServerId.empty() && ingressServerId != serverConfig.serverId;
     const auto deferredCpu = slot && durable == nullptr ? coworkerd::deferPreparedCpuUsage(process) : std::function<void(bool)>();
     const bool threadedDurable = durable && process->threadedDurableRole();
-    auto decision = [this, lifetime = std::weak_ptr<int>(executionLifetime), slotRef = std::weak_ptr<AdmissionSlot>(slot), version, process, invocationId, treeId = std::move(treeId),
+    auto decision = [this, lifetime = std::weak_ptr<int>(executionLifetime), slotRef = std::weak_ptr<AdmissionSlot>(slot),
+                     version, process, invocationId, generation, treeId = std::move(treeId),
                      ingress, peerIngress, deferredCpu, threadedDurable](bool executed) {
       // Preserve durable accounting on a lost reply. Only the child's explicit pre-execution refusal cancels the charge.
       if (threadedDurable) executed = process->preExecutionRefusal == coworkerd::PreExecutionRefusal::NONE;
       if (deferredCpu) deferredCpu(executed);
       if (lifetime.expired()) return;
-      pendingDispatchDecisions.erase(invocationId);
+      auto pending = pendingDispatchDecisions.find(invocationId);
+      if (pending != pendingDispatchDecisions.end() && pending->second.generation == generation)
+        pendingDispatchDecisions.erase(pending);
       if (!executed) {
-        for (auto& item : executions) if (item->invocationId == invocationId) {
+        for (auto& item : executions) if (item->invocationId == invocationId && item->leaseGeneration == generation) {
           if (item.use_count() != 1) item = std::make_shared<ExecutionRecord>(*item);
           item->dispatched = false;
         }
         process->snapshotAfterFailure();
-        leases.erase(invocationId);
+        leases.discard(invocationId, generation);
         const auto current = slotRef.lock();
         const auto refusal = threadedDurable ? this->durableStartRefusal(process->preExecutionRefusal) :
             this->refusal(current && !current->rejectionCode.empty() ? current->rejectionCode : "CODE_UNAVAILABLE",
@@ -3075,7 +3026,7 @@ private:
     };
     if (slot && (durable == nullptr || threadedDurable)) {
       slot->executionDecision = std::move(decision);
-      if (!threadedDurable) pendingDispatchDecisions[invocationId] = slot;
+      if (!threadedDurable) pendingDispatchDecisions[invocationId] = {generation, slot};
     } else {
       decision(true);
     }
@@ -3103,10 +3054,10 @@ private:
     const bool threadedSql = durable && durable->sqlDeadline && durable->platformClass && process->threadedDurableRole();
     if (slot) slot->threadedSql = threadedSql;
     auto token = capnp::Capability::Client(kj::heap<InvocationBudgetLifetime>(
-        [this, lifetime = std::weak_ptr<int>(executionLifetime), invocationId] {
-      if (!lifetime.expired()) releaseInvocationBudget(invocationId);
+        [this, lifetime = std::weak_ptr<int>(executionLifetime), invocationId, generation] {
+      if (!lifetime.expired() && leases.releaseBudget(invocationId, generation, monotonicTimeMs())) ++expiredLeases;
     }));
-    leases.at(invocationId).budgetHeld = true;
+    leases.holdBudget(invocationId, generation);
     auto opened = runtime.open(process, descriptor, version->definitionHash,
         slot ? slot->nativeProps : NativeProps(), kj::mv(token), threadedSql,
         durable == nullptr && slot ? slot->requestLease : nullptr);
@@ -3127,7 +3078,7 @@ public:
       const std::string& state, const std::string& reason, const std::string& stage = "", const std::string& codeStage = "") {
     auto found = pendingDispatchDecisions.find(invocation);
     if (found == pendingDispatchDecisions.end()) return std::nullopt;
-    auto slot = found->second.lock();
+    auto slot = found->second.slot.lock();
     if (!slot || slot->decided || receipt != slot->dispatchReceipt ||
         (state != "capacity-rejected" && state != "load-rejected")) return std::nullopt;
     auto refused = refusal("OVERLOADED", "process admission budget is full", 503, slot->root);
@@ -3244,10 +3195,10 @@ public:
       const std::string& generation = {}, const std::string& definitionHash = {}) {
     if (workerId.ends_with(coworkerd::PLATFORM_WORKER_SUFFIX) ||
         coworkerd::workerNameOf(workerId) == coworkerd::DATABASE_WORKER_NAME) {
-      const auto found = leases.find(invocationId);
+      const auto* found = leases.find(invocationId);
       const VersionPin requested{workerId, versionId, expectedHash, definitionHash};
-      KJ_REQUIRE(found != leases.end() && found->second.platformSource, "platform source requires an admitted event");
-      const auto& authority = *found->second.platformSource;
+      KJ_REQUIRE(found && found->platformSource, "platform source requires an admitted event");
+      const auto& authority = *found->platformSource;
       KJ_REQUIRE(authority.pin == requested && authority.processId == processId && authority.generation == generation,
           "platform source authority mismatch");
       ++sourceFetches;
@@ -3297,8 +3248,8 @@ public:
     std::set<const VersionPins*> pinTables;
     size_t pinReferences = 0;
     std::vector<std::pair<std::string, InvocationLeaseState>> stateLeases;
-    stateLeases.reserve(leases.size());
-    for (const auto& [id, lease] : leases) {
+    stateLeases.reserve(leases.records().size());
+    for (const auto& [id, lease] : leases.records()) {
       pinTables.insert(lease.pins.get());
       pinReferences += lease.pins->size();
       stateLeases.emplace_back(id, lease);
@@ -3519,8 +3470,8 @@ public:
     out.count("debits", debits.size());  // Latest MAX_EXECUTION_RECORDS (1024) debits.
     out.count("decisionTimes", decisionTimes.size());  // Latest MAX_EXECUTION_RECORDS (1024) placement timings.
     out.count("recentTrials", recentTrials.size());  // Latest 32 trial records.
-    out.count("leases", leases.size());  // Held connections, or unheld invocations until their lease deadline.
-    out.count("leaseExpiries", leaseExpiries.size());  // Deadline queue, including stale renewals until their deadline.
+    out.count("leases", leases.records().size());  // Held connections, or unheld invocations until their lease deadline.
+    out.count("leaseExpiries", leases.expiryCount());  // Deadline queue, including stale renewals until their deadline.
     out.count("nextArrivalOrder", nextArrivalOrder.size());  // Naive-order mode only; retained for the daemon lifetime.
     out.count("loadConfirmed", loadConfirmed.size());  // Old process/version confirmations reaped every 50 reaper runs.
     out.count("objects", objects.size());  // Recent object activity; objectBegin prunes quiet, inactive entries after ten minutes.
@@ -3812,27 +3763,6 @@ private:
     return kj::str(plain.descriptor(std::move(encoded)).c_str());
   }
 
-  void addLease(std::string invocationId, InvocationLeaseState state) {
-    auto [lease, inserted] = leases.emplace(invocationId, std::move(state));
-    KJ_ASSERT(inserted, "duplicate invocation lease");
-    if (!lease->second.requestLease) {
-      leaseExpiries.push({lease->second.expiresAtMonotonicMs, std::move(invocationId)});
-    }
-  }
-
-  void releaseInvocationBudget(const std::string& invocationId) noexcept {
-    auto lease = leases.find(invocationId);
-    if (lease == leases.end()) return;
-    lease->second.budgetHeld = false;
-    // The native event owns this budget through its drain. End its caller watch
-    // when the event releases it, even while the root and other calls stay live.
-    const bool expired = !lease->second.live(monotonicTimeMs());
-    if (!lease->second.held && (lease->second.requestLease || expired)) {
-      leases.erase(lease);
-      if (expired) ++expiredLeases;
-    }
-  }
-
   void debitBinding(coworkerd::InvocationBudget& budget, bool database,
       const std::string& treeId, const std::string& invocationId) {
     const auto debit = budget.debit(database, !leaseConfig.naive());
@@ -3849,17 +3779,7 @@ private:
   }
 
   void expireLeases(double nowMonotonicMs) {
-    while (!leaseExpiries.empty() &&
-        leaseExpiries.top().expiresAtMonotonicMs <= nowMonotonicMs) {
-      auto expiry = leaseExpiries.top();
-      leaseExpiries.pop();
-      auto lease = leases.find(expiry.invocationId);
-      if (lease != leases.end() && !lease->second.held && !lease->second.budgetHeld &&
-          lease->second.expiresAtMonotonicMs == expiry.expiresAtMonotonicMs) {
-        leases.erase(lease);
-        ++expiredLeases;
-      }
-    }
+    expiredLeases += leases.expire(nowMonotonicMs);
   }
 
   coworkerd::DesiredState& desiredState;
@@ -3871,7 +3791,11 @@ private:
       placementReadingForTest("COWORKERD_NODE_CPU_PERMILLE_FOR_TEST", coworkerd::NODE_CPU_FULL_PERMILLE);
   coworkerd::MemoryWatermark& memory;
   std::deque<std::shared_ptr<ExecutionRecord>> executions;
-  std::map<std::string, std::weak_ptr<AdmissionSlot>> pendingDispatchDecisions;
+  struct PendingDispatchDecision {
+    InvocationLeaseGeneration generation;
+    std::weak_ptr<AdmissionSlot> slot;
+  };
+  std::map<std::string, PendingDispatchDecision> pendingDispatchDecisions;
   struct PreparationBytes { uint64_t bytes, used; };
   std::map<std::string, PreparationBytes> preparationBytes;
   mutable coworkerd::PlainPlanCache plainPlanCache;
@@ -3881,11 +3805,7 @@ private:
   kj::TaskSet preparationByteTasks{preparationErrors};
   std::shared_ptr<int> executionLifetime = std::make_shared<int>(0);
   std::deque<std::shared_ptr<DebitRecord>> debits;
-  std::map<std::string, InvocationLeaseState> leases;
-  std::priority_queue<
-      LeaseExpiry,
-      std::vector<LeaseExpiry>,
-      std::greater<LeaseExpiry>> leaseExpiries;
+  coworkerd::InvocationLeases leases;
   std::map<std::string, uint64_t> nextArrivalOrder;
   LeaseConfig leaseConfig;
   ServerConfig serverConfig;
@@ -4926,9 +4846,11 @@ public:
     identity.handshakeMs = monotonicTimeMs() - startedAt;
     const auto invocation = process->invocationId;
     WebSocketRelay::Hooks hooks;
-    hooks.message = [&server, invocation]() {
-      server.renewLease(invocation);
-      server.nextLogEvent(invocation);
+    const auto leaseGeneration = slot->leaseGeneration;
+    // Managed frames use deliverDurableSocket(), which opens a fresh object
+    // log event on dispatch even after the upgrade's ordinary lease retires.
+    if (!nodeTransport) hooks.message = [&server, invocation, leaseGeneration]() {
+      server.receiveSocketMessage(invocation, leaseGeneration);
     };
     hooks.limitCode = [process]() -> std::string {
       if (process->processMemoryPressure()) return "PROCESS_MEMORY_PRESSURE";
@@ -4936,7 +4858,7 @@ public:
       if (process->cpuLimitExceeded()) return "CPU_LIMIT_EXCEEDED";
       return {};
     };
-    hooks.ended = [&server, invocation]() { server.releaseLease(invocation); };
+    hooks.ended = [&server, invocation, leaseGeneration]() { server.releaseLease(invocation, leaseGeneration); };
     hooks.propagateAbruptClose = true;
     slot->report(101, "");
     auto pipe = kj::newWebSocketPipe();
@@ -4947,7 +4869,7 @@ public:
       relay->holdObject(*slot->durableLog, slot->durableObject, process->processId, process->generation);
     if (nodeTransport) managedInput = relay->useNodeTransport(std::strtoull(server.epoch().c_str(), nullptr, 10),
         server.socketDispatch(), slot->durableDefinition, facet);
-    if (!nodeTransport) server.holdLease(invocation);
+    if (!nodeTransport) server.holdLease(invocation, leaseGeneration);
     // Between two messages the connection is not executing: the node's admission count and the process's calls in flight
     // leave it; its request context stays open in workerd until the connection ends.
     slot->finish();

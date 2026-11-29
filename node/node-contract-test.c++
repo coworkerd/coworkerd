@@ -2,6 +2,7 @@
 #include "config.h"
 #include "code-package.h"
 #include "invocation-contract.h"
+#include "invocation-leases.h"
 #include "admission-credits.h"
 #include "ingress-routing.h"
 #include "peer-liveness.h"
@@ -632,6 +633,186 @@ void liveRequestLease() {
   KJ_REQUIRE(alarm.remainingMs() == 900'000, "an alarm has a fixed wall limit");
   alarm.close();
   KJ_REQUIRE(alarm.whenClosing().poll(waitScope) && alarm.whenClosed().poll(waitScope));
+}
+
+void invocationLeaseLifecycle() {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  InvocationLeases leases;
+  const auto pins = std::make_shared<const VersionPins>();
+  auto make = [&](std::shared_ptr<RequestLease> request = {}) {
+    InvocationLeaseState lease{"tree", {4, 2}, 1, 100, pins, "ingress"};
+    lease.requestLease = std::move(request);
+    return lease;
+  };
+  const auto fixed = leases.add("fixed", make());
+  KJ_REQUIRE(leases.expiryCount() == 1 && leases.find("fixed")->presents(100));
+  leases.holdBudget("fixed", fixed);
+  KJ_REQUIRE(leases.expire(100) == 0 && leases.find("fixed")->hasActiveBudget(100));
+  KJ_REQUIRE(leases.releaseBudget("fixed", fixed, 100) && !leases.find("fixed"));
+  KJ_REQUIRE(!leases.releaseBudget("fixed", fixed, 100));
+
+  const auto early = leases.add("early", make());
+  leases.holdBudget("early", early);
+  KJ_REQUIRE(!leases.releaseBudget("early", early, 99) && leases.find("early")->live(99));
+  KJ_REQUIRE(leases.expire(100) == 1 && !leases.find("early"));
+
+  auto caller = std::make_shared<RequestLease>(timer);
+  const auto live = leases.add("live", make(caller));
+  leases.holdBudget("live", live);
+  KJ_REQUIRE(leases.expiryCount() == 0 && leases.find("live")->childDeadline(110, 30) == 140);
+  KJ_REQUIRE(!leases.releaseBudget("live", live, 110) && !leases.find("live"));
+  KJ_REQUIRE(!caller->isClosed(), "dropping the record detaches its watch while the caller is still live");
+  const auto closing = leases.add("closing", make(caller));
+  leases.holdBudget("closing", closing);
+  caller->close();
+  KJ_REQUIRE(leases.releaseBudget("closing", closing, 110) && !leases.find("closing"));
+
+  auto http = std::make_shared<RequestLease>(timer);
+  const auto socket = leases.add("socket", make(http));
+  leases.holdBudget("socket", socket);
+  leases.holdSocket("socket", socket, 130);
+  auto* held = leases.find("socket");
+  KJ_REQUIRE(held->held && !held->requestLease && held->presents(100) && !held->presents(130));
+  KJ_REQUIRE(held->budget.debit(true) == BudgetDebit::charged);
+  using SocketMessage = InvocationLeases::SocketMessage;
+  auto receive = [&](double deadline) { return leases.receiveSocketMessage("socket", socket, deadline, [] {}); };
+  KJ_REQUIRE(receive(130) == SocketMessage::ACCEPTED && held->budget.remaining == 4 && held->budget.d1Remaining == 2);
+  KJ_REQUIRE(receive(140) == SocketMessage::RENEWED);
+  KJ_REQUIRE(receive(160) == SocketMessage::RENEWED);
+  KJ_REQUIRE(!leases.releaseBudget("socket", socket, 141) && leases.expire(140) == 0);
+  leases.releaseSocket("socket", socket);
+  KJ_REQUIRE(leases.expire(159) == 0 && leases.expire(160) == 1 && leases.records().empty());
+}
+
+void invocationLeaseGeneration(const std::string_view which) {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  InvocationLeases leases;
+  AdmissionCredits credits;
+  const std::string key = "node.invocation";
+  const std::string worker = "alpha/worker";
+  auto oldRequest = std::make_shared<RequestLease>(timer);
+  InvocationLeaseState previous{"old-tree", {4, 2}, 0, 100, nullptr, "ingress"};
+  if (which == "expiry") {
+    // A fixed lease queues an expiry. The replacement is live and has no
+    // queued expiry, even though it has the same presented deadline.
+    const auto old = leases.add(key, std::move(previous));
+    leases.discard(key, old);
+    auto replacement = std::make_shared<RequestLease>(timer);
+    InvocationLeaseState next{"new-tree", {4, 2}, 0, 100, nullptr, "ingress"};
+    next.requestLease = replacement;
+    leases.add(key, std::move(next));
+    KJ_REQUIRE(leases.expire(100) == 0 && leases.find(key) && leases.find(key)->requestLease == replacement,
+        "a queued old expiry must not remove the replacement");
+    return;
+  }
+
+  previous.requestLease = oldRequest;
+  const auto old = leases.add(key, std::move(previous));
+  leases.holdBudget(key, old);
+  auto oldCredit = credits.reserve(true, "alpha", &worker);
+  auto ready = kj::newPromiseAndFulfiller<void>();
+  auto finishOld = [&] {
+    if (which == "budget") {
+      leases.releaseBudget(key, old, 100);
+    } else if (which == "discard") {
+      leases.discard(key, old);
+    } else {
+      KJ_REQUIRE(which == "socket");
+      leases.receiveSocketMessage(key, old, 200, [] {});
+      leases.releaseSocket(key, old);
+    }
+    oldCredit.release();
+  };
+  auto delayed = ready.promise.then(finishOld);
+  KJ_REQUIRE(!delayed.poll(waitScope));
+  // Cancellation closes the old caller and retires the record before its
+  // delayed completion runs. Reuse the very same invocation and tenant keys.
+  oldRequest->close();
+  leases.discard(key, old);
+  auto currentRequest = std::make_shared<RequestLease>(timer);
+  InvocationLeaseState next{"new-tree", {4, 2}, 0, 100, nullptr, "ingress"};
+  next.requestLease = currentRequest;
+  const auto current = leases.add(key, std::move(next));
+  KJ_REQUIRE(current != old);
+  leases.holdBudget(key, current);
+  if (which == "socket") leases.holdSocket(key, current, 150);
+  auto* lease = leases.find(key);
+  KJ_REQUIRE(lease && lease->budget.debit(true) == BudgetDebit::charged);
+  auto newCredit = credits.reserve(true, "alpha", &worker);
+  KJ_REQUIRE(credits.roots() == 2);
+
+  ready.fulfiller->fulfill();
+  delayed.wait(waitScope);
+  auto checkReplacement = [&] {
+    auto* live = leases.find(key);
+    KJ_REQUIRE(live && live->generation == current && live->treeId == "new-tree" && live->budgetHeld,
+        "the old completion must leave the replacement lease and budget held");
+    KJ_REQUIRE(live->budget.remaining == 3 && live->budget.d1Remaining == 1 && !currentRequest->isClosed(),
+        "the old completion must leave the replacement balance and request untouched");
+    KJ_REQUIRE(live->held == (which == "socket") && live->expiresAtMonotonicMs == (which == "socket" ? 150 : 100));
+    KJ_REQUIRE(credits.roots() == 1 && credits.worker(worker) == 1 && credits.tenant("alpha")->roots == 1);
+  };
+  checkReplacement();
+  finishOld();
+  checkReplacement();
+
+  if (which == "socket") {
+    leases.releaseSocket(key, current);
+    KJ_REQUIRE(leases.releaseBudget(key, current, 150));
+  } else {
+    currentRequest->close();
+    KJ_REQUIRE(leases.releaseBudget(key, current, 100));
+  }
+  newCredit.release();
+  KJ_REQUIRE(!leases.releaseBudget(key, current, 150) && !leases.find(key));
+  newCredit.release();
+  KJ_REQUIRE(credits.total() == 0 && credits.worker(worker) == 0 && !credits.tenant("alpha"));
+}
+
+void invocationLeaseSocketLogEvent() {
+  using SocketMessage = InvocationLeases::SocketMessage;
+  InvocationLeases leases;
+  const std::string key = "node.invocation";
+  auto open = [&](const char* tree) {
+    auto generation = leases.add(key, InvocationLeaseState{tree, {4, 2}, 0, 100, nullptr, "ingress"});
+    leases.holdSocket(key, generation, 100);
+    return generation;
+  };
+  // The log event under the invocation key currently belongs to whichever
+  // generation owns the key. A reset clears both the count and the warning.
+  struct LogEvent { uint64_t bytes; bool warned; };
+  constexpr LogEvent exhausted{256 * 1024, true};
+  LogEvent log = exhausted;
+  auto receive = [&](InvocationLeaseGeneration generation, double deadline) {
+    return leases.receiveSocketMessage(key, generation, deadline, [&] { log = {}; });
+  };
+  const auto old = open("old-tree");
+  KJ_REQUIRE(receive(old, 100) == SocketMessage::ACCEPTED && log.bytes == 0 && !log.warned,
+      "a current message starts a log event without advancing the deadline");
+  KJ_REQUIRE(leases.find(key)->expiresAtMonotonicMs == 100 && leases.expiryCount() == 1);
+
+  leases.releaseSocket(key, old);
+  KJ_REQUIRE(leases.expire(100) == 1);
+  const auto replacement = open("new-tree");
+  auto* current = leases.find(key);
+  KJ_REQUIRE(current && current->budget.debit(true) == BudgetDebit::charged);
+  log = exhausted;
+  const auto stale = receive(old, 200);
+  KJ_REQUIRE(log.bytes == exhausted.bytes && log.warned, "a stale message must not reset the replacement's log event");
+  KJ_REQUIRE(stale == SocketMessage::STALE && current->expiresAtMonotonicMs == 100 &&
+      current->budget.remaining == 3 && current->budget.d1Remaining == 1 && leases.expiryCount() == 1);
+  KJ_REQUIRE(receive(replacement, 120) == SocketMessage::RENEWED && log.bytes == 0 && !log.warned);
+  KJ_REQUIRE(current->expiresAtMonotonicMs == 120 && current->budget.remaining == 4);
+
+  leases.releaseSocket(key, replacement);
+  KJ_REQUIRE(leases.expire(120) == 1);
+  log = exhausted;
+  KJ_REQUIRE(receive(old, 250) == SocketMessage::STALE && log.bytes == exhausted.bytes && log.warned,
+      "an ordinary callback cannot reset a retained log event after the lease is gone");
 }
 
 void write(const std::filesystem::path& path, const std::string& bytes) {
@@ -1522,6 +1703,10 @@ int main(int argc, char* argv[]) {
   else if (name == "peer-half-close") { peerHalfClose(); httpReadBeforeFin(); }
   else if (name == "peer-session-liveness") peerSessionLiveness();
   else if (name == "live-request-lease") liveRequestLease();
+  else if (name == "invocation-lease-lifecycle") invocationLeaseLifecycle();
+  else if (name == "invocation-lease-websocket-log-event") invocationLeaseSocketLogEvent();
+  else if (name.starts_with("invocation-lease-generation-"))
+    invocationLeaseGeneration(name.substr(std::string_view("invocation-lease-generation-").size()));
   else if (name == "tenant-execution") tenantExecution();
   else if (name == "deadlines") deadlines();
   else if (name == "event-loop") eventLoopProgress();
