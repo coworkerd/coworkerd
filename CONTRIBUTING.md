@@ -125,7 +125,6 @@ Linux CI caches the archive by its pinned SHA-256 and verifies it before registe
 | CTest name | Required artifact |
 | --- | --- |
 | `node-log-redaction` | Patched `workerd`, for real Worker diagnostics |
-| `workerd-configuration` | Patched `workerd`, for the single-process configuration contract |
 | `node-child-memory` (Linux only) | Patched `workerd` and its sibling `coworkerd-threaded`, for actual child processes |
 | `node-threaded-durable-storage-lifecycle` (Linux only) | Both kernel binaries, for same-object writes/reads, empty storage after actual child and node restarts, and unchanged configuration |
 | `node-threaded-durable-process-memory` (Linux only) | Both kernel binaries, for prompt process-budget refusal and recovery after buffer and heap allocations, preserving stored values and child |
