@@ -115,7 +115,7 @@ function defaultSuites() {
       nodeEnvironment: () => ({ COWORKERD_TEST_DISPATCH_GENERATION: dispatchGenerationWorker }),
     } },
     { selected: [['stateless-cpu-neighbor', statelessCpuNeighbor]], options: {
-      singleNode: true, platformFixture: () => [],
+      singleNode: true,
     } },
     ...Object.entries(leaseCases).map(([name, test]) => ({
       selected: [[name, test]], options: {

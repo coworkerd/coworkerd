@@ -16,6 +16,7 @@
 #include "memory-watermark.h"
 #include "background-value.h"
 #include "event-loop-trace.h"
+#include "cpu-capacity.h"
 #include <capnp/rpc-twoparty.h>
 #include <capnp/membrane.h>
 #include <capnp/compat/json.h>
@@ -384,6 +385,24 @@ private:
   std::shared_ptr<const ProcessCall> call;
 };
 
+// Match the child's registry identity before the child chooses a loop. The
+// prefix carries only this fingerprint, never any descriptor fields.
+static kj::String ordinaryRoutingPrefix(
+    capnp::JsonCodec& codec, capnp::JsonValue::Reader descriptor) {
+  auto plan = json::field(descriptor, "rootPlan");
+  auto selection = json::field(descriptor, "rootSelection");
+  auto fingerprint = json::field(plan, "versionFingerprint");
+  KJ_REQUIRE(fingerprint.isString(), "missing ordinary Worker revision");
+  auto identity = kj::str(
+      codec.encodeRaw(json::field(descriptor, "workerId")), "\n",
+      codec.encodeRaw(json::field(descriptor, "versionId")), "\n",
+      codec.encodeRaw(json::field(descriptor, "definitionHash")), "\n",
+      codec.encodeRaw(fingerprint), "\n",
+      codec.encodeRaw(json::field(selection, "durableObjectBindings")), "\n",
+      codec.encodeRaw(json::field(descriptor, "nativeNamespaces")));
+  return kj::str("T", sha256Hex(std::string_view(identity.begin(), identity.size())).c_str(), "\n");
+}
+
 kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj::String descriptor,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     std::function<void()> onDispatched, std::function<void(PreExecutionRefusal)> onRefused,
@@ -410,21 +429,24 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       };
     }
     // No Cap'n Proto bytes may precede this raw routing prefix.
-    auto prefix = kj::str("T");
+    capnp::MallocMessageBuilder builder;
+    capnp::JsonCodec codec;
+    auto root = builder.initRoot<capnp::JsonValue>();
+    codec.decodeRaw(descriptor.asArray(), root);
+    kj::String prefix;
     kj::String invocation;
     if (threadedDurable) {
-      capnp::MallocMessageBuilder builder;
-      capnp::JsonCodec codec;
-      auto root = builder.initRoot<capnp::JsonValue>();
-      codec.decodeRaw(descriptor.asArray(), root);
       const auto id = json::field(root.asReader(), "invocationId");
       if (id.isString()) invocation = kj::str(id.getString());
       const auto route = json::field(root.asReader(), "durableTestRoute");
       KJ_REQUIRE(route.isObject(), "missing durable test routing identity");
       prefix = kj::str("D", codec.encodeRaw(route), "\n");
       KJ_REQUIRE(prefix.size() <= 4096, "durable routing preface is too large");
+    } else {
+      prefix = ordinaryRoutingPrefix(codec, root.asReader());
     }
-    KJ_REQUIRE(threadedProtocol == 3, "native invocation protocol 3 is required");
+    KJ_REQUIRE(threadedProtocol == (threadedDurable ? 3u : 4u),
+        "native invocation protocol does not match the process role");
     auto retryDelay = 5 * kj::MILLISECONDS;
     const auto waitUntil = timer->now() + 5 * kj::SECONDS;
     auto confirmRefusal = [&](PreExecutionRefusal reason) {
@@ -460,8 +482,30 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         auto acknowledged = co_await connection->stream->tryRead(&decision, 1, 1);
         KJ_REQUIRE(acknowledged == 1, "native admission connection closed before dispatch");
         if (decision == 'R') {
-          if (threadedDurable) recordAdmissionRefusal(co_await readAdmissionResource());
-          refuseCapacity("native invocation queue is full; nothing executed");
+          auto resource = co_await readAdmissionResource();
+          if (threadedDurable) {
+            recordAdmissionRefusal(resource);
+            refuseCapacity("native invocation queue is full");
+          }
+          refuseCapacity(kj::str("ordinary admission resource unavailable: ", resource));
+        }
+        if (!threadedDurable && decision == 'I') {
+          auto resource = co_await readAdmissionResource();
+          KJ_REQUIRE(resource == "copy-detaching", "invalid ordinary routing refusal");
+          if (retryDelay <= 20 * kj::MILLISECONDS) {
+            connection->stream = nullptr;
+            co_await timer->afterDelay(retryDelay);
+            retryDelay *= 2;
+            continue;
+          }
+          refuseCapacity("ordinary copy is detaching");
+        }
+        if (!threadedDurable && (decision == 'S' || decision == 'G')) {
+          auto reason = co_await readAdmissionResource();
+          confirmRefusal(PreExecutionRefusal::UNAVAILABLE);
+          kj::throwRecoverableException(tagRpcError(
+              KJ_EXCEPTION(DISCONNECTED, reason),
+              decision == 'G' ? "PROCESS_DRAINING" : "PROCESS_UNAVAILABLE"));
         }
         if (threadedDurable && decision == 'E') {
           kj::throwRecoverableException(tagRpcError(
@@ -565,7 +609,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     co_return result;
   } catch (const kj::Exception& error) {
     if (refused.get() != nullptr && refused->isWaiting()) refused->fulfill(PreExecutionRefusal::NONE);
-    if (threadedDurable && ready->isWaiting()) ready->reject(error.clone());
+    if (ready->isWaiting()) ready->reject(error.clone());
     throw;
   }
 }
@@ -2014,7 +2058,7 @@ public:
         << ",\"ordinaryServer\":\"threaded"
         << "\",\"threadedProtocol\":" << p.threadedProtocol
         << ",\"defaultCpuLimitMs\":" << config.processCpuLimitMs(p.durable)
-        << ",\"limitsEnforced\":" << (p.threadedProtocol == 3 ? "true" : "false");
+        << ",\"limitsEnforced\":" << (p.threadedProtocol == (p.durable ? 3u : 4u) ? "true" : "false");
     if (p.durable) out << ",\"durableServer\":\"" <<
         (p.durableTestStorage ? "threaded-test" : "threaded") << '"';
     if (p.launched) out << ",\"launcherSha256\":\"" << sandbox.launcherSha256 << "\",\"launcherVersion\":\"" << escape(recordField(p.launchRecord, "version"))
@@ -2628,6 +2672,8 @@ public:
     if (!p->durable) {
       childEnvironment.push_back(
           "COWORKERD_ORDINARY_COPY_LINGER_MS=" + std::to_string(config.ordinaryCopyLingerMs));
+      childEnvironment.push_back("COWORKERD_ORDINARY_CPU_PERMILLE=" +
+          std::to_string(std::max<uint64_t>(1, availableProcessCpuCapacity() * 1000)));
     }
     childEnvironment.push_back("COWORKERD_THREADED_WASM_MAX_MIB=" + std::to_string(p->wasmMemoryCapMiB));
     childEnvironment.push_back("COWORKERD_THREADED_IDLE_EVICT_MS=" + std::to_string(config.idleEvictMs));
@@ -2839,7 +2885,8 @@ public:
         uint32_t walHeaders = 0;
         bool matchesRole = false, matchesWal = false;
         response.headers->forEach([&](kj::StringPtr name, kj::StringPtr value) {
-          if (strcasecmp(name.cStr(), "x-coworkerd-threaded-protocol") == 0 && value == "3") matchesProtocol = true;
+          if (strcasecmp(name.cStr(), "x-coworkerd-threaded-protocol") == 0 &&
+              value == (p->durable ? "3" : "4")) matchesProtocol = true;
           if (strcasecmp(name.cStr(), "x-coworkerd-threaded-role") == 0) {
             ++roleHeaders;
             matchesRole = value == (p->durableTestStorage ? "durable-test" : "durable");
@@ -2849,7 +2896,7 @@ public:
             matchesWal = value == "1";
           }
         });
-        KJ_REQUIRE(matchesProtocol, "native process protocol 3 is required");
+        KJ_REQUIRE(matchesProtocol, "native process protocol does not match the slot");
         const bool roleNegotiated = p->durable ? roleHeaders == 1 && matchesRole : roleHeaders == 0;
         const bool walNegotiated = p->durable && !p->durableTestStorage
             ? walHeaders == 1 && matchesWal : walHeaders == 0;
@@ -2857,7 +2904,7 @@ public:
             "native process role does not match the slot");
         KJ_REQUIRE(walNegotiated,
             "native process WAL protocol does not match the slot");
-        p->threadedProtocol = 3;
+        p->threadedProtocol = p->durable ? 3 : 4;
         p->contextsVisible = true;
         if (!p->binary.valid) {
           // The generation's identity attaches once it answered its probe: it is the workerd
@@ -3345,7 +3392,9 @@ public:
       const auto& p = slots[i].current;
       // A durable process is never replaced for its age or its requests: its objects would all start again.
       if (!p || p->pid == 0 || p->readyAt == 0 || slots[i].durable) continue;
-      if (config.rotationMaxAgeMs && now - p->readyAt >= double(config.rotationMaxAgeMs)) enqueueAutomatic(i, "age");
+      if (p->lifecycle.read().find("\"rotateForThreadStarts\":true") != std::string::npos)
+        enqueueAutomatic(i, "thread-starts");
+      else if (config.rotationMaxAgeMs && now - p->readyAt >= double(config.rotationMaxAgeMs)) enqueueAutomatic(i, "age");
       else if (config.rotationMaxRequests && p->dispatched >= config.rotationMaxRequests) enqueueAutomatic(i, "requests");
     }
     if (config.rotationResidentBytes && now >= nextMemoryCheck) {

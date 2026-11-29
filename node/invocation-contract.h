@@ -82,7 +82,7 @@ inline TenantAdmission tenantAdmission(uint32_t count, uint32_t limit, bool rese
   return TenantAdmission::Refused;
 }
 
-enum class PreExecutionRefusal { NONE, CAPACITY, STORAGE_CLOSE_UNCONFIRMED };
+enum class PreExecutionRefusal { NONE, CAPACITY, STORAGE_CLOSE_UNCONFIRMED, UNAVAILABLE };
 
 struct DurableStartRefusal {
   uint32_t status;
