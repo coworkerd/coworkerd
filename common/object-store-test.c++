@@ -430,6 +430,38 @@ void timeoutDiscard() {
   KJ_REQUIRE(c.discardedOnError == 2 && c.reusedReadFailures == 0, c.json().c_str());
 }
 
+void createFailure() {
+  auto io = kj::setupAsyncIo();
+  auto& network = io.provider->getNetwork();
+  auto& timer = io.provider->getTimer();
+  FakeStore fake(io);
+  auto config = fake.config();
+  config.createTimeoutMs = 50;
+  fake.decide = [](const Seen& request) {
+    return request.method == "PUT" ? FakeStore::Act::HOLD : FakeStore::Act::NOT_FOUND;
+  };
+  auto failure = [&](ObjectStore& store) -> ObjectCreateFailure {
+    try {
+      within(io, store.create("do/create-failure", "bytes"));
+    } catch (const kj::Exception& error) {
+      KJ_REQUIRE(isStorageFailure(error));
+      return describeObjectCreateFailure(error);
+    }
+    KJ_FAIL_REQUIRE("the create unexpectedly succeeded");
+  };
+  ObjectStore slow(config, network, timer);
+  const auto timeout = failure(slow);
+  KJ_REQUIRE(timeout.category == "timed-out" && timeout.status == 0 && !timeout.readBack);
+  KJ_REQUIRE(fake.count("PUT") == 2 && fake.count("GET") == 2);
+
+  auto loopback = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+  config.endpoint = "http://127.0.0.1:" + std::to_string(loopback->getPort());
+  loopback = nullptr;
+  ObjectStore unavailable(config, network, timer);
+  const auto refused = failure(unavailable);
+  KJ_REQUIRE(refused.category == "refused" && refused.status == 0 && refused.readBack);
+}
+
 // At most idleConnections kept; a read takes one kept for at most idleConnectionMs, an overwrite only one used within
 // writeIdleConnectionMs; kept ones are closed as they pass idleConnectionMs.
 void limits() {
@@ -526,6 +558,7 @@ int main(int argc, char** argv) {
     else if (label == "broken") broken();
     else if (label == "retry-rules") retryRules();
     else if (label == "timeout") timeoutDiscard();
+    else if (label == "create-failure") createFailure();
     else if (label == "limits") limits();
     else if (label == "heartbeat") heartbeat();
     else if (label == "extra-answer") extraAnswer();

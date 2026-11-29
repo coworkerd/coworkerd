@@ -1,3 +1,4 @@
+#include "json.h"
 #include "object-store.h"
 #include "object-state.h"
 #include "support.h"
@@ -17,9 +18,10 @@ namespace coworkerd {
 // the object store needs (docs/s3-truth-and-durable-objects.md section 2), with the deploy identity under check/: a
 // create-if-absent twice (the second must find the key existing), a listing whose answer carries a Date header and its
 // objects' LastModified, and this machine's clock within COWORKERD_CLOCK_SKEW_TOLERANCE_MS (default 2000) of that Date.
-// Reported but not required: a listing of members/ with the read identity (the 0.4 nodes' identity lists and writes
-// members/; a 0.3 read-only one does not) and whether create-if-absent holds under concurrency (8 writers on one key,
-// 20 rounds at once) -- `conditionalPutAtomic` (SeaweedFS before 4.29 answers false) -- and whether the bucket holds the
+// The concurrent round (8 writers on each of 20 keys) must complete without create errors. It also reports whether
+// create-if-absent holds under concurrency as `conditionalPutAtomic` (SeaweedFS before 4.29 answers false).
+// Other informational checks: a listing of members/ with the read identity (the 0.4 nodes' identity lists and writes
+// members/; a 0.3 read-only one does not) and whether the bucket holds the
 // cluster's marker cluster/format/1 (`clusterFormat`: init writes it after this check). Reported as well, and not
 // part of the contract either: when COWORKERD_READ_NODE_ID names the node the read identity belongs to, that identity's
 // prefix policy (`policy`) -- its writes below another node's prefixes (members/<id>x/, nodes/<id>x/: a policy without
@@ -93,7 +95,6 @@ int runStorageCheck(int argc, char** argv) {
       membersListed = "\"ok\":false,\"reason\":\"" + std::string(error.getDescription().cStr()).substr(0, 200) + "\"";
       for (auto& c : membersListed) if (c == '\n') c = ' ';
     }
-    auto measurement = coworkerd::measureConditionalPut(store, prefix + "concurrent-", 8, 20).wait(io.waitScope);
     // The read identity's prefix policy, when it names its node (reported, not required).
     std::string policy = "{\"checked\":false,\"reason\":\"COWORKERD_READ_NODE_ID names no node: the read identity's prefix policy "
         "was not checked\"}";
@@ -149,9 +150,24 @@ int runStorageCheck(int argc, char** argv) {
     // Reported, not required (init runs this check before it writes the marker): whether the bucket already holds the
     // cluster's marker, cluster/format/1, without which nodes and the control plane refuse to start.
     const auto marker = reader.get(coworkerd::CLUSTER_FORMAT_KEY).wait(io.waitScope);
+    // Put the concurrent round last so an outage during the round still leaves a contract report.
+    const auto measurement = coworkerd::measureConditionalPut(store, prefix + "concurrent-", 8, 20).wait(io.waitScope);
     const bool sequential = first.created && !second.created && kept.bytes == "first\n";
     const bool clockOk = clock.readable && !clock.exceeds;
-    const bool ok = sequential && listing.dateUnixMs > 0 && lastModified && clockOk;
+    const bool listingOk = listing.dateUnixMs > 0 && lastModified;
+    const bool concurrencyOk = measurement.errors.empty();
+    std::string failedStages;
+    auto recordFailure = [&](bool passed, const char* stage) {
+      if (!passed) {
+        if (!failedStages.empty()) failedStages += ',';
+        failedStages += coworkerd::json::quote(stage);
+      }
+    };
+    recordFailure(sequential, "createIfAbsent");
+    recordFailure(listingOk, "listing");
+    recordFailure(clockOk, "clock");
+    recordFailure(concurrencyOk, "concurrency");
+    const bool ok = failedStages.empty();
     std::cout << "{\"contract\":{\"createIfAbsent\":{\"firstStatus\":" << first.status << ",\"secondStatus\":" << second.status
         << ",\"secondFoundTheKey\":" << (second.created ? "false" : "true") << ",\"firstBytesKept\":"
         << (kept.bytes == "first\n" ? "true" : "false") << ",\"ok\":" << (sequential ? "true" : "false")
@@ -162,10 +178,12 @@ int runStorageCheck(int argc, char** argv) {
         << "},\"clusterFormat\":{\"key\":\"" << coworkerd::CLUSTER_FORMAT_KEY << "\",\"present\":"
         << (marker.status == 200 ? "true" : "false") << ",\"status\":" << marker.status
         << "},\"policy\":" << policy << ",\"conditionalPutAtomic\":" << (measurement.atomic() ? "true" : "false")
-        << ",\"concurrency\":" << measurement.json() << ",\"ok\":" << (ok ? "true" : "false") << "}}" << std::endl;
+        << ",\"concurrency\":" << measurement.json() << ",\"failedStages\":[" << failedStages
+        << "],\"ok\":" << (ok ? "true" : "false") << "}}" << std::endl;
     KJ_REQUIRE(sequential, "the second create-if-absent of a key did not find it existing");
-    KJ_REQUIRE(listing.dateUnixMs > 0 && lastModified, "the listing's answer lacks its Date header or LastModified");
+    KJ_REQUIRE(listingOk, "the listing's answer lacks its Date header or LastModified");
     KJ_REQUIRE(clockOk, "this machine's clock differs from the object store's Date by more than the tolerance");
+    KJ_REQUIRE(concurrencyOk, "the concurrent create-if-absent check failed");
     return 0;
   } catch (const kj::Exception& error) {
     std::cerr << error.getDescription().cStr() << std::endl;
