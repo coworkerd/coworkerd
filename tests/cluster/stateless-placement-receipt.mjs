@@ -16,6 +16,8 @@ export const statelessPlacementOptions = {
     peerTimeoutMs: 2500,
     processPool: { count: 1, ordinaryCopyLingerMs: 500 },
     quarantineProcesses: 0,
+    // The test file lives outside the production child sandbox.
+    sandbox: { mode: 'off', syscalls: { mode: 'off' } },
   }),
 };
 
