@@ -132,7 +132,7 @@ void checksIncompleteAndCorruptFiles(const std::filesystem::path& directory) {
   KJ_REQUIRE(oversized.end == PeerJournalFile::Scan::End::CORRUPT && oversized.through == 0 && visible == 0);
 }
 
-void shortWriteCannotEarnCredit(const std::filesystem::path& path) {
+void shortWritePreservesCreditedPrefix(const std::filesystem::path& path) {
   const auto firstRecord = encodedRecord(SOURCE.nodeEpoch, 1);
   const auto nextRecord = encodedRecord(SOURCE.nodeEpoch, 2);
   pid_t child;
@@ -151,6 +151,18 @@ void shortWriteCannotEarnCredit(const std::filesystem::path& path) {
       KJ_SYSCALL(::setrlimit(RLIMIT_FSIZE, &original));
       KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.append(SOURCE, nextRecord); }) != nullptr,
           "a later append cannot follow a torn entry");
+      unsigned entries = 0;
+      const auto torn = PeerJournalFile::scan(path, RECORD_LIMIT, [&](PeerJournalFile::Entry&& entry) {
+        KJ_REQUIRE(++entries == 1 && entry.encoded == firstRecord);
+      });
+      KJ_REQUIRE(entries == 1 && torn.end == PeerJournalFile::Scan::End::TORN && torn.through == first.end);
+      KJ_REQUIRE(std::filesystem::file_size(path) == first.end + 64);
+
+      auto closed = std::move(writer).closeForAppend();
+      closed.sync();
+    } catch (const kj::Exception& error) {
+      KJ_LOG(ERROR, error);
+      _exit(1);
     } catch (...) {
       _exit(1);
     }
@@ -163,8 +175,8 @@ void shortWriteCannotEarnCredit(const std::filesystem::path& path) {
   const auto scan = PeerJournalFile::scan(path, RECORD_LIMIT, [&](PeerJournalFile::Entry&& entry) {
     KJ_REQUIRE(++entries == 1 && entry.encoded == firstRecord);
   });
-  KJ_REQUIRE(entries == 1 && scan.end == PeerJournalFile::Scan::End::TORN);
-  KJ_REQUIRE(std::filesystem::file_size(path) == scan.through + 64);
+  KJ_REQUIRE(entries == 1 && scan.end == PeerJournalFile::Scan::End::COMPLETE);
+  KJ_REQUIRE(std::filesystem::file_size(path) == scan.through);
 }
 
 }  // namespace
@@ -176,7 +188,7 @@ void runPeerJournalTests() {
   const std::filesystem::path directory(temp);
   survivesProcessKill(directory / "crash");
   checksIncompleteAndCorruptFiles(directory);
-  shortWriteCannotEarnCredit(directory / "short-write");
+  shortWritePreservesCreditedPrefix(directory / "short-write");
 }
 
 }  // namespace coworkerd

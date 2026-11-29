@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -40,15 +41,18 @@ public:
 
   class Closed {
   public:
+    // Discard any incomplete append before syncing the complete prefix. The
+    // caller can retry on the same closed file if repair or sync fails.
     // The parent directory's entry must survive along with the file's bytes.
     // The caller persists any newly created ancestor directories.
     void sync();
 
   private:
     friend class PeerJournalFile;
-    Closed(std::filesystem::path path, kj::AutoCloseFd fd);
+    Closed(std::filesystem::path path, kj::AutoCloseFd fd, std::optional<uint64_t> truncateTo);
     std::filesystem::path path;
     kj::AutoCloseFd fd;
+    std::optional<uint64_t> truncateTo;
   };
 
   // Prepare the next file exclusively so no restart can overwrite a retained file.

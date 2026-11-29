@@ -72,8 +72,8 @@ PeerJournalFile::Position PeerJournalFile::append(const PeerJournalSource& sourc
 
   const Position position{through, through + header.size() + encoded.size()};
   iovec parts[] = {{header.data(), header.size()}, {const_cast<char*>(encoded.data()), encoded.size()}};
-  // A failed write may leave a prefix of this entry. Leaving the file closed
-  // to further appends keeps the failed entry at EOF for startup to classify.
+  // A failed write may leave a prefix of this entry. Refuse later appends so
+  // the sync worker can remove that prefix without discarding any receipt.
   failed = true;
   size_t part = 0;
   while (part < 2) {
@@ -94,14 +94,24 @@ PeerJournalFile::Position PeerJournalFile::append(const PeerJournalSource& sourc
 }
 
 PeerJournalFile::Closed PeerJournalFile::closeForAppend() && {
-  KJ_REQUIRE(fd.get() >= 0 && !failed, "only a complete append file can be synchronized");
-  return Closed(std::move(path), kj::mv(fd));
+  KJ_REQUIRE(fd.get() >= 0, "the peer journal file is already closed for append");
+  return Closed(std::move(path), kj::mv(fd), failed ? std::optional<uint64_t>{through} : std::nullopt);
 }
 
-PeerJournalFile::Closed::Closed(std::filesystem::path path, kj::AutoCloseFd fd)
-    : path(std::move(path)), fd(kj::mv(fd)) {}
+PeerJournalFile::Closed::Closed(std::filesystem::path path, kj::AutoCloseFd fd,
+    std::optional<uint64_t> truncateTo)
+    : path(std::move(path)), fd(kj::mv(fd)), truncateTo(truncateTo) {}
 
 void PeerJournalFile::Closed::sync() {
+  if (truncateTo) {
+    struct stat status;
+    KJ_SYSCALL(::fstat(fd.get(), &status), path.c_str());
+    KJ_REQUIRE(status.st_size >= 0 && uint64_t(status.st_size) >= *truncateTo,
+        "the peer journal is shorter than its last complete append", path.c_str());
+    if (uint64_t(status.st_size) > *truncateTo) {
+      KJ_SYSCALL(::ftruncate(fd.get(), static_cast<off_t>(*truncateTo)), path.c_str());
+    }
+  }
 #ifdef __APPLE__
   KJ_SYSCALL(::fsync(fd.get()), path.c_str());
 #else
@@ -110,6 +120,7 @@ void PeerJournalFile::Closed::sync() {
   const auto parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
   const auto directory = openFile(parent, O_RDONLY | O_DIRECTORY);
   KJ_SYSCALL(::fsync(directory.get()), parent.c_str());
+  truncateTo.reset();
 }
 
 PeerJournalFile::Scan PeerJournalFile::scan(const std::filesystem::path& path, uint32_t recordLimit,
