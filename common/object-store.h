@@ -22,7 +22,7 @@ struct ObjectStoreConfig {
   std::string region = "us-east-1";
   std::string accessKey;
   std::string secretKey;
-  // The longest a prefetch waits for one object (node/bundle-cache.c++). A single request is bounded by the three below.
+  // The longest a prefetch waits for one object (node/bundle-cache.c++).
   uint32_t timeoutMs = 30000;
   // Every request: establishing its connection (resolving the name included), then waiting for the answer and between
   // two reads of its body or two writes of the request's. A create-if-absent waits up to createTimeoutMs for its answer:
@@ -35,10 +35,17 @@ struct ObjectStoreConfig {
   // a DELETE goes on one kept for at most idleConnectionMs, an overwrite or a create only on one used within
   // writeIdleConnectionMs, else on a new connection. Both well below the stores' own idle timeouts (reported 3-5 s for
   // S3, MinIO's default 30 s, SeaweedFS 4.48's 120 s for `weed s3`): a store that closes a connection as a request goes
-  // out on it fails that request, and an overwrite is never sent again.
+  // out on it fails that attempt; a plain PUT is never resent after a transport failure.
   uint32_t idleConnections = 64;
   uint32_t idleConnectionMs = 2000;
   uint32_t writeIdleConnectionMs = 1000;
+  // A complete S3 operation, including retries, read-back and listing pages. Zero derives it from the phase settings.
+  uint32_t operationTimeoutMs = 0;
+  uint32_t max503Retries = 3;
+  uint32_t retryInitialBackoffMs = 100;
+  uint32_t retryMaxBackoffMs = 400;
+
+  void validateRetries() const;
 };
 
 // Which connections a request goes on: the shared ones, or the membership heartbeat's own (writeHeartbeat), which no
@@ -54,7 +61,7 @@ enum class ObjectStoreLane : uint8_t { SHARED = 0, HEARTBEAT = 1 };
 // (closedOverCap). closedByAnswer also counts a request with a body that was answered other than 2xx (the store may not
 // have read the whole body). reusedReadFailures and reusedWriteFailures: requests that failed on a kept connection other
 // than by a timeout (a read is then sent once more on a new connection; an overwrite or a create follows its own rule
-// and is never sent twice).
+// and may need to read the key back).
 struct ObjectStoreConnections {
   uint64_t inUse = 0, idle = 0, created = 0, reused = 0, discardedOnError = 0, closedByPeer = 0, closedByAnswer = 0,
       closedIdle = 0, closedOverCap = 0, reusedReadFailures = 0, reusedWriteFailures = 0;
@@ -69,11 +76,10 @@ struct ObjectStoreProcessConnections {
 };
 ObjectStoreProcessConnections objectStoreProcessConnections();
 
-// What the client met: the requests it made, the idempotent ones sent once more on a new connection after the first
-// failed (a timeout or a connection that broke before the whole answer came), the timeouts by phase, the creates whose
-// answer was lost, decided by reading the key back, and the connections of each lane.
+// Requests, retries (including after HTTP 503), timeouts by phase, ambiguous creates resolved by read-back, and the
+// connections of each lane.
 struct ObjectStoreStats {
-  uint64_t requests = 0, retries = 0, connectTimeouts = 0, readTimeouts = 0, failures = 0;
+  uint64_t requests = 0, retries = 0, retries503 = 0, connectTimeouts = 0, readTimeouts = 0, failures = 0;
   uint64_t createsReadBack = 0, createsConfirmed = 0, createsFoundOther = 0, createsUnknown = 0;
   ObjectStoreConnections connections, heartbeatConnections;
   std::string json() const;
@@ -135,17 +141,18 @@ struct CreateResult {
   bool created = false;
   uint status = 0;
   uint64_t dateUnixMs = 0;
-  // The answer to the create did not come back (a timeout, a broken connection) and the key was read back: `created`
-  // says whether it held these bytes.
+  // The create's outcome required reading the key after an ambiguous answer or a transport failure.
   bool readBack = false;
+  uint32_t retries = 0;  // Additional conditional PUTs actually attempted.
 };
 
-// The terminal failure of create(), with only the HTTP status, filtered S3 code and a fixed request category.
+// The terminal failure of create(), with the HTTP status, filtered S3 code, a fixed request category and retry count.
 // A failed read-back has its own phase because its status is the GET's, not the PUT's.
 struct ObjectCreateFailure {
   uint status = 0;
   std::string code, category;
   bool readBack = false;
+  uint32_t retries = 0;
 };
 ObjectCreateFailure describeObjectCreateFailure(const kj::Exception& error);
 
@@ -167,15 +174,16 @@ public:
   kj::Promise<bool> exists(std::string key);
   // S3 object length from one HEAD; nullopt for 404. No body or listing is read.
   kj::Promise<std::optional<uint64_t>> headSize(std::string key);
-  // An overwrite, on the lane's connections (the membership heartbeat's: ObjectStoreLane::HEARTBEAT).
+  // An overwrite, on the lane's connections. Only a PUT whose code-object key is the SHA-256 of its bytes can be
+  // resent after a 503.
   kj::Promise<ObjectResponse> put(std::string key, std::string bytes, ObjectStoreLane lane = ObjectStoreLane::SHARED);
   kj::Promise<ObjectResponse> get(std::string key);
   // PUT with `If-None-Match: *`: written only where the key does not exist. 412 (Precondition Failed) and 409 (a
   // conditional write to the same key in flight) both mean that it exists; any other status is an error. A create can
   // take effect while its answer is lost (20 of 20 under a network cut), and then a second try meets 412: when the
   // answer does not come back, the key is read back -- these very bytes there mean this create made it, which is why
-  // every creator's bytes carry its own identity (a process instance and a random value of the write) -- and only an
-  // absent key is created once more, on a new connection.
+  // every creator's bytes carry its own identity (a process instance and a random value of the write). A retryable
+  // 503 also triggers read-back. Only an absent key can be tried again, using the operation's remaining time.
   kj::Promise<CreateResult> create(std::string key, std::string bytes, std::string payloadSha256 = {});
   // Every object whose key starts with `prefix` (ListObjectsV2, page after page until the store says that was the
   // last one); `maxKeys` bounds one page.
@@ -185,6 +193,7 @@ public:
   // One LIST page with max-keys=1; does not follow continuation tokens.
   kj::Promise<bool> hasAny(std::string prefix);
   // DELETE. A key that does not exist is removed as well (S3 answers 204 either way).
+  // A complete 503 is returned as a failure because another writer could recreate the key before a retry.
   kj::Promise<ObjectResponse> remove(std::string key);
   // Also used by the independent authentication probe (bucket creation and
   // unsigned requests). Normal callers use the operations above.
@@ -237,14 +246,15 @@ private:
   kj::HttpHeaderId lastModifiedHeader;
   // After `table`: the kept clients read their answers' headers with it.
   Lane lanes[2];
-  // One request, sent once more on a new connection when it is idempotent (GET, HEAD, a listing, DELETE) and the first
-  // attempt failed; an overwrite is sent once. Errors never carry the request's URL (a presigned one holds the access
-  // key's identifier).
-  kj::Promise<ObjectResponse> send(Call call);
+  kj::TimePoint operationDeadline(bool create = false) const;
+  // Returns false when the limit or the operation deadline leaves no time for another attempt.
+  kj::Promise<bool> waitToRetry503(uint32_t retries, kj::TimePoint deadline);
+  // An optional deadline lets a listing or a conditional create and its read-back share one budget.
+  kj::Promise<ObjectResponse> send(Call call, kj::Maybe<kj::TimePoint> deadline = kj::none);
   // One attempt, every phase bounded (connect, write, answer, each read): on a kept connection of the call's lane
-  // unless `fresh` (a second attempt) or none is young enough for it, else on a new one, with an HTTP client of its
+  // unless `fresh` or none is young enough for it, else on a new one, with an HTTP client of its
   // own. Kept again only after its whole answer was read and its client destroyed; any failure on it closes it.
-  kj::Promise<ObjectResponse> exchange(const Call& call, bool fresh = false);
+  kj::Promise<ObjectResponse> exchange(const Call& call, kj::TimePoint deadline, bool fresh = false);
   // The newest kept connection of the lane that is younger than `maxIdleMs` and still open, after closing the ones
   // past the lane's limit.
   kj::Maybe<kj::Own<Connection>> takeKept(Lane& lane, uint32_t maxIdleMs);

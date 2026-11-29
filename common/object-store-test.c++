@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace coworkerd {
@@ -24,6 +25,8 @@ namespace {
 struct Seen {
   uint32_t connection = 0;
   std::string method, target, body;
+  kj::TimePoint time = kj::origin<kj::TimePoint>();
+  bool conditional = false;
   // The key: the target's path after the bucket, without the query.
   std::string key() const {
     auto path = target.substr(0, target.find('?'));
@@ -37,10 +40,17 @@ public:
   enum class Act {
     ANSWER,        // 200 (a GET: the key as its body)
     NOT_FOUND,     // 404
+    CONFLICT,      // 412
+    SLOW_DOWN,     // 503 SlowDown
+    UNAVAILABLE,   // 503 ServiceUnavailable
+    OTHER_503,     // 503 with an unrecognized code
+    LISTING,       // An empty ListObjectsV2 page
+    LIST_MORE,     // An empty truncated ListObjectsV2 page, delayed by lateMs
     ANSWER_CLOSE,  // 200 with Connection: close, then the store closes the connection
     CLOSE_AFTER,   // 200, then the store closes the connection without saying so
     DROP,          // the whole request read, the connection closed without an answer
     HOLD,          // answered once release() is called
+    HOLD_UNAVAILABLE,  // answers 503 once release() is called
     LATE,          // answered after lateMs
     EXTRA,         // 200, then at once a whole second answer nobody asked for; the connection stays open
     EXTRA_LATE,    // the same, the second answer 20 ms later
@@ -111,9 +121,14 @@ private:
   }
 
   kj::Promise<void> answer(kj::AsyncIoStream& stream, const Seen& request, uint status, bool close) {
-    const std::string body = status == 200 && request.method == "GET" ? request.key() : std::string();
-    std::string text = "HTTP/1.1 " + std::to_string(status) + (status == 200 ? " OK" : " Not Found") +
-        "\r\nContent-Length: " + std::to_string(body.size()) + (close ? "\r\nConnection: close" : "") + "\r\n\r\n";
+    std::string body = status == 200 && request.method == "GET" ? request.key() : std::string();
+    co_await respond(stream, request, status, std::move(body), close);
+  }
+
+  static kj::Promise<void> respond(kj::AsyncIoStream& stream, const Seen& request, uint status, std::string body,
+      bool close = false) {
+    std::string text = "HTTP/1.1 " + std::to_string(status) + " Test\r\nContent-Length: " +
+        std::to_string(body.size()) + (close ? "\r\nConnection: close" : "") + "\r\n\r\n";
     if (request.method != "HEAD") text += body;
     co_await write(stream, std::move(text));
   }
@@ -158,19 +173,41 @@ private:
       }
       request.body = buffer.substr(0, length);
       buffer.erase(0, length);
+      request.conditional = lower.find("\r\nif-none-match: *") != std::string::npos;
+      request.time = timer.now();
       seen.push_back(request);
       const auto act = decide ? decide(request) : Act::ANSWER;
       switch (act) {
         case Act::ANSWER: co_await answer(*stream, request, 200, false); break;
         case Act::NOT_FOUND: co_await answer(*stream, request, 404, false); break;
+        case Act::CONFLICT: co_await answer(*stream, request, 412, false); break;
+        case Act::SLOW_DOWN:
+          co_await respond(*stream, request, 503, "<Error><Code>SlowDown</Code></Error>"); break;
+        case Act::UNAVAILABLE:
+          co_await respond(*stream, request, 503, "<Error><Code>ServiceUnavailable</Code></Error>"); break;
+        case Act::OTHER_503:
+          co_await respond(*stream, request, 503, "<Error><Code>UnknownCode</Code></Error>"); break;
+        case Act::LISTING:
+          co_await respond(*stream, request, 200, "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>");
+          break;
+        case Act::LIST_MORE:
+          co_await timer.afterDelay(lateMs * kj::MILLISECONDS);
+          co_await respond(*stream, request, 200, "<ListBucketResult><IsTruncated>true</IsTruncated>"
+              "<NextContinuationToken>next</NextContinuationToken></ListBucketResult>");
+          break;
         case Act::ANSWER_CLOSE: co_await answer(*stream, request, 200, true); co_return;
         case Act::CLOSE_AFTER: co_await answer(*stream, request, 200, false); co_return;
         case Act::DROP: co_return;
-        case Act::HOLD: {
+        case Act::HOLD:
+        case Act::HOLD_UNAVAILABLE: {
           auto pair = kj::newPromiseAndFulfiller<void>();
           held.push_back(kj::mv(pair.fulfiller));
           co_await pair.promise;
-          co_await answer(*stream, request, 200, false);
+          if (act == Act::HOLD_UNAVAILABLE) {
+            co_await respond(*stream, request, 503, "<Error><Code>ServiceUnavailable</Code></Error>");
+          } else {
+            co_await answer(*stream, request, 200, false);
+          }
           break;
         }
         case Act::LATE:
@@ -390,6 +427,245 @@ void retryRules() {
   KJ_REQUIRE(fake.seen[fake.seen.size() - 3].connection == warm, "the first create went on the kept connection");
 }
 
+// Exercise each public operation against the same sequence, with the last 503 using a different S3 error code.
+void backoff() {
+  using Act = FakeStore::Act;
+  for (const auto& method : {"get", "list", "put", "create"}) {
+    for (uint32_t failures : {1, 3, 4}) {
+      auto io = kj::setupAsyncIo();
+      FakeStore fake(io);
+      auto config = fake.config();
+      config.retryInitialBackoffMs = 20;
+      config.retryMaxBackoffMs = 60;
+      ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
+      const std::string_view operation(method);
+      const std::string bytes = "test writer";
+      const std::string key = operation == "put" ? "modules/" + objectSha256(bytes) : "do/retry";
+      uint32_t attempts = 0;
+      fake.decide = [&](const Seen& request) {
+        if (operation == "create" && request.method == "GET") return Act::NOT_FOUND;
+        if (++attempts < failures) return Act::SLOW_DOWN;
+        if (attempts == failures) return Act::UNAVAILABLE;
+        return operation == "list" ? Act::LISTING : Act::ANSWER;
+      };
+      bool exhausted = false;
+      try {
+        if (operation == "get") {
+          auto result = within(io, store.get(key));
+          KJ_REQUIRE(result.status == (failures == 4 ? 503 : 200));
+          if (failures == 4) {
+            KJ_REQUIRE(objectErrorCode(result.bytes) == "ServiceUnavailable");
+          }
+        } else if (operation == "list") {
+          KJ_REQUIRE(within(io, store.list("do/")).pages == 1);
+        } else if (operation == "put") {
+          KJ_REQUIRE(within(io, store.put(key, bytes)).status == 200);
+        } else {
+          const auto result = within(io, store.create(key, bytes));
+          KJ_REQUIRE(result.created && result.readBack && result.retries == failures);
+        }
+      } catch (const kj::Exception& error) {
+        KJ_REQUIRE(isStorageFailure(error) && error.getDescription().endsWith("HTTP 503 ServiceUnavailable"),
+            method, error.getDescription());
+        exhausted = true;
+      }
+      KJ_REQUIRE(exhausted == (failures == 4 && operation != "get"), method, failures);
+      const auto retries = std::min(3u, failures);
+      KJ_REQUIRE(attempts == retries + 1 && store.stats().retries503 == retries && store.stats().retries == retries,
+          method, failures, store.stats().json().c_str());
+      if (operation == "create") {
+        KJ_REQUIRE(fake.seen.size() == attempts + failures);
+        for (uint32_t i = 0; i < attempts; ++i) {
+          KJ_REQUIRE(fake.seen[2 * i].conditional && fake.seen[2 * i].body == bytes);
+          if (i < failures) {
+            KJ_REQUIRE(fake.seen[2 * i + 1].method == "GET");
+          }
+        }
+      }
+      for (uint32_t i = 0; i < retries; ++i) {
+        const auto stride = operation == "create" ? 2 : 1;
+        const auto lowerMs = std::min(60u, 20u << i) / 2;
+        KJ_REQUIRE(fake.seen[stride * (i + 1)].time - fake.seen[stride * i].time >= lowerMs * kj::MILLISECONDS,
+            method, i);
+      }
+    }
+  }
+}
+
+void backoffSafety() {
+  using Act = FakeStore::Act;
+  auto io = kj::setupAsyncIo();
+  FakeStore fake(io);
+  auto config = fake.config();
+  config.retryInitialBackoffMs = config.retryMaxBackoffMs = 4;
+  ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
+  for (const auto& key : {"members/a/heartbeat", "cluster/tenants/current", "alarm-wake/by-owner/a/marker"}) {
+    fake.decide = [](const Seen&) { return Act::UNAVAILABLE; };
+    const auto before = fake.seen.size();
+    KJ_REQUIRE(fails(io, store.put(key, "mutable")));
+    KJ_REQUIRE(fake.seen.size() == before + 1, key);
+  }
+  const auto wrongHash = "modules/" + objectSha256("different bytes");
+  const auto writes = fake.count("PUT");
+  KJ_REQUIRE(fails(io, store.put(wrongHash, "mutable")));
+  KJ_REQUIRE(fake.count("PUT") == writes + 1);
+  KJ_REQUIRE(within(io, store.request(kj::HttpMethod::POST, "do/actions")).status == 503 && fake.count("POST") == 1);
+  KJ_REQUIRE(within(io, store.request(kj::HttpMethod::PUT, "")).status == 503 && fake.count("PUT") == writes + 2);
+  KJ_REQUIRE(store.stats().retries == 0);
+
+  fake.decide = [](const Seen&) { return Act::OTHER_503; };
+  const auto calls = fake.seen.size();
+  KJ_REQUIRE(within(io, store.get("do/read")).status == 503 && fake.seen.size() == calls + 1);
+  KJ_REQUIRE(fails(io, store.create("do/no-read-back", "value")) && fake.seen.size() == calls + 2);
+
+  // HEAD carries a status only.
+  bool firstHead = true;
+  fake.decide = [&](const Seen&) { return std::exchange(firstHead, false) ? Act::UNAVAILABLE : Act::ANSWER; };
+  KJ_REQUIRE(within(io, store.request(kj::HttpMethod::HEAD, "do/key")).status == 200);
+  KJ_REQUIRE(fake.count("HEAD") == 2 && store.stats().retries503 == 1);
+  // The first PUT was applied despite its 503. Reading the same payload can confirm it without another PUT.
+  std::string committed;
+  fake.decide = [&](const Seen& request) {
+    if (request.method == "PUT") {
+      committed = request.body;
+      return Act::UNAVAILABLE;
+    }
+    return committed == request.key() ? Act::ANSWER : Act::NOT_FOUND;
+  };
+  const auto before = fake.seen.size();
+  auto result = within(io, store.create("do/committed", "do/committed"));
+  KJ_REQUIRE(result.created && result.readBack && result.retries == 0 && fake.seen.size() == before + 2);
+  fake.decide = [](const Seen& request) { return request.method == "PUT" ? Act::UNAVAILABLE : Act::ANSWER; };
+  result = within(io, store.create("do/other", "my bytes"));
+  KJ_REQUIRE(!result.created && result.status == 412 && result.readBack && result.retries == 0 &&
+      fake.seen.size() == before + 4);
+  // A retry can meet a concurrent winner. Only the bytes read after the conflict determine its outcome.
+  bool first = true;
+  unsigned gets = 0;
+  fake.decide = [&](const Seen& request) {
+    if (request.method == "GET") return ++gets == 1 ? Act::NOT_FOUND : Act::ANSWER;
+    return std::exchange(first, false) ? Act::UNAVAILABLE : Act::CONFLICT;
+  };
+  result = within(io, store.create("do/conflict", "my bytes"));
+  KJ_REQUIRE(!result.created && result.status == 412 && result.readBack && result.retries == 1 && gets == 2);
+
+  // A read-back that fails cannot authorize another write.
+  fake.decide = [](const Seen& request) { return request.method == "PUT" ? Act::UNAVAILABLE : Act::OTHER_503; };
+  const auto creates = fake.count("PUT");
+  KJ_REQUIRE(fails(io, store.create("do/unknown", "mine")) && fake.count("PUT") == creates + 1);
+
+  config.max503Retries = 0;
+  ObjectStore no503Retry(config, io.provider->getNetwork(), io.provider->getTimer());
+  fake.decide = [](const Seen& request) { return request.method == "PUT" ? Act::UNAVAILABLE : Act::NOT_FOUND; };
+  KJ_REQUIRE(fails(io, no503Retry.create("do/disabled", "mine")) && fake.count("PUT") == creates + 2);
+  KJ_REQUIRE(no503Retry.stats().createsReadBack == 1 && no503Retry.stats().retries == 0);
+}
+
+void backoffDeadline() {
+  using Act = FakeStore::Act;
+  auto io = kj::setupAsyncIo();
+  FakeStore fake(io);
+  auto config = fake.config();
+  config.operationTimeoutMs = 90;
+  config.readTimeoutMs = 1000;
+  config.retryInitialBackoffMs = config.retryMaxBackoffMs = 500;
+  ObjectStore noTimeToRetry(config, io.provider->getNetwork(), io.provider->getTimer());
+  fake.decide = [](const Seen&) { return Act::SLOW_DOWN; };
+  auto result = within(io, noTimeToRetry.get("do/no-time"));
+  KJ_REQUIRE(result.status == 503 && objectErrorCode(result.bytes) == "SlowDown");
+  KJ_REQUIRE(fake.seen.size() == 1 && noTimeToRetry.stats().retries == 0);
+
+  config.retryInitialBackoffMs = config.retryMaxBackoffMs = 10;
+  ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
+  bool first = true;
+  fake.decide = [&](const Seen&) { return std::exchange(first, false) ? Act::UNAVAILABLE : Act::LATE; };
+  result = within(io, store.get("do/retry-times-out"), 240);
+  KJ_REQUIRE(result.status == 503 && objectErrorCode(result.bytes) == "ServiceUnavailable" && fake.seen.size() == 3);
+  KJ_REQUIRE(store.stats().readTimeouts == 1 && store.stats().retries503 == 1);
+  fake.decide = [](const Seen& request) { return request.method == "PUT" ? Act::UNAVAILABLE : Act::LATE; };
+  try {
+    within(io, store.create("do/read-back-times-out", "mine"), 240);
+    KJ_FAIL_REQUIRE("the read-back should have timed out");
+  } catch (const kj::Exception& error) {
+    KJ_REQUIRE(isStorageFailure(error) && error.getDescription().endsWith("HTTP 503 ServiceUnavailable"),
+        error.getDescription());
+  }
+  KJ_REQUIRE(fake.count("PUT") == 1);
+
+  // Each page could fit by itself, but their combined wait exceeds the operation deadline.
+  fake.lateMs = 65;
+  fake.decide = [](const Seen& request) {
+    return request.target.find("continuation-token=") == std::string::npos ? Act::LIST_MORE : Act::LATE;
+  };
+  const auto before = fake.seen.size();
+  KJ_REQUIRE(fails(io, store.list("do/")) && fake.seen.size() == before + 2);
+
+  // A caller can cancel the operation during backoff, without any retry escaping its shorter budget.
+  config.operationTimeoutMs = 1000;
+  config.retryInitialBackoffMs = config.retryMaxBackoffMs = 200;
+  ObjectStore callerBound(config, io.provider->getNetwork(), io.provider->getTimer());
+  fake.decide = [](const Seen&) { return Act::UNAVAILABLE; };
+  bool canceled = false;
+  try {
+    within(io, callerBound.get("do/caller-deadline"), 30);
+  } catch (const kj::Exception& error) {
+    canceled = error.getType() == kj::Exception::Type::OVERLOADED && !isStorageFailure(error);
+  }
+  KJ_REQUIRE(canceled);
+  pause(io, 220);
+  KJ_REQUIRE(fake.seen.size() == before + 3 && callerBound.stats().retries == 0);
+}
+
+// The first deletion takes effect, a second writer republishes the same marker key, then the first gets a 503.
+void deleteReplacement() {
+  using Act = FakeStore::Act;
+  auto io = kj::setupAsyncIo();
+  FakeStore fake(io);
+  auto config = fake.config();
+  config.retryInitialBackoffMs = config.retryMaxBackoffMs = 4;
+  auto& network = io.provider->getNetwork();
+  auto& timer = io.provider->getTimer();
+  ObjectStore remover(config, network, timer);
+  ObjectStore publisher(config, network, timer);
+  const std::string key = "alarm-wake/by-owner/node-a/00000000000000000001/" + std::string(64, 'a') +
+      "/0/00000000000000000001/" + std::string(32, 'b');
+  bool present = true;
+  fake.decide = [&](const Seen& request) {
+    KJ_REQUIRE(request.key() == key);
+    if (request.method == "DELETE") {
+      present = false;
+      return fake.count("DELETE") == 1 ? Act::HOLD_UNAVAILABLE : Act::ANSWER;
+    }
+    if (request.method == "PUT") { present = true; return Act::ANSWER; }
+    return present ? Act::ANSWER : Act::NOT_FOUND;
+  };
+  auto deletion = remover.remove(key);
+  for (size_t i = 0; fake.holding() == 0 && i < 1000; ++i) pause(io, 1);
+  KJ_REQUIRE(fake.holding() == 1 && !present);
+  KJ_REQUIRE(within(io, publisher.put(key, "")).status == 200 && present);
+  fake.release();
+  bool unavailable = false;
+  try {
+    within(io, kj::mv(deletion));
+  } catch (const kj::Exception& error) {
+    unavailable = isStorageFailure(error) && error.getDescription().endsWith("HTTP 503 ServiceUnavailable");
+  }
+  const auto replacementStatus = within(io, publisher.get(key)).status;
+  const auto deletes = fake.count("DELETE");
+  KJ_REQUIRE(deletes == 1 && replacementStatus == 200,
+      "the replacement must survive the first writer's failed DELETE", deletes, replacementStatus);
+  KJ_REQUIRE(unavailable && remover.stats().retries == 0);
+
+  // A lost reply still uses the client's existing one transport retry.
+  bool drop = true;
+  fake.decide = [&](const Seen& request) {
+    if (request.method != "DELETE") return Act::ANSWER;
+    return std::exchange(drop, false) ? Act::DROP : Act::ANSWER;
+  };
+  KJ_REQUIRE(within(io, remover.remove(key)).status == 200 && fake.count("DELETE") == 3);
+  KJ_REQUIRE(remover.stats().retries == 1 && remover.stats().retries503 == 0);
+}
+
 // A request that timed out leaves its connection with an answer still to come: the connection is closed, never kept,
 // and the next request reads its own answer.
 void timeoutDiscard() {
@@ -557,6 +833,10 @@ int main(int argc, char** argv) {
     if (label == "reuse") reuse();
     else if (label == "broken") broken();
     else if (label == "retry-rules") retryRules();
+    else if (label == "backoff") backoff();
+    else if (label == "backoff-safety") backoffSafety();
+    else if (label == "backoff-deadline") backoffDeadline();
+    else if (label == "delete-replacement") deleteReplacement();
     else if (label == "timeout") timeoutDiscard();
     else if (label == "create-failure") createFailure();
     else if (label == "limits") limits();

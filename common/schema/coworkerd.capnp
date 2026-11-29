@@ -696,7 +696,7 @@ struct ServerConfig {
     # membership also lists and writes members/<nodeId>/ and nodes/<nodeId>/ (its usage); without one,
     # AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
     credentialsFile @3 :Text;
-    # The longest a prefetch waits for one object; a single request is bounded by the three timeouts below.
+    # The longest a prefetch waits for one object.
     timeoutMs @4 :UInt32 = 30000;
     # The local package cache; default <stackDirectory>/cache.
     cacheDirectory @5 :Text;
@@ -708,6 +708,12 @@ struct ServerConfig {
     connectTimeoutMs @7 :UInt32 = 2000;
     readTimeoutMs @8 :UInt32 = 5000;
     createTimeoutMs @9 :UInt32 = 30000;
+    # One deadline for all attempts, read-backs and pages. Zero uses the connect time plus the greater of
+    # 30 seconds and the ordinary or create answer time for the operation.
+    operationTimeoutMs @10 :UInt32 = 0;
+    max503Retries @11 :UInt32 = 3;
+    retryInitialBackoffMs @12 :UInt32 = 100;
+    retryMaxBackoffMs @13 :UInt32 = 400;
   }
 
   struct ManagementConfig {
@@ -906,6 +912,10 @@ struct ObjectStoreConfig {
   connectTimeoutMs @8 :UInt32 = 2000;
   readTimeoutMs @9 :UInt32 = 5000;
   createTimeoutMs @10 :UInt32 = 30000;
+  operationTimeoutMs @11 :UInt32 = 0;
+  max503Retries @12 :UInt32 = 3;
+  retryInitialBackoffMs @13 :UInt32 = 100;
+  retryMaxBackoffMs @14 :UInt32 = 400;
 }
 
 struct BundleCacheConfig {

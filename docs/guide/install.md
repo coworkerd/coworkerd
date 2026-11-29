@@ -257,9 +257,13 @@ For running the nodes and the control plane directly on Linux hosts, with your o
   It prints one line for each request of the signature probe and then `{"contract":{...}}`. The concurrent round races eight conditional creates
   on each of twenty keys. `concurrency.statuses` counts successful creates, precondition outcomes (HTTP 412 or 409), and errors. A create resolved
   by read-back counts by its resolved outcome.
+  `concurrency.retriedCreates` counts writers that sent another conditional PUT. `retryAttempts` counts the additional
+  PUTs and `retriedStatuses` groups those writers by their final outcome. A read-back that resolves the first PUT
+  requires no additional PUT.
   Each unresolved failure appears in `concurrency.errors` with the zero-based round and writer and the failed phase (`create` or `read-back`).
   The entry includes the failed request's HTTP status and S3 code when available and a category such as `refused`, `reset`, `disconnected` or
-  `timed-out` for a transport failure. Any such failure sets `ok: false`, adds `concurrency` to `failedStages`, and makes the command exit 1.
+  `timed-out` for a transport failure. A failed writer that sent additional PUTs carries its `retries` count.
+  Any such failure sets `ok: false`, adds `concurrency` to `failedStages`, and makes the command exit 1.
   The separate `conditionalPutAtomic` flag records whether exactly one writer won per key. The node identity's `policy` and the presence of the
   cluster's marker are also reported.
 - The cluster's **secrets key**, one file for the control plane and every node: `printf '{"key":"%s"}\n' "$(openssl rand -hex 32)" > secrets-key.json`, then copy it to each of them as `/etc/coworkerd/secrets-key.json`, owned by coworkerd, mode 0600.
@@ -414,6 +418,15 @@ A running SeaweedFS takes a new identity at once with `weed shell`'s `s3.configu
 `coworkerd check storage` with `COWORKERD_READ_NODE_ID` reports whether a node's identity is held to the policy: the `policy` part of its last line, where writes below another node's `members/` and `nodes/` and below `cluster/`,
 and a read of `cluster/credentials/current`, must be refused with `AccessDenied`, while the node's own prefixes take a write and a removal, and a read of `cluster/format/1` and a listing of `members/` succeed. It also writes and removes an empty marker under its own `alarm-wake/by-owner/<nodeId>/` prefix and lists that prefix. These three policy items are reported, not required for the storage contract. The items try no write below `tenants/` or the code's prefixes, so an identity that may write those still reports `policy.ok: true`.
 
+#### Object store retries
+
+Coworkerd retries a complete HTTP 503 reply with S3 code `SlowDown` or `ServiceUnavailable` for GET, HEAD, ListObjectsV2, create-if-absent, and signed plain PUTs of code objects whose key is the SHA-256 of the payload. HEAD has no error body and is eligible on status alone. Mutable PUTs, including heartbeats, usage, state hints and alarm markers, are sent once because replay could overwrite a newer value. Bucket creation and POST requests are also sent once.
+A complete 503 on DELETE is returned to the caller because another writer may have recreated the key.
+
+A create reads the key after a retryable 503 or a lost reply. Matching bytes confirm the create, different bytes mean another writer won, and only a 404 allows another conditional PUT. If all attempts return a retryable error, the final store status and filtered S3 code are reported.
+
+By default there are at most three retries after HTTP 503, with randomized waits of 50–100 ms, 100–200 ms, and 200–400 ms. The short initial wait gives a transient overload time to subside, while the growing ranges spread competing writers and cap the total backoff at 700 ms. GET, HEAD, ListObjectsV2, DELETE and conditional creates can also retry at most once after a timeout or incomplete reply. An operation shares one deadline across connection establishment, request and response bodies, pauses, read-backs and listing pages. A shorter deadline imposed by the caller still applies. [Amazon S3 guidance on HTTP 503](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance-design-patterns.html)
+
 #### RustFS evaluation
 
 The packaged Coworkerd 0.6.0 has been evaluated on RustFS **1.0.7**, image index
@@ -530,7 +543,10 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `storage.endpoint` | required | The object storage's S3 endpoint (`http://`); desired state, code and uploaded durable history are there |
 | `storage.bucket` / `storage.region` | `coworkerd` / `us-east-1` | The bucket and the region |
 | `storage.credentialsFile` | none: the environment variables `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | The node's own identity `{"accessKey","secretKey"}` (the control plane: the deploy identity) |
-| `storage.connectTimeoutMs` / `storage.readTimeoutMs` / `storage.createTimeoutMs` | `2000` / `5000` / `30000` | Each request's connection; its answer, and every read or write after the one before; a create-if-absent's answer. A GET, HEAD, listing or DELETE that fails before its whole answer arrives is sent once more on a new connection; a create whose answer is lost is decided by reading the key back, and sent once more when the key is absent |
+| `storage.connectTimeoutMs` / `storage.readTimeoutMs` / `storage.createTimeoutMs` | `2000` / `5000` / `30000` | Phase timeouts for connecting, awaiting or transferring a reply, and awaiting a create-if-absent reply |
+| `storage.operationTimeoutMs` | `0` | Deadline across all attempts, read-backs and listing pages. `0` uses the connection timeout plus the greater of 30 seconds and the operation's answer timeout. Maximum explicit value is 600000 ms |
+| `storage.max503Retries` | `3` | Maximum retries after HTTP 503 per request, from 0 to 10. `0` disables HTTP 503 replays |
+| `storage.retryInitialBackoffMs` / `storage.retryMaxBackoffMs` | `100` / `400` | The upper end of the initial randomized delay and its cap, both positive and at most 60000 ms. The upper end doubles at each retry up to the cap, and the lower end is half that value |
 | `storage.timeoutMs` | `30000` | How long a prefetch waits for one object |
 | `secrets.keyFile` | required | The cluster's secrets key `{"key":"<64 lowercase hexadecimal characters>"}` (that field only), readable by its owner only; the same file on the control plane and every node. The environment variable `COWORKERD_SECRETS_KEY_FILE` overrides it |
 | `storage.cacheDirectory` / `storage.cacheMaxBytes` | `<stack directory>/cache` / 64 MiB | The local caches of code (bundles, `packages/`, `modules/`), each of the three bounded by `cacheMaxBytes` |

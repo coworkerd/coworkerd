@@ -320,19 +320,23 @@ std::string ConditionalPutMeasurement::json() const {
     if (failure.status != 0) out << ",\"status\":" << failure.status;
     if (!failure.code.empty()) out << ",\"code\":" << json::quote(failure.code);
     if (!failure.category.empty()) out << ",\"category\":" << json::quote(failure.category);
+    if (failure.retries != 0) out << ",\"retries\":" << failure.retries;
     out << "}";
   }
-  out << "],\"elapsedMs\":" << elapsedMs << "}";
+  out << "],\"retriedCreates\":" << retriedCreates << ",\"retryAttempts\":" << retryAttempts << ",\"retriedStatuses\":{";
+  index = 0;
+  for (const auto& [status, count] : retriedStatuses)
+    out << (index++ ? "," : "") << json::quote(status) << ":" << count;
+  out << "},\"elapsedMs\":" << elapsedMs << "}";
   return out.str();
 }
 
 namespace {
-using CreateOutcome = std::variant<uint, ObjectCreateFailure>;
+using CreateOutcome = std::variant<CreateResult, ObjectCreateFailure>;
 
 kj::Promise<CreateOutcome> createOutcome(ObjectStore& store, std::string key, std::string bytes) {
   try {
-    auto result = co_await store.create(std::move(key), std::move(bytes));
-    co_return result.status;
+    co_return co_await store.create(std::move(key), std::move(bytes));
   } catch (const kj::Exception& error) {
     co_return describeObjectCreateFailure(error);
   }
@@ -364,12 +368,23 @@ kj::Promise<ConditionalPutMeasurement> measureConditionalPut(ObjectStore& store,
     uint32_t created = 0;
     for (uint32_t writer = 0; writer < writers; ++writer) {
       auto& outcome = outcomes[round * writers + writer];
-      if (const auto* status = std::get_if<uint>(&outcome)) {
-        ++measurement.statuses[std::to_string(*status)];
-        if (*status == 200) ++created;
+      std::string status;
+      uint32_t retries;
+      if (const auto* result = std::get_if<CreateResult>(&outcome)) {
+        status = std::to_string(result->status);
+        retries = result->retries;
+        if (result->created) ++created;
       } else {
-        ++measurement.statuses["error"];
-        measurement.errors.push_back({round, writer, std::get<ObjectCreateFailure>(std::move(outcome))});
+        auto& failure = std::get<ObjectCreateFailure>(outcome);
+        status = "error";
+        retries = failure.retries;
+        measurement.errors.push_back({round, writer, std::move(failure)});
+      }
+      ++measurement.statuses[status];
+      if (retries != 0) {
+        ++measurement.retriedCreates;
+        measurement.retryAttempts += retries;
+        ++measurement.retriedStatuses[status];
       }
     }
     measurement.createdPerRound.push_back(created);

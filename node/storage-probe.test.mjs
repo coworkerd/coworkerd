@@ -7,11 +7,24 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { checkNativeProbe, classifyNativeProbe, readNativeProbeOutput, summarizeDirectProbe }
+  from '../tests/cluster/storage/native-probe.mjs';
 
 const run = promisify(execFile);
-const [binary, scenario] = process.argv.slice(2);
+const [binary, scenario, apiserver] = process.argv.slice(2);
 const objects = new Map();
+const relayRecords = [];
 const dropped = new Map();
+const busyPuts = new Map();
+let firstConflictRead = true;
+let markWinner;
+const winnerReady = new Promise(resolve => { markWinner = resolve; });
+const replayWinner = ['retried-winner', 'init-retried'].includes(scenario);
+const replayConflict = scenario === 'retried-conflict';
+const committed503 = scenario === 'committed-503';
+const exhausted = ['http', 'init'].includes(scenario);
+const credentials = { accessKey: 'decaf0', secretKey: 'decaf1' };
+const readerCredentials = { accessKey: 'decaf2', secretKey: 'decaf3' };
 let httpFailures = 0;
 const privateText = 'test-only text from a store error body';
 const s3Error = (code) => `<Error><Code>${code}</Code><Message>${privateText}</Message></Error>`;
@@ -26,20 +39,38 @@ const store = createServer(async (request, response) => {
     request.resume();
     return reply(response, 403, s3Error('AccessDenied'));
   }
+  const reader = request.headers.authorization?.startsWith(`AWS4-HMAC-SHA256 Credential=${readerCredentials.accessKey}/`) ||
+    searchParams.get('X-Amz-Credential')?.startsWith(`${readerCredentials.accessKey}/`);
+  if (reader && (key === 'cluster/credentials/current' || (request.method === 'PUT' &&
+      ['members/node-1x/', 'nodes/node-1x/', 'cluster/'].some(prefix => key.startsWith(prefix))))) {
+    request.resume();
+    return reply(response, 403, s3Error('AccessDenied'));
+  }
   const firstRound = key.includes('/concurrent-') && key.endsWith('-0');
   if (request.method === 'PUT') {
     let body = '';
     for await (const part of request) body += part;
     if (!key) return reply(response, 200);
-    if (firstRound && (scenario === 'http' || scenario === 'init')) {
-      if (body === '0') {
+    const round = key.match(/\/concurrent-[a-f0-9]+-(\d+)$/)?.[1];
+    const relayRecord = round === undefined ? null : { probe: '1-fixture', method: 'PUT', round: +round, writer: +body };
+    if (relayRecord) relayRecords.push(relayRecord);
+    if (firstRound && (replayWinner || committed503) && body !== '0') await winnerReady;
+    if (firstRound && body === '0' &&
+        (exhausted || replayWinner || replayConflict || committed503 || scenario === '503-read-back')) {
+      const previous = busyPuts.get(key) ?? 0;
+      busyPuts.set(key, previous + 1);
+      if (exhausted || previous === 0) {
         ++httpFailures;
-        return reply(response, 503, s3Error('ServiceUnavailable'));
+        if (committed503) { objects.set(key, body); markWinner(); }
+        const code = previous >= 3 ? 'SlowDown' : 'ServiceUnavailable';
+        Object.assign(relayRecord, { status: 503, code });
+        return reply(response, 503, s3Error(code));
       }
-      if (body === '1') {
-        ++httpFailures;
-        return reply(response, 507, privateText);
-      }
+      if (replayConflict) await winnerReady;
+    }
+    if (firstRound && exhausted && body === '1') {
+      ++httpFailures;
+      return reply(response, 507, privateText);
     }
     if (firstRound && scenario === 'partial-http' && body === '0') {
       response.writeHead(503, { 'Content-Length': 100 });
@@ -58,6 +89,7 @@ const store = createServer(async (request, response) => {
       return reply(response, firstRound ? 409 : 412, s3Error('PreconditionFailed'));
     }
     objects.set(key, body);
+    if (firstRound) markWinner();
     return reply(response, 200);
   }
   if (request.method === 'DELETE') {
@@ -70,19 +102,23 @@ const store = createServer(async (request, response) => {
       `<Contents><Key>${key}</Key><LastModified>${new Date().toISOString()}</LastModified></Contents>`).join('');
     return reply(response, 200, `<ListBucketResult><IsTruncated>false</IsTruncated>${contents}</ListBucketResult>`);
   }
-  if (firstRound && ['disconnect', 'partial-http'].includes(scenario)) return reply(response, 404);
-  if (firstRound && scenario === 'read-back') return reply(response, 502, s3Error('BadGateway'));
+  // Fault case forces a missing read-back to exercise exhaustion even when a different writer succeeds.
+  if (firstRound && (exhausted || ['disconnect', 'partial-http'].includes(scenario))) return reply(response, 404);
+  if (firstRound && replayConflict && firstConflictRead) {
+    firstConflictRead = false;
+    return reply(response, 404);
+  }
+  if (firstRound && ['read-back', '503-read-back'].includes(scenario)) return reply(response, 502, s3Error('BadGateway'));
   return objects.has(key) ? reply(response, 200, objects.get(key)) : reply(response, 404);
 });
 
-const credentials = { accessKey: 'decaf0', secretKey: 'decaf1' };
 const env = {
   ...process.env,
   AWS_ACCESS_KEY_ID: credentials.accessKey,
   AWS_SECRET_ACCESS_KEY: credentials.secretKey,
-  COWORKERD_READ_ACCESS_KEY: credentials.accessKey,
-  COWORKERD_READ_SECRET_KEY: credentials.secretKey,
-  COWORKERD_READ_NODE_ID: '',
+  COWORKERD_READ_ACCESS_KEY: readerCredentials.accessKey,
+  COWORKERD_READ_SECRET_KEY: readerCredentials.secretKey,
+  COWORKERD_READ_NODE_ID: 'node-1',
   COWORKERD_CLOCK_SKEW_TOLERANCE_MS: '2000',
 };
 
@@ -90,21 +126,23 @@ store.listen(0, '127.0.0.1');
 await once(store, 'listening');
 const endpoint = `http://127.0.0.1:${store.address().port}`;
 try {
-  if (scenario === 'init') {
+  if (['init', 'init-retried'].includes(scenario)) {
     const directory = await mkdtemp(join(tmpdir(), 'coworkerd-storage-check-'));
     try {
       for (const path of ['bin', 'init', 'storage', 'apiserver', 'nodes/node-1']) {
         await mkdir(join(directory, path), { recursive: true });
       }
-      for (const path of ['storage/s3.json', 'apiserver/deploy.json', 'nodes/node-1/server.json']) {
+      for (const path of ['storage/s3.json', 'apiserver/deploy.json']) {
         await writeFile(join(directory, path), JSON.stringify(credentials));
       }
+      await writeFile(join(directory, 'nodes/node-1/server.json'), JSON.stringify(readerCredentials));
       await symlink(resolve(binary), join(directory, 'bin/coworkerd'));
+      await symlink(resolve(apiserver), join(directory, 'bin/coworkerd-apiserver'));
       // Let the real entrypoint retry once, then advance its clock past the startup deadline.
       const bashEnv = join(directory, 'accelerate-deadline.sh');
       await writeFile(bashEnv, 'sleep() { SECONDS=$((SECONDS + 121)); }\n');
       const entrypoint = fileURLToPath(new URL('../docker/entrypoint.sh', import.meta.url));
-      await assert.rejects(run('bash', [entrypoint, 'init'], {
+      const init = run('bash', [entrypoint, 'init'], {
         env: {
           ...env,
           PATH: `${join(directory, 'bin')}:${env.PATH}`,
@@ -113,33 +151,56 @@ try {
           COWORKERD_STORAGE_ENDPOINT: endpoint,
           COWORKERD_STORAGE_BUCKET: 'coworkerd',
         },
-      }), error => {
-        assert.equal(error.code, 2);
-        assert.match(error.stderr, /the object store did not pass its self-check/);
-        const contractLine = error.stderr.split('\n').find(line => line.startsWith('{"contract":'));
-        const { contract } = JSON.parse(contractLine);
-        assert.equal(contract.ok, false);
-        assert.deepEqual(contract.failedStages, ['concurrency']);
-        assert.doesNotMatch(error.stdout, /\[init\]/);
-        return true;
       });
-      assert.equal(httpFailures, 4);
-      assert.equal(objects.has('cluster/format/1'), false);
+      if (exhausted) {
+        await assert.rejects(init, error => {
+          assert.equal(error.code, 2);
+          assert.match(error.stderr, /the object store did not pass its self-check/);
+          const contractLine = error.stderr.split('\n').find(line => line.startsWith('{"contract":'));
+          const { contract } = JSON.parse(contractLine);
+          assert.equal(contract.ok, false);
+          assert.deepEqual(contract.failedStages, ['concurrency']);
+          assert.equal(contract.concurrency.retryAttempts, 3);
+          assert.deepEqual(contract.concurrency.retriedStatuses, { error: 1 });
+          assert.doesNotMatch(error.stdout, /\[init\]/);
+          assert.doesNotMatch(error.stderr, new RegExp(privateText));
+          console.log(JSON.stringify({ scenario, exit: error.code, concurrency: contract.concurrency }));
+          return true;
+        });
+        assert.equal(httpFailures, 10);
+        assert.deepEqual([...busyPuts.values()], [4, 4]);
+        assert.equal(objects.has('cluster/format/1'), false);
+      } else {
+        const { stdout } = await init;
+        const probe = readNativeProbeOutput(stdout);
+        checkNativeProbe({ ...probe, mode: 'direct', endpointMatches: true, diagnosis: summarizeDirectProbe(probe.concurrency) });
+        assert.equal(probe.init.attempts, 1);
+        assert.match(stdout, /"format":"created"/);
+        assert.equal(objects.has('cluster/format/1'), true);
+        assert.equal(httpFailures, 1);
+        assert.deepEqual([...busyPuts.values()], [2]);
+        const line = stdout.split('\n').find(line => line.startsWith('[init] {"contract":'));
+        const { contract } = JSON.parse(line.slice('[init] '.length));
+        assert.equal(contract.concurrency.retryAttempts, 1);
+        assert.deepEqual(contract.concurrency.retriedStatuses, { 200: 1 });
+        console.log(JSON.stringify({ scenario, exit: 0, concurrency: contract.concurrency }));
+      }
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
   } else {
     const expectedErrors = {
       http: [
-        { round: 0, writer: 0, phase: 'create', status: 503, code: 'ServiceUnavailable' },
+        { round: 0, writer: 0, phase: 'create', status: 503, code: 'SlowDown', retries: 3 },
         { round: 0, writer: 1, phase: 'create', status: 507 },
       ],
       disconnect: [
-        { round: 0, writer: 0, phase: 'create', category: 'disconnected' },
-        { round: 0, writer: 1, phase: 'create', category: 'reset' },
+        { round: 0, writer: 0, phase: 'create', category: 'disconnected', retries: 1 },
+        { round: 0, writer: 1, phase: 'create', category: 'reset', retries: 1 },
       ],
-      'partial-http': [{ round: 0, writer: 0, phase: 'create', status: 503, category: 'disconnected' }],
+      'partial-http': [{ round: 0, writer: 0, phase: 'create', status: 503, category: 'disconnected', retries: 1 }],
       'read-back': [{ round: 0, writer: 0, phase: 'read-back', status: 502, code: 'BadGateway' }],
+      '503-read-back': [{ round: 0, writer: 0, phase: 'read-back', status: 502, code: 'BadGateway' }],
     }[scenario] ?? [];
     let result;
     try {
@@ -152,15 +213,49 @@ try {
     const { contract } = JSON.parse(result.stdout.trimEnd().split('\n').at(-1));
     const { concurrency } = contract;
     assert.equal(contract.ok, expectedErrors.length === 0);
+    assert.equal(contract.policy.ok, true);
     assert.deepEqual(contract.failedStages, expectedErrors.length ? ['concurrency'] : []);
     assert.equal(contract.conditionalPutAtomic, scenario !== 'non-atomic');
     assert.deepEqual(concurrency.errors, expectedErrors);
     assert.equal(concurrency.statuses.error ?? 0, expectedErrors.length);
     assert.equal(concurrency.statuses['200'], scenario === 'non-atomic' ? 160 : 20);
     if (scenario === 'clean') assert.deepEqual(concurrency.statuses, { 200: 20, 409: 7, 412: 133 });
-    if (scenario === 'http') assert.equal(httpFailures, 2);
+    if (exhausted) {
+      assert.equal(httpFailures, 5);
+      assert.deepEqual([...busyPuts.values()], [4]);
+    } else if (replayWinner || replayConflict || committed503 || scenario === '503-read-back') {
+      assert.equal(httpFailures, 1);
+      assert.deepEqual([...busyPuts.values()], [replayWinner || replayConflict ? 2 : 1]);
+    }
     if (scenario === 'disconnect') assert.deepEqual(dropped, new Map([['0', 2], ['1', 2]]));
     if (scenario === 'recovered') assert.equal(dropped.get('0'), 1);
+    const retriedStatuses = {
+      http: { error: 1 },
+      disconnect: { error: 2 },
+      'partial-http': { error: 1 },
+      'retried-winner': { 200: 1 },
+      'retried-conflict': { 412: 1 },
+    }[scenario] ?? {};
+    const retriedCreates = Object.values(retriedStatuses).reduce((total, count) => total + count, 0);
+    assert.equal(concurrency.retriedCreates, retriedCreates);
+    assert.equal(concurrency.retryAttempts, exhausted ? 3 : retriedCreates);
+    assert.deepEqual(concurrency.retriedStatuses, retriedStatuses);
+    const native = readNativeProbeOutput('[init] ' + JSON.stringify({ contract }));
+    const validate = () => checkNativeProbe({
+      ...native, mode: 'direct', endpointMatches: true, diagnosis: summarizeDirectProbe(native.concurrency),
+    });
+    const relay = classifyNativeProbe(native.concurrency, relayRecords);
+    const validateRelay = () => checkNativeProbe({ ...native, mode: 'relay', endpointMatches: true, diagnosis: relay });
+    assert.deepEqual(relay.namedErrors, expectedErrors);
+    if (httpFailures) assert.equal(relay.observedHttpErrors[0].status, 503);
+    if (expectedErrors.length) {
+      assert.throws(validate, /unattributed errors/);
+      assert.throws(validateRelay, /terminal create failures/);
+    } else if (scenario !== 'non-atomic') {
+      assert.doesNotThrow(validate);
+      assert.doesNotThrow(validateRelay);
+    }
+    console.log(JSON.stringify({ scenario, exit: result.code ?? 0, concurrency }));
     assert.equal(Object.values(concurrency.statuses).reduce((total, count) => total + count), 160);
     assert.doesNotMatch(result.stdout + result.stderr, new RegExp(privateText));
     assert.ok([...objects.keys()].every(key => !key.startsWith('check/')), 'all round keys were cleaned up');

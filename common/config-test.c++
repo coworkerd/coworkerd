@@ -223,6 +223,27 @@ void livenessGraceConfiguration(Fixture& fixture) {
   coworkerd::checkNodeLeaseMargin(file.membership);
   KJ_REQUIRE(file.membership.backend == "file");
 }
+
+void storageRetriesConfiguration(Fixture& fixture) {
+  const auto defaults = fixture.load("{}").desiredState.objectStore;
+  KJ_REQUIRE(defaults.operationTimeoutMs == 0 && defaults.max503Retries == 3 &&
+      defaults.retryInitialBackoffMs == 100 && defaults.retryMaxBackoffMs == 400);
+  const std::string options = R"({"endpoint":"http://127.0.0.1:9","operationTimeoutMs":4000,"max503Retries":0,)"
+      R"("retryInitialBackoffMs":35,"retryMaxBackoffMs":95})";
+  for (const auto& json : {
+      R"({"desiredState":{"backend":"file"},"storage":)" + options + "}",
+      R"({"desiredState":{"objectStore":)" + options + "}}"}) {
+    const auto store = fixture.load(json).desiredState.objectStore;
+    KJ_REQUIRE(store.operationTimeoutMs == 4000 && store.max503Retries == 0 &&
+        store.retryInitialBackoffMs == 35 && store.retryMaxBackoffMs == 95, json.c_str());
+  }
+  std::string refusal;
+  try {
+    fixture.load(R"({"desiredState":{"objectStore":{"retryInitialBackoffMs":401}}})");
+  } catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
+  KJ_REQUIRE(refusal.find("retryInitialBackoffMs") != std::string::npos, refusal.c_str());
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -238,6 +259,7 @@ int main(int argc, char** argv) {
     else if (label == "durable") durableConfiguration(fixture);
     else if (label == "egress") egressConfiguration(fixture);
     else if (label == "liveness-grace") livenessGraceConfiguration(fixture);
+    else if (label == "storage-retries") storageRetriesConfiguration(fixture);
     else KJ_FAIL_REQUIRE("unknown configuration test case", argv[1]);
   } catch (const kj::Exception& error) {
     std::cerr << error.getDescription().cStr() << '\n';

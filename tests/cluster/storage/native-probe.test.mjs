@@ -65,3 +65,28 @@ test('a relay transport symptom alone leaves the native exception unattributed',
   assert.equal(result.unattributedErrors, 1);
   assert.equal(result.unexpectedResponseCountMatches, false);
 });
+
+
+test('the relay retains intermediate 503s and validates the product’s terminal outcomes', () => {
+  const relay = [records[0], { ...records[1], status: 503, code: 'SlowDown' },
+    { ...records[1], status: 412, code: 'PreconditionFailed' }];
+  const read = (statuses, errors) => {
+    const contract = { ok: true, conditionalPutAtomic: true, policy: { ok: true },
+      concurrency: { writers: 2, rounds: 1, statuses, errors, retriedCreates: 1,
+        retryAttempts: 1, retriedStatuses: { 412: 1 } } };
+    const probe = readNativeProbeOutput('[init] ' + JSON.stringify({ contract }));
+    return { ...probe, mode: 'relay', endpointMatches: true, diagnosis: classifyNativeProbe(probe.concurrency, relay) };
+  };
+  const recovered = read({ 200: 1, 412: 1 }, []);
+  assert.deepEqual(recovered.concurrency.retriedStatuses, { 412: 1 });
+  assert.equal(recovered.diagnosis.observedHttpErrors[0].status, 503);
+  assert.deepEqual(recovered.diagnosis.namedErrors, []);
+  assert.doesNotThrow(() => checkNativeProbe(recovered));
+  const failure = read({ 200: 1, error: 1 }, [
+    { round: 0, writer: 1, phase: 'read-back', status: 502, code: 'BadGateway', retries: 1, description: 'private' },
+  ]);
+  assert.deepEqual(failure.diagnosis.namedErrors, [
+    { round: 0, writer: 1, phase: 'read-back', status: 502, code: 'BadGateway', retries: 1 },
+  ]);
+  assert.throws(() => checkNativeProbe(failure), /terminal create failures/);
+});

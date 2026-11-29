@@ -337,7 +337,8 @@ endforeach()
 # The object store client's kept-alive connections, against a loopback store of the test's own.
 add_executable(coworkerd-object-store-test EXCLUDE_FROM_ALL common/object-store-test.c++)
 target_link_libraries(coworkerd-object-store-test PRIVATE common)
-foreach(case reuse broken retry-rules timeout create-failure limits heartbeat extra-answer)
+foreach(case reuse broken retry-rules backoff backoff-safety backoff-deadline delete-replacement timeout create-failure
+    limits heartbeat extra-answer)
   add_test(NAME object-store-${case} COMMAND coworkerd-object-store-test ${case})
   set_tests_properties(object-store-${case} PROPERTIES TIMEOUT 60)
 endforeach()
@@ -351,6 +352,7 @@ add_test(NAME node-config-websocket COMMAND coworkerd-config-test websocket)
 add_test(NAME node-config-durable COMMAND coworkerd-config-test durable)
 add_test(NAME node-config-egress COMMAND coworkerd-config-test egress)
 add_test(NAME node-config-liveness-grace COMMAND coworkerd-config-test liveness-grace)
+add_test(NAME node-config-storage-retries COMMAND coworkerd-config-test storage-retries)
 add_executable(coworkerd-v8-sandbox-test EXCLUDE_FROM_ALL node/v8-sandbox-test.c++ node/v8-sandbox.c++)
 target_include_directories(coworkerd-v8-sandbox-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
 target_link_libraries(coworkerd-v8-sandbox-test PRIVATE common)
@@ -365,7 +367,8 @@ endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
-    coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd
+    coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test
+    coworkerd coworkerd-apiserver
   USES_TERMINAL)
 
 # The CLI tests use the Wrangler and Miniflare versions pinned in cli/package-lock.json.
@@ -374,9 +377,11 @@ if(NOT COWORKERD_TEST_NODE)
   set(COWORKERD_TEST_NODE node)
 endif()
 
-foreach(case clean non-atomic http disconnect partial-http read-back recovered init)
+foreach(case clean non-atomic http disconnect partial-http read-back recovered retried-winner retried-conflict
+    committed-503 503-read-back init init-retried)
   add_test(NAME node-storage-check-${case} COMMAND "${COWORKERD_TEST_NODE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/node/storage-probe.test.mjs" "$<TARGET_FILE:coworkerd>" "${case}")
+    "${CMAKE_CURRENT_SOURCE_DIR}/node/storage-probe.test.mjs" "$<TARGET_FILE:coworkerd>" "${case}"
+    "$<TARGET_FILE:coworkerd-apiserver>")
   set_tests_properties(node-storage-check-${case} PROPERTIES TIMEOUT 30)
 endforeach()
 # A configured patched Workerd is external to the CMake targets. This component
