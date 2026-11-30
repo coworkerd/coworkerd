@@ -613,14 +613,14 @@ public:
     std::string direction, cause;
     uint64_t toWorker = 0, toClient = 0;
   };
-  WebSocketRegistry(uint32_t ingressLimit, uint64_t frameLimit, bool limitConfigured)
-      : ingressLimit(ingressLimit), limitConfigured(limitConfigured), frames(frameLimit) {}
+  WebSocketRegistry(uint32_t ingressLimit, uint64_t frameLimit)
+      : ingressLimit(ingressLimit), frames(frameLimit) {}
   uint32_t limit() const { return ingressLimit; }
   uint32_t inUse() const { return ingressInUse; }
   coworkerd::DurableSocketFrameBudget& frameBudget() { return frames; }
   // Reserve before dispatch so that upgrades in progress and open connections both count.
   bool reserve(const std::string& tenant) {
-    if (limitConfigured && ingressInUse >= ingressLimit) {
+    if (ingressLimit != 0 && ingressInUse >= ingressLimit) {
       ++refusedByTenant[tenant];
       return false;
     }
@@ -771,7 +771,6 @@ private:
   }
   struct Totals { std::map<std::string, uint64_t> codes, causes; uint64_t toWorker = 0, toClient = 0; };
   const uint32_t ingressLimit;
-  const bool limitConfigured;
   coworkerd::DurableSocketFrameBudget frames;
   uint32_t ingressInUse = 0;
   std::set<Relay*> relays;
@@ -3781,7 +3780,7 @@ private:
   LeaseConfig leaseConfig;
   ServerConfig serverConfig;
   WebSocketRegistry webSocketRegistry{
-      serverConfig.webSocketsPerNode, serverConfig.durableSocketFrameBytesPerNode, serverConfig.webSocketsLimitConfigured};
+      serverConfig.webSocketsPerNode, serverConfig.durableSocketFrameBytesPerNode};
   capnp::CapabilityServerSet<rpc::EventDispatcher> localDispatchers;
   DurableSocketDispatch durableSocketDispatch;
   // What the forked log writers hide on this node, and which calls with secrets it starts
@@ -10619,7 +10618,6 @@ void applyNodeDescriptorLimit(ServerConfig& config) {
   const auto& pool = config.processPool;
   const auto nativeGenerations = uint64_t(pool.count) + pool.quarantineProcesses + 1;
   const auto poolDescriptors = coworkerd::poolDescriptors(nativeGenerations, pool.durableProcesses);
-  config.webSocketsLimitConfigured = config.webSocketsPerNode != 0;
   rlimit limits;
   KJ_SYSCALL(getrlimit(RLIMIT_NOFILE, &limits));
   auto soft = limits.rlim_cur == RLIM_INFINITY ? UINT64_MAX : uint64_t(limits.rlim_cur);
@@ -10628,17 +10626,12 @@ void applyNodeDescriptorLimit(ServerConfig& config) {
   const uint64_t minimumOrdinaryDescriptors = pool.count + pool.quarantineProcesses;
   const auto plan = coworkerd::planIngressDescriptors(
       soft, hard, poolDescriptors + minimumOrdinaryDescriptors, config.webSocketsPerNode);
-  KJ_REQUIRE(plan.webSockets > 0, "insufficient host descriptor hard limit for the node and one ingress WebSocket",
-      "required", poolDescriptors + minimumOrdinaryDescriptors +
-          coworkerd::OTHER_INGRESS_DESCRIPTORS + coworkerd::DESCRIPTORS_PER_WEBSOCKET,
-      "hard limit", hard);
   const auto fixedDescriptors = poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS;
-  const auto demandDescriptors = minimumOrdinaryDescriptors +
-      uint64_t(plan.webSockets) * coworkerd::DESCRIPTORS_PER_WEBSOCKET;
-  const auto demandSoft = fixedDescriptors + demandDescriptors;
-  const auto desired = std::max(soft, demandSoft);
+  const auto minimum = fixedDescriptors + minimumOrdinaryDescriptors + coworkerd::DESCRIPTORS_PER_WEBSOCKET;
+  KJ_REQUIRE(hard >= minimum, "insufficient host descriptor hard limit for a native session and ingress traffic",
+      "required", minimum, "hard limit", hard);
+  const auto desired = plan.softLimit;
   config.processPool.ordinaryNodeDescriptors = coworkerd::invocationSocketLimit(desired, fixedDescriptors);
-  config.processPool.ordinaryDemandDescriptors = demandDescriptors;
   if (soft < desired) {
     limits.rlim_cur = static_cast<rlim_t>(desired);
     KJ_SYSCALL(setrlimit(RLIMIT_NOFILE, &limits), "cannot set node descriptor soft limit", desired);

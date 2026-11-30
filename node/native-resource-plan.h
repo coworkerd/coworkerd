@@ -55,25 +55,19 @@ struct InvocationSocketBudget {
     uint64_t owned(InvocationSocket kind) const { return counts[static_cast<uint8_t>(kind)]; }
   };
 
-  explicit InvocationSocketBudget(uint64_t limit, uint64_t demandReserve = 0,
-      uint64_t acceptedStreamReserve = 0)
-      : limit(limit), demandReserve(demandReserve), acceptedStreamReserve(acceptedStreamReserve) {}
+  explicit InvocationSocketBudget(uint64_t limit, uint64_t acceptedStreamReserve = 0)
+      : limit(limit), acceptedStreamReserve(acceptedStreamReserve) {}
 
   Snapshot snapshot() const {
     std::lock_guard lock(mutex);
     const auto accepted = acceptedFromReserveLocked();
     return {counts, remainingLocked(accepted), accepted};
   }
-  bool open(InvocationSocket kind, bool speculative = false) {
+  bool open(InvocationSocket kind) {
     std::lock_guard lock(mutex);
-    if (kind == InvocationSocket::NATIVE || kind == InvocationSocket::EGRESS_UPSTREAM) {
-      // Idle native sockets keep the original speculation boundary. Only
-      // actual accepted streams draw on their part of the fixed reserve.
-      const auto accepted = speculative ? 0 : acceptedFromReserveLocked();
-      const auto minimum = speculative ? std::max<uint64_t>(1, demandReserve) : 0;
-      if (remainingLocked(accepted) <= minimum) return false;
-    }
-    // Accepted ingress and Binding streams already own their descriptors.
+    if ((kind == InvocationSocket::NATIVE || kind == InvocationSocket::EGRESS_UPSTREAM) &&
+        remainingLocked(acceptedFromReserveLocked()) == 0) return false;
+    // Accepted streams already own their descriptors.
     ++counts[static_cast<uint8_t>(kind)];
     return true;
   }
@@ -87,7 +81,6 @@ struct InvocationSocketBudget {
   }
 
   const uint64_t limit;
-  const uint64_t demandReserve;
   const uint64_t acceptedStreamReserve;
 private:
   uint64_t acceptedFromReserveLocked() const {
@@ -105,9 +98,8 @@ private:
 
 class InvocationSocketCredit {
 public:
-  InvocationSocketCredit(std::shared_ptr<InvocationSocketBudget> budget, InvocationSocket kind,
-      bool speculative = false)
-      : budget(std::move(budget)), kind(kind), acquired(this->budget->open(kind, speculative)) {}
+  InvocationSocketCredit(std::shared_ptr<InvocationSocketBudget> budget, InvocationSocket kind)
+      : budget(std::move(budget)), kind(kind), acquired(this->budget->open(kind)) {}
   InvocationSocketCredit(const InvocationSocketCredit&) = delete;
   InvocationSocketCredit& operator=(const InvocationSocketCredit&) = delete;
   ~InvocationSocketCredit() {

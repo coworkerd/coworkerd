@@ -639,7 +639,7 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::findSharedSess
 
 kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::registerSharedSession(
     std::string key, kj::String route, std::string incarnation, uint64_t generation, uint64_t fencedSession) {
-  auto credit = kj::heap<InvocationSocketCredit>(nativeSockets, InvocationSocket::NATIVE, false);
+  auto credit = kj::heap<InvocationSocketCredit>(nativeSockets, InvocationSocket::NATIVE);
   if (!credit->isAcquired())
     kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(OVERLOADED, "node descriptors"), NATIVE_NODE_CAPACITY));
   auto socket = NativeRpcSession::create(*deferredDeletes);
@@ -2264,7 +2264,7 @@ public:
       Suspects& suspects, uint64_t configuredNodeMemory)
       : config(std::move(config)),
         ordinaryBudget(std::make_shared<InvocationSocketBudget>(this->config.ordinaryNodeDescriptors,
-            this->config.ordinaryDemandDescriptors, OTHER_ACCEPTED_STREAM_DESCRIPTORS)),
+            OTHER_ACCEPTED_STREAM_DESCRIPTORS)),
         // The daemon's memory plan is one fifth of node memory. Leave half
         // of that share for its other allocations during the session transition.
         sharedMemory(std::make_shared<NativeExecutionByteBudget>(
@@ -4745,14 +4745,12 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"quarantineProcesses\":" << impl->config.quarantineProcesses
       << ",\"durableProcesses\":" << impl->config.durableProcesses
       << ",\"durableMaxHomes\":" << impl->config.durableMaxHomes
-      << ",\"inFlightLimit\":" << impl->config.inFlightLimit
       << ",\"probeIntervalMs\":" << impl->config.probeIntervalMs
       << ",\"stuckTimeoutMs\":" << impl->config.stuckTimeoutMs
       << ",\"watchdog\":" << (impl->config.watchdog ? "true" : "false") << ",\"restartBackoffMs\":" << impl->config.restartBackoffMs
       << ",\"restartMaxMs\":" << impl->config.restartMaxMs
       << ",\"v8Sandbox\":" << (impl->config.sandboxPlanJson.empty() ? std::string("null") : impl->config.sandboxPlanJson)
       << "},\"invocationDescriptors\":{\"limit\":" << impl->ordinaryBudget->limit
-      << ",\"demandReserve\":" << impl->ordinaryBudget->demandReserve
       << ",\"acceptedStreamReserve\":" << impl->ordinaryBudget->acceptedStreamReserve
       << ",\"acceptedFromReserve\":" << socketBudget.acceptedFromReserve
       << ",\"native\":" << socketBudget.owned(InvocationSocket::NATIVE)

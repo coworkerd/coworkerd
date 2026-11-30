@@ -88,7 +88,7 @@ async function runSuite(selected, kernel, signal, options) {
 const webSocketAdmissionOptions = {
   webSocketsPerNode: 2,
   // Keep the durable pool fixed while checking the descriptor reserve.
-  configureNode: () => ({ processPool: { count: 1, inFlightLimit: 512 } }),
+  configureNode: () => ({ processPool: { count: 1 } }),
 };
 
 function defaultSuites() {

@@ -541,8 +541,8 @@ void durableAdmissionBudget() {
   const auto descriptors = poolDescriptors(0, 1);
   KJ_REQUIRE(descriptors == 256 + 128);
   const auto hardLimit = descriptors + OTHER_INGRESS_DESCRIPTORS + DESCRIPTORS_PER_WEBSOCKET;
-  KJ_REQUIRE(planIngressDescriptors(0, hardLimit - 1, descriptors, 0).webSockets == 0);
-  const auto minimal = planIngressDescriptors(0, hardLimit, descriptors, 0);
+  KJ_REQUIRE(planIngressDescriptors(0, hardLimit - 1, descriptors, 1).webSockets == 0);
+  const auto minimal = planIngressDescriptors(0, hardLimit, descriptors, 1);
   KJ_REQUIRE(minimal.webSockets == 1 && minimal.softLimit == hardLimit);
 
   using Refusal = PreExecutionRefusal;
@@ -1352,34 +1352,16 @@ void ordinaryResourceAdmission() {
   sockets.close(InvocationSocket::NATIVE);
   KJ_REQUIRE(sockets.snapshot().remaining == 3);
 
-  // A node planned for three generations and two upgrades has seven demand
-  // descriptors. Its speculative work must leave all seven available.
-  InvocationSocketBudget justEnough(7, 7);
-  KJ_REQUIRE(!justEnough.open(InvocationSocket::NATIVE, true) && justEnough.snapshot().remaining == 7);
-  InvocationSocketBudget withSpare(9, 7);
-  KJ_REQUIRE(withSpare.open(InvocationSocket::NATIVE, true));
-  KJ_REQUIRE(withSpare.open(InvocationSocket::NATIVE, true));
-  KJ_REQUIRE(!withSpare.open(InvocationSocket::NATIVE, true) && withSpare.snapshot().remaining == 7);
-  KJ_REQUIRE(withSpare.open(InvocationSocket::INGRESS));
-  KJ_REQUIRE(withSpare.open(InvocationSocket::NATIVE));
-  KJ_REQUIRE(withSpare.snapshot().remaining == 5);
-  withSpare.close(InvocationSocket::INGRESS);
-  withSpare.close(InvocationSocket::NATIVE);
-  withSpare.close(InvocationSocket::NATIVE);
-  KJ_REQUIRE(withSpare.snapshot().remaining == 8 && withSpare.open(InvocationSocket::NATIVE, true));
-  withSpare.close(InvocationSocket::NATIVE);
-  withSpare.close(InvocationSocket::NATIVE);
-
   // One open relay, a declined response streaming as HTTP, and one native
   // connection still closing. The accepted streams also include observers
   // and the new upgrade. Returning a WebSocket place does not close them.
-  InvocationSocketBudget serving(7, 7, OTHER_ACCEPTED_STREAM_DESCRIPTORS);
+  InvocationSocketBudget serving(7, OTHER_ACCEPTED_STREAM_DESCRIPTORS);
   for (int i = 0; i < 3; ++i) KJ_REQUIRE(serving.open(InvocationSocket::NATIVE));
   for (int i = 0; i < 4; ++i) KJ_REQUIRE(serving.open(InvocationSocket::INGRESS));
   KJ_REQUIRE(serving.open(InvocationSocket::BINDING));
   const auto overlap = serving.snapshot();
   KJ_REQUIRE(overlap.owned(InvocationSocket::NATIVE) == 3 && overlap.acceptedFromReserve == 5);
-  KJ_REQUIRE(overlap.remaining == 4 && !serving.open(InvocationSocket::NATIVE, true));
+  KJ_REQUIRE(overlap.remaining == 4);
   KJ_REQUIRE(serving.open(InvocationSocket::NATIVE));
   KJ_REQUIRE(serving.snapshot().remaining == 3);
   serving.close(InvocationSocket::INGRESS);
@@ -1388,7 +1370,7 @@ void ordinaryResourceAdmission() {
 
   // Accepted sockets past their reserved share still compete with demand.
   // Unused accepted-stream credits do not become additional native credits.
-  InvocationSocketBudget shared(2, 2, 1);
+  InvocationSocketBudget shared(2, 1);
   KJ_REQUIRE(shared.open(InvocationSocket::INGRESS));
   KJ_REQUIRE(shared.open(InvocationSocket::BINDING));
   KJ_REQUIRE(shared.open(InvocationSocket::NATIVE));
@@ -1399,7 +1381,7 @@ void ordinaryResourceAdmission() {
   shared.close(InvocationSocket::INGRESS);
   KJ_REQUIRE(shared.snapshot().acceptedFromReserve == 0 && !shared.open(InvocationSocket::NATIVE));
 
-  InvocationSocketBudget upstream(1, 0, 1);
+  InvocationSocketBudget upstream(1, 1);
   KJ_REQUIRE(upstream.open(InvocationSocket::EGRESS_CLIENT));
   KJ_REQUIRE(upstream.open(InvocationSocket::EGRESS_UPSTREAM));
   KJ_REQUIRE(!upstream.open(InvocationSocket::EGRESS_UPSTREAM));
@@ -1416,7 +1398,7 @@ void ordinaryResourceAdmission() {
 
 void ingressDescriptorPlan() {
   // Default pool budget for one ordinary, two quarantine and one durable process plus a replacement.
-  constexpr uint64_t pool = 11136;
+  constexpr uint64_t pool = poolDescriptors(4, 1) + 3;
   struct Case {
     const char* name;
     uint64_t soft, hard;
@@ -1424,14 +1406,14 @@ void ingressDescriptorPlan() {
     uint64_t effectiveSoft;
   };
   for (const auto& row : {
-      Case{"low inherited soft", 1024, 524288, 0, 2048, 2048, 15488},
-      Case{"service soft limit", 65536, 65536, 0, 2048, 2048, 65536},
-      Case{"unlimited", UINT64_MAX, UINT64_MAX, 0, 2048, 2048, UINT64_MAX},
-      Case{"one slot", 1024, 11395, 0, 2048, 1, 11394},
-      Case{"zero slots", 1024, 11393, 0, 2048, 0, 1024},
-      Case{"above hard limit", 1024, 65536, 30000, 30000, 27072, 65536},
-      Case{"above default", 1024, 65536, 20000, 20000, 20000, 51392},
-      Case{"small override", 1024, 524288, 2, 2, 2, 11396},
+      Case{"low inherited soft", 1024, 524288, 0, 0, 0, 524288},
+      Case{"service soft limit", 65536, 65536, 0, 0, 0, 65536},
+      Case{"unlimited", UINT64_MAX, UINT64_MAX, 0, 0, 0, UINT64_MAX},
+      Case{"one configured slot", 1024, 1158, 5, 5, 1, 1157},
+      Case{"zero configured slots", 1024, 1156, 5, 5, 0, 1024},
+      Case{"above hard limit", 1024, 65536, 40000, 40000, 32190, 65535},
+      Case{"large override", 1024, 65536, 20000, 20000, 20000, 41155},
+      Case{"small override", 1024, 524288, 2, 2, 2, 1159},
   }) {
     const auto plan = planIngressDescriptors(row.soft, row.hard, pool, row.configured);
     KJ_REQUIRE(plan.requested == row.requested && plan.webSockets == row.sockets &&
