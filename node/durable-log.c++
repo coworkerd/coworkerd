@@ -7055,7 +7055,9 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
         uint64_t last = probe.after;
         uint32_t mine = 0;
         std::map<Position, std::string> pageBytes;
-        for (const auto& record : answer.records) {
+        for (const auto& entry : answer.records) {
+          KJ_REQUIRE(!entry.part, "multipart tail collection has not been activated");
+          const auto& record = entry.record;
           KJ_REQUIRE(record.nodeEpoch == ask.ownerNodeEpoch && record.nodeSeq > ask.afterSeq &&
               record.shard == identity.shard && record.objectName.starts_with(identity.namespaceId + "/"),
               "a tail page contains records outside its source");
@@ -7074,7 +7076,8 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
         KJ_REQUIRE(!answer.more || last > probe.after, "a tail page makes no cursor progress");
         KJ_REQUIRE(answer.records.empty() || answer.lastSeq == last, "a tail page's last sequence is inconsistent");
         // Commit the page only after every record and the cursor are validated.
-        for (auto& record : answer.records) {
+        for (auto& entry : answer.records) {
+          auto& record = entry.record;
           if (record.objectName == wanted && record.shardEpoch < snapshotShardEpoch) {
             noteLateTail(name, record, snapshotShardEpoch);
             continue;
@@ -9619,13 +9622,17 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
         (ask.namespaceId.empty() || record.objectName.starts_with(ask.namespaceId + "/"));
   };
   auto take = [&](const std::string& encoded, const LogRecord* metadata) {
-    std::optional<LogRecord> decoded;
+    std::optional<TransactionRecord> decoded;
     if (metadata == nullptr) {
-      decoded = decodeLogRecord(encoded);
+      decoded = decodeTransactionMetadata(encoded);
       if (!decoded) { answer.refusal = "a buffered tail record failed validation"; return; }
-      metadata = &*decoded;
+      metadata = &decoded->record;
     }
     if (!matches(*metadata)) return;
+    if (!ask.acceptMultipart && isTransactionPart(encoded)) {
+      answer.refusal = "this tail includes multipart WAL";
+      return;
+    }
     const auto position = std::make_tuple(metadata->nodeEpoch, metadata->nodeSeq, metadata->shardEpoch);
     auto [entry, added] = ordered.emplace(position, &encoded);
     if (!added && *entry->second != encoded) answer.refusal = "conflicting bytes for one tail record";
@@ -9644,29 +9651,27 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
   auto takePeer = [&](const PeerBuffer& buffer, uint64_t sequence, const std::string& bytes) {
     if (buffer.isolated.contains(sequence) || buffer.uncredited.contains(sequence)) return;
     auto metadata = buffer.positions.find(sequence);
-    if (metadata != buffer.positions.end() && metadata->second.part) {
-      if (matches(metadata->second.record)) answer.refusal = "this tail includes multipart WAL";
-      return;  // This tail reader still expects legacy records.
-    }
     take(bytes, metadata == buffer.positions.end() ? nullptr : &metadata->second.record);
   };
   auto takeCurrent = [&](uint64_t sequence, const std::string& bytes) {
     if (!confirmed.contains(sequence) || isolated.contains(sequence)) return;
     auto metadata = parsed.find(sequence);
-    if (isTransactionPart(bytes)) {
-      if (remote && metadata != parsed.end() && matches(metadata->second))
-        answer.refusal = "this tail includes multipart WAL";
-      return;  // Local recovery reads it directly from the owner log.
-    }
+    // Local recovery reads the local WAL directly.
+    if (!remote && isTransactionPart(bytes)) return;
     take(bytes, metadata == parsed.end() ? nullptr : &metadata->second);
   };
   auto takeEarlier = [&](const LogRecord& record) {
     if (!matches(record)) return;
-    if (earlierParts.contains({record.nodeEpoch, record.nodeSeq})) {
-      if (remote) answer.refusal = "this tail includes multipart WAL";
-      return;  // A local rebuild takes these records directly from its log.
+    if (auto part = earlierParts.find({record.nodeEpoch, record.nodeSeq}); part != earlierParts.end()) {
+      if (!remote) return;  // Local recovery reads the local WAL directly.
+      if (!ask.acceptMultipart) {
+        answer.refusal = "this tail includes multipart WAL";
+        return;
+      }
+      temporary.push_back(encodeTransactionPart(record, part->second));
+    } else {
+      temporary.push_back(encodeLogRecord(record));
     }
-    temporary.push_back(encodeLogRecord(record));
     take(temporary.back(), &record);
   };
   for (const auto& [streamId, buffer] : incoming) {
@@ -9746,10 +9751,10 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
       answer.more = true;
       break;
     }
-    auto record = decodeLogRecord(encoded);
+    auto record = decodeTransactionRecord(encoded);
     if (!record) { answer.refusal = "a buffered tail record failed validation"; return answer; }
-    if (!answer.firstSeq) answer.firstSeq = record->nodeSeq;
-    answer.lastSeq = std::max(answer.lastSeq, record->nodeSeq);
+    if (!answer.firstSeq) answer.firstSeq = record->record.nodeSeq;
+    answer.lastSeq = std::max(answer.lastSeq, record->record.nodeSeq);
     bytes += encoded.size();
     answer.records.push_back(std::move(*record));
     ++answer.count;

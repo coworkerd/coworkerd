@@ -5,11 +5,6 @@
 
 namespace coworkerd {
 
-struct TransactionRecord {
-  LogRecord record;
-  std::optional<TransactionPart> part;  // absent on legacy records
-};
-
 // Wire kind 5 uses the legacy frames layout with the first owner sequence,
 // part number and final flag before the optional WAL header. The record CRC
 // covers those fields. Use the transaction decoder on paths that also validate

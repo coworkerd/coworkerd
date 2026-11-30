@@ -1114,7 +1114,7 @@ struct DurableLogChannelTest {
           log.peerFenceRaises, log.knownEpoch(ns, 1));
       // What was held before the raise stays, and the newer owner gets it.
       auto tail = log.tailFor(ask(4));
-      KJ_REQUIRE(tail.refusal.empty() && tail.records.size() == 1 && tail.records[0].nodeSeq == 1,
+      KJ_REQUIRE(tail.refusal.empty() && tail.records.size() == 1 && tail.records[0].record.nodeSeq == 1,
           "the held record is answered after the raise", tail.refusal.c_str(), tail.records.size());
       const auto refused = append(2, 1, 3);
       KJ_REQUIRE(refused.refusal.starts_with("fenced") && refused.accepted == 1, "an older epoch's append is refused",
@@ -1124,7 +1124,7 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(other.refusal.empty() && other.accepted == 1 && log.incoming.at(stream).held.contains(3),
           "the answer must not reach a refused record", other.accepted);
       const auto again = log.tailFor(ask(4));
-      KJ_REQUIRE(again.records.size() == 1 && again.records[0].nodeSeq == 1, "the refused record is in no answer");
+      KJ_REQUIRE(again.records.size() == 1 && again.records[0].record.nodeSeq == 1, "the refused record is in no answer");
       // The owner drops it (it was never confirmed): the answer moves on.
       log.dropIncoming(stream, {2});
       KJ_REQUIRE(append(4, 2, 3, 2).accepted == 4, "after the drop the answer covers what is held");
@@ -3613,7 +3613,7 @@ struct DurableLogChannelTest {
       replacement->page = [&](DurableTailAsk ask) -> kj::Promise<DurableTailAnswer> {
         KJ_REQUIRE(ask.objectId == healthy);
         ++healthyPages;
-        co_return DurableTailAnswer{.records = {recoveryPage(ns + "/" + healthy, page)},
+        co_return DurableTailAnswer{.records = {{recoveryPage(ns + "/" + healthy, page), std::nullopt}},
             .firstSeq = 1, .lastSeq = 1, .count = 1};
       };
       co_return replacement;
@@ -3691,7 +3691,7 @@ struct DurableLogChannelTest {
             if (ask.afterSeq == 0) {
               auto first = testRecord(ns, 7, 1, 1, 1);
               first.objectName = ns + "/" + id;
-              co_return DurableTailAnswer{.records = {std::move(first)}, .firstSeq = 1, .lastSeq = 1,
+              co_return DurableTailAnswer{.records = {{std::move(first), std::nullopt}}, .firstSeq = 1, .lastSeq = 1,
                   .count = 1, .more = true, .ownerConfirmed = true};
             }
             if (!ownerReleased) {
@@ -4171,6 +4171,17 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(older.records.empty() && older.refusal == "this tail includes multipart WAL");
       const auto unrelated = log.tailForPage({ns, "sender", neighboring.shard, 1, 7, 0, other}, true, mib);
       KJ_REQUIRE(unrelated.refusal.empty() && unrelated.count == 1 && unrelated.lastSeq == 2);
+
+      DurableTailAsk ask{ns, "sender", wal[0].shard, 1, 7, 0, object, true};
+      const auto firstPage = log.tailForPage(ask, true, first.size());
+      KJ_REQUIRE(firstPage.refusal.empty() && firstPage.count == 1 && firstPage.more && firstPage.lastSeq == 1);
+      const auto& head = firstPage.records.front();
+      KJ_REQUIRE(head.part.has_value() && !head.part->final && encodeTransactionPart(head.record, *head.part) == first);
+      ask.afterSeq = firstPage.lastSeq;
+      const auto nextPage = log.tailForPage(ask, true, final.size());
+      KJ_REQUIRE(nextPage.refusal.empty() && nextPage.count == 1 && !nextPage.more && nextPage.lastSeq == 3);
+      const auto& tail = nextPage.records.front();
+      KJ_REQUIRE(tail.part.has_value() && tail.part->final && encodeTransactionPart(tail.record, *tail.part) == final);
     }
 
     std::vector<std::string> restored;

@@ -44,7 +44,6 @@ namespace coworkerd {
 struct SegmentReadStats;  // node/recovery-history.h
 class SegmentDecodeCache;  // node/recovery-history.h
 class PeerJournalWorker;
-struct TransactionRecord;  // node/durable-transaction.h
 struct TransactionPart {
   uint64_t firstSequence;  // owner sequence of part zero in this source epoch, object and facet
   uint32_t number;         // zero-based within the transaction
@@ -121,6 +120,12 @@ struct LogRecord {
     return objectName + "/" + std::to_string(dataEpoch) + "/" + std::to_string(facetId);
   }
 };
+
+struct TransactionRecord {
+  LogRecord record;
+  std::optional<TransactionPart> part;  // absent on legacy records
+};
+
 // The record includes a CRC32C. Peers check it when accepting records so a corrupt record is refused
 // before it can reach a rebuild.
 std::string encodeLogRecord(const LogRecord& record);
@@ -278,9 +283,10 @@ struct DurableTailAsk {
   uint32_t shard = 0;
   uint64_t shardEpoch = 0, ownerNodeEpoch = 0, afterSeq = 0;
   std::string objectId;  // Empty means the legacy shard-wide request.
+  bool acceptMultipart = false;
 };
 struct DurableTailAnswer {
-  std::vector<LogRecord> records;
+  std::vector<TransactionRecord> records;
   uint64_t firstSeq = 0, lastSeq = 0, droppedTo = 0;
   uint32_t count = 0;
   bool more = false;
