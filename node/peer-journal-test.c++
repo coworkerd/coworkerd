@@ -1103,7 +1103,7 @@ void runPeerJournalReceiverEpochTests() {
   ask.ownerNodeId = SOURCE.nodeId;
   ask.ownerNodeEpoch = SOURCE.nodeEpoch;
   const auto tail = log.tailFor(ask);
-  KJ_REQUIRE(tail.records.size() == 2 && tail.records.front().nodeSeq == 1 && tail.records.back().nodeSeq == 3);
+  KJ_REQUIRE(tail.records.size() == 2 && tail.records.front().record.nodeSeq == 1 && tail.records.back().record.nodeSeq == 3);
 }
 #endif
 
