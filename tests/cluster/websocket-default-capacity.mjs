@@ -136,12 +136,11 @@ async function readState(expectedOpen) {
   const nodeUsage = Number(resources.find(line => line.startsWith('memory.current ')).split(' ')[1].replace(';', ''));
   assert.ok(guestAvailable + nodeUsage >= bytes, 'Available guest RAM must back the node cgroup');
   return {
-    ordinary: { ...ordinaryIdentity, nativeLimit: state.processes.configuration.inFlightLimit,
+    ordinary: { ...ordinaryIdentity, resourceBudget: ordinary.lifecycle?.resourceBudget,
       memoryBudgetBytes: state.processes.configuration.threadedMemoryBytes, openContexts: ordinary.openContexts,
       inFlight: ordinary.inFlight, dispatchedCount: ordinary.dispatchedCount, limitEvents: ordinary.limitEvents },
     daemon: { pid: state.server.pid, binarySha256: state.server.binarySha256 },
-    placement: { ingressPlacement: state.placement.ingressPlacement, rootLimit: state.placement.rootLimit,
-      nestedLimit: state.placement.nestedLimit, inFlight: state.placement.inFlight },
+    placement: { ingressPlacement: state.placement.ingressPlacement, inFlight: state.placement.inFlight },
     socketCounts: { limit: state.webSockets.limitPerNode, inUse: state.webSockets.inUse,
       ingress: state.webSockets.ingress.open, execution: state.webSockets.execution.open },
     resources,

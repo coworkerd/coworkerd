@@ -99,12 +99,17 @@ async function nodePlacement(node) {
   });
   assert.equal(response.status, 200, `placement counters at ${node}`);
   const { placement, processes } = await response.json();
-  assert.equal(placement.rootLimit, 128);
   const ordinary = processes.entries.filter(entry => entry.processClass === 'ordinary');
   assert.equal(ordinary.length, 1);
   if (!sampled) return placement;
-  const worker = ordinary[0].lifecycle?.residentWorkers.find(row => row.workerId === hot);
-  return { ...placement, isolateBusy: worker?.isolateBusy ?? null };
+  const copies = ordinary[0].lifecycle?.residentWorkers ?? [];
+  const hotCopies = copies.filter(row => row.workerId === hot);
+  const hotBusy = hotCopies.map(row => row.isolateBusy).filter(Boolean)
+    .sort((a, b) => b.permille - a.permille);
+  const workerContexts = worker => copies.filter(row => row.workerId === worker)
+    .reduce((sum, row) => sum + row.active, 0);
+  return { ...placement, isolateBusy: hotBusy[0] ?? null,
+    hotContexts: workerContexts(hot), lightContexts: workerContexts(light) };
 }
 
 async function rejectionCounters() {
@@ -112,21 +117,14 @@ async function rejectionCounters() {
 }
 
 async function sampleHome(start, windowMs) {
-  const hotTenant = hot.split('/')[0];
-  const lightTenant = light.split('/')[0];
   const samples = [];
   for (let elapsed = 0; elapsed <= windowMs; elapsed += 5_000) {
     await at(start + elapsed);
     const sentAtMs = performance.now() - start;
-    const { inFlight, tenantAdmission } = await nodePlacement(home);
-    assert.equal(tenantAdmission.rootLimit, 0);
-    assert.equal(tenantAdmission.nestedLimit, 384);
+    const { inFlight, hotContexts, lightContexts } = await nodePlacement(home);
     assert.equal(inFlight.nested, 0);
-    const { tenants } = tenantAdmission;
-    const hotRoots = tenants.find(row => row.tenant === hotTenant)?.inFlight.roots ?? 0;
-    const lightRoots = tenants.find(row => row.tenant === lightTenant)?.inFlight.roots ?? 0;
-    assert.equal(hotRoots + lightRoots, inFlight.roots);
-    samples.push({ elapsed, sentAtMs, receivedAtMs: performance.now() - start, hotRoots, lightRoots });
+    samples.push({ elapsed, sentAtMs, receivedAtMs: performance.now() - start,
+      roots: inFlight.roots, hotContexts, lightContexts });
   }
   return samples;
 }
@@ -142,9 +140,9 @@ function counterDelta(before, after) {
 async function nodeSnapshot() {
   const readings = await Promise.all(nodes.map(node => nodePlacement(node)));
   return Object.fromEntries(nodes.map((node, i) => {
-    const { inFlight, rootLimit, decisions, rejections, isolateBusy } = readings[i];
+    const { inFlight, decisions, rejections, isolateBusy } = readings[i];
     assert.equal(inFlight.nested, 0);
-    return [node, { roots: inFlight.roots, rootLimit, decisions, rejections, isolateBusy }];
+    return [node, { roots: inFlight.roots, decisions, rejections, isolateBusy }];
   }));
 }
 
@@ -155,7 +153,7 @@ async function emptyNodes() {
     if (Object.values(readings).every(node => node.roots === 0)) return readings;
     await delay(50);
   } while (performance.now() < deadline);
-  assert.fail('node root slots did not drain');
+  assert.fail('node root calls did not drain');
 }
 
 async function sampleRoots(start, windowMs) {

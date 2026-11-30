@@ -32,6 +32,7 @@ struct PlatformDefinitions {
 
 PlatformDefinitions loadPlatformDefinitions();
 std::optional<uint64_t> alarmWallOverrideForTest(uint64_t maximum);
+std::string daemonMemorySamplePathForTest();
 const std::string& sqlDatabaseSource();
 inline constexpr std::string_view PLATFORM_WORKER_SUFFIX = "/:platform";
 std::optional<PlatformClassRef> platformClassFor(const DeploymentState::NamespaceOwner& owner,

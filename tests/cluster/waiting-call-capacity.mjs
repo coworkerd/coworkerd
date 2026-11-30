@@ -13,9 +13,6 @@ const { positionals: [kernelDirectory, outputPath, ...extra], values: options } 
   allowPositionals: true,
   options: {
     batches: { type: 'string' },
-    'root-limit': { type: 'string' },
-    'nested-limit': { type: 'string' },
-    'process-limit': { type: 'string' },
     'ramp-ms': { type: 'string', default: '0' },
     'wait-ms': { type: 'string', default: '2000' },
     'node-memory-gib': { type: 'string', default: '16' },
@@ -25,7 +22,7 @@ const { positionals: [kernelDirectory, outputPath, ...extra], values: options } 
 });
 assert.ok(kernelDirectory && outputPath && !extra.length,
   'Usage: node tests/cluster/waiting-call-capacity.mjs <kernel-directory> <new-output.jsonl> ' +
-  '[--batches 128,512,2000] [--root-limit N --nested-limit N] [--process-limit N] [--ramp-ms N] ' +
+  '[--batches 8,16,24] [--ramp-ms N] ' +
   '[--wait-ms N] [--node-memory-gib N] [--node-tasks N] [--expect-full]');
 const maxCalls = 12000;
 const plan = options.batches === undefined ? [8, 16, 24, 16, 24, 8, 24, 8, 16] :
@@ -35,22 +32,11 @@ assert.ok(plan.length <= 12 && plan.reduce((total, count) => total + count, 0) <
 const waitMs = integer(options['wait-ms'], 2000, 12000);
 const rampMs = integer(options['ramp-ms'], 0, waitMs - 500);
 const expectFull = options['expect-full'] || options.batches === undefined;
-const rootLimit = optionalLimit('root-limit');
-const nestedLimit = optionalLimit('nested-limit');
-const processLimit = optionalLimit('process-limit');
-assert.ok((rootLimit === undefined && nestedLimit === undefined) ||
-  (rootLimit !== undefined && nestedLimit !== undefined && nestedLimit > rootLimit),
-  'set both placement limits, with the nested limit greater than the root limit');
-
 function integer(value, min, max) {
   assert.match(value, /^\d+$/);
   const parsed = Number(value);
   assert.ok(parsed >= min && parsed <= max, 'integer ' + value + ' outside ' + min + '–' + max);
   return parsed;
-}
-
-function optionalLimit(name) {
-  return options[name] === undefined ? undefined : integer(options[name], 1, 16384);
 }
 
 const kernel = resolve(kernelDirectory);
@@ -73,8 +59,6 @@ const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-waiting-call
     ingressPlacement: true,
     egress: { defaultPolicy: 'deny', clusterAddresses: ['apiserver:8940'],
       tenants: [{ tenant: 'waiting-capacity', allowInternal: ['waiting-origin:8080'] }] },
-    ...(rootLimit !== undefined || nestedLimit !== undefined ? { placement: { rootLimit, nestedLimit } } : {}),
-    ...(processLimit !== undefined ? { processPool: { count: 1, inFlightLimit: processLimit } } : {}),
   }),
 });
 const [node] = cluster.nodes;
@@ -149,8 +133,9 @@ function productProcesses(state) {
 function nodeReading(state) {
   return { inFlight: state.placement.inFlight, loadBand: state.placement.loadBand,
     placementRejections: state.placement.rejections, egress: state.egress.tenants[tenantName],
-    processes: state.processes.entries.map(({ processId, processClass, generation, pid, inFlight }) =>
-      ({ processId, processClass, generation, pid, inFlight })) };
+    processes: state.processes.entries.map(({ processId, processClass, generation, pid, inFlight, lifecycle }) =>
+      ({ processId, processClass, generation, pid, inFlight, copyThreads: lifecycle?.copyThreads,
+        copyThreadStarts: lifecycle?.copyThreadStarts, resourceBudget: lifecycle?.resourceBudget })) };
 }
 
 function summarize(calls, waits, waitMs) {
@@ -215,7 +200,7 @@ async function run() {
     publishedPin: { releaseTag: pins.releaseTag, sha256: pins.archives[kernelRecord.architecture], workerdCommit: pins.workerdCommit },
     linux: { architecture: engine.Architecture, release: engine.KernelVersion, cpus: engine.NCPU,
       memoryBytes: engine.MemTotal, os: engine.OperatingSystem, dockerVersion: engine.ServerVersion },
-    fixture: { peerImage, plan, rampMs, waitMs, recoveryMs, nodeResources, peerResources, rootLimit, nestedLimit, processLimit } });
+    fixture: { peerImage, plan, rampMs, waitMs, recoveryMs, nodeResources, peerResources } });
   await cluster.start();
   for (const [role, name] of Object.entries(sides)) {
     await cluster.command('docker', ['run', '--detach', '--rm', '--name', name, '--network', cluster.project + '_backend',
@@ -258,16 +243,15 @@ async function run() {
   assert.equal(ordinaryProcesses.length, 1);
   const [ordinary] = ordinaryProcesses;
   assert.equal(initial.placement.ingressPlacement, true);
-  assert.equal(initial.processes.configuration.tenantInFlightLimit, 0);
   assert.equal(ordinary.sandbox.ordinaryServer, 'threaded');
   assert.equal(ordinary.binarySha256, hashes.threaded);
   const { egress } = initial;
   const tenantEgress = egress.tenantPolicies.find(policy => policy.tenant === tenantName);
-  const settleMs = initial.processes.configuration.threadedThreadIdleMs + 1000;
+  const settleMs = initial.processes.configuration.ordinaryCopyLingerMs + 1000;
+  assert.ok(Number.isInteger(settleMs), 'use the ordinary copy runtime');
   await record({ type: 'effective', image, nodeVersion: client.nodeVersion, waitMs, settleMs,
-    placement: { ingressPlacement: initial.placement.ingressPlacement, rootLimit: initial.placement.rootLimit,
-      nestedLimit: initial.placement.nestedLimit, tenantRootLimit: initial.placement.tenantAdmission.rootLimit,
-      tenantNestedLimit: initial.placement.tenantAdmission.nestedLimit },
+    placement: { ingressPlacement: initial.placement.ingressPlacement },
+    ordinaryBudget: ordinary.lifecycle?.resourceBudget,
     egress: { concurrency: tenantEgress.concurrency || egress.concurrency,
       requestsPerSecond: tenantEgress.requestsPerSecond || egress.requestsPerSecond, timeoutMs: egress.timeoutMs,
       defaultPolicy: egress.defaultPolicy },
@@ -288,7 +272,7 @@ async function run() {
     return { start, end, product, client: peers[0], upstream: peers[1] };
   };
   const startup = await sample(initial);
-  console.log('Waiting ' + settleMs + ' ms for the worker thread pool to settle');
+  console.log('Waiting ' + settleMs + ' ms for ordinary copy owners to settle');
   await delay(settleMs, undefined, { signal: controller.signal });
   const settled = await sample(await quiet());
   await record({ type: 'settling', startup, settled, warmReply: await warm() });

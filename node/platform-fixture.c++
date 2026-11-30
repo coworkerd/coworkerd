@@ -40,6 +40,13 @@ std::optional<uint64_t> alarmWallOverrideForTest(uint64_t maximum) {
   return std::nullopt;
 }
 
+std::string daemonMemorySamplePathForTest() {
+#ifdef COWORKERD_PLATFORM_FIXTURE
+  if (const auto* file = std::getenv("COWORKERD_TEST_DAEMON_MEMORY_SAMPLE")) return file;
+#endif
+  return {};
+}
+
 PlatformDefinitions loadPlatformDefinitions() {
   PlatformDefinitions result;
 #ifdef COWORKERD_PLATFORM_FIXTURE
