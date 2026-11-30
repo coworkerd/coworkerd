@@ -4,6 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <utility>
 
 namespace coworkerd {
 
@@ -52,25 +55,62 @@ inline constexpr uint64_t invocationSocketLimit(uint64_t softLimit, uint64_t fix
   return remainingBudget(softLimit, fixed);
 }
 
-// The node event loop owns these counts. An idle native channel, an
-// accepted client and an accepted Binding channel each hold one descriptor.
+// Native channels and accepted streams share a process descriptor budget.
+// The forwarding loops can own accepted streams on their own threads.
 enum class InvocationSocket : uint8_t { NATIVE, INGRESS, BINDING };
 struct InvocationSocketBudget {
+  struct Snapshot {
+    std::array<uint64_t, 3> counts;
+    uint64_t remaining;
+    uint64_t owned(InvocationSocket kind) const { return counts[static_cast<uint8_t>(kind)]; }
+  };
+
   explicit InvocationSocketBudget(uint64_t limit, uint64_t demandReserve = 0)
       : limit(limit), demandReserve(demandReserve) {}
 
-  uint64_t owned(InvocationSocket kind) const { return counts[static_cast<uint8_t>(kind)]; }
-  uint64_t remaining() const {
-    return remainingBudget(limit, counts[0] + counts[1] + counts[2]);
+  Snapshot snapshot() const {
+    std::lock_guard lock(mutex);
+    return {counts, remainingLocked()};
   }
-  bool canPreconnect() const { return remaining() > std::max<uint64_t>(1, demandReserve); }
-  void open(InvocationSocket kind) { ++counts[static_cast<uint8_t>(kind)]; }
-  void close(InvocationSocket kind) { --counts[static_cast<uint8_t>(kind)]; }
+  bool open(InvocationSocket kind, bool speculative = false) {
+    std::lock_guard lock(mutex);
+    if (kind == InvocationSocket::NATIVE &&
+        remainingLocked() <= (speculative ? std::max<uint64_t>(1, demandReserve) : 0)) return false;
+    // Accepted ingress and Binding streams already own their descriptors.
+    ++counts[static_cast<uint8_t>(kind)];
+    return true;
+  }
+  void close(InvocationSocket kind) {
+    std::lock_guard lock(mutex);
+    --counts[static_cast<uint8_t>(kind)];
+  }
 
   const uint64_t limit;
   const uint64_t demandReserve;
 private:
+  uint64_t remainingLocked() const {
+    return remainingBudget(limit, counts[0] + counts[1] + counts[2]);
+  }
+  mutable std::mutex mutex;
   std::array<uint64_t, 3> counts{};
+};
+
+class InvocationSocketCredit {
+public:
+  InvocationSocketCredit(std::shared_ptr<InvocationSocketBudget> budget, InvocationSocket kind,
+      bool speculative = false)
+      : budget(std::move(budget)), kind(kind), acquired(this->budget->open(kind, speculative)) {}
+  InvocationSocketCredit(const InvocationSocketCredit&) = delete;
+  InvocationSocketCredit& operator=(const InvocationSocketCredit&) = delete;
+  ~InvocationSocketCredit() {
+    if (acquired) budget->close(kind);
+  }
+  bool isAcquired() const { return acquired; }
+
+private:
+  const std::shared_ptr<InvocationSocketBudget> budget;
+  const InvocationSocket kind;
+  const bool acquired;
 };
 
 }  // namespace coworkerd

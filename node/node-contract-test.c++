@@ -1371,33 +1371,39 @@ void ordinaryResourceAdmission() {
   constexpr auto fixed = poolDescriptors(4, 1, 512) + OTHER_INGRESS_DESCRIPTORS;
   KJ_REQUIRE(invocationSocketLimit(65536, fixed) == 62208);
   InvocationSocketBudget sockets(3);
-  sockets.open(InvocationSocket::INGRESS);
-  sockets.open(InvocationSocket::BINDING);
-  sockets.open(InvocationSocket::NATIVE);
-  KJ_REQUIRE(sockets.remaining() == 0);
+  KJ_REQUIRE(sockets.open(InvocationSocket::INGRESS));
+  KJ_REQUIRE(sockets.open(InvocationSocket::BINDING));
+  KJ_REQUIRE(sockets.open(InvocationSocket::NATIVE));
+  KJ_REQUIRE(sockets.snapshot().remaining == 0 && !sockets.open(InvocationSocket::NATIVE));
+  // The OS has already accepted the stream. Charge it even if a new native
+  // connection would be refused before dispatch.
+  KJ_REQUIRE(sockets.open(InvocationSocket::INGRESS));
+  KJ_REQUIRE(sockets.snapshot().owned(InvocationSocket::INGRESS) == 2);
+  sockets.close(InvocationSocket::INGRESS);
   sockets.close(InvocationSocket::BINDING);
-  KJ_REQUIRE(sockets.remaining() == 1 && sockets.owned(InvocationSocket::NATIVE) == 1);
+  const auto afterClose = sockets.snapshot();
+  KJ_REQUIRE(afterClose.remaining == 1 && afterClose.owned(InvocationSocket::NATIVE) == 1);
   sockets.close(InvocationSocket::INGRESS);
   sockets.close(InvocationSocket::NATIVE);
-  KJ_REQUIRE(sockets.remaining() == 3);
+  KJ_REQUIRE(sockets.snapshot().remaining == 3);
 
   // A node planned for three generations and two upgrades has seven demand
   // descriptors. Its speculative work must leave all seven available.
   InvocationSocketBudget justEnough(7, 7);
-  KJ_REQUIRE(!justEnough.canPreconnect() && justEnough.remaining() == 7);
+  KJ_REQUIRE(!justEnough.open(InvocationSocket::NATIVE, true) && justEnough.snapshot().remaining == 7);
   InvocationSocketBudget withSpare(9, 7);
-  KJ_REQUIRE(withSpare.canPreconnect());
-  withSpare.open(InvocationSocket::NATIVE);
-  KJ_REQUIRE(withSpare.canPreconnect());
-  withSpare.open(InvocationSocket::NATIVE);
-  KJ_REQUIRE(!withSpare.canPreconnect() && withSpare.remaining() == 7);
-  withSpare.open(InvocationSocket::INGRESS);
-  withSpare.open(InvocationSocket::NATIVE);
-  KJ_REQUIRE(withSpare.remaining() == 5);
+  KJ_REQUIRE(withSpare.open(InvocationSocket::NATIVE, true));
+  KJ_REQUIRE(withSpare.open(InvocationSocket::NATIVE, true));
+  KJ_REQUIRE(!withSpare.open(InvocationSocket::NATIVE, true) && withSpare.snapshot().remaining == 7);
+  KJ_REQUIRE(withSpare.open(InvocationSocket::INGRESS));
+  KJ_REQUIRE(withSpare.open(InvocationSocket::NATIVE));
+  KJ_REQUIRE(withSpare.snapshot().remaining == 5);
   withSpare.close(InvocationSocket::INGRESS);
   withSpare.close(InvocationSocket::NATIVE);
   withSpare.close(InvocationSocket::NATIVE);
-  KJ_REQUIRE(withSpare.canPreconnect() && withSpare.remaining() == 8);
+  KJ_REQUIRE(withSpare.snapshot().remaining == 8 && withSpare.open(InvocationSocket::NATIVE, true));
+  withSpare.close(InvocationSocket::NATIVE);
+  withSpare.close(InvocationSocket::NATIVE);
 }
 
 void ingressDescriptorPlan() {

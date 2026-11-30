@@ -303,16 +303,6 @@ struct DurableBudgetRegistry {
   std::map<uint64_t, capnp::Capability::Client> tokens;
 };
 
-struct InvocationSocketCredit {
-  InvocationSocketCredit(std::shared_ptr<InvocationSocketBudget> budget, InvocationSocket kind)
-      : budget(std::move(budget)), kind(kind) {
-    this->budget->open(kind);
-  }
-  ~InvocationSocketCredit() { budget->close(kind); }
-  const std::shared_ptr<InvocationSocketBudget> budget;
-  const InvocationSocket kind;
-};
-
 class RuntimeConnection final: private kj::TaskSet::ErrorHandler,
     public std::enable_shared_from_this<RuntimeConnection> {
 public:
@@ -334,14 +324,15 @@ public:
     while (idle.size() < IDLE_CONNECTIONS) {
       // Speculative sockets share the actual ledger. Leave the planned demand
       // headroom available to clients and calls, regardless of the target generation.
-      if (ordinaryBudget && !ordinaryBudget->canPreconnect()) break;
-      idle.push_back(co_await connectNative());
+      auto socket = co_await connectNative(true);
+      if (socket.get() == nullptr) break;
+      idle.push_back(kj::mv(socket));
     }
   }
-  kj::Promise<kj::Own<kj::AsyncIoStream>> connectNative() {
+  kj::Promise<kj::Own<kj::AsyncIoStream>> connectNative(bool speculative = false) {
     if (!ordinaryBudget) co_return co_await address->connect();
-    KJ_REQUIRE(ordinaryBudget->remaining() != 0);
-    auto credit = kj::heap<InvocationSocketCredit>(ordinaryBudget, InvocationSocket::NATIVE);
+    auto credit = kj::heap<InvocationSocketCredit>(ordinaryBudget, InvocationSocket::NATIVE, speculative);
+    if (!credit->isAcquired()) co_return kj::Own<kj::AsyncIoStream>();
     auto socket = co_await address->connect();
     co_return kj::mv(socket).attach(kj::mv(credit));
   }
@@ -536,7 +527,6 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       SettlingPlacementWait settling(settlingPlacements, settlingLimit);
       for (;;) {
         if (idle.empty()) {
-          if (ordinaryBudget && ordinaryBudget->remaining() == 0) refuseCapacity("node descriptors");
           try {
             connection->stream = co_await timer->timeoutAt(waitUntil + kj::SECONDS, connectNative());
           } catch (const kj::Exception& error) {
@@ -545,6 +535,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
             if (descriptorLimitError(error)) refuseCapacity("node descriptors");
             refuseOwner("native connection unavailable before dispatch");
           }
+          if (connection->stream.get() == nullptr) refuseCapacity("node descriptors");
         }
         else { connection->stream = kj::mv(idle.back()); idle.pop_back(); }
         replenish();
@@ -3914,9 +3905,8 @@ kj::Promise<void> ProcessPool::run() {
 bool ProcessPool::quarantined(const std::string& worker) const {
   return impl->config.quarantineProcesses > 0 && impl->suspects.contains(tenantOf(worker));
 }
-kj::Own<kj::AsyncIoStream> ProcessPool::trackInvocationSocket(
-    kj::Own<kj::AsyncIoStream> socket, InvocationSocket kind) const {
-  return kj::mv(socket).attach(kj::heap<InvocationSocketCredit>(impl->ordinaryBudget, kind));
+std::shared_ptr<InvocationSocketBudget> ProcessPool::invocationSocketBudget() const {
+  return impl->ordinaryBudget;
 }
 
 bool ProcessPool::available(const std::string& worker) {
@@ -4286,6 +4276,7 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
     impl->refresh();
     impl->syncEvents();
   }
+  const auto socketBudget = impl->ordinaryBudget->snapshot();
   std::vector<StateLifecycle> inputs;
   // The worker gets only value snapshots; process generations are owned by the node thread.
   for (const auto& slot : impl->slots) {
@@ -4334,10 +4325,10 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"v8Sandbox\":" << (impl->config.sandboxPlanJson.empty() ? std::string("null") : impl->config.sandboxPlanJson)
       << "},\"invocationDescriptors\":{\"limit\":" << impl->ordinaryBudget->limit
       << ",\"demandReserve\":" << impl->ordinaryBudget->demandReserve
-      << ",\"native\":" << impl->ordinaryBudget->owned(InvocationSocket::NATIVE)
-      << ",\"ingress\":" << impl->ordinaryBudget->owned(InvocationSocket::INGRESS)
-      << ",\"binding\":" << impl->ordinaryBudget->owned(InvocationSocket::BINDING)
-      << ",\"remaining\":" << impl->ordinaryBudget->remaining() << "},\"entries\":[";
+      << ",\"native\":" << socketBudget.owned(InvocationSocket::NATIVE)
+      << ",\"ingress\":" << socketBudget.owned(InvocationSocket::INGRESS)
+      << ",\"binding\":" << socketBudget.owned(InvocationSocket::BINDING)
+      << ",\"remaining\":" << socketBudget.remaining << "},\"entries\":[";
   size_t i = 0;
   for (const auto& s : impl->slots) {
     eventLoopTrace::Span span(eventLoopTrace::STATE_POOL);
