@@ -24,6 +24,7 @@ import { forwardedWebSocket } from './forwarded-websocket.mjs';
 import { configureLocalHttpRelay, localHttpRelay } from './local-http-relay.mjs';
 import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
+import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 
 const leaseCases = {
   'live-request-lease': connectedRequestLease,
@@ -196,6 +197,12 @@ function defaultSuites() {
       },
     })),
     { selected: [['threaded-alarm-wall-time', alarmRequestLease]], options: { alarmWallMs: 1000 } },
+    { selected: [['tenant-log-delivery', tenantLogDelivery]], options: {
+      singleNode: true,
+      configureNode: () => ({
+        ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+      }),
+    } },
   ];
 }
 
