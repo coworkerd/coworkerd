@@ -171,7 +171,7 @@ interface PeerServer @0xab4d6df924ec776f {
       -> (result :InvocationOpenResult);
   # The Durable Object log of the node that calls: its replicator opens one stream per peer and sends it the records of
   # every shard this node is a peer of, and this node buffers them until a segment on the object store covers them.
-  openDurableLog @2 (session :DurableLogSession) -> (sink :DurableLogSink, persistentAppend :Bool);
+  openDurableLog @2 (session :DurableLogSession) -> (sink :DurableLogSink, persistentAppend :Bool, multipartAppend :Bool);
   # What this node still holds of a previous owner's log for one shard: a new owner asks for it after it has replayed
   # the object store, so that the writes the previous owner answered but did not get into a segment are not lost.
   fetchDurableTail @3 (request :DurableTailRequest) -> (result :DurableTailResult);
@@ -191,6 +191,8 @@ struct DurableLogSession {
   # An owner requiring a filesystem append must verify persistentAppend in the
   # open result. A legacy node ignores this field and leaves that result false.
   requirePersistentAppend @5 :Bool;
+  # Confirm this format for a protected stream using the signed CONNECT mask.
+  allowMultipartAppend @6 :Bool;
 }
 
 interface DurableLogSink {
@@ -222,6 +224,8 @@ struct DurableTailRequest {
   destinationEpoch @6 :Text;
   # Empty for old requesters, which still get a shard page.
   objectId @7 :Text;
+  # The requester accepts typed records on a connection that negotiated the format.
+  acceptMultipart @8 :Bool;
 }
 
 struct DurableTailResult {

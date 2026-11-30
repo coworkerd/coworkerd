@@ -1,4 +1,5 @@
 #include "durable-log.h"
+#include "peer-auth.h"
 #include "peer-journal-worker.h"
 #include "durable-tail-legacy-test.capnp.h"
 #include "durable-transaction.h"
@@ -3846,6 +3847,69 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(caught, "a wrong per-object decision is detected", int(control));
     }
   }
+  static void peerConnectCapabilities() {
+    auto temp = (std::filesystem::temp_directory_path() / "peer-connect-capabilities-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    const auto path = std::filesystem::path(temp) / "keys.json";
+    std::ofstream(path) << "{\"keys\":[{\"id\":\"fixture\",\"secret\":\"" << std::string(64, '1') << "\"}]}";
+    std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    PeerAuth owner({path.string(), 30000}, "owner", timer);
+    PeerAuth holder({path.string(), 30000}, "holder", timer);
+    kj::HttpHeaderTable::Builder builder;
+    auto table = builder.build();
+    using Direction = PeerAuth::ConnectDirection;
+    constexpr auto both = PEER_PROTECTED_APPEND | PEER_MULTIPART_WAL;
+    constexpr auto future = 1ull << 63;
+
+    // The signed request still verifies through the revision-2 verifier.
+    kj::HttpHeaders request(*table);
+    const auto challenge = owner.signConnect(request, "holder", both | future);
+    const auto verified = holder.verify(request, "CONNECT", "coworkerd-peer");
+    KJ_REQUIRE(verified.refusal.empty());
+    const auto advertisedOwner = holder.verifyConnectCapabilities(request, verified.connect, Direction::REQUEST);
+    KJ_REQUIRE(advertisedOwner == both);
+    kj::HttpHeaders response(*table);
+    holder.addConnectCapabilities(response, verified.connect, Direction::RESPONSE, both | future);
+    const auto advertisedHolder = owner.verifyConnectCapabilities(response, challenge, Direction::RESPONSE);
+    KJ_REQUIRE(advertisedHolder == both && peerStreamAcceptsMultipart(true, advertisedOwner, advertisedHolder));
+    KJ_REQUIRE(!peerStreamAcceptsMultipart(false, both, both));
+    KJ_REQUIRE(!peerStreamAcceptsMultipart(true, PEER_MULTIPART_WAL, both));
+    KJ_REQUIRE(!peerStreamAcceptsMultipart(true, both, PEER_PROTECTED_APPEND));
+    KJ_REQUIRE(!peerStreamAcceptsMultipart(true, both, 0));
+
+    // A positive response belongs to this nonce and direction. An unsigned
+    // status header and a legacy request/response negotiate no new format.
+    kj::HttpHeaders otherRequest(*table);
+    const auto other = owner.signConnect(otherRequest, "holder", both);
+    KJ_REQUIRE(owner.verifyConnectCapabilities(response, other, Direction::RESPONSE) == 0);
+    KJ_REQUIRE(owner.verifyConnectCapabilities(response, challenge, Direction::REQUEST) == 0);
+    kj::HttpHeaders unsignedResponse(*table);
+    unsignedResponse.addPtrPtr("X-Coworkerd-Peer-Capabilities", "3");
+    KJ_REQUIRE(owner.verifyConnectCapabilities(unsignedResponse, challenge, Direction::RESPONSE) == 0);
+    kj::HttpHeaders legacy(*table);
+    owner.sign(legacy, "CONNECT", "coworkerd-peer", "holder");
+    const auto legacyVerdict = holder.verify(legacy, "CONNECT", "coworkerd-peer");
+    KJ_REQUIRE(legacyVerdict.refusal.empty() &&
+        holder.verifyConnectCapabilities(legacy, legacyVerdict.connect, Direction::REQUEST) == 0);
+    kj::HttpHeaders anonymousRequest(*table);
+    PeerAuth anonymous({}, "owner", timer);
+    KJ_REQUIRE(anonymous.signConnect(anonymousRequest, "holder", both).nonce.empty());
+    KJ_REQUIRE(owner.verifyConnectCapabilities(response, {}, Direction::RESPONSE) == 0);
+
+    MemberRecord record{"owner", "owner:8934", "active", "owner-instance", 7};
+    record.peerCapabilities = both | future;
+    const auto advertised = parseMemberRecord(memberRecordJson(record));
+    KJ_REQUIRE(advertised.has_value() && advertised->peerCapabilities == both);
+    const auto oldMember = parseMemberRecord(R"({"nodeId":"holder","epoch":"9","instance":"legacy"})");
+    KJ_REQUIRE(oldMember.has_value() && oldMember->peerCapabilities == 0);
+    const auto invalid = parseMemberRecord(
+        R"({"nodeId":"holder","epoch":"9","instance":"legacy","peerCapabilities":"18446744073709551616"})");
+    KJ_REQUIRE(invalid.has_value() && invalid->peerCapabilities == 0);
+  }
+
   static void persistentPeerAppend() {
     capnp::MallocMessageBuilder legacyResponse;
     legacyResponse.initRoot<tailtest::legacy::DurableLogOpenResult>();
@@ -4378,6 +4442,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "peer-journal-epoch") coworkerd::runPeerJournalReceiverEpochTests();
   else if (mode == "protected-peer-controls") coworkerd::runProtectedPeerControlTests();
 #endif
+  else if (mode == "peer-connect-capabilities") coworkerd::DurableLogChannelTest::peerConnectCapabilities();
   else if (mode == "persistent-peer-append") coworkerd::DurableLogChannelTest::persistentPeerAppend();
   else if (mode == "persistent-peer-multipart-ingress") coworkerd::DurableLogChannelTest::persistentPeerMultipartIngress();
   else if (mode == "persistent-peer-append-queue-limit") coworkerd::DurableLogChannelTest::persistentPeerAppendQueueLimit();
