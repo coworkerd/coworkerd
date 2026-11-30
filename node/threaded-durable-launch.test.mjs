@@ -475,6 +475,7 @@ fixtureRun: try {
         ordinaryEntries.set(marker, (ordinaryEntries.get(marker) ?? 0) + 1);
         if (url.searchParams.has("websocket")) {
           const pair = new WebSocketPair();
+          pair[1].binaryType = "arraybuffer";
           pair[1].accept();
           pair[1].addEventListener("message", event => pair[1].send(event.data));
           return new Response(null, {status: 101, webSocket: pair[0]});
@@ -690,7 +691,7 @@ fixtureRun: try {
         assert.ok(socket.isPaused);
         socket.resume();
         const [echo, binary] = await binaryEcho;
-        assert.equal(binary, true);
+        assert.equal(binary, true, String(echo.subarray(0, 100)));
         assert.deepEqual(echo, data);
         const attempts = await observe(() => {
           const pending = receipts('ordinary').slice(1);
@@ -702,6 +703,8 @@ fixtureRun: try {
           const resources = await nodeResources();
           return resources.bulkSendBytes === 0 && resources.bulkReceiveBytes === 0 && resources;
         }, 'both WebSocket directions returned their reservations');
+        assert.ok(refunded.bulkSendPeakBytes >= data.length, JSON.stringify(refunded));
+        assert.ok(refunded.bulkReceivePeakBytes >= 2 * data.length, JSON.stringify(refunded));
         const closed = once(socket, 'close', {signal: AbortSignal.timeout(5000)});
         socket.close(1000, 'fixture done');
         assert.equal((await closed)[0], 1000);

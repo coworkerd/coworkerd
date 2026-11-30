@@ -134,10 +134,13 @@ public:
   explicit NativeExecutionByteBudget(uint64_t limit): limit(limit) {}
 
   Totals snapshot() const { return byKind; }
+  Totals peak() const { return peakByKind; }
   bool reserve(NativeExecutionBytes kind, uint64_t bytes) {
     if (bytes > limit - used) return false;
     used += bytes;
     byKind[static_cast<size_t>(kind)] += bytes;
+    peakByKind[static_cast<size_t>(kind)] =
+        std::max(peakByKind[static_cast<size_t>(kind)], byKind[static_cast<size_t>(kind)]);
     return true;
   }
   void release(NativeExecutionBytes kind, uint64_t bytes) {
@@ -152,6 +155,7 @@ private:
   // All owners of this ledger run on the process pool's node loop.
   uint64_t used = 0;
   Totals byKind{};
+  Totals peakByKind{};
 };
 
 class NativeExecutionByteCredit {

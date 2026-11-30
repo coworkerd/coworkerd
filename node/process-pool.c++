@@ -4951,6 +4951,7 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
   const auto stateHeatNow = mono();
   const auto& residentCounts = sampled.resident.counts;
   const auto nativeMemory = impl->sharedMemory->snapshot();
+  const auto nativePeak = impl->sharedMemory->peak();
   uint64_t nativeQueued = 0, nativeWriting = 0;
   for (const auto& slot: impl->slots) {
     Impl::eachGeneration(slot, [&](const auto& process) {
@@ -4996,6 +4997,8 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"openBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::OPEN)]
       << ",\"bulkSendBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::BULK_SEND)]
       << ",\"bulkReceiveBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::BULK_RECEIVE)]
+      << ",\"bulkSendPeakBytes\":" << nativePeak[static_cast<size_t>(NativeExecutionBytes::BULK_SEND)]
+      << ",\"bulkReceivePeakBytes\":" << nativePeak[static_cast<size_t>(NativeExecutionBytes::BULK_RECEIVE)]
       << ",\"queuedWriteBytes\":" << nativeQueued << ",\"activeWriteBytes\":" << nativeWriting
       << "},\"entries\":[";
   size_t i = 0;
