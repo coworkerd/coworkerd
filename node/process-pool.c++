@@ -538,6 +538,8 @@ private:
     kj::PromiseFulfillerPair<ExecutionSession> signal = kj::newPromiseAndFulfiller<ExecutionSession>();
     kj::ForkedPromise<ExecutionSession> result = signal.promise.fork();
     kj::Own<NativeExecutionByteCredit> bytes;
+    kj::Canceler registration;
+    size_t waiters = 0;
   };
   // A fence must never join a registration that can still name that session.
   std::map<std::pair<std::string, uint64_t>, std::shared_ptr<PendingRegistration>> openingSharedPreview;
@@ -646,19 +648,31 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPrevi
     if (!pending->bytes->isAcquired())
       kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(OVERLOADED, "node registration memory"), NATIVE_NODE_CAPACITY));
     KJ_ASSERT(openingSharedPreview.emplace(registration, pending).second);
-    // Each waiter only owns its branch. The route lookup continues for the
-    // others if the caller that started it disconnects.
-    tasks.add(registerSharedPreview(std::move(key), kj::mv(route), incarnation, generation, fencedSession)
-        .then([this, registration, pending](ExecutionSession socket) {
-      openingSharedPreview.erase(registration);
+    auto clear = [this, registration, pending] {
+      auto current = openingSharedPreview.find(registration);
+      if (current != openingSharedPreview.end() && current->second == pending)
+        openingSharedPreview.erase(current);
       pending->bytes = nullptr;
+    };
+    tasks.add(pending->registration.wrap(
+        registerSharedPreview(std::move(key), kj::mv(route), incarnation, generation, fencedSession))
+        .then([clear, pending](ExecutionSession socket) {
+      clear();
       pending->signal.fulfiller->fulfill(std::move(socket));
-    }, [this, registration, pending](kj::Exception&& error) {
-      openingSharedPreview.erase(registration);
-      pending->bytes = nullptr;
+    }, [clear, pending](kj::Exception&& error) {
+      clear();
       pending->signal.fulfiller->reject(kj::mv(error));
     }));
   }
+  ++pending->waiters;
+  auto withdraw = kj::defer([&] {
+    if (--pending->waiters != 0) return;
+    auto current = openingSharedPreview.find(registration);
+    if (current != openingSharedPreview.end() && current->second == pending) {
+      openingSharedPreview.erase(current);
+      pending->registration.cancel("the last native registration waiter withdrew");
+    }
+  });
   auto socket = co_await pending->result.addBranch();
   if (sharedRetiring || executionIncarnation() != incarnation) co_return ExecutionSession{};
   co_return socket;
@@ -683,7 +697,7 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::registerShared
         } while (access(gate, F_OK) == 0);
       }
     }
-    const auto limit = timer->now() + kj::SECONDS;
+    const auto limit = timer->now() + (threadedDurable ? 2250 : 1000) * kj::MILLISECONDS;
     auto stream = co_await timer->timeoutAt(limit, connectNative(kj::mv(credit)));
     auto memory = kj::heap<NativeExecutionByteCredit>(sharedMemory, NativeExecutionBytes::SESSION,
         nativeEndpointBytes(KJ_REQUIRE_NONNULL(stream->getFd())));

@@ -1186,7 +1186,7 @@ async function threadedDatabaseAdmission(cluster) {
   console.log('Three busy homes refused a fourth database. Idle admission preserved the queued read and confirmed rows.');
 }
 
-async function durableHomeReuse(cluster) {
+async function durableHomeReuse(cluster, shared = false) {
   const [owner] = cluster.nodes;
   const tenants = [];
   for (const name of ['home-first', 'home-second', 'home-third']) {
@@ -1258,7 +1258,8 @@ async function durableHomeReuse(cluster) {
     const { durableAdmission: state } = child.lifecycle;
     assert.equal(state.running, 1);
     assert.equal(state.waiting, 0);
-    assert.equal(state.homeSessions, 1);
+    assert.equal(state.homeSessions, shared ? 0 : 1);
+    if (shared) assert.equal(state.homeSettlingClaims, 0);
     return state;
   };
   try {
@@ -1287,6 +1288,7 @@ async function durableHomeReuse(cluster) {
         const { lifecycle: { durableAdmission: state } } = await snapshot();
         assert.equal(state.homeRetirements, before.homeRetirements);
         assert.ok(state.homeResponseSettlingRetries > before.homeResponseSettlingRetries);
+        if (shared) assert.equal(state.homeSettlingClaims, 1);
       }, { timeout: 5000, interval: 25 });
     } finally {
       await unlink(settling);
@@ -5755,6 +5757,12 @@ export const durableGatedCases = {
   'durable-threaded-home-reuse': {
     test: durableHomeReuse, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     controlDurableLifecycle: true,
+    configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 2 } }),
+  },
+  'durable-threaded-shared-home-reuse': {
+    test: cluster => durableHomeReuse(cluster, true), nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
+    controlDurableLifecycle: true,
+    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' }),
     configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 2 } }),
   },
   'durable-threaded-response-credit': {
