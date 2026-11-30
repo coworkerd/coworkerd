@@ -829,8 +829,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     const auto trial = json::field(root.asReader(), "trial");
     const bool preparation = trial.isBoolean() && trial.getBoolean();
     const bool sharedSql = sqlCall && std::getenv("COWORKERD_NATIVE_SHARED_SQL_FOR_TEST") != nullptr;
-    if (sharedPreviewBudget && (!sqlCall || sharedSql) && !json::field(root.asReader(), "durableAlarm").isObject() &&
-        !json::field(root.asReader(), "durableSocket").isObject()) {
+    const bool alarm = json::field(root.asReader(), "durableAlarm").isObject();
+    const bool socketEvent = json::field(root.asReader(), "durableSocket").isObject();
+    if (sharedPreviewBudget && (!sqlCall || sharedSql)) {
       auto raw = root.asReader();
       kj::String route;
       kj::String key;
@@ -1022,8 +1023,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     };
     v1::rpc::EventDispatcher::Client dispatcher = nullptr;
     bool reselected = false;
-    const char* openKind = sharedSql ? "sql" : loadCheck.isBoolean() && loadCheck.getBoolean() ? "load-check"
-        : preparation ? "trial" : "application";
+    const char* openKind = sharedSql ? "sql" : alarm ? "alarm" : socketEvent ? "socket"
+        : loadCheck.isBoolean() && loadCheck.getBoolean() ? "load-check" : preparation ? "trial" : "application";
     while (shared) {
       if (lease && lease->isClosed()) throw refuseEndedLease();
       KJ_REQUIRE(!sqlCall || !sqlCall->sqlClientGone, "SQL client disconnected before native execution submission");

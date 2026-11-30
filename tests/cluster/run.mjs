@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -42,6 +43,18 @@ const requestLeaseNode = () => ({
   ingressPlacement: true, placement: { homeProbability: 1, subcalls: 'home' },
   ingress: { tcpKeepalive: { idleSeconds: 1, intervalSeconds: 1, probes: 2 } },
 });
+
+async function checkNativeDurableEvents(cluster, kind, minimum, test) {
+  await test(cluster);
+  const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', ...cluster.nodes]);
+  const receipts = [...logs.matchAll(/^\[native-shared-test\] (\{[^\n]+\})$/gm)]
+    .map(match => JSON.parse(match[1]))
+    .filter(row => row.kind === kind && row.phase === 'prepared' && row.role === 'durable');
+  assert.ok(receipts.length >= minimum, `expected at least ${minimum} prepared native ${kind} events`);
+  assert.equal(new Set(receipts.map(row => row.invocationId)).size, receipts.length);
+  assert.ok(receipts.every(row => row.session > 0 && row.generation > 0 && row.sequence > 0));
+  console.log(`Verified ${receipts.length} prepared native ${kind} events.`);
+}
 
 async function runSuite(selected, kernel, signal, options) {
   const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-cluster-')), kernel, signal, options);
@@ -197,7 +210,8 @@ function defaultSuites() {
         budgetLifetime: { tenant: 'live-request-timers', leaseMs: 30_000 },
       },
     })),
-    { selected: [['threaded-alarm-wall-time', alarmRequestLease]], options: { alarmWallMs: 1000 } },
+    { selected: [['threaded-alarm-wall-time', cluster => checkNativeDurableEvents(cluster, 'alarm', 3, alarmRequestLease)]],
+      options: { alarmWallMs: 1000, nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' }) } },
     { selected: [['tenant-log-delivery', tenantLogDelivery]], options: {
       singleNode: true,
       configureNode: () => ({
@@ -210,9 +224,11 @@ function defaultSuites() {
       configureNode: () => ({ ...configureLocalHttpRelay(), quarantineProcesses: 0, drainTimeoutMs: 15000 }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
     } },
-    { selected: [['websocket-parked-lifecycle', parkedWebSocketLifecycle]], options: {
+    { selected: [['websocket-parked-lifecycle', cluster => checkNativeDurableEvents(cluster, 'socket', 4,
+      parkedWebSocketLifecycle)]], options: {
       singleNode: true,
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' }),
     } },
     ...[false, true].map(forwarding => ({
       selected: [[`http-drain-default-quarantine-${forwarding ? 'on' : 'off'}`,
