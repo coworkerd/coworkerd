@@ -17,10 +17,12 @@
 #include <sys/socket.h>
 #ifdef __linux__
 #include <csignal>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #endif
 #include <unistd.h>
 
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -35,9 +37,18 @@
 #ifdef __linux__
 namespace {
 std::function<void(int)> observeFsync;
+thread_local bool failNextControlDirectorySync = false;
 }
 extern "C" int __real_fsync(int fd);
 extern "C" int __wrap_fsync(int fd) {
+  if (failNextControlDirectorySync) {
+    struct stat status;
+    if (::fstat(fd, &status) == 0 && S_ISDIR(status.st_mode)) {
+      failNextControlDirectorySync = false;
+      errno = EIO;
+      return -1;
+    }
+  }
   const int result = __real_fsync(fd);
   if (result == 0 && observeFsync) observeFsync(fd);
   return result;
@@ -4192,16 +4203,40 @@ namespace coworkerd { void runDurableSegmentTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentCacheTests(); }
 namespace coworkerd { void runDurableTransactionTests(); }
 namespace coworkerd { void runPeerJournalTests(); }
+namespace coworkerd { void runPeerJournalControlTests(); }
 #ifdef __linux__
 namespace coworkerd { void runPeerJournalWorkerTests(); }
 namespace coworkerd { void runPeerJournalCreditTests(); }
 namespace coworkerd { void runPeerJournalReceiverEpochTests(); }
+
+static void peerJournalControlDirectorySync() {
+  auto temp = (std::filesystem::temp_directory_path() / "peer-journal-control-sync-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+  const auto path = std::filesystem::path(temp) / "control";
+  coworkerd::PeerJournalControlFile writer(path, 1024, 1024);
+  const coworkerd::PeerJournalSource source{"source-a", 2, "instance", 3};
+  using Trim = coworkerd::PeerJournalControl::Trim;
+  failNextControlDirectorySync = true;
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.appendAndSync({source, Trim{4}}); }) != nullptr);
+  KJ_REQUIRE(!failNextControlDirectorySync, "a control receipt requires a successful parent sync");
+  const auto sizeAfterFailure = std::filesystem::file_size(path);
+  KJ_REQUIRE(sizeAfterFailure > 0);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.appendAndSync({source, Trim{5}}); }) != nullptr);
+  KJ_REQUIRE(std::filesystem::file_size(path) == sizeAfterFailure);
+}
 #endif
 
 int main(int argc, char* argv[]) {
   const std::string_view mode = argc >= 2 ? argv[1] : "";
   if (mode == "tail" || mode == "tail-negative") coworkerd::runDurableTailTests(mode == "tail-negative");
   else if (mode == "peer-journal") coworkerd::runPeerJournalTests();
+  else if (mode == "peer-journal-controls") {
+    coworkerd::runPeerJournalControlTests();
+#ifdef __linux__
+    peerJournalControlDirectorySync();
+#endif
+  }
 #ifdef __linux__
   else if (mode == "peer-journal-worker") {
     coworkerd::runPeerJournalWorkerTests();

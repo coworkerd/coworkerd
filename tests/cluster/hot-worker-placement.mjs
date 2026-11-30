@@ -46,9 +46,7 @@ const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-hot-placemen
   singleNode,
   configureNode: () => ({
     ingressPlacement: !singleNode,
-    // Keep the ceilings from the recorded comparison. The optional tenant ceiling
-    // enables slot accounting for the long run, whose traffic consists of roots.
-    placement: { rootLimit: 128, nestedLimit: 384, homeProbability: 1, ...(longRun && { tenantNestedLimit: 384 }) },
+    placement: { homeProbability: 1 },
     ...(pinned && { placements: [{ workerId: hot, nodeId: home }] }),
   }),
 });

@@ -236,7 +236,7 @@ The earlier #213 measurements timed apply only. The original pre-publication cod
 
 ### Dedicated ingress loops
 
-Component tests exercise one, two and four forwarding loops with a port assigned to the first listener by the kernel. The cluster tests set `COWORKERD_FORWARDING_LOOPS_FOR_TEST=2` on a numeric TCP listen address. The normal node continues to serve through its existing ingress until the forwarding path is ready for the product gates. Each test loop owns its KJ context, public HTTP server, listener and accepted client connections until close. Linux binds a reuse-port listener per thread. The macOS fallback registers duplicates of the same listening socket. Test responses carry `X-Coworkerd-Forwarding-Loop` so repeated requests can assert connection affinity.
+Component tests exercise one, two and four forwarding loops with a port assigned to the first listener by the kernel. The cluster tests set `COWORKERD_FORWARDING_LOOPS_FOR_TEST` to one or two on a numeric TCP listen address. The normal node continues to serve through its existing ingress until the forwarding path is ready for the product gates. Each test loop owns its KJ context, public HTTP server, listener and accepted client connections until close. Linux binds a reuse-port listener per thread. The macOS fallback registers duplicates of the same listening socket. Test responses carry `X-Coworkerd-Forwarding-Loop` so repeated requests can assert connection affinity.
 
 A private socket pair per loop adapts requests back to the control-owned Gateway. The Gateway still runs route selection, admission and the existing Worker and peer relay, including #218's local HTTP path. Each side constructs and destroys its own KJ streams and Cap’n Proto capabilities. The adapter moves public HTTP framing and client I/O onto the forwarding loop. While it is in use, dispatch still depends on control progress and streaming crosses the private channel. Native placement, generation-scoped execution connections and removal of the temporary adapter are separate steps. Drain closes every forwarding listener before draining the accepted HTTP connections, with the control loop still available to complete their requests.
 
@@ -244,13 +244,23 @@ Combining this path with #207 requires counting forwarding-thread sockets in the
 
 Each forwarding thread installs its own KJ log callback. It writes a fixed single-line record at the original severity. The control thread continues to redact its own diagnostics.
 
+The single-loop cluster case holds a Worker's event stream at its origin while the same loop completes ordinary requests on other connections. It then starts a drain with that request already in flight, checks that a new root is refused, and releases the held response. The client receives its final event and the node records a clean drain with the ordinary process generation serving the request.
+
+The default cluster suite also runs this fixture with the default quarantine pool and dedicated forwarding off and on. Both cases require the admitted response to finish and all process generations to drain before the deadline, with no calls or processes killed. You can run either case by name. [Node drain issue #237](https://github.com/coworkerd/coworkerd/issues/237)
+
+```sh
+node tests/cluster/run.mjs <kernel-directory> http-drain-default-quarantine-off
+node tests/cluster/run.mjs <kernel-directory> http-drain-default-quarantine-on
+```
+
 Before making dedicated forwarding the default, track the following cutover work. [Maintainer review](https://github.com/coworkerd/coworkerd/pull/225#issuecomment-7265392203)
 
 - Bound sockets and parsed headers awaiting control-loop work while control is stalled, using the shared ingress descriptor accounting with #207.
 - Ensure a second same-user node cannot join an already running node's reuse-port listener group on the same address.
 - Account for requests parsed on a forwarding loop and awaiting admission at drain, alongside the existing control-owner drain policy.
 - Gate or remove the diagnostic owner header for the default path. It is attached to every response handled by the opt-in forwarding loops.
-- Cover drain with an active request, a held stream alongside concurrent requests on the same loop, and return of a WebSocket place after the client disconnects on a forwarding loop.
+- Hand forwarding-thread diagnostics to the control thread for redaction and single-line logging, so operators can distinguish failures when forwarding becomes the default. [Diagnostics requirement](https://github.com/coworkerd/coworkerd/pull/225#issuecomment-7267115800)
+- Cover return of a WebSocket place after the client disconnects on a forwarding loop.
 
 ## Relationship to #22
 

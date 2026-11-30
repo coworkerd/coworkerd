@@ -44,8 +44,8 @@ private:
 
 class CoarseTwoPartyClient {
 public:
-  explicit CoarseTwoPartyClient(kj::AsyncIoStream& connection)
-      : network(connection, capnp::rpc::twoparty::Side::CLIENT, capnp::ReaderOptions(), kj::systemCoarseMonotonicClock()),
+  explicit CoarseTwoPartyClient(kj::AsyncIoStream& connection, capnp::ReaderOptions options = {})
+      : network(connection, capnp::rpc::twoparty::Side::CLIENT, options, kj::systemCoarseMonotonicClock()),
         rpcSystem(capnp::makeRpcClient(network)) {}
   CoarseTwoPartyClient(kj::AsyncIoStream& connection, RpcMessageCounts& counts)
       : counted(kj::heap<CountedRpcStream>(connection, counts)),
