@@ -24,6 +24,9 @@ public:
     size_t queueCalls;
     std::chrono::milliseconds flushInterval;
     std::optional<Clock::time_point> initialClockForTest;
+    // Reserve space inside diskBytes for a separate, bounded control file.
+    // Zero disables control admission. Startup still owns recovery and rotation.
+    uint64_t controlFileBytes = 0;
   };
 
   class Validated {
@@ -48,6 +51,10 @@ public:
     std::optional<PeerJournalFile::Position> position;
     std::string refusal;
   };
+  struct ControlAdmission {
+    std::optional<kj::Promise<Receipt>> completion;
+    std::string refusal;
+  };
   struct Snapshot {
     uint64_t reservedBytes, appendedBytes, syncedBytes;
     std::chrono::milliseconds oldestUnsynced;
@@ -61,6 +68,8 @@ public:
   // cross back to the node loop for its live fence checks between the jobs.
   kj::Promise<Validation> validate(PeerJournalSource source, std::shared_ptr<const std::string> encoded);
   kj::Promise<Receipt> append(Validated record, Clock::time_point admittedAt);
+  ControlAdmission appendControl(std::shared_ptr<const PeerJournalControl> control);
+  size_t dropPositionLimit() const;
   Snapshot snapshot() const;
   std::string creditRefusal() const;
   Clock::time_point now() const;

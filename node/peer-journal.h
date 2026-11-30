@@ -102,9 +102,10 @@ private:
 struct PeerJournalControl {
   struct Trim { uint64_t through; };
   struct Drop { std::vector<uint64_t> sequences; };
+  using Operation = std::variant<Trim, Drop>;
 
   PeerJournalSource source;
-  std::variant<Trim, Drop> operation;
+  Operation operation;
 };
 
 // A separate, bounded file for already authorized controls. Replay verifies
@@ -130,7 +131,9 @@ public:
       kj::FunctionParam<void(PeerJournalControl&&)> visit);
 
 private:
+  friend class PeerJournalWorker;
   using TrimSource = std::tuple<std::string, uint64_t, std::string>;
+  static std::optional<uint64_t> entryBytes(const PeerJournalControl& control, uint32_t recordLimit);
 
   std::filesystem::path path;
   kj::AutoCloseFd fd;
