@@ -280,6 +280,7 @@ export class Cluster {
         overrides[node].environment.COWORKERD_HOLD_PEER_ACK_FOR_TEST = `${gate}/hold`;
         if (this.durableFixtureNodes.has(node)) {
           overrides[node].environment.COWORKERD_CUT_DURABLE_CHANNEL_FOR_TEST = `${gate}/loss-${node}`;
+          overrides[node].environment.COWORKERD_HOLD_MULTIPART_FINAL_FOR_TEST = `${gate}/hold-final-${node}`;
         }
         overrides[node].volumes.push({ type: 'bind', source: this.peerAckGate, target: gate, read_only: true });
       }

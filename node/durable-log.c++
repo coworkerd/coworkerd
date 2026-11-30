@@ -1312,6 +1312,7 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
   if (const auto* v = std::getenv("COWORKERD_ALARM_THREAD_CPU_FOR_TEST")) measureAlarmCpu = std::string_view(v) == "1";
   if (const auto* v = std::getenv("COWORKERD_SLOW_FLUSH_FOR_TEST"); v != nullptr && *v != '\0') slowFlushForTest = v;
   if (const auto* v = std::getenv("COWORKERD_HOLD_PEER_ACK_FOR_TEST"); v != nullptr) peerAckGateForTest = v;
+  if (const auto* v = std::getenv("COWORKERD_HOLD_MULTIPART_FINAL_FOR_TEST")) multipartSendGateForTest = v;
   if (const auto* v = std::getenv("COWORKERD_CUT_DURABLE_CHANNEL_FOR_TEST"); v != nullptr) cutChannelForTest = v;
   if (settings.objectStore && !storeConfig.endpoint.empty()) {
     store.emplace(storeConfig, network, timer);
@@ -3309,6 +3310,7 @@ void DurableLog::retirePeer(PeerStream& peer) {
   peer.firstSeq = peer.ackedSeq = peer.sentSeq = 0;
   peer.refusedSeqs.clear();
   peer.multipartReceipts.clear();
+  peer.multipartFinalHeldForTest = 0;
   peer.fullRetries.clear();
 }
 
@@ -3359,8 +3361,18 @@ kj::Promise<void> DurableLog::peerLoop() {
       }
     }
     drivePeers();
+    if (!multipartSendGateForTest.empty() && !multipartSendGateClosedForTest()) {
+      for (auto& [id, peer] : peers)
+        if (peer.multipartFinalHeldForTest) pumpPeer(peer);
+    }
     co_await timer.afterDelay(100 * kj::MILLISECONDS);
   }
+}
+
+bool DurableLog::multipartSendGateClosedForTest() const {
+  if (multipartSendGateForTest.empty()) return false;
+  std::error_code error;
+  return std::filesystem::exists(multipartSendGateForTest, error);
 }
 
 // Sends what the stream's window allows, and again as the answers come back.
@@ -3368,6 +3380,16 @@ void DurableLog::pumpPeer(PeerStream& peer) {
   while (!peer.queue.empty() && peer.inFlightBytes < APPEND_WINDOW_BYTES) {
     if (peer.broken || peer.connecting || peer.sink == kj::none ||
         currentPeer(peer.nodeId, peer.session) == nullptr) return;
+    peer.multipartFinalHeldForTest = 0;
+    const auto& next = peer.queue.front();
+    if (!multipartSendGateForTest.empty() && next.multipart && next.recordOffset == 0) {
+      const auto flight = inFlight.find(next.sequence);
+      if (flight != inFlight.end() && flight->second.part && flight->second.part->final &&
+          multipartSendGateClosedForTest()) {
+        peer.multipartFinalHeldForTest = next.sequence;
+        return;
+      }
+    }
     auto item = std::move(peer.queue.front());
     peer.queue.pop_front();
     const auto size = item.bytes.size();
@@ -9930,7 +9952,16 @@ std::string DurableLog::json() const {
         << ",\"ackedSeq\":\"" << peer.ackedSeq << "\",\"sentSeq\":\"" << peer.sentSeq << "\",\"appends\":"
         << peer.appends << ",\"inFlightBytes\":\"" << peer.inFlightBytes << "\",\"queuedBytes\":\""
         << peer.queuedBytes << "\",\"lastAckAgoMs\":" << (peer.lastAckMs ? uint64_t(now - peer.lastAckMs) : 0)
-        << ",\"refusal\":" << quote(peer.lastRefusal) << "}";
+        << ",\"refusal\":" << quote(peer.lastRefusal);
+    if (const auto held = peer.multipartFinalHeldForTest) {
+      const auto flight = inFlight.find(held);
+      if (flight != inFlight.end() && flight->second.part) {
+        const auto first = flight->second.part->firstSequence;
+        out << ",\"multipartFinalHeldForTest\":\"" << held << "\",\"multipartPrefixReceiptForTest\":" <<
+            (peer.multipartReceipts.contains(first) && !peer.refusedSeqs.contains(first) ? "true" : "false");
+      }
+    }
+    out << "}";
   }
   out << "],\"switches\":" << peerSwitches;
   if (!peerAckGateForTest.empty()) out << ",\"heldAcksForTest\":" << heldPeerAcksForTest;

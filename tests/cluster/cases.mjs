@@ -867,6 +867,74 @@ const sqlWalHeaderBytes = 32;
 const sqlWalRecordBytes = sqlWalFrames * sqlWalFrameBytes + 116 + 129 + 64 + sqlWalHeaderBytes;
 const sqlWalPeerBufferBytes = sqlWalRecordBytes + 4096; // Peer RPC headroom.
 
+export async function multipartWalTakeover(cluster, interrupt) {
+  await waitForDurableMembership(cluster);
+  const [owner] = cluster.nodes;
+  const tenant = await cluster.tenant(interrupt ? 'multipart-interrupted' : 'multipart-confirmed',
+    { durableObjectNamespaces: 48 });
+  const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
+  const [db] = databases.get(owner);
+  const query = (sql, options = {}) => cluster.api(`${db.path}/query`, {
+    method: 'POST', token: tenant.token, body: { sql }, timeout: 45000, ...options,
+  });
+  assert.equal((await query('CREATE TABLE ledger (id INTEGER PRIMARY KEY, value BLOB NOT NULL)')).success, true);
+  assert.equal((await query("INSERT INTO ledger VALUES (1, x'0102')")).success, true);
+  assert.equal(await databaseShardOwner(cluster, db), owner);
+  const holders = await waitForWalPeers(cluster, owner);
+  const before = (await cluster.state(owner)).durableLog;
+  const bytes = Number(before.settings.recordLimitBytes) * 2 + 16384;
+  assert.ok(Number.isSafeInteger(bytes) && bytes > 1024 * 1024);
+  const group = `INSERT INTO ledger VALUES (2, zeroblob(${bytes}))`;
+  if (interrupt) {
+    assert.ok(cluster.peerAckGate, 'the owner needs the final-part send gate');
+    const gate = join(cluster.peerAckGate, `hold-final-${owner}`);
+    await writeFile(gate, '');
+    let result;
+    const pending = query(group).then(
+      response => { result = { response }; },
+      error => { result = { error }; },
+    );
+    try {
+      await eventually('both holders have a prefix receipt while the final part is still on the owner', async () => {
+        assert.equal(result, undefined, 'the write is still waiting for its final part');
+        const { durableLog: live } = await cluster.state(owner);
+        const streams = holders.map(holder => live.peers.streams.find(stream => stream.nodeId === holder));
+        assert.ok(streams.every(stream => stream?.open && stream.multipartPrefixReceiptForTest));
+        assert.ok(streams[0].multipartFinalHeldForTest);
+        assert.ok(streams.every(stream => stream.multipartFinalHeldForTest === streams[0].multipartFinalHeldForTest));
+        assert.equal(live.confirm.confirmations, before.confirm.confirmations);
+        assert.ok(BigInt(live.log.sealedSeq) < BigInt(streams[0].multipartFinalHeldForTest));
+      }, { timeout: 10000, interval: 50 });
+      await cluster.compose(['kill', '-s', 'SIGKILL', owner]);
+      await pending;
+      assert.ok(result.error || !result.response?.success, 'the interrupted write received no success');
+    } finally {
+      await unlink(gate);
+      await pending;
+    }
+  } else {
+    assert.equal((await query(group)).success, true);
+    const { durableLog: confirmed } = await cluster.state(owner);
+    assert.ok(confirmed.log.records - before.log.records >= 2, 'the SQL commit spanned several WAL records');
+    assert.equal(confirmed.confirm.confirmations - before.confirm.confirmations, 1);
+    assert.ok(BigInt(confirmed.log.sealedSeq) < BigInt(confirmed.log.nextSeq),
+      'takeover must read the peer tail before the group was sealed');
+    await cluster.compose(['kill', '-s', 'SIGKILL', owner]);
+  }
+
+  const rows = [{ id: 1, bytes: 2 }, ...(interrupt ? [] : [{ id: 2, bytes }])];
+  await eventually('a surviving owner opens exactly the complete SQLite commits', async () => {
+    const shards = await Promise.all(holders.map(async node => {
+      const { durableShards } = await cluster.state(node);
+      const entry = durableShards.held.namespaces[db.namespaceId];
+      return entry?.shards.some(({ shard }) => shard === 0) ? node : null;
+    }));
+    assert.equal(shards.filter(Boolean).length, 1, 'a survivor now owns the database shard');
+    const read = await query('SELECT id, length(value) AS bytes FROM ledger ORDER BY id', { timeout: 5000 });
+    assert.deepEqual(read.results, rows);
+  }, { timeout: 120000, interval: 1000 });
+}
+
 async function threadedSqlTransactionLimit(cluster) {
   const [owner, ingress] = cluster.nodes;
   const tenant = await cluster.tenant('sql-record-limit', { durableObjectNamespaces: 48 });

@@ -2,7 +2,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
-  webSocketLocalPlacement } from './cases.mjs';
+  webSocketLocalPlacement, multipartWalTakeover } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementSaturation, ingressPlacementAllBusy,
@@ -229,9 +229,26 @@ const quarantineDrainSuites = [false, true].map(forwarding => ({
   },
 }));
 
+// Select explicitly until the paired writer and the minimum-reader gate ship.
+const multipartTakeoverSuites = [false, true].map(interrupted => ({
+  selected: [[interrupted ? 'durable-multipart-interrupted-takeover' : 'durable-multipart-confirmed-takeover',
+    cluster => multipartWalTakeover(cluster, interrupted)]],
+  options: {
+    durableFixtureNodes: ['node-1', 'node-2', 'node-3'],
+    holdPeerAcks: interrupted,
+    confirmTimeoutMs: 15000,
+    configureNode: node => ({
+      durableObjects: {
+        segmentIntervalMs: 300000, checkpointBytes: 64 * 1024 * 1024, idleCheckpointMs: 300000,
+        ...(node === 'node-1' && { peerBufferBytes: 1024 * 1024 + 4096 }),
+      },
+    }),
+  },
+}));
+
 async function main(args) {
   let suites = defaultSuites();
-  const selectableSuites = [...suites, ...quarantineDrainSuites];
+  const selectableSuites = [...suites, ...quarantineDrainSuites, ...multipartTakeoverSuites];
   const names = selectableSuites.flatMap(({ selected }) => selected.map(([name]) => name));
   const help = [
     'Usage: node tests/cluster/run.mjs <kernel-directory> [case-name | --shard INDEX/COUNT]',

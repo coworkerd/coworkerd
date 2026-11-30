@@ -2964,7 +2964,16 @@ struct DurableLogChannelTest {
     send("a", 1); answer(a, 1);
     send("b", 3); answer(oldB, 3);
     KJ_REQUIRE(log.confirmed.empty(), "different holders cannot contribute different parts of the same group");
-    send("a", 3); answer(a, 3);
+    log.multipartSendGateForTest = std::filesystem::path(temp) / "hold-final";
+    std::ofstream(log.multipartSendGateForTest).close();
+    send("a", 3);
+    KJ_REQUIRE(a.empty() && log.peers.at("a").multipartFinalHeldForTest == 3);
+    const auto heldState = log.json();
+    KJ_REQUIRE(heldState.find("\"multipartPrefixReceiptForTest\":true") != std::string::npos);
+    std::filesystem::remove(log.multipartSendGateForTest);
+    log.pumpPeer(log.peers.at("a"));
+    KJ_REQUIRE(log.peers.at("a").multipartFinalHeldForTest == 0);
+    answer(a, 3);
     KJ_REQUIRE(log.confirmed.empty(), "a cumulative final receipt cannot prove the earlier part on the other holder");
     send("b", 1);
     connect("b", replacementB);

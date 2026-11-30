@@ -716,6 +716,7 @@ private:
     kj::Maybe<kj::Rc<Sink>> sink;
     bool connecting = false, broken = false;
     uint64_t firstSeq = 0, ackedSeq = 0, sentSeq = 0, appends = 0, refusals = 0;
+    uint64_t multipartFinalHeldForTest = 0;
     std::string lastRefusal;
     double openedAtMs = 0, lastAckMs = 0, attemptedAtMs = 0;
     std::deque<Queued> queue;
@@ -896,6 +897,7 @@ private:
   void takeRecord(Channel& channel, LogRecord&& record, uint64_t request);
   void sendOne(PeerStream& peer, uint64_t sequence, const std::string& encoded);
   void pumpPeer(PeerStream& peer);
+  bool multipartSendGateClosedForTest() const;
   std::string peerIdentity(const std::string& nodeId) const;
   PeerStream* currentPeer(const std::string& nodeId, uint64_t session);
   void retirePeer(PeerStream& peer);
@@ -1307,7 +1309,7 @@ private:
   uint64_t leaseLostEpoch = 0, leaseWakeGeneration = 0;
   double leaseWakeAtMs = 0;
   std::string slowFlushForTest;
-  std::filesystem::path peerAckGateForTest;
+  std::filesystem::path peerAckGateForTest, multipartSendGateForTest;
   std::filesystem::path cutChannelForTest;
   uint32_t heldPeerAcksForTest = 0;
   uint64_t threadedHomeOpenSamples = 0, threadedHomeOpenMaxNs = 0;
