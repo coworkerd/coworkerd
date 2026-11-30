@@ -93,18 +93,25 @@ BoundListeners listenSockets(const std::string& address, unsigned count) {
 
 class FairConnectionReceiver final: public kj::ConnectionReceiver {
 public:
-  FairConnectionReceiver(kj::Own<kj::ConnectionReceiver> inner, ServerConfig::TcpKeepalive keepalive, kj::Timer& timer)
-      : inner(kj::mv(inner)), keepalive(keepalive), timer(timer) {}
+  FairConnectionReceiver(kj::Own<kj::ConnectionReceiver> inner,
+      std::optional<ServerConfig::TcpKeepalive> keepalive, kj::Timer& timer,
+      std::shared_ptr<InvocationSocketBudget> sockets, InvocationSocket kind)
+      : inner(kj::mv(inner)), keepalive(keepalive), timer(timer), sockets(std::move(sockets)), kind(kind) {}
   kj::Promise<kj::Own<kj::AsyncIoStream>> accept() override {
-    auto connection = co_await inner->accept();
-    applyKeepalive(*connection);
-    co_await yieldForIngress(timer);
+    auto connection = track(co_await acceptWithRetry([this] { return inner->accept(); }));
+    if (keepalive) {
+      applyKeepalive(*connection);
+      co_await yieldForIngress(timer);
+    }
     co_return kj::mv(connection);
   }
   kj::Promise<kj::AuthenticatedStream> acceptAuthenticated() override {
-    auto connection = co_await inner->acceptAuthenticated();
-    applyKeepalive(*connection.stream);
-    co_await yieldForIngress(timer);
+    auto connection = co_await acceptWithRetry([this] { return inner->acceptAuthenticated(); });
+    connection.stream = track(kj::mv(connection.stream));
+    if (keepalive) {
+      applyKeepalive(*connection.stream);
+      co_await yieldForIngress(timer);
+    }
     co_return kj::mv(connection);
   }
   uint getPort() override { return inner->getPort(); }
@@ -112,6 +119,22 @@ public:
   void setsockopt(int level, int option, const void* value, uint length) override { inner->setsockopt(level, option, value, length); }
   void getsockname(struct sockaddr* address, uint* length) override { inner->getsockname(address, length); }
 private:
+  template <typename Accept>
+  auto acceptWithRetry(Accept accept) -> decltype(accept()) {
+    for (;;) {
+      try {
+        co_return co_await accept();
+      } catch (const kj::Exception& error) {
+        if (!descriptorLimitError(error)) throw;
+      }
+      // The failed syscall holds no socket. Keep the listener while current
+      // streams have a chance to complete and release their descriptors.
+      co_await timer.afterDelay(25 * kj::MILLISECONDS);
+    }
+  }
+  kj::Own<kj::AsyncIoStream> track(kj::Own<kj::AsyncIoStream> socket) {
+    return kj::mv(socket).attach(kj::heap<InvocationSocketCredit>(sockets, kind));
+  }
   void applyKeepalive(kj::AsyncIoStream& connection) const {
     sockaddr_storage address;
     uint size = sizeof(address);
@@ -124,13 +147,15 @@ private:
 #else
     constexpr int idleOption = TCP_KEEPIDLE;
 #endif
-    connection.setsockopt(IPPROTO_TCP, idleOption, &keepalive.idleSeconds, sizeof(keepalive.idleSeconds));
-    connection.setsockopt(IPPROTO_TCP, TCP_KEEPINTVL, &keepalive.intervalSeconds, sizeof(keepalive.intervalSeconds));
-    connection.setsockopt(IPPROTO_TCP, TCP_KEEPCNT, &keepalive.probes, sizeof(keepalive.probes));
+    connection.setsockopt(IPPROTO_TCP, idleOption, &keepalive->idleSeconds, sizeof(keepalive->idleSeconds));
+    connection.setsockopt(IPPROTO_TCP, TCP_KEEPINTVL, &keepalive->intervalSeconds, sizeof(keepalive->intervalSeconds));
+    connection.setsockopt(IPPROTO_TCP, TCP_KEEPCNT, &keepalive->probes, sizeof(keepalive->probes));
   }
   kj::Own<kj::ConnectionReceiver> inner;
-  ServerConfig::TcpKeepalive keepalive;
+  std::optional<ServerConfig::TcpKeepalive> keepalive;
   kj::Timer& timer;
+  std::shared_ptr<InvocationSocketBudget> sockets;
+  InvocationSocket kind;
 };
 
 class ForwardingService final: public kj::HttpService, public kj::HttpServerCallbacks {
@@ -200,15 +225,16 @@ std::array<kj::OwnFd, 2> ownerChannel() {
 
 }  // namespace
 
-kj::Own<kj::ConnectionReceiver> newFairIngressListener(
-    kj::Own<kj::ConnectionReceiver> listener, ServerConfig::TcpKeepalive keepalive, kj::Timer& timer) {
-  return kj::heap<FairConnectionReceiver>(kj::mv(listener), keepalive, timer);
+kj::Own<kj::ConnectionReceiver> newInvocationListener(kj::Own<kj::ConnectionReceiver> listener,
+    std::optional<ServerConfig::TcpKeepalive> keepalive, kj::Timer& timer,
+    std::shared_ptr<InvocationSocketBudget> sockets, InvocationSocket kind) {
+  return kj::heap<FairConnectionReceiver>(kj::mv(listener), keepalive, timer, std::move(sockets), kind);
 }
 
 class ForwardingLoops::Loop {
 public:
   Loop(kj::OwnFd socket, kj::OwnFd channel, unsigned id, ServerConfig::TcpKeepalive keepalive,
-      const std::atomic<bool>& draining) {
+      const std::atomic<bool>& draining, std::shared_ptr<InvocationSocketBudget> sockets) {
     auto exit = kj::newPromiseAndCrossThreadFulfiller<void>();
     auto drained = kj::newPromiseAndCrossThreadFulfiller<void>();
     exited = kj::mv(exit.promise);
@@ -216,7 +242,7 @@ public:
     auto handoff = std::make_unique<Handoff>(Handoff{
         kj::mv(socket), kj::mv(channel), {}, kj::mv(exit.fulfiller), kj::mv(drained.fulfiller)});
     auto ready = handoff->started.get_future();
-    thread = std::thread([handoff = std::move(handoff), id, keepalive, &draining]() {
+    thread = std::thread([handoff = std::move(handoff), id, keepalive, &draining, sockets = std::move(sockets)] {
       ForwardingLogCallback logCallback;
       bool startedServing = false;
       try {
@@ -229,8 +255,9 @@ public:
         auto io = kj::setupAsyncIo();
         configureNodeEventLoop(io.waitScope);
         auto& timer = io.provider->getTimer();
-        auto listener = newFairIngressListener(
-            io.lowLevelProvider->wrapListenSocketFd(kj::mv(handoff->socket)), keepalive, timer);
+        auto listener = newInvocationListener(
+            io.lowLevelProvider->wrapListenSocketFd(kj::mv(handoff->socket)), keepalive, timer,
+            sockets, InvocationSocket::INGRESS);
         auto control = io.lowLevelProvider->wrapSocketFd(kj::mv(handoff->channel));
         capnp::TwoPartyClient client(*control);
         capnp::ByteStreamFactory bytes;
@@ -297,14 +324,16 @@ private:
 };
 
 ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, capnp::Capability::Client gateway,
-    const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive)
+    const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive,
+    std::shared_ptr<InvocationSocketBudget> sockets)
     : owner(kj::mv(gateway)) {
   auto listeners = listenSockets(address, count);
   boundPort = listeners.port;
   for (unsigned i = 0; i < count; ++i) {
     auto channel = ownerChannel();
     owner.accept(provider.wrapSocketFd(kj::mv(channel[0])));
-    loops.push_back(std::make_unique<Loop>(kj::mv(listeners.sockets[i]), kj::mv(channel[1]), i, keepalive, draining));
+    loops.push_back(std::make_unique<Loop>(
+        kj::mv(listeners.sockets[i]), kj::mv(channel[1]), i, keepalive, draining, sockets));
   }
 }
 

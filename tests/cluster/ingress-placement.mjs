@@ -145,15 +145,12 @@ export async function ingressPlacementAllBusy(cluster) {
         assert.ok(Math.max(...roots) - Math.min(...roots) <= 1, `in-flight roots: ${roots}`);
       }, { timeout: 5000 });
     }
-    const exhausted = json(await call(), 503, 'all candidates at the hard concurrency limit');
-    assert.equal(exhausted.code, 'PLACEMENT_EXHAUSTED');
-    assert.deepEqual(exhausted.attempts.map(attempt => attempt.failure.code),
-      ['OVERLOADED', 'OVERLOADED', 'OVERLOADED']);
+    json(await call(), 200, 'another call runs while the waiting calls retain their contexts');
   } finally {
     const served = await Promise.all(held.map(async response => json(await response, 200, 'held root').nodeId));
     if (held.length === 6) assert.deepEqual(served.sort(), [...cluster.nodes, ...cluster.nodes].sort());
   }
-  console.log('All-busy roots rotated on equal load, filled both slots per node, and respected hard admission');
+  console.log('All-busy placement balanced the waiting calls and allowed a short call to finish beside them');
 }
 
 export const placementStreamWorker = 'saturation-neighbor/idle-stream';

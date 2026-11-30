@@ -22,8 +22,6 @@ inline void placementTransitions() {
     const char* avoided = "";
     const char* absent = "";
     bool selfExpired = false;
-    uint32_t rootLimit = 2;
-    uint32_t nestedLimit = 9;
   };
   constexpr Row rows[] = {
     {"cold placement with three members", {Good,Good,Good}, "1", "s1"},
@@ -54,10 +52,10 @@ inline void placementTransitions() {
     {"Home policy overrides hot local ingress", {Good,Good,Good}, "1", "s1", 8,true,true,true},
     {"Home policy falls back to ingress when Home is red", {Red,Good,Good}, "12", "s2", 8,true,true,true},
     {"red Home refuses forwarding and red ingress admits its own root", {Red,Red,Good}, "12", "s2"},
-    {"root falls back when Home reaches the root cap", {Saturated,Good,Good}, "12", "s2"},
+    {"root falls back when Home refuses for memory", {Saturated,Good,Good}, "12", "s2"},
     {"root falls back after a failed connection", {Offline,Good,Good}, "12", "s2"},
     {"nested call falls back from a red Home", {Red,Good,Good}, "12", "s2", 8,false},
-    {"nested call falls back when Home reaches the nested cap", {Saturated,Good,Good}, "12", "s2", 8,false},
+    {"nested call falls back when Home refuses for descriptors", {Saturated,Good,Good}, "12", "s2", 8,false},
     {"nested call falls back after a failed connection", {Offline,Good,Good}, "12", "s2", 8,false},
     {"third candidate runs after Home and ingress refuse", {Red,Saturated,Good}, "123", "s3"},
     {"all candidates refuse or are offline", {Red,Saturated,Offline}, "123", "PLACEMENT_EXHAUSTED"},
@@ -72,10 +70,10 @@ inline void placementTransitions() {
     {"ingress race with confirmed pre-dispatch failure allows retry", {Offline,Good,Good}, "12", "s2"},
     {"yellow Home refuses a forwarded cold root", {Yellow,Good,Good}, "12", "s2"},
     {"yellow Home admits a forwarded hot root", {HotYellow,Good,Good}, "1", "s1"},
-    {"root traffic uses the root admission limit", {Saturated,Good,Good}, "12", "s2"},
+    {"root traffic tries another node after a resource refusal", {Saturated,Good,Good}, "12", "s2"},
     {"cold copy uses stable Home", {Good,Good,Good}, "1", "s1"},
     {"stale ingress loses hot-local priority", {Good,Good,Good}, "1", "s1", 8,true,true,false,"","",true},
-    {"equal limits leave no nested headroom", {Saturated,Saturated,Saturated}, "123", "PLACEMENT_EXHAUSTED", 8,false,false,false,"","",false,8,8},
+    {"all nodes return proven resource refusal", {Saturated,Saturated,Saturated}, "123", "PLACEMENT_EXHAUSTED", 8,false,false,false,"","",false},
   };
   static_assert(std::size(rows) == 50);
   struct Member { std::string state; };
@@ -99,11 +97,8 @@ inline void placementTransitions() {
       const auto band = reply == Red ? "red" : (reply == Yellow || reply == HotYellow) ? "yellow" : "green";
       const bool rejectedBand = placementBandRefusal(true, row.root, row.root && id != "s2", band,
           [&] { return reply == HotYellow; }) != nullptr;
-      const auto admission = initialPlacementAdmission(reply == Expired ? 0.0 : 500.0,
-          reply == Saturated ? row.rootLimit : 0, reply == Saturated && !row.root ? row.nestedLimit - row.rootLimit : 0,
-          false, row.root, row.rootLimit, row.nestedLimit);
-      lastRefusal = rejectedBand ? "LOAD_BAND_REJECTED" : admission == InitialPlacementAdmission::Expired ? "LEASE_EXPIRED" :
-          admission == InitialPlacementAdmission::Saturated ? "OVERLOADED" : reply == Offline ? "PEER_UNAVAILABLE" :
+      lastRefusal = rejectedBand ? "LOAD_BAND_REJECTED" : reply == Expired ? "LEASE_EXPIRED" :
+          reply == Saturated ? "OVERLOADED" : reply == Offline ? "PEER_UNAVAILABLE" :
           reply == Uncertain ? "RESULT_UNCERTAIN" : reply == Package || reply == FatalLoad ? "LOAD_FAILED" : "";
       if (lastRefusal.empty()) { result = id; break; }
       if (!placementRetryable(lastRefusal, reply == Package ? PACKAGE_UNAVAILABLE : "") || lastRefusal == "LEASE_EXPIRED") {

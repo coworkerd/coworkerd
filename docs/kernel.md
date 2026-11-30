@@ -8,11 +8,19 @@ pre-release tag and the SHA-256 of each published Linux archive.
 
 1. Branch from the fork's default branch and open a PR there. Review the kernel code in that PR. Keep
    the fork PR and companion product PR linked when the change also needs product code or tests.
+   Before the build is asked for, the change has passed in full on one architecture, and the PR says
+   so with the commands and their results: the kernel's tests, the product's tests against the new
+   kernel, the whole cluster suite, and the profile, observe and enforce steps of
+   `scripts/test-hosted-kernel.sh`. A run of selected cases does not stand in for it. A machine with a
+   warm build tree does all of this faster than the hosted runners, which compile on four cores.
 2. After review, dispatch **Build Linux kernel archives** from product `main` with the workerd PR
    number and its full reviewed head SHA. The build checks the head, builds and tests both Linux
    architectures, profiles the threaded executable and packages the same binaries. Use the optional
-   product source SHA to test a companion product change. Use `full_cluster` to run the product suite
-   on both architectures. [Build workflow](https://github.com/coworkerd/coworkerd/actions/workflows/kernel-build.yml)
+   product source SHA to test a companion product change. The build is run once for a change, to
+   make its archives: it is not where defects are looked for, and a failed build goes back to a
+   reproduction on the author's side. `full_cluster` also runs the product suite on both
+   architectures and belongs to release verification; between releases the product PR's own checks
+   run the suite with the new pin. [Build workflow](https://github.com/coworkerd/coworkerd/actions/workflows/kernel-build.yml)
 3. Merge the workerd PR with a merge commit. The reviewed head stays in the default branch's history,
    so its archive can be used as built. After a successful build and the merge, dispatch **Publish
    Linux kernel archives** from product `main` with the run ID, attempt, product SHA and fork SHA from

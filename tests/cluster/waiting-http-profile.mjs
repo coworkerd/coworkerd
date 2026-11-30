@@ -29,10 +29,9 @@ const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-http-wait-')
   singleNode: true,
   configureNode: () => ({
     ingressPlacement: true,
-    processPool: { count: 1, inFlightLimit: population + 192 },
+    processPool: { count: 1 },
     quarantineProcesses: 0,
     durableObjects: { processes: 0 },
-    placement: { rootLimit: population + 32, nestedLimit: population + 64 },
     egress: {
       timeoutMs: 90_000, defaultPolicy: 'deny', clusterAddresses: ['apiserver:8940'],
       tenants: [{ tenant: tenantName, allowInternal: [origin] }],

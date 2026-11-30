@@ -4,10 +4,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <thread>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -33,8 +35,10 @@ double nowMs() {
 #ifdef __GLIBC__
 constexpr int DAEMON_TRIM_BYTES = 128 * 1024;
 constexpr double DAEMON_IDLE_TRIM_MS = 60000;
+constexpr double DAEMON_PRESSURE_TRIM_MS = 1000;
+constexpr double DAEMON_MAX_PRESSURE_TRIM_MS = 60000;
 std::atomic<uint64_t> daemonTrims{0};  // Explicit malloc_trim calls since this daemon started; no history retained.
-double daemonLastAppendMs = nowMs(), daemonLastTrimMs = daemonLastAppendMs;
+std::atomic<double> daemonLastAppendMs{nowMs()};
 bool daemonAllocatorConfigured = false;
 #endif
 std::optional<int> daemonThpDisableResult;  // Startup prctl return value; unavailable on non-Linux.
@@ -42,6 +46,12 @@ std::optional<int> daemonThpDisableResult;  // Startup prctl return value; unava
 int daemonThpDisableErrno = 0;
 #endif
 constexpr std::array<const char*, 3> BANDS = {"green", "yellow", "red"};
+uint64_t daemonClaimLine(uint64_t budgetBytes) {
+  return budgetBytes - std::min<uint64_t>(budgetBytes / 10, 8ull << 20);
+}
+uint64_t daemonResumeLine(uint64_t budgetBytes) {
+  return daemonClaimLine(budgetBytes) - std::min<uint64_t>(budgetBytes / 20, 4ull << 20);
+}
 uint32_t number(const std::string& value) {
   for (uint32_t i = 0; i < BANDS.size(); ++i) if (value == BANDS[i]) return i;
   KJ_FAIL_REQUIRE("invalid memory band");
@@ -71,13 +81,29 @@ public:
   bool requested, enabled = false;
   uint64_t budget = 0, current = 0, inactiveFile = 0, workingSet = 0, samples = 0, changes = 0;
   uint32_t band = 0, testBand = 0;
+  uint64_t daemonBudget = 0;
+  struct DaemonReading {
+    uint64_t rss = 0, live = 0;
+    const char* refusal = nullptr;
+    DaemonAllocatorSample allocator;
+  };
+  mutable std::mutex daemonMutex;
+  DaemonReading daemonReading;
+  std::thread daemonSampler;
+  std::mutex daemonSamplerMutex;
+  std::condition_variable daemonSamplerWake;
+  bool stopping = false;
+  const std::string testSamplePath;
   std::array<double, 3> durations{};
   double since = nowMs();
   std::string source = "none", cgroup = "/sys/fs/cgroup";
   uint32_t* shared = nullptr;
   int channel = -1;
 
-  Impl(bool requested, uint64_t configuredBudget): requested(requested) {
+  Impl(bool requested, uint64_t configuredBudget, std::string testSamplePath)
+      : requested(requested), testSamplePath(std::move(testSamplePath)) {
+    daemonBudget = MemoryWatermark::nodeMemory(configuredBudget).first / 5;
+    sampleDaemon();
 #ifdef __linux__
     cgroup = cgroupDirectory();
     if (readNumber(cgroup + "/memory.max", budget)) source = "memory.max";
@@ -104,10 +130,69 @@ public:
     }
   }
   ~Impl() {
+    {
+      std::lock_guard lock(daemonSamplerMutex);
+      stopping = true;
+    }
+    daemonSamplerWake.notify_one();
+    if (daemonSampler.joinable()) daemonSampler.join();
     if (shared) munmap(shared, 4096);
     if (channel >= 0) close(channel);
   }
   uint32_t effective() const { return std::max(band, testBand); }
+  DaemonReading sampleDaemon() {
+    DaemonReading reading;
+    reading.rss = MemoryWatermark::residentBytes(getpid());
+#ifdef __GLIBC__
+    const auto allocated = mallinfo2();
+    reading.allocator = {allocated.arena, allocated.uordblks, allocated.fordblks,
+        allocated.hblkhd, allocated.keepcost};
+    reading.live = reading.allocator.inUse + reading.allocator.mapped;
+    if (!testSamplePath.empty()) {
+      uint64_t injected;
+      if (readNumber(testSamplePath, injected)) reading.live = injected;
+    }
+#endif
+    std::lock_guard lock(daemonMutex);
+#ifdef __GLIBC__
+    reading.refusal = MemoryWatermark::ordinaryDaemonRefusal(
+        reading.live, daemonBudget, daemonReading.refusal != nullptr);
+#endif
+    daemonReading = reading;
+    return reading;
+  }
+  DaemonReading currentDaemonReading() const {
+    std::lock_guard lock(daemonMutex);
+    return daemonReading;
+  }
+  void startDaemonSampler() {
+    daemonSampler = std::thread([this] {
+      std::unique_lock lock(daemonSamplerMutex);
+#ifdef __GLIBC__
+      double lastTrim = nowMs(), pressureBackoff = DAEMON_PRESSURE_TRIM_MS;
+#endif
+      while (!daemonSamplerWake.wait_for(lock, std::chrono::milliseconds(100), [this] { return stopping; })) {
+        lock.unlock();
+        const auto reading = sampleDaemon();
+#ifdef __GLIBC__
+        const auto now = nowMs();
+        const bool underPressure = daemonBudget > 0 && reading.rss > daemonClaimLine(daemonBudget);
+        if (!underPressure) pressureBackoff = DAEMON_PRESSURE_TRIM_MS;
+        const bool idle = now - daemonLastAppendMs.load(std::memory_order_relaxed) >= DAEMON_IDLE_TRIM_MS &&
+            now - lastTrim >= DAEMON_IDLE_TRIM_MS;
+        if (idle || (underPressure && now - lastTrim >= pressureBackoff)) {
+          lastTrim = now;
+          pressureBackoff = malloc_trim(0) != 0
+              ? DAEMON_PRESSURE_TRIM_MS : std::min(2 * pressureBackoff, DAEMON_MAX_PRESSURE_TRIM_MS);
+          daemonTrims.fetch_add(1, std::memory_order_relaxed);
+        }
+#else
+        (void)reading;
+#endif
+        lock.lock();
+      }
+    });
+  }
   void publish() { if (shared) __atomic_store_n(shared, effective(), __ATOMIC_RELEASE); }
   void sample() {
     uint64_t nextCurrent, nextInactive = 0;
@@ -142,8 +227,8 @@ void MemoryWatermark::initializeDaemonThp() {
 #endif
 }
 
-MemoryWatermark::MemoryWatermark(bool enabled, uint64_t budget)
-    : impl(std::make_unique<Impl>(enabled, budget)) {
+MemoryWatermark::MemoryWatermark(bool enabled, uint64_t budget, std::string testSamplePath)
+    : impl(std::make_unique<Impl>(enabled, budget, std::move(testSamplePath))) {
 #ifdef __linux__
   if (daemonThpDisableResult) {
     std::cout << "[memory-policy] {\"thpDisableResult\":" << *daemonThpDisableResult
@@ -157,39 +242,43 @@ MemoryWatermark::MemoryWatermark(bool enabled, uint64_t budget)
   const bool pad = mallopt(M_TOP_PAD, 0) != 0;
   const bool mmap = mallopt(M_MMAP_THRESHOLD, DAEMON_TRIM_BYTES) != 0;
   daemonAllocatorConfigured = trim && pad && mmap;
-  daemonLastAppendMs = daemonLastTrimMs = nowMs();
+  daemonLastAppendMs.store(nowMs(), std::memory_order_relaxed);
 #endif
 }
 MemoryWatermark::~MemoryWatermark() = default;
 kj::Promise<void> MemoryWatermark::run(kj::Timer& timer) {
+  impl->startDaemonSampler();
   while (true) {
     co_await timer.afterDelay(100 * kj::MILLISECONDS);
     if (impl->enabled) impl->sample();
-#ifdef __GLIBC__
-    const auto now = nowMs();
-    // No more than once a minute, and only after a full minute with neither own nor peer DO appends.
-    // malloc_trim releases free pages only; it never removes a log record or changes an acknowledgement.
-    if (now - daemonLastAppendMs >= DAEMON_IDLE_TRIM_MS && now - daemonLastTrimMs >= DAEMON_IDLE_TRIM_MS) {
-      daemonLastTrimMs = now;
-      malloc_trim(0);
-      daemonTrims.fetch_add(1, std::memory_order_relaxed);
-    }
-#endif
   }
 }
 void MemoryWatermark::noteDaemonAppend() {
 #ifdef __GLIBC__
-  daemonLastAppendMs = nowMs();
+  daemonLastAppendMs.store(nowMs(), std::memory_order_relaxed);
 #endif
 }
 void MemoryWatermark::setTestBand(const std::string& value) { impl->testBand = number(value); impl->publish(); }
 std::string MemoryWatermark::effectiveBand() const { return BANDS[impl->effective()]; }
+const char* MemoryWatermark::ordinaryDaemonRefusal() {
+  return impl->currentDaemonReading().refusal;
+}
+const char* MemoryWatermark::ordinaryDaemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing) {
+  if (liveBytes == 0 || budgetBytes == 0) return "node memory sample unavailable";
+  const auto line = alreadyRefusing ? daemonResumeLine(budgetBytes) : daemonClaimLine(budgetBytes);
+  return liveBytes > line ? "node memory" : nullptr;
+}
 int MemoryWatermark::channelDescriptor() const { return impl->channel; }
 std::string MemoryWatermark::json() const {
   const auto& s = *impl;
+  const auto daemon = s.currentDaemonReading();
   auto durations = s.durations; durations[s.band] += nowMs() - s.since;
   std::ostringstream out;
   out << "{\"enabled\":" << (s.enabled ? "true" : "false") << ",\"requested\":" << (s.requested ? "true" : "false")
+    << ",\"daemonRssBytes\":" << daemon.rss << ",\"daemonAdmissionBytes\":" << daemon.live
+    << ",\"daemonBudgetBytes\":" << s.daemonBudget
+    << ",\"daemonClaimHeadroomBytes\":" << std::min<uint64_t>(s.daemonBudget / 10, 8ull << 20)
+    << ",\"daemonResumeBytes\":" << daemonResumeLine(s.daemonBudget)
     << ",\"workingSetBytes\":" << s.workingSet << ",\"currentBytes\":" << s.current
     << ",\"inactiveFileBytes\":" << s.inactiveFile << ",\"budgetBytes\":" << s.budget
     << ",\"budgetSource\":\"" << s.source << "\",\"band\":\"" << BANDS[s.band]
@@ -228,12 +317,11 @@ std::pair<uint64_t, std::string> MemoryWatermark::nodeMemory(uint64_t configured
   return {bytes, "physical memory"};
 }
 
-std::string MemoryWatermark::daemonJson(const std::string& containers) {
-#ifdef __GLIBC__
-  // Sample before formatting: arena is non-mmap space; uordblks/fordblks are its in-use/free bytes,
-  // hblkhd is live mmap space, and keepcost is the top-most releasable block (not all free space).
-  const auto allocated = mallinfo2();
-#endif
+MemoryWatermark::DaemonAllocatorSample MemoryWatermark::daemonAllocatorSample() const {
+  return impl->currentDaemonReading().allocator;
+}
+
+std::string MemoryWatermark::daemonJson(const std::string& containers, DaemonAllocatorSample allocated) {
   std::optional<uint64_t> rss, pss, anon, anonHuge, swap, startTicks;
 #ifdef __linux__
   // Kernel-resident/private accounting, read afresh; no history retained. A failed/missing reading stays null.
@@ -272,15 +360,16 @@ std::string MemoryWatermark::daemonJson(const std::string& containers) {
       << ",\"rssBytes\":" << value(rss) << ",\"pssBytes\":" << value(pss)
       << ",\"anonBytes\":" << value(anon) << ",\"anonHugeBytes\":" << value(anonHuge) << ",\"swapBytes\":" << value(swap) << ",\"malloc\":";
 #ifdef __GLIBC__
-  out << "{\"arena\":" << allocated.arena << ",\"uordblks\":" << allocated.uordblks
-      << ",\"fordblks\":" << allocated.fordblks << ",\"hblkhd\":" << allocated.hblkhd
-      << ",\"keepcost\":" << allocated.keepcost << ",\"trims\":" << daemonTrims.load(std::memory_order_relaxed)
+  out << "{\"arena\":" << allocated.arena << ",\"uordblks\":" << allocated.inUse
+      << ",\"fordblks\":" << allocated.free << ",\"hblkhd\":" << allocated.mapped
+      << ",\"keepcost\":" << allocated.top << ",\"trims\":" << daemonTrims.load(std::memory_order_relaxed)
       << ",\"policy\":{\"thpDisabled\":" << thpDisabled
       << ",\"configured\":" << (daemonAllocatorConfigured ? "true" : "false")
       << ",\"trimThresholdBytes\":" << DAEMON_TRIM_BYTES  // Startup-fixed trim threshold.
       << ",\"mmapThresholdBytes\":" << DAEMON_TRIM_BYTES  // Large temporary buffers are returned via munmap.
       << ",\"topPadBytes\":0,\"idleTrimAfterMs\":60000}}";  // No top padding; at most one idle trim per minute.
 #else
+  (void)allocated;
   out << "{\"arena\":null,\"uordblks\":null,\"fordblks\":null,\"hblkhd\":null,\"keepcost\":null,\"trims\":null,\"policy\":{\"thpDisabled\":"
       << thpDisabled << "}}";
 #endif
