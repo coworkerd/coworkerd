@@ -3,6 +3,7 @@
 #include "admission-credits.h"
 #include "tenant-execution.h"
 #include "event-loop.h"
+#include "forwarding-loop.h"
 #include "rpc-clock.h"
 #include "tenant-line.h"
 #include "trial-verdict.h"
@@ -5018,7 +5019,7 @@ public:
   }
   // The request toward workerd ended (its failure, if it failed): the relay may still be closing the connection.
   kj::Promise<void> settled(kj::Maybe<kj::Exception> failure) {
-    if (localIngressAt && failure == kj::none) phaseTiming("websocket-workerd-complete", startedAt, slot->process);
+    if (failure == kj::none) phaseTiming("websocket-workerd-complete", startedAt, slot->process);
     if (relay.get() != nullptr) relay->innerSettled(kj::mv(failure));
     return KJ_ASSERT_NONNULL(running).addBranch();
   }
@@ -5477,14 +5478,14 @@ public:
         factory(factory), headerTable(headerTable),
         targetServerId(std::move(targetServerId)), expiresAtMonotonicMs(expiresAtMonotonicMs) {}
 
-  kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
+  kj::Own<kj::HttpService> openHttpService() {
     auto response = remote.getHttpServiceRequest().send();
-    auto service = factory.capnpToKj(response.getHttp());
-    auto attached = kj::heap<AttachedHttpService>(
-        std::move(service), connection.addRef(), headerTable,
-        targetServerId, expiresAtMonotonicMs);
-    context.initResults(capnp::MessageSize{4, 1})
-        .setHttp(factory.kjToCapnp(std::move(attached)));
+    return kj::heap<AttachedHttpService>(factory.capnpToKj(response.getHttp()),
+        connection.addRef(), headerTable, targetServerId, expiresAtMonotonicMs);
+  }
+
+  kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
+    context.initResults(capnp::MessageSize{4, 1}).setHttp(factory.kjToCapnp(openHttpService()));
     // The pipelined HTTP capability carries resolution failures into the service
     // wrapper, where pre-header failures can be classified as uncertain.
     return kj::READY_NOW;
@@ -5615,6 +5616,14 @@ public:
 
   kj::Promise<InvocationAttempt> openStatic(std::string target, RemoteInvocationData invocation) {
     co_return co_await tryOpen(target, invocation);
+  }
+
+  kj::Own<kj::HttpService> openForwardedUpgrade(rpc::EventDispatcher::Client& dispatcher) {
+    // Only an accepted ingress root from this peer forwarder can skip the local adapter.
+    KJ_IF_SOME(proxy, ingressDispatchers.tryGetLocalServerSync(dispatcher)) {
+      return kj::downcast<PeerProxyEventDispatcher>(proxy).openHttpService();
+    }
+    return {};
   }
 
   // A Durable Object log stream to one peer: the member's current epoch is addressed, and the stream stays on that
@@ -5822,8 +5831,11 @@ public:
         const bool retry = rerouteAfter(refused);
         co_return InvocationAttempt{nullptr, std::move(refused), retry};
       }
-      co_return InvocationAttempt{rpc::EventDispatcher::Client(kj::heap<PeerProxyEventDispatcher>(
-          result.getAccepted(), connection.addRef(), factory, headerTable, targetServerId, deadline)), std::nullopt, false};
+      auto proxy = kj::heap<PeerProxyEventDispatcher>(
+          result.getAccepted(), connection.addRef(), factory, headerTable, targetServerId, deadline);
+      auto dispatcher = invocation.ingressRoot ? ingressDispatchers.add(kj::mv(proxy))
+                                              : rpc::EventDispatcher::Client(kj::mv(proxy));
+      co_return InvocationAttempt{kj::mv(dispatcher), std::nullopt, false};
     } catch (const kj::Exception& error) {
       recordSend();
       markConnectionDisconnected(targetServerId, connection);
@@ -6340,6 +6352,7 @@ private:
   capnp::HttpOverCapnpFactory& factory;
   coworkerd::PeerAuth& peerAuth;
   coworkerd::RpcMessageCounts rpcMessages;
+  capnp::CapabilityServerSet<rpc::EventDispatcher> ingressDispatchers;
   coworkerd::PeerLivenessClock peerClock{timer};
   coworkerd::RecoveryGate peerConnects{timer, 4};
   std::map<std::string, PeerState> peerStates;
@@ -9058,7 +9071,8 @@ struct IngressWebSocket {
 
 class HttpForwarder final: private kj::TaskSet::ErrorHandler {
 public:
-  HttpForwarder(ServerCore& server, capnp::HttpOverCapnpFactory& factory): server(server), factory(factory), tasks(*this) {}
+  HttpForwarder(ServerCore& server, PeerForwarder& peerForwarder, capnp::HttpOverCapnpFactory& factory)
+      : server(server), peerForwarder(peerForwarder), factory(factory), tasks(*this) {}
 
   // `webSocket`: the request is an upgrade the ingress let through; a 101 from the Worker makes it a connection, relayed
   // here until it ends.
@@ -9074,12 +9088,16 @@ public:
     const bool bodylessRead = (method == kj::HttpMethod::GET || method == kj::HttpMethod::HEAD) &&
         requestLength.orDefault(1) == 0;
     kj::Own<kj::HttpService> workerService;
-    if (webSocket || bodylessRead) {
+    const bool forwardedUpgrade = webSocket && webSocket->forwarded;
+    if (forwardedUpgrade) {
+      workerService = peerForwarder.openForwardedUpgrade(opened.dispatcher);
+      if (workerService.get() != nullptr) pathMark(timing, "peer-websocket-direct");
+    } else if (webSocket || bodylessRead) {
       auto upgradeAt = webSocket ? std::optional(webSocket->receivedAtMonotonicMs) : std::nullopt;
       workerService = server.openLocalRootHttp(opened.dispatcher, upgradeAt);
     }
     const bool direct = workerService.get() != nullptr;
-    const bool localUpgrade = webSocket && direct;
+    const bool localUpgrade = webSocket && !forwardedUpgrade && direct;
     capnp::RemotePromise<rpc::EventDispatcher::GetHttpServiceResults> getHttp = nullptr;
     if (!direct) {
       getHttp = opened.dispatcher.getHttpServiceRequest().send();
@@ -9269,6 +9287,7 @@ private:
   }
 
   ServerCore& server;
+  PeerForwarder& peerForwarder;
   capnp::HttpOverCapnpFactory& factory;
   kj::TaskSet tasks;
 };
@@ -10784,48 +10803,6 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
   return out.str();
 }
 
-class FairConnectionReceiver final: public kj::ConnectionReceiver {
-public:
-  FairConnectionReceiver(kj::Own<kj::ConnectionReceiver> inner, ServerConfig::TcpKeepalive keepalive, kj::Timer& timer)
-      : inner(kj::mv(inner)), keepalive(keepalive), timer(timer) {}
-  kj::Promise<kj::Own<kj::AsyncIoStream>> accept() override {
-    auto connection = co_await inner->accept();
-    applyKeepalive(*connection);
-    co_await coworkerd::yieldForIngress(timer);
-    co_return kj::mv(connection);
-  }
-  kj::Promise<kj::AuthenticatedStream> acceptAuthenticated() override {
-    auto connection = co_await inner->acceptAuthenticated();
-    applyKeepalive(*connection.stream);
-    co_await coworkerd::yieldForIngress(timer);
-    co_return kj::mv(connection);
-  }
-  uint getPort() override { return inner->getPort(); }
-  void getsockopt(int level, int option, void* value, uint* length) override { inner->getsockopt(level, option, value, length); }
-  void setsockopt(int level, int option, const void* value, uint length) override { inner->setsockopt(level, option, value, length); }
-  void getsockname(struct sockaddr* address, uint* length) override { inner->getsockname(address, length); }
-private:
-  void applyKeepalive(kj::AsyncIoStream& connection) const {
-    sockaddr_storage address;
-    uint size = sizeof(address);
-    connection.getsockname(reinterpret_cast<sockaddr*>(&address), &size);
-    if (address.ss_family != AF_INET && address.ss_family != AF_INET6) return;
-    const int enabled = 1;
-    connection.setsockopt(SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled));
-#if defined(__APPLE__)
-    constexpr int idleOption = TCP_KEEPALIVE;
-#else
-    constexpr int idleOption = TCP_KEEPIDLE;
-#endif
-    connection.setsockopt(IPPROTO_TCP, idleOption, &keepalive.idleSeconds, sizeof(keepalive.idleSeconds));
-    connection.setsockopt(IPPROTO_TCP, TCP_KEEPINTVL, &keepalive.intervalSeconds, sizeof(keepalive.intervalSeconds));
-    connection.setsockopt(IPPROTO_TCP, TCP_KEEPCNT, &keepalive.probes, sizeof(keepalive.probes));
-  }
-  kj::Own<kj::ConnectionReceiver> inner;
-  ServerConfig::TcpKeepalive keepalive;
-  kj::Timer& timer;
-};
-
 // SIGTERM and SIGINT (main() sets this before run()).
 coworkerd::ShutdownSignals* shutdownSignals = nullptr;
 
@@ -11193,7 +11170,7 @@ int run(Launch launch) {
     return "{\"ready\":" + std::string(server.processesReady() && !server.draining() ? "true" : "false") + ",\"quarantine\":" +
         runtime.quarantineReadinessJson() + "}";
   });
-  HttpForwarder forwarder(server, httpOverCapnpFactory);
+  HttpForwarder forwarder(server, peerForwarder, httpOverCapnpFactory);
   TrialService trials(server, timer, httpOverCapnpFactory, *headerTable);
   WorkerLogsEndpoint workerLogs(server.placementConfig().serverId, *io.lowLevelProvider, timer, *headerTable);
   GatewayService gateway(server, peerForwarder, forwarder, trials, workerLogs, *headerTable);
@@ -11224,7 +11201,12 @@ int run(Launch launch) {
   kj::HttpServer sourceServer(timer, *headerTable, source, {.callbacks = source});
   kj::HttpServer egressServer(timer, *headerTable, egress);
 
-  auto httpAddress = io.provider->getNetwork().parseAddress(launch.listenAddress.c_str()).wait(waitScope);
+  const auto forwardingCount = environmentUnsigned("COWORKERD_FORWARDING_LOOPS_FOR_TEST", 0, 4);
+  kj::Own<kj::ConnectionReceiver> httpListener;
+  if (forwardingCount == 0) {
+    auto address = io.provider->getNetwork().parseAddress(launch.listenAddress.c_str()).wait(waitScope);
+    httpListener = coworkerd::newFairIngressListener(address->listen(), server.placementConfig().ingressKeepalive, timer);
+  }
   auto bindingAddress =
       io.provider->getNetwork().parseAddress(bindingSocketAddress.c_str()).wait(waitScope);
   auto sourceAddress =
@@ -11232,8 +11214,6 @@ int run(Launch launch) {
   auto peerAddressText = server.placementConfig().peerListenAddress;
   auto peerAddress = io.provider->getNetwork()
       .parseAddress(peerAddressText.c_str()).wait(waitScope);
-  auto httpListener = httpAddress->listen();
-  httpListener = kj::heap<FairConnectionReceiver>(kj::mv(httpListener), server.placementConfig().ingressKeepalive, timer);
   auto bindingListener = bindingAddress->listen();
   auto peerListener = peerAddress->listen();
   auto sourceListener = sourceAddress->listen();
@@ -11247,9 +11227,10 @@ int run(Launch launch) {
     const auto self = proc ? fs::read_symlink("/proc/self/exe") : fs::absolute(executableArgument);
     server.setServerBinary(self.string(), sha256Hex(readFile(proc ? fs::path("/proc/self/exe") : self)));
   }
+  std::unique_ptr<coworkerd::ForwardingLoops> forwarding;
   DrainController drain(server, runtime, *membership, shards, durableLog, timer,
       server.placementConfig().drainAnnounceDelayMsForTest,
-      [&httpServer]() { return httpServer.drain(); });
+      [&]() { return forwarding ? forwarding->drain() : httpServer.drain(); });
   // Another process holds this node's id: it writes the node's usage objects from now on, this one none (not even the
   // drain's last flush), then this one drains and exits.
   membership->onIdentityTaken([&drain, &tenantUsage](std::string reason) {
@@ -11261,6 +11242,11 @@ int run(Launch launch) {
   durableLog.setNodeEpoch(std::strtoull(membership->view().epoch.c_str(), nullptr, 10)).wait(waitScope);
   durableLog.start().wait(waitScope);
 
+  if (forwardingCount != 0) {
+    auto owner = httpOverCapnpFactory.kjToCapnp(kj::Own<kj::HttpService>(&gateway, kj::NullDisposer::instance));
+    forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, kj::mv(owner),
+        launch.listenAddress, forwardingCount, server.placementConfig().ingressKeepalive);
+  }
   std::cout << "[server] ready http=" << launch.listenAddress
             << " binding-rpc=" << bindingSocketAddress
             << " peer-rpc=" << peerAddressText
@@ -11268,9 +11254,21 @@ int run(Launch launch) {
             << " egress=" << (egressOn ? "unix:" + egressSocket : std::string("off"))
             << " threadedExecutable=" << serverConfig.processPool.threadedExecutable << std::endl;
 
-  httpServer.listenHttp(*httpListener).exclusiveJoin(drain.ingressClosed())
-      .then([&httpListener]() -> kj::Promise<void> { httpListener = nullptr; return kj::NEVER_DONE; })
-      .exclusiveJoin(bindingServer.listenHttp(*bindingListener))
+  auto ingress = [&]() -> kj::Promise<void> {
+    if (forwarding) {
+      return forwarding->run()
+          .exclusiveJoin(drain.started().then([&]() -> kj::Promise<void> {
+        forwarding->beginDrain();
+        return kj::NEVER_DONE;
+      })).exclusiveJoin(drain.ingressClosed().then([&]() -> kj::Promise<void> {
+        forwarding->stopAccepting();
+        return kj::NEVER_DONE;
+      }));
+    }
+    return httpServer.listenHttp(*httpListener).exclusiveJoin(drain.ingressClosed())
+        .then([&httpListener]() -> kj::Promise<void> { httpListener = nullptr; return kj::NEVER_DONE; });
+  }();
+  ingress.exclusiveJoin(bindingServer.listenHttp(*bindingListener))
       .exclusiveJoin(peerServer.listenHttp(*peerListener))
       .exclusiveJoin(sourceServer.listenHttp(*sourceListener))
       .exclusiveJoin(egressOn ? egressServer.listenHttp(*egressListener).exclusiveJoin(egress.run()) : kj::Promise<void>(kj::NEVER_DONE))

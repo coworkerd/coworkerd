@@ -14,7 +14,9 @@ import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connec
   from './live-request-lease.mjs';
 import { liveRequestCapacity } from './live-request-load.mjs';
 import { localWebSocketClose } from './local-websocket-close.mjs';
+import { forwardedWebSocket } from './forwarded-websocket.mjs';
 import { configureLocalHttpRelay, localHttpRelay } from './local-http-relay.mjs';
+import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
 
 const leaseCases = {
@@ -96,9 +98,23 @@ function defaultSuites() {
       }),
       nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
     } },
+    { selected: [['websocket-forwarded-placement', forwardedWebSocket]], options: {
+      delayRecoveryPeers: true,
+      configureNode: node => ({
+        processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+        ...(node === 'node-1' && { ingressPlacement: true, placement: { homeProbability: 1 } }),
+      }),
+      nodeEnvironment: node => node === 'node-1' ? { COWORKERD_PATH_TIMING: '1' } :
+        node === 'node-2' ? { COWORKERD_TIMING: '1' } : {},
+    } },
     { selected: [['local-http-relay', localHttpRelay]], options: {
       singleNode: true, configureNode: configureLocalHttpRelay,
     } },
+    { selected: [['forwarding-loop-http', localHttpRelay], ['forwarding-loop-websocket', forwardingLoopWebSocket]],
+      options: {
+        singleNode: true, configureNode: configureLocalHttpRelay,
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+      } },
     ...Object.entries(durableGatedCases).map(([name, { test, nodes, membership, confirmTimeoutMs, versionDrainTimeoutMs,
       controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture, databaseAlarmFixture,
       publishPeerPorts, configureNode, nodeEnvironment, singleNode, holdPeerAcks = true }]) => {

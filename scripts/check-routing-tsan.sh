@@ -74,7 +74,7 @@ cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_CXX_FLAGS='-fsanitize=thread -fno-omit-frame-pointer' \
   -DCMAKE_CXX_FLAGS_RELWITHDEBINFO='-O1 -g -DNDEBUG' \
   -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCOWORKERD_TEST_WORKERD=
-cmake --build "$build" --target coworkerd-node-contract-test coworkerd-durable-channel-test
-ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^node-ingress-routing-'
+cmake --build "$build" --target coworkerd-node-contract-test coworkerd-forwarding-loop-test coworkerd-durable-channel-test
+ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^node-(ingress-routing-|forwarding-loop-)'
 ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fail:20 \
   -R '^durable-(peer-journal(-worker|-credit|-epoch)?|persistent-peer-append(-queue-limit)?)$'

@@ -23,6 +23,74 @@ The earlier #73 reading was 205 KiB of node RSS and 173 KiB of ordinary workerd 
 
 #155 measured peak memory during delivery of pairs of 512 KiB messages after eight sockets had parked. The frame reservation moved from 0 to 2 MiB and back for each pair. Those readings describe traffic-dependent reservation and transient RSS. The fixture here measures the slope of resident memory against open socket count with no application traffic. [#155 measurements](https://github.com/coworkerd/coworkerd/pull/155).
 
+## Forwarded WebSocket ingress adapter
+
+This #209 step skips the ingress-local HTTP-over-Cap’n Proto adapter for an accepted peer WebSocket upgrade. The two nodes still each own one relay, and the authenticated peer connection still carries the request and frames. The paired runs used Linux ARM64 Release builds of baseline `dd5cbf0041dd0ff687be2b588e0ddb4da8badba2` and candidate `44415720c95408b5012538ab6cb967d3344071ca` with the same Workerd `0dc60056c344e6622317b082184035daa98ae096`. The verified ARM64 kernel archive SHA-256 was `a5d8edb44d38f8308761913223affbb8143cf972e698ad8f2a6bfee3fa504fbf`. [Scope #209](https://github.com/coworkerd/coworkerd/issues/209)
+
+| KiB per added socket | Baseline | Candidate |
+| --- | ---: | ---: |
+| Ingress daemon RSS, runs 1 and 2 | 139.71, 139.74 | 88.72, 88.81 |
+| Executing daemon RSS, runs 1 and 2 | 123.81, 123.78 | 123.82, 123.82 |
+| Ordinary Workerd RSS, runs 1 and 2 | 175.98, 175.41 | 175.83, 175.80 |
+| Ingress daemon live requested heap | 136.67 | 86.78 |
+| Executing daemon live requested heap | 180.03 | 180.00 |
+
+Mean ingress daemon RSS fell by 50.96 KiB per socket (36.47% for that daemon). The executing daemon and ordinary Workerd readings stayed within 0.42 KiB per socket of the baseline measurements. Each measured process added about one FD per socket. Thread totals were constant within each fixed-pool run.
+
+The table gives the median of five `smaps_rollup` RSS samples at each plateau. Subtract the 32-socket value from the 3,072-socket value and divide by 3,040. Run order is shown below.
+
+| Run | Ingress daemon RSS, KiB | Executing daemon RSS, KiB | Ordinary Workerd RSS, KiB |
+| --- | ---: | ---: | ---: |
+| Baseline 1 | 30,072 → 454,784 | 29,704 → 406,080 | 184,300 → 719,292 |
+| Candidate 1 | 28,304 → 298,016 | 29,544 → 405,952 | 184,264 → 718,784 |
+| Candidate 2 | 28,260 → 298,248 | 29,568 → 405,976 | 184,300 → 718,728 |
+| Baseline 2 | 30,328 → 455,124 | 29,820 → 406,100 | 184,280 → 717,536 |
+
+The separate gperftools 2.16 runs measured live requested bytes at 32 and 1,024 sockets. Subtract the first total from the second and divide by `992 × 1024` for KiB per socket.
+
+| Run | Ingress live requested bytes | Execution live requested bytes |
+| --- | ---: | ---: |
+| Baseline | 5,961,459 → 144,789,215 | 7,398,150 → 190,271,866 |
+| Candidate | 4,325,103 → 92,474,635 | 7,396,492 → 190,238,860 |
+
+| Live requested heap, KiB/socket | Ingress base | Ingress candidate | Execution base | Execution candidate |
+| --- | ---: | ---: | ---: | ---: |
+| 1 KiB allocation class, chiefly KJ promise arenas | 94.00 | 58.00 | 90.00 | 90.00 |
+| Cap’n Proto message segments | 8.09 | 0.00 | 0.23 | 0.23 |
+| Cap’n Proto native invocation read-ahead | 0.00 | 0.00 | 64.00 | 64.00 |
+| Gateway route coroutine | 9.93 | 9.93 | 0.00 | 0.00 |
+| KJ HTTP input buffer | 4.00 | 4.00 | 0.00 | 0.00 |
+| `WebSocketRelay` object | 1.54 | 1.54 | 1.54 | 1.54 |
+| Other symbolized allocations | 19.11 | 13.31 | 24.26 | 24.23 |
+
+The removed ingress segment is from `capnp::QueuedClient::newCall` in the local HTTP adapter. Removed 1 KiB allocations include the local WebSocket adapter’s path shortening, RPC pipelining, and the extra socket pipe pump. Ingress amortizes peer read-ahead across sockets. Execution still holds one native per-invocation read-ahead buffer and the promise state of its relay and transport.
+
+Run the [forwarded profile driver](../tests/cluster/idle-websocket-profile.mjs) from one checkout with the verified kernel and the two separately built binary directories. Each fresh project has three nodes. The driver waits for live membership with node 2 as the Worker's home, verifies one ingress relay on node 1 and one execution relay on node 2 per socket, and checks stable process identities, HTTP 200 at load, and ordered WebSocket replies. The accepted runs used the same 10-vCPU Linux 6.12.76-linuxkit ARM64 guest with 7.75 GiB RAM. Sampled unrelated Docker CPU stayed at or below 0.01%. Keep path timing disabled during these captures. [Build setup](../tests/cluster/README.md#requirements-and-commands)
+
+```sh
+# Set kernel, base_bin, and candidate_bin to the verified kernel and build directories.
+COWORKERD_CLUSTER_BIN_DIR="$base_bin" node tests/cluster/idle-websocket-profile.mjs "$kernel" forwarded base-rss-1.jsonl 3072
+COWORKERD_CLUSTER_BIN_DIR="$candidate_bin" node tests/cluster/idle-websocket-profile.mjs "$kernel" forwarded candidate-rss-1.jsonl 3072
+COWORKERD_CLUSTER_BIN_DIR="$candidate_bin" node tests/cluster/idle-websocket-profile.mjs "$kernel" forwarded candidate-rss-2.jsonl 3072
+COWORKERD_CLUSTER_BIN_DIR="$base_bin" node tests/cluster/idle-websocket-profile.mjs "$kernel" forwarded base-rss-2.jsonl 3072
+
+# Use a fresh writable profiler directory for each build and the gperftools wrapper below.
+COWORKERD_CLUSTER_BIN_DIR="$base_bin" COWORKERD_74_HEAP_PROFILE="$base_profile" \
+  node tests/cluster/idle-websocket-profile.mjs "$kernel" forwarded base-heap.jsonl 1024
+COWORKERD_CLUSTER_BIN_DIR="$candidate_bin" COWORKERD_74_HEAP_PROFILE="$candidate_profile" \
+  node tests/cluster/idle-websocket-profile.mjs "$kernel" forwarded candidate-heap.jsonl 1024
+
+(
+  set -e
+  export COWORKERD_CLUSTER_BIN_DIR="$candidate_bin"
+  for case in websocket-forwarded-placement websocket-local-placement websocket-admission upgrade-request-lease local-http-relay; do
+    node tests/cluster/run.mjs "$kernel" "$case"
+  done
+)
+```
+
+In the profile JSONL, `baseline.samples` and `loaded.samples` report `node-1.daemon`, `node-2.daemon` and `node-2.ordinary`. The heap profiler writes separate `node-1.0001.heap` and `node-1.0002.heap` snapshots for ingress, and the corresponding `node-2` snapshots for execution. Check the snapshot mappings when resolving stack addresses against each build's daemon. The forwarded regression enables the path marker and checks it on a declined upgrade, a normal close, and execution-side rotation, together with peer placement, ordered replies and per-message budget renewal. [Heap setup](#reproduction-and-uncertainty)
+
 ## Same-node waiting HTTP
 
 The local HTTP bridge cut in #218 removes the in-process HTTP-over-Cap’n Proto adapters for GET and HEAD with known zero body length. The paired runs used corrected #212 head `b23428a19d3710daca6064757ab54c17cd5bbc36` and HTTP head `f5491254df136865e186716460daadd7539a7954`, with Workerd `0dc60056c344e6622317b082184035daa98ae096` on both sides. [#212](https://github.com/coworkerd/coworkerd/pull/212) · [#218](https://github.com/coworkerd/coworkerd/pull/218)
