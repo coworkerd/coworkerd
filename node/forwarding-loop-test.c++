@@ -39,6 +39,14 @@ public:
       co_await output->write(kj::StringPtr("first").asBytes());
       co_return co_await kj::Promise<void>(kj::NEVER_DONE);
     }
+    if (url == "/late-failure") {
+      auto release = kj::newPromiseAndFulfiller<void>();
+      lateFailure = kj::mv(release.fulfiller);
+      auto output = response.send(200, "OK", headers, 10);
+      co_await output->write(kj::StringPtr("first").asBytes());
+      co_await release.promise;
+      KJ_FAIL_REQUIRE("synthetic forwarding failure first line\nsynthetic forwarding failure second line");
+    }
     auto body = method == kj::HttpMethod::POST ? co_await input.readAllText(1024) : kj::str("ready");
     auto output = response.send(200, "OK", headers, body.size());
     if (method != kj::HttpMethod::HEAD) co_await output->write(body.asBytes());
@@ -46,11 +54,25 @@ public:
 
   unsigned cancelled = 0;
   unsigned settledSockets = 0;
+  kj::Own<kj::PromiseFulfiller<void>> lateFailure;
 
 private:
   const kj::HttpHeaderTable& table;
   const std::thread::id owner = std::this_thread::get_id();
 };
+
+void checkLateFailure(kj::NetworkAddress& address, const kj::HttpHeaderTable& table,
+    const kj::HttpHeaders& headers, kj::WaitScope& waitScope, OwnerService& owner) {
+  auto socket = address.connect().wait(waitScope);
+  auto client = kj::newHttpClient(table, *socket);
+  auto response = client->request(kj::HttpMethod::GET, "/late-failure", headers).response.wait(waitScope);
+  char first[6] = {};
+  KJ_REQUIRE(response.statusCode == 200 && response.body->tryRead(first, 5, 5).wait(waitScope) == 5);
+  KJ_REQUIRE(kj::StringPtr(first, 5) == "first" && owner.lateFailure.get() != nullptr);
+  owner.lateFailure->fulfill();
+  // The listener handles and logs the late error before closing the incomplete response.
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { response.body->readAllText(64).wait(waitScope); }) != kj::none);
+}
 
 void test(unsigned count) {
   auto io = kj::setupAsyncIo();
@@ -69,6 +91,10 @@ void test(unsigned count) {
   KJ_REQUIRE(forwarding.port() != 0);
   auto address = network.parseAddress("127.0.0.1", forwarding.port()).wait(io.waitScope);
   auto loopFailure = forwarding.run().eagerlyEvaluate(nullptr);
+  auto waitForSettlement = [&](const unsigned& completed) {
+    const auto deadline = timer.now() + 5 * kj::SECONDS;
+    while (completed == 0 && timer.now() < deadline) timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
+  };
   kj::HttpHeaders headers(*table);
   headers.setPtr(kj::HttpHeaderId::HOST, "localhost");
   std::set<unsigned> seen;
@@ -104,7 +130,7 @@ void test(unsigned count) {
     KJ_REQUIRE(response.statusCode == 200 && response.body->tryRead(data, 5, 5).wait(io.waitScope) == 5);
     KJ_REQUIRE(kj::StringPtr(data, 5) == "first");
   }
-  for (unsigned i = 0; owner.cancelled == 0 && i != 500; ++i) timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
+  waitForSettlement(owner.cancelled);
   KJ_REQUIRE(owner.cancelled == 1, "the owner must observe cancellation of the streaming request");
 
   {
@@ -121,10 +147,11 @@ void test(unsigned count) {
     const auto& details = close.get<kj::WebSocket::Close>();
     KJ_REQUIRE(details.code == 1000 && details.reason == "owner close");
     webSocket.close(details.code, details.reason).wait(io.waitScope);
-    for (unsigned i = 0; owner.settledSockets == 0 && i != 500; ++i)
-      timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
+    waitForSettlement(owner.settledSockets);
     KJ_REQUIRE(owner.settledSockets == 1, "the owner must receive the WebSocket close reply");
   }
+
+  checkLateFailure(*address, *table, headers, io.waitScope, owner);
 
   auto idle = address->connect().wait(io.waitScope);
   auto client = kj::newHttpClient(*table, *idle);

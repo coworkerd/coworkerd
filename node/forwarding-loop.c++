@@ -18,6 +18,16 @@
 namespace coworkerd {
 namespace {
 
+class ForwardingLogCallback final: public kj::ExceptionCallback {
+public:
+  void logMessage(kj::LogSeverity severity, const char*, int, int, kj::String&&) override {
+    // The control thread owns the redaction cache. The default KJ sink can
+    // write this fixed single-line record without touching that cache or
+    // exposing any part of an exception received from a Worker.
+    next.logMessage(severity, __FILE__, __LINE__, 0, kj::str("forwarding loop diagnostic"));
+  }
+};
+
 struct BoundListeners {
   std::vector<kj::OwnFd> sockets;
   uint16_t port;
@@ -133,7 +143,7 @@ public:
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
-    // This endpoint is enabled only by the forwarding-loop test setting.
+    // Every forwarding-loop response carries its owner ID for affinity tests.
     LoopResponse traced(response, loopHeader, loopId);
     co_await owner->request(method, url, headers, body, traced);
   }
@@ -207,6 +217,7 @@ public:
         kj::mv(socket), kj::mv(channel), {}, kj::mv(exit.fulfiller), kj::mv(drained.fulfiller)});
     auto ready = handoff->started.get_future();
     thread = std::thread([handoff = std::move(handoff), id, keepalive, &draining]() {
+      ForwardingLogCallback logCallback;
       bool startedServing = false;
       try {
         const auto name = kj::str("cow-ingress-", id);

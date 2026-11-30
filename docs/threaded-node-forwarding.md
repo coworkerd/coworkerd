@@ -242,6 +242,16 @@ A private socket pair per loop adapts requests back to the control-owned Gateway
 
 Combining this path with #207 requires counting forwarding-thread sockets in the shared ingress descriptor budget from accept through stream destruction. The control loop still owns the admission decision. [Descriptor interface discussion](https://github.com/coworkerd/coworkerd/issues/207#issuecomment-7263818304)
 
+Each forwarding thread installs its own KJ log callback. It writes a fixed single-line record at the original severity. The control thread continues to redact its own diagnostics.
+
+Before making dedicated forwarding the default, track the following cutover work. [Maintainer review](https://github.com/coworkerd/coworkerd/pull/225#issuecomment-7265392203)
+
+- Bound sockets and parsed headers awaiting control-loop work while control is stalled, using the shared ingress descriptor accounting with #207.
+- Ensure a second same-user node cannot join an already running node's reuse-port listener group on the same address.
+- Account for requests parsed on a forwarding loop and awaiting admission at drain, alongside the existing control-owner drain policy.
+- Gate or remove the diagnostic owner header for the default path. It is attached to every response handled by the opt-in forwarding loops.
+- Cover drain with an active request, a held stream alongside concurrent requests on the same loop, and return of a WebSocket place after the client disconnects on a forwarding loop.
+
 ## Relationship to #22
 
 Moving blocking file work away from today's loop remains necessary. Retain the file-only change, including its crash checks, order of side-file deletion, file and directory syncs and atomic replacements. Recovery workers return immutable results to the durability owner. They leave request threads available and avoid blocking that owner while it decides confirmation. The observed 24.308 and 37.767 ms candidate pauses on the busy-disk run occurred during predecessor tail collection. The 21.730 ms traced repeat implicated `fetchTails` and record decoding/encoding. It still belongs to #22's CPU slicing work or a separately reviewed handoff to a worker. [#22 file-I/O PR](https://github.com/coworkerd/coworkerd/pull/191) · [#22 measurements](https://github.com/coworkerd/coworkerd/issues/22#issuecomment-7247010993) · [Maintainer sequencing](https://github.com/coworkerd/coworkerd/issues/22#issuecomment-7247025497)

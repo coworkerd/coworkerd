@@ -1,0 +1,11 @@
+# Keep the child's exit status and stderr visible when an assertion or sanitizer fails.
+execute_process(COMMAND "${PROGRAM}" "${COUNT}" RESULT_VARIABLE result ERROR_VARIABLE diagnostics)
+if(NOT result STREQUAL "0")
+  message(FATAL_ERROR "Forwarding-loop fixture exited ${result}\n${diagnostics}")
+endif()
+if(diagnostics MATCHES "synthetic forwarding failure (first|second) line")
+  message(FATAL_ERROR "The forwarding diagnostic exposed the fixture exception\n${diagnostics}")
+endif()
+if(NOT diagnostics MATCHES "(^|\n)[^\n]*: error: forwarding loop diagnostic\n")
+  message(FATAL_ERROR "Expected a fixed single-line forwarding error\n${diagnostics}")
+endif()
