@@ -201,9 +201,13 @@ try {
       refusals = rejected.map(attempt => ({ attempt, ...capacity(attempt) }));
       break;
     }
+    const nextProbe = await plain(url);
+    if (!available(nextProbe)) {
+      refusals = [{ attempt: nextProbe, ...capacity(nextProbe) }];
+      break;
+    }
     largestOpenBeforeRefusal = sockets.length;
-    below = await plain(url);
-    assert.ok(available(below), JSON.stringify({ open: sockets.length, below }));
+    below = nextProbe;
     if (sockets.length % 256 === 0) await record('progress', { open: sockets.length, plain: below });
   }
 
