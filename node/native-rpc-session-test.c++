@@ -555,6 +555,89 @@ void exerciseNativeBodyWindow() {
     timer.afterDelay(kj::MILLISECONDS).wait(wait);
   KJ_REQUIRE(!stalled && used[0] == 0 && used[1] == 0, "body cancellation acknowledges and refunds both endpoints");
 }
+
+class SmallJsCall final: public rpc::JsRpcTarget::Server {
+public:
+  explicit SmallJsCall(size_t& calls): calls(calls) {}
+
+  kj::Promise<void> call(CallContext context) override {
+    ++calls;
+    context.getResults().getResult().setAs<capnp::Text>("callback");
+    return kj::READY_NOW;
+  }
+
+private:
+  size_t& calls;
+};
+
+class LargeJsCall final: public rpc::JsRpcTarget::Server {
+public:
+  explicit LargeJsCall(rpc::JsRpcTarget::Client next): next(kj::mv(next)) {}
+
+  kj::Promise<void> call(CallContext context) override {
+    auto params = context.getParams();
+    auto bytes = params.getOperation().getCallWithArgs().getAs<capnp::Data>();
+    KJ_REQUIRE(bytes.size() == 1'048'593 && bytes[1'048'592] == 71);
+    auto external = params.getResultsStreamHandler().getExternalPusher().castAs<rpc::JsRpcTarget>();
+    auto back = co_await external.callRequest().send();
+    KJ_REQUIRE(back.getResult().getAs<capnp::Text>() == "callback");
+    auto value = context.getResults().getResult().initAs<rpc::JsRpcTarget::CallParams>();
+    value.getOperation().initCallWithArgs().setAs<capnp::Data>(bytes);
+    value.getResultsStreamHandler().setExternalPusher(kj::cp(next));
+    context.getResults().setCallPipeline(kj::cp(next));
+  }
+
+private:
+  rpc::JsRpcTarget::Client next;
+};
+
+void exerciseLargeNativeJsValue() {
+  namespace native = coworkerd::native;
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+  auto io = kj::setupAsyncIo();
+  auto left = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[0]));
+  auto right = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[1]));
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  std::array<size_t, 2> used = {};
+  auto charge = [&used](size_t bytes, bool outgoing) -> kj::Own<void> {
+    used[outgoing] += bytes;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&used, bytes, outgoing] { used[outgoing] -= bytes; }));
+  };
+  auto dialer = std::make_shared<native::BulkTransport>(left->getFd(), charge);
+  auto executor = std::make_shared<native::BulkTransport>(right->getFd(), charge);
+  size_t callbacks = 0;
+  size_t targets = 0;
+  auto receiving = kj::refcounted<native::ValueMembrane>(executor);
+  rpc::JsRpcTarget::Client target = kj::heap<LargeJsCall>(
+      rpc::JsRpcTarget::Client(kj::heap<SmallJsCall>(targets)));
+  coworkerd::CoarseTwoPartyServer server(
+      capnp::membrane(kj::mv(target), kj::mv(receiving)));
+  TaskErrors errors;
+  kj::TaskSet tasks(errors);
+  tasks.add(server.accept(*right));
+  coworkerd::CoarseTwoPartyClient client(*left);
+  auto sending = kj::refcounted<native::ValueMembrane>(dialer);
+  auto entry = capnp::reverseMembrane(client.bootstrap().castAs<rpc::JsRpcTarget>(), kj::mv(sending));
+  auto req = entry.callRequest();
+  auto bytes = req.getOperation().initCallWithArgs().initAs<capnp::Data>(1'048'593);
+  std::memset(bytes.begin(), 71, bytes.size());
+  req.getResultsStreamHandler().setExternalPusher(kj::heap<SmallJsCall>(callbacks));
+  auto sent = req.send();
+  auto pipelined = sent.getCallPipeline().callRequest().send();
+  KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, kj::mv(pipelined)).wait(wait)
+      .getResult().getAs<capnp::Text>() == "callback");
+  auto answer = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(sent)).wait(wait);
+  const auto output = answer.getResult().getAs<rpc::JsRpcTarget::CallParams>();
+  const auto returned = output.getOperation().getCallWithArgs().getAs<capnp::Data>();
+  KJ_REQUIRE(returned.size() == 1'048'593);
+  for (auto c: returned) KJ_REQUIRE(c == 71);
+  auto returnedCap = output.getResultsStreamHandler().getExternalPusher().castAs<rpc::JsRpcTarget>();
+  KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, returnedCap.callRequest().send()).wait(wait)
+      .getResult().getAs<capnp::Text>() == "callback");
+  KJ_REQUIRE(callbacks == 1 && targets == 2 && used[0] == 0 && used[1] == 0);
+}
 }  // namespace
 
 int main() {
@@ -564,4 +647,5 @@ int main() {
   rejectStaleRegistration();
   exerciseNativeWebSocket();
   exerciseNativeBodyWindow();
+  exerciseLargeNativeJsValue();
 }

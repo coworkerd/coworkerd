@@ -178,7 +178,7 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
 # The node supplies its owner and incarnation and states the expected process
 # generation. The process confirms that generation and assigns the selected
 # execution owner, owner incarnation and session incarnation.
-const nativeExecutionSessionProtocol :UInt16 = 3;
+const nativeExecutionSessionProtocol :UInt16 = 4;
 
 struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
   processIdentity @0 :Text;
@@ -280,6 +280,27 @@ interface NativeMessageReceipt @0xb368f1a846b7cbd9 {
 interface NativeBodyStream @0xc7a29de2a4807355 extends (import "/capnp/compat/byte-stream.capnp".ByteStream) {
   # Cancellation must use a separate capability so it can reach an awaiting writer.
   getReceipt @0 () -> (receipt :NativeMessageReceipt);
+}
+
+struct NativePackedValue @0xe6bc08ecaeca0037 {
+  bytes @0 :UInt32;
+  capabilities @1 :UInt32;
+  source @2 :NativeValueSource;
+}
+
+interface NativeValueSource @0xeff3d748065a3fc0 {
+  send @0 (output :import "/capnp/compat/byte-stream.capnp".ByteStream,
+           capabilities :NativeCapabilitySink, receipt :NativeMessageReceipt) -> () $Cxx.allowCancellation;
+}
+
+interface NativeCapabilitySink @0x92c76d1e7c5c3f17 {
+  # At most one of these small, acknowledged messages is outstanding per value.
+  put @0 (index :UInt32, present :Bool, value :Capability) -> () $Cxx.allowCancellation;
+}
+
+interface NativeJsTarget @0x9d28f77ac49ac690 {
+  call @0 (params :NativePackedValue) -> (result :NativePackedValue, pipeline :Capability)
+      $Cxx.allowCancellation;
 }
 
 interface PeerServer @0xab4d6df924ec776f {

@@ -2,7 +2,7 @@
 
 #include "coworkerd.capnp.h"
 #include "native-resource-plan.h"
-#include "native-web-socket.h"
+#include "native-js-value.h"
 #include "rpc-clock.h"
 
 #include <capnp/compat/json.h>
@@ -97,11 +97,13 @@ public:
 
   private:
     friend class NativeRpcSession;
-    PreparedOpen(std::shared_ptr<NativeRpcSession> session, ExecutionOpenRequest request)
-        : session(std::move(session)), request(kj::mv(request)) {}
+    PreparedOpen(std::shared_ptr<NativeRpcSession> session, ExecutionOpenRequest request,
+        kj::Own<capnp::MembranePolicy> values)
+        : session(std::move(session)), request(kj::mv(request)), values(kj::mv(values)) {}
 
     std::shared_ptr<NativeRpcSession> session;
     ExecutionOpenRequest request;
+    kj::Own<capnp::MembranePolicy> values;
   };
 
   static std::shared_ptr<NativeRpcSession> create(kj::TaskSet& deferredDeletes) {
@@ -197,11 +199,18 @@ public:
     auto request = bootstrap.castAs<v1::rpc::NativeExecutionSession>().openRequest();
     request.initAttempt().setInvocationId(invocationId);
     request.setCfBlobJson(descriptor);
-    KJ_IF_SOME(value, props) { request.getCoworkerdProps().set(value); }
+    kj::Own<capnp::MembranePolicy> values;
+    if (bulk) values = kj::refcounted<native::ValueMembrane>(bulk);
+    KJ_IF_SOME(value, props) {
+      auto target = request.getCoworkerdProps();
+      if (values.get() == nullptr) target.set(value);
+      else target.adopt(capnp::copyOutOfMembrane(value,
+          capnp::Orphanage::getForMessageContaining(target), values->addRef()));
+    }
     request.setBudgetLifetime(kj::mv(budgetLifetime));
     request.setBudgetTicket(budgetTicket);
     KJ_IF_SOME(control, lease) { request.setLease(kj::mv(control)); }
-    return PreparedOpen(shared_from_this(), kj::mv(request));
+    return PreparedOpen(shared_from_this(), kj::mv(request), kj::mv(values));
   }
 
   v1::rpc::EventDispatcher::Client retainInvocation(v1::rpc::EventDispatcher::Client dispatcher) {
@@ -300,7 +309,7 @@ private:
     state.submitting = true;
     KJ_DEFER(state.submitting = false);
     registerAttempt(attempt);
-    return request.send().then([self = std::move(self), attempt = kj::mv(attempt)](auto response)
+    return request.send().then([self = std::move(self), attempt = kj::mv(attempt), values = kj::mv(open.values)](auto response) mutable
         -> NativeExecutionOpenResult {
       auto result = response.getResult();
       auto receipt = result.getAttempt();
@@ -309,7 +318,9 @@ private:
       if (result.isPrepared()) {
         auto prepared = result.getPrepared();
         KJ_REQUIRE(prepared.hasDispatcher(), "native execution receipt is missing its dispatcher");
-        auto dispatcher = self->retainInvocation(prepared.getDispatcher());
+        auto dispatcher = prepared.getDispatcher();
+        if (values.get() != nullptr) dispatcher = capnp::reverseMembrane(kj::mv(dispatcher), kj::mv(values));
+        dispatcher = self->retainInvocation(kj::mv(dispatcher));
         if (self->bulk) dispatcher = kj::heap<SharedDispatcher>(kj::mv(dispatcher), self->bulk);
         return NativeExecutionPrepared{kj::mv(dispatcher), prepared.getBudgetAccepted()};
       }

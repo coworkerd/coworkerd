@@ -24,6 +24,7 @@ public:
   static constexpr size_t FRAGMENT_BYTES = 8 << 10;
   static constexpr size_t BODY_WRITE_BYTES = 64 << 10;
   static constexpr size_t MESSAGE_BYTES = 32 << 20;
+  static constexpr size_t PACKED_BYTES = 64 << 20;
   using Reserve = kj::Function<kj::Own<void>(size_t bytes, bool outgoing)>;
 
   BulkTransport(kj::Maybe<int> fd, Reserve reserve)
@@ -39,6 +40,13 @@ public:
   }
 
   kj::Own<void> reserveBodySender() { return reserveSender(BODY_WRITE_BYTES, 0); }
+  kj::Own<void> reservePacked(size_t bytes, size_t caps, bool outgoing) {
+    KJ_REQUIRE(bytes <= PACKED_BYTES && caps <= PACKED_BYTES / sizeof(capnp::word),
+        "native JS RPC value exceeds the transport limit");
+    const auto charge = 2 * bytes + 128 * caps + (16 << 10);
+    return reserveDirection(charge, outgoing);
+  }
+  kj::Own<void> reservePackedWindow() { return reserveSender(FRAGMENT_BYTES, 0); }
   kj::Own<void> reserveBodyWrite(size_t bytes) {
     KJ_REQUIRE(bytes <= BODY_WRITE_BYTES, "native body write is too large");
     return reserveDirection(2 * bytes + 4096, false);
@@ -64,7 +72,7 @@ private:
   }
 
   kj::Own<void> reserveDirection(size_t charge, bool outgoing) {
-    const auto limit = outgoing ? 80u << 20 : 128u << 20;
+    constexpr auto limit = 160u << 20;
     auto& used = (*reserved)[outgoing];
     if (charge > limit - used) kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "native message budget"));
     auto processCredit = reserve(charge, outgoing);

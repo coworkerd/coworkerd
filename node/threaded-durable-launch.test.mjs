@@ -115,8 +115,9 @@ const sharedRegistration = scenario === 'shared-application-concurrent-registrat
 const sharedSlowReader = scenario === 'shared-application-slow-reader';
 const sharedWriteCredits = scenario === 'shared-application-write-credits';
 const sharedWebSocket = scenario === 'shared-application-websocket';
+const sharedJsRpc = scenario === 'shared-application-js-rpc';
 const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined ||
-  sharedFence || sharedRetire || sharedRegistration || sharedSlowReader || sharedWriteCredits || sharedWebSocket;
+  sharedFence || sharedRetire || sharedRegistration || sharedSlowReader || sharedWriteCredits || sharedWebSocket || sharedJsRpc;
 const coldRegistration = scenario === 'session-registration-cold-abandon';
 const memoryPlacementMiB = httpMemory ? Number(busyArg) : 64;
 if (httpMemory) assert.ok(Number.isInteger(memoryPlacementMiB) && memoryPlacementMiB >= 8 && memoryPlacementMiB <= 64);
@@ -324,6 +325,10 @@ fixtureRun: try {
     export class Counter extends DurableObject {
       instance = crypto.randomUUID();
       latch;
+      echoNativeValue(bytes) {
+        this.sharedRpcCalls = (this.sharedRpcCalls ?? 0) + 1;
+        return {bytes, count: this.sharedRpcCalls};
+      }
       async fetch(request) {
         isolate ??= crypto.randomUUID();
         const query = new URL(request.url).searchParams;
@@ -507,6 +512,14 @@ fixtureRun: try {
       const counter = env.COUNTERS.get(env.COUNTERS.idFromName(url.pathname));
       try {
         const query = url.searchParams;
+        if (query.has("sharedJsRpc")) {
+          const value = new Uint8Array(3 * 1024 * 1024 + 31).fill(83);
+          value[value.length - 1] = 79;
+          const returned = await counter.echoNativeValue(value);
+          const valid = returned.bytes.length === value.length &&
+            returned.bytes.every((byte, index) => index === value.length - 1 ? byte === 79 : byte === 83);
+          return Response.json({valid, length: returned.bytes.length, count: returned.count});
+        }
         if (query.has("rpcWrite")) return Response.json(await counter.writeThroughRpc());
         if (query.has("roundTrip")) return Response.json(await counter.roundTrip());
         if (query.has("rpcCpu")) {
@@ -658,6 +671,23 @@ fixtureRun: try {
       const {processes} = await response.json();
       return {...processes.nativeExecutionMemory, nativeDescriptors: processes.invocationDescriptors.native};
     };
+    if (sharedJsRpc) {
+      const response = await fetch(`http://127.0.0.1:${port}/native-object?sharedJsRpc`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      const answer = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(answer) + diagnostics);
+      assert.deepEqual(answer, {valid: true, length: 3 * 1024 * 1024 + 31, count: 1});
+      const durable = await observe(() => receipts('durable').at(-1), 'JS RPC ran on a native durable session');
+      const refunded = await observe(async () => {
+        const resources = await nodeResources();
+        return resources.bulkReceiveBytes === 0 && resources.bulkSendBytes === 0 && resources;
+      }, 'completed JS RPC released both native transfer charges');
+      assert.ok(refunded.bulkReceivePeakBytes >= 2 * answer.length, JSON.stringify(refunded));
+      assert.ok(refunded.bulkSendPeakBytes >= 2 * answer.length, JSON.stringify(refunded));
+      console.log(JSON.stringify({scenario, session: durable.session, ...answer, refunded}));
+      break fixtureRun;
+    }
     if (sharedWebSocket) {
       const Ws = createRequire(new URL('../cli/package.json', import.meta.url))('ws');
       const url = `127.0.0.1:${port}/native-ordinary?nativeOrdinary`;
@@ -1197,7 +1227,7 @@ fixtureRun: try {
     const processId = processInfo.socket.slice(0, -`-${processInfo.generation}.sock`.length);
     const offer = {
       processIdentity: `${processId}:${processInfo.generation}`,
-      protocol: 3,
+      protocol: 4,
       endpoint: {
         nodeOwner: '0', nodeIncarnation: 'fixture-epoch', processGeneration: String(processInfo.generation),
         executionOwner: '0', executionIncarnation: '0', sessionIncarnation: '0',
