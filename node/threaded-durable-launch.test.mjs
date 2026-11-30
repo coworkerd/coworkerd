@@ -511,8 +511,16 @@ fixtureRun: try {
           heldUploads.add(marker);
           try {
             while (!releaseHeldUploads) await scheduler.wait(5);
-            const bytes = new Uint8Array(await request.arrayBuffer());
-            return Response.json({bytes: bytes.length, valid: bytes.every(byte => byte === 121)});
+            const reader = request.body.getReader();
+            let bytes = 0;
+            let valid = true;
+            for (;;) {
+              const {value, done} = await reader.read();
+              if (done) break;
+              bytes += value.byteLength;
+              valid = valid && value.every(byte => byte === 121);
+            }
+            return Response.json({bytes, valid});
           } finally {
             heldUploads.delete(marker);
           }
