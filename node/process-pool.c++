@@ -323,8 +323,13 @@ struct DurableBudgetRegistry {
   };
 
   struct SqlAttempt {
+    SqlAttempt(uint64_t session, std::shared_ptr<SqlFrame> frame)
+        : session(session), frame(std::move(frame)) {
+      unsent.push_back(this->frame);
+    }
     uint64_t session;
     std::shared_ptr<SqlFrame> frame;
+    std::list<std::shared_ptr<SqlFrame>> unsent;
     bool acknowledged = false;
     bool canceled = false;
   };
@@ -361,7 +366,7 @@ struct DurableBudgetRegistry {
     if (!connected || at == sqlAttempts.end() || at->second.canceled) return false;
     auto& attempt = at->second;
     attempt.canceled = true;
-    if (attempt.acknowledged) queueSql(attempt.frame);
+    if (attempt.acknowledged) queueSql(attempt);
     return !attempt.acknowledged;
   }
 
@@ -371,7 +376,7 @@ struct DurableBudgetRegistry {
     auto& attempt = at->second;
     KJ_ASSERT(!attempt.acknowledged);
     attempt.acknowledged = true;
-    if (attempt.canceled) queueSql(attempt.frame);
+    if (attempt.canceled) queueSql(attempt);
   }
 
   void cancelSessionSql(uint64_t session) {
@@ -380,8 +385,8 @@ struct DurableBudgetRegistry {
     }
   }
 
-  void queueSql(const std::shared_ptr<SqlFrame>& frame) {
-    sqlOutgoing.push_back(frame);
+  void queueSql(SqlAttempt& attempt) {
+    sqlOutgoing.splice(sqlOutgoing.end(), attempt.unsent);
     KJ_IF_SOME(wake, sqlWake) {
       if (wake->isWaiting()) wake->fulfill();
     }
@@ -399,7 +404,7 @@ struct DurableBudgetRegistry {
   std::map<uint64_t, capnp::Capability::Client> tokens;
   std::shared_ptr<size_t> sqlReserved = std::make_shared<size_t>(0);
   std::map<uint64_t, SqlAttempt> sqlAttempts;
-  std::deque<std::shared_ptr<SqlFrame>> sqlOutgoing;
+  std::list<std::shared_ptr<SqlFrame>> sqlOutgoing;
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> sqlWake;
 };
 
@@ -955,6 +960,23 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         ticketSubmitted = true;
         traceOpen("submitted");
       });
+      auto cancelPendingSql = kj::defer([&] {
+        if (sqlCall) sqlCall->sqlClientDisconnected();
+      });
+      if (sqlCall) {
+        // Observe an exact reply even if the local caller drops its wait.
+        submitted = kj::mv(submitted).then([registry = durableBudgets, ticket = budgetTicket](
+            NativeExecutionOpenResult opened) {
+          if (opened.is<NativeExecutionPrepared>()) {
+            KJ_REQUIRE(opened.get<NativeExecutionPrepared>().budgetAccepted,
+                "durable execution did not accept its SQL budget ticket");
+            registry->acknowledgeSql(ticket);
+          } else {
+            registry->finish(ticket);
+          }
+          return opened;
+        });
+      }
       auto cancelWatch = std::make_shared<kj::Canceler>();
       if (lease) {
         auto cancel = lease->whenClosed().then(
@@ -985,16 +1007,17 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       }).attach(kj::mv(reply.fulfiller)));
       auto opened = co_await reply.promise;
       if (opened.is<NativeExecutionRefused>()) {
+        cancelPendingSql.cancel();
         cancelWatch->cancel("native execution was refused");
+        const auto& denial = opened.get<NativeExecutionRefused>();
+        using Reason = v1::rpc::NativeExecutionRefusal;
+        traceOpen(denial.reason == Reason::FENCED ? "fenced"
+            : denial.reason == Reason::RETIRING ? "retiring" : "refused");
         if (budgetTicket != 0) {
           durableBudgets->finish(budgetTicket);
           budgetTicket = 0;
         }
         ticketSubmitted = false;
-        const auto& denial = opened.get<NativeExecutionRefused>();
-        using Reason = v1::rpc::NativeExecutionRefusal;
-        traceOpen(denial.reason == Reason::FENCED ? "fenced"
-            : denial.reason == Reason::RETIRING ? "retiring" : "refused");
         if (denial.reason == Reason::CAPACITY) {
           using Owner = v1::rpc::NativeResourceOwner;
           using Resource = v1::rpc::NativeResource;
@@ -1039,10 +1062,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       }
       auto& prepared = opened.get<NativeExecutionPrepared>();
       KJ_REQUIRE(budgetTicket == 0 || prepared.budgetAccepted, "durable execution did not accept its budget ticket");
-      if (sqlCall) {
-        durableBudgets->acknowledgeSql(budgetTicket);
-        KJ_REQUIRE(!sqlCall->sqlClientGone, "SQL client disconnected before native application entry");
-      }
+      KJ_REQUIRE(!sqlCall || !sqlCall->sqlClientGone, "SQL client disconnected before native application entry");
+      cancelPendingSql.cancel();
       traceOpen("prepared");
       if (refused.get() != nullptr) refused->fulfill(PreExecutionRefusal::NONE);
       ready->fulfill();
