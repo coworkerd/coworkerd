@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Fix a shutdown bug where a node draining while a response was still held could reach its drain
+  deadline and kill idle processes.
+
+- Ordinary and quarantine calls use resource-based admission. Remove `placement.rootLimit`,
+  `placement.nestedLimit`, `placement.tenantRootLimit`, `placement.tenantNestedLimit`,
+  `placement.tenantBorrowBelowPercent`, `processPool.tenantInFlightLimit`,
+  `processPool.tenantAdmissionWaitMs` and `processPool.threadedThreadIdleMs`. Startup also
+  refuses the retired environment overrides. Use `processPool.ordinaryCopyLingerMs` for
+  owner linger and keep `processPool.inFlightLimit` for durable admission.
+  [Configuration reference](docs/guide/install.md#5-configuration-reference)
+
+- Pair the node with the matching ordinary kernel protocol. Its cold-load advisory lets the node wait
+  within the request lease, up to 30 seconds. Durable `processPool.inFlightLimit` accepts at most
+  16,384. Reduce values above that limit before starting a node.
+
 - Kernel provenance now identifies the pinned workerd fork commit in both daemons' `--version` output
   and in the product release record alongside the kernel archive digest. The node state endpoint and
   `/v1` version objects report it as `workerdCommit` wherever they expose kernel provenance. The legacy
@@ -12,9 +27,9 @@
 - Completed Durable Object fetches return admission credit after their replies are relayed. Nodes
   budget up to 128 extra descriptors per durable process for completed transports awaiting cleanup.
   At the default 512 logical calls per process, this adds 128 descriptors and sets a separate
-  hard ceiling of 544 raw calls. Tight hosts can see lower automatically sized ordinary or WebSocket
-  capacity. The node refuses startup if its inherited hard descriptor limit cannot fit the plan and
-  one ingress WebSocket. [Unreleased operator notes](docs/releases/unreleased.md)
+  hard ceiling of 544 raw calls. Tight hosts can have fewer descriptors available for ordinary
+  connections or a lower ingress WebSocket limit. The node refuses startup if its inherited hard
+  descriptor limit cannot fit the plan and one ingress WebSocket. [Unreleased operator notes](docs/releases/unreleased.md)
 
 ## 0.6.0 (2026-11-29)
 

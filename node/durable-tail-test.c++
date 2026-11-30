@@ -134,7 +134,9 @@ struct DurableTailTest {
         KJ_REQUIRE(answer.droppedTo==expectedDrop, "preserve source drop watermark");
         KJ_REQUIRE(answer.count==answer.records.size(), "page count");
         uint64_t last=ask.afterSeq;
-        for (const auto& r : answer.records) {
+        for (const auto& entry : answer.records) {
+          KJ_REQUIRE(!entry.part.has_value());
+          const auto& r = entry.record;
           KJ_REQUIRE(r.nodeEpoch==ask.ownerNodeEpoch && r.shard==ask.shard && r.shardEpoch<=ask.shardEpoch &&
               r.nodeSeq>last, "monotonic requested cursor and fence");
           last=r.nodeSeq;

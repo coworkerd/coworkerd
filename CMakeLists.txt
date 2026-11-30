@@ -223,6 +223,10 @@ endif()
 
 # This gate runs the already built unit/component tests without starting a cluster.
 enable_testing()
+add_executable(coworkerd-native-rpc-session-test EXCLUDE_FROM_ALL node/native-rpc-session-test.c++)
+target_link_libraries(coworkerd-native-rpc-session-test PRIVATE common)
+add_test(NAME node-native-rpc-session COMMAND coworkerd-native-rpc-session-test)
+set_tests_properties(node-native-rpc-session PROPERTIES TIMEOUT 30)
 add_executable(coworkerd-process-culprit-test EXCLUDE_FROM_ALL node/process-culprit-test.c++)
 target_link_libraries(coworkerd-process-culprit-test PRIVATE common)
 add_test(NAME node-threaded-cpu-culprit COMMAND coworkerd-process-culprit-test cpu)
@@ -270,7 +274,7 @@ set_tests_properties(node-log-stream node-log-many-values PROPERTIES TIMEOUT 30)
 set_tests_properties(node-log-generations node-secret-rotations node-secret-limits node-secret-share
   node-secret-pinned-rotation node-secret-rotation-cooldown node-log-stale PROPERTIES TIMEOUT 60)
 add_executable(coworkerd-node-contract-test EXCLUDE_FROM_ALL
-  node/node-contract-test.c++ node/bundle-cache.c++ node/isolate-saturation.c++ node/tenants.c++
+  node/node-contract-test.c++ node/memory-watermark.c++ node/bundle-cache.c++ node/isolate-saturation.c++ node/tenants.c++
   node/desired-state.c++ node/desired-state-store.c++ apiserver/manifests.c++)
 target_include_directories(coworkerd-node-contract-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apiserver")
 target_link_libraries(coworkerd-node-contract-test PRIVATE common)
@@ -285,12 +289,14 @@ add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)
 add_test(NAME durable-peer-journal COMMAND coworkerd-durable-channel-test peer-journal)
+add_test(NAME durable-peer-journal-controls COMMAND coworkerd-durable-channel-test peer-journal-controls)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME durable-peer-journal-worker COMMAND coworkerd-durable-channel-test peer-journal-worker)
   add_test(NAME durable-peer-journal-credit COMMAND coworkerd-durable-channel-test peer-journal-credit)
   add_test(NAME durable-peer-journal-epoch COMMAND coworkerd-durable-channel-test peer-journal-epoch)
 endif()
 add_test(NAME durable-persistent-peer-append COMMAND coworkerd-durable-channel-test persistent-peer-append)
+add_test(NAME durable-persistent-peer-multipart-ingress COMMAND coworkerd-durable-channel-test persistent-peer-multipart-ingress)
 add_test(NAME durable-persistent-peer-append-queue-limit COMMAND coworkerd-durable-channel-test persistent-peer-append-queue-limit)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME durable-recovery-replacement COMMAND coworkerd-durable-channel-test recovery-replacement)
@@ -307,6 +313,8 @@ add_test(NAME durable-transaction-boundaries COMMAND coworkerd-durable-channel-t
 add_test(NAME durable-seal-multipart COMMAND coworkerd-durable-channel-test seal-multipart)
 add_test(NAME durable-seal-multipart-fenced COMMAND coworkerd-durable-channel-test seal-multipart-fenced)
 add_test(NAME durable-seal-multipart-fenced-rotation COMMAND coworkerd-durable-channel-test seal-multipart-fenced-rotation)
+add_test(NAME durable-peer-multipart-confirmation COMMAND coworkerd-durable-channel-test peer-multipart-confirmation)
+add_test(NAME durable-peer-multipart-confirmation-identity COMMAND coworkerd-durable-channel-test peer-multipart-confirmation-identity)
 add_test(NAME durable-earlier-segment COMMAND coworkerd-durable-channel-test earlier-segment)
 add_test(NAME durable-earlier-publish-gate COMMAND coworkerd-durable-channel-test publish-gate)
 add_test(NAME durable-restored-tail COMMAND coworkerd-durable-channel-test restored-tail)
@@ -328,12 +336,13 @@ foreach(case fenced full cut-short limit corrupt fenced-reconnect full-reconnect
     reacquired unreachable)
   add_test(NAME durable-refused-owner-${case} COMMAND coworkerd-durable-channel-test refused-owner ${case})
 endforeach()
-foreach(case native-config tenant-execution deadlines event-loop shutdown-signals once-per-turn memory-events durable-not-sent tenant-line-truncation trial-verdicts leases tree-lease budget identity admission placement cpu-saturation isolate-saturation package module-types cache
+foreach(case native-config cpu-affinity-and-process-heat deadlines event-loop shutdown-signals once-per-turn memory-events durable-not-sent tenant-line-truncation trial-verdicts leases tree-lease budget identity placement cpu-saturation isolate-saturation package module-types cache
     cache-unavailable cache-deadline cache-capacity cache-single-flight cpu-culprit-current-behavior memory-culprit rejected-manifest)
   add_test(NAME node-${case} COMMAND coworkerd-node-contract-test ${case})
 endforeach()
-add_test(NAME node-eager-call-admission COMMAND coworkerd-node-contract-test eager-call-admission)
+add_test(NAME node-durable-home-plan COMMAND coworkerd-node-contract-test durable-home-plan)
 add_test(NAME node-durable-admission-budget COMMAND coworkerd-node-contract-test durable-admission-budget)
+add_test(NAME node-ordinary-resource-admission COMMAND coworkerd-node-contract-test ordinary-resource-admission)
 add_test(NAME node-ingress-descriptor-plan COMMAND coworkerd-node-contract-test ingress-descriptor-plan)
 add_test(NAME node-ingress-routing-view COMMAND coworkerd-node-contract-test ingress-routing-view)
 add_test(NAME node-ingress-routing-publication COMMAND coworkerd-node-contract-test ingress-routing-publication)
@@ -375,7 +384,6 @@ target_link_libraries(coworkerd-config-test PRIVATE common)
 add_test(NAME node-config-idle COMMAND coworkerd-config-test idle)
 add_test(NAME node-config-call-admission COMMAND coworkerd-config-test admission)
 add_test(NAME node-config-memory COMMAND coworkerd-config-test memory)
-add_test(NAME node-config-tenant-borrow COMMAND coworkerd-config-test tenant-borrow)
 add_test(NAME node-config-websocket COMMAND coworkerd-config-test websocket)
 add_test(NAME node-config-durable COMMAND coworkerd-config-test durable)
 add_test(NAME node-config-egress COMMAND coworkerd-config-test egress)
@@ -396,7 +404,7 @@ add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
     coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test
-    coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test
+    coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-native-rpc-session-test
   USES_TERMINAL)
 
 # The CLI tests use the Wrangler and Miniflare versions pinned in cli/package-lock.json.

@@ -44,7 +44,6 @@ const clientImage = 'node:22-trixie@sha256:f92a4668ece057eff6b83ed531b5f6277892b
 const throughputSettings = { warmMs: smoke ? 200 : 1500,
   measureMs: smoke ? 500 : mainThreadProfile ? 6000 : 10000 };
 const throughputMailbox = { events: 64, bytes: 1024 * 1024 };
-const throughputPlacement = { rootLimit: 512, nestedLimit: 1024 };
 const throughputInFlightLimit = 512;
 const defaultAdmission = mode === '--default-admission';
 const coldFollowUp = mode === '--cold-follow-up';
@@ -105,7 +104,6 @@ const cluster = new BenchmarkCluster(directory, kernel, controller.signal, {
   configureNode: () => ({
     quarantineProcesses: 1,
     // A completed HTTP reply can precede retirement of its invocation.
-    ...(throughput && { placement: throughputPlacement }),
     ...(mode === '--idle-window' && { idleEvictMs: profileCopyIdleMs, placement: { idleMs: 1000 } }),
     // The admission share derived from a small VM can refuse fewer than 500 copies.
     // Raise the planning budget while keeping an explicit, equal process cap.
@@ -204,7 +202,7 @@ async function provenance() {
     ...(idleWindow && { reopenRounds, profileCopyIdleMs }),
     ...(threadedSqlThroughput && { databaseMapping: 'threaded-platform' }),
     settings: throughput ? { homes: settings.homes, mailbox: throughputMailbox,
-      placement: throughputPlacement, inFlightLimit: throughputInFlightLimit, ...throughputSettings } : settings,
+      inFlightLimit: throughputInFlightLimit, ...throughputSettings } : settings,
     mode: mode ?? 'full', node: process.version,
     ...(profileControl && { profileControl }),
     ...(throughput && { clientImage,

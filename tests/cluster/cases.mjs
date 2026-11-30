@@ -59,7 +59,7 @@ async function deployment(cluster) {
   }
 }
 
-async function webSocketAdmission(cluster) {
+async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
   const [node, otherNode] = cluster.nodes;
   const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
   const source = `export default { async fetch(request) {
@@ -104,7 +104,23 @@ async function webSocketAdmission(cluster) {
   }
   async function open(ingress, tenant) {
     const socket = connect(ingress, tenant);
-    await waitFor(socket, 'open');
+    const failed = new AbortController();
+    socket.once('unexpected-response', (_request, response) => {
+      void (async () => {
+        let body = '';
+        try {
+          for await (const chunk of response) body += chunk;
+          failed.abort(new Error(`WebSocket handshake got HTTP ${response.statusCode} for ${tenant.name}: ${body}`));
+        } catch (error) {
+          failed.abort(error);
+        }
+      })();
+    });
+    try {
+      await once(socket, 'open', { signal: AbortSignal.any([failed.signal, AbortSignal.timeout(5000)]) });
+    } catch (error) {
+      throw failed.signal.reason ?? error;
+    }
     return socket;
   }
   const decline = () => new Promise((resolve, reject) => {
@@ -129,17 +145,63 @@ async function webSocketAdmission(cluster) {
   const inUse = (count, timeout = 5000) => eventually(`node has ${count} WebSocket reservations`, async () => {
     assert.equal((await state()).inUse, count);
   }, { timeout });
+  let streamingDecline;
   try {
-    assert.equal((await state()).limitPerNode, 2);
+    const limitedState = await cluster.state(node);
+    assert.equal(limitedState.webSockets.limitPerNode, 2);
     const otherState = await cluster.state(otherNode);
     assert.equal(otherState.webSockets.limitPerNode, 2048);
     const descriptors = await cluster.compose(['exec', '-T', otherNode, 'cat', `/proc/${otherState.server.pid}/limits`]);
     const descriptorLimits = descriptors.match(/^Max open files\s+(\d+)\s+(\d+)\s/m);
     assert.ok(descriptorLimits, "the node reports its descriptor limits");
     const [soft, hard] = descriptorLimits.slice(1).map(Number);
-    assert.equal(soft, 15488 + 4 * 32, 'the soft limit includes the completed-transport reservation');
+    const { count, quarantineProcesses, durableProcesses, durableRawInFlightLimit } =
+      otherState.processes.configuration;
+    const ordinaryGenerations = count + quarantineProcesses + 1;
+    const processControl = 256 + 128 * ordinaryGenerations;
+    const durable = durableProcesses * (128 + 4 * durableRawInFlightLimit);
+    const ingress = 256 + 2 * otherState.webSockets.limitPerNode;
+    const demand = processControl + durable + ingress + count + quarantineProcesses;
+    const speculative = Math.min(hard - demand, (count + quarantineProcesses) * 32);
+    assert.equal(soft, Math.max(1024, demand + speculative),
+      'the node raises the configured soft limit to demand plus available preconnect headroom');
+    assert.ok(otherState.processes.invocationDescriptors.native > 0, 'the default plan preconnects ordinary sockets');
+    assert.ok(soft <= hard);
     assert.equal(hard, 524288, 'the hard limit remains the one supplied by the host');
+    if (handshakesOnly) {
+      const limitedDescriptors = await cluster.compose([
+        'exec', '-T', node, 'cat', `/proc/${limitedState.server.pid}/limits`,
+      ]);
+      const limitedLimits = limitedDescriptors.match(/^Max open files\s+(\d+)\s+(\d+)/m);
+      assert.ok(limitedLimits);
+      const limitedDemand = processControl + durable + 256 +
+        2 * limitedState.webSockets.limitPerNode + count + quarantineProcesses;
+      assert.deepEqual(limitedLimits.slice(1).map(Number), [Math.max(1024, limitedDemand), hard]);
+    }
+    const descriptorState = (places, native) => eventually(`${places} open WebSockets and ${native} native descriptors`, async () => {
+      const state = await cluster.state(node);
+      const descriptors = state.processes.invocationDescriptors;
+      assert.equal(state.webSockets.inUse, places);
+      assert.equal(descriptors.limit, 7);
+      assert.equal(descriptors.demandReserve, 7);
+      assert.equal(descriptors.acceptedStreamReserve, 32);
+      assert.equal(descriptors.native, native);
+      assert.ok(descriptors.ingress >= places + 1, 'ingress includes both upgrades and this state request');
+      const accepted = descriptors.ingress + descriptors.binding;
+      const fromReserve = Math.min(accepted, descriptors.acceptedStreamReserve);
+      assert.equal(descriptors.acceptedFromReserve, fromReserve);
+      assert.equal(descriptors.remaining, Math.max(0, descriptors.limit - descriptors.native - accepted + fromReserve));
+      return descriptors;
+    });
+    if (handshakesOnly) console.log('Before upgrades', await descriptorState(0, 0));
     const a = await open(node, first);
+    if (handshakesOnly) {
+      console.log('First upgrade', await descriptorState(1, 1));
+      streamingDecline = await decline();
+      streamingDecline.on('error', () => {});
+      assert.equal(streamingDecline.statusCode, 403);
+      console.log('Declined upgrade still streaming', await descriptorState(1, 2));
+    }
     const b = await open(node, second);
     const full = await state();
     assert.equal(full.inUse, 2);
@@ -147,6 +209,18 @@ async function webSocketAdmission(cluster) {
     assert.equal(full.ingress.open, 2);
     assert.equal(full.execution.open, 2);
     assert.deepEqual(full.places, { [first.name]: 1, [second.name]: 1 });
+    if (handshakesOnly) {
+      assert.equal(streamingDecline.complete, false, 'the declined HTTP response is still streaming');
+      console.log('Both upgrades beside the declined response', await descriptorState(2, 3));
+      streamingDecline.destroy();
+      for (const [client, remaining] of [[a, 1], [b, 0]]) {
+        const closed = waitFor(client, 'close');
+        client.close(1000, 'done');
+        assert.equal((await closed)[0], 1000);
+        console.log('After close', await descriptorState(remaining, remaining));
+      }
+      return;
+    }
     const denied = await decline();
     assert.equal(denied.statusCode, 503);
     let body = '';
@@ -202,6 +276,7 @@ async function webSocketAdmission(cluster) {
     await open(node, second);
     await inUse(2);
   } finally {
+    streamingDecline?.destroy();
     for (const socket of sockets) socket.terminate();
   }
 }
@@ -1244,11 +1319,8 @@ async function durableHomeReuse(cluster) {
   }
 }
 
-function assertDefaultDurableLimits({ placement, processes }) {
-  const { count, inFlightLimit, durableInFlightLimit } = processes.configuration;
-  const ordinarySlots = count * inFlightLimit;
-  assert.equal(placement.rootLimit, Math.floor(ordinarySlots * 3 / 4));
-  assert.equal(placement.nestedLimit, ordinarySlots);
+function assertDefaultDurableLimits({ processes }) {
+  const { durableInFlightLimit } = processes.configuration;
   assert.equal(durableInFlightLimit, 512);
   assert.equal(processes.configuration.durableRawInFlightLimit, 544);
 }
@@ -1493,9 +1565,9 @@ async function durableRollingFirstCalls(cluster) {
     durable_objects: { bindings: [{ name: 'OBJECT', class_name: 'Record' }] },
     migrations: [{ tag: 'v1', new_sqlite_classes: ['Record'] }],
   } });
-  const { placement, processes } = await cluster.state(owner);
-  assertDefaultDurableLimits({ placement, processes });
-  assert.ok(callers < Math.min(placement.rootLimit, placement.nestedLimit, processes.configuration.durableInFlightLimit));
+  const state = await cluster.state(owner);
+  assertDefaultDurableLimits(state);
+  assert.ok(callers < state.processes.configuration.durableInFlightLimit);
   const original = await durableGeneration(cluster, owner);
   const prefix = '/' + tenant.name + '/worker';
   let attempted = 0;
@@ -5571,6 +5643,7 @@ export const cases = { 'version-provenance': versionProvenance, deployment, 'sql
   'durable-takeover': durableTakeover };
 
 export const webSocketCases = { 'websocket-admission': webSocketAdmission };
+export const webSocketAdmissionAccounting = cluster => webSocketAdmission(cluster, { handshakesOnly: true });
 
 export const durableGatedCases = {
   'invocation-budget-lifetime': { test: cluster => invocationBudgetLifetime(cluster, true), budgetLifetime },
@@ -5617,7 +5690,6 @@ export const durableGatedCases = {
     controlDurableLifecycle: true,
     configureNode: () => ({
       processPool: { count: 1, inFlightLimit: 1 },
-      placement: { rootLimit: 4, nestedLimit: 8 },
       durableObjects: { peers: 0 },
     }),
   },

@@ -17,10 +17,12 @@
 #include <sys/socket.h>
 #ifdef __linux__
 #include <csignal>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #endif
 #include <unistd.h>
 
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -35,9 +37,18 @@
 #ifdef __linux__
 namespace {
 std::function<void(int)> observeFsync;
+thread_local bool failNextControlDirectorySync = false;
 }
 extern "C" int __real_fsync(int fd);
 extern "C" int __wrap_fsync(int fd) {
+  if (failNextControlDirectorySync) {
+    struct stat status;
+    if (::fstat(fd, &status) == 0 && S_ISDIR(status.st_mode)) {
+      failNextControlDirectorySync = false;
+      errno = EIO;
+      return -1;
+    }
+  }
   const int result = __real_fsync(fd);
   if (result == 0 && observeFsync) observeFsync(fd);
   return result;
@@ -1103,7 +1114,7 @@ struct DurableLogChannelTest {
           log.peerFenceRaises, log.knownEpoch(ns, 1));
       // What was held before the raise stays, and the newer owner gets it.
       auto tail = log.tailFor(ask(4));
-      KJ_REQUIRE(tail.refusal.empty() && tail.records.size() == 1 && tail.records[0].nodeSeq == 1,
+      KJ_REQUIRE(tail.refusal.empty() && tail.records.size() == 1 && tail.records[0].record.nodeSeq == 1,
           "the held record is answered after the raise", tail.refusal.c_str(), tail.records.size());
       const auto refused = append(2, 1, 3);
       KJ_REQUIRE(refused.refusal.starts_with("fenced") && refused.accepted == 1, "an older epoch's append is refused",
@@ -1113,7 +1124,7 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(other.refusal.empty() && other.accepted == 1 && log.incoming.at(stream).held.contains(3),
           "the answer must not reach a refused record", other.accepted);
       const auto again = log.tailFor(ask(4));
-      KJ_REQUIRE(again.records.size() == 1 && again.records[0].nodeSeq == 1, "the refused record is in no answer");
+      KJ_REQUIRE(again.records.size() == 1 && again.records[0].record.nodeSeq == 1, "the refused record is in no answer");
       // The owner drops it (it was never confirmed): the answer moves on.
       log.dropIncoming(stream, {2});
       KJ_REQUIRE(append(4, 2, 3, 2).accepted == 4, "after the drop the answer covers what is held");
@@ -2877,6 +2888,120 @@ struct DurableLogChannelTest {
     return std::move(recoveryWal(name, {{page, true}}).front());
   }
 
+  static void multipartPeerConfirmation(std::string_view mismatch = {}) {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-multipart-peers-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    ObjectStoreConfig store;
+    store.backend = "directory"; store.directory = temp; store.endpoint = "unused";
+    MembershipView membership;
+    DurableLog log({"owner", "instance", temp, {}}, store, io.provider->getNetwork(), io.provider->getTimer(),
+        *io.lowLevelProvider, membership, {});
+    log.nodeEpoch = 9;
+    using Reply = DurableLog::PeerSink::Accepted;
+    using Calls = std::deque<kj::Own<kj::PromiseFulfiller<Reply>>>;
+    struct Sink final: DurableLog::PeerSink {
+      Sink(Calls& calls, bool persistent): calls(calls), persistent(persistent) {}
+      bool usesPersistentAppend() const override { return persistent; }
+      bool supportsMultipartAppend() const override { return true; }
+      kj::Promise<Accepted> append(std::string bytes, bool partial, uint32_t) override {
+        KJ_REQUIRE(!partial && isTransactionPart(std::string_view(bytes).substr(4)));
+        auto pending = kj::newPromiseAndFulfiller<Accepted>();
+        calls.push_back(kj::mv(pending.fulfiller));
+        return kj::mv(pending.promise);
+      }
+      kj::Promise<void> trim(uint64_t) override { return kj::READY_NOW; }
+      kj::Promise<void> drop(std::vector<uint64_t>) override { return kj::READY_NOW; }
+      Calls& calls;
+      bool persistent;
+    };
+    auto connect = [&](const std::string& id, Calls& calls, bool persistent = true) {
+      auto& peer = log.peers[id];
+      log.retirePeer(peer);
+      peer.nodeId = id;
+      peer.ownerEpoch = log.nodeEpoch;
+      peer.broken = false;
+      peer.sink = kj::rc<DurableLog::PeerStream::Sink>(kj::heap<Sink>(calls, persistent));
+    };
+    const std::string ns(64, '1'), object(64, '2'), page(512, 'p');
+    auto wal = recoveryWal(ns + "/" + object, {{page, false}, {page, true}});
+    if (mismatch == "transaction") ++wal.back().txn;
+    if (mismatch == "generation") ++wal.back().generation;
+    const bool legacyFirst = mismatch == "legacy-first";
+    if (legacyFirst) wal.front() = recoveryPage(ns + "/" + object, page);
+    for (size_t i = 0; i < wal.size(); ++i) {
+      auto& record = wal[i];
+      record.nodeEpoch = 9;
+      record.nodeSeq = 1 + i * 2;
+      const auto part = legacyFirst && i == 0 ? std::nullopt :
+          std::optional(TransactionPart{1, uint32_t(i), i == 1});
+      auto bytes = std::make_shared<const std::string>(part ? encodeTransactionPart(record, *part) : encodeLogRecord(record));
+      log.records.emplace(record.nodeSeq, bytes);
+      log.rememberParsedRecord(record);
+      auto& flight = log.inFlight[record.nodeSeq];
+      flight.nodeSeq = record.nodeSeq;
+      flight.part = part;
+      flight.objectKey = record.key();
+      flight.shipperKey = record.shipperKey();
+      flight.peers = {"a", "b"};
+    }
+    log.appendedSeq = 3;
+    if (legacyFirst) {
+      // A stray continuation names the sequence of an independently flushed legacy commit.
+      log.inFlight.at(1).peers.clear();
+      log.flushedSeq = 1;
+      log.checkConfirmations();
+      KJ_REQUIRE(log.confirmations == 1 && log.confirmed.size() == 1 && log.confirmed.contains(1) &&
+          log.inFlight.size() == 1 && log.inFlight.contains(3),
+          "confirming a legacy request cannot grant credit to a continuation with no group leader");
+      log.checkConfirmations();
+      KJ_REQUIRE(log.confirmations == 1 && !log.confirmed.contains(3));
+      return;
+    }
+    Calls a, oldB, replacementB, mixed;
+    connect("a", a);
+    connect("b", mixed, false);
+    auto send = [&](const std::string& id, uint64_t sequence) {
+      log.sendOne(log.peers.at(id), sequence, *log.records.at(sequence));
+    };
+    auto answer = [&](Calls& calls, uint64_t sequence) {
+      KJ_REQUIRE(!calls.empty());
+      auto pending = std::move(calls.front());
+      calls.pop_front();
+      pending->fulfill(Reply{sequence, {}});
+      io.waitScope.poll();
+    };
+    send("b", 1);
+    KJ_REQUIRE(mixed.empty() && log.confirmed.empty() && log.peers.at("b").refusedSeqs.contains(1));
+    connect("b", oldB);
+    send("a", 1); answer(a, 1);
+    send("b", 3); answer(oldB, 3);
+    KJ_REQUIRE(log.confirmed.empty(), "different holders cannot contribute different parts of the same group");
+    send("a", 3); answer(a, 3);
+    KJ_REQUIRE(log.confirmed.empty(), "a cumulative final receipt cannot prove the earlier part on the other holder");
+    send("b", 1);
+    connect("b", replacementB);
+    answer(oldB, 1);  // The reply arrives after retirement.
+    send("b", 3); answer(replacementB, 3);
+    KJ_REQUIRE(log.confirmed.empty(), "a replacement must append the prefix on its own session");
+    send("b", 1); answer(replacementB, 1);
+    if (!mismatch.empty()) {
+      for (const auto& id : {"a", "b"}) {
+        const auto& receipts = log.peers.at(id).multipartReceipts;
+        KJ_REQUIRE(receipts.contains(1) && receipts.contains(3));
+      }
+      KJ_REQUIRE(log.confirmations == 0 && log.confirmed.empty() && log.inFlight.size() == 2,
+          "acknowledged positions cannot join different transactions or WAL generations", mismatch.data());
+      return;
+    }
+    KJ_REQUIRE(log.confirmations == 1 && log.inFlight.empty());
+    const std::set<uint64_t> expected{1, 3};
+    KJ_REQUIRE(log.confirmed == expected);
+    auto oldReader = log.tailForPage({ns, "owner", 1, 1, 9, 0, object}, true, 4096);
+    KJ_REQUIRE(!oldReader.refusal.empty() && oldReader.records.empty());
+  }
+
   static void recoveryTransactionExclusion() {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-group-exclusion-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -3558,7 +3683,7 @@ struct DurableLogChannelTest {
       replacement->page = [&](DurableTailAsk ask) -> kj::Promise<DurableTailAnswer> {
         KJ_REQUIRE(ask.objectId == healthy);
         ++healthyPages;
-        co_return DurableTailAnswer{.records = {recoveryPage(ns + "/" + healthy, page)},
+        co_return DurableTailAnswer{.records = {{recoveryPage(ns + "/" + healthy, page), std::nullopt}},
             .firstSeq = 1, .lastSeq = 1, .count = 1};
       };
       co_return replacement;
@@ -3636,7 +3761,7 @@ struct DurableLogChannelTest {
             if (ask.afterSeq == 0) {
               auto first = testRecord(ns, 7, 1, 1, 1);
               first.objectName = ns + "/" + id;
-              co_return DurableTailAnswer{.records = {std::move(first)}, .firstSeq = 1, .lastSeq = 1,
+              co_return DurableTailAnswer{.records = {{std::move(first), std::nullopt}}, .firstSeq = 1, .lastSeq = 1,
                   .count = 1, .more = true, .ownerConfirmed = true};
             }
             if (!ownerReleased) {
@@ -4050,6 +4175,93 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(retry.accepted == 1 && retry.refusal.empty() && worker->snapshot().appendedBytes == snapshot.appendedBytes);
   }
 
+  static void persistentPeerMultipartIngress() {
+    auto temp = (std::filesystem::temp_directory_path() / "persistent-peer-multipart-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    const auto directory = std::filesystem::path(temp) / "peer-log";
+    std::filesystem::create_directory(directory);
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    constexpr uint32_t mib = 1u << 20;
+    const std::string ns(64, 'a'), object(64, 'b'), other(64, 'c'), page(512, 'p');
+    auto wal = recoveryWal(ns + "/" + object, {{page, false}, {page, true}});
+    wal[1].nodeSeq = 3;  // The unrelated object occupies sequence 2.
+    auto neighboring = recoveryPage(ns + "/" + other, page);
+    neighboring.nodeSeq = 2;
+    const auto first = encodeTransactionPart(wal.front(), {1, 0, false});
+    const auto legacy = encodeLogRecord(neighboring);
+    const auto final = encodeTransactionPart(wal.back(), {1, 1, true});
+    {
+      auto worker = std::make_shared<PeerJournalWorker>(PeerJournalWorker::Settings{directory, mib, mib, 4 * mib,
+          mib, 16, std::chrono::milliseconds(1000), PeerJournalWorker::Clock::time_point{}});
+      const auto deadline = timer.now() + 5 * kj::SECONDS;
+      while (!worker->creditRefusal().empty()) {
+        KJ_REQUIRE(timer.now() < deadline, "peer journal failed to prepare files");
+        timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      MembershipView membership;
+      membership.heldEpochs.insert("9");
+      DurableLog::Hooks hooks;
+      hooks.peerJournal = worker;
+      ObjectStoreConfig store;
+      store.backend = "directory";
+      store.directory = temp;
+      store.endpoint = "unused";
+      DurableLog log({"receiver", "receiver-instance", temp, {}}, store, io.provider->getNetwork(), timer,
+          *io.lowLevelProvider, membership, std::move(hooks));
+      log.nodeEpoch = 9;
+      uint64_t stream = 0;
+      auto open = [&](bool persistent, bool multipart) {
+        return log.openIncoming("sender", 7, "owner", "9", 1, stream, persistent, multipart);
+      };
+      auto append = [&](const std::string& encoded) {
+        return log.appendPersistentIncoming(stream, frameRecords({encoded}), false, 0).wait(io.waitScope);
+      };
+      KJ_REQUIRE(!open(false, true).empty());
+      KJ_REQUIRE(open(false, false).empty());
+      KJ_REQUIRE(!log.appendIncoming(stream, frameRecords({first})).refusal.empty());
+      KJ_REQUIRE(open(true, false).empty() && !append(first).refusal.empty());
+      KJ_REQUIRE(worker->snapshot().appendedBytes == 0);
+
+      KJ_REQUIRE(open(true, true).empty());
+      auto forged = wal.back();
+      forged.commits = 0;  // The WAL frame itself still commits.
+      KJ_REQUIRE(!append(encodeTransactionPart(forged, {1, 1, false})).refusal.empty(),
+          "a nonfinal part cannot end with a SQLite commit");
+      KJ_REQUIRE(worker->snapshot().appendedBytes == 0);
+      KJ_REQUIRE(append(first).accepted == 1 && append(legacy).accepted == 2 && append(final).accepted == 3);
+      const auto& positions = log.incoming.at(stream).positions;
+      KJ_REQUIRE(positions.at(1).part.has_value() && positions.at(1).part->firstSequence == 1 && !positions.at(1).part->final);
+      KJ_REQUIRE(!positions.at(2).part && positions.at(3).part && positions.at(3).part->final);
+      KJ_REQUIRE(!open(true, false).empty());
+      const auto size = worker->snapshot().appendedBytes;
+      KJ_REQUIRE(open(true, true).empty() && append(final).accepted == 3 && worker->snapshot().appendedBytes == size);
+      const auto older = log.tailForPage({ns, "sender", wal[0].shard, 1, 7, 0, object}, true, mib);
+      KJ_REQUIRE(older.records.empty() && older.refusal == "this tail includes multipart WAL");
+      const auto unrelated = log.tailForPage({ns, "sender", neighboring.shard, 1, 7, 0, other}, true, mib);
+      KJ_REQUIRE(unrelated.refusal.empty() && unrelated.count == 1 && unrelated.lastSeq == 2);
+
+      DurableTailAsk ask{ns, "sender", wal[0].shard, 1, 7, 0, object, true};
+      const auto firstPage = log.tailForPage(ask, true, first.size());
+      KJ_REQUIRE(firstPage.refusal.empty() && firstPage.count == 1 && firstPage.more && firstPage.lastSeq == 1);
+      const auto& head = firstPage.records.front();
+      KJ_REQUIRE(head.part.has_value() && !head.part->final && encodeTransactionPart(head.record, *head.part) == first);
+      ask.afterSeq = firstPage.lastSeq;
+      const auto nextPage = log.tailForPage(ask, true, final.size());
+      KJ_REQUIRE(nextPage.refusal.empty() && nextPage.count == 1 && !nextPage.more && nextPage.lastSeq == 3);
+      const auto& tail = nextPage.records.front();
+      KJ_REQUIRE(tail.part.has_value() && tail.part->final && encodeTransactionPart(tail.record, *tail.part) == final);
+    }
+
+    std::vector<std::string> restored;
+    const auto scan = PeerJournalFile::scan(directory / "1.data", mib, [&](PeerJournalFile::Entry&& entry) {
+      restored.push_back(std::move(entry.encoded));
+    });
+    const std::vector<std::string> expected{first, legacy, final};
+    KJ_REQUIRE(scan.end == PeerJournalFile::Scan::End::COMPLETE && restored == expected);
+  }
+
   static void persistentPeerAppendQueueLimit() {
     auto temp = (std::filesystem::temp_directory_path() / "persistent-peer-queue-limit-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -4192,16 +4404,40 @@ namespace coworkerd { void runDurableSegmentTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentCacheTests(); }
 namespace coworkerd { void runDurableTransactionTests(); }
 namespace coworkerd { void runPeerJournalTests(); }
+namespace coworkerd { void runPeerJournalControlTests(); }
 #ifdef __linux__
 namespace coworkerd { void runPeerJournalWorkerTests(); }
 namespace coworkerd { void runPeerJournalCreditTests(); }
 namespace coworkerd { void runPeerJournalReceiverEpochTests(); }
+
+static void peerJournalControlDirectorySync() {
+  auto temp = (std::filesystem::temp_directory_path() / "peer-journal-control-sync-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+  const auto path = std::filesystem::path(temp) / "control";
+  coworkerd::PeerJournalControlFile writer(path, 1024, 1024);
+  const coworkerd::PeerJournalSource source{"source-a", 2, "instance", 3};
+  using Trim = coworkerd::PeerJournalControl::Trim;
+  failNextControlDirectorySync = true;
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.appendAndSync({source, Trim{4}}); }) != nullptr);
+  KJ_REQUIRE(!failNextControlDirectorySync, "a control receipt requires a successful parent sync");
+  const auto sizeAfterFailure = std::filesystem::file_size(path);
+  KJ_REQUIRE(sizeAfterFailure > 0);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.appendAndSync({source, Trim{5}}); }) != nullptr);
+  KJ_REQUIRE(std::filesystem::file_size(path) == sizeAfterFailure);
+}
 #endif
 
 int main(int argc, char* argv[]) {
   const std::string_view mode = argc >= 2 ? argv[1] : "";
   if (mode == "tail" || mode == "tail-negative") coworkerd::runDurableTailTests(mode == "tail-negative");
   else if (mode == "peer-journal") coworkerd::runPeerJournalTests();
+  else if (mode == "peer-journal-controls") {
+    coworkerd::runPeerJournalControlTests();
+#ifdef __linux__
+    peerJournalControlDirectorySync();
+#endif
+  }
 #ifdef __linux__
   else if (mode == "peer-journal-worker") {
     coworkerd::runPeerJournalWorkerTests();
@@ -4211,6 +4447,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "peer-journal-epoch") coworkerd::runPeerJournalReceiverEpochTests();
 #endif
   else if (mode == "persistent-peer-append") coworkerd::DurableLogChannelTest::persistentPeerAppend();
+  else if (mode == "persistent-peer-multipart-ingress") coworkerd::DurableLogChannelTest::persistentPeerMultipartIngress();
   else if (mode == "persistent-peer-append-queue-limit") coworkerd::DurableLogChannelTest::persistentPeerAppendQueueLimit();
   else if (mode == "segment" || mode == "segment-negative") coworkerd::runDurableSegmentTests(mode == "segment-negative");
   else if (mode == "segment-cache") coworkerd::runDurableSegmentCacheTests();
@@ -4243,6 +4480,12 @@ int main(int argc, char* argv[]) {
       mode == "seal-multipart" || mode == "seal-multipart-fenced" || mode == "seal-multipart-fenced-rotation")
     coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
   else if (mode == "recovery-transaction-exclusion") coworkerd::DurableLogChannelTest::recoveryTransactionExclusion();
+  else if (mode == "peer-multipart-confirmation") coworkerd::DurableLogChannelTest::multipartPeerConfirmation();
+  else if (mode == "peer-multipart-confirmation-identity") {
+    coworkerd::DurableLogChannelTest::multipartPeerConfirmation("transaction");
+    coworkerd::DurableLogChannelTest::multipartPeerConfirmation("generation");
+    coworkerd::DurableLogChannelTest::multipartPeerConfirmation("legacy-first");
+  }
   else if (mode == "recovery-final-round" || mode == "recovery-live-owner" || mode == "recovery-local-restart")
     coworkerd::DurableLogChannelTest::recoveryCollection(mode == "recovery-live-owner", mode == "recovery-local-restart");
   else if (mode == "restored-tail" || mode == "restored-tail-negative")

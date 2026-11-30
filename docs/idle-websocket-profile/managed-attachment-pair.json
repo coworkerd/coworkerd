@@ -1,0 +1,191 @@
+{
+  "captures": {
+    "base": {
+      "baselineBytes": 13052620,
+      "loadedBytes": 92609270,
+      "netBytes": 79556650,
+      "writerArenaBytes": 917504,
+      "pipeAllocationBytes": 216832,
+      "readAheadBytes": 29360128,
+      "daemonSha256": "5739b99f94d94ada78a0df341668a577e44f81facca1d3fbd55675a6cf7167b9",
+      "socketsAdded": 224,
+      "snapshots": {
+        "baseline": {
+          "name": "node-1.0002.heap",
+          "sha256": "a60069bd457866e5cc09b7eff09808a25b0339e584c571fdde9d3f1fcacd1528",
+          "liveRequestedBytes": 13052620
+        },
+        "loaded": {
+          "name": "node-1.0004.heap",
+          "sha256": "0e04316358d27a57fc90aadabda9271a60badfb62f8d73c563dcf90d5a235714",
+          "liveRequestedBytes": 92609270
+        }
+      },
+      "rawPhaseSha256": "27a5b312f90de59dbda1719976f5f8a9e5b58556d362066ac7bb49e5c6e95308",
+      "symbolizedStacksSha256": "1afea33a7069af89c92466a83f8381c821e61ef00d317f2d92798b242d0103d5",
+      "unrelatedContainerCpuMaxPercent": {
+        "before": 0.01,
+        "during": 0.01
+      },
+      "parkedDescriptorMedians": {
+        "daemon": {
+          "baseline": 182,
+          "loaded": 857,
+          "released": 88
+        },
+        "ordinary": {
+          "baseline": 1288,
+          "loaded": 1736,
+          "released": 1224
+        },
+        "durable": {
+          "baseline": 51,
+          "loaded": 51,
+          "released": 51
+        }
+      }
+    },
+    "candidate": {
+      "baselineBytes": 12978133,
+      "loadedBytes": 91972703,
+      "netBytes": 78994570,
+      "writerArenaBytes": 688128,
+      "pipeAllocationBytes": 150528,
+      "readAheadBytes": 29360128,
+      "daemonSha256": "36a05a20eea247ca894c9847eb1ebc5a8abc4f56ac5eec29052c70bc24e72ff1",
+      "socketsAdded": 224,
+      "snapshots": {
+        "baseline": {
+          "name": "node-1.0002.heap",
+          "sha256": "aa7878b3d61cf6c88a81d6f448c589292c3e15af077d619f94da527293132cd0",
+          "liveRequestedBytes": 12978133
+        },
+        "loaded": {
+          "name": "node-1.0004.heap",
+          "sha256": "b3be4fa1bc887e1274334ef9baaea00c1a2bf86d3cc3ac79fbf474b6de2b60d9",
+          "liveRequestedBytes": 91972703
+        }
+      },
+      "rawPhaseSha256": "8b10010dc39883d5d7ad3c4f3bd51578a1b624c8b2884755a4598c146eeac4f2",
+      "symbolizedStacksSha256": "1df1768733a6ddd280b04b65f4add90e169bb359f1d9cf65337e6120d67845c9",
+      "unrelatedContainerCpuMaxPercent": {
+        "before": 0.01,
+        "during": 0.01
+      },
+      "parkedDescriptorMedians": {
+        "daemon": {
+          "baseline": 182,
+          "loaded": 857,
+          "released": 88
+        },
+        "ordinary": {
+          "baseline": 1288,
+          "loaded": 1736,
+          "released": 1224
+        },
+        "durable": {
+          "baseline": 51,
+          "loaded": 51,
+          "released": 51
+        }
+      }
+    }
+  },
+  "candidateMinusBaseKiBPerSocket": {
+    "netBytes": -2.450474330357143,
+    "writerArenaBytes": -1.0,
+    "pipeAllocationBytes": -0.2890625,
+    "readAheadBytes": 0.0
+  },
+  "source": {
+    "base": "65b692a1e6ae74daf7cc47a6782f62a4d8305584",
+    "candidate": "93c5343edfcb2eeb244873116b4eac2ceae062ce",
+    "fixture": "c452fc1c18fdf72235a0bc6c4eca49f55c47dfc9"
+  },
+  "kernel": {
+    "releaseTag": "kernel-dfc32881542c-run-46334000693-1",
+    "archiveAsset": "coworkerd-kernel-linux-arm64.tar.gz",
+    "archiveSha256": "855220567a95a39a3679c0a2c20d23ef90e4b0fe215511260e8821cfbfb61f69",
+    "workerdCommit": "dfc32881542c25533a426a546dea1cbb98428704",
+    "workerdTree": "fc8b876a26a8eaa1bcfe280a19ffd2941ded9d48"
+  },
+  "profile": {
+    "warmSockets": 32,
+    "loadedSockets": 256,
+    "allocator": "gperftools 2.16",
+    "runner": "Docker Desktop aarch64 Linux 6.12.76-linuxkit, 10 CPUs, 7.75 GiB RAM"
+  },
+  "driverExits": [
+    {
+      "stage": "started",
+      "exit": "0",
+      "utc": "2026-11-30T10:32:32Z"
+    },
+    {
+      "stage": "window-queued",
+      "exit": "0",
+      "utc": "2026-11-30T10:32:34Z"
+    },
+    {
+      "stage": "window-acquired",
+      "exit": "0",
+      "utc": "2026-11-30T10:32:37Z"
+    },
+    {
+      "stage": "base-build-start",
+      "exit": "0",
+      "utc": "2026-11-30T10:32:37Z"
+    },
+    {
+      "stage": "base-build-exit",
+      "exit": "0",
+      "utc": "2026-11-30T10:34:30Z"
+    },
+    {
+      "stage": "base-driver-start",
+      "exit": "0",
+      "utc": "2026-11-30T10:34:32Z"
+    },
+    {
+      "stage": "base-driver-exit",
+      "exit": "0",
+      "utc": "2026-11-30T10:36:04Z"
+    },
+    {
+      "stage": "base-isolation",
+      "exit": "0",
+      "utc": "2026-11-30T10:36:04Z"
+    },
+    {
+      "stage": "candidate-driver-start",
+      "exit": "0",
+      "utc": "2026-11-30T10:36:09Z"
+    },
+    {
+      "stage": "candidate-driver-exit",
+      "exit": "0",
+      "utc": "2026-11-30T10:37:32Z"
+    },
+    {
+      "stage": "candidate-isolation",
+      "exit": "0",
+      "utc": "2026-11-30T10:37:32Z"
+    },
+    {
+      "stage": "summary-exit",
+      "exit": "0",
+      "utc": "2026-11-30T10:37:34Z"
+    },
+    {
+      "stage": "window-released",
+      "exit": "0",
+      "utc": "2026-11-30T10:37:34Z"
+    },
+    {
+      "stage": "exit",
+      "exit": "0",
+      "utc": "2026-11-30T10:37:34Z"
+    }
+  ],
+  "publishedStackArchiveSha256": "611f6e331ad8c4cdcb7d4d4bedfb6193dc3a0524d285774b1c068cb40736313a"
+}
