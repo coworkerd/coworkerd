@@ -5219,6 +5219,8 @@ public:
   }
   void setOwnerTailSupport(bool supported) { ownerTailSupport = supported; }
   bool supportsOwnerTail() const { return ownerTailSupport; }
+  void setPeerCapabilities(coworkerd::PeerCapabilities bits) { peerCapabilities = bits; }
+  coworkerd::PeerCapabilities negotiatedPeerCapabilities() const { return peerCapabilities; }
 
   void watchDisconnect(coworkerd::PeerLivenessClock& clock, kj::Function<void()> observed) {
     auto keepalive = coworkerd::runPeerKeepalive(clock, [this]() {
@@ -5260,6 +5262,7 @@ private:
   bool disconnected = false;
   bool tailFailed = false;
   bool ownerTailSupport = false;
+  coworkerd::PeerCapabilities peerCapabilities = 0;
   kj::Promise<void> disconnectWatch = kj::READY_NOW;
 };
 
@@ -5424,13 +5427,15 @@ public:
       kj::Timer& timer,
       const kj::HttpHeaderTable& headerTable,
       capnp::HttpOverCapnpFactory& factory,
-      coworkerd::PeerAuth& peerAuth)
+      coworkerd::PeerAuth& peerAuth, coworkerd::PeerCapabilities advertisedCapabilities)
       : server(server),
         network(network),
         timer(timer),
         headerTable(headerTable),
         factory(factory),
-        peerAuth(peerAuth) {}
+        peerAuth(peerAuth), advertisedCapabilities(advertisedCapabilities) {}
+
+  coworkerd::PeerCapabilities localPeerCapabilities() const { return advertisedCapabilities; }
 
   std::string stateJson() const {
     std::ostringstream output;
@@ -6150,7 +6155,7 @@ private:
       // inside the authenticated session.
       kj::HttpHeaders connectHeaders(headerTable);
       connectHeaders.addPtrPtr("X-Coworkerd-Peer-Protocol", "2");
-      peerAuth.sign(connectHeaders, "CONNECT", "coworkerd-peer", targetServerId);
+      auto challenge = peerAuth.signConnect(connectHeaders, targetServerId, advertisedCapabilities);
       auto tunnel = connector->connect(
           "coworkerd-peer", connectHeaders, {});
       auto stream = std::move(tunnel.connection);
@@ -6165,7 +6170,7 @@ private:
           std::move(peerClient));
       return timer.timeoutAfter(
           timeoutMs * kj::MILLISECONDS, std::move(tunnel.status))
-          .then([connection = connection.addRef()](
+          .then([this, connection = connection.addRef(), challenge = std::move(challenge)](
                     kj::HttpClient::ConnectRequest::Status&& status) mutable {
         KJ_REQUIRE(status.statusCode == 200, "peer rejected Cap'n Proto CONNECT");
         KJ_REQUIRE(headerValue(*status.headers, "x-coworkerd-peer-protocol") == "2",
@@ -6177,6 +6182,9 @@ private:
           if (key == "x-coworkerd-tail-owner" && value == "1") supported = true;
         });
         connection->setOwnerTailSupport(supported);
+        const auto remote = peerAuth.verifyConnectCapabilities(
+            *status.headers, challenge, coworkerd::PeerAuth::ConnectDirection::RESPONSE);
+        connection->setPeerCapabilities(remote & advertisedCapabilities);
         return std::move(connection);
       }).attach(std::move(connection));
     }));
@@ -6207,6 +6215,7 @@ private:
   const kj::HttpHeaderTable& headerTable;
   capnp::HttpOverCapnpFactory& factory;
   coworkerd::PeerAuth& peerAuth;
+  const coworkerd::PeerCapabilities advertisedCapabilities;
   coworkerd::RpcMessageCounts rpcMessages;
   capnp::CapabilityServerSet<rpc::EventDispatcher> ingressDispatchers;
   coworkerd::PeerLivenessClock peerClock{timer};
@@ -6299,13 +6308,15 @@ public:
       coworkerd::DurableLog& durableLog,
       capnp::HttpOverCapnpFactory& factory,
       const kj::HttpHeaderTable& headerTable,
-      std::shared_ptr<coworkerd::PeerReceiveLiveness> liveness, bool authenticated)
+      std::shared_ptr<coworkerd::PeerReceiveLiveness> liveness, bool authenticated,
+      coworkerd::PeerCapabilities peerCapabilities)
       : server(server),
         peerForwarder(peerForwarder),
         durable(durable),
         durableLog(durableLog),
         factory(factory),
-        headerTable(headerTable), liveness(std::move(liveness)), authenticated(authenticated) {}
+        headerTable(headerTable), liveness(std::move(liveness)), authenticated(authenticated),
+        peerCapabilities(peerCapabilities) {}
 
   kj::Promise<void> keepAlive(KeepAliveContext) override {
     liveness->receivedPing();
@@ -6550,6 +6561,7 @@ private:
   const kj::HttpHeaderTable& headerTable;
   std::shared_ptr<coworkerd::PeerReceiveLiveness> liveness;
   bool authenticated;
+  const coworkerd::PeerCapabilities peerCapabilities;  // negotiated for this incoming session
 };
 
 // The control plane's own addresses, as every control plane announces them to every member (POST
@@ -6921,10 +6933,15 @@ public:
     kj::HttpHeaders accepted(headerTable);
     accepted.addPtrPtr("X-Coworkerd-Tail-Owner", "1");
     accepted.addPtrPtr("X-Coworkerd-Peer-Protocol", "2");
+    const auto local = peerForwarder.localPeerCapabilities();
+    const auto remote = peerAuth.verifyConnectCapabilities(
+        headers, verdict.connect, coworkerd::PeerAuth::ConnectDirection::REQUEST);
+    peerAuth.addConnectCapabilities(accepted, verdict.connect, coworkerd::PeerAuth::ConnectDirection::RESPONSE, local);
     response.accept(200, "OK", accepted);
     auto liveness = std::make_shared<coworkerd::PeerReceiveLiveness>(peerForwarder.livenessClock());
     coworkerd::CoarseTwoPartyServer rpcServer(rpc::PeerServer::Client(kj::heap<PeerBootstrap>(
-        server, peerForwarder, durable, durableLog, factory, headerTable, liveness, !verdict.keyTag.empty())));
+        server, peerForwarder, durable, durableLog, factory, headerTable, liveness, !verdict.keyTag.empty(),
+        local & remote)));
     auto session = rpcServer.accept(connection, &peerForwarder.messageCounts()).exclusiveJoin(liveness->whenExpired());
     if (verdict.keyTag.empty()) return kj::mv(session).attach(std::move(liveness));
     // A session accepted with a key that later leaves the key file ends windowMs after it left.
@@ -10813,6 +10830,10 @@ int run(Launch launch) {
   if (egressOn) runtime.enableEgress("unix:" + egressSocket);
   // The heartbeats announce the durable processes: a node without one is no Durable Object shard's default owner.
   membership->setDurableProcesses(runtime.durableProcesses());
+  // Protected startup recovery and grouped control application supply this
+  // mask when the journal is ready. Record emission has a separate gate.
+  const coworkerd::PeerCapabilities peerCapabilities = 0;
+  membership->setPeerCapabilities(peerCapabilities);
   // What the egress policy denies as the cluster's own, besides the members it learns from the membership (egress.h).
   const auto egressConfig = serverConfig.egress;
   std::vector<std::string> ownEndpoints = {launch.listenAddress, serverConfig.peerListenAddress,
@@ -10849,7 +10870,7 @@ int run(Launch launch) {
   server.setConfiguration(configuration, "{\"form\":\"" + launch.form + "\",\"configFile\":\"" + jsonEscape(launch.configFile.string()) +
       "\",\"experimentalNaiveLease\":" + (launch.experimentalNaiveLease ? "true" : "false") + "}");
   PeerForwarder peerForwarder(
-      server, io.provider->getNetwork(), timer, *headerTable, httpOverCapnpFactory, peerAuth);
+      server, io.provider->getNetwork(), timer, *headerTable, httpOverCapnpFactory, peerAuth, peerCapabilities);
   // Durable Object shards: which this node owns, and where each request to an object runs (durable-shards.h).
   coworkerd::DurableShards shards({server.placementConfig().serverId, runtime.durableProcesses(),
       membership->view().backend == "objectStore", server.placementConfig().membership.ttlSeconds,

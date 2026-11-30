@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fix a shutdown bug where a node draining while a response was still held could reach its drain
+  deadline and kill idle processes.
+
 - Ordinary and quarantine calls use resource-based admission. Remove `placement.rootLimit`,
   `placement.nestedLimit`, `placement.tenantRootLimit`, `placement.tenantNestedLimit`,
   `placement.tenantBorrowBelowPercent`, `processPool.tenantInFlightLimit`,

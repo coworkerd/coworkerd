@@ -1,5 +1,7 @@
 #pragma once
 
+#include "peer-capabilities.h"
+
 #include "config.h"
 
 #include <kj/async-io.h>
@@ -31,6 +33,7 @@ struct Member {
   // Object shard's default owner.
   uint32_t durableProcesses = 1;
   std::string instance = {};
+  PeerCapabilities peerCapabilities = 0;
 };
 
 // The lease of this process's membership epochs (objectStore), judged synchronously next to every confirmation of a
@@ -224,6 +227,7 @@ public:
   virtual void ownSuspects(std::function<std::string()> callback) {}
   // objectStore: the durable processes this node runs, announced in its heartbeats (set before start()).
   virtual void setDurableProcesses(uint32_t count) {}
+  virtual void setPeerCapabilities(PeerCapabilities capabilities) {}
   // The lease of `epoch` at `nowMs` on the lease clock (LeaseTracker::judge; an EXPIRED current epoch is fenced and
   // marked selfExpired). It calls nothing back, so a caller in the middle of its own work may use it. The file
   // membership has no lease: HELD.

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "peer-capabilities.h"
+
 #include "object-store.h"
 
 #include <kj/async-io.h>
@@ -142,6 +144,7 @@ struct MemberRecord {
   std::string nodeId, address, state = "active", instance;
   uint64_t epoch = 0, startedAtUnixMs = 0, writtenAtUnixMs = 0;
   uint32_t durableProcesses = 1;
+  PeerCapabilities peerCapabilities = 0;
 };
 std::string memberRecordJson(const MemberRecord& record);
 // The record in `bytes`, or none when they are not one (the reason in `error`).

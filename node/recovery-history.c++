@@ -57,14 +57,21 @@ std::shared_ptr<DecodedSegment> newDecodedSegment() {
 }
 constexpr uint32_t RECOVERY_SYNC_THREADS = 128;
 auto recoverySyncThreads = std::make_shared<std::atomic<uint32_t>>(0);
-struct SegmentDecodeResult { std::optional<SegmentContents> contents; std::string error; };
+void requireMultipartReference(const SegmentHeader& header, const ManifestSegment& ref, const LogRecord& record) {
+  KJ_REQUIRE(header.nodeId == ref.nodeId && header.nodeEpoch == ref.nodeEpoch && header.segment == ref.segment &&
+      header.firstSeq == ref.firstSeq && header.lastSeq == ref.lastSeq &&
+      record.nodeSeq >= ref.firstSeq && record.nodeSeq <= ref.lastSeq,
+      "a multipart segment does not match its manifest reference");
+}
+
+struct SegmentDecodeResult { std::optional<TransactionSegment> contents; std::string error; };
 kj::Promise<SegmentDecodeResult> decodeRecoverySegmentAsync(std::string bytes) {
   auto pair = kj::newPromiseAndCrossThreadFulfiller<SegmentDecodeResult>();
   auto fulfiller = std::make_shared<kj::Own<kj::CrossThreadPromiseFulfiller<SegmentDecodeResult>>>(kj::mv(pair.fulfiller));
   try {
     std::thread([bytes = std::move(bytes), fulfiller]() {
       try {
-        SegmentDecodeResult result; result.contents = decodeSegment(bytes, &result.error);
+        SegmentDecodeResult result; result.contents = decodeTransactionSegment(bytes, &result.error);
         (*fulfiller)->fulfill(kj::mv(result));
       } catch (kj::Exception& error) { (*fulfiller)->reject(kj::mv(error)); }
       catch (const std::exception&) { (*fulfiller)->reject(KJ_EXCEPTION(FAILED, "cannot decode recovery segment")); }
@@ -78,22 +85,23 @@ struct GroupedDecode { std::shared_ptr<DecodedSegment> segment; std::string erro
 GroupedDecode decodeGrouped(std::string bytes) {
   GroupedDecode result;
   const auto began = monotonicTimeMs();
-  auto contents = decodeSegment(bytes, &result.error);
+  auto contents = decodeTransactionSegment(bytes, &result.error);
   const auto decoded = monotonicTimeMs();
   if (contents) {
     auto segment = newDecodedSegment();
     segment->encodedBytes = bytes.size();
     segment->header = std::move(contents->header);
     segment->records = contents->records.size();
-    for (auto& record : contents->records) {
-      segment->bytes += sizeof(LogRecord) + record.frameBytes.size() + record.header.size() +
+    for (auto& entry : contents->records) {
+      const auto& record = entry.record;
+      segment->bytes += sizeof(TransactionRecord) + record.frameBytes.size() + record.header.size() +
           record.objectName.size() + record.storageId.size() + record.facetName.size();
       auto group = segment->byObject.find(record.objectName);
       if (group == segment->byObject.end()) {
-        group = segment->byObject.emplace(record.objectName, std::vector<LogRecord>()).first;
+        group = segment->byObject.emplace(record.objectName, std::vector<TransactionRecord>()).first;
         segment->bytes += group->first.size() + 64;
       }
-      group->second.push_back(std::move(record));
+      group->second.push_back(std::move(entry));
     }
     segment->decodeMs = decoded - began;
     segment->groupMs = monotonicTimeMs() - decoded;
@@ -155,14 +163,14 @@ void HistoryBudget::memory(uint64_t required) {
 void HistoryBudget::transient(uint64_t required) {
   transientHighWater = std::max(transientHighWater, required);
   if (required > transientLimit) { if (refuse) refuse(required, transientLimit, "segmentDecodeBytes"); KJ_FAIL_REQUIRE("shared segment decode budget exceeded", required, transientLimit); }
-  memory(payloadBytes + records * (sizeof(LogRecord) * 2 + 192) + required + (16ull << 20));
+  memory(payloadBytes + records * (sizeof(TransactionRecord) * 2 + 192) + required + (16ull << 20));
 }
 void HistoryBudget::add(const LogRecord& record) {
   const uint64_t bytes = record.frameBytes.size() + record.header.size() + record.objectName.size() + record.storageId.size() + record.facetName.size();
   if (++records > recordLimit) { if (refuse) refuse(records, recordLimit, "records"); KJ_FAIL_REQUIRE("recovery record limit exceeded", records, recordLimit); }
   payloadBytes += bytes;
   if (payloadBytes > payloadLimit) { if (refuse) refuse(payloadBytes, payloadLimit, "payloadBytes"); KJ_FAIL_REQUIRE("recovery payload limit exceeded", payloadBytes, payloadLimit); }
-  memory(payloadBytes + records * (sizeof(LogRecord) * 2 + 192) + transientHighWater + (16ull << 20));
+  memory(payloadBytes + records * (sizeof(TransactionRecord) * 2 + 192) + transientHighWater + (16ull << 20));
 }
 FileDigest recoveryFileDigest(const std::filesystem::path& path) {
   const int fd = ::open(path.c_str(), O_RDONLY); KJ_REQUIRE(fd >= 0, "cannot read recovery image");
@@ -193,11 +201,11 @@ kj::Promise<FileDigest> recoveryFileDigestAsync(const std::filesystem::path& pat
   unsigned char bytes[32]; unsigned int length; KJ_REQUIRE(EVP_DigestFinal_ex(digest, bytes, &length) == 1 && length == 32, "cannot finish image digest");
   constexpr char HEX[] = "0123456789abcdef"; for (auto byte : bytes) { result.sha256 += HEX[byte >> 4]; result.sha256 += HEX[byte & 15]; } co_return result;
 }
-kj::Promise<std::vector<LogRecord>> readRecoverySegments(HistoryGet get, const ObjectManifest& manifest,
+kj::Promise<std::vector<TransactionRecord>> readRecoveryTransactions(HistoryGet get, const ObjectManifest& manifest,
     const std::string& objectName, uint32_t parallelism, HistoryCheck check, HistoryLog log, HistoryBudget* budget, HistoryYield yield,
     SegmentReadStats* stats) {
   if (budget) parallelism = 1;
-  std::vector<LogRecord> out;
+  std::vector<TransactionRecord> out;
   std::map<uint64_t, std::optional<ShardEpoch>> owners;
   const std::set<std::pair<uint64_t, uint64_t>> exclusions(manifest.isolated.begin(), manifest.isolated.end());
   std::vector<ManifestSegment> wanted = manifest.segments;
@@ -223,7 +231,7 @@ kj::Promise<std::vector<LogRecord>> readRecoverySegments(HistoryGet get, const O
       if (budget) budget->transient(bodies[i].size() * 6);
       if (stats) { ++stats->segments; stats->bytes += bodies[i].size(); ++stats->cacheMisses; }
       std::string error;
-      std::optional<SegmentContents> contents;
+      std::optional<TransactionSegment> contents;
       const auto decodeBegan = monotonicTimeMs();
       if (yield) {
         // The seed's existing one-segment budget covers the worker's owned input
@@ -231,16 +239,18 @@ kj::Promise<std::vector<LogRecord>> readRecoverySegments(HistoryGet get, const O
         auto decoded = co_await decodeRecoverySegmentAsync(std::move(bodies[i]));
         if (check) check();
         contents = std::move(decoded.contents); error = std::move(decoded.error);
-      } else contents = decodeSegment(bodies[i], &error);
+      } else contents = decodeTransactionSegment(bodies[i], &error);
       if (stats) { stats->decodeMs += monotonicTimeMs() - decodeBegan; stats->waitMs += monotonicTimeMs() - decodeBegan; }
       KJ_REQUIRE(contents.has_value(), "a segment of a Durable Object's log does not add up", error.c_str());
       const auto selectBegan = monotonicTimeMs();
       auto began = monotonicTimeMs();
-      for (auto& record : contents->records) {
+      for (auto& entry : contents->records) {
         if (yield && monotonicTimeMs() - began >= 2) { co_await yield(); if (check) check(); began = monotonicTimeMs(); }
+        auto& record = entry.record;
         if (record.objectName != objectName) continue;
         const auto& header = contents->header;
         const auto& ref = wanted[at + i];
+        if (entry.part) requireMultipartReference(header, ref, record);
         if (exclusions.contains({record.shardEpoch, record.nodeSeq}) && header.reason != "earlier-epoch" &&
             header.reason != "recovery-tail" && header.nodeId == ref.nodeId &&
             header.nodeEpoch == ref.nodeEpoch && header.segment == ref.segment) {
@@ -262,13 +272,32 @@ kj::Promise<std::vector<LogRecord>> readRecoverySegments(HistoryGet get, const O
         }
         if (budget) budget->add(record);
         if (stats) ++stats->records;
-        out.push_back(std::move(record));
+        out.push_back(std::move(entry));
       }
       if (stats) stats->selectMs += monotonicTimeMs() - selectBegan;
     }
     at = until;
   }
   co_return out;
+}
+
+namespace {
+std::vector<LogRecord> legacyRecoveryHistory(std::vector<TransactionRecord> history) {
+  std::vector<LogRecord> records;
+  records.reserve(history.size());
+  for (auto& entry : history) {
+    KJ_REQUIRE(!entry.part, "this reader does not support multipart WAL");
+    records.push_back(std::move(entry.record));
+  }
+  return records;
+}
+}
+
+kj::Promise<std::vector<LogRecord>> readRecoverySegments(HistoryGet get, const ObjectManifest& manifest,
+    const std::string& objectName, uint32_t parallelism, HistoryCheck check, HistoryLog log, HistoryBudget* budget,
+    HistoryYield yield, SegmentReadStats* stats) {
+  co_return legacyRecoveryHistory(co_await readRecoveryTransactions(std::move(get), manifest, objectName,
+      parallelism, std::move(check), std::move(log), budget, std::move(yield), stats));
 }
 SegmentDecodeCache::SegmentDecodeCache(HistoryGet get, uint64_t limitBytes, double idleMs, Decoded decoded,
     HistoryBlockingGet blockingGet, uint32_t maxLoadsParam)
@@ -386,10 +415,10 @@ bool SegmentDecodeCache::sweep() {
   }
   return !table.empty();
 }
-kj::Promise<std::vector<LogRecord>> readRecoverySegmentsDecoded(SegmentDecodeCache& cache, HistoryGet get,
+kj::Promise<std::vector<TransactionRecord>> readRecoveryTransactionsDecoded(SegmentDecodeCache& cache, HistoryGet get,
     const ObjectManifest& manifest, const std::string& objectName, uint32_t parallelism, HistoryLog log,
     SegmentReadStats* stats) {
-  std::vector<LogRecord> out;
+  std::vector<TransactionRecord> out;
   std::map<uint64_t, std::optional<ShardEpoch>> owners;
   const std::set<std::pair<uint64_t, uint64_t>> exclusions(manifest.isolated.begin(), manifest.isolated.end());
   std::vector<ManifestSegment> wanted = manifest.segments;
@@ -422,9 +451,11 @@ kj::Promise<std::vector<LogRecord>> readRecoverySegmentsDecoded(SegmentDecodeCac
       auto group = contents.byObject.find(objectName);
       if (group != contents.byObject.end()) {
         for (const auto& kept : group->second) {
-          LogRecord record = kept;
+          auto entry = kept;
+          auto& record = entry.record;
           const auto& header = contents.header;
           const auto& ref = wanted[at + i];
+          if (entry.part) requireMultipartReference(header, ref, record);
           if (exclusions.contains({record.shardEpoch, record.nodeSeq}) && header.reason != "earlier-epoch" &&
               header.reason != "recovery-tail" && header.nodeId == ref.nodeId &&
               header.nodeEpoch == ref.nodeEpoch && header.segment == ref.segment) {
@@ -444,7 +475,7 @@ kj::Promise<std::vector<LogRecord>> readRecoverySegmentsDecoded(SegmentDecodeCac
                 std::to_string(record.nodeSeq) + "\"");
           }
           if (stats) ++stats->records;
-          out.push_back(std::move(record));
+          out.push_back(std::move(entry));
         }
       }
       if (stats) stats->selectMs += monotonicTimeMs() - selectBegan;
@@ -452,6 +483,12 @@ kj::Promise<std::vector<LogRecord>> readRecoverySegmentsDecoded(SegmentDecodeCac
     at = until;
   }
   co_return out;
+}
+kj::Promise<std::vector<LogRecord>> readRecoverySegmentsDecoded(SegmentDecodeCache& cache, HistoryGet get,
+    const ObjectManifest& manifest, const std::string& objectName, uint32_t parallelism, HistoryLog log,
+    SegmentReadStats* stats) {
+  co_return legacyRecoveryHistory(co_await readRecoveryTransactionsDecoded(cache, std::move(get), manifest, objectName,
+      parallelism, std::move(log), stats));
 }
 kj::Promise<void> downloadRecoverySnapshot(HistoryGet get, const ObjectManifest& manifest, const RootStorageRef& ref, const std::filesystem::path& stack,
     const std::string& staging, uint64_t partBytes, uint32_t parallelism, HistoryCheck check, HistoryYield yield, std::function<void(double)> observeFsync) {

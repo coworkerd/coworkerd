@@ -44,6 +44,12 @@ namespace coworkerd {
 struct SegmentReadStats;  // node/recovery-history.h
 class SegmentDecodeCache;  // node/recovery-history.h
 class PeerJournalWorker;
+struct TransactionRecord;  // node/durable-transaction.h
+struct TransactionPart {
+  uint64_t firstSequence;  // owner sequence of part zero in this source epoch, object and facet
+  uint32_t number;         // zero-based within the transaction
+  bool final;
+};
 
 // ---- The objects of the store ----
 //   nodes/<nodeId>/wal/<nodeEpoch>/<segment>           a segment of the node's log (immutable, 20 digits wide)
@@ -785,20 +791,35 @@ private:
   bool writeCacheMarker(bool clean);
   enum class RecoveryKind : uint8_t {
     HEADER, REPAIR_BEGIN, ISOLATED, REPAIR_DONE, REBUILD_BEGIN, REBUILD_DONE,
-    PUBLISHED, HEAL_BEGIN, HEAL_DONE
+    PUBLISHED, HEAL_BEGIN, HEAL_DONE, ISOLATED_GROUP
   };
   using RecoveryGeneration = std::pair<uint64_t, uint64_t>;
+  // The journal header identifies the local node. Its registered owner epoch
+  // identifies the originating process instance even after a restart.
+  using RecoveryGroupKey = std::pair<uint64_t, uint64_t>;  // owner epoch and first owner sequence
+  struct RecoveryGroup {
+    RecoveryGroupKey key;
+    uint64_t sourceDataEpoch = 0, txn = 0;
+    uint32_t facet = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;  // inclusive, sorted and coalesced
+  };
   struct RecoveryEvent {
     RecoveryKind kind = RecoveryKind::HEADER;
     std::string objectName;
     RecoveryGeneration generation;
     uint64_t shardEpoch = 0, nodeSeq = 0, dataEpoch = 0;
     uint32_t shard = 0;
+    std::optional<RecoveryGroup> group;
+  };
+  struct RecoveryExclusion {
+    RecoveryGeneration generation;
+    std::optional<RecoveryGroupKey> group;
   };
   struct RecoveryState {
     RecoveryGeneration repair, rebuild, repaired;
     bool repairPending = false, rebuildPending = false, published = false, healing = false;
-    std::map<std::pair<uint64_t, uint64_t>, RecoveryGeneration> exclusions;
+    std::map<std::pair<uint64_t, uint64_t>, RecoveryExclusion> exclusions;
+    std::map<RecoveryGroupKey, RecoveryEvent> groupExclusions;
   };
   struct RecoveryEpoch {
     bool modern = false, complete = false, crossedBoot = false, present = false;
@@ -809,6 +830,13 @@ private:
   bool appendRecovery(const std::vector<RecoveryEvent>& events, bool sync);
   bool beginRepair(Object& object);
   RecoveryEvent recoveryEvent(RecoveryKind kind, const Object& object, RecoveryGeneration generation) const;
+  bool recoveryExcluded(const LogRecord& record, std::optional<TransactionPart> part) const;
+  static bool validRecoveryGroup(const RecoveryGroup& group);
+  static bool matchesRecoveryGroup(const RecoveryEvent& event, const LogRecord& record, TransactionPart part);
+  RecoveryEvent recoveryGroupEvent(const Object& object, RecoveryGeneration generation,
+      const LogRecord& record, TransactionPart part) const;
+  static void addRecoveryGroupSequence(RecoveryEvent& event, const LogRecord& record, TransactionPart part);
+  static std::string recoveryGroupSource(const RecoveryEvent& event);
   void failRecovery(const std::string& reason);
   bool markCrossedBoot(uint64_t epoch);
   // The records this node's own log files hold, and each database cut back to the position they name.
@@ -882,7 +910,8 @@ private:
       CutHold& hold, RebuildRun& run);
   kj::Promise<OwnerHeartbeat> readOwnerHeartbeat(std::string nodeId, uint64_t epoch, double& probeAtMs);
   void isolate(const std::string& objectKey, uint64_t fromSeq, const std::string& reason);
-  void isolateRecords(const std::vector<uint64_t>& dropped, const std::string& key, const std::string& reason);
+  void isolateRecords(const std::vector<uint64_t>& dropped, const std::string& key, const std::string& reason,
+      Object* recoveryTarget = nullptr);
   void isolateObjectPending(Object& object, const std::string& reason);
   void markRepair(Object& object, const std::string& reason);
   bool ownerFenced(const std::string& namespaceId, uint32_t shard, uint64_t epoch) const;
@@ -919,13 +948,30 @@ private:
   };
   kj::Promise<void> sealLoop();
   kj::Promise<void> sealNow(std::string reason);
+  using SealedFrames = std::map<std::string, std::tuple<uint32_t, uint32_t, uint32_t>>;
+  kj::Promise<void> sealMultipart(std::string reason, uint64_t selectionEnd);
+  kj::Promise<void> finishSeal(uint64_t first, uint64_t last, uint64_t segment, uint64_t epoch,
+      const std::set<std::string>& touched, const SealedFrames& frames);
+  bool sealSelectionCurrent(uint64_t epoch, uint64_t revision) const;
   bool sealDrainExpired() const;
   // With `offLoop` (holding `body`), the store requests run on a worker thread with a client of their own.
   kj::Promise<bool> uploadSegment(const SegmentHeader& header, const std::string& body,
       std::string payloadSha256 = {}, bool observeDrainDeadline = false,
       std::shared_ptr<const std::string> offLoop = nullptr);
+  struct SealPublication {
+    uint64_t epoch, revision, shardEpoch;
+    std::vector<ManifestSegment> segments;
+  };
+  struct MultipartSeal {
+    uint64_t epoch, revision, first, last, segment;
+    std::map<std::string, SealPublication> remaining;
+    SealedFrames frames;
+    std::set<std::string> published;
+  };
+  kj::Promise<void> publishMultipartSeal();
   kj::Promise<bool> writeManifest(Object& object, bool withSnapshot,
-      std::optional<uint64_t> expectedRevision = std::nullopt, const SnapshotImage* image = nullptr);
+      std::optional<uint64_t> expectedRevision = std::nullopt, const SnapshotImage* image = nullptr,
+      const SealPublication* publication = nullptr);
   kj::Promise<void> snapshotIfDue(std::string objectName);
   kj::Promise<void> uploadSnapshotPart(std::string namespaceId, std::string objectId, uint64_t sequence,
       uint32_t facetId, uint64_t part, std::string bytes);
@@ -1052,6 +1098,8 @@ private:
       std::function<void(double)> observeFsync = {});
   kj::Promise<std::vector<LogRecord>> readSegments(const ObjectManifest& manifest, const std::string& objectName,
       SegmentReadStats* stats = nullptr);
+  kj::Promise<std::vector<TransactionRecord>> readTransactionSegments(
+      const ObjectManifest& manifest, const std::string& objectName, SegmentReadStats* stats);
   struct TailRecovery {
     struct Source { uint64_t shardEpoch, nodeEpoch; bool ownerComplete; };
     std::vector<Source> sources;
@@ -1081,14 +1129,21 @@ private:
   kj::Promise<void> retireFencedTails(Object& object, const ObjectManifest& manifest);
   class ReplayState;
   kj::Promise<std::map<uint32_t, Facet>> replayToAsync(RootStorageRef destination, std::string historyName,
-      uint64_t bookkeepingEpoch, std::string staging, std::vector<LogRecord> history,
+      uint64_t bookkeepingEpoch, std::string staging, std::vector<TransactionRecord> history,
       std::vector<ManifestFacet> facets, uint64_t snapshotShardEpoch,
       std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void(const LogRecord&)> beforeWrite,
       std::function<void()> check, std::function<void(double)> observeFsync = {});
-  kj::Promise<std::map<uint32_t, Facet>> replayRebuildFiles(const std::string& objectName, RootStorageRef storage,
+  struct RebuildReplay {
+    std::map<uint32_t, Facet> facets;
+    std::vector<std::pair<uint64_t, uint64_t>> discardedLocalParts;  // node epoch and sequence
+    std::set<std::pair<uint64_t, uint64_t>> completeParts;            // shard epoch and sequence
+  };
+  kj::Promise<RebuildReplay> replayRebuildFiles(const std::string& objectName, RootStorageRef storage,
       uint64_t targetEpoch, std::string staging, std::vector<LogRecord> history, std::vector<ManifestFacet> facets,
       uint64_t snapshotShardEpoch, std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void()> check,
-      std::function<void(double)> observeFsync);
+      std::function<void(double)> observeFsync, std::vector<TransactionRecord> localParts,
+      std::vector<TransactionRecord> publishedParts);
+  void excludeUnfinishedParts(Object& object, const RebuildReplay& replay);
   kj::Promise<void> measureRecoveryLoop();
   kj::Promise<void> sweepSegmentCache();
   kj::Promise<std::optional<uint32_t>> replaceRebuiltFiles(const std::string& objectName, RootStorageRef storage,
@@ -1135,6 +1190,9 @@ private:
   std::map<uint64_t, std::shared_ptr<const std::string>> records;
   // Changes that invalidate a pending normal-seal selection; appends are outside its fixed prefix.
   uint64_t sealSelectionRevision = 0;
+  // Keep only references once every segment is uploaded. A partial publication
+  // can resume with the same immutable keys after an object-store failure.
+  std::optional<MultipartSeal> multipartSeal;
   std::map<uint64_t, LogRecord> parsed;
   // Sequences in `parsed`, ordered within the logical object (including its facets).
   std::map<std::string, std::set<uint64_t>, std::less<>> unsealedByObject;
@@ -1148,6 +1206,8 @@ private:
   // Same order as earlier (node epoch, then node sequence) within each object.
   using EarlierPosition = std::pair<uint64_t, uint64_t>;
   std::map<std::string, std::set<EarlierPosition>, std::less<>> earlierByObject;
+  // Only indexed, unsealed predecessor records can have a part descriptor.
+  std::map<EarlierPosition, TransactionPart> earlierParts;
   void indexEarlierRecord(EarlierPosition position, const LogRecord& record);
   void unindexEarlierRecord(EarlierPosition position, const LogRecord& record);
   std::map<uint64_t, std::map<uint64_t, LogRecord>> earlier;

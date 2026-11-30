@@ -1,6 +1,7 @@
 #pragma once
 
 #include "durable-log.h"
+#include "durable-transaction.h"
 #include <deque>
 #include <functional>
 
@@ -40,13 +41,16 @@ kj::Promise<FileDigest> recoveryFileDigestAsync(const std::filesystem::path& pat
 kj::Promise<std::vector<LogRecord>> readRecoverySegments(HistoryGet get, const ObjectManifest& manifest,
     const std::string& objectName, uint32_t parallelism, HistoryCheck check = {}, HistoryLog log = {},
     HistoryBudget* budget = nullptr, HistoryYield yield = {}, SegmentReadStats* stats = nullptr);
+kj::Promise<std::vector<TransactionRecord>> readRecoveryTransactions(HistoryGet get, const ObjectManifest& manifest,
+    const std::string& objectName, uint32_t parallelism, HistoryCheck check = {}, HistoryLog log = {},
+    HistoryBudget* budget = nullptr, HistoryYield yield = {}, SegmentReadStats* stats = nullptr);
 // One segment of the store, downloaded once, its digest and records checked and decoded on a worker thread, and its
 // records grouped by object in segment order. Shared read-only by every rebuild that names the segment. Whoever
 // drops the last reference (an eviction, an idle sweep, the last reader of an evicted entry), the segment is freed
 // on a background thread: it holds up to ~10^5 records, and freeing them on the event loop would stall it.
 struct DecodedSegment {
   SegmentHeader header;
-  std::map<std::string, std::vector<LogRecord>, std::less<>> byObject;
+  std::map<std::string, std::vector<TransactionRecord>, std::less<>> byObject;
   uint64_t encodedBytes = 0, bytes = 0, records = 0;
   double downloadMs = 0, decodeMs = 0, groupMs = 0;
 };
@@ -116,6 +120,9 @@ private:
 // readRecoverySegments' records for one object -- the same records, in the same order, with the same exclusion
 // evidence and the same errors -- with each segment taken from `cache` instead of downloaded and decoded per object.
 kj::Promise<std::vector<LogRecord>> readRecoverySegmentsDecoded(SegmentDecodeCache& cache, HistoryGet get,
+    const ObjectManifest& manifest, const std::string& objectName, uint32_t parallelism, HistoryLog log = {},
+    SegmentReadStats* stats = nullptr);
+kj::Promise<std::vector<TransactionRecord>> readRecoveryTransactionsDecoded(SegmentDecodeCache& cache, HistoryGet get,
     const ObjectManifest& manifest, const std::string& objectName, uint32_t parallelism, HistoryLog log = {},
     SegmentReadStats* stats = nullptr);
 kj::Promise<std::string> fetchRecoveryPart(HistoryGet get, const ObjectManifest& manifest,
