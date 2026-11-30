@@ -1,4 +1,5 @@
 #include "durable-log.h"
+#include "peer-auth.h"
 #include "peer-journal-worker.h"
 #include "durable-tail-legacy-test.capnp.h"
 #include "durable-transaction.h"
@@ -3141,8 +3142,8 @@ struct DurableLogChannelTest {
     MembershipView membership;
     membership.heldEpochs.insert("9");
     const std::string ns(64, 'a');
-    if (mode == "seal-multipart") {
-      sealMultipartPublication(temp, io, store, config, membership, ns);
+    if (mode.starts_with("seal-multipart")) {
+      sealMultipartPublication(temp, io, store, config, membership, ns, mode);
       return;
     }
     if (mode == "recovery-transaction-segments") {
@@ -3359,7 +3360,7 @@ struct DurableLogChannelTest {
   }
 
   static void sealMultipartPublication(const std::filesystem::path& disk, kj::AsyncIoContext& io,
-      HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership, const std::string& ns) {
+      HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership, const std::string& ns, std::string_view mode) {
     auto& timer = io.provider->getTimer();
     DurableLog::Settings settings{"new", "new-instance", disk, {}};
     settings.config.segmentBytes = 64u << 10;
@@ -3423,6 +3424,61 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(log.readManifest(ns, a).wait(io.waitScope)->segments.size() == 2);
     KJ_REQUIRE(!log.readManifest(ns, b).wait(io.waitScope));
     store.fail.clear();
+    if (mode != "seal-multipart") {
+      // A has published but the old owner still holds both parts until B publishes.
+      auto successor = *log.readManifest(ns, a).wait(io.waitScope);
+      const auto complete = successor.segments;
+      ++successor.shardEpoch;
+      successor.writerNodeId = "successor";
+      ++successor.revision;
+      successor.segments.pop_back();
+      store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+      KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+      KJ_REQUIRE(log.records.size() == 3 && log.transferredTailRecords == 0,
+          "a successor naming only the first part cannot prove a transfer");
+      successor.segments = complete;
+      ++successor.revision;
+      store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+      if (mode == "seal-multipart-fenced-rotation") {
+        log.setNodeEpoch(10).wait(io.waitScope);
+        KJ_REQUIRE(log.earlier.at(9).size() == 3 && log.earlierParts.size() == 2);
+        // The restart path also marks an earlier epoch as restored. A successor's
+        // ownership alone still cannot account for the group's only complete copy.
+        log.restoredEpochs.insert(9);
+        successor.segments.clear();
+        ++successor.revision;
+        store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+        KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+        KJ_REQUIRE(log.earlier.at(9).size() == 3 && log.earlierParts.size() == 2 && !log.restoredUnaccountedRecords);
+        successor.segments = complete;
+        ++successor.revision;
+        store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+        KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+        KJ_REQUIRE(log.earlier.at(9).size() == 1 && log.earlier.at(9).contains(2) && log.earlierParts.empty() &&
+            log.transferredTailRecords == 2 && !log.earlierByObject.contains(ns + "/" + a),
+            "retirement removes both predecessor records and their indexes");
+        return;
+      }
+      auto original = log.records.at(3);
+      auto changed = *decodeTransactionRecord(*original);
+      ++changed.record.txn;
+      log.records.at(3) = std::make_shared<const std::string>(encodeTransactionPart(changed.record, *changed.part));
+      KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+      KJ_REQUIRE(log.records.size() == 3 && log.transferredTailRecords == 0,
+          "a matching first part cannot retire while its confirmed sibling differs");
+      log.records.at(3) = original;
+      KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+      KJ_REQUIRE(log.records.size() == 1 && log.records.contains(2) && log.transferredTailRecords == 2,
+          "a successor naming the whole transaction releases exactly the fenced object's parts");
+      add(recoveryPage(ns + "/" + b, done), 4, std::nullopt);
+      for (uint64_t next : {2, 4}) {
+        log.sealNow("test").wait(io.waitScope);
+        KJ_REQUIRE(log.sealedSeq == next && trims.back() == next);
+      }
+      KJ_REQUIRE(log.records.empty() && log.readManifest(ns, b).wait(io.waitScope)->segments.size() == 2,
+          "unrelated work advances its manifest and the peer trim");
+      return;
+    }
     log.sealNow("test").wait(io.waitScope);
     const auto manifest = log.readManifest(ns, a).wait(io.waitScope);
     KJ_REQUIRE(manifest.has_value() && manifest->revision == 2 && manifest->segments.size() == 2);
@@ -3861,6 +3917,69 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(caught, "a wrong per-object decision is detected", int(control));
     }
   }
+  static void peerConnectCapabilities() {
+    auto temp = (std::filesystem::temp_directory_path() / "peer-connect-capabilities-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    const auto path = std::filesystem::path(temp) / "keys.json";
+    std::ofstream(path) << "{\"keys\":[{\"id\":\"fixture\",\"secret\":\"" << std::string(64, '1') << "\"}]}";
+    std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    PeerAuth owner({path.string(), 30000}, "owner", timer);
+    PeerAuth holder({path.string(), 30000}, "holder", timer);
+    kj::HttpHeaderTable::Builder builder;
+    auto table = builder.build();
+    using Direction = PeerAuth::ConnectDirection;
+    constexpr auto both = PEER_PROTECTED_APPEND | PEER_MULTIPART_WAL;
+    constexpr auto future = 1ull << 63;
+
+    // The signed request still verifies through the revision-2 verifier.
+    kj::HttpHeaders request(*table);
+    const auto challenge = owner.signConnect(request, "holder", both | future);
+    const auto verified = holder.verify(request, "CONNECT", "coworkerd-peer");
+    KJ_REQUIRE(verified.refusal.empty());
+    const auto advertisedOwner = holder.verifyConnectCapabilities(request, verified.connect, Direction::REQUEST);
+    KJ_REQUIRE(advertisedOwner == both);
+    kj::HttpHeaders response(*table);
+    holder.addConnectCapabilities(response, verified.connect, Direction::RESPONSE, both | future);
+    const auto advertisedHolder = owner.verifyConnectCapabilities(response, challenge, Direction::RESPONSE);
+    KJ_REQUIRE(advertisedHolder == both && peerStreamAcceptsMultipart(true, advertisedOwner, advertisedHolder));
+    KJ_REQUIRE(!peerStreamAcceptsMultipart(false, both, both));
+    KJ_REQUIRE(!peerStreamAcceptsMultipart(true, PEER_MULTIPART_WAL, both));
+    KJ_REQUIRE(!peerStreamAcceptsMultipart(true, both, PEER_PROTECTED_APPEND));
+    KJ_REQUIRE(!peerStreamAcceptsMultipart(true, both, 0));
+
+    // A positive response belongs to this nonce and direction. An unsigned
+    // status header and a legacy request/response negotiate no new format.
+    kj::HttpHeaders otherRequest(*table);
+    const auto other = owner.signConnect(otherRequest, "holder", both);
+    KJ_REQUIRE(owner.verifyConnectCapabilities(response, other, Direction::RESPONSE) == 0);
+    KJ_REQUIRE(owner.verifyConnectCapabilities(response, challenge, Direction::REQUEST) == 0);
+    kj::HttpHeaders unsignedResponse(*table);
+    unsignedResponse.addPtrPtr("X-Coworkerd-Peer-Capabilities", "3");
+    KJ_REQUIRE(owner.verifyConnectCapabilities(unsignedResponse, challenge, Direction::RESPONSE) == 0);
+    kj::HttpHeaders legacy(*table);
+    owner.sign(legacy, "CONNECT", "coworkerd-peer", "holder");
+    const auto legacyVerdict = holder.verify(legacy, "CONNECT", "coworkerd-peer");
+    KJ_REQUIRE(legacyVerdict.refusal.empty() &&
+        holder.verifyConnectCapabilities(legacy, legacyVerdict.connect, Direction::REQUEST) == 0);
+    kj::HttpHeaders anonymousRequest(*table);
+    PeerAuth anonymous({}, "owner", timer);
+    KJ_REQUIRE(anonymous.signConnect(anonymousRequest, "holder", both).nonce.empty());
+    KJ_REQUIRE(owner.verifyConnectCapabilities(response, {}, Direction::RESPONSE) == 0);
+
+    MemberRecord record{"owner", "owner:8934", "active", "owner-instance", 7};
+    record.peerCapabilities = both | future;
+    const auto advertised = parseMemberRecord(memberRecordJson(record));
+    KJ_REQUIRE(advertised.has_value() && advertised->peerCapabilities == both);
+    const auto oldMember = parseMemberRecord(R"({"nodeId":"holder","epoch":"9","instance":"legacy"})");
+    KJ_REQUIRE(oldMember.has_value() && oldMember->peerCapabilities == 0);
+    const auto invalid = parseMemberRecord(
+        R"({"nodeId":"holder","epoch":"9","instance":"legacy","peerCapabilities":"18446744073709551616"})");
+    KJ_REQUIRE(invalid.has_value() && invalid->peerCapabilities == 0);
+  }
+
   static void persistentPeerAppend() {
     capnp::MallocMessageBuilder legacyResponse;
     legacyResponse.initRoot<tailtest::legacy::DurableLogOpenResult>();
@@ -4391,6 +4510,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "peer-journal-credit") coworkerd::runPeerJournalCreditTests();
   else if (mode == "peer-journal-epoch") coworkerd::runPeerJournalReceiverEpochTests();
 #endif
+  else if (mode == "peer-connect-capabilities") coworkerd::DurableLogChannelTest::peerConnectCapabilities();
   else if (mode == "persistent-peer-append") coworkerd::DurableLogChannelTest::persistentPeerAppend();
   else if (mode == "persistent-peer-multipart-ingress") coworkerd::DurableLogChannelTest::persistentPeerMultipartIngress();
   else if (mode == "persistent-peer-append-queue-limit") coworkerd::DurableLogChannelTest::persistentPeerAppendQueueLimit();
@@ -4421,7 +4541,8 @@ int main(int argc, char* argv[]) {
   else if (mode == "recovery-requeue") coworkerd::DurableLogChannelTest::recoveryRequeue();
   else if (mode == "recovery-final-per-object") coworkerd::DurableLogChannelTest::recoveryFinalPerObject();
   else if (mode == "recovery-transaction-cut" || mode == "recovery-transaction-startup" ||
-      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-segments" || mode == "seal-multipart")
+      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-segments" ||
+      mode == "seal-multipart" || mode == "seal-multipart-fenced" || mode == "seal-multipart-fenced-rotation")
     coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
   else if (mode == "recovery-transaction-exclusion") coworkerd::DurableLogChannelTest::recoveryTransactionExclusion();
   else if (mode == "peer-multipart-confirmation") coworkerd::DurableLogChannelTest::multipartPeerConfirmation();
