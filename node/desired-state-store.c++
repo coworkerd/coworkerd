@@ -84,6 +84,9 @@ public:
     co_await pollShared();
   }
   std::optional<ObjectResponse> startupRootFormat() const override { return rootAtStart; }
+  DurableRootFormat durableRootFormatAtStart() const override {
+    return rootAtStart ? parseDurableRootFormat(rootAtStart->bytes) : DurableRootFormat::UNKNOWN;
+  }
   void reload() override { KJ_FAIL_REQUIRE("reload is only available for the file backend"); }
   const DeploymentState& state() const override { return current; }
   std::shared_ptr<const VersionDefinition> find(const VersionPin& pin, std::string& reason) const override {
@@ -186,7 +189,7 @@ public:
     std::ostringstream out;
     out << "{\"backend\":\"objectStore\",\"revision\":\"" << current.revision()
         << "\",\"generation\":" << current.generation()
-        << ",\"durableRootFormatAtStart\":" << uint32_t(rootAtStart ? parseDurableRootFormat(rootAtStart->bytes) : DurableRootFormat::UNKNOWN);
+        << ",\"durableRootFormatAtStart\":" << uint32_t(durableRootFormatAtStart());
     if (full) {
       out << ",\"activeVersions\":" << activeVersionsJson(current, false, STATUS_ACTIVE_LIMIT)
           << ",\"activeVersionDetails\":" << activeVersionsJson(current, true, STATUS_ACTIVE_LIMIT)
