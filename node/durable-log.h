@@ -1097,7 +1097,7 @@ private:
   kj::Promise<void> retireFencedTails(Object& object, const ObjectManifest& manifest);
   class ReplayState;
   kj::Promise<std::map<uint32_t, Facet>> replayToAsync(RootStorageRef destination, std::string historyName,
-      uint64_t bookkeepingEpoch, std::string staging, std::vector<LogRecord> history,
+      uint64_t bookkeepingEpoch, std::string staging, std::vector<TransactionRecord> history,
       std::vector<ManifestFacet> facets, uint64_t snapshotShardEpoch,
       std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void(const LogRecord&)> beforeWrite,
       std::function<void()> check, std::function<void(double)> observeFsync = {});

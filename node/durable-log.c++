@@ -6296,6 +6296,21 @@ void requirePublishedTransactions(const std::vector<TransactionRecord>& history,
   for (const auto& [facet, validator] : facets)
     KJ_REQUIRE(!validator.hasUnfinishedTransaction(), "published WAL transaction is incomplete", facet);
 }
+
+kj::Promise<std::vector<TransactionRecord>> validatePublishedHistory(std::vector<TransactionRecord> history,
+    uint64_t snapshotEpoch, const std::vector<ManifestFacet>& facets,
+    const std::set<std::pair<uint64_t, uint64_t>>& excluded) {
+  if (std::none_of(history.begin(), history.end(), [](const auto& entry) { return entry.part.has_value(); }))
+    co_return history;
+  std::map<uint32_t, uint64_t> snapshot;
+  for (const auto& facet : facets) snapshot.emplace(facet.facetId, facet.upToSeq);
+  co_return co_await backgroundValue([history = std::move(history), snapshotEpoch,
+      snapshot = std::move(snapshot), excluded]() mutable {
+    // Only the records named by this revision can prove a published group.
+    requirePublishedTransactions(history, snapshotEpoch, snapshot, excluded);
+    return std::move(history);
+  });
+}
 }  // namespace
 
 kj::Promise<std::vector<TransactionRecord>> DurableLog::readTransactionSegments(
@@ -6305,16 +6320,8 @@ kj::Promise<std::vector<TransactionRecord>> DurableLog::readTransactionSegments(
       [this](std::string key) { return store->get(std::move(key)); }, manifest, objectName,
       settings.config.recoverParallelism,
       [this](const std::string& event, const std::string& fields) { log(event, fields); }, stats);
-  if (std::none_of(history.begin(), history.end(), [](const auto& entry) { return entry.part.has_value(); }))
-    co_return history;
-  std::map<uint32_t, uint64_t> snapshot;
-  for (const auto& facet : manifest.facets) snapshot.emplace(facet.facetId, facet.upToSeq);
-  co_return co_await backgroundValue([history = std::move(history), snapshotEpoch = manifest.snapshotShardEpoch,
-      snapshot = std::move(snapshot), excluded = std::set(manifest.isolated.begin(), manifest.isolated.end())]() mutable {
-    // Only the records named by this revision can prove a published group.
-    requirePublishedTransactions(history, snapshotEpoch, snapshot, excluded);
-    return std::move(history);
-  });
+  const std::set<std::pair<uint64_t, uint64_t>> excluded(manifest.isolated.begin(), manifest.isolated.end());
+  co_return co_await validatePublishedHistory(std::move(history), manifest.snapshotShardEpoch, manifest.facets, excluded);
 }
 
 kj::Promise<void> DurableLog::sweepSegmentCache() {
@@ -7498,15 +7505,17 @@ private:
   uint64_t applied = 0, skipped = 0;
 };
 kj::Promise<std::map<uint32_t, DurableLog::Facet>> DurableLog::replayToAsync(RootStorageRef destination,
-    std::string historyName, uint64_t bookkeepingEpoch, std::string staging, std::vector<LogRecord> history,
+    std::string historyName, uint64_t bookkeepingEpoch, std::string staging, std::vector<TransactionRecord> history,
     std::vector<ManifestFacet> facets, uint64_t snapshotShardEpoch,
     std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void(const LogRecord&)> beforeWrite,
     std::function<void()> check, std::function<void(double)> observeFsync) {
+  history = co_await validatePublishedHistory(std::move(history), snapshotShardEpoch, facets, drop);
+  check();
   ReplayState state(settings.stackDirectory, std::move(destination), std::move(historyName), bookkeepingEpoch,
       std::move(staging), std::move(facets), snapshotShardEpoch, std::move(drop), std::move(beforeWrite));
   auto began = monotonicTimeMs();
-  for (auto& record : history) {
-    state.add(std::move(record));
+  for (auto& entry : history) {
+    state.add(std::move(entry.record));
     if (monotonicTimeMs() - began >= 2) {
       co_await timer.afterDelay(0 * kj::MILLISECONDS); check(); began = monotonicTimeMs();
     }

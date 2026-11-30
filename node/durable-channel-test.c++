@@ -4,6 +4,7 @@
 #include "durable-transaction.h"
 #include "durable-shards.h"
 #include "parked-websocket.h"
+#include "recovery-history.h"
 
 #include "support.h"
 #include "json.h"
@@ -3153,9 +3154,35 @@ struct DurableLogChannelTest {
         manifest.segments.push_back({"new", 9, segment, other.nodeSeq, other.nodeSeq, 1});
       }
       store.objects[objectManifestKey(ns, objectId, 1)] = objectManifestJson(manifest);
+      auto get = [&](std::string key) { return log.store->get(std::move(key)); };
+      auto yield = [&] { return timer.afterDelay(0 * kj::MILLISECONDS); };
+      HistoryBudget budget;
+      auto checkedHistory = readRecoveryTransactions(get, manifest, ns + "/" + objectId, 1, {}, {}, &budget, yield)
+          .wait(io.waitScope);
+      KJ_REQUIRE(budget.records == checkedHistory.size() && budget.payloadBytes > 0);
+      const bool invalid = conflicting || referenced.size() != wal.size();
+      const auto stagedSeed = object.databasePath(disk, 0, "", ".seed-test");
+      auto seedError = kj::runCatchingExceptions([&] {
+        const auto replayed = log.replayToAsync(object, ns + "/" + objectId, 1, ".seed-test", std::move(checkedHistory),
+            {}, 0, {}, {}, [] {}).wait(io.waitScope);
+        KJ_REQUIRE(replayed.at(0).checkpointedSeq == 3 && replayed.at(0).txn == 2);
+      });
+      if (invalid) {
+        KJ_REQUIRE(seedError != kj::none && !std::filesystem::exists(stagedSeed));
+      } else {
+        KJ_REQUIRE(seedError == kj::none && readFile(stagedSeed) == commit);
+        HistoryBudget tooSmall;
+        tooSmall.payloadLimit = 1;
+        std::string refusal;
+        tooSmall.refuse = [&](uint64_t, uint64_t, const std::string& what) { refusal = what; };
+        auto tooLarge = kj::runCatchingExceptions([&] {
+          readRecoveryTransactions(get, manifest, ns + "/" + objectId, 1, {}, {}, &tooSmall, yield).wait(io.waitScope);
+        });
+        KJ_REQUIRE(tooLarge != kj::none && refusal == "payloadBytes");
+      }
       const auto ready = timer.timeoutAfter(5 * kj::SECONDS, log.openObject({ns, objectId, "", 1, 1, 1}, false))
           .wait(io.waitScope);
-      if (conflicting || referenced.size() != wal.size()) {
+      if (invalid) {
         KJ_REQUIRE(!ready.ready && ready.code == "STORAGE_UNAVAILABLE", ready.code.c_str(), ready.reason.c_str());
         KJ_REQUIRE(!std::filesystem::exists(object.databasePath(disk, 0)));
         KJ_REQUIRE(log.readManifest(ns, objectId).wait(io.waitScope)->revision == 1);

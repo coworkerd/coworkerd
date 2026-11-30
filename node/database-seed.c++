@@ -180,13 +180,14 @@ kj::Promise<void> DatabaseSeed::run(std::shared_ptr<Job> job) {
   requireStorage(used.status == 200 || used.status == 404, "cannot check target use");
   if (used.status == 200) { job->errorCode = "SEED_TARGET_IN_USE"; KJ_FAIL_REQUIRE("destination already exists and is in use"); }
   job->phase = "reading-segments";
-  auto records = co_await readRecoverySegments(get, source, input.sourceNamespace + "/" + input.sourceObject,
+  auto records = co_await readRecoveryTransactions(get, source, input.sourceNamespace + "/" + input.sourceObject,
       1, checkOwner, {}, &job->budget, [this]() { return log.timer.afterDelay(0 * kj::MILLISECONDS); }); checkOwner();
   uint64_t imageBytes = source.snapshotBytes;
-  for (const auto& record : records) KJ_REQUIRE(record.facetId == 0, "source history is not a root database");
   // Reserve before writing. The base is the cleaner's accounting (logs plus
   // tracked database/WAL files), sampled once after evicting eligible cold files.
-  for (const auto& record : records) {
+  for (const auto& entry : records) {
+    const auto& record = entry.record;
+    KJ_REQUIRE(record.facetId == 0, "source history is not a root database");
     const auto page = record.pageSize;
     if (record.kind != LogRecordKind::FRAMES || !page) continue;
     for (size_t at = 0; at + 8 <= record.frameBytes.size(); at += uint64_t(page) + 24) {

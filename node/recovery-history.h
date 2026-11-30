@@ -41,6 +41,9 @@ kj::Promise<FileDigest> recoveryFileDigestAsync(const std::filesystem::path& pat
 kj::Promise<std::vector<LogRecord>> readRecoverySegments(HistoryGet get, const ObjectManifest& manifest,
     const std::string& objectName, uint32_t parallelism, HistoryCheck check = {}, HistoryLog log = {},
     HistoryBudget* budget = nullptr, HistoryYield yield = {}, SegmentReadStats* stats = nullptr);
+kj::Promise<std::vector<TransactionRecord>> readRecoveryTransactions(HistoryGet get, const ObjectManifest& manifest,
+    const std::string& objectName, uint32_t parallelism, HistoryCheck check = {}, HistoryLog log = {},
+    HistoryBudget* budget = nullptr, HistoryYield yield = {}, SegmentReadStats* stats = nullptr);
 // One segment of the store, downloaded once, its digest and records checked and decoded on a worker thread, and its
 // records grouped by object in segment order. Shared read-only by every rebuild that names the segment. Whoever
 // drops the last reference (an eviction, an idle sweep, the last reader of an evicted entry), the segment is freed
