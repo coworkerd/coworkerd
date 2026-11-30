@@ -346,19 +346,22 @@ export async function forwardingLoopHttpDrain(cluster) {
       stop.abort();
     }
 
-    await eventually('the node exits after completing its admitted request', async () => {
+    const status = await eventually('the node exits after completing its admitted request', async () => {
       const status = await cluster.command('docker', ['inspect', '--format',
         '{{.State.Status}} {{.State.ExitCode}}', container], { timeout: 5000 });
-      assert.equal(status, 'exited 0');
-      const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node], { timeout: 5000 });
-      const prefix = '[server-drain] ';
-      const exit = logs.split('\n').filter(line => line.startsWith(prefix))
-        .map(line => JSON.parse(line.slice(prefix.length))).findLast(row => row.event === 'exit');
-      assert.ok(exit, 'the node logged its final drain record');
-      assert.ok(['drained', 'waited'].includes(exit.record.outcome), JSON.stringify(exit.record));
-      assert.equal(exit.record.inFlightNow.ingress, 0);
-      assert.equal(exit.record.cutIngress, 0);
-      assert.equal(exit.record.killedCalls, 0);
-    }, { timeout: 15000 });
+      assert.match(status, /^exited \d+$/);
+      return status;
+    }, { timeout: 20000 });
+    assert.equal(status, 'exited 0');
+    const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node], { timeout: 5000 });
+    const prefix = '[server-drain] ';
+    const exit = logs.split('\n').filter(line => line.startsWith(prefix))
+      .map(line => JSON.parse(line.slice(prefix.length))).findLast(row => row.event === 'exit');
+    assert.ok(exit, 'the node logged its final drain record');
+    assert.ok(['drained', 'waited'].includes(exit.record.outcome), JSON.stringify(exit.record));
+    assert.equal(exit.record.inFlightNow.ingress, 0);
+    assert.equal(exit.record.cutIngress, 0);
+    assert.equal(exit.record.killedCalls, 0);
+    assert.equal(exit.record.killedProcesses, 0);
   });
 }

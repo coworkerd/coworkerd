@@ -166,7 +166,8 @@ function defaultSuites() {
     { selected: [['threaded-alarm-wall-time', alarmRequestLease]], options: { alarmWallMs: 1000 } },
     { selected: [['forwarding-loop-http-drain', forwardingLoopHttpDrain]], options: {
       singleNode: true,
-      configureNode: () => ({ ...configureLocalHttpRelay(), drainTimeoutMs: 15000 }),
+      // Exercise the one ordinary generation serving the request at drain.
+      configureNode: () => ({ ...configureLocalHttpRelay(), quarantineProcesses: 0, drainTimeoutMs: 15000 }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
     } },
   ];
