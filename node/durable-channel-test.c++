@@ -3535,6 +3535,33 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(log.readManifest(ns, a).wait(io.waitScope)->segments.size() == 2);
     KJ_REQUIRE(!log.readManifest(ns, b).wait(io.waitScope));
     store.fail.clear();
+    if (mode == "seal-multipart-published-rotation") {
+      const std::set<uint64_t> published{1, 3};
+      KJ_REQUIRE(log.multipartPublished == published && log.sealedSeq == 0);
+      log.setNodeEpoch(10).wait(io.waitScope);
+      KJ_REQUIRE(log.multipartPublished.empty() && log.records.empty() &&
+          log.sealedSeq == 0 && log.earlier.at(9).size() == 3 && log.earlierParts.size() == 2);
+      const auto oldRevision = log.readManifest(ns, a).wait(io.waitScope)->revision;
+      // The new epoch reuses sequence one. Only its own publication can advance its marker.
+      auto next = recoveryPage(ns + "/" + b, done);
+      next.nodeEpoch = 10;
+      next.nodeSeq = 1;
+      auto bytes = std::make_shared<const std::string>(encodeLogRecord(next));
+      log.records.emplace(1, bytes);
+      log.recordBytes = bytes->size();
+      log.rememberParsedRecord(next);
+      log.nextSeq = log.appendedSeq = 1;
+      log.sealNow("new-epoch-wait").wait(io.waitScope);
+      KJ_REQUIRE(!log.multipartSeal && log.records.contains(1) && log.sealedSeq == 0 &&
+          !log.readManifest(ns, b).wait(io.waitScope));
+      log.confirmed.insert(1);
+      log.sealNow("new-epoch-ready").wait(io.waitScope);
+      const auto current = log.readManifest(ns, b).wait(io.waitScope);
+      KJ_REQUIRE(current.has_value() && current->segments.size() == 1 && current->segments.front().nodeEpoch == 10 &&
+          log.sealedSeq == 1 && log.readManifest(ns, a).wait(io.waitScope)->revision == oldRevision);
+      KJ_REQUIRE(log.earlier.at(9).size() == 3 && log.earlierParts.size() == 2);
+      return;
+    }
     if (mode.starts_with("seal-multipart-fenced")) {
       // A has published but the old owner still holds both parts until B publishes.
       auto successor = *log.readManifest(ns, a).wait(io.waitScope);
