@@ -10,7 +10,7 @@ import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementSatur
 import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
-import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner, statelessColdWait,
+import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner, statelessColdWait, statelessColdCancel,
   statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers } from './stateless-copy-lifecycle.mjs';
 import { statelessPlacementOptions, statelessPlacementReceipt } from './stateless-placement-receipt.mjs';
 import { statelessDaemonAdmission } from './stateless-daemon-admission.mjs';
@@ -72,6 +72,12 @@ const webSocketAdmissionOptions = {
   webSocketsPerNode: 2,
   // Keep the durable pool fixed while checking the descriptor reserve.
   configureNode: () => ({ processPool: { count: 1, inFlightLimit: 512 } }),
+};
+const coldOrdinaryOptions = {
+  singleNode: true,
+  configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 },
+    quarantineProcesses: 1, durableObjects: { processes: 0 } }),
+  nodeEnvironment: () => ({ COWORKERD_THREADED_SOURCE_DELAY_FOR_TEST: '5000' }),
 };
 
 function defaultSuites() {
@@ -150,12 +156,8 @@ function defaultSuites() {
       singleNode: true,
       configureNode: () => ({ quarantineProcesses: 0 }),
     } },
-    { selected: [['stateless-cold-wait', statelessColdWait]], options: {
-      singleNode: true,
-      configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 },
-        quarantineProcesses: 1, durableObjects: { processes: 0 } }),
-      nodeEnvironment: () => ({ COWORKERD_THREADED_SOURCE_DELAY_FOR_TEST: '5000' }),
-    } },
+    { selected: [['stateless-cold-wait', statelessColdWait]], options: coldOrdinaryOptions },
+    { selected: [['stateless-cold-cancel', statelessColdCancel]], options: coldOrdinaryOptions },
     { selected: [['stateless-daemon-admission', statelessDaemonAdmission]], options: {
       singleNode: true, platformFixture: () => [], daemonSampleFixture: true,
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 0 } }),

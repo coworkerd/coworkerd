@@ -67,6 +67,37 @@ export async function statelessColdWait(cluster) {
   }
 }
 
+export async function statelessColdCancel(cluster) {
+  const node = cluster.nodes[0];
+  const tenant = await cluster.tenant('stateless-cold-cancel');
+  const workerId = `${tenant.name}/counter`;
+  await cluster.deploy(tenant, 'counter', `
+    let calls = 0;
+    export default { fetch() { return new Response(String(++calls)); } };
+  `);
+  const path = '/' + workerId;
+  const client = new AbortController();
+  const cancelled = fetch(cluster.urls[node] + path, { signal: client.signal });
+  cancelled.catch(() => {});
+  try {
+    await eventually('first call is bootstrapping a cold ordinary owner', async () => {
+      const { lifecycle } = (await ordinary(cluster)).child;
+      assert.ok(lifecycle.copyOwners.some(owner => !owner.ready && owner.inFlight === 1));
+    }, { timeout: 3500, interval: 25 });
+    client.abort();
+    await assert.rejects(cancelled, { name: 'AbortError' });
+    assert.deepEqual(await request(cluster.urls[node], path, { timeout: 8000 }), { status: 200, text: '1' });
+    await eventually('the cancelled bootstrap released its call and owner charge', async () => {
+      const { lifecycle } = (await ordinary(cluster)).child;
+      assert.equal(lifecycle.copyThreads, 0);
+      assert.equal(lifecycle.resourceBudget.descriptors, 0);
+    }, { timeout: 6000, interval: 50 });
+  } finally {
+    client.abort();
+    await Promise.allSettled([cancelled]);
+  }
+}
+
 export async function statelessWaits(cluster) {
   const url = cluster.urls[cluster.nodes[0]];
   const tenant = await cluster.tenant(statelessOrigin.tenant);
