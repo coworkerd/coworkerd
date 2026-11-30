@@ -144,7 +144,15 @@ constexpr int DURABLE_LOG_FD = 9;
 // The node alone holds the write end; EOF on this read end ends workerd after node death.
 constexpr int PARENT_FD = 10;
 constexpr int ORDINARY_RSS_FD = 11;
-constexpr int LAST_WORKERD_SPAWN_TARGET = ORDINARY_RSS_FD;
+constexpr int LAST_WORKERD_SPAWN_TARGET = std::max({STDOUT_FILENO, STDERR_FILENO, EVENT_FD,
+    LISTEN_FD, LIFECYCLE_FD, BAND_FD, LAUNCHER_STATUS_FD, LAUNCHER_PROGRAM_FD,
+    DURABLE_LOG_FD, PARENT_FD, ORDINARY_RSS_FD});
+template <int target>
+constexpr int spawnTarget() {
+  static_assert(target >= 0 && target <= LAST_WORKERD_SPAWN_TARGET,
+      "a child descriptor target must be covered by the spawn-source reservation");
+  return target;
+}
 // The launcher's interface version (launcher/PROTOCOL.md) and its exit status for a failed launch.
 constexpr int LAUNCHER_PROTOCOL = 2, LAUNCH_FAILED_STATUS = 125;
 // A process the system call filter ended leaves this signal (the enforce mode).
@@ -163,10 +171,11 @@ int raised(int fd) {
   KJ_REQUIRE(moved >= 0, "cannot move a descriptor");
   return moved;
 }
-void inherit(posix_spawn_file_actions_t& actions, int source, int target) {
+template <int target>
+void inherit(posix_spawn_file_actions_t& actions, int source) {
   KJ_REQUIRE(source > LAST_WORKERD_SPAWN_TARGET,
       "a spawn source must be above the inherited descriptor numbers", source, target);
-  KJ_REQUIRE(posix_spawn_file_actions_adddup2(&actions, source, target) == 0);
+  KJ_REQUIRE(posix_spawn_file_actions_adddup2(&actions, source, spawnTarget<target>()) == 0);
 }
 void closeOnExec(int fd) { fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC); }
 // A close-on-exec pipe for limit events.
@@ -1039,8 +1048,8 @@ std::pair<int, std::string> capture(const std::vector<std::string>& args) {
   KJ_REQUIRE(pipe2(fds, O_CLOEXEC) == 0, "cannot create a pipe");
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
-  posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
-  posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_adddup2(&actions, fds[1], spawnTarget<STDOUT_FILENO>());
+  posix_spawn_file_actions_addopen(&actions, spawnTarget<STDERR_FILENO>(), "/dev/null", O_WRONLY, 0);
   std::vector<char*> argv;
   for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
   argv.push_back(nullptr);
@@ -2258,8 +2267,8 @@ public:
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
     auto cleanupActions = kj::defer([&] { posix_spawn_file_actions_destroy(&actions); });
-    inherit(actions, statusWrite, LAUNCHER_STATUS_FD);
-    inherit(actions, program, LAUNCHER_PROGRAM_FD);
+    inherit<LAUNCHER_STATUS_FD>(actions, statusWrite);
+    inherit<LAUNCHER_PROGRAM_FD>(actions, program);
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
     auto cleanupAttr = kj::defer([&] { posix_spawnattr_destroy(&attr); });
@@ -2625,11 +2634,12 @@ public:
     if (piped) {
       output.stdoutWrite = raised(output.stdoutWrite);
       output.stderrWrite = raised(output.stderrWrite);
-      inherit(actions, output.stdoutWrite, STDOUT_FILENO);
-      inherit(actions, output.stderrWrite, STDERR_FILENO);
+      inherit<STDOUT_FILENO>(actions, output.stdoutWrite);
+      inherit<STDERR_FILENO>(actions, output.stderrWrite);
     } else {
-      KJ_REQUIRE(posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600) == 0);
-      KJ_REQUIRE(posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO) == 0);
+      KJ_REQUIRE(posix_spawn_file_actions_addopen(&actions, spawnTarget<STDOUT_FILENO>(),
+          logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600) == 0);
+      KJ_REQUIRE(posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, spawnTarget<STDERR_FILENO>()) == 0);
     }
     const bool returnsBudgets = p->durable;
     auto parent = parentPipe(returnsBudgets);
@@ -2638,12 +2648,12 @@ public:
     p->parentWrite = parent.second;
     auto closeParentRead = kj::defer([parentRead] { ::close(parentRead); });
     // No action overwrites a later action's source or the pinned launcher executable.
-    inherit(actions, eventWrite, EVENT_FD);
-    inherit(actions, listener, LISTEN_FD);
-    inherit(actions, lifecycle, LIFECYCLE_FD);
-    inherit(actions, parentRead, PARENT_FD);
+    inherit<EVENT_FD>(actions, eventWrite);
+    inherit<LISTEN_FD>(actions, listener);
+    inherit<LIFECYCLE_FD>(actions, lifecycle);
+    inherit<PARENT_FD>(actions, parentRead);
     if (bandFd >= 0) {
-      inherit(actions, bandFd, BAND_FD);
+      inherit<BAND_FD>(actions, bandFd);
     }
     // The Durable Object log channel: the node keeps its own end and reads the frames the process ships.
     int durableLogFd = -1;
@@ -2652,7 +2662,7 @@ public:
       durableLogFd = raised(durableChannelOpen(p->id + "-" + std::to_string(p->generation),
           p->generation));
       if (durableLogFd >= 0) {
-        inherit(actions, durableLogFd, DURABLE_LOG_FD);
+        inherit<DURABLE_LOG_FD>(actions, durableLogFd);
       }
     }
     // The workerd file this generation runs, opened by the Server itself: the generation's identity is
@@ -2685,14 +2695,14 @@ public:
       fcntl(p->statusFd, F_SETFL, fcntl(p->statusFd, F_GETFL) | O_NONBLOCK);
       p->launched = true;
       if (sandbox.syscalls.active) p->syscallMode = sandbox.syscalls.mode;
-      inherit(actions, statusWrite, LAUNCHER_STATUS_FD);
-      inherit(actions, program, LAUNCHER_PROGRAM_FD);
+      inherit<LAUNCHER_STATUS_FD>(actions, statusWrite);
+      inherit<LAUNCHER_PROGRAM_FD>(actions, program);
     }
     if (!p->durable) {
       // The new process opens its own statm before the launcher changes the
       // mount namespace. Keep only that read-only descriptor in the child.
       KJ_REQUIRE(posix_spawn_file_actions_addopen(
-          &actions, ORDINARY_RSS_FD, "/proc/self/statm", O_RDONLY, 0) == 0,
+          &actions, spawnTarget<ORDINARY_RSS_FD>(), "/proc/self/statm", O_RDONLY, 0) == 0,
           "cannot arrange the ordinary RSS descriptor");
     }
 #endif

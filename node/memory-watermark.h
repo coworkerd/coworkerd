@@ -22,7 +22,11 @@ public:
   const char* ordinaryDaemonRefusal();
   static const char* ordinaryDaemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing = false);
   std::string json() const;
-  // This process's smaps/task_info and allocator snapshot; unavailable measurements are null.
+  struct DaemonAllocatorSample {
+    uint64_t arena = 0, inUse = 0, free = 0, mapped = 0, top = 0;
+  };
+  DaemonAllocatorSample daemonAllocatorSample() const;
+  // This process's smaps/task_info and cached allocator snapshot; unavailable measurements are null.
   // pid: Current daemon namespace PID; startTicks distinguishes PID reuse on Linux.
   // startTicks: Linux /proc/self/stat field 22; null on native macOS.
   // rssBytes: Current resident pages, read afresh from smaps_rollup or task_info.
@@ -42,7 +46,7 @@ public:
   // malloc.policy.mmapThresholdBytes: Startup-fixed 128 KiB mmap threshold (disables dynamic growth).
   // malloc.policy.topPadBytes: Startup-fixed zero extra brk padding.
   // malloc.policy.idleTrimAfterMs: Fixed 60000 ms of no own or peer append before an idle trim.
-  static std::string daemonJson(const std::string& containers);
+  static std::string daemonJson(const std::string& containers, DaemonAllocatorSample allocated);
   // Own or peer Durable Object append activity, for the daemon's idle allocator trim.
   static void noteDaemonAppend();
   // The shared memory holding the published band (one 32-bit word), passed to each workerd at

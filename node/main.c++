@@ -10961,7 +10961,7 @@ int run(Launch launch) {
   server.addStateSection("controlPlane", [&controlPlane]() { return controlPlane.json(); });
   server.addStateSection("peerAuth", [&peerAuth]() { return peerAuth.json(); });
   server.addStateSection("peerTransport", [&peerForwarder]() { return peerForwarder.messageCountsJson(); });
-  server.setDaemonMemory([&durableLog, &membership, &tenantUsage, &peerAuth, &runtime, &server, &timer]()
+  server.setDaemonMemory([&durableLog, &membership, &tenantUsage, &peerAuth, &runtime, &server, &timer, &memory]()
       -> kj::Promise<std::string> {
     std::string containers;
     {
@@ -10977,9 +10977,10 @@ int run(Launch launch) {
           ",\"serverCore\":" + server.retainedMemoryJson() + '}';
     }
     // The fresh kernel RSS/PSS sample may walk many mappings. It only needs the captured counters.
-    auto sample = coworkerd::backgroundValue([containers = std::move(containers)]() {
-      return coworkerd::MemoryWatermark::daemonJson(containers);
-    });
+    auto sample = coworkerd::backgroundValue(
+        [containers = std::move(containers), allocated = memory.daemonAllocatorSample()]() {
+          return coworkerd::MemoryWatermark::daemonJson(containers, allocated);
+        });
     co_return co_await kj::mv(sample);
   });
   // The object store as this node uses it: the membership's measurements, and the tenant index's revision it has applied

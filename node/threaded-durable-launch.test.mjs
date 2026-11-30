@@ -212,6 +212,14 @@ function sendPreface(path, preface) {
   });
 }
 
+async function readOrdinaryRoleRefusal(socketPath) {
+  const socket = createConnection(socketPath, () => socket.write('T'));
+  socket.setTimeout(1000, () => socket.destroy(new Error('ordinary role refusal did not close')));
+  const chunks = [];
+  for await (const chunk of socket) chunks.push(chunk);
+  return Buffer.concat(chunks).toString();
+}
+
 function readThreaded(socketPath) {
   return new Promise((resolve, reject) => {
     const socket = createConnection(socketPath, () => {
@@ -546,9 +554,7 @@ fixtureRun: try {
   assert.equal(empty.workerThreads, 0);
   assert.equal(empty.homeReservedBytes, 0);
   assert.equal(empty.homeReservedDescriptors, 0);
-  const ordinary = await sendPreface(socketPath, 'T');
-  ordinary.socket.destroy();
-  assert.equal(ordinary.receipt, 'R');
+  assert.equal(await readOrdinaryRoleRefusal(socketPath), 'R');
   if (scenario === 'ordinary-role-probe') break fixtureRun;
   const objectId = 'b'.repeat(64);
   const held = [];

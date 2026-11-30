@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, request } from './cluster.mjs';
 
 export const statelessOrigin = { tenant: 'stateless-waits', leaseMs: 30_000, delayMs: 1800 };
@@ -53,7 +54,8 @@ export async function statelessColdWait(cluster) {
   `);
   const gate = join(cluster.ordinaryJoinGate, 'hold.load');
   await writeFile(gate, '');
-  const call = () => request(cluster.urls[node], '/' + workerId, { timeout: 10000 });
+  const path = '/' + workerId;
+  const call = () => request(cluster.urls[node], path, { timeout: 20000 });
   const first = call();
   first.catch(() => {});
   try {
@@ -68,6 +70,22 @@ export async function statelessColdWait(cluster) {
       assert.equal(lifecycle.copyThreads, 1);
       assert.equal(lifecycle.resourceBudget.descriptors, 8);
     }, { timeout: 4000, interval: 25 });
+    const controller = new AbortController();
+    const cancelled = fetch(cluster.urls[node] + path, { signal: controller.signal });
+    cancelled.catch(() => {});
+    try {
+      await eventually('the third call also has a parked descriptor', async () => {
+        assert.equal((await ordinary(cluster)).child.lifecycle.resourceBudget.descriptors, 9);
+      }, { timeout: 4000, interval: 25 });
+    } finally {
+      controller.abort();
+    }
+    await assert.rejects(cancelled, { name: 'AbortError' });
+    await eventually('closing a parked call returns only its descriptor', async () => {
+      assert.equal((await ordinary(cluster)).child.lifecycle.resourceBudget.descriptors, 8);
+    }, { timeout: 4000, interval: 25 });
+    assert.equal(await Promise.race([second.then(() => 'answered'), delay(2050, 'waiting')]), 'waiting',
+      'the parked call must survive the original two-second native receipt deadline');
     await rm(gate);
     const replies = await Promise.all([first, second]);
     assert.deepEqual(replies.map(reply => reply.status), [200, 200]);

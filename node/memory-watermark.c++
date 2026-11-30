@@ -85,6 +85,7 @@ public:
   struct DaemonReading {
     uint64_t rss = 0, live = 0;
     const char* refusal = nullptr;
+    DaemonAllocatorSample allocator;
   };
   mutable std::mutex daemonMutex;
   DaemonReading daemonReading;
@@ -144,7 +145,9 @@ public:
     reading.rss = MemoryWatermark::residentBytes(getpid());
 #ifdef __GLIBC__
     const auto allocated = mallinfo2();
-    reading.live = uint64_t(allocated.uordblks) + allocated.hblkhd;
+    reading.allocator = {allocated.arena, allocated.uordblks, allocated.fordblks,
+        allocated.hblkhd, allocated.keepcost};
+    reading.live = reading.allocator.inUse + reading.allocator.mapped;
     if (!testSamplePath.empty()) {
       uint64_t injected;
       if (readNumber(testSamplePath, injected)) reading.live = injected;
@@ -314,12 +317,11 @@ std::pair<uint64_t, std::string> MemoryWatermark::nodeMemory(uint64_t configured
   return {bytes, "physical memory"};
 }
 
-std::string MemoryWatermark::daemonJson(const std::string& containers) {
-#ifdef __GLIBC__
-  // Sample before formatting: arena is non-mmap space; uordblks/fordblks are its in-use/free bytes,
-  // hblkhd is live mmap space, and keepcost is the top-most releasable block (not all free space).
-  const auto allocated = mallinfo2();
-#endif
+MemoryWatermark::DaemonAllocatorSample MemoryWatermark::daemonAllocatorSample() const {
+  return impl->currentDaemonReading().allocator;
+}
+
+std::string MemoryWatermark::daemonJson(const std::string& containers, DaemonAllocatorSample allocated) {
   std::optional<uint64_t> rss, pss, anon, anonHuge, swap, startTicks;
 #ifdef __linux__
   // Kernel-resident/private accounting, read afresh; no history retained. A failed/missing reading stays null.
@@ -358,15 +360,16 @@ std::string MemoryWatermark::daemonJson(const std::string& containers) {
       << ",\"rssBytes\":" << value(rss) << ",\"pssBytes\":" << value(pss)
       << ",\"anonBytes\":" << value(anon) << ",\"anonHugeBytes\":" << value(anonHuge) << ",\"swapBytes\":" << value(swap) << ",\"malloc\":";
 #ifdef __GLIBC__
-  out << "{\"arena\":" << allocated.arena << ",\"uordblks\":" << allocated.uordblks
-      << ",\"fordblks\":" << allocated.fordblks << ",\"hblkhd\":" << allocated.hblkhd
-      << ",\"keepcost\":" << allocated.keepcost << ",\"trims\":" << daemonTrims.load(std::memory_order_relaxed)
+  out << "{\"arena\":" << allocated.arena << ",\"uordblks\":" << allocated.inUse
+      << ",\"fordblks\":" << allocated.free << ",\"hblkhd\":" << allocated.mapped
+      << ",\"keepcost\":" << allocated.top << ",\"trims\":" << daemonTrims.load(std::memory_order_relaxed)
       << ",\"policy\":{\"thpDisabled\":" << thpDisabled
       << ",\"configured\":" << (daemonAllocatorConfigured ? "true" : "false")
       << ",\"trimThresholdBytes\":" << DAEMON_TRIM_BYTES  // Startup-fixed trim threshold.
       << ",\"mmapThresholdBytes\":" << DAEMON_TRIM_BYTES  // Large temporary buffers are returned via munmap.
       << ",\"topPadBytes\":0,\"idleTrimAfterMs\":60000}}";  // No top padding; at most one idle trim per minute.
 #else
+  (void)allocated;
   out << "{\"arena\":null,\"uordblks\":null,\"fordblks\":null,\"hblkhd\":null,\"keepcost\":null,\"trims\":null,\"policy\":{\"thpDisabled\":"
       << thpDisabled << "}}";
 #endif

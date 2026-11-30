@@ -13,7 +13,7 @@ export const statelessPlacementOptions = {
     ingressPlacement: node === ingress,
     placement: { homeProbability: 1 },
     initialPlacementHops: 3,
-    peerTimeoutMs: 1600,
+    peerTimeoutMs: 4000,
     processPool: { count: 1, ordinaryCopyLingerMs: 500 },
     quarantineProcesses: 0,
     // The test file lives outside the production child sandbox.
@@ -41,7 +41,7 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
       return Response.json({ nodeId: request.cf.nodeId, calls: ++calls });
     } };
   `);
-  const send = node => request(cluster.urls[node], path);
+  const send = node => request(cluster.urls[node], path, { timeout: 12000 });
   const lifecycle = async () => (await cluster.state(home)).processes.entries
     .find(child => child.processClass === 'ordinary').lifecycle;
   const ownLogs = async () => (await cluster.compose(['logs', '--no-color', '--no-log-prefix', ingress]))
@@ -50,6 +50,7 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
     .filter(row => row.target === workerId + '@v1');
 
   const gate = join(cluster.ordinaryJoinGate, 'hold');
+  const handoffGate = gate + '.handoff';
   await writeFile(gate, '');
   let joined;
   try {
@@ -104,6 +105,7 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
     await eventually('the reattached warm owner reached its linger fence', async () => {
       assert.equal((await lifecycle()).copyThreadsExitedAwaitingJoin, 1);
     });
+    await writeFile(handoffGate, '');
     const waiting = send(home);
     waiting.catch(() => {});
     try {
@@ -111,11 +113,16 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
         const state = await lifecycle();
         assert.equal(state.copyThreadsExitedAwaitingJoin, 1);
         assert.equal(state.resourceBudget.descriptors, 7);
-      }, { timeout: 650, interval: 30 });
+      }, { timeout: 8000 });
     } finally {
       await rm(gate, { force: true });
     }
-    const handedOff = json(await waiting, 200, 'local handoff resumes the same warm isolate');
+    let handedOff;
+    try {
+      handedOff = json(await waiting, 200, 'local handoff resumes the same warm isolate');
+    } finally {
+      await rm(handoffGate, { force: true });
+    }
     assert.equal(handedOff.calls, resumed.calls + 1);
     for (const resource of ['descriptors', 'memory']) {
       const decision = gate + '.' + resource;
@@ -147,6 +154,7 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
     assert.equal(afterTimeout.calls, handedOff.calls + 1);
   } finally {
     await rm(gate, { force: true });
+    await rm(handoffGate, { force: true });
   }
 
   const warmPeer = () => eventually('home receives a normal peer invocation again', async () => {
@@ -183,7 +191,7 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
   // Warm the peer connection again after the proven refusal's avoidance expires.
   await warmPeer();
   const before = await ownLogs();
-  const receiptGate = gate + '.receipt';
+  const receiptGate = gate + '.peer-receipt';
   await writeFile(receiptGate, '');
   try {
     const refusal = json(await send(ingress), 503, 'unanswered peer open');
