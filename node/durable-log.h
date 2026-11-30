@@ -40,6 +40,7 @@
 // reused after a restart of the daemon or a durable process, and thrown away when the machine itself restarted
 // unclean.
 namespace coworkerd {
+class DurableRootGuard;
 
 struct SegmentReadStats;  // node/recovery-history.h
 class SegmentDecodeCache;  // node/recovery-history.h
@@ -394,6 +395,7 @@ public:
   kj::Promise<void> setNodeEpoch(uint64_t nodeEpoch);
   // The two hooks that need the dispatcher, which is built after this: firing an object's alarm as a request of its
   // Worker, and the tenant's durableObjectBytes quota.
+  void setRootGuard(DurableRootGuard& guard) { rootGuard = &guard; }
   void setAlarmHook(std::function<kj::Promise<AlarmResult>(DurableAlarm alarm)> hook) {
     hooks.fireAlarm = std::move(hook);
   }
@@ -558,6 +560,7 @@ public:
   bool enabled() const { return settings.objectStore && store.has_value(); }
 
 private:
+  DurableRootGuard* rootGuard = nullptr;
   friend class DatabaseSeed;
   // One database of one object as this node's log knows it.
   struct Facet {

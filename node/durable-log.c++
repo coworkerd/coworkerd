@@ -1,4 +1,5 @@
 #include "durable-log.h"
+#include "durable-root-guard.h"
 #include "durable-transaction.h"
 #include "event-loop-trace.h"
 #include "background-value.h"
@@ -4156,6 +4157,11 @@ kj::Promise<bool> DurableLog::writeManifest(Object& object, bool withSnapshot,
   for (uint32_t attempt = 1; attempt <= MANIFEST_ATTEMPTS; ++attempt) {
     auto previous = co_await readManifest(object.namespaceId, object.objectId);
     if (!validImage()) co_return false;
+    if ((withSnapshot || expectedRevision.has_value()) && rootGuard) {
+      co_await rootGuard->check();
+      rootGuard->ensureCurrent();
+      if (!validImage()) co_return false;
+    }
     const auto pendingSegments = object.segments;
     ObjectManifest manifest;
     manifest.namespaceId = object.namespaceId;

@@ -6,6 +6,7 @@
 #include "admission-credits.h"
 #include "ingress-routing.h"
 #include "desired-state.h"
+#include "durable-root-guard.h"
 #include "tenant-manifest.h"
 #include "peer-liveness.h"
 #include "request-lease.h"
@@ -2061,6 +2062,91 @@ void compactInvocationJson() {
   KJ_REQUIRE(actual == std::string_view(expected.begin(), expected.size()));
 }
 
+void runtimeRootFormat() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  auto& network = io.provider->getNetwork();
+  kj::HttpHeaderTable::Builder builder;
+  auto etag = builder.add("ETag");
+  auto ifNoneMatch = builder.add("If-None-Match");
+  auto table = builder.build();
+  class MarkerService final: public kj::HttpService {
+  public:
+    MarkerService(const kj::HttpHeaderTable& table, kj::HttpHeaderId etag, kj::HttpHeaderId ifNoneMatch)
+        : table(table), etag(etag), ifNoneMatch(ifNoneMatch) {}
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream&, Response& response) override {
+      KJ_REQUIRE(method == kj::HttpMethod::GET);
+      ++reads;
+      kj::HttpHeaders out(table);
+      if (!tag.empty()) out.set(etag, kj::str(tag.c_str()));
+      auto body = marker;
+      auto code = status;
+      KJ_IF_SOME(value, headers.get(ifNoneMatch)) {
+        ++conditional;
+        if (code == 200 && value == tag.c_str()) code = 304;
+      }
+      if (pauseNext) {
+        pauseNext = false;
+        paused.fulfiller->fulfill();
+        co_await kj::mv(release.promise);
+      }
+      if (code != 200) {
+        response.send(code, "Result", out, uint64_t(0));
+        co_return;
+      }
+      auto writer = response.send(200, "OK", out, body.size());
+      co_await writer->write(kj::arrayPtr(body.data(), body.size()).asBytes());
+    }
+    const kj::HttpHeaderTable& table;
+    kj::HttpHeaderId etag, ifNoneMatch;
+    std::string tag = "\"one\"", marker = DO_ROOT_FORMAT_BYTES;
+    uint status = 200, reads = 0, conditional = 0;
+    bool pauseNext = false;
+    kj::PromiseFulfillerPair<void> paused = kj::newPromiseAndFulfiller<void>();
+    kj::PromiseFulfillerPair<void> release = kj::newPromiseAndFulfiller<void>();
+  } service(*table, etag, ifNoneMatch);
+  auto listener = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+  kj::HttpServer server(timer, *table, service);
+  auto http = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
+  ObjectStoreConfig config;
+  config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
+  config.accessKey = config.secretKey = "fixture";
+  config.max503Retries = 0;
+  ObjectStore store(config, network, timer);
+  DurableRootGuard guard(store, store.get(DO_ROOT_FORMAT_KEY).wait(io.waitScope));
+  uint fences = 0;
+  guard.onFence = [&](std::string reason) { KJ_REQUIRE(reason == incompatibleDurableRoot()); ++fences; };
+  auto refused = [&](kj::Promise<void> check) {
+    try { check.wait(io.waitScope); } catch (const kj::Exception& e) { return isStorageFailure(e); }
+    return false;
+  };
+  guard.check(true).wait(io.waitScope);
+  KJ_REQUIRE(service.conditional == 1);
+  service.status = 503;
+  KJ_REQUIRE(refused(guard.check()) && fences == 0);
+  service.status = 200;
+  service.tag = "W/\"weak\"";
+  guard.check().wait(io.waitScope);
+  guard.check(true).wait(io.waitScope);
+  KJ_REQUIRE(service.conditional == 1, "weak validators require a full comparison");
+  service.status = 304;
+  KJ_REQUIRE(refused(guard.check()) && fences == 0, "an unconditional read cannot confirm with 304");
+
+  service.status = 200;
+  service.pauseNext = true;
+  auto older = guard.check().eagerlyEvaluate(nullptr);
+  service.paused.promise.wait(io.waitScope);
+  service.marker = "new reader floor";
+  service.tag = "\"two\"";
+  KJ_REQUIRE(refused(guard.check()) && fences == 1);
+  service.release.fulfiller->fulfill();
+  KJ_REQUIRE(refused(kj::mv(older)), "an earlier match must not undo the fence");
+  service.marker = DO_ROOT_FORMAT_BYTES;
+  const auto reads = service.reads;
+  KJ_REQUIRE(refused(guard.check()) && fences == 1 && service.reads == reads);
+}
+
 void rejectedManifest() {
   class EmptyStore final: public kj::HttpService {
   public:
@@ -2127,6 +2213,7 @@ int main(int argc, char* argv[]) {
   else if (name == "ordinary-resource-admission") ordinaryResourceAdmission();
   else if (name == "ingress-routing-view") ingressRoutingView();
   else if (name == "ingress-routing-publication") ingressRoutingPublication();
+  else if (name == "runtime-root-format") runtimeRootFormat();
   else if (name == "ingress-routing-store-publication") storeIngressRoutingPublication(false);
   else if (name == "ingress-routing-incremental-reader") storeIngressRoutingPublication(true);
   else if (name == "ingress-routing-differential") {

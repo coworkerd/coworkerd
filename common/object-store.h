@@ -94,6 +94,7 @@ struct ObjectResponse {
   uint64_t dateUnixMs = 0;
   // The object's Last-Modified header (a GET's or HEAD's), the same way; 0 when there is none.
   uint64_t lastModifiedUnixMs = 0;
+  std::string etag;
 };
 
 // A failure of the object store -- it could not be reached, did not answer in time, or answered with an error status
@@ -179,6 +180,9 @@ public:
   // resent after a 503.
   kj::Promise<ObjectResponse> put(std::string key, std::string bytes, ObjectStoreLane lane = ObjectStoreLane::SHARED);
   kj::Promise<ObjectResponse> get(std::string key);
+  // A conditional GET uses one previously observed strong entity tag.
+  kj::Promise<ObjectResponse> getIfChanged(std::string key, std::string etag);
+  static bool strongETag(std::string_view tag);
   // PUT with `If-None-Match: *`: written only where the key does not exist. 412 (Precondition Failed) and 409 (a
   // conditional write to the same key in flight) both mean that it exists; any other status is an error. A create can
   // take effect while its answer is lost (20 of 20 under a network cut), and then a second try meets 412: when the
@@ -219,6 +223,7 @@ private:
     // SHA-256 of the exact bytes when the producer already computed it off the event loop.
     std::string payloadSha256;
     ObjectStoreLane lane = ObjectStoreLane::SHARED;
+    std::string ifNoneMatchTag;
   };
   // A kept-alive connection: only its stream. Each request makes an HTTP client on it and destroys it after the whole
   // answer, so that no client reads the connection while it is idle (bytes the store sends unasked stay in the socket,
@@ -244,6 +249,7 @@ private:
   kj::HttpHeaderId hashHeader;
   kj::HttpHeaderId authorizationHeader;
   kj::HttpHeaderId ifNoneMatchHeader;
+  kj::HttpHeaderId etagHeader;
   kj::HttpHeaderId lastModifiedHeader;
   // After `table`: the kept clients read their answers' headers with it.
   Lane lanes[2];

@@ -1,4 +1,5 @@
 #include "durable-shards.h"
+#include "durable-root-guard.h"
 #include "json.h"
 #include "object-state.h"
 #include "support.h"
@@ -636,6 +637,11 @@ kj::Promise<ShardRoute> DurableShards::acquireNow(std::string namespaceId, uint3
       route.nodeId = settings.nodeId; route.nodeEpoch = found->second.nodeEpoch;
       route.epoch = found->second.epoch; route.dataEpoch = found->second.dataEpoch; route.source = "held";
       co_return route;
+    }
+    if (rootGuard) {
+      co_await rootGuard->check();
+      rootGuard->ensureCurrent();
+      if (!eligible()) co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "membership changed before shard acquisition");
     }
     ++acquireAttempts;
     ShardEpoch record;
