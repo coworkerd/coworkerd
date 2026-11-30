@@ -317,6 +317,9 @@ add_test(NAME durable-seal-multipart-fenced-rotation COMMAND coworkerd-durable-c
 add_test(NAME durable-seal-multipart-open-group COMMAND coworkerd-durable-channel-test seal-multipart-open-group)
 add_test(NAME durable-seal-multipart-invalid-group COMMAND coworkerd-durable-channel-test seal-multipart-invalid-group)
 add_test(NAME durable-seal-multipart-unselected-change COMMAND coworkerd-durable-channel-test seal-multipart-unselected-change)
+add_test(NAME durable-seal-multipart-restart-upload COMMAND coworkerd-durable-channel-test seal-multipart-restart-upload)
+add_test(NAME durable-seal-multipart-restart-publication
+  COMMAND coworkerd-durable-channel-test seal-multipart-restart-publication)
 add_test(NAME durable-peer-multipart-confirmation COMMAND coworkerd-durable-channel-test peer-multipart-confirmation)
 add_test(NAME durable-peer-multipart-confirmation-identity COMMAND coworkerd-durable-channel-test peer-multipart-confirmation-identity)
 add_test(NAME durable-earlier-segment COMMAND coworkerd-durable-channel-test earlier-segment)
