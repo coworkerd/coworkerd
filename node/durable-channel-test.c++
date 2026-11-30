@@ -1,4 +1,5 @@
 #include "durable-log.h"
+#include "peer-journal-worker.h"
 #include "durable-tail-legacy-test.capnp.h"
 #include "durable-shards.h"
 #include "parked-websocket.h"
@@ -3244,16 +3245,18 @@ struct DurableLogChannelTest {
     known = 2;
     fencedWrite.fulfiller->fulfill();
     const auto fenced = fourth.wait(io.waitScope);
-    KJ_REQUIRE(fenced.accepted == 2 && fenced.refusal.starts_with("fenced:") && !log.incoming.at(stream).held.contains(4));
+    KJ_REQUIRE(fenced.accepted == 2 && fenced.refusal.starts_with("fenced:") && log.incoming.at(stream).uncredited.contains(4));
+    const auto fenceRetry = log.appendPersistentIncoming(stream, framed(4), false, 0).wait(io.waitScope);
+    KJ_REQUIRE(fenceRetry.accepted == 2 && fenceRetry.refusal.starts_with("fenced:") && submitted.size() == 4);
     known = 1;
     auto fifth = log.appendPersistentIncoming(stream, framed(5), false, 0);
     KJ_REQUIRE(!fifth.poll(io.waitScope) && submitted.back() == 5);
     const auto oldStream = stream;
     KJ_REQUIRE(log.openIncoming("sender", 7, "owner", "9", 1, stream, true).empty());
-    KJ_REQUIRE(stream != oldStream && log.incoming.at(stream).held.size() == 2 && !log.incoming.contains(oldStream));
+    KJ_REQUIRE(stream != oldStream && log.incoming.at(stream).held.size() == 3 && !log.incoming.contains(oldStream));
     retiredWrite.fulfiller->fulfill();
     const auto retired = fifth.wait(io.waitScope);
-    KJ_REQUIRE(retired.accepted == 0 && !retired.refusal.empty() && !log.incoming.at(stream).held.contains(5));
+    KJ_REQUIRE(retired.accepted == 0 && !retired.refusal.empty() && log.incoming.at(stream).uncredited.contains(5));
     KJ_REQUIRE(!log.appendPersistentIncoming(oldStream, framed(6), false, 0).wait(io.waitScope).refusal.empty());
 
     std::vector<uint64_t> onDisk;
@@ -3359,6 +3362,53 @@ struct DurableLogChannelTest {
         .wait(io.waitScope);
     KJ_REQUIRE(misplaced.accepted == 0 && misplaced.refusal.starts_with("missing pieces"));
     KJ_REQUIRE(std::filesystem::file_size(file) == end);
+  }
+
+  static void persistentPeerAppendWorker() {
+    auto temp = (std::filesystem::temp_directory_path() / "persistent-peer-worker-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    const auto directory = std::filesystem::path(temp) / "peer-log";
+    std::filesystem::create_directory(directory);
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    constexpr uint32_t mib = 1u << 20;
+    auto worker = std::make_shared<PeerJournalWorker>(PeerJournalWorker::Settings{
+        directory, mib, mib, 4 * mib, mib, 16, std::chrono::milliseconds(1000), PeerJournalWorker::Clock::time_point{}});
+    const auto deadline = timer.now() + 30 * kj::SECONDS;
+    while (!worker->creditRefusal().empty()) {
+      KJ_REQUIRE(timer.now() < deadline, "peer journal failed to prepare files");
+      timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+    MembershipView membership;
+    membership.heldEpochs.insert("9");
+    DurableLog::Hooks hooks;
+    hooks.peerJournal = worker;
+    ObjectStoreConfig store;
+    store.backend = "directory";
+    store.directory = temp;
+    store.endpoint = "unused";
+    DurableLog log({"receiver", "receiver-instance", temp, {}}, store, io.provider->getNetwork(), timer,
+        *io.lowLevelProvider, membership, std::move(hooks));
+    log.nodeEpoch = 9;
+    uint64_t stream = 0;
+    KJ_REQUIRE(log.openIncoming("sender", 7, "owner", "9", 1, stream, true).empty());
+    LogRecord record;
+    record.kind = LogRecordKind::RESET;
+    record.nodeSeq = record.shardEpoch = 1;
+    record.nodeEpoch = 7;
+    record.objectName = std::string(64, 'a') + "/" + std::string(64, 'b');
+    auto encoded = encodeLogRecord(record);
+    auto corrupt = encoded;
+    corrupt.back() ^= 1;
+    const auto rejected = log.appendPersistentIncoming(stream, frameRecords({corrupt}), false, 0).wait(io.waitScope);
+    KJ_REQUIRE(rejected.accepted == 0 && !rejected.refusal.empty() && worker->snapshot().appendedBytes == 0);
+    const auto accepted = log.appendPersistentIncoming(stream, frameRecords({encoded}), false, 0).wait(io.waitScope);
+    KJ_REQUIRE(accepted.accepted == 1 && accepted.refusal.empty());
+    const auto snapshot = worker->snapshot();
+    KJ_REQUIRE(snapshot.appendedBytes > encoded.size() && log.pendingPeerAppendBytes == 0);
+    const auto retry = log.appendPersistentIncoming(stream, frameRecords({encoded}), false, 0).wait(io.waitScope);
+    KJ_REQUIRE(retry.accepted == 1 && retry.refusal.empty() && worker->snapshot().appendedBytes == snapshot.appendedBytes);
   }
 
   static void persistentPeerAppendQueueLimit() {
@@ -3502,11 +3552,24 @@ namespace coworkerd { void runDurableTailTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentCacheTests(); }
 namespace coworkerd { void runPeerJournalTests(); }
+#ifdef __linux__
+namespace coworkerd { void runPeerJournalWorkerTests(); }
+namespace coworkerd { void runPeerJournalCreditTests(); }
+namespace coworkerd { void runPeerJournalReceiverEpochTests(); }
+#endif
 
 int main(int argc, char* argv[]) {
   const std::string_view mode = argc >= 2 ? argv[1] : "";
   if (mode == "tail" || mode == "tail-negative") coworkerd::runDurableTailTests(mode == "tail-negative");
   else if (mode == "peer-journal") coworkerd::runPeerJournalTests();
+#ifdef __linux__
+  else if (mode == "peer-journal-worker") {
+    coworkerd::runPeerJournalWorkerTests();
+    coworkerd::DurableLogChannelTest::persistentPeerAppendWorker();
+  }
+  else if (mode == "peer-journal-credit") coworkerd::runPeerJournalCreditTests();
+  else if (mode == "peer-journal-epoch") coworkerd::runPeerJournalReceiverEpochTests();
+#endif
   else if (mode == "persistent-peer-append") coworkerd::DurableLogChannelTest::persistentPeerAppend();
   else if (mode == "persistent-peer-append-queue-limit") coworkerd::DurableLogChannelTest::persistentPeerAppendQueueLimit();
   else if (mode == "segment" || mode == "segment-negative") coworkerd::runDurableSegmentTests(mode == "segment-negative");
