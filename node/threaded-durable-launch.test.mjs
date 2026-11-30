@@ -1182,7 +1182,7 @@ fixtureRun: try {
     const processId = processInfo.socket.slice(0, -`-${processInfo.generation}.sock`.length);
     const offer = {
       processIdentity: `${processId}:${processInfo.generation}`,
-      protocol: 2,
+      protocol: 3,
       endpoint: {
         nodeOwner: '0', nodeIncarnation: 'fixture-epoch', processGeneration: String(processInfo.generation),
         executionOwner: '0', executionIncarnation: '0', sessionIncarnation: '0',
@@ -1251,7 +1251,7 @@ fixtureRun: try {
       const before = await waitForAdmission(socketPath, 1);
       for (const stale of [
         {...offer, processIdentity: 'other-process:1'},
-        {...offer, protocol: 2},
+        {...offer, protocol: offer.protocol - 1},
         {...offer, endpoint: {...offer.endpoint, processGeneration: '2'}},
         {...offer, durableRouteJson: durablePreface('c'.repeat(64), 'different-tree', 32).slice(1, -1)},
       ]) {

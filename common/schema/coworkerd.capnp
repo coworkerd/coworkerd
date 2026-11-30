@@ -178,7 +178,7 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
 # The node supplies its owner and incarnation and states the expected process
 # generation. The process confirms that generation and assigns the selected
 # execution owner, owner incarnation and session incarnation.
-const nativeExecutionSessionProtocol :UInt16 = 2;
+const nativeExecutionSessionProtocol :UInt16 = 3;
 
 struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
   processIdentity @0 :Text;
@@ -275,6 +275,11 @@ interface NativeWebSocket @0xcb9b494aff84a76f extends (import "/capnp/compat/htt
 
 interface NativeMessageReceipt @0xb368f1a846b7cbd9 {
   abort @0 ();
+}
+
+interface NativeBodyStream @0xc7a29de2a4807355 extends (import "/capnp/compat/byte-stream.capnp".ByteStream) {
+  # Cancellation must use a separate capability so it can reach an awaiting writer.
+  getReceipt @0 () -> (receipt :NativeMessageReceipt);
 }
 
 interface PeerServer @0xab4d6df924ec776f {

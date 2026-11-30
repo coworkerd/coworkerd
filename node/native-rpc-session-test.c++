@@ -481,6 +481,80 @@ void exerciseNativeWebSocket() {
   assembling.getReceipt().abortRequest().send().wait(wait);
   KJ_REQUIRE(used[0] == 0 && used[1] == 0 && messages == 2, "partial message cancelled without delivery");
 }
+
+class HeldBody final: public capnp::ByteStream::Server {
+public:
+  explicit HeldBody(bool& stalled): stalled(stalled) {}
+
+  kj::Promise<void> write(WriteContext context) override {
+    KJ_REQUIRE(context.getParams().getBytes().size() == coworkerd::native::BulkTransport::BODY_WRITE_BYTES);
+    stalled = true;
+    return kj::Promise<void>(kj::NEVER_DONE).attach(kj::defer([&pending = stalled] { pending = false; }));
+  }
+
+private:
+  bool& stalled;
+};
+
+void exerciseNativeBodyWindow() {
+  namespace native = coworkerd::native;
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+  auto io = kj::setupAsyncIo();
+  auto left = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[0]));
+  auto right = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[1]));
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  std::array<size_t, 2> used = {};
+  auto capacity = [&used](size_t bytes, bool outgoing) -> kj::Own<void> {
+    used[outgoing] += bytes;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&used, bytes, outgoing] { used[outgoing] -= bytes; }));
+  };
+  auto sender = std::make_shared<native::BulkTransport>(left->getFd(), capacity);
+  auto receiver = std::make_shared<native::BulkTransport>(right->getFd(), capacity);
+  bool stalled = false;
+  capnp::ByteStream::Client downstream = kj::heap<HeldBody>(stalled);
+  coworkerd::CoarseTwoPartyServer server(capnp::Capability::Client(
+      kj::heap<native::BodyReceiver>(kj::mv(downstream), receiver)));
+  TaskErrors errors;
+  kj::TaskSet tasks(errors);
+  tasks.add(server.accept(*right));
+  coworkerd::CoarseTwoPartyClient client(*left);
+  capnp::ByteStream::Client source = kj::heap<native::BodySender>(
+      client.bootstrap().castAs<native::WireBodyStream>(), sender);
+  {
+    auto write = source.writeRequest();
+    write.initBytes(native::BulkTransport::BODY_WRITE_BYTES);
+    timer.timeoutAfter(2 * kj::SECONDS, write.send()).wait(wait);
+  }
+  const auto deadline = timer.now() + 2 * kj::SECONDS;
+  while (!stalled && timer.now() < deadline) timer.afterDelay(kj::MILLISECONDS).wait(wait);
+  KJ_REQUIRE(stalled, "a live body holds reservations on both endpoints");
+  const auto singleWindow = used[1];
+  KJ_REQUIRE(singleWindow > 0 && used[0] > 0);
+
+  std::vector<kj::Own<void>> others;
+  auto refusal = kj::runCatchingExceptions([&] {
+    for (size_t i = 0; i < 128; ++i) others.push_back(sender->reserveBodySender());
+  });
+  KJ_IF_SOME(error, refusal) {
+    KJ_REQUIRE(error.getType() == kj::Exception::Type::OVERLOADED);
+  } else {
+    KJ_FAIL_REQUIRE("session exceeded its aggregate wire window");
+  }
+  KJ_REQUIRE(!others.empty() && used[1] == singleWindow * (others.size() + 1));
+  KJ_REQUIRE(used[1] <= (8 << 20) && used[1] + singleWindow > (8 << 20));
+  others.pop_back();
+  others.push_back(sender->reserveBodySender());
+  others.clear();
+  KJ_REQUIRE(used[1] == singleWindow);
+
+  source = nullptr;
+  const auto refunded = timer.now() + 2 * kj::SECONDS;
+  while ((used[0] != 0 || used[1] != 0 || stalled) && timer.now() < refunded)
+    timer.afterDelay(kj::MILLISECONDS).wait(wait);
+  KJ_REQUIRE(!stalled && used[0] == 0 && used[1] == 0, "body cancellation acknowledges and refunds both endpoints");
+}
 }  // namespace
 
 int main() {
@@ -489,4 +563,5 @@ int main() {
   exerciseExistingExecutionHint();
   rejectStaleRegistration();
   exerciseNativeWebSocket();
+  exerciseNativeBodyWindow();
 }
