@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "native-resource-plan.h"
 
 #include <capnp/rpc-twoparty.h>
 #include <kj/async-io.h>
@@ -13,15 +14,17 @@
 
 namespace coworkerd {
 
-kj::Own<kj::ConnectionReceiver> newFairIngressListener(
-    kj::Own<kj::ConnectionReceiver> listener, ServerConfig::TcpKeepalive keepalive, kj::Timer& timer);
+kj::Own<kj::ConnectionReceiver> newInvocationListener(kj::Own<kj::ConnectionReceiver> listener,
+    std::optional<ServerConfig::TcpKeepalive> keepalive, kj::Timer& timer,
+    std::shared_ptr<InvocationSocketBudget> sockets, InvocationSocket kind);
 
 // The control loop owns the Gateway capability. Each forwarding thread takes
 // its listener and one end of a private control channel before accepting.
 class ForwardingLoops {
 public:
   ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, capnp::Capability::Client gateway,
-      const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive);
+      const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive,
+      std::shared_ptr<InvocationSocketBudget> sockets);
   ~ForwardingLoops() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);
 

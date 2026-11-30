@@ -85,9 +85,10 @@ void test(unsigned count) {
   capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
   auto table = builder.build();
   OwnerService owner(*table);
+  auto sockets = std::make_shared<coworkerd::InvocationSocketBudget>(8, 7, 2);
   coworkerd::ForwardingLoops forwarding(*io.lowLevelProvider,
       factory.kjToCapnp(kj::Own<kj::HttpService>(&owner, kj::NullDisposer::instance)),
-      "127.0.0.1:0", count, {});
+      "127.0.0.1:0", count, {}, sockets);
   KJ_REQUIRE(forwarding.port() != 0);
   auto address = network.parseAddress("127.0.0.1", forwarding.port()).wait(io.waitScope);
   auto loopFailure = forwarding.run().eagerlyEvaluate(nullptr);
@@ -157,11 +158,22 @@ void test(unsigned count) {
   auto client = kj::newHttpClient(*table, *idle);
   auto response = client->request(kj::HttpMethod::GET, "/plain", headers).response.wait(io.waitScope);
   KJ_REQUIRE(response.body->readAllText(64).wait(io.waitScope) == "ready");
+  using coworkerd::InvocationSocket;
+  const auto live = sockets->snapshot();
+  KJ_REQUIRE(live.owned(InvocationSocket::INGRESS) >= 1 && live.acceptedFromReserve >= 1,
+      "a live client on the forwarding loop shares the control loop's budget");
+  KJ_REQUIRE(!sockets->open(InvocationSocket::NATIVE, true),
+      "speculative native preconnect preserves headroom with a forwarded client");
   forwarding.beginDrain();
   forwarding.stopAccepting();
   forwarding.drain().wait(io.waitScope);
   char byte;
   KJ_REQUIRE(idle->tryRead(&byte, 1, 1).wait(io.waitScope) == 0, "drain closes the idle connection");
+  const auto drained = sockets->snapshot();
+  KJ_REQUIRE(drained.owned(InvocationSocket::INGRESS) == 0 && drained.acceptedFromReserve == 0,
+      "drain retires all forwarded stream credits");
+  KJ_REQUIRE(sockets->open(InvocationSocket::NATIVE, true));
+  sockets->close(InvocationSocket::NATIVE);
   KJ_REQUIRE(kj::runCatchingExceptions([&] { address->connect().wait(io.waitScope); }) != kj::none,
       "draining must close all public listeners");
   KJ_REQUIRE(!loopFailure.poll(io.waitScope), "the loops should stay available to drain until shutdown");

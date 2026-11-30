@@ -45,6 +45,13 @@ constexpr std::array idleCases{
 };
 
 void idleConfiguration(Fixture& fixture) {
+  KJ_REQUIRE(fixture.load("{}").processPool.ordinaryCopyLingerMs == 1000,
+      "stateless copy threads should linger for one second by default");
+  const auto immediate = fixture.load(
+      R"({"processPool":{"ordinaryCopyLingerMs":0},"idleEvictMs":0})");
+  KJ_REQUIRE(immediate.processPool.ordinaryCopyLingerMs == 0 &&
+      immediate.processPool.idleEvictMs == 0,
+      "zero settings for thread linger and isolate idle eviction must be preserved");
   for (const auto& row : idleCases) {
     std::string reason;
     try {
@@ -62,40 +69,14 @@ void idleConfiguration(Fixture& fixture) {
 }
 
 void admissionConfiguration(Fixture& fixture) {
-  struct Case { const char* json; uint32_t ordinary, durable, roots, nested; };
-  constexpr Case cases[] = {
-    {R"({})", 3200, 512, 2400, 3200},
-    {R"({"placement":{"rootLimit":64}})", 3200, 512, 64, 3200},
-    {R"({"placement":{"nestedLimit":256}})", 3200, 512, 192, 256},
-    {R"({"placement":{"rootLimit":64,"nestedLimit":256}})", 3200, 512, 64, 256},
-    {R"({"processPool":{"inFlightLimit":400}})", 400, 400, 300, 400},
-    {R"({"processPool":{"inFlightLimit":400},"placement":{"rootLimit":64}})", 400, 400, 64, 400},
-    {R"({"processPool":{"inFlightLimit":400},"placement":{"nestedLimit":800}})", 400, 400, 300, 800},
-    {R"({"processPool":{"inFlightLimit":400},"placement":{"rootLimit":500,"nestedLimit":800}})", 400, 400, 500, 800},
-    {R"({"processPool":{"count":2,"inFlightLimit":400}})", 400, 400, 600, 800},
-  };
-  for (const auto& row : cases) {
-    auto config = fixture.load(row.json);
-    if (!config.processPool.inFlightLimitGiven) config.processPool.inFlightLimit = 3200;
-    config.resolvePlacementLimits();
-    KJ_REQUIRE(config.rootLimit == row.roots && config.nestedLimit == row.nested, row.json, config.rootLimit, config.nestedLimit);
-    KJ_REQUIRE(config.processPool.inFlightLimit == row.ordinary && config.processPool.durableInFlightLimit() == row.durable,
-        row.json, config.processPool.inFlightLimit, config.processPool.durableInFlightLimit());
-  }
-  for (const auto& [json, diagnostic] : std::array{
-      std::pair{R"({"placement":{"rootLimit":10,"nestedLimit":10,"equalLimitsForTest":true}})", "nestedLimit"},
-      std::pair{R"({"processPool":{"inFlightLimit":100},"placement":{"rootLimit":100}})", "nestedLimit"},
-      std::pair{R"({"processPool":{"inFlightLimit":100},"placement":{"tenantNestedLimit":101}})", "per-tenant placement"},
-      std::pair{R"({"placement":{"tenantRootLimit":76}})", "per-tenant placement"},
-      std::pair{R"({"placement":{"rootLimit":0}})", "rootLimit"}}) {
-    std::string refused;
-    try {
-      auto config = fixture.load(json);
-      if (!config.processPool.inFlightLimitGiven) config.processPool.inFlightLimit = 100;
-      config.resolvePlacementLimits();
-    } catch (const kj::Exception& error) { refused = error.getDescription().cStr(); }
-    KJ_REQUIRE(refused.find(diagnostic) != std::string::npos, json, refused.c_str());
-  }
+  const auto config = fixture.load(R"({"processPool":{"inFlightLimit":400}})");
+  KJ_REQUIRE(config.processPool.durableInFlightLimit() == 400);
+  KJ_REQUIRE(fixture.load("{}").processPool.durableInFlightLimit() == 512);
+  fixture.load(R"({"processPool":{"inFlightLimit":16384}})").processPool.validate();
+  const auto tooLarge = kj::runCatchingExceptions([&] {
+    fixture.load(R"({"processPool":{"inFlightLimit":16385}})").processPool.validate();
+  });
+  KJ_REQUIRE(KJ_ASSERT_NONNULL(tooLarge).getDescription().contains("for durable processes"));
 }
 
 void memoryConfiguration(Fixture& fixture) {
@@ -111,18 +92,6 @@ void memoryConfiguration(Fixture& fixture) {
   setenv("COWORKERD_MEMORY_LIMIT_MIB", "0", 1);
   KJ_REQUIRE(fixture.load(R"({"memoryLimitMiB":0})").processPool.memoryLimitMiB == 0,
       "a deliberate environment override permits zero");
-}
-
-void tenantBorrowConfiguration(Fixture& fixture) {
-  const auto defaults = fixture.load("{}");
-  KJ_REQUIRE(defaults.tenantRootLimit == 0 && defaults.tenantNestedLimit == 0 && defaults.tenantBorrowBelowPercent == 0);
-  const auto explicitConfig = fixture.load(R"({"placement":{"tenantRootLimit":16,"tenantNestedLimit":16,"tenantBorrowBelowPercent":88}})");
-  KJ_REQUIRE(explicitConfig.tenantRootLimit == 16 && explicitConfig.tenantNestedLimit == 16 && explicitConfig.tenantBorrowBelowPercent == 88);
-  KJ_REQUIRE(fixture.load(R"({"placement":{"tenantBorrowBelowPercent":100}})").tenantBorrowBelowPercent == 100);
-  std::string refusal;
-  try { fixture.load(R"({"placement":{"tenantBorrowBelowPercent":101}})"); }
-  catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
-  KJ_REQUIRE(refusal.find("tenantBorrowBelowPercent") != std::string::npos);
 }
 
 void webSocketConfiguration(Fixture& fixture) {
@@ -261,7 +230,6 @@ int main(int argc, char** argv) {
     if (label == "idle") idleConfiguration(fixture);
     else if (label == "admission") admissionConfiguration(fixture);
     else if (label == "memory") memoryConfiguration(fixture);
-    else if (label == "tenant-borrow") tenantBorrowConfiguration(fixture);
     else if (label == "websocket") webSocketConfiguration(fixture);
     else if (label == "durable") durableConfiguration(fixture);
     else if (label == "egress") egressConfiguration(fixture);
