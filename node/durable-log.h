@@ -1194,7 +1194,8 @@ private:
   std::map<uint64_t, std::shared_ptr<const std::string>> records;
   // Changes that invalidate a pending normal-seal selection; appends are outside its fixed prefix.
   uint64_t sealSelectionRevision = 0;
-  uint64_t multipartSealSelectionThrough = 0, multipartSealSelectionRevision = 0;
+  uint64_t multipartSealScanThrough = 0, multipartSealSelectionRevision = 0;
+  std::set<uint64_t> multipartSealSelected;
   // Keep only references once every segment is uploaded. A partial publication
   // can resume with the same immutable keys after an object-store failure.
   std::optional<MultipartSeal> multipartSeal;

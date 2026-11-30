@@ -3406,6 +3406,35 @@ struct DurableLogChannelTest {
         ++wal[1].txn;  // Same facet and order, but a different transaction identity.
         add(std::move(wal[1]), 3, TransactionPart{1, 1, true});
       } else log.confirmed.erase(1);  // Only transport credit while final is absent.
+      if (mode == "seal-multipart-unselected-change") {
+        auto parked = kj::newPromiseAndFulfiller<void>();
+        store.parked = kj::mv(parked.fulfiller);
+        store.hold = nodeSegmentKey("new", 9, 1);
+        auto publishing = log.sealNow("test").eagerlyEvaluate(nullptr);
+        timer.timeoutAfter(5 * kj::SECONDS, kj::mv(parked.promise)).wait(io.waitScope);
+
+        // A's head is in the scan interval but outside B's selected positions.
+        // Fail the unconfirmed local write while B's upload is parked.
+        const auto host = durableHostName(ns, a, 1);
+        KJ_REQUIRE(!log.confirmed.contains(1));
+        log.isolateRecords({1}, host, "fixture abandoned an unconfirmed local WAL head");
+        KJ_REQUIRE(log.isolated.contains(1));
+        log.peers["holder"].sink = kj::rc<DurableLog::PeerStream::Sink>(kj::heap<Sink>(trims));
+        store.gate.fulfiller->fulfill();
+        publishing.wait(io.waitScope);
+        const auto bManifest = log.readManifest(ns, b).wait(io.waitScope);
+        KJ_REQUIRE(bManifest.has_value() && bManifest->segments.size() == 1 &&
+            bManifest->segments.front().segment == 1 && log.sealedSeq == 0 && trims.empty());
+
+        log.sealNow("carry-exclusion").wait(io.waitScope);
+        static const std::vector<std::pair<uint64_t, uint64_t>> excluded{{1, 1}};
+        const auto aManifest = log.readManifest(ns, a).wait(io.waitScope);
+        KJ_REQUIRE(aManifest.has_value() && aManifest->isolated == excluded && aManifest->segments.empty());
+        KJ_REQUIRE(log.readManifest(ns, b).wait(io.waitScope)->revision == bManifest->revision &&
+            log.segmentNumber == 1 && log.sealedSeq == 2 && log.records.empty() &&
+            trims.size() == 1 && trims.front() == 2);
+        return;
+      }
       log.sealNow("test").wait(io.waitScope);
       KJ_REQUIRE(!log.readManifest(ns, a).wait(io.waitScope) && log.isolated.empty() &&
           log.records.contains(1) && log.records.contains(2) && log.sealedSeq == 0 && trims.empty());
