@@ -8,6 +8,7 @@
 #include <kj/function.h>
 #include <limits>
 #include <memory>
+#include <string>
 
 namespace coworkerd {
 
