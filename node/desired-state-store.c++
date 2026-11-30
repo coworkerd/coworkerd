@@ -60,6 +60,7 @@ public:
         "deployment timeouts must be positive");
   }
   kj::Promise<void> start() override {
+    if (started) co_return;
     try {
       co_await timer.timeoutAfter(settings.startupTimeoutMs * kj::MILLISECONDS, startRetry());
     } catch (const kj::Exception& error) {
@@ -182,7 +183,8 @@ public:
   std::string json(bool full) const override {
     std::ostringstream out;
     out << "{\"backend\":\"objectStore\",\"revision\":\"" << current.revision()
-        << "\",\"generation\":" << current.generation();
+        << "\",\"generation\":" << current.generation()
+        << ",\"durableRootFormatAtStart\":" << uint32_t(rootFormatAtStart);
     if (full) {
       out << ",\"activeVersions\":" << activeVersionsJson(current, false, STATUS_ACTIVE_LIMIT)
           << ",\"activeVersionDetails\":" << activeVersionsJson(current, true, STATUS_ACTIVE_LIMIT)
@@ -219,6 +221,7 @@ public:
     return out.str();
   }
   const DesiredStateConfig& config() const override { return settings; }
+  DurableRootFormat durableRootFormatAtStart() const override { return rootFormatAtStart; }
   void onTenants(TenantSink sink) override {
     tenantSink = std::move(sink);
   }
@@ -464,6 +467,8 @@ private:
     return out + "]";
   }
 
+  DurableRootFormat rootFormatAtStart = DurableRootFormat::UNKNOWN;
+
   kj::Promise<void> startRetry() {
     const auto begin = std::chrono::steady_clock::now();
     // The cluster's marker: a bucket without it is not a cluster's, and serving it as an empty cluster would be wrong.
@@ -479,13 +484,15 @@ private:
         }
         requireStorage(marker.status == 200, "object store read failed: HTTP " + std::to_string(marker.status));
         const auto rootFormat = co_await storage.get(DO_ROOT_FORMAT_KEY);
-        if (rootFormat.status == 404 || (rootFormat.status == 200 && rootFormat.bytes != DO_ROOT_FORMAT_BYTES)) {
+        const auto format = parseDurableRootFormat(rootFormat.bytes);
+        if (rootFormat.status == 404 || (rootFormat.status == 200 && format == DurableRootFormat::UNKNOWN)) {
           refusal = "the bucket has no compatible " + std::string(DO_ROOT_FORMAT_KEY) +
               "; coworkerd-apiserver tool init must write it before this node starts; old Durable Object data requires a new bucket";
           KJ_FAIL_REQUIRE(refusal.c_str());
         }
         requireStorage(rootFormat.status == 200, "object store read failed for the Durable Object format marker: HTTP " +
             std::to_string(rootFormat.status));
+        rootFormatAtStart = format;
         break;
       } catch (const kj::Exception& error) {
         if (!refusal.empty()) throw;

@@ -189,6 +189,14 @@ try {
         const { contract } = JSON.parse(line.slice('[init] '.length));
         assert.equal(contract.concurrency.retryAttempts, 1);
         assert.deepEqual(contract.concurrency.retriedStatuses, { 200: 1 });
+        const rootKey = 'cluster/format/do-root-1';
+        const promoted = 'coworkerd-do-root-2\n';
+        objects.set(rootKey, promoted);
+        const { stdout: initialized } = await run(apiserver, ['tool', 'init'], {
+          env: { ...env, COWORKERD_STORAGE_ENDPOINT: endpoint, COWORKERD_STORAGE_BUCKET: 'coworkerd' },
+        });
+        assert.match(initialized, /"format":"present"/);
+        assert.equal(objects.get(rootKey), promoted);
         console.log(JSON.stringify({ scenario, exit: 0, concurrency: contract.concurrency }));
       }
     } finally {
