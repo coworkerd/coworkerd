@@ -313,6 +313,7 @@ add_test(NAME durable-segment-cache COMMAND coworkerd-durable-channel-test segme
 add_test(NAME durable-transaction-boundaries COMMAND coworkerd-durable-channel-test transaction-boundaries)
 add_test(NAME durable-seal-multipart COMMAND coworkerd-durable-channel-test seal-multipart)
 add_test(NAME durable-seal-multipart-fenced COMMAND coworkerd-durable-channel-test seal-multipart-fenced)
+add_test(NAME durable-seal-multipart-fenced-pending COMMAND coworkerd-durable-channel-test seal-multipart-fenced-pending)
 add_test(NAME durable-seal-multipart-fenced-rotation COMMAND coworkerd-durable-channel-test seal-multipart-fenced-rotation)
 add_test(NAME durable-seal-multipart-open-group COMMAND coworkerd-durable-channel-test seal-multipart-open-group)
 add_test(NAME durable-seal-multipart-invalid-group COMMAND coworkerd-durable-channel-test seal-multipart-invalid-group)
