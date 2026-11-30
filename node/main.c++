@@ -6262,14 +6262,23 @@ public:
     return KJ_ASSERT_NONNULL(testAckTail).addBranch();
   }
   kj::Promise<void> trim(TrimContext context) override {
-    KJ_REQUIRE(!persistent, "persistent peer trim is unavailable");
-    log.trimIncoming(streamId, context.getParams().getUpTo());
+    const auto through = context.getParams().getUpTo();
+    if (persistent) {
+      context.releaseParams();
+      return log.trimPersistentIncoming(streamId, through);
+    }
+    log.trimIncoming(streamId, through);
     return kj::READY_NOW;
   }
   kj::Promise<void> drop(DropContext context) override {
-    KJ_REQUIRE(!persistent, "persistent peer drop is unavailable");
+    const auto input = context.getParams().getSequences();
+    if (persistent) {
+      auto receipt = log.dropPersistentIncoming(streamId, input.size(), [&](size_t index) { return input[index]; });
+      context.releaseParams();
+      return receipt;
+    }
     std::vector<uint64_t> sequences;
-    for (auto sequence : context.getParams().getSequences()) sequences.push_back(sequence);
+    for (auto sequence : input) sequences.push_back(sequence);
     log.dropIncoming(streamId, sequences);
     return kj::READY_NOW;
   }
@@ -6291,13 +6300,13 @@ public:
       coworkerd::DurableLog& durableLog,
       capnp::HttpOverCapnpFactory& factory,
       const kj::HttpHeaderTable& headerTable,
-      std::shared_ptr<coworkerd::PeerReceiveLiveness> liveness)
+      std::shared_ptr<coworkerd::PeerReceiveLiveness> liveness, bool authenticated)
       : server(server),
         peerForwarder(peerForwarder),
         durable(durable),
         durableLog(durableLog),
         factory(factory),
-        headerTable(headerTable), liveness(std::move(liveness)) {}
+        headerTable(headerTable), liveness(std::move(liveness)), authenticated(authenticated) {}
 
   kj::Promise<void> keepAlive(KeepAliveContext) override {
     liveness->receivedPing();
@@ -6308,6 +6317,9 @@ public:
   kj::Promise<void> openDurableLog(OpenDurableLogContext context) override {
     auto session = context.getParams().getSession();
     const bool persistent = session.getRequirePersistentAppend();
+    KJ_REQUIRE(!persistent || authenticated, "protected peer streams need an authenticated CONNECT");
+    KJ_REQUIRE(!persistent || durableLog.persistentPeerControlsEnabled(),
+        "protected peer streams need a persistent control lane");
     uint64_t streamId = 0;
     auto refusal = durableLog.openIncoming(session.getNodeId().cStr(), session.getNodeEpoch(),
         session.getInstance().cStr(), session.getDestinationEpoch().cStr(), session.getFirstSeq(), streamId, persistent);
@@ -6541,6 +6553,7 @@ private:
   capnp::HttpOverCapnpFactory& factory;
   const kj::HttpHeaderTable& headerTable;
   std::shared_ptr<coworkerd::PeerReceiveLiveness> liveness;
+  bool authenticated;
 };
 
 // The control plane's own addresses, as every control plane announces them to every member (POST
@@ -6915,7 +6928,7 @@ public:
     response.accept(200, "OK", accepted);
     auto liveness = std::make_shared<coworkerd::PeerReceiveLiveness>(peerForwarder.livenessClock());
     coworkerd::CoarseTwoPartyServer rpcServer(rpc::PeerServer::Client(kj::heap<PeerBootstrap>(
-        server, peerForwarder, durable, durableLog, factory, headerTable, liveness)));
+        server, peerForwarder, durable, durableLog, factory, headerTable, liveness, !verdict.keyTag.empty())));
     auto session = rpcServer.accept(connection, &peerForwarder.messageCounts()).exclusiveJoin(liveness->whenExpired());
     if (verdict.keyTag.empty()) return kj::mv(session).attach(std::move(liveness));
     // A session accepted with a key that later leaves the key file ends windowMs after it left.
