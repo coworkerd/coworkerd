@@ -1,6 +1,7 @@
 #include "peer-journal.h"
 
 #include "durable-log.h"
+#include "durable-transaction.h"
 #include "support.h"
 
 #include <kj/debug.h>
@@ -30,7 +31,9 @@ constexpr size_t CONTROL_HEADER_BYTES = CONTROL_HEADER_FIELDS_BYTES + CRC_BYTES;
 constexpr size_t CONTROL_IDENTITY_FIELDS_BYTES = 21;
 constexpr size_t SEQUENCE_BYTES = 8;
 constexpr size_t MIN_CONTROL_BODY_BYTES = CONTROL_IDENTITY_FIELDS_BYTES + 2 + SEQUENCE_BYTES;
-enum class ControlType : uint8_t { TRIM = 1, DROP = 2 };
+constexpr size_t GROUP_FIELDS_BYTES = 38;  // object length, four UInt64 identities and facet
+constexpr size_t SEQUENCE_RANGE_BYTES = 16;
+enum class ControlType : uint8_t { TRIM = 1, DROP = 2, DROP_GROUP = 3 };
 
 void put(std::string& out, uint64_t value, size_t bytes) {
   for (size_t i = 0; i < bytes; ++i) out.push_back(char(value >> (8 * i)));
@@ -61,6 +64,13 @@ void readExactly(int fd, std::string& out) {
 bool validSource(const PeerJournalSource& source) {
   return source.nodeEpoch != 0 && source.receiverEpoch != 0 && nodeIdName(source.nodeId) &&
       source.nodeId.size() <= UINT16_MAX && !source.instance.empty() && source.instance.size() <= UINT16_MAX;
+}
+
+std::optional<uint64_t> controlEntryBytes(const PeerJournalSource& source, uint64_t payloadBytes, uint32_t recordLimit) {
+  if (!validSource(source)) return std::nullopt;
+  const uint64_t bodyBytes = CONTROL_IDENTITY_FIELDS_BYTES + source.nodeId.size() + source.instance.size() + payloadBytes;
+  if (bodyBytes > recordLimit) return std::nullopt;
+  return CONTROL_HEADER_BYTES + bodyBytes + CRC_BYTES;
 }
 
 void closeJournalFd(kj::AutoCloseFd& fd, const std::filesystem::path& path) noexcept {
@@ -98,6 +108,13 @@ void syncFile(int fd, const std::filesystem::path& path) {
 bool validControl(const PeerJournalControl& control) {
   if (!validSource(control.source)) return false;
   if (const auto* trim = std::get_if<PeerJournalControl::Trim>(&control.operation)) return trim->through != 0;
+  if (const auto* group = std::get_if<PeerJournalControl::DropGroup>(&control.operation)) {
+    if (!group->payloadBytes(group->objectName.size(), group->ranges.size())) return false;
+    const auto ref = parseDurableHostName(group->objectName + "/" + std::to_string(group->dataEpoch));
+    return ref.has_value() &&
+        ref->namespaceId + "/" + ref->objectId == group->objectName &&
+        group->shardEpoch && group->txn && validTransactionRanges(group->firstSequence, group->ranges);
+  }
   const auto& sequences = std::get<PeerJournalControl::Drop>(control.operation).sequences;
   return !sequences.empty() && sequences.front() != 0 &&
       std::adjacent_find(sequences.begin(), sequences.end(), std::greater_equal<>()) == sequences.end();
@@ -107,18 +124,35 @@ std::optional<PeerJournalControl> decodeControl(std::string_view body) {
   const auto type = ControlType(body[0]);
   const auto nodeIdBytes = get(body, 17, 2);
   const auto instanceBytes = get(body, 19, 2);
-  const auto sequencesOffset = CONTROL_IDENTITY_FIELDS_BYTES + nodeIdBytes + instanceBytes;
-  if (sequencesOffset >= body.size() || (body.size() - sequencesOffset) % SEQUENCE_BYTES != 0) return std::nullopt;
-  const auto count = (body.size() - sequencesOffset) / SEQUENCE_BYTES;
+  const auto operationOffset = CONTROL_IDENTITY_FIELDS_BYTES + nodeIdBytes + instanceBytes;
+  if (operationOffset >= body.size()) return std::nullopt;
+  const auto count = (body.size() - operationOffset) / SEQUENCE_BYTES;
   PeerJournalControl control{{std::string(body.substr(CONTROL_IDENTITY_FIELDS_BYTES, nodeIdBytes)), get(body, 1, 8),
       std::string(body.substr(CONTROL_IDENTITY_FIELDS_BYTES + nodeIdBytes, instanceBytes)), get(body, 9, 8)},
       PeerJournalControl::Trim{0}};
-  if (type == ControlType::TRIM && count == 1) {
-    control.operation = PeerJournalControl::Trim{get(body, sequencesOffset, SEQUENCE_BYTES)};
+  if (type == ControlType::DROP_GROUP) {
+    const auto groupBytes = body.substr(operationOffset);
+    if (groupBytes.size() < GROUP_FIELDS_BYTES) return std::nullopt;
+    const auto objectBytes = get(groupBytes, 0, 2);
+    if (groupBytes.size() - GROUP_FIELDS_BYTES < objectBytes) return std::nullopt;
+    const auto ranges = groupBytes.substr(GROUP_FIELDS_BYTES + objectBytes);
+    if (ranges.size() % SEQUENCE_RANGE_BYTES || ranges.size() / SEQUENCE_RANGE_BYTES > MAX_TRANSACTION_PARTS)
+      return std::nullopt;
+    PeerJournalControl::DropGroup group{std::string(groupBytes.substr(GROUP_FIELDS_BYTES, objectBytes)),
+        get(groupBytes, 2, 8), get(groupBytes, 10, 8), get(groupBytes, 18, 8), get(groupBytes, 26, 8),
+        uint32_t(get(groupBytes, 34, 4)), {}};
+    group.ranges.reserve(ranges.size() / SEQUENCE_RANGE_BYTES);
+    for (size_t at = 0; at < ranges.size(); at += SEQUENCE_RANGE_BYTES)
+      group.ranges.emplace_back(get(ranges, at, 8), get(ranges, at + 8, 8));
+    control.operation = std::move(group);
+  } else if ((body.size() - operationOffset) % SEQUENCE_BYTES != 0) {
+    return std::nullopt;
+  } else if (type == ControlType::TRIM && count == 1) {
+    control.operation = PeerJournalControl::Trim{get(body, operationOffset, SEQUENCE_BYTES)};
   } else if (type == ControlType::DROP) {
     std::vector<uint64_t> sequences;
     sequences.reserve(count);
-    for (auto offset = sequencesOffset; offset < body.size(); offset += SEQUENCE_BYTES) {
+    for (auto offset = operationOffset; offset < body.size(); offset += SEQUENCE_BYTES) {
       sequences.push_back(get(body, offset, SEQUENCE_BYTES));
     }
     control.operation = PeerJournalControl::Drop{std::move(sequences)};
@@ -137,10 +171,12 @@ PeerJournalFile::PeerJournalFile(std::filesystem::path path, uint32_t recordLimi
 PeerJournalFile::~PeerJournalFile() noexcept { closeJournalFd(fd, path); }
 
 bool PeerJournalFile::validateRecord(const PeerJournalSource& source, std::string_view encoded,
-    uint32_t recordLimit, LogRecord& metadata) {
-  if (!validSource(source) || encoded.size() > recordLimit) return false;
-  auto record = decodeLogRecordMetadata(encoded);
-  if (!record || record->kind == LogRecordKind::SEAL || record->nodeEpoch != source.nodeEpoch) return false;
+    uint32_t recordLimit, bool multipart, TransactionRecord& metadata) {
+  if (!validSource(source) || encoded.size() > recordLimit || (!multipart && isTransactionPart(encoded))) return false;
+  auto record = decodeTransactionMetadata(encoded);
+  if (!record || record->record.kind == LogRecordKind::SEAL || record->record.nodeEpoch != source.nodeEpoch) {
+    return false;
+  }
   metadata = std::move(*record);
   return true;
 }
@@ -149,9 +185,10 @@ uint64_t PeerJournalFile::entryBytes(const PeerJournalSource& source, size_t enc
   return FIXED_HEADER_BYTES + source.nodeId.size() + source.instance.size() + CRC_BYTES + encodedBytes;
 }
 
-PeerJournalFile::Position PeerJournalFile::append(const PeerJournalSource& source, std::string_view encoded) {
-  LogRecord metadata;
-  KJ_REQUIRE(validateRecord(source, encoded, recordLimit, metadata), "invalid peer journal entry");
+PeerJournalFile::Position PeerJournalFile::append(
+    const PeerJournalSource& source, std::string_view encoded, bool multipart) {
+  TransactionRecord metadata;
+  KJ_REQUIRE(validateRecord(source, encoded, recordLimit, multipart, metadata), "invalid peer journal entry");
   return appendValidated(source, encoded);
 }
 
@@ -261,8 +298,8 @@ PeerJournalFile::Scan PeerJournalFile::scan(const std::filesystem::path& path, u
     if (recordBytes > recordLimit) return {offset, Scan::End::RECORD_LIMIT};
     std::string encoded(recordBytes, '\0');
     readExactly(fd.get(), encoded);
-    LogRecord metadata;
-    if (!validateRecord(source, encoded, recordLimit, metadata)) return {offset, Scan::End::CORRUPT};
+    TransactionRecord metadata;
+    if (!validateRecord(source, encoded, recordLimit, true, metadata)) return {offset, Scan::End::CORRUPT};
     visit({std::move(source), {offset, offset + entryBytes}, std::move(encoded)});
     offset += entryBytes;
   }
@@ -270,6 +307,22 @@ PeerJournalFile::Scan PeerJournalFile::scan(const std::filesystem::path& path, u
   KJ_REQUIRE(stat.st_size >= 0 && uint64_t(stat.st_size) == size,
       "peer journal file changed during scan", path.c_str());
   return {offset, Scan::End::COMPLETE};
+}
+
+std::optional<uint64_t> PeerJournalControl::DropGroup::payloadBytes(size_t objectBytes, size_t rangeCount) {
+  if (!objectBytes || objectBytes > UINT16_MAX || !rangeCount || rangeCount > MAX_TRANSACTION_PARTS) return std::nullopt;
+  return GROUP_FIELDS_BYTES + objectBytes + rangeCount * SEQUENCE_RANGE_BYTES;
+}
+
+bool PeerJournalControl::DropGroup::namesPosition(uint64_t sequence) const {
+  const auto range = std::lower_bound(ranges.begin(), ranges.end(), sequence,
+      [](const auto& range, uint64_t sequence) { return range.second < sequence; });
+  return range != ranges.end() && range->first <= sequence;
+}
+
+bool PeerJournalControl::DropGroup::matches(const LogRecord& record, const TransactionPart& part) const {
+  return record.objectName == objectName && record.dataEpoch == dataEpoch && record.shardEpoch == shardEpoch &&
+      record.facetId == facet && record.txn == txn && part.firstSequence == firstSequence;
 }
 
 PeerJournalControlFile::PeerJournalControlFile(std::filesystem::path path, uint32_t recordLimit, uint64_t fileLimit)
@@ -284,14 +337,17 @@ uint64_t PeerJournalControlFile::minimumEntryBytes() {
 
 std::optional<uint64_t> PeerJournalControlFile::entryBytes(
     const PeerJournalSource& source, size_t positions, uint32_t recordLimit) {
-  if (!positions || positions > recordLimit / SEQUENCE_BYTES || !validSource(source)) return std::nullopt;
-  const uint64_t bodyBytes = CONTROL_IDENTITY_FIELDS_BYTES + source.nodeId.size() + source.instance.size() +
-      uint64_t(positions) * SEQUENCE_BYTES;
-  if (bodyBytes > recordLimit) return std::nullopt;
-  return CONTROL_HEADER_BYTES + bodyBytes + CRC_BYTES;
+  if (!positions || positions > recordLimit / SEQUENCE_BYTES) return std::nullopt;
+  return controlEntryBytes(source, uint64_t(positions) * SEQUENCE_BYTES, recordLimit);
 }
 
 std::optional<uint64_t> PeerJournalControlFile::entryBytes(const PeerJournalControl& control, uint32_t recordLimit) {
+  if (const auto* group = std::get_if<PeerJournalControl::DropGroup>(&control.operation)) {
+    const auto payload = group->payloadBytes(group->objectName.size(), group->ranges.size());
+    if (!payload) return std::nullopt;
+    const auto bytes = controlEntryBytes(control.source, *payload, recordLimit);
+    return bytes && validControl(control) ? bytes : std::nullopt;
+  }
   const auto* drop = std::get_if<PeerJournalControl::Drop>(&control.operation);
   const auto bytes = entryBytes(control.source, drop ? drop->sequences.size() : 1, recordLimit);
   return bytes && validControl(control) ? bytes : std::nullopt;
@@ -302,6 +358,8 @@ PeerJournalFile::Position PeerJournalControlFile::appendAndSync(const PeerJourna
   KJ_REQUIRE(entryBytes.has_value(), "invalid or oversized peer journal control");
   const auto bodyBytes = *entryBytes - CONTROL_HEADER_BYTES - CRC_BYTES;
   const auto* trim = std::get_if<PeerJournalControl::Trim>(&control.operation);
+  const auto* drop = std::get_if<PeerJournalControl::Drop>(&control.operation);
+  const auto* group = std::get_if<PeerJournalControl::DropGroup>(&control.operation);
   const auto& source = control.source;
   std::lock_guard lock(appendMutex);
   KJ_REQUIRE(!failed, "the peer journal control file is sealed after an I/O failure", path.c_str());
@@ -318,19 +376,29 @@ PeerJournalFile::Position PeerJournalControlFile::appendAndSync(const PeerJourna
   put(header, crc32c(header), CRC_BYTES);
   std::string body;
   body.reserve(bodyBytes + CRC_BYTES);
-  put(body, uint8_t(trim ? ControlType::TRIM : ControlType::DROP), 1);
+  put(body, uint8_t(group ? ControlType::DROP_GROUP : drop ? ControlType::DROP : ControlType::TRIM), 1);
   put(body, source.nodeEpoch, 8);
   put(body, source.receiverEpoch, 8);
   put(body, source.nodeId.size(), 2);
   put(body, source.instance.size(), 2);
   body += source.nodeId;
   body += source.instance;
-  if (trim) {
-    put(body, trim->through, SEQUENCE_BYTES);
-  } else {
-    for (auto sequence : std::get<PeerJournalControl::Drop>(control.operation).sequences) {
-      put(body, sequence, SEQUENCE_BYTES);
+  if (group) {
+    put(body, group->objectName.size(), 2);
+    put(body, group->dataEpoch, 8);
+    put(body, group->shardEpoch, 8);
+    put(body, group->txn, 8);
+    put(body, group->firstSequence, 8);
+    put(body, group->facet, 4);
+    body += group->objectName;
+    for (const auto& [first, last] : group->ranges) {
+      put(body, first, 8);
+      put(body, last, 8);
     }
+  } else if (drop) {
+    for (auto sequence : drop->sequences) put(body, sequence, SEQUENCE_BYTES);
+  } else {
+    put(body, trim->through, SEQUENCE_BYTES);
   }
   put(body, crc32c(body), CRC_BYTES);
 

@@ -1,4 +1,5 @@
 #include "peer-journal-worker.h"
+#include "durable-transaction.h"
 
 #include <algorithm>
 #include <condition_variable>
@@ -38,7 +39,8 @@ public:
     if (controlThread.joinable()) controlThread.join();
   }
 
-  kj::Promise<Validation> validate(PeerJournalSource source, std::shared_ptr<const std::string> encoded) {
+  kj::Promise<Validation> validate(
+      PeerJournalSource source, std::shared_ptr<const std::string> encoded, bool multipart) {
     std::lock_guard lock(mutex);
     auto refusal = checkCredit(clockNow());
     if (!refusal.empty()) return Validation{std::nullopt, std::move(refusal)};
@@ -46,7 +48,7 @@ public:
     auto pair = kj::newPromiseAndCrossThreadFulfiller<Validation>();
     queuedBytes += encoded->size();
     ++queuedCalls;
-    jobs.emplace_back(ValidateJob{std::move(source), std::move(encoded), kj::mv(pair.fulfiller)});
+    jobs.emplace_back(ValidateJob{std::move(source), std::move(encoded), multipart, kj::mv(pair.fulfiller)});
     changed.notify_all();
     return kj::mv(pair.promise);
   }
@@ -159,6 +161,7 @@ private:
   struct ValidateJob {
     PeerJournalSource source;
     std::shared_ptr<const std::string> encoded;
+    bool multipart;
     kj::Own<kj::CrossThreadPromiseFulfiller<Validation>> reply;
   };
   struct AppendJob {
@@ -270,10 +273,11 @@ private:
 
   void run(ValidateJob& job) {
     Validation result{std::nullopt, "invalid record for this persistent peer stream"};
-    LogRecord metadata;
+    TransactionRecord metadata;
     try {
-      if (PeerJournalFile::validateRecord(job.source, *job.encoded, settings.recordBytes, metadata) && metadata.nodeSeq) {
-        result = {Validated(std::move(job.source), job.encoded, std::move(metadata)), {}};
+      if (PeerJournalFile::validateRecord(job.source, *job.encoded, settings.recordBytes, job.multipart, metadata) &&
+          metadata.record.nodeSeq) {
+        result = {Validated(std::move(job.source), job.encoded, std::move(metadata.record), metadata.part), {}};
       }
     } catch (...) {
       result.refusal = "full: peer journal validation failed";
@@ -477,8 +481,8 @@ PeerJournalWorker::PeerJournalWorker(Settings settings): impl(std::make_unique<I
 PeerJournalWorker::~PeerJournalWorker() = default;
 
 kj::Promise<PeerJournalWorker::Validation> PeerJournalWorker::validate(
-    PeerJournalSource source, std::shared_ptr<const std::string> encoded) {
-  return impl->validate(std::move(source), std::move(encoded));
+    PeerJournalSource source, std::shared_ptr<const std::string> encoded, bool multipart) {
+  return impl->validate(std::move(source), std::move(encoded), multipart);
 }
 
 kj::Promise<PeerJournalWorker::Receipt> PeerJournalWorker::append(Validated record, Clock::time_point admittedAt) {
