@@ -147,12 +147,35 @@ export async function statelessPlacementReceipt(cluster) {
     await rm(gate, { force: true });
   }
 
-  // Make a successful peer call after placement avoidance from the refusal
-  // expires. The next call then uses an already-open connection to the home.
-  await eventually('home receives a normal peer invocation again', async () => {
+  const warmPeer = () => eventually('home receives a normal peer invocation again', async () => {
     const response = json(await send(ingress), 200, 'warm peer connection');
     assert.equal(response.nodeId, home);
   });
+  await warmPeer();
+  const memory = gate + '.memory';
+  await writeFile(memory, '');
+  try {
+    const countBefore = (await ownLogs()).length;
+    const response = json(await send(ingress), 200, 'reroute a proven native memory refusal');
+    const attempts = (await ownLogs()).slice(countBefore);
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].nodeId, home);
+    assert.equal(attempts[0].failure.code, 'OVERLOADED');
+    assert.equal(attempts[0].failure.reason, 'ordinary admission resource unavailable: memory');
+    assert.equal(attempts[0].failure.dispatched, false);
+    assert.equal(attempts[0].retryable, true);
+    assert.equal(attempts[1].treeId, attempts[0].treeId);
+    assert.equal(attempts[1].nodeId, response.nodeId);
+    assert.notEqual(response.nodeId, home);
+    const executions = (await Promise.all(cluster.nodes.map(node => cluster.state(node))))
+      .flatMap(state => state.executions).filter(row => row.treeId === attempts[0].treeId);
+    assert.equal(executions.filter(row => row.dispatched).length, 1);
+  } finally {
+    await rm(memory, { force: true });
+  }
+
+  // Warm the peer connection again after the proven refusal's avoidance expires.
+  await warmPeer();
   const before = await ownLogs();
   await cluster.compose(['pause', home]);
   try {
