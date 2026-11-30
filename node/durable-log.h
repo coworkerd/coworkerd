@@ -969,6 +969,7 @@ private:
   void advanceMultipartSealOwner(const Object& object);
   void markObjectGone(Object& object);
   kj::Promise<void> pollMultipartSuccessor();
+  const LogRecord* trimProofHead() const;
   bool sealDrainExpired() const;
   // With `offLoop` (holding `body`), the store requests run on a worker thread with a client of their own.
   kj::Promise<bool> uploadSegment(const SegmentHeader& header, const std::string& body,
@@ -1224,10 +1225,13 @@ private:
     std::string listingToken;
     uint64_t proofRetryRevision = 0;
     kj::TimePoint proofRetryAt = kj::origin<kj::TimePoint>();
+    std::optional<double> proofFailureSinceMs;
   };
   std::map<std::string, MultipartSuccessor> multipartSuccessors;
   uint64_t multipartProofToken = 0;
   std::string multipartSuccessorCursor;
+  // Process-local history of a previously failing proof releasing the WAL head.
+  std::optional<double> lastTrimProofRecoveryAtMs;
   struct MultipartSealWork {
     uint64_t positions = 0, metadataDecodes = 0, successorPolls = 0, proofPasses = 0, proofDecodes = 0, proofFailures = 0;
   } multipartSealWork;

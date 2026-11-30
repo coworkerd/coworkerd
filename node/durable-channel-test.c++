@@ -13,6 +13,7 @@
 #include "object-state.h"
 
 #include <capnp/compat/http-over-capnp.h>
+#include <capnp/compat/json.h>
 #include <capnp/message.h>
 #include <kj/async-io.h>
 #include <kj/timer.h>
@@ -3446,6 +3447,26 @@ struct DurableLogChannelTest {
     rejectWrongManifest(wrong);
   }
 
+  struct TrimProofState {
+    bool blocked;
+    uint64_t oldestFailureAgeMs;
+    std::optional<uint64_t> lastRecoveryAgoMs;
+  };
+
+  static TrimProofState readTrimProofState(const DurableLog& log) {
+    const auto state = log.json();
+    capnp::MallocMessageBuilder message;
+    auto root = message.initRoot<json::Json>();
+    capnp::JsonCodec().decodeRaw(kj::StringPtr(state.c_str()), root);
+    const auto proof = json::field(json::field(root.asReader(), "log"), "trimProof");
+    const auto blocked = json::field(proof, "blocked");
+    const auto oldest = json::field(proof, "oldestFailureAgeMs");
+    const auto recovered = json::field(proof, "lastRecoveryAgoMs");
+    KJ_REQUIRE(blocked.isBoolean() && oldest.isNumber() && (recovered.isNumber() || recovered.isNull()));
+    return {blocked.getBoolean(), uint64_t(oldest.getNumber()),
+        recovered.isNumber() ? std::optional(uint64_t(recovered.getNumber())) : std::nullopt};
+  }
+
   static void sealMultipartPublication(const std::filesystem::path& disk, kj::AsyncIoContext& io,
       HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership, const std::string& ns,
       std::string_view mode) {
@@ -3575,6 +3596,8 @@ struct DurableLogChannelTest {
           << " full-list-keys=" << store.listedKeys[manifestPrefix] << '\n';
       idle("awaiting-successor-proof", 1);
       KJ_REQUIRE(store.getCalls[checkedKey] == 1);
+      const auto pending = readTrimProofState(log);
+      KJ_REQUIRE(!pending.blocked && pending.oldestFailureAgeMs == 0 && !pending.lastRecoveryAgoMs);
 
       // StartAfter still works when the last checked key and an intermediate
       // revision have been removed. Read the newest revision in the range.
@@ -3642,6 +3665,8 @@ struct DurableLogChannelTest {
         };
         store.unreadable.insert(manifestPrefix);
         publishesBeside("list-failed", true);
+        const auto firstFailure = readTrimProofState(log);
+        KJ_REQUIRE(firstFailure.blocked && !firstFailure.lastRecoveryAgoMs);
         const auto listCalls = store.listCalls[manifestPrefix];
         auto& listRetry = log.multipartSuccessors.at(host);
         const auto listAt = listRetry.proofRetryAt;
@@ -3655,6 +3680,9 @@ struct DurableLogChannelTest {
         const auto malformed = objectManifestKey(ns, a, successor.revision);
         store.objects[malformed] = "{}";
         publishesBeside("invalid-manifest", true);
+        const auto repeatFailure = readTrimProofState(log);
+        KJ_REQUIRE(repeatFailure.blocked && repeatFailure.oldestFailureAgeMs > firstFailure.oldestFailureAgeMs &&
+            !repeatFailure.lastRecoveryAgoMs);
         KJ_REQUIRE(store.getCalls[malformed] == 1 && store.getCalls[intermediate] == 0);
         const auto manifestAt = log.multipartSuccessors.at(host).proofRetryAt;
         log.multipartSuccessors.at(host).proofRetryAt = timer.now() + kj::HOURS;
@@ -3712,10 +3740,15 @@ struct DurableLogChannelTest {
         KJ_REQUIRE(store.getCalls[latest] == waitingManifestGets && store.getCalls[key] == failedGets);
         retry.proofRetryAt = readyAt;
         timer.atTime(readyAt).wait(io.waitScope);
+        const auto sustained = readTrimProofState(log);
+        KJ_REQUIRE(sustained.blocked && sustained.oldestFailureAgeMs > repeatFailure.oldestFailureAgeMs &&
+            !sustained.lastRecoveryAgoMs);
         store.unreadable.erase(key);
         log.sealNow("retry-same-revision").wait(io.waitScope);
         KJ_REQUIRE(store.getCalls[key] == failedGets + 1 && log.transferredTailRecords == parts && log.records.empty() &&
             log.sealedSeq == sequence && !trims.empty() && trims.back() == sequence);
+        const auto recovered = readTrimProofState(log);
+        KJ_REQUIRE(!recovered.blocked && recovered.oldestFailureAgeMs == 0 && recovered.lastRecoveryAgoMs.has_value());
         const auto manifestGets = store.getCalls[latest], proofPasses = log.multipartSealWork.proofPasses;
         for (int tick = 0; tick < 8; ++tick) log.sealNow("proof-already-checked").wait(io.waitScope);
         KJ_REQUIRE(store.getCalls[latest] == manifestGets && store.getCalls[key] == failedGets + 1 &&
@@ -3723,6 +3756,17 @@ struct DurableLogChannelTest {
         std::cerr << "proof-retry revision=" << successor.revision << " failed-gets=" << failedGets - initialGets
             << " recovery-gets=1 quiet-gets=0 neighbor-revisions=" << neighborRevision - neighbor->revision
             << " trim=" << log.sealedSeq << '\n';
+
+        timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+        log.setNodeEpoch(10).wait(io.waitScope);
+        const auto afterRotation = readTrimProofState(log);
+        KJ_REQUIRE(!afterRotation.blocked && afterRotation.oldestFailureAgeMs == 0 &&
+            afterRotation.lastRecoveryAgoMs > recovered.lastRecoveryAgoMs);
+        std::cerr << "trim-proof first-age-ms=" << firstFailure.oldestFailureAgeMs
+            << " repeated-age-ms=" << repeatFailure.oldestFailureAgeMs
+            << " sustained-age-ms=" << sustained.oldestFailureAgeMs
+            << " recovered-age-ms=" << *recovered.lastRecoveryAgoMs
+            << " after-rotation-age-ms=" << *afterRotation.lastRecoveryAgoMs << '\n';
         return;
       }
       const auto latest = objectManifestKey(ns, a, successor.revision);
@@ -3734,6 +3778,8 @@ struct DurableLogChannelTest {
       log.sealNow("trim").wait(io.waitScope);
       KJ_REQUIRE(log.transferredTailRecords == parts && log.records.empty() &&
           log.sealedSeq == count + 1 && !trims.empty() && trims.back() == count + 1);
+      const auto transferred = readTrimProofState(log);
+      KJ_REQUIRE(!transferred.blocked && transferred.oldestFailureAgeMs == 0 && !transferred.lastRecoveryAgoMs);
       return;
     }
     auto wal = recoveryWal(ns + "/" + a, {{partial, false}, {done, true}});
@@ -3999,8 +4045,17 @@ struct DurableLogChannelTest {
         successor.segments.clear();
         store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
         KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+        const auto proofList = objectManifestPrefix(ns, a) + "/";
+        store.unreadable.insert(proofList);
+        log.pollMultipartSuccessor().wait(io.waitScope);
+        KJ_REQUIRE(readTrimProofState(log).blocked);
+        store.unreadable.erase(proofList);
+        log.multipartSuccessors.at(object.objectName).proofRetryAt = timer.now();
         log.sealNow("test").wait(io.waitScope);
         log.sealNow("test").wait(io.waitScope);
+        const auto readableButPending = readTrimProofState(log);
+        KJ_REQUIRE(!readableButPending.blocked && readableButPending.oldestFailureAgeMs == 0 &&
+            !readableButPending.lastRecoveryAgoMs && log.sealedSeq == 0);
         const auto neighbor = log.readManifest(ns, b).wait(io.waitScope);
         KJ_REQUIRE(neighbor.has_value() && !neighbor->segments.empty() && log.records.contains(1) &&
             log.records.contains(3) && !log.sealedSeq && trims.empty(),
@@ -4043,7 +4098,18 @@ struct DurableLogChannelTest {
       ++successor.revision;
       store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
       if (mode == "seal-multipart-fenced-rotation") {
+        const auto proofList = objectManifestPrefix(ns, a) + "/";
+        store.unreadable.insert(proofList);
+        log.pollMultipartSuccessor().wait(io.waitScope);
+        KJ_REQUIRE(readTrimProofState(log).blocked);
         log.setNodeEpoch(10).wait(io.waitScope);
+        // A failed proof for predecessor records cannot block the new trim.
+        log.pollMultipartSuccessor().wait(io.waitScope);
+        add(recoveryPage(ns + "/" + b, done), 1, std::nullopt);
+        const auto afterRotation = readTrimProofState(log);
+        KJ_REQUIRE(!afterRotation.blocked && afterRotation.oldestFailureAgeMs == 0 && !afterRotation.lastRecoveryAgoMs);
+        store.unreadable.erase(proofList);
+        log.multipartSuccessors.at(object.objectName).proofRetryAt = timer.now();
         KJ_REQUIRE(log.earlier.at(9).size() == 3 && log.earlierParts.size() == 2);
         // The restart path also marks an earlier epoch as restored. A successor's
         // ownership alone still cannot account for the group's only complete copy.
@@ -4052,6 +4118,7 @@ struct DurableLogChannelTest {
         ++successor.revision;
         store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
         log.sealNow("check-old-epoch").wait(io.waitScope);
+        KJ_REQUIRE(log.sealedSeq == 1 && log.records.empty());
         KJ_REQUIRE(log.earlier.at(9).size() == 3 && log.earlierParts.size() == 2 && !log.restoredUnaccountedRecords);
         successor.segments = complete;
         ++successor.revision;
@@ -4060,8 +4127,7 @@ struct DurableLogChannelTest {
         KJ_REQUIRE(log.earlier.at(9).size() == 1 && log.earlier.at(9).contains(2) && log.earlierParts.empty() &&
             log.transferredTailRecords == 2 && !log.earlierByObject.contains(ns + "/" + a),
             "retirement removes both predecessor records and their indexes");
-        add(recoveryPage(ns + "/" + b, done), 1, std::nullopt);
-        log.sealNow("new-epoch").wait(io.waitScope);
+        KJ_REQUIRE(!readTrimProofState(log).lastRecoveryAgoMs);
         const auto neighbor = log.readManifest(ns, b).wait(io.waitScope);
         KJ_REQUIRE(neighbor.has_value() && neighbor->segments.back().nodeEpoch == 10 &&
             neighbor->segments.back().firstSeq == 1 && log.sealedSeq == 1 && log.records.empty());

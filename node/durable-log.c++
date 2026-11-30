@@ -1537,6 +1537,7 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
     proof.checkedRevision = 0;
     proof.proofRetryRevision = 0;
     proof.proofRetryAt = kj::origin<kj::TimePoint>();
+    proof.proofFailureSinceMs.reset();
     proof.inputRevision = ++multipartProofToken;
     fencedTailReadAttempts.erase(host);
   }
@@ -4071,7 +4072,11 @@ kj::Promise<void> DurableLog::pollMultipartSuccessor() {
     for (const auto& entry : page.objects)
       if (auto parsed = parseRevision(entry.key, prefix)) proof->listedRevision = std::max(proof->listedRevision, *parsed);
     proof->listingToken = std::move(page.nextToken);
-    if (!proof->listingToken.empty() || proof->listedRevision <= proof->checkedRevision) co_return;
+    if (!proof->listingToken.empty()) co_return;
+    if (proof->listedRevision <= proof->checkedRevision) {
+      proof->proofFailureSinceMs.reset();
+      co_return;
+    }
     // A segment or manifest failure delays GETs of the same revision. Continue
     // listing so a newly published revision can be checked immediately.
     revision = proof->listedRevision;
@@ -4082,6 +4087,7 @@ kj::Promise<void> DurableLog::pollMultipartSuccessor() {
     if (proof == nullptr || successor.revision <= proof->checkedRevision) co_return;
     if (successor.shardEpoch <= source) {
       proof->checkedRevision = successor.revision;
+      proof->proofFailureSinceMs.reset();
       co_return;
     }
     stage = "proof";
@@ -4090,6 +4096,7 @@ kj::Promise<void> DurableLog::pollMultipartSuccessor() {
     ++multipartSealWork.proofFailures;
     const auto retryMs = settings.config.segmentIntervalMs;
     if (auto* retry = current()) {
+      if (!retry->proofFailureSinceMs) retry->proofFailureSinceMs = monotonicTimeMs();
       retry->proofRetryRevision = revision;
       retry->proofRetryAt = timer.now() + retryMs * kj::MILLISECONDS;
     }
@@ -4938,8 +4945,10 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   };
   bool checked = false;
   KJ_DEFER({
-    if (auto* proof = checked ? current() : nullptr)
+    if (auto* proof = checked ? current() : nullptr) {
       proof->checkedRevision = std::max(proof->checkedRevision, manifest.revision);
+      proof->proofFailureSinceMs.reset();
+    }
   });
   const auto wanted = object.namespaceId + "/" + object.objectId;
   using Position = std::pair<uint64_t, uint64_t>;
@@ -5023,7 +5032,13 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
       if (attempt < MAX_PROOF_ATTEMPTS) co_return;
     }
   }
-  if (reportReadFailure && current() == nullptr) co_return;
+  auto* proof = current();
+  if (reportReadFailure && proof == nullptr) co_return;
+  // A read that completed can end the failure even when its proof has no
+  // matching commit. Only retiring the current head counts as trim recovery.
+  const auto* blockedHead = proofRead && proof && proof->proofFailureSinceMs ? trimProofHead() : nullptr;
+  const uint64_t blockedSequence = blockedHead ? blockedHead->nodeSeq : 0;
+  if (proofRead && proof) proof->proofFailureSinceMs.reset();
   auto superseded = [&](const Position& position, const Held& record) {
     // A restored multipart group can be the only remaining complete copy.
     return (record.restored && !record.group) || (manifest.hasSnapshot && manifest.snapshotShardEpoch > position.first);
@@ -5087,6 +5102,7 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
     forgetParsedRecord(sequence);
     confirmed.erase(sequence);
     records.erase(entry);
+    if (sequence == blockedSequence) lastTrimProofRecoveryAtMs = monotonicTimeMs();
   }
   std::vector<EarlierPosition> precedingSequences;
   if (auto old = earlierByObject.find(wanted); old != earlierByObject.end())
@@ -10195,12 +10211,31 @@ std::string DurableLog::recoverySchedulerJson(double now) const {
   return out.str();
 }
 
+const LogRecord* DurableLog::trimProofHead() const {
+  const auto head = records.upper_bound(sealedSeq);
+  if (head == records.end() || !confirmed.contains(head->first) || isolated.contains(head->first) ||
+      multipartPublished.contains(head->first)) return nullptr;
+  const auto metadata = parsed.find(head->first);
+  return metadata == parsed.end() ? nullptr : &metadata->second;
+}
+
 std::string DurableLog::json() const {
   std::ostringstream out;
   uint64_t earlierRecords = 0;
   for (const auto& [epoch, pending] : earlier) earlierRecords += pending.size();
   for (const auto& [epoch, pending] : earlierExcluded) earlierRecords += pending.size();
   const auto now = monotonicTimeMs();
+  std::optional<double> oldestProofFailure;
+  if (const auto* head = multipartSuccessors.empty() ? nullptr : trimProofHead()) {
+    const auto prefix = head->objectName + "/";
+    for (auto entry = multipartSuccessors.lower_bound(prefix);
+         entry != multipartSuccessors.end() && entry->first.starts_with(prefix); ++entry) {
+      const auto& proof = entry->second;
+      if (head->shardEpoch <= proof.sourceOwnership && proof.proofFailureSinceMs &&
+          (!oldestProofFailure || *proof.proofFailureSinceMs < *oldestProofFailure))
+        oldestProofFailure = proof.proofFailureSinceMs;
+    }
+  }
   uint64_t unconfirmed = 0, unconfirmedBytes = 0;
   for (const auto& [sequence, flight] : inFlight) {
     ++unconfirmed;
@@ -10275,7 +10310,11 @@ std::string DurableLog::json() const {
       << "\",\"unsealed\":" << records.size() << ",\"unsealedBytes\":\"" << recordBytes << "\",\"nextSeq\":\""
       << nextSeq << "\",\"sealedSeq\":\"" << sealedSeq << "\",\"walCutBacks\":" << walCutBacks
       << ",\"walCutBackFailures\":" << walCutBackFailures
-      << ",\"positionMismatches\":" << positionMismatches << "},\"segments\":{\"sealed\":" << segments
+      << ",\"positionMismatches\":" << positionMismatches << ",\"trimProof\":{\"blocked\":"
+      << (oldestProofFailure ? "true" : "false") << ",\"oldestFailureAgeMs\":"
+      << (oldestProofFailure ? uint64_t(now - *oldestProofFailure) : 0) << ",\"lastRecoveryAgoMs\":"
+      << (lastTrimProofRecoveryAtMs ? std::to_string(uint64_t(now - *lastTrimProofRecoveryAtMs)) : "null")
+      << "}},\"segments\":{\"sealed\":" << segments
       << ",\"bytes\":\"" << segmentBytes << "\",\"number\":\"" << segmentNumber << "\",\"uploads\":" << uploads
       << ",\"uploadFailures\":" << uploadFailures << ",\"lastSegmentAgoMs\":"
       << (lastSegmentAtMs ? uint64_t(now - lastSegmentAtMs) : 0) << ",\"lastUploadAgoMs\":"
