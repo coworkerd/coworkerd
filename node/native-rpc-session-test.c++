@@ -400,17 +400,17 @@ void reportRegistrationResource() {
     } catch (const kj::Exception& error) {
       const auto code = coworkerd::rpcFailureCode(error);
       if (resource == Resource::UNSPECIFIED) {
-        KJ_EXPECT(code != coworkerd::NATIVE_REGISTRATION_CAPACITY);
-        KJ_EXPECT(error.getDescription().contains("invalid native execution registration resource"));
+        KJ_REQUIRE(code != coworkerd::NATIVE_REGISTRATION_CAPACITY);
+        KJ_REQUIRE(error.getDescription().contains("invalid native execution registration resource"));
       } else {
-        KJ_EXPECT(code == coworkerd::NATIVE_REGISTRATION_CAPACITY);
-        KJ_EXPECT(error.getType() == kj::Exception::Type::OVERLOADED);
-        KJ_EXPECT(error.getDescription().contains(
+        KJ_REQUIRE(code == coworkerd::NATIVE_REGISTRATION_CAPACITY);
+        KJ_REQUIRE(error.getType() == kj::Exception::Type::OVERLOADED);
+        KJ_REQUIRE(error.getDescription().contains(
             resource == Resource::MEMORY ? "memory" : "descriptors"));
       }
     }
     timer.timeoutAfter(5 * kj::SECONDS, kj::mv(listening)).wait(io.waitScope);
-    KJ_EXPECT(session->getFd() == kj::none);
+    KJ_REQUIRE(session->getFd() == kj::none);
   }
 }
 
