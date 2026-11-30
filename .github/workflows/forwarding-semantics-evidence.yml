@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c980dd7c643978ca27cd68528bc4830c87c88f4a
+          ref: 9c4a9072843e070586bcf6a14403b24d2e4f93c1
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
@@ -27,30 +27,37 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p reports
-          test "$(git rev-parse HEAD)" = c980dd7c643978ca27cd68528bc4830c87c88f4a
-          test "$(git rev-parse HEAD^{tree})" = 42a4614287b6abc1dc64481e08386dc3087c623c
-          git diff --exit-code 235c642c03bf86de1a3563b43547526b0707be3f HEAD -- . \
+          test "$(git rev-parse HEAD)" = 9c4a9072843e070586bcf6a14403b24d2e4f93c1
+          test "$(git rev-parse HEAD^{tree})" = 3b19c832eec792e45ab86017504b7e818be37673
+          git diff --exit-code 3b8bd164b0f6d8006616a2cdfdaec2a2253f198e HEAD -- . \
             ':(exclude)docs/threaded-node-forwarding.md' ':(exclude)tests/cluster/local-http-relay.mjs' ':(exclude)tests/cluster/run.mjs'
-          gh api repos/coworkerd/coworkerd/actions/runs/46347067007 --jq '.head_sha' > reports/input-head.txt
-          test "$(cat reports/input-head.txt)" = 235c642c03bf86de1a3563b43547526b0707be3f
-          gh api repos/coworkerd/coworkerd/actions/artifacts/15344424683 > reports/input-artifact.json
-          jq -e '.digest == "sha256:ca87a1a40bf6a979fc938ae613d19e9ee6c64df338e5e5a1a5aee731af8d76fa" and .expired == false' reports/input-artifact.json
+          gh api repos/coworkerd/coworkerd/actions/runs/46356861193 --jq '.head_sha' > reports/input-head.txt
+          test "$(cat reports/input-head.txt)" = 3b8bd164b0f6d8006616a2cdfdaec2a2253f198e
+          gh api repos/coworkerd/coworkerd/actions/artifacts/15348174798 > reports/input-artifact.json
+          jq -e '.digest == "sha256:861c0b50d558452284391f8141a6af62b009355b1b68174b28f8554036228e44" and .expired == false' reports/input-artifact.json
           printf 'head=%s\ntree=%s\nworkflow=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})" "$GITHUB_SHA" | tee reports/source.txt
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: cluster-inputs
-          run-id: 46347067007
+          run-id: 46356861193
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}
-      - name: Validate opt-in forwarding semantics using base CI binaries
+      - name: Compare default quarantine drain on the same hosted runner
         run: |
           mkdir -p build
           tar -xf "$RUNNER_TEMP/cluster-inputs.tar" -C build
           sha256sum build/{coworkerd,coworkerd-apiserver,coworkerd-launcher,workerd,coworkerd-threaded} | tee reports/binaries.sha256
           node --version | tee reports/node.txt
           npm ci --prefix cli --registry=https://registry.npmjs.org
-          node tests/cluster/run.mjs "$PWD/build" forwarding-loop-http-drain 2>&1 | tee reports/forwarding-loop-http-drain.log
-          node tests/cluster/run.mjs "$PWD/build" forwarding-loop-http 2>&1 | tee reports/forwarding-loop-http.log
+          for mode in off on; do
+            code=0
+            node tests/cluster/run.mjs "$PWD/build" "http-drain-default-quarantine-$mode" > "reports/$mode.log" 2>&1 || code=$?
+            cat "reports/$mode.log"
+            printf '%s=%s\n' "$mode" "$code" | tee -a reports/exits.txt
+            sed -n 's/^  forward-drain //p' "reports/$mode.log" > "reports/drain-$mode.json"
+          done
+          jq -e '.loop == null and .start.ingress == 1' reports/drain-off.json
+          jq -e '.loop == "0" and .start.ingress == 1' reports/drain-on.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
