@@ -11,8 +11,6 @@
 
 namespace coworkerd {
 
-inline constexpr uint64_t NATIVE_PRECONNECTS_PER_GENERATION = 32;
-
 inline constexpr uint64_t remainingBudget(uint64_t budget, uint64_t used) {
   return budget - std::min(budget, used);
 }
@@ -36,20 +34,10 @@ inline constexpr DurableHomePlan planDurableHomes(uint64_t processMemory,
   return {requested, requested, static_cast<uint32_t>(reachable)};
 }
 
-// Extra raw calls can hold completed replies through transport teardown. Pay
-// for each at the same rate as an active call and preserve the fixed reserve.
-inline constexpr uint32_t durableRawCallLimit(uint32_t slots) {
-  return slots == 0 ? 0 : std::min<uint64_t>(
-      uint64_t(slots) + std::clamp(slots / 16, 1u, 32u), UINT32_MAX);
-}
-
-inline constexpr uint64_t durableProcessDescriptors(uint32_t slots) {
-  return uint64_t(durableRawCallLimit(slots)) * 4 + 128;
-}
-
-inline constexpr uint64_t poolDescriptors(uint64_t nativeGenerations, uint64_t durableProcesses,
-    uint32_t durableSlots) {
-  return 256 + nativeGenerations * 128 + durableProcesses * durableProcessDescriptors(durableSlots);
+// Reserve only fixed process infrastructure. Actual execution sockets are
+// charged to the invocation descriptor budget when they are created.
+inline constexpr uint64_t poolDescriptors(uint64_t ordinaryGenerations, uint64_t durableGenerations) {
+  return 256 + (ordinaryGenerations + durableGenerations) * 128;
 }
 
 inline constexpr uint64_t invocationSocketLimit(uint64_t softLimit, uint64_t fixed) {

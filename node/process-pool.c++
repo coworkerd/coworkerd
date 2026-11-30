@@ -1,6 +1,5 @@
 #include "process-culprit.h"
 #include "process-pool.h"
-#include "durable-admission-budget.h"
 #include "native-resource-plan.h"
 #include "isolate-saturation.h"
 #include "request-lease.h"
@@ -78,11 +77,6 @@
 extern char** environ;
 namespace coworkerd {
 namespace {
-// Assigned by the durable copy reservation contract in the threaded kernel.
-constexpr kj::Exception::DetailTypeId DURABLE_COPY_RESERVATION_REFUSED = 0xe05c5dbb242a7eb4ull;
-// Assigned by ThreadedWalLog in the kernel.
-constexpr kj::Exception::DetailTypeId STORAGE_CLOSE_UNCONFIRMED = 0x997a5d73b0e11893ull;
-constexpr kj::Exception::DetailTypeId WAL_HOME_CAPACITY_REFUSED = 0xb81762c5823219dfull;
 constexpr char NATIVE_NODE_CAPACITY[] = "NATIVE_NODE_CAPACITY";
 
 uint64_t nativeEndpointBytes(int fd) {
@@ -146,8 +140,8 @@ bool workerdInherits(std::string_view name) {
       "KJ_CLEAN_SHUTDOWN", "WORKERD_ALL_AUTOGATES", "COWORKERD_SECCOMP_STEADY_PROBE_FOR_TEST",
       "COWORKERD_TRACE_DIR", "COWORKERD_TRACE_PROGRAM", "COWORKERD_TRACE_STACK", "COWORKERD_THREADED_TRACE_FOR_TEST",
       "COWORKERD_THREADED_SOURCE_DELAY_FOR_TEST", "COWORKERD_TEST_ORDINARY_START_LIMIT",
-      "COWORKERD_TEST_ORDINARY_JOIN_GATE", "COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST",
-      "COWORKERD_NATIVE_SHARED_SQL_FOR_TEST", "COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST"};
+      "COWORKERD_TEST_ORDINARY_JOIN_GATE", "COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST",
+      "COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST"};
   return name.starts_with("LC_") || std::find(std::begin(NAMES), std::end(NAMES), name) != std::end(NAMES);
 }
 // Descriptor numbers each workerd inherits (see process-pool.h); the launcher's own two, which it
@@ -426,53 +420,22 @@ class RuntimeConnection final: private kj::TaskSet::ErrorHandler,
 public:
   RuntimeConnection(): tasks(*this) {}
   bool threadedDurable = false;
-  uint32_t threadedProtocol = 0;
-  uint32_t settlingPlacements = 0;
-  uint32_t settlingLimit = 0;
   kj::TaskSet* deferredDeletes = nullptr;
   std::shared_ptr<DurableBudgetRegistry> durableBudgets;
   kj::Timer* timer = nullptr;
-  static constexpr size_t IDLE_CONNECTIONS = NATIVE_PRECONNECTS_PER_GENERATION;
-  std::shared_ptr<InvocationSocketBudget> ordinaryBudget;
-  std::shared_ptr<InvocationSocketBudget> sharedPreviewBudget;
+  std::shared_ptr<InvocationSocketBudget> nativeSockets;
   std::shared_ptr<NativeExecutionByteBudget> sharedMemory;
   std::string processIdentity;
   std::function<std::string()> executionIncarnation;
-  std::vector<kj::Own<kj::AsyncIoStream>> idle;
-  bool filling = false;
-  kj::Promise<void> fill() {
-    filling = true;
-    auto done = kj::defer([this] { filling = false; });
-    while (idle.size() < IDLE_CONNECTIONS) {
-      // Speculative sockets share the actual ledger. Leave the planned demand
-      // headroom available to clients and calls, regardless of the target generation.
-      kj::Own<InvocationSocketCredit> credit;
-      if (ordinaryBudget) {
-        credit = reserveNative(true);
-        if (credit.get() == nullptr) break;
-      }
-      idle.push_back(co_await connectNative(kj::mv(credit)));
-    }
-  }
-  kj::Own<InvocationSocketCredit> reserveNative(bool speculative) {
-    // KJ stores a null Own as an absent result. Resolve budget refusal before
-    // creating the connection promise, which must fulfill with a live stream.
-    auto credit = kj::heap<InvocationSocketCredit>(ordinaryBudget, InvocationSocket::NATIVE, speculative);
-    if (!credit->isAcquired()) return {};
-    return credit;
-  }
   kj::Promise<kj::Own<kj::AsyncIoStream>> connectNative(kj::Own<InvocationSocketCredit> credit) {
     traceSharedTransport("connect");
     auto socket = co_await address->connect();
     if (credit.get() != nullptr) socket = kj::mv(socket).attach(kj::mv(credit));
     co_return kj::mv(socket);
   }
-  void replenish() {
-    if (!filling) tasks.add(fill());
-  }
   void retireSharedSessions() {
     sharedRetiring = true;
-    sharedPreview.clear();
+    sharedSessionRoutes.clear();
     sharedExecutions.clear();
   }
   void addSharedWriteBytes(uint64_t& queued, uint64_t& active) {
@@ -502,15 +465,15 @@ public:
   }
 private:
   void traceSharedTransport(const char* phase) const {
-    if (sharedPreviewBudget) {
+    if (traceNativeSessions()) {
       fprintf(stderr, "[native-shared-transport-test] %s %s\n", threadedDurable ? "durable" : "ordinary", phase);
     }
   }
   bool sharedRetiring = false;
   using ExecutionSession = std::shared_ptr<NativeRpcSession>;
-  kj::Promise<ExecutionSession> getSharedPreview(std::string key, kj::String route,
+  kj::Promise<ExecutionSession> findSharedSession(std::string key, kj::String route,
       uint64_t generation, uint64_t fencedSession = 0);
-  kj::Promise<ExecutionSession> registerSharedPreview(std::string key, kj::String route,
+  kj::Promise<ExecutionSession> registerSharedSession(std::string key, kj::String route,
       std::string incarnation, uint64_t generation, uint64_t fencedSession);
   void rememberSharedRoute(std::string key, uint64_t session);
   void forgetSharedRoute(std::string_view route, uint64_t session);
@@ -533,7 +496,7 @@ private:
     return key.capacity() + 1 + SHARED_ROUTE_OVERHEAD;
   }
   std::map<uint64_t, SharedExecution> sharedExecutions;
-  std::map<std::string_view, SharedRoute, std::less<>> sharedPreview;
+  std::map<std::string_view, SharedRoute, std::less<>> sharedSessionRoutes;
   struct PendingRegistration {
     kj::PromiseFulfillerPair<ExecutionSession> signal = kj::newPromiseAndFulfiller<ExecutionSession>();
     kj::ForkedPromise<ExecutionSession> result = signal.promise.fork();
@@ -542,8 +505,12 @@ private:
     size_t waiters = 0;
   };
   // A fence must never join a registration that can still name that session.
-  std::map<std::pair<std::string, uint64_t>, std::shared_ptr<PendingRegistration>> openingSharedPreview;
-  void taskFailed(kj::Exception&&) override { filling = false; }
+  std::map<std::pair<std::string, uint64_t>, std::shared_ptr<PendingRegistration>> pendingSharedSessions;
+  void taskFailed(kj::Exception&&) override {}
+  static bool traceNativeSessions() {
+    static const bool enabled = std::getenv("COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST") != nullptr;
+    return enabled;
+  }
   kj::TaskSet tasks;
 };
 
@@ -575,9 +542,7 @@ private:
 
 // Match the child's registry identity before the child chooses a loop. The
 // prefix carries only this fingerprint, never any descriptor fields.
-static kj::String ordinaryRoutingPrefix(
-    capnp::JsonCodec& codec, capnp::JsonValue::Reader descriptor, uint64_t envelopeBytes,
-    bool cpuHeadroom, uint64_t receiptByNs) {
+static kj::String ordinaryRoutingKey(capnp::JsonCodec& codec, capnp::JsonValue::Reader descriptor) {
   auto plan = json::field(descriptor, "rootPlan");
   auto selection = json::field(descriptor, "rootSelection");
   auto fingerprint = json::field(plan, "versionFingerprint");
@@ -589,27 +554,21 @@ static kj::String ordinaryRoutingPrefix(
       codec.encodeRaw(fingerprint), "\n",
       codec.encodeRaw(json::field(selection, "durableObjectBindings")), "\n",
       codec.encodeRaw(json::field(descriptor, "nativeNamespaces")));
-  KJ_REQUIRE(envelopeBytes <= UINT32_MAX, "native invocation envelope is too large");
-  char bytes[9];
-  snprintf(bytes, sizeof(bytes), "%08x", uint32_t(envelopeBytes));
-  char deadline[17];
-  snprintf(deadline, sizeof(deadline), "%016llx", static_cast<unsigned long long>(receiptByNs));
-  return kj::str("T", sha256Hex(std::string_view(identity.begin(), identity.size())).c_str(),
-      bytes, cpuHeadroom ? 'g' : 'n', deadline, "\n");
+  return kj::str(sha256Hex(std::string_view(identity.begin(), identity.size())).c_str());
 }
 
 void RuntimeConnection::forgetSharedRoute(std::string_view route, uint64_t session) {
-  auto at = sharedPreview.find(route);
-  if (at == sharedPreview.end() || at->second.session != session) return;
+  auto at = sharedSessionRoutes.find(route);
+  if (at == sharedSessionRoutes.end() || at->second.session != session) return;
   auto& execution = sharedExecutions.at(session);
   const auto recent = at->second.recent;
-  sharedPreview.erase(at);
+  sharedSessionRoutes.erase(at);
   execution.routeBytes -= sharedRouteBytes(*recent);
   execution.routes.erase(recent);
 }
 
 void RuntimeConnection::rememberSharedRoute(std::string key, uint64_t session) {
-  if (auto old = sharedPreview.find(key); old != sharedPreview.end())
+  if (auto old = sharedSessionRoutes.find(key); old != sharedSessionRoutes.end())
     forgetSharedRoute(key, old->second.session);
   auto& execution = sharedExecutions.at(session);
   auto &routes = execution.routes;
@@ -620,17 +579,17 @@ void RuntimeConnection::rememberSharedRoute(std::string key, uint64_t session) {
   while (execution.routeBytes + bytes > SHARED_ROUTE_BYTES_PER_SESSION) {
     forgetSharedRoute(routes.back(), session);
   }
-  KJ_ASSERT(sharedPreview.emplace(routes.front(), SharedRoute{session, routes.begin()}).second);
+  KJ_ASSERT(sharedSessionRoutes.emplace(routes.front(), SharedRoute{session, routes.begin()}).second);
   execution.routeBytes += bytes;
   rollback.cancel();
 }
 
-kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPreview(
+kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::findSharedSession(
     std::string key, kj::String route, uint64_t generation, uint64_t fencedSession) {
   auto incarnation = executionIncarnation();
   if (incarnation.empty() || sharedRetiring) co_return std::shared_ptr<NativeRpcSession>{};
   key = incarnation + "\n" + key;
-  if (auto found = sharedPreview.find(key); found != sharedPreview.end() && found->second.session != fencedSession) {
+  if (auto found = sharedSessionRoutes.find(key); found != sharedSessionRoutes.end() && found->second.session != fencedSession) {
     auto& execution = sharedExecutions.at(found->second.session);
     auto& routes = execution.routes;
     routes.splice(routes.begin(), routes, found->second.recent);
@@ -638,7 +597,7 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPrevi
   }
   auto registration = std::pair(key, fencedSession);
   std::shared_ptr<PendingRegistration> pending;
-  if (auto opening = openingSharedPreview.find(registration); opening != openingSharedPreview.end()) {
+  if (auto opening = pendingSharedSessions.find(registration); opening != pendingSharedSessions.end()) {
     traceSharedTransport("registration-join");
     pending = opening->second;
   } else {
@@ -647,15 +606,15 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPrevi
         1024 + 4 * key.size() + route.size());
     if (!pending->bytes->isAcquired())
       kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(OVERLOADED, "node registration memory"), NATIVE_NODE_CAPACITY));
-    KJ_ASSERT(openingSharedPreview.emplace(registration, pending).second);
+    KJ_ASSERT(pendingSharedSessions.emplace(registration, pending).second);
     auto clear = [this, registration, pending] {
-      auto current = openingSharedPreview.find(registration);
-      if (current != openingSharedPreview.end() && current->second == pending)
-        openingSharedPreview.erase(current);
+      auto current = pendingSharedSessions.find(registration);
+      if (current != pendingSharedSessions.end() && current->second == pending)
+        pendingSharedSessions.erase(current);
       pending->bytes = nullptr;
     };
     tasks.add(pending->registration.wrap(
-        registerSharedPreview(std::move(key), kj::mv(route), incarnation, generation, fencedSession))
+        registerSharedSession(std::move(key), kj::mv(route), incarnation, generation, fencedSession))
         .then([clear, pending](ExecutionSession socket) {
       clear();
       pending->signal.fulfiller->fulfill(std::move(socket));
@@ -667,9 +626,9 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPrevi
   ++pending->waiters;
   auto withdraw = kj::defer([&] {
     if (--pending->waiters != 0) return;
-    auto current = openingSharedPreview.find(registration);
-    if (current != openingSharedPreview.end() && current->second == pending) {
-      openingSharedPreview.erase(current);
+    auto current = pendingSharedSessions.find(registration);
+    if (current != pendingSharedSessions.end() && current->second == pending) {
+      pendingSharedSessions.erase(current);
       pending->registration.cancel("the last native registration waiter withdrew");
     }
   });
@@ -678,9 +637,9 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPrevi
   co_return socket;
 }
 
-kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::registerSharedPreview(
+kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::registerSharedSession(
     std::string key, kj::String route, std::string incarnation, uint64_t generation, uint64_t fencedSession) {
-  auto credit = kj::heap<InvocationSocketCredit>(sharedPreviewBudget, InvocationSocket::NATIVE, false);
+  auto credit = kj::heap<InvocationSocketCredit>(nativeSockets, InvocationSocket::NATIVE, false);
   if (!credit->isAcquired())
     kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(OVERLOADED, "node descriptors"), NATIVE_NODE_CAPACITY));
   auto socket = NativeRpcSession::create(*deferredDeletes);
@@ -708,8 +667,12 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::registerShared
     options.traversalLimitInWords = (64ull << 20) / sizeof(capnp::word);
     const NativeExecutionEndpoint requested{0, std::move(incarnation), generation, 0, 0, 0};
     traceSharedTransport("register");
-    auto confirmed = co_await timer->timeoutAt(limit,
-        socket->registerExecution(options, processIdentity.c_str(), requested, route, threadedDurable));
+    const auto fenced = sharedExecutions.find(fencedSession);
+    const auto excluded = !threadedDurable && fenced != sharedExecutions.end()
+        ? fenced->second.endpoint.executionOwner : 0;
+    const auto excludedIncarnation = excluded == 0 ? 0 : fenced->second.endpoint.executionIncarnation;
+    auto confirmed = co_await timer->timeoutAt(limit, socket->registerExecution(
+        options, processIdentity.c_str(), requested, route, threadedDurable, excluded, excludedIncarnation));
     if (confirmed == kj::none || sharedRetiring || executionIncarnation() != requested.nodeIncarnation)
       co_return std::shared_ptr<NativeRpcSession>{};
     auto& registration = KJ_ASSERT_NONNULL(confirmed);
@@ -753,29 +716,13 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     std::shared_ptr<ProcessCall> sqlCall, std::shared_ptr<RequestLease> lease, std::shared_ptr<const ProcessCall> call) {
   auto lifetime = shared_from_this();
   KJ_REQUIRE(deferredDeletes != nullptr);
-  auto connection = NativeRpcSession::create(*deferredDeletes);
+  ExecutionSession connection;
   try {
-    static const bool traceOrdinary = std::getenv("COWORKERD_THREADED_TRACE_FOR_TEST") != nullptr;
-    const bool trace = traceOrdinary && !threadedDurable;
-    double prefixMs = 0, receiptMs = 0, writtenMs = 0;
-    if (sqlCall) {
-      // Outstanding capabilities can keep the RPC connection alive. Signal the
-      // home even when it is synchronously stepping SQLite and cannot drain RPC.
-      sqlCall->closeSqlInput = [weak = std::weak_ptr<NativeRpcSession>(connection)] {
-        if (auto active = weak.lock()) {
-          KJ_IF_SOME(fd, active->getFd()) { (void)::shutdown(fd, SHUT_WR); }
-        }
-      };
-    }
-    // No Cap'n Proto bytes may precede this raw routing prefix.
-    const auto prefixAt = trace ? mono() : 0;
     capnp::MallocMessageBuilder builder;
     capnp::JsonCodec codec;
     auto root = builder.initRoot<capnp::JsonValue>();
     codec.decodeRaw(descriptor.asArray(), root);
-    kj::String prefix;
     kj::String invocation;
-    double ordinaryReceiptBy = 0;
     uint64_t envelopeBytes = descriptor.size();
     if (nativeProps) {
       for (auto segment: nativeProps->getSegmentsForOutput()) envelopeBytes += segment.asBytes().size();
@@ -783,20 +730,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     if (threadedDurable) {
       const auto id = json::field(root.asReader(), "invocationId");
       if (id.isString()) invocation = kj::str(id.getString());
-      const auto route = json::field(root.asReader(), "durableTestRoute");
-      KJ_REQUIRE(route.isObject(), "missing durable test routing identity");
-      prefix = kj::str("D", codec.encodeRaw(route), "\n");
-      KJ_REQUIRE(prefix.size() <= 4096, "durable routing preface is too large");
-    } else {
-      const auto expiry = json::field(json::field(root.asReader(), "lease"), "expiresAtMonotonicMs");
-      KJ_REQUIRE(expiry.isNumber() && std::isfinite(expiry.getNumber()) && expiry.getNumber() > 0,
-          "missing ordinary invocation deadline");
-      ordinaryReceiptBy = std::min(expiry.getNumber(),
-          mono() + double(REQUEST_DRAIN_LIMIT / kj::MILLISECONDS));
-      prefix = ordinaryRoutingPrefix(codec, root.asReader(), envelopeBytes, call->ordinaryCpuHeadroom,
-          uint64_t(ordinaryReceiptBy * 1000000));
     }
-    if (trace) prefixMs = mono() - prefixAt;
     std::shared_ptr<NativeRpcSession> shared;
     std::string sharedKey;
     kj::String sharedRoute;
@@ -820,7 +754,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     };
     auto findShared = [&](uint64_t fencedSession = 0) -> kj::Promise<ExecutionSession> {
       if (lease && lease->isClosed()) throw refuseEndedLease();
-      auto registration = getSharedPreview(sharedKey, kj::str(sharedRoute), call->generation, fencedSession);
+      auto registration = findSharedSession(sharedKey, kj::str(sharedRoute), call->generation, fencedSession);
       if (lease) {
         registration = kj::mv(registration).exclusiveJoin(lease->whenPendingCallInterrupted().then(
             [this]() -> kj::Promise<ExecutionSession> {
@@ -843,10 +777,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     const auto loadCheck = json::field(root.asReader(), "loadCheck");
     const auto trial = json::field(root.asReader(), "trial");
     const bool preparation = trial.isBoolean() && trial.getBoolean();
-    const bool sharedSql = sqlCall && std::getenv("COWORKERD_NATIVE_SHARED_SQL_FOR_TEST") != nullptr;
+    const bool sharedSql = sqlCall != nullptr;
     const bool alarm = json::field(root.asReader(), "durableAlarm").isObject();
     const bool socketEvent = json::field(root.asReader(), "durableSocket").isObject();
-    if (sharedPreviewBudget && (!sqlCall || sharedSql)) {
+    {
       auto raw = root.asReader();
       kj::String route;
       kj::String key;
@@ -860,7 +794,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
             codec.encodeRaw(json::field(durable, "openId")), "\n",
             codec.encodeRaw(json::field(durable, "definition")));
       } else {
-        route = kj::heapString(prefix.begin() + 1, 64);
+        route = ordinaryRoutingKey(codec, raw);
         key = kj::str(route);
       }
       sharedKey.assign(key.begin(), key.size());
@@ -890,135 +824,15 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         }
       }
     }
-    KJ_REQUIRE(threadedProtocol == (threadedDurable ? 3u : 5u),
-        "native invocation protocol does not match the process role");
-    auto retryDelay = 5 * kj::MILLISECONDS;
-    const auto waitUntil = timer->now() + (threadedDurable ? 5 : 1) * kj::SECONDS;
     auto refuseOwner = [&](kj::StringPtr reason, PreExecutionRefusal refusal = PreExecutionRefusal::UNAVAILABLE) {
       confirmRefusal(refusal, reason);
       kj::throwRecoverableException(tagRpcError(
           KJ_EXCEPTION(DISCONNECTED, reason), "PROCESS_UNAVAILABLE"));
     };
-    if (sharedPreviewBudget && sharedRetiring)
+    if (sharedRetiring)
       refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
-    auto readAdmissionResource = [&](kj::TimePoint deadline) -> kj::Promise<kj::String> {
-      char resource[32];
-      size_t size;
-      try {
-        size = co_await timer->timeoutAt(deadline,
-            connection->stream().tryRead(resource, sizeof(resource), sizeof(resource)));
-      } catch (const kj::Exception&) {
-        // The caller has already received the refusal byte.
-        co_return kj::str("unspecified");
-      }
-      if (size == 0 || !std::all_of(resource, resource + size, [](char value) {
-        return (value >= 'a' && value <= 'z') || value == '-';
-      })) co_return kj::str("unspecified");
-      co_return kj::heapString(resource, size);
-    };
-    if (!shared) {
-      SettlingPlacementWait settling(settlingPlacements, settlingLimit);
-      for (;;) {
-        if (idle.empty()) {
-          kj::Own<InvocationSocketCredit> credit;
-          if (ordinaryBudget) {
-            credit = reserveNative(false);
-            if (credit.get() == nullptr) refuseCapacity("node descriptors");
-          }
-          try {
-            auto stream = co_await timer->timeoutAt(waitUntil + kj::SECONDS, connectNative(kj::mv(credit)));
-            connection->setStream(kj::mv(stream));
-          } catch (const kj::Exception& error) {
-            if (threadedDurable) throw;
-            // There is no stream yet and none of this call's preface was sent.
-            if (descriptorLimitError(error)) refuseCapacity("node descriptors");
-            refuseOwner("native connection unavailable before dispatch");
-          }
-        }
-        else { connection->setStream(kj::mv(idle.back())); idle.pop_back(); }
-        replenish();
-        if (sqlCall && sqlCall->sqlClientGone)
-          kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "SQL client disconnected before dispatch"));
-        const auto writeAt = trace ? mono() : 0;
-        // After starting the write, transport loss or timeout cannot supply
-        // proof of non-execution. Only an explicit refusal can do that.
-        auto ordinaryDeadline = [&] {
-          const auto milliseconds = std::max(0.0, ordinaryReceiptBy - mono());
-          return timer->now() + int64_t(milliseconds * 1000000) * kj::NANOSECONDS;
-        };
-        auto receiptDeadline = waitUntil + kj::SECONDS;
-        if (!threadedDurable) receiptDeadline = kj::min(receiptDeadline, ordinaryDeadline());
-        traceSharedTransport("legacy-route");
-        co_await timer->timeoutAt(receiptDeadline, connection->stream().write(prefix.asBytes()));
-        if (trace) writtenMs = mono() - writeAt;
-        char decision;
-        auto acknowledged = co_await timer->timeoutAt(receiptDeadline,
-            connection->stream().tryRead(&decision, 1, 1));
-        if (!threadedDurable && acknowledged == 1 && decision == 'W') {
-          // The child is waiting on a cold bootstrap. W does not transfer
-          // ownership or establish refusal. The socket still carries only the preface.
-          receiptDeadline = ordinaryDeadline();
-          auto receipt = timer->timeoutAt(receiptDeadline, connection->stream().tryRead(&decision, 1, 1));
-          if (lease) {
-            receipt = receipt.exclusiveJoin(lease->whenClosed().then([]() -> size_t {
-              kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "request lease ended during native startup"));
-              KJ_UNREACHABLE;
-            }));
-          }
-          acknowledged = co_await receipt;
-        }
-        if (trace) receiptMs = mono() - writeAt;
-        KJ_REQUIRE(acknowledged == 1, "native admission connection closed before dispatch");
-        if (decision == 'R') {
-          auto resource = co_await readAdmissionResource(receiptDeadline);
-          if (threadedDurable) {
-            recordAdmissionRefusal(resource);
-            refuseCapacity("native invocation queue is full");
-          }
-          refuseCapacity(kj::str("ordinary admission resource unavailable: ", resource));
-        }
-        if (!threadedDurable && (decision == 'S' || decision == 'G')) {
-          auto reason = co_await readAdmissionResource(receiptDeadline);
-          refuseOwner(reason);
-        }
-        if (threadedDurable && decision == 'E') {
-          kj::throwRecoverableException(tagRpcError(
-              KJ_EXCEPTION(OVERLOADED, "durable routing lease expired before dispatch"), "LEASE_EXPIRED"));
-        }
-        if (threadedDurable && decision == 'S') {
-          kj::throwRecoverableException(tagRpcError(
-              KJ_EXCEPTION(OVERLOADED, "durable routing identity is stale"), "DO_UNAVAILABLE"));
-        }
-        if (threadedDurable && decision == 'I') {
-          // Idle trees may be closing to return a tree or an entire home.
-          // Retry the preface so this invocation can enter after the close settles.
-          const auto resource = co_await readAdmissionResource(receiptDeadline);
-          if (timer->now() + retryDelay >= waitUntil) {
-            recordAdmissionRefusal(resource);
-            refuseCapacity("durable idle retirement did not settle; nothing executed");
-          }
-          if (settling.retry(std::string_view(resource.cStr(), resource.size())) == PreExecutionRefusal::CAPACITY) {
-            recordAdmissionRefusal("home-response-settling-limit");
-            refuseCapacity("durable home settling placement limit reached; nothing executed");
-          }
-          connection->setStream({});
-          co_await timer->afterDelay(retryDelay);
-          retryDelay = kj::min(retryDelay * 2, 50 * kj::MILLISECONDS);
-          continue;
-        }
-        KJ_REQUIRE(decision == 'A', "invalid native admission response");
-        break;
-      }
-    }
-    if (!shared) {
-      onDispatched();
-      if (!threadedDurable) ready->fulfill();
-    }
-    capnp::ReaderOptions options;
-    // Native ordinary traffic permits 32 MiB application messages. Preserve
-    // the whole-message allowance for the encoding and invocation envelope.
-    if (!threadedDurable) options.traversalLimitInWords = (64ull << 20) / sizeof(capnp::word);
-    capnp::Capability::Client budgetToken = nullptr;
+    if (!shared)
+      refuseOwner("native execution owner unavailable before submission");
     uint64_t budgetTicket = 0;
     bool ticketSubmitted = false;
     auto cancelBudget = kj::defer([&] {
@@ -1036,11 +850,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         }
       }
     };
-    v1::rpc::EventDispatcher::Client dispatcher = nullptr;
     bool reselected = false;
     const char* openKind = sharedSql ? "sql" : alarm ? "alarm" : socketEvent ? "socket"
         : loadCheck.isBoolean() && loadCheck.getBoolean() ? "load-check" : preparation ? "trial" : "application";
-    while (shared) {
+    for (;;) {
       if (lease && lease->isClosed()) throw refuseEndedLease();
       KJ_REQUIRE(!sqlCall || !sqlCall->sqlClientGone, "SQL client disconnected before native execution submission");
       struct OpenWriteCredit {
@@ -1069,6 +882,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       NativeExecutionEndpoint endpoint{};
       uint64_t sequence = 0;
       auto traceOpen = [&](const char* phase) {
+        if (!traceNativeSessions()) return;
         fprintf(stderr, "[native-shared-test] {\"phase\":\"%s\",\"kind\":\"%s\",\"role\":\"%s\","
             "\"invocationId\":\"%s\",\"generation\":%llu,\"owner\":%llu,\"session\":%llu,\"sequence\":%llu,"
             "\"budgetTicket\":%llu}\n",
@@ -1078,7 +892,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
             (unsigned long long)budgetTicket);
       };
       auto submitted = connection->prepareOpen(invocationId.getString(), descriptor, props,
-          kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease)).send([&](const NativeExecutionAttempt& attempt) {
+          kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease), !threadedDurable && call->ordinaryCpuHeadroom)
+          .send([&](const NativeExecutionAttempt& attempt) {
         endpoint = attempt.endpoint;
         sequence = attempt.sequence;
         if (sqlCall) {
@@ -1177,12 +992,16 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
               : denial.resource == Resource::THREADS ? "threads"
               : denial.resource == Resource::ADDRESS_SPACE ? "address-space"
               : denial.resource == Resource::ENVELOPE ? "native-open-envelope"
+              : denial.resource == Resource::WAL_ENTRIES ? "wal-home"
               : denial.owner == Owner::MAILBOX ? "mailbox-bytes" : "memory";
           if (threadedDurable) recordAdmissionRefusal(name);
           refuseCapacity(name);
         }
-        if (denial.reason == Reason::LEASE_EXPIRED) kj::throwRecoverableException(tagRpcError(
-            KJ_EXCEPTION(OVERLOADED, "durable routing lease expired before dispatch"), "LEASE_EXPIRED"));
+        if (denial.reason == Reason::LEASE_EXPIRED) {
+          confirmRefusal(PreExecutionRefusal::LEASE_EXPIRED, "durable routing lease expired before dispatch");
+          kj::throwRecoverableException(tagRpcError(
+              KJ_EXCEPTION(OVERLOADED, "durable routing lease expired before dispatch"), "LEASE_EXPIRED"));
+        }
         if (denial.reason == Reason::STORAGE_CLOSE_UNCONFIRMED) {
           confirmRefusal(PreExecutionRefusal::STORAGE_CLOSE_UNCONFIRMED);
           kj::throwRecoverableException(tagRpcError(
@@ -1220,63 +1039,6 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       ready->fulfill();
       co_return kj::mv(prepared.dispatcher);
     }
-    issueBudget();
-    auto bootstrap = connection->start(options);
-    auto receiveDurableDispatcher = [&](auto response) -> kj::Promise<v1::rpc::EventDispatcher::Client> {
-      try {
-        auto result = co_await kj::mv(response);
-        KJ_REQUIRE(budgetTicket == 0 || result.getBudgetAccepted(), "durable kernel did not accept the budget ticket");
-        co_return result.getDispatcher();
-      } catch (const kj::Exception& error) {
-        // Only the trusted start reply can establish that the event never ran.
-        KJ_IF_SOME(detail, error.getDetail(DURABLE_COPY_RESERVATION_REFUSED)) {
-          kj::StringPtr resource = "copy-preparation";
-          for (kj::StringPtr known : {"copy-memory", "copy-address-space"}) {
-            if (detail.size() == known.size() &&
-                std::memcmp(detail.begin(), known.begin(), detail.size()) == 0) {
-              resource = known;
-              break;
-            }
-          }
-          recordAdmissionRefusal(resource);
-          confirmRefusal(PreExecutionRefusal::CAPACITY);
-        } else if (error.getDetail(WAL_HOME_CAPACITY_REFUSED) != kj::none) {
-          recordAdmissionRefusal("wal-home");
-          confirmRefusal(PreExecutionRefusal::CAPACITY);
-        } else if (error.getDetail(STORAGE_CLOSE_UNCONFIRMED) != kj::none) {
-          confirmRefusal(PreExecutionRefusal::STORAGE_CLOSE_UNCONFIRMED);
-        }
-        throw;
-      }
-    };
-    if (nativeProps || (lease && !threadedDurable)) {
-      auto request = bootstrap.castAs<v1::rpc::ThreadedBootstrap>().startNativeEventRequest();
-      request.setCfBlobJson(descriptor);
-      if (nativeProps) request.getCoworkerdProps().set(nativeProps->getRoot<capnp::AnyPointer>());
-      if (lease && !threadedDurable) request.setLease(kj::heap<NativeLeaseControl>(std::move(lease), std::move(call)));
-      request.setBudgetLifetime(kj::mv(budgetToken));
-      request.setBudgetTicket(budgetTicket);
-      auto response = request.send();
-      if (threadedDurable) dispatcher = co_await receiveDurableDispatcher(kj::mv(response));
-      else dispatcher = response.getDispatcher();
-    } else {
-      auto request = bootstrap.startEventRequest();
-      request.setCfBlobJson(descriptor); request.setFromPersistentStub(false);
-      request.setBudgetLifetime(kj::mv(budgetToken));
-      request.setBudgetTicket(budgetTicket);
-      auto response = request.send();
-      if (threadedDurable) dispatcher = co_await receiveDurableDispatcher(kj::mv(response));
-      else dispatcher = response.getDispatcher();
-    }
-    auto result = connection->retainInvocation(kj::mv(dispatcher));
-    if (trace) {
-      fprintf(stderr, "[ordinary-node-timing] {\"prefixMs\":%.6f,\"writeMs\":%.6f,\"receiptMs\":%.6f}\n",
-          prefixMs, writtenMs, receiptMs);
-    }
-    if (refused.get() != nullptr) refused->fulfill(PreExecutionRefusal::NONE);
-    if (threadedDurable) ready->fulfill();
-    cancelBudget.cancel();
-    co_return result;
   } catch (const kj::Exception& error) {
     if (refused.get() != nullptr && refused->isWaiting()) refused->fulfill(PreExecutionRefusal::NONE);
     if (ready->isWaiting()) ready->reject(error.clone());
@@ -3368,7 +3130,7 @@ public:
     // workerd's command line; with the sandbox, the launcher's options before it (PROTOCOL.md), and the
     // launcher itself executed through the descriptor this Server pinned at startup.
     std::vector<std::string> args = {executable, std::to_string(LISTEN_FD), sourceAddress,
-        p->id + ":" + std::to_string(p->generation), std::to_string(p->durable ? config.durableInFlightLimit() : 1)};
+        p->id + ":" + std::to_string(p->generation), "1"};
     if (p->durableTestStorage) args.push_back("--durable-test-storage");
     else if (p->durable) args.push_back("--durable-storage");
     std::string file = executable;
@@ -3633,8 +3395,7 @@ public:
             "native process role does not match the slot");
         KJ_REQUIRE(walNegotiated,
             "native process WAL protocol does not match the slot");
-        const bool sharedPreview = std::getenv("COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST") != nullptr;
-        if (sharedPreview && (sessionHeaders != 1 || !matchesSession)) {
+        if (sessionHeaders != 1 || !matchesSession) {
           killProcess(*p, "native execution session readiness protocol mismatch", mono() - p->spawnedAt);
           co_return;
         }
@@ -3654,18 +3415,13 @@ public:
         r->timer = &provider.getTimer();
         r->address = co_await provider.getNetwork().parseAddress(text.c_str());
         r->threadedDurable = p->durable;
-        if (!p->durable) r->ordinaryBudget = ordinaryBudget;
-        if (sharedPreview && executionIncarnation) {
-          r->sharedPreviewBudget = ordinaryBudget;
-          r->sharedMemory = sharedMemory;
-          r->processIdentity = p->id + ":" + std::to_string(p->generation);
-          r->executionIncarnation = executionIncarnation;
-        }
-        if (p->durable) r->settlingLimit = settlingPlacementLimit(config.durableInFlightLimit());
+        KJ_REQUIRE(bool(executionIncarnation), "native execution requires the node incarnation provider");
+        r->nativeSockets = ordinaryBudget;
+        r->sharedMemory = sharedMemory;
+        r->processIdentity = p->id + ":" + std::to_string(p->generation);
+        r->executionIncarnation = executionIncarnation;
         r->durableBudgets = p->durableBudgets;
-        r->threadedProtocol = p->threadedProtocol;
         r->deferredDeletes = &tasks;
-        co_await r->fill();
         if (p->pid == 0) co_return;
         p->runtime = r;
         p->state = "ready"; p->readyAt = mono(); p->readyAtUnixMs = wall(); p->nextProbeAt = mono();
@@ -3994,13 +3750,6 @@ public:
   bool readyForDispatch(const ProcessGeneration& p) const {
     return p.pid > 0 && p.state == "ready" && p.runtime &&
         (!p.durableBudgets || p.durableBudgets->connected);
-  }
-  std::optional<uint32_t> callCapacityLimit(const ProcessGeneration& p) const {
-    if (!p.durable) return std::nullopt;
-    return processCallCapacityLimit(p.inFlight, p.admissionInFlight(), config.durableInFlightLimit());
-  }
-  bool admitted(const ProcessGeneration& p) const {
-    return readyForDispatch(p) && !callCapacityLimit(p);
   }
   // ---- Rotation ----
   void track(uint64_t id, const std::string& status, uint64_t rotationId = 0) {
@@ -4567,7 +4316,7 @@ std::shared_ptr<NativeExecutionByteBudget> ProcessPool::invocationMemoryBudget()
 bool ProcessPool::available(const std::string& worker) {
   impl->refresh();
   const auto quarantine = quarantined(worker);
-  for (const auto& s : impl->slots) if (!s.durable && s.quarantine == quarantine && s.current && impl->admitted(*s.current)) return true;
+  for (const auto& s : impl->slots) if (!s.durable && s.quarantine == quarantine && s.current && impl->readyForDispatch(*s.current)) return true;
   return false;
 }
 uint32_t ProcessPool::durableProcesses() const { return impl->config.durableProcesses; }
@@ -4587,7 +4336,7 @@ bool ProcessPool::durableCloseRecoveryPending(const std::string& objectKey) cons
 bool ProcessPool::durableAvailable(const std::string& objectKey) {
   impl->refresh();
   const auto id = impl->durableSlotFor(objectKey);
-  for (const auto& s : impl->slots) if (s.durable && s.id == id && s.current && impl->admitted(*s.current)) return true;
+  for (const auto& s : impl->slots) if (s.durable && s.id == id && s.current && impl->readyForDispatch(*s.current)) return true;
   return false;
 }
 std::shared_ptr<ProcessCall> ProcessPool::admitDurableAttempt(std::shared_ptr<ProcessGeneration> process) {
@@ -4606,7 +4355,7 @@ std::shared_ptr<ProcessCall> ProcessPool::selectDurable(const std::string& objec
   impl->refresh();
   const auto id = impl->durableSlotFor(objectKey);
   for (const auto& s : impl->slots) {
-    if (s.durable && s.id == id && s.current && impl->admitted(*s.current)) {
+    if (s.durable && s.id == id && s.current && impl->readyForDispatch(*s.current)) {
       return admitDurableAttempt(s.current);
     }
   }
@@ -4620,7 +4369,7 @@ std::shared_ptr<ProcessCall> ProcessPool::selectReplacement(const ProcessCall& r
   for (const auto& slot: impl->slots) {
     const auto& current = slot.current;
     if (slot.id != retired.processId || !current || current->generation <= retired.generation ||
-        !impl->admitted(*current)) continue;
+        !impl->readyForDispatch(*current)) continue;
     if (!slot.durable && slot.quarantine != quarantined(retired.workerId)) return {};
     if (slot.quarantine) ++impl->quarantineDispatches;
     if (slot.durable) return admitDurableAttempt(current);
@@ -4740,7 +4489,7 @@ std::shared_ptr<ProcessGeneration> ProcessPool::ordinaryProcess(const std::strin
   std::vector<std::string> ids;
   for (const auto& s : impl->slots) if (!s.durable && s.quarantine == quarantine && s.current && s.current->pid > 0) ids.push_back(s.id);
   for (const auto& id : rendezvousOrder(placementKey(worker, quarantine), ids)) for (const auto& s : impl->slots) {
-    if (s.id == id && s.current && impl->admitted(*s.current)) return s.current;
+    if (s.id == id && s.current && impl->readyForDispatch(*s.current)) return s.current;
   }
   return {};
 }
@@ -4751,19 +4500,6 @@ std::shared_ptr<ProcessCall> ProcessPool::select(const std::string& worker) {
   if (!process) return {};
   if (quarantine) ++impl->quarantineDispatches;
   return std::shared_ptr<ProcessCall>(new ProcessCall(process));
-}
-std::optional<uint32_t> ProcessPool::fullProcessLimit(const std::string& worker, const std::string& objectKey) {
-  impl->refresh();
-  const auto quarantine = quarantined(worker);
-  const auto durableId = objectKey.empty() ? std::string() : impl->durableSlotFor(objectKey);
-  std::optional<uint32_t> limit;
-  for (const auto& slot : impl->slots) {
-    if (objectKey.empty() ? slot.durable || slot.quarantine != quarantine : !slot.durable || slot.id != durableId) continue;
-    if (!slot.current || !impl->readyForDispatch(*slot.current)) continue;
-    limit = impl->callCapacityLimit(*slot.current);
-    if (!limit) return std::nullopt;
-  }
-  return limit;
 }
 bool ProcessPool::workerSaturated(const std::string& worker, std::string_view planRevision, double nowMs) const {
   if (planRevision.empty()) return false;
@@ -4777,11 +4513,11 @@ std::optional<std::pair<std::string, uint64_t>> ProcessPool::threadedGenerationH
     if (!s.durable && s.quarantine == quarantine && s.current && s.current->pid > 0) ids.push_back(s.id);
   if (ids.size() == 1) {
     for (const auto& s : impl->slots)
-      if (s.id == ids.front() && s.current && impl->admitted(*s.current)) return std::pair{s.id, s.current->generation};
+      if (s.id == ids.front() && s.current && impl->readyForDispatch(*s.current)) return std::pair{s.id, s.current->generation};
     return std::nullopt;
   }
   for (const auto& id : rendezvousOrder(placementKey(worker, quarantine), ids)) for (const auto& s : impl->slots) {
-    if (s.id == id && s.current && impl->admitted(*s.current)) return std::pair{s.id, s.current->generation};
+    if (s.id == id && s.current && impl->readyForDispatch(*s.current)) return std::pair{s.id, s.current->generation};
   }
   return std::nullopt;
 }
@@ -4794,7 +4530,7 @@ std::shared_ptr<ProcessCall> ProcessPool::selectTrial(const std::string& worker)
   std::vector<std::string> ids;
   for (const auto& s : impl->slots) if (s.quarantine && s.current && s.current->pid > 0) ids.push_back(s.id);
   for (const auto& id : rendezvousOrder(placementKey(worker, true), ids)) for (const auto& s : impl->slots) {
-    if (s.id == id && s.current && impl->admitted(*s.current)) {
+    if (s.id == id && s.current && impl->readyForDispatch(*s.current)) {
       ++impl->trialDispatches;
       return std::shared_ptr<ProcessCall>(new ProcessCall(s.current));
     }
@@ -4948,8 +4684,6 @@ OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, kj::StringPtr des
   // From this send onward, a lost connection or a dead child is never retried.
   auto result = p->runtime->open(descriptor, std::move(nativeProps), kj::mv(budgetLifetime), [call] { call->dispatched = true; }, [call](PreExecutionRefusal reason, kj::StringPtr message) {
     call->preExecutionRefusal = reason;
-    if (reason == PreExecutionRefusal::CAPACITY && message.startsWith("child registration "))
-      call->capacityRefusalReason.assign(message.begin(), message.size());
     if (call->onNativeRefused) call->onNativeRefused(reason, message);
   }, threadedSql ? call : nullptr, std::move(requestLease), call);
   result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_([call](kj::Exception&& error) -> kj::Promise<void> {
@@ -5011,8 +4745,6 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"durableProcesses\":" << impl->config.durableProcesses
       << ",\"durableMaxHomes\":" << impl->config.durableMaxHomes
       << ",\"inFlightLimit\":" << impl->config.inFlightLimit
-      << ",\"durableInFlightLimit\":" << impl->config.durableInFlightLimit()
-      << ",\"durableRawInFlightLimit\":" << durableRawCallLimit(impl->config.durableInFlightLimit())
       << ",\"probeIntervalMs\":" << impl->config.probeIntervalMs
       << ",\"stuckTimeoutMs\":" << impl->config.stuckTimeoutMs
       << ",\"watchdog\":" << (impl->config.watchdog ? "true" : "false") << ",\"restartBackoffMs\":" << impl->config.restartBackoffMs

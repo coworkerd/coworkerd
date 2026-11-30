@@ -209,7 +209,7 @@ kj::Promise<void> acknowledgeRegistration(kj::AsyncIoStream& stream, coworkerd::
   if (durable) {
     KJ_REQUIRE(offer.getDurableRouteJson() == "route" && offer.getReuseRegisteredSession());
   } else {
-    KJ_REQUIRE(offer.getOrdinaryRoute() == "route" && !offer.getReuseRegisteredSession());
+    KJ_REQUIRE(offer.getOrdinaryRoute() == "route" && offer.getReuseRegisteredSession());
   }
   auto requested = endpoint;
   requested.executionOwner = requested.executionIncarnation = 0;
@@ -350,16 +350,17 @@ void exerciseExistingExecutionHint() {
   kj::TaskSet deferredDeletes(errors);
   const coworkerd::NativeExecutionEndpoint endpoint{0, "fixture-epoch", 42, 3, 2, 1};
   const coworkerd::NativeExecutionEndpoint requested{0, "fixture-epoch", 42, 0, 0, 0};
-  for (bool stale: {false, true}) {
+  for (auto [durable, stale]: {std::pair{false, false}, std::pair{false, true},
+                                  std::pair{true, false}, std::pair{true, true}}) {
     int fds[2];
     KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
     auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
     session->setStream(io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[0])));
     auto peer = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[1]));
-    auto listening = acknowledgeRegistration(*peer, endpoint, stale, true, 'H').eagerlyEvaluate(nullptr);
+    auto listening = acknowledgeRegistration(*peer, endpoint, stale, durable, 'H').eagerlyEvaluate(nullptr);
     try {
       auto reply = timer.timeoutAfter(5 * kj::SECONDS,
-          session->registerExecution({}, "fixture:42", requested, "route", true)).wait(io.waitScope);
+          session->registerExecution({}, "fixture:42", requested, "route", durable)).wait(io.waitScope);
       KJ_REQUIRE(!stale && KJ_REQUIRE_NONNULL(reply).endpoint == endpoint &&
           KJ_REQUIRE_NONNULL(reply).reuseRegisteredSession);
     } catch (const kj::Exception& error) {

@@ -11,7 +11,6 @@
 #include "request-lease.h"
 #include "native-resource-plan.h"
 #include "memory-watermark.h"
-#include "durable-admission-budget.h"
 #include "event-loop.h"
 #include "memory-events.h"
 #include "tenant-line.h"
@@ -539,85 +538,20 @@ void durableHomePlan() {
 }
 
 void durableAdmissionBudget() {
-  constexpr uint32_t slots = 2;
-  KJ_REQUIRE(durableRawCallLimit(0) == 0);
-  KJ_REQUIRE(durableRawCallLimit(slots) == 3);
-  KJ_REQUIRE(durableRawCallLimit(512) == 544);
-  KJ_REQUIRE(durableRawCallLimit(16384) == 16416);
-  KJ_REQUIRE(poolDescriptors(0, 1, slots) == 256 + 128 + 4 * 3);
-  KJ_REQUIRE(durableProcessDescriptors(512) == 2304);
-  const auto descriptors = poolDescriptors(0, 1, 512);
+  const auto descriptors = poolDescriptors(0, 1);
+  KJ_REQUIRE(descriptors == 256 + 128);
   const auto hardLimit = descriptors + OTHER_INGRESS_DESCRIPTORS + DESCRIPTORS_PER_WEBSOCKET;
   KJ_REQUIRE(planIngressDescriptors(0, hardLimit - 1, descriptors, 0).webSockets == 0);
   const auto minimal = planIngressDescriptors(0, hardLimit, descriptors, 0);
   KJ_REQUIRE(minimal.webSockets == 1 && minimal.softLimit == hardLimit);
 
-  uint32_t raw = slots;
-  uint32_t admitted = slots;
-  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots) == slots);
-  --admitted;
-  KJ_REQUIRE(!processCallCapacityLimit(raw, admitted, slots));
-  // The replacement uses the returned credit while the completed transport
-  // stays open. Returning every logical credit still leaves the raw fuse full.
-  ++raw;
-  ++admitted;
-  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots) == slots);
-  admitted = 0;
-  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots) == 3);
-  --raw;
-  KJ_REQUIRE(!processCallCapacityLimit(raw, admitted, slots));
-  KJ_REQUIRE(durableRawCallLimit(UINT32_MAX) == UINT32_MAX);
-
-  constexpr auto settling = "home-response-settling";
-  constexpr auto retirement = "home-ceiling";
   using Refusal = PreExecutionRefusal;
   const auto retired = durableStartRefusalContract(Refusal::RETIRING);
   KJ_REQUIRE(retired.status == 503 && std::string_view(retired.code) == "DO_UNAVAILABLE" &&
       retired.notExecuted && retired.retryable);
-  KJ_REQUIRE(settlingPlacementLimit(1) == 1);
-  KJ_REQUIRE(settlingPlacementLimit(32) == 2);
-  KJ_REQUIRE(settlingPlacementLimit(512) == 32);
-  uint32_t waiting = 0;
-  {
-    SettlingPlacementWait first(waiting, 1), second(waiting, 1);
-    KJ_REQUIRE(first.retry(retirement) == Refusal::NONE && waiting == 0);
-    KJ_REQUIRE(first.retry(settling) == Refusal::NONE && waiting == 1);
-    KJ_REQUIRE(first.retry(settling) == Refusal::NONE && waiting == 1);
-    auto refused = second.retry(settling);
-    KJ_REQUIRE(refused == Refusal::CAPACITY && waiting == 1);
-    const auto contract = durableStartRefusalContract(refused);
-    KJ_REQUIRE(contract.status == 503 && std::string_view(contract.code) == "OVERLOADED" &&
-        contract.notExecuted && contract.retryable);
-    KJ_REQUIRE(first.retry(retirement) == Refusal::NONE && waiting == 0);
-    KJ_REQUIRE(second.retry(settling) == Refusal::NONE && waiting == 1);
-  }
-  KJ_REQUIRE(waiting == 0);
-
-  kj::EventLoop loop;
-  kj::WaitScope waitScope(loop);
-  auto place = [&](kj::Promise<void> result) -> kj::Promise<void> {
-    SettlingPlacementWait pending(waiting, 1);
-    KJ_REQUIRE(pending.retry(settling) == Refusal::NONE);
-    co_await result;
-  };
-  place(kj::READY_NOW).wait(waitScope);
-  KJ_REQUIRE(waiting == 0);
-  for (const auto type : {kj::Exception::Type::OVERLOADED, kj::Exception::Type::DISCONNECTED,
-           kj::Exception::Type::FAILED}) {
-    bool rejected = false;
-    try {
-      place(kj::Exception(type, __FILE__, __LINE__, kj::str("simulated placement exit"))).wait(waitScope);
-    } catch (const kj::Exception& error) {
-      KJ_REQUIRE(error.getType() == type);
-      rejected = true;
-    }
-    KJ_REQUIRE(rejected && waiting == 0);
-  }
-  {
-    auto canceled = place(kj::NEVER_DONE);
-    KJ_REQUIRE(!canceled.poll(waitScope) && waiting == 1);
-  }
-  KJ_REQUIRE(waiting == 0);
+  const auto capacity = durableStartRefusalContract(Refusal::CAPACITY);
+  KJ_REQUIRE(capacity.status == 503 && std::string_view(capacity.code) == "OVERLOADED" &&
+      capacity.notExecuted && capacity.retryable);
 }
 
 void peerHalfClose() {
@@ -1399,8 +1333,8 @@ void ordinaryResourceAdmission() {
   KJ_REQUIRE(!descriptorLimitError(KJ_EXCEPTION(FAILED, "accept()", strerror(EMFILE))));
   KJ_REQUIRE(!descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "socket()", strerror(EAGAIN))));
 
-  constexpr auto fixed = poolDescriptors(4, 1, 512) + OTHER_INGRESS_DESCRIPTORS;
-  KJ_REQUIRE(invocationSocketLimit(65536, fixed) == 62208);
+  constexpr auto fixed = poolDescriptors(4, 1) + OTHER_INGRESS_DESCRIPTORS;
+  KJ_REQUIRE(invocationSocketLimit(65536, fixed) == 64384);
   InvocationSocketBudget sockets(3);
   KJ_REQUIRE(sockets.open(InvocationSocket::INGRESS));
   KJ_REQUIRE(sockets.open(InvocationSocket::BINDING));

@@ -20,7 +20,7 @@ namespace coworkerd {
 struct ProcessPoolConfig {
   static constexpr uint32_t DURABLE_CPU_CEILING_MS = 30000;
   uint32_t count = 1;
-  uint32_t inFlightLimit = 512;
+  uint32_t inFlightLimit = 512;  // Accepted for compatibility with existing configurations.
   uint32_t basePort = 9000;  // ignored (workerd listens on an inherited Unix socket)
   uint32_t probeIntervalMs = 50;
   uint32_t stuckTimeoutMs = 3000;
@@ -101,8 +101,6 @@ struct ProcessPoolConfig {
   // The largest Wasm memory the plan allows a process's isolates (0: no cap of the sandbox's).
   uint32_t sandboxWasmCapMiB = 0;
   std::string sandboxPlanJson, sandboxWarning;
-  bool inFlightLimitGiven = false;
-  uint32_t durableInFlightLimit() const { return inFlightLimitGiven ? inFlightLimit : 512; }
   uint32_t processCpuLimitMs(bool durable) const {
     return durable ? std::min(cpuLimitMs, DURABLE_CPU_CEILING_MS) : cpuLimitMs;
   }
@@ -284,6 +282,7 @@ struct ServerConfig {
   bool loadCheck = true;
   // A ceiling for all ingress WebSockets on this node. 0 uses the default, capped by the hard descriptor limit.
   uint32_t webSocketsPerNode = 0;
+  bool webSocketsLimitConfigured = false;
   struct TcpKeepalive {
     int idleSeconds = 30;
     int intervalSeconds = 10;

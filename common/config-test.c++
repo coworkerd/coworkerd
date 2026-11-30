@@ -70,8 +70,7 @@ void idleConfiguration(Fixture& fixture) {
 
 void admissionConfiguration(Fixture& fixture) {
   const auto config = fixture.load(R"({"processPool":{"inFlightLimit":400}})");
-  KJ_REQUIRE(config.processPool.durableInFlightLimit() == 400);
-  KJ_REQUIRE(fixture.load("{}").processPool.durableInFlightLimit() == 512);
+  KJ_REQUIRE(config.processPool.inFlightLimit == 400);
   fixture.load(R"({"processPool":{"inFlightLimit":16384}})").processPool.validate();
   const auto tooLarge = kj::runCatchingExceptions([&] {
     fixture.load(R"({"processPool":{"inFlightLimit":16385}})").processPool.validate();

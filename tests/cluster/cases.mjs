@@ -1225,6 +1225,11 @@ async function durableHomeReuse(cluster, shared = false) {
     `/${tenant.name}/worker/${root}?${new URLSearchParams(params)}`, { timeout: 12000 });
   const read = async (tenant, root) => json(await call(tenant, root), 200, `${tenant.name}/${root}`);
   const snapshot = () => durableGeneration(cluster, owner);
+  const threadRefusals = async () => {
+    const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', owner]);
+    return [...logs.matchAll(/^\[durable-admission\] (\{[^\n]+\})$/gm)]
+      .filter(match => JSON.parse(match[1]).resource === 'child registration threads').length;
+  };
   const initial = await eventually('the empty child reserves no homes', async () => {
     const child = await snapshot();
     assert.equal(child.lifecycle.durableAdmission.workerThreads, 0);
@@ -1291,9 +1296,10 @@ async function durableHomeReuse(cluster, shared = false) {
         if (shared) assert.equal(state.homeSettlingClaims, 1);
       }, { timeout: 5000, interval: 25 });
       if (shared) {
+        const refusals = await threadRefusals();
         const competing = json(await call(third, 'b'), 503, 'a second placement cannot claim the same home');
         assertDurableCapacityRefusal(competing);
-        assert.match(competing.reason, /child registration threads/);
+        assert.equal(await threadRefusals(), refusals + 1);
         const { lifecycle: { durableAdmission: held } } = await snapshot();
         assert.equal(held.homeSettlingClaims, 1);
         assert.equal(held.homeRetirements, before.homeRetirements);
@@ -5770,7 +5776,7 @@ export const durableGatedCases = {
   'durable-threaded-shared-home-reuse': {
     test: cluster => durableHomeReuse(cluster, true), nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     controlDurableLifecycle: true,
-    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' }),
+    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
     configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 2 } }),
   },
   'durable-threaded-response-credit': {
@@ -5816,7 +5822,7 @@ export const durableGatedCases = {
   },
   'threaded-shared-sql-cancel': {
     test: threadedSharedSqlCancel, nodes: ['node-1'], holdPeerAcks: false,
-    nodeEnvironment: () => ({COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1', COWORKERD_NATIVE_SHARED_SQL_FOR_TEST: '1'}),
+    nodeEnvironment: () => ({COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1'}),
     configureNode: () => ({sandbox: {mode: 'off', syscalls: {mode: 'off'}}}),
   },
   'threaded-sql-default-mailbox': {

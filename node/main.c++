@@ -300,7 +300,6 @@ struct ProcessUnavailable {
   bool quarantine = false;
   std::string reason;
   bool secretDictionary = false;
-  std::optional<uint32_t> fullLimit;
 };
 // A trial probe that was never sent (TrialService::probe()).
 constexpr kj::Exception::DetailTypeId TRIAL_NOT_SENT_DETAIL = 0x6f1c2e94a7d35b08ull;
@@ -614,13 +613,14 @@ public:
     std::string direction, cause;
     uint64_t toWorker = 0, toClient = 0;
   };
-  WebSocketRegistry(uint32_t ingressLimit, uint64_t frameLimit): ingressLimit(ingressLimit), frames(frameLimit) {}
+  WebSocketRegistry(uint32_t ingressLimit, uint64_t frameLimit, bool limitConfigured)
+      : ingressLimit(ingressLimit), limitConfigured(limitConfigured), frames(frameLimit) {}
   uint32_t limit() const { return ingressLimit; }
   uint32_t inUse() const { return ingressInUse; }
   coworkerd::DurableSocketFrameBudget& frameBudget() { return frames; }
   // Reserve before dispatch so that upgrades in progress and open connections both count.
   bool reserve(const std::string& tenant) {
-    if (ingressInUse >= ingressLimit) {
+    if (limitConfigured && ingressInUse >= ingressLimit) {
       ++refusedByTenant[tenant];
       return false;
     }
@@ -771,6 +771,7 @@ private:
   }
   struct Totals { std::map<std::string, uint64_t> codes, causes; uint64_t toWorker = 0, toClient = 0; };
   const uint32_t ingressLimit;
+  const bool limitConfigured;
   coworkerd::DurableSocketFrameBudget frames;
   uint32_t ingressInUse = 0;
   std::set<Relay*> relays;
@@ -1721,7 +1722,7 @@ public:
     auto started = monotonicTimeMs();
     auto call = retired ? runtime.selectReplacement(*retired) : runtime.select(worker);
     phaseTiming("process-selection", started);
-    if (!call) throw ProcessUnavailable{runtime.quarantined(worker), {}, false, runtime.fullProcessLimit(worker)};
+    if (!call) throw ProcessUnavailable{runtime.quarantined(worker)};
     return call;
   }
 
@@ -1770,16 +1771,7 @@ public:
               << "\",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
   }
 
-  InvocationRejection processCapacityRefusal(uint32_t limit, bool root) {
-    auto value = refusal("OVERLOADED", "process call capacity reached", 503, root);
-    value.category = "process-capacity";
-    value.inFlight = value.limit = limit;
-    value.notExecuted = value.retryable = true;
-    return value;
-  }
-
   InvocationRejection processRefusal(const ProcessUnavailable& error, bool root = false) {
-    if (error.fullLimit) return processCapacityRefusal(*error.fullLimit, root);
     auto value = refusal(error.quarantine ? "QUARANTINE_UNAVAILABLE" : "PROCESS_UNAVAILABLE", !error.reason.empty() ? error.reason :
         error.quarantine ? "no ready quarantine process before dispatch" : "no ready workerd process before dispatch", 503, root);
     value.notExecuted = value.retryable = true;
@@ -1833,11 +1825,6 @@ public:
     }
     if (durable) if (auto value = durableCloseRecoveryRefusal(durable->key())) {
       if (record) observeRefusal(*value, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
-      return value;
-    }
-    if (const auto limit = runtime.fullProcessLimit(worker, durable ? durable->key() : "")) {
-      auto value = processCapacityRefusal(*limit, root);
-      if (record) observeRefusal(value, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
       return value;
     }
     auto value = durable ? refusal("DO_UNAVAILABLE", "the durable process of this object (" +
@@ -2489,7 +2476,7 @@ public:
     if (!retired) process = runtime.selectDurable(target.key());
     else if (runtime.durableProcessFor(target.key()) == retired->processId) process = runtime.selectReplacement(*retired);
     if (!process) {
-      throw ProcessUnavailable{false, {}, false, runtime.fullProcessLimit(version->workerId, target.key())};
+      throw ProcessUnavailable{};
     }
     if (process->threadedDurableRole() &&
         ((target.isDatabase() && !target.platformClass) || (process->threadedDurableTestRole() && target.alarmAtUnixMs))) {
@@ -3793,7 +3780,8 @@ private:
   std::map<std::string, uint64_t> nextArrivalOrder;
   LeaseConfig leaseConfig;
   ServerConfig serverConfig;
-  WebSocketRegistry webSocketRegistry{serverConfig.webSocketsPerNode, serverConfig.durableSocketFrameBytesPerNode};
+  WebSocketRegistry webSocketRegistry{
+      serverConfig.webSocketsPerNode, serverConfig.durableSocketFrameBytesPerNode, serverConfig.webSocketsLimitConfigured};
   capnp::CapabilityServerSet<rpc::EventDispatcher> localDispatchers;
   DurableSocketDispatch durableSocketDispatch;
   // What the forked log writers hide on this node, and which calls with secrets it starts
@@ -7752,7 +7740,7 @@ private:
         if (reason != coworkerd::PreExecutionRefusal::NONE) {
           slot->outcome = {};
           slot->decide(false);
-          auto refusal = server.durableStartRefusal(reason, slot->process->capacityRefusalReason);
+          auto refusal = server.durableStartRefusal(reason);
           server.observeLocalRefusal(refusal, "durableObject");
           log(line, target, slot->process.get(), refusal.status, refusal.code, started);
           if (!retired && reason == coworkerd::PreExecutionRefusal::RETIRING &&
@@ -7775,7 +7763,6 @@ private:
     } catch (const DurableDispatchRefused& failure) {
       co_return refused(server.refusal(failure.result.code, failure.result.reason, failure.result.status));
     } catch (const ProcessUnavailable& error) {
-      if (error.fullLimit) co_return refused(server.processCapacityRefusal(*error.fullLimit, false));
       // Nothing was sent: the durable process is not ready, or the secret dictionary could not take the values.
       co_return refused(server.refusal(coworkerd::durableNotSentCode(error.secretDictionary), !error.reason.empty() ? error.reason : "the durable process of this object (" +
           server.durableProcessFor(target.key()) + ") is not ready", 503));
@@ -10631,8 +10618,8 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
 void applyNodeDescriptorLimit(ServerConfig& config) {
   const auto& pool = config.processPool;
   const auto nativeGenerations = uint64_t(pool.count) + pool.quarantineProcesses + 1;
-  const auto poolDescriptors = coworkerd::poolDescriptors(nativeGenerations, pool.durableProcesses,
-      pool.durableInFlightLimit());
+  const auto poolDescriptors = coworkerd::poolDescriptors(nativeGenerations, pool.durableProcesses);
+  config.webSocketsLimitConfigured = config.webSocketsPerNode != 0;
   rlimit limits;
   KJ_SYSCALL(getrlimit(RLIMIT_NOFILE, &limits));
   auto soft = limits.rlim_cur == RLIM_INFINITY ? UINT64_MAX : uint64_t(limits.rlim_cur);
@@ -10649,11 +10636,7 @@ void applyNodeDescriptorLimit(ServerConfig& config) {
   const auto demandDescriptors = minimumOrdinaryDescriptors +
       uint64_t(plan.webSockets) * coworkerd::DESCRIPTORS_PER_WEBSOCKET;
   const auto demandSoft = fixedDescriptors + demandDescriptors;
-  // On the default plan, use available hard-limit headroom for preconnects.
-  // An explicitly sized WebSocket plan gets its requested demand allocation.
-  const auto preconnectHeadroom = config.webSocketsPerNode == 0 ?
-      std::min(hard - demandSoft, minimumOrdinaryDescriptors * coworkerd::NATIVE_PRECONNECTS_PER_GENERATION) : 0;
-  const auto desired = std::max(soft, demandSoft + preconnectHeadroom);
+  const auto desired = std::max(soft, demandSoft);
   config.processPool.ordinaryNodeDescriptors = coworkerd::invocationSocketLimit(desired, fixedDescriptors);
   config.processPool.ordinaryDemandDescriptors = demandDescriptors;
   if (soft < desired) {
@@ -10708,7 +10691,7 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
       << ",\"prefetchConcurrency\":" << d.cache.prefetchConcurrency
       << "},\"hostCheck\":{\"intervalMs\":" << c.hostCheck.intervalMs << ",\"sampleMiB\":" << c.hostCheck.sampleMiB
       << "},\"processPool\":{\"count\":" << p.count << ",\"quarantineProcesses\":" << p.quarantineProcesses
-      << ",\"inFlightLimit\":" << p.inFlightLimit << ",\"durableInFlightLimit\":" << p.durableInFlightLimit()
+      << ",\"inFlightLimit\":" << p.inFlightLimit
       << ",\"threadedMemoryBytes\":" << p.threadedMemoryBytes << ",\"probeIntervalMs\":" << p.probeIntervalMs
       << ",\"stuckTimeoutMs\":" << p.stuckTimeoutMs << ",\"restartBackoffMs\":" << p.restartBackoffMs << ",\"restartMaxMs\":" << p.restartMaxMs
       << ",\"watchdog\":" << b(p.watchdog) << ",\"idleEvictMs\":" << p.idleEvictMs

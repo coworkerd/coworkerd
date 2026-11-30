@@ -62,7 +62,6 @@ public:
   uint64_t startedAtUnixMs = 0;
   bool dispatched = false;
   PreExecutionRefusal preExecutionRefusal = PreExecutionRefusal::NONE;
-  std::string capacityRefusalReason;
   bool upgradedToWebSocket = false;
   std::function<void(PreExecutionRefusal, kj::StringPtr)> onNativeRefused;
   bool ordinaryCpuHeadroom = true;
@@ -126,7 +125,6 @@ public:
   std::shared_ptr<ProcessCall> select(const std::string& worker);
   std::shared_ptr<InvocationSocketBudget> invocationSocketBudget() const;
   std::shared_ptr<NativeExecutionByteBudget> invocationMemoryBudget() const;
-  std::optional<uint32_t> fullProcessLimit(const std::string& worker, const std::string& objectKey = "");
   kj::Promise<void> sampleWorkerSaturation();
   bool workerSaturated(const std::string& worker, std::string_view planRevision, double nowMs) const;
   // Scheduling hint only: no refresh, process admission, or dispatch commitment.

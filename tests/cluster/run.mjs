@@ -168,7 +168,7 @@ function defaultSuites() {
     { selected: [['egress-limits', egressLimits]], options: { configureNode: configureEgressLimits } },
     { selected: [['egress-shared-resources', cluster => egressLimits(cluster, true)]],
       options: { configureNode: configureEgressLimits,
-        nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' }) } },
+        nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
     { selected: [['dispatch-generation', dispatchGeneration]], options: {
       singleNode: true, platformFixture: () => [],
       nodeEnvironment: () => ({ COWORKERD_TEST_DISPATCH_GENERATION: dispatchGenerationWorker }),
@@ -214,7 +214,7 @@ function defaultSuites() {
       },
     })),
     { selected: [['threaded-alarm-wall-time', cluster => checkNativeDurableEvents(cluster, 'alarm', 3, alarmRequestLease)]],
-      options: { alarmWallMs: 1000, nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' }) } },
+      options: { alarmWallMs: 1000, nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
     { selected: [['tenant-log-delivery', tenantLogDelivery]], options: {
       singleNode: true,
       configureNode: () => ({
@@ -231,7 +231,7 @@ function defaultSuites() {
       parkedWebSocketLifecycle)]], options: {
       singleNode: true,
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
-      nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' }),
+      nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
     } },
     ...[false, true].map(forwarding => ({
       selected: [[`http-drain-default-quarantine-${forwarding ? 'on' : 'off'}`,

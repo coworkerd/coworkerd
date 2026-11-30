@@ -180,7 +180,7 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
 # execution owner, owner incarnation and session incarnation.
 # Registration accepts with A (or H for reuse), refuses without a resource
 # with R, or refuses with L followed by one NativeResource ordinal.
-const nativeExecutionSessionProtocol :UInt16 = 5;
+const nativeExecutionSessionProtocol :UInt16 = 6;
 
 struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
   processIdentity @0 :Text;
@@ -191,6 +191,8 @@ struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
   }
   protocol @4 :UInt16;
   reuseRegisteredSession @5 :Bool;
+  excludedOrdinaryOwner @6 :UInt64;
+  excludedOrdinaryIncarnation @7 :UInt64;
 }
 
 struct NativeExecutionAttempt @0xc86eefa95bc791bd {
@@ -233,6 +235,7 @@ enum NativeResource @0xb0015c042e8fab25 {
   threads @3;
   addressSpace @4;
   envelope @5;
+  walEntries @6;
 }
 
 struct NativeExecutionOpenResult @0x869a06fd588662bc {
@@ -262,7 +265,8 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
   # that the attempt can be replayed. A refusal is legal only after the owner
   # fences this attempt before execution. A dropped reply supplies no proof.
   open @0 (attempt :NativeExecutionAttempt, cfBlobJson :Text, coworkerdProps :AnyPointer,
-           budgetLifetime :Capability, budgetTicket :UInt64, lease :NativeLeaseControl)
+           budgetLifetime :Capability, budgetTicket :UInt64, lease :NativeLeaseControl,
+           ordinaryCpuHeadroom :Bool)
       -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
   # An absent or expired attempt record supplies no proof of non-execution.
   cancel @1 (attempt :NativeExecutionAttempt)

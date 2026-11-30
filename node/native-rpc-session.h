@@ -145,7 +145,8 @@ public:
   // A connected stream belongs to the generation address already verified by the pool.
   // The owner acknowledges its identity before either party sends RPC traffic.
   kj::Promise<kj::Maybe<NativeExecutionRegistrationResult>> registerExecution(capnp::ReaderOptions options,
-      kj::StringPtr processIdentity, NativeExecutionEndpoint requested, kj::StringPtr route, bool durable) {
+      kj::StringPtr processIdentity, NativeExecutionEndpoint requested, kj::StringPtr route, bool durable,
+      uint64_t excludedOrdinaryOwner = 0, uint64_t excludedOrdinaryIncarnation = 0) {
     KJ_REQUIRE(rpc.get() == nullptr && !registering && requested.processGeneration != 0 &&
         !requested.nodeIncarnation.empty() && requested.nodeIncarnation.size() <= 64 &&
         requested.sessionIncarnation == 0 &&
@@ -164,10 +165,12 @@ public:
     requested.write(offer.initEndpoint());
     if (durable) {
       offer.setDurableRouteJson(route);
-      offer.setReuseRegisteredSession(true);
     } else {
       offer.setOrdinaryRoute(route);
+      offer.setExcludedOrdinaryOwner(excludedOrdinaryOwner);
+      offer.setExcludedOrdinaryIncarnation(excludedOrdinaryIncarnation);
     }
+    offer.setReuseRegisteredSession(true);
     auto preface = kj::str("S", capnp::JsonCodec().encode(offer.asReader()), "\n");
     KJ_REQUIRE(preface.size() <= 4096, "native execution registration exceeds the preface limit");
     co_await stream().write(preface.asBytes());
@@ -189,7 +192,7 @@ public:
       throw tagRpcError(kj::Exception(kj::Exception::Type::OVERLOADED, __FILE__, __LINE__, kj::str(reason)),
           NATIVE_REGISTRATION_CAPACITY);
     }
-    KJ_REQUIRE(decision == 'A' || (decision == 'H' && durable), "invalid native execution registration receipt");
+    KJ_REQUIRE(decision == 'A' || decision == 'H', "invalid native execution registration receipt");
 
     capnp::ReaderOptions receiptOptions;
     receiptOptions.traversalLimitInWords = 64;
@@ -214,7 +217,7 @@ public:
   PreparedOpen prepareOpen(kj::StringPtr invocationId, kj::StringPtr descriptor,
       kj::Maybe<capnp::AnyPointer::Reader> props = kj::none,
       capnp::Capability::Client budgetLifetime = nullptr, uint64_t budgetTicket = 0,
-      kj::Maybe<v1::rpc::NativeLeaseControl::Client> lease = kj::none) {
+      kj::Maybe<v1::rpc::NativeLeaseControl::Client> lease = kj::none, bool ordinaryCpuHeadroom = false) {
     KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
     KJ_REQUIRE(invocationId.size() > 0, "native invocation needs an identity");
     auto request = bootstrap.castAs<v1::rpc::NativeExecutionSession>().openRequest();
@@ -231,6 +234,7 @@ public:
     request.setBudgetLifetime(kj::mv(budgetLifetime));
     request.setBudgetTicket(budgetTicket);
     KJ_IF_SOME(control, lease) { request.setLease(kj::mv(control)); }
+    request.setOrdinaryCpuHeadroom(ordinaryCpuHeadroom);
     return PreparedOpen(shared_from_this(), kj::mv(request), kj::mv(values));
   }
 
@@ -361,7 +365,7 @@ private:
       switch (refused.getReason()) {
         case Reason::CAPACITY:
           KJ_REQUIRE(owner > v1::rpc::NativeResourceOwner::UNSPECIFIED && owner <= v1::rpc::NativeResourceOwner::MAILBOX &&
-              resource > v1::rpc::NativeResource::UNSPECIFIED && resource <= v1::rpc::NativeResource::ENVELOPE,
+              resource > v1::rpc::NativeResource::UNSPECIFIED && resource <= v1::rpc::NativeResource::WAL_ENTRIES,
               "native capacity refusal did not name a known owner and resource");
           break;
         case Reason::UNAVAILABLE:
