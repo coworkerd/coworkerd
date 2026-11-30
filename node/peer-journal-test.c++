@@ -1014,6 +1014,186 @@ void runPeerJournalReceiverEpochTests() {
   const auto tail = log.tailFor(ask);
   KJ_REQUIRE(tail.records.size() == 2 && tail.records.front().nodeSeq == 1 && tail.records.back().nodeSeq == 3);
 }
+
+void runProtectedPeerControlTests() {
+  auto temp = (std::filesystem::temp_directory_path() / "protected-peer-controls-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  constexpr auto interval = std::chrono::milliseconds(100);
+  const PeerJournalSource other{"source-b", SOURCE.nodeEpoch, "second-process", SOURCE.receiverEpoch};
+  DurableTailAsk ask;
+  ask.ownerNodeId = SOURCE.nodeId;
+  ask.ownerNodeEpoch = SOURCE.nodeEpoch;
+
+  auto withReceiver = [&](const char* name, auto run) {
+    const auto stack = std::filesystem::path(temp) / name;
+    const auto path = stack / "peer-log";
+    std::filesystem::create_directories(path);
+    auto worker = std::make_shared<PeerJournalWorker>(PeerJournalWorker::Settings{
+        path, RECORD_LIMIT, RECORD_LIMIT, 2 * RECORD_LIMIT, RECORD_LIMIT, 2, interval,
+        PeerJournalWorker::Clock::time_point{}, 2048});
+    const auto deadline = timer.now() + 30 * kj::SECONDS;
+    while (!worker->creditRefusal().empty()) {
+      KJ_REQUIRE(timer.now() < deadline, "peer journal did not become ready");
+      timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+    MembershipView membership;
+    membership.heldEpochs.insert(std::to_string(SOURCE.receiverEpoch));
+    for (const auto& source : {SOURCE, other}) {
+      membership.members.emplace(source.nodeId, Member{.id = source.nodeId, .epoch = std::to_string(source.nodeEpoch),
+          .instance = source.instance});
+    }
+    ObjectStoreConfig store;
+    store.backend = "directory";
+    store.directory = temp;
+    store.endpoint = "unused";
+    DurableLog::Hooks hooks;
+    hooks.peerJournal = worker;
+    hooks.knownShardEpoch = [](const std::string&, uint32_t shard) -> uint64_t { return shard == 1 ? 2 : 1; };
+    DurableLog log({"receiver", "instance", stack, {}}, store, io.provider->getNetwork(), timer,
+        *io.lowLevelProvider, membership, std::move(hooks));
+    log.setNodeEpoch(SOURCE.receiverEpoch).wait(io.waitScope);
+    run(log, *worker, membership);
+    return path;
+  };
+
+  auto open = [&](DurableLog& log, const PeerJournalSource& source, uint64_t firstSeq = 1) {
+    uint64_t stream = 0;
+    KJ_REQUIRE(log.openIncoming(source.nodeId, source.nodeEpoch, source.instance,
+        std::to_string(source.receiverEpoch), firstSeq, stream, true).empty());
+    return stream;
+  };
+  auto append = [&](DurableLog& log, uint64_t stream, uint64_t sequence, bool fenced = false) {
+    auto record = *decodeLogRecord(encodedRecord(SOURCE.nodeEpoch, sequence));
+    if (fenced) record.shard = 1;
+    return log.appendPersistentIncoming(stream, frameRecords({encodeLogRecord(record)}), false, 0);
+  };
+  auto rejected = [&](auto request, const char* reason) {
+    const auto error = kj::runCatchingExceptions([&] { request().wait(io.waitScope); });
+    KJ_IF_SOME(exception, error) {
+      KJ_REQUIRE(std::string_view(exception.getDescription().cStr()).find(reason) != std::string_view::npos);
+    } else {
+      KJ_FAIL_REQUIRE("the protected control should have been refused", reason);
+    }
+  };
+
+  const auto concurrentPath = withReceiver("concurrent", [&](DurableLog& log, PeerJournalWorker& worker,
+                                       MembershipView& membership) {
+    auto stream = open(log, SOURCE, 50);
+    const auto otherStream = open(log, other);
+    KJ_REQUIRE(log.tailFor(ask).droppedTo == 0, "an append start does not prove a durable trim");
+    auto& owner = membership.members.at(SOURCE.nodeId);
+    owner.instance = "replacement";
+    rejected([&] { return log.controlPersistentIncoming(stream, Trim{1}); }, "current source stream");
+    owner.instance = SOURCE.instance;
+    rejected([&] { return log.controlPersistentIncoming(stream, Drop{{2, 1}}); }, "invalid or oversized");
+    KJ_REQUIRE(append(log, stream, 1).wait(io.waitScope).accepted == 1);
+    const auto fenced = append(log, stream, 2, true).wait(io.waitScope);
+    KJ_REQUIRE(fenced.accepted == 1 && fenced.refusal.starts_with("fenced:"));
+
+    {
+      PausedIo syncing(nextSyncGate);
+      auto trim = log.controlPersistentIncoming(stream, Trim{2});
+      syncing.wait(timer, io.waitScope);
+      KJ_REQUIRE(!trim.poll(io.waitScope) && !log.tailFor(ask).refusal.empty());
+      const auto held = append(log, stream, 3).wait(io.waitScope);
+      KJ_REQUIRE(held.accepted == 0 && held.refusal == "full: peer journal control is not durable");
+      KJ_REQUIRE(append(log, otherStream, 1).wait(io.waitScope).accepted == 1,
+          "a control sync cannot block data credit for a different source");
+      syncing.resume();
+      trim.wait(io.waitScope);
+      const auto beforeRetry = worker.snapshot().reservedBytes;
+      KJ_REQUIRE(append(log, stream, 3).wait(io.waitScope).accepted == 3 &&
+          worker.snapshot().reservedBytes == beforeRetry, "durability releases the fence and reuses the append");
+      KJ_REQUIRE(log.tailFor(ask).droppedTo == 2);
+      rejected([&] { return log.controlPersistentIncoming(stream, Trim{1}); }, "goes backwards");
+    }
+
+    PausedIo writing(nextWriteGate);
+    auto late = append(log, stream, 4);
+    writing.wait(timer, io.waitScope);
+    PausedIo syncing(nextSyncGate);
+    auto drop = log.controlPersistentIncoming(stream, Drop{{4}});
+    syncing.wait(timer, io.waitScope);
+    auto queued = log.controlPersistentIncoming(stream, Drop{{6}});
+    rejected([&] { return log.controlPersistentIncoming(stream, Drop{{5}}); }, "control queue");
+    const auto retiredStream = stream;
+    log.closeIncoming(retiredStream);
+    stream = open(log, SOURCE);
+    rejected([&] { return log.controlPersistentIncoming(retiredStream, Drop{{5}}); }, "current source stream");
+    KJ_REQUIRE(!drop.poll(io.waitScope) && !queued.poll(io.waitScope) && !log.tailFor(ask).refusal.empty());
+    syncing.resume();
+    rejected([&] { return kj::mv(drop); }, "stream was retired");
+    rejected([&] { return kj::mv(queued); }, "stream was retired");
+    writing.resume();  // Both exclusions are durable before the late data write can finish.
+    KJ_REQUIRE(late.wait(io.waitScope).accepted == 0);
+    KJ_REQUIRE(append(log, stream, 4).wait(io.waitScope).refusal == "the persistent record was retired");
+    KJ_REQUIRE(append(log, stream, 5).wait(io.waitScope).accepted == 5);
+    const auto tail = log.tailFor(ask);
+    KJ_REQUIRE(tail.refusal.empty() && tail.droppedTo == 2 && tail.records.size() == 2 &&
+        tail.records.front().nodeSeq == 3 && tail.records.back().nodeSeq == 5);
+  });
+
+  // Reopen both files after worker shutdown. Apply the source controls before
+  // examining data, including sequence 4 which physically arrived after DROP.
+  auto replay = [&](const std::filesystem::path& path, JournalEnd expectedEnd) {
+    uint64_t trim = 0;
+    std::set<uint64_t> dropped;
+    const auto controls = PeerJournalControlFile::scan(path / "1.control", RECORD_LIMIT,
+        [&](PeerJournalControl&& control) {
+      const auto& source = control.source;
+      KJ_REQUIRE(source.nodeId == SOURCE.nodeId && source.nodeEpoch == SOURCE.nodeEpoch &&
+          source.instance == SOURCE.instance && source.receiverEpoch == SOURCE.receiverEpoch);
+      if (const auto* watermark = std::get_if<Trim>(&control.operation)) trim = std::max(trim, watermark->through);
+      else {
+        const auto& positions = std::get<Drop>(control.operation).sequences;
+        dropped.insert(positions.begin(), positions.end());
+      }
+    });
+    KJ_REQUIRE(controls.end == expectedEnd && controls.through != 0);
+    std::vector<uint64_t> raw, retained;
+    const auto data = PeerJournalFile::scan(path / "1.data", RECORD_LIMIT, [&](PeerJournalFile::Entry&& entry) {
+      if (entry.source.nodeId != SOURCE.nodeId) return;
+      const auto sequence = decodeLogRecord(entry.encoded)->nodeSeq;
+      raw.push_back(sequence);
+      if (sequence > trim && !dropped.contains(sequence)) retained.push_back(sequence);
+    });
+    KJ_REQUIRE(data.end == JournalEnd::COMPLETE);
+    return std::make_pair(std::move(raw), std::move(retained));
+  };
+  const auto [raw, retained] = replay(concurrentPath, JournalEnd::COMPLETE);
+  const std::vector<uint64_t> expectedRaw{1, 3, 4, 5}, expectedRetained{3, 5};
+  KJ_REQUIRE(raw == expectedRaw && retained == expectedRetained);
+
+  for (const bool failWrite : {true, false}) {
+    const auto failedPath = withReceiver(failWrite ? "short-write" : "sync-failure",
+        [&](DurableLog& log, PeerJournalWorker& worker, MembershipView&) {
+      auto stream = open(log, SOURCE);
+      KJ_REQUIRE(append(log, stream, 1).wait(io.waitScope).accepted == 1);
+      log.controlPersistentIncoming(stream, Trim{1}).wait(io.waitScope);
+      KJ_REQUIRE(append(log, stream, 2).wait(io.waitScope).accepted == 2);
+      shortWriteSteps = failWrite ? 2 : 0;
+      failNextDataSync = !failWrite;
+      rejected([&] { return log.controlPersistentIncoming(stream, Drop{{2}}); }, "control failure");
+      KJ_REQUIRE(shortWriteSteps == 0 && !failNextDataSync.load());
+      KJ_REQUIRE(!log.tailFor(ask).refusal.empty() && worker.creditRefusal() == "full: peer journal control failure");
+      log.closeIncoming(stream);
+      stream = open(log, SOURCE);
+      const auto refused = append(log, stream, 3).wait(io.waitScope);
+      KJ_REQUIRE(refused.accepted == 0 && refused.refusal.starts_with("full:") && !log.tailFor(ask).refusal.empty());
+    });
+    const auto [failedRaw, failedRetained] = replay(failedPath, failWrite ? JournalEnd::TORN : JournalEnd::COMPLETE);
+    const std::vector<uint64_t> expectedFailedRaw{1, 2};
+    KJ_REQUIRE(failedRaw == expectedFailedRaw);
+    if (failWrite) {
+      KJ_REQUIRE(failedRetained == std::vector<uint64_t>{2}, "a torn DROP does not become a recovery exclusion");
+    } else {
+      KJ_REQUIRE(failedRetained.empty(), "a complete authorized DROP can be found without a live receipt");
+    }
+  }
+}
 #endif
 
 }  // namespace coworkerd

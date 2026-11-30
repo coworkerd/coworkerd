@@ -523,6 +523,9 @@ public:
   kj::Promise<void> waitForPeerAckGateForTest();
   void trimIncoming(uint64_t streamId, uint64_t upTo);
   void dropIncoming(uint64_t streamId, const std::vector<uint64_t>& sequences);
+  // Only protected sinks on an authenticated peer CONNECT may enter this path.
+  kj::Promise<void> controlPersistentIncoming(uint64_t streamId, PeerJournalControl::Operation operation);
+  size_t persistentDropPositionLimit() const;
   void closeIncoming(uint64_t streamId);
   // What this node holds of another node's log for one shard.
   DurableTailAnswer tailFor(const DurableTailAsk& ask, bool remote = true);
@@ -741,8 +744,12 @@ private:
     // (an older implementation). Only the fence holds answers back: a full buffer does not, or one refusal would stall
     // every later record of the stream until the owner gives the refused one up.
     std::set<uint64_t> fencedSeqs;
+    size_t pendingControls = 0;
+    bool controlFailed = false;
+    bool controlBlocksCredit() const { return pendingControls != 0 || controlFailed; }
     bool holdsFramed(std::string_view framed) const;
     uint64_t answeredSeq() const {
+      if (controlBlocksCredit()) return 0;
       return fencedSeqs.empty() ? acceptedSeq : std::min(acceptedSeq, *fencedSeqs.begin() - 1);
     }
   };
@@ -752,6 +759,7 @@ private:
   AppendResult prepareIncoming(PeerBuffer& buffer, std::string_view& bytes, bool partial, std::string& reassembled);
   void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded, uint64_t receiptEpoch = 0);
   PeerBuffer* currentPersistentIncoming(uint64_t streamId);
+  bool persistentControlOwner(const PeerBuffer& buffer) const;
   std::string persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record);
   AppendResult creditPersistentRecord(PeerBuffer& buffer, uint64_t sequence, bool partial);
   kj::Promise<AppendResult> appendPersistentRecord(

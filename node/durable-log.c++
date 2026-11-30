@@ -8166,7 +8166,8 @@ std::string DurableLog::openIncoming(const std::string& nodeId, uint64_t ownerEp
   buffer.instance = instance;
   buffer.streamId = streamId;
   buffer.receiverEpoch = persistent ? nodeEpoch : 0;
-  buffer.droppedTo = firstSeq ? firstSeq - 1 : 0;
+  // A protected stream's append start is not a durable publication watermark.
+  buffer.droppedTo = !persistent && firstSeq ? firstSeq - 1 : 0;
   buffer.openedAtMs = monotonicTimeMs();
   log("peer-stream", "\"owner\":" + quote(nodeId) + ",\"ownerEpoch\":\"" + std::to_string(ownerEpoch) +
           "\",\"firstSeq\":\"" + std::to_string(firstSeq) + "\",\"stream\":\"" + std::to_string(streamId) + "\"");
@@ -8382,6 +8383,12 @@ DurableLog::PeerBuffer* DurableLog::currentPersistentIncoming(uint64_t streamId)
   return &found->second;
 }
 
+bool DurableLog::persistentControlOwner(const PeerBuffer& buffer) const {
+  const auto owner = membership.members.find(buffer.nodeId);
+  return owner != membership.members.end() && owner->second.epoch == std::to_string(buffer.nodeEpoch) &&
+      owner->second.instance == buffer.instance;
+}
+
 std::string DurableLog::persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record) {
   if (record.nodeSeq <= buffer.droppedTo || buffer.isolated.contains(record.nodeSeq)) {
     return "the persistent record was retired";
@@ -8407,6 +8414,7 @@ DurableLog::AppendResult DurableLog::creditPersistentRecord(PeerBuffer& buffer, 
   if (auto refusal = persistentRecordRefusal(buffer, position->second.record); !refusal.empty()) {
     return {std::min(through, buffer.answeredSeq()), std::move(refusal)};
   }
+  if (buffer.controlBlocksCredit()) return {0, "full: peer journal control is not durable"};
   if (hooks.peerJournal) {
     if (auto refusal = hooks.peerJournal->creditRefusal(); !refusal.empty()) return {0, std::move(refusal)};
   }
@@ -8581,7 +8589,7 @@ void DurableLog::dropIncoming(uint64_t streamId, const std::vector<uint64_t>& se
   if (found == incoming.end()) return;
   auto& buffer = found->second;
   for (auto sequence : sequences) {
-    buffer.isolated.insert(sequence);
+    if (sequence > buffer.droppedTo) buffer.isolated.insert(sequence);
     buffer.fencedSeqs.erase(sequence);
     buffer.forgetPosition(sequence);
     auto entry = buffer.held.find(sequence);
@@ -8591,6 +8599,48 @@ void DurableLog::dropIncoming(uint64_t streamId, const std::vector<uint64_t>& se
     buffer.held.erase(entry);
   }
   log("peer-dropped", "\"owner\":" + quote(buffer.nodeId) + ",\"records\":" + std::to_string(sequences.size()));
+}
+
+size_t DurableLog::persistentDropPositionLimit() const {
+  return hooks.peerJournal ? hooks.peerJournal->dropPositionLimit() : 0;
+}
+
+kj::Promise<void> DurableLog::controlPersistentIncoming(uint64_t streamId, PeerJournalControl::Operation operation) {
+  auto* buffer = currentPersistentIncoming(streamId);
+  KJ_REQUIRE(buffer && persistentControlOwner(*buffer), "peer journal control requires the current source stream");
+  auto& worker = hooks.peerJournal;
+  KJ_REQUIRE(worker != nullptr && !buffer->controlFailed, "full: peer journal controls are unavailable");
+  const auto* trim = std::get_if<PeerJournalControl::Trim>(&operation);
+  KJ_REQUIRE(!trim || trim->through >= buffer->droppedTo, "peer journal trim goes backwards");
+
+  auto control = std::make_shared<const PeerJournalControl>(PeerJournalControl{
+      {buffer->nodeId, buffer->nodeEpoch, buffer->instance, buffer->receiverEpoch}, std::move(operation)});
+  auto admission = worker->appendControl(control);
+  KJ_REQUIRE(admission.completion.has_value(), admission.refusal.c_str());
+  ++buffer->pendingControls;
+  // Close the credit and recovery barriers before removing live records, even
+  // when the data append for one of these positions is still in flight.
+  if (const auto* trim = std::get_if<PeerJournalControl::Trim>(&control->operation)) {
+    trimIncoming(streamId, trim->through);
+  } else {
+    dropIncoming(streamId, std::get<PeerJournalControl::Drop>(control->operation).sequences);
+  }
+
+  auto settled = kj::mv(*admission.completion).then([this, streamId, buffer](PeerJournalWorker::Receipt receipt) {
+    // Persistent source buffers survive stream retirement and keep their address
+    // when openIncoming moves the map entry to a new stream ID.
+    --buffer->pendingControls;
+    if (!receipt.position) {
+      buffer->controlFailed = true;
+      KJ_FAIL_REQUIRE(receipt.refusal.c_str());
+    }
+    KJ_REQUIRE(currentPersistentIncoming(streamId) == buffer && persistentControlOwner(*buffer),
+        "the peer journal control stream was retired before its receipt");
+  }).fork();
+  auto response = settled.addBranch();
+  // The control and live-state accounting finish even if its RPC is canceled.
+  tasks.add(settled.addBranch().catch_([](kj::Exception&&) {}));
+  return response;
 }
 
 void DurableLog::closeIncoming(uint64_t streamId) {
@@ -8823,6 +8873,10 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
   };
   for (const auto& [streamId, buffer] : incoming) {
     if (!sourceMatches(buffer)) continue;
+    if (buffer.controlBlocksCredit()) {
+      answer.refusal = "peer journal control durability is unresolved";
+      return answer;
+    }
     // The drop watermark belongs to the source, even if it has no record of this object.
     answer.droppedTo = std::max(answer.droppedTo, buffer.droppedTo);
     if (wanted.empty()) {

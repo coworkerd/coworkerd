@@ -3568,6 +3568,7 @@ namespace coworkerd { void runPeerJournalControlTests(); }
 namespace coworkerd { void runPeerJournalWorkerTests(); }
 namespace coworkerd { void runPeerJournalCreditTests(); }
 namespace coworkerd { void runPeerJournalReceiverEpochTests(); }
+namespace coworkerd { void runProtectedPeerControlTests(); }
 
 static void peerJournalControlDirectorySync() {
   auto temp = (std::filesystem::temp_directory_path() / "peer-journal-control-sync-XXXXXX").string();
@@ -3604,6 +3605,7 @@ int main(int argc, char* argv[]) {
   }
   else if (mode == "peer-journal-credit") coworkerd::runPeerJournalCreditTests();
   else if (mode == "peer-journal-epoch") coworkerd::runPeerJournalReceiverEpochTests();
+  else if (mode == "protected-peer-controls") coworkerd::runProtectedPeerControlTests();
 #endif
   else if (mode == "persistent-peer-append") coworkerd::DurableLogChannelTest::persistentPeerAppend();
   else if (mode == "persistent-peer-append-queue-limit") coworkerd::DurableLogChannelTest::persistentPeerAppendQueueLimit();
