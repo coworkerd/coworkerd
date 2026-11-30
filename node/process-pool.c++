@@ -548,12 +548,25 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         const auto writeAt = trace ? mono() : 0;
         // After starting the write, transport loss or timeout cannot supply
         // proof of non-execution. Only an explicit refusal can do that.
-        const auto receiptDeadline = waitUntil + kj::SECONDS;
+        auto receiptDeadline = waitUntil + kj::SECONDS;
         co_await timer->timeoutAt(receiptDeadline, connection->stream->write(prefix.asBytes()));
         if (trace) writtenMs = mono() - writeAt;
         char decision;
         auto acknowledged = co_await timer->timeoutAt(receiptDeadline,
             connection->stream->tryRead(&decision, 1, 1));
+        if (!threadedDurable && acknowledged == 1 && decision == 'W') {
+          // The child is waiting on a cold bootstrap. W does not transfer
+          // ownership or establish refusal. The socket still carries only the preface.
+          receiptDeadline = timer->now() + REQUEST_DRAIN_LIMIT;
+          auto receipt = timer->timeoutAt(receiptDeadline, connection->stream->tryRead(&decision, 1, 1));
+          if (lease) {
+            receipt = receipt.exclusiveJoin(lease->whenClosed().then([]() -> size_t {
+              kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "request lease ended during native startup"));
+              KJ_UNREACHABLE;
+            }));
+          }
+          acknowledged = co_await receipt;
+        }
         if (trace) receiptMs = mono() - writeAt;
         KJ_REQUIRE(acknowledged == 1, "native admission connection closed before dispatch");
         if (decision == 'R') {

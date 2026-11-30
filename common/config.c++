@@ -66,6 +66,8 @@ void DurableLogConfig::validate() const {
 void ProcessPoolConfig::validate() const {
   KJ_REQUIRE((count > 0 || threadedDurableTestStorage) && count <= 256 && inFlightLimit > 0,
       "invalid process pool capacity");
+  KJ_REQUIRE(durableInFlightLimit() <= 16384,
+      "processPool.inFlightLimit for durable processes must not exceed 16384");
   KJ_REQUIRE(ordinaryServer == "threaded",
       "processPool.ordinaryServer must be threaded; the ordinary upstream backend has been removed");
   KJ_REQUIRE(threadedResidentLimit > 0 && threadedResidentLimit <= 1840,

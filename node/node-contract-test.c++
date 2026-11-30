@@ -1260,6 +1260,8 @@ void ordinaryResourceAdmission() {
   constexpr uint64_t budget = 200 * MiB;
   KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 8) * MiB, budget) == nullptr);
   KJ_REQUIRE(kj::StringPtr(MemoryWatermark::ordinaryDaemonRefusal((200 - 8) * MiB + 1, budget)) == "node memory");
+  // A subsequent allocator snapshot after closure admits immediately even if the allocator still has the pages.
+  KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 9) * MiB, budget) == nullptr);
   KJ_REQUIRE(kj::StringPtr(MemoryWatermark::ordinaryDaemonRefusal(0, budget)) == "node memory sample unavailable");
 
   constexpr auto fixed = poolDescriptors(4, 1, 512) + OTHER_INGRESS_DESCRIPTORS;

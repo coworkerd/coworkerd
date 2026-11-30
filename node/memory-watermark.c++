@@ -33,6 +33,7 @@ double nowMs() {
 #ifdef __GLIBC__
 constexpr int DAEMON_TRIM_BYTES = 128 * 1024;
 constexpr double DAEMON_IDLE_TRIM_MS = 60000;
+constexpr double DAEMON_PRESSURE_TRIM_MS = 1000;
 std::atomic<uint64_t> daemonTrims{0};  // Explicit malloc_trim calls since this daemon started; no history retained.
 double daemonLastAppendMs = nowMs(), daemonLastTrimMs = daemonLastAppendMs;
 bool daemonAllocatorConfigured = false;
@@ -42,6 +43,9 @@ std::optional<int> daemonThpDisableResult;  // Startup prctl return value; unava
 int daemonThpDisableErrno = 0;
 #endif
 constexpr std::array<const char*, 3> BANDS = {"green", "yellow", "red"};
+uint64_t daemonClaimLine(uint64_t budgetBytes) {
+  return budgetBytes - std::min<uint64_t>(budgetBytes / 10, 8ull << 20);
+}
 uint32_t number(const std::string& value) {
   for (uint32_t i = 0; i < BANDS.size(); ++i) if (value == BANDS[i]) return i;
   KJ_FAIL_REQUIRE("invalid memory band");
@@ -71,7 +75,7 @@ public:
   bool requested, enabled = false;
   uint64_t budget = 0, current = 0, inactiveFile = 0, workingSet = 0, samples = 0, changes = 0;
   uint32_t band = 0, testBand = 0;
-  uint64_t daemonBudget = 0, daemonRss = 0;
+  uint64_t daemonBudget = 0, daemonRss = 0, daemonLive = 0;
   double daemonSampleAt = 0;
   std::array<double, 3> durations{};
   double since = nowMs();
@@ -114,6 +118,12 @@ public:
   uint32_t effective() const { return std::max(band, testBand); }
   void sampleDaemon() {
     daemonRss = MemoryWatermark::residentBytes(getpid());
+#ifdef __GLIBC__
+    const auto allocated = mallinfo2();
+    daemonLive = uint64_t(allocated.uordblks) + allocated.hblkhd;
+#else
+    daemonLive = daemonRss;
+#endif
     daemonSampleAt = nowMs();
   }
   void publish() { if (shared) __atomic_store_n(shared, effective(), __ATOMIC_RELEASE); }
@@ -176,9 +186,12 @@ kj::Promise<void> MemoryWatermark::run(kj::Timer& timer) {
     if (impl->enabled) impl->sample();
 #ifdef __GLIBC__
     const auto now = nowMs();
-    // No more than once a minute, and only after a full minute with neither own nor peer DO appends.
-    // malloc_trim releases free pages only; it never removes a log record or changes an acknowledgement.
-    if (now - daemonLastAppendMs >= DAEMON_IDLE_TRIM_MS && now - daemonLastTrimMs >= DAEMON_IDLE_TRIM_MS) {
+    const bool idle = now - daemonLastAppendMs >= DAEMON_IDLE_TRIM_MS &&
+        now - daemonLastTrimMs >= DAEMON_IDLE_TRIM_MS;
+    // Resident pressure can be caused by free pages during sustained append traffic.
+    const bool pressure = impl->daemonBudget > 0 && impl->daemonRss > daemonClaimLine(impl->daemonBudget) &&
+        now - daemonLastTrimMs >= DAEMON_PRESSURE_TRIM_MS;
+    if (idle || pressure) {
       daemonLastTrimMs = now;
       malloc_trim(0);
       daemonTrims.fetch_add(1, std::memory_order_relaxed);
@@ -195,12 +208,11 @@ void MemoryWatermark::setTestBand(const std::string& value) { impl->testBand = n
 std::string MemoryWatermark::effectiveBand() const { return BANDS[impl->effective()]; }
 const char* MemoryWatermark::ordinaryDaemonRefusal() {
   if (nowMs() - impl->daemonSampleAt > 500) impl->sampleDaemon();
-  return ordinaryDaemonRefusal(impl->daemonRss, impl->daemonBudget);
+  return ordinaryDaemonRefusal(impl->daemonLive, impl->daemonBudget);
 }
-const char* MemoryWatermark::ordinaryDaemonRefusal(uint64_t residentBytes, uint64_t budgetBytes) {
-  if (residentBytes == 0 || budgetBytes == 0) return "node memory sample unavailable";
-  const auto headroom = std::min<uint64_t>(budgetBytes / 10, 8ull << 20);
-  return residentBytes > budgetBytes - headroom ? "node memory" : nullptr;
+const char* MemoryWatermark::ordinaryDaemonRefusal(uint64_t liveBytes, uint64_t budgetBytes) {
+  if (liveBytes == 0 || budgetBytes == 0) return "node memory sample unavailable";
+  return liveBytes > daemonClaimLine(budgetBytes) ? "node memory" : nullptr;
 }
 int MemoryWatermark::channelDescriptor() const { return impl->channel; }
 std::string MemoryWatermark::json() const {
@@ -208,7 +220,8 @@ std::string MemoryWatermark::json() const {
   auto durations = s.durations; durations[s.band] += nowMs() - s.since;
   std::ostringstream out;
   out << "{\"enabled\":" << (s.enabled ? "true" : "false") << ",\"requested\":" << (s.requested ? "true" : "false")
-    << ",\"daemonRssBytes\":" << s.daemonRss << ",\"daemonBudgetBytes\":" << s.daemonBudget
+    << ",\"daemonRssBytes\":" << s.daemonRss << ",\"daemonAdmissionBytes\":" << s.daemonLive
+    << ",\"daemonBudgetBytes\":" << s.daemonBudget
     << ",\"daemonClaimHeadroomBytes\":" << std::min<uint64_t>(s.daemonBudget / 10, 8ull << 20)
     << ",\"workingSetBytes\":" << s.workingSet << ",\"currentBytes\":" << s.current
     << ",\"inactiveFileBytes\":" << s.inactiveFile << ",\"budgetBytes\":" << s.budget

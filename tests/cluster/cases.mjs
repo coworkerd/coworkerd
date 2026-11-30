@@ -143,8 +143,8 @@ async function webSocketAdmission(cluster) {
     const processControl = 256 + 128 * ordinaryGenerations;
     const durable = durableProcesses * (128 + 4 * durableRawInFlightLimit);
     const ingress = 256 + 2 * otherState.webSockets.limitPerNode;
-    assert.ok(soft >= processControl + durable + ingress + count + quarantineProcesses,
-      'the soft limit funds process control, durable transports, ingress and ordinary connections');
+    assert.equal(soft, Math.max(1024, processControl + durable + ingress + count + quarantineProcesses),
+      'the node raises the configured soft limit to exactly the planned descriptors');
     assert.ok(soft <= hard);
     assert.equal(hard, 524288, 'the hard limit remains the one supplied by the host');
     const a = await open(node, first);

@@ -56,8 +56,11 @@ inherited hard limit and refuses startup if the plan cannot fit with one ingress
 
 The separate node-to-child invocation protocol is version 4 for ordinary and quarantine children.
 The node sends the fixed 75-byte routing preface before Cap’n Proto bytes and waits for the child's
-ownership receipt. A bounded local handoff can keep that socket waiting for an owner join. The node
-requires the protocol 4 kernel for these roles. Durable children retain protocol 3.
+ownership receipt. A bounded local handoff can keep that socket waiting for an owner join. The child
+can send one `W` byte while a cold owner is bootstrapping. This extends the wait to the request lease
+or 30 seconds, whichever ends first. The node still sends no Cap’n Proto bytes until it reads `A`.
+An interrupted wait after the preface leaves the outcome uncertain. The node requires the protocol 4
+kernel for these roles. Durable children retain protocol 3.
 
 ## Descriptors
 
@@ -69,7 +72,8 @@ requires the protocol 4 kernel for these roles. Durable children retain protocol
   is closed the same way, right after it has been sent to the Server, so it never reaches workerd either.
 - **11 carries the ordinary RSS reading.** The spawn action opens the child's own `/proc/self/statm`
   read-only before the launcher changes its mount namespace. The ordinary sampler reads its resident pages
-  through that descriptor. The launched child needs no procfs mount.
+  through that descriptor. The launched child needs no procfs mount. Spawn sources and the pinned
+  launcher executable are held above these descriptor targets while spawn actions run.
 
 ## Status records and failures
 
