@@ -520,10 +520,12 @@ void exerciseNativeBodyWindow() {
   kj::TaskSet tasks(errors);
   tasks.add(server.accept(*right));
   coworkerd::CoarseTwoPartyClient client(*left);
-  capnp::ByteStream::Client source = kj::heap<native::BodySender>(
-      client.bootstrap().castAs<native::WireBodyStream>(), sender);
+  auto source = native::crossBody(client.bootstrap().castAs<capnp::ByteStream>(), sender, true);
+  auto borrow = source.getSubstreamRequest();
+  borrow.setCallback(kj::heap<capnp::ByteStream::SubstreamCallback::Server>());
+  auto substream = timer.timeoutAfter(2 * kj::SECONDS, borrow.send()).wait(wait).getSubstream();
   {
-    auto write = source.writeRequest();
+    auto write = substream.writeRequest();
     write.initBytes(native::BulkTransport::BODY_WRITE_BYTES);
     timer.timeoutAfter(2 * kj::SECONDS, write.send()).wait(wait);
   }
@@ -549,6 +551,7 @@ void exerciseNativeBodyWindow() {
   others.clear();
   KJ_REQUIRE(used[1] == singleWindow);
 
+  substream = nullptr;
   source = nullptr;
   const auto refunded = timer.now() + 2 * kj::SECONDS;
   while ((used[0] != 0 || used[1] != 0 || stalled) && timer.now() < refunded)

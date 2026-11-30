@@ -376,47 +376,56 @@ private:
   std::shared_ptr<BulkTransport> transport;
 };
 
-class BodySender final: public capnp::ByteStream::Server {
+class BodyOutput final: public capnp::ExplicitEndOutputStream {
 public:
-  BodySender(WireBodyStream::Client target, std::shared_ptr<BulkTransport> transport)
-      : target(kj::mv(target)), transport(std::move(transport)) {}
+  BodyOutput(WireBodyStream::Client target, std::shared_ptr<BulkTransport> transport)
+      : target(kj::mv(target)), transport(std::move(transport)),
+        output(this->transport->bytes.capnpToKjExplicitEnd(kj::cp(this->target))) {}
 
-  ~BodySender() noexcept(false) {
+  ~BodyOutput() noexcept(false) {
     if (window.get() == nullptr) return;
     KJ_IF_SOME(signal, receipt) {
       transport->holdCanceledSend(signal.abortRequest().send().ignoreResult(), kj::mv(window));
     }
   }
 
-  kj::Promise<void> write(WriteContext context) override {
-    auto fragment = context.getParams().getBytes();
-    KJ_REQUIRE(!ended && fragment.size() <= BulkTransport::BODY_WRITE_BYTES, "invalid native body write");
+  kj::Promise<void> write(kj::ArrayPtr<const kj::byte> fragment) override {
     if (fragment.size() == 0) return kj::READY_NOW;
+    startWriting();
+    return output->write(fragment);
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+    for (auto piece: pieces) {
+      if (piece.size() != 0) {
+        startWriting();
+        return output->write(pieces);
+      }
+    }
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> end() override {
+    KJ_REQUIRE(!ended, "native body already closed");
+    ended = true;
+    co_await output->end();
+    window = nullptr;
+  }
+
+  kj::Promise<void> whenWriteDisconnected() override { return output->whenWriteDisconnected(); }
+
+private:
+  void startWriting() {
+    KJ_REQUIRE(!ended, "native body already closed");
     if (window.get() == nullptr) {
       window = transport->reserveBodySender();
       receipt = target.getReceiptRequest().send().getReceipt();
     }
-    auto req = target.writeRequest();
-    req.setBytes(fragment);
-    return req.send();
   }
 
-  kj::Promise<void> end(EndContext) override {
-    KJ_REQUIRE(!ended, "native body already closed");
-    ended = true;
-    co_await target.endRequest().send().ignoreResult();
-    window = nullptr;
-  }
-
-  kj::Maybe<kj::Promise<capnp::Capability::Client>> shortenPath() override {
-    return target.whenResolved().then([]() -> kj::Promise<capnp::Capability::Client> {
-      return kj::NEVER_DONE;
-    });
-  }
-
-private:
   WireBodyStream::Client target;
   std::shared_ptr<BulkTransport> transport;
+  kj::Own<capnp::ExplicitEndOutputStream> output;
   kj::Maybe<MessageReceipt::Client> receipt;
   kj::Own<void> window;
   bool ended = false;
@@ -424,7 +433,10 @@ private:
 
 inline capnp::ByteStream::Client crossBody(capnp::ByteStream::Client stream,
     std::shared_ptr<BulkTransport> transport, bool outgoing) {
-  if (outgoing) return kj::heap<BodySender>(stream.castAs<WireBodyStream>(), std::move(transport));
+  // The local Cap'n Proto bridge can borrow this stream with getSubstream().
+  // The KJ output stops shortening here so every remote write is charged.
+  if (outgoing) return transport->bytes.kjToCapnp(
+      kj::heap<BodyOutput>(stream.castAs<WireBodyStream>(), transport));
   return kj::heap<BodyReceiver>(kj::mv(stream), std::move(transport));
 }
 
