@@ -1,0 +1,366 @@
+#include "peer-journal-worker.h"
+
+#include <condition_variable>
+#include <thread>
+#include <variant>
+
+namespace coworkerd {
+
+class PeerJournalWorker::Impl {
+public:
+  explicit Impl(Settings settings): settings(std::move(settings)) {
+    KJ_REQUIRE(this->settings.recordBytes && this->settings.rotationBytes && this->settings.diskBytes &&
+        this->settings.queueBytes && this->settings.queueCalls && this->settings.flushInterval.count() > 0,
+        "invalid peer journal worker limits");
+    syncThread = std::thread([this] { runSync(); });
+    try {
+      appendThread = std::thread([this] { runAppend(); });
+    } catch (...) {
+      {
+        std::lock_guard lock(mutex);
+        appendDone = true;
+      }
+      stop();
+      syncThread.join();
+      throw;
+    }
+  }
+
+  ~Impl() {
+    stop();
+    appendThread.join();
+    syncThread.join();
+  }
+
+  kj::Promise<Validation> validate(PeerJournalSource source, std::shared_ptr<const std::string> encoded) {
+    std::lock_guard lock(mutex);
+    auto refusal = checkCredit(Clock::now());
+    if (!refusal.empty()) return Validation{std::nullopt, std::move(refusal)};
+    if (!hasQueueRoom(encoded->size())) return Validation{std::nullopt, "full: peer journal work queue"};
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<Validation>();
+    queuedBytes += encoded->size();
+    ++queuedCalls;
+    jobs.emplace_back(ValidateJob{std::move(source), std::move(encoded), kj::mv(pair.fulfiller)});
+    changed.notify_all();
+    return kj::mv(pair.promise);
+  }
+
+  kj::Promise<Receipt> append(Validated record, Clock::time_point admittedAt) {
+    std::lock_guard lock(mutex);
+    const auto now = Clock::now();
+    auto refusal = checkCredit(now);
+    if (!refusal.empty()) return Receipt{std::nullopt, std::move(refusal)};
+    if (now - admittedAt >= settings.flushInterval) return Receipt{std::nullopt, "full: peer journal sync lag"};
+    const auto bytes = record.bytes->size();
+    if (bytes > settings.recordBytes) return Receipt{std::nullopt, "a record exceeds the peer journal limit"};
+    if (!hasQueueRoom(bytes)) return Receipt{std::nullopt, "full: peer journal work queue"};
+    const auto diskCharge = PeerJournalFile::entryBytes(record.source, bytes);
+    if (diskCharge > settings.diskBytes - reservedBytes) return Receipt{std::nullopt, "full: peer journal disk budget"};
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<Receipt>();
+    reservedBytes += diskCharge;
+    queuedBytes += bytes;
+    ++queuedCalls;
+    jobs.emplace_back(AppendJob{std::move(record), diskCharge, pendingAppends.insert(admittedAt), kj::mv(pair.fulfiller)});
+    changed.notify_all();
+    return kj::mv(pair.promise);
+  }
+
+  Snapshot snapshot() const {
+    std::lock_guard lock(mutex);
+    const auto now = Clock::now();
+    const auto oldest = oldestUnsynced();
+    return {reservedBytes, appendedBytes, syncedBytes,
+        oldest ? std::chrono::duration_cast<std::chrono::milliseconds>(now - *oldest) : std::chrono::milliseconds(0),
+        checkCredit(now)};
+  }
+
+  std::string creditRefusal() const {
+    std::lock_guard lock(mutex);
+    return checkCredit(Clock::now());
+  }
+
+private:
+  struct ValidateJob {
+    PeerJournalSource source;
+    std::shared_ptr<const std::string> encoded;
+    kj::Own<kj::CrossThreadPromiseFulfiller<Validation>> reply;
+  };
+  struct AppendJob {
+    Validated record;
+    uint64_t diskCharge;
+    std::multiset<Clock::time_point>::iterator admittedAt;
+    kj::Own<kj::CrossThreadPromiseFulfiller<Receipt>> reply;
+  };
+  using Job = std::variant<ValidateJob, AppendJob>;
+  struct Sealed {
+    PeerJournalFile::Closed file;
+    uint64_t through;
+    Clock::time_point oldest;
+    uint64_t failedCharge;
+  };
+
+  // These functions run under the state mutex. No filesystem I/O holds it.
+  std::optional<Clock::time_point> oldestUnsynced() const {
+    auto oldest = activeOldest;
+    const auto consider = [&](Clock::time_point age) { if (!oldest || age < *oldest) oldest = age; };
+    if (sealed) consider(sealed->oldest);
+    if (syncingOldest) consider(*syncingOldest);
+    if (!pendingAppends.empty()) consider(*pendingAppends.begin());
+    return oldest;
+  }
+
+  std::string checkCredit(Clock::time_point now) const {
+    if (stopping) return "full: peer journal is stopping";
+    if (diskFailed) return "full: peer journal disk failure";
+    if (prepareFailed) return "full: peer journal file preparation failed";
+    if (!initialized) return "full: peer journal is preparing its files";
+    if (appendFault || repairPending) return "full: peer journal repair required";
+    const auto oldest = oldestUnsynced();
+    if (oldest && now - *oldest >= settings.flushInterval) return "full: peer journal sync lag";
+    return {};
+  }
+
+  bool hasQueueRoom(size_t bytes) const {
+    return queuedCalls < settings.queueCalls && bytes <= settings.queueBytes - queuedBytes;
+  }
+
+  void stop() {
+    {
+      std::lock_guard lock(mutex);
+      stopping = true;
+    }
+    changed.notify_all();
+  }
+
+  void takePrepared() {
+    active = std::move(prepared);
+    changed.notify_all();
+  }
+
+  void sealActive(bool replace) {
+    // Only this lane has ever appended to active. Closing for append transfers
+    // the descriptor without a syscall. The next write uses the prepared file.
+    auto prior = std::move(active);
+    if (replace) takePrepared();
+    sealed.emplace(Sealed{std::move(*prior).closeForAppend(), appendedBytes, *activeOldest, failedCharge});
+    activeOldest.reset();
+    activeBytes = failedCharge = 0;
+    changed.notify_all();
+  }
+
+  void runAppend() {
+    std::unique_lock lock(mutex);
+    for (;;) {
+      if (!active && prepared && !stopping) takePrepared();
+      if (activeOldest && !sealed && !diskFailed) {
+        if (appendFault || prepareFailed || (stopping && jobs.empty())) {
+          sealActive(false);
+        } else if (prepared && Clock::now() >= *activeOldest + settings.flushInterval / 2) {
+          sealActive(true);
+        }
+      }
+      if (!jobs.empty()) {
+        auto job = std::move(jobs.front());
+        jobs.pop_front();
+        lock.unlock();
+        std::visit([this](auto& item) { run(item); }, job);
+        lock.lock();
+        continue;
+      }
+      if (stopping && (!activeOldest || diskFailed)) break;
+      if (activeOldest && prepared && !sealed && !diskFailed) {
+        changed.wait_until(lock, *activeOldest + settings.flushInterval / 2);
+      } else {
+        changed.wait(lock);
+      }
+    }
+    appendDone = true;
+    auto unused = std::move(active);
+    changed.notify_all();
+    // Descriptor teardown is also off the node loop and outside the state lock.
+    lock.unlock();
+  }
+
+  void run(ValidateJob& job) {
+    Validation result{std::nullopt, "invalid record for this persistent peer stream"};
+    LogRecord metadata;
+    try {
+      if (PeerJournalFile::validateRecord(job.source, *job.encoded, settings.recordBytes, metadata) && metadata.nodeSeq) {
+        result = {Validated(std::move(job.source), job.encoded, std::move(metadata)), {}};
+      }
+    } catch (...) {
+      result.refusal = "full: peer journal validation failed";
+    }
+    {
+      std::lock_guard lock(mutex);
+      queuedBytes -= job.encoded->size();
+      --queuedCalls;
+    }
+    job.reply->fulfill(std::move(result));
+  }
+
+  void run(AppendJob& job) {
+    Receipt receipt{std::nullopt, {}};
+    {
+      std::lock_guard lock(mutex);
+      receipt.refusal = checkCredit(Clock::now());
+      if (receipt.refusal.empty() && activeBytes &&
+          job.diskCharge > settings.rotationBytes - std::min(settings.rotationBytes, activeBytes)) {
+        if (prepared && !sealed) sealActive(true);
+        else receipt.refusal = "full: peer journal has no prepared file";
+      }
+      if (receipt.refusal.empty() && !active) receipt.refusal = "full: peer journal is preparing its first file";
+    }
+    const bool writeAttempted = receipt.refusal.empty();
+    if (writeAttempted) {
+      try {
+        receipt.position = active->appendValidated(job.record.source, *job.record.bytes);
+      } catch (...) {
+        receipt.refusal = "full: peer journal append failed";
+      }
+    }
+    {
+      std::lock_guard lock(mutex);
+      if (writeAttempted) {
+        if (!activeOldest || *job.admittedAt < *activeOldest) activeOldest = *job.admittedAt;
+        if (receipt.position) {
+          activeBytes += job.diskCharge;
+          appendedBytes += job.diskCharge;
+        } else {
+          appendFault = true;
+          failedCharge = job.diskCharge;
+        }
+      } else {
+        reservedBytes -= job.diskCharge;
+      }
+      pendingAppends.erase(job.admittedAt);
+      queuedBytes -= job.record.bytes->size();
+      --queuedCalls;
+      changed.notify_all();
+    }
+    job.reply->fulfill(std::move(receipt));
+  }
+
+  void runSync() {
+    try {
+      KJ_REQUIRE(std::filesystem::is_empty(settings.directory), "peer journal requires startup recovery",
+          settings.directory.c_str());
+      for (uint64_t number = 1;;) {
+        std::unique_lock lock(mutex);
+        const auto shouldPrepare = [this] { return !prepared && !stopping && !prepareFailed; };
+        changed.wait(lock, [&] { return appendDone || sealed || shouldPrepare(); });
+        if (shouldPrepare()) {
+          lock.unlock();
+          std::unique_ptr<PeerJournalFile> file;
+          try {
+            file = std::make_unique<PeerJournalFile>(settings.directory / (std::to_string(number++) + ".data"),
+                settings.recordBytes);
+          } catch (const kj::Exception& error) {
+            KJ_LOG(ERROR, "peer journal file preparation failed", settings.directory.c_str(), error.getDescription());
+            lock.lock();
+            prepareFailed = true;
+            changed.notify_all();
+            continue;
+          }
+          lock.lock();
+          prepared = std::move(file);
+          initialized = initialized || active != nullptr;
+          changed.notify_all();
+          continue;
+        }
+        if (!sealed) break;
+        auto batch = std::move(*sealed);
+        syncingOldest = batch.oldest;
+        sealed.reset();
+        changed.notify_all();
+        lock.unlock();
+        if (!sync(batch)) break;
+      }
+    } catch (const kj::Exception& error) {
+      failDisk(error.getDescription().cStr());
+    } catch (const std::exception& error) {
+      failDisk(error.what());
+    } catch (...) {
+      failDisk("unknown peer journal sync worker error");
+    }
+    // This also closes an unused prepared descriptor off the node loop.
+    std::unique_ptr<PeerJournalFile> unused;
+    std::optional<Sealed> unsynced;
+    {
+      std::lock_guard lock(mutex);
+      unused = std::move(prepared);
+      if (sealed) unsynced.emplace(std::move(*sealed));
+      sealed.reset();
+    }
+  }
+
+  bool sync(Sealed& batch) {
+    for (;;) {
+      try {
+        batch.file.sync();
+      } catch (const kj::Exception& error) {
+        if (batch.file.hasSyncFailure()) {
+          failDisk(error.getDescription().cStr());
+          return false;
+        }
+        KJ_LOG(ERROR, "peer journal pre-sync repair failed", error.getDescription());
+        std::unique_lock lock(mutex);
+        repairPending = true;
+        if (changed.wait_for(lock, std::chrono::milliseconds(100), [this] { return stopping; })) {
+          diskFailed = true;
+          changed.notify_all();
+          return false;
+        }
+        continue;
+      }
+      std::lock_guard lock(mutex);
+      syncedBytes = batch.through;
+      syncingOldest.reset();
+      repairPending = false;
+      if (batch.failedCharge) {
+        reservedBytes -= batch.failedCharge;
+        appendFault = false;
+      }
+      changed.notify_all();
+      return true;
+    }
+  }
+
+  void failDisk(const char* reason) {
+    KJ_LOG(ERROR, "peer journal worker disk failure", settings.directory.c_str(), reason);
+    std::lock_guard lock(mutex);
+    diskFailed = true;
+    changed.notify_all();
+  }
+
+  const Settings settings;
+  mutable std::mutex mutex;
+  std::condition_variable changed;
+  std::deque<Job> jobs;
+  std::multiset<Clock::time_point> pendingAppends;
+  std::unique_ptr<PeerJournalFile> active, prepared;
+  std::optional<Sealed> sealed;
+  std::optional<Clock::time_point> activeOldest, syncingOldest;
+  uint64_t activeBytes = 0, reservedBytes = 0, appendedBytes = 0, syncedBytes = 0, queuedBytes = 0, failedCharge = 0;
+  size_t queuedCalls = 0;
+  bool initialized = false, stopping = false, appendDone = false;
+  bool diskFailed = false, prepareFailed = false, appendFault = false, repairPending = false;
+  std::thread syncThread, appendThread;
+};
+
+PeerJournalWorker::PeerJournalWorker(Settings settings): impl(std::make_unique<Impl>(std::move(settings))) {}
+PeerJournalWorker::~PeerJournalWorker() = default;
+
+kj::Promise<PeerJournalWorker::Validation> PeerJournalWorker::validate(
+    PeerJournalSource source, std::shared_ptr<const std::string> encoded) {
+  return impl->validate(std::move(source), std::move(encoded));
+}
+
+kj::Promise<PeerJournalWorker::Receipt> PeerJournalWorker::append(Validated record, Clock::time_point admittedAt) {
+  return impl->append(std::move(record), admittedAt);
+}
+
+PeerJournalWorker::Snapshot PeerJournalWorker::snapshot() const { return impl->snapshot(); }
+std::string PeerJournalWorker::creditRefusal() const { return impl->creditRefusal(); }
+
+}  // namespace coworkerd

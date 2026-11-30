@@ -134,6 +134,7 @@ add_library(coworkerd-node OBJECT
   node/durable-shards.c++
   node/durable-log.c++
   node/peer-journal.c++
+  node/peer-journal-worker.c++
   node/alarm-publication.c++
   node/alarm-discovery.c++
   node/recovery-history.c++
@@ -201,6 +202,7 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   node/memory-watermark.c++
   node/durable-log.c++
   node/peer-journal.c++
+  node/peer-journal-worker.c++
   node/alarm-publication.c++
   node/alarm-discovery.c++
   node/recovery-history.c++
