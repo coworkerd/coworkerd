@@ -933,13 +933,23 @@ private:
   };
   kj::Promise<void> sealLoop();
   kj::Promise<void> sealNow(std::string reason);
+  using SealedFrames = std::map<std::string, std::tuple<uint32_t, uint32_t, uint32_t>>;
+  kj::Promise<void> sealMultipart(std::string reason, uint64_t selectionEnd);
+  kj::Promise<void> finishSeal(uint64_t first, uint64_t last, uint64_t segment, uint64_t epoch,
+      const std::set<std::string>& touched, const SealedFrames& frames);
+  bool sealSelectionCurrent(uint64_t epoch, uint64_t revision) const;
   bool sealDrainExpired() const;
   // With `offLoop` (holding `body`), the store requests run on a worker thread with a client of their own.
   kj::Promise<bool> uploadSegment(const SegmentHeader& header, const std::string& body,
       std::string payloadSha256 = {}, bool observeDrainDeadline = false,
       std::shared_ptr<const std::string> offLoop = nullptr);
+  struct SealPublication {
+    uint64_t epoch, revision, shardEpoch;
+    std::vector<ManifestSegment> segments;
+  };
   kj::Promise<bool> writeManifest(Object& object, bool withSnapshot,
-      std::optional<uint64_t> expectedRevision = std::nullopt, const SnapshotImage* image = nullptr);
+      std::optional<uint64_t> expectedRevision = std::nullopt, const SnapshotImage* image = nullptr,
+      const SealPublication* publication = nullptr);
   kj::Promise<void> snapshotIfDue(std::string objectName);
   kj::Promise<void> uploadSnapshotPart(std::string namespaceId, std::string objectId, uint64_t sequence,
       uint32_t facetId, uint64_t part, std::string bytes);
