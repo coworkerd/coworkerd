@@ -359,6 +359,10 @@ public:
   void replenish() {
     if (!filling) tasks.add(fill());
   }
+  void retireSharedSessions() {
+    sharedRetiring = true;
+    sharedPreview.clear();
+  }
   kj::Promise<v1::rpc::EventDispatcher::Client> openThreaded(kj::String descriptor,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
       std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
@@ -379,6 +383,7 @@ public:
         kj::mv(ready.promise), kj::mv(refusal.promise)};
   }
 private:
+  bool sharedRetiring = false;
   kj::Promise<std::shared_ptr<NativeRpcSession>> getSharedPreview(std::string key, kj::String route,
       uint64_t generation);
   std::map<std::string, std::shared_ptr<NativeRpcSession>> sharedPreview;
@@ -441,17 +446,17 @@ static kj::String ordinaryRoutingPrefix(
 kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPreview(
     std::string key, kj::String route, uint64_t generation) {
   auto incarnation = executionIncarnation();
-  if (incarnation.empty()) co_return std::shared_ptr<NativeRpcSession>{};
+  if (incarnation.empty() || sharedRetiring) co_return std::shared_ptr<NativeRpcSession>{};
   key = incarnation + "\n" + key;
   if (auto found = sharedPreview.find(key); found != sharedPreview.end()) co_return found->second;
-  // The preview warms through the current route while the owner is cold or another
-  // request is registering it. No invocation has entered the session at this point.
+  // During transition a concurrent caller can still use the previous path.
+  // No invocation has entered the session at this point.
   if (!openingSharedPreview.insert(key).second) co_return std::shared_ptr<NativeRpcSession>{};
   KJ_DEFER(openingSharedPreview.erase(key));
   auto credit = kj::heap<InvocationSocketCredit>(sharedPreviewBudget, InvocationSocket::NATIVE, false);
   if (!credit->isAcquired()) co_return std::shared_ptr<NativeRpcSession>{};
   auto socket = NativeRpcSession::create(*deferredDeletes);
-  const auto limit = timer->now() + 100 * kj::MILLISECONDS;
+  const auto limit = timer->now() + (threadedDurable ? 100 : 1000) * kj::MILLISECONDS;
   try {
     socket->setStream(co_await timer->timeoutAt(limit, connectNative(kj::mv(credit))));
     capnp::ReaderOptions options;
@@ -459,7 +464,8 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPrevi
     const NativeExecutionEndpoint requested{0, std::move(incarnation), generation, 0, 0, 0};
     auto confirmed = co_await timer->timeoutAt(limit,
         socket->registerExecution(options, processIdentity.c_str(), requested, route, threadedDurable));
-    if (confirmed == kj::none) co_return std::shared_ptr<NativeRpcSession>{};
+    if (confirmed == kj::none || sharedRetiring || executionIncarnation() != requested.nodeIncarnation)
+      co_return std::shared_ptr<NativeRpcSession>{};
   } catch (const kj::Exception&) {
     co_return std::shared_ptr<NativeRpcSession>{};
   }
@@ -524,6 +530,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     }
     if (trace) prefixMs = mono() - prefixAt;
     std::shared_ptr<NativeRpcSession> shared;
+    std::string sharedKey;
+    kj::String sharedRoute;
     if (sharedPreviewBudget && !sqlCall && !json::field(root.asReader(), "durableAlarm").isObject() &&
         !json::field(root.asReader(), "durableSocket").isObject()) {
       auto raw = root.asReader();
@@ -542,7 +550,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         route = kj::heapString(prefix.begin() + 1, 64);
         key = kj::str(route);
       }
-      shared = co_await getSharedPreview(std::string(key.cStr(), key.size()), kj::mv(route), call->generation);
+      sharedKey.assign(key.begin(), key.size());
+      sharedRoute = kj::mv(route);
+      shared = co_await getSharedPreview(sharedKey, kj::str(sharedRoute), call->generation);
       if (shared) connection = shared;
     }
     KJ_REQUIRE(threadedProtocol == (threadedDurable ? 3u : 5u),
@@ -557,11 +567,13 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       confirmRefusal(PreExecutionRefusal::CAPACITY, message);
       kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, message));
     };
-    auto refuseOwner = [&](kj::StringPtr reason) {
-      confirmRefusal(PreExecutionRefusal::UNAVAILABLE, reason);
+    auto refuseOwner = [&](kj::StringPtr reason, PreExecutionRefusal refusal = PreExecutionRefusal::UNAVAILABLE) {
+      confirmRefusal(refusal, reason);
       kj::throwRecoverableException(tagRpcError(
           KJ_EXCEPTION(DISCONNECTED, reason), "PROCESS_UNAVAILABLE"));
     };
+    if (sharedPreviewBudget && sharedRetiring)
+      refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
     auto recordAdmissionRefusal = [&](kj::StringPtr resource) {
       fprintf(stderr, "[durable-admission] {\"invocationId\":\"%s\",\"resource\":\"%s\"}\n",
           escape(invocation.cStr()).c_str(), resource.cStr());
@@ -684,22 +696,27 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     if (!threadedDurable) options.traversalLimitInWords = (64ull << 20) / sizeof(capnp::word);
     capnp::Capability::Client budgetToken = nullptr;
     uint64_t budgetTicket = 0;
+    bool ticketSubmitted = false;
     auto cancelBudget = kj::defer([&] {
-      if (budgetTicket != 0) durableBudgets->tokens.erase(budgetTicket);
+      if (budgetTicket != 0 && !ticketSubmitted) durableBudgets->tokens.erase(budgetTicket);
     });
-    KJ_IF_SOME(token, budgetLifetime) {
-      if (threadedDurable) {
-        KJ_REQUIRE(durableBudgets != nullptr && durableBudgets->connected, "durable budget channel disconnected");
-        KJ_REQUIRE(durableBudgets->nextTicket != 0, "durable budget ticket overflow");
-        budgetTicket = durableBudgets->nextTicket++;
-        KJ_ASSERT(durableBudgets->tokens.emplace(budgetTicket, kj::mv(token)).second);
-      } else {
-        budgetToken = kj::heap<ThreadedBudgetLifetime>(connection, kj::mv(token));
+    auto issueBudget = [&] {
+      KJ_IF_SOME(token, budgetLifetime) {
+        if (threadedDurable) {
+          KJ_REQUIRE(durableBudgets != nullptr && durableBudgets->connected, "durable budget channel disconnected");
+          KJ_REQUIRE(durableBudgets->nextTicket != 0, "durable budget ticket overflow");
+          budgetTicket = durableBudgets->nextTicket++;
+          KJ_ASSERT(durableBudgets->tokens.emplace(budgetTicket, capnp::Capability::Client(token)).second);
+        } else {
+          budgetToken = kj::heap<ThreadedBudgetLifetime>(connection, capnp::Capability::Client(token));
+        }
       }
-    }
+    };
     v1::rpc::EventDispatcher::Client dispatcher = nullptr;
-    if (shared) {
+    bool reselected = false;
+    while (shared) {
       KJ_REQUIRE(!lease || !lease->isClosed(), "request lease closed before native execution submission");
+      issueBudget();
       auto invocationId = json::field(root.asReader(), "invocationId");
       KJ_REQUIRE(invocationId.isString(), "native execution preview needs an invocation identity");
       kj::Maybe<capnp::AnyPointer::Reader> props;
@@ -716,8 +733,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         onDispatched();
         // A submitted ticket can be returned by the child or by generation
         // failure. An uncertain session outcome cannot refund it at the node.
-        cancelBudget.cancel();
+        ticketSubmitted = true;
       });
+      auto cancelWatch = std::make_shared<kj::Canceler>();
       if (lease) {
         auto cancel = lease->whenClosed().then(
             [session = std::weak_ptr<NativeRpcSession>(connection),
@@ -727,8 +745,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           if (auto call = weak.lock(); call && call->upgradedToWebSocket) return kj::READY_NOW;
           if (active) return active->cancelAttempt(kj::mv(attempt)).ignoreResult();
           return kj::READY_NOW;
-        }).exclusiveJoin(connection->onDisconnect()).catch_([](kj::Exception&&) {});
-        tasks.add(cancel.attach(std::move(lease)));
+        }).exclusiveJoin(connection->onDisconnect());
+        tasks.add(cancelWatch->wrap(kj::mv(cancel)).catch_([](kj::Exception&&) {})
+            .attach(std::shared_ptr<RequestLease>(lease), std::shared_ptr<kj::Canceler>(cancelWatch)));
       }
       // A caller dropping its wait cannot abandon the Cap'n Proto question. The
       // independent cancel request or session teardown settles the attempt.
@@ -741,7 +760,12 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       }).attach(kj::mv(reply.fulfiller)));
       auto opened = co_await reply.promise;
       if (opened.is<NativeExecutionRefused>()) {
-        if (budgetTicket != 0) durableBudgets->tokens.erase(budgetTicket);
+        cancelWatch->cancel("native execution was refused");
+        if (budgetTicket != 0) {
+          durableBudgets->tokens.erase(budgetTicket);
+          budgetTicket = 0;
+        }
+        ticketSubmitted = false;
         const auto& denial = opened.get<NativeExecutionRefused>();
         using Reason = v1::rpc::NativeExecutionRefusal;
         if (denial.reason == Reason::CAPACITY) {
@@ -767,8 +791,27 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
             if (it->second == shared) { sharedPreview.erase(it); break; }
           }
         }
+        // Only a matching FENCED receipt proves this attempt never entered
+        // the owner. Reuse the live lease in the same process and membership
+        // generation with a fresh connection and wire attempt.
+        if (denial.reason == Reason::FENCED && !reselected &&
+            (!lease || !lease->isClosed()) && executionIncarnation() == endpoint.nodeIncarnation) {
+          fprintf(stderr, "[native-shared-test] fenced generation=%llu owner=%llu session=%llu sequence=%llu\n",
+              (unsigned long long)endpoint.processGeneration, (unsigned long long)endpoint.executionOwner,
+              (unsigned long long)endpoint.sessionIncarnation, (unsigned long long)sequence);
+          auto next = co_await getSharedPreview(sharedKey, kj::str(sharedRoute), call->generation);
+          if (sharedRetiring) refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
+          if (next && (!lease || !lease->isClosed()) &&
+              executionIncarnation() == endpoint.nodeIncarnation) {
+            shared = std::move(next);
+            connection = shared;
+            reselected = true;
+            continue;
+          }
+        }
+        if (denial.reason == Reason::RETIRING)
+          refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
         refuseOwner(denial.reason == Reason::FENCED ? "shared execution route fenced before dispatch"
-            : denial.reason == Reason::RETIRING ? "shared execution generation is retiring"
             : "shared execution owner refused before dispatch");
       }
       auto& prepared = opened.get<NativeExecutionPrepared>();
@@ -781,6 +824,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       ready->fulfill();
       co_return kj::mv(prepared.dispatcher);
     }
+    issueBudget();
     auto bootstrap = connection->start(options);
     auto receiveDurableDispatcher = [&](auto response) -> kj::Promise<v1::rpc::EventDispatcher::Client> {
       try {
@@ -3701,6 +3745,7 @@ public:
     r.finishedAt = now; r.finishedAtUnixMs = wall();
     if (s.incoming) {
       s.incoming->retiring = true;
+      if (s.incoming->runtime != nullptr) s.incoming->runtime->retireSharedSessions();
       s.retiring.push_back(s.incoming);
       s.incoming = nullptr;
     }
@@ -3781,6 +3826,7 @@ public:
       r.contextsAtSwitch = old->openContexts.size();
       r.backgroundAtSwitch = old->backgroundContexts();
       old->retiring = true;
+      if (old->runtime != nullptr) old->runtime->retireSharedSessions();
       if (old->state == "ready") old->state = "draining";
       s.retiring.push_back(old);
       event(*old, "drain", r.reason);

@@ -2941,7 +2941,8 @@ private:
     if (slot && !durable) process->onNativeRefused = [this, lifetime = std::weak_ptr<int>(executionLifetime),
         invocation = invocationId, receipt = slot->dispatchReceipt](auto reason, kj::StringPtr message) {
       if (!lifetime.expired()) confirmCapacityRejection(invocation, receipt,
-          reason == coworkerd::PreExecutionRefusal::UNAVAILABLE ? "owner-unavailable" : "capacity-rejected",
+          reason == coworkerd::PreExecutionRefusal::UNAVAILABLE || reason == coworkerd::PreExecutionRefusal::RETIRING
+              ? "owner-unavailable" : "capacity-rejected",
           std::string(message.cStr()));
     };
     const bool threadedSql = durable && durable->sqlDeadline && durable->platformClass && process->threadedDurableRole();

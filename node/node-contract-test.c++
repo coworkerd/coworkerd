@@ -571,6 +571,9 @@ void durableAdmissionBudget() {
   constexpr auto settling = "home-response-settling";
   constexpr auto retirement = "home-ceiling";
   using Refusal = PreExecutionRefusal;
+  const auto retired = durableStartRefusalContract(Refusal::RETIRING);
+  KJ_REQUIRE(retired.status == 503 && std::string_view(retired.code) == "DO_UNAVAILABLE" &&
+      retired.notExecuted && retired.retryable);
   KJ_REQUIRE(settlingPlacementLimit(1) == 1);
   KJ_REQUIRE(settlingPlacementLimit(32) == 2);
   KJ_REQUIRE(settlingPlacementLimit(512) == 32);

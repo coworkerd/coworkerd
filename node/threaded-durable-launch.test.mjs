@@ -106,7 +106,8 @@ const groupRefusal = scenario === 'group-refusal';
 const overlap = scenario === 'http-overlap';
 const sharedExitRole = scenario === 'shared-application-exit' ? 'ordinary'
   : scenario === 'shared-application-durable-exit' ? 'durable' : undefined;
-const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined;
+const sharedFence = scenario === 'shared-application-fenced';
+const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined || sharedFence;
 const memoryPlacementMiB = httpMemory ? Number(busyArg) : 64;
 if (httpMemory) assert.ok(Number.isInteger(memoryPlacementMiB) && memoryPlacementMiB >= 8 && memoryPlacementMiB <= 64);
 const boundedEvents = events || httpIsolation;
@@ -133,10 +134,12 @@ if (placementControl) assert.equal(Number(busyArg), 4000);
 if (queues) assert.ok(Number.isInteger(treesPerHome) && treesPerHome >= 1 && treesPerHome <= 4096);
 const exec = promisify(execFile);
 const scratch = await mkdtemp(join(tmpdir(), 'cwkd-durable-'));
+const ordinaryGate = join(scratch, 'ordinary');
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(COWORKERD_|WORKERD_)/.test(key))),
   TMPDIR: scratch,
   ...(sharedApplication ? { COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' } : {}),
+  ...(sharedFence ? { COWORKERD_TEST_ORDINARY_JOIN_GATE: ordinaryGate } : {}),
   ...(outputGate ? { COWORKERD_DO_TEST_COMMIT_DELAY_MS: '300' } : {}),
   ...(homeResource ? { COWORKERD_DO_TEST_FD_HEADROOM: '447' } : {}),
   ...(groupRefusal ? { COWORKERD_DO_TEST_REFUSE_GROUP: '1' } : {}),
@@ -601,7 +604,13 @@ fixtureRun: try {
         assert.equal(body.marker, marker);
         return body;
       };
-      await request('warm');
+      assert.equal(receipts(role).length, 0, sharedDiagnostics);
+      const initial = await request(role === 'ordinary' ? 'cold' : 'warm');
+      const coldReceipt = role === 'ordinary' ? receipts(role)[0] : undefined;
+      if (role === 'ordinary') {
+        assert.equal(receipts(role).length, 1, sharedDiagnostics);
+        assert.equal(coldReceipt.sequence, 1);
+      }
       const start = receipts(role).length;
       const first = await request('first');
       const second = await request('second');
@@ -612,8 +621,15 @@ fixtureRun: try {
       assert.equal(completed[0].owner, completed[1].owner);
       assert.equal(completed[0].generation, completed[1].generation);
       assert.equal(completed[1].sequence, completed[0].sequence + 1);
+      if (coldReceipt) {
+        assert.equal(first.instance, initial.instance);
+        assert.deepEqual(completed[0], {...coldReceipt, sequence: 2});
+      }
 
       const durableDescriptors = role === 'durable' ? (await readAdmission(socketPath)).reservedDescriptors : undefined;
+      let subsequentInstance = first.instance;
+      let subsequentSession = completed[0].session;
+      let reselected;
       const abort = new AbortController();
       let finished = false;
       const upload = new ReadableStream({start: stream => stream.enqueue(new Uint8Array(8192))});
@@ -631,6 +647,23 @@ fixtureRun: try {
         assert.ok(progressed.held > 0 && !finished, 'the small call must finish while the other upload is suspended');
         assert.equal(progressed.instance, first.instance);
         assert.equal(receipts(role).at(-1).session, completed[0].session);
+        if (role === 'ordinary' && sharedFence) {
+          const last = receipts(role).at(-1);
+          await writeFile(`${ordinaryGate}.shared-fence`, '');
+          const replacement = await request('after-fenced');
+          const accepted = receipts(role).at(-1);
+          assert.ok(sharedDiagnostics.includes(
+            `[native-shared-test] fenced generation=${last.generation} owner=${last.owner} session=${last.session} sequence=${last.sequence + 1}`),
+            sharedDiagnostics);
+          assert.equal(accepted.generation, last.generation);
+          assert.notEqual(accepted.owner, last.owner);
+          assert.notEqual(accepted.session, last.session);
+          assert.equal(accepted.sequence, 1);
+          assert.equal(finished, false, 'reselection must leave the prior session’s other invocation alive');
+          subsequentInstance = replacement.instance;
+          subsequentSession = accepted.session;
+          reselected = {generation: last.generation, fencedSession: last.session, acceptedSession: accepted.session};
+        }
         if (durableDescriptors !== undefined) {
           const active = await readAdmission(socketPath);
           assert.ok(active.running >= 1);
@@ -641,11 +674,13 @@ fixtureRun: try {
       }
       await assert.rejects(pending, {name: 'AbortError'});
       const after = await request('after-cancel');
-      assert.equal(after.instance, first.instance);
-      assert.equal(receipts(role).at(-1).session, completed[0].session);
+      assert.equal(after.instance, subsequentInstance);
+      assert.equal(receipts(role).at(-1).session, subsequentSession);
       if (role === 'durable') await waitForAdmission(socketPath, 0, 0, {running: 0});
       phases.push({role, session: completed[0].session, owner: completed[0].owner,
         requests: 2, heldUploadProgress: true, subsequentCall: true,
+        ...(coldReceipt ? {coldStartOnSession: true} : {}),
+        ...(reselected ? {reselected} : {}),
         ...(durableDescriptors === undefined ? {} : {additionalTransportDescriptors: 0})});
     }
     if (sharedExitRole) {
