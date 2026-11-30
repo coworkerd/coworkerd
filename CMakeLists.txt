@@ -215,7 +215,8 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
 target_include_directories(coworkerd-durable-channel-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
 target_link_libraries(coworkerd-durable-channel-test PRIVATE common kj-tls-local)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_link_options(coworkerd-durable-channel-test PRIVATE "LINKER:--wrap=fsync" "LINKER:--wrap=fdatasync" "LINKER:--wrap=close")
+  target_link_options(coworkerd-durable-channel-test PRIVATE
+    "LINKER:--wrap=fsync" "LINKER:--wrap=fdatasync" "LINKER:--wrap=close" "LINKER:--wrap=writev")
 endif()
 
 # This gate runs the already built unit/component tests without starting a cluster.
@@ -282,6 +283,9 @@ add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)
 add_test(NAME durable-peer-journal COMMAND coworkerd-durable-channel-test peer-journal)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME durable-peer-journal-worker COMMAND coworkerd-durable-channel-test peer-journal-worker)
+endif()
 add_test(NAME durable-persistent-peer-append COMMAND coworkerd-durable-channel-test persistent-peer-append)
 add_test(NAME durable-persistent-peer-append-queue-limit COMMAND coworkerd-durable-channel-test persistent-peer-append-queue-limit)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <array>
+#include <chrono>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -42,6 +43,7 @@ namespace coworkerd {
 
 struct SegmentReadStats;  // node/recovery-history.h
 class SegmentDecodeCache;  // node/recovery-history.h
+class PeerJournalWorker;
 
 // ---- The objects of the store ----
 //   nodes/<nodeId>/wal/<nodeEpoch>/<segment>           a segment of the node's log (immutable, 20 digits wide)
@@ -371,8 +373,10 @@ public:
     // not served and stop counting against the tenant's storage.
     std::function<bool(const std::string& namespaceId)> namespaceActive;
     std::function<kj::Promise<std::shared_ptr<DurableTailConnection>>(DurableTailTarget, DurableTailRound)> connectTail;
-    // Install only when the journal can be recovered and retired. The promise owns
-    // its bytes until the append worker returns a complete filesystem receipt.
+    // The shipping startup leaves this empty until recovery and durable
+    // retirement are available. File operations then go through the worker.
+    std::shared_ptr<PeerJournalWorker> peerJournal;
+    // Component fixture for testing append receipts independently of the worker.
     std::function<kj::Promise<PeerJournalFile::Position>(PeerJournalSource, std::shared_ptr<const std::string>)>
         appendPeerJournal;
   };
@@ -743,7 +747,8 @@ private:
   PeerBuffer* currentPersistentIncoming(uint64_t streamId);
   std::string persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record);
   kj::Promise<AppendResult> appendPersistentRecord(
-      uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset);
+      uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset,
+      std::chrono::steady_clock::time_point admittedAt);
 
   void taskFailed(kj::Exception&& error) override;
   void log(const std::string& event, const std::string& fields) const;

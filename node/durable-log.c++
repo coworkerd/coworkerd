@@ -3,6 +3,7 @@
 #include "background-value.h"
 #include "recovery-history.h"
 #include "durable-shards.h"
+#include "peer-journal-worker.h"
 
 #include "memory-observation.h"
 #include "memory-watermark.h"
@@ -8130,7 +8131,7 @@ std::string DurableLog::openIncoming(const std::string& nodeId, uint64_t ownerEp
   if (!nodeIdName(nodeId) || !ownerEpoch) return "the session does not name a node and an epoch";
   if (!destinationEpoch.empty() && !membership.heldEpochs.contains(destinationEpoch))
     return "this node does not hold the epoch the stream is for";
-  if (persistent && (!hooks.appendPeerJournal || stopped || epochChanging || !nodeEpoch || instance.empty() ||
+  if (persistent && ((!hooks.peerJournal && !hooks.appendPeerJournal) || stopped || epochChanging || !nodeEpoch || instance.empty() ||
       destinationEpoch != std::to_string(nodeEpoch))) return "persistent peer append is unavailable";
   // One stream per owner epoch: an owner that opens a new one leaves the old one's records where they are until a
   // segment covers them or the owner says they are isolated.
@@ -8331,6 +8332,7 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
   const bool continuingRetry = recordOffset != 0 && buffer.heldRetry.has_value();
   const auto duplicate = buffer.matchHeldAppend(bytes, partial, recordOffset);
   const bool conflictingRetry = continuingRetry && !duplicate;
+  const auto admittedAt = PeerJournalWorker::Clock::now();
   std::string queued(full || duplicate || conflictingRetry ? std::string_view() : bytes);
   auto reply = kj::newPromiseAndFulfiller<AppendResult>();
   if (owner == pendingPeerAppendCallsByOwner.end()) {
@@ -8341,7 +8343,7 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
   ++pendingPeerAppendCalls;
   auto& tail = buffer.appendTail;
   kj::Promise<void> prior = tail ? tail->addBranch() : kj::Promise<void>(kj::READY_NOW);
-  tail.emplace(prior.then([this, streamId, partial, recordOffset, full, duplicate, conflictingRetry,
+  tail.emplace(prior.then([this, streamId, partial, recordOffset, full, duplicate, conflictingRetry, admittedAt,
                             queued = std::move(queued)]() mutable -> kj::Promise<AppendResult> {
     pendingPeerAppendBytes -= queued.size();
     if (duplicate || conflictingRetry || full) {
@@ -8354,6 +8356,7 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
         auto position = buffer->positions.find(*duplicate);
         if (position == buffer->positions.end()) return AppendResult{0, "the persistent record was retired"};
         auto refusal = persistentRecordRefusal(*buffer, position->second);
+        if (refusal.empty() && hooks.peerJournal) refusal = hooks.peerJournal->creditRefusal();
         const auto through = partial ? *duplicate - 1 : *duplicate;
         return AppendResult{std::min(through, buffer->answeredSeq()), std::move(refusal)};
       }
@@ -8361,7 +8364,7 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
       ++bufferRefusals;
       return AppendResult{0, "full: the persistent peer append queue is full"};
     }
-    return appendPersistentRecord(streamId, std::move(queued), partial, recordOffset);
+    return appendPersistentRecord(streamId, std::move(queued), partial, recordOffset, admittedAt);
   }).catch_([this](kj::Exception&& error) {
     log("peer-journal-append-failed", "\"reason\":" + quote(error.getDescription().cStr()));
     return AppendResult{0, "the peer journal could not append"};
@@ -8397,7 +8400,8 @@ std::string DurableLog::persistentRecordRefusal(PeerBuffer& buffer, const LogRec
 }
 
 kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
-    uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset) {
+    uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset,
+    std::chrono::steady_clock::time_point admittedAt) {
   auto* buffer = currentPersistentIncoming(streamId);
   if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
   if (buffer->fragment.size() != recordOffset) {
@@ -8409,17 +8413,34 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
   auto result = prepareIncoming(*buffer, input, partial, whole);
   if (partial || !result.refusal.empty()) co_return result;
 
-  std::string error;
-  auto encodedRecords = splitRecords(input, &error);
-  if (!error.empty() || encodedRecords.size() != 1) {
+  Reader frame{input};
+  const auto length = frame.u32();
+  if (!frame.ok || length != input.size() - 4) {
     co_return AppendResult{result.accepted, "a persistent append requires exactly one complete record"};
   }
-  auto encoded = std::make_shared<const std::string>(std::move(encodedRecords.front()));
-  if (encoded->size() > tailRecordBytes()) {
+  if (length > tailRecordBytes()) {
     ++recordLimitRefusals;
     co_return AppendResult{result.accepted, "a record exceeds the recoverable RPC limit"};
   }
-  auto record = decodeLogRecord(*encoded);
+  auto encoded = std::make_shared<const std::string>(input.substr(4));
+  std::string().swap(bytes);
+  std::string().swap(whole);
+  pendingPeerAppendBytes += encoded->size();
+  KJ_DEFER(pendingPeerAppendBytes -= encoded->size());
+  const PeerJournalSource source{buffer->nodeId, buffer->nodeEpoch, buffer->instance, buffer->receiverEpoch};
+  const auto worker = hooks.peerJournal;
+  std::optional<PeerJournalWorker::Validated> validated;
+  std::optional<LogRecord> record;
+  if (worker) {
+    auto validation = co_await worker->validate(source, encoded);
+    if (!validation.record) co_return AppendResult{0, std::move(validation.refusal)};
+    validated = std::move(validation.record);
+    record = validated->metadata();
+    buffer = currentPersistentIncoming(streamId);
+    if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
+  } else {
+    record = decodeLogRecordMetadata(*encoded);
+  }
   if (!record || record->kind == LogRecordKind::SEAL || record->nodeEpoch != buffer->nodeEpoch || !record->nodeSeq) {
     co_return AppendResult{result.accepted, "invalid record for this persistent peer stream"};
   }
@@ -8429,26 +8450,29 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
   }
   if (auto existing = buffer->held.find(sequence); existing != buffer->held.end()) {
     if (existing->second != *encoded) co_return AppendResult{0, "conflicting bytes for a persistent record"};
+    if (worker) {
+      if (auto refusal = worker->creditRefusal(); !refusal.empty()) co_return AppendResult{0, std::move(refusal)};
+    }
     co_return AppendResult{std::min(sequence, buffer->answeredSeq()), {}};
   }
 
-  // Keep only metadata and one owning payload across the worker call.
-  std::string().swap(bytes);
-  std::string().swap(whole);
-  std::string().swap(record->frameBytes);
-  std::string().swap(record->header);
-  {
-    pendingPeerAppendBytes += encoded->size();
-    KJ_DEFER(pendingPeerAppendBytes -= encoded->size());
-    auto receipt = co_await hooks.appendPeerJournal(
-        {buffer->nodeId, buffer->nodeEpoch, buffer->instance, buffer->receiverEpoch}, encoded);
-    KJ_REQUIRE(receipt.end >= receipt.offset && receipt.end - receipt.offset >= encoded->size(),
-        "the peer journal returned an incomplete append receipt");
+  PeerJournalFile::Position receipt;
+  if (worker) {
+    auto appended = co_await worker->append(std::move(*validated), admittedAt);
+    if (!appended.position) co_return AppendResult{0, std::move(appended.refusal)};
+    receipt = *appended.position;
+  } else {
+    receipt = co_await hooks.appendPeerJournal(source, encoded);
   }
+  KJ_REQUIRE(receipt.end >= receipt.offset && receipt.end - receipt.offset >= encoded->size(),
+      "the peer journal returned an incomplete append receipt");
   buffer = currentPersistentIncoming(streamId);
   if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
   if (auto refusal = persistentRecordRefusal(*buffer, *record); !refusal.empty()) {
     co_return AppendResult{buffer->answeredSeq(), std::move(refusal)};
+  }
+  if (worker) {
+    if (auto refusal = worker->creditRefusal(); !refusal.empty()) co_return AppendResult{0, std::move(refusal)};
   }
   holdIncoming(*buffer, std::move(*record), *encoded);
   buffer->lastAppendMs = monotonicTimeMs();
@@ -9021,7 +9045,14 @@ std::string DurableLog::json() const {
         << "\",\"answeredSeq\":\"" << buffer.answeredSeq() << "\",\"fencedHeldBack\":" << buffer.fencedSeqs.size()
         << ",\"droppedTo\":\"" << buffer.droppedTo << "\"}";
   }
-  out << "]},\"channels\":[";
+  out << "]";
+  if (hooks.peerJournal) {
+    const auto journal = hooks.peerJournal->snapshot();
+    out << ",\"journal\":{\"reservedBytes\":\"" << journal.reservedBytes << "\",\"appendedBytes\":\""
+        << journal.appendedBytes << "\",\"syncedBytes\":\"" << journal.syncedBytes << "\",\"oldestUnsyncedMs\":"
+        << journal.oldestUnsynced.count() << ",\"refusal\":" << quote(journal.refusal) << "}";
+  }
+  out << "},\"channels\":[";
   first = true;
   for (const auto& [id, channel] : channels) {
     if (!first) out << ",";
