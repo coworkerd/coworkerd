@@ -31,14 +31,17 @@ public:
     Validated(Validated&&) noexcept = default;
     Validated& operator=(Validated&&) noexcept = default;
     const LogRecord& metadata() const { return record; }
+    std::optional<TransactionPart> transactionPart() const { return part; }
 
   private:
     friend class Impl;
-    Validated(PeerJournalSource source, std::shared_ptr<const std::string> bytes, LogRecord record)
-        : source(std::move(source)), bytes(std::move(bytes)), record(std::move(record)) {}
+    Validated(PeerJournalSource source, std::shared_ptr<const std::string> bytes, LogRecord record,
+        std::optional<TransactionPart> part)
+        : source(std::move(source)), bytes(std::move(bytes)), record(std::move(record)), part(part) {}
     PeerJournalSource source;
     std::shared_ptr<const std::string> bytes;
     LogRecord record;
+    std::optional<TransactionPart> part;
   };
   struct Validation {
     std::optional<Validated> record;
@@ -59,7 +62,8 @@ public:
 
   // Both jobs run on the append thread. The immutable validated bytes may
   // cross back to the node loop for its live fence checks between the jobs.
-  kj::Promise<Validation> validate(PeerJournalSource source, std::shared_ptr<const std::string> encoded);
+  kj::Promise<Validation> validate(
+      PeerJournalSource source, std::shared_ptr<const std::string> encoded, bool multipart = false);
   kj::Promise<Receipt> append(Validated record, Clock::time_point admittedAt);
   Snapshot snapshot() const;
   std::string creditRefusal() const;
