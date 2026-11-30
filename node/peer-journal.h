@@ -5,10 +5,12 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -105,19 +107,21 @@ struct PeerJournalControl {
   std::variant<Trim, Drop> operation;
 };
 
-// A separate, bounded file for already authorized controls. Replay applies a
-// trim as a cumulative prefix and a drop as an exact set of positions within
-// the source node, owner epoch and instance. The receiver epoch preserves the
-// original authority for the control, including across local epoch changes.
+// A separate, bounded file for already authorized controls. Replay verifies
+// the source identity and receiver epoch provenance before applying controls.
+// For each source node, owner epoch and instance, take the maximum verified
+// TRIM across files and receiver epochs, and apply DROP to exact positions.
+// A receiver epoch change does not reset that source's trim watermark.
 class PeerJournalControlFile {
 public:
   PeerJournalControlFile(std::filesystem::path path, uint32_t recordLimit, uint64_t fileLimit);
   ~PeerJournalControlFile() noexcept;
 
-  // A DROP contains strictly increasing, nonzero sequences and is committed
-  // as one record. A receipt covers the file and its parent directory. The
-  // caller persists any newly created ancestor directories. A failed write or
-  // sync seals this handle.
+  // Reject a TRIM below this handle's last synced watermark for that source.
+  // A DROP contains strictly increasing, nonzero sequences and fits in one
+  // record. A receipt covers the file and its parent directory. The caller
+  // persists any newly created ancestor directories. A failed write or sync
+  // seals this handle.
   PeerJournalFile::Position appendAndSync(const PeerJournalControl& control);
 
   // Visit the complete, checked prefix in order after appends have stopped.
@@ -126,11 +130,16 @@ public:
       kj::FunctionParam<void(PeerJournalControl&&)> visit);
 
 private:
+  using TrimSource = std::tuple<std::string, uint64_t, std::string>;
+
   std::filesystem::path path;
   kj::AutoCloseFd fd;
   uint32_t recordLimit;
   uint64_t fileLimit;
   std::mutex appendMutex;
+  // At most one entry per distinct source with a synced TRIM in this file,
+  // plus the pending entry under appendMutex. Each was admitted within fileLimit.
+  std::map<TrimSource, uint64_t> trimWatermarks;
   uint64_t through = 0;
   bool failed = false;
 };

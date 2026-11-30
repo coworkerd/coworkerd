@@ -279,6 +279,7 @@ PeerJournalControlFile::PeerJournalControlFile(std::filesystem::path path, uint3
 PeerJournalControlFile::~PeerJournalControlFile() noexcept { closeJournalFd(fd, path); }
 
 PeerJournalFile::Position PeerJournalControlFile::appendAndSync(const PeerJournalControl& control) {
+  const auto* trim = std::get_if<PeerJournalControl::Trim>(&control.operation);
   const auto* drop = std::get_if<PeerJournalControl::Drop>(&control.operation);
   const auto count = drop ? drop->sequences.size() : 1;
   KJ_REQUIRE(count <= recordLimit / SEQUENCE_BYTES && validControl(control), "invalid peer journal control");
@@ -291,6 +292,13 @@ PeerJournalFile::Position PeerJournalControlFile::appendAndSync(const PeerJourna
   std::lock_guard lock(appendMutex);
   KJ_REQUIRE(!failed, "the peer journal control file is sealed after an I/O failure", path.c_str());
   KJ_REQUIRE(entryBytes <= fileLimit - through, "peer journal control file is full", path.c_str());
+  auto trimEntry = trimWatermarks.end();
+  // Reserve the entry before I/O, and discard a new entry if the append fails.
+  KJ_DEFER(if (trimEntry != trimWatermarks.end() && trimEntry->second == 0) trimWatermarks.erase(trimEntry));
+  if (trim) {
+    trimEntry = trimWatermarks.try_emplace(TrimSource{source.nodeId, source.nodeEpoch, source.instance}, 0).first;
+    KJ_REQUIRE(trim->through >= trimEntry->second, "peer journal trim goes backwards", path.c_str());
+  }
   std::string header(CONTROL_MAGIC);
   put(header, bodyBytes, 4);
   put(header, crc32c(header), CRC_BYTES);
@@ -306,7 +314,7 @@ PeerJournalFile::Position PeerJournalControlFile::appendAndSync(const PeerJourna
   if (drop) {
     for (auto sequence : drop->sequences) put(body, sequence, SEQUENCE_BYTES);
   } else {
-    put(body, std::get<PeerJournalControl::Trim>(control.operation).through, SEQUENCE_BYTES);
+    put(body, trim->through, SEQUENCE_BYTES);
   }
   put(body, crc32c(body), CRC_BYTES);
 
@@ -318,6 +326,7 @@ PeerJournalFile::Position PeerJournalControlFile::appendAndSync(const PeerJourna
   syncFile(fd.get(), path);
   KJ_SYSCALL(::fsync(directory.get()), parent.c_str());
   const PeerJournalFile::Position position{through, through + entryBytes};
+  if (trim) trimEntry->second = trim->through;
   through = position.end;
   failed = false;
   return position;

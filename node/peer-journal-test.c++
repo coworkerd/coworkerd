@@ -430,14 +430,50 @@ void rejectsInvalidOrOversizeControls(const std::filesystem::path& directory) {
   KJ_REQUIRE(scanned.end == JournalEnd::RECORD_LIMIT && scanned.through == 0);
 }
 
+void rejectsBackwardTrim(const std::filesystem::path& path) {
+  const PeerJournalSource newerReceiver{SOURCE.nodeId, SOURCE.nodeEpoch, SOURCE.instance, SOURCE.receiverEpoch + 1};
+  uint64_t end;
+  {
+    PeerJournalControlFile writer(path, RECORD_LIMIT, RECORD_LIMIT);
+    auto reject = [&](const PeerJournalSource& source, uint64_t watermark) {
+      const auto before = std::filesystem::file_size(path);
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.appendAndSync({source, Trim{watermark}}); }) != nullptr);
+      KJ_REQUIRE(std::filesystem::file_size(path) == before);
+    };
+    writer.appendAndSync({SOURCE, Trim{9}});
+    reject(SOURCE, 4);
+    reject(newerReceiver, 5);
+    const PeerJournalSource independentSources[] = {
+      {"source-b", SOURCE.nodeEpoch, SOURCE.instance, SOURCE.receiverEpoch},
+      {SOURCE.nodeId, SOURCE.nodeEpoch + 1, SOURCE.instance, SOURCE.receiverEpoch},
+      {SOURCE.nodeId, SOURCE.nodeEpoch, "other-process", SOURCE.receiverEpoch},
+    };
+    for (const auto& source : independentSources) writer.appendAndSync({source, Trim{4}});
+    writer.appendAndSync({newerReceiver, Trim{9}});
+    end = writer.appendAndSync({newerReceiver, Trim{12}}).end;
+    reject(SOURCE, 10);
+  }
+  std::vector<uint64_t> seen;
+  const auto scan = PeerJournalControlFile::scan(path, RECORD_LIMIT, [&](PeerJournalControl&& control) {
+    seen.push_back(std::get<Trim>(control.operation).through);
+  });
+  const std::vector<uint64_t> expected{9, 4, 4, 4, 9, 12};
+  KJ_REQUIRE(scan.end == JournalEnd::COMPLETE && scan.through == end && seen == expected);
+}
+
 void checksControlSuffixes(const std::filesystem::path& directory) {
   const auto path = directory / "complete";
-  PeerJournalFile::Position first, second;
+  PeerJournalFile::Position first, second, third;
   {
     PeerJournalControlFile writer(path, RECORD_LIMIT, RECORD_LIMIT);
     first = writer.appendAndSync({SOURCE, Trim{4}});
     second = writer.appendAndSync({SOURCE, Drop{{5, 7}}});
+    third = writer.appendAndSync({SOURCE, Trim{9}});
   }
+  unsigned complete = 0;
+  const auto original = PeerJournalControlFile::scan(path, RECORD_LIMIT, [&](PeerJournalControl&&) { ++complete; });
+  KJ_REQUIRE(original.end == JournalEnd::COMPLETE && original.through == third.end && complete == 3);
+
   auto scanPrefix = [&](const std::filesystem::path& file, JournalEnd expected) {
     unsigned controls = 0;
     const auto scan = PeerJournalControlFile::scan(file, RECORD_LIMIT, [&](PeerJournalControl&& control) {
@@ -460,10 +496,27 @@ void checksControlSuffixes(const std::filesystem::path& directory) {
     KJ_REQUIRE(::pread(fd.get(), &byte, 1, offset) == 1);
     byte ^= 1;
     KJ_REQUIRE(::pwrite(fd.get(), &byte, 1, offset) == 1);
+    KJ_REQUIRE(std::filesystem::file_size(bad) == third.end);
     scanPrefix(bad, JournalEnd::CORRUPT);
   };
   checkCorruption("bad-control-length", second.offset + 5);
   checkCorruption("bad-control-payload", second.end - 5);
+
+  const auto unknown = directory / "unknown-control-kind";
+  std::filesystem::copy_file(path, unknown);
+  int rawFd;
+  KJ_SYSCALL(rawFd = ::open(unknown.c_str(), O_RDWR | O_CLOEXEC));
+  const kj::AutoCloseFd fd(rawFd);
+  constexpr size_t headerBytes = 12;
+  constexpr size_t crcBytes = 4;
+  const auto bodyOffset = second.offset + headerBytes;
+  std::string body(second.end - bodyOffset - crcBytes, '\0');
+  KJ_REQUIRE(::pread(fd.get(), body.data(), body.size(), bodyOffset) == ssize_t(body.size()));
+  body[0] = char(0xff);
+  const auto checksum = crc32c(body);
+  for (size_t i = 0; i < crcBytes; ++i) body.push_back(char(checksum >> (8 * i)));
+  KJ_REQUIRE(::pwrite(fd.get(), body.data(), body.size(), bodyOffset) == ssize_t(body.size()));
+  scanPrefix(unknown, JournalEnd::CORRUPT);
 }
 
 #ifdef __linux__
@@ -480,7 +533,7 @@ void controlWriteAndSyncFailuresSeal(const std::filesystem::path& directory) {
       KJ_REQUIRE(dataSyncCalls.load() == before + 1);
       shortWriteSteps = failWrite ? 2 : 0;
       failNextDataSync = !failWrite;
-      KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.appendAndSync({SOURCE, Drop{{5, 7}}}); }) != nullptr);
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.appendAndSync({SOURCE, Trim{7}}); }) != nullptr);
       const auto sizeAfterFailure = std::filesystem::file_size(path);
       KJ_REQUIRE(shortWriteSteps == 0 && !failNextDataSync.load());
       const auto syncsAfterFailure = dataSyncCalls.load();
@@ -493,8 +546,7 @@ void controlWriteAndSyncFailuresSeal(const std::filesystem::path& directory) {
       if (++controls == 1) {
         KJ_REQUIRE(std::get<Trim>(control.operation).through == 4);
       } else {
-        const std::vector<uint64_t> expected{5, 7};
-        KJ_REQUIRE(controls == 2 && !failWrite && std::get<Drop>(control.operation).sequences == expected);
+        KJ_REQUIRE(controls == 2 && !failWrite && std::get<Trim>(control.operation).through == 7);
       }
     });
     if (failWrite) {
@@ -532,6 +584,7 @@ void runPeerJournalControlTests() {
   const std::filesystem::path directory(temp);
   controlsSurviveProcessKill(directory / "control-crash");
   rejectsInvalidOrOversizeControls(directory);
+  rejectsBackwardTrim(directory / "backward-trim");
   checksControlSuffixes(directory);
 #ifdef __linux__
   controlWriteAndSyncFailuresSeal(directory);
