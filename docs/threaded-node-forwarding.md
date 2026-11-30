@@ -244,7 +244,14 @@ Combining this path with #207 requires counting forwarding-thread sockets in the
 
 Each forwarding thread installs its own KJ log callback. It writes a fixed single-line record at the original severity. The control thread continues to redact its own diagnostics.
 
-The single-loop cluster case holds a Worker's event stream at its origin while the same loop completes ordinary requests on other connections. It then starts a drain with that request already in flight, checks that a new root is refused, and releases the held response. The client receives its final event and the node records a clean drain.
+The single-loop cluster case holds a Worker's event stream at its origin while the same loop completes ordinary requests on other connections. It then starts a drain with that request already in flight, checks that a new root is refused, and releases the held response. The client receives its final event and the node records a clean drain with the ordinary process generation serving the request.
+
+The same fixture tests the default quarantine pool with dedicated forwarding off and on. Both modes delivered the stream and reached zero ingress and process calls before hitting the process-drain deadline with the quarantine generations still marked undrained. While the shared node drain defect is open, run these strict cases by name outside the default shards. Both require a graceful exit with zero process kills. [Node drain issue #237](https://github.com/coworkerd/coworkerd/issues/237)
+
+```sh
+node tests/cluster/run.mjs <kernel-directory> http-drain-default-quarantine-off
+node tests/cluster/run.mjs <kernel-directory> http-drain-default-quarantine-on
+```
 
 Before making dedicated forwarding the default, track the following cutover work. [Maintainer review](https://github.com/coworkerd/coworkerd/pull/225#issuecomment-7265392203)
 
