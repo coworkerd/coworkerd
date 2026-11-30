@@ -4,7 +4,7 @@
 #include "native-resource-plan.h"
 #include "isolate-saturation.h"
 #include "request-lease.h"
-#include "rpc-clock.h"
+#include "native-rpc-session.h"
 #include "event-loop.h"
 #include "memory-events.h"
 #include "process-heat.h"
@@ -19,7 +19,6 @@
 #include "event-loop-trace.h"
 #include "cpu-capacity.h"
 #include <capnp/rpc-twoparty.h>
-#include <capnp/membrane.h>
 #include <capnp/compat/json.h>
 #include <capnp/message.h>
 #include <kj/encoding.h>
@@ -363,9 +362,6 @@ public:
       std::shared_ptr<ProcessCall> sqlCall, std::shared_ptr<RequestLease> lease,
       std::shared_ptr<const ProcessCall> call);
   kj::Own<kj::NetworkAddress> address;
-  kj::Own<kj::AsyncIoStream> stream;
-  kj::Own<coworkerd::CoarseTwoPartyClient> rpc;
-  v1::rpc::WorkerdBootstrap::Client bootstrap = nullptr;
   OpenEvent open(kj::StringPtr descriptor, std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
       kj::Maybe<capnp::Capability::Client> budgetLifetime, std::function<void()> onDispatched,
       std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused, std::shared_ptr<ProcessCall> sqlCall,
@@ -383,26 +379,14 @@ private:
   kj::TaskSet tasks;
 };
 
-// This policy stays on the node's event loop. Every returned stream/capability
-// holds the invocation's own connection until its last reference is gone.
-class InvocationConnection final: public capnp::MembranePolicy, public kj::Refcounted {
-public:
-  explicit InvocationConnection(std::shared_ptr<RuntimeConnection> connection): connection(std::move(connection)) {}
-  kj::Maybe<capnp::Capability::Client> inboundCall(uint64_t, uint16_t, capnp::Capability::Client) override { return kj::none; }
-  kj::Maybe<capnp::Capability::Client> outboundCall(uint64_t, uint16_t, capnp::Capability::Client) override { return kj::none; }
-  kj::Own<capnp::MembranePolicy> addRef() override { return kj::addRef(*this); }
-private:
-  std::shared_ptr<RuntimeConnection> connection;
-};
-
 // An ordinary invocation's RPC export keeps its connection alive through its existing drain.
 // Durable objects report drain independently over the generation's parent socket.
 class ThreadedBudgetLifetime final: public v1::rpc::InvocationBudgetLifetime::Server {
 public:
-  ThreadedBudgetLifetime(std::shared_ptr<RuntimeConnection> connection, capnp::Capability::Client token)
+  ThreadedBudgetLifetime(std::shared_ptr<NativeRpcSession> connection, capnp::Capability::Client token)
       : connection(std::move(connection)), token(kj::mv(token)) {}
 private:
-  std::shared_ptr<RuntimeConnection> connection;
+  std::shared_ptr<NativeRpcSession> connection;
   capnp::Capability::Client token;
 };
 
@@ -453,14 +437,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     std::shared_ptr<ProcessCall> sqlCall, std::shared_ptr<RequestLease> lease, std::shared_ptr<const ProcessCall> call) {
   auto lifetime = shared_from_this();
   KJ_REQUIRE(deferredDeletes != nullptr);
-  auto connection = std::shared_ptr<RuntimeConnection>(new RuntimeConnection(),
-      [tasks = deferredDeletes](RuntimeConnection* raw) {
-    // An export can release its last membrane while RpcSystem::messageLoop is
-    // executing. Destroy the RPC system on a later event, including cancellation.
-    auto next = kj::newPromiseAndFulfiller<void>();
-    tasks->add(kj::mv(next.promise).then([owned = std::unique_ptr<RuntimeConnection>(raw)] {}));
-    next.fulfiller->fulfill();
-  });
+  auto connection = NativeRpcSession::create(*deferredDeletes);
   try {
     static const bool traceOrdinary = std::getenv("COWORKERD_THREADED_TRACE_FOR_TEST") != nullptr;
     const bool trace = traceOrdinary && !threadedDurable;
@@ -468,9 +445,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     if (sqlCall) {
       // Outstanding capabilities can keep the RPC connection alive. Signal the
       // home even when it is synchronously stepping SQLite and cannot drain RPC.
-      sqlCall->closeSqlInput = [weak = std::weak_ptr<RuntimeConnection>(connection)] {
-        if (auto active = weak.lock(); active && active->stream.get() != nullptr) {
-          KJ_IF_SOME(fd, active->stream->getFd()) { (void)::shutdown(fd, SHUT_WR); }
+      sqlCall->closeSqlInput = [weak = std::weak_ptr<NativeRpcSession>(connection)] {
+        if (auto active = weak.lock()) {
+          KJ_IF_SOME(fd, active->getFd()) { (void)::shutdown(fd, SHUT_WR); }
         }
       };
     }
@@ -530,7 +507,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       size_t size;
       try {
         size = co_await timer->timeoutAt(deadline,
-            connection->stream->tryRead(resource, sizeof(resource), sizeof(resource)));
+            connection->stream().tryRead(resource, sizeof(resource), sizeof(resource)));
       } catch (const kj::Exception&) {
         // The caller has already received the refusal byte.
         co_return kj::str("unspecified");
@@ -550,7 +527,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
             if (credit.get() == nullptr) refuseCapacity("node descriptors");
           }
           try {
-            connection->stream = co_await timer->timeoutAt(waitUntil + kj::SECONDS, connectNative(kj::mv(credit)));
+            auto stream = co_await timer->timeoutAt(waitUntil + kj::SECONDS, connectNative(kj::mv(credit)));
+            connection->setStream(kj::mv(stream));
           } catch (const kj::Exception& error) {
             if (threadedDurable) throw;
             // There is no stream yet and none of this call's preface was sent.
@@ -558,7 +536,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
             refuseOwner("native connection unavailable before dispatch");
           }
         }
-        else { connection->stream = kj::mv(idle.back()); idle.pop_back(); }
+        else { connection->setStream(kj::mv(idle.back())); idle.pop_back(); }
         replenish();
         if (sqlCall && sqlCall->sqlClientGone)
           kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "SQL client disconnected before dispatch"));
@@ -571,16 +549,16 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         };
         auto receiptDeadline = waitUntil + kj::SECONDS;
         if (!threadedDurable) receiptDeadline = kj::min(receiptDeadline, ordinaryDeadline());
-        co_await timer->timeoutAt(receiptDeadline, connection->stream->write(prefix.asBytes()));
+        co_await timer->timeoutAt(receiptDeadline, connection->stream().write(prefix.asBytes()));
         if (trace) writtenMs = mono() - writeAt;
         char decision;
         auto acknowledged = co_await timer->timeoutAt(receiptDeadline,
-            connection->stream->tryRead(&decision, 1, 1));
+            connection->stream().tryRead(&decision, 1, 1));
         if (!threadedDurable && acknowledged == 1 && decision == 'W') {
           // The child is waiting on a cold bootstrap. W does not transfer
           // ownership or establish refusal. The socket still carries only the preface.
           receiptDeadline = ordinaryDeadline();
-          auto receipt = timer->timeoutAt(receiptDeadline, connection->stream->tryRead(&decision, 1, 1));
+          auto receipt = timer->timeoutAt(receiptDeadline, connection->stream().tryRead(&decision, 1, 1));
           if (lease) {
             receipt = receipt.exclusiveJoin(lease->whenClosed().then([]() -> size_t {
               kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "request lease ended during native startup"));
@@ -623,7 +601,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
             recordAdmissionRefusal("home-response-settling-limit");
             refuseCapacity("durable home settling placement limit reached; nothing executed");
           }
-          connection->stream = nullptr;
+          connection->setStream({});
           co_await timer->afterDelay(retryDelay);
           retryDelay = kj::min(retryDelay * 2, 50 * kj::MILLISECONDS);
           continue;
@@ -638,8 +616,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     // Native ordinary traffic permits 32 MiB application messages. Preserve
     // the whole-message allowance for the encoding and invocation envelope.
     if (!threadedDurable) options.traversalLimitInWords = (64ull << 20) / sizeof(capnp::word);
-    connection->rpc = kj::heap<coworkerd::CoarseTwoPartyClient>(*connection->stream, options);
-    connection->bootstrap = connection->rpc->bootstrap().castAs<v1::rpc::WorkerdBootstrap>();
+    auto bootstrap = connection->start(options);
     capnp::Capability::Client budgetToken = nullptr;
     uint64_t budgetTicket = 0;
     auto cancelBudget = kj::defer([&] {
@@ -684,7 +661,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       }
     };
     if (nativeProps || (lease && !threadedDurable)) {
-      auto request = connection->bootstrap.castAs<v1::rpc::ThreadedBootstrap>().startNativeEventRequest();
+      auto request = bootstrap.castAs<v1::rpc::ThreadedBootstrap>().startNativeEventRequest();
       request.setCfBlobJson(descriptor);
       if (nativeProps) request.getCoworkerdProps().set(nativeProps->getRoot<capnp::AnyPointer>());
       if (lease && !threadedDurable) request.setLease(kj::heap<NativeLeaseControl>(std::move(lease), std::move(call)));
@@ -694,7 +671,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       if (threadedDurable) dispatcher = co_await receiveDurableDispatcher(kj::mv(response));
       else dispatcher = response.getDispatcher();
     } else {
-      auto request = connection->bootstrap.startEventRequest();
+      auto request = bootstrap.startEventRequest();
       request.setCfBlobJson(descriptor); request.setFromPersistentStub(false);
       request.setBudgetLifetime(kj::mv(budgetToken));
       request.setBudgetTicket(budgetTicket);
@@ -702,7 +679,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       if (threadedDurable) dispatcher = co_await receiveDurableDispatcher(kj::mv(response));
       else dispatcher = response.getDispatcher();
     }
-    auto result = capnp::membrane(dispatcher, kj::refcounted<InvocationConnection>(connection));
+    auto result = connection->retainInvocation(kj::mv(dispatcher));
     if (trace) {
       fprintf(stderr, "[ordinary-node-timing] {\"prefixMs\":%.6f,\"writeMs\":%.6f,\"receiptMs\":%.6f}\n",
           prefixMs, writtenMs, receiptMs);
