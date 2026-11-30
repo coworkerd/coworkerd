@@ -1247,7 +1247,7 @@ void runProtectedPeerControlTests() {
     KJ_REQUIRE(append(log, stream, 5).wait(io.waitScope).accepted == 5);
     const auto tail = log.tailFor(ask);
     KJ_REQUIRE(tail.refusal.empty() && tail.droppedTo == 2 && tail.records.size() == 2 &&
-        tail.records.front().nodeSeq == 3 && tail.records.back().nodeSeq == 5);
+        tail.records.front().record.nodeSeq == 3 && tail.records.back().record.nodeSeq == 5);
   });
 
   // Reopen both files after worker shutdown. Apply the source controls before
