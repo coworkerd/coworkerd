@@ -41,6 +41,33 @@ export async function statelessWarmOwner(cluster) {
   }, { timeout: 5000, interval: 50 });
 }
 
+export async function statelessColdWait(cluster) {
+  const node = cluster.nodes[0];
+  const tenant = await cluster.tenant('stateless-cold-wait');
+  const workerId = `${tenant.name}/counter`;
+  await cluster.deploy(tenant, 'counter', `
+    let calls = 0;
+    export default { fetch() { return new Response(String(++calls)); } };
+  `);
+  const call = () => request(cluster.urls[node], '/' + workerId, { timeout: 8000 });
+  const first = call();
+  try {
+    await eventually('the bootstrap call is waiting on its source', async () => {
+      const { lifecycle } = (await ordinary(cluster)).child;
+      assert.ok(lifecycle.copyOwners.some(owner => !owner.ready && owner.inFlight === 1));
+    }, { timeout: 2000, interval: 25 });
+    const startedAt = performance.now();
+    const second = call();
+    assert.deepEqual(await Promise.all([first, second]), [
+      { status: 200, text: '1' }, { status: 200, text: '2' },
+    ]);
+    assert.ok(performance.now() - startedAt > 2000, 'the second call waited past the first-receipt deadline');
+    assert.deepEqual(await call(), { status: 200, text: '3' });
+  } finally {
+    await Promise.allSettled([first]);
+  }
+}
+
 export async function statelessWaits(cluster) {
   const url = cluster.urls[cluster.nodes[0]];
   const tenant = await cluster.tenant(statelessOrigin.tenant);

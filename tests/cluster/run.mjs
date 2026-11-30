@@ -9,7 +9,8 @@ import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementSatur
 import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
-import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner, statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers } from './stateless-copy-lifecycle.mjs';
+import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner, statelessColdWait,
+  statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers } from './stateless-copy-lifecycle.mjs';
 import { statelessPlacementOptions, statelessPlacementReceipt } from './stateless-placement-receipt.mjs';
 import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connectedRequestLease,
   disconnectedRequestLease, gracefulCloseRequestLease, peerPartitionRequestLease, responseDrainRequestLease,
@@ -144,6 +145,12 @@ function defaultSuites() {
     { selected: [['stateless-warm-owner', statelessWarmOwner]], options: {
       singleNode: true,
       configureNode: () => ({ quarantineProcesses: 0 }),
+    } },
+    { selected: [['stateless-cold-wait', statelessColdWait]], options: {
+      singleNode: true,
+      configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 },
+        quarantineProcesses: 1, durableObjects: { processes: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_THREADED_SOURCE_DELAY_FOR_TEST: '3500' }),
     } },
     { selected: [['stateless-copy-growth', statelessCopyGrowth]], options: {
       singleNode: true,
