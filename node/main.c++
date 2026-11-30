@@ -4319,6 +4319,8 @@ public:
     }
     bool aborted = false;
     kj::Canceler read;
+    // Destroying this end aborts both directions. Keep it through native response settlement.
+    kj::Own<kj::WebSocket> attachmentPipe;
   };
   struct Hooks {
     std::function<void()> message;           // each message toward the Worker
@@ -4329,7 +4331,8 @@ public:
   WebSocketRelay(WebSocketRegistry& registry, kj::Timer& timer, WebSocketRegistry::Role role, Identity identity,
       kj::Own<kj::WebSocket> outerSocket, kj::Own<kj::WebSocket> innerSocket, Hooks hooks)
       : registry(registry), timer(timer), identity(std::move(identity)), hooks(std::move(hooks)),
-        outer(std::move(outerSocket)), inner(std::move(innerSocket)), outerWriter(*outer), innerWriter(*inner) {
+        outer(std::move(outerSocket)), inner(std::move(innerSocket)), outerWriter(*outer),
+        innerWriter(std::in_place, *inner) {
     this->role = role;
     alsoIngress = this->identity.ingressHandshakeMs.has_value();
     this->tenant = coworkerd::tenantOf(this->identity.workerId);
@@ -4384,7 +4387,10 @@ public:
     managedDefinition = std::move(definition);
     managedFacet = facet;
     innerBroken = true;
-    return managedInput = std::make_shared<ManagedInput>();
+    innerWriter.reset();
+    managedInput = std::make_shared<ManagedInput>();
+    managedInput->attachmentPipe = kj::mv(inner);
+    return managedInput;
   }
   kj::Promise<void> managedSend(kj::WebSocket::Message message) {
     ++managedWrites;
@@ -4457,7 +4463,7 @@ public:
       // The HTTP-over-Cap'n-Proto response still owns one end of the unused
       // upgrade pipe. Finish its response pump so this invocation releases the
       // home, while the node's relay continues on the real transport.
-      inner->disconnect();
+      if (managedInput->attachmentPipe.get() != nullptr) managedInput->attachmentPipe->disconnect();
       attached.fulfiller->fulfill();
     }
     return configured;
@@ -4635,7 +4641,7 @@ private:
 
   kj::Promise<void> pump(bool towardWorker) {
     auto& from = towardWorker ? *outer : *inner;
-    auto& to = towardWorker ? innerWriter : outerWriter;
+    auto& to = towardWorker ? *innerWriter : outerWriter;
     while (true) {
       kj::Maybe<kj::WebSocket::Message> received;
       bool failed = false;
@@ -4673,8 +4679,9 @@ private:
       if (!limit.empty()) { code = 1011; reason = limit; cause = "limit"; failure = limit; }
     }
     beginClosing();
+    if (towardWorker && !innerWriter) co_return;
     try {
-      co_await (towardWorker ? innerWriter : outerWriter).close(code, reason);
+      co_await (towardWorker ? *innerWriter : outerWriter).close(code, reason);
     } catch (const kj::Exception&) {}
   }
 
@@ -4723,7 +4730,7 @@ private:
     if (cause.empty()) cause = why;
     beginClosing();
     if (!outerBroken) tasks.add(outerWriter.close(code, reason).catch_([](kj::Exception&&) {}));
-    if (!innerBroken) tasks.add(innerWriter.close(code, reason).catch_([](kj::Exception&&) {}));
+    if (!innerBroken) tasks.add(innerWriter->close(code, reason).catch_([](kj::Exception&&) {}));
   }
 
   // After the first close frame the other side has the grace to answer; then the relay answers what is still open with the
@@ -4737,7 +4744,8 @@ private:
         if (broken || writer.hasClosed()) return kj::READY_NOW;
         return writer.close(firstCode ? firstCode : 1000, firstReason).catch_([](kj::Exception&&) {});
       };
-      return kj::joinPromises(kj::arr(answer(outerWriter, outerBroken), answer(innerWriter, innerBroken)))
+      auto innerAnswer = innerWriter ? answer(*innerWriter, innerBroken) : kj::Promise<void>(kj::READY_NOW);
+      return kj::joinPromises(kj::arr(answer(outerWriter, outerBroken), kj::mv(innerAnswer)))
           .exclusiveJoin(timer.afterDelay(200 * kj::MILLISECONDS));
     }).then([this]() {
       closeGraceExpired = true;
@@ -4801,7 +4809,8 @@ private:
   std::string durableProcessId;
   uint64_t durableGeneration = 0;
   kj::Own<kj::WebSocket> outer, inner;
-  Writer outerWriter, innerWriter;
+  Writer outerWriter;
+  std::optional<Writer> innerWriter;
   std::optional<ManagedSocket> managed;
   std::shared_ptr<FacetStarts> facetStarts;
   uint32_t managedFacet = 0;
@@ -5020,6 +5029,7 @@ public:
   // The request toward workerd ended (its failure, if it failed): the relay may still be closing the connection.
   kj::Promise<void> settled(kj::Maybe<kj::Exception> failure) {
     if (failure == kj::none) phaseTiming("websocket-workerd-complete", startedAt, slot->process);
+    if (managedInput) managedInput->attachmentPipe = nullptr;
     if (relay.get() != nullptr) relay->innerSettled(kj::mv(failure));
     return KJ_ASSERT_NONNULL(running).addBranch();
   }
