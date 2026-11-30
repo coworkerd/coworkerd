@@ -700,18 +700,24 @@ struct ServerConfig {
     # membership also lists and writes members/<nodeId>/ and nodes/<nodeId>/ (its usage); without one,
     # AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
     credentialsFile @3 :Text;
-    # The longest a prefetch waits for one object; a single request is bounded by the three timeouts below.
+    # The longest a prefetch waits for one object.
     timeoutMs @4 :UInt32 = 30000;
     # The local package cache; default <stackDirectory>/cache.
     cacheDirectory @5 :Text;
     cacheMaxBytes @6 :UInt64 = 67108864;
     # Every request: its connection (the name resolved and connected) within connectTimeoutMs; its answer, and every
     # read or write after the one before, within readTimeoutMs; a create-if-absent's answer within createTimeoutMs
-    # (SeaweedFS 4.48 queues the later writers of one key, about 1 s each). GET, HEAD, listings, DELETE and creates
-    # that fail are sent once more on a new connection; a create whose answer was lost is decided by reading it back.
+    # (SeaweedFS 4.48 queues the later writers of one key, about 1 s each). GET, HEAD and listing pages can
+    # retry a lost reply on a new connection. A conditional create reads back a lost reply before retrying.
     connectTimeoutMs @7 :UInt32 = 2000;
     readTimeoutMs @8 :UInt32 = 5000;
     createTimeoutMs @9 :UInt32 = 30000;
+    # Recovery budget starts at the first retryable 503 for a request or listing page. Zero derives the budget
+    # from phase timeouts and the backoff settings.
+    operationTimeoutMs @10 :UInt32 = 0;
+    max503Retries @11 :UInt32 = 3;
+    retryInitialBackoffMs @12 :UInt32 = 100;
+    retryMaxBackoffMs @13 :UInt32 = 400;
   }
 
   struct ManagementConfig {
@@ -910,6 +916,10 @@ struct ObjectStoreConfig {
   connectTimeoutMs @8 :UInt32 = 2000;
   readTimeoutMs @9 :UInt32 = 5000;
   createTimeoutMs @10 :UInt32 = 30000;
+  operationTimeoutMs @11 :UInt32 = 0;
+  max503Retries @12 :UInt32 = 3;
+  retryInitialBackoffMs @13 :UInt32 = 100;
+  retryMaxBackoffMs @14 :UInt32 = 400;
 }
 
 struct BundleCacheConfig {
