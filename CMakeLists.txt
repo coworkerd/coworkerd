@@ -408,6 +408,10 @@ if(NOT COWORKERD_TEST_NODE)
   set(COWORKERD_TEST_NODE node)
 endif()
 
+add_test(NAME apiserver-multipart-reader-floor COMMAND "${COWORKERD_TEST_NODE}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/multipart-reader-floor.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
+set_tests_properties(apiserver-multipart-reader-floor PROPERTIES TIMEOUT 30)
+
 foreach(case clean non-atomic http disconnect partial-http read-back recovered retried-winner retried-conflict
     committed-503 committed-503-read-back 503-read-back init init-retried)
   add_test(NAME node-storage-check-${case} COMMAND "${COWORKERD_TEST_NODE}"

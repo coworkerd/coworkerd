@@ -10818,6 +10818,9 @@ int run(Launch launch) {
   // mask when the journal is ready. Record emission has a separate gate.
   const coworkerd::PeerCapabilities peerCapabilities = 0;
   membership->setPeerCapabilities(peerCapabilities);
+  // The node reads both published history formats. Negotiating a protected
+  // stream and enabling the child's writer are separate readiness checks.
+  membership->setDurableRootReader(coworkerd::DurableRootFormat::MULTIPART);
   // What the egress policy denies as the cluster's own, besides the members it learns from the membership (egress.h).
   const auto egressConfig = serverConfig.egress;
   std::vector<std::string> ownEndpoints = {launch.listenAddress, serverConfig.peerListenAddress,
@@ -10867,7 +10870,8 @@ int run(Launch launch) {
       server.placementConfig().durableLog,
       membership->view().backend == "objectStore" && runtime.durableProcesses() > 0,
       uint32_t(uint64_t(server.placementConfig().membership.ttlSeconds) * 1000 +
-          server.placementConfig().membership.livenessGraceMs), server.placementConfig().peerTimeoutMs},
+          server.placementConfig().membership.livenessGraceMs), server.placementConfig().peerTimeoutMs,
+      desiredState->durableRootFormatAtStart()},
       server.placementConfig().desiredState.objectStore, io.provider->getNetwork(), timer, *io.lowLevelProvider,
       membership->view(),
       {[&peerForwarder, &membership](std::string nodeId, uint64_t ownerEpoch, uint64_t firstSeq) {
@@ -11266,7 +11270,8 @@ int runSelfCheck(const std::vector<std::string>& args) {
       KJ_REQUIRE(marker.status == 200 || marker.status == 404, "object store read failed", marker.status);
       const auto rootFormat = storage.get(coworkerd::DO_ROOT_FORMAT_KEY).wait(io.waitScope);
       KJ_REQUIRE(rootFormat.status == 200 || rootFormat.status == 404, "object store read failed", rootFormat.status);
-      const bool rootFormatOk = rootFormat.status == 200 && rootFormat.bytes == coworkerd::DO_ROOT_FORMAT_BYTES;
+      const bool rootFormatOk = rootFormat.status == 200 &&
+          coworkerd::parseDurableRootFormat(rootFormat.bytes) != coworkerd::DurableRootFormat::UNKNOWN;
       coworkerd::checkRootStorageFormat(launch->stackDirectory, false);
       auto hint = coworkerd::readHintRevision(storage, coworkerd::indexHintKey(coworkerd::TENANT_INDEX_PREFIX)).wait(io.waitScope);
       fields += std::string(",\"clusterFormat\":") + (marker.status == 200 ? "true" : "false") + ",\"tenantsRevision\":" +

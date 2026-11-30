@@ -1,5 +1,7 @@
 #pragma once
 
+#include "durable-root-format.h"
+
 #include "peer-capabilities.h"
 
 #include "config.h"
@@ -34,6 +36,7 @@ struct Member {
   uint32_t durableProcesses = 1;
   std::string instance = {};
   PeerCapabilities peerCapabilities = 0;
+  DurableRootFormat durableRootReader = DurableRootFormat::LEGACY;
 };
 
 // The lease of this process's membership epochs (objectStore), judged synchronously next to every confirmation of a
@@ -228,6 +231,7 @@ public:
   // objectStore: the durable processes this node runs, announced in its heartbeats (set before start()).
   virtual void setDurableProcesses(uint32_t count) {}
   virtual void setPeerCapabilities(PeerCapabilities capabilities) {}
+  virtual void setDurableRootReader(DurableRootFormat format) {}
   // The lease of `epoch` at `nowMs` on the lease clock (LeaseTracker::judge; an EXPIRED current epoch is fenced and
   // marked selfExpired). It calls nothing back, so a caller in the middle of its own work may use it. The file
   // membership has no lease: HELD.
