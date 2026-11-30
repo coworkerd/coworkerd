@@ -896,7 +896,8 @@ private:
       CutHold& hold, RebuildRun& run);
   kj::Promise<OwnerHeartbeat> readOwnerHeartbeat(std::string nodeId, uint64_t epoch, double& probeAtMs);
   void isolate(const std::string& objectKey, uint64_t fromSeq, const std::string& reason);
-  void isolateRecords(const std::vector<uint64_t>& dropped, const std::string& key, const std::string& reason);
+  void isolateRecords(const std::vector<uint64_t>& dropped, const std::string& key, const std::string& reason,
+      Object* recoveryTarget = nullptr);
   void isolateObjectPending(Object& object, const std::string& reason);
   void markRepair(Object& object, const std::string& reason);
   bool ownerFenced(const std::string& namespaceId, uint32_t shard, uint64_t epoch) const;
