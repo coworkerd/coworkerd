@@ -121,6 +121,7 @@ const sharedApplication = scenario === 'shared-application' || sharedExitRole !=
   sharedFence || sharedRetire || sharedRegistration || sharedSlowReader || sharedWireBounds ||
   sharedWriteCredits || sharedWebSocket || sharedJsRpc;
 const coldRegistration = scenario === 'session-registration-cold-abandon';
+const registrationCapacity = scenario === 'session-registration-capacity';
 const memoryPlacementMiB = httpMemory ? Number(busyArg) : 64;
 if (httpMemory) assert.ok(Number.isInteger(memoryPlacementMiB) && memoryPlacementMiB >= 8 && memoryPlacementMiB <= 64);
 const boundedEvents = events || httpIsolation;
@@ -153,13 +154,15 @@ const sharedRegistrationGate = join(scratch, 'shared-registration');
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(COWORKERD_|WORKERD_)/.test(key))),
   TMPDIR: scratch,
-  ...(sharedApplication || coldRegistration ? { COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' } : {}),
+  ...(sharedApplication || coldRegistration || registrationCapacity
+    ? { COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' } : {}),
   ...(sharedWireBounds ? { COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST: '1' } : {}),
   ...(sharedFence ? { COWORKERD_TEST_ORDINARY_JOIN_GATE: ordinaryGate } : {}),
   ...(sharedRetire ? { COWORKERD_NATIVE_SHARED_HOLD_OPEN_FOR_TEST: sharedRotationGate } : {}),
   ...(sharedRegistration ? { COWORKERD_NATIVE_SHARED_HOLD_REGISTRATION_FOR_TEST: sharedRegistrationGate } : {}),
   ...(outputGate ? { COWORKERD_DO_TEST_COMMIT_DELAY_MS: '300' } : {}),
   ...(homeResource ? { COWORKERD_DO_TEST_FD_HEADROOM: '447' } : {}),
+  ...(registrationCapacity ? { COWORKERD_DO_TEST_FD_HEADROOM: '506' } : {}),
   ...(groupRefusal ? { COWORKERD_DO_TEST_REFUSE_GROUP: '1' } : {}),
   ...(loadCancel ? { COWORKERD_THREADED_SOURCE_DELAY_FOR_TEST: '2500',
     COWORKERD_LEASE_TTL_MS: '4000' } : {}),
@@ -192,7 +195,7 @@ const config = {
     processes: 1, threadedTestStorage: true, maxHomes, ...(measure || placement || queues || httpLifecycle || httpMemory ? { residentObjects: 0 } : {}),
   },
   processPool: { count: exerciseEvents ? 1 : 0, inFlightLimit: overlap ? 32 : Math.max(8, maxHomes ?? 0),
-    ...(queueLimit || homeResource ? { threadedExecutable: descriptorLimitedThreaded } : {}) },
+    ...(queueLimit || homeResource || registrationCapacity ? { threadedExecutable: descriptorLimitedThreaded } : {}) },
   quarantineProcesses: 0,
   sandbox: { mode: 'off', syscalls: { mode: 'off' } },
   peerListenAddress: '127.0.0.1:0',
@@ -312,7 +315,7 @@ let sharedNodeOutput = '';
 fixtureRun: try {
   const modules = join(fixture, 'workers', workerId, 'v1');
   await mkdir(modules, { recursive: true });
-  if (queueLimit || homeResource) {
+  if (queueLimit || homeResource || registrationCapacity) {
     await copyFile(new URL('./threaded-durable-fd-limit.test.sh', import.meta.url), descriptorLimitedThreaded);
     await chmod(descriptorLimitedThreaded, 0o755);
     await symlink(threaded, `${descriptorLimitedThreaded}.target`);
@@ -876,13 +879,15 @@ fixtureRun: try {
       const first = request('cold-first', AbortSignal.any([caller.signal, AbortSignal.timeout(5000)]));
       const pending = cancelRegistration ? [] : [first];
       first.catch(() => {});
+      const attemptBytes = {};
       let firstWaiterBytes;
       try {
         await observe(() => transportCount('registration-held') === 1, 'the first registration reached the gate');
         const firstResources = await nodeResources();
         firstWaiterBytes = firstResources.waiterBytes;
         assert.ok(firstResources.registrationBytes > 0 && firstWaiterBytes > 0);
-        assert.ok(firstResources.attemptBytes > 0);
+        assert.equal(firstResources.attemptBytes, 4096);
+        attemptBytes.first = firstResources.attemptBytes;
         for (const marker of ['cold-second', 'cold-third']) {
           const requestDone = request(marker);
           requestDone.catch(() => {});
@@ -893,7 +898,8 @@ fixtureRun: try {
         assert.equal(joined.registrationBytes, firstResources.registrationBytes);
         assert.equal(joined.nativeDescriptors, firstResources.nativeDescriptors);
         assert.ok(joined.waiterBytes > firstWaiterBytes);
-        assert.ok(joined.attemptBytes > firstResources.attemptBytes);
+        assert.equal(joined.attemptBytes, 3 * firstResources.attemptBytes);
+        attemptBytes.joined = joined.attemptBytes;
         if (cancelRegistration) {
           caller.abort();
           await assert.rejects(first, {name: 'AbortError'});
@@ -903,6 +909,7 @@ fixtureRun: try {
                 resources.attemptBytes === joined.attemptBytes - firstResources.attemptBytes && resources;
           }, 'canceled caller returned its exact waiter credit before registration resumed');
           assert.equal(transportCount('registration-wait-canceled'), 1);
+          attemptBytes.afterCancellation = remaining.attemptBytes;
           assert.equal(remaining.registrationBytes, joined.registrationBytes);
           assert.equal(remaining.nativeDescriptors, joined.nativeDescriptors);
         }
@@ -931,9 +938,10 @@ fixtureRun: try {
         const resources = await nodeResources();
         return resources.waiterBytes === 0 && resources.registrationBytes === 0 &&
             resources.openBytes === 0 && resources.attemptBytes === 0 && resources;
-      }, 'all registration, waiter and open credits returned');
+      }, 'all registration, waiter, open and attempt credits returned');
+      attemptBytes.afterSettlement = released.attemptBytes;
       console.log(JSON.stringify({scenario, connects: 1, registrations: 1, joins: 2, legacyRoutes: 0,
-        canceledBeforeOpen: cancelRegistration, firstWaiterBytes, released,
+        canceledBeforeOpen: cancelRegistration, firstWaiterBytes, attemptBytes, released,
         session: completed[0].session, handlerEntries: results.map(result => result.entries)}));
       break fixtureRun;
     }
@@ -1337,7 +1345,7 @@ fixtureRun: try {
     }
     break fixtureRun;
   }
-  if (scenario === 'session-registration' || coldRegistration) {
+  if (scenario === 'session-registration' || coldRegistration || registrationCapacity) {
     const route = durablePreface(objectId, 'session-owner', 32);
     const processId = processInfo.socket.slice(0, -`-${processInfo.generation}.sock`.length);
     const offer = {
@@ -1350,6 +1358,36 @@ fixtureRun: try {
       durableRouteJson: route.slice(1, -1),
     };
     const register = request => sendPreface(socketPath, `S${JSON.stringify(request)}\n`);
+    if (registrationCapacity) {
+      // The fixture has six admission descriptors: five for the cold
+      // home and one for its first native session.
+      const held = await register(offer);
+      assert.equal(held.receipt, 'A');
+      const blocked = createConnection(socketPath, () => blocked.write(`S${JSON.stringify(offer)}\n`));
+      blocked.setTimeout(1000, () => blocked.destroy(new Error('typed refusal timed out')));
+      try {
+        const chunks = [];
+        for await (const chunk of blocked) chunks.push(chunk);
+        assert.deepEqual(Buffer.concat(chunks), Buffer.from(['L'.charCodeAt(0), 2]));
+        const admission = await readAdmission(socketPath);
+        assert.equal(admission.trees, 0);
+        assert.equal(admission.waiting + admission.running, 0);
+        assert.equal(admission.reservedDescriptors, empty.reservedDescriptors + 1);
+      } finally {
+        held.socket.destroy();
+      }
+      const drained = await waitForAdmission(socketPath, 0, 0, {workerThreads: 0});
+      for (const resource of ['reservedDescriptors', 'homeReservedDescriptors', 'reservedBytes', 'homeReservedBytes'])
+        assert.equal(drained[resource], empty[resource], resource);
+      const next = await register(offer);
+      try {
+        assert.equal(next.receipt, 'A');
+      } finally {
+        next.socket.destroy();
+      }
+      console.log(JSON.stringify({scenario, resource: 'descriptors', executed: 0, admittedAgain: true}));
+      break fixtureRun;
+    }
     if (coldRegistration) {
       const registered = await register(offer);
       assert.equal(registered.receipt, 'A');
@@ -2487,7 +2525,7 @@ fixtureRun: try {
       generation: sameChild.generation, admission: counters}));
   }
   assert.deepEqual((await readdir(fixture)).sort(),
-    ['node.json', ...(queueLimit || homeResource ? ['threaded-fd-limit', 'threaded-fd-limit.target'] : []), 'workers']);
+    ['node.json', ...(queueLimit || homeResource || registrationCapacity ? ['threaded-fd-limit', 'threaded-fd-limit.target'] : []), 'workers']);
   child.kill('SIGTERM');
   await exited;
   assert.equal(child.exitCode, 0);
