@@ -14,6 +14,9 @@ assert.ok(kernelArg && ['2', '16'].includes(sizeArg) && output && extra.length =
 
 const bytes = Number(sizeArg) * 1024 ** 3;
 const timeoutMs = 3000;
+const descriptorLimit = Number(process.env.COWORKERD_FILL_NOFILE ?? 0);
+assert.ok(Number.isSafeInteger(descriptorLimit) && descriptorLimit >= 0, 'COWORKERD_FILL_NOFILE must be an integer');
+const expectedResource = descriptorLimit > 0 ? 'descriptors' : undefined;
 const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
 const controller = new AbortController();
 for (const name of ['SIGINT', 'SIGTERM']) {
@@ -32,7 +35,8 @@ const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-default-ws-'
   singleNode: true,
   // Use provisioned cgroup memory and omit the local-routing and pool settings
   // that the shared cluster fixture normally supplies.
-  nodeComposeResources: { mem_limit: bytes, memswap_limit: bytes },
+  nodeComposeResources: { mem_limit: bytes, memswap_limit: bytes, cpus: 6,
+    ...(descriptorLimit > 0 && { ulimits: { nofile: { soft: descriptorLimit, hard: descriptorLimit } } }) },
   configureNode: () => ({ ingressPlacement: undefined, processPool: undefined }),
 });
 const [node] = cluster.nodes;
@@ -100,6 +104,9 @@ const sampleResources = `
   for pid do
     printf 'pid %s ' "$pid"
     awk '/^VmRSS:/ { printf "RssKiB=%s ", $2 } /^Threads:/ { printf "Threads=%s ", $2 }' "/proc/$pid/status"
+    if test -r "/proc/$pid/smaps_rollup"; then
+      awk '/^Pss:/ { printf "PssKiB=%s ", $2 }' "/proc/$pid/smaps_rollup"
+    fi
     printf 'Fds=%s ' "$(ls -U "/proc/$pid/fd" | wc -l)"
     awk '/^Max open files / { softFds=$4; hardFds=$5 }
          /^Max processes / { softTasks=$3; hardTasks=$4 }
@@ -141,6 +148,8 @@ async function readState(expectedOpen) {
       inFlight: ordinary.inFlight, dispatchedCount: ordinary.dispatchedCount, limitEvents: ordinary.limitEvents },
     daemon: { pid: state.server.pid, binarySha256: state.server.binarySha256 },
     placement: { ingressPlacement: state.placement.ingressPlacement, inFlight: state.placement.inFlight },
+    descriptors: state.processes.invocationDescriptors,
+    memory: state.processes.nativeExecutionMemory,
     socketCounts: { limit: state.webSockets.limitPerNode, inUse: state.webSockets.inUse,
       ingress: state.webSockets.ingress.open, execution: state.webSockets.execution.open },
     resources,
@@ -149,7 +158,7 @@ async function readState(expectedOpen) {
 
 try {
   await record('setup', { requestedBytes: bytes, dockerMemoryBytes: Number(dockerMemory),
-    architecture, kernelVersion, nodeVersion: process.version, timeoutMs });
+    architecture, kernelVersion, nodeVersion: process.version, timeoutMs, descriptorLimit });
   await cluster.start();
   const config = JSON.parse(await readFile(join(cluster.directory, node + '.json'), 'utf8'));
   for (const field of ['ingress', 'ingressPlacement', 'processPool', 'placement', 'quarantineProcesses',
@@ -166,58 +175,67 @@ try {
   assert.ok(available(warm), JSON.stringify(warm));
   const initial = await readState(0);
   assert.equal(initial.placement.ingressPlacement, true);
-  const nativeLimit = initial.ordinary.nativeLimit;
-  const ingressLimit = initial.socketCounts.limit;
-  assert.ok(Number.isInteger(nativeLimit) && nativeLimit > 1 && Number.isInteger(ingressLimit) && ingressLimit > 1);
+  assert.equal(initial.socketCounts.limit, 0);
   await record('initial', { warm, initial });
 
-  const ceiling = Math.min(nativeLimit, ingressLimit);
-  while (sockets.length < ceiling - 1) {
-    const count = Math.min(16, ceiling - 1 - sockets.length);
-    const attempts = await Promise.all(Array.from({ length: count }, () => upgrade(socketUrl)));
-    const failures = attempts.filter(attempt => attempt.outcome !== 'open');
-    if (failures.length) await record('early-boundary', { open: sockets.length, failures });
-    assert.equal(failures.length, 0, JSON.stringify(failures));
-  }
-  const below = await plain(url);
-  await record('one-below', { open: sockets.length, plain: below, state: await readState(sockets.length) });
-  assert.ok(available(below), JSON.stringify(below));
-  const last = await upgrade(socketUrl);
-  assert.equal(last.outcome, 'open', JSON.stringify(last));
-  assert.ok(sockets.every(socket => socket.readyState === WebSocket.OPEN));
-  const full = await readState(ceiling);
-  const atCeiling = await plain(url);
-  await record('at-ceiling', { open: sockets.length, plain: atCeiling, state: full });
-  if (nativeLimit <= ingressLimit) {
-    assert.ok(atCeiling.outcome === 'timeout' || atCeiling.status === 503, JSON.stringify(atCeiling));
-  } else {
-    assert.ok(available(atCeiling), JSON.stringify(atCeiling));
+  const capacity = result => {
+    assert.equal(result.status, 503, JSON.stringify(result));
+    const receipt = JSON.parse(result.body);
+    assert.equal(receipt.dispatched, false);
+    assert.equal(receipt.retryable, true);
+    const failures = receipt.attempts?.map(attempt => attempt.failure) ?? [receipt];
+    const resource = failures.map(failure => failure.reason)
+      .find(reason => typeof reason === 'string' && /memory|descriptor/i.test(reason));
+    assert.ok(resource, JSON.stringify(receipt));
+    if (expectedResource) assert.match(resource, new RegExp(expectedResource));
+    return { resource, receipt };
+  };
+  let below = warm;
+  let refusals;
+  let largestOpenBeforeRefusal = 0;
+  while (!refusals) {
+    signal.throwIfAborted();
+    const attempts = await Promise.all(Array.from({ length: 16 }, () => upgrade(socketUrl)));
+    const rejected = attempts.filter(attempt => attempt.outcome !== 'open');
+    if (rejected.length > 0) {
+      refusals = rejected.map(attempt => ({ attempt, ...capacity(attempt) }));
+      break;
+    }
+    largestOpenBeforeRefusal = sockets.length;
+    below = await plain(url);
+    assert.ok(available(below), JSON.stringify({ open: sockets.length, below }));
+    if (sockets.length % 256 === 0) await record('progress', { open: sockets.length, plain: below });
   }
 
-  const socket = sockets.pop();
-  const closed = once(socket, 'close', { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) });
-  socket.close(1000);
-  assert.equal((await closed)[0], 1000);
-  const recovered = await eventually('plain request after one close', async () => {
+  const ceiling = sockets.length;
+  assert.ok(ceiling > 0 && sockets.every(socket => socket.readyState === WebSocket.OPEN));
+  const full = await readState(ceiling);
+  const atCeiling = await plain(url);
+  if (!available(atCeiling)) capacity(atCeiling);
+  await record('resource-boundary', { open: ceiling, largestOpenBeforeRefusal, below, atCeiling, full, refusals });
+
+  const releaseCount = Math.min(16, ceiling);
+  const released = sockets.splice(-releaseCount);
+  await Promise.all(released.map(async socket => {
+    const closed = once(socket, 'close', { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) });
+    socket.close(1000);
+    assert.equal((await closed)[0], 1000);
+  }));
+  const recovered = await eventually('plain request after clients close', async () => {
     const result = await plain(url);
     assert.ok(available(result), JSON.stringify(result));
     return result;
   });
-  await record('after-close', { open: sockets.length, plain: recovered, state: await readState(ceiling - 1) });
+  const recovery = await readState(ceiling - releaseCount);
+  assert.ok(recovery.descriptors.ingress < full.descriptors.ingress);
+  assert.ok(recovery.memory.ingressBytes < full.memory.ingressBytes);
+  await record('after-close', { open: sockets.length, plain: recovered, state: recovery });
 
   const replacement = await upgrade(socketUrl);
   assert.equal(replacement.outcome, 'open', JSON.stringify(replacement));
-  const extraUpgrade = await upgrade(socketUrl);
-  await record('extra-upgrade', { open: sockets.length, attempt: extraUpgrade });
-  if (ingressLimit <= nativeLimit) {
-    assert.equal(extraUpgrade.status, 503, JSON.stringify(extraUpgrade));
-    assert.equal(JSON.parse(extraUpgrade.body).code, 'WEBSOCKET_NODE_CAPACITY');
-  } else {
-    assert.ok(extraUpgrade.outcome === 'timeout' || extraUpgrade.status === 503, JSON.stringify(extraUpgrade));
-  }
-  assert.equal(sockets.length, ceiling);
   assert.ok(sockets.every(connection => connection.readyState === WebSocket.OPEN));
-  await record('complete', { ceiling, nativeLimit, ingressLimit });
+  await record('complete', { ceiling, releaseCount, replacement, state: await readState(sockets.length) });
+
 } catch (error) {
   await record('error', { error: error.stack, cause: error.cause?.stack, opened: sockets.length });
   throw error;
