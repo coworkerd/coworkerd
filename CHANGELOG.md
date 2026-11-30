@@ -10,6 +10,10 @@
   owner linger and keep `processPool.inFlightLimit` for durable admission.
   [Configuration reference](docs/guide/install.md#5-configuration-reference)
 
+- Pair the node with the matching ordinary kernel protocol. Its cold-load advisory lets the node wait
+  within the request lease, up to 30 seconds. Durable `processPool.inFlightLimit` accepts at most
+  16,384. Reduce values above that limit before starting a node.
+
 - Kernel provenance now identifies the pinned workerd fork commit in both daemons' `--version` output
   and in the product release record alongside the kernel archive digest. The node state endpoint and
   `/v1` version objects report it as `workerdCommit` wherever they expose kernel provenance. The legacy

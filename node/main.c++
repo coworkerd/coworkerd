@@ -10511,7 +10511,12 @@ void applyNodeDescriptorLimit(ServerConfig& config) {
   const auto fixedDescriptors = poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS;
   const auto demandDescriptors = minimumOrdinaryDescriptors +
       uint64_t(plan.webSockets) * coworkerd::DESCRIPTORS_PER_WEBSOCKET;
-  const auto desired = std::max(soft, fixedDescriptors + demandDescriptors);
+  const auto demandSoft = fixedDescriptors + demandDescriptors;
+  // On the default plan, use available hard-limit headroom for preconnects.
+  // An explicitly sized WebSocket plan gets its requested demand allocation.
+  const auto preconnectHeadroom = config.webSocketsPerNode == 0 ?
+      std::min(hard - demandSoft, minimumOrdinaryDescriptors * coworkerd::NATIVE_PRECONNECTS_PER_GENERATION) : 0;
+  const auto desired = std::max(soft, demandSoft + preconnectHeadroom);
   config.processPool.ordinaryNodeDescriptors = coworkerd::invocationSocketLimit(desired, fixedDescriptors);
   config.processPool.ordinaryDemandDescriptors = demandDescriptors;
   if (soft < desired) {
@@ -10799,7 +10804,8 @@ int run(Launch launch) {
     }));
   });
   serverConfig.processPool.heatIdleMs = serverConfig.idleMs;
-  coworkerd::MemoryWatermark memory(serverConfig.memoryWatermarkEnabled, serverConfig.memoryBudgetBytes);
+  coworkerd::MemoryWatermark memory(serverConfig.memoryWatermarkEnabled, serverConfig.memoryBudgetBytes,
+      coworkerd::daemonMemorySamplePathForTest());
   coworkerd::HostCheck hostCheck(serverConfig.hostCheck, [&memory]() { return memory.effectiveBand(); });
   serverConfig.processPool.memoryBandFd = memory.channelDescriptor();
   // workerd calls back (the runtime's SERVER and SOURCE services) over Unix sockets in the stack's

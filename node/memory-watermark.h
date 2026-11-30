@@ -14,13 +14,13 @@ class MemoryWatermark final {
 public:
   // Called at main entry, before configuration, large allocations, or drainer forks.
   static void initializeDaemonThp();
-  MemoryWatermark(bool enabled, uint64_t configuredBudget);
+  MemoryWatermark(bool enabled, uint64_t configuredBudget, std::string testSamplePath = {});
   ~MemoryWatermark();
   kj::Promise<void> run(kj::Timer& timer);
   void setTestBand(const std::string& value);
   std::string effectiveBand() const;
   const char* ordinaryDaemonRefusal();
-  static const char* ordinaryDaemonRefusal(uint64_t liveBytes, uint64_t budgetBytes);
+  static const char* ordinaryDaemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing = false);
   std::string json() const;
   // This process's smaps/task_info and allocator snapshot; unavailable measurements are null.
   // pid: Current daemon namespace PID; startTicks distinguishes PID reuse on Linux.

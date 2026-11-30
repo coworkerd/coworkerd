@@ -54,12 +54,14 @@ of that limit, rounded down and bounded to 1–32 extra calls. The node budgets 
 before sizing the ordinary socket budget and ingress WebSockets. It raises its soft limit within the
 inherited hard limit and refuses startup if the plan cannot fit with one ingress WebSocket.
 
-The separate node-to-child invocation protocol is version 4 for ordinary and quarantine children.
-The node sends the fixed 75-byte routing preface before Cap’n Proto bytes and waits for the child's
+The separate node-to-child invocation protocol is version 5 for ordinary and quarantine children.
+The node sends the fixed 91-byte routing preface before Cap’n Proto bytes and waits for the child's
 ownership receipt. A bounded local handoff can keep that socket waiting for an owner join. The child
-can send one `W` byte while a cold owner is bootstrapping. This extends the wait to the request lease
-or 30 seconds, whichever ends first. The node still sends no Cap’n Proto bytes until it reads `A`.
-An interrupted wait after the preface leaves the outcome uncertain. The node requires the protocol 4
+can send one `W` byte while a cold owner is bootstrapping. The preface carries the node's absolute
+monotonic receipt deadline, capped at the request lease or 30 seconds. The child settles at least
+250 ms before that deadline and caps a cold wait at 25 seconds. The node sends Cap’n Proto bytes
+after it reads `A`.
+An interrupted wait after the preface leaves the outcome uncertain. The node requires the protocol 5
 kernel for these roles. Durable children retain protocol 3.
 
 ## Descriptors

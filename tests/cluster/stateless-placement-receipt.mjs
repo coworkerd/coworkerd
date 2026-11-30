@@ -13,7 +13,7 @@ export const statelessPlacementOptions = {
     ingressPlacement: node === ingress,
     placement: { homeProbability: 1 },
     initialPlacementHops: 3,
-    peerTimeoutMs: 2500,
+    peerTimeoutMs: 1600,
     processPool: { count: 1, ordinaryCopyLingerMs: 500 },
     quarantineProcesses: 0,
     // The test file lives outside the production child sandbox.
@@ -67,7 +67,11 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
     assert.notEqual(response.nodeId, home);
     assert.equal(response.calls, 1, 'the replacement executed one handler');
 
-    const attempts = (await ownLogs()).sort((a, b) => a.attempt - b.attempt);
+    const attempts = await eventually('both peer placement receipts are logged', async () => {
+      const rows = (await ownLogs()).sort((a, b) => a.attempt - b.attempt);
+      assert.equal(rows.length, 2);
+      return rows;
+    });
     assert.equal(attempts.length, 2);
     assert.equal(attempts[0].nodeId, home);
     assert.equal(attempts[0].treeId, attempts[1].treeId);
@@ -129,18 +133,15 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
         '/tmp/cluster-test-ordinary-join/hold.' + resource]);
     }
     if (transitionOnly) return;
-    const child = (await cluster.state(home)).processes.entries
-      .find(entry => entry.processClass === 'ordinary');
-    const signalChild = signal => cluster.compose(['exec', '-T', home, 'sh', '-c',
-      'kill "$1" "$2"', 'kill', signal, String(child.pid)]);
-    await signalChild('-STOP');
+    const receiptGate = gate + '.receipt';
+    await writeFile(receiptGate, '');
     try {
       const at = performance.now();
       const failure = json(await send(home), 503, 'native receipt timeout');
       assert.equal(failure.code, 'RESULT_UNCERTAIN');
       assert.ok(performance.now() - at < 4500, 'the node bounds the native receipt wait');
     } finally {
-      await signalChild('-CONT');
+      await rm(receiptGate, { force: true });
     }
     const afterTimeout = json(await send(home), 200, 'the timed-out call did not replay');
     assert.equal(afterTimeout.calls, handedOff.calls + 1);
@@ -158,7 +159,11 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
   try {
     const countBefore = (await ownLogs()).length;
     const response = json(await send(ingress), 200, 'reroute a proven native memory refusal');
-    const attempts = (await ownLogs()).slice(countBefore);
+    const attempts = await eventually('both synthetic memory receipt attempts are logged', async () => {
+      const rows = (await ownLogs()).slice(countBefore);
+      assert.equal(rows.length, 2);
+      return rows;
+    });
     assert.equal(attempts.length, 2);
     assert.equal(attempts[0].nodeId, home);
     assert.equal(attempts[0].failure.code, 'OVERLOADED');
@@ -178,11 +183,16 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
   // Warm the peer connection again after the proven refusal's avoidance expires.
   await warmPeer();
   const before = await ownLogs();
-  await cluster.compose(['pause', home]);
+  const receiptGate = gate + '.receipt';
+  await writeFile(receiptGate, '');
   try {
     const refusal = json(await send(ingress), 503, 'unanswered peer open');
     assert.equal(refusal.code, 'RESULT_UNCERTAIN');
-    const attempts = (await ownLogs()).slice(before.length);
+    const attempts = await eventually('the uncertain peer attempt is logged', async () => {
+      const rows = (await ownLogs()).slice(before.length);
+      assert.equal(rows.length, 1);
+      return rows;
+    });
     assert.equal(attempts.length, 1);
     assert.equal(attempts[0].nodeId, home);
     assert.equal(attempts[0].retryable, false);
@@ -192,7 +202,7 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
       assert.ok(!state.executions.some(row => row.treeId === attempts[0].treeId), 'no replay');
     }
   } finally {
-    await cluster.compose(['unpause', home]);
+    await rm(receiptGate, { force: true });
   }
   assert.ok(joined.copyThreadStarts > 0);
 }

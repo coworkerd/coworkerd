@@ -13,6 +13,7 @@ import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
 import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner, statelessColdWait,
   statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers } from './stateless-copy-lifecycle.mjs';
 import { statelessPlacementOptions, statelessPlacementReceipt } from './stateless-placement-receipt.mjs';
+import { statelessDaemonAdmission } from './stateless-daemon-admission.mjs';
 import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connectedRequestLease,
   disconnectedRequestLease, gracefulCloseRequestLease, peerPartitionRequestLease, responseDrainRequestLease,
   silentRequestLease, upgradeRequestLease }
@@ -153,7 +154,11 @@ function defaultSuites() {
       singleNode: true,
       configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 },
         quarantineProcesses: 1, durableObjects: { processes: 0 } }),
-      nodeEnvironment: () => ({ COWORKERD_THREADED_SOURCE_DELAY_FOR_TEST: '3500' }),
+      nodeEnvironment: () => ({ COWORKERD_THREADED_SOURCE_DELAY_FOR_TEST: '5000' }),
+    } },
+    { selected: [['stateless-daemon-admission', statelessDaemonAdmission]], options: {
+      singleNode: true, platformFixture: () => [], daemonSampleFixture: true,
+      configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 0 } }),
     } },
     { selected: [['stateless-copy-growth', statelessCopyGrowth]], options: {
       singleNode: true,

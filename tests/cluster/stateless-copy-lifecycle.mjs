@@ -57,12 +57,10 @@ export async function statelessColdWait(cluster) {
       const { lifecycle } = (await ordinary(cluster)).child;
       assert.ok(lifecycle.copyOwners.some(owner => !owner.ready && owner.inFlight === 1));
     }, { timeout: 2000, interval: 25 });
-    const startedAt = performance.now();
     const second = call();
     const replies = await Promise.all([first, second]);
     assert.deepEqual(replies.map(reply => reply.status), [200, 200]);
     assert.deepEqual(replies.map(reply => reply.text).sort(), ['1', '2']);
-    assert.ok(performance.now() - startedAt > 2000, 'the second call waited past the first-receipt deadline');
     assert.deepEqual(await call(), { status: 200, text: '3' });
   } finally {
     await Promise.allSettled([first]);

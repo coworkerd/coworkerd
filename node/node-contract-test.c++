@@ -1360,6 +1360,8 @@ void ordinaryResourceAdmission() {
   // A subsequent allocator snapshot after closure admits immediately even if the allocator still has the pages.
   KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 9) * MiB, budget) == nullptr);
   KJ_REQUIRE(kj::StringPtr(MemoryWatermark::ordinaryDaemonRefusal(0, budget)) == "node memory sample unavailable");
+  KJ_REQUIRE(kj::StringPtr(MemoryWatermark::ordinaryDaemonRefusal((200 - 8) * MiB, budget, true)) == "node memory");
+  KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 12) * MiB, budget, true) == nullptr);
 
   KJ_REQUIRE(descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "socket()", strerror(EMFILE))));
   KJ_REQUIRE(descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "accept()", strerror(ENFILE))));

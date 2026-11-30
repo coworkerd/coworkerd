@@ -7,6 +7,8 @@
 
 namespace coworkerd {
 
+inline constexpr uint64_t NATIVE_PRECONNECTS_PER_GENERATION = 32;
+
 inline constexpr uint64_t remainingBudget(uint64_t budget, uint64_t used) {
   return budget - std::min(budget, used);
 }

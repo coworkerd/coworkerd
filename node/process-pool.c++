@@ -144,6 +144,7 @@ constexpr int DURABLE_LOG_FD = 9;
 // The node alone holds the write end; EOF on this read end ends workerd after node death.
 constexpr int PARENT_FD = 10;
 constexpr int ORDINARY_RSS_FD = 11;
+constexpr int LAST_WORKERD_SPAWN_TARGET = ORDINARY_RSS_FD;
 // The launcher's interface version (launcher/PROTOCOL.md) and its exit status for a failed launch.
 constexpr int LAUNCHER_PROTOCOL = 2, LAUNCH_FAILED_STATUS = 125;
 // A process the system call filter ended leaves this signal (the enforce mode).
@@ -156,14 +157,15 @@ constexpr size_t SYSCALL_OBSERVED_CAP = 64;
 // Keep spawn sources, including the pinned launcher executable, above every child descriptor target.
 // File actions run before posix_spawn resolves /proc/self/fd/<launcherFd>.
 int raised(int fd) {
-  if (fd < 0 || fd > ORDINARY_RSS_FD) return fd;
-  int moved = fcntl(fd, F_DUPFD_CLOEXEC, ORDINARY_RSS_FD + 1);
+  if (fd < 0 || fd > LAST_WORKERD_SPAWN_TARGET) return fd;
+  int moved = fcntl(fd, F_DUPFD_CLOEXEC, LAST_WORKERD_SPAWN_TARGET + 1);
   ::close(fd);
   KJ_REQUIRE(moved >= 0, "cannot move a descriptor");
   return moved;
 }
 void inherit(posix_spawn_file_actions_t& actions, int source, int target) {
-  KJ_REQUIRE(source > ORDINARY_RSS_FD, "a spawn source must be above the inherited descriptor numbers", source, target);
+  KJ_REQUIRE(source > LAST_WORKERD_SPAWN_TARGET,
+      "a spawn source must be above the inherited descriptor numbers", source, target);
   KJ_REQUIRE(posix_spawn_file_actions_adddup2(&actions, source, target) == 0);
 }
 void closeOnExec(int fd) { fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC); }
@@ -322,7 +324,7 @@ public:
   kj::TaskSet* deferredDeletes = nullptr;
   std::shared_ptr<DurableBudgetRegistry> durableBudgets;
   kj::Timer* timer = nullptr;
-  static constexpr size_t IDLE_CONNECTIONS = 32;
+  static constexpr size_t IDLE_CONNECTIONS = NATIVE_PRECONNECTS_PER_GENERATION;
   std::shared_ptr<InvocationSocketBudget> ordinaryBudget;
   std::vector<kj::Own<kj::AsyncIoStream>> idle;
   bool filling = false;
@@ -415,7 +417,7 @@ private:
 // prefix carries only this fingerprint, never any descriptor fields.
 static kj::String ordinaryRoutingPrefix(
     capnp::JsonCodec& codec, capnp::JsonValue::Reader descriptor, uint64_t envelopeBytes,
-    bool cpuHeadroom) {
+    bool cpuHeadroom, uint64_t receiptByNs) {
   auto plan = json::field(descriptor, "rootPlan");
   auto selection = json::field(descriptor, "rootSelection");
   auto fingerprint = json::field(plan, "versionFingerprint");
@@ -430,8 +432,10 @@ static kj::String ordinaryRoutingPrefix(
   KJ_REQUIRE(envelopeBytes <= UINT32_MAX, "native invocation envelope is too large");
   char bytes[9];
   snprintf(bytes, sizeof(bytes), "%08x", uint32_t(envelopeBytes));
+  char deadline[17];
+  snprintf(deadline, sizeof(deadline), "%016llx", static_cast<unsigned long long>(receiptByNs));
   return kj::str("T", sha256Hex(std::string_view(identity.begin(), identity.size())).c_str(),
-      bytes, cpuHeadroom ? 'g' : 'n', "\n");
+      bytes, cpuHeadroom ? 'g' : 'n', deadline, "\n");
 }
 
 kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj::String descriptor,
@@ -470,6 +474,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     codec.decodeRaw(descriptor.asArray(), root);
     kj::String prefix;
     kj::String invocation;
+    double ordinaryReceiptBy = 0;
     if (threadedDurable) {
       const auto id = json::field(root.asReader(), "invocationId");
       if (id.isString()) invocation = kj::str(id.getString());
@@ -482,10 +487,16 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       if (nativeProps) {
         for (auto segment : nativeProps->getSegmentsForOutput()) envelopeBytes += segment.asBytes().size();
       }
-      prefix = ordinaryRoutingPrefix(codec, root.asReader(), envelopeBytes, call->ordinaryCpuHeadroom);
+      const auto expiry = json::field(json::field(root.asReader(), "lease"), "expiresAtMonotonicMs");
+      KJ_REQUIRE(expiry.isNumber() && std::isfinite(expiry.getNumber()) && expiry.getNumber() > 0,
+          "missing ordinary invocation deadline");
+      ordinaryReceiptBy = std::min(expiry.getNumber(),
+          mono() + double(REQUEST_DRAIN_LIMIT / kj::MILLISECONDS));
+      prefix = ordinaryRoutingPrefix(codec, root.asReader(), envelopeBytes, call->ordinaryCpuHeadroom,
+          uint64_t(ordinaryReceiptBy * 1000000));
     }
     if (trace) prefixMs = mono() - prefixAt;
-    KJ_REQUIRE(threadedProtocol == (threadedDurable ? 3u : 4u),
+    KJ_REQUIRE(threadedProtocol == (threadedDurable ? 3u : 5u),
         "native invocation protocol does not match the process role");
     auto retryDelay = 5 * kj::MILLISECONDS;
     const auto waitUntil = timer->now() + (threadedDurable ? 5 : 1) * kj::SECONDS;
@@ -542,7 +553,12 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         const auto writeAt = trace ? mono() : 0;
         // After starting the write, transport loss or timeout cannot supply
         // proof of non-execution. Only an explicit refusal can do that.
+        auto ordinaryDeadline = [&] {
+          const auto milliseconds = std::max(0.0, ordinaryReceiptBy - mono());
+          return timer->now() + int64_t(milliseconds * 1000000) * kj::NANOSECONDS;
+        };
         auto receiptDeadline = waitUntil + kj::SECONDS;
+        if (!threadedDurable) receiptDeadline = kj::min(receiptDeadline, ordinaryDeadline());
         co_await timer->timeoutAt(receiptDeadline, connection->stream->write(prefix.asBytes()));
         if (trace) writtenMs = mono() - writeAt;
         char decision;
@@ -551,7 +567,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         if (!threadedDurable && acknowledged == 1 && decision == 'W') {
           // The child is waiting on a cold bootstrap. W does not transfer
           // ownership or establish refusal. The socket still carries only the preface.
-          receiptDeadline = timer->now() + REQUEST_DRAIN_LIMIT;
+          receiptDeadline = ordinaryDeadline();
           auto receipt = timer->timeoutAt(receiptDeadline, connection->stream->tryRead(&decision, 1, 1));
           if (lease) {
             receipt = receipt.exclusiveJoin(lease->whenClosed().then([]() -> size_t {
@@ -1986,7 +2002,7 @@ public:
       std::filesystem::remove(entry.path());
     }
     if (this->config.memoryBandFd >= 0) {
-      bandFd = fcntl(this->config.memoryBandFd, F_DUPFD_CLOEXEC, ORDINARY_RSS_FD + 1);
+      bandFd = fcntl(this->config.memoryBandFd, F_DUPFD_CLOEXEC, LAST_WORKERD_SPAWN_TARGET + 1);
       KJ_REQUIRE(bandFd >= 0, "cannot keep the memory band descriptor");
     }
     setUpSandbox();
@@ -2134,7 +2150,7 @@ public:
         << ",\"ordinaryServer\":\"threaded"
         << "\",\"threadedProtocol\":" << p.threadedProtocol
         << ",\"defaultCpuLimitMs\":" << config.processCpuLimitMs(p.durable)
-        << ",\"limitsEnforced\":" << (p.threadedProtocol == (p.durable ? 3u : 4u) ? "true" : "false");
+        << ",\"limitsEnforced\":" << (p.threadedProtocol == (p.durable ? 3u : 5u) ? "true" : "false");
     if (p.durable) out << ",\"durableServer\":\"" <<
         (p.durableTestStorage ? "threaded-test" : "threaded") << '"';
     if (p.launched) out << ",\"launcherSha256\":\"" << sandbox.launcherSha256 << "\",\"launcherVersion\":\"" << escape(recordField(p.launchRecord, "version"))
@@ -2959,13 +2975,13 @@ public:
             p->probeClient->request(kj::HttpMethod::GET, "/__coworkerd/probe", probeHeaders).response);
         auto identity = co_await response.body->readAllText(1024);
         KJ_REQUIRE(response.statusCode == 200 && identity == kj::str(p->id.c_str(), ":", p->generation), "wrong process readiness identity");
-        bool matchesProtocol = false;
+        std::string observedProtocol;
         uint32_t roleHeaders = 0;
         uint32_t walHeaders = 0;
         bool matchesRole = false, matchesWal = false;
         response.headers->forEach([&](kj::StringPtr name, kj::StringPtr value) {
-          if (strcasecmp(name.cStr(), "x-coworkerd-threaded-protocol") == 0 &&
-              value == (p->durable ? "3" : "4")) matchesProtocol = true;
+          if (strcasecmp(name.cStr(), "x-coworkerd-threaded-protocol") == 0)
+            observedProtocol = value.cStr();
           if (strcasecmp(name.cStr(), "x-coworkerd-threaded-role") == 0) {
             ++roleHeaders;
             matchesRole = value == (p->durableTestStorage ? "durable-test" : "durable");
@@ -2975,7 +2991,14 @@ public:
             matchesWal = value == "1";
           }
         });
-        KJ_REQUIRE(matchesProtocol, "native process protocol does not match the slot");
+        const auto expectedProtocol = p->durable ? "3" : "5";
+        if (observedProtocol != expectedProtocol) {
+          std::cout << "[process] {\"event\":\"protocol-mismatch\",\"processId\":\"" << escape(p->id)
+              << "\",\"expected\":" << expectedProtocol << ",\"observed\":\"" << escape(observedProtocol)
+              << "\",\"reason\":\"verify the selected product and kernel pin are paired\"}" << std::endl;
+          killProcess(*p, "native protocol mismatch", mono() - p->spawnedAt);
+          co_return;
+        }
         const bool roleNegotiated = p->durable ? roleHeaders == 1 && matchesRole : roleHeaders == 0;
         const bool walNegotiated = p->durable && !p->durableTestStorage
             ? walHeaders == 1 && matchesWal : walHeaders == 0;
@@ -2983,7 +3006,7 @@ public:
             "native process role does not match the slot");
         KJ_REQUIRE(walNegotiated,
             "native process WAL protocol does not match the slot");
-        p->threadedProtocol = p->durable ? 3 : 4;
+        p->threadedProtocol = p->durable ? 3 : 5;
         p->contextsVisible = true;
         if (!p->binary.valid) {
           // The generation's identity attaches once it answered its probe: it is the workerd

@@ -60,7 +60,7 @@ export class Cluster {
     controlDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
     budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
     databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false, ordinaryJoinGateNode, ordinaryTestBinary,
-    composeOverlay, useComposeNodeConfig = false,
+    composeOverlay, useComposeNodeConfig = false, daemonSampleFixture = false,
   } = {}) {
     this.directory = directory;
     this.kernel = kernel;
@@ -89,6 +89,7 @@ export class Cluster {
     this.ordinaryJoinGateNode = ordinaryJoinGateNode;
     this.ordinaryJoinGate = ordinaryJoinGateNode ? join(directory, 'ordinary-join') : null;
     this.ordinaryTestBinary = ordinaryTestBinary;
+    this.daemonSampleDirectory = daemonSampleFixture ? join(directory, 'daemon-sample') : null;
     this.recoveryRelayGate = delayRecoveryPeers ? join(directory, 'recovery-relay') : null;
     this.durableFixtureNodes = new Set(durableFixtureNodes);
     this.membership = membership;
@@ -179,6 +180,7 @@ export class Cluster {
     if (this.fatalControl) await mkdir(this.fatalControl, { mode: 0o755 });
     if (this.durableLifecycleGate) await mkdir(this.durableLifecycleGate, { mode: 0o755 });
     if (this.ordinaryJoinGate) await mkdir(this.ordinaryJoinGate, { mode: 0o755 });
+    if (this.daemonSampleDirectory) await mkdir(this.daemonSampleDirectory, { mode: 0o755 });
     const overrides = {};
     if (this.budgetLifetime) {
       overrides['budget-origin'] = {
@@ -285,6 +287,11 @@ export class Cluster {
         const gate = '/tmp/cluster-test-ordinary-join';
         overrides[node].environment.COWORKERD_TEST_ORDINARY_JOIN_GATE = `${gate}/hold`;
         overrides[node].volumes.push({ type: 'bind', source: this.ordinaryJoinGate, target: gate, read_only: true });
+      }
+      if (this.daemonSampleDirectory) {
+        const target = '/tmp/cluster-test-daemon-sample';
+        overrides[node].environment.COWORKERD_TEST_DAEMON_MEMORY_SAMPLE = `${target}/sample`;
+        overrides[node].volumes.push({ type: 'bind', source: this.daemonSampleDirectory, target, read_only: true });
       }
       if (this.fatalControl && node === nodes[0]) {
         overrides[node].volumes.push({ type: 'bind', source: this.fatalControl,
