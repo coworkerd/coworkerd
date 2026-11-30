@@ -2920,7 +2920,7 @@ struct DurableLogChannelTest {
     return std::move(recoveryWal(name, {{page, true}}).front());
   }
 
-  static void multipartPeerConfirmation(std::string_view mismatch = {}) {
+  static void multipartPeerConfirmation(std::string_view mismatch = {}, uint32_t firstFrame = 1) {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-multipart-peers-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
     KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
@@ -2958,6 +2958,8 @@ struct DurableLogChannelTest {
     };
     const std::string ns(64, '1'), object(64, '2'), page(512, 'p');
     auto wal = recoveryWal(ns + "/" + object, {{page, false}, {page, true}});
+    wal.front().firstFrame = firstFrame;
+    wal.back().firstFrame = firstFrame + 1;
     if (mismatch == "transaction") ++wal.back().txn;
     if (mismatch == "generation") ++wal.back().generation;
     const bool legacyFirst = mismatch == "legacy-first";
@@ -4917,7 +4919,10 @@ int main(int argc, char* argv[]) {
       mode == "recovery-transaction-segments" || mode.starts_with("seal-multipart"))
     coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
   else if (mode == "recovery-transaction-exclusion") coworkerd::DurableLogChannelTest::recoveryTransactionExclusion();
-  else if (mode == "peer-multipart-confirmation") coworkerd::DurableLogChannelTest::multipartPeerConfirmation();
+  else if (mode == "peer-multipart-confirmation") {
+    coworkerd::DurableLogChannelTest::multipartPeerConfirmation();
+    coworkerd::DurableLogChannelTest::multipartPeerConfirmation({}, UINT32_MAX - 1);
+  }
   else if (mode == "peer-multipart-confirmation-identity") {
     coworkerd::DurableLogChannelTest::multipartPeerConfirmation("transaction");
     coworkerd::DurableLogChannelTest::multipartPeerConfirmation("generation");
