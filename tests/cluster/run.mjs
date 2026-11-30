@@ -2,7 +2,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
-  webSocketLocalPlacement, multipartWalTakeover } from './cases.mjs';
+  webSocketLocalPlacement, multipartWalTakeover, threadedSqlLargeIndex } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementSaturation, ingressPlacementAllBusy,
@@ -248,7 +248,14 @@ const multipartTakeoverSuites = [false, true].map(interrupted => ({
 
 async function main(args) {
   let suites = defaultSuites();
-  const selectableSuites = [...suites, ...quarantineDrainSuites, ...multipartTakeoverSuites];
+  const indexSuite = {
+    selected: [['threaded-sql-large-index', threadedSqlLargeIndex]],
+    options: {
+      durableFixtureNodes: ['node-1'], holdPeerAcks: false,
+      configureNode: durableGatedCases['threaded-sql-transaction-limit'].configureNode,
+    },
+  };
+  const selectableSuites = [...suites, ...quarantineDrainSuites, ...multipartTakeoverSuites, indexSuite];
   const names = selectableSuites.flatMap(({ selected }) => selected.map(([name]) => name));
   const help = [
     'Usage: node tests/cluster/run.mjs <kernel-directory> [case-name | --shard INDEX/COUNT]',

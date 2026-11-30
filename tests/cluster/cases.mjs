@@ -884,7 +884,9 @@ export async function multipartWalTakeover(cluster, interrupt) {
   const before = (await cluster.state(owner)).durableLog;
   const bytes = Number(before.settings.recordLimitBytes) * 2 + 16384;
   assert.ok(Number.isSafeInteger(bytes) && bytes > 1024 * 1024);
-  const group = `INSERT INTO ledger VALUES (2, zeroblob(${bytes}))`;
+  // Use nonzero bytes and compare them on the successor so SQLite must read overflow pages.
+  const payload = `CAST(replace(hex(zeroblob(${bytes})), '00', 'Z') AS BLOB)`;
+  const group = `INSERT INTO ledger VALUES (2, ${payload})`;
   if (interrupt) {
     assert.ok(cluster.peerAckGate, 'the owner needs the final-part send gate');
     const gate = join(cluster.peerAckGate, `hold-final-${owner}`);
@@ -922,16 +924,18 @@ export async function multipartWalTakeover(cluster, interrupt) {
     await cluster.compose(['kill', '-s', 'SIGKILL', owner]);
   }
 
-  const rows = [{ id: 1, bytes: 2 }, ...(interrupt ? [] : [{ id: 2, bytes }])];
+  const rows = [{ id: 1, bytes: 2, intact: 1 }, ...(interrupt ? [] : [{ id: 2, bytes, intact: 1 }])];
   await eventually('a surviving owner opens exactly the complete SQLite commits', async () => {
+    // A request can trigger ownership of the shard on the surviving nodes.
+    const read = await query(`SELECT id, length(value) AS bytes,
+      value = CASE id WHEN 1 THEN x'0102' ELSE ${payload} END AS intact FROM ledger ORDER BY id`, { timeout: 5000 });
+    assert.deepEqual(read.results, rows);
     const shards = await Promise.all(holders.map(async node => {
       const { durableShards } = await cluster.state(node);
       const entry = durableShards.held.namespaces[db.namespaceId];
       return entry?.shards.some(({ shard }) => shard === 0) ? node : null;
     }));
     assert.equal(shards.filter(Boolean).length, 1, 'a survivor now owns the database shard');
-    const read = await query('SELECT id, length(value) AS bytes FROM ledger ORDER BY id', { timeout: 5000 });
-    assert.deepEqual(read.results, rows);
   }, { timeout: 120000, interval: 1000 });
 }
 
@@ -1015,7 +1019,7 @@ async function threadedSqlTransactionLimit(cluster) {
   assert.equal(final.objects.repairs, before.objects.repairs, 'the connection needed no repair');
 }
 
-async function threadedSqlLargeIndex(cluster) {
+export async function threadedSqlLargeIndex(cluster) {
   const [owner] = cluster.nodes;
   await waitForDurableMembership(cluster);
   const tenant = await cluster.tenant('sql-large-index', { durableObjectNamespaces: 48 });
@@ -5826,12 +5830,6 @@ export const durableGatedCases = {
   },
   'threaded-sql-default-mailbox': {
     test: threadedSqlDefaultMailbox, nodes: ['node-1'], holdPeerAcks: false,
-  },
-  'threaded-sql-large-index': {
-    test: threadedSqlLargeIndex, nodes: ['node-1'], holdPeerAcks: false,
-    configureNode: node => node === 'node-1' ? ({
-      durableObjects: { peerBufferBytes: sqlWalPeerBufferBytes, checkpointBytes: 8 * 1024 * 1024 },
-    }) : ({}),
   },
   'threaded-sql-transaction-limit': {
     test: threadedSqlTransactionLimit, nodes: ['node-1'], holdPeerAcks: false,
