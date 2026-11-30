@@ -17,10 +17,8 @@ if [[ ! -x $test_binary ]]; then
 fi
 
 export COWORKERD_CLUSTER_ORDINARY_TEST_BINARY="$test_binary"
-# The bounded handoff selector checks named, pre-dispatch memory and descriptor
-# refusals using injected decisions. The full placement-receipt fixture also
-# stops a child and pauses a Compose service to check outcome-unknown behavior.
-# Run that full fixture separately in a controlled test environment.
-for test_case in websocket-admission-accounting stateless-owner-handoff stateless-thread-rotation; do
+# The receipt fixture injects named refusals and withholds receipts in the
+# test child to exercise peer rerouting and timeout without stopping services.
+for test_case in websocket-admission-accounting stateless-placement-receipt stateless-thread-rotation; do
   node tests/cluster/run.mjs "$kernel" "$test_case"
 done
