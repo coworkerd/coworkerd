@@ -39,6 +39,7 @@
 #include <iomanip>
 #include <cmath>
 #include <iostream>
+#include <list>
 #include <map>
 #include <mutex>
 #include <set>
@@ -393,16 +394,28 @@ private:
   bool sharedRetiring = false;
   kj::Promise<std::shared_ptr<NativeRpcSession>> getSharedPreview(std::string key, kj::String route,
       uint64_t generation, uint64_t fencedSession = 0);
-  void forgetSharedRoute(const std::string& route, uint64_t session);
+  void rememberSharedRoute(std::string key, uint64_t session);
+  void forgetSharedRoute(std::string_view route, uint64_t session);
+  using SharedRoutes = std::list<std::string>;
   struct SharedExecution {
     NativeExecutionEndpoint endpoint;
-    std::string route;
     std::shared_ptr<NativeRpcSession> socket;
+    SharedRoutes routes;
+    size_t routeBytes = 0;
   };
-  // Retain one route hint per live transport. Another tree on the same home
-  // asks that owner to confirm its route and can then reuse the transport.
+  struct SharedRoute {
+    uint64_t session;
+    SharedRoutes::iterator recent;
+  };
+  static constexpr size_t SHARED_ROUTE_BYTES_PER_SESSION = 16 * 1024;
+  // Include both index and LRU list nodes in the estimate, including allocator
+  // overhead. The string backing each index key is owned by the live session.
+  static constexpr size_t SHARED_ROUTE_OVERHEAD = 128;
+  static size_t sharedRouteBytes(const std::string& key) {
+    return key.capacity() + 1 + SHARED_ROUTE_OVERHEAD;
+  }
   std::map<uint64_t, SharedExecution> sharedExecutions;
-  std::map<std::string, uint64_t> sharedPreview;
+  std::map<std::string_view, SharedRoute, std::less<>> sharedPreview;
   std::set<std::string> openingSharedPreview;
   void taskFailed(kj::Exception&&) override { filling = false; }
   kj::TaskSet tasks;
@@ -459,9 +472,31 @@ static kj::String ordinaryRoutingPrefix(
       bytes, cpuHeadroom ? 'g' : 'n', deadline, "\n");
 }
 
-void RuntimeConnection::forgetSharedRoute(const std::string& route, uint64_t session) {
+void RuntimeConnection::forgetSharedRoute(std::string_view route, uint64_t session) {
   auto at = sharedPreview.find(route);
-  if (at != sharedPreview.end() && at->second == session) sharedPreview.erase(at);
+  if (at == sharedPreview.end() || at->second.session != session) return;
+  auto& execution = sharedExecutions.at(session);
+  const auto recent = at->second.recent;
+  sharedPreview.erase(at);
+  execution.routeBytes -= sharedRouteBytes(*recent);
+  execution.routes.erase(recent);
+}
+
+void RuntimeConnection::rememberSharedRoute(std::string key, uint64_t session) {
+  if (auto old = sharedPreview.find(key); old != sharedPreview.end())
+    forgetSharedRoute(key, old->second.session);
+  auto& execution = sharedExecutions.at(session);
+  auto &routes = execution.routes;
+  routes.push_front(std::move(key));
+  auto rollback = kj::defer([&] { routes.pop_front(); });
+  const auto bytes = sharedRouteBytes(routes.front());
+  if (bytes > SHARED_ROUTE_BYTES_PER_SESSION) return;
+  while (execution.routeBytes + bytes > SHARED_ROUTE_BYTES_PER_SESSION) {
+    forgetSharedRoute(routes.back(), session);
+  }
+  KJ_ASSERT(sharedPreview.emplace(routes.front(), SharedRoute{session, routes.begin()}).second);
+  execution.routeBytes += bytes;
+  rollback.cancel();
 }
 
 kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPreview(
@@ -469,12 +504,17 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPrevi
   auto incarnation = executionIncarnation();
   if (incarnation.empty() || sharedRetiring) co_return std::shared_ptr<NativeRpcSession>{};
   key = incarnation + "\n" + key;
-  if (auto found = sharedPreview.find(key); found != sharedPreview.end() && found->second != fencedSession)
-    co_return sharedExecutions.at(found->second).socket;
+  if (auto found = sharedPreview.find(key); found != sharedPreview.end() && found->second.session != fencedSession) {
+    auto& execution = sharedExecutions.at(found->second.session);
+    auto& routes = execution.routes;
+    routes.splice(routes.begin(), routes, found->second.recent);
+    co_return execution.socket;
+  }
   // During transition a concurrent caller can still use the previous path.
   // No invocation has entered the session at this point.
-  if (!openingSharedPreview.insert(key).second) co_return std::shared_ptr<NativeRpcSession>{};
-  KJ_DEFER(openingSharedPreview.erase(key));
+  auto [opening, inserted] = openingSharedPreview.insert(key);
+  if (!inserted) co_return std::shared_ptr<NativeRpcSession>{};
+  KJ_DEFER(openingSharedPreview.erase(opening));
   auto credit = kj::heap<InvocationSocketCredit>(sharedPreviewBudget, InvocationSocket::NATIVE, false);
   if (!credit->isAcquired()) co_return std::shared_ptr<NativeRpcSession>{};
   auto socket = NativeRpcSession::create(*deferredDeletes);
@@ -497,26 +537,24 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPrevi
       auto existing = sharedExecutions.find(endpoint.sessionIncarnation);
       if (existing == sharedExecutions.end() || existing->second.endpoint != endpoint)
         co_return std::shared_ptr<NativeRpcSession>{};
-      sharedPreview.insert_or_assign(key, endpoint.sessionIncarnation);
-      if (existing->second.route != key) forgetSharedRoute(existing->second.route, endpoint.sessionIncarnation);
-      existing->second.route = std::move(key);
+      rememberSharedRoute(std::move(key), endpoint.sessionIncarnation);
       co_return existing->second.socket;
     }
   } catch (const kj::Exception&) {
     co_return std::shared_ptr<NativeRpcSession>{};
   }
   const auto id = endpoint.sessionIncarnation;
-  KJ_REQUIRE(sharedExecutions.emplace(id, SharedExecution{std::move(endpoint), key, socket}).second,
+  KJ_REQUIRE(sharedExecutions.emplace(id, SharedExecution{std::move(endpoint), socket, {}}).second,
       "duplicate live native execution session");
-  sharedPreview.insert_or_assign(key, id);
   tasks.add(socket->onDisconnect().then(
       [this, id, expected = std::weak_ptr<NativeRpcSession>(socket)] {
     auto at = sharedExecutions.find(id);
     if (at != sharedExecutions.end() && at->second.socket == expected.lock()) {
-      forgetSharedRoute(at->second.route, id);
+      while (!at->second.routes.empty()) forgetSharedRoute(at->second.routes.back(), id);
       sharedExecutions.erase(at);
     }
   }));
+  rememberSharedRoute(std::move(key), id);
   co_return socket;
 }
 
