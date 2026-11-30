@@ -315,7 +315,7 @@ add_test(NAME durable-seal-multipart COMMAND coworkerd-durable-channel-test seal
 add_test(NAME durable-seal-multipart-fenced COMMAND coworkerd-durable-channel-test seal-multipart-fenced)
 add_test(NAME durable-seal-multipart-fenced-pending COMMAND coworkerd-durable-channel-test seal-multipart-fenced-pending)
 add_test(NAME durable-seal-multipart-fenced-rotation COMMAND coworkerd-durable-channel-test seal-multipart-fenced-rotation)
-foreach(case hot-prefix hot-open fenced-published)
+foreach(case hot-prefix hot-open fenced-published published-rotation)
   add_test(NAME durable-seal-multipart-${case} COMMAND coworkerd-durable-channel-test seal-multipart-${case})
 endforeach()
 add_test(NAME durable-seal-multipart-open-group COMMAND coworkerd-durable-channel-test seal-multipart-open-group)
