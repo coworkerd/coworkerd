@@ -3541,6 +3541,7 @@ struct DurableLogChannelTest {
       const std::string& ns) {
     auto& timer = io.provider->getTimer();
     const bool rotate = mode == "recovery-transaction-rotation";
+    const bool rollback = mode == "recovery-transaction-rollback";
     const auto oldBoot = std::getenv("COWORKERD_BOOT_ID_FOR_TEST");
     const auto savedBoot = oldBoot ? std::optional<std::string>(oldBoot) : std::nullopt;
     KJ_REQUIRE(::setenv("COWORKERD_BOOT_ID_FOR_TEST", "transaction-test-boot", 1) == 0);
@@ -3592,6 +3593,43 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(log->flushedSeq == 7 && !log->logAppendFailed);
     KJ_REQUIRE(splitRecords(readFile(log->logPath)).size() == 7);
 
+    if (rollback) {
+      // The channel's timeout is authoritative here: this owner has no peer
+      // sessions or selected holders, and it never received a final part.
+      KJ_REQUIRE(log->peers.empty() && log->peerCount() == 0);
+      const auto name = durableHostName(ns, incomplete, 1);
+      auto& object = log->objects[name];
+      object.objectName = name;
+      object.shard = object.shardEpoch = object.openEpoch = 1;
+      log->locate(object, ns, incomplete, 1);
+      log->confirmed.insert(1);
+      const auto key = name + "/0";
+      auto& channel = log->channels["writer"];
+      channel.pid = 1;
+      channel.processId = "writer";
+      channel.openFacets.emplace(key, DurableLog::Channel::Open{{object.openEpoch, object.openGeneration}, 1});
+      auto& flight = log->inFlight[2];
+      flight.nodeSeq = 2;
+      flight.part = TransactionPart{2, 0, false};
+      flight.processId = channel.processId;
+      flight.objectKey = log->parsed.at(2).key();
+      flight.shipperKey = key;
+
+      std::string gaveUp(1, 8);  // FROM_GAVE_UP
+      auto put = [&](uint64_t value, unsigned bytes) {
+        for (unsigned i = 0; i < bytes; ++i) gaveUp.push_back(char(value >> (8 * i)));
+      };
+      put(1, 8);  // Current open.
+      put(0, 8);  // No final request.
+      put(key.size(), 2);
+      gaveUp += key;
+      log->onMessage(channel, gaveUp);
+      KJ_REQUIRE(log->isolated.contains(2) && !log->inFlight.contains(2) && log->confirmed.contains(1) &&
+          object.state == DurableLog::ObjectState::REPAIR && !log->recoveryWriteFailed);
+      const auto& decision = log->recoveryStates.at(name).groupExclusions.at({7, 2});
+      KJ_REQUIRE(decision.group->ranges.size() == 1 &&
+          decision.group->ranges[0] == std::make_pair(uint64_t(2), uint64_t(2)));
+    }
     if (rotate) {
       const auto name = durableHostName(ns, late, 1);
       auto& object = log->objects[name];
@@ -3616,8 +3654,12 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(log->startupReady && log->diskTrusted && !log->recoveryReadIncomplete);
     }
     KJ_REQUIRE(log->records.empty() && log->predecessorLogs.at(7).complete);
-    KJ_REQUIRE(log->earlier.at(7).size() == 7 && log->earlierParts.size() == 3);
-    KJ_REQUIRE(log->earlierParts.at({7, 2}).firstSequence == 2 && !log->earlierParts.at({7, 2}).final);
+    KJ_REQUIRE(log->earlier.at(7).size() == (rollback ? 6 : 7) && log->earlierParts.size() == (rollback ? 2 : 3));
+    if (rollback) {
+      KJ_REQUIRE(log->earlierExcluded.at(7).contains(2) && !log->earlier.at(7).contains(2));
+    } else {
+      KJ_REQUIRE(log->earlierParts.at({7, 2}).firstSequence == 2 && !log->earlierParts.at({7, 2}).final);
+    }
     KJ_REQUIRE(log->earlierParts.at({7, 5}).firstSequence == 4 && log->earlierParts.at({7, 5}).final);
     const auto oldReader = log->tailForPage({ns, "new", 1, 1, 7, 0, complete}, true, 4096);
     KJ_REQUIRE(!oldReader.refusal.empty() && oldReader.records.empty(), "legacy RPC cannot expose a partial group");
@@ -3631,8 +3673,9 @@ struct DurableLogChannelTest {
     const auto retainedHistory = log->readSegments(retainedManifest.value(), ns + "/" + complete).wait(io.waitScope);
     KJ_REQUIRE(retainedHistory.size() == 1 && retainedHistory.front().nodeSeq == 3,
         "a reader of the published manifest sees only the legacy record before the multipart group");
-    KJ_REQUIRE(log->earlierParts.size() == 3, "the legacy seal must retain all multipart records");
-    KJ_REQUIRE(log->predecessorLogs.at(7).sealedTo == 1, "the seal watermark must stay before the retained parts");
+    KJ_REQUIRE(log->earlierParts.size() == (rollback ? 2 : 3), "the legacy seal must retain all multipart records");
+    KJ_REQUIRE(log->predecessorLogs.at(7).sealedTo == (rollback ? 3 : 1),
+        "the seal watermark must stay before the first retained part");
 
     auto verify = [&](const std::string& objectId, const std::string& page, uint64_t txn) {
       const DurableLog::ObjectIdentity identity{ns, objectId, "", 2, 2, 1};
@@ -3664,9 +3707,22 @@ struct DurableLogChannelTest {
     log = makeLog();
     log->readRecovery(false).wait(io.waitScope);
     for (uint64_t dataEpoch : {1, 2}) {
+      if (rollback && dataEpoch == 2) break;  // The source decision was already in both the journal and the manifest.
       const auto host = durableHostName(ns, incomplete, dataEpoch);
       KJ_REQUIRE(log->recoveryStates.at(host).exclusions.contains({1, 2}),
-          "the exclusion must survive a fresh read of both data epochs");
+          "the exclusion must survive a fresh read");
+    }
+    if (rollback) {
+      auto lateFinal = recoveryPage(ns + "/" + incomplete, committed);
+      lateFinal.nodeSeq = 9;
+      lateFinal.txn = 2;
+      KJ_REQUIRE(log->recoveryExcluded(lateFinal, TransactionPart{2, 1, true}),
+          "a late, unlisted continuation must still match the restarted group's identity");
+      ++lateFinal.txn;
+      const auto mismatch = kj::runCatchingExceptions([&] {
+        log->recoveryExcluded(lateFinal, TransactionPart{2, 1, true});
+      });
+      KJ_REQUIRE(mismatch != kj::none && KJ_ASSERT_NONNULL(mismatch).getDescription().contains("changed identity"));
     }
   }
 
@@ -4588,7 +4644,8 @@ int main(int argc, char* argv[]) {
   else if (mode == "recovery-requeue") coworkerd::DurableLogChannelTest::recoveryRequeue();
   else if (mode == "recovery-final-per-object") coworkerd::DurableLogChannelTest::recoveryFinalPerObject();
   else if (mode == "recovery-transaction-cut" || mode == "recovery-transaction-startup" ||
-      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-segments" || mode.starts_with("seal-multipart"))
+      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-rollback" ||
+      mode == "recovery-transaction-segments" || mode.starts_with("seal-multipart"))
     coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
   else if (mode == "recovery-transaction-exclusion") coworkerd::DurableLogChannelTest::recoveryTransactionExclusion();
   else if (mode == "peer-multipart-confirmation") coworkerd::DurableLogChannelTest::multipartPeerConfirmation();
