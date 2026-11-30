@@ -9,7 +9,9 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <functional>
 #include <utility>
 
 namespace coworkerd {
@@ -21,6 +23,14 @@ constexpr std::string_view MAGIC = "CWP2";
 constexpr size_t HEADER_FIELDS_BYTES = 28;
 constexpr size_t CRC_BYTES = 4;
 constexpr size_t FIXED_HEADER_BYTES = HEADER_FIELDS_BYTES + CRC_BYTES;
+
+constexpr std::string_view CONTROL_MAGIC = "CWC1";
+constexpr size_t CONTROL_HEADER_FIELDS_BYTES = 8;
+constexpr size_t CONTROL_HEADER_BYTES = CONTROL_HEADER_FIELDS_BYTES + CRC_BYTES;
+constexpr size_t CONTROL_IDENTITY_FIELDS_BYTES = 21;
+constexpr size_t SEQUENCE_BYTES = 8;
+constexpr size_t MIN_CONTROL_BODY_BYTES = CONTROL_IDENTITY_FIELDS_BYTES + 2 + SEQUENCE_BYTES;
+enum class ControlType : uint8_t { TRIM = 1, DROP = 2 };
 
 void put(std::string& out, uint64_t value, size_t bytes) {
   for (size_t i = 0; i < bytes; ++i) out.push_back(char(value >> (8 * i)));
@@ -58,6 +68,65 @@ void closeJournalFd(kj::AutoCloseFd& fd, const std::filesystem::path& path) noex
     const int error = errno;
     KJ_LOG(ERROR, "peer journal descriptor close failed", path.c_str(), error);
   }
+}
+
+void writeEntry(int fd, const std::filesystem::path& path, std::string_view header, std::string_view body) {
+  iovec parts[] = {{const_cast<char*>(header.data()), header.size()}, {const_cast<char*>(body.data()), body.size()}};
+  size_t part = 0;
+  while (part < 2) {
+    const auto written = ::writev(fd, parts + part, 2 - part);
+    if (written < 0 && errno == EINTR) continue;
+    if (written < 0) KJ_FAIL_SYSCALL("writev(peer journal)", errno, path.c_str());
+    KJ_REQUIRE(written > 0, "no progress appending the peer journal", path.c_str());
+    auto left = size_t(written);
+    while (part < 2 && left >= parts[part].iov_len) left -= parts[part++].iov_len;
+    if (part < 2) {
+      parts[part].iov_base = static_cast<char*>(parts[part].iov_base) + left;
+      parts[part].iov_len -= left;
+    }
+  }
+}
+
+void syncFile(int fd, const std::filesystem::path& path) {
+#ifdef __APPLE__
+  KJ_SYSCALL(::fsync(fd), path.c_str());
+#else
+  KJ_SYSCALL(::fdatasync(fd), path.c_str());
+#endif
+}
+
+bool validControl(const PeerJournalControl& control) {
+  if (!validSource(control.source)) return false;
+  if (const auto* trim = std::get_if<PeerJournalControl::Trim>(&control.operation)) return trim->through != 0;
+  const auto& sequences = std::get<PeerJournalControl::Drop>(control.operation).sequences;
+  return !sequences.empty() && sequences.front() != 0 &&
+      std::adjacent_find(sequences.begin(), sequences.end(), std::greater_equal<>()) == sequences.end();
+}
+
+std::optional<PeerJournalControl> decodeControl(std::string_view body) {
+  const auto type = ControlType(body[0]);
+  const auto nodeIdBytes = get(body, 17, 2);
+  const auto instanceBytes = get(body, 19, 2);
+  const auto sequencesOffset = CONTROL_IDENTITY_FIELDS_BYTES + nodeIdBytes + instanceBytes;
+  if (sequencesOffset >= body.size() || (body.size() - sequencesOffset) % SEQUENCE_BYTES != 0) return std::nullopt;
+  const auto count = (body.size() - sequencesOffset) / SEQUENCE_BYTES;
+  PeerJournalControl control{{std::string(body.substr(CONTROL_IDENTITY_FIELDS_BYTES, nodeIdBytes)), get(body, 1, 8),
+      std::string(body.substr(CONTROL_IDENTITY_FIELDS_BYTES + nodeIdBytes, instanceBytes)), get(body, 9, 8)},
+      PeerJournalControl::Trim{0}};
+  if (type == ControlType::TRIM && count == 1) {
+    control.operation = PeerJournalControl::Trim{get(body, sequencesOffset, SEQUENCE_BYTES)};
+  } else if (type == ControlType::DROP) {
+    std::vector<uint64_t> sequences;
+    sequences.reserve(count);
+    for (auto offset = sequencesOffset; offset < body.size(); offset += SEQUENCE_BYTES) {
+      sequences.push_back(get(body, offset, SEQUENCE_BYTES));
+    }
+    control.operation = PeerJournalControl::Drop{std::move(sequences)};
+  } else {
+    return std::nullopt;
+  }
+  if (!validControl(control)) return std::nullopt;
+  return control;
 }
 
 }  // namespace
@@ -102,23 +171,10 @@ PeerJournalFile::Position PeerJournalFile::appendValidated(const PeerJournalSour
   std::lock_guard lock(appendMutex);
   KJ_REQUIRE(fd.get() >= 0 && !failed, "the peer journal file is not accepting appends");
   const Position position{through, through + header.size() + encoded.size()};
-  iovec parts[] = {{header.data(), header.size()}, {const_cast<char*>(encoded.data()), encoded.size()}};
   // A failed write may leave a prefix of this entry. Refuse later appends so
   // the sync worker can remove that prefix without discarding any receipt.
   failed = true;
-  size_t part = 0;
-  while (part < 2) {
-    const auto written = ::writev(fd.get(), parts + part, 2 - part);
-    if (written < 0 && errno == EINTR) continue;
-    if (written < 0) KJ_FAIL_SYSCALL("writev(peer journal)", errno, path.c_str());
-    KJ_REQUIRE(written > 0, "no progress appending the peer journal", path.c_str());
-    auto left = size_t(written);
-    while (part < 2 && left >= parts[part].iov_len) left -= parts[part++].iov_len;
-    if (part < 2) {
-      parts[part].iov_base = static_cast<char*>(parts[part].iov_base) + left;
-      parts[part].iov_len -= left;
-    }
-  }
+  writeEntry(fd.get(), path, header, encoded);
   through = position.end;
   failed = false;
   return position;
@@ -155,11 +211,7 @@ void PeerJournalFile::Closed::sync() {
   // The kernel can report a writeback error only once. A subsequent successful
   // syscall would not establish durability for the data involved in that error.
   syncFailed = true;
-#ifdef __APPLE__
-  KJ_SYSCALL(::fsync(fd.get()), path.c_str());
-#else
-  KJ_SYSCALL(::fdatasync(fd.get()), path.c_str());
-#endif
+  syncFile(fd.get(), path);
   if (discardEmpty) {
     // The file issued no receipt. Persist its removal in the same directory
     // sync that completes repair before the caller returns the disk charge.
@@ -218,6 +270,101 @@ PeerJournalFile::Scan PeerJournalFile::scan(const std::filesystem::path& path, u
   KJ_REQUIRE(stat.st_size >= 0 && uint64_t(stat.st_size) == size,
       "peer journal file changed during scan", path.c_str());
   return {offset, Scan::End::COMPLETE};
+}
+
+PeerJournalControlFile::PeerJournalControlFile(std::filesystem::path path, uint32_t recordLimit, uint64_t fileLimit)
+    : path(std::move(path)), fd(openFile(this->path, O_WRONLY | O_CREAT | O_EXCL)),
+      recordLimit(recordLimit), fileLimit(fileLimit) {}
+
+PeerJournalControlFile::~PeerJournalControlFile() noexcept { closeJournalFd(fd, path); }
+
+PeerJournalFile::Position PeerJournalControlFile::appendAndSync(const PeerJournalControl& control) {
+  const auto* trim = std::get_if<PeerJournalControl::Trim>(&control.operation);
+  const auto* drop = std::get_if<PeerJournalControl::Drop>(&control.operation);
+  const auto count = drop ? drop->sequences.size() : 1;
+  KJ_REQUIRE(count <= recordLimit / SEQUENCE_BYTES && validControl(control), "invalid peer journal control");
+  const auto& source = control.source;
+  const uint64_t bodyBytes = CONTROL_IDENTITY_FIELDS_BYTES + source.nodeId.size() + source.instance.size() +
+      uint64_t(count) * SEQUENCE_BYTES;
+  KJ_REQUIRE(bodyBytes <= recordLimit, "peer journal control exceeds the record limit");
+  const auto entryBytes = CONTROL_HEADER_BYTES + bodyBytes + CRC_BYTES;
+
+  std::lock_guard lock(appendMutex);
+  KJ_REQUIRE(!failed, "the peer journal control file is sealed after an I/O failure", path.c_str());
+  KJ_REQUIRE(entryBytes <= fileLimit - through, "peer journal control file is full", path.c_str());
+  auto trimEntry = trimWatermarks.end();
+  // Reserve the entry before I/O, and discard a new entry if the append fails.
+  KJ_DEFER(if (trimEntry != trimWatermarks.end() && trimEntry->second == 0) trimWatermarks.erase(trimEntry));
+  if (trim) {
+    trimEntry = trimWatermarks.try_emplace(TrimSource{source.nodeId, source.nodeEpoch, source.instance}, 0).first;
+    KJ_REQUIRE(trim->through >= trimEntry->second, "peer journal trim goes backwards", path.c_str());
+  }
+  std::string header(CONTROL_MAGIC);
+  put(header, bodyBytes, 4);
+  put(header, crc32c(header), CRC_BYTES);
+  std::string body;
+  body.reserve(bodyBytes + CRC_BYTES);
+  put(body, uint8_t(drop ? ControlType::DROP : ControlType::TRIM), 1);
+  put(body, source.nodeEpoch, 8);
+  put(body, source.receiverEpoch, 8);
+  put(body, source.nodeId.size(), 2);
+  put(body, source.instance.size(), 2);
+  body += source.nodeId;
+  body += source.instance;
+  if (drop) {
+    for (auto sequence : drop->sequences) put(body, sequence, SEQUENCE_BYTES);
+  } else {
+    put(body, trim->through, SEQUENCE_BYTES);
+  }
+  put(body, crc32c(body), CRC_BYTES);
+
+  const auto parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+  auto directory = openFile(parent, O_RDONLY | O_DIRECTORY);
+  KJ_DEFER(closeJournalFd(directory, parent));
+  failed = true;
+  writeEntry(fd.get(), path, header, body);
+  syncFile(fd.get(), path);
+  KJ_SYSCALL(::fsync(directory.get()), parent.c_str());
+  const PeerJournalFile::Position position{through, through + entryBytes};
+  if (trim) trimEntry->second = trim->through;
+  through = position.end;
+  failed = false;
+  return position;
+}
+
+PeerJournalFile::Scan PeerJournalControlFile::scan(const std::filesystem::path& path, uint32_t recordLimit,
+    kj::FunctionParam<void(PeerJournalControl&&)> visit) {
+  using End = PeerJournalFile::Scan::End;
+  const auto fd = openFile(path, O_RDONLY | O_NONBLOCK);
+  struct stat status;
+  KJ_SYSCALL(::fstat(fd.get(), &status), path.c_str());
+  KJ_REQUIRE(S_ISREG(status.st_mode) && status.st_size >= 0, "invalid peer journal control file", path.c_str());
+  const uint64_t size = status.st_size;
+  uint64_t offset = 0;
+  while (offset < size) {
+    if (size - offset < CONTROL_HEADER_BYTES) return {offset, End::TORN};
+    std::string header(CONTROL_HEADER_BYTES, '\0');
+    readExactly(fd.get(), header);
+    if (!header.starts_with(CONTROL_MAGIC) || get(header, CONTROL_HEADER_FIELDS_BYTES, CRC_BYTES) !=
+        crc32c(std::string_view(header).substr(0, CONTROL_HEADER_FIELDS_BYTES))) return {offset, End::CORRUPT};
+    const auto bodyBytes = get(header, 4, 4);
+    if (bodyBytes < MIN_CONTROL_BODY_BYTES) return {offset, End::CORRUPT};
+    const auto entryBytes = CONTROL_HEADER_BYTES + bodyBytes + CRC_BYTES;
+    if (size - offset < entryBytes) return {offset, End::TORN};
+    if (bodyBytes > recordLimit) return {offset, End::RECORD_LIMIT};
+    std::string body(bodyBytes + CRC_BYTES, '\0');
+    readExactly(fd.get(), body);
+    const auto fields = std::string_view(body).substr(0, bodyBytes);
+    if (get(body, bodyBytes, CRC_BYTES) != crc32c(fields)) return {offset, End::CORRUPT};
+    auto control = decodeControl(fields);
+    if (!control) return {offset, End::CORRUPT};
+    visit(std::move(*control));
+    offset += entryBytes;
+  }
+  KJ_SYSCALL(::fstat(fd.get(), &status), path.c_str());
+  KJ_REQUIRE(status.st_size >= 0 && uint64_t(status.st_size) == size,
+      "peer journal control file changed during scan", path.c_str());
+  return {offset, End::COMPLETE};
 }
 
 }  // namespace coworkerd
