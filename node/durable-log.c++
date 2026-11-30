@@ -3872,7 +3872,7 @@ void DurableLog::isolateRecords(const std::vector<uint64_t>& positions,
   // prevents file replacement, publication and every subsequent confirmation.
   if (!exclusions.empty()) appendRecovery(exclusions, true);
   for (auto sequence : dropped) {
-    if (isolated.insert(sequence).second) ++sealSelectionRevision;
+    if (isolated.insert(sequence).second) changedSealPosition(sequence);
     auto record = parsed.find(sequence);
     if (record != parsed.end()) {
       auto* object = objectOf(hostNameOf(record->second));
@@ -3954,9 +3954,22 @@ kj::Promise<void> DurableLog::sealLoop() {
   }
 }
 
-bool DurableLog::sealSelectionCurrent(uint64_t epoch, uint64_t revision) const {
-  return !epochChanging && nodeEpoch == epoch && sealSelectionRevision == revision &&
+bool DurableLog::sealEpochCurrent(uint64_t epoch) const {
+  return !epochChanging && nodeEpoch == epoch &&
       !recoveryPublishWaiters && !recoveryWriteFailed && !sealDrainExpired();
+}
+
+bool DurableLog::sealSelectionCurrent(uint64_t epoch, uint64_t revision) const {
+  return sealEpochCurrent(epoch) && sealSelectionRevision == revision;
+}
+
+bool DurableLog::multipartSealSelectionCurrent(uint64_t epoch, uint64_t revision) const {
+  return sealEpochCurrent(epoch) && multipartSealSelectionRevision == revision;
+}
+
+void DurableLog::changedSealPosition(uint64_t sequence) {
+  ++sealSelectionRevision;
+  if (sequence <= multipartSealSelectionThrough) ++multipartSealSelectionRevision;
 }
 
 // Seals the records this node's peers hold, in sequence order up to a complete transaction boundary.
@@ -3967,11 +3980,12 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
   sealing = true;
   const auto release = kj::defer([this]() { sealing = false; });
   if (multipartSeal) {
-    if (sealSelectionCurrent(multipartSeal->epoch, multipartSeal->revision)) {
+    if (multipartSealSelectionCurrent(multipartSeal->epoch, multipartSeal->revision)) {
       co_await publishMultipartSeal();
       co_return;
     }
     multipartSeal.reset();
+    multipartSealSelectionThrough = 0;
   }
   const auto selectionEpoch = nodeEpoch;
   const auto selectionRevision = sealSelectionRevision;
@@ -4169,8 +4183,10 @@ kj::Promise<void> DurableLog::finishSeal(uint64_t first, uint64_t last, uint64_t
 
 kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selectionEnd) {
   const auto epoch = nodeEpoch;
-  const auto revision = sealSelectionRevision;
-  const auto current = [&] { return sealSelectionCurrent(epoch, revision); };
+  const auto revision = multipartSealSelectionRevision;
+  const auto current = [&] { return multipartSealSelectionCurrent(epoch, revision); };
+  multipartSealSelectionThrough = selectionEnd;
+  KJ_DEFER(if (!multipartSeal) multipartSealSelectionThrough = 0);
   struct Pending {
     LogRecord first;
     uint32_t nextPart;
@@ -4237,6 +4253,8 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
     }
   }
   if (!last) co_return;
+  // Later positions can change while this fixed prefix is being uploaded.
+  multipartSealSelectionThrough = last;
 
   const auto first = records.upper_bound(sealedSeq)->first;
   std::map<std::string, SealPublication> publications;
@@ -4296,16 +4314,17 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
 kj::Promise<void> DurableLog::publishMultipartSeal() {
   auto& seal = *multipartSeal;
   while (!seal.remaining.empty()) {
-    if (!sealSelectionCurrent(seal.epoch, seal.revision)) co_return;
+    if (!multipartSealSelectionCurrent(seal.epoch, seal.revision)) co_return;
     const auto entry = seal.remaining.begin();
     auto* object = objectOf(entry->first);
     if (object == nullptr || !co_await writeManifest(*object, false, std::nullopt, nullptr, &entry->second)) co_return;
     seal.published.insert(entry->first);
     seal.remaining.erase(entry);
   }
-  if (!sealSelectionCurrent(seal.epoch, seal.revision)) co_return;
+  if (!multipartSealSelectionCurrent(seal.epoch, seal.revision)) co_return;
   auto completed = std::move(seal);
   multipartSeal.reset();
+  multipartSealSelectionThrough = 0;
   co_await finishSeal(completed.first, completed.last, completed.segment, completed.epoch,
       completed.published, completed.frames);
 }
@@ -4437,7 +4456,7 @@ kj::Promise<bool> DurableLog::writeManifest(Object& object, bool withSnapshot,
   }
   auto validImage = [&]() {
     if (recoveryWriteFailed) return false;
-    if (publication && (!sealSelectionCurrent(publication->epoch, publication->revision) ||
+    if (publication && (!multipartSealSelectionCurrent(publication->epoch, publication->revision) ||
         publication->shardEpoch != object.shardEpoch)) return false;
     if (image == nullptr) return true;
     if (object.state != image->state || object.shardEpoch != image->shardEpoch || object.dataEpoch != image->dataEpoch ||
@@ -4719,7 +4738,7 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
     noteEarlierRetired(record->nodeEpoch, *record);
     forgetParsedRecord(sequence);
     confirmed.erase(sequence);
-    ++sealSelectionRevision;
+    changedSealPosition(sequence);
     records.erase(entry);
   }
   std::vector<EarlierPosition> precedingSequences;
