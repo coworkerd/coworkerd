@@ -1264,6 +1264,11 @@ void ordinaryResourceAdmission() {
   KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 9) * MiB, budget) == nullptr);
   KJ_REQUIRE(kj::StringPtr(MemoryWatermark::ordinaryDaemonRefusal(0, budget)) == "node memory sample unavailable");
 
+  KJ_REQUIRE(descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "socket()", strerror(EMFILE))));
+  KJ_REQUIRE(descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "accept()", strerror(ENFILE))));
+  KJ_REQUIRE(!descriptorLimitError(KJ_EXCEPTION(FAILED, "accept()", strerror(EMFILE))));
+  KJ_REQUIRE(!descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "socket()", strerror(EAGAIN))));
+
   constexpr auto fixed = poolDescriptors(4, 1, 512) + OTHER_INGRESS_DESCRIPTORS;
   KJ_REQUIRE(invocationSocketLimit(65536, fixed) == 62208);
   InvocationSocketBudget sockets(3);

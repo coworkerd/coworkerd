@@ -311,13 +311,6 @@ struct InvocationSocketCredit {
   const InvocationSocket kind;
 };
 
-bool descriptorConnectFailure(const kj::Exception& error) {
-  // The pinned KJ maps these socket creation errors to OVERLOADED and
-  // appends the strerror for the original syscall, without exposing errno.
-  return error.getType() == kj::Exception::Type::OVERLOADED &&
-      (error.getDescription().contains(strerror(EMFILE)) || error.getDescription().contains(strerror(ENFILE)));
-}
-
 class RuntimeConnection final: private kj::TaskSet::ErrorHandler,
     public std::enable_shared_from_this<RuntimeConnection> {
 public:
@@ -537,7 +530,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           } catch (const kj::Exception& error) {
             if (threadedDurable) throw;
             // There is no stream yet and none of this call's preface was sent.
-            if (descriptorConnectFailure(error)) refuseCapacity("node descriptors");
+            if (descriptorLimitError(error)) refuseCapacity("node descriptors");
             refuseOwner("native connection unavailable before dispatch");
           }
         }

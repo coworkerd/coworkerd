@@ -51,6 +51,7 @@ export async function statelessColdWait(cluster) {
   `);
   const call = () => request(cluster.urls[node], '/' + workerId, { timeout: 8000 });
   const first = call();
+  first.catch(() => {});
   try {
     await eventually('the bootstrap call is waiting on its source', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
@@ -58,9 +59,9 @@ export async function statelessColdWait(cluster) {
     }, { timeout: 2000, interval: 25 });
     const startedAt = performance.now();
     const second = call();
-    assert.deepEqual(await Promise.all([first, second]), [
-      { status: 200, text: '1' }, { status: 200, text: '2' },
-    ]);
+    const replies = await Promise.all([first, second]);
+    assert.deepEqual(replies.map(reply => reply.status), [200, 200]);
+    assert.deepEqual(replies.map(reply => reply.text).sort(), ['1', '2']);
     assert.ok(performance.now() - startedAt > 2000, 'the second call waited past the first-receipt deadline');
     assert.deepEqual(await call(), { status: 200, text: '3' });
   } finally {

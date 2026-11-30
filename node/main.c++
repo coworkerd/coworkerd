@@ -10600,7 +10600,7 @@ public:
       std::optional<ServerConfig::TcpKeepalive> keepalive, kj::Timer& timer)
       : inner(kj::mv(inner)), runtime(runtime), keepalive(keepalive), timer(timer) {}
   kj::Promise<kj::Own<kj::AsyncIoStream>> accept() override {
-    auto connection = track(co_await inner->accept());
+    auto connection = track(co_await acceptWithRetry([this] { return inner->accept(); }));
     if (keepalive) {
       applyKeepalive(*connection);
       co_await coworkerd::yieldForIngress(timer);
@@ -10608,7 +10608,7 @@ public:
     co_return kj::mv(connection);
   }
   kj::Promise<kj::AuthenticatedStream> acceptAuthenticated() override {
-    auto connection = co_await inner->acceptAuthenticated();
+    auto connection = co_await acceptWithRetry([this] { return inner->acceptAuthenticated(); });
     connection.stream = track(kj::mv(connection.stream));
     if (keepalive) {
       applyKeepalive(*connection.stream);
@@ -10621,6 +10621,19 @@ public:
   void setsockopt(int level, int option, const void* value, uint length) override { inner->setsockopt(level, option, value, length); }
   void getsockname(struct sockaddr* address, uint* length) override { inner->getsockname(address, length); }
 private:
+  template <typename Accept>
+  auto acceptWithRetry(Accept accept) -> decltype(accept()) {
+    for (;;) {
+      try {
+        co_return co_await accept();
+      } catch (const kj::Exception& error) {
+        if (!coworkerd::descriptorLimitError(error)) throw;
+      }
+      // The failed syscall holds no new socket. Leave the listener in place
+      // while existing connections can complete and release their descriptors.
+      co_await timer.afterDelay(25 * kj::MILLISECONDS);
+    }
+  }
   kj::Own<kj::AsyncIoStream> track(kj::Own<kj::AsyncIoStream> socket) {
     return runtime.trackInvocationSocket(kj::mv(socket),
         keepalive ? coworkerd::InvocationSocket::INGRESS : coworkerd::InvocationSocket::BINDING);
