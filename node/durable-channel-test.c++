@@ -2876,6 +2876,120 @@ struct DurableLogChannelTest {
     return std::move(recoveryWal(name, {{page, true}}).front());
   }
 
+  static void recoveryTransactionExclusion() {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-group-exclusion-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    ObjectStoreConfig config;
+    config.backend = "directory"; config.directory = temp; config.endpoint = "unused";
+    MembershipView membership;
+    auto makeLog = [&] {
+      return std::make_unique<DurableLog>(DurableLog::Settings{"owner", "instance", temp, {}},
+          config, io.provider->getNetwork(), io.provider->getTimer(), *io.lowLevelProvider, membership, DurableLog::Hooks{});
+    };
+    const std::string ns(64, 'a'), id(64, 'b'), page(512, 'v');
+    const auto host = durableHostName(ns, id, 1);
+    auto log = makeLog();
+    log->setNodeEpoch(9).wait(io.waitScope);
+    auto& object = log->objects[host];
+    object.objectName = host;
+    log->locate(object, ns, id, 1);
+    object.shard = 1;
+    object.shardEpoch = 1;
+    const auto logDirectory = log->logDirectory();
+    const auto path = logDirectory / "00000000000000000009.recovery";
+    auto remember = [&](LogRecord record, std::optional<TransactionPart> part = std::nullopt) {
+      record.nodeEpoch = 9;
+      auto encoded = std::make_shared<const std::string>(
+          part ? encodeTransactionPart(record, *part) : encodeLogRecord(record));
+      log->pendingLogAppends.push_back({encoded, record.nodeSeq, true});
+      log->records.emplace(record.nodeSeq, std::move(encoded));
+      log->rememberParsedRecord(record);
+    };
+    auto legacy = recoveryPage(ns + "/" + id, page);
+    legacy.facetId = 1;
+    remember(legacy);
+    log->isolateRecords({1}, host, "earlier legacy exclusion");
+    const auto prefix = readFile(path);
+    auto wal = recoveryWal(ns + "/" + id, {{page, false}, {page, false}, {page, true}});
+    wal[0].nodeSeq = 2; wal[1].nodeSeq = 3; wal[2].nodeSeq = 5;
+    legacy.nodeSeq = 4;
+    legacy.nodeEpoch = 9;
+    for (size_t i = 0; i < wal.size(); ++i) {
+      if (i == 2) remember(legacy);
+      wal[i].nodeEpoch = 9;
+      wal[i].txn = 2;
+      remember(wal[i], TransactionPart{2, uint32_t(i), i == 2});
+    }
+    log->driveLogWrites();
+    log->waitForLogWrites().wait(io.waitScope);
+    KJ_REQUIRE(log->flushedSeq == 5);
+    log->confirmed.insert(2);  // An earlier part may already have transport credit.
+    log->isolateRecords({5}, host, "exclusion includes the entire group");
+    KJ_REQUIRE(log->isolated.contains(2) && log->isolated.contains(3) && log->isolated.contains(5));
+    KJ_REQUIRE(!log->isolated.contains(4));
+    log.reset();
+    const auto tail = readFile(path).substr(prefix.size());
+    KJ_REQUIRE(splitRecords(tail).size() == 1, "the group must add just one recovery frame");
+
+    auto reload = [&](std::string_view groupFrame) {
+      std::ofstream file(path, std::ios::binary | std::ios::trunc);
+      file << prefix << groupFrame;
+      file.close();
+      KJ_REQUIRE(file.good());
+      auto reopened = makeLog();
+      reopened->nodeEpoch = 10;
+      reopened->readOwnLog(false).wait(io.waitScope);
+      return reopened;
+    };
+    for (size_t length : {size_t(1), size_t(4), tail.size() / 2, tail.size() - 5, tail.size() - 1}) {
+      auto reopened = reload(std::string_view(tail).substr(0, length));
+      const auto& restored = reopened->recoveryStates.at(host);
+      KJ_REQUIRE(restored.exclusions.size() == 1 && restored.exclusions.contains({1, 1}));
+      KJ_REQUIRE(restored.groupExclusions.empty() && reopened->recoveryReadIncomplete);
+      KJ_REQUIRE(reopened->earlier.at(9).size() == 4 && reopened->earlierParts.size() == 3,
+          "a torn exclusion must retain every WAL part");
+    }
+    auto badCrc = tail;
+    badCrc.back() ^= 1;
+    KJ_REQUIRE(reload(badCrc)->recoveryStates.at(host).exclusions.size() == 1);
+    auto reopened = reload(tail);
+    const auto& restored = reopened->recoveryStates.at(host);
+    const std::vector<std::pair<uint64_t, uint64_t>> exact{{2, 3}, {5, 5}};
+    KJ_REQUIRE(!reopened->recoveryReadIncomplete && restored.exclusions.size() == 4);
+    KJ_REQUIRE(restored.groupExclusions.at({9, 2}).group->ranges == exact);
+    KJ_REQUIRE(reopened->earlier.at(9).size() == 1 && reopened->earlier.at(9).contains(4));
+    KJ_REQUIRE(reopened->earlierParts.empty() && reopened->earlierExcluded.at(9).size() == 4);
+    KJ_REQUIRE(!reopened->recoveryExcluded(legacy, std::nullopt), "an interleaved record is outside the ranges");
+    auto wrongFacet = wal.back();
+    ++wrongFacet.facetId;
+    auto error = kj::runCatchingExceptions([&] {
+      reopened->recoveryExcluded(wrongFacet, TransactionPart{2, 2, true});
+    });
+    KJ_REQUIRE(error != kj::none, "a different identity cannot use an excluded position");
+    wal.back().nodeSeq = 6;
+    KJ_REQUIRE(reopened->recoveryExcluded(wal.back(), TransactionPart{2, 3, true}), "a late part is fenced by identity");
+
+    reopened = makeLog();
+    reopened->readRecovery(false).wait(io.waitScope);
+    reopened->setNodeEpoch(10).wait(io.waitScope);
+    reopened->predecessorLogs[9].complete = true;
+    reopened->cleanupClosedEpoch().wait(io.waitScope);
+    KJ_REQUIRE(!std::filesystem::exists(path), "the old epoch is retired after carrying its exclusions");
+    const auto carried = splitRecords(readFile(logDirectory / "00000000000000000010.recovery"));
+    const auto groupFrames = std::count_if(carried.begin(), carried.end(), [](const auto& frame) {
+      return frame.size() > 4 && uint8_t(frame[4]) == uint8_t(DurableLog::RecoveryKind::ISOLATED_GROUP);
+    });
+    KJ_REQUIRE(groupFrames == 1, "retiring an epoch must carry the whole group in one frame");
+    reopened.reset();
+    auto carriedLog = makeLog();
+    carriedLog->readRecovery(false).wait(io.waitScope);
+    const auto& carriedState = carriedLog->recoveryStates.at(host);
+    KJ_REQUIRE(carriedState.exclusions.size() == 4 && !carriedState.exclusions.contains({1, 4}));
+    KJ_REQUIRE(carriedState.groupExclusions.at({9, 2}).group->ranges == exact);
+  }
+
   static void recoveryTransactionCut(std::string_view mode) {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-recovery-transaction-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -3907,6 +4021,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "recovery-transaction-cut" || mode == "recovery-transaction-startup" ||
       mode == "recovery-transaction-rotation" || mode == "recovery-transaction-segments")
     coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
+  else if (mode == "recovery-transaction-exclusion") coworkerd::DurableLogChannelTest::recoveryTransactionExclusion();
   else if (mode == "recovery-final-round" || mode == "recovery-live-owner" || mode == "recovery-local-restart")
     coworkerd::DurableLogChannelTest::recoveryCollection(mode == "recovery-live-owner", mode == "recovery-local-restart");
   else if (mode == "restored-tail" || mode == "restored-tail-negative")

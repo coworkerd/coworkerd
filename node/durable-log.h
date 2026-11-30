@@ -777,20 +777,35 @@ private:
   bool writeCacheMarker(bool clean);
   enum class RecoveryKind : uint8_t {
     HEADER, REPAIR_BEGIN, ISOLATED, REPAIR_DONE, REBUILD_BEGIN, REBUILD_DONE,
-    PUBLISHED, HEAL_BEGIN, HEAL_DONE
+    PUBLISHED, HEAL_BEGIN, HEAL_DONE, ISOLATED_GROUP
   };
   using RecoveryGeneration = std::pair<uint64_t, uint64_t>;
+  // The journal header identifies the local node. Its registered owner epoch
+  // identifies the originating process instance even after a restart.
+  using RecoveryGroupKey = std::pair<uint64_t, uint64_t>;  // owner epoch and first owner sequence
+  struct RecoveryGroup {
+    RecoveryGroupKey key;
+    uint64_t sourceDataEpoch = 0, txn = 0;
+    uint32_t facet = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;  // inclusive, sorted and coalesced
+  };
   struct RecoveryEvent {
     RecoveryKind kind = RecoveryKind::HEADER;
     std::string objectName;
     RecoveryGeneration generation;
     uint64_t shardEpoch = 0, nodeSeq = 0, dataEpoch = 0;
     uint32_t shard = 0;
+    std::optional<RecoveryGroup> group;
+  };
+  struct RecoveryExclusion {
+    RecoveryGeneration generation;
+    std::optional<RecoveryGroupKey> group;
   };
   struct RecoveryState {
     RecoveryGeneration repair, rebuild, repaired;
     bool repairPending = false, rebuildPending = false, published = false, healing = false;
-    std::map<std::pair<uint64_t, uint64_t>, RecoveryGeneration> exclusions;
+    std::map<std::pair<uint64_t, uint64_t>, RecoveryExclusion> exclusions;
+    std::map<RecoveryGroupKey, RecoveryEvent> groupExclusions;
   };
   struct RecoveryEpoch {
     bool modern = false, complete = false, crossedBoot = false, present = false;
@@ -801,6 +816,13 @@ private:
   bool appendRecovery(const std::vector<RecoveryEvent>& events, bool sync);
   bool beginRepair(Object& object);
   RecoveryEvent recoveryEvent(RecoveryKind kind, const Object& object, RecoveryGeneration generation) const;
+  bool recoveryExcluded(const LogRecord& record, std::optional<TransactionPart> part) const;
+  static bool validRecoveryGroup(const RecoveryGroup& group);
+  static bool matchesRecoveryGroup(const RecoveryEvent& event, const LogRecord& record, TransactionPart part);
+  RecoveryEvent recoveryGroupEvent(const Object& object, RecoveryGeneration generation,
+      const LogRecord& record, TransactionPart part) const;
+  static void addRecoveryGroupSequence(RecoveryEvent& event, const LogRecord& record, TransactionPart part);
+  static std::string recoveryGroupSource(const RecoveryEvent& event);
   void failRecovery(const std::string& reason);
   bool markCrossedBoot(uint64_t epoch);
   // The records this node's own log files hold, and each database cut back to the position they name.
