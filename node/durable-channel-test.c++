@@ -2901,8 +2901,10 @@ struct DurableLogChannelTest {
     const auto path = logDirectory / "00000000000000000009.recovery";
     auto remember = [&](LogRecord record, std::optional<TransactionPart> part = std::nullopt) {
       record.nodeEpoch = 9;
-      auto encoded = part ? encodeTransactionPart(record, *part) : encodeLogRecord(record);
-      log->records.emplace(record.nodeSeq, std::make_shared<const std::string>(std::move(encoded)));
+      auto encoded = std::make_shared<const std::string>(
+          part ? encodeTransactionPart(record, *part) : encodeLogRecord(record));
+      log->pendingLogAppends.push_back({encoded, record.nodeSeq, true});
+      log->records.emplace(record.nodeSeq, std::move(encoded));
       log->rememberParsedRecord(record);
     };
     auto legacy = recoveryPage(ns + "/" + id, page);
@@ -2912,14 +2914,17 @@ struct DurableLogChannelTest {
     const auto prefix = readFile(path);
     auto wal = recoveryWal(ns + "/" + id, {{page, false}, {page, false}, {page, true}});
     wal[0].nodeSeq = 2; wal[1].nodeSeq = 3; wal[2].nodeSeq = 5;
+    legacy.nodeSeq = 4;
+    legacy.nodeEpoch = 9;
     for (size_t i = 0; i < wal.size(); ++i) {
+      if (i == 2) remember(legacy);
       wal[i].nodeEpoch = 9;
       wal[i].txn = 2;
       remember(wal[i], TransactionPart{2, uint32_t(i), i == 2});
     }
-    legacy.nodeSeq = 4;
-    legacy.nodeEpoch = 9;
-    remember(legacy);
+    log->driveLogWrites();
+    log->waitForLogWrites().wait(io.waitScope);
+    KJ_REQUIRE(log->flushedSeq == 5);
     log->confirmed.insert(2);  // An earlier part may already have transport credit.
     log->isolateRecords({5}, host, "exclusion includes the entire group");
     KJ_REQUIRE(log->isolated.contains(2) && log->isolated.contains(3) && log->isolated.contains(5));
@@ -2935,7 +2940,7 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(file.good());
       auto reopened = makeLog();
       reopened->nodeEpoch = 10;
-      reopened->readRecovery(false).wait(io.waitScope);
+      reopened->readOwnLog(false).wait(io.waitScope);
       return reopened;
     };
     for (size_t length : {size_t(1), size_t(4), tail.size() / 2, tail.size() - 5, tail.size() - 1}) {
@@ -2943,6 +2948,8 @@ struct DurableLogChannelTest {
       const auto& restored = reopened->recoveryStates.at(host);
       KJ_REQUIRE(restored.exclusions.size() == 1 && restored.exclusions.contains({1, 1}));
       KJ_REQUIRE(restored.groupExclusions.empty() && reopened->recoveryReadIncomplete);
+      KJ_REQUIRE(reopened->earlier.at(9).size() == 4 && reopened->earlierParts.size() == 3,
+          "a torn exclusion must retain every WAL part");
     }
     auto badCrc = tail;
     badCrc.back() ^= 1;
@@ -2952,6 +2959,8 @@ struct DurableLogChannelTest {
     const std::vector<std::pair<uint64_t, uint64_t>> exact{{2, 3}, {5, 5}};
     KJ_REQUIRE(!reopened->recoveryReadIncomplete && restored.exclusions.size() == 4);
     KJ_REQUIRE(restored.groupExclusions.at({9, 2}).group->ranges == exact);
+    KJ_REQUIRE(reopened->earlier.at(9).size() == 1 && reopened->earlier.at(9).contains(4));
+    KJ_REQUIRE(reopened->earlierParts.empty() && reopened->earlierExcluded.at(9).size() == 4);
     KJ_REQUIRE(!reopened->recoveryExcluded(legacy, std::nullopt), "an interleaved record is outside the ranges");
     auto wrongFacet = wal.back();
     ++wrongFacet.facetId;
@@ -2962,7 +2971,8 @@ struct DurableLogChannelTest {
     wal.back().nodeSeq = 6;
     KJ_REQUIRE(reopened->recoveryExcluded(wal.back(), TransactionPart{2, 3, true}), "a late part is fenced by identity");
 
-    reopened->nodeEpoch = 0;
+    reopened = makeLog();
+    reopened->readRecovery(false).wait(io.waitScope);
     reopened->setNodeEpoch(10).wait(io.waitScope);
     reopened->predecessorLogs[9].complete = true;
     reopened->cleanupClosedEpoch().wait(io.waitScope);
