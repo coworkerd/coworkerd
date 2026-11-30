@@ -64,7 +64,7 @@ public:
     return reserveDirection(2 * bytes + 4096, false);
   }
 
-  void holdCanceledSend(kj::Promise<void> settled, kj::Own<void> credit = nullptr) {
+  void holdCanceledSend(kj::Promise<void> settled, kj::Own<void> credit = {}) {
     draining.add(kj::mv(settled).attach(kj::mv(credit)));
   }
 
