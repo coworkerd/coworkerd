@@ -70,7 +70,7 @@ void putText(std::string& out, const std::string& value) {
   putU8(out, uint8_t(value.size() >> 8));
   out += value;
 }
-void putBytes(std::string& out, const std::string& value) {
+void putBytes(std::string& out, std::string_view value) {
   putU32(out, uint32_t(value.size()));
   out += value;
 }
@@ -439,7 +439,8 @@ const char* partMetadataError(const LogRecord& record, TransactionPart part, boo
 }
 
 std::optional<LogRecord> decodeRecord(
-    std::string_view bytes, std::optional<TransactionPart>* part, std::string* error, bool copyWal) {
+    std::string_view bytes, std::optional<TransactionPart>* part, std::string* error, bool copyWal,
+    std::string_view* walFrames = nullptr) {
   const auto fail = [&](const char* reason) -> std::optional<LogRecord> {
     if (error != nullptr) *error = reason;
     return std::nullopt;
@@ -494,7 +495,20 @@ std::optional<LogRecord> decodeRecord(
     record.header.assign(header);
     record.frameBytes.assign(frames);
   }
+  if (walFrames) *walFrames = frames;
   return record;
+}
+
+bool walCommitBoundary(const LogRecord& record, std::string_view frames, bool endsAtCommit) {
+  const size_t frameSize = 24 + size_t(record.pageSize);
+  uint32_t commits = 0;
+  bool committed = false;
+  for (size_t offset = 0; offset < frames.size(); offset += frameSize) {
+    const auto* frame = reinterpret_cast<const unsigned char*>(frames.data() + offset);
+    committed = beU32(frame + 4) != 0;
+    commits += committed;
+  }
+  return commits == record.commits && committed == endsAtCommit;
 }
 
 }  // namespace
@@ -577,7 +591,8 @@ kj::Promise<std::vector<std::string_view>> startupFrames(std::string_view bytes,
 }
 }  // namespace
 
-std::string encodeSegment(const SegmentHeader& header, const std::vector<std::string>& records) {
+template <typename Records>
+static std::string encodeSegmentWithRecords(const SegmentHeader& header, const Records& records) {
   std::ostringstream index;
   index << "{\"nodeId\":" << quote(header.nodeId) << ",\"nodeEpoch\":\"" << header.nodeEpoch << "\",\"segment\":\""
         << header.segment << "\",\"firstSeq\":\"" << header.firstSeq << "\",\"lastSeq\":\"" << header.lastSeq
@@ -598,6 +613,10 @@ std::string encodeSegment(const SegmentHeader& header, const std::vector<std::st
   for (const auto& record : records) putBytes(out, record);
   out += sha256Bytes(out);
   return out;
+}
+
+std::string encodeSegment(const SegmentHeader& header, const std::vector<std::string>& records) {
+  return encodeSegmentWithRecords(header, records);
 }
 
 namespace {
@@ -903,15 +922,7 @@ TransactionBoundaryValidator::Result TransactionBoundaryValidator::push(
     if (auto reason = frameShapeError(record, record.frameBytes.size())) return refuse(reason);
     if (!record.firstFrame || uint64_t(record.firstFrame) + record.frames > std::numeric_limits<uint32_t>::max())
       return refuse("invalid WAL frame range");
-    const size_t frameSize = 24 + size_t(record.pageSize);
-    uint32_t commits = 0;
-    bool endsAtCommit = false;
-    for (size_t offset = 0; offset < record.frameBytes.size(); offset += frameSize) {
-      const auto* frame = reinterpret_cast<const unsigned char*>(record.frameBytes.data() + offset);
-      endsAtCommit = beU32(frame + 4) != 0;
-      commits += endsAtCommit;
-    }
-    if (commits != record.commits || endsAtCommit != (!part || part->final))
+    if (!walCommitBoundary(record, record.frameBytes, !part || part->final))
       return refuse("WAL commit frames disagree with the record boundary");
   }
   if (!wal.apply(record, error)) {
@@ -3820,18 +3831,29 @@ kj::Promise<void> DurableLog::sealLoop() {
   }
 }
 
-// Seals the records this node's peers hold, in sequence order up to the first one still waiting for them, and puts
-// them on the object store as one segment of the node's log. Nothing of this is on the path a write waits on.
+bool DurableLog::sealSelectionCurrent(uint64_t epoch, uint64_t revision) const {
+  return !epochChanging && nodeEpoch == epoch && sealSelectionRevision == revision &&
+      !recoveryPublishWaiters && !recoveryWriteFailed && !sealDrainExpired();
+}
+
+// Seals the records this node's peers hold, in sequence order up to a complete transaction boundary.
+// Nothing of this is on the path a write waits on.
 kj::Promise<void> DurableLog::sealNow(std::string reason) {
   if (!enabled() || sealing || epochChanging || (stopped && reason != "drain") || sealDrainExpired() ||
       recoveryPublishWaiters || !nodeEpoch || recoveryWriteFailed || (startupAttempted && !startupReady)) co_return;
   sealing = true;
   const auto release = kj::defer([this]() { sealing = false; });
+  if (multipartSeal) {
+    if (sealSelectionCurrent(multipartSeal->epoch, multipartSeal->revision)) {
+      co_await publishMultipartSeal();
+      co_return;
+    }
+    multipartSeal.reset();
+  }
   const auto selectionEpoch = nodeEpoch;
   const auto selectionRevision = sealSelectionRevision;
   const auto selectionEnd = records.empty() ? 0 : records.rbegin()->first;
-  const auto selectionOk = [&] { return !epochChanging && nodeEpoch == selectionEpoch && sealSelectionRevision == selectionRevision &&
-      !recoveryPublishWaiters && !recoveryWriteFailed && !sealDrainExpired(); };
+  const auto selectionOk = [&] { return sealSelectionCurrent(selectionEpoch, selectionRevision); };
   constexpr double SEAL_SLICE_MS = 0.5;
   constexpr size_t SEAL_COPY_SLICE_BYTES = 256 * 1024;
   size_t copied = 0;
@@ -3840,8 +3862,7 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
       monotonicTimeMs() - selecting >= SEAL_SLICE_MS; };
   std::vector<std::string> encoded;
   std::map<std::pair<std::string, uint32_t>, SegmentIndexEntry> index;
-  std::map<std::string, std::pair<uint32_t, uint32_t>> lastFrameOf;  // object key -> (salts' frame, frame)
-  std::map<std::string, std::pair<uint32_t, uint32_t>> saltsOf;
+  SealedFrames lastFrameOf;
   uint64_t first = 0, last = 0, bytes = 0;
   uint64_t wireBytes = segmentEnvelopeBudget(settings.nodeId, reason);
   std::set<std::string> touched;
@@ -3870,8 +3891,11 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
         last = sequence;
       } else {
         if (!confirmed.contains(sequence)) break;
-        // A legacy segment cannot publish part of a transaction.
-        if (!record.empty() && uint8_t(record.front()) == TRANSACTION_PART_KIND) break;
+        if (!record.empty() && uint8_t(record.front()) == TRANSACTION_PART_KIND) {
+          if (encoded.empty()) co_await sealMultipart(std::move(reason), selectionEnd);
+          if (encoded.empty()) co_return;
+          break;
+        }
         auto found = parsed.find(sequence);
         if (found == parsed.end()) break;
         const auto& entry = found->second;
@@ -3894,8 +3918,7 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
         ++object.records;
         touched.insert(hostNameOf(entry));
         if (entry.kind == LogRecordKind::FRAMES) {
-          lastFrameOf[entry.shipperKey()] = {entry.firstFrame + entry.frames - 1, entry.frames};
-          saltsOf[entry.shipperKey()] = {entry.salt1, entry.salt2};
+          lastFrameOf[entry.shipperKey()] = {entry.salt1, entry.salt2, entry.firstFrame + entry.frames - 1};
         }
         build.finish(record.size());
         if (bytes >= settings.config.segmentBytes) break;
@@ -3970,6 +3993,11 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
     // segments is applied once: a rebuild takes each by its shard epoch and sequence).
     co_return;
   }
+  co_await finishSeal(first, last, header.segment, header.nodeEpoch, touched, lastFrameOf);
+}
+
+kj::Promise<void> DurableLog::finishSeal(uint64_t first, uint64_t last, uint64_t segment, uint64_t epoch,
+    const std::set<std::string>& touched, const SealedFrames& frames) {
   // The records are on the object store and every manifest names them: this node drops them, the peers are told to,
   // and each database may now checkpoint the frames the segment covers.
   eventLoopTrace::Span commit(eventLoopTrace::SEAL_COMMIT);
@@ -3988,7 +4016,7 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
   marker.kind = LogRecordKind::SEAL;
   marker.nodeSeq = last;
   marker.nodeEpoch = nodeEpoch;
-  marker.segment = header.segment;
+  marker.segment = segment;
   const auto markerBytes = std::make_shared<const std::string>(encodeLogRecord(marker));
   pendingLogAppends.push_back({markerBytes, 0, false});
   driveLogWrites();
@@ -3997,12 +4025,9 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
     auto& sink = KJ_ASSERT_NONNULL(peer.sink);
     tasks.add(sink->value->trim(last).catch_([](kj::Exception&&) {}).attach(sink.addRef()));
   }
-  for (const auto& [key, frame] : lastFrameOf) {
-    auto salts = saltsOf.find(key);
-    if (salts == saltsOf.end()) continue;
-    tellSealed(key, salts->second.first, salts->second.second, frame.first);
-  }
-  commit.finish(lastFrameOf.size());
+  for (const auto& [key, frame] : frames)
+    tellSealed(key, std::get<0>(frame), std::get<1>(frame), std::get<2>(frame));
+  commit.finish(frames.size());
   auto slice = monotonicTimeMs();
   for (const auto& name : touched) {
     {
@@ -4010,12 +4035,183 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
       auto* object = objectOf(name);
       if (object != nullptr) writePosition(*object);
     }
-    if (monotonicTimeMs() - slice >= SEAL_SLICE_MS) {
+    if (monotonicTimeMs() - slice >= 0.5) {
       co_await timer.afterDelay(1 * kj::MICROSECONDS);
-      if (nodeEpoch != header.nodeEpoch || recoveryWriteFailed) co_return;
+      if (nodeEpoch != epoch || recoveryWriteFailed) co_return;
       slice = monotonicTimeMs();
     }
   }
+}
+
+kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selectionEnd) {
+  const auto epoch = nodeEpoch;
+  const auto revision = sealSelectionRevision;
+  const auto current = [&] { return sealSelectionCurrent(epoch, revision); };
+  struct Pending {
+    LogRecord first;
+    uint32_t nextPart;
+    uint64_t nextFrame;
+  };
+  std::map<std::string, Pending> groups;
+  uint64_t cursor = sealedSeq, last = 0, selectedBytes = 0;
+  auto sliceStarted = monotonicTimeMs();
+  // Advance the seal boundary only when all groups in the prefix have closed.
+  // This can go past the target segment size. Each upload still has its own cap.
+  for (auto at = records.upper_bound(cursor); at != records.end() && at->first <= selectionEnd;
+       at = records.upper_bound(cursor)) {
+    cursor = at->first;
+    if (!isolated.contains(cursor)) {
+      if (!confirmed.contains(cursor)) break;
+      const auto entry = parsed.find(cursor);
+      if (entry == parsed.end()) break;
+      const auto facet = entry->second.shipperKey();
+      auto active = groups.find(facet);
+      const auto& bytes = *at->second;
+      const auto size = bytes.size();
+      if (!bytes.empty() && uint8_t(bytes.front()) == TRANSACTION_PART_KIND) {
+        auto decoded = co_await backgroundValue([payload = at->second] {
+          std::optional<TransactionPart> part;
+          std::string_view frames;
+          auto record = decodeRecord(*payload, &part, nullptr, false, &frames);
+          KJ_REQUIRE(record.has_value() && part.has_value() && record->firstFrame &&
+              walCommitBoundary(*record, frames, part->final), "a confirmed multipart WAL part is invalid");
+          return TransactionRecord{std::move(*record), part};
+        });
+        if (!current()) co_return;
+        const auto* record = &decoded.record;
+        const auto& part = decoded.part;
+        KJ_REQUIRE(record->nodeSeq == cursor && record->nodeEpoch == epoch, "a confirmed WAL part changed position");
+        if (part->number == 0) {
+          KJ_REQUIRE(active == groups.end(), "a transaction overlaps a pending WAL group", cursor);
+          if (!part->final) {
+            const auto nextFrame = uint64_t(record->firstFrame) + record->frames;
+            groups.emplace(facet, Pending{std::move(decoded.record), 1, nextFrame});
+          }
+        } else {
+          KJ_REQUIRE(active != groups.end(), "a multipart WAL group starts without part zero", cursor);
+          auto& group = active->second;
+          const auto& first = group.first;
+          KJ_REQUIRE(part->firstSequence == first.nodeSeq && part->number == group.nextPart &&
+              record->txn == first.txn && record->storageId == first.storageId &&
+              record->shard == first.shard && record->shardEpoch == first.shardEpoch &&
+              record->generation == first.generation && record->salt1 == first.salt1 && record->salt2 == first.salt2 &&
+              record->pageSize == first.pageSize && record->firstFrame == group.nextFrame,
+              "a multipart WAL group has a gap or changed identity", cursor);
+          if (part->final) groups.erase(active);
+          else {
+            ++group.nextPart;
+            group.nextFrame += record->frames;
+          }
+        }
+      } else {
+        KJ_REQUIRE(active == groups.end(), "a legacy record interrupts a multipart WAL group", cursor);
+      }
+      selectedBytes += size;
+    }
+    if (groups.empty()) {
+      last = cursor;
+      if (selectedBytes >= settings.config.segmentBytes) break;
+    }
+    if (monotonicTimeMs() - sliceStarted >= 0.5) {
+      co_await timer.afterDelay(1 * kj::MICROSECONDS);
+      if (!current()) co_return;
+      sliceStarted = monotonicTimeMs();
+    }
+  }
+  if (!last) co_return;
+
+  const auto first = records.upper_bound(sealedSeq)->first;
+  std::map<std::string, SealPublication> publications;
+  SealedFrames frames;
+  uint64_t scanned = sealedSeq;
+  while (scanned < last) {
+    SegmentHeader header;
+    header.nodeId = settings.nodeId;
+    header.nodeEpoch = epoch;
+    header.reason = reason;
+    header.sealedAtUnixMs = realClockUnixMs();
+    using Key = std::pair<std::string, uint32_t>;
+    std::map<Key, SegmentIndexEntry> index;
+    std::set<std::string> segmentObjects;
+    std::vector<std::shared_ptr<const std::string>> encoded;
+    uint64_t wireBytes = segmentEnvelopeBudget(header.nodeId, reason);
+    for (auto at = records.upper_bound(scanned); at != records.end() && at->first <= last;
+         at = records.upper_bound(scanned)) {
+      const auto sequence = at->first;
+      const auto& record = parsed.at(sequence);
+      const auto host = hostNameOf(record);
+      auto& publication = publications.try_emplace(host, SealPublication{epoch, revision, record.shardEpoch, {}}).first->second;
+      KJ_REQUIRE(publication.shardEpoch == record.shardEpoch, "a seal spans two ownership epochs of one object");
+      if (isolated.contains(sequence)) {
+        scanned = sequence;
+        continue;
+      }
+      const auto size = at->second->size();
+      const Key key{record.objectName, record.facetId};
+      const auto extra = size + 4 + (index.contains(key) ? 0 : segmentEntryBudget(record));
+      if (!encoded.empty() && (header.bytes + size > settings.config.segmentBytes ||
+          wireBytes + extra > STORE_SEGMENT_BYTES)) break;
+      KJ_REQUIRE(wireBytes + extra <= STORE_SEGMENT_BYTES, "a WAL part cannot fit a readable store segment");
+      wireBytes += extra;
+      if (encoded.empty()) header.firstSeq = sequence;
+      header.lastSeq = sequence;
+      header.bytes += size;
+      ++header.records;
+      encoded.push_back(at->second);
+      segmentObjects.insert(host);
+      auto& entry = index[key];
+      entry.objectName = record.objectName;
+      entry.facetId = record.facetId;
+      if (!entry.records) entry.firstTxn = record.txn;
+      entry.lastTxn = record.txn + (record.commits ? record.commits - 1 : 0);
+      ++entry.records;
+      if (record.kind == LogRecordKind::FRAMES && record.commits)
+        frames[record.shipperKey()] = {record.salt1, record.salt2, record.firstFrame + record.frames - 1};
+      scanned = sequence;
+    }
+    if (encoded.empty()) break;
+    header.segment = ++segmentNumber;  // An interrupted upload may already have created this key.
+    auto body = co_await backgroundValue([header, index = std::move(index), encoded = std::move(encoded)]() mutable {
+      for (auto& [key, entry] : index) header.objects.push_back(std::move(entry));
+      std::vector<std::string_view> records;
+      records.reserve(encoded.size());
+      for (const auto& record : encoded) records.emplace_back(*record);
+      auto bytes = encodeSegmentWithRecords(header, records);
+      auto digest = objectSha256(bytes);
+      return std::make_pair(std::move(bytes), std::move(digest));
+    });
+    if (!current() || !co_await uploadSegment(header, body.first, std::move(body.second), true) || !current()) co_return;
+    for (const auto& host : segmentObjects) {
+      auto& publication = publications.at(host);
+      publication.segments.push_back({settings.nodeId, epoch, header.segment,
+          header.firstSeq, header.lastSeq, publication.shardEpoch});
+    }
+    ++segments;
+    segmentBytes += body.first.size();
+    lastSegmentAtMs = monotonicTimeMs();
+  }
+  // No segment reference enters any manifest until every upload in this seal
+  // is complete. Add this object's entire set in one conditional revision.
+  multipartSeal.emplace(MultipartSeal{epoch, revision, first, last, segmentNumber,
+      std::move(publications), std::move(frames), {}});
+  co_await publishMultipartSeal();
+}
+
+kj::Promise<void> DurableLog::publishMultipartSeal() {
+  auto& seal = *multipartSeal;
+  while (!seal.remaining.empty()) {
+    if (!sealSelectionCurrent(seal.epoch, seal.revision)) co_return;
+    const auto entry = seal.remaining.begin();
+    auto* object = objectOf(entry->first);
+    if (object == nullptr || !co_await writeManifest(*object, false, std::nullopt, nullptr, &entry->second)) co_return;
+    seal.published.insert(entry->first);
+    seal.remaining.erase(entry);
+  }
+  if (!sealSelectionCurrent(seal.epoch, seal.revision)) co_return;
+  auto completed = std::move(seal);
+  multipartSeal.reset();
+  co_await finishSeal(completed.first, completed.last, completed.segment, completed.epoch,
+      completed.published, completed.frames);
 }
 
 // Segments are immutable and created only if absent. Upload failures are retried with increasing delays.
@@ -4122,7 +4318,7 @@ bool DurableLog::healingManifest(const Object& object) const {
 }
 
 kj::Promise<bool> DurableLog::writeManifest(Object& object, bool withSnapshot,
-    std::optional<uint64_t> expectedRevision, const SnapshotImage* image) {
+    std::optional<uint64_t> expectedRevision, const SnapshotImage* image, const SealPublication* publication) {
   if (!enabled() || recoveryWriteFailed) co_return false;
   const auto key = std::make_pair(object.namespaceId, object.objectId);
   if (!expectedRevision) {
@@ -4145,6 +4341,8 @@ kj::Promise<bool> DurableLog::writeManifest(Object& object, bool withSnapshot,
   }
   auto validImage = [&]() {
     if (recoveryWriteFailed) return false;
+    if (publication && (!sealSelectionCurrent(publication->epoch, publication->revision) ||
+        publication->shardEpoch != object.shardEpoch)) return false;
     if (image == nullptr) return true;
     if (object.state != image->state || object.shardEpoch != image->shardEpoch || object.dataEpoch != image->dataEpoch ||
         nodeEpoch != image->nodeEpoch || object.snapshotVersion != image->version) return false;
@@ -4225,6 +4423,8 @@ kj::Promise<bool> DurableLog::writeManifest(Object& object, bool withSnapshot,
       });
     }
     for (const auto& segment : object.segments) manifest.segments.push_back(segment);
+    if (publication)
+      manifest.segments.insert(manifest.segments.end(), publication->segments.begin(), publication->segments.end());
     if (withSnapshot) std::erase_if(manifest.segments, [&](const ManifestSegment& segment) {
       return segment.shardEpoch < object.shardEpoch ||
           (segment.shardEpoch == object.shardEpoch && segment.lastSeq <= snapshotCoveredTo);
@@ -4341,25 +4541,31 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   if (attempts.first != manifest.revision) attempts = {manifest.revision, 0};
   const auto wanted = object.namespaceId + "/" + object.objectId;
   using Position = std::pair<uint64_t, uint64_t>;
-  struct Held { uint64_t epoch, bytes; std::string digest; bool restored; };
+  using Group = std::pair<uint64_t, uint64_t>;  // source node epoch and first owner sequence
+  struct Held { uint64_t epoch, bytes; std::string digest; bool restored; std::optional<Group> group; };
   std::map<Position, Held> held;
-  auto take = [&](const LogRecord& record) {
+  auto encode = [](const LogRecord& record, std::optional<TransactionPart> part) {
+    return part ? encodeTransactionPart(record, *part) : encodeLogRecord(record);
+  };
+  auto take = [&](const LogRecord& record, std::optional<TransactionPart> part) {
     if (record.objectName != wanted || record.shardEpoch >= manifest.shardEpoch) return;
-    auto encoded = encodeLogRecord(record);
+    auto encoded = encode(record, part);
     held.emplace(Position{record.shardEpoch, record.nodeSeq},
-        Held{record.nodeEpoch, encoded.size(), sha256Hex(encoded), restoredEpochs.contains(record.nodeEpoch)});
+        Held{record.nodeEpoch, encoded.size(), sha256Hex(encoded), restoredEpochs.contains(record.nodeEpoch),
+            part ? std::optional(Group{record.nodeEpoch, part->firstSequence}) : std::nullopt});
   };
   if (auto local = unsealedByObject.find(wanted); local != unsealedByObject.end()) {
     for (auto sequence : local->second) {
       if (!confirmed.contains(sequence) || isolated.contains(sequence)) continue;
       auto entry = records.find(sequence);
       if (entry == records.end()) continue;
-      if (auto record = decodeLogRecord(*entry->second)) take(*record);
+      if (auto decoded = decodeTransactionRecord(*entry->second)) take(decoded->record, decoded->part);
     }
   }
   if (auto old = earlierByObject.find(wanted); old != earlierByObject.end()) {
     for (auto [epoch, sequence] : old->second) {
-      if (!earlierParts.contains({epoch, sequence})) take(earlier.at(epoch).at(sequence));
+      const auto part = earlierParts.find({epoch, sequence});
+      take(earlier.at(epoch).at(sequence), part == earlierParts.end() ? std::nullopt : std::optional(part->second));
     }
   }
   if (held.empty()) co_return;
@@ -4368,11 +4574,19 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   if (attempts.second < 5) {
     ++attempts.second;
     try {
-      for (const auto& record : co_await readSegments(manifest, wanted)) {
+      std::map<uint32_t, uint64_t> snapshot;
+      for (const auto& facet : manifest.facets) snapshot.emplace(facet.facetId, facet.upToSeq);
+      for (const auto& entry : co_await readTransactionSegments(manifest, wanted, nullptr)) {
+        const auto& record = entry.record;
+        // The reader proves complete multipart transactions only after the facet's snapshot cut.
+        auto cut = snapshot.find(record.facetId);
+        if (entry.part && (record.shardEpoch < manifest.snapshotShardEpoch ||
+            (record.shardEpoch == manifest.snapshotShardEpoch && cut != snapshot.end() && record.nodeSeq <= cut->second)))
+          continue;
         const Position position{record.shardEpoch, record.nodeSeq};
         auto candidate = held.find(position);
         if (candidate != held.end() && (record.ownerSealed || !excluded.contains(position)) &&
-            candidate->second.digest == sha256Hex(encodeLogRecord(record))) transferred.insert(position);
+            candidate->second.digest == sha256Hex(encode(record, entry.part))) transferred.insert(position);
       }
     } catch (const kj::Exception& error) {
       log("fenced-tail-pending", "\"object\":" + quote(object.objectName) + ",\"revision\":\"" +
@@ -4381,12 +4595,22 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
       if (attempts.second < 5) co_return;
     }
   }
+  auto superseded = [&](const Position& position, const Held& record) {
+    // A restored multipart group can be the only remaining complete copy.
+    return (record.restored && !record.group) || (manifest.hasSnapshot && manifest.snapshotShardEpoch > position.first);
+  };
+  std::set<Group> pendingGroups;
+  for (const auto& [position, record] : held) {
+    if (record.group && !transferred.contains(position) && !superseded(position, record))
+      pendingGroups.insert(*record.group);
+  }
   std::set<Position> released;
   struct Summary { uint64_t first = 0, last = 0, records = 0, bytes = 0; std::string digests; };
   std::map<std::tuple<uint32_t, uint64_t, uint64_t>, Summary> summaries;
   for (const auto& [position, record] : held) {
     const bool moved = transferred.contains(position);
-    if (!moved && !record.restored && !(manifest.hasSnapshot && manifest.snapshotShardEpoch > position.first)) continue;
+    if (!moved && !superseded(position, record)) continue;
+    if (record.group && pendingGroups.contains(*record.group)) continue;
     released.insert(position);
     // These records are removed below; a later accounting pass cannot count them twice.
     const uint32_t disposition = moved ? 0 : record.restored ? 2 : 1;
@@ -4411,7 +4635,7 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
         "\",\"sha256\":" + quote(sha256Hex(summary.digests)) + ",\"revision\":\"" +
         std::to_string(manifest.revision) + "\",\"newOwner\":" + quote(manifest.writerNodeId));
   }
-  // readSegments can suspend: select against the live index again, just as
+  // Reading the successor manifest's segments can suspend: select against the live index again, just as
   // the old erase scan selected against the live maps. Copy the keys before
   // erasing the last entry of an object's index. No yield during retirement.
   std::vector<uint64_t> localSequences;
@@ -4420,12 +4644,15 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   for (auto sequence : localSequences) {
     auto entry = records.find(sequence);
     if (entry == records.end()) continue;
-    auto record = decodeLogRecord(*entry->second);
-    // Selection requires confirmed and non-isolated, but erasure is by
-    // released position and object alone, including duplicate positions.
-    if (!record || record->objectName != wanted || !released.contains({record->shardEpoch, record->nodeSeq})) continue;
+    auto decoded = decodeTransactionRecord(*entry->second);
+    if (!decoded) continue;
+    const auto& record = decoded->record;
+    // Legacy duplicates retire by position. Multipart records must still match the selected bytes.
+    const Position position{record.shardEpoch, record.nodeSeq};
+    if (record.objectName != wanted || !released.contains(position)) continue;
+    if ((decoded->part || held.at(position).group) && sha256Hex(*entry->second) != held.at(position).digest) continue;
     recordBytes -= std::min<uint64_t>(recordBytes, entry->second->size());
-    noteEarlierRetired(record->nodeEpoch, *record);
+    noteEarlierRetired(record.nodeEpoch, record);
     forgetParsedRecord(sequence);
     confirmed.erase(sequence);
     ++sealSelectionRevision;
@@ -4435,11 +4662,15 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   if (auto old = earlierByObject.find(wanted); old != earlierByObject.end())
     precedingSequences.assign(old->second.begin(), old->second.end());
   for (auto position : precedingSequences) {
-    if (earlierParts.contains(position)) continue;
     auto epoch = earlier.find(position.first);
     auto entry = epoch->second.find(position.second);
     const auto& record = entry->second;
-    if (record.objectName != wanted || !released.contains({record.shardEpoch, record.nodeSeq})) continue;
+    const Position source{record.shardEpoch, record.nodeSeq};
+    if (record.objectName != wanted || !released.contains(source)) continue;
+    auto part = earlierParts.find(position);
+    if ((part != earlierParts.end() || held.at(source).group) &&
+        sha256Hex(encode(record, part == earlierParts.end() ? std::nullopt : std::optional(part->second))) != held.at(source).digest)
+      continue;
     noteEarlierRetired(epoch->first, record);
     unindexEarlierRecord(position, record);
     epoch->second.erase(entry);
