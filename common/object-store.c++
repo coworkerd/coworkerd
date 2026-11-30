@@ -576,6 +576,7 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
   headers.setPtr(kj::HttpHeaderId::HOST, host.c_str());
   if (call.ifNoneMatch) headers.setPtr(ifNoneMatchHeader, "*");
   if (!call.ifMatch.empty()) headers.setPtr(ifMatchHeader, call.ifMatch.c_str());
+  if (!call.ifNoneMatchTag.empty()) headers.setPtr(ifNoneMatchHeader, call.ifNoneMatchTag.c_str());
   std::string timestamp, authorization;
   // The query in canonical order (names and values encoded, sorted by name): the signature covers it.
   std::vector<std::pair<std::string, std::string>> parameters;
@@ -812,6 +813,20 @@ kj::Promise<bool> ObjectStore::putIfMatch(std::string key, std::string bytes, st
     ++statistics.failures;
     kj::throwFatalException(sanitized(error));
   }
+}
+
+bool ObjectStore::strongETag(std::string_view tag) {
+  return tag.size() >= 2 && tag.front() == '"' && tag.back() == '"' &&
+      std::all_of(tag.begin() + 1, tag.end() - 1, [](unsigned char c) {
+        return c > 32 && c < 127 && c != '"';
+      });
+}
+
+kj::Promise<ObjectResponse> ObjectStore::getIfChanged(std::string key, std::string etag) {
+  KJ_REQUIRE(strongETag(etag), "conditional read requires a single strong ETag");
+  Call call{kj::HttpMethod::GET, std::move(key), {}, true};
+  call.ifNoneMatchTag = std::move(etag);
+  return send(std::move(call));
 }
 
 kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes, std::string payloadSha256) {

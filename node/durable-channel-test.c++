@@ -1,5 +1,6 @@
 #include "durable-log.h"
 #include "peer-auth.h"
+#include "durable-root-guard.h"
 #include "peer-journal-worker.h"
 #include "durable-tail-legacy-test.capnp.h"
 #include "durable-transaction.h"
@@ -2818,6 +2819,14 @@ struct DurableLogChannelTest {
     store.objects[predecessorKey] = predecessor;
     store.objects[shardReleasedKey(reusedNs, 0, 1)] = "";
     store.sendStoreTimes = true;
+    ObjectStore rootStore(config, io.provider->getNetwork(), timer);
+    store.objects[DO_ROOT_FORMAT_KEY] = DO_ROOT_FORMAT_BYTES;
+    DurableRootGuard guard(rootStore, timer, rootStore.get(DO_ROOT_FORMAT_KEY).wait(io.waitScope));
+    shards.setRootGuard(guard);
+    store.unreadable.insert(DO_ROOT_FORMAT_KEY);
+    const auto unavailable = shards.accept(reusedNs, 0, 0, "peer").wait(io.waitScope);
+    KJ_REQUIRE(unavailable.code == "STORAGE_UNAVAILABLE" && !store.objects.contains(shardEpochKey(reusedNs, 0, 2)));
+    store.unreadable.erase(DO_ROOT_FORMAT_KEY);
     const auto acquired = shards.accept(reusedNs, 0, 0, "peer").wait(io.waitScope);
     KJ_REQUIRE(acquired.kind == ShardRoute::Kind::LOCAL && acquired.epoch == 2);
     KJ_REQUIRE(!shards.heldPredecessor(reusedNs, 0, 2, 2) && !shards.heldPredecessor(reusedNs, 0, 3, 1) &&
@@ -2831,6 +2840,21 @@ struct DurableLogChannelTest {
     const auto response = log.readSourceEpoch(reused, 1, false).wait(io.waitScope);
     KJ_REQUIRE(response->bytes == predecessor && response->lastModifiedUnixMs > 0 &&
         log.recoveryMetadata.started() == started && log.reusedPredecessorEpochs == 1);
+    // The same read protects both recovery-only publication and snapshot replacement.
+    log.setRootGuard(guard);
+    auto& object = log.objects[durableHostName(reusedNs, reused.objectId, 2)];
+    log.locate(object, reusedNs, reused.objectId, 2);
+    object.shardEpoch = 2;
+    store.unreadable.insert(DO_ROOT_FORMAT_KEY);
+    for (bool snapshot : {false, true}) {
+      bool failed = false;
+      try {
+        log.writeManifest(object, snapshot, 0).wait(io.waitScope);
+      } catch (const kj::Exception& error) { failed = isStorageFailure(error); }
+      KJ_REQUIRE(failed && !store.objects.contains(objectManifestKey(reusedNs, reused.objectId, 1)));
+    }
+    store.unreadable.erase(DO_ROOT_FORMAT_KEY);
+    KJ_REQUIRE(log.writeManifest(object, false, 0).wait(io.waitScope));
     shards.dropAll("fixture");
     KJ_REQUIRE(!shards.heldPredecessor(reusedNs, 0, 2, 1));
   }

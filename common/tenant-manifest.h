@@ -1,5 +1,7 @@
 #pragma once
 
+#include "durable-root-format.h"
+
 #include "deployment.h"
 #include "durable-root-format.h"
 #include "object-store.h"

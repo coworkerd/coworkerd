@@ -1,5 +1,6 @@
 #include "reasons.h"
 #include "desired-state.h"
+#include "durable-root-guard.h"
 #include "coworkerd.capnp.h"
 #include "object-state.h"
 #include "object-store.h"
@@ -82,6 +83,7 @@ public:
     ++polls.refreshes;
     co_await pollShared();
   }
+  std::optional<ObjectResponse> startupRootFormat() const override { return rootAtStart; }
   void reload() override { KJ_FAIL_REQUIRE("reload is only available for the file backend"); }
   const DeploymentState& state() const override { return current; }
   std::shared_ptr<const VersionDefinition> find(const VersionPin& pin, std::string& reason) const override {
@@ -184,7 +186,7 @@ public:
     std::ostringstream out;
     out << "{\"backend\":\"objectStore\",\"revision\":\"" << current.revision()
         << "\",\"generation\":" << current.generation()
-        << ",\"durableRootFormatAtStart\":" << uint32_t(rootFormatAtStart);
+        << ",\"durableRootFormatAtStart\":" << uint32_t(rootAtStart ? parseDurableRootFormat(rootAtStart->bytes) : DurableRootFormat::UNKNOWN);
     if (full) {
       out << ",\"activeVersions\":" << activeVersionsJson(current, false, STATUS_ACTIVE_LIMIT)
           << ",\"activeVersionDetails\":" << activeVersionsJson(current, true, STATUS_ACTIVE_LIMIT)
@@ -221,7 +223,6 @@ public:
     return out.str();
   }
   const DesiredStateConfig& config() const override { return settings; }
-  DurableRootFormat durableRootFormatAtStart() const override { return rootFormatAtStart; }
   void onTenants(TenantSink sink) override {
     tenantSink = std::move(sink);
   }
@@ -393,6 +394,7 @@ private:
   std::string lastRejectedReason;
   // A start that must not be retried (the bucket is not a cluster's): its reason.
   std::string refusal;
+  std::optional<ObjectResponse> rootAtStart;
   // The applied view: each tenant's manifest and the keys it contributed, every route key, the generation.
   std::map<std::string, TenantManifest> tenants;
   std::map<std::string, std::map<std::string, std::string>> tenantKeys;
@@ -467,7 +469,6 @@ private:
     return out + "]";
   }
 
-  DurableRootFormat rootFormatAtStart = DurableRootFormat::UNKNOWN;
 
   kj::Promise<void> startRetry() {
     const auto begin = std::chrono::steady_clock::now();
@@ -484,15 +485,14 @@ private:
         }
         requireStorage(marker.status == 200, "object store read failed: HTTP " + std::to_string(marker.status));
         const auto rootFormat = co_await storage.get(DO_ROOT_FORMAT_KEY);
-        const auto format = parseDurableRootFormat(rootFormat.bytes);
-        if (rootFormat.status == 404 || (rootFormat.status == 200 && format == DurableRootFormat::UNKNOWN)) {
-          refusal = "the bucket has no compatible " + std::string(DO_ROOT_FORMAT_KEY) +
-              "; coworkerd-apiserver tool init must write it before this node starts; old Durable Object data requires a new bucket";
+        if (rootFormat.status == 404 || (rootFormat.status == 200 &&
+            parseDurableRootFormat(rootFormat.bytes) == DurableRootFormat::UNKNOWN)) {
+          refusal = incompatibleDurableRoot();
           KJ_FAIL_REQUIRE(refusal.c_str());
         }
         requireStorage(rootFormat.status == 200, "object store read failed for the Durable Object format marker: HTTP " +
             std::to_string(rootFormat.status));
-        rootFormatAtStart = format;
+        rootAtStart = rootFormat;
         break;
       } catch (const kj::Exception& error) {
         if (!refusal.empty()) throw;
