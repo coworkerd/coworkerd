@@ -2334,6 +2334,11 @@ fixtureRun: try {
   assert.deepEqual(await readdir(scratch), ['fixture']);
 } catch (error) {
   console.error(diagnostics);
+  const stack = (await readdir(scratch)).find(name => name.startsWith('coworkerd-durable-test-'));
+  if (stack) {
+    const log = await readFile(join(scratch, stack, 'logs', 'workerd.log'), 'utf8').catch(() => '');
+    if (log) console.error(log.slice(-16_000));
+  }
   throw error;
 } finally {
   if (child?.pid && child.exitCode === null && child.signalCode === null) {
