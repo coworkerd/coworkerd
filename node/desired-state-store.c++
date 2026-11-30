@@ -1,5 +1,6 @@
 #include "reasons.h"
 #include "desired-state.h"
+#include "durable-root-guard.h"
 #include "coworkerd.capnp.h"
 #include "object-state.h"
 #include "object-store.h"
@@ -81,6 +82,7 @@ public:
     ++polls.refreshes;
     co_await pollShared();
   }
+  std::optional<ObjectResponse> startupRootFormat() const override { return rootAtStart; }
   void reload() override { KJ_FAIL_REQUIRE("reload is only available for the file backend"); }
   const DeploymentState& state() const override { return current; }
   std::shared_ptr<const VersionDefinition> find(const VersionPin& pin, std::string& reason) const override {
@@ -390,6 +392,7 @@ private:
   std::string lastRejectedReason;
   // A start that must not be retried (the bucket is not a cluster's): its reason.
   std::string refusal;
+  std::optional<ObjectResponse> rootAtStart;
   // The applied view: each tenant's manifest and the keys it contributed, every route key, the generation.
   std::map<std::string, TenantManifest> tenants;
   std::map<std::string, std::map<std::string, std::string>> tenantKeys;
@@ -480,12 +483,12 @@ private:
         requireStorage(marker.status == 200, "object store read failed: HTTP " + std::to_string(marker.status));
         const auto rootFormat = co_await storage.get(DO_ROOT_FORMAT_KEY);
         if (rootFormat.status == 404 || (rootFormat.status == 200 && rootFormat.bytes != DO_ROOT_FORMAT_BYTES)) {
-          refusal = "the bucket has no compatible " + std::string(DO_ROOT_FORMAT_KEY) +
-              "; coworkerd-apiserver tool init must write it before this node starts; old Durable Object data requires a new bucket";
+          refusal = incompatibleDurableRoot();
           KJ_FAIL_REQUIRE(refusal.c_str());
         }
         requireStorage(rootFormat.status == 200, "object store read failed for the Durable Object format marker: HTTP " +
             std::to_string(rootFormat.status));
+        rootAtStart = rootFormat;
         break;
       } catch (const kj::Exception& error) {
         if (!refusal.empty()) throw;
