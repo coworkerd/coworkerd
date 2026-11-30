@@ -963,7 +963,10 @@ private:
   void changedSealPosition(uint64_t sequence);
   void confirmSealPosition(uint64_t sequence);
   void queueMultipartSeal(const LogRecord& record);
-  void invalidateMultipartProof(const std::string& objectName);
+  void invalidateMultipartProof(const LogRecord& record);
+  void clearMultipartPublication(const Object& object);
+  void trackMultipartSuccessor(const Object& object);
+  void advanceMultipartSealOwner(const Object& object);
   void markObjectGone(Object& object);
   kj::Promise<void> pollMultipartSuccessor();
   bool sealDrainExpired() const;
@@ -1212,6 +1215,8 @@ private:
   std::set<std::string> multipartSealDirty;
   std::map<std::string, uint64_t> multipartSealPublishedThrough;
   struct MultipartSuccessor {
+    // This proof can retire WAL from this ownership epoch and earlier.
+    uint64_t sourceOwnership = 0;
     uint64_t checkedRevision = 0, inputRevision = 0;
     // Listing progress survives failed GETs. Only a successful proof check can
     // advance checkedRevision and suppress the next read of this manifest.
@@ -1221,9 +1226,10 @@ private:
     kj::TimePoint proofRetryAt = kj::origin<kj::TimePoint>();
   };
   std::map<std::string, MultipartSuccessor> multipartSuccessors;
+  uint64_t multipartProofToken = 0;
   std::string multipartSuccessorCursor;
   struct MultipartSealWork {
-    uint64_t positions = 0, metadataDecodes = 0, successorPolls = 0, proofPasses = 0, proofDecodes = 0;
+    uint64_t positions = 0, metadataDecodes = 0, successorPolls = 0, proofPasses = 0, proofDecodes = 0, proofFailures = 0;
   } multipartSealWork;
   // Keep only references once every segment is uploaded. A partial publication
   // can resume with the same immutable keys after an object-store failure.
