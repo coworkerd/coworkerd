@@ -2958,11 +2958,11 @@ void DurableLog::sendOne(PeerStream& peer, uint64_t sequence, const std::string&
   const auto framed = frameRecords({encoded});
   size_t at = 0;
   while (framed.size() - at > APPEND_CHUNK_BYTES) {
-    peer.queue.push_back(Queued{sequence, framed.substr(at, APPEND_CHUNK_BYTES), true});
+    peer.queue.push_back(Queued{sequence, framed.substr(at, APPEND_CHUNK_BYTES), true, uint32_t(at)});
     peer.queuedBytes += APPEND_CHUNK_BYTES;
     at += APPEND_CHUNK_BYTES;
   }
-  peer.queue.push_back(Queued{sequence, framed.substr(at), false});
+  peer.queue.push_back(Queued{sequence, framed.substr(at), false, uint32_t(at)});
   peer.queuedBytes += framed.size() - at;
   pumpPeer(peer);
 }
@@ -2988,6 +2988,7 @@ void DurableLog::retirePeer(PeerStream& peer) {
   peer.connecting = false;
   peer.broken = true;
   peer.queue.clear();
+  peer.appendReplyTail.reset();
   peer.queuedBytes = peer.inFlightBytes = 0;
   peer.firstSeq = peer.ackedSeq = peer.sentSeq = 0;
   peer.refusedSeqs.clear();
@@ -3063,8 +3064,14 @@ void DurableLog::pumpPeer(PeerStream& peer) {
     const auto nodeId = peer.nodeId;
     const auto session = peer.session;
     auto& sink = KJ_ASSERT_NONNULL(peer.sink);
-    tasks.add(sink->value->append(std::move(item.bytes), item.partial)
-                  .then([this, nodeId, session, size, sequence, partial](PeerSink::Accepted accepted) {
+    const bool persistent = sink->value->usesPersistentAppend();
+    auto reply = sink->value->append(std::move(item.bytes), item.partial, item.recordOffset);
+    if (persistent && peer.appendReplyTail) {
+      // An immediate full refusal can overtake an earlier receipt on the wire.
+      // Hold the send-window charge until the reply is accounted for in order.
+      reply = peer.appendReplyTail->addBranch().then([reply = kj::mv(reply)]() mutable { return kj::mv(reply); });
+    }
+    auto handled = reply.then([this, nodeId, session, size, sequence, partial](PeerSink::Accepted accepted) {
       auto* current = currentPeer(nodeId, session);
       if (current == nullptr) return;
       current->inFlightBytes -= std::min(current->inFlightBytes, uint64_t(size));
@@ -3113,7 +3120,13 @@ void DurableLog::pumpPeer(PeerStream& peer) {
       ++peerSwitches;
       log("peer-lost", "\"peer\":" + quote(nodeId) + ",\"session\":\"" + std::to_string(session) +
               "\",\"error\":" + quote(std::string(error.getDescription().cStr())));
-    }).attach(sink.addRef()));
+    }).attach(sink.addRef());
+    if (persistent) {
+      peer.appendReplyTail.emplace(handled.fork());
+      tasks.add(peer.appendReplyTail->addBranch());
+    } else {
+      tasks.add(kj::mv(handled));
+    }
   }
 }
 
@@ -8097,21 +8110,35 @@ void DurableLog::shardGone(const std::string& namespaceId, uint32_t shard, const
 // ---- As a peer of other nodes ----
 
 std::string DurableLog::openIncoming(const std::string& nodeId, uint64_t ownerEpoch, const std::string& instance,
-    const std::string& destinationEpoch, uint64_t firstSeq, uint64_t& streamId) {
+    const std::string& destinationEpoch, uint64_t firstSeq, uint64_t& streamId, bool persistent) {
   if (!enabled()) return "this node keeps no Durable Object log";
   if (!nodeIdName(nodeId) || !ownerEpoch) return "the session does not name a node and an epoch";
   if (!destinationEpoch.empty() && !membership.heldEpochs.contains(destinationEpoch))
     return "this node does not hold the epoch the stream is for";
+  if (persistent && (!hooks.appendPeerJournal || stopped || epochChanging || !nodeEpoch || instance.empty() ||
+      destinationEpoch != std::to_string(nodeEpoch))) return "persistent peer append is unavailable";
   // One stream per owner epoch: an owner that opens a new one leaves the old one's records where they are until a
   // segment covers them or the owner says they are isolated.
-  for (auto& [id, buffer] : incoming) {
-    if (buffer.nodeId == nodeId && buffer.nodeEpoch == ownerEpoch && buffer.instance == instance) {
-      streamId = id;
+  for (auto it = incoming.begin(); it != incoming.end(); ++it) {
+    auto& buffer = it->second;
+    if (buffer.nodeId == nodeId && buffer.nodeEpoch == ownerEpoch && buffer.instance == instance &&
+        persistent == (buffer.receiverEpoch != 0)) {
+      streamId = it->first;
       buffer.openedAtMs = monotonicTimeMs();
       // The pieces of a record the previous stream was carrying are not part of what this one sends.
-      incomingBytes -= std::min<uint64_t>(incomingBytes, buffer.fragment.size());
-      buffer.bytes -= std::min<uint64_t>(buffer.bytes, buffer.fragment.size());
-      buffer.fragment.clear();
+      clearIncomingFragment(buffer);
+      if (persistent) {
+        buffer.heldRetry.reset();
+        buffer.needsAppendStart = false;
+        // Keep the appended records and existing queue, while any delayed
+        // completion from a retired sink loses the authority to grant credit.
+        auto retained = incoming.extract(it);
+        streamId = ++nextStreamId;
+        retained.key() = streamId;
+        retained.mapped().streamId = streamId;
+        retained.mapped().receiverEpoch = nodeEpoch;
+        incoming.insert(std::move(retained));
+      }
       return {};
     }
   }
@@ -8121,6 +8148,7 @@ std::string DurableLog::openIncoming(const std::string& nodeId, uint64_t ownerEp
   buffer.nodeEpoch = ownerEpoch;
   buffer.instance = instance;
   buffer.streamId = streamId;
+  buffer.receiverEpoch = persistent ? nodeEpoch : 0;
   buffer.droppedTo = firstSeq ? firstSeq - 1 : 0;
   buffer.openedAtMs = monotonicTimeMs();
   log("peer-stream", "\"owner\":" + quote(nodeId) + ",\"ownerEpoch\":\"" + std::to_string(ownerEpoch) +
@@ -8128,26 +8156,28 @@ std::string DurableLog::openIncoming(const std::string& nodeId, uint64_t ownerEp
   return {};
 }
 
-// The records of one append: each is checked against its own checksum and against the shard's epoch this node knows
-// -- an owner that lost its shard is confirmed by nobody -- and buffered until the owner says a segment covers them.
-DurableLog::AppendResult DurableLog::appendIncoming(uint64_t streamId, std::string_view bytes, bool partial) {
-  AppendResult result;
-  auto found = incoming.find(streamId);
-  if (found == incoming.end()) {
-    result.refusal = "this stream is not open";
-    return result;
-  }
-  auto& buffer = found->second;
+bool DurableLog::incomingRoom(uint64_t bytes) const {
+  const auto available = settings.config.peerBufferBytes - std::min(incomingBytes, settings.config.peerBufferBytes);
+  return bytes <= available - std::min(pendingPeerAppendBytes, available);
+}
+
+void DurableLog::clearIncomingFragment(PeerBuffer& buffer) {
+  incomingBytes -= std::min<uint64_t>(incomingBytes, buffer.fragment.size());
+  buffer.bytes -= std::min<uint64_t>(buffer.bytes, buffer.fragment.size());
+  std::string().swap(buffer.fragment);
+}
+
+DurableLog::AppendResult DurableLog::prepareIncoming(PeerBuffer& buffer, std::string_view& bytes,
+    bool partial, std::string& whole) {
+  AppendResult result{buffer.answeredSeq(), {}};
   if (!bytes.empty()) MemoryWatermark::noteDaemonAppend();
   if (partial) {
     // A piece of a record the next calls complete: held, counted, and taken only when the record is whole.
     const bool tooLarge = buffer.fragment.size() + bytes.size() > tailRecordBytes() + 4;
-    if (incomingBytes + bytes.size() > settings.config.peerBufferBytes || tooLarge) {
+    if (!incomingRoom(bytes.size()) || tooLarge) {
       if (tooLarge) ++recordLimitRefusals;
       ++bufferRefusals;
-      incomingBytes -= std::min<uint64_t>(incomingBytes, buffer.fragment.size());
-      buffer.bytes -= std::min<uint64_t>(buffer.bytes, buffer.fragment.size());
-      buffer.fragment.clear();
+      clearIncomingFragment(buffer);
       result.accepted = buffer.answeredSeq();
       result.refusal = tooLarge ? "a fragmented record exceeds the recoverable RPC limit"
           : "full: this node buffers durableObjects.peerBufferBytes for the owners it is a peer of";
@@ -8159,7 +8189,6 @@ DurableLog::AppendResult DurableLog::appendIncoming(uint64_t streamId, std::stri
     result.accepted = buffer.answeredSeq();
     return result;
   }
-  std::string whole;
   if (!buffer.fragment.empty()) {
     whole = std::move(buffer.fragment);
     buffer.fragment.clear();
@@ -8170,13 +8199,39 @@ DurableLog::AppendResult DurableLog::appendIncoming(uint64_t streamId, std::stri
   }
   // A record this node already holds, sent again after a reconnect, is taken again (as a duplicate) rather than
   // refused for room it does not need.
-  if (incomingBytes + bytes.size() > settings.config.peerBufferBytes && !buffer.holdsFramed(bytes)) {
+  if (!incomingRoom(bytes.size()) && !buffer.holdsFramed(bytes)) {
     ++bufferRefusals;
     ++buffer.refusedRecords;
     result.accepted = buffer.answeredSeq();
     result.refusal = "full: this node buffers durableObjects.peerBufferBytes for the owners it is a peer of";
-    return result;
   }
+  return result;
+}
+
+void DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded) {
+  const auto sequence = record.nodeSeq;
+  if (buffer.held.emplace(sequence, encoded).second) {
+    buffer.bytes += encoded.size();
+    incomingBytes += encoded.size();
+    ++buffer.records;
+    std::string().swap(record.frameBytes);
+    std::string().swap(record.header);
+    buffer.byObject[record.objectName].insert(sequence);
+    buffer.positions.emplace(sequence, std::move(record));
+  }
+  buffer.acceptedSeq = std::max(buffer.acceptedSeq, sequence);
+}
+
+// Legacy sessions still answer after memory admission. Protected sessions can
+// only grant credit through the append worker's receipt.
+DurableLog::AppendResult DurableLog::appendIncoming(uint64_t streamId, std::string_view bytes, bool partial) {
+  auto found = incoming.find(streamId);
+  if (found == incoming.end()) return {0, "this stream is not open"};
+  auto& buffer = found->second;
+  if (buffer.receiverEpoch) return {0, "this stream requires a filesystem append"};
+  std::string whole;
+  auto result = prepareIncoming(buffer, bytes, partial, whole);
+  if (partial || !result.refusal.empty()) return result;
   std::string error;
   auto records = splitRecords(bytes, &error);
   if (!error.empty()) {
@@ -8226,36 +8281,210 @@ DurableLog::AppendResult DurableLog::appendIncoming(uint64_t streamId, std::stri
         return result;
       }
     }
-    auto [entry, added] = buffer.held.insert({record->nodeSeq, encoded});
-    if (added) {
-      buffer.bytes += encoded.size();
-      incomingBytes += encoded.size();
-      ++buffer.records;
-    }
-    const auto sequence = record->nodeSeq;
-    if (added) {
-      std::string().swap(record->frameBytes);
-      std::string().swap(record->header);
-      buffer.byObject[record->objectName].insert(sequence);
-      buffer.positions.emplace(sequence, std::move(*record));
-    }
-    buffer.acceptedSeq = std::max(buffer.acceptedSeq, sequence);
+    holdIncoming(buffer, std::move(*record), encoded);
   }
   buffer.lastAppendMs = monotonicTimeMs();
   result.accepted = buffer.answeredSeq();
   return result;
 }
 
-// Whether framed bytes are exactly one record this buffer already holds (or has dropped): read from the record's
-// encoding (the kind byte, then the sequence, little endian); anything else is not.
+kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
+    uint64_t streamId, std::string_view bytes, bool partial, uint32_t recordOffset) {
+  auto found = incoming.find(streamId);
+  if (found == incoming.end() || !found->second.receiverEpoch) {
+    return AppendResult{0, "this persistent stream is not open"};
+  }
+  auto& buffer = found->second;
+  // Count completion entries even when they carry no payload. Share the owner
+  // quota across its epochs, instances and reconnects while their calls drain.
+  auto owner = pendingPeerAppendCallsByOwner.find(buffer.nodeId);
+  if (pendingPeerAppendCalls >= MAX_PENDING_PEER_APPEND_CALLS ||
+      (owner != pendingPeerAppendCallsByOwner.end() && owner->second >= MAX_PENDING_PEER_APPEND_CALLS_PER_OWNER)) {
+    buffer.heldRetry.reset();
+    buffer.needsAppendStart = true;
+    ++bufferRefusals;
+    return AppendResult{0, "full: too many persistent peer append calls are pending"};
+  }
+  // A rejected piece leaves a gap. Previously admitted calls keep their place
+  // in the chain, but new continuations cannot use their reassembly state.
+  if (buffer.needsAppendStart && recordOffset != 0) {
+    ++bufferRefusals;
+    return AppendResult{0, "full: retry the persistent record from its first piece"};
+  }
+  buffer.needsAppendStart = false;
+  const bool full = !incomingRoom(bytes.size());
+  const bool continuingRetry = recordOffset != 0 && buffer.heldRetry.has_value();
+  const auto duplicate = buffer.matchHeldAppend(bytes, partial, recordOffset);
+  const bool conflictingRetry = continuingRetry && !duplicate;
+  std::string queued(full || duplicate || conflictingRetry ? std::string_view() : bytes);
+  auto reply = kj::newPromiseAndFulfiller<AppendResult>();
+  if (owner == pendingPeerAppendCallsByOwner.end()) {
+    owner = pendingPeerAppendCallsByOwner.try_emplace(buffer.nodeId, 0).first;
+  }
+  ++owner->second;
+  pendingPeerAppendBytes += queued.size();
+  ++pendingPeerAppendCalls;
+  auto& tail = buffer.appendTail;
+  kj::Promise<void> prior = tail ? tail->addBranch() : kj::Promise<void>(kj::READY_NOW);
+  tail.emplace(prior.then([this, streamId, partial, recordOffset, full, duplicate, conflictingRetry,
+                            queued = std::move(queued)]() mutable -> kj::Promise<AppendResult> {
+    pendingPeerAppendBytes -= queued.size();
+    if (duplicate || conflictingRetry || full) {
+      auto* buffer = currentPersistentIncoming(streamId);
+      if (!buffer) return AppendResult{0, "this persistent stream was retired"};
+      // The compact reply waits behind earlier appends. Recheck the record
+      // when its turn comes rather than granting a receipt at queue admission.
+      if (recordOffset == 0 || !duplicate) clearIncomingFragment(*buffer);
+      if (duplicate) {
+        auto position = buffer->positions.find(*duplicate);
+        if (position == buffer->positions.end()) return AppendResult{0, "the persistent record was retired"};
+        auto refusal = persistentRecordRefusal(*buffer, position->second);
+        const auto through = partial ? *duplicate - 1 : *duplicate;
+        return AppendResult{std::min(through, buffer->answeredSeq()), std::move(refusal)};
+      }
+      if (conflictingRetry) return AppendResult{0, "conflicting bytes or length for a persistent record"};
+      ++bufferRefusals;
+      return AppendResult{0, "full: the persistent peer append queue is full"};
+    }
+    return appendPersistentRecord(streamId, std::move(queued), partial, recordOffset);
+  }).catch_([this](kj::Exception&& error) {
+    log("peer-journal-append-failed", "\"reason\":" + quote(error.getDescription().cStr()));
+    return AppendResult{0, "the peer journal could not append"};
+  }).then([this, owner, reply = kj::mv(reply.fulfiller)](AppendResult result) mutable {
+    --pendingPeerAppendCalls;
+    if (--owner->second == 0) pendingPeerAppendCallsByOwner.erase(owner);
+    reply->fulfill(std::move(result));
+  }).fork());
+  // The file job and its accounting finish even when an RPC is cancelled.
+  tasks.add(tail->addBranch());
+  return kj::mv(reply.promise);
+}
+
+DurableLog::PeerBuffer* DurableLog::currentPersistentIncoming(uint64_t streamId) {
+  auto found = incoming.find(streamId);
+  if (found == incoming.end() || stopped || epochChanging || !nodeEpoch || found->second.receiverEpoch != nodeEpoch) {
+    return nullptr;
+  }
+  return &found->second;
+}
+
+std::string DurableLog::persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record) {
+  if (record.nodeSeq <= buffer.droppedTo || buffer.isolated.contains(record.nodeSeq)) {
+    return "the persistent record was retired";
+  }
+  const auto namespaceId = record.objectName.substr(0, record.objectName.find('/'));
+  if (record.shardEpoch < knownEpoch(namespaceId, record.shard)) {
+    ++fencedRecords;
+    buffer.fencedSeqs.insert(record.nodeSeq);
+    return "fenced: this node knows a newer epoch of the shard";
+  }
+  return {};
+}
+
+kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
+    uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset) {
+  auto* buffer = currentPersistentIncoming(streamId);
+  if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
+  if (buffer->fragment.size() != recordOffset) {
+    clearIncomingFragment(*buffer);
+    if (recordOffset != 0) co_return AppendResult{0, "missing pieces of a persistent record"};
+  }
+  std::string whole;
+  std::string_view input(bytes);
+  auto result = prepareIncoming(*buffer, input, partial, whole);
+  if (partial || !result.refusal.empty()) co_return result;
+
+  std::string error;
+  auto encodedRecords = splitRecords(input, &error);
+  if (!error.empty() || encodedRecords.size() != 1) {
+    co_return AppendResult{result.accepted, "a persistent append requires exactly one complete record"};
+  }
+  auto encoded = std::make_shared<const std::string>(std::move(encodedRecords.front()));
+  if (encoded->size() > tailRecordBytes()) {
+    ++recordLimitRefusals;
+    co_return AppendResult{result.accepted, "a record exceeds the recoverable RPC limit"};
+  }
+  auto record = decodeLogRecord(*encoded);
+  if (!record || record->kind == LogRecordKind::SEAL || record->nodeEpoch != buffer->nodeEpoch || !record->nodeSeq) {
+    co_return AppendResult{result.accepted, "invalid record for this persistent peer stream"};
+  }
+  const auto sequence = record->nodeSeq;
+  if (auto refusal = persistentRecordRefusal(*buffer, *record); !refusal.empty()) {
+    co_return AppendResult{buffer->answeredSeq(), std::move(refusal)};
+  }
+  if (auto existing = buffer->held.find(sequence); existing != buffer->held.end()) {
+    if (existing->second != *encoded) co_return AppendResult{0, "conflicting bytes for a persistent record"};
+    co_return AppendResult{std::min(sequence, buffer->answeredSeq()), {}};
+  }
+
+  // Keep only metadata and one owning payload across the worker call.
+  std::string().swap(bytes);
+  std::string().swap(whole);
+  std::string().swap(record->frameBytes);
+  std::string().swap(record->header);
+  {
+    pendingPeerAppendBytes += encoded->size();
+    KJ_DEFER(pendingPeerAppendBytes -= encoded->size());
+    auto receipt = co_await hooks.appendPeerJournal(
+        {buffer->nodeId, buffer->nodeEpoch, buffer->instance, buffer->receiverEpoch}, encoded);
+    KJ_REQUIRE(receipt.end >= receipt.offset && receipt.end - receipt.offset >= encoded->size(),
+        "the peer journal returned an incomplete append receipt");
+  }
+  buffer = currentPersistentIncoming(streamId);
+  if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
+  if (auto refusal = persistentRecordRefusal(*buffer, *record); !refusal.empty()) {
+    co_return AppendResult{buffer->answeredSeq(), std::move(refusal)};
+  }
+  holdIncoming(*buffer, std::move(*record), *encoded);
+  buffer->lastAppendMs = monotonicTimeMs();
+  co_return AppendResult{std::min(sequence, buffer->answeredSeq()), {}};
+}
+
+struct FramedRecordPrefix {
+  uint32_t length;
+  uint64_t sequence;
+};
+
+static std::optional<FramedRecordPrefix> framedRecordPrefix(std::string_view framed) {
+  if (framed.size() < 13) return std::nullopt;
+  Reader reader{framed};
+  const auto length = reader.u32();
+  reader.u8();
+  return FramedRecordPrefix{length, reader.u64()};
+}
+
+std::optional<uint64_t> DurableLog::PeerBuffer::matchHeldAppend(
+    std::string_view chunk, bool partial, uint32_t recordOffset) {
+  const auto retry = std::exchange(heldRetry, std::nullopt);
+  std::optional<FramedRecordPrefix> prefix;
+  uint64_t sequence;
+  size_t matched = 0;
+  if (recordOffset == 0) {
+    prefix = framedRecordPrefix(chunk);
+    if (!prefix) return std::nullopt;
+    sequence = prefix->sequence;
+    chunk.remove_prefix(4);
+  } else {
+    if (!retry || retry->nextOffset != recordOffset) return std::nullopt;
+    sequence = retry->sequence;
+    matched = recordOffset - 4;
+  }
+  // Held bytes already have a filesystem receipt. Trim or drop can remove a
+  // sequence, but its bytes cannot change in place.
+  const auto entry = held.find(sequence);
+  if (entry == held.end() || (prefix && prefix->length != entry->second.size())) return std::nullopt;
+  const std::string_view encoded = entry->second;
+  const auto remaining = encoded.size() - matched;
+  if (chunk.empty() || chunk.size() > remaining || partial != (chunk.size() < remaining) ||
+      encoded.substr(matched, chunk.size()) != chunk) return std::nullopt;
+  if (partial) heldRetry = HeldRetry{sequence, 4 + matched + chunk.size()};
+  return sequence;
+}
+
 bool DurableLog::PeerBuffer::holdsFramed(std::string_view framed) const {
-  if (framed.size() < 13) return false;
-  uint32_t length = 0;
-  for (int i = 0; i < 4; i++) length |= uint32_t(uint8_t(framed[i])) << (8 * i);
-  if (framed.size() != size_t(length) + 4) return false;
-  uint64_t sequence = 0;
-  for (int i = 0; i < 8; ++i) sequence |= uint64_t(uint8_t(framed[5 + i])) << (8 * i);
-  return held.contains(sequence) || sequence <= droppedTo || isolated.contains(sequence);
+  const auto prefix = framedRecordPrefix(framed);
+  return prefix && prefix->length == framed.size() - 4 &&
+      (held.contains(prefix->sequence) || prefix->sequence <= droppedTo || isolated.contains(prefix->sequence));
 }
 
 void DurableLog::PeerBuffer::forgetPosition(uint64_t sequence) {

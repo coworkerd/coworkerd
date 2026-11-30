@@ -40,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang-19 libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3
+            clang-19 llvm-19 libclang-rt-19-dev libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3
       - &install-cli
         name: Install CLI dependencies
         run: npm ci --prefix cli --registry=https://registry.npmjs.org
@@ -123,6 +123,11 @@ jobs:
           if not cases or failed or skipped or missing:
               raise SystemExit('Expected a nonempty test suite including all required tests, with no failures or skips')
           PY
+      - name: Check ingress routing with ThreadSanitizer
+        run: |
+          # The runtime controls in the script determine whether TSan works on this runner.
+          sudo -n sysctl -w vm.mmap_rnd_bits=28 || true
+          bash scripts/check-routing-tsan.sh build/routing-tsan
       - name: Pack cluster test inputs
         run: |
           tar -cf "$RUNNER_TEMP/cluster-inputs.tar" \

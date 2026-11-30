@@ -171,7 +171,7 @@ interface PeerServer @0xab4d6df924ec776f {
       -> (result :InvocationOpenResult);
   # The Durable Object log of the node that calls: its replicator opens one stream per peer and sends it the records of
   # every shard this node is a peer of, and this node buffers them until a segment on the object store covers them.
-  openDurableLog @2 (session :DurableLogSession) -> (sink :DurableLogSink);
+  openDurableLog @2 (session :DurableLogSession) -> (sink :DurableLogSink, persistentAppend :Bool);
   # What this node still holds of a previous owner's log for one shard: a new owner asks for it after it has replayed
   # the object store, so that the writes the previous owner answered but did not get into a segment are not lost.
   fetchDurableTail @3 (request :DurableTailRequest) -> (result :DurableTailResult);
@@ -188,6 +188,9 @@ struct DurableLogSession {
   destinationEpoch @3 :Text;
   # The first node sequence this stream carries.
   firstSeq @4 :UInt64;
+  # An owner requiring a filesystem append must verify persistentAppend in the
+  # open result. A legacy node ignores this field and leaves that result false.
+  requirePersistentAppend @5 :Bool;
 }
 
 interface DurableLogSink {
@@ -198,7 +201,8 @@ interface DurableLogSink {
   # knows: the owner has been fenced). `partial` carries a piece of what the next calls complete --
   # one transaction's frames can be larger than a message may be -- and holds the bytes until the call that is not
   # partial; nothing of a record is held until it is whole.
-  append @0 (records :Data, partial :Bool) -> (accepted :UInt64, refused :Text);
+  # A persistent stream also carries the piece's byte offset in the length-prefixed record.
+  append @0 (records :Data, partial :Bool, recordOffset :UInt32) -> (accepted :UInt64, refused :Text);
   # Every record up to and including `upTo` is in a segment on the object store: this node drops them.
   trim @1 (upTo :UInt64) -> ();
   # Records the owner isolated: they were never confirmed and will never be in a segment, so they must not reach a
@@ -696,18 +700,24 @@ struct ServerConfig {
     # membership also lists and writes members/<nodeId>/ and nodes/<nodeId>/ (its usage); without one,
     # AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
     credentialsFile @3 :Text;
-    # The longest a prefetch waits for one object; a single request is bounded by the three timeouts below.
+    # The longest a prefetch waits for one object.
     timeoutMs @4 :UInt32 = 30000;
     # The local package cache; default <stackDirectory>/cache.
     cacheDirectory @5 :Text;
     cacheMaxBytes @6 :UInt64 = 67108864;
     # Every request: its connection (the name resolved and connected) within connectTimeoutMs; its answer, and every
     # read or write after the one before, within readTimeoutMs; a create-if-absent's answer within createTimeoutMs
-    # (SeaweedFS 4.48 queues the later writers of one key, about 1 s each). GET, HEAD, listings, DELETE and creates
-    # that fail are sent once more on a new connection; a create whose answer was lost is decided by reading it back.
+    # (SeaweedFS 4.48 queues the later writers of one key, about 1 s each). GET, HEAD and listing pages can
+    # retry a lost reply on a new connection. A conditional create reads back a lost reply before retrying.
     connectTimeoutMs @7 :UInt32 = 2000;
     readTimeoutMs @8 :UInt32 = 5000;
     createTimeoutMs @9 :UInt32 = 30000;
+    # Recovery budget starts at the first retryable 503 for a request or listing page. Zero derives the budget
+    # from phase timeouts and the backoff settings.
+    operationTimeoutMs @10 :UInt32 = 0;
+    max503Retries @11 :UInt32 = 3;
+    retryInitialBackoffMs @12 :UInt32 = 100;
+    retryMaxBackoffMs @13 :UInt32 = 400;
   }
 
   struct ManagementConfig {
@@ -902,6 +912,10 @@ struct ObjectStoreConfig {
   connectTimeoutMs @8 :UInt32 = 2000;
   readTimeoutMs @9 :UInt32 = 5000;
   createTimeoutMs @10 :UInt32 = 30000;
+  operationTimeoutMs @11 :UInt32 = 0;
+  max503Retries @12 :UInt32 = 3;
+  retryInitialBackoffMs @13 :UInt32 = 100;
+  retryMaxBackoffMs @14 :UInt32 = 400;
 }
 
 struct BundleCacheConfig {
