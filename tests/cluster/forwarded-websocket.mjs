@@ -127,16 +127,13 @@ export async function forwardedWebSocket(cluster) {
       else normal.close(1000, direction);
       await checkClose(normalClose, 1000, direction);
       await checkRelays(0, 1000, index + 1);
-      // On this Workerd pin a clean client-first close can finish deferred proxying with a disconnect.
-      if (direction === 'worker-first') {
-        await eventually('native request completed on worker-first close', async () => {
-          const settled = (await rows(execution, '[phase-time]')).filter(row =>
-            row.stage === 'websocket-workerd-complete' && row.invocationId === invocation.invocationId);
-          assert.deepEqual(settled.map(({ treeId, processId, processGeneration }) => ({ treeId, processId, processGeneration })),
-            [{ treeId: invocation.treeId, processId: invocation.processId, processGeneration: invocation.processGeneration }]);
-        });
-        console.log(`Native completion on worker-first close for ${invocation.invocationId}`);
-      }
+      await eventually(`native request completed on ${direction} close`, async () => {
+        const settled = (await rows(execution, '[phase-time]')).filter(row =>
+          row.stage === 'websocket-workerd-complete' && row.invocationId === invocation.invocationId);
+        assert.deepEqual(settled.map(({ treeId, processId, processGeneration }) => ({ treeId, processId, processGeneration })),
+          [{ treeId: invocation.treeId, processId: invocation.processId, processGeneration: invocation.processGeneration }]);
+      });
+      console.log(`Native completion on ${direction} close for ${invocation.invocationId}`);
     }
 
     const rotating = await open();

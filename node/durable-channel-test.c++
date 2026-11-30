@@ -1,4 +1,5 @@
 #include "durable-log.h"
+#include "durable-root-guard.h"
 #include "peer-auth.h"
 #include "peer-journal-worker.h"
 #include "durable-tail-legacy-test.capnp.h"
@@ -2818,6 +2819,14 @@ struct DurableLogChannelTest {
     store.objects[predecessorKey] = predecessor;
     store.objects[shardReleasedKey(reusedNs, 0, 1)] = "";
     store.sendStoreTimes = true;
+    ObjectStore rootStore(config, io.provider->getNetwork(), timer);
+    store.objects[DO_ROOT_FORMAT_KEY] = DO_ROOT_FORMAT_BYTES;
+    DurableRootGuard guard(rootStore, timer, rootStore.get(DO_ROOT_FORMAT_KEY).wait(io.waitScope));
+    shards.setRootGuard(guard);
+    store.unreadable.insert(DO_ROOT_FORMAT_KEY);
+    const auto unavailable = shards.accept(reusedNs, 0, 0, "peer").wait(io.waitScope);
+    KJ_REQUIRE(unavailable.code == "STORAGE_UNAVAILABLE" && !store.objects.contains(shardEpochKey(reusedNs, 0, 2)));
+    store.unreadable.erase(DO_ROOT_FORMAT_KEY);
     const auto acquired = shards.accept(reusedNs, 0, 0, "peer").wait(io.waitScope);
     KJ_REQUIRE(acquired.kind == ShardRoute::Kind::LOCAL && acquired.epoch == 2);
     KJ_REQUIRE(!shards.heldPredecessor(reusedNs, 0, 2, 2) && !shards.heldPredecessor(reusedNs, 0, 3, 1) &&
@@ -2831,6 +2840,21 @@ struct DurableLogChannelTest {
     const auto response = log.readSourceEpoch(reused, 1, false).wait(io.waitScope);
     KJ_REQUIRE(response->bytes == predecessor && response->lastModifiedUnixMs > 0 &&
         log.recoveryMetadata.started() == started && log.reusedPredecessorEpochs == 1);
+    // The same read protects both recovery-only publication and snapshot replacement.
+    log.setRootGuard(guard);
+    auto& object = log.objects[durableHostName(reusedNs, reused.objectId, 2)];
+    log.locate(object, reusedNs, reused.objectId, 2);
+    object.shardEpoch = 2;
+    store.unreadable.insert(DO_ROOT_FORMAT_KEY);
+    for (bool snapshot : {false, true}) {
+      bool failed = false;
+      try {
+        log.writeManifest(object, snapshot, 0).wait(io.waitScope);
+      } catch (const kj::Exception& error) { failed = isStorageFailure(error); }
+      KJ_REQUIRE(failed && !store.objects.contains(objectManifestKey(reusedNs, reused.objectId, 1)));
+    }
+    store.unreadable.erase(DO_ROOT_FORMAT_KEY);
+    KJ_REQUIRE(log.writeManifest(object, false, 0).wait(io.waitScope));
     shards.dropAll("fixture");
     KJ_REQUIRE(!shards.heldPredecessor(reusedNs, 0, 2, 1));
   }
@@ -3142,6 +3166,10 @@ struct DurableLogChannelTest {
     MembershipView membership;
     membership.heldEpochs.insert("9");
     const std::string ns(64, 'a');
+    if (mode.starts_with("seal-multipart-restart-")) {
+      sealMultipartRestart(temp, io, store, config, membership, ns, mode == "seal-multipart-restart-publication");
+      return;
+    }
     if (mode.starts_with("seal-multipart")) {
       sealMultipartPublication(temp, io, store, config, membership, ns, mode);
       return;
@@ -3278,7 +3306,7 @@ struct DurableLogChannelTest {
         header.nodeEpoch = 9;
         header.segment = ++segment;
         const auto target = i ? encodedTransactionPartSize(record) : encodedLogRecordSize(record);
-        RecoverySegmentBuilder builder(std::move(header), target);
+        TransactionSegmentBuilder builder(std::move(header), target);
         KJ_REQUIRE(builder.add(record, partOf(i)));
         if (i + 1 < wal.size()) KJ_REQUIRE(!builder.add(wal[i + 1], partOf(i + 1)));
         const auto body = builder.finish();
@@ -3296,7 +3324,7 @@ struct DurableLogChannelTest {
         header.nodeId = "new";
         header.nodeEpoch = 9;
         header.segment = ++segment;
-        RecoverySegmentBuilder builder(std::move(header), encodedTransactionPartSize(other));
+        TransactionSegmentBuilder builder(std::move(header), encodedTransactionPartSize(other));
         KJ_REQUIRE(builder.add(other, partOf(2)));
         store.objects[nodeSegmentKey("new", 9, segment)] = builder.finish();
         manifest.segments.push_back({"new", 9, segment, other.nodeSeq, other.nodeSeq, 1});
@@ -3360,7 +3388,8 @@ struct DurableLogChannelTest {
   }
 
   static void sealMultipartPublication(const std::filesystem::path& disk, kj::AsyncIoContext& io,
-      HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership, const std::string& ns, std::string_view mode) {
+      HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership, const std::string& ns,
+      std::string_view mode) {
     auto& timer = io.provider->getTimer();
     DurableLog::Settings settings{"new", "new-instance", disk, {}};
     settings.config.segmentBytes = 64u << 10;
@@ -3398,10 +3427,100 @@ struct DurableLogChannelTest {
     };
     auto wal = recoveryWal(ns + "/" + a, {{partial, false}, {done, true}});
     add(std::move(wal[0]), 1, TransactionPart{1, 0, false});
-    add(recoveryPage(ns + "/" + b, done), 2, std::nullopt);
+    auto addNeighbor = [&] { add(recoveryPage(ns + "/" + b, done), 2, std::nullopt); };
+    if (mode == "seal-multipart-hot-prefix" || mode == "seal-multipart-hot-open") {
+      addNeighbor();
+      add(std::move(wal[1]), 3, TransactionPart{1, 1, true});
+      const bool open = mode == "seal-multipart-hot-open";
+      // Keep the trailing writes below the automatic byte trigger so the fixture controls
+      // exactly which pass sees the final part arrive.
+      const std::string smallPage(512, 't');
+      auto newest = recoveryWal(ns + "/" + a, {{smallPage, false}, {smallPage, true}});
+      for (auto& record : newest) { record.facetId = 1; ++record.txn; }
+      add(std::move(newest[0]), 4, TransactionPart{4, 0, false});
+      if (!open) log.confirmed.erase(4);
+      // A confirmed legacy commit from a different facet cannot pass position four.
+      add(recoveryPage(ns + "/" + a, smallPage), 5, std::nullopt);
+      log.sealNow("busy").wait(io.waitScope);
+      auto prefix = log.readManifest(ns, a).wait(io.waitScope);
+      KJ_REQUIRE(prefix.has_value() && prefix->segments.size() == 2 && prefix->segments.back().lastSeq == 3);
+      KJ_REQUIRE(log.sealedSeq == 3 && log.records.contains(4) && log.records.contains(5) &&
+          !trims.empty() && trims.back() == 3);
+      log.waitForLogWrites().wait(io.waitScope);
+      log.confirmed.insert(4);
+      add(std::move(newest[1]), 6, TransactionPart{4, 1, true});
+      log.sealNow("completed").wait(io.waitScope);
+      const auto completed = log.readManifest(ns, a).wait(io.waitScope);
+      io.waitScope.poll();
+      KJ_REQUIRE(completed.has_value() && completed->revision > prefix->revision &&
+          log.records.empty() && log.sealedSeq == 6 && !trims.empty() && trims.back() == 6,
+          log.records.size(), log.sealedSeq, trims.size(), trims.empty() ? 0 : trims.back());
+      return;
+    }
+    if (mode == "seal-multipart-open-group" || mode == "seal-multipart-invalid-group" ||
+        mode == "seal-multipart-unselected-change") {
+      const bool invalid = mode == "seal-multipart-invalid-group";
+      addNeighbor();
+      if (invalid) {
+        ++wal[1].txn;  // Same facet and order, but a different transaction identity.
+        add(std::move(wal[1]), 3, TransactionPart{1, 1, true});
+      } else log.confirmed.erase(1);  // Only transport credit while final is absent.
+      if (mode == "seal-multipart-unselected-change") {
+        auto parked = kj::newPromiseAndFulfiller<void>();
+        store.parked = kj::mv(parked.fulfiller);
+        store.hold = nodeSegmentKey("new", 9, 1);
+        auto publishing = log.sealNow("test").eagerlyEvaluate(nullptr);
+        timer.timeoutAfter(5 * kj::SECONDS, kj::mv(parked.promise)).wait(io.waitScope);
+
+        // A's head is in the scan interval but outside B's selected positions.
+        // Fail the unconfirmed local write while B's upload is parked.
+        const auto host = durableHostName(ns, a, 1);
+        KJ_REQUIRE(!log.confirmed.contains(1));
+        log.isolateRecords({1}, host, "fixture abandoned an unconfirmed local WAL head");
+        KJ_REQUIRE(log.isolated.contains(1));
+        log.peers["holder"].sink = kj::rc<DurableLog::PeerStream::Sink>(kj::heap<Sink>(trims));
+        store.gate.fulfiller->fulfill();
+        publishing.wait(io.waitScope);
+        const auto bManifest = log.readManifest(ns, b).wait(io.waitScope);
+        KJ_REQUIRE(bManifest.has_value() && bManifest->segments.size() == 1 &&
+            bManifest->segments.front().segment == 1 && log.sealedSeq == 0 && trims.empty());
+
+        log.sealNow("carry-exclusion").wait(io.waitScope);
+        static const std::vector<std::pair<uint64_t, uint64_t>> excluded{{1, 1}};
+        const auto aManifest = log.readManifest(ns, a).wait(io.waitScope);
+        KJ_REQUIRE(aManifest.has_value() && aManifest->isolated == excluded && aManifest->segments.empty());
+        KJ_REQUIRE(log.readManifest(ns, b).wait(io.waitScope)->revision == bManifest->revision &&
+            log.segmentNumber == 1 && log.sealedSeq == 2 && log.records.empty() &&
+            trims.size() == 1 && trims.front() == 2);
+        return;
+      }
+      log.sealNow("test").wait(io.waitScope);
+      KJ_REQUIRE(!log.readManifest(ns, a).wait(io.waitScope) && log.isolated.empty() &&
+          log.records.contains(1) && log.records.contains(2) && log.sealedSeq == 0 && trims.empty());
+      const auto neighbor = log.readManifest(ns, b).wait(io.waitScope);
+      KJ_REQUIRE(neighbor.has_value() && neighbor->segments.size() == 1 && neighbor->segments[0].firstSeq == 2 &&
+          neighbor->segments[0].lastSeq == 2);
+      if (invalid) {
+        KJ_REQUIRE(log.confirmed.contains(1) && log.confirmed.contains(3) && log.records.contains(3));
+        log.sealNow("retry").wait(io.waitScope);
+        const auto unchanged = log.readManifest(ns, b).wait(io.waitScope);
+        KJ_REQUIRE(unchanged->revision == neighbor->revision && unchanged->segments.size() == 1 &&
+            log.segmentNumber == neighbor->segments[0].segment && log.sealedSeq == 0 && trims.empty());
+      } else {
+        add(std::move(wal[1]), 3, TransactionPart{1, 1, true});
+        log.confirmed.insert(1);
+        log.sealNow("complete").wait(io.waitScope);
+        const auto manifest = log.readManifest(ns, a).wait(io.waitScope);
+        KJ_REQUIRE(manifest.has_value() && manifest->segments.size() == 2);
+        KJ_REQUIRE(log.readTransactionSegments(*manifest, ns + "/" + a, nullptr).wait(io.waitScope).size() == 2);
+        KJ_REQUIRE(log.readManifest(ns, b).wait(io.waitScope)->revision == neighbor->revision);
+        KJ_REQUIRE(log.sealedSeq == 3 && log.records.empty() && trims.size() == 1 && trims[0] == 3);
+      }
+      return;
+    }
     log.sealNow("test").wait(io.waitScope);
-    KJ_REQUIRE(store.objects.empty() && log.sealedSeq == 0 && trims.empty(),
-        "a later independent record cannot advance the trim through an incomplete group");
+    KJ_REQUIRE(store.objects.empty() && log.sealedSeq == 0 && trims.empty());
+    addNeighbor();
     add(std::move(wal[1]), 3, TransactionPart{1, 1, true});
     auto parked = kj::newPromiseAndFulfiller<void>();
     store.parked = kj::mv(parked.fulfiller);
@@ -3416,6 +3535,22 @@ struct DurableLogChannelTest {
     // A concurrent write of this object's manifest must not pick up a partial set of references.
     KJ_REQUIRE(log.writeManifest(object, false).wait(io.waitScope));
     KJ_REQUIRE(log.readManifest(ns, a).wait(io.waitScope)->segments.empty() && object.segments.empty());
+    if (mode == "seal-multipart") {
+      // A new record outside the fixed prefix can fail while the last upload is in flight.
+      const std::string unrelated(64, '3');
+      const auto host = durableHostName(ns, unrelated, 1);
+      auto& failed = log.objects[host];
+      failed.objectName = host;
+      failed.shard = failed.shardEpoch = 1;
+      failed.state = DurableLog::ObjectState::LOCAL;
+      log.locate(failed, ns, unrelated, 1);
+      add(recoveryPage(ns + "/" + unrelated, std::string(512, 'x')), 4, std::nullopt);
+      log.confirmed.erase(4);
+      log.isolateRecords({4}, host, "fixture failed a later object");
+      KJ_REQUIRE(log.isolated.contains(4));
+      log.peers["holder"].sink = kj::rc<DurableLog::PeerStream::Sink>(kj::heap<Sink>(trims));
+    }
+
     // Interrupt after A publishes but before B can publish. The retry must reuse the same uploads.
     store.fail = objectManifestKey(ns, b, 1);
     store.gate.fulfiller->fulfill();
@@ -3424,13 +3559,57 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(log.readManifest(ns, a).wait(io.waitScope)->segments.size() == 2);
     KJ_REQUIRE(!log.readManifest(ns, b).wait(io.waitScope));
     store.fail.clear();
-    if (mode != "seal-multipart") {
+    if (mode.starts_with("seal-multipart-fenced")) {
       // A has published but the old owner still holds both parts until B publishes.
       auto successor = *log.readManifest(ns, a).wait(io.waitScope);
       const auto complete = successor.segments;
       ++successor.shardEpoch;
       successor.writerNodeId = "successor";
       ++successor.revision;
+      if (mode == "seal-multipart-fenced-published") {
+        KJ_REQUIRE(log.multipartPublished.contains(1) && log.multipartPublished.contains(3));
+        object.state = DurableLog::ObjectState::GONE;
+        successor.segments.clear();
+        store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+        // B's interrupted publication completes. Its call to finish the prefix cannot use A's
+        // old in-memory marks. The next selection must actually visit A and ask for proof.
+        log.sealNow("finish-neighbor").wait(io.waitScope);
+        KJ_REQUIRE(log.sealedSeq == 0 && trims.empty() && log.records.contains(1) && log.records.contains(3));
+        log.sealNow("require-successor").wait(io.waitScope);
+        KJ_REQUIRE(!log.multipartPublished.contains(1) && !log.multipartPublished.contains(3) &&
+            log.records.contains(1) && log.records.contains(3) && log.sealedSeq == 0);
+        successor.segments = complete;
+        ++successor.revision;
+        store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+        add(recoveryPage(ns + "/" + b, done), 4, std::nullopt);
+        log.sealNow("successor").wait(io.waitScope);
+        log.sealNow("trim").wait(io.waitScope);
+        KJ_REQUIRE(log.transferredTailRecords == 2 && log.records.empty() && log.sealedSeq == 4 && trims.back() == 4);
+        return;
+      }
+      if (mode == "seal-multipart-fenced-pending") {
+        successor.segments.clear();
+        store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+        KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+        log.sealNow("test").wait(io.waitScope);
+        log.sealNow("test").wait(io.waitScope);
+        const auto neighbor = log.readManifest(ns, b).wait(io.waitScope);
+        KJ_REQUIRE(neighbor.has_value() && !neighbor->segments.empty() && log.records.contains(1) &&
+            log.records.contains(3) && !log.sealedSeq && trims.empty(),
+            "a pending fenced transaction holds its own bytes and the global trim while the neighbor publishes");
+        add(recoveryPage(ns + "/" + b, done), 4, std::nullopt);
+        log.sealNow("test").wait(io.waitScope);
+        KJ_REQUIRE(log.readManifest(ns, b).wait(io.waitScope)->revision > neighbor->revision &&
+            log.sealedSeq == 0 && trims.empty(), "new unrelated writes also make progress");
+        successor.segments = complete;
+        ++successor.revision;
+        store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+        log.sealNow("test").wait(io.waitScope);
+        log.sealNow("test").wait(io.waitScope);
+        KJ_REQUIRE(log.transferredTailRecords == 2 && log.records.empty() && log.sealedSeq == 4 &&
+            !trims.empty() && trims.back() == 4, "the later proof unblocks the complete published prefix");
+        return;
+      }
       successor.segments.pop_back();
       store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
       KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
@@ -3471,11 +3650,10 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(log.records.size() == 1 && log.records.contains(2) && log.transferredTailRecords == 2,
           "a successor naming the whole transaction releases exactly the fenced object's parts");
       add(recoveryPage(ns + "/" + b, done), 4, std::nullopt);
-      for (uint64_t next : {2, 4}) {
-        log.sealNow("test").wait(io.waitScope);
-        KJ_REQUIRE(log.sealedSeq == next && trims.back() == next);
-      }
-      KJ_REQUIRE(log.records.empty() && log.readManifest(ns, b).wait(io.waitScope)->segments.size() == 2,
+      log.sealNow("test").wait(io.waitScope);
+      log.sealNow("test").wait(io.waitScope);
+      KJ_REQUIRE(log.sealedSeq == 4 && !trims.empty() && trims.back() == 4 && log.records.empty() &&
+          log.readManifest(ns, b).wait(io.waitScope)->segments.size() == 2,
           "unrelated work advances its manifest and the peer trim");
       return;
     }
@@ -3486,7 +3664,97 @@ struct DurableLogChannelTest {
     const auto other = log.readManifest(ns, b).wait(io.waitScope);
     KJ_REQUIRE(other.has_value() && other->segments.size() == 1 && other->segments[0].segment == 2);
     KJ_REQUIRE(log.readTransactionSegments(*manifest, ns + "/" + a, nullptr).wait(io.waitScope).size() == 2);
-    KJ_REQUIRE(log.sealedSeq == 3 && log.records.empty() && trims.size() == 1 && trims[0] == 3);
+    KJ_REQUIRE(log.sealedSeq == 3 && log.records.size() == 1 && log.records.contains(4) &&
+        trims.size() == 1 && trims[0] == 3);
+  }
+
+  static void sealMultipartRestart(const std::filesystem::path& disk, kj::AsyncIoContext& io,
+      HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership, const std::string& ns,
+      bool publishedFirst) {
+    auto& timer = io.provider->getTimer();
+    const auto oldBoot = std::getenv("COWORKERD_BOOT_ID_FOR_TEST");
+    const auto savedBoot = oldBoot ? std::optional<std::string>(oldBoot) : std::nullopt;
+    KJ_REQUIRE(::setenv("COWORKERD_BOOT_ID_FOR_TEST", "seal-multipart-restart", 1) == 0);
+    KJ_DEFER({
+      if (savedBoot) ::setenv("COWORKERD_BOOT_ID_FOR_TEST", savedBoot->c_str(), 1);
+      else ::unsetenv("COWORKERD_BOOT_ID_FOR_TEST");
+    });
+    membership.heldEpochs.insert("7");
+    store.objects[shardEpochKey(ns, 1, 1)] = shardEpochJson(
+        {ns, "new", "first", "old-instance", "nonce", "", 1, 1, 7, 1, 1});
+    store.objects[shardEpochKey(ns, 1, 2)] = shardEpochJson(
+        {ns, "new", "timeout", "new-instance", "nonce", "new", 1, 2, 9, 2, 1, 1, 7});
+    const std::string a(64, '1'), b(64, '2');
+    const std::string head(64u << 10, 'h'), complete(64u << 10, 'c'), neighbor(64u << 10, 'b');
+    auto makeLog = [&] {
+      DurableLog::Settings settings{"new", "new-instance", disk, {}, true, 0, 1000};
+      settings.config.segmentBytes = 64u << 10;
+      return std::make_unique<DurableLog>(std::move(settings), config, io.provider->getNetwork(), timer,
+          *io.lowLevelProvider, membership, DurableLog::Hooks{});
+    };
+    auto log = makeLog();
+    log->setNodeEpoch(7).wait(io.waitScope);
+    KJ_REQUIRE(log->writeCacheMarker(false));
+    for (const auto& id : {a, b}) {
+      const auto name = durableHostName(ns, id, 1);
+      auto& object = log->objects[name];
+      object.objectName = name;
+      object.shard = object.shardEpoch = 1;
+      object.state = DurableLog::ObjectState::LOCAL;
+      log->locate(object, ns, id, 1);
+    }
+
+    auto append = [&](LogRecord record, std::optional<TransactionPart> part) {
+      record.nodeSeq = ++log->nextSeq;
+      auto encoded = std::make_shared<const std::string>(
+          part ? encodeTransactionPart(record, *part) : encodeLogRecord(record));
+      log->pendingLogAppends.push_back({encoded, record.nodeSeq, true});
+      log->records.emplace(record.nodeSeq, encoded);
+      log->rememberParsedRecord(record);
+      log->recordBytes += encoded->size();
+      log->confirmed.insert(record.nodeSeq);
+    };
+    auto wal = recoveryWal(ns + "/" + a, {{head, false}, {complete, true}});
+    append(std::move(wal[0]), TransactionPart{1, 0, false});
+    append(recoveryPage(ns + "/" + b, neighbor), std::nullopt);
+    append(std::move(wal[1]), TransactionPart{1, 1, true});
+    log->sealing = true;  // Let the real appender finish before starting this fixture's controlled seal.
+    log->driveLogWrites();
+    log->waitForLogWrites().wait(io.waitScope);
+    KJ_REQUIRE(log->flushedSeq == 3 && splitRecords(readFile(log->logPath)).size() == 3);
+    log->sealing = false;
+    store.fail = objectManifestKey(ns, publishedFirst ? b : a, 1);
+    kj::runCatchingExceptions([&] { log->sealNow("before-restart").wait(io.waitScope); });
+    KJ_REQUIRE(store.failed > 0 && log->sealedSeq == 0 && log->records.size() == 3);
+    for (uint64_t number : {1, 2, 3}) KJ_REQUIRE(store.objects.contains(nodeSegmentKey("new", 7, number)));
+    const auto before = log->readManifest(ns, a).wait(io.waitScope);
+    KJ_REQUIRE(bool(before) == publishedFirst && !log->readManifest(ns, b).wait(io.waitScope));
+    if (before) KJ_REQUIRE(before->segments.size() == 2);
+    log.reset();
+    store.fail.clear();
+
+    membership.heldEpochs.erase("7");
+    log = makeLog();
+    log->setNodeEpoch(9).wait(io.waitScope);
+    log->start().wait(io.waitScope);
+    KJ_REQUIRE(log->startupReady && log->predecessorLogs.at(7).complete);
+    for (const auto& [id, expected] : {std::pair{a, complete}, std::pair{b, neighbor}}) {
+      const auto ready = timer.timeoutAfter(5 * kj::SECONDS, log->openObject({ns, id, "", 2, 2, 1}, false))
+          .wait(io.waitScope);
+      KJ_REQUIRE(ready.ready, ready.code.c_str(), ready.reason.c_str());
+      const auto* image = log->objectOf(durableHostName(ns, id, 2));
+      KJ_REQUIRE(image && readFile(log->databasePath(*image, 0)) == expected && image->facets.at(0).txn == 1);
+      const auto manifest = log->readManifest(ns, id).wait(io.waitScope);
+      KJ_REQUIRE(manifest.has_value());
+      std::set<std::tuple<std::string, uint64_t, uint64_t>> identities;
+      for (const auto& ref : manifest->segments) {
+        KJ_REQUIRE(identities.emplace(ref.nodeId, ref.nodeEpoch, ref.segment).second);
+      }
+      if (id == a && !publishedFirst) {
+        KJ_REQUIRE(manifest->hasSnapshot && !identities.contains({"new", 7, 1}) &&
+            !identities.contains({"new", 7, 3}), "unreferenced uploads cannot supply the recovered group");
+      }
+    }
   }
 
   static void recoveryTransactionDisk(std::string_view mode, const std::filesystem::path& disk,
@@ -3494,6 +3762,7 @@ struct DurableLogChannelTest {
       const std::string& ns) {
     auto& timer = io.provider->getTimer();
     const bool rotate = mode == "recovery-transaction-rotation";
+    const bool rollback = mode == "recovery-transaction-rollback";
     const auto oldBoot = std::getenv("COWORKERD_BOOT_ID_FOR_TEST");
     const auto savedBoot = oldBoot ? std::optional<std::string>(oldBoot) : std::nullopt;
     KJ_REQUIRE(::setenv("COWORKERD_BOOT_ID_FOR_TEST", "transaction-test-boot", 1) == 0);
@@ -3545,6 +3814,43 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(log->flushedSeq == 7 && !log->logAppendFailed);
     KJ_REQUIRE(splitRecords(readFile(log->logPath)).size() == 7);
 
+    if (rollback) {
+      // The channel's timeout is authoritative here: this owner has no peer
+      // sessions or selected holders, and it never received a final part.
+      KJ_REQUIRE(log->peers.empty() && log->peerCount() == 0);
+      const auto name = durableHostName(ns, incomplete, 1);
+      auto& object = log->objects[name];
+      object.objectName = name;
+      object.shard = object.shardEpoch = object.openEpoch = 1;
+      log->locate(object, ns, incomplete, 1);
+      log->confirmed.insert(1);
+      const auto key = name + "/0";
+      auto& channel = log->channels["writer"];
+      channel.pid = 1;
+      channel.processId = "writer";
+      channel.openFacets.emplace(key, DurableLog::Channel::Open{{object.openEpoch, object.openGeneration}, 1});
+      auto& flight = log->inFlight[2];
+      flight.nodeSeq = 2;
+      flight.part = TransactionPart{2, 0, false};
+      flight.processId = channel.processId;
+      flight.objectKey = log->parsed.at(2).key();
+      flight.shipperKey = key;
+
+      std::string gaveUp(1, 8);  // FROM_GAVE_UP
+      auto put = [&](uint64_t value, unsigned bytes) {
+        for (unsigned i = 0; i < bytes; ++i) gaveUp.push_back(char(value >> (8 * i)));
+      };
+      put(1, 8);  // Current open.
+      put(0, 8);  // No final request.
+      put(key.size(), 2);
+      gaveUp += key;
+      log->onMessage(channel, gaveUp);
+      KJ_REQUIRE(log->isolated.contains(2) && !log->inFlight.contains(2) && log->confirmed.contains(1) &&
+          object.state == DurableLog::ObjectState::REPAIR && !log->recoveryWriteFailed);
+      const auto& decision = log->recoveryStates.at(name).groupExclusions.at({7, 2});
+      KJ_REQUIRE(decision.group->ranges.size() == 1 &&
+          decision.group->ranges[0] == std::make_pair(uint64_t(2), uint64_t(2)));
+    }
     if (rotate) {
       const auto name = durableHostName(ns, late, 1);
       auto& object = log->objects[name];
@@ -3569,8 +3875,12 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(log->startupReady && log->diskTrusted && !log->recoveryReadIncomplete);
     }
     KJ_REQUIRE(log->records.empty() && log->predecessorLogs.at(7).complete);
-    KJ_REQUIRE(log->earlier.at(7).size() == 7 && log->earlierParts.size() == 3);
-    KJ_REQUIRE(log->earlierParts.at({7, 2}).firstSequence == 2 && !log->earlierParts.at({7, 2}).final);
+    KJ_REQUIRE(log->earlier.at(7).size() == (rollback ? 6 : 7) && log->earlierParts.size() == (rollback ? 2 : 3));
+    if (rollback) {
+      KJ_REQUIRE(log->earlierExcluded.at(7).contains(2) && !log->earlier.at(7).contains(2));
+    } else {
+      KJ_REQUIRE(log->earlierParts.at({7, 2}).firstSequence == 2 && !log->earlierParts.at({7, 2}).final);
+    }
     KJ_REQUIRE(log->earlierParts.at({7, 5}).firstSequence == 4 && log->earlierParts.at({7, 5}).final);
     const auto oldReader = log->tailForPage({ns, "new", 1, 1, 7, 0, complete}, true, 4096);
     KJ_REQUIRE(!oldReader.refusal.empty() && oldReader.records.empty(), "legacy RPC cannot expose a partial group");
@@ -3584,8 +3894,9 @@ struct DurableLogChannelTest {
     const auto retainedHistory = log->readSegments(retainedManifest.value(), ns + "/" + complete).wait(io.waitScope);
     KJ_REQUIRE(retainedHistory.size() == 1 && retainedHistory.front().nodeSeq == 3,
         "a reader of the published manifest sees only the legacy record before the multipart group");
-    KJ_REQUIRE(log->earlierParts.size() == 3, "the legacy seal must retain all multipart records");
-    KJ_REQUIRE(log->predecessorLogs.at(7).sealedTo == 1, "the seal watermark must stay before the retained parts");
+    KJ_REQUIRE(log->earlierParts.size() == (rollback ? 2 : 3), "the legacy seal must retain all multipart records");
+    KJ_REQUIRE(log->predecessorLogs.at(7).sealedTo == (rollback ? 3 : 1),
+        "the seal watermark must stay before the first retained part");
 
     auto verify = [&](const std::string& objectId, const std::string& page, uint64_t txn) {
       const DurableLog::ObjectIdentity identity{ns, objectId, "", 2, 2, 1};
@@ -3617,9 +3928,22 @@ struct DurableLogChannelTest {
     log = makeLog();
     log->readRecovery(false).wait(io.waitScope);
     for (uint64_t dataEpoch : {1, 2}) {
+      if (rollback && dataEpoch == 2) break;  // The source decision was already in both the journal and the manifest.
       const auto host = durableHostName(ns, incomplete, dataEpoch);
       KJ_REQUIRE(log->recoveryStates.at(host).exclusions.contains({1, 2}),
-          "the exclusion must survive a fresh read of both data epochs");
+          "the exclusion must survive a fresh read");
+    }
+    if (rollback) {
+      auto lateFinal = recoveryPage(ns + "/" + incomplete, committed);
+      lateFinal.nodeSeq = 9;
+      lateFinal.txn = 2;
+      KJ_REQUIRE(log->recoveryExcluded(lateFinal, TransactionPart{2, 1, true}),
+          "a late, unlisted continuation must still match the restarted group's identity");
+      ++lateFinal.txn;
+      const auto mismatch = kj::runCatchingExceptions([&] {
+        log->recoveryExcluded(lateFinal, TransactionPart{2, 1, true});
+      });
+      KJ_REQUIRE(mismatch != kj::none && KJ_ASSERT_NONNULL(mismatch).getDescription().contains("changed identity"));
     }
   }
 
@@ -4543,8 +4867,8 @@ int main(int argc, char* argv[]) {
   else if (mode == "recovery-requeue") coworkerd::DurableLogChannelTest::recoveryRequeue();
   else if (mode == "recovery-final-per-object") coworkerd::DurableLogChannelTest::recoveryFinalPerObject();
   else if (mode == "recovery-transaction-cut" || mode == "recovery-transaction-startup" ||
-      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-segments" ||
-      mode == "seal-multipart" || mode == "seal-multipart-fenced" || mode == "seal-multipart-fenced-rotation")
+      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-rollback" ||
+      mode == "recovery-transaction-segments" || mode.starts_with("seal-multipart"))
     coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
   else if (mode == "recovery-transaction-exclusion") coworkerd::DurableLogChannelTest::recoveryTransactionExclusion();
   else if (mode == "peer-multipart-confirmation") coworkerd::DurableLogChannelTest::multipartPeerConfirmation();

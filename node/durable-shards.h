@@ -23,6 +23,7 @@
 // membership expires. Other nodes send the shard's requests to the owner with the epoch they expect, which the owner
 // checks. The objects' data stays on the owner's disk: a shard another node takes over starts its objects from empty.
 namespace coworkerd {
+class DurableRootGuard;
 
 // The shard of an object: the first 8 bytes of its id (64 hexadecimal digits) as a big-endian number, modulo the
 // namespace's shards -- the same on every node.
@@ -134,6 +135,7 @@ public:
   uint64_t knownShardEpoch(const std::string& namespaceId, uint32_t shard) const;
   void fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through);
   // Called for every shard this node stops holding (released, lost or dropped), so its objects' data is left alone.
+  void setRootGuard(DurableRootGuard& guard) { rootGuard = &guard; }
   void onShardGone(std::function<void(const std::string& namespaceId, uint32_t shard, const std::string& reason)> callback);
   // This node has taken a shard (an epoch of its own): the replicator reads the alarm hints of its objects, so the
   // alarms the node before it had scheduled go on being fired here (node/durable-log.h).
@@ -156,6 +158,7 @@ public:
   std::string json() const;
 
 private:
+  DurableRootGuard* rootGuard = nullptr;
   using Key = std::pair<std::string, uint32_t>;
   struct Held {
     uint64_t epoch = 0, dataEpoch = 0, nodeEpoch = 0, acquiredAtUnixMs = 0;

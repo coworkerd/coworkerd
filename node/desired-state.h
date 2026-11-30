@@ -13,6 +13,7 @@
 #include "config.h"
 #include "deployment.h"
 #include "ingress-routing.h"
+#include "object-store.h"
 
 // The node's view of the desired state: a manifest file (the positional form), or the tenant index and the tenants'
 // manifests on the object store (desired-state-store.c++).
@@ -24,6 +25,7 @@ public:
   virtual kj::Promise<void> start() = 0;
   virtual kj::Promise<void> run() = 0;
   virtual void reload() = 0;
+  virtual std::optional<ObjectResponse> startupRootFormat() const { return std::nullopt; }
   // The current revision's view. Callers use it synchronously; apply replaces
   // Worker entries in place between event-loop turns.
   virtual const DeploymentState& state() const = 0;

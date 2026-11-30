@@ -40,6 +40,7 @@
 // reused after a restart of the daemon or a durable process, and thrown away when the machine itself restarted
 // unclean.
 namespace coworkerd {
+class DurableRootGuard;
 
 struct SegmentReadStats;  // node/recovery-history.h
 class SegmentDecodeCache;  // node/recovery-history.h
@@ -401,6 +402,7 @@ public:
   kj::Promise<void> setNodeEpoch(uint64_t nodeEpoch);
   // The two hooks that need the dispatcher, which is built after this: firing an object's alarm as a request of its
   // Worker, and the tenant's durableObjectBytes quota.
+  void setRootGuard(DurableRootGuard& guard) { rootGuard = &guard; }
   void setAlarmHook(std::function<kj::Promise<AlarmResult>(DurableAlarm alarm)> hook) {
     hooks.fireAlarm = std::move(hook);
   }
@@ -571,6 +573,7 @@ public:
   bool enabled() const { return settings.objectStore && store.has_value(); }
 
 private:
+  DurableRootGuard* rootGuard = nullptr;
   friend class DatabaseSeed;
   // One database of one object as this node's log knows it.
   struct Facet {
@@ -968,6 +971,9 @@ private:
   kj::Promise<void> finishSeal(uint64_t first, uint64_t last, uint64_t segment, uint64_t epoch,
       const std::set<std::string>& touched, const SealedFrames& frames);
   bool sealSelectionCurrent(uint64_t epoch, uint64_t revision) const;
+  bool multipartSealSelectionCurrent(uint64_t epoch, uint64_t revision) const;
+  bool sealEpochCurrent(uint64_t epoch) const;
+  void changedSealPosition(uint64_t sequence);
   bool sealDrainExpired() const;
   // With `offLoop` (holding `body`), the store requests run on a worker thread with a client of their own.
   kj::Promise<bool> uploadSegment(const SegmentHeader& header, const std::string& body,
@@ -976,14 +982,14 @@ private:
   struct SealPublication {
     uint64_t epoch, revision, shardEpoch;
     std::vector<ManifestSegment> segments;
+    std::vector<uint64_t> positions;
   };
   struct MultipartSeal {
-    uint64_t epoch, revision, first, last, segment;
+    uint64_t epoch, revision;
     std::map<std::string, SealPublication> remaining;
-    SealedFrames frames;
-    std::set<std::string> published;
   };
   kj::Promise<void> publishMultipartSeal();
+  kj::Promise<void> finishMultipartSealPrefix();
   kj::Promise<bool> writeManifest(Object& object, bool withSnapshot,
       std::optional<uint64_t> expectedRevision = std::nullopt, const SnapshotImage* image = nullptr,
       const SealPublication* publication = nullptr);
@@ -1205,9 +1211,14 @@ private:
   std::map<uint64_t, std::shared_ptr<const std::string>> records;
   // Changes that invalidate a pending normal-seal selection; appends are outside its fixed prefix.
   uint64_t sealSelectionRevision = 0;
+  uint64_t multipartSealScanThrough = 0, multipartSealSelectionRevision = 0;
+  std::set<uint64_t> multipartSealSelected;
   // Keep only references once every segment is uploaded. A partial publication
   // can resume with the same immutable keys after an object-store failure.
   std::optional<MultipartSeal> multipartSeal;
+  // A manifest can cover these positions before an earlier, unresolved object
+  // lets us retire the node-wide WAL prefix.
+  std::set<uint64_t> multipartPublished;
   std::map<uint64_t, LogRecord> parsed;
   // Sequences in `parsed`, ordered within the logical object (including its facets).
   std::map<std::string, std::set<uint64_t>, std::less<>> unsealedByObject;
