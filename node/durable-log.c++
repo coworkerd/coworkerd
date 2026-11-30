@@ -1533,13 +1533,97 @@ DurableLog::RecoveryEvent DurableLog::recoveryEvent(RecoveryKind kind, const Obj
   return {kind, object.objectName, generation, object.shardEpoch, 0, object.dataEpoch, object.shard};
 }
 
+namespace {
+// Bound both the size of the sequence-range list and the number of individual
+// positions that replay may expand, even for a single encoded range.
+constexpr uint32_t MAX_RECOVERY_GROUP_POSITIONS = 4096;
+}
+
+bool DurableLog::validRecoveryGroup(const RecoveryGroup& group) {
+  if (!group.key.first || !group.key.second || !group.txn || group.ranges.empty() ||
+      group.ranges.front().first != group.key.second) return false;
+  uint64_t previous = 0, count = 0;
+  for (const auto& [first, last] : group.ranges) {
+    if (first == 0 || last < first || (previous && first - 1 <= previous)) return false;
+    const auto length = last - first + 1;
+    if (length > MAX_RECOVERY_GROUP_POSITIONS - count) return false;
+    count += length;
+    previous = last;
+  }
+  return true;
+}
+
+std::string DurableLog::recoveryGroupSource(const RecoveryEvent& event) {
+  return event.objectName.substr(0, event.objectName.rfind('/') + 1) + std::to_string(event.group->sourceDataEpoch);
+}
+
+bool DurableLog::matchesRecoveryGroup(const RecoveryEvent& event, const LogRecord& record, TransactionPart part) {
+  const auto& group = *event.group;
+  return group.key == RecoveryGroupKey{record.nodeEpoch, part.firstSequence} && group.facet == record.facetId &&
+      group.txn == record.txn && event.shardEpoch == record.shardEpoch &&
+      recoveryGroupSource(event) == hostNameOf(record);
+}
+
+DurableLog::RecoveryEvent DurableLog::recoveryGroupEvent(const Object& object, RecoveryGeneration generation,
+    const LogRecord& record, TransactionPart part) const {
+  auto event = recoveryEvent(RecoveryKind::ISOLATED_GROUP, object, generation);
+  event.shardEpoch = record.shardEpoch;
+  event.group = RecoveryGroup{{record.nodeEpoch, part.firstSequence}, record.dataEpoch, record.txn, record.facetId, {}};
+  return event;
+}
+
+void DurableLog::addRecoveryGroupSequence(RecoveryEvent& event, const LogRecord& record, TransactionPart part) {
+  KJ_REQUIRE(matchesRecoveryGroup(event, record, part), "conflicting identities in a WAL exclusion group");
+  auto& ranges = event.group->ranges;
+  KJ_REQUIRE(ranges.empty() || record.nodeSeq > ranges.back().second, "unordered WAL group exclusion positions");
+  if (!ranges.empty() && record.nodeSeq - 1 == ranges.back().second) ranges.back().second = record.nodeSeq;
+  else ranges.emplace_back(record.nodeSeq, record.nodeSeq);
+}
+
+bool DurableLog::recoveryExcluded(const LogRecord& record, std::optional<TransactionPart> part) const {
+  const auto state = recoveryStates.find(hostNameOf(record));
+  if (state == recoveryStates.end()) return false;
+  const auto position = state->second.exclusions.find({record.shardEpoch, record.nodeSeq});
+  if (position != state->second.exclusions.end()) {
+    if (!position->second.group) return true;
+    const auto& group = state->second.groupExclusions.at(*position->second.group);
+    KJ_REQUIRE(part.has_value() && matchesRecoveryGroup(group, record, *part),
+        "a WAL record at an excluded position has a different identity", record.nodeSeq);
+    return true;
+  }
+  if (!part) return false;
+  const auto group = state->second.groupExclusions.find({record.nodeEpoch, part->firstSequence});
+  if (group == state->second.groupExclusions.end()) return false;
+  KJ_REQUIRE(matchesRecoveryGroup(group->second, record, *part), "an excluded WAL transaction changed identity");
+  return true;
+}
+
 void DurableLog::applyRecovery(const RecoveryEvent& event) {
   if (event.kind == RecoveryKind::HEADER) return;
   auto& state = recoveryStates[event.objectName];
   switch (event.kind) {
     case RecoveryKind::REPAIR_BEGIN: state.repair = event.generation; state.repairPending = true; break;
-    case RecoveryKind::ISOLATED:
-      state.exclusions[{event.shardEpoch, event.nodeSeq}] = event.generation; break;
+    case RecoveryKind::ISOLATED: {
+      auto& exclusion = state.exclusions[{event.shardEpoch, event.nodeSeq}];
+      if (!exclusion.group) exclusion.generation = event.generation;
+      break;
+    }
+    case RecoveryKind::ISOLATED_GROUP: {
+      const auto& group = *event.group;
+      const auto add = [&](RecoveryState& target) {
+        target.groupExclusions.insert_or_assign(group.key, event);
+        for (const auto& [first, last] : group.ranges) {
+          for (auto sequence = first;; ++sequence) {
+            target.exclusions[{event.shardEpoch, sequence}] = {event.generation, group.key};
+            if (sequence == last) break;
+          }
+        }
+      };
+      add(state);
+      const auto source = recoveryGroupSource(event);
+      if (source != event.objectName) add(recoveryStates[source]);
+      break;
+    }
     case RecoveryKind::REPAIR_DONE:
       if (state.repair == event.generation) {
         state.repairPending = false; state.repaired = event.generation;
@@ -1567,6 +1651,14 @@ bool DurableLog::appendRecovery(const std::vector<RecoveryEvent>& events, bool s
     putU8(body, uint8_t(event.kind));putText(body, event.objectName);
     putU64(body, event.generation.first);putU64(body, event.generation.second);
     putU64(body, event.shardEpoch);putU64(body, event.nodeSeq);putU64(body, event.dataEpoch);putU32(body, event.shard);
+    if (event.kind == RecoveryKind::ISOLATED_GROUP) {
+      KJ_REQUIRE(event.group.has_value() && validRecoveryGroup(*event.group), "invalid WAL group exclusion");
+      const auto& group = *event.group;
+      putU64(body, group.key.first); putU64(body, group.key.second);
+      putU64(body, group.sourceDataEpoch); putU64(body, group.txn); putU32(body, group.facet);
+      putU32(body, uint32_t(group.ranges.size()));
+      for (const auto& [first, last] : group.ranges) { putU64(body, first); putU64(body, last); }
+    }
     putU32(body, crc32c(body));putU32(bytes, uint32_t(body.size()));bytes += body;
   }
   ssize_t written;
@@ -1647,7 +1739,23 @@ kj::Promise<void> DurableLog::readRecovery(bool slice) {
       RecoveryEvent event;event.kind = RecoveryKind(in.u8());event.objectName = in.text();
       event.generation = {in.u64(), in.u64()};event.shardEpoch = in.u64();event.nodeSeq = in.u64();
       event.dataEpoch = in.u64();event.shard = in.u32();
-      if (!in.ok || in.at != body.size() || uint8_t(event.kind) > uint8_t(RecoveryKind::HEAL_DONE)) {
+      if (event.kind == RecoveryKind::ISOLATED_GROUP) {
+        RecoveryGroup group;
+        group.key = {in.u64(), in.u64()};
+        group.sourceDataEpoch = in.u64(); group.txn = in.u64(); group.facet = in.u32();
+        const auto count = in.u32();
+        if (count > MAX_RECOVERY_GROUP_POSITIONS || body.size() - in.at != uint64_t(count) * 16) {
+          info.complete = false; break;
+        }
+        group.ranges.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+          const auto first = in.u64();
+          group.ranges.emplace_back(first, in.u64());
+        }
+        if (event.nodeSeq || !validRecoveryGroup(group)) { info.complete = false; break; }
+        event.group = std::move(group);
+      }
+      if (!in.ok || in.at != body.size() || uint8_t(event.kind) > uint8_t(RecoveryKind::ISOLATED_GROUP)) {
         info.complete = false;break;
       }
       if (!header) {
@@ -1659,11 +1767,16 @@ kj::Promise<void> DurableLog::readRecovery(bool slice) {
       const auto identity = parseDurableHostName(event.objectName);
       if (!identity || identity->dataEpoch != event.dataEpoch) { info.complete = false;break; }
       applyRecovery(event);
-      auto& object = objects[event.objectName];
-      object.objectName = event.objectName;object.namespaceId = identity->namespaceId;object.objectId = identity->objectId;
-      object.dataEpoch = identity->dataEpoch;object.shard = event.shard;
-      object.shardEpoch = std::max(object.shardEpoch, event.shardEpoch);
-      locate(object, identity->namespaceId, identity->objectId, identity->dataEpoch);
+      auto restoreObject = [&](const std::string& name, uint64_t dataEpoch) {
+        auto& object = objects[name];
+        object.objectName = name;object.namespaceId = identity->namespaceId;object.objectId = identity->objectId;
+        object.dataEpoch = dataEpoch;object.shard = event.shard;
+        object.shardEpoch = std::max(object.shardEpoch, event.shardEpoch);
+        locate(object, identity->namespaceId, identity->objectId, dataEpoch);
+      };
+      restoreObject(event.objectName, event.dataEpoch);
+      if (event.group && event.group->sourceDataEpoch != event.dataEpoch)
+        restoreObject(recoveryGroupSource(event), event.group->sourceDataEpoch);
       if (event.generation.first == nodeEpoch) recoverySerial = std::max(recoverySerial, event.generation.second);
     }
     info.complete = info.complete && header;
@@ -1910,8 +2023,8 @@ kj::Promise<void> DurableLog::readOwnLog(bool slice) {
     for (auto entry = unsealed.begin(); entry != unsealed.end();) {
       if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
       const auto& record = entry->second;
-      auto state = recoveryStates.find(hostNameOf(record));
-      if (state == recoveryStates.end() || !state->second.exclusions.contains({record.shardEpoch, record.nodeSeq})) {
+      const auto part = parts.find(entry->first);
+      if (!recoveryExcluded(record, part == parts.end() ? std::nullopt : std::optional(part->second))) {
         ++entry;
       } else {
         earlierExcluded[epoch][entry->first] = std::move(entry->second);
@@ -3530,17 +3643,48 @@ void DurableLog::isolate(const std::string& objectKey, uint64_t fromSeq, const s
   isolateRecords(dropped, objectKey, reason);
 }
 
-void DurableLog::isolateRecords(const std::vector<uint64_t>& dropped,
+void DurableLog::isolateRecords(const std::vector<uint64_t>& positions,
     const std::string& objectKey, const std::string& reason) {
-  if (dropped.empty()) return;
+  if (positions.empty()) return;
+  std::set<uint64_t> dropped(positions.begin(), positions.end());
   std::vector<RecoveryEvent> exclusions;
-  for (auto sequence : dropped) {
+  std::map<RecoveryGroupKey, RecoveryEvent> groups;
+  const auto readPart = [&](uint64_t sequence) -> std::optional<TransactionPart> {
+    const auto found = records.find(sequence);
+    if (found == records.end() || found->second->empty() ||
+        uint8_t(found->second->front()) != TRANSACTION_PART_KIND) return std::nullopt;
+    std::optional<TransactionPart> part;
+    KJ_REQUIRE(decodeRecord(*found->second, &part, nullptr, false).has_value() && part.has_value(),
+        "an excluded local WAL part cannot be decoded", sequence);
+    return part;
+  };
+  for (auto sequence : positions) {
     auto record = parsed.find(sequence);
     if (record == parsed.end()) continue;
     auto* object = objectOf(hostNameOf(record->second));
     if (object == nullptr || !beginRepair(*object)) continue;
+    if (auto part = readPart(sequence)) {
+      const RecoveryGroupKey key{record->second.nodeEpoch, part->firstSequence};
+      if (!groups.contains(key))
+        groups.emplace(key, recoveryGroupEvent(*object, object->repairGeneration, record->second, *part));
+      continue;
+    }
     auto event = recoveryEvent(RecoveryKind::ISOLATED, *object, object->repairGeneration);
     event.shardEpoch = record->second.shardEpoch;event.nodeSeq = sequence;
+    exclusions.push_back(std::move(event));
+  }
+  for (auto& [key, event] : groups) {
+    // Earlier parts may already have earned transport credit. Include every
+    // record of this transaction still held, even if only one part was refused.
+    const auto end = event.objectName.rfind('/');
+    const auto& sequences = unsealedByObject.at(event.objectName.substr(0, end));
+    for (auto at = sequences.lower_bound(key.second); at != sequences.end(); ++at) {
+      const auto part = readPart(*at);
+      if (!part || part->firstSequence != key.second) continue;
+      const auto& record = parsed.at(*at);
+      addRecoveryGroupSequence(event, record, *part);
+      dropped.insert(*at);
+    }
     exclusions.push_back(std::move(event));
   }
   // Even on failure remove in-flight ACKs below. The sticky epoch gate then
@@ -3569,13 +3713,14 @@ void DurableLog::isolateRecords(const std::vector<uint64_t>& dropped,
   for (auto& [id, peer] : peers) {
     if (peer.sink != kj::none) {
       auto& sink = KJ_ASSERT_NONNULL(peer.sink);
-      tasks.add(sink->value->drop(dropped).catch_([](kj::Exception&&) {}).attach(sink.addRef()));
+      tasks.add(sink->value->drop(std::vector<uint64_t>(dropped.begin(), dropped.end()))
+          .catch_([](kj::Exception&&) {}).attach(sink.addRef()));
     }
     // Invalidate pending ACKs and queued fragments as well. The replacement sends all exclusions before its tail.
     retirePeer(peer);
   }
   log("isolated", "\"object\":" + quote(objectKey) + ",\"records\":" + std::to_string(dropped.size()) + ",\"from\":\"" +
-          std::to_string(dropped.front()) + "\",\"reason\":" + quote(reason));
+          std::to_string(*dropped.begin()) + "\",\"reason\":" + quote(reason));
 }
 
 void DurableLog::isolateObjectPending(Object& object, const std::string& reason) {
@@ -4454,10 +4599,13 @@ kj::Promise<void> DurableLog::cleanupClosedEpoch() {
       if (state.repaired.first) {
         add(RecoveryKind::REPAIR_BEGIN, state.repaired);add(RecoveryKind::REPAIR_DONE, state.repaired);
       }
-      for (const auto& [position, generation] : state.exclusions) {
-        auto event = recoveryEvent(RecoveryKind::ISOLATED, object, generation);
+      for (const auto& [position, exclusion] : state.exclusions) {
+        if (exclusion.group) continue;
+        auto event = recoveryEvent(RecoveryKind::ISOLATED, object, exclusion.generation);
         event.shardEpoch = position.first;event.nodeSeq = position.second;carry.push_back(std::move(event));
       }
+      for (const auto& [key, event] : state.groupExclusions)
+        if (event.objectName == name) carry.push_back(event);
       if (state.repairPending) add(RecoveryKind::REPAIR_BEGIN, state.repair);
       if (state.rebuild.first) {
         add(RecoveryKind::REBUILD_BEGIN, state.rebuild);
@@ -5738,8 +5886,7 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
         }
         auto& record = decoded->record;
         if (record.objectName != historyName) continue;
-        auto state = recoveryStates.find(hostNameOf(record));
-        if (state != recoveryStates.end() && state->second.exclusions.contains({record.shardEpoch, record.nodeSeq})) continue;
+        if (recoveryExcluded(record, decoded->part)) continue;
         if (decoded->part) {
           KJ_REQUIRE(record.nodeSeq == sequence && record.nodeEpoch == nodeEpoch, "local WAL part has the wrong position");
           localParts.push_back(std::move(*decoded));
@@ -5963,7 +6110,7 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
 void DurableLog::excludeUnfinishedParts(Object& object, const RebuildReplay& replay) {
   std::vector<uint64_t> current;
   std::vector<EarlierPosition> previous;
-  std::vector<RecoveryEvent> exclusions;
+  std::map<RecoveryGroupKey, RecoveryEvent> groups;
   for (const auto& [epoch, sequence] : replay.discardedLocalParts) {
     if (epoch == nodeEpoch && !earlierParts.contains({epoch, sequence})) {
       const auto record = parsed.find(sequence);
@@ -5973,21 +6120,17 @@ void DurableLog::excludeUnfinishedParts(Object& object, const RebuildReplay& rep
       continue;
     }
     const auto& record = earlier.at(epoch).at(sequence);
-    auto event = recoveryEvent(RecoveryKind::ISOLATED, object, object.rebuildGeneration);
-    event.shardEpoch = record.shardEpoch;
-    event.nodeSeq = sequence;
-    exclusions.push_back(event);
-    auto source = hostNameOf(record);
-    if (source != object.objectName) {
-      // A restart reads the original disk record under its old data epoch.
-      event.objectName = std::move(source);
-      event.dataEpoch = record.dataEpoch;
-      exclusions.push_back(std::move(event));
-    }
+    const auto part = earlierParts.at({epoch, sequence});
+    const RecoveryGroupKey key{epoch, part.firstSequence};
+    if (!groups.contains(key))
+      groups.emplace(key, recoveryGroupEvent(object, object.rebuildGeneration, record, part));
+    addRecoveryGroupSequence(groups.at(key), record, part);
     previous.emplace_back(epoch, sequence);
   }
   isolateRecords(current, object.objectName, "recovery discarded an unfinished WAL transaction");
   if (previous.empty()) return;
+  std::vector<RecoveryEvent> exclusions;
+  for (auto& [key, event] : groups) exclusions.push_back(std::move(event));
   KJ_REQUIRE(appendRecovery(exclusions, true), "the unfinished predecessor WAL group could not be durably excluded");
   for (const auto& [epoch, sequence] : previous) {
     auto held = earlier.find(epoch);
