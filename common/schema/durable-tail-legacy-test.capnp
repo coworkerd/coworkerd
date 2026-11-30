@@ -14,3 +14,8 @@ struct DurableTailRequest {
   afterSeq @5 :UInt64;
   destinationEpoch @6 :Text;
 }
+
+# Frozen result layout before persistentAppend was added.
+struct DurableLogOpenResult {
+  sink @0 :Capability;
+}

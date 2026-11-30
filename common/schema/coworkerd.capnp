@@ -171,7 +171,7 @@ interface PeerServer @0xab4d6df924ec776f {
       -> (result :InvocationOpenResult);
   # The Durable Object log of the node that calls: its replicator opens one stream per peer and sends it the records of
   # every shard this node is a peer of, and this node buffers them until a segment on the object store covers them.
-  openDurableLog @2 (session :DurableLogSession) -> (sink :DurableLogSink);
+  openDurableLog @2 (session :DurableLogSession) -> (sink :DurableLogSink, persistentAppend :Bool);
   # What this node still holds of a previous owner's log for one shard: a new owner asks for it after it has replayed
   # the object store, so that the writes the previous owner answered but did not get into a segment are not lost.
   fetchDurableTail @3 (request :DurableTailRequest) -> (result :DurableTailResult);
@@ -188,6 +188,9 @@ struct DurableLogSession {
   destinationEpoch @3 :Text;
   # The first node sequence this stream carries.
   firstSeq @4 :UInt64;
+  # An owner requiring a filesystem append must verify persistentAppend in the
+  # open result. A legacy node ignores this field and leaves that result false.
+  requirePersistentAppend @5 :Bool;
 }
 
 interface DurableLogSink {
@@ -198,7 +201,8 @@ interface DurableLogSink {
   # knows: the owner has been fenced). `partial` carries a piece of what the next calls complete --
   # one transaction's frames can be larger than a message may be -- and holds the bytes until the call that is not
   # partial; nothing of a record is held until it is whole.
-  append @0 (records :Data, partial :Bool) -> (accepted :UInt64, refused :Text);
+  # A persistent stream also carries the piece's byte offset in the length-prefixed record.
+  append @0 (records :Data, partial :Bool, recordOffset :UInt32) -> (accepted :UInt64, refused :Text);
   # Every record up to and including `upTo` is in a segment on the object store: this node drops them.
   trim @1 (upTo :UInt64) -> ();
   # Records the owner isolated: they were never confirmed and will never be in a segment, so they must not reach a
