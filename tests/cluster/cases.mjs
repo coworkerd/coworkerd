@@ -3739,7 +3739,15 @@ async function durableAdmissionRefusal(cluster) {
     assert.equal(admission.pendingCommits, 0);
     assert.equal(admission.residentRoots, 1);
   });
-  assert.deepEqual(json(await read(objectOwner, blocker), 200, 'admitted after WAL confirmation'), zero);
+  // The WAL counter can reach zero before the home publishes an idle retirement candidate.
+  const admissionDeadline = performance.now() + 2000;
+  let afterWal = await read(objectOwner, blocker);
+  while (afterWal.status === 503 && performance.now() < admissionDeadline) {
+    assertDurableCapacityRefusal(json(afterWal, 503, 'waiting for WAL-confirmed root to become eligible'));
+    await delay(50);
+    afterWal = await read(objectOwner, blocker);
+  }
+  assert.deepEqual(json(afterWal, 200, 'admitted after WAL confirmation'), zero);
   await eventually('confirmation made the object eligible for admission retirement', async () => {
     const admission = await objectAdmission();
     assert.equal(admission.admissionRetirements, beforeWal.admissionRetirements + 1);
