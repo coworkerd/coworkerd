@@ -3400,11 +3400,18 @@ struct DurableLogChannelTest {
     // A concurrent write of this object's manifest must not pick up a partial set of references.
     KJ_REQUIRE(log.writeManifest(object, false).wait(io.waitScope));
     KJ_REQUIRE(log.readManifest(ns, a).wait(io.waitScope)->segments.empty() && object.segments.empty());
+    // Interrupt after A publishes but before B can publish. The retry must reuse the same uploads.
+    store.fail = objectManifestKey(ns, b, 1);
     store.gate.fulfiller->fulfill();
-    publishing.wait(io.waitScope);
+    kj::runCatchingExceptions([&] { publishing.wait(io.waitScope); });
+    KJ_REQUIRE(store.failed > 0 && log.sealedSeq == 0 && trims.empty());
+    KJ_REQUIRE(log.readManifest(ns, a).wait(io.waitScope)->segments.size() == 2);
+    KJ_REQUIRE(!log.readManifest(ns, b).wait(io.waitScope));
+    store.fail.clear();
+    log.sealNow("test").wait(io.waitScope);
     const auto manifest = log.readManifest(ns, a).wait(io.waitScope);
     KJ_REQUIRE(manifest.has_value() && manifest->revision == 2 && manifest->segments.size() == 2);
-    KJ_REQUIRE(manifest->segments.front().segment == 1 && manifest->segments.back().segment == 3);
+    KJ_REQUIRE(log.segmentNumber == 3 && manifest->segments.front().segment == 1 && manifest->segments.back().segment == 3);
     const auto other = log.readManifest(ns, b).wait(io.waitScope);
     KJ_REQUIRE(other.has_value() && other->segments.size() == 1 && other->segments[0].segment == 2);
     KJ_REQUIRE(log.readTransactionSegments(*manifest, ns + "/" + a, nullptr).wait(io.waitScope).size() == 2);

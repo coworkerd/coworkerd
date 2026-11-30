@@ -3929,6 +3929,13 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
       recoveryPublishWaiters || !nodeEpoch || recoveryWriteFailed || (startupAttempted && !startupReady)) co_return;
   sealing = true;
   const auto release = kj::defer([this]() { sealing = false; });
+  if (multipartSeal) {
+    if (sealSelectionCurrent(multipartSeal->epoch, multipartSeal->revision)) {
+      co_await publishMultipartSeal();
+      co_return;
+    }
+    multipartSeal.reset();
+  }
   const auto selectionEpoch = nodeEpoch;
   const auto selectionRevision = sealSelectionRevision;
   const auto selectionEnd = records.empty() ? 0 : records.rbegin()->first;
@@ -4266,15 +4273,26 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
   }
   // No segment reference enters any manifest until every upload in this seal
   // is complete. Add this object's entire set in one conditional revision.
-  for (const auto& [name, publication] : publications) {
-    auto* object = objectOf(name);
-    if (!current() || object == nullptr ||
-        !co_await writeManifest(*object, false, std::nullopt, nullptr, &publication)) co_return;
+  multipartSeal.emplace(MultipartSeal{epoch, revision, first, last, segmentNumber,
+      std::move(publications), std::move(frames), {}});
+  co_await publishMultipartSeal();
+}
+
+kj::Promise<void> DurableLog::publishMultipartSeal() {
+  auto& seal = *multipartSeal;
+  while (!seal.remaining.empty()) {
+    if (!sealSelectionCurrent(seal.epoch, seal.revision)) co_return;
+    const auto entry = seal.remaining.begin();
+    auto* object = objectOf(entry->first);
+    if (object == nullptr || !co_await writeManifest(*object, false, std::nullopt, nullptr, &entry->second)) co_return;
+    seal.published.insert(entry->first);
+    seal.remaining.erase(entry);
   }
-  if (!current()) co_return;
-  std::set<std::string> touched;
-  for (const auto& [name, publication] : publications) touched.insert(name);
-  co_await finishSeal(first, last, segmentNumber, epoch, touched, frames);
+  if (!sealSelectionCurrent(seal.epoch, seal.revision)) co_return;
+  auto completed = std::move(seal);
+  multipartSeal.reset();
+  co_await finishSeal(completed.first, completed.last, completed.segment, completed.epoch,
+      completed.published, completed.frames);
 }
 
 // Segments are immutable and created only if absent. Upload failures are retried with increasing delays.
