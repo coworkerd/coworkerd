@@ -3685,7 +3685,7 @@ void DurableLog::checkConfirmations() {
     const auto took = now - flight.sentAtMs;
     // A multipart request is answered once, by its final record, after marking
     // the entire transaction confirmed in the same lease-checked turn.
-    const auto group = multipart.find(sequence);
+    const auto group = flight.part ? multipart.find(sequence) : multipart.end();
     const auto& response = group == multipart.end() ? flight : inFlight.at(group->second.back());
     const auto request = response.request;
     auto channel = request ? channels.find(response.processId) : channels.end();

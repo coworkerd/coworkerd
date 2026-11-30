@@ -2929,12 +2929,15 @@ struct DurableLogChannelTest {
     auto wal = recoveryWal(ns + "/" + object, {{page, false}, {page, true}});
     if (mismatch == "transaction") ++wal.back().txn;
     if (mismatch == "generation") ++wal.back().generation;
+    const bool legacyFirst = mismatch == "legacy-first";
+    if (legacyFirst) wal.front() = recoveryPage(ns + "/" + object, page);
     for (size_t i = 0; i < wal.size(); ++i) {
       auto& record = wal[i];
       record.nodeEpoch = 9;
       record.nodeSeq = 1 + i * 2;
-      const TransactionPart part{1, uint32_t(i), i == 1};
-      auto bytes = std::make_shared<const std::string>(encodeTransactionPart(record, part));
+      const auto part = legacyFirst && i == 0 ? std::nullopt :
+          std::optional(TransactionPart{1, uint32_t(i), i == 1});
+      auto bytes = std::make_shared<const std::string>(part ? encodeTransactionPart(record, *part) : encodeLogRecord(record));
       log.records.emplace(record.nodeSeq, bytes);
       log.rememberParsedRecord(record);
       auto& flight = log.inFlight[record.nodeSeq];
@@ -2945,6 +2948,18 @@ struct DurableLogChannelTest {
       flight.peers = {"a", "b"};
     }
     log.appendedSeq = 3;
+    if (legacyFirst) {
+      // A stray continuation names the sequence of an independently flushed legacy commit.
+      log.inFlight.at(1).peers.clear();
+      log.flushedSeq = 1;
+      log.checkConfirmations();
+      KJ_REQUIRE(log.confirmations == 1 && log.confirmed.size() == 1 && log.confirmed.contains(1) &&
+          log.inFlight.size() == 1 && log.inFlight.contains(3),
+          "confirming a legacy request cannot grant credit to a continuation with no group leader");
+      log.checkConfirmations();
+      KJ_REQUIRE(log.confirmations == 1 && !log.confirmed.contains(3));
+      return;
+    }
     Calls a, oldB, replacementB, mixed;
     connect("a", a);
     connect("b", mixed, false);
@@ -4480,6 +4495,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "peer-multipart-confirmation-identity") {
     coworkerd::DurableLogChannelTest::multipartPeerConfirmation("transaction");
     coworkerd::DurableLogChannelTest::multipartPeerConfirmation("generation");
+    coworkerd::DurableLogChannelTest::multipartPeerConfirmation("legacy-first");
   }
   else if (mode == "recovery-final-round" || mode == "recovery-live-owner" || mode == "recovery-local-restart")
     coworkerd::DurableLogChannelTest::recoveryCollection(mode == "recovery-live-owner", mode == "recovery-local-restart");
