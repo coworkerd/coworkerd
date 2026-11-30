@@ -349,7 +349,8 @@ public:
     auto& body = *destination;
     KJ_REQUIRE(!body.ended, "native body already closed");
     co_await body.writes.wrap(body.target.endRequest().send().ignoreResult());
-    body.abort();
+    body.ended = true;
+    body.target = nullptr;
   }
 
   kj::Maybe<kj::Promise<capnp::Capability::Client>> shortenPath() override {

@@ -722,7 +722,9 @@ fixtureRun: try {
         const response = await fetch(`http://127.0.0.1:${port}/native-do?nativeShared&marker=${marker}`, {
           signal,
         });
-        const body = await response.json();
+        const body = await response.json().catch(error => {
+          throw new Error(`read ${marker} response body, status ${response.status}`, {cause: error});
+        });
         assert.equal(response.status, 200, JSON.stringify(body) + diagnostics);
         assert.equal(body.marker, marker);
         assert.equal(body.entries, 1);
@@ -955,9 +957,16 @@ fixtureRun: try {
       let reselected;
       const abort = new AbortController();
       let finished = false;
+      let heldOutcome;
       const upload = new ReadableStream({start: stream => stream.enqueue(new Uint8Array(8192))});
       const pending = fetch(`${url}&hold&marker=held`, {
         method: 'POST', body: upload, duplex: 'half', signal: abort.signal,
+      }).then(response => {
+        heldOutcome = response.status;
+        return response;
+      }, error => {
+        heldOutcome = String(error);
+        throw error;
       }).finally(() => { finished = true; });
       pending.catch(() => {});
       try {
@@ -967,7 +976,13 @@ fixtureRun: try {
           if (progressed.held > 0) break;
           await delay(10);
         }
-        assert.ok(progressed.held > 0 && !finished, 'the small call must finish while the other upload is suspended');
+        if (finished) {
+          heldOutcome = await pending.then(async response => ({
+            status: response.status, body: await response.text(),
+          })).catch(error => String(error));
+        }
+        assert.ok(progressed.held > 0 && !finished,
+          JSON.stringify({reason: 'the small call must finish during the suspended upload', progressed, finished, heldOutcome}));
         assert.equal(progressed.instance, first.instance);
         assert.equal(receipts(role).at(-1).session, completed[0].session);
         if (role === 'ordinary' && sharedFence) {
@@ -2334,6 +2349,9 @@ fixtureRun: try {
   assert.deepEqual(await readdir(scratch), ['fixture']);
 } catch (error) {
   console.error(diagnostics);
+  if (sharedApplication) console.error(sharedDiagnostics.slice(-16_000));
+  if (sharedApplication) console.error(sharedDiagnostics.split('\n').filter(line =>
+    /request failed|exception|error|failed/i.test(line)).slice(-30).join('\n'));
   const stack = (await readdir(scratch)).find(name => name.startsWith('coworkerd-durable-test-'));
   if (stack) {
     const log = await readFile(join(scratch, stack, 'logs', 'workerd.log'), 'utf8').catch(() => '');
