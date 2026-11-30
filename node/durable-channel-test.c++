@@ -3360,7 +3360,8 @@ struct DurableLogChannelTest {
   }
 
   static void sealMultipartPublication(const std::filesystem::path& disk, kj::AsyncIoContext& io,
-      HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership, const std::string& ns, std::string_view mode) {
+      HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership, const std::string& ns,
+      std::string_view mode) {
     auto& timer = io.provider->getTimer();
     DurableLog::Settings settings{"new", "new-instance", disk, {}};
     settings.config.segmentBytes = 64u << 10;
@@ -3398,10 +3399,41 @@ struct DurableLogChannelTest {
     };
     auto wal = recoveryWal(ns + "/" + a, {{partial, false}, {done, true}});
     add(std::move(wal[0]), 1, TransactionPart{1, 0, false});
-    add(recoveryPage(ns + "/" + b, done), 2, std::nullopt);
+    auto addNeighbor = [&] { add(recoveryPage(ns + "/" + b, done), 2, std::nullopt); };
+    if (mode == "seal-multipart-open-group" || mode == "seal-multipart-invalid-group") {
+      const bool invalid = mode == "seal-multipart-invalid-group";
+      addNeighbor();
+      if (invalid) {
+        ++wal[1].txn;  // Same facet and order, but a different transaction identity.
+        add(std::move(wal[1]), 3, TransactionPart{1, 1, true});
+      } else log.confirmed.erase(1);  // Only transport credit while final is absent.
+      log.sealNow("test").wait(io.waitScope);
+      KJ_REQUIRE(!log.readManifest(ns, a).wait(io.waitScope) && log.isolated.empty() &&
+          log.records.contains(1) && log.records.contains(2) && log.sealedSeq == 0 && trims.empty());
+      const auto neighbor = log.readManifest(ns, b).wait(io.waitScope);
+      KJ_REQUIRE(neighbor.has_value() && neighbor->segments.size() == 1 && neighbor->segments[0].firstSeq == 2 &&
+          neighbor->segments[0].lastSeq == 2);
+      if (invalid) {
+        KJ_REQUIRE(log.confirmed.contains(1) && log.confirmed.contains(3) && log.records.contains(3));
+        log.sealNow("retry").wait(io.waitScope);
+        const auto unchanged = log.readManifest(ns, b).wait(io.waitScope);
+        KJ_REQUIRE(unchanged->revision == neighbor->revision && unchanged->segments.size() == 1 &&
+            log.segmentNumber == neighbor->segments[0].segment && log.sealedSeq == 0 && trims.empty());
+      } else {
+        add(std::move(wal[1]), 3, TransactionPart{1, 1, true});
+        log.confirmed.insert(1);
+        log.sealNow("complete").wait(io.waitScope);
+        const auto manifest = log.readManifest(ns, a).wait(io.waitScope);
+        KJ_REQUIRE(manifest.has_value() && manifest->segments.size() == 2);
+        KJ_REQUIRE(log.readTransactionSegments(*manifest, ns + "/" + a, nullptr).wait(io.waitScope).size() == 2);
+        KJ_REQUIRE(log.readManifest(ns, b).wait(io.waitScope)->revision == neighbor->revision);
+        KJ_REQUIRE(log.sealedSeq == 3 && log.records.empty() && trims.size() == 1 && trims[0] == 3);
+      }
+      return;
+    }
     log.sealNow("test").wait(io.waitScope);
-    KJ_REQUIRE(store.objects.empty() && log.sealedSeq == 0 && trims.empty(),
-        "a later independent record cannot advance the trim through an incomplete group");
+    KJ_REQUIRE(store.objects.empty() && log.sealedSeq == 0 && trims.empty());
+    addNeighbor();
     add(std::move(wal[1]), 3, TransactionPart{1, 1, true});
     auto parked = kj::newPromiseAndFulfiller<void>();
     store.parked = kj::mv(parked.fulfiller);
@@ -3438,7 +3470,7 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(log.readManifest(ns, a).wait(io.waitScope)->segments.size() == 2);
     KJ_REQUIRE(!log.readManifest(ns, b).wait(io.waitScope));
     store.fail.clear();
-    if (mode != "seal-multipart") {
+    if (mode.starts_with("seal-multipart-fenced")) {
       // A has published but the old owner still holds both parts until B publishes.
       auto successor = *log.readManifest(ns, a).wait(io.waitScope);
       const auto complete = successor.segments;
@@ -4556,8 +4588,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "recovery-requeue") coworkerd::DurableLogChannelTest::recoveryRequeue();
   else if (mode == "recovery-final-per-object") coworkerd::DurableLogChannelTest::recoveryFinalPerObject();
   else if (mode == "recovery-transaction-cut" || mode == "recovery-transaction-startup" ||
-      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-segments" ||
-      mode == "seal-multipart" || mode == "seal-multipart-fenced" || mode == "seal-multipart-fenced-rotation")
+      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-segments" || mode.starts_with("seal-multipart"))
     coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
   else if (mode == "recovery-transaction-exclusion") coworkerd::DurableLogChannelTest::recoveryTransactionExclusion();
   else if (mode == "peer-multipart-confirmation") coworkerd::DurableLogChannelTest::multipartPeerConfirmation();

@@ -1521,6 +1521,7 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
   for (auto& [id, peer] : peers) retirePeer(peer);
   inFlight.clear();
   confirmed.clear();
+  multipartPublished.clear();
   if (recoveryFd >= 0) { ::close(recoveryFd); recoveryFd = -1; }
   nodeEpoch = epoch;
   if (alarmPublication) alarmPublication->setNodeEpoch(epoch);
@@ -3968,6 +3969,10 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
   const auto selectionEpoch = nodeEpoch;
   const auto selectionRevision = sealSelectionRevision;
   const auto selectionEnd = records.empty() ? 0 : records.rbegin()->first;
+  if (!multipartPublished.empty()) {
+    co_await sealMultipart(std::move(reason), selectionEnd);
+    co_return;
+  }
   const auto selectionOk = [&] { return sealSelectionCurrent(selectionEpoch, selectionRevision); };
   constexpr double SEAL_SLICE_MS = 0.5;
   constexpr size_t SEAL_COPY_SLICE_BYTES = 256 * 1024;
@@ -4005,12 +4010,12 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
         if (!first) first = sequence;
         last = sequence;
       } else {
-        if (!confirmed.contains(sequence)) break;
         if (isTransactionPart(record)) {
           if (encoded.empty()) co_await sealMultipart(std::move(reason), selectionEnd);
           if (encoded.empty()) co_return;
           break;
         }
+        if (!confirmed.contains(sequence)) break;
         auto found = parsed.find(sequence);
         if (found == parsed.end()) break;
         const auto& entry = found->second;
@@ -4171,74 +4176,109 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
     uint64_t nextFrame;
   };
   std::map<std::string, Pending> groups;
-  uint64_t cursor = sealedSeq, last = 0, selectedBytes = 0;
+  std::map<std::string, SealPublication> publications;
+  std::set<std::string> blocked;
+  auto hold = [&](const std::string& host, uint64_t sequence, const char* reason) {
+    if (blocked.insert(host).second)
+      log("multipart-seal-object-held", "\"object\":" + quote(host) + ",\"sequence\":\"" +
+          std::to_string(sequence) + "\",\"reason\":" + quote(reason));
+  };
+
+  uint64_t cursor = sealedSeq;
   auto sliceStarted = monotonicTimeMs();
-  // Advance the seal boundary only when all groups in the prefix have closed.
-  // This can go past the target segment size. Each upload still has its own cap.
   for (auto at = records.upper_bound(cursor); at != records.end() && at->first <= selectionEnd;
        at = records.upper_bound(cursor)) {
     cursor = at->first;
-    if (!isolated.contains(cursor)) {
-      if (!confirmed.contains(cursor)) break;
-      const auto entry = parsed.find(cursor);
-      if (entry == parsed.end()) break;
-      const auto facet = entry->second.shipperKey();
-      auto active = groups.find(facet);
-      const auto& bytes = *at->second;
-      const auto size = bytes.size();
-      if (isTransactionPart(bytes)) {
-        auto decoded = co_await backgroundValue([payload = at->second] {
-          auto record = decodeTransactionMetadata(*payload);
-          KJ_REQUIRE(record.has_value() && record->part.has_value(), "a confirmed multipart WAL part is invalid");
-          return std::move(*record);
-        });
-        if (!current()) co_return;
-        const auto* record = &decoded.record;
-        const auto& part = decoded.part;
-        KJ_REQUIRE(record->nodeSeq == cursor && record->nodeEpoch == epoch, "a confirmed WAL part changed position");
-        if (part->number == 0) {
-          KJ_REQUIRE(active == groups.end(), "a transaction overlaps a pending WAL group", cursor);
-          if (!part->final) {
-            const auto nextFrame = uint64_t(record->firstFrame) + record->frames;
-            groups.emplace(facet, Pending{std::move(decoded.record), 1, nextFrame});
-          }
-        } else {
-          KJ_REQUIRE(active != groups.end(), "a multipart WAL group starts without part zero", cursor);
-          auto& group = active->second;
-          const auto& first = group.first;
-          KJ_REQUIRE(part->firstSequence == first.nodeSeq && part->number == group.nextPart &&
-              sameTransactionWal(first, *record) && record->firstFrame == group.nextFrame,
-              "a multipart WAL group has a gap or changed identity", cursor);
-          if (part->final) groups.erase(active);
-          else {
-            ++group.nextPart;
-            group.nextFrame += record->frames;
-          }
-        }
-      } else {
-        KJ_REQUIRE(active == groups.end(), "a legacy record interrupts a multipart WAL group", cursor);
-      }
-      selectedBytes += size;
-    }
-    if (groups.empty()) {
-      last = cursor;
-      if (selectedBytes >= settings.config.segmentBytes) break;
-    }
     if (monotonicTimeMs() - sliceStarted >= 0.5) {
       co_await timer.afterDelay(1 * kj::MICROSECONDS);
       if (!current()) co_return;
       sliceStarted = monotonicTimeMs();
+      at = records.find(cursor);
+      if (at == records.end()) co_return;
     }
-  }
-  if (!last) co_return;
-  // Later positions can change while this fixed prefix is being uploaded.
-  multipartSealSelectionThrough = last;
+    if (multipartPublished.contains(cursor)) continue;
+    const auto entry = parsed.find(cursor);
+    // Without an object identity there is no safe way to group this position.
+    if (entry == parsed.end()) break;
+    const auto host = hostNameOf(entry->second);
+    if (blocked.contains(host)) continue;
+    const auto* object = objectOf(host);
+    if (object == nullptr) {
+      hold(host, cursor, "the object has no current manifest writer");
+      continue;
+    }
+    const auto shardEpoch = object->shardEpoch;
+    if (isolated.contains(cursor)) {
+      // Its manifest publishes the exclusion under the live owner epoch.
+      // The original record's epoch remains part of the exclusion position.
+      publications.try_emplace(host, SealPublication{epoch, revision, shardEpoch, {}, {}}).first->second
+          .positions.push_back(cursor);
+      continue;
+    }
+    if (!confirmed.contains(cursor)) {
+      blocked.insert(host);
+      continue;
+    }
+    if (entry->second.shardEpoch != shardEpoch) {
+      hold(host, cursor, "a retained record belongs to another ownership epoch");
+      continue;
+    }
 
-  const auto first = records.upper_bound(sealedSeq)->first;
-  std::map<std::string, SealPublication> publications;
-  SealedFrames frames;
-  uint64_t scanned = sealedSeq;
-  while (scanned < last) {
+    const auto facet = entry->second.shipperKey();
+    auto group = groups.find(facet);
+    if (isTransactionPart(*at->second)) {
+      auto decoded = co_await backgroundValue([bytes = at->second] { return decodeTransactionMetadata(*bytes); });
+      if (!current()) co_return;
+      if (!decoded || !decoded->part || decoded->record.nodeSeq != cursor ||
+          decoded->record.nodeEpoch != epoch || decoded->record.shipperKey() != facet ||
+          decoded->record.shardEpoch != shardEpoch) {
+        hold(host, cursor, "a retained WAL part has invalid metadata");
+        continue;
+      }
+      const auto& part = *decoded->part;
+      const auto& record = decoded->record;
+      if (part.number == 0) {
+        if (group != groups.end()) {
+          hold(host, cursor, "a transaction overlaps an unfinished WAL group");
+          continue;
+        }
+        if (!part.final)
+          groups.emplace(facet, Pending{record, 1, uint64_t(record.firstFrame) + record.frames});
+      } else {
+        if (group == groups.end() || part.firstSequence != group->second.first.nodeSeq ||
+            part.number != group->second.nextPart || !sameTransactionWal(group->second.first, record) ||
+            record.firstFrame != group->second.nextFrame) {
+          hold(host, cursor, "a multipart WAL group has a gap or changed identity");
+          continue;
+        }
+        if (part.final) groups.erase(group);
+        else {
+          ++group->second.nextPart;
+          group->second.nextFrame += record.frames;
+        }
+      }
+    } else if (group != groups.end()) {
+      hold(host, cursor, "a legacy record interrupts an unfinished WAL group");
+      continue;
+    }
+    publications.try_emplace(host, SealPublication{epoch, revision, shardEpoch, {}, {}}).first->second
+        .positions.push_back(cursor);
+  }
+  for (const auto& [facet, group] : groups) blocked.insert(hostNameOf(group.first));
+  for (const auto& host : blocked) publications.erase(host);
+
+  std::set<uint64_t> positions;
+  for (const auto& [host, publication] : publications)
+    positions.insert(publication.positions.begin(), publication.positions.end());
+  if (positions.empty()) {
+    co_await finishMultipartSealPrefix();
+    co_return;
+  }
+  // Changes beyond the last selected record cannot invalidate the upload.
+  multipartSealSelectionThrough = *positions.rbegin();
+
+  auto next = positions.begin();
+  while (next != positions.end()) {
     SegmentHeader header;
     header.nodeId = settings.nodeId;
     header.nodeEpoch = epoch;
@@ -4247,22 +4287,12 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
     header.segment = segmentNumber + 1;
     TransactionSegmentBuilder builder(std::move(header), settings.config.segmentBytes);
     std::set<std::string> segmentObjects;
-    for (auto at = records.upper_bound(scanned); at != records.end() && at->first <= last;
-         at = records.upper_bound(scanned)) {
-      const auto sequence = at->first;
+    for (; next != positions.end(); ++next) {
+      const auto sequence = *next;
+      if (isolated.contains(sequence)) continue;
       const auto& record = parsed.at(sequence);
-      const auto host = hostNameOf(record);
-      auto& publication = publications.try_emplace(host, SealPublication{epoch, revision, record.shardEpoch, {}}).first->second;
-      KJ_REQUIRE(publication.shardEpoch == record.shardEpoch, "a seal spans two ownership epochs of one object");
-      if (isolated.contains(sequence)) {
-        scanned = sequence;
-        continue;
-      }
-      if (!builder.addEncoded(record, at->second)) break;
-      segmentObjects.insert(host);
-      if (record.kind == LogRecordKind::FRAMES && record.commits)
-        frames[record.shipperKey()] = {record.salt1, record.salt2, record.firstFrame + record.frames - 1};
-      scanned = sequence;
+      if (!builder.addEncoded(record, records.at(sequence))) break;
+      segmentObjects.insert(hostNameOf(record));
     }
     const auto identity = builder.segmentHeader();
     if (!identity.records) break;
@@ -4282,10 +4312,8 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
     segmentBytes += body.first.size();
     lastSegmentAtMs = monotonicTimeMs();
   }
-  // No segment reference enters any manifest until every upload in this seal
-  // is complete. Add this object's entire set in one conditional revision.
-  multipartSeal.emplace(MultipartSeal{epoch, revision, first, last, segmentNumber,
-      std::move(publications), std::move(frames), {}});
+  // Each manifest sees that object's entire reference set in one revision.
+  multipartSeal.emplace(MultipartSeal{epoch, revision, std::move(publications)});
   co_await publishMultipartSeal();
 }
 
@@ -4296,15 +4324,33 @@ kj::Promise<void> DurableLog::publishMultipartSeal() {
     const auto entry = seal.remaining.begin();
     auto* object = objectOf(entry->first);
     if (object == nullptr || !co_await writeManifest(*object, false, std::nullopt, nullptr, &entry->second)) co_return;
-    seal.published.insert(entry->first);
+    if (nodeEpoch != seal.epoch) co_return;
+    multipartPublished.insert(entry->second.positions.begin(), entry->second.positions.end());
     seal.remaining.erase(entry);
   }
   if (!multipartSealSelectionCurrent(seal.epoch, seal.revision)) co_return;
-  auto completed = std::move(seal);
   multipartSeal.reset();
   multipartSealSelectionThrough = 0;
-  co_await finishSeal(completed.first, completed.last, completed.segment, completed.epoch,
-      completed.published, completed.frames);
+  co_await finishMultipartSealPrefix();
+}
+
+kj::Promise<void> DurableLog::finishMultipartSealPrefix() {
+  uint64_t first = 0, last = 0;
+  std::set<std::string> touched;
+  SealedFrames frames;
+  for (auto at = records.upper_bound(sealedSeq); at != records.end(); ++at) {
+    const auto sequence = at->first;
+    if (!multipartPublished.contains(sequence)) break;
+    if (!first) first = sequence;
+    last = sequence;
+    const auto& record = parsed.at(sequence);
+    touched.insert(hostNameOf(record));
+    if (!isolated.contains(sequence) && record.kind == LogRecordKind::FRAMES && record.commits)
+      frames[record.shipperKey()] = {record.salt1, record.salt2, record.firstFrame + record.frames - 1};
+  }
+  if (!last) co_return;
+  multipartPublished.erase(multipartPublished.begin(), multipartPublished.upper_bound(last));
+  co_await finishSeal(first, last, segmentNumber, nodeEpoch, touched, frames);
 }
 
 // Segments are immutable and created only if absent. Upload failures are retried with increasing delays.
