@@ -2820,7 +2820,7 @@ struct DurableLogChannelTest {
     store.sendStoreTimes = true;
     ObjectStore rootStore(config, io.provider->getNetwork(), timer);
     store.objects[DO_ROOT_FORMAT_KEY] = DO_ROOT_FORMAT_BYTES;
-    DurableRootGuard guard(rootStore, rootStore.get(DO_ROOT_FORMAT_KEY).wait(io.waitScope));
+    DurableRootGuard guard(rootStore, timer, rootStore.get(DO_ROOT_FORMAT_KEY).wait(io.waitScope));
     shards.setRootGuard(guard);
     store.unreadable.insert(DO_ROOT_FORMAT_KEY);
     const auto unavailable = shards.accept(reusedNs, 0, 0, "peer").wait(io.waitScope);

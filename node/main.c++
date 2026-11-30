@@ -9918,13 +9918,13 @@ public:
   // (objectStore) Another process holds this node's id: the same drain, ending with exit code 3 (the supervisor
   // restarts it, as a new epoch).
   void identityTaken(std::string reason) {
-    exitCode = 3;
+    if (!begun) exitCode = 3;
     server.drainStep("identity-taken", "\"reason\":\"" + jsonEscape(cleanReason(reason)) + "\"");
     begin("identity-taken");
   }
 
   void rootFormatChanged(std::string reason) {
-    exitCode = 3;
+    if (!begun) exitCode = 3;
     server.drainStep("durable-root-changed", "\"reason\":\"" + jsonEscape(reason) + "\"");
     begin("durable-root-changed");
   }
@@ -10833,12 +10833,14 @@ int run(Launch launch) {
       auto marker = desiredState->startupRootFormat();
       // File-backed deployment may still use store-backed shard ownership.
       if (!marker) {
-        marker = rootStore->get(coworkerd::DO_ROOT_FORMAT_KEY).wait(waitScope);
-        KJ_REQUIRE(marker->status == 200 && marker->bytes == coworkerd::DO_ROOT_FORMAT_BYTES,
-            coworkerd::incompatibleDurableRoot().c_str());
+        auto read = coworkerd::readStartupDurableRoot(*rootStore, timer, serverConfig.desiredState.retryMs,
+            serverConfig.desiredState.startupTimeoutMs);
+        read.then([&marker](coworkerd::ObjectResponse answer) { marker = std::move(answer); })
+            .exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
       }
-      rootGuard.emplace(*rootStore, std::move(*marker));
+      if (marker) rootGuard.emplace(*rootStore, timer, std::move(*marker));
     }
+    if (shuttingDown) return 0;
     membership->start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
     tenantUsage.start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
     if (shuttingDown) {
@@ -11162,7 +11164,7 @@ int run(Launch launch) {
       .exclusiveJoin(sampleWorkerSaturation(server, timer))
       .exclusiveJoin(runLogClock(timer))
       .exclusiveJoin(membership->run())
-      .exclusiveJoin(rootGuard ? rootGuard->watch(timer, server.placementConfig().membership.heartbeatIntervalMs)
+      .exclusiveJoin(rootGuard ? rootGuard->watch(server.placementConfig().membership.heartbeatIntervalMs)
                                : kj::Promise<void>(kj::NEVER_DONE))
       .exclusiveJoin(watchShardOwnership(server, runtime, shards, *membership, timer, leaseDroppedShards))
       .exclusiveJoin(durableLog.run())

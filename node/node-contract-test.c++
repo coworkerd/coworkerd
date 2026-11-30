@@ -2080,8 +2080,10 @@ void runtimeRootFormat() {
       ++reads;
       kj::HttpHeaders out(table);
       if (!tag.empty()) out.set(etag, kj::str(tag.c_str()));
-      auto body = marker;
-      auto code = status;
+      auto body = nextBody.value_or(marker);
+      nextBody.reset();
+      auto code = nextStatus.value_or(status);
+      nextStatus.reset();
       KJ_IF_SOME(value, headers.get(ifNoneMatch)) {
         ++conditional;
         if (code == 200 && value == tag.c_str()) code = 304;
@@ -2102,6 +2104,8 @@ void runtimeRootFormat() {
     kj::HttpHeaderId etag, ifNoneMatch;
     std::string tag = "\"one\"", marker = DO_ROOT_FORMAT_BYTES;
     uint status = 200, reads = 0, conditional = 0;
+    std::optional<std::string> nextBody;
+    std::optional<uint> nextStatus;
     bool pauseNext = false;
     kj::PromiseFulfillerPair<void> paused = kj::newPromiseAndFulfiller<void>();
     kj::PromiseFulfillerPair<void> release = kj::newPromiseAndFulfiller<void>();
@@ -2114,15 +2118,36 @@ void runtimeRootFormat() {
   config.accessKey = config.secretKey = "fixture";
   config.max503Retries = 0;
   ObjectStore store(config, network, timer);
-  DurableRootGuard guard(store, store.get(DO_ROOT_FORMAT_KEY).wait(io.waitScope));
+  DurableRootGuard guard(store, timer, store.get(DO_ROOT_FORMAT_KEY).wait(io.waitScope));
   uint fences = 0;
   guard.onFence = [&](std::string reason) { KJ_REQUIRE(reason == incompatibleDurableRoot()); ++fences; };
   auto refused = [&](kj::Promise<void> check) {
     try { check.wait(io.waitScope); } catch (const kj::Exception& e) { return isStorageFailure(e); }
     return false;
   };
+  service.nextStatus = 503;
+  auto startup = readStartupDurableRoot(store, timer, 1, 2000).wait(io.waitScope);
+  KJ_REQUIRE(startup.bytes == DO_ROOT_FORMAT_BYTES && service.reads == 3);
   guard.check(true).wait(io.waitScope);
   KJ_REQUIRE(service.conditional == 1);
+  service.status = 503;
+  try {
+    readStartupDurableRoot(store, timer, 100, 20).wait(io.waitScope);
+    KJ_FAIL_REQUIRE("startup unexpectedly succeeded while the store was unavailable");
+  } catch (const kj::Exception& error) {
+    KJ_REQUIRE(isStorageFailure(error) && std::string_view(error.getDescription().cStr()).find("startup deadline") !=
+        std::string_view::npos);
+  }
+  service.status = 200;
+  service.nextStatus = 404;
+  KJ_REQUIRE(refused(guard.check()) && fences == 0);
+  for (const auto* invalid : {"", "<html>Maintenance</html>"}) {
+    service.nextBody = invalid;
+    KJ_REQUIRE(refused(guard.check()) && fences == 0);
+  }
+  service.nextBody = DO_ROOT_MULTIPART_BYTES;
+  KJ_REQUIRE(refused(guard.check()) && fences == 0, "a second full read must confirm the same new format");
+  guard.check().wait(io.waitScope);
   service.status = 503;
   KJ_REQUIRE(refused(guard.check()) && fences == 0);
   service.status = 200;
@@ -2134,12 +2159,16 @@ void runtimeRootFormat() {
   KJ_REQUIRE(refused(guard.check()) && fences == 0, "an unconditional read cannot confirm with 304");
 
   service.status = 200;
+  service.tag = "\"one\"";
+  guard.check().wait(io.waitScope);
   service.pauseNext = true;
   auto older = guard.check().eagerlyEvaluate(nullptr);
   service.paused.promise.wait(io.waitScope);
-  service.marker = "new reader floor";
+  service.marker = DO_ROOT_MULTIPART_BYTES;
   service.tag = "\"two\"";
-  KJ_REQUIRE(refused(guard.check()) && fences == 1);
+  const auto beforeConfirmation = service.reads;
+  KJ_REQUIRE(refused(guard.check(true)) && fences == 1 && service.conditional == 2 &&
+      service.reads == beforeConfirmation + 2, "the second read must be unconditional");
   service.release.fulfiller->fulfill();
   KJ_REQUIRE(refused(kj::mv(older)), "an earlier match must not undo the fence");
   service.marker = DO_ROOT_FORMAT_BYTES;
