@@ -197,6 +197,7 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   node/durable-channel-test.c++
   node/durable-tail-test.c++
   node/durable-segment-test.c++
+  node/durable-transaction-test.c++
   node/peer-journal-test.c++
   ${DURABLE_TAIL_TEST_SOURCES}
   ${DURABLE_TAIL_TEST_HEADERS}
@@ -300,12 +301,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME durable-recovery-replacement COMMAND coworkerd-durable-channel-test recovery-replacement)
   add_test(NAME durable-recovery-snapshot-superseded COMMAND coworkerd-durable-channel-test recovery-snapshot-superseded)
 endif()
-foreach(case admission completion file-shutdown requeue final-round final-per-object live-owner local-restart local-tail-slice)
+foreach(case admission completion file-shutdown requeue final-round final-per-object live-owner local-restart local-tail-slice
+    transaction-cut transaction-startup transaction-rotation transaction-exclusion)
   add_test(NAME durable-recovery-${case} COMMAND coworkerd-durable-channel-test recovery-${case})
 endforeach()
 add_test(NAME durable-segment-equivalence COMMAND coworkerd-durable-channel-test segment)
 add_test(NAME durable-segment-negative-controls COMMAND coworkerd-durable-channel-test segment-negative)
 add_test(NAME durable-segment-cache COMMAND coworkerd-durable-channel-test segment-cache)
+add_test(NAME durable-transaction-boundaries COMMAND coworkerd-durable-channel-test transaction-boundaries)
 add_test(NAME durable-earlier-segment COMMAND coworkerd-durable-channel-test earlier-segment)
 add_test(NAME durable-earlier-publish-gate COMMAND coworkerd-durable-channel-test publish-gate)
 add_test(NAME durable-restored-tail COMMAND coworkerd-durable-channel-test restored-tail)
