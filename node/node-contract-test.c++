@@ -1404,6 +1404,35 @@ void ordinaryResourceAdmission() {
   KJ_REQUIRE(withSpare.snapshot().remaining == 8 && withSpare.open(InvocationSocket::NATIVE, true));
   withSpare.close(InvocationSocket::NATIVE);
   withSpare.close(InvocationSocket::NATIVE);
+
+  // One open relay, a declined response streaming as HTTP, and one native
+  // connection still closing. The accepted streams also include observers
+  // and the new upgrade. Returning a WebSocket place does not close them.
+  InvocationSocketBudget serving(7, 7, OTHER_ACCEPTED_STREAM_DESCRIPTORS);
+  for (int i = 0; i < 3; ++i) KJ_REQUIRE(serving.open(InvocationSocket::NATIVE));
+  for (int i = 0; i < 4; ++i) KJ_REQUIRE(serving.open(InvocationSocket::INGRESS));
+  KJ_REQUIRE(serving.open(InvocationSocket::BINDING));
+  const auto overlap = serving.snapshot();
+  KJ_REQUIRE(overlap.owned(InvocationSocket::NATIVE) == 3 && overlap.acceptedFromReserve == 5);
+  KJ_REQUIRE(overlap.remaining == 4 && !serving.open(InvocationSocket::NATIVE, true));
+  KJ_REQUIRE(serving.open(InvocationSocket::NATIVE));
+  KJ_REQUIRE(serving.snapshot().remaining == 3);
+  serving.close(InvocationSocket::INGRESS);
+  serving.close(InvocationSocket::NATIVE);
+  KJ_REQUIRE(serving.snapshot().acceptedFromReserve == 4 && serving.snapshot().remaining == 4);
+
+  // Accepted sockets past their reserved share still compete with demand.
+  // Unused accepted-stream credits do not become additional native credits.
+  InvocationSocketBudget shared(2, 2, 1);
+  KJ_REQUIRE(shared.open(InvocationSocket::INGRESS));
+  KJ_REQUIRE(shared.open(InvocationSocket::BINDING));
+  KJ_REQUIRE(shared.open(InvocationSocket::NATIVE));
+  KJ_REQUIRE(shared.snapshot().acceptedFromReserve == 1 && shared.snapshot().remaining == 0);
+  KJ_REQUIRE(!shared.open(InvocationSocket::NATIVE));
+  shared.close(InvocationSocket::BINDING);
+  KJ_REQUIRE(shared.open(InvocationSocket::NATIVE));
+  shared.close(InvocationSocket::INGRESS);
+  KJ_REQUIRE(shared.snapshot().acceptedFromReserve == 0 && !shared.open(InvocationSocket::NATIVE));
 }
 
 void ingressDescriptorPlan() {

@@ -1931,7 +1931,7 @@ public:
       Suspects& suspects)
       : config(std::move(config)),
         ordinaryBudget(std::make_shared<InvocationSocketBudget>(this->config.ordinaryNodeDescriptors,
-            this->config.ordinaryDemandDescriptors)),
+            this->config.ordinaryDemandDescriptors, OTHER_ACCEPTED_STREAM_DESCRIPTORS)),
         directory(std::move(directory)), runDirectory(this->directory + "/run"), bindingAddress(std::move(bindingAddress)),
         sourceAddress(std::move(sourceAddress)), provider(provider), eventPort(eventPort), headers(headers), suspects(suspects) {
     if (auto* text = std::getenv("COWORKERD_MEMORY_LIMIT_MIB")) {
@@ -4347,6 +4347,8 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"v8Sandbox\":" << (impl->config.sandboxPlanJson.empty() ? std::string("null") : impl->config.sandboxPlanJson)
       << "},\"invocationDescriptors\":{\"limit\":" << impl->ordinaryBudget->limit
       << ",\"demandReserve\":" << impl->ordinaryBudget->demandReserve
+      << ",\"acceptedStreamReserve\":" << impl->ordinaryBudget->acceptedStreamReserve
+      << ",\"acceptedFromReserve\":" << socketBudget.acceptedFromReserve
       << ",\"native\":" << socketBudget.owned(InvocationSocket::NATIVE)
       << ",\"ingress\":" << socketBudget.owned(InvocationSocket::INGRESS)
       << ",\"binding\":" << socketBudget.owned(InvocationSocket::BINDING)

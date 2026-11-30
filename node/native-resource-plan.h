@@ -62,20 +62,28 @@ struct InvocationSocketBudget {
   struct Snapshot {
     std::array<uint64_t, 3> counts;
     uint64_t remaining;
+    uint64_t acceptedFromReserve;
     uint64_t owned(InvocationSocket kind) const { return counts[static_cast<uint8_t>(kind)]; }
   };
 
-  explicit InvocationSocketBudget(uint64_t limit, uint64_t demandReserve = 0)
-      : limit(limit), demandReserve(demandReserve) {}
+  explicit InvocationSocketBudget(uint64_t limit, uint64_t demandReserve = 0,
+      uint64_t acceptedStreamReserve = 0)
+      : limit(limit), demandReserve(demandReserve), acceptedStreamReserve(acceptedStreamReserve) {}
 
   Snapshot snapshot() const {
     std::lock_guard lock(mutex);
-    return {counts, remainingLocked()};
+    const auto accepted = acceptedFromReserveLocked();
+    return {counts, remainingLocked(accepted), accepted};
   }
   bool open(InvocationSocket kind, bool speculative = false) {
     std::lock_guard lock(mutex);
-    if (kind == InvocationSocket::NATIVE &&
-        remainingLocked() <= (speculative ? std::max<uint64_t>(1, demandReserve) : 0)) return false;
+    if (kind == InvocationSocket::NATIVE) {
+      // Idle native sockets keep the original speculation boundary. Only
+      // actual accepted streams draw on their part of the fixed reserve.
+      const auto accepted = speculative ? 0 : acceptedFromReserveLocked();
+      const auto minimum = speculative ? std::max<uint64_t>(1, demandReserve) : 0;
+      if (remainingLocked(accepted) <= minimum) return false;
+    }
     // Accepted ingress and Binding streams already own their descriptors.
     ++counts[static_cast<uint8_t>(kind)];
     return true;
@@ -87,9 +95,13 @@ struct InvocationSocketBudget {
 
   const uint64_t limit;
   const uint64_t demandReserve;
+  const uint64_t acceptedStreamReserve;
 private:
-  uint64_t remainingLocked() const {
-    return remainingBudget(limit, counts[0] + counts[1] + counts[2]);
+  uint64_t acceptedFromReserveLocked() const {
+    return std::min(acceptedStreamReserve, counts[1] + counts[2]);
+  }
+  uint64_t remainingLocked(uint64_t acceptedFromReserve) const {
+    return remainingBudget(limit, counts[0] + counts[1] + counts[2] - acceptedFromReserve);
   }
   mutable std::mutex mutex;
   std::array<uint64_t, 3> counts{};

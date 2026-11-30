@@ -145,8 +145,10 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
   const inUse = (count, timeout = 5000) => eventually(`node has ${count} WebSocket reservations`, async () => {
     assert.equal((await state()).inUse, count);
   }, { timeout });
+  let streamingDecline;
   try {
-    assert.equal((await state()).limitPerNode, 2);
+    const limitedState = await cluster.state(node);
+    assert.equal(limitedState.webSockets.limitPerNode, 2);
     const otherState = await cluster.state(otherNode);
     assert.equal(otherState.webSockets.limitPerNode, 2048);
     const descriptors = await cluster.compose(['exec', '-T', otherNode, 'cat', `/proc/${otherState.server.pid}/limits`]);
@@ -166,21 +168,40 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     assert.ok(otherState.processes.invocationDescriptors.native > 0, 'the default plan preconnects ordinary sockets');
     assert.ok(soft <= hard);
     assert.equal(hard, 524288, 'the hard limit remains the one supplied by the host');
+    if (handshakesOnly) {
+      const limitedDescriptors = await cluster.compose([
+        'exec', '-T', node, 'cat', `/proc/${limitedState.server.pid}/limits`,
+      ]);
+      const limitedLimits = limitedDescriptors.match(/^Max open files\s+(\d+)\s+(\d+)/m);
+      assert.ok(limitedLimits);
+      const limitedDemand = processControl + durable + 256 +
+        2 * limitedState.webSockets.limitPerNode + count + quarantineProcesses;
+      assert.deepEqual(limitedLimits.slice(1).map(Number), [Math.max(1024, limitedDemand), hard]);
+    }
     const descriptorState = (places, native) => eventually(`${places} open WebSockets and ${native} native descriptors`, async () => {
       const state = await cluster.state(node);
       const descriptors = state.processes.invocationDescriptors;
       assert.equal(state.webSockets.inUse, places);
       assert.equal(descriptors.limit, 7);
       assert.equal(descriptors.demandReserve, 7);
+      assert.equal(descriptors.acceptedStreamReserve, 32);
       assert.equal(descriptors.native, native);
       assert.ok(descriptors.ingress >= places + 1, 'ingress includes both upgrades and this state request');
-      assert.equal(descriptors.remaining, Math.max(0, descriptors.limit - descriptors.native -
-        descriptors.ingress - descriptors.binding));
+      const accepted = descriptors.ingress + descriptors.binding;
+      const fromReserve = Math.min(accepted, descriptors.acceptedStreamReserve);
+      assert.equal(descriptors.acceptedFromReserve, fromReserve);
+      assert.equal(descriptors.remaining, Math.max(0, descriptors.limit - descriptors.native - accepted + fromReserve));
       return descriptors;
     });
     if (handshakesOnly) console.log('Before upgrades', await descriptorState(0, 0));
     const a = await open(node, first);
-    if (handshakesOnly) console.log('First upgrade', await descriptorState(1, 1));
+    if (handshakesOnly) {
+      console.log('First upgrade', await descriptorState(1, 1));
+      streamingDecline = await decline();
+      streamingDecline.on('error', () => {});
+      assert.equal(streamingDecline.statusCode, 403);
+      console.log('Declined upgrade still streaming', await descriptorState(1, 2));
+    }
     const b = await open(node, second);
     const full = await state();
     assert.equal(full.inUse, 2);
@@ -189,7 +210,9 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     assert.equal(full.execution.open, 2);
     assert.deepEqual(full.places, { [first.name]: 1, [second.name]: 1 });
     if (handshakesOnly) {
-      console.log('Both upgrades', await descriptorState(2, 2));
+      assert.equal(streamingDecline.complete, false, 'the declined HTTP response is still streaming');
+      console.log('Both upgrades beside the declined response', await descriptorState(2, 3));
+      streamingDecline.destroy();
       for (const [client, remaining] of [[a, 1], [b, 0]]) {
         const closed = waitFor(client, 'close');
         client.close(1000, 'done');
@@ -253,6 +276,7 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     await open(node, second);
     await inUse(2);
   } finally {
+    streamingDecline?.destroy();
     for (const socket of sockets) socket.terminate();
   }
 }
