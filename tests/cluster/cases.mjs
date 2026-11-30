@@ -2357,6 +2357,13 @@ async function threadedDatabaseAccounting(cluster) {
   }
 }
 
+function sqlHttpWire(cluster, tenant, db, value) {
+  const url = new URL(`${db.path}/query`, cluster.urls.apiserver);
+  const body = JSON.stringify(value);
+  return `POST ${url.pathname} HTTP/1.1\r\nHost: ${url.host}\r\nAuthorization: Bearer ${tenant.token}\r\n` +
+    `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`;
+}
+
 async function threadedSqlDeadline(cluster) {
   const [owner, ingress] = cluster.nodes;
   // The client that sends the TCP reset starts between two timed steps. Fetch its image first, so that
@@ -2451,18 +2458,12 @@ async function threadedSqlDeadline(cluster) {
     assert.equal(snapshot.lifecycle.durableAdmission.running, running);
     assert.equal(snapshot.lifecycle.durableAdmission.waiting, waiting);
   };
-  const sqlWire = (db, value) => {
-    const url = new URL(`${db.path}/query`, cluster.urls.apiserver);
-    const body = JSON.stringify(value);
-    return `POST ${url.pathname} HTTP/1.1\r\nHost: ${url.host}\r\nAuthorization: Bearer ${tenant.token}\r\n` +
-      `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`;
-  };
   const apiserverUrl = new URL(cluster.urls.apiserver);
   const halfClosed = createConnection({ host: apiserverUrl.hostname, port: Number(apiserverUrl.port) });
   const chunks = [];
   halfClosed.on('data', chunk => chunks.push(chunk));
   try {
-    halfClosed.end(sqlWire(databases[0], { sql: medium }));
+    halfClosed.end(sqlHttpWire(cluster, tenant, databases[0], { sql: medium }));
     await once(halfClosed, 'end', { signal: AbortSignal.timeout(5000) });
     const reply = Buffer.concat(chunks).toString();
     assert.match(reply, /^HTTP\/1\.1 200 /, 'a SQL client can half-close its write side');
@@ -2500,6 +2501,17 @@ async function threadedSqlDeadline(cluster) {
   assert.equal(await openSamples(), opensBeforeDeadline, 'the HTTP and D1 queries reused their open databases');
   await eventually('the deadline test leaves the same process idle', () => activity(0));
 
+  await interruptSqlWriter(cluster, {
+    owner, tenant, db: databases[0], write, read, sql, activity,
+  });
+}
+
+async function interruptSqlWriter(cluster, {owner, tenant, db, write, read, sql, activity, shared = false}) {
+  const openSamples = async () => (await cluster.state(owner)).durableLog.threadedHomeIo.openSamples;
+  const trace = () => cluster.compose(['logs', '--no-color', owner]);
+  const sqlOpens = value => Array.from(value.matchAll(/\[native-shared-test\] (\{[^\n]*\})/g), match => JSON.parse(match[1]))
+    .filter(record => record.kind === 'sql' && record.role === 'durable' && record.phase === 'prepared');
+  const previous = new Set(shared ? sqlOpens(await trace()).map(record => record.invocationId) : []);
   // Send the reset directly to the listener. A Docker port proxy can turn it into a FIN.
   const apiserver = await cluster.compose(['ps', '-q', 'apiserver']);
   const writer = spawn('docker', ['run', '--rm', '-i', '--network', `container:${apiserver}`,
@@ -2516,21 +2528,70 @@ async function threadedSqlDeadline(cluster) {
   writer.stdin.on('error', () => {});
   try {
     const opensBeforeDisconnect = await openSamples();
-    writer.stdin.write(`${JSON.stringify(sqlWire(databases[0], write))}\n`);
+    writer.stdin.write(`${JSON.stringify(sqlHttpWire(cluster, tenant, db, write))}\n`);
     await eventually('the HTTP write is running before disconnect', () => activity(1));
-    const behindDisconnect = sql(databases[0], read, 5000);
+    const behindDisconnect = sql(db, read, 5000);
     void behindDisconnect.catch(() => {});
     await eventually('the read is queued behind the HTTP write', () => activity(1, 1));
     const disconnectedAt = performance.now();
     writer.stdin.end();
     assert.deepEqual(await writerClosed, [0, null], 'the TCP client sent its reset');
-    checkQueuedHttp(await behindDisconnect);
+    assert.deepEqual(json(await behindDisconnect, 200, 'read behind the interrupted write').results, [{id: 1}]);
     assert.equal(await openSamples(), opensBeforeDisconnect, 'the read after TCP reset reused the open database');
     await eventually('the disconnect test leaves the same process idle', () => activity(0));
-    console.log(`HTTP disconnect and recovery: ${(performance.now() - disconnectedAt).toFixed(1)} ms`);
+    if (shared) {
+      const evidence = await eventually('the isolated cancellation and both SQL opens are recorded', async () => {
+        const logs = await trace();
+        const prepared = sqlOpens(logs).filter(record => !previous.has(record.invocationId));
+        assert.equal(prepared.length, 2);
+        const [interrupted, survived] = prepared;
+        assert.equal(survived.session, interrupted.session);
+        assert.equal(survived.owner, interrupted.owner);
+        assert.equal(survived.generation, interrupted.generation);
+        assert.equal(survived.sequence, interrupted.sequence + 1);
+        const signal = `[native-shared-sql-test] sent generation=${interrupted.generation} ticket=${interrupted.budgetTicket}`;
+        assert.equal(logs.split(signal).length, 2, 'the writer gets exactly one independent cancellation');
+        assert.ok(!logs.includes(`[native-shared-sql-test] sent generation=${survived.generation} ticket=${survived.budgetTicket}`));
+        return {interrupted, survived};
+      });
+      console.log(JSON.stringify({scenario: 'threaded-shared-sql-cancel', ...evidence,
+        rolledBack: true, transportRetained: true, elapsedMs: performance.now() - disconnectedAt}));
+    } else {
+      console.log(`HTTP disconnect and recovery: ${(performance.now() - disconnectedAt).toFixed(1)} ms`);
+    }
   } finally {
     writer.stdin.end();
   }
+}
+
+async function threadedSharedSqlCancel(cluster) {
+  const [owner] = cluster.nodes;
+  await cluster.command('docker', ['image', 'inspect', '--format', '{{.Id}}', 'node:22-trixie'])
+    .catch(() => cluster.command('docker', ['pull', 'node:22-trixie'], {timeout: 240000}));
+  const tenant = await cluster.tenant('shared-sql', {durableObjectNamespaces: 8});
+  const {databases} = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
+  const [db] = databases.get(owner);
+  const sql = (db, body, timeout = 5000) => request(cluster.urls.apiserver, `${db.path}/query`,
+    {method: 'POST', token: tenant.token, body, timeout});
+  await eventually('the database reaches its shared home', async () => {
+    assert.equal(json(await sql(db, {sql: 'SELECT 1'}), 200, db.name).success, true);
+  });
+  assert.equal(json(await sql(db, {sql: 'CREATE TABLE ledger(id INTEGER PRIMARY KEY)'}), 200, db.name).success, true);
+  assert.equal(json(await sql(db, {sql: 'INSERT INTO ledger VALUES (1)'}), 200, db.name).success, true);
+  const original = await durableGeneration(cluster, owner);
+  const activity = async (running, waiting = 0) => {
+    const snapshot = await durableGeneration(cluster, owner);
+    assert.equal(snapshot.pid, original.pid);
+    assert.equal(snapshot.generation, original.generation);
+    assert.equal(snapshot.lifecycle.durableAdmission.running, running);
+    assert.equal(snapshot.lifecycle.durableAdmission.waiting, waiting);
+  };
+  const write = [{sql: 'INSERT INTO ledger VALUES (2)'}, {
+    sql: 'WITH RECURSIVE r(n) AS (VALUES(3) UNION ALL SELECT n+1 FROM r WHERE n < 1000000000) ' +
+      'INSERT INTO ledger SELECT sum(n) FROM r',
+  }];
+  await interruptSqlWriter(cluster, {owner, tenant, db, write, read: {sql: 'SELECT id FROM ledger ORDER BY id'},
+    sql, activity, shared: true});
 }
 
 async function invocationBudgets(cluster, { timeout } = {}) {
@@ -5720,6 +5781,11 @@ export const durableGatedCases = {
   },
   'threaded-sql-deadline': {
     test: threadedSqlDeadline, nodes: ['node-1'],
+  },
+  'threaded-shared-sql-cancel': {
+    test: threadedSharedSqlCancel, nodes: ['node-1'], holdPeerAcks: false,
+    nodeEnvironment: () => ({COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1', COWORKERD_NATIVE_SHARED_SQL_FOR_TEST: '1'}),
+    configureNode: () => ({sandbox: {mode: 'off', syscalls: {mode: 'off'}}}),
   },
   'threaded-sql-default-mailbox': {
     test: threadedSqlDefaultMailbox, nodes: ['node-1'], holdPeerAcks: false,

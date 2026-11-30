@@ -21,6 +21,7 @@
 #include <capnp/rpc-twoparty.h>
 #include <capnp/compat/json.h>
 #include <capnp/message.h>
+#include <capnp/serialize.h>
 #include <kj/encoding.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
@@ -132,7 +133,8 @@ bool workerdInherits(std::string_view name) {
       "KJ_CLEAN_SHUTDOWN", "WORKERD_ALL_AUTOGATES", "COWORKERD_SECCOMP_STEADY_PROBE_FOR_TEST",
       "COWORKERD_TRACE_DIR", "COWORKERD_TRACE_PROGRAM", "COWORKERD_TRACE_STACK", "COWORKERD_THREADED_TRACE_FOR_TEST",
       "COWORKERD_THREADED_SOURCE_DELAY_FOR_TEST", "COWORKERD_TEST_ORDINARY_START_LIMIT",
-      "COWORKERD_TEST_ORDINARY_JOIN_GATE", "COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST"};
+      "COWORKERD_TEST_ORDINARY_JOIN_GATE", "COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST",
+      "COWORKERD_NATIVE_SHARED_SQL_FOR_TEST"};
   return name.starts_with("LC_") || std::find(std::begin(NAMES), std::end(NAMES), name) != std::end(NAMES);
 }
 // Descriptor numbers each workerd inherits (see process-pool.h); the launcher's own two, which it
@@ -308,9 +310,97 @@ std::string hex(const unsigned char* bytes, unsigned int length) {
   return out.str();
 }
 struct DurableBudgetRegistry {
+  struct SqlFrame {
+    SqlFrame(uint64_t ticket, kj::Array<capnp::word> words, std::shared_ptr<size_t> reserved, size_t charge)
+        : ticket(ticket), words(kj::mv(words)), reserved(std::move(reserved)), charge(charge) {
+      *this->reserved += charge;
+    }
+    ~SqlFrame() { *reserved -= charge; }
+    uint64_t ticket;
+    kj::Array<capnp::word> words;
+    std::shared_ptr<size_t> reserved;
+    size_t charge;
+  };
+
+  struct SqlAttempt {
+    uint64_t session;
+    std::shared_ptr<SqlFrame> frame;
+    bool acknowledged = false;
+    bool canceled = false;
+  };
+
+  bool reserveSql(uint64_t ticket, const NativeExecutionAttempt& attempt) {
+    capnp::MallocMessageBuilder message;
+    auto cancel = message.initRoot<v1::rpc::NativeSqlCancel>();
+    cancel.setBudgetTicket(ticket);
+    attempt.write(cancel.initAttempt());
+    auto payload = capnp::messageToFlatArray(message);
+    const uint64_t size = payload.asBytes().size();
+    if (size > 512) return false;
+    constexpr size_t FRAME_METADATA = 192;
+    constexpr size_t CONTROL_BYTES = 64 * 1024;
+    const size_t charge = size + sizeof(size) + FRAME_METADATA;
+    if (charge > CONTROL_BYTES - *sqlReserved) return false;
+    auto buffer = kj::heapArray<capnp::word>(payload.size() + 1);
+    memcpy(buffer.asBytes().begin(), &size, sizeof(size));
+    memcpy(buffer.slice(1).asBytes().begin(), payload.asBytes().begin(), size);
+    auto frame = std::make_shared<SqlFrame>(ticket, kj::mv(buffer), sqlReserved, charge);
+    KJ_ASSERT(sqlAttempts.emplace(ticket, SqlAttempt{attempt.endpoint.sessionIncarnation, std::move(frame)}).second);
+    return true;
+  }
+
+  void finish(uint64_t ticket) {
+    sqlAttempts.erase(ticket);
+    tokens.erase(ticket);
+  }
+
+  // A pre-ack cancel is also sent in order on the RPC session. Once the
+  // acknowledgement arrives the parent channel can reach the registered bit.
+  bool cancelSql(uint64_t ticket) {
+    auto at = sqlAttempts.find(ticket);
+    if (!connected || at == sqlAttempts.end() || at->second.canceled) return false;
+    auto& attempt = at->second;
+    attempt.canceled = true;
+    if (attempt.acknowledged) queueSql(attempt.frame);
+    return !attempt.acknowledged;
+  }
+
+  void acknowledgeSql(uint64_t ticket) {
+    auto at = sqlAttempts.find(ticket);
+    KJ_REQUIRE(connected && at != sqlAttempts.end(), "shared SQL cancellation registration was lost");
+    auto& attempt = at->second;
+    KJ_ASSERT(!attempt.acknowledged);
+    attempt.acknowledged = true;
+    if (attempt.canceled) queueSql(attempt.frame);
+  }
+
+  void cancelSessionSql(uint64_t session) {
+    for (auto& [ticket, attempt]: sqlAttempts) {
+      if (attempt.session == session) cancelSql(ticket);
+    }
+  }
+
+  void queueSql(const std::shared_ptr<SqlFrame>& frame) {
+    sqlOutgoing.push_back(frame);
+    KJ_IF_SOME(wake, sqlWake) {
+      if (wake->isWaiting()) wake->fulfill();
+    }
+  }
+
+  void disconnect() {
+    connected = false;
+    sqlAttempts.clear();
+    sqlOutgoing.clear();
+    tokens.clear();
+  }
+
   uint64_t nextTicket = 1;
   bool connected = true;
   std::map<uint64_t, capnp::Capability::Client> tokens;
+  std::shared_ptr<size_t> sqlReserved = std::make_shared<size_t>(0);
+  std::map<uint64_t, SqlAttempt> sqlAttempts;
+  std::deque<std::shared_ptr<SqlFrame>> sqlOutgoing;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> sqlWake;
 };
 
 class RuntimeConnection final: private kj::TaskSet::ErrorHandler,
@@ -548,6 +638,7 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPrevi
       "duplicate live native execution session");
   tasks.add(socket->onDisconnect().then(
       [this, id, expected = std::weak_ptr<NativeRpcSession>(socket)] {
+    if (durableBudgets) durableBudgets->cancelSessionSql(id);
     auto at = sharedExecutions.find(id);
     if (at != sharedExecutions.end() && at->second.socket == expected.lock()) {
       while (!at->second.routes.empty()) forgetSharedRoute(at->second.routes.back(), id);
@@ -615,7 +706,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     const auto loadCheck = json::field(root.asReader(), "loadCheck");
     const auto trial = json::field(root.asReader(), "trial");
     const bool preparation = trial.isBoolean() && trial.getBoolean();
-    if (sharedPreviewBudget && !sqlCall && !json::field(root.asReader(), "durableAlarm").isObject() &&
+    const bool sharedSql = sqlCall && std::getenv("COWORKERD_NATIVE_SHARED_SQL_FOR_TEST") != nullptr;
+    if (sharedPreviewBudget && (!sqlCall || sharedSql) && !json::field(root.asReader(), "durableAlarm").isObject() &&
         !json::field(root.asReader(), "durableSocket").isObject()) {
       auto raw = root.asReader();
       kj::String route;
@@ -796,7 +888,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     uint64_t budgetTicket = 0;
     bool ticketSubmitted = false;
     auto cancelBudget = kj::defer([&] {
-      if (budgetTicket != 0 && !ticketSubmitted) durableBudgets->tokens.erase(budgetTicket);
+      if (budgetTicket != 0 && !ticketSubmitted) durableBudgets->finish(budgetTicket);
     });
     auto issueBudget = [&] {
       KJ_IF_SOME(token, budgetLifetime) {
@@ -812,10 +904,11 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     };
     v1::rpc::EventDispatcher::Client dispatcher = nullptr;
     bool reselected = false;
-    const char* openKind = loadCheck.isBoolean() && loadCheck.getBoolean() ? "load-check"
+    const char* openKind = sharedSql ? "sql" : loadCheck.isBoolean() && loadCheck.getBoolean() ? "load-check"
         : preparation ? "trial" : "application";
     while (shared) {
       KJ_REQUIRE(!lease || !lease->isClosed(), "request lease closed before native execution submission");
+      KJ_REQUIRE(!sqlCall || !sqlCall->sqlClientGone, "SQL client disconnected before native execution submission");
       issueBudget();
       auto invocationId = json::field(root.asReader(), "invocationId");
       KJ_REQUIRE(invocationId.isString(), "native execution preview needs an invocation identity");
@@ -828,15 +921,34 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       uint64_t sequence = 0;
       auto traceOpen = [&](const char* phase) {
         fprintf(stderr, "[native-shared-test] {\"phase\":\"%s\",\"kind\":\"%s\",\"role\":\"%s\","
-            "\"invocationId\":\"%s\",\"generation\":%llu,\"owner\":%llu,\"session\":%llu,\"sequence\":%llu}\n",
+            "\"invocationId\":\"%s\",\"generation\":%llu,\"owner\":%llu,\"session\":%llu,\"sequence\":%llu,"
+            "\"budgetTicket\":%llu}\n",
             phase, openKind, threadedDurable ? "durable" : "ordinary", escape(invocationId.getString().cStr()).c_str(),
             (unsigned long long)endpoint.processGeneration, (unsigned long long)endpoint.executionOwner,
-            (unsigned long long)endpoint.sessionIncarnation, (unsigned long long)sequence);
+            (unsigned long long)endpoint.sessionIncarnation, (unsigned long long)sequence,
+            (unsigned long long)budgetTicket);
       };
       auto submitted = connection->prepareOpen(invocationId.getString(), descriptor, props,
           kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease)).send([&](const NativeExecutionAttempt& attempt) {
         endpoint = attempt.endpoint;
         sequence = attempt.sequence;
+        if (sqlCall) {
+          KJ_REQUIRE(budgetTicket != 0, "shared SQL must have a durable budget ticket");
+          if (!durableBudgets->reserveSql(budgetTicket, attempt))
+            refuseCapacity("native SQL cancellation memory");
+          auto identified = std::make_shared<NativeExecutionAttempt>(
+              NativeExecutionAttempt{endpoint, kj::str(attempt.invocationId), sequence});
+          sqlCall->closeSqlInput = [runtime = weak_from_this(), ticket = budgetTicket, identified,
+              session = std::weak_ptr<NativeRpcSession>(connection)] {
+            auto owner = runtime.lock();
+            if (!owner || !owner->durableBudgets->cancelSql(ticket)) return;
+            if (auto pending = session.lock()) {
+              auto cancel = NativeExecutionAttempt{
+                identified->endpoint, kj::str(identified->invocationId), identified->sequence};
+              owner->tasks.add(pending->cancelAttempt(kj::mv(cancel)).ignoreResult().catch_([](kj::Exception&&) {}));
+            }
+          };
+        }
         onDispatched();
         // A submitted ticket can be returned by the child or by generation
         // failure. An uncertain session outcome cannot refund it at the node.
@@ -848,9 +960,14 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         auto cancel = lease->whenClosed().then(
             [session = std::weak_ptr<NativeRpcSession>(connection),
             attempt = NativeExecutionAttempt{endpoint, kj::str(invocationId.getString()), sequence},
+            sql = std::weak_ptr<ProcessCall>(sqlCall),
             weak = std::weak_ptr<const ProcessCall>(call)]() mutable -> kj::Promise<void> {
           auto active = session.lock();
           if (auto call = weak.lock(); call && call->upgradedToWebSocket) return kj::READY_NOW;
+          if (auto call = sql.lock()) {
+            call->sqlClientDisconnected();
+            return kj::READY_NOW;
+          }
           if (active) return active->cancelAttempt(kj::mv(attempt)).ignoreResult();
           return kj::READY_NOW;
         }).exclusiveJoin(connection->onDisconnect());
@@ -870,7 +987,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       if (opened.is<NativeExecutionRefused>()) {
         cancelWatch->cancel("native execution was refused");
         if (budgetTicket != 0) {
-          durableBudgets->tokens.erase(budgetTicket);
+          durableBudgets->finish(budgetTicket);
           budgetTicket = 0;
         }
         ticketSubmitted = false;
@@ -922,6 +1039,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       }
       auto& prepared = opened.get<NativeExecutionPrepared>();
       KJ_REQUIRE(budgetTicket == 0 || prepared.budgetAccepted, "durable execution did not accept its budget ticket");
+      if (sqlCall) {
+        durableBudgets->acknowledgeSql(budgetTicket);
+        KJ_REQUIRE(!sqlCall->sqlClientGone, "SQL client disconnected before native application entry");
+      }
       traceOpen("prepared");
       if (refused.get() != nullptr) refused->fulfill(PreExecutionRefusal::NONE);
       ready->fulfill();
@@ -3200,15 +3321,42 @@ public:
       p->drainEvents();
     }
   }
-  kj::Promise<void> watchDurableBudgets(std::shared_ptr<ProcessGeneration> p) {
-    auto& registry = *p->durableBudgets;
-    KJ_DEFER({ registry.connected = false; registry.tokens.clear(); });
-    kj::UnixEventPort::FdObserver observer(eventPort, p->parentWrite, kj::UnixEventPort::FdObserver::OBSERVE_READ);
-    const char* testEofTrigger = p->durableTestStorage ? std::getenv("COWORKERD_DURABLE_BUDGET_EOF_FOR_TEST") : nullptr;
+  kj::Promise<void> writeDurableSqlControl(ProcessGeneration& p, kj::UnixEventPort::FdObserver& observer) {
+    auto& registry = *p.durableBudgets;
+    size_t offset = 0;
+    for (;;) {
+      if (registry.sqlOutgoing.empty()) {
+        auto ready = kj::newPromiseAndFulfiller<void>();
+        registry.sqlWake = kj::mv(ready.fulfiller);
+        KJ_DEFER(registry.sqlWake = kj::none);
+        co_await ready.promise;
+        continue;
+      }
+      auto bytes = registry.sqlOutgoing.front()->words.asBytes();
+      const auto written = send(p.parentWrite, bytes.begin() + offset, bytes.size() - offset,
+          MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (written < 0 && errno == EINTR) continue;
+      if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        co_await observer.whenBecomesWritable();
+        continue;
+      }
+      if (written <= 0) co_return;
+      offset += written;
+      if (offset == bytes.size()) {
+        fprintf(stderr, "[native-shared-sql-test] sent generation=%llu ticket=%llu\n",
+            (unsigned long long)p.generation, (unsigned long long)registry.sqlOutgoing.front()->ticket);
+        registry.sqlOutgoing.pop_front();
+        offset = 0;
+      }
+    }
+  }
+  kj::Promise<void> readDurableBudgets(ProcessGeneration& p, kj::UnixEventPort::FdObserver& observer) {
+    auto& registry = *p.durableBudgets;
+    const char* testEofTrigger = p.durableTestStorage ? std::getenv("COWORKERD_DURABLE_BUDGET_EOF_FOR_TEST") : nullptr;
     std::array<char, 128 * sizeof(uint64_t)> bytes;
     size_t partial = 0;
     for (;;) {
-      const auto received = recv(p->parentWrite, bytes.data() + partial, bytes.size() - partial, MSG_DONTWAIT);
+      const auto received = recv(p.parentWrite, bytes.data() + partial, bytes.size() - partial, MSG_DONTWAIT);
       if (received == 0) break;
       if (received < 0) {
         if (errno == EINTR) continue;
@@ -3216,11 +3364,11 @@ public:
           co_await observer.whenBecomesReadable();
           // One-shot receive EOF on a live child in the disposable-storage restart fixture.
           if (testEofTrigger && ::unlink(testEofTrigger) == 0) {
-            KJ_SYSCALL(::shutdown(p->parentWrite, SHUT_RD));
+            KJ_SYSCALL(::shutdown(p.parentWrite, SHUT_RD));
           }
           continue;
         }
-        KJ_LOG(WARNING, "cannot read a durable budget release", p->id.c_str(), p->generation, strerror(errno));
+        KJ_LOG(WARNING, "cannot read a durable budget release", p.id.c_str(), p.generation, strerror(errno));
         break;
       }
       const size_t available = partial + received;
@@ -3228,7 +3376,7 @@ public:
       while (available - consumed >= sizeof(uint64_t)) {
         uint64_t ticket;
         std::memcpy(&ticket, bytes.data() + consumed, sizeof(ticket));
-        registry.tokens.erase(ticket);
+        registry.finish(ticket);
         consumed += sizeof(ticket);
       }
       partial = available - consumed;
@@ -3236,8 +3384,14 @@ public:
       // A burst of releases may keep the socket continuously readable.
       co_await provider.getTimer().afterDelay(1 * kj::MICROSECONDS);
     }
-    registry.connected = false;
-    registry.tokens.clear();
+  }
+  kj::Promise<void> watchDurableBudgets(std::shared_ptr<ProcessGeneration> p) {
+    auto& registry = *p->durableBudgets;
+    KJ_DEFER(registry.disconnect());
+    kj::UnixEventPort::FdObserver observer(eventPort, p->parentWrite, kj::UnixEventPort::FdObserver::OBSERVE_READ_WRITE);
+    auto channel = readDurableBudgets(*p, observer).exclusiveJoin(writeDurableSqlControl(*p, observer));
+    co_await kj::mv(channel);
+    registry.disconnect();
     if (p->pid > 0 && !p->closing && !p->plannedExit && !closingAll) {
       // Normal child exits also close this socket. Give waitpid a chance to record the actual exit.
       co_await provider.getTimer().afterDelay(20 * kj::MILLISECONDS);

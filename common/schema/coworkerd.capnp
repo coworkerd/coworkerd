@@ -198,6 +198,13 @@ struct NativeExecutionAttempt @0xc86eefa95bc791bd {
   sequence @2 :UInt64;
 }
 
+# A flat message prefixed by its byte length on the durable parent socket.
+# The generation ledger owns the budget ticket until the attempt settles.
+struct NativeSqlCancel @0xe8d89d3b707a700f {
+  attempt @0 :NativeExecutionAttempt;
+  budgetTicket @1 :UInt64;
+}
+
 enum NativeExecutionRefusal @0xb92212efddbf25e7 {
   unspecified @0;
   unavailable @1;
