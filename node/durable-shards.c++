@@ -67,7 +67,7 @@ std::string hintJson(const ShardEpoch& record, bool released) {
       quote(std::to_string(record.nodeEpoch)) + ",\"released\":" + (released ? "true" : "false") + ",\"writtenAtUnixMs\":" +
       std::to_string(realClockUnixMs()) + "}";
 }
-std::optional<Hint> parseHint(const std::string& bytes) {
+std::optional<Hint> parseShardHint(const std::string& bytes) {
   try {
     capnp::MallocMessageBuilder message;
     auto value = message.initRoot<capnp::JsonValue>();
@@ -451,7 +451,7 @@ kj::Promise<DurableShards::Latest> DurableShards::readLatest(std::string namespa
     auto answer = co_await store->get(shardOwnerKey(namespaceId, shard));
     requireStorage(answer.status == 200 || answer.status == 404, "the shard's owner hint could not be read: HTTP " +
         std::to_string(answer.status));
-    if (answer.status == 200) hint = parseHint(answer.bytes);
+    if (answer.status == 200) hint = parseShardHint(answer.bytes);
     if (!hint) ++hintMisses;
     if (hint) {
       ++recordReads;
