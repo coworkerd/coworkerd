@@ -13,6 +13,10 @@ struct IngressDescriptorPlan {
 
 inline constexpr uint32_t DEFAULT_INGRESS_WEBSOCKETS = 2048;
 inline constexpr uint64_t OTHER_INGRESS_DESCRIPTORS = 256;
+// Part of the existing miscellaneous reserve pays for accepted HTTP and
+// Binding streams. The rest remains reserved for listeners, storage and files.
+inline constexpr uint64_t OTHER_ACCEPTED_STREAM_DESCRIPTORS = 32;
+static_assert(OTHER_ACCEPTED_STREAM_DESCRIPTORS < OTHER_INGRESS_DESCRIPTORS);
 inline constexpr uint64_t DESCRIPTORS_PER_WEBSOCKET = 2;
 
 // The inputs are effective OS limits. UINT64_MAX represents unlimited. The pool has already been validated.

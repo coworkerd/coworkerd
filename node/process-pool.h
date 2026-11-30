@@ -1,5 +1,7 @@
 #pragma once
 
+#include "native-resource-plan.h"
+
 #include <capnp/message.h>
 
 #include "coworkerd.capnp.h"
@@ -8,7 +10,6 @@
 #include "egress.h"
 #include "suspects.h"
 #include "tenancy.h"
-#include "tenant-execution.h"
 #include "secret-dictionary.h"
 #include <kj/async-io.h>
 #include <kj/async-unix.h>
@@ -59,12 +60,12 @@ public:
   bool dispatched = false;
   PreExecutionRefusal preExecutionRefusal = PreExecutionRefusal::NONE;
   bool upgradedToWebSocket = false;
-  std::function<void()> onCapacityRejected;
+  std::function<void(PreExecutionRefusal, kj::StringPtr)> onNativeRefused;
+  bool ordinaryCpuHeadroom = true;
 private:
   friend class ProcessPool;
-  explicit ProcessCall(std::shared_ptr<ProcessGeneration> process, std::string tenant = {});
+  explicit ProcessCall(std::shared_ptr<ProcessGeneration> process);
   std::shared_ptr<ProcessGeneration> process;
-  std::string tenant;
   bool finished = false;
   bool durableResponseComplete = false;
 };
@@ -90,11 +91,6 @@ public:
   ~ProcessPool() noexcept(false);
   kj::Promise<void> run();
   bool available(const std::string& worker);
-  struct TenantExecutionLimit {
-    uint32_t inFlight = 0, limit = 0;
-    std::vector<std::shared_ptr<TenantExecutionState>> states;
-  };
-  std::optional<TenantExecutionLimit> tenantExecutionLimit(const std::string& worker);
   bool quarantined(const std::string& worker) const;
   // Ready to take work: every ordinary process (a quarantine shard's state does not decide it).
   bool ready() const;
@@ -121,6 +117,7 @@ public:
   WorkerLimits effectiveLimits(const std::string& workerId, bool durable = false) const;
   bool hot(const std::string& worker, const std::string& hash, uint32_t idleMs) const;
   std::shared_ptr<ProcessCall> select(const std::string& worker);
+  std::shared_ptr<InvocationSocketBudget> invocationSocketBudget() const;
   std::optional<uint32_t> fullProcessLimit(const std::string& worker, const std::string& objectKey = "");
   kj::Promise<void> sampleWorkerSaturation();
   bool workerSaturated(const std::string& worker, std::string_view planRevision, double nowMs) const;

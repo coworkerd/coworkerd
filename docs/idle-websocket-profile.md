@@ -265,3 +265,25 @@ exec env LD_LIBRARY_PATH="$folder/lib" LD_PRELOAD="$folder/lib/libtcmalloc.so.4"
 ```
 
 Use a fresh writable profile directory per run. Set `COWORKERD_74_HEAP_PROFILE="$profile"` and use `local`, `forwarded` or `threaded` with 1,024 connections. For each measured node, the driver signals the daemon at the two plateaus. Diff the live bytes in `node-N.0001.heap` and `node-N.0002.heap` and resolve addresses against the exact daemon ELF and the mappings in each profile. An initial Heaptrack preload attempt exited during ARM64 node startup. The reported heap snapshots come from the successful gperftools runs.
+
+## Managed attachment pipe after native settlement
+
+When an upgrade chooses the node-managed Durable Object transport, its temporary home-side response pipe still wakes the native response pump. Destroying the pipe endpoint aborts both directions, so the relay disconnects it on authenticated configuration and releases the endpoint once the native response settles. The managed relay drops the unused inward writer queue when it selects node transport. It keeps the real socket and delivers its close on that transport.
+
+One native Linux ARM64 gperftools 2.16 pair compared base `65b692a1e6ae74daf7cc47a6782f62a4d8305584` with the attachment change at `93c5343edfcb2eeb244873116b4eac2ceae062ce`. Both used Workerd `dfc32881542c25533a426a546dea1cbb98428704` and the phased fixture from #244 at `c452fc1c18fdf72235a0bc6c4eca49f55c47dfc9`. Each side used a fresh project and one 32→256 capture. Both drivers and isolation guards exited zero. The Linux 6.12.76 ARM64 Docker guest had ten CPUs and 7.75 GiB RAM. Sampled unrelated container CPU was at most 0.01%. [Exact inputs, snapshot hashes and exits](idle-websocket-profile/managed-attachment-pair.json) · [Signed allocation stack deltas](idle-websocket-profile/managed-attachment-stacks.json.gz)
+
+| Parked node live allocation | Base, KiB/socket | Candidate, KiB/socket | Candidate minus base |
+| --- | ---: | ---: | ---: |
+| All requested heap | 346.839 | 344.389 | −2.450 |
+| WebSocket writer arena stacks | 4.000 | 3.000 | −1.000 |
+| WebSocket pipe allocation stacks | 0.945 | 0.656 | −0.289 |
+| Both RPC read-ahead allocations | 128.000 | 128.000 | 0.000 |
+
+The slope is the increase in live requested bytes from 32 to 256 parked sockets divided by `224 × 1024`. The raw daemon totals were 13,052,620→92,609,270 bytes on the base and 12,978,133→91,972,703 bytes on the candidate. The writer and pipe stacks account for 1.289 KiB of the 2.450 KiB observed reduction. Other stack deltas account for the balance. The remaining 344.389 KiB per parked socket still includes the ordinary invocation and reverse Binding buffers, their relay chains, and the managed socket state. The ordinary child still holds both transport descriptors per socket. Use this pair for the temporary attachment change and measure the full handoff on the landed #207 product and pin. [Parked handoff scope](execution-model.md#waiting-connections-in-the-node-209)
+
+Use the #244 fixture checkout, the exact daemon binaries for each side, and separate writable gperftools directories. The parked plateaus in `threaded-phases` are the second and fourth node heap snapshots.
+
+```sh
+COWORKERD_CLUSTER_BIN_DIR="$daemon_dir" COWORKERD_74_HEAP_PROFILE="$profile" \
+  node tests/cluster/idle-websocket-profile.mjs "$kernel" threaded-phases parked-pair.jsonl 256
+```

@@ -1,13 +1,19 @@
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketLocalPlacement } from './cases.mjs';
+import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
+  webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementSaturation, ingressPlacementAllBusy,
   ingressPlacementUnrelatedStreams, ingressPlacementLiveSaturation, placementStreamWorker } from './ingress-placement.mjs';
 import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
+import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
+import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner, statelessColdWait, statelessColdCancel,
+  statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers } from './stateless-copy-lifecycle.mjs';
+import { statelessPlacementOptions, statelessPlacementReceipt } from './stateless-placement-receipt.mjs';
+import { statelessDaemonAdmission } from './stateless-daemon-admission.mjs';
 import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connectedRequestLease,
   disconnectedRequestLease, gracefulCloseRequestLease, peerPartitionRequestLease, responseDrainRequestLease,
   silentRequestLease, upgradeRequestLease }
@@ -66,15 +72,21 @@ async function runSuite(selected, kernel, signal, options) {
   }
 }
 
+const webSocketAdmissionOptions = {
+  webSocketsPerNode: 2,
+  // Keep the durable pool fixed while checking the descriptor reserve.
+  configureNode: () => ({ processPool: { count: 1, inFlightLimit: 512 } }),
+};
+
 function defaultSuites() {
   const regularCases = { 'ingress-placement-default': ingressPlacementDefault, ...cases };
   const placementCases = {
     'ingress-placement': { test: ingressPlacementEnabled },
     'isolate-busy': { test: isolateBusy },
-    'ingress-placement-saturation': { test: ingressPlacementSaturation, isolatePermilleOnThird: 899, rootLimit: 1 },
-    'ingress-placement-all-busy': { test: ingressPlacementAllBusy, isolatePermilleOnThird: 900, rootLimit: 2 },
+    'ingress-placement-saturation': { test: ingressPlacementSaturation, isolatePermilleOnThird: 899 },
+    'ingress-placement-all-busy': { test: ingressPlacementAllBusy, isolatePermilleOnThird: 900 },
     'ingress-placement-unrelated-streams': {
-      test: ingressPlacementUnrelatedStreams, isolatePermilleOnThird: 900, rootLimit: 40,
+      test: ingressPlacementUnrelatedStreams, isolatePermilleOnThird: 900,
       placements: [{ workerId: placementStreamWorker, nodeId: 'node-3' }],
     },
     'ingress-placement-live-saturation': { test: ingressPlacementLiveSaturation },
@@ -82,11 +94,7 @@ function defaultSuites() {
   return [
     // Keep the shared projects together, including the owner kill at the end of the regular group.
     { selected: Object.entries(regularCases) },
-    { selected: Object.entries(webSocketCases), options: {
-      webSocketsPerNode: 2,
-      // Keep the pool fixed so this case can check the exact descriptor reserve.
-      configureNode: () => ({ processPool: { count: 1, inFlightLimit: 512 } }),
-    } },
+    { selected: Object.entries(webSocketCases), options: webSocketAdmissionOptions },
     { selected: [['websocket-local-placement', webSocketLocalPlacement]], options: {
       singleNode: true,
       configureNode: () => ({
@@ -129,14 +137,14 @@ function defaultSuites() {
         },
       };
     }),
-    ...Object.entries(placementCases).map(([name, { test, isolatePermilleOnThird, rootLimit, placements }]) => ({
+    ...Object.entries(placementCases).map(([name, { test, isolatePermilleOnThird, placements }]) => ({
       selected: [[name, test]],
       options: {
         configureNode: () => ({
           ingressPlacement: true,
           ...(placements && { placements }),
           ...(isolatePermilleOnThird && { initialPlacementHops: 3, peerTimeoutMs: 1200 }),
-          placement: { homeProbability: 1, ...(rootLimit && { rootLimit }) },
+          placement: { homeProbability: 1 },
         }),
         nodeEnvironment: isolatePermilleOnThird ? node => ({
           COWORKERD_WORKER_BUSY_PERMILLE_FOR_TEST: { 'node-1': 900, 'node-2': 899, 'node-3': isolatePermilleOnThird }[node],
@@ -149,6 +157,30 @@ function defaultSuites() {
       singleNode: true, platformFixture: () => [],
       nodeEnvironment: () => ({ COWORKERD_TEST_DISPATCH_GENERATION: dispatchGenerationWorker }),
     } },
+    { selected: [['stateless-cpu-neighbor', statelessCpuNeighbor]], options: {
+      singleNode: true,
+    } },
+    { selected: [['stateless-waits', statelessWaits]], options: {
+      singleNode: true, budgetLifetime: statelessOrigin,
+      configureNode: () => ({ processPool: { inFlightLimit: 1 } }),
+    } },
+    { selected: [['stateless-warm-owner', statelessWarmOwner]], options: {
+      singleNode: true,
+      configureNode: () => ({ quarantineProcesses: 0 }),
+    } },
+    { selected: [['stateless-daemon-admission', statelessDaemonAdmission]], options: {
+      singleNode: true, platformFixture: () => [], daemonSampleFixture: true,
+      configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+    } },
+    { selected: [['stateless-copy-growth', statelessCopyGrowth]], options: {
+      singleNode: true,
+      configureNode: () => ({ quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 1500 } }),
+    } },
+    { selected: [['stateless-copy-eviction', statelessCopyEviction]], options: {
+      singleNode: true,
+      configureNode: () => ({ idleEvictMs: 2500, placement: { idleMs: 500 }, quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 100 } }),
+    } },
+    { selected: [['stateless-streaming-buffers', statelessStreamingBuffers]], options: { singleNode: true } },
     ...Object.entries(leaseCases).map(([name, test]) => ({
       selected: [[name, test]], options: {
         configureNode: requestLeaseNode,
@@ -204,7 +236,9 @@ async function main(args) {
   const help = [
     'Usage: node tests/cluster/run.mjs <kernel-directory> [case-name | --shard INDEX/COUNT]',
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
-    `Cases: ${[...names, 'fatal-attribution', 'live-request-lease-capacity', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
+    `Cases: ${[...names, 'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
+      'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting',
+      'live-request-lease-capacity', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
   ].join('\n');
   if (args[0] === '--help' && args.length === 1) return console.log(help);
   const invalid = () => {
@@ -225,14 +259,16 @@ async function main(args) {
   } else if (args.length === 2 && !list && names.includes(selection)) {
     const suite = selectableSuites.find(({ selected }) => selected.some(([name]) => name === selection));
     suites = [{ ...suite, selected: suite.selected.filter(([name]) => name === selection) }];
+  } else if (args.length === 2 && !list && selection === 'websocket-admission-accounting') {
+    suites = [{ selected: [[selection, webSocketAdmissionAccounting]], options: webSocketAdmissionOptions }];
   } else if (args.length === 2 && !list && selection === 'live-request-lease-capacity') {
     suites = [{
       selected: [[selection, liveRequestCapacity]],
       options: {
         configureNode: node => node === 'node-3' ? {} : ({
           ingressPlacement: true,
-          placement: { homeProbability: 1, rootLimit: 5400, nestedLimit: 5500 },
-          processPool: { count: 1, inFlightLimit: 5400 },
+          placement: { homeProbability: 1 },
+          processPool: { count: 1 },
           quarantineProcesses: 0, durableObjects: { processes: 0 },
         }),
       },
@@ -250,6 +286,31 @@ async function main(args) {
     const testBinary = process.env.COWORKERD_CLUSTER_FATAL_TEST_BINARY;
     if (!testBinary) throw new Error('fatal-attribution requires COWORKERD_CLUSTER_FATAL_TEST_BINARY');
     suites = [{ selected: [['fatal-attribution', fatalAttribution]], options: { fatalTestBinary: resolve(testBinary) } }];
+  } else if (args.length === 2 && !list &&
+      ['stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
+        'stateless-cold-wait', 'stateless-cold-cancel'].includes(selection)) {
+    const testBinary = process.env.COWORKERD_CLUSTER_ORDINARY_TEST_BINARY;
+    if (!testBinary) throw new Error(`${selection} requires COWORKERD_CLUSTER_ORDINARY_TEST_BINARY`);
+    const ordinaryTestBinary = resolve(testBinary);
+    if (selection === 'stateless-placement-receipt' || selection === 'stateless-owner-handoff') {
+      const transitionOnly = selection === 'stateless-owner-handoff';
+      suites = [{ selected: [[selection, cluster => statelessPlacementReceipt(cluster, { transitionOnly })]],
+        options: { ...statelessPlacementOptions, ordinaryTestBinary } }];
+    } else if (selection === 'stateless-cold-wait' || selection === 'stateless-cold-cancel') {
+      const test = selection === 'stateless-cold-wait' ? statelessColdWait : statelessColdCancel;
+      suites = [{ selected: [[selection, test]], options: {
+        ordinaryTestBinary, singleNode: true, ordinaryJoinGateNode: 'node-1',
+        configureNode: node => ({ ...statelessPlacementOptions.configureNode(node),
+          ingressPlacement: true, loadCheck: false, quarantineProcesses: 1, durableObjects: { processes: 0 } }),
+      } }];
+    } else {
+      suites = [{ selected: [[selection, statelessRotation]], options: {
+        ordinaryTestBinary, singleNode: true,
+        configureNode: () => ({ quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 0 },
+          sandbox: { mode: 'off', syscalls: { mode: 'off' } } }),
+        nodeEnvironment: () => ({ COWORKERD_TEST_ORDINARY_START_LIMIT: '4' }),
+      } }];
+    }
   } else if (args.length !== 1) {
     return invalid();
   }

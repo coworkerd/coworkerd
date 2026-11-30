@@ -79,7 +79,6 @@ async function fixture(side, binaries, volume, objects) {
     configureNode: () => ({
       memoryBudgetBytes: 16 * 1024 ** 3,
       quarantineProcesses: 1,
-      placement: { rootLimit: 512, nestedLimit: 1024 },
       processPool: { count: 1, inFlightLimit: 512, threadedMemoryBytes: 3 * 1024 ** 3 },
       durableObjects: { processes: 1, maxHomes: 16, peers: 0, segmentBytes: 512 * 1024 ** 2,
         segmentIntervalMs: 3600000 },
