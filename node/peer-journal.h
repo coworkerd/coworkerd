@@ -17,6 +17,8 @@
 namespace coworkerd {
 
 class PeerJournalWorker;
+struct LogRecord;
+struct TransactionPart;
 struct TransactionRecord;
 
 struct PeerJournalSource {
@@ -109,10 +111,19 @@ struct PeerJournalControl {
     uint64_t dataEpoch, shardEpoch, txn, firstSequence;
     uint32_t facet;
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
+
+    // Reserve only the operation body here. The worker also charges the
+    // source identity, framing and CRC before materializing a control.
+    static std::optional<uint64_t> payloadBytes(size_t objectBytes, size_t rangeCount);
+    bool namesPosition(uint64_t sequence) const;
+    // Compare identity separately from membership in ranges to fence a late
+    // continuation. The caller has already checked the journal source.
+    bool matches(const LogRecord& record, const TransactionPart& part) const;
   };
+  using Operation = std::variant<Trim, Drop, DropGroup>;
 
   PeerJournalSource source;
-  std::variant<Trim, Drop, DropGroup> operation;
+  Operation operation;
 };
 
 // A separate, bounded file for already authorized controls. Replay verifies

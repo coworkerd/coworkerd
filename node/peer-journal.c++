@@ -102,7 +102,7 @@ bool validControl(const PeerJournalControl& control) {
   if (!validSource(control.source)) return false;
   if (const auto* trim = std::get_if<PeerJournalControl::Trim>(&control.operation)) return trim->through != 0;
   if (const auto* group = std::get_if<PeerJournalControl::DropGroup>(&control.operation)) {
-    if (group->objectName.size() > UINT16_MAX) return false;
+    if (!group->payloadBytes(group->objectName.size(), group->ranges.size())) return false;
     const auto ref = parseDurableHostName(group->objectName + "/" + std::to_string(group->dataEpoch));
     return ref.has_value() &&
         ref->namespaceId + "/" + ref->objectId == group->objectName &&
@@ -302,6 +302,22 @@ PeerJournalFile::Scan PeerJournalFile::scan(const std::filesystem::path& path, u
   return {offset, Scan::End::COMPLETE};
 }
 
+std::optional<uint64_t> PeerJournalControl::DropGroup::payloadBytes(size_t objectBytes, size_t rangeCount) {
+  if (!objectBytes || objectBytes > UINT16_MAX || !rangeCount || rangeCount > MAX_TRANSACTION_PARTS) return std::nullopt;
+  return GROUP_FIELDS_BYTES + objectBytes + rangeCount * SEQUENCE_RANGE_BYTES;
+}
+
+bool PeerJournalControl::DropGroup::namesPosition(uint64_t sequence) const {
+  const auto range = std::lower_bound(ranges.begin(), ranges.end(), sequence,
+      [](const auto& range, uint64_t sequence) { return range.second < sequence; });
+  return range != ranges.end() && range->first <= sequence;
+}
+
+bool PeerJournalControl::DropGroup::matches(const LogRecord& record, const TransactionPart& part) const {
+  return record.objectName == objectName && record.dataEpoch == dataEpoch && record.shardEpoch == shardEpoch &&
+      record.facetId == facet && record.txn == txn && part.firstSequence == firstSequence;
+}
+
 PeerJournalControlFile::PeerJournalControlFile(std::filesystem::path path, uint32_t recordLimit, uint64_t fileLimit)
     : path(std::move(path)), fd(openFile(this->path, O_WRONLY | O_CREAT | O_EXCL)),
       recordLimit(recordLimit), fileLimit(fileLimit) {}
@@ -315,8 +331,8 @@ PeerJournalFile::Position PeerJournalControlFile::appendAndSync(const PeerJourna
   const auto count = drop ? drop->sequences.size() : 1;
   KJ_REQUIRE(count <= recordLimit / SEQUENCE_BYTES && validControl(control), "invalid peer journal control");
   const auto& source = control.source;
-  const uint64_t operationBytes = group ? GROUP_FIELDS_BYTES + group->objectName.size() +
-      uint64_t(group->ranges.size()) * SEQUENCE_RANGE_BYTES : uint64_t(count) * SEQUENCE_BYTES;
+  const uint64_t operationBytes = group ? *group->payloadBytes(group->objectName.size(), group->ranges.size())
+                                       : uint64_t(count) * SEQUENCE_BYTES;
   const uint64_t bodyBytes = CONTROL_IDENTITY_FIELDS_BYTES + source.nodeId.size() + source.instance.size() + operationBytes;
   KJ_REQUIRE(bodyBytes <= recordLimit, "peer journal control exceeds the record limit");
   const auto entryBytes = CONTROL_HEADER_BYTES + bodyBytes + CRC_BYTES;

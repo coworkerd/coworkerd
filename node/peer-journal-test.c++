@@ -525,6 +525,17 @@ void groupsAreSingleControlFrames(const std::filesystem::path& directory) {
   const auto path = directory / "group-drop";
   const PeerJournalSource holder{SOURCE.nodeId, SOURCE.nodeEpoch, SOURCE.instance, SOURCE.receiverEpoch + 1};
   const DropGroup group{"objects/example", 12, 16, 17, 5, 3, {{5, 6}, {8, 8}}};
+  LogRecord late;
+  late.objectName = group.objectName;
+  late.dataEpoch = group.dataEpoch;
+  late.shardEpoch = group.shardEpoch;
+  late.txn = group.txn;
+  late.facetId = group.facet;
+  late.nodeSeq = 10;
+  KJ_REQUIRE(group.matches(late, {5, 3, true}) && !group.namesPosition(late.nodeSeq),
+      "a late part can be excluded independently of its sequence");
+  ++late.txn;
+  KJ_REQUIRE(!group.matches(late, {5, 3, true}), "a different transaction cannot reuse the group's identity");
   PeerJournalFile::Position prefix, groupFrame;
   {
     PeerJournalControlFile writer(path, RECORD_LIMIT, RECORD_LIMIT);
@@ -568,7 +579,10 @@ void groupsAreSingleControlFrames(const std::filesystem::path& directory) {
       KJ_REQUIRE(actual.objectName == group.objectName && actual.dataEpoch == group.dataEpoch &&
           actual.shardEpoch == group.shardEpoch && actual.txn == group.txn &&
           actual.firstSequence == group.firstSequence && actual.facet == group.facet &&
-          actual.ranges == group.ranges, "sequence 7 belongs to an interleaved record");
+          actual.ranges == group.ranges);
+      KJ_REQUIRE(actual.namesPosition(5) && actual.namesPosition(6) && actual.namesPosition(8) &&
+          !actual.namesPosition(4) && !actual.namesPosition(7) && !actual.namesPosition(9),
+          "sequence 7 belongs to an interleaved record");
     });
     KJ_REQUIRE(result.end == expected && result.through == (complete ? groupFrame.end : prefix.end) &&
         visited == (complete ? 2 : 1));

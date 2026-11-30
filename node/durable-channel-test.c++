@@ -2977,7 +2977,7 @@ struct DurableLogChannelTest {
         KJ_REQUIRE(receipts.contains(1) && receipts.contains(3));
       }
       KJ_REQUIRE(log.confirmations == 0 && log.confirmed.empty() && log.inFlight.size() == 2,
-          "acknowledged positions cannot join different transactions or WAL generations", mismatch);
+          "acknowledged positions cannot join different transactions or WAL generations", mismatch.data());
       return;
     }
     KJ_REQUIRE(log.confirmations == 1 && log.inFlight.empty());
