@@ -309,6 +309,8 @@ add_test(NAME durable-segment-negative-controls COMMAND coworkerd-durable-channe
 add_test(NAME durable-segment-cache COMMAND coworkerd-durable-channel-test segment-cache)
 add_test(NAME durable-transaction-boundaries COMMAND coworkerd-durable-channel-test transaction-boundaries)
 add_test(NAME durable-seal-multipart COMMAND coworkerd-durable-channel-test seal-multipart)
+add_test(NAME durable-seal-multipart-open-group COMMAND coworkerd-durable-channel-test seal-multipart-open-group)
+add_test(NAME durable-seal-multipart-invalid-group COMMAND coworkerd-durable-channel-test seal-multipart-invalid-group)
 add_test(NAME durable-peer-multipart-confirmation COMMAND coworkerd-durable-channel-test peer-multipart-confirmation)
 add_test(NAME durable-peer-multipart-confirmation-identity COMMAND coworkerd-durable-channel-test peer-multipart-confirmation-identity)
 add_test(NAME durable-earlier-segment COMMAND coworkerd-durable-channel-test earlier-segment)
