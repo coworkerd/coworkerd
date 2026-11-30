@@ -2947,8 +2947,19 @@ private:
     auto started = monotonicTimeMs();
     pathMark(timing, "execution-logs");
     if (slot && !durable) process->onNativeRefused = [this, lifetime = std::weak_ptr<int>(executionLifetime),
-        invocation = invocationId, receipt = slot->dispatchReceipt](auto reason, kj::StringPtr message) {
-      if (!lifetime.expired()) confirmCapacityRejection(invocation, receipt,
+        invocation = invocationId, receipt = slot->dispatchReceipt, slotRef = std::weak_ptr<AdmissionSlot>(slot)]
+        (auto reason, kj::StringPtr message) {
+      if (lifetime.expired()) return;
+      if (reason == coworkerd::PreExecutionRefusal::LEASE_EXPIRED) {
+        if (auto pending = slotRef.lock(); pending && !pending->decided) {
+          pending->notExecuted = true;
+          pending->rejectionCode = "LEASE_EXPIRED";
+          pending->rejectionReason = message.cStr();
+          pending->decide(false);
+        }
+        return;
+      }
+      confirmCapacityRejection(invocation, receipt,
           reason == coworkerd::PreExecutionRefusal::UNAVAILABLE || reason == coworkerd::PreExecutionRefusal::RETIRING
               ? "owner-unavailable" : "capacity-rejected",
           std::string(message.cStr()));
@@ -3034,14 +3045,9 @@ public:
   }
 
   InvocationRejection ordinaryOpenFailure(const AdmissionSlot& slot, const kj::Exception& error) {
-    if (rpcFailureCode(error) == "LEASE_EXPIRED") {
-      auto value = refusal("LEASE_EXPIRED", error.getDescription().cStr(), 410);
-      value.notExecuted = true;
-      return value;
-    }
     if (!slot.notExecuted || slot.rejectionCode.empty())
       return refusal("RESULT_UNCERTAIN", error.getDescription().cStr());
-    auto value = refusal(slot.rejectionCode, slot.rejectionReason);
+    auto value = refusal(slot.rejectionCode, slot.rejectionReason, slot.rejectionCode == "LEASE_EXPIRED" ? 410 : 503);
     value.category = slot.rejectionCategory;
     value.notExecuted = true;
     value.retryable = slot.rejectionCode == "PROCESS_UNAVAILABLE" || slot.rejectionCode == "OVERLOADED" ||
@@ -9896,7 +9902,8 @@ private:
       processFailure = server.processRefusal(error, true);
     }
     server.observeLocalRefusal(*processFailure, "localIngress");
-    co_return co_await sendText(response, 503, "Service Unavailable", refusalBody(*processFailure, deadline), "application/json");
+    co_return co_await sendText(response, processFailure->status, statusText(processFailure->status),
+        refusalBody(*processFailure, deadline), "application/json");
   }
 
   kj::Promise<void> sendText(

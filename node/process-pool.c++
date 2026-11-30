@@ -793,11 +793,17 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       confirmRefusal(PreExecutionRefusal::CAPACITY, message);
       kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, message));
     };
+    auto refuseEndedLease = [&]() {
+      const kj::StringPtr reason = "request ended before native execution submission";
+      confirmRefusal(PreExecutionRefusal::LEASE_EXPIRED, reason);
+      return tagRpcError(KJ_EXCEPTION(DISCONNECTED, reason), "LEASE_EXPIRED");
+    };
     auto recordAdmissionRefusal = [&](kj::StringPtr resource) {
       fprintf(stderr, "[durable-admission] {\"invocationId\":\"%s\",\"resource\":\"%s\"}\n",
           escape(invocation.cStr()).c_str(), resource.cStr());
     };
     auto findShared = [&](uint64_t fencedSession = 0) -> kj::Promise<ExecutionSession> {
+      if (lease && lease->isClosed()) throw refuseEndedLease();
       auto registration = getSharedPreview(sharedKey, kj::str(sharedRoute), call->generation, fencedSession);
       if (lease) {
         registration = kj::mv(registration).exclusiveJoin(lease->whenPendingCallInterrupted().then(
@@ -811,7 +817,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         co_return co_await registration;
       } catch (const kj::Exception& error) {
         auto code = rpcFailureCode(error);
-        if (code == "LEASE_EXPIRED" && threadedDurable) confirmRefusal(PreExecutionRefusal::LEASE_EXPIRED);
+        if (code == "LEASE_EXPIRED") throw refuseEndedLease();
         if (code != NATIVE_NODE_CAPACITY) throw;
         if (threadedDurable) recordAdmissionRefusal(error.getDescription());
         refuseCapacity(error.getDescription());
@@ -849,7 +855,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         refuseCapacity("node waiter memory");
       }
       shared = co_await findShared();
-      KJ_REQUIRE(!lease || !lease->isClosed(), "request lease closed before native execution submission");
+      if (lease && lease->isClosed()) throw refuseEndedLease();
       if (shared) connection = shared;
       else waitingBytes = nullptr;
     }
@@ -1018,7 +1024,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     const char* openKind = sharedSql ? "sql" : loadCheck.isBoolean() && loadCheck.getBoolean() ? "load-check"
         : preparation ? "trial" : "application";
     while (shared) {
-      KJ_REQUIRE(!lease || !lease->isClosed(), "request lease closed before native execution submission");
+      if (lease && lease->isClosed()) throw refuseEndedLease();
       KJ_REQUIRE(!sqlCall || !sqlCall->sqlClientGone, "SQL client disconnected before native execution submission");
       struct OpenWriteCredit {
         kj::Own<NativeExecutionByteCredit> node;
