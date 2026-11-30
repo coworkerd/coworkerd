@@ -302,7 +302,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME durable-recovery-snapshot-superseded COMMAND coworkerd-durable-channel-test recovery-snapshot-superseded)
 endif()
 foreach(case admission completion file-shutdown requeue final-round final-per-object live-owner local-restart local-tail-slice
-    transaction-cut transaction-startup transaction-rotation transaction-exclusion)
+    transaction-cut transaction-startup transaction-rotation transaction-exclusion transaction-segments)
   add_test(NAME durable-recovery-${case} COMMAND coworkerd-durable-channel-test recovery-${case})
 endforeach()
 add_test(NAME durable-segment-equivalence COMMAND coworkerd-durable-channel-test segment)

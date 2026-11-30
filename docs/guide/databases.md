@@ -457,6 +457,14 @@ Leave that new database unbound and do not write to it during export. This uses 
 Each node runs one restore at a time. Retained records for the selected object are limited to **128 MiB of payload**
 and **100,000 records**; other objects in a shared segment do not count. A shared segment's transient decode is
 separately bounded at **384 MiB**, with a total incremental memory budget of **512 MiB**. Snapshot hashing streams data.
+The total estimate includes retained payload, the peak transient decode, a 16 MiB reserve and
+`2 × sizeof(TransactionRecord) + 192` bytes per retained record. This charges the in-memory
+multipart identity slot even for legacy records. On Linux arm64 and macOS arm64 this adds 48 bytes
+per retained record (4,800,000 bytes at the record limit) compared with the legacy reader.
+A restore near the 512 MiB limit can therefore return `SEED_RESOURCE_LIMIT` on the same history.
+The segment cache charges one record slot per decoded entry, 24 additional bytes on these builds,
+so it can retain fewer segments within its byte limit.
+
 Disk admission refuses a reservation larger than the node limit before evicting cache files; otherwise it first
 evicts eligible cold cache files, then reserves two images under the node's existing disk limit.
 A resource refusal reports the resource, required amount and limit as `SEED_RESOURCE_LIMIT`; it never truncates

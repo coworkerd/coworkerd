@@ -4,6 +4,7 @@
 #include "durable-transaction.h"
 #include "durable-shards.h"
 #include "parked-websocket.h"
+#include "recovery-history.h"
 
 #include "support.h"
 #include "json.h"
@@ -177,7 +178,7 @@ struct DurableLogChannelTest {
         records[id].facetId = id;
       }
       auto rebuilt = log.replayRebuildFiles(name, root, 1, stage, std::move(records), std::move(facets), 1,
-          {}, [] {}, [](double) {}, {}).wait(io.waitScope);
+          {}, [] {}, [](double) {}, {}, {}).wait(io.waitScope);
       std::set<uint32_t> stagingFacets{0, 1};
       const auto gap = log.replaceRebuiltFiles(name, root, stage, stagingFacets, rebuilt.facets).wait(io.waitScope);
       KJ_REQUIRE(!gap && stagingFacets.empty() && log.pendingRebuildFiles.empty());
@@ -3026,6 +3027,10 @@ struct DurableLogChannelTest {
     MembershipView membership;
     membership.heldEpochs.insert("9");
     const std::string ns(64, 'a');
+    if (mode == "recovery-transaction-segments") {
+      recoveryTransactionSegments(temp, io, store, config, membership, ns);
+      return;
+    }
     if (mode != "recovery-transaction-cut") {
       recoveryTransactionDisk(mode, temp, io, store, config, membership, ns);
       return;
@@ -3118,6 +3123,121 @@ struct DurableLogChannelTest {
     verify('5', true, false, false);
     verify('6', false, false, false, true);
     KJ_REQUIRE(log.replayStops == 1, "a fragmented history fails closed");
+  }
+
+  static void recoveryTransactionSegments(const std::filesystem::path& disk, kj::AsyncIoContext& io,
+      HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership, const std::string& ns) {
+    auto& timer = io.provider->getTimer();
+    store.objects[shardEpochKey(ns, 1, 1)] = shardEpochJson(
+        {ns, "new", "first", "new-instance", "nonce", "", 1, 1, 9, 1, 1});
+    DurableLog log({"new", "new-instance", disk, {}, true, 0, 1000}, config, io.provider->getNetwork(),
+        timer, *io.lowLevelProvider, membership, {});
+    log.setNodeEpoch(9).wait(io.waitScope);
+    const std::string initial(512, 'a'), partial(512, 'b'), commit(512, 'c');
+    uint64_t segment = 0;
+    auto verify = [&](char id, std::vector<size_t> referenced, bool conflicting = false) {
+      const std::string objectId(64, id);
+      const auto object = makeRootStorageRef(ns, objectId, 1);
+      ObjectManifest manifest;
+      manifest.namespaceId = ns;
+      manifest.objectId = objectId;
+      manifest.shard = 1;
+      manifest.shardEpoch = manifest.revision = 1;
+      auto wal = recoveryWal(ns + "/" + objectId, {{initial, true}, {partial, false}, {commit, true}});
+      for (auto& record : wal) {
+        record.nodeEpoch = 9;
+        record.txn = record.nodeSeq == 1 ? 1 : 2;
+      }
+      auto partOf = [](size_t i) -> std::optional<TransactionPart> {
+        if (i == 0) return std::nullopt;
+        return TransactionPart{2, uint32_t(i - 1), i == 2};
+      };
+      for (size_t i = 0; i < wal.size(); ++i) {
+        const auto& record = wal[i];
+        SegmentHeader header;
+        header.nodeId = "new";
+        header.nodeEpoch = 9;
+        header.segment = ++segment;
+        const auto target = i ? encodedTransactionPartSize(record) : encodedLogRecordSize(record);
+        RecoverySegmentBuilder builder(std::move(header), target);
+        KJ_REQUIRE(builder.add(record, partOf(i)));
+        if (i + 1 < wal.size()) KJ_REQUIRE(!builder.add(wal[i + 1], partOf(i + 1)));
+        const auto body = builder.finish();
+        KJ_REQUIRE(builder.segmentHeader().records == 1 && builder.segmentHeader().bytes == target);
+        if (i) KJ_REQUIRE(!decodeSegment(body), "a legacy segment decoder must refuse multipart WAL");
+        store.objects[nodeSegmentKey("new", 9, segment)] = body;
+        if (std::find(referenced.begin(), referenced.end(), i) != referenced.end()) {
+          manifest.segments.push_back({"new", 9, segment, record.nodeSeq, record.nodeSeq, 1});
+        }
+      }
+      if (conflicting) {
+        auto other = wal.back();
+        ++other.sentAtMonotonicNs;
+        SegmentHeader header;
+        header.nodeId = "new";
+        header.nodeEpoch = 9;
+        header.segment = ++segment;
+        RecoverySegmentBuilder builder(std::move(header), encodedTransactionPartSize(other));
+        KJ_REQUIRE(builder.add(other, partOf(2)));
+        store.objects[nodeSegmentKey("new", 9, segment)] = builder.finish();
+        manifest.segments.push_back({"new", 9, segment, other.nodeSeq, other.nodeSeq, 1});
+      }
+      store.objects[objectManifestKey(ns, objectId, 1)] = objectManifestJson(manifest);
+      auto get = [&](std::string key) { return log.store->get(std::move(key)); };
+      auto yield = [&] { return timer.afterDelay(0 * kj::MILLISECONDS); };
+      HistoryBudget budget;
+      auto checkedHistory = readRecoveryTransactions(get, manifest, ns + "/" + objectId, 1, {}, {}, &budget, yield)
+          .wait(io.waitScope);
+      KJ_REQUIRE(budget.records == checkedHistory.size() && budget.payloadBytes > 0);
+      const bool invalid = conflicting || referenced.size() != wal.size();
+      const auto stagedSeed = object.databasePath(disk, 0, "", ".seed-test");
+      auto seedError = kj::runCatchingExceptions([&] {
+        const auto replayed = log.replayToAsync(object, ns + "/" + objectId, 1, ".seed-test", std::move(checkedHistory),
+            {}, 0, {}, {}, [] {}).wait(io.waitScope);
+        KJ_REQUIRE(replayed.at(0).checkpointedSeq == 3 && replayed.at(0).txn == 2);
+      });
+      if (invalid) {
+        KJ_REQUIRE(seedError != kj::none && !std::filesystem::exists(stagedSeed));
+      } else {
+        KJ_REQUIRE(seedError == kj::none && readFile(stagedSeed) == commit);
+        HistoryBudget tooSmall;
+        tooSmall.payloadLimit = 1;
+        std::string refusal;
+        tooSmall.refuse = [&](uint64_t, uint64_t, const std::string& what) { refusal = what; };
+        auto tooLarge = kj::runCatchingExceptions([&] {
+          readRecoveryTransactions(get, manifest, ns + "/" + objectId, 1, {}, {}, &tooSmall, yield).wait(io.waitScope);
+        });
+        KJ_REQUIRE(tooLarge != kj::none && refusal == "payloadBytes");
+      }
+      const auto ready = timer.timeoutAfter(5 * kj::SECONDS, log.openObject({ns, objectId, "", 1, 1, 1}, false))
+          .wait(io.waitScope);
+      if (invalid) {
+        KJ_REQUIRE(!ready.ready && ready.code == "STORAGE_UNAVAILABLE", ready.code.c_str(), ready.reason.c_str());
+        KJ_REQUIRE(!std::filesystem::exists(object.databasePath(disk, 0)));
+        KJ_REQUIRE(log.readManifest(ns, objectId).wait(io.waitScope)->revision == 1);
+        return;
+      }
+      KJ_REQUIRE(ready.ready, ready.code.c_str(), ready.reason.c_str());
+      KJ_REQUIRE(readFile(object.databasePath(disk, 0)) == commit);
+      const auto* image = log.objectOf(durableHostName(ns, objectId, 1));
+      KJ_REQUIRE(image->facets.at(0).checkpointedSeq == 3 && image->facets.at(0).txn == 2);
+
+      // The key still names the same cached bytes, but this manifest claims a different range.
+      ++manifest.segments.back().lastSeq;
+      const auto cachedError = kj::runCatchingExceptions([&] {
+        log.readTransactionSegments(manifest, ns + "/" + objectId, nullptr).wait(io.waitScope);
+      });
+      const auto seedReadError = kj::runCatchingExceptions([&] {
+        readRecoveryTransactions(get, manifest, ns + "/" + objectId, 1, {}, {}, nullptr, yield).wait(io.waitScope);
+      });
+      KJ_REQUIRE(cachedError != kj::none && seedReadError != kj::none, "both readers must check the new reference");
+      KJ_REQUIRE(KJ_ASSERT_NONNULL(cachedError).getDescription().contains("manifest reference"));
+      KJ_REQUIRE(KJ_ASSERT_NONNULL(seedReadError).getDescription().contains("manifest reference"));
+    };
+    verify('1', {0, 1, 2});
+    verify('2', {0, 1});  // An uploaded final part is not proof until the manifest references it.
+    verify('3', {0, 2});
+    verify('4', {0, 1, 2}, true);
   }
 
   static void recoveryTransactionDisk(std::string_view mode, const std::filesystem::path& disk,
@@ -4020,7 +4140,8 @@ int main(int argc, char* argv[]) {
   else if (mode == "recovery-requeue") coworkerd::DurableLogChannelTest::recoveryRequeue();
   else if (mode == "recovery-final-per-object") coworkerd::DurableLogChannelTest::recoveryFinalPerObject();
   else if (mode == "recovery-transaction-cut" || mode == "recovery-transaction-startup" ||
-      mode == "recovery-transaction-rotation") coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
+      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-segments")
+    coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
   else if (mode == "recovery-transaction-exclusion") coworkerd::DurableLogChannelTest::recoveryTransactionExclusion();
   else if (mode == "recovery-final-round" || mode == "recovery-live-owner" || mode == "recovery-local-restart")
     coworkerd::DurableLogChannelTest::recoveryCollection(mode == "recovery-live-owner", mode == "recovery-local-restart");

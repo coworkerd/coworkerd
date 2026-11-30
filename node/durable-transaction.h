@@ -17,6 +17,30 @@ std::string encodeTransactionPart(const LogRecord& record, TransactionPart part)
 uint64_t encodedTransactionPartSize(const LogRecord& record);
 std::optional<TransactionRecord> decodeTransactionRecord(std::string_view bytes, std::string* error = nullptr);
 
+struct TransactionSegment {
+  SegmentHeader header;
+  std::vector<TransactionRecord> records;
+};
+std::optional<TransactionSegment> decodeTransactionSegment(const std::string& bytes, std::string* error = nullptr);
+
+// Build one store segment within its byte ceiling. A group may span several
+// segments. The caller must publish their references together after validating
+// the complete group.
+class RecoverySegmentBuilder {
+public:
+  RecoverySegmentBuilder(SegmentHeader header, uint64_t targetBytes);
+  bool add(const LogRecord& record, std::optional<TransactionPart> part = std::nullopt);
+  std::string finish();
+  const SegmentHeader& segmentHeader() const { return header; }
+
+private:
+  SegmentHeader header;
+  uint64_t targetBytes;
+  uint64_t wireBytes;
+  std::map<std::pair<std::string, uint32_t>, SegmentIndexEntry> index;
+  std::vector<std::string> encoded;
+};
+
 // Validate one facet in replay order after its snapshot cut. A caller keeps
 // this state across input pages and segments. It holds no frame payload and
 // never writes pages. An INCOMPLETE group must stay staged until COMPLETE.
