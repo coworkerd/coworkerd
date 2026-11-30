@@ -105,11 +105,11 @@ bash scripts/build.sh -DCOWORKERD_TEST_WORKERD="$kernel/workerd" -DCOWORKERD_TES
 cmake --build build --target check
 ```
 
-The Linux CI job also runs the ingress routing CTests under Clang 19 ThreadSanitizer. To run this
-focused check on Ubuntu 24.04, install `llvm-19` and `libclang-rt-19-dev` in addition to the build
-dependencies above and run `CXX=clang++-19 bash scripts/check-routing-tsan.sh`. The script checks
-the sanitizer runtime, then builds only the node contract test and its dependencies in a separate
-build directory. It needs no packaged Workerd.
+The Linux CI job also runs ingress routing and peer journal CTests under Clang 19 ThreadSanitizer.
+To run this focused check on Ubuntu 24.04, install `llvm-19` and `libclang-rt-19-dev` in addition to
+the build dependencies above and run `CXX=clang++-19 bash scripts/check-routing-tsan.sh`. The script
+checks the sanitizer runtime, builds the node contract and durability test binaries in a separate
+directory, and runs each journal case 20 times. It needs no packaged Workerd.
 
 On macOS, install the Xcode Command Line Tools, CMake, Ninja, OpenSSL 3 and a current Node.js 22 release.
 From the repository root, with OpenSSL installed through Homebrew:
