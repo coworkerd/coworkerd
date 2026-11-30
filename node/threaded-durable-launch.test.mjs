@@ -80,8 +80,10 @@ PID and generation after release. They do not execute Worker events or exercise 
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { get } from 'node:http';
+import { createRequire } from 'node:module';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -112,8 +114,9 @@ const cancelRegistration = scenario === 'shared-application-registration-cancel'
 const sharedRegistration = scenario === 'shared-application-concurrent-registration' || cancelRegistration;
 const sharedSlowReader = scenario === 'shared-application-slow-reader';
 const sharedWriteCredits = scenario === 'shared-application-write-credits';
+const sharedWebSocket = scenario === 'shared-application-websocket';
 const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined ||
-  sharedFence || sharedRetire || sharedRegistration || sharedSlowReader || sharedWriteCredits;
+  sharedFence || sharedRetire || sharedRegistration || sharedSlowReader || sharedWriteCredits || sharedWebSocket;
 const coldRegistration = scenario === 'session-registration-cold-abandon';
 const memoryPlacementMiB = httpMemory ? Number(busyArg) : 64;
 if (httpMemory) assert.ok(Number.isInteger(memoryPlacementMiB) && memoryPlacementMiB >= 8 && memoryPlacementMiB <= 64);
@@ -470,6 +473,12 @@ fixtureRun: try {
         isolate ??= crypto.randomUUID();
         const marker = url.searchParams.get("marker");
         ordinaryEntries.set(marker, (ordinaryEntries.get(marker) ?? 0) + 1);
+        if (url.searchParams.has("websocket")) {
+          const pair = new WebSocketPair();
+          pair[1].accept();
+          pair[1].addEventListener("message", event => pair[1].send(event.data));
+          return new Response(null, {status: 101, webSocket: pair[0]});
+        }
         if (url.searchParams.has("download")) {
           const total = 16 * 1024 * 1024;
           const body = new ReadableStream({
@@ -648,6 +657,60 @@ fixtureRun: try {
       const {processes} = await response.json();
       return {...processes.nativeExecutionMemory, nativeDescriptors: processes.invocationDescriptors.native};
     };
+    if (sharedWebSocket) {
+      const Ws = createRequire(new URL('../cli/package.json', import.meta.url))('ws');
+      const url = `127.0.0.1:${port}/native-ordinary?nativeOrdinary`;
+      const small = async marker => {
+        const response = await fetch(`http://${url}&marker=${marker}`, {signal: AbortSignal.timeout(4000)});
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      const warm = await small('warm');
+      const original = await observe(() => receipts('ordinary').at(-1), 'warm ordinary shared session');
+      const socket = new Ws(`ws://${url}&websocket&marker=upgrade`, {handshakeTimeout: 4000});
+      try {
+        await once(socket, 'open');
+        const text = 'héllo'.repeat(28_000) + '\0end';
+        const textEcho = once(socket, 'message', {signal: AbortSignal.timeout(4000)});
+        socket.send(text);
+        const [returnedText, wasBinary] = await textEcho;
+        assert.equal(wasBinary, false);
+        assert.equal(returnedText.toString(), text);
+        const data = Buffer.alloc(8 * 1024 * 1024 + 23, 117);
+        data[data.length - 1] = 81;
+        const binaryEcho = once(socket, 'message', {signal: AbortSignal.timeout(6000)});
+        binaryEcho.catch(() => {});
+        socket.pause();
+        socket.send(data);
+        const started = performance.now();
+        const neighbor = await small('neighbor');
+        const neighborMs = performance.now() - started;
+        assert.equal(neighbor.entries, 1);
+        assert.equal(neighbor.instance, warm.instance);
+        assert.ok(socket.isPaused);
+        socket.resume();
+        const [echo, binary] = await binaryEcho;
+        assert.equal(binary, true);
+        assert.deepEqual(echo, data);
+        const attempts = await observe(() => {
+          const pending = receipts('ordinary').slice(1);
+          return pending.length >= 2 && pending;
+        }, 'upgrade and small request shared the warm native session');
+        assert.deepEqual(attempts.map(open => [open.session, open.sequence]),
+          [[original.session, original.sequence + 1], [original.session, original.sequence + 2]]);
+        const refunded = await observe(async () => {
+          const resources = await nodeResources();
+          return resources.bulkSendBytes === 0 && resources.bulkReceiveBytes === 0 && resources;
+        }, 'both WebSocket directions returned their reservations');
+        const closed = once(socket, 'close', {signal: AbortSignal.timeout(5000)});
+        socket.close(1000, 'fixture done');
+        assert.equal((await closed)[0], 1000);
+        console.log(JSON.stringify({scenario, bytes: echo.length, neighborMs, session: original.session, refunded}));
+      } finally {
+        socket.terminate();
+      }
+      break fixtureRun;
+    }
     if (sharedRegistration) {
       const before = sharedDiagnostics.length;
       const transportCount = phase => [...sharedDiagnostics.slice(before).matchAll(
@@ -1116,7 +1179,7 @@ fixtureRun: try {
     const processId = processInfo.socket.slice(0, -`-${processInfo.generation}.sock`.length);
     const offer = {
       processIdentity: `${processId}:${processInfo.generation}`,
-      protocol: 1,
+      protocol: 2,
       endpoint: {
         nodeOwner: '0', nodeIncarnation: 'fixture-epoch', processGeneration: String(processInfo.generation),
         executionOwner: '0', executionIncarnation: '0', sessionIncarnation: '0',

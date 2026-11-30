@@ -2,6 +2,7 @@
 
 #include "coworkerd.capnp.h"
 #include "native-resource-plan.h"
+#include "native-web-socket.h"
 #include "rpc-clock.h"
 
 #include <capnp/compat/json.h>
@@ -207,6 +208,17 @@ public:
     return capnp::membrane(kj::mv(dispatcher), kj::refcounted<InvocationLifetime>(shared_from_this()));
   }
 
+  void enableBulkTransfer(std::shared_ptr<NativeExecutionByteBudget> memory) {
+    KJ_REQUIRE(execution.get() != nullptr && bulk == nullptr);
+    bulk = std::make_shared<native::BulkTransport>(getFd(),
+        [memory = std::move(memory)](size_t bytes, bool outgoing) -> kj::Own<void> {
+      const auto kind = outgoing ? NativeExecutionBytes::BULK_SEND : NativeExecutionBytes::BULK_RECEIVE;
+      auto charged = kj::heap<NativeExecutionByteCredit>(memory, kind, bytes);
+      if (!charged->isAcquired()) kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "node native bulk memory"));
+      return charged;
+    });
+  }
+
   kj::Promise<void> onDisconnect() {
     KJ_REQUIRE(execution.get() != nullptr, "cannot monitor an unregistered native execution session");
     return rpc->onDisconnect();
@@ -249,6 +261,31 @@ public:
 private:
   NativeRpcSession() = default;
 
+  class SharedDispatcher final: public v1::rpc::EventDispatcher::Server {
+  public:
+    SharedDispatcher(v1::rpc::EventDispatcher::Client target, std::shared_ptr<native::BulkTransport> bulk)
+        : target(kj::mv(target)), bulk(std::move(bulk)) {}
+
+    kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
+      auto reply = target.getHttpServiceRequest().send();
+      capnp::HttpService::Client http = kj::heap<native::HttpBridge>(
+          reply.getHttp(), bulk, native::HttpSide::DIALER);
+      capnp::PipelineBuilder<GetHttpServiceResults> pipeline;
+      pipeline.setHttp(kj::cp(http));
+      context.setPipeline(pipeline.build());
+      context.getResults().setHttp(kj::mv(http));
+      return reply.ignoreResult();
+    }
+
+    kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override {
+      return context.tailCall(target.jsRpcSessionRequest());
+    }
+
+  private:
+    v1::rpc::EventDispatcher::Client target;
+    std::shared_ptr<native::BulkTransport> bulk;
+  };
+
   kj::Promise<NativeExecutionOpenResult> submitOpen(PreparedOpen& open,
       kj::FunctionParam<void(const NativeExecutionAttempt&)> registerAttempt) {
     auto& state = *execution;
@@ -272,7 +309,9 @@ private:
       if (result.isPrepared()) {
         auto prepared = result.getPrepared();
         KJ_REQUIRE(prepared.hasDispatcher(), "native execution receipt is missing its dispatcher");
-        return NativeExecutionPrepared{self->retainInvocation(prepared.getDispatcher()), prepared.getBudgetAccepted()};
+        auto dispatcher = self->retainInvocation(prepared.getDispatcher());
+        if (self->bulk) dispatcher = kj::heap<SharedDispatcher>(kj::mv(dispatcher), self->bulk);
+        return NativeExecutionPrepared{kj::mv(dispatcher), prepared.getBudgetAccepted()};
       }
       KJ_REQUIRE(result.isRefused(), "native execution receipt has no disposition");
       auto refused = result.getRefused();
@@ -335,6 +374,7 @@ private:
   kj::Own<CoarseTwoPartyClient> rpc;
   capnp::Capability::Client bootstrap = nullptr;
   kj::Own<ExecutionState> execution;
+  std::shared_ptr<native::BulkTransport> bulk;
   bool registering = false;
 };
 

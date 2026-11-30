@@ -393,6 +393,94 @@ void rejectStaleRegistration() {
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(stale)).wait(io.waitScope);
   KJ_REQUIRE(session->getFd() == kj::none, "the failed registration owns no transport");
 }
+class WholeSocket final: public capnp::WebSocket::Server {
+public:
+  WholeSocket(size_t& messages, bool& stalled, kj::Promise<void> blocked)
+      : messages(messages), stalled(stalled), blocked(kj::mv(blocked)) {}
+
+  kj::Promise<void> sendText(SendTextContext context) override {
+    auto text = context.getParams().getText();
+    KJ_REQUIRE(text.size() == 79'001 && text[79'000] == 'z');
+    ++messages;
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> sendData(SendDataContext context) override {
+    auto data = context.getParams().getData();
+    KJ_REQUIRE(data.size() == 95'731 && data[95'730] == 73);
+    stalled = true;
+    ++messages;
+    return kj::mv(blocked).attach(kj::defer([&pending = stalled] { pending = false; }));
+  }
+
+private:
+  size_t& messages;
+  bool& stalled;
+  kj::Promise<void> blocked;
+};
+
+void exerciseNativeWebSocket() {
+  namespace native = coworkerd::native;
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+  auto io = kj::setupAsyncIo();
+  auto left = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[0]));
+  auto right = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[1]));
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  std::array<size_t, 2> used = {};
+  auto createTransfer = [&](kj::Maybe<int> fd) {
+    return std::make_shared<native::BulkTransport>(fd, [&used](size_t bytes, bool outgoing) -> kj::Own<void> {
+      used[outgoing] += bytes;
+      return kj::heap<size_t>(bytes).attach(kj::defer([&used, bytes, outgoing] { used[outgoing] -= bytes; }));
+    });
+  };
+  auto sending = createTransfer(left->getFd());
+  auto receiving = createTransfer(right->getFd());
+  size_t messages = 0;
+  bool stalled = false;
+  auto hold = kj::newPromiseAndFulfiller<void>();
+  capnp::WebSocket::Client deliver = kj::heap<WholeSocket>(messages, stalled, kj::mv(hold.promise));
+  coworkerd::CoarseTwoPartyServer server(capnp::Capability::Client(
+      kj::heap<native::SocketReceiver>(kj::mv(deliver), receiving)));
+  TaskErrors errors;
+  kj::TaskSet tasks(errors);
+  tasks.add(server.accept(*right));
+  coworkerd::CoarseTwoPartyClient client(*left);
+  auto receiver = client.bootstrap().castAs<native::WireSocket>();
+  capnp::WebSocket::Client source = kj::heap<native::SocketSender>(kj::cp(receiver), sending);
+  {
+    auto message = source.sendTextRequest();
+    auto chars = message.initText(79'001).asArray();
+    std::memset(chars.begin(), 'z', chars.size());
+    timer.timeoutAfter(2 * kj::SECONDS, message.send()).wait(wait);
+  }
+  KJ_REQUIRE(messages == 1 && used[0] == 0 && used[1] == 0, "complete text releases both directions");
+  {
+    auto request = source.sendDataRequest();
+    auto data = request.initData(95'731);
+    std::memset(data.begin(), 73, data.size());
+    auto completed = request.send();
+    const auto limit = timer.now() + 2 * kj::SECONDS;
+    while (!stalled && timer.now() < limit) timer.afterDelay(kj::MILLISECONDS).wait(wait);
+    KJ_REQUIRE(stalled, "the complete binary message reached the slow consumer");
+    KJ_REQUIRE(messages == 2 && used[0] > 0 && used[1] > 0 && !completed.poll(wait));
+    hold.fulfiller->fulfill();
+    timer.timeoutAfter(2 * kj::SECONDS, kj::mv(completed)).wait(wait);
+  }
+  KJ_REQUIRE(used[0] == 0 && used[1] == 0);
+
+  auto start = receiver.startMessageRequest();
+  start.setSequence(3);
+  start.setBytes(20'000);
+  auto assembling = timer.timeoutAfter(2 * kj::SECONDS, start.send()).wait(wait);
+  auto part = assembling.getBody().writeRequest();
+  part.initBytes(8192);
+  part.send().wait(wait);
+  KJ_REQUIRE(used[0] > 20'000 && messages == 2);
+  assembling.getReceipt().abortRequest().send().wait(wait);
+  KJ_REQUIRE(used[0] == 0 && used[1] == 0 && messages == 2, "partial message cancelled without delivery");
+}
 }  // namespace
 
 int main() {
@@ -400,4 +488,5 @@ int main() {
   exerciseExecutionReceipts();
   exerciseExistingExecutionHint();
   rejectStaleRegistration();
+  exerciseNativeWebSocket();
 }

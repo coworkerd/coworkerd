@@ -178,7 +178,7 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
 # The node supplies its owner and incarnation and states the expected process
 # generation. The process confirms that generation and assigns the selected
 # execution owner, owner incarnation and session incarnation.
-const nativeExecutionSessionProtocol :UInt16 = 1;
+const nativeExecutionSessionProtocol :UInt16 = 2;
 
 struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
   processIdentity @0 :Text;
@@ -265,6 +265,16 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
   # An absent or expired attempt record supplies no proof of non-execution.
   cancel @1 (attempt :NativeExecutionAttempt)
       -> (attempt :NativeExecutionAttempt, disposition :NativeExecutionCancelDisposition);
+}
+
+# These capabilities are exchanged only on the authenticated native execution hop.
+interface NativeWebSocket @0xcb9b494aff84a76f extends (import "/capnp/compat/http-over-capnp.capnp".WebSocket) {
+  startMessage @0 (sequence :UInt64, text :Bool, bytes :UInt32)
+      -> (body :import "/capnp/compat/byte-stream.capnp".ByteStream, receipt :NativeMessageReceipt);
+}
+
+interface NativeMessageReceipt @0xb368f1a846b7cbd9 {
+  abort @0 ();
 }
 
 interface PeerServer @0xab4d6df924ec776f {

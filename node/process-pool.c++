@@ -715,6 +715,7 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::registerShared
     co_return std::shared_ptr<NativeRpcSession>{};
   }
   const auto id = endpoint.sessionIncarnation;
+  socket->enableBulkTransfer(sharedMemory);
   KJ_REQUIRE(sharedExecutions.emplace(id, SharedExecution{std::move(endpoint), socket, {}}).second,
       "duplicate live native execution session");
   tasks.add(socket->onDisconnect().then(
@@ -4993,6 +4994,8 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"waiterBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::WAITER)]
       << ",\"sessionBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::SESSION)]
       << ",\"openBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::OPEN)]
+      << ",\"bulkSendBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::BULK_SEND)]
+      << ",\"bulkReceiveBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::BULK_RECEIVE)]
       << ",\"queuedWriteBytes\":" << nativeQueued << ",\"activeWriteBytes\":" << nativeWriting
       << "},\"entries\":[";
   size_t i = 0;
