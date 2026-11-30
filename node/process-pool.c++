@@ -279,11 +279,12 @@ public:
     return {};
   }
   struct Drain { double observedMs; uint64_t active, background, unknown; };
-  // Ask for an observation on Native's next loop turn, then copy only four words.
-  // The full per-isolate snapshot and its publication frequency are independent.
-  std::optional<Drain> readDrain() const {
+  // Optionally request a new observation, then read the latest four-word aggregate.
+  std::optional<Drain> readDrain(bool requestObservation = true) const {
     if (!base) return std::nullopt;
-    __atomic_add_fetch(reinterpret_cast<uint64_t*>(base + 16), uint64_t(1), __ATOMIC_RELEASE);
+    if (requestObservation) {
+      __atomic_add_fetch(reinterpret_cast<uint64_t*>(base + 16), uint64_t(1), __ATOMIC_RELEASE);
+    }
     for (int attempt = 0; attempt < 8; ++attempt) {
       const auto before = __atomic_load_n(reinterpret_cast<const uint64_t*>(base + 24), __ATOMIC_ACQUIRE);
       if (!before) return std::nullopt;
@@ -1352,7 +1353,7 @@ struct ProcessGeneration {
   std::unordered_map<std::string, uint64_t> meteredCpu;
   std::unordered_map<std::string, double> notExecutedInvocations;
   uint64_t contextsCompleted = 0, contextsDropped = 0;
-  double lastDurableReplyAt = 0;
+  double lastCallFinishedAt = 0;
   double drainLifecycleCheck = 0;  // the Server drain's lifecycle reads
   // The workerd file the Server opened for this generation: its identity, which becomes the
   // generation's `binary` once the generation is ready (an identity is attached after the probe).
@@ -1670,13 +1671,13 @@ void ProcessCall::finish() {
   KJ_ASSERT(process->inFlight > 0);
   --process->inFlight;
   if (durableResponseComplete) --process->completedDurableResponses;
+  if (startedAtMonotonicMs > 0) process->lastCallFinishedAt = mono();
   if (dispatched) {
     if (process->recentDispatched.size() == 4096) process->recentDispatched.pop_front();
     process->recentDispatched.push_back({workerId, versionId, invocationId});
-    if (process->durable) process->lastDurableReplyAt = mono();
-    else {
+    if (!process->durable) {
       auto open = process->openContexts.find(invocationId);
-      if (open != process->openContexts.end()) open->second.finishedAt = mono();
+      if (open != process->openContexts.end()) open->second.finishedAt = process->lastCallFinishedAt;
     }
   }
   if (!dispatched && startedAtMonotonicMs > 0) {
@@ -3663,10 +3664,13 @@ public:
     old.pullEvents();
     if (old.inFlight > 0) return false;
     if (!old.contextsVisible) return now - since >= periodMs;
-    if (now - lastLifecycleCheck < (old.durable ? 20 : 100)) return false;
-    lastLifecycleCheck = now;
-    const auto snapshot = old.lifecycle.readDrain();
-    if (!snapshot || snapshot->observedMs < std::max(since, old.lastDurableReplyAt)) return false;
+    // Each generation can stop taking work on a different poll. Check every
+    // observation against its own cutoff so quiet generations can agree on the
+    // same pass even when their observation requests are staggered.
+    const bool requestObservation = now - lastLifecycleCheck >= (old.durable ? 20 : 100);
+    if (requestObservation) lastLifecycleCheck = now;
+    const auto snapshot = old.lifecycle.readDrain(requestObservation);
+    if (!snapshot || snapshot->observedMs < std::max(since, old.lastCallFinishedAt)) return false;
     if (snapshot->active || snapshot->background || snapshot->unknown) return false;
     cleared += old.openContexts.size();
     old.openContexts.clear();
@@ -4632,7 +4636,7 @@ kj::Promise<std::string> ProcessPool::closeDurable(double deadline) {
   size_t count = 0;
   for (const auto& s : impl->slots) if (s.durable) Impl::eachGeneration(s, [&](const auto& p) {
     const auto snapshot = p->lifecycle.readDrain();
-    const bool fresh = snapshot && snapshot->observedMs >= std::max(since, p->lastDurableReplyAt);
+    const bool fresh = snapshot && snapshot->observedMs >= std::max(since, p->lastCallFinishedAt);
     if (p->inFlight == 0 && fresh && !snapshot->active && !snapshot->background && !snapshot->unknown) return;
     remaining << (count++ ? "," : "") << "{\"processId\":\"" << p->id << "\",\"generation\":" << p->generation
               << ",\"pid\":" << p->pid << ",\"state\":\"" << p->state << "\",\"inFlight\":" << p->inFlight
