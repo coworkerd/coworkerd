@@ -203,6 +203,20 @@ void validateHistory(bool bigEndianChecksum) {
   TransactionBoundaryValidator legacyBatch;
   KJ_REQUIRE(legacyBatch.push({batched.record(8, 1, 1, 3, 2), std::nullopt}) == Result::COMPLETE);
 
+  // Both frames fit when the second one has the largest SQLite frame number.
+  // The fixture has no earlier history at that position: replay still requires it.
+  const Wal lastFrames(bigEndianChecksum, {0, 2});
+  auto pair = lastFrames.record(1, 1, 1, 2, 1);
+  pair.firstFrame = UINT32_MAX - 1;
+  const TransactionPart single{1, 0, true};
+  const auto lastPair = roundTripPart(pair, single);
+  TransactionBoundaryValidator atLimit;
+  KJ_REQUIRE(atLimit.push(lastPair, &error) == Result::INVALID && error == "a gap in the frames");
+  ++pair.firstFrame;
+  KJ_REQUIRE(!decodeTransactionRecord(encodeTransactionPart(pair, single)));
+  TransactionBoundaryValidator pastLimit;
+  KJ_REQUIRE(pastLimit.push(pair, single, &error) == Result::INVALID && error == "invalid WAL frame range");
+
   const Wal startingWal(bigEndianChecksum, {0, 2});
   TransactionBoundaryValidator newGeneration;
   KJ_REQUIRE(newGeneration.push(roundTripPart(startingWal.record(1, 1, 1, 1, 0), {1, 0, false})) == Result::INCOMPLETE);
