@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -164,7 +165,7 @@ struct DurableLogChannelTest {
         records[id].facetId = id;
       }
       auto rebuilt = log.replayRebuildFiles(name, root, 1, stage, std::move(records), std::move(facets), 1,
-          {}, [] {}, [](double) {}, {}, false).wait(io.waitScope);
+          {}, [] {}, [](double) {}, {}).wait(io.waitScope);
       std::set<uint32_t> stagingFacets{0, 1};
       const auto gap = log.replaceRebuiltFiles(name, root, stage, stagingFacets, rebuilt.facets).wait(io.waitScope);
       KJ_REQUIRE(!gap && stagingFacets.empty() && log.pendingRebuildFiles.empty());
@@ -2874,7 +2875,7 @@ struct DurableLogChannelTest {
     return std::move(recoveryWal(name, {{page, true}}).front());
   }
 
-  static void recoveryTransactionCut() {
+  static void recoveryTransactionCut(std::string_view mode) {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-recovery-transaction-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
     KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
@@ -2895,6 +2896,10 @@ struct DurableLogChannelTest {
     MembershipView membership;
     membership.heldEpochs.insert("9");
     const std::string ns(64, 'a');
+    if (mode != "recovery-transaction-cut") {
+      recoveryTransactionDisk(mode, temp, io, store, config, membership, ns);
+      return;
+    }
     store.objects[shardEpochKey(ns, 1, 1)] = shardEpochJson(
         {ns, "old", "first", "old-instance", "nonce", "", 1, 1, 7, 1, 1});
     store.objects[shardEpochKey(ns, 1, 2)] = shardEpochJson(
@@ -2932,7 +2937,7 @@ struct DurableLogChannelTest {
       }
       log.nextSeq = log.appendedSeq;
       const auto ready = timer.timeoutAfter(5 * kj::SECONDS, log.openObject(identity, false)).wait(io.waitScope);
-      if (gap || (!cut && final)) {
+      if (gap) {
         KJ_REQUIRE(!ready.ready && ready.code == "STORAGE_UNAVAILABLE", ready.code.c_str(), ready.reason.c_str());
         KJ_REQUIRE(!log.readManifest(ns, objectId).wait(io.waitScope), "unsafe replay cannot publish a new manifest");
         return;
@@ -2947,8 +2952,8 @@ struct DurableLogChannelTest {
       const auto position = readFile(image->positionPath(temp));
       KJ_REQUIRE(position.find("\"checkpointedSeq\":\"" + std::to_string(expectedSeq) + "\"") != std::string::npos);
       const auto manifest = log.readManifest(ns, objectId).wait(io.waitScope);
-      KJ_REQUIRE(manifest.has_value() && manifest->hasSnapshot == cut);
-      if (cut) {
+      KJ_REQUIRE(manifest.has_value() && manifest->hasSnapshot == (cut || final));
+      if (manifest->hasSnapshot) {
         KJ_REQUIRE(manifest->snapshotShardEpoch == identity.shardEpoch);
         KJ_REQUIRE(manifest->facets.size() == 1 && manifest->facets[0].upToSeq == expectedSeq);
         KJ_REQUIRE(store.objects.at(objectSnapshotPartKey(ns, objectId, manifest->snapshotSequence, 0, 0)) == expectedPage);
@@ -2968,7 +2973,112 @@ struct DurableLogChannelTest {
     verify('3', true, true);
     verify('4', false, false, false);
     verify('5', true, false, false);
-    KJ_REQUIRE(log.replayStops == 2, "a fragmented history and unsupported publication both fail closed");
+    KJ_REQUIRE(log.replayStops == 1, "a fragmented history fails closed");
+  }
+
+  static void recoveryTransactionDisk(std::string_view mode, const std::filesystem::path& disk,
+      kj::AsyncIoContext& io, HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership,
+      const std::string& ns) {
+    auto& timer = io.provider->getTimer();
+    const bool rotate = mode == "recovery-transaction-rotation";
+    const auto oldBoot = std::getenv("COWORKERD_BOOT_ID_FOR_TEST");
+    const auto savedBoot = oldBoot ? std::optional<std::string>(oldBoot) : std::nullopt;
+    KJ_REQUIRE(::setenv("COWORKERD_BOOT_ID_FOR_TEST", "transaction-test-boot", 1) == 0);
+    KJ_DEFER({
+      if (savedBoot) ::setenv("COWORKERD_BOOT_ID_FOR_TEST", savedBoot->c_str(), 1);
+      else ::unsetenv("COWORKERD_BOOT_ID_FOR_TEST");
+    });
+    membership.heldEpochs.insert("7");
+    store.objects[shardEpochKey(ns, 1, 1)] = shardEpochJson(
+        {ns, "new", "first", "old-instance", "nonce", "", 1, 1, 7, 1, 1});
+    store.objects[shardEpochKey(ns, 1, 2)] = shardEpochJson(
+        {ns, "new", "timeout", "new-instance", "nonce", "new", 1, 2, 9, 2, 1, 1, 7});
+    auto makeLog = [&] {
+      return std::make_unique<DurableLog>(DurableLog::Settings{"new", "new-instance", disk, {}, true, 0, 1000},
+          config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, DurableLog::Hooks{});
+    };
+    auto log = makeLog();
+    log->setNodeEpoch(7).wait(io.waitScope);
+    KJ_REQUIRE(log->writeCacheMarker(false));
+    const std::string prior(512, 'a'), pending(512, 'b'), committed(512, 'c'), later(512, 'd');
+    const std::string incomplete(64, '1'), complete(64, '2'), unrelated(64, '3');
+    auto append = [&](LogRecord record, std::optional<TransactionPart> part = std::nullopt) {
+      record.nodeSeq = ++log->nextSeq;
+      auto encoded = std::make_shared<const std::string>(
+          part ? encodeTransactionPart(record, *part) : encodeLogRecord(record));
+      // The process protocol still emits legacy records only. Give the real
+      // append worker the fixture's encoded records at its normal queue.
+      log->pendingLogAppends.push_back({encoded, record.nodeSeq, true});
+      log->records.emplace(record.nodeSeq, encoded);
+      log->rememberParsedRecord(record);
+    };
+    auto group = [&](const std::string& objectId, bool final) {
+      auto wal = recoveryWal(ns + "/" + objectId, {{prior, true}, {pending, false}, {committed, true}});
+      append(std::move(wal[0]));
+      const auto first = log->nextSeq + 1;
+      wal[1].txn = wal[2].txn = 2;
+      append(std::move(wal[1]), TransactionPart{first, 0, false});
+      if (final) append(std::move(wal[2]), TransactionPart{first, 1, true});
+    };
+    group(incomplete, false);
+    group(complete, true);
+    append(recoveryPage(ns + "/" + unrelated, later));
+    log->driveLogWrites();
+    log->waitForLogWrites().wait(io.waitScope);
+    KJ_REQUIRE(log->flushedSeq == 6 && !log->logAppendFailed);
+    KJ_REQUIRE(splitRecords(readFile(log->logPath)).size() == 6);
+
+    if (rotate) {
+      log->setNodeEpoch(9).wait(io.waitScope);
+    } else {
+      log.reset();
+      membership.heldEpochs.erase("7");
+      log = makeLog();
+      log->setNodeEpoch(9).wait(io.waitScope);
+      log->start().wait(io.waitScope);
+      KJ_REQUIRE(log->startupReady && log->diskTrusted && !log->recoveryReadIncomplete);
+    }
+    KJ_REQUIRE(log->records.empty() && log->predecessorLogs.at(7).complete);
+    KJ_REQUIRE(log->earlier.at(7).size() == 6 && log->earlierParts.size() == 3);
+    KJ_REQUIRE(log->earlierParts.at({7, 2}).firstSequence == 2 && !log->earlierParts.at({7, 2}).final);
+    KJ_REQUIRE(log->earlierParts.at({7, 5}).firstSequence == 4 && log->earlierParts.at({7, 5}).final);
+    const auto oldReader = log->tailForPage({ns, "new", 1, 1, 7, 0, complete}, true, 4096);
+    KJ_REQUIRE(!oldReader.refusal.empty() && oldReader.records.empty(), "legacy RPC cannot expose a partial group");
+    const auto legacySeal = log->selectEarlier(7, std::nullopt).wait(io.waitScope);
+    const std::vector<uint64_t> legacySequences{1, 3, 6};
+    KJ_REQUIRE(legacySeal.input.sequences == legacySequences,
+        "resealing can still select legacy records after a multipart transaction");
+    log->resealEarlier().wait(io.waitScope);
+    KJ_REQUIRE(log->earlierParts.size() == 3, "the legacy seal must retain all multipart records");
+    KJ_REQUIRE(log->predecessorLogs.at(7).sealedTo == 1, "the seal watermark must stay before the retained parts");
+
+    auto verify = [&](const std::string& objectId, const std::string& page, uint64_t txn) {
+      const DurableLog::ObjectIdentity identity{ns, objectId, "", 2, 2, 1};
+      const auto ready = timer.timeoutAfter(5 * kj::SECONDS, log->openObject(identity, false)).wait(io.waitScope);
+      KJ_REQUIRE(ready.ready, ready.code.c_str(), ready.reason.c_str());
+      const auto* image = log->objectOf(durableHostName(ns, objectId, 2));
+      KJ_REQUIRE(readFile(log->databasePath(*image, 0)) == page);
+      const auto& facet = image->facets.at(0);
+      KJ_REQUIRE(facet.txn == txn && facet.checkpointedSeq == 0,
+          "the new shard epoch must not inherit the predecessor's sequence numbers");
+      return log->readManifest(ns, objectId).wait(io.waitScope).value();
+    };
+    const auto first = verify(incomplete, prior, 1);
+    const std::vector<std::pair<uint64_t, uint64_t>> exclusions{{1, 2}};
+    KJ_REQUIRE(first.isolated == exclusions);
+    const auto last = verify(complete, committed, 2);
+    KJ_REQUIRE(last.hasSnapshot && last.facets.at(0).upToSeq == 0);
+    KJ_REQUIRE(store.objects.at(objectSnapshotPartKey(ns, complete, last.snapshotSequence, 0, 0)) == committed);
+    verify(unrelated, later, 1);
+    KJ_REQUIRE(log->earlierParts.empty());
+    log.reset();
+    log = makeLog();
+    log->readRecovery(false).wait(io.waitScope);
+    for (uint64_t dataEpoch : {1, 2}) {
+      const auto host = durableHostName(ns, incomplete, dataEpoch);
+      KJ_REQUIRE(log->recoveryStates.at(host).exclusions.contains({1, 2}),
+          "the exclusion must survive a fresh read of both data epochs");
+    }
   }
 
   static void recoveryFinalPerObject() {
@@ -3650,7 +3760,8 @@ int main(int argc, char* argv[]) {
 #endif
   else if (mode == "recovery-requeue") coworkerd::DurableLogChannelTest::recoveryRequeue();
   else if (mode == "recovery-final-per-object") coworkerd::DurableLogChannelTest::recoveryFinalPerObject();
-  else if (mode == "recovery-transaction-cut") coworkerd::DurableLogChannelTest::recoveryTransactionCut();
+  else if (mode == "recovery-transaction-cut" || mode == "recovery-transaction-startup" ||
+      mode == "recovery-transaction-rotation") coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
   else if (mode == "recovery-final-round" || mode == "recovery-live-owner" || mode == "recovery-local-restart")
     coworkerd::DurableLogChannelTest::recoveryCollection(mode == "recovery-live-owner", mode == "recovery-local-restart");
   else if (mode == "restored-tail" || mode == "restored-tail-negative")

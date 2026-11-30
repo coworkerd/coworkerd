@@ -43,6 +43,11 @@ namespace coworkerd {
 struct SegmentReadStats;  // node/recovery-history.h
 class SegmentDecodeCache;  // node/recovery-history.h
 struct TransactionRecord;  // node/durable-transaction.h
+struct TransactionPart {
+  uint64_t firstSequence;  // owner sequence of part zero in this source epoch, object and facet
+  uint32_t number;         // zero-based within the transaction
+  bool final;
+};
 
 // ---- The objects of the store ----
 //   nodes/<nodeId>/wal/<nodeEpoch>/<segment>           a segment of the node's log (immutable, 20 digits wide)
@@ -1059,12 +1064,14 @@ private:
       std::function<void()> check, std::function<void(double)> observeFsync = {});
   struct RebuildReplay {
     std::map<uint32_t, Facet> facets;
-    std::vector<uint64_t> discardedLocalParts;
+    std::vector<std::pair<uint64_t, uint64_t>> discardedLocalParts;  // node epoch and sequence
+    std::set<std::pair<uint64_t, uint64_t>> completeParts;            // shard epoch and sequence
   };
   kj::Promise<RebuildReplay> replayRebuildFiles(const std::string& objectName, RootStorageRef storage,
       uint64_t targetEpoch, std::string staging, std::vector<LogRecord> history, std::vector<ManifestFacet> facets,
       uint64_t snapshotShardEpoch, std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void()> check,
-      std::function<void(double)> observeFsync, std::vector<TransactionRecord> localParts, bool snapshotCut);
+      std::function<void(double)> observeFsync, std::vector<TransactionRecord> localParts);
+  void excludeUnfinishedParts(Object& object, const RebuildReplay& replay);
   kj::Promise<void> measureRecoveryLoop();
   kj::Promise<void> sweepSegmentCache();
   kj::Promise<std::optional<uint32_t>> replaceRebuiltFiles(const std::string& objectName, RootStorageRef storage,
@@ -1124,6 +1131,8 @@ private:
   // Same order as earlier (node epoch, then node sequence) within each object.
   using EarlierPosition = std::pair<uint64_t, uint64_t>;
   std::map<std::string, std::set<EarlierPosition>, std::less<>> earlierByObject;
+  // Only indexed, unsealed predecessor records can have a part descriptor.
+  std::map<EarlierPosition, TransactionPart> earlierParts;
   void indexEarlierRecord(EarlierPosition position, const LogRecord& record);
   void unindexEarlierRecord(EarlierPosition position, const LogRecord& record);
   std::map<uint64_t, std::map<uint64_t, LogRecord>> earlier;

@@ -4,12 +4,6 @@
 
 namespace coworkerd {
 
-struct TransactionPart {
-  uint64_t firstSequence;  // owner sequence of part zero in this source epoch, object and facet
-  uint32_t number;         // zero-based within the transaction
-  bool final;
-};
-
 struct TransactionRecord {
   LogRecord record;
   std::optional<TransactionPart> part;  // absent on legacy records

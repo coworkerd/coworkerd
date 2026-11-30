@@ -1381,15 +1381,19 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
     if (object != nullptr) markRepair(*object, "the node's log epoch changed before confirmation");
   }
   for (const auto& [sequence, encoded] : records) {
-    auto record = decodeLogRecord(*encoded);
-    KJ_REQUIRE(record.has_value(), "a local record cannot be decoded");
-    if (isolated.contains(sequence)) earlierExcluded[nodeEpoch][sequence] = std::move(*record);
+    auto decoded = decodeTransactionRecord(*encoded);
+    KJ_REQUIRE(decoded.has_value(), "a local record cannot be decoded");
+    auto& record = decoded->record;
+    if (decoded->part)
+      KJ_REQUIRE(record.nodeEpoch == nodeEpoch && record.nodeSeq == sequence, "local WAL part has the wrong position");
+    if (isolated.contains(sequence)) earlierExcluded[nodeEpoch][sequence] = std::move(record);
     else {
       auto& pending = earlier[nodeEpoch];
       if (auto prior = pending.find(sequence); prior != pending.end())
         unindexEarlierRecord({nodeEpoch, sequence}, prior->second);
-      indexEarlierRecord({nodeEpoch, sequence}, *record);
-      pending[sequence] = std::move(*record);
+      indexEarlierRecord({nodeEpoch, sequence}, record);
+      if (decoded->part) earlierParts.emplace(EarlierPosition{nodeEpoch, sequence}, *decoded->part);
+      pending[sequence] = std::move(record);
     }
   }
   if (nodeEpoch) {
@@ -1814,18 +1818,13 @@ kj::Promise<void> DurableLog::readOwnLog(bool slice) {
   }
   if (code) { recoveryReadIncomplete = true;failRecovery("the append-log directory could not be listed completely");co_return; }
   std::sort(files.begin(), files.end());
-  // The last frame of each database any record names, and the generation it belongs to.
-  struct Position {
-    uint64_t nodeEpoch = 0, nodeSeq = 0, generation = 0;
-    uint32_t salt1 = 0, salt2 = 0, pageSize = 0, lastFrame = 0;
-    std::string objectName;
-    uint32_t facetId = 0, parentFacetId = 0;
-    std::string facetName;
-    uint64_t txn = 0, shardEpoch = 0, dataEpoch = 0;
+  // The scan restores ownership identity. Rebuild derives the facet's position
+  // only after validating the WAL through a complete transaction.
+  struct LoggedObject {
+    uint64_t nodeEpoch = 0, shardEpoch = 0;
     uint32_t shard = 0;
-    bool reset = false, deleted = false;
   };
-  std::map<std::string, Position> positions;
+  std::map<std::string, LoggedObject> loggedObjects;
   uint64_t read = 0, kept = 0, broken = 0;
   std::string fileNames = "[";
   for (const auto& file : files) {
@@ -1843,6 +1842,7 @@ kj::Promise<void> DurableLog::readOwnLog(bool slice) {
     fileNames += (fileNames.size() > 1 ? "," : "") + quote(file.filename().string());
     uint64_t sealedTo = 0;
     std::map<uint64_t, LogRecord> unsealed;
+    std::map<uint64_t, TransactionPart> parts;
     std::string splitError;
     const auto pieces = co_await startupFrames(bytes, splitError, timer, slice);
     bool complete = splitError.empty();
@@ -1850,47 +1850,31 @@ kj::Promise<void> DurableLog::readOwnLog(bool slice) {
     for (const auto encoded : pieces) {
       if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
       std::string error;
-      auto record = decodeLogRecord(encoded, &error);
-      if (!record || record->nodeEpoch != epoch) {
+      auto decoded = decodeTransactionRecord(encoded, &error);
+      if (!decoded || decoded->record.nodeEpoch != epoch) {
         // Only the tail of the file can be cut short (one write per record, no flush): the rest is as it was.
         ++broken;
         complete = false;
         break;
       }
+      auto* record = &decoded->record;
       ++read;
       auto& metadata = predecessorLogs[epoch];metadata.maxSeq = std::max(metadata.maxSeq, record->nodeSeq);
       if (record->kind == LogRecordKind::SEAL) {
         sealedTo = std::max(sealedTo, record->nodeSeq);
         continue;
       }
-      metadata.objects.insert(hostNameOf(*record));
-      metadata.objectEpochs[hostNameOf(*record)] = std::max(metadata.objectEpochs[hostNameOf(*record)], record->shardEpoch);
+      const auto host = hostNameOf(*record);
+      metadata.objects.insert(host);
+      metadata.objectEpochs[host] = std::max(metadata.objectEpochs[host], record->shardEpoch);
       metadata.shards.emplace(record->objectName.substr(0, record->objectName.find('/')), record->shard);
-      auto& position = positions[record->shipperKey()];
+      auto& position = loggedObjects[host];
       position.nodeEpoch = record->nodeEpoch;
-      position.nodeSeq = record->nodeSeq;
-      position.objectName = record->objectName;
-      position.dataEpoch = record->dataEpoch;
-      position.facetId = record->facetId;
-      position.parentFacetId = record->parentFacetId;
-      position.facetName = record->facetName;
       position.shard = record->shard;
       position.shardEpoch = std::max(position.shardEpoch, record->shardEpoch);
-      position.deleted = record->kind == LogRecordKind::DELETED;
-      if (record->kind == LogRecordKind::FRAMES) {
-        position.generation = record->generation;
-        position.salt1 = record->salt1;
-        position.salt2 = record->salt2;
-        position.pageSize = record->pageSize;
-        position.lastFrame = record->firstFrame + record->frames - 1;
-        position.txn = record->txn + record->commits - 1;
-        position.reset = false;
-      } else {
-        position.reset = record->kind == LogRecordKind::RESET;
-        position.generation = 0;
-        position.lastFrame = 0;
-      }
       const auto sequence = record->nodeSeq;
+      if (decoded->part) parts.insert_or_assign(sequence, *decoded->part);
+      else if (!parts.empty()) parts.erase(sequence);
       unsealed[sequence] = std::move(*record);
     }
     while (!unsealed.empty() && unsealed.begin()->first <= sealedTo) {
@@ -1933,14 +1917,15 @@ kj::Promise<void> DurableLog::readOwnLog(bool slice) {
       for (const auto& [sequence, record] : held) {
         if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
         indexEarlierRecord({epoch, sequence}, record);
+        if (auto part = parts.find(sequence); part != parts.end())
+          earlierParts.emplace(EarlierPosition{epoch, sequence}, part->second);
       }
     }
   }
   // Keep ownership identity for classifying and resealing predecessor records.
   // Local database images are discarded at startup and rebuilt on first open.
-  for (auto& [key, position] : positions) {
+  for (const auto& [name, position] : loggedObjects) {
     if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
-    const auto name = position.objectName + "/" + std::to_string(position.dataEpoch);
     auto reference = parseDurableHostName(name);
     if (!reference) continue;
     auto& object = objects[name];
@@ -1976,7 +1961,8 @@ kj::Promise<void> DurableLog::classifyEarlier(bool slice) {
   std::set<std::tuple<std::string, uint64_t, uint64_t>> targets;
   for (const auto& [epoch, pending] : earlier) for (const auto& [sequence, record] : pending) {
     if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
-    const auto bytes = encodeLogRecord(record);
+    const auto part = earlierParts.find({epoch, sequence});
+    const auto bytes = part == earlierParts.end() ? encodeLogRecord(record) : encodeTransactionPart(record, part->second);
     groups[record.objectName].push_back({hostNameOf(record), sha256Hex(bytes), epoch, sequence, record.shardEpoch, bytes.size(), record.facetId});
     targets.emplace(record.objectName, record.shardEpoch, record.nodeSeq);
   }
@@ -3679,6 +3665,8 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
         last = sequence;
       } else {
         if (!confirmed.contains(sequence)) break;
+        // A legacy segment cannot publish part of a transaction.
+        if (!record.empty() && uint8_t(record.front()) == TRANSACTION_PART_KIND) break;
         auto found = parsed.find(sequence);
         if (found == parsed.end()) break;
         const auto& entry = found->second;
@@ -4128,6 +4116,7 @@ void DurableLog::indexEarlierRecord(EarlierPosition position, const LogRecord& r
 }
 
 void DurableLog::unindexEarlierRecord(EarlierPosition position, const LogRecord& record) {
+  earlierParts.erase(position);
   auto indexed = earlierByObject.find(record.objectName);
   KJ_DASSERT(indexed != earlierByObject.end() && indexed->second.contains(position));
   if (indexed == earlierByObject.end()) return;
@@ -4159,7 +4148,9 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
     }
   }
   if (auto old = earlierByObject.find(wanted); old != earlierByObject.end()) {
-    for (auto [epoch, sequence] : old->second) take(earlier.at(epoch).at(sequence));
+    for (auto [epoch, sequence] : old->second) {
+      if (!earlierParts.contains({epoch, sequence})) take(earlier.at(epoch).at(sequence));
+    }
   }
   if (held.empty()) co_return;
   std::set<Position> transferred, excluded;
@@ -4234,6 +4225,7 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   if (auto old = earlierByObject.find(wanted); old != earlierByObject.end())
     precedingSequences.assign(old->second.begin(), old->second.end());
   for (auto position : precedingSequences) {
+    if (earlierParts.contains(position)) continue;
     auto epoch = earlier.find(position.first);
     auto entry = epoch->second.find(position.second);
     const auto& record = entry->second;
@@ -4405,7 +4397,8 @@ void DurableLog::retireEarlierObject(uint64_t epoch, const std::string& hostName
   for (auto position = indexed->second.lower_bound({epoch, firstSeq});
        position != indexed->second.end() && position->first == epoch && position->second <= lastSeq; ++position) {
     auto record = held->second.find(position->second);
-    if (record != held->second.end() && hostNameOf(record->second) == hostName) sequences.push_back(position->second);
+    if (record != held->second.end() && hostNameOf(record->second) == hostName && !earlierParts.contains(*position))
+      sequences.push_back(position->second);
   }
   for (const auto sequence : sequences) {
     auto record = held->second.find(sequence);
@@ -4741,6 +4734,7 @@ kj::Promise<DurableLog::EarlierSelection> DurableLog::selectEarlier(uint64_t epo
     for (auto it = held->second.lower_bound(next); it != held->second.end(); ++it) {
       const auto sequence = it->first;
       const auto& record = it->second;
+      if (earlierParts.contains({epoch, sequence})) continue;
       if (reuse) {
         if (sequence > cached->lastSeq) co_return out;
         ++out.records;
@@ -5744,9 +5738,12 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
     }
     local.finish(decodedCount);
   }
-  for (const auto& [epoch, taken] : earlier) {
-    for (const auto& [sequence, record] : taken) {
-      if (record.objectName == historyName) {
+  if (auto retained = earlierByObject.find(historyName); retained != earlierByObject.end()) {
+    for (const auto& position : retained->second) {
+      const auto& record = earlier.at(position.first).at(position.second);
+      if (auto part = earlierParts.find(position); part != earlierParts.end()) {
+        localParts.push_back({record, part->second});
+      } else {
         localUnsealed.emplace(record.shardEpoch, record.nodeSeq);
         history.push_back(record);
       }
@@ -5845,16 +5842,13 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
   auto replay = co_await replayRebuildFiles(objectName, storage, targetEpoch, staging, std::move(history),
       facets, snapshotShardEpoch, drop, check, [this, objectName](double ms) {
         log("recovery-fsync", "\"object\":" + quote(objectName) + ",\"stage\":\"replay\",\"ms\":" + std::to_string(ms));
-      }, std::move(localParts), tails.cut);
+      }, std::move(localParts));
   check();
-  for (const auto sequence : replay.discardedLocalParts) {
-    const auto record = parsed.find(sequence);
-    KJ_REQUIRE(record != parsed.end() && hostNameOf(record->second) == objectName,
-        "recovery cannot exclude a local WAL part from another data epoch", sequence);
-  }
-  isolateRecords(replay.discardedLocalParts, objectName, "recovery discarded an unfinished WAL transaction");
+  excludeUnfinishedParts(*object, replay);
   lap(laps.replay);
   KJ_REQUIRE(!recoveryWriteFailed, "a held or unfenced local image cannot be deleted");
+  if (!replay.discardedLocalParts.empty())
+    for (const auto& [position, generation] : recoveryStates.at(objectName).exclusions) drop.insert(position);
   const auto indexGap = co_await replaceRebuiltFiles(objectName, storage, staging, stagingFacets, replay.facets);
   check();
   if (indexGap) log("facet-index-gap", "\"storageId\":" + quote(storage.storageId) +
@@ -5871,7 +5865,10 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
     co_await waitingRecoveryPublication.acquire().ignoreResult();
     check();
   }
-  if (tails.cut) co_await forceRecoverySnapshot(objectName);
+  // A snapshot can carry complete local groups while the shared segment and
+  // peer readers still require legacy records. The manifest is checked against
+  // the exact revision used for replay for both bounded and complete evidence.
+  if (tails.cut || !replay.completeParts.empty()) co_await forceRecoverySnapshot(objectName);
   else co_await publishRecovery(objectName, adopted);
   check();
   lap(laps.publish);
@@ -5889,6 +5886,7 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
   object->cacheOpen = false;object->repairGeneration = {};
   std::set<std::pair<uint64_t, uint64_t>> publishedPositions = durableRecords;
   for (const auto& record : adopted) publishedPositions.emplace(record.shardEpoch, record.nodeSeq);
+  publishedPositions.merge(replay.completeParts);
   auto retire = [&](auto& epochs, bool indexed) {
     for (auto epoch = epochs.begin(); epoch != epochs.end();) {
       std::erase_if(epoch->second, [&](const auto& entry) {
@@ -5947,6 +5945,44 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
           ",\"downloadMs\":" + std::to_string(segmentStats.downloadMs) + ",\"decodeMs\":" + std::to_string(segmentStats.decodeMs) +
           ",\"groupMs\":" + std::to_string(segmentStats.groupMs) + ",\"waitMs\":" + std::to_string(segmentStats.waitMs) +
           ",\"selectMs\":" + std::to_string(segmentStats.selectMs) + "}");
+}
+
+void DurableLog::excludeUnfinishedParts(Object& object, const RebuildReplay& replay) {
+  std::vector<uint64_t> current;
+  std::vector<EarlierPosition> previous;
+  std::vector<RecoveryEvent> exclusions;
+  for (const auto& [epoch, sequence] : replay.discardedLocalParts) {
+    if (epoch == nodeEpoch && !earlierParts.contains({epoch, sequence})) {
+      const auto record = parsed.find(sequence);
+      KJ_REQUIRE(record != parsed.end() && hostNameOf(record->second) == object.objectName,
+          "recovery cannot exclude a local WAL part from another data epoch", sequence);
+      current.push_back(sequence);
+      continue;
+    }
+    const auto& record = earlier.at(epoch).at(sequence);
+    auto event = recoveryEvent(RecoveryKind::ISOLATED, object, object.rebuildGeneration);
+    event.shardEpoch = record.shardEpoch;
+    event.nodeSeq = sequence;
+    exclusions.push_back(event);
+    auto source = hostNameOf(record);
+    if (source != object.objectName) {
+      // A restart reads the original disk record under its old data epoch.
+      event.objectName = std::move(source);
+      event.dataEpoch = record.dataEpoch;
+      exclusions.push_back(std::move(event));
+    }
+    previous.emplace_back(epoch, sequence);
+  }
+  isolateRecords(current, object.objectName, "recovery discarded an unfinished WAL transaction");
+  if (previous.empty()) return;
+  KJ_REQUIRE(appendRecovery(exclusions, true), "the unfinished predecessor WAL group could not be durably excluded");
+  for (const auto& [epoch, sequence] : previous) {
+    auto held = earlier.find(epoch);
+    auto record = held->second.find(sequence);
+    unindexEarlierRecord({epoch, sequence}, record->second);
+    earlierExcluded[epoch].insert(held->second.extract(record));
+    if (held->second.empty()) earlier.erase(held);
+  }
 }
 
 // A snapshot's parts, at most durableObjects.recoverParallelism at a time (a volume server of SeaweedFS 3.97
@@ -6272,6 +6308,8 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
           if (auto held = earlier.find(record->nodeEpoch); held != earlier.end())
             for (const auto& [sequence, entry] : held->second) {
               if (entry.objectName != wanted || entry.shardEpoch != record->epoch) continue;
+              // Rebuild reads multipart records directly from the local index.
+              if (earlierParts.contains({record->nodeEpoch, sequence})) continue;
               const Position position{entry.shardEpoch, entry.nodeSeq};
               objectOf(name)->recoveryTails.insert_or_assign(position, Object::RetainedTail{entry, generation.second});
               ++retainedCount;
@@ -7064,10 +7102,10 @@ public:
       requireSynced(facetId, synced);
     }
   }
-  void replayAll(std::vector<LogRecord>& history, std::vector<TransactionRecord>& localParts, bool snapshotCut) {
+  void replayAll(std::vector<LogRecord>& history, std::vector<TransactionRecord>& localParts) {
     for (auto& record : history) add(std::move(record));
     history.clear();
-    if (!localParts.empty() && !validateTransactionCut(localParts, snapshotCut)) return;
+    if (!localParts.empty() && !validateTransactionCut(localParts)) return;
     for (const auto& [position, record] : ordered)
       if (!apply(record)) break;
     if (!failure) {
@@ -7101,7 +7139,8 @@ public:
   }
   std::map<std::pair<uint64_t, uint64_t>, LogRecord> ordered;
   std::vector<double> fsyncTimes;
-  std::vector<uint64_t> discardedLocalParts;
+  std::vector<EarlierPosition> discardedLocalParts;
+  std::set<std::pair<uint64_t, uint64_t>> completeParts;
 private:
   bool inSnapshot(const LogRecord& record) const {
     const auto found = covered.find(record.facetId);
@@ -7109,7 +7148,7 @@ private:
         (found != covered.end() && record.shardEpoch == snapshotShardEpoch && record.nodeSeq <= found->second);
   }
 
-  bool validateTransactionCut(std::vector<TransactionRecord>& localParts, bool snapshotCut) {
+  bool validateTransactionCut(std::vector<TransactionRecord>& localParts) {
     using Position = std::pair<uint64_t, uint64_t>;
     using Result = TransactionBoundaryValidator::Result;
     struct FacetBoundary {
@@ -7146,13 +7185,9 @@ private:
           facet->second.pending.push_back(position);
           break;
         case Result::COMPLETE:
-          // The existing snapshot cut stores the resulting database and its
-          // matching position. Publishing multipart tail segments needs a
-          // reader that understands the new format.
-          if (part && !snapshotCut) {
-            failure = Failure{record.facetId, record.shardEpoch, record.nodeSeq, ordered.size(),
-                "recovery cannot publish multipart WAL as legacy segments"};
-            return false;
+          if (part) {
+            completeParts.insert(facet->second.pending.begin(), facet->second.pending.end());
+            completeParts.insert(position);
           }
           facet->second.pending.clear();
           break;
@@ -7163,7 +7198,7 @@ private:
     }
     for (const auto& [facet, boundary] : boundaries) {
       for (const auto& position : boundary.pending) {
-        discardedLocalParts.push_back(position.second);
+        discardedLocalParts.emplace_back(ordered.at(position).nodeEpoch, position.second);
         ordered.erase(position);
       }
     }
@@ -7221,21 +7256,22 @@ kj::Promise<DurableLog::RebuildReplay> DurableLog::replayRebuildFiles(const std:
     RootStorageRef storage, uint64_t targetEpoch, std::string staging, std::vector<LogRecord> history,
     std::vector<ManifestFacet> facets, uint64_t snapshotShardEpoch,
     std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void()> check,
-    std::function<void(double)> observeFsync, std::vector<TransactionRecord> localParts, bool snapshotCut) {
+    std::function<void(double)> observeFsync, std::vector<TransactionRecord> localParts) {
   auto work = runRebuildFileJob(objectName, [stack = settings.stackDirectory, objectName,
       storage = std::move(storage), targetEpoch, staging = std::move(staging), history = std::move(history),
       facets = std::move(facets), snapshotShardEpoch, drop = std::move(drop),
-      localParts = std::move(localParts), snapshotCut]() mutable {
+      localParts = std::move(localParts)]() mutable {
     auto result = std::make_shared<ReplayState>(std::move(stack), std::move(storage), objectName, targetEpoch,
         std::move(staging), std::move(facets), snapshotShardEpoch, std::move(drop), nullptr);
-    result->replayAll(history, localParts, snapshotCut);
+    result->replayAll(history, localParts);
     return result;
   });
   auto result = co_await kj::mv(work);
   check();
   for (const auto ms : result->fsyncTimes) observeFsync(ms);
   result->requireComplete(*this);
-  co_return RebuildReplay{result->finishMetadata(*this), std::move(result->discardedLocalParts)};
+  co_return RebuildReplay{result->finishMetadata(*this), std::move(result->discardedLocalParts),
+      std::move(result->completeParts)};
 }
 
 kj::Promise<void> DurableLog::measureRecoveryLoop() {
@@ -8967,6 +9003,10 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
   };
   auto takeEarlier = [&](const LogRecord& record) {
     if (!matches(record)) return;
+    if (earlierParts.contains({record.nodeEpoch, record.nodeSeq})) {
+      if (remote) answer.refusal = "this tail includes multipart WAL";
+      return;  // A local rebuild takes these records directly from its log.
+    }
     temporary.push_back(encodeLogRecord(record));
     take(temporary.back(), &record);
   };
