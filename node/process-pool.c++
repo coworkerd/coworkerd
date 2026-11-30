@@ -1108,7 +1108,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         });
       }
       auto cancelWatch = std::make_shared<kj::Canceler>();
-      if (lease) {
+      // Once submitted, the child owns the alarm's wall timeout. It must run
+      // its timeout handler to preserve the alarm and report a counted retry.
+      if (lease && !alarm) {
         auto cancel = lease->whenClosed().then(
             [session = std::weak_ptr<NativeRpcSession>(connection),
             attempt = NativeExecutionAttempt{endpoint, kj::str(invocationId.getString()), sequence},

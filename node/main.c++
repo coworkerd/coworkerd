@@ -4565,7 +4565,13 @@ private:
     if ((innerSide ? innerBroken : outerBroken)) co_return;
     (innerSide ? innerBroken : outerBroken) = true;
     if (innerSide && role == WebSocketRegistry::Role::EXECUTION && !outerBroken && !outerWriter.hasClosed()) {
-      auto code = co_await failureCode(true);
+      auto code = co_await failureCode(!(outerClosed && firstCode != 1006));
+      if (code.empty() && outerClosed) {
+        // The client already started a normal close. A peer can drop its
+        // receive side after seeing that frame, before relaying its reply.
+        try { co_await outerWriter.close(firstCode, firstReason); } catch (const kj::Exception&) {}
+        co_return;
+      }
       if (direction.empty()) direction = "node";
       if (cause.empty()) cause = code == "RESULT_UNCERTAIN" ? "worker-lost" : "limit";
       failure = code;
