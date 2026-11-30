@@ -5,12 +5,21 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <variant>
+#include <vector>
 
 namespace coworkerd {
+
+class PeerJournalWorker;
+struct LogRecord;
+struct TransactionPart;
+struct TransactionRecord;
 
 struct PeerJournalSource {
   std::string nodeId;
@@ -42,10 +51,12 @@ public:
 
   class Closed {
   public:
-    // A pre-sync failure can be retried. Once a sync syscall fails, this file
-    // cannot provide sync coverage. Keep its credited records readable and
-    // stop admitting new records on that journal pending operator repair.
-    // The parent directory's entry must survive along with the file's bytes.
+    Closed(Closed&&) noexcept = default;
+    ~Closed() noexcept;
+    // Pre-sync repair can be retried. A failed sync or empty-file removal
+    // permanently prevents coverage for this file and stops new journal admissions.
+    // Preserve credited records. Remove a failed file with no complete
+    // record and sync its absence in the parent directory before returning.
     // The caller persists any newly created ancestor directories.
     void sync();
     bool hasSyncFailure() const { return syncFailed; }
@@ -61,10 +72,11 @@ public:
 
   // Prepare the next file exclusively so no restart can overwrite a retained file.
   PeerJournalFile(std::filesystem::path path, uint32_t recordLimit);
+  ~PeerJournalFile() noexcept;
 
   // Validate the encoded record and return its position after the complete
   // filesystem write. Appends and closure serialize on this file.
-  Position append(const PeerJournalSource& source, std::string_view encoded);
+  Position append(const PeerJournalSource& source, std::string_view encoded, bool multipart = false);
   Closed closeForAppend() &&;
 
   // Scan a file that has stopped changing, such as one left by a process crash.
@@ -75,10 +87,79 @@ public:
       kj::FunctionParam<void(Entry&&)> visit);
 
 private:
+  friend class PeerJournalWorker;
+  static bool validateRecord(const PeerJournalSource& source, std::string_view encoded,
+      uint32_t recordLimit, bool multipart, TransactionRecord& metadata);
+  static uint64_t entryBytes(const PeerJournalSource& source, size_t encodedBytes);
+  Position appendValidated(const PeerJournalSource& source, std::string_view encoded);
+
   std::filesystem::path path;
   kj::AutoCloseFd fd;
   uint32_t recordLimit;
   std::mutex appendMutex;
+  uint64_t through = 0;
+  bool failed = false;
+};
+
+struct PeerJournalControl {
+  struct Trim { uint64_t through; };
+  struct Drop { std::vector<uint64_t> sequences; };
+  // Authorization compares the identity at each held position before writing
+  // this control. The source identity above applies to the whole group.
+  struct DropGroup {
+    std::string objectName;
+    uint64_t dataEpoch, shardEpoch, txn, firstSequence;
+    uint32_t facet;
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+
+    // Reserve only the operation body here. The worker also charges the
+    // source identity, framing and CRC before materializing a control.
+    static std::optional<uint64_t> payloadBytes(size_t objectBytes, size_t rangeCount);
+    bool namesPosition(uint64_t sequence) const;
+    // Compare identity separately from membership in ranges to fence a late
+    // continuation. The caller has already checked the journal source.
+    bool matches(const LogRecord& record, const TransactionPart& part) const;
+  };
+  using Operation = std::variant<Trim, Drop, DropGroup>;
+
+  PeerJournalSource source;
+  Operation operation;
+};
+
+// A separate, bounded file for already authorized controls. Replay verifies
+// the source identity and receiver epoch provenance before applying controls.
+// For each source node, owner epoch and instance, take the maximum verified
+// TRIM across files and receiver epochs, and apply DROP to exact positions.
+// A receiver epoch change does not reset that source's trim watermark.
+class PeerJournalControlFile {
+public:
+  PeerJournalControlFile(std::filesystem::path path, uint32_t recordLimit, uint64_t fileLimit);
+  ~PeerJournalControlFile() noexcept;
+
+  // Reject a TRIM below this handle's last synced watermark for that source.
+  // A DROP contains strictly increasing, nonzero sequences. A DROP_GROUP
+  // contains the entire group identity and exact positions in one record.
+  // A receipt covers the file and its parent directory. The caller
+  // persists any newly created ancestor directories. A failed write or sync
+  // seals this handle.
+  PeerJournalFile::Position appendAndSync(const PeerJournalControl& control);
+
+  // Visit the complete, checked prefix in order after appends have stopped.
+  // A complete control may survive even when it missed its live receipt.
+  static PeerJournalFile::Scan scan(const std::filesystem::path& path, uint32_t recordLimit,
+      kj::FunctionParam<void(PeerJournalControl&&)> visit);
+
+private:
+  using TrimSource = std::tuple<std::string, uint64_t, std::string>;
+
+  std::filesystem::path path;
+  kj::AutoCloseFd fd;
+  uint32_t recordLimit;
+  uint64_t fileLimit;
+  std::mutex appendMutex;
+  // At most one entry per distinct source with a synced TRIM in this file,
+  // plus the pending entry under appendMutex. Each was admitted within fileLimit.
+  std::map<TrimSource, uint64_t> trimWatermarks;
   uint64_t through = 0;
   bool failed = false;
 };

@@ -10,15 +10,6 @@
 
 namespace coworkerd {
 
-enum class InitialPlacementAdmission { Allowed, Expired, Saturated };
-inline InitialPlacementAdmission initialPlacementAdmission(double remainingLeaseMs, uint32_t activeRoots,
-    uint32_t activeNested, bool reserved, bool root, uint32_t rootLimit, uint32_t nestedLimit) {
-  if (remainingLeaseMs == 0) return InitialPlacementAdmission::Expired;
-  if (activeRoots + activeNested - (reserved ? 1 : 0) >= (root ? rootLimit : nestedLimit))
-    return InitialPlacementAdmission::Saturated;
-  return InitialPlacementAdmission::Allowed;
-}
-
 inline uint32_t advancePlacementAvoidance(uint32_t& failures, uint32_t advertisedMs, bool connectionFailure,
     uint32_t connectBackoffMs, uint32_t avoidMaxMs) {
   auto delay = std::min(advertisedMs, avoidMaxMs);

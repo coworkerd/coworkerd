@@ -6,6 +6,7 @@
 #include <kj/timer.h>
 
 #include <csignal>
+#include <cstring>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/signalfd.h>
@@ -28,6 +29,12 @@ inline void configureNodeEventLoop(kj::WaitScope& scope) {
 // loop to become idle while they keep making progress.
 inline kj::Promise<void> yieldForIngress(kj::Timer& timer) {
   return kj::yieldUntilWouldSleep().exclusiveJoin(timer.afterDelay(1 * kj::MILLISECONDS));
+}
+
+inline bool descriptorLimitError(const kj::Exception& error) {
+  // This KJ API preserves the syscall category and strerror, without exposing errno.
+  return error.getType() == kj::Exception::Type::OVERLOADED &&
+      (error.getDescription().contains(strerror(EMFILE)) || error.getDescription().contains(strerror(ENFILE)));
 }
 
 // True for the first call in a turn of the event loop and false for the later ones of the same turn: work that

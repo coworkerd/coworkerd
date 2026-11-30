@@ -1,0 +1,16 @@
+diff --git a/c++/src/kj/refcount.c++ b/c++/src/kj/refcount.c++
+--- a/c++/src/kj/refcount.c++
++++ b/c++/src/kj/refcount.c++
+@@ -86,6 +86,12 @@ void AtomicRefcounted::disposeImpl(void* pointer) const {
+     std::atomic_thread_fence(std::memory_order_acquire);
+     delete this;
+   }
++#elif KJ_HAS_COMPILER_FEATURE(thread_sanitizer) || defined(__SANITIZE_THREAD__)
++  // TSan does not model the acquire fence separate from the refcount decrement.
++  // Keep the acquire and release in the same observed read-modify-write.
++  if (__atomic_sub_fetch(&refcount, 1, __ATOMIC_ACQ_REL) == 0) {
++    delete this;
++  }
+ #else
+   if (__atomic_sub_fetch(&refcount, 1, __ATOMIC_RELEASE) == 0) {
+     __atomic_thread_fence(__ATOMIC_ACQUIRE);

@@ -45,14 +45,24 @@ module), `<stack>/run` (read-write: its listening socket and the two callback so
 than being fixed. Every path keeps its absolute name inside, so workerd's command
 line, its configuration (`embed`, the `unix:` callback addresses) and its descriptors are unchanged.
 
-Ordinary native processes receive `--nofile 8*inFlightLimit+256` and `--threaded`.
-The node's descriptor plan reserves four descriptors per call and a fixed allowance of 128
-per generation. It covers the replacement generation for ordinary and quarantine processes.
+Ordinary native processes receive `--threaded` and inherit the node's descriptor limit. The node
+reserves process-control descriptors, including a replacement generation, and budgets ordinary
+Unix connections against its available descriptors.
 Each durable process budgets four descriptors per raw call and keeps its 128-descriptor
 fixed allowance. Its raw limit is the configured durable call limit plus one sixteenth
 of that limit, rounded down and bounded to 1–32 extra calls. The node budgets this reserve
-before sizing ordinary slots and ingress WebSockets. It raises its soft limit within the
+before sizing the ordinary socket budget and ingress WebSockets. It raises its soft limit within the
 inherited hard limit and refuses startup if the plan cannot fit with one ingress WebSocket.
+
+The separate node-to-child invocation protocol is version 5 for ordinary and quarantine children.
+The node sends the fixed 91-byte routing preface before Cap’n Proto bytes and waits for the child's
+ownership receipt. A bounded local handoff can keep that socket waiting for an owner join. The child
+can send one `W` byte while a cold owner is bootstrapping. The preface carries the node's absolute
+monotonic receipt deadline, capped at the request lease or 30 seconds. The child settles at least
+250 ms before that deadline and caps a cold wait at 25 seconds. The node sends Cap’n Proto bytes
+after it reads `A`.
+An interrupted wait after the preface leaves the outcome uncertain. The node requires the protocol 5
+kernel for these roles. Durable children retain protocol 3.
 
 ## Descriptors
 
@@ -62,6 +72,10 @@ inherited hard limit and refuses startup if the plan cannot fit with one ingress
   `--program-fd`): the launcher marks both close-on-exec before anything else, so the `execv` closes them and
   workerd's descriptor table is the one it has without the launcher. The observe mode's notification listener
   is closed the same way, right after it has been sent to the Server, so it never reaches workerd either.
+- **11 carries the ordinary RSS reading.** The spawn action opens the child's own `/proc/self/statm`
+  read-only before the launcher changes its mount namespace. The ordinary sampler reads its resident pages
+  through that descriptor. The launched child needs no procfs mount. Spawn sources and the pinned
+  launcher executable are held above these descriptor targets while spawn actions run.
 
 ## Status records and failures
 

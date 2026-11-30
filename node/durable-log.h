@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <array>
+#include <chrono>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -42,6 +43,12 @@ namespace coworkerd {
 
 struct SegmentReadStats;  // node/recovery-history.h
 class SegmentDecodeCache;  // node/recovery-history.h
+class PeerJournalWorker;
+struct TransactionPart {
+  uint64_t firstSequence;  // owner sequence of part zero in this source epoch, object and facet
+  uint32_t number;         // zero-based within the transaction
+  bool final;
+};
 
 // ---- The objects of the store ----
 //   nodes/<nodeId>/wal/<nodeEpoch>/<segment>           a segment of the node's log (immutable, 20 digits wide)
@@ -113,10 +120,18 @@ struct LogRecord {
     return objectName + "/" + std::to_string(dataEpoch) + "/" + std::to_string(facetId);
   }
 };
+
+struct TransactionRecord {
+  LogRecord record;
+  std::optional<TransactionPart> part;  // absent on legacy records
+};
+
 // The record includes a CRC32C. Peers check it when accepting records so a corrupt record is refused
 // before it can reach a rebuild.
 std::string encodeLogRecord(const LogRecord& record);
 std::optional<LogRecord> decodeLogRecord(std::string_view bytes, std::string* error = nullptr);
+// Applies the same checksum and structural checks without copying the WAL bytes.
+std::optional<LogRecord> decodeLogRecordMetadata(std::string_view bytes);
 // Records one after another, each behind its length (UInt32, little endian), as a stream carries them.
 std::string frameRecords(const std::vector<std::string>& encoded);
 std::vector<std::string> splitRecords(std::string_view bytes, std::string* error = nullptr);
@@ -268,9 +283,10 @@ struct DurableTailAsk {
   uint32_t shard = 0;
   uint64_t shardEpoch = 0, ownerNodeEpoch = 0, afterSeq = 0;
   std::string objectId;  // Empty means the legacy shard-wide request.
+  bool acceptMultipart = false;
 };
 struct DurableTailAnswer {
-  std::vector<LogRecord> records;
+  std::vector<TransactionRecord> records;
   uint64_t firstSeq = 0, lastSeq = 0, droppedTo = 0;
   uint32_t count = 0;
   bool more = false;
@@ -331,6 +347,7 @@ public:
   public:
     virtual ~PeerSink() noexcept(false) = default;
     virtual bool usesPersistentAppend() const { return false; }
+    virtual bool supportsMultipartAppend() const { return false; }
     // The records, each behind its length: the answer is the highest sequence the peer holds of this stream, or a
     // refusal (its buffer is full, or this owner has been fenced).
     struct Accepted {
@@ -369,8 +386,10 @@ public:
     // not served and stop counting against the tenant's storage.
     std::function<bool(const std::string& namespaceId)> namespaceActive;
     std::function<kj::Promise<std::shared_ptr<DurableTailConnection>>(DurableTailTarget, DurableTailRound)> connectTail;
-    // Install only when the journal can be recovered and retired. The promise owns
-    // its bytes until the append worker returns a complete filesystem receipt.
+    // The shipping startup leaves this empty until recovery and durable
+    // retirement are available. File operations then go through the worker.
+    std::shared_ptr<PeerJournalWorker> peerJournal;
+    // Component fixture for testing append receipts independently of the worker.
     std::function<kj::Promise<PeerJournalFile::Position>(PeerJournalSource, std::shared_ptr<const std::string>)>
         appendPeerJournal;
   };
@@ -505,7 +524,7 @@ public:
   // ---- As a peer ----
   // A log stream another node opens here: "" and a stream id, or the refusal.
   std::string openIncoming(const std::string& nodeId, uint64_t nodeEpoch, const std::string& instance,
-      const std::string& destinationEpoch, uint64_t firstSeq, uint64_t& streamId, bool persistent = false);
+      const std::string& destinationEpoch, uint64_t firstSeq, uint64_t& streamId, bool persistent = false, bool multipart = false);
   struct AppendResult {
     uint64_t accepted = 0;
     std::string refusal;
@@ -648,6 +667,7 @@ private:
     size_t bytes = 0;
     uint32_t endsAtFrame = 0;
     uint64_t generation = 0;
+    std::optional<TransactionPart> part;
   };
   // A durable process's channel.
   struct Channel {
@@ -677,6 +697,7 @@ private:
     std::string bytes;
     bool partial = false;
     uint32_t recordOffset = 0;
+    bool multipart = false;
   };
   struct PeerStream {
     // Requests retain their sink until they settle, even after this session has been retired.
@@ -698,6 +719,9 @@ private:
     // append carries the peer's highest sequence, which can be above them: a record counts as held by a peer only
     // when the peer took it -- the answer to its last (or only) piece.
     std::set<uint64_t> refusedSeqs;
+    // Exact durable end-of-record receipts for this session, never inferred
+    // from the cumulative highest sequence or borrowed from a retired session.
+    std::set<uint64_t> multipartReceipts;
     // A record refused because the peer's buffer was full is sent again on the same session after a growing
     // wait (FULL_RETRY_FIRST_MS, doubled, at most FULL_RETRIES times) until it is taken or no longer waits.
     struct Retry { uint32_t attempts = 0; bool pending = false; };
@@ -707,7 +731,8 @@ private:
   struct PeerBuffer {
     std::string nodeId, instance;
     uint64_t nodeEpoch = 0, streamId = 0;
-    uint64_t receiverEpoch = 0;  // Nonzero only for an append-before-ACK stream.
+    uint64_t receiverEpoch = 0;  // Receiver epoch negotiated by the current protected stream.
+    bool multipart = false;
     std::optional<kj::ForkedPromise<void>> appendTail;
     // An uncompleted retry is compared at admission so pipelined calls can
     // release their payloads before the ordered completion runs.
@@ -719,7 +744,15 @@ private:
     double openedAtMs = 0, lastAppendMs = 0;
     std::string fragment;                  // the pieces of a record whose last call has not come yet
     std::map<uint64_t, std::string> held;  // nodeSeq -> the encoded record
-    std::map<uint64_t, LogRecord> positions;  // validated metadata without frame/header bytes
+    struct HeldPosition {
+      LogRecord record;  // validated metadata without frame/header bytes
+      uint64_t receiverEpoch;  // epoch in the append receipt, zero for legacy RAM admission
+      std::optional<TransactionPart> part;
+    };
+    std::map<uint64_t, HeldPosition> positions;
+    // Appended records awaiting a successful credit check. Keep their bytes
+    // for exact retry matching and leave them out of the live recovery tail.
+    std::set<uint64_t> uncredited;
     std::map<std::string, std::set<uint64_t>, std::less<>> byObject;
     void forgetPosition(uint64_t sequence);
     std::set<uint64_t> isolated;          // a late append cannot undo DROP on a replacement stream
@@ -737,11 +770,14 @@ private:
   bool incomingRoom(uint64_t bytes) const;
   void clearIncomingFragment(PeerBuffer& buffer);
   AppendResult prepareIncoming(PeerBuffer& buffer, std::string_view& bytes, bool partial, std::string& reassembled);
-  void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded);
+  void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded,
+      uint64_t receiptEpoch = 0, std::optional<TransactionPart> part = std::nullopt);
   PeerBuffer* currentPersistentIncoming(uint64_t streamId);
   std::string persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record);
+  AppendResult creditPersistentRecord(PeerBuffer& buffer, uint64_t sequence, bool partial);
   kj::Promise<AppendResult> appendPersistentRecord(
-      uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset);
+      uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset,
+      std::chrono::steady_clock::time_point admittedAt);
 
   void taskFailed(kj::Exception&& error) override;
   void log(const std::string& event, const std::string& fields) const;
@@ -756,20 +792,35 @@ private:
   bool writeCacheMarker(bool clean);
   enum class RecoveryKind : uint8_t {
     HEADER, REPAIR_BEGIN, ISOLATED, REPAIR_DONE, REBUILD_BEGIN, REBUILD_DONE,
-    PUBLISHED, HEAL_BEGIN, HEAL_DONE
+    PUBLISHED, HEAL_BEGIN, HEAL_DONE, ISOLATED_GROUP
   };
   using RecoveryGeneration = std::pair<uint64_t, uint64_t>;
+  // The journal header identifies the local node. Its registered owner epoch
+  // identifies the originating process instance even after a restart.
+  using RecoveryGroupKey = std::pair<uint64_t, uint64_t>;  // owner epoch and first owner sequence
+  struct RecoveryGroup {
+    RecoveryGroupKey key;
+    uint64_t sourceDataEpoch = 0, txn = 0;
+    uint32_t facet = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;  // inclusive, sorted and coalesced
+  };
   struct RecoveryEvent {
     RecoveryKind kind = RecoveryKind::HEADER;
     std::string objectName;
     RecoveryGeneration generation;
     uint64_t shardEpoch = 0, nodeSeq = 0, dataEpoch = 0;
     uint32_t shard = 0;
+    std::optional<RecoveryGroup> group;
+  };
+  struct RecoveryExclusion {
+    RecoveryGeneration generation;
+    std::optional<RecoveryGroupKey> group;
   };
   struct RecoveryState {
     RecoveryGeneration repair, rebuild, repaired;
     bool repairPending = false, rebuildPending = false, published = false, healing = false;
-    std::map<std::pair<uint64_t, uint64_t>, RecoveryGeneration> exclusions;
+    std::map<std::pair<uint64_t, uint64_t>, RecoveryExclusion> exclusions;
+    std::map<RecoveryGroupKey, RecoveryEvent> groupExclusions;
   };
   struct RecoveryEpoch {
     bool modern = false, complete = false, crossedBoot = false, present = false;
@@ -780,6 +831,13 @@ private:
   bool appendRecovery(const std::vector<RecoveryEvent>& events, bool sync);
   bool beginRepair(Object& object);
   RecoveryEvent recoveryEvent(RecoveryKind kind, const Object& object, RecoveryGeneration generation) const;
+  bool recoveryExcluded(const LogRecord& record, std::optional<TransactionPart> part) const;
+  static bool validRecoveryGroup(const RecoveryGroup& group);
+  static bool matchesRecoveryGroup(const RecoveryEvent& event, const LogRecord& record, TransactionPart part);
+  RecoveryEvent recoveryGroupEvent(const Object& object, RecoveryGeneration generation,
+      const LogRecord& record, TransactionPart part) const;
+  static void addRecoveryGroupSequence(RecoveryEvent& event, const LogRecord& record, TransactionPart part);
+  static std::string recoveryGroupSource(const RecoveryEvent& event);
   void failRecovery(const std::string& reason);
   bool markCrossedBoot(uint64_t epoch);
   // The records this node's own log files hold, and each database cut back to the position they name.
@@ -853,7 +911,8 @@ private:
       CutHold& hold, RebuildRun& run);
   kj::Promise<OwnerHeartbeat> readOwnerHeartbeat(std::string nodeId, uint64_t epoch, double& probeAtMs);
   void isolate(const std::string& objectKey, uint64_t fromSeq, const std::string& reason);
-  void isolateRecords(const std::vector<uint64_t>& dropped, const std::string& key, const std::string& reason);
+  void isolateRecords(const std::vector<uint64_t>& dropped, const std::string& key, const std::string& reason,
+      Object* recoveryTarget = nullptr);
   void isolateObjectPending(Object& object, const std::string& reason);
   void markRepair(Object& object, const std::string& reason);
   bool ownerFenced(const std::string& namespaceId, uint32_t shard, uint64_t epoch) const;
@@ -890,13 +949,30 @@ private:
   };
   kj::Promise<void> sealLoop();
   kj::Promise<void> sealNow(std::string reason);
+  using SealedFrames = std::map<std::string, std::tuple<uint32_t, uint32_t, uint32_t>>;
+  kj::Promise<void> sealMultipart(std::string reason, uint64_t selectionEnd);
+  kj::Promise<void> finishSeal(uint64_t first, uint64_t last, uint64_t segment, uint64_t epoch,
+      const std::set<std::string>& touched, const SealedFrames& frames);
+  bool sealSelectionCurrent(uint64_t epoch, uint64_t revision) const;
   bool sealDrainExpired() const;
   // With `offLoop` (holding `body`), the store requests run on a worker thread with a client of their own.
   kj::Promise<bool> uploadSegment(const SegmentHeader& header, const std::string& body,
       std::string payloadSha256 = {}, bool observeDrainDeadline = false,
       std::shared_ptr<const std::string> offLoop = nullptr);
+  struct SealPublication {
+    uint64_t epoch, revision, shardEpoch;
+    std::vector<ManifestSegment> segments;
+  };
+  struct MultipartSeal {
+    uint64_t epoch, revision, first, last, segment;
+    std::map<std::string, SealPublication> remaining;
+    SealedFrames frames;
+    std::set<std::string> published;
+  };
+  kj::Promise<void> publishMultipartSeal();
   kj::Promise<bool> writeManifest(Object& object, bool withSnapshot,
-      std::optional<uint64_t> expectedRevision = std::nullopt, const SnapshotImage* image = nullptr);
+      std::optional<uint64_t> expectedRevision = std::nullopt, const SnapshotImage* image = nullptr,
+      const SealPublication* publication = nullptr);
   kj::Promise<void> snapshotIfDue(std::string objectName);
   kj::Promise<void> uploadSnapshotPart(std::string namespaceId, std::string objectId, uint64_t sequence,
       uint32_t facetId, uint64_t part, std::string bytes);
@@ -1023,6 +1099,8 @@ private:
       std::function<void(double)> observeFsync = {});
   kj::Promise<std::vector<LogRecord>> readSegments(const ObjectManifest& manifest, const std::string& objectName,
       SegmentReadStats* stats = nullptr);
+  kj::Promise<std::vector<TransactionRecord>> readTransactionSegments(
+      const ObjectManifest& manifest, const std::string& objectName, SegmentReadStats* stats);
   struct TailRecovery {
     struct Source { uint64_t shardEpoch, nodeEpoch; bool ownerComplete; };
     std::vector<Source> sources;
@@ -1052,14 +1130,21 @@ private:
   kj::Promise<void> retireFencedTails(Object& object, const ObjectManifest& manifest);
   class ReplayState;
   kj::Promise<std::map<uint32_t, Facet>> replayToAsync(RootStorageRef destination, std::string historyName,
-      uint64_t bookkeepingEpoch, std::string staging, std::vector<LogRecord> history,
+      uint64_t bookkeepingEpoch, std::string staging, std::vector<TransactionRecord> history,
       std::vector<ManifestFacet> facets, uint64_t snapshotShardEpoch,
       std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void(const LogRecord&)> beforeWrite,
       std::function<void()> check, std::function<void(double)> observeFsync = {});
-  kj::Promise<std::map<uint32_t, Facet>> replayRebuildFiles(const std::string& objectName, RootStorageRef storage,
+  struct RebuildReplay {
+    std::map<uint32_t, Facet> facets;
+    std::vector<std::pair<uint64_t, uint64_t>> discardedLocalParts;  // node epoch and sequence
+    std::set<std::pair<uint64_t, uint64_t>> completeParts;            // shard epoch and sequence
+  };
+  kj::Promise<RebuildReplay> replayRebuildFiles(const std::string& objectName, RootStorageRef storage,
       uint64_t targetEpoch, std::string staging, std::vector<LogRecord> history, std::vector<ManifestFacet> facets,
       uint64_t snapshotShardEpoch, std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void()> check,
-      std::function<void(double)> observeFsync);
+      std::function<void(double)> observeFsync, std::vector<TransactionRecord> localParts,
+      std::vector<TransactionRecord> publishedParts);
+  void excludeUnfinishedParts(Object& object, const RebuildReplay& replay);
   kj::Promise<void> measureRecoveryLoop();
   kj::Promise<void> sweepSegmentCache();
   kj::Promise<std::optional<uint32_t>> replaceRebuiltFiles(const std::string& objectName, RootStorageRef storage,
@@ -1106,6 +1191,9 @@ private:
   std::map<uint64_t, std::shared_ptr<const std::string>> records;
   // Changes that invalidate a pending normal-seal selection; appends are outside its fixed prefix.
   uint64_t sealSelectionRevision = 0;
+  // Keep only references once every segment is uploaded. A partial publication
+  // can resume with the same immutable keys after an object-store failure.
+  std::optional<MultipartSeal> multipartSeal;
   std::map<uint64_t, LogRecord> parsed;
   // Sequences in `parsed`, ordered within the logical object (including its facets).
   std::map<std::string, std::set<uint64_t>, std::less<>> unsealedByObject;
@@ -1119,6 +1207,8 @@ private:
   // Same order as earlier (node epoch, then node sequence) within each object.
   using EarlierPosition = std::pair<uint64_t, uint64_t>;
   std::map<std::string, std::set<EarlierPosition>, std::less<>> earlierByObject;
+  // Only indexed, unsealed predecessor records can have a part descriptor.
+  std::map<EarlierPosition, TransactionPart> earlierParts;
   void indexEarlierRecord(EarlierPosition position, const LogRecord& record);
   void unindexEarlierRecord(EarlierPosition position, const LogRecord& record);
   std::map<uint64_t, std::map<uint64_t, LogRecord>> earlier;

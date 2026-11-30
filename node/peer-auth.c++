@@ -29,6 +29,8 @@ constexpr const char* TIME = "x-coworkerd-peer-time";
 constexpr const char* NONCE = "x-coworkerd-peer-nonce";
 constexpr const char* TARGET = "x-coworkerd-peer-target";
 constexpr const char* SIGNATURE = "x-coworkerd-peer-signature";
+constexpr const char* CAPABILITIES = "x-coworkerd-peer-capabilities";
+constexpr const char* CAPABILITIES_SIGNATURE = "x-coworkerd-peer-capabilities-signature";
 constexpr size_t MAX_NONCES = 1'000'000;
 constexpr uint64_t RELOAD_CHECK_MS = 1000;
 
@@ -70,6 +72,13 @@ std::string canonical(kj::StringPtr method, kj::StringPtr path, const std::strin
     const std::string& nonce, std::string_view body) {
   return std::string("coworkerd-peer-v1\n") + method.cStr() + "\n" + path.cStr() + "\n" + target + "\n" + time + "\n" + nonce +
       "\n" + sha256Hex(body);
+}
+
+std::string connectCapabilitiesMessage(const PeerAuth::ConnectChallenge& challenge,
+    PeerAuth::ConnectDirection direction, const std::string& bits) {
+  const auto side = direction == PeerAuth::ConnectDirection::REQUEST ? "request" : "response";
+  return std::string("coworkerd-peer-connect-capabilities-v1\n") + side + "\n" +
+      challenge.target + "\n" + challenge.nonce + "\n" + bits;
 }
 }  // namespace
 
@@ -196,12 +205,19 @@ PeerAuth::Verdict PeerAuth::verify(const kj::HttpHeaders& headers, kj::StringPtr
   if (nonces.size() >= MAX_NONCES) return {"replay-cache-full", keyId};
   nonces.emplace(nonce, at + config.windowMs);
   ++accepted[keyId];
-  return {"", keyId, tag};
+  Verdict verdict{"", keyId, tag};
+  if (method == "CONNECT" && path == "coworkerd-peer") verdict.connect = {tag, serverId, nonce};
+  return verdict;
 }
 
 void PeerAuth::sign(kj::HttpHeaders& headers, kj::StringPtr method, kj::StringPtr path, const std::string& targetServerId,
     std::string_view body) {
-  if (!enabled()) return;
+  signRequest(headers, method, path, targetServerId, body);
+}
+
+PeerAuth::ConnectChallenge PeerAuth::signRequest(kj::HttpHeaders& headers, kj::StringPtr method, kj::StringPtr path,
+    const std::string& targetServerId, std::string_view body) {
+  if (!enabled()) return {};
   unsigned char random[16];
   KJ_REQUIRE(RAND_bytes(random, sizeof(random)) == 1, "cannot draw a nonce");
   const auto nonce = hex(random, sizeof(random));
@@ -213,6 +229,53 @@ void PeerAuth::sign(kj::HttpHeaders& headers, kj::StringPtr method, kj::StringPt
   headers.add(kj::str(TARGET), kj::str(targetServerId.c_str()));
   headers.add(kj::str(SIGNATURE), kj::str(hmac(key.secret, canonical(method, path, targetServerId, time, nonce, body)).c_str()));
   ++signedRequests;
+  return {key.tag(), targetServerId, nonce};
+}
+
+const PeerAuth::Key* PeerAuth::connectKey(const ConnectChallenge& challenge) const {
+  if (challenge.keyTag.empty()) return nullptr;
+  const auto key = std::find_if(keys.begin(), keys.end(), [&](const Key& key) { return key.tag() == challenge.keyTag; });
+  return key == keys.end() ? nullptr : &*key;
+}
+
+PeerAuth::ConnectChallenge PeerAuth::signConnect(kj::HttpHeaders& headers, const std::string& target,
+    PeerCapabilities bits) {
+  auto challenge = signRequest(headers, "CONNECT", "coworkerd-peer", target, {});
+  addConnectCapabilities(headers, challenge, ConnectDirection::REQUEST, bits);
+  return challenge;
+}
+
+void PeerAuth::addConnectCapabilities(kj::HttpHeaders& headers, const ConnectChallenge& challenge,
+    ConnectDirection direction, PeerCapabilities bits) {
+  if (!bits) return;
+  const auto* key = connectKey(challenge);
+  if (!key) return;
+  const auto advertised = std::to_string(bits);
+  const auto signature = hmac(key->secret, connectCapabilitiesMessage(challenge, direction, advertised));
+  headers.add(kj::str(CAPABILITIES), kj::str(advertised.c_str()));
+  headers.add(kj::str(CAPABILITIES_SIGNATURE), kj::str(signature.c_str()));
+}
+
+PeerCapabilities PeerAuth::verifyConnectCapabilities(const kj::HttpHeaders& headers, const ConnectChallenge& challenge,
+    ConnectDirection direction) const {
+  const auto* key = connectKey(challenge);
+  if (!key) return 0;
+  std::optional<kj::StringPtr> bits, signature;
+  bool repeated = false;
+  headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+    auto set = [&](std::optional<kj::StringPtr>& field) {
+      if (field) repeated = true;
+      field = value;
+    };
+    if (strcasecmp(name.cStr(), CAPABILITIES) == 0) set(bits);
+    if (strcasecmp(name.cStr(), CAPABILITIES_SIGNATURE) == 0) set(signature);
+  });
+  if (repeated || !bits || !signature || signature->size() != 64) return 0;
+  const auto parsed = parsePeerCapabilities(std::string_view(bits->begin(), bits->size()));
+  if (!parsed) return 0;
+  const auto expected = hmac(key->secret, connectCapabilitiesMessage(challenge, direction, bits->cStr()));
+  return CRYPTO_memcmp(expected.data(), signature->begin(), expected.size()) == 0
+      ? *parsed & KNOWN_PEER_CAPABILITIES : 0;
 }
 
 void PeerAuth::refused(const char* listener, kj::StringPtr method, const Verdict& verdict) {

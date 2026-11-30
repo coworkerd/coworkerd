@@ -101,6 +101,12 @@ the CLI, trial-load and convergence times and the first recovered read and succe
 The release results include the SeaweedFS shared-key create rounds that exceeded the six-second completion target.
 They retain all HTTP responses and the window counts. [Coworkerd 0.6.0 object storage acceptance](../../docs/object-storage-acceptance.md)
 
+The stateless placement-receipt and thread-rotation cases use the kernel's
+`//src/workerd/threaded:coworkerd-threaded-ordinary-test` binary. Set
+`COWORKERD_CLUSTER_ORDINARY_TEST_BINARY` to that binary and select
+`stateless-placement-receipt` or `stateless-thread-rotation` explicitly. The
+fixtures use a local join barrier and small injected resource decisions.
+
 The kernel archive build runs two launcher cases against the freshly generated system call tables. Both use the
 [sandbox Compose configuration](../../docker/docker-compose.sandbox.yml) and verify readiness of ordinary,
 quarantine and durable processes. Each serves a Worker, a Durable Object and a database query. The first uses the
@@ -113,16 +119,16 @@ node tests/cluster/run.mjs "$kernel" syscalls-observe
 node tests/cluster/run.mjs "$kernel" syscalls-enforce
 ```
 
-To measure what a warm ordinary process gains in memory for each call thread it starts:
+To observe memory and threads as an evaluated ordinary copy changes owners:
 
 ```sh
 node tests/cluster/thread-turnover-measure.mjs "$kernel" build/threads.jsonl
 ```
 
-It runs on a Linux Docker host, because it reads the child's `/proc` entries from the host. Bursts of concurrent
-calls make the process start call threads, and a pause lets them leave; a second phase makes the same calls on
-threads that stay. The summary row gives the bytes for each thread start. The `threads` scope of the
-`Durable acceptance measurement` workflow runs it on a hosted runner in about 30 minutes.
+It runs on a Linux Docker host and records both process `/proc` samples and the child's copy-owner start counter.
+The turnover arm uses short owner linger. The control makes the same calls with an owner that stays attached.
+Use the individual samples when comparing small changes in RSS. The `threads` scope of the
+`Durable acceptance measurement` workflow can run this fixture on a hosted runner.
 
 To measure the transport cost of 10,000 idle, open HTTP requests across two execution nodes:
 
@@ -207,17 +213,12 @@ and 24 and checks that all requests wait at once and return the correct reply.
 
 ```sh
 node tests/cluster/waiting-call-capacity.mjs "$kernel" build/waiting-call-baseline.jsonl
-node tests/cluster/waiting-call-capacity.mjs "$kernel" build/waiting-call-defaults.jsonl \
-  --node-memory-gib 20 --batches 2000 --ramp-ms 300 --expect-full
 ```
 
 Use a new output path for each run. Custom batches record refusals and partial overlap. Add
-`--expect-full` to require every request in each batch to overlap and succeed. For a controlled
-comparison, set `--root-limit` and `--nested-limit` on the node or `--process-limit` on its sole
-ordinary process. `--ramp-ms` spreads each batch's offers over a fixed interval while the upstream
-delay stays at two seconds. Set `--wait-ms` only for a separate capacity probe with a longer
-hold, which lets larger batches overlap even when they take more than two seconds to reach the
-upstream. Run the fixture with the repository's verified release kernel.
+`--expect-full` to require every request in a custom batch to overlap and succeed. `--ramp-ms`
+spreads each batch's offers over a fixed interval. `--wait-ms` sets the upstream hold duration.
+The fixture records the native budget and the measured process state. Use the repository's verified release kernel.
 
 The JSONL includes per-call offers, replies and upstream hold intervals, sampled node occupancy and
 refusals, and per-process RSS, threads and open descriptors. The client and upstream run in separate
@@ -674,6 +675,7 @@ get those files and the cluster runner's combined output in `cluster.log`.
 | `process-replacement` | Killing an ordinary workerd process marks a tenant without evidence, leaves its slot unavailable, or prevents the replacement from serving the next Worker request. |
 | `fatal-attribution` (test kernel) | A confirmed fatal exit fails to route the tenant's next call to quarantine, a peer fails to apply the suspect mark, a repeat exit affects the ordinary process, an unrelated tenant fails to recover, shared-cage exhaustion marks the last allocator, an exit through V8's own API check or one during the load stays unattributed, or V8's diagnostic is missing. |
 | `log-quota` | A node keeps too many log lines per second, discards another tenant's lines, keeps an older line over the tenant's byte budget, or returns a shortened line without `truncated: true`. |
+| `tenant-log-delivery` | A stateless Worker's last `waitUntil()` log survives a delayed POST. An unanswered POST closes within the response drain limit, and a CPU abort releases another in-flight POST on the same process generation. |
 | `durable-peer-ack` | An HTTP reply and a JS RPC result wait while both replication peers hold positive append acknowledgements. After the acknowledgements are released, each write completes and reads back its value. A separate object serves reads during the hold. |
 | `durable-takeover` | After the owner is killed during concurrent writes, another live node must take ownership in a later epoch and recover every write for which the client received a complete success response. Writes without such a response may survive or be lost. The case detects premature acknowledgements that lead to lost writes in the run. It measures neither a recovery deadline nor survival after multiple node losses. |
 | `durable-slow-holder` | A TCP relay delays the previous holder's peer replies past the recovery deadline while the holder keeps its lease. The successor reports the waiting object and holder, then reads the confirmed value after the relay releases the replies. |
