@@ -58,10 +58,10 @@ inline constexpr uint64_t invocationSocketLimit(uint64_t softLimit, uint64_t fix
 
 // Native channels and accepted streams share a process descriptor budget.
 // The forwarding loops can own accepted streams on their own threads.
-enum class InvocationSocket : uint8_t { NATIVE, INGRESS, BINDING };
+enum class InvocationSocket : uint8_t { NATIVE, INGRESS, BINDING, EGRESS_CLIENT, EGRESS_UPSTREAM };
 struct InvocationSocketBudget {
   struct Snapshot {
-    std::array<uint64_t, 3> counts;
+    std::array<uint64_t, 5> counts;
     uint64_t remaining;
     uint64_t acceptedFromReserve;
     uint64_t owned(InvocationSocket kind) const { return counts[static_cast<uint8_t>(kind)]; }
@@ -78,7 +78,7 @@ struct InvocationSocketBudget {
   }
   bool open(InvocationSocket kind, bool speculative = false) {
     std::lock_guard lock(mutex);
-    if (kind == InvocationSocket::NATIVE) {
+    if (kind == InvocationSocket::NATIVE || kind == InvocationSocket::EGRESS_UPSTREAM) {
       // Idle native sockets keep the original speculation boundary. Only
       // actual accepted streams draw on their part of the fixed reserve.
       const auto accepted = speculative ? 0 : acceptedFromReserveLocked();
@@ -88,6 +88,10 @@ struct InvocationSocketBudget {
     // Accepted ingress and Binding streams already own their descriptors.
     ++counts[static_cast<uint8_t>(kind)];
     return true;
+  }
+  bool acceptedOverBudget() const {
+    std::lock_guard lock(mutex);
+    return usedLocked(acceptedFromReserveLocked()) > limit;
   }
   void close(InvocationSocket kind) {
     std::lock_guard lock(mutex);
@@ -99,13 +103,16 @@ struct InvocationSocketBudget {
   const uint64_t acceptedStreamReserve;
 private:
   uint64_t acceptedFromReserveLocked() const {
-    return std::min(acceptedStreamReserve, counts[1] + counts[2]);
+    return std::min(acceptedStreamReserve, counts[1] + counts[2] + counts[3]);
   }
   uint64_t remainingLocked(uint64_t acceptedFromReserve) const {
-    return remainingBudget(limit, counts[0] + counts[1] + counts[2] - acceptedFromReserve);
+    return remainingBudget(limit, usedLocked(acceptedFromReserve));
+  }
+  uint64_t usedLocked(uint64_t acceptedFromReserve) const {
+    return counts[0] + counts[1] + counts[2] + counts[3] + counts[4] - acceptedFromReserve;
   }
   mutable std::mutex mutex;
-  std::array<uint64_t, 3> counts{};
+  std::array<uint64_t, 5> counts{};
 };
 
 class InvocationSocketCredit {
@@ -126,7 +133,10 @@ private:
   const bool acquired;
 };
 
-enum class NativeExecutionBytes : uint8_t { REGISTRATION, WAITER, SESSION, OPEN, ATTEMPT, BULK_SEND, BULK_RECEIVE, COUNT };
+enum class NativeExecutionBytes : uint8_t {
+  REGISTRATION, WAITER, SESSION, OPEN, ATTEMPT, BULK_SEND, BULK_RECEIVE,
+  INGRESS, BINDING, EGRESS, COUNT
+};
 
 class NativeExecutionByteBudget {
 public:

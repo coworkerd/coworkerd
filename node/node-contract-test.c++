@@ -1464,6 +1464,20 @@ void ordinaryResourceAdmission() {
   KJ_REQUIRE(shared.open(InvocationSocket::NATIVE));
   shared.close(InvocationSocket::INGRESS);
   KJ_REQUIRE(shared.snapshot().acceptedFromReserve == 0 && !shared.open(InvocationSocket::NATIVE));
+
+  InvocationSocketBudget upstream(1, 0, 1);
+  KJ_REQUIRE(upstream.open(InvocationSocket::EGRESS_CLIENT));
+  KJ_REQUIRE(upstream.open(InvocationSocket::EGRESS_UPSTREAM));
+  KJ_REQUIRE(!upstream.open(InvocationSocket::EGRESS_UPSTREAM));
+  KJ_REQUIRE(!upstream.acceptedOverBudget());
+  // The accepted descriptor is already owned, even if its next request must
+  // be refused. Release it before creating another native or upstream socket.
+  KJ_REQUIRE(upstream.open(InvocationSocket::BINDING));
+  KJ_REQUIRE(upstream.acceptedOverBudget());
+  upstream.close(InvocationSocket::EGRESS_UPSTREAM);
+  KJ_REQUIRE(!upstream.acceptedOverBudget() && !upstream.open(InvocationSocket::NATIVE));
+  upstream.close(InvocationSocket::BINDING);
+  KJ_REQUIRE(upstream.open(InvocationSocket::NATIVE));
 }
 
 void ingressDescriptorPlan() {

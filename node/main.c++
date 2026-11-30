@@ -504,6 +504,7 @@ bool rerouteAfter(const InvocationRejection& refusal) {
 class ServerCore;
 struct AdmissionSlot {
   coworkerd::AdmissionCredits::Reservation credit;
+  kj::Own<coworkerd::NativeExecutionByteCredit> memory;
   InvocationLeaseGeneration leaseGeneration{};
   std::shared_ptr<coworkerd::ProcessCall> process;
   std::shared_ptr<coworkerd::RequestLease> requestLease;
@@ -539,7 +540,9 @@ struct AdmissionSlot {
     if (executionDecision) { auto callback = std::move(executionDecision); callback(executed); }
   }
   void report(uint status, const std::string& code) { if (outcome) { auto callback = std::move(outcome); outcome = {}; callback(status, code); } }
-  explicit AdmissionSlot(coworkerd::AdmissionCredits::Reservation credit): credit(std::move(credit)) {}
+  explicit AdmissionSlot(coworkerd::AdmissionCredits::Reservation credit,
+      kj::Own<coworkerd::NativeExecutionByteCredit> memory)
+      : credit(std::move(credit)), memory(kj::mv(memory)) {}
   ~AdmissionSlot() { finish(); report(0, ""); }
   void beginObjectActivity(std::string key, uint16_t hops);
   void markDurableResponseComplete() {
@@ -1875,19 +1878,46 @@ public:
           true, true, preferIdle);
     };
     auto failure = check();
-    if (!failure) co_return Admission{std::nullopt, slot ? std::move(slot) : reserve(root, worker, durable)};
+    if (!failure) {
+      if (slot) co_return Admission{std::nullopt, std::move(slot)};
+      auto reserved = reserve(root, worker, durable);
+      if (reserved.slot) co_return reserved;
+      failure = std::move(reserved.refused);
+    }
     if (coworkerd::placementSaturationRefusal(failure->code)) failure->avoidMs = 0;
     else if (failure->category != "process-capacity") failure->category.clear();
     if (record) observeRefusal(*failure, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
     co_return Admission{std::move(failure), {}};
   }
 
-  std::shared_ptr<AdmissionSlot> reserve(bool root, const std::string& worker, const DurableTarget* durable = nullptr) {
+  InvocationRejection nodeResourceRefusal(const char* reason, bool root) {
+    auto rejected = refusal("OVERLOADED", reason, 503, root);
+    rejected.notExecuted = rejected.retryable = true;
+    return rejected;
+  }
+
+  kj::Own<coworkerd::NativeExecutionByteCredit> reserveRequestMemory(bool root, uint64_t bytes) {
+    auto credit = kj::heap<coworkerd::NativeExecutionByteCredit>(runtime.invocationMemoryBudget(),
+        root ? coworkerd::NativeExecutionBytes::INGRESS : coworkerd::NativeExecutionBytes::BINDING, bytes);
+    if (!credit->isAcquired()) return {};
+    return credit;
+  }
+
+  bool requestDescriptorsOverBudget() const {
+    return runtime.invocationSocketBudget()->acceptedOverBudget();
+  }
+
+  Admission reserve(bool root, const std::string& worker, const DurableTarget* durable = nullptr) {
+    if (requestDescriptorsOverBudget()) return {nodeResourceRefusal("node descriptors", root), {}};
+    // Keep a dispatch's metadata for the lifetime of its slot, even after the
+    // foreground response returns its active admission counter.
+    auto memory = reserveRequestMemory(root, 4096 + worker.size());
+    if (memory.get() == nullptr) return {nodeResourceRefusal("node invocation memory", root), {}};
     auto slot = std::make_shared<AdmissionSlot>(
-        admissionCredits.reserve(root, durable ? nullptr : &worker));
+        admissionCredits.reserve(root, durable ? nullptr : &worker), kj::mv(memory));
     slot->server = this;
     slot->root = root;
-    return slot;
+    return {std::nullopt, std::move(slot)};
   }
 
   void setLoadBand(std::string value) {
@@ -6528,7 +6558,12 @@ public:
         true, true, invocation.preferIdle)) {
       reject(*refusal); co_return;
     }
-    auto slot = server.reserve(invocation.ingressRoot, version->workerId);
+    auto reserved = server.reserve(invocation.ingressRoot, version->workerId);
+    if (reserved.refused) {
+      reject(*reserved.refused);
+      co_return;
+    }
+    auto slot = std::move(reserved.slot);
     slot->entrypoint = invocation.entrypoint;
     unavailable = co_await server.ensureCode(*version, invocation.expiresAtMonotonicMs);
     if (!unavailable.empty()) {
@@ -9797,6 +9832,19 @@ private:
     }
     // A burst of cold headers must not run every preparation chain before an
     // established Worker's ready I/O. Admission remains per request.
+    uint64_t requestBytes = 4096 + url.size() + path.size() + host.size();
+    headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+      requestBytes += name.size() + value.size() + 64;
+    });
+    const bool descriptorPressure = server.requestDescriptorsOverBudget();
+    auto requestMemory = descriptorPressure ? kj::Own<coworkerd::NativeExecutionByteCredit>()
+                                            : server.reserveRequestMemory(true, requestBytes);
+    if (requestMemory.get() == nullptr) {
+      auto refused = server.nodeResourceRefusal(
+          descriptorPressure ? "node descriptors" : "node ingress memory", true);
+      server.observeLocalRefusal(refused, "localIngress");
+      co_return co_await sendText(response, 503, "Service Unavailable", refusalBody(refused, deadline), "application/json");
+    }
     auto coldRoute = server.beginThreadedColdRoute(*selected.version);
     KJ_DEFER(server.endThreadedColdRoute(coldRoute));
     if (!coldRoute.empty()) {
@@ -11028,7 +11076,8 @@ int run(Launch launch) {
         return server.chargeEgress(invocationId, fromDurableProcess);
       },
       // The tenant's hourly usage rows: egressBytes.
-      [&tenantUsage](const std::string& tenant, uint64_t bytes) { tenantUsage.egress(tenant, bytes); });
+      [&tenantUsage](const std::string& tenant, uint64_t bytes) { tenantUsage.egress(tenant, bytes); },
+      runtime.invocationMemoryBudget(), runtime.invocationSocketBudget());
   server.addStateSection("egress", [&egress]() { return egress.json(); });
   server.addStateSection("controlPlane", [&controlPlane]() { return controlPlane.json(); });
   server.addStateSection("peerAuth", [&peerAuth]() { return peerAuth.json(); });
@@ -11132,7 +11181,11 @@ int run(Launch launch) {
   auto peerListener = peerAddress->listen();
   auto sourceListener = sourceAddress->listen();
   kj::Own<kj::ConnectionReceiver> egressListener;
-  if (egressOn) egressListener = io.provider->getNetwork().parseAddress(("unix:" + egressSocket).c_str()).wait(waitScope)->listen();
+  if (egressOn) {
+    auto address = io.provider->getNetwork().parseAddress(("unix:" + egressSocket).c_str()).wait(waitScope);
+    egressListener = coworkerd::newInvocationListener(address->listen(), std::nullopt, timer,
+        invocationSockets, coworkerd::InvocationSocket::EGRESS_CLIENT);
+  }
 
   {
     // The bytes this process runs (/proc/self/exe stays the original file even after it is

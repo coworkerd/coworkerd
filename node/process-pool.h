@@ -125,6 +125,7 @@ public:
   bool hot(const std::string& worker, const std::string& hash, uint32_t idleMs) const;
   std::shared_ptr<ProcessCall> select(const std::string& worker);
   std::shared_ptr<InvocationSocketBudget> invocationSocketBudget() const;
+  std::shared_ptr<NativeExecutionByteBudget> invocationMemoryBudget() const;
   std::optional<uint32_t> fullProcessLimit(const std::string& worker, const std::string& objectKey = "");
   kj::Promise<void> sampleWorkerSaturation();
   bool workerSaturated(const std::string& worker, std::string_view planRevision, double nowMs) const;

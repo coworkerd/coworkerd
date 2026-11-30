@@ -4560,6 +4560,9 @@ bool ProcessPool::quarantined(const std::string& worker) const {
 std::shared_ptr<InvocationSocketBudget> ProcessPool::invocationSocketBudget() const {
   return impl->ordinaryBudget;
 }
+std::shared_ptr<NativeExecutionByteBudget> ProcessPool::invocationMemoryBudget() const {
+  return impl->sharedMemory;
+}
 
 bool ProcessPool::available(const std::string& worker) {
   impl->refresh();
@@ -5022,6 +5025,8 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"native\":" << socketBudget.owned(InvocationSocket::NATIVE)
       << ",\"ingress\":" << socketBudget.owned(InvocationSocket::INGRESS)
       << ",\"binding\":" << socketBudget.owned(InvocationSocket::BINDING)
+      << ",\"egressClient\":" << socketBudget.owned(InvocationSocket::EGRESS_CLIENT)
+      << ",\"egressUpstream\":" << socketBudget.owned(InvocationSocket::EGRESS_UPSTREAM)
       << ",\"remaining\":" << socketBudget.remaining << "},\"nativeExecutionMemory\":{\"limit\":"
       << impl->sharedMemory->limit
       << ",\"registrationBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::REGISTRATION)]
@@ -5031,6 +5036,9 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"attemptBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)]
       << ",\"bulkSendBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::BULK_SEND)]
       << ",\"bulkReceiveBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::BULK_RECEIVE)]
+      << ",\"ingressBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::INGRESS)]
+      << ",\"bindingBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::BINDING)]
+      << ",\"egressBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::EGRESS)]
       << ",\"bulkSendPeakBytes\":" << nativePeak[static_cast<size_t>(NativeExecutionBytes::BULK_SEND)]
       << ",\"bulkReceivePeakBytes\":" << nativePeak[static_cast<size_t>(NativeExecutionBytes::BULK_RECEIVE)]
       << ",\"queuedWriteBytes\":" << nativeQueued << ",\"activeWriteBytes\":" << nativeWriting
