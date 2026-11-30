@@ -5018,7 +5018,7 @@ public:
   }
   // The request toward workerd ended (its failure, if it failed): the relay may still be closing the connection.
   kj::Promise<void> settled(kj::Maybe<kj::Exception> failure) {
-    if (localIngressAt && failure == kj::none) phaseTiming("websocket-workerd-complete", startedAt, slot->process);
+    if (failure == kj::none) phaseTiming("websocket-workerd-complete", startedAt, slot->process);
     if (relay.get() != nullptr) relay->innerSettled(kj::mv(failure));
     return KJ_ASSERT_NONNULL(running).addBranch();
   }

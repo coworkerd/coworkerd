@@ -98,11 +98,13 @@ function defaultSuites() {
       nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
     } },
     { selected: [['websocket-forwarded-placement', forwardedWebSocket]], options: {
+      delayRecoveryPeers: true,
       configureNode: node => ({
         processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
         ...(node === 'node-1' && { ingressPlacement: true, placement: { homeProbability: 1 } }),
       }),
-      nodeEnvironment: node => node === 'node-1' ? { COWORKERD_PATH_TIMING: '1' } : {},
+      nodeEnvironment: node => node === 'node-1' ? { COWORKERD_PATH_TIMING: '1' } :
+        node === 'node-2' ? { COWORKERD_TIMING: '1' } : {},
     } },
     { selected: [['local-http-relay', localHttpRelay]], options: {
       singleNode: true, configureNode: configureLocalHttpRelay,
