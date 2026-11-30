@@ -11,7 +11,7 @@ Coworkerd follows what Cloudflare documents wherever there is something to follo
 **What Cloudflare has said in public.**
 
 - An isolate executes on one thread at a time, and different isolates run on different threads, so one that computes does not hold up another. [Kenton Varda, 2018](https://news.ycombinator.com/item?id=17451147) · [`io/worker.h`](https://github.com/cloudflare/workerd/blob/main/src/workerd/io/worker.h)
-- The production runtime gives each incoming connection a thread, with an event loop in the thread for what goes on concurrently for that connection. In 2019 the connections came from the proxy on the same machine and carried one request at a time, so there were as many threads as requests in flight, most of them waiting for a back end. [Kenton Varda, 2025](https://news.ycombinator.com/item?id=45339149) · [QCon London 2019, questions](https://www.infoq.com/presentations/cloudflare-v8/)
+- The production runtime gives each incoming connection a thread, with an event loop in the thread for what goes on concurrently for that connection. In 2019 the connections came from the proxy on the same machine and carried one request at a time, so there were as many threads as requests in flight, most of them waiting for a back end. A green-threading layer was put on top later, described only as a small incremental optimization. [Kenton Varda, 2025](https://news.ycombinator.com/item?id=45339149) · [QCon London 2019, questions](https://www.infoq.com/presentations/cloudflare-v8/)
 - Everything of one event happens on one thread. [Security model, 2020](https://blog.cloudflare.com/mitigating-spectre-and-other-security-threats-the-cloudflare-workers-security-model/)
 - One instance of a Worker handles many requests, concurrently too, in a single-threaded event loop, and two requests need not reach the same instance. [How Workers works](https://developers.cloudflare.com/workers/reference/how-workers-works/)
 - When requests queue behind a busy isolate, more isolates of that Worker are started. [CPU benchmarks, 2025](https://blog.cloudflare.com/unpacking-cloudflare-workers-cpu-performance-benchmarks/)
@@ -25,7 +25,8 @@ Coworkerd follows what Cloudflare documents wherever there is something to follo
 
 **Why.**
 
-- A node of a private deployment has a few GiB and is expected to hold idle connections as an event-driven server does, bounded by memory and descriptors. With a thread for each waiting call the bound is threads, far earlier. Cloudflare runs large machines with several runtime processes each, says that ten thousand threads on a server are no trouble, and points applications with many sockets to hibernation.
+- A call that waits should hold no thread. A node is expected to hold idle connections as an event-driven server does, bounded by memory and descriptors. With a thread and a connection for each waiting call the bound came far earlier: in 0.6.0 an idle WebSocket of a stateless Worker cost about 400 KiB between the node and the process (#198), and concurrency stopped at the number of threads. This reason is our own measurement. It makes no statement about how Cloudflare holds idle connections, which is not public; the size of its machines does not explain it, since a count of threads in the tens of thousands on a machine is still far below the connections of one large application.
+- An isolate executes on one thread at a time, so a thread for each connection or call does not make one Worker more parallel. What it spreads over threads is the I/O of that Worker's calls, which is the cost named below.
 - Every call reaches a process through the node. A thread for each connection of the process would be a thread for each session with the node, and a session carries calls of many tenants: one tenant's long turn would hold the thread under another's calls. With the copy as the owner, two tenants never share a thread.
 
 **What it costs, and the answer to it.**
@@ -35,7 +36,7 @@ Coworkerd follows what Cloudflare documents wherever there is something to follo
 
 **Where the parts come from.** A loop with many requests as tasks is how the open-source server runs every isolate, and it is the path that upstream's own tests exercise. More isolates for a busy Worker is Cloudflare's practice. Putting one thread under each active copy is ours. The difference is in this server; the library that is shared with Cloudflare is used as it allows, with an isolate that any thread may enter and an I/O context that stays on its thread.
 
-**Not public, and so not compared.** How an idle WebSocket of a stateless Worker is held in production. Whether a connection to the runtime still carries one request at a time. What the green threads are that were mentioned in 2025. How many threads a machine runs.
+**Not public, and so not compared.** How an idle WebSocket is held in production, for a stateless Worker and for a hibernated Durable Object. Whether a connection to the runtime still carries one request at a time. What the green threads are that were mentioned in 2025, and so whether a waiting request still holds a kernel thread there today. How many threads a machine runs.
 
 ## Stateless isolate copies
 
