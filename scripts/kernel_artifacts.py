@@ -67,6 +67,12 @@ def is_commit(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
 
 
+def pause(seconds):
+    # The retry delay has a name of its own. A test that replaces time.sleep itself also replaces it
+    # under subprocess's wait for a child that has a timeout, which polls through time.sleep.
+    time.sleep(seconds)
+
+
 def git(directory, *args, timeout=None):
     return subprocess.check_output(["git", "-C", str(directory), *args], text=True, timeout=timeout).strip()
 
@@ -94,7 +100,7 @@ def fork_default_tree(commit):
                     raise ValueError(f"could not fetch the workerd default branch after {attempt} attempts") from error
                 print(f"workerd default branch fetch attempt {attempt} failed ({error}); retrying",
                       file=sys.stderr)
-                time.sleep(attempt)
+                pause(attempt)
             else:
                 break
         if subprocess.run(["git", "-C", scratch, "merge-base", "--is-ancestor", commit, "FETCH_HEAD"],
