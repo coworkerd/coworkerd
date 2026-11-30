@@ -4541,25 +4541,31 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   if (attempts.first != manifest.revision) attempts = {manifest.revision, 0};
   const auto wanted = object.namespaceId + "/" + object.objectId;
   using Position = std::pair<uint64_t, uint64_t>;
-  struct Held { uint64_t epoch, bytes; std::string digest; bool restored; };
+  using Group = std::pair<uint64_t, uint64_t>;  // source node epoch and first owner sequence
+  struct Held { uint64_t epoch, bytes; std::string digest; bool restored; std::optional<Group> group; };
   std::map<Position, Held> held;
-  auto take = [&](const LogRecord& record) {
+  auto encode = [](const LogRecord& record, std::optional<TransactionPart> part) {
+    return part ? encodeTransactionPart(record, *part) : encodeLogRecord(record);
+  };
+  auto take = [&](const LogRecord& record, std::optional<TransactionPart> part) {
     if (record.objectName != wanted || record.shardEpoch >= manifest.shardEpoch) return;
-    auto encoded = encodeLogRecord(record);
+    auto encoded = encode(record, part);
     held.emplace(Position{record.shardEpoch, record.nodeSeq},
-        Held{record.nodeEpoch, encoded.size(), sha256Hex(encoded), restoredEpochs.contains(record.nodeEpoch)});
+        Held{record.nodeEpoch, encoded.size(), sha256Hex(encoded), restoredEpochs.contains(record.nodeEpoch),
+            part ? std::optional(Group{record.nodeEpoch, part->firstSequence}) : std::nullopt});
   };
   if (auto local = unsealedByObject.find(wanted); local != unsealedByObject.end()) {
     for (auto sequence : local->second) {
       if (!confirmed.contains(sequence) || isolated.contains(sequence)) continue;
       auto entry = records.find(sequence);
       if (entry == records.end()) continue;
-      if (auto record = decodeLogRecord(*entry->second)) take(*record);
+      if (auto decoded = decodeTransactionRecord(*entry->second)) take(decoded->record, decoded->part);
     }
   }
   if (auto old = earlierByObject.find(wanted); old != earlierByObject.end()) {
     for (auto [epoch, sequence] : old->second) {
-      if (!earlierParts.contains({epoch, sequence})) take(earlier.at(epoch).at(sequence));
+      const auto part = earlierParts.find({epoch, sequence});
+      take(earlier.at(epoch).at(sequence), part == earlierParts.end() ? std::nullopt : std::optional(part->second));
     }
   }
   if (held.empty()) co_return;
@@ -4568,11 +4574,19 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   if (attempts.second < 5) {
     ++attempts.second;
     try {
-      for (const auto& record : co_await readSegments(manifest, wanted)) {
+      std::map<uint32_t, uint64_t> snapshot;
+      for (const auto& facet : manifest.facets) snapshot.emplace(facet.facetId, facet.upToSeq);
+      for (const auto& entry : co_await readTransactionSegments(manifest, wanted, nullptr)) {
+        const auto& record = entry.record;
+        // The reader proves complete multipart transactions only after the facet's snapshot cut.
+        auto cut = snapshot.find(record.facetId);
+        if (entry.part && (record.shardEpoch < manifest.snapshotShardEpoch ||
+            (record.shardEpoch == manifest.snapshotShardEpoch && cut != snapshot.end() && record.nodeSeq <= cut->second)))
+          continue;
         const Position position{record.shardEpoch, record.nodeSeq};
         auto candidate = held.find(position);
         if (candidate != held.end() && (record.ownerSealed || !excluded.contains(position)) &&
-            candidate->second.digest == sha256Hex(encodeLogRecord(record))) transferred.insert(position);
+            candidate->second.digest == sha256Hex(encode(record, entry.part))) transferred.insert(position);
       }
     } catch (const kj::Exception& error) {
       log("fenced-tail-pending", "\"object\":" + quote(object.objectName) + ",\"revision\":\"" +
@@ -4581,12 +4595,22 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
       if (attempts.second < 5) co_return;
     }
   }
+  auto superseded = [&](const Position& position, const Held& record) {
+    // A restored multipart group can be the only remaining complete copy.
+    return (record.restored && !record.group) || (manifest.hasSnapshot && manifest.snapshotShardEpoch > position.first);
+  };
+  std::set<Group> pendingGroups;
+  for (const auto& [position, record] : held) {
+    if (record.group && !transferred.contains(position) && !superseded(position, record))
+      pendingGroups.insert(*record.group);
+  }
   std::set<Position> released;
   struct Summary { uint64_t first = 0, last = 0, records = 0, bytes = 0; std::string digests; };
   std::map<std::tuple<uint32_t, uint64_t, uint64_t>, Summary> summaries;
   for (const auto& [position, record] : held) {
     const bool moved = transferred.contains(position);
-    if (!moved && !record.restored && !(manifest.hasSnapshot && manifest.snapshotShardEpoch > position.first)) continue;
+    if (!moved && !superseded(position, record)) continue;
+    if (record.group && pendingGroups.contains(*record.group)) continue;
     released.insert(position);
     // These records are removed below; a later accounting pass cannot count them twice.
     const uint32_t disposition = moved ? 0 : record.restored ? 2 : 1;
@@ -4611,7 +4635,7 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
         "\",\"sha256\":" + quote(sha256Hex(summary.digests)) + ",\"revision\":\"" +
         std::to_string(manifest.revision) + "\",\"newOwner\":" + quote(manifest.writerNodeId));
   }
-  // readSegments can suspend: select against the live index again, just as
+  // Reading the successor manifest's segments can suspend: select against the live index again, just as
   // the old erase scan selected against the live maps. Copy the keys before
   // erasing the last entry of an object's index. No yield during retirement.
   std::vector<uint64_t> localSequences;
@@ -4620,12 +4644,15 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   for (auto sequence : localSequences) {
     auto entry = records.find(sequence);
     if (entry == records.end()) continue;
-    auto record = decodeLogRecord(*entry->second);
-    // Selection requires confirmed and non-isolated, but erasure is by
-    // released position and object alone, including duplicate positions.
-    if (!record || record->objectName != wanted || !released.contains({record->shardEpoch, record->nodeSeq})) continue;
+    auto decoded = decodeTransactionRecord(*entry->second);
+    if (!decoded) continue;
+    const auto& record = decoded->record;
+    // Legacy duplicates retire by position. Multipart records must still match the selected bytes.
+    const Position position{record.shardEpoch, record.nodeSeq};
+    if (record.objectName != wanted || !released.contains(position)) continue;
+    if ((decoded->part || held.at(position).group) && sha256Hex(*entry->second) != held.at(position).digest) continue;
     recordBytes -= std::min<uint64_t>(recordBytes, entry->second->size());
-    noteEarlierRetired(record->nodeEpoch, *record);
+    noteEarlierRetired(record.nodeEpoch, record);
     forgetParsedRecord(sequence);
     confirmed.erase(sequence);
     ++sealSelectionRevision;
@@ -4635,11 +4662,15 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   if (auto old = earlierByObject.find(wanted); old != earlierByObject.end())
     precedingSequences.assign(old->second.begin(), old->second.end());
   for (auto position : precedingSequences) {
-    if (earlierParts.contains(position)) continue;
     auto epoch = earlier.find(position.first);
     auto entry = epoch->second.find(position.second);
     const auto& record = entry->second;
-    if (record.objectName != wanted || !released.contains({record.shardEpoch, record.nodeSeq})) continue;
+    const Position source{record.shardEpoch, record.nodeSeq};
+    if (record.objectName != wanted || !released.contains(source)) continue;
+    auto part = earlierParts.find(position);
+    if ((part != earlierParts.end() || held.at(source).group) &&
+        sha256Hex(encode(record, part == earlierParts.end() ? std::nullopt : std::optional(part->second))) != held.at(source).digest)
+      continue;
     noteEarlierRetired(epoch->first, record);
     unindexEarlierRecord(position, record);
     epoch->second.erase(entry);
