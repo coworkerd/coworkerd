@@ -3972,7 +3972,8 @@ bool DurableLog::multipartSealSelectionCurrent(uint64_t epoch, uint64_t revision
 
 void DurableLog::changedSealPosition(uint64_t sequence) {
   ++sealSelectionRevision;
-  if (sequence <= multipartSealSelectionThrough) ++multipartSealSelectionRevision;
+  if (sequence <= multipartSealScanThrough || multipartSealSelected.contains(sequence))
+    ++multipartSealSelectionRevision;
 }
 
 // Seals the records this node's peers hold, in sequence order up to a complete transaction boundary.
@@ -3988,7 +3989,7 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
       co_return;
     }
     multipartSeal.reset();
-    multipartSealSelectionThrough = 0;
+    multipartSealSelected.clear();
   }
   const auto selectionEpoch = nodeEpoch;
   const auto selectionRevision = sealSelectionRevision;
@@ -4192,8 +4193,11 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
   const auto epoch = nodeEpoch;
   const auto revision = multipartSealSelectionRevision;
   const auto current = [&] { return multipartSealSelectionCurrent(epoch, revision); };
-  multipartSealSelectionThrough = selectionEnd;
-  KJ_DEFER(if (!multipartSeal) multipartSealSelectionThrough = 0);
+  multipartSealScanThrough = selectionEnd;
+  KJ_DEFER({
+    multipartSealScanThrough = 0;
+    if (!multipartSeal) multipartSealSelected.clear();
+  });
   struct Pending {
     LogRecord first;
     uint32_t nextPart;
@@ -4243,7 +4247,9 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
       blocked.insert(host);
       continue;
     }
-    if (entry->second.shardEpoch != shardEpoch) {
+    const auto planned = publications.find(host);
+    if (entry->second.shardEpoch != shardEpoch ||
+        (planned != publications.end() && planned->second.shardEpoch != shardEpoch)) {
       hold(host, cursor, "a retained record belongs to another ownership epoch");
       continue;
     }
@@ -4298,11 +4304,13 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
     co_await finishMultipartSealPrefix();
     co_return;
   }
-  // Changes beyond the last selected record cannot invalidate the upload.
-  multipartSealSelectionThrough = *positions.rbegin();
+  // During the scan any change in range would affect selection. Once the
+  // uploads are planned, only a selected position can invalidate them.
+  multipartSealSelected = std::move(positions);
+  multipartSealScanThrough = 0;
 
-  auto next = positions.begin();
-  while (next != positions.end()) {
+  auto next = multipartSealSelected.begin();
+  while (next != multipartSealSelected.end()) {
     SegmentHeader header;
     header.nodeId = settings.nodeId;
     header.nodeEpoch = epoch;
@@ -4311,7 +4319,7 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
     header.segment = segmentNumber + 1;
     TransactionSegmentBuilder builder(std::move(header), settings.config.segmentBytes);
     std::set<std::string> segmentObjects;
-    for (; next != positions.end(); ++next) {
+    for (; next != multipartSealSelected.end(); ++next) {
       const auto sequence = *next;
       if (isolated.contains(sequence)) continue;
       const auto& record = parsed.at(sequence);
@@ -4354,7 +4362,7 @@ kj::Promise<void> DurableLog::publishMultipartSeal() {
   }
   if (!multipartSealSelectionCurrent(seal.epoch, seal.revision)) co_return;
   multipartSeal.reset();
-  multipartSealSelectionThrough = 0;
+  multipartSealSelected.clear();
   co_await finishMultipartSealPrefix();
 }
 
