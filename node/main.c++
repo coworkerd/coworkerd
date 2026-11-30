@@ -6408,21 +6408,21 @@ public:
     const auto through = context.getParams().getUpTo();
     if (persistent) {
       context.releaseParams();
-      return log.controlPersistentIncoming(streamId, coworkerd::PeerJournalControl::Trim{through});
+      return log.trimPersistentIncoming(streamId, through);
     }
     log.trimIncoming(streamId, through);
     return kj::READY_NOW;
   }
   kj::Promise<void> drop(DropContext context) override {
     const auto input = context.getParams().getSequences();
-    KJ_REQUIRE(!persistent || input.size() <= log.persistentDropPositionLimit(), "peer journal DROP exceeds its limit");
+    if (persistent) {
+      auto receipt = log.dropPersistentIncoming(streamId, input.size(), [&](size_t index) { return input[index]; });
+      context.releaseParams();
+      return receipt;
+    }
     std::vector<uint64_t> sequences;
     sequences.reserve(input.size());
     for (auto sequence : input) sequences.push_back(sequence);
-    if (persistent) {
-      context.releaseParams();
-      return log.controlPersistentIncoming(streamId, coworkerd::PeerJournalControl::Drop{std::move(sequences)});
-    }
     log.dropIncoming(streamId, sequences);
     return kj::READY_NOW;
   }
@@ -6462,7 +6462,7 @@ public:
     auto session = context.getParams().getSession();
     const bool persistent = session.getRequirePersistentAppend();
     KJ_REQUIRE(!persistent || authenticated, "protected peer streams need an authenticated CONNECT");
-    KJ_REQUIRE(!persistent || durableLog.persistentDropPositionLimit() != 0,
+    KJ_REQUIRE(!persistent || durableLog.persistentPeerControlsEnabled(),
         "protected peer streams need a persistent control lane");
     uint64_t streamId = 0;
     auto refusal = durableLog.openIncoming(session.getNodeId().cStr(), session.getNodeEpoch(),

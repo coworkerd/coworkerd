@@ -54,6 +54,7 @@ public:
   struct ControlAdmission {
     std::optional<kj::Promise<Receipt>> completion;
     std::string refusal;
+    std::shared_ptr<const PeerJournalControl> control = {};
   };
   struct Snapshot {
     uint64_t reservedBytes, appendedBytes, syncedBytes;
@@ -68,8 +69,11 @@ public:
   // cross back to the node loop for its live fence checks between the jobs.
   kj::Promise<Validation> validate(PeerJournalSource source, std::shared_ptr<const std::string> encoded);
   kj::Promise<Receipt> append(Validated record, Clock::time_point admittedAt);
-  ControlAdmission appendControl(std::shared_ptr<const PeerJournalControl> control);
-  size_t dropPositionLimit() const;
+  // Charge one framed position for TRIM or the full DROP position count.
+  // The materializer runs synchronously after disk and queue admission.
+  ControlAdmission appendControl(PeerJournalSource source, size_t positions,
+      kj::FunctionParam<PeerJournalControl::Operation()> materialize);
+  bool controlsEnabled() const;
   Snapshot snapshot() const;
   std::string creditRefusal() const;
   Clock::time_point now() const;

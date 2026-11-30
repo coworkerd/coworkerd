@@ -133,6 +133,8 @@ public:
 private:
   friend class PeerJournalWorker;
   using TrimSource = std::tuple<std::string, uint64_t, std::string>;
+  static uint64_t minimumEntryBytes();
+  static std::optional<uint64_t> entryBytes(const PeerJournalSource& source, size_t positions, uint32_t recordLimit);
   static std::optional<uint64_t> entryBytes(const PeerJournalControl& control, uint32_t recordLimit);
 
   std::filesystem::path path;

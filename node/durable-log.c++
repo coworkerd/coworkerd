@@ -8601,29 +8601,44 @@ void DurableLog::dropIncoming(uint64_t streamId, const std::vector<uint64_t>& se
   log("peer-dropped", "\"owner\":" + quote(buffer.nodeId) + ",\"records\":" + std::to_string(sequences.size()));
 }
 
-size_t DurableLog::persistentDropPositionLimit() const {
-  return hooks.peerJournal ? hooks.peerJournal->dropPositionLimit() : 0;
+bool DurableLog::persistentPeerControlsEnabled() const {
+  return hooks.peerJournal && hooks.peerJournal->controlsEnabled();
 }
 
-kj::Promise<void> DurableLog::controlPersistentIncoming(uint64_t streamId, PeerJournalControl::Operation operation) {
+kj::Promise<void> DurableLog::trimPersistentIncoming(uint64_t streamId, uint64_t through) {
+  return controlPersistentIncoming(streamId, 1, [through](const PeerBuffer& buffer) -> PeerJournalControl::Operation {
+    KJ_REQUIRE(through >= buffer.droppedTo, "peer journal trim goes backwards");
+    return PeerJournalControl::Trim{through};
+  });
+}
+
+kj::Promise<void> DurableLog::dropPersistentIncoming(uint64_t streamId, size_t positions,
+    kj::FunctionParam<uint64_t(size_t)> readPosition) {
+  return controlPersistentIncoming(streamId, positions, [&](const PeerBuffer&) -> PeerJournalControl::Operation {
+    std::vector<uint64_t> sequences;
+    sequences.reserve(positions);
+    for (size_t i = 0; i < positions; ++i) sequences.push_back(readPosition(i));
+    return PeerJournalControl::Drop{std::move(sequences)};
+  });
+}
+
+kj::Promise<void> DurableLog::controlPersistentIncoming(uint64_t streamId, size_t positions,
+    kj::FunctionParam<PeerJournalControl::Operation(const PeerBuffer&)> materialize) {
   auto* buffer = currentPersistentIncoming(streamId);
   KJ_REQUIRE(buffer && persistentControlOwner(*buffer), "peer journal control requires the current source stream");
   auto& worker = hooks.peerJournal;
   KJ_REQUIRE(worker != nullptr && !buffer->controlFailed, "full: peer journal controls are unavailable");
-  const auto* trim = std::get_if<PeerJournalControl::Trim>(&operation);
-  KJ_REQUIRE(!trim || trim->through >= buffer->droppedTo, "peer journal trim goes backwards");
-
-  auto control = std::make_shared<const PeerJournalControl>(PeerJournalControl{
-      {buffer->nodeId, buffer->nodeEpoch, buffer->instance, buffer->receiverEpoch}, std::move(operation)});
-  auto admission = worker->appendControl(control);
+  auto admission = worker->appendControl({buffer->nodeId, buffer->nodeEpoch, buffer->instance, buffer->receiverEpoch},
+      positions, [&] { return materialize(*buffer); });
   KJ_REQUIRE(admission.completion.has_value(), admission.refusal.c_str());
+  const auto& control = *admission.control;
   ++buffer->pendingControls;
   // Close the credit and recovery barriers before removing live records, even
   // when the data append for one of these positions is still in flight.
-  if (const auto* trim = std::get_if<PeerJournalControl::Trim>(&control->operation)) {
+  if (const auto* trim = std::get_if<PeerJournalControl::Trim>(&control.operation)) {
     trimIncoming(streamId, trim->through);
   } else {
-    dropIncoming(streamId, std::get<PeerJournalControl::Drop>(control->operation).sequences);
+    dropIncoming(streamId, std::get<PeerJournalControl::Drop>(control.operation).sequences);
   }
 
   auto settled = kj::mv(*admission.completion).then([this, streamId, buffer](PeerJournalWorker::Receipt receipt) {

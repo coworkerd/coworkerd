@@ -524,8 +524,11 @@ public:
   void trimIncoming(uint64_t streamId, uint64_t upTo);
   void dropIncoming(uint64_t streamId, const std::vector<uint64_t>& sequences);
   // Only protected sinks on an authenticated peer CONNECT may enter this path.
-  kj::Promise<void> controlPersistentIncoming(uint64_t streamId, PeerJournalControl::Operation operation);
-  size_t persistentDropPositionLimit() const;
+  kj::Promise<void> trimPersistentIncoming(uint64_t streamId, uint64_t through);
+  // The reader is used synchronously after validating authority and reserving space.
+  kj::Promise<void> dropPersistentIncoming(uint64_t streamId, size_t positions,
+      kj::FunctionParam<uint64_t(size_t)> readPosition);
+  bool persistentPeerControlsEnabled() const;
   void closeIncoming(uint64_t streamId);
   // What this node holds of another node's log for one shard.
   DurableTailAnswer tailFor(const DurableTailAsk& ask, bool remote = true);
@@ -760,6 +763,8 @@ private:
   void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded, uint64_t receiptEpoch = 0);
   PeerBuffer* currentPersistentIncoming(uint64_t streamId);
   bool persistentControlOwner(const PeerBuffer& buffer) const;
+  kj::Promise<void> controlPersistentIncoming(uint64_t streamId, size_t positions,
+      kj::FunctionParam<PeerJournalControl::Operation(const PeerBuffer&)> materialize);
   std::string persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record);
   AppendResult creditPersistentRecord(PeerBuffer& buffer, uint64_t sequence, bool partial);
   kj::Promise<AppendResult> appendPersistentRecord(

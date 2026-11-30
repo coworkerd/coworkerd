@@ -278,15 +278,23 @@ PeerJournalControlFile::PeerJournalControlFile(std::filesystem::path path, uint3
 
 PeerJournalControlFile::~PeerJournalControlFile() noexcept { closeJournalFd(fd, path); }
 
-std::optional<uint64_t> PeerJournalControlFile::entryBytes(const PeerJournalControl& control, uint32_t recordLimit) {
-  const auto* drop = std::get_if<PeerJournalControl::Drop>(&control.operation);
-  const auto count = drop ? drop->sequences.size() : 1;
-  if (count > recordLimit / SEQUENCE_BYTES || !validControl(control)) return std::nullopt;
-  const auto& source = control.source;
+uint64_t PeerJournalControlFile::minimumEntryBytes() {
+  return CONTROL_HEADER_BYTES + MIN_CONTROL_BODY_BYTES + CRC_BYTES;
+}
+
+std::optional<uint64_t> PeerJournalControlFile::entryBytes(
+    const PeerJournalSource& source, size_t positions, uint32_t recordLimit) {
+  if (!positions || positions > recordLimit / SEQUENCE_BYTES || !validSource(source)) return std::nullopt;
   const uint64_t bodyBytes = CONTROL_IDENTITY_FIELDS_BYTES + source.nodeId.size() + source.instance.size() +
-      uint64_t(count) * SEQUENCE_BYTES;
+      uint64_t(positions) * SEQUENCE_BYTES;
   if (bodyBytes > recordLimit) return std::nullopt;
   return CONTROL_HEADER_BYTES + bodyBytes + CRC_BYTES;
+}
+
+std::optional<uint64_t> PeerJournalControlFile::entryBytes(const PeerJournalControl& control, uint32_t recordLimit) {
+  const auto* drop = std::get_if<PeerJournalControl::Drop>(&control.operation);
+  const auto bytes = entryBytes(control.source, drop ? drop->sequences.size() : 1, recordLimit);
+  return bytes && validControl(control) ? bytes : std::nullopt;
 }
 
 PeerJournalFile::Position PeerJournalControlFile::appendAndSync(const PeerJournalControl& control) {

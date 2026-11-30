@@ -73,41 +73,67 @@ public:
     return kj::mv(pair.promise);
   }
 
-  ControlAdmission appendControl(std::shared_ptr<const PeerJournalControl> control) {
-    const auto charge = PeerJournalControlFile::entryBytes(*control, settings.recordBytes);
+  ControlAdmission appendControl(PeerJournalSource source, size_t positions,
+      kj::FunctionParam<PeerJournalControl::Operation()> materialize) {
+    const auto charge = PeerJournalControlFile::entryBytes(source, positions, settings.recordBytes);
     if (!charge) return {std::nullopt, "invalid or oversized peer journal control"};
-    std::lock_guard lock(mutex);
-    if (!settings.controlFileBytes) return {std::nullopt, "peer journal controls are disabled"};
-    // Exclusions must still be admissible when the data lane is full or behind on sync.
-    if (!initialized || stopping || controlFailed) return {std::nullopt, "full: peer journal control lane is unavailable"};
-    if (*charge > settings.controlFileBytes || *charge > settings.queueBytes) {
-      return {std::nullopt, "peer journal control cannot fit in the configured file or queue"};
+    {
+      std::lock_guard lock(mutex);
+      if (!controlsEnabled()) return {std::nullopt, "peer journal controls are disabled"};
+      // Exclusions must still be admissible when the data lane is full or behind on sync.
+      if (!initialized || stopping || controlFailed) {
+        return {std::nullopt, "full: peer journal control lane is unavailable"};
+      }
+      if (*charge > settings.controlFileBytes || *charge > settings.queueBytes) {
+        return {std::nullopt, "peer journal control cannot fit in the configured file or queue"};
+      }
+      if (*charge > settings.controlFileBytes - controlReservedBytes - materializingControlBytes) {
+        return {std::nullopt, "full: peer journal control file budget"};
+      }
+      if (controlQueuedCalls >= settings.queueCalls || *charge > settings.queueBytes - controlQueuedBytes) {
+        return {std::nullopt, "full: peer journal control queue"};
+      }
+      // Tentative bytes count against admission without closing the data
+      // credit gate until a validated control has been queued.
+      materializingControlBytes += *charge;
+      controlQueuedBytes += *charge;
+      ++controlQueuedCalls;
     }
-    if (*charge > settings.controlFileBytes - controlReservedBytes) {
-      controlFull = true;
-      return {std::nullopt, "full: peer journal control file budget"};
-    }
-    if (controlQueuedCalls >= settings.queueCalls || *charge > settings.queueBytes - controlQueuedBytes) {
-      return {std::nullopt, "full: peer journal control queue"};
+    bool queued = false;
+    KJ_DEFER(if (!queued) {
+      std::lock_guard lock(mutex);
+      materializingControlBytes -= *charge;
+      controlQueuedBytes -= *charge;
+      --controlQueuedCalls;
+    });
+    auto control = std::make_shared<const PeerJournalControl>(PeerJournalControl{std::move(source), materialize()});
+    if (PeerJournalControlFile::entryBytes(*control, settings.recordBytes) != charge) {
+      return {std::nullopt, "invalid or oversized peer journal control"};
     }
     auto pair = kj::newPromiseAndCrossThreadFulfiller<Receipt>();
-    controls.push_back({std::move(control), *charge, kj::mv(pair.fulfiller)});
-    controlReservedBytes += *charge;
-    controlQueuedBytes += *charge;
-    ++controlQueuedCalls;
-    changed.notify_all();
-    return {kj::mv(pair.promise), {}};
+    {
+      std::lock_guard lock(mutex);
+      if (stopping || controlFailed) return {std::nullopt, "full: peer journal control lane is unavailable"};
+      controls.push_back({control, *charge, kj::mv(pair.fulfiller)});
+      materializingControlBytes -= *charge;
+      controlReservedBytes += *charge;
+      queued = true;
+      changed.notify_all();
+    }
+    return {kj::mv(pair.promise), {}, std::move(control)};
   }
 
-  size_t dropPositionLimit() const {
-    return std::min({uint64_t(settings.recordBytes), settings.controlFileBytes, settings.queueBytes}) / sizeof(uint64_t);
+  bool controlsEnabled() const {
+    const auto minimum = PeerJournalControlFile::minimumEntryBytes();
+    return settings.controlFileBytes >= minimum && settings.queueBytes >= minimum;
   }
 
   Snapshot snapshot() const {
     std::lock_guard lock(mutex);
     const auto now = clockNow();
     const auto oldest = oldestUnsynced();
-    return {reservedBytes + controlReservedBytes, appendedBytes + controlSyncedBytes, syncedBytes + controlSyncedBytes,
+    return {reservedBytes + controlReservedBytes + materializingControlBytes,
+        appendedBytes + controlSyncedBytes, syncedBytes + controlSyncedBytes,
         oldest ? std::chrono::duration_cast<std::chrono::milliseconds>(now - *oldest) : std::chrono::milliseconds(0),
         checkCredit(now)};
   }
@@ -170,7 +196,7 @@ private:
     if (stopping) return "full: peer journal is stopping";
     if (diskFailed) return "full: peer journal disk failure";
     if (controlFailed) return "full: peer journal control failure";
-    if (controlFull || (settings.controlFileBytes && controlReservedBytes == settings.controlFileBytes)) {
+    if (controlsEnabled() && settings.controlFileBytes - controlReservedBytes < PeerJournalControlFile::minimumEntryBytes()) {
       return "full: peer journal control file budget";
     }
     if (prepareFailed) return "full: peer journal file preparation failed";
@@ -439,11 +465,11 @@ private:
   std::optional<Clock::time_point> activeOldest, syncingOldest;
   uint64_t activeBytes = 0, reservedBytes = 0, appendedBytes = 0, syncedBytes = 0, queuedBytes = 0, failedCharge = 0;
   size_t queuedCalls = 0;
-  uint64_t controlReservedBytes = 0, controlQueuedBytes = 0, controlSyncedBytes = 0;
+  uint64_t controlReservedBytes = 0, materializingControlBytes = 0, controlQueuedBytes = 0, controlSyncedBytes = 0;
   size_t controlQueuedCalls = 0;
   bool initialized = false, stopping = false, appendDone = false;
   bool diskFailed = false, prepareFailed = false, appendFault = false, repairPending = false;
-  bool controlFailed = false, controlFull = false;
+  bool controlFailed = false;
   std::thread syncThread, appendThread, controlThread;
 };
 
@@ -459,11 +485,12 @@ kj::Promise<PeerJournalWorker::Receipt> PeerJournalWorker::append(Validated reco
   return impl->append(std::move(record), admittedAt);
 }
 
-PeerJournalWorker::ControlAdmission PeerJournalWorker::appendControl(std::shared_ptr<const PeerJournalControl> control) {
-  return impl->appendControl(std::move(control));
+PeerJournalWorker::ControlAdmission PeerJournalWorker::appendControl(PeerJournalSource source, size_t positions,
+    kj::FunctionParam<PeerJournalControl::Operation()> materialize) {
+  return impl->appendControl(std::move(source), positions, [&] { return materialize(); });
 }
 
-size_t PeerJournalWorker::dropPositionLimit() const { return impl->dropPositionLimit(); }
+bool PeerJournalWorker::controlsEnabled() const { return impl->controlsEnabled(); }
 
 PeerJournalWorker::Snapshot PeerJournalWorker::snapshot() const { return impl->snapshot(); }
 std::string PeerJournalWorker::creditRefusal() const { return impl->creditRefusal(); }
