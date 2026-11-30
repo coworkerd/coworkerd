@@ -76,6 +76,17 @@ export async function parkedWebSocketLifecycle(cluster) {
   let originalActor;
   ws.once('upgrade', response => { originalActor = response.headers['x-actor']; });
 
+  const assertReply = (reply, data, sequence) => {
+    assert.ok(typeof reply.actor === 'string' && reply.actor.length > 0, 'reply identifies its actor');
+    assert.notEqual(reply.actor, originalActor, 'the upgrade actor has retired');
+    assert.deepEqual(reply, { actor: reply.actor, sequence, data, attachment: { attached: true }, tags: ['retained'] });
+  };
+  const send = async data => {
+    const reply = next('message');
+    ws.send(data);
+    return JSON.parse((await reply)[0].toString());
+  };
+
   const roles = (open, parked, roots) => eventually('socket places and home residency settle', async () => {
     const state = await cluster.state(node);
     const { webSockets } = state;
@@ -116,13 +127,25 @@ export async function parkedWebSocketLifecycle(cluster) {
     } finally {
       ws.off('message', receive);
     }
-    const messages = replies.map(reply => JSON.parse(reply));
-    const [{ actor }] = messages;
-    assert.notEqual(actor, originalActor);
-    assert.deepEqual(messages, ['first', [0, 128, 255]].map((data, i) => ({
-      actor, sequence: i + 1, data, attachment: { attached: true }, tags: ['retained'],
-    })));
-    await roles(1, 1, 0);
+    const [first, second] = replies.map(reply => JSON.parse(reply));
+    assertReply(first, 'first', 1);
+    // The relay orders frames, and the home can park again between deliveries.
+    const sameActor = first.actor === second.actor;
+    assertReply(second, [0, 128, 255], sameActor ? 2 : 1);
+    const afterBurst = await roles(1, 1, 0);
+    assert.equal(afterBurst.webSockets.socketWakes - parked.webSockets.socketWakes, sameActor ? 1 : 2);
+
+    const separatedFirst = await send('before re-parking');
+    assertReply(separatedFirst, 'before re-parking', 1);
+    assert.notEqual(separatedFirst.actor, second.actor, 'the burst actor has retired');
+    const reparked = await roles(1, 1, 0);
+    assert.equal(reparked.webSockets.socketWakes - afterBurst.webSockets.socketWakes, 1);
+
+    const separatedSecond = await send(Buffer.from([255, 128, 0]));
+    assertReply(separatedSecond, [255, 128, 0], 1);
+    assert.notEqual(separatedSecond.actor, separatedFirst.actor, 'a new actor handles the next frame after re-parking');
+    const beforeClose = await roles(1, 1, 0);
+    assert.equal(beforeClose.webSockets.socketWakes - reparked.webSockets.socketWakes, 1);
 
     const closed = next('close');
     ws.close(1000, 'parked-close');
