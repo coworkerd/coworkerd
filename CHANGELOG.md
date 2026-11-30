@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A WebSocket that the client closes first, and whose close the Worker answers, now ends the
+  Worker's request as completed. The process ended it as a disconnect, and the node recorded the
+  invocation as failed with an internal error.
+
 - Fix a shutdown bug where a node draining while a response was still held could reach its drain
   deadline and kill idle processes.
 
