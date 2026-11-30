@@ -1,0 +1,61 @@
+name: Forwarding HTTP drain and concurrency evidence
+on:
+  push:
+    branches: [codex/95-forwarding-semantics-evidence]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  forwarding-semantics:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 81dcef457913fa477cd219b974acba43daa975fb
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Verify candidate and product provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p reports
+          test "$(git rev-parse HEAD)" = 81dcef457913fa477cd219b974acba43daa975fb
+          test "$(git rev-parse HEAD^{tree})" = 365579fc63a64a89722eeb0ba1f01c2f7de9169f
+          git diff --exit-code 235c642c03bf86de1a3563b43547526b0707be3f HEAD -- . \
+            ':(exclude)docs/threaded-node-forwarding.md' ':(exclude)tests/cluster/local-http-relay.mjs' ':(exclude)tests/cluster/run.mjs'
+          gh api repos/coworkerd/coworkerd/actions/runs/46347067007 --jq '.head_sha' > reports/input-head.txt
+          test "$(cat reports/input-head.txt)" = 235c642c03bf86de1a3563b43547526b0707be3f
+          gh api repos/coworkerd/coworkerd/actions/artifacts/15344424683 > reports/input-artifact.json
+          jq -e '.digest == "sha256:ca87a1a40bf6a979fc938ae613d19e9ee6c64df338e5e5a1a5aee731af8d76fa" and .expired == false' reports/input-artifact.json
+          printf 'head=%s\ntree=%s\nworkflow=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})" "$GITHUB_SHA" | tee reports/source.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cluster-inputs
+          run-id: 46347067007
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}
+      - name: Validate opt-in forwarding semantics using base CI binaries
+        run: |
+          mkdir -p build
+          tar -xf "$RUNNER_TEMP/cluster-inputs.tar" -C build
+          sha256sum build/{coworkerd,coworkerd-apiserver,coworkerd-launcher,workerd,coworkerd-threaded} | tee reports/binaries.sha256
+          node --version | tee reports/node.txt
+          npm ci --prefix cli --registry=https://registry.npmjs.org
+          node tests/cluster/run.mjs "$PWD/build" forwarding-loop-http-drain 2>&1 | tee reports/forwarding-loop-http-drain.log
+          node tests/cluster/run.mjs "$PWD/build" forwarding-loop-http 2>&1 | tee reports/forwarding-loop-http.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: forwarding-semantics-evidence
+          path: |
+            reports/
+            build/cluster-diagnostics/
+          if-no-files-found: error
