@@ -2509,9 +2509,11 @@ async function threadedSqlDeadline(cluster) {
 async function interruptSqlWriter(cluster, {owner, tenant, db, write, read, sql, activity, shared = false}) {
   const openSamples = async () => (await cluster.state(owner)).durableLog.threadedHomeIo.openSamples;
   const trace = () => cluster.compose(['logs', '--no-color', owner]);
-  const sqlOpens = value => Array.from(value.matchAll(/\[native-shared-test\] (\{[^\n]*\})/g), match => JSON.parse(match[1]))
-    .filter(record => record.kind === 'sql' && record.role === 'durable' && record.phase === 'prepared');
-  const previous = new Set(shared ? sqlOpens(await trace()).map(record => record.invocationId) : []);
+  const sqlOpens = (value, phase) =>
+    Array.from(value.matchAll(/\[native-shared-test\] (\{[^\n]*\})/g), match => JSON.parse(match[1]))
+      .filter(record => record.kind === 'sql' && record.role === 'durable' && record.phase === phase);
+  const previous = new Set(shared ? sqlOpens(await trace(), 'submitted').map(record => record.invocationId) : []);
+  const newOpens = (logs, phase) => sqlOpens(logs, phase).filter(record => !previous.has(record.invocationId));
   // Send the reset directly to the listener. A Docker port proxy can turn it into a FIN.
   const apiserver = await cluster.compose(['ps', '-q', 'apiserver']);
   const writer = spawn('docker', ['run', '--rm', '-i', '--network', `container:${apiserver}`,
@@ -2532,7 +2534,20 @@ async function interruptSqlWriter(cluster, {owner, tenant, db, write, read, sql,
     await eventually('the HTTP write is running before disconnect', () => activity(1));
     const behindDisconnect = sql(db, read, 5000);
     void behindDisconnect.catch(() => {});
-    await eventually('the read is queued behind the HTTP write', () => activity(1, 1));
+    if (shared) {
+      await eventually('the read was submitted while the shared owner is running the write', async () => {
+        const logs = await trace();
+        const submitted = newOpens(logs, 'submitted');
+        assert.equal(submitted.length, 2);
+        assert.equal(submitted[0].session, submitted[1].session);
+        assert.deepEqual(newOpens(logs, 'prepared').map(record => record.invocationId), [submitted[0].invocationId]);
+        // The synchronous query can keep the owner from reading the next
+        // RPC message. Node submission precedes any home queue reservation.
+        await activity(1, null);
+      });
+    } else {
+      await eventually('the read is queued behind the HTTP write', () => activity(1, 1));
+    }
     const disconnectedAt = performance.now();
     writer.stdin.end();
     assert.deepEqual(await writerClosed, [0, null], 'the TCP client sent its reset');
@@ -2542,16 +2557,17 @@ async function interruptSqlWriter(cluster, {owner, tenant, db, write, read, sql,
     if (shared) {
       const evidence = await eventually('the isolated cancellation and both SQL opens are recorded', async () => {
         const logs = await trace();
-        const prepared = sqlOpens(logs).filter(record => !previous.has(record.invocationId));
+        const prepared = newOpens(logs, 'prepared');
         assert.equal(prepared.length, 2);
         const [interrupted, survived] = prepared;
         assert.equal(survived.session, interrupted.session);
         assert.equal(survived.owner, interrupted.owner);
         assert.equal(survived.generation, interrupted.generation);
         assert.equal(survived.sequence, interrupted.sequence + 1);
-        const signal = `[native-shared-sql-test] sent generation=${interrupted.generation} ticket=${interrupted.budgetTicket}`;
-        assert.equal(logs.split(signal).length, 2, 'the writer gets exactly one independent cancellation');
-        assert.ok(!logs.includes(`[native-shared-sql-test] sent generation=${survived.generation} ticket=${survived.budgetTicket}`));
+        const signals = Array.from(logs.matchAll(/\[native-shared-sql-test\] sent generation=(\d+) ticket=(\d+)$/gm),
+          ([, generation, ticket]) => [Number(generation), Number(ticket)]);
+        assert.deepEqual(signals, [[interrupted.generation, interrupted.budgetTicket]],
+          'only the writer gets an independent cancellation');
         return {interrupted, survived};
       });
       console.log(JSON.stringify({scenario: 'threaded-shared-sql-cancel', ...evidence,
@@ -2584,7 +2600,7 @@ async function threadedSharedSqlCancel(cluster) {
     assert.equal(snapshot.pid, original.pid);
     assert.equal(snapshot.generation, original.generation);
     assert.equal(snapshot.lifecycle.durableAdmission.running, running);
-    assert.equal(snapshot.lifecycle.durableAdmission.waiting, waiting);
+    if (waiting !== null) assert.equal(snapshot.lifecycle.durableAdmission.waiting, waiting);
   };
   const write = [{sql: 'INSERT INTO ledger VALUES (2)'}, {
     sql: 'WITH RECURSIVE r(n) AS (VALUES(3) UNION ALL SELECT n+1 FROM r WHERE n < 1000000000) ' +
