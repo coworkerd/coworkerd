@@ -41,7 +41,16 @@ public:
     return reserveDirection(2 * bytes + overhead, false);
   }
 
-  kj::Own<void> reserveBodySender() { return reserveSender(BODY_WRITE_BYTES, 0); }
+  kj::Promise<kj::Own<void>> reserveBodyChunk(size_t bytes) {
+    KJ_REQUIRE(bytes > 0 && bytes <= BODY_WRITE_BYTES, "invalid native body chunk size");
+    const auto window = bytes + 4096;
+    const auto limit = bytes <= FRAGMENT_BYTES ? WIRE_LIMIT : BULK_WIRE_LIMIT;
+    while (window > limit - kj::min(limit, wireReserved->bytes)) {
+      if (wireReserved->available == kj::none) wireReserved->available.emplace();
+      co_await KJ_ASSERT_NONNULL(wireReserved->available).ready.addBranch();
+    }
+    co_return reserveWrite(window, 2 * bytes + 4096);
+  }
   WriteCredits writeCredits() const { return {sendWindow, wireReserved->bytes, wireReserved->senders}; }
   kj::Own<void> reservePacked(size_t bytes, size_t caps, bool outgoing) {
     KJ_REQUIRE(bytes <= PACKED_BYTES && caps <= PACKED_BYTES / sizeof(capnp::word),
@@ -51,30 +60,54 @@ public:
   }
   kj::Own<void> reservePackedWindow() { return reserveSender(FRAGMENT_BYTES, 0); }
   kj::Own<void> reserveBodyWrite(size_t bytes) {
-    KJ_REQUIRE(bytes <= BODY_WRITE_BYTES, "native body write is too large");
+    KJ_REQUIRE(bytes > 0 && bytes <= BODY_WRITE_BYTES, "native body write is too large");
     return reserveDirection(2 * bytes + 4096, false);
   }
 
-  void holdCanceledSend(kj::Promise<void> settled, kj::Own<void> credit) {
+  void holdCanceledSend(kj::Promise<void> settled, kj::Own<void> credit = nullptr) {
     draining.add(kj::mv(settled).attach(kj::mv(credit)));
   }
 
   capnp::ByteStreamFactory bytes;
 
 private:
+  static constexpr size_t WIRE_LIMIT = 8 << 20;
+  static constexpr size_t BULK_WIRE_LIMIT = WIRE_LIMIT - (256 << 10);
+
+  struct SendWindow {
+    struct Availability {
+      kj::PromiseFulfillerPair<void> signal = kj::newPromiseAndFulfiller<void>();
+      kj::ForkedPromise<void> ready = kj::mv(signal.promise).fork();
+    };
+    size_t bytes = 0;
+    size_t senders = 0;
+    kj::Maybe<Availability> available;
+
+    void release(size_t window) {
+      bytes -= window;
+      --senders;
+      KJ_IF_SOME(wait, available) {
+        wait.signal.fulfiller->fulfill();
+        available = kj::none;
+      }
+    }
+  };
+
   kj::Own<void> reserveSender(size_t maxPayload, size_t sourceBytes) {
-    // The socket window can grow by two calls before a producer must wait.
-    // Reserve framing for more than one segment per full 8 KiB pump write.
+    // Whole-value pumps use the native RPC flow window and can submit two
+    // extra calls before the runtime blocks a producer.
     const auto window = sendWindow + sendWindow / 128 + 2 * (maxPayload + 512);
-    constexpr size_t wireLimit = 8 << 20;
-    if (window > wireLimit - wireReserved->bytes)
+    if (window > BULK_WIRE_LIMIT - kj::min(BULK_WIRE_LIMIT, wireReserved->bytes))
       kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "native session streaming window"));
-    auto credit = reserveDirection(window + sourceBytes, true);
+    return reserveWrite(window, window + sourceBytes);
+  }
+
+  kj::Own<void> reserveWrite(size_t window, size_t charge) {
+    auto credit = reserveDirection(charge, true);
     wireReserved->bytes += window;
     ++wireReserved->senders;
     return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
-      reserved->bytes -= window;
-      --reserved->senders;
+      reserved->release(window);
     }));
   }
 
@@ -104,7 +137,7 @@ private:
   const size_t sendWindow;
   Reserve reserve;
   std::shared_ptr<std::array<size_t, 2>> reserved = std::make_shared<std::array<size_t, 2>>();
-  std::shared_ptr<WriteCredits> wireReserved = std::make_shared<WriteCredits>();
+  std::shared_ptr<SendWindow> wireReserved = std::make_shared<SendWindow>();
   kj::TaskSet draining;
 };
 
@@ -350,7 +383,7 @@ public:
     return kj::READY_NOW;
   }
 
-  kj::Promise<void> write(WriteContext context) override {
+  kj::Promise<void> writeChunk(WriteChunkContext context) override {
     auto& body = *destination;
     KJ_REQUIRE(!body.ended, "native body already closed");
     auto fragment = context.getParams().getBytes();
@@ -390,51 +423,52 @@ public:
         output(this->transport->bytes.capnpToKjExplicitEnd(kj::cp(this->target))) {}
 
   ~BodyOutput() noexcept(false) {
-    if (window.get() == nullptr) return;
+    if (ended) return;
     KJ_IF_SOME(signal, receipt) {
-      transport->holdCanceledSend(signal.abortRequest().send().ignoreResult(), kj::mv(window));
+      transport->holdCanceledSend(signal.abortRequest().send().ignoreResult());
     }
   }
 
-  kj::Promise<void> write(kj::ArrayPtr<const kj::byte> fragment) override {
-    if (fragment.size() == 0) return kj::READY_NOW;
-    startWriting();
-    return output->write(fragment);
+  kj::Promise<void> write(kj::ArrayPtr<const kj::byte> bytes) override {
+    KJ_REQUIRE(!ended, "native body already closed");
+    while (bytes.size() != 0) {
+      const auto length = kj::min(bytes.size(), BulkTransport::BODY_WRITE_BYTES);
+      co_await sendChunk(bytes.first(length));
+      bytes = bytes.slice(length);
+    }
   }
 
   kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
-    for (auto piece: pieces) {
-      if (piece.size() != 0) {
-        startWriting();
-        return output->write(pieces);
-      }
-    }
-    return kj::READY_NOW;
+    for (auto piece: pieces) co_await write(piece);
   }
 
   kj::Promise<void> end() override {
     KJ_REQUIRE(!ended, "native body already closed");
-    ended = true;
     co_await output->end();
-    window = nullptr;
+    ended = true;
   }
 
   kj::Promise<void> whenWriteDisconnected() override { return output->whenWriteDisconnected(); }
 
 private:
-  void startWriting() {
-    KJ_REQUIRE(!ended, "native body already closed");
-    if (window.get() == nullptr) {
-      window = transport->reserveBodySender();
-      receipt = target.getReceiptRequest().send().getReceipt();
-    }
+  kj::Promise<void> sendChunk(kj::ArrayPtr<const kj::byte> bytes) {
+    auto credit = co_await transport->reserveBodyChunk(bytes.size());
+    if (receipt == kj::none) receipt = target.getReceiptRequest().send().getReceipt();
+    auto request = target.writeChunkRequest();
+    request.setBytes(bytes);
+    auto settled = request.send().ignoreResult().attach(kj::mv(credit)).fork();
+    bool acknowledged = false;
+    // A canceled local write still owns its serialized bytes until the
+    // remote write finishes or acknowledges the separate body abort.
+    KJ_DEFER(if (!acknowledged) transport->holdCanceledSend(settled.addBranch()));
+    co_await settled.addBranch();
+    acknowledged = true;
   }
 
   WireBodyStream::Client target;
   std::shared_ptr<BulkTransport> transport;
   kj::Own<capnp::ExplicitEndOutputStream> output;
   kj::Maybe<MessageReceipt::Client> receipt;
-  kj::Own<void> window;
   bool ended = false;
 };
 

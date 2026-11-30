@@ -569,11 +569,9 @@ void exerciseNativeBodyWindow() {
   auto borrow = source.getSubstreamRequest();
   borrow.setCallback(kj::heap<capnp::ByteStream::SubstreamCallback::Server>());
   auto substream = timer.timeoutAfter(2 * kj::SECONDS, borrow.send()).wait(wait).getSubstream();
-  {
-    auto write = substream.writeRequest();
-    write.initBytes(native::BulkTransport::BODY_WRITE_BYTES);
-    timer.timeoutAfter(2 * kj::SECONDS, write.send()).wait(wait);
-  }
+  auto streamWrite = substream.writeRequest();
+  streamWrite.initBytes(native::BulkTransport::BODY_WRITE_BYTES);
+  auto pendingWrite = streamWrite.send().eagerlyEvaluate(nullptr);
   const auto deadline = timer.now() + 2 * kj::SECONDS;
   while (!stalled && timer.now() < deadline) timer.afterDelay(kj::MILLISECONDS).wait(wait);
   KJ_REQUIRE(stalled, "a live body holds reservations on both endpoints");
@@ -581,21 +579,29 @@ void exerciseNativeBodyWindow() {
   KJ_REQUIRE(singleWindow > 0 && used[0] > 0);
 
   std::vector<kj::Own<void>> others;
-  auto refusal = kj::runCatchingExceptions([&] {
-    for (size_t i = 0; i < 128; ++i) others.push_back(sender->reserveBodySender());
-  });
-  KJ_IF_SOME(error, refusal) {
-    KJ_REQUIRE(error.getType() == kj::Exception::Type::OVERLOADED);
-  } else {
-    KJ_FAIL_REQUIRE("session exceeded its aggregate wire window");
+  kj::Maybe<kj::Promise<kj::Own<void>>> waiting;
+  for (size_t i = 0; i < 128; ++i) {
+    auto next = sender->reserveBodyChunk(native::BulkTransport::BODY_WRITE_BYTES);
+    if (!next.poll(wait)) {
+      waiting = kj::mv(next);
+      break;
+    }
+    others.push_back(next.wait(wait));
   }
-  KJ_REQUIRE(!others.empty() && used[1] == singleWindow * (others.size() + 1));
-  KJ_REQUIRE(used[1] <= (8 << 20) && used[1] + singleWindow > (8 << 20));
+  KJ_REQUIRE(waiting != kj::none && !others.empty());
+  KJ_REQUIRE(used[1] == singleWindow * (others.size() + 1));
+  KJ_REQUIRE(sender->writeCredits().bytes < (8 << 20));
+  // A small neighbor can reserve space, and the next bulk write resumes
+  // after an earlier chunk releases its charge.
+  auto neighbor = sender->reserveBodyChunk(32).wait(wait);
+  KJ_REQUIRE(!KJ_ASSERT_NONNULL(waiting).poll(wait));
   others.pop_back();
-  others.push_back(sender->reserveBodySender());
+  others.push_back(timer.timeoutAfter(2 * kj::SECONDS, kj::mv(KJ_ASSERT_NONNULL(waiting))).wait(wait));
   others.clear();
+  neighbor = nullptr;
   KJ_REQUIRE(used[1] == singleWindow);
 
+  pendingWrite = nullptr;
   substream = nullptr;
   source = nullptr;
   const auto refunded = timer.now() + 2 * kj::SECONDS;

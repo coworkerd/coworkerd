@@ -180,7 +180,7 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
 # execution owner, owner incarnation and session incarnation.
 # Registration accepts with A (or H for reuse), refuses without a resource
 # with R, or refuses with L followed by one NativeResource ordinal.
-const nativeExecutionSessionProtocol :UInt16 = 6;
+const nativeExecutionSessionProtocol :UInt16 = 7;
 
 struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
   processIdentity @0 :Text;
@@ -286,6 +286,9 @@ interface NativeMessageReceipt @0xb368f1a846b7cbd9 {
 interface NativeBodyStream @0xc7a29de2a4807355 extends (import "/capnp/compat/byte-stream.capnp".ByteStream) {
   # Cancellation must use a separate capability so it can reach an awaiting writer.
   getReceipt @0 () -> (receipt :NativeMessageReceipt);
+  # Acknowledge after the receiving body consumes this fragment. The sender
+  # can then release the charge while the rest of the body remains open.
+  writeChunk @1 (bytes :Data) -> ();
 }
 
 struct NativePackedValue @0xe6bc08ecaeca0037 {
