@@ -1453,7 +1453,8 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
     auto& record = decoded->record;
     if (decoded->part)
       KJ_REQUIRE(record.nodeEpoch == nodeEpoch && record.nodeSeq == sequence, "local WAL part has the wrong position");
-    if (isolated.contains(sequence)) earlierExcluded[nodeEpoch][sequence] = std::move(record);
+    if (isolated.contains(sequence) || recoveryExcluded(record, decoded->part))
+      earlierExcluded[nodeEpoch][sequence] = std::move(record);
     else {
       auto& pending = earlier[nodeEpoch];
       if (auto prior = pending.find(sequence); prior != pending.end())
@@ -1639,9 +1640,11 @@ bool DurableLog::recoveryExcluded(const LogRecord& record, std::optional<Transac
   if (state == recoveryStates.end()) return false;
   const auto position = state->second.exclusions.find({record.shardEpoch, record.nodeSeq});
   if (position != state->second.exclusions.end()) {
-    if (!position->second.group) return true;
+    // Keep the legacy position-only rule even if a later owner epoch reused
+    // the position. Only a multipart record carries an identity to compare.
+    if (!part || !position->second.group) return true;
     const auto& group = state->second.groupExclusions.at(*position->second.group);
-    KJ_REQUIRE(part.has_value() && matchesRecoveryGroup(group, record, *part),
+    KJ_REQUIRE(matchesRecoveryGroup(group, record, *part),
         "a WAL record at an excluded position has a different identity", record.nodeSeq);
     return true;
   }
@@ -3698,7 +3701,7 @@ void DurableLog::isolate(const std::string& objectKey, uint64_t fromSeq, const s
 }
 
 void DurableLog::isolateRecords(const std::vector<uint64_t>& positions,
-    const std::string& objectKey, const std::string& reason) {
+    const std::string& objectKey, const std::string& reason, Object* recoveryTarget) {
   if (positions.empty()) return;
   std::set<uint64_t> dropped(positions.begin(), positions.end());
   std::vector<RecoveryEvent> exclusions;
@@ -3715,7 +3718,7 @@ void DurableLog::isolateRecords(const std::vector<uint64_t>& positions,
   for (auto sequence : positions) {
     auto record = parsed.find(sequence);
     if (record == parsed.end()) continue;
-    auto* object = objectOf(hostNameOf(record->second));
+    auto* object = recoveryTarget ? recoveryTarget : objectOf(hostNameOf(record->second));
     if (object == nullptr || !beginRepair(*object)) continue;
     if (auto part = readPart(sequence)) {
       const RecoveryGroupKey key{record->second.nodeEpoch, part->firstSequence};
@@ -4777,10 +4780,15 @@ void DurableLog::retireEarlierObject(uint64_t epoch, const std::string& hostName
   auto indexed = earlierByObject.find(std::string_view(hostName).substr(0, slash == std::string::npos ? 0 : slash));
   if (indexed == earlierByObject.end()) return;
   std::vector<uint64_t> sequences;
-  for (auto position = indexed->second.lower_bound({epoch, firstSeq});
+  // A legacy segment may name a later position of another object while this
+  // object still has a multipart group. Retire only the selected prefix.
+  const uint64_t begin = earlierParts.empty() ? firstSeq : 0;
+  for (auto position = indexed->second.lower_bound({epoch, begin});
        position != indexed->second.end() && position->first == epoch && position->second <= lastSeq; ++position) {
+    if (earlierParts.contains(*position)) break;
+    if (position->second < firstSeq) continue;
     auto record = held->second.find(position->second);
-    if (record != held->second.end() && hostNameOf(record->second) == hostName && !earlierParts.contains(*position))
+    if (record != held->second.end() && hostNameOf(record->second) == hostName)
       sequences.push_back(position->second);
   }
   for (const auto sequence : sequences) {
@@ -5108,6 +5116,13 @@ kj::Promise<DurableLog::EarlierSelection> DurableLog::selectEarlier(uint64_t epo
   std::map<std::string, std::set<uint32_t>, std::less<>> keys;  // the (object, facet) pairs indexed so far
   uint64_t next = reuse ? cached->firstSeq : 0;
   uint32_t counted = 0;
+  std::map<std::string, uint64_t, std::less<>> multipartStops;
+  if (auto held = earlier.find(epoch); held != earlier.end()) {
+    for (auto part = earlierParts.lower_bound({epoch, 0}); part != earlierParts.end() && part->first.first == epoch; ++part) {
+      const auto sequence = part->first.second;
+      multipartStops.try_emplace(held->second.at(sequence).objectName, sequence);
+    }
+  }
   for (;;) {
     auto held = earlier.find(epoch);
     if (held == earlier.end()) {
@@ -5120,9 +5135,18 @@ kj::Promise<DurableLog::EarlierSelection> DurableLog::selectEarlier(uint64_t epo
     for (auto it = held->second.lower_bound(next); it != held->second.end(); ++it) {
       const auto sequence = it->first;
       const auto& record = it->second;
-      if (earlierParts.contains({epoch, sequence})) continue;
+      if (reuse && sequence > cached->lastSeq) co_return out;
+      if (const auto stop = multipartStops.find(record.objectName); stop != multipartStops.end() && sequence >= stop->second) {
+        // Other objects can still be sealed. Publishing this one's later
+        // records would expose a history with a missing transaction.
+        next = sequence + 1;
+        if (++counted % 16 == 0 && monotonicTimeMs() - sliceStarted >= 0.5) {
+          more = true;
+          break;
+        }
+        continue;
+      }
       if (reuse) {
-        if (sequence > cached->lastSeq) co_return out;
         ++out.records;
         if (!out.firstSeq) out.firstSeq = sequence;
         out.lastSeq = sequence;
@@ -6355,8 +6379,8 @@ void DurableLog::excludeUnfinishedParts(Object& object, const RebuildReplay& rep
   for (const auto& [epoch, sequence] : replay.discardedLocalParts) {
     if (epoch == nodeEpoch && !earlierParts.contains({epoch, sequence})) {
       const auto record = parsed.find(sequence);
-      KJ_REQUIRE(record != parsed.end() && hostNameOf(record->second) == object.objectName,
-          "recovery cannot exclude a local WAL part from another data epoch", sequence);
+      KJ_REQUIRE(record != parsed.end() && record->second.objectName == object.namespaceId + "/" + object.objectId,
+          "recovery cannot exclude another object's local WAL part", sequence);
       current.push_back(sequence);
       continue;
     }
@@ -6368,7 +6392,7 @@ void DurableLog::excludeUnfinishedParts(Object& object, const RebuildReplay& rep
     addRecoveryGroupSequence(groups.at(key), record, part);
     previous.emplace_back(epoch, sequence);
   }
-  isolateRecords(current, object.objectName, "recovery discarded an unfinished WAL transaction");
+  isolateRecords(current, object.objectName, "recovery discarded an unfinished WAL transaction", &object);
   if (previous.empty()) return;
   std::vector<RecoveryEvent> exclusions;
   for (auto& [key, event] : groups) exclusions.push_back(std::move(event));
