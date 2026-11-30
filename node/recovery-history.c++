@@ -329,17 +329,19 @@ kj::Promise<std::shared_ptr<const DecodedSegment>> SegmentDecodeCache::load(std:
     slots->waiting.clear();
     for (auto& next : woken) if (next->isWaiting()) next->fulfill();
   });
+  auto checkStatus = [&](uint status) {
+    if (status != 200)
+      failStorage("a segment of a Durable Object's log is not on the store (" + key + ", HTTP " + std::to_string(status) + ")");
+  };
   GroupedDecode decoded;
   if (blockingGet) {
     // Download, digest, decode and grouping all on one worker thread.
     decoded = co_await decodeGroupedSegmentAsync({}, blockingGet, key);
-    KJ_REQUIRE(decoded.status == 200, "a segment of a Durable Object's log is not on the store", key.c_str(),
-        decoded.status);
+    checkStatus(decoded.status);
   } else {
     const auto began = monotonicTimeMs();
     auto response = co_await get(key);
-    KJ_REQUIRE(response.status == 200, "a segment of a Durable Object's log is not on the store", key.c_str(),
-        response.status);
+    checkStatus(response.status);
     const auto downloadMs = monotonicTimeMs() - began;
     decoded = co_await decodeGroupedSegmentAsync(std::move(response.bytes));
     decoded.downloadMs = downloadMs;

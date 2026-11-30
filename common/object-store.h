@@ -193,8 +193,9 @@ public:
   // Every object whose key starts with `prefix` (ListObjectsV2, page after page until the store says that was the
   // last one); `maxKeys` bounds one page.
   kj::Promise<ObjectListing> list(std::string prefix, uint32_t maxKeys = 1000);
+  // With startAfter, start a new listing strictly after a key that need not exist.
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t maxKeys = 1000,
-      std::string token = {}, std::string delimiter = {});
+      std::string token = {}, std::string delimiter = {}, std::string startAfter = {});
   // One LIST page with max-keys=1; does not follow continuation tokens.
   kj::Promise<bool> hasAny(std::string prefix);
   // DELETE. A key that does not exist is removed as well (S3 answers 204 either way).

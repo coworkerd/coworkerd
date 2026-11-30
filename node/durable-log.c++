@@ -4021,21 +4021,34 @@ kj::Promise<void> DurableLog::pollMultipartSuccessor() {
     multipartSuccessors.erase(next);
     co_return;
   }
-  const auto epoch = nodeEpoch;
-  const auto ownership = object->shardEpoch;
-  const auto input = next->second.inputRevision;
-  try {
-    ++multipartSealWork.successorPolls;
-    auto successor = co_await readManifest(object->namespaceId, object->objectId, next->second.checkedRevision);
-    if (!sealEpochCurrent(epoch) || object->state != ObjectState::GONE || object->shardEpoch != ownership) co_return;
-    auto proof = multipartSuccessors.find(host);
-    if (!successor || proof == multipartSuccessors.end() || proof->second.inputRevision != input) co_return;
-    if (successor->shardEpoch > ownership) co_await retireFencedTails(*object, *successor);
-    else proof->second.checkedRevision = std::max(proof->second.checkedRevision, successor->revision);
-  } catch (const kj::Exception& error) {
-    log("fenced-tail-proof-failed", "\"object\":" + quote(host) + ",\"error\":" +
-        quote(std::string(error.getDescription().cStr())));
-  }
+  const auto epoch = nodeEpoch, ownership = object->shardEpoch, input = next->second.inputRevision;
+  const auto current = [&]() -> MultipartSuccessor* {
+    if (!sealEpochCurrent(epoch) || object->state != ObjectState::GONE || object->shardEpoch != ownership) return nullptr;
+    const auto proof = multipartSuccessors.find(host);
+    return proof != multipartSuccessors.end() && proof->second.inputRevision == input ? &proof->second : nullptr;
+  };
+  const auto prefix = objectManifestPrefix(object->namespaceId, object->objectId);
+  const auto listed = std::max(next->second.listedRevision, next->second.checkedRevision);
+  const auto token = next->second.listingToken;
+  // Read one page this tick. On a quiet object the range is empty, even if
+  // thousands of older revisions remain. Finish listing before reading a
+  // candidate so a retained intermediate revision cannot mask the latest.
+  ++multipartSealWork.successorPolls;
+  auto page = co_await store->listPage(prefix + "/", 1000, token, {},
+      token.empty() ? revisionKey(prefix, listed) : std::string());
+  auto* proof = current();
+  if (proof == nullptr) co_return;
+  proof->listedRevision = std::max(proof->listedRevision, listed);
+  for (const auto& entry : page.objects)
+    if (auto revision = parseRevision(entry.key, prefix)) proof->listedRevision = std::max(proof->listedRevision, *revision);
+  proof->listingToken = std::move(page.nextToken);
+  if (!proof->listingToken.empty() || proof->listedRevision <= proof->checkedRevision) co_return;
+
+  auto successor = co_await readManifestRevision(object->namespaceId, object->objectId, proof->listedRevision);
+  proof = current();
+  if (proof == nullptr || successor.revision <= proof->checkedRevision) co_return;
+  if (successor.shardEpoch > ownership) co_await retireFencedTails(*object, successor, true);
+  else proof->checkedRevision = successor.revision;
 }
 
 // Seals the records this node's peers hold, in sequence order up to a complete transaction boundary.
@@ -4795,21 +4808,23 @@ kj::Promise<bool> DurableLog::writeManifest(Object& object, bool withSnapshot,
 
 // The object's latest manifest: the revisions are listed and the largest read (the design leaves the `current` hint
 // out of this path -- a reader lists, and only when it rebuilds, which is the cheaper of the two).
-kj::Promise<std::optional<ObjectManifest>> DurableLog::readManifest(std::string namespaceId,
-    std::string objectId, uint64_t afterRevision) {
+kj::Promise<std::optional<ObjectManifest>> DurableLog::readManifest(std::string namespaceId, std::string objectId) {
   const auto prefix = objectManifestPrefix(namespaceId, objectId);
-  auto listing = co_await store->list(prefix + "/");
-  const auto revision = latestRevision(listing, prefix);
-  if (revision <= afterRevision) co_return std::nullopt;
+  const auto revision = latestRevision(co_await store->list(prefix + "/"), prefix);
+  if (!revision) co_return std::nullopt;
+  co_return co_await readManifestRevision(std::move(namespaceId), std::move(objectId), revision);
+}
+
+kj::Promise<ObjectManifest> DurableLog::readManifestRevision(std::string namespaceId, std::string objectId, uint64_t revision) {
   auto object = co_await store->get(objectManifestKey(namespaceId, objectId, revision));
   requireStorage(object.status == 200, "the listed Durable Object manifest could not be read");
   auto manifest = parseObjectManifest(object.bytes);
-  if (!manifest) {
+  if (!manifest || manifest->revision != revision || manifest->namespaceId != namespaceId || manifest->objectId != objectId) {
     log("manifest-unreadable", "\"object\":" + quote(namespaceId + "/" + objectId) + ",\"revision\":\"" +
             std::to_string(revision) + "\"");
     failStorage("the latest Durable Object manifest is invalid");
   }
-  co_return manifest;
+  co_return std::move(*manifest);
 }
 
 void DurableLog::rememberParsedRecord(const LogRecord& record) {
@@ -4851,12 +4866,23 @@ void DurableLog::unindexEarlierRecord(EarlierPosition position, const LogRecord&
   if (indexed->second.empty()) earlierByObject.erase(indexed);
 }
 
+namespace {
+constexpr kj::Exception::DetailTypeId UNFINISHED_PUBLISHED_WAL = 0x636f772d77616c70ull;
+}
+
 // A newer snapshot is a cut, not a per-record receipt. Report unaccounted
 // confirmed bytes distinctly from a proven transfer and keep the old segment.
-kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectManifest& manifest) {
+kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectManifest& manifest, bool reportReadFailure) {
+  constexpr uint32_t MAX_PROOF_ATTEMPTS = 5;
+  const auto prior = fencedTailReadAttempts.find(object.objectName);
+  if (reportReadFailure && prior != fencedTailReadAttempts.end() && prior->second.first == manifest.revision &&
+      prior->second.second >= MAX_PROOF_ATTEMPTS)
+    failStorage("the successor proof read reached its retry limit for this manifest revision");
   ++multipartSealWork.proofPasses;
   const auto remember = multipartSuccessors.find(object.objectName);
   const auto input = remember == multipartSuccessors.end() ? std::nullopt : std::optional(remember->second.inputRevision);
+  if (remember != multipartSuccessors.end())
+    remember->second.listedRevision = std::max(remember->second.listedRevision, manifest.revision);
   const auto epoch = nodeEpoch, ownership = object.shardEpoch;
   bool checked = false;
   KJ_DEFER({
@@ -4907,9 +4933,10 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   const auto attempt = [&]() {
     auto& attempts = fencedTailReadAttempts[object.objectName];
     if (attempts.first != manifest.revision) attempts = {manifest.revision, 0};
-    if (attempts.second < 5) return ++attempts.second;
+    if (attempts.second < MAX_PROOF_ATTEMPTS) return ++attempts.second;
     return uint32_t{0};
   }();
+  bool proofRead = false;
   if (attempt) {
     try {
       std::map<uint32_t, uint64_t> snapshot;
@@ -4926,11 +4953,17 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
         if (candidate != held.end() && (record.ownerSealed || !excluded.contains(position)) &&
             candidate->second.digest == sha256Hex(encode(record, entry.part))) transferred.insert(position);
       }
+      proofRead = true;
     } catch (const kj::Exception& error) {
+      if (reportReadFailure && error.getDetail(UNFINISHED_PUBLISHED_WAL) != kj::none) {
+        checked = true;  // This readable revision does not prove a complete transaction.
+        co_return;
+      }
       log("fenced-tail-pending", "\"object\":" + quote(object.objectName) + ",\"revision\":\"" +
-          std::to_string(manifest.revision) + "\",\"attempt\":" + std::to_string(attempt ? attempt : 5) +
+          std::to_string(manifest.revision) + "\",\"attempt\":" + std::to_string(attempt) +
           ",\"error\":" + quote(std::string(error.getDescription().cStr())));
-      if (attempt < 5) co_return;
+      if (reportReadFailure) throw;
+      if (attempt < MAX_PROOF_ATTEMPTS) co_return;
     }
   }
   auto superseded = [&](const Position& position, const Held& record) {
@@ -5020,9 +5053,9 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   }
   if (released.size() < held.size())
     log("fenced-tail-pending", "\"object\":" + quote(object.objectName) + ",\"revision\":\"" +
-        std::to_string(manifest.revision) + "\",\"attempt\":" + std::to_string(attempt ? attempt : 5) +
+        std::to_string(manifest.revision) + "\",\"attempt\":" + std::to_string(attempt ? attempt : MAX_PROOF_ATTEMPTS) +
         ",\"records\":" + std::to_string(held.size() - released.size()));
-  checked = true;
+  checked = proofRead;
 }
 
 // A snapshot: after a checkpoint the database file holds every transaction of the generations before it, so the
@@ -6901,8 +6934,12 @@ void requirePublishedTransactions(const std::vector<TransactionRecord>& history,
     KJ_REQUIRE(result != TransactionBoundaryValidator::Result::INVALID,
         "published WAL transaction is invalid", position.second, error.c_str());
   }
-  for (const auto& [facet, validator] : facets)
-    KJ_REQUIRE(!validator.hasUnfinishedTransaction(), "published WAL transaction is incomplete", facet);
+  for (const auto& [facet, validator] : facets) {
+    if (!validator.hasUnfinishedTransaction()) continue;
+    auto error = KJ_EXCEPTION(FAILED, "published WAL transaction is incomplete", facet);
+    error.setDetail(UNFINISHED_PUBLISHED_WAL, kj::heapArray<kj::byte>(1));
+    kj::throwFatalException(kj::mv(error));
+  }
 }
 
 kj::Promise<std::vector<TransactionRecord>> validatePublishedHistory(std::vector<TransactionRecord> history,

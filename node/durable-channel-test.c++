@@ -2444,16 +2444,32 @@ struct DurableLogChannelTest {
           heldReads.insert(prefix);
           co_await gate->second.addBranch();
         }
-        std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
-        for (const auto& [name, bytes] : objects) {
-          if (!name.starts_with(prefix)) continue;
+        ++listCalls[prefix];
+        if (unreadable.contains(prefix)) {
+          co_await send(response, 503, "");
+          co_return;
+        }
+        const auto token = decode(parameter(query, "continuation-token"));
+        const auto after = token.empty() ? decode(parameter(query, "start-after")) : token;
+        const auto limit = size_t(std::stoul(parameter(query, "max-keys")));
+        auto at = after.empty() ? objects.lower_bound(prefix) : objects.upper_bound(after);
+        std::string xml = "<ListBucketResult>", last;
+        size_t keys = 0;
+        for (; at != objects.end() && at->first.starts_with(prefix) && keys < limit; ++at, ++keys) {
+          const auto& [name, bytes] = *at;
           xml += "<Contents><Key>" + name + "</Key><LastModified>2026-11-20T00:00:00.000Z</LastModified><Size>" +
               std::to_string(bytes.size()) + "</Size></Contents>";
+          last = name;
         }
+        listedKeys[prefix] += keys;
+        if (at != objects.end() && at->first.starts_with(prefix))
+          xml += "<IsTruncated>true</IsTruncated><NextContinuationToken>" + last + "</NextContinuationToken>";
+        else xml += "<IsTruncated>false</IsTruncated>";
         co_await send(response, 200, xml + "</ListBucketResult>");
         co_return;
       }
       if (method == kj::HttpMethod::GET) {
+        ++getCalls[key];
         if (auto gate = reads.find(key); gate != reads.end()) {
           heldReads.insert(key);
           co_await gate->second.addBranch();
@@ -2488,6 +2504,7 @@ struct DurableLogChannelTest {
     }
     std::map<std::string, std::string> objects;
     std::set<std::string> unreadable;
+    std::map<std::string, uint64_t> listCalls, listedKeys, getCalls;
     std::map<std::string, kj::ForkedPromise<void>> reads;
     std::set<std::string> heldReads;
     std::string hold, fail;
@@ -3392,7 +3409,8 @@ struct DurableLogChannelTest {
       std::string_view mode) {
     auto& timer = io.provider->getTimer();
     DurableLog::Settings settings{"new", "new-instance", disk, {}};
-    const bool measure = mode.starts_with("seal-multipart-idle-");
+    const bool verifyStore = mode == "seal-multipart-proof-store";
+    const bool measure = verifyStore || mode.starts_with("seal-multipart-idle-");
     settings.config.segmentBytes = measure ? 16u << 20 : 64u << 10;
     DurableLog log(settings, config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, {});
     log.setNodeEpoch(9).wait(io.waitScope);
@@ -3427,10 +3445,11 @@ struct DurableLogChannelTest {
       log.nextSeq = log.appendedSeq = sequence;
     };
     if (measure) {
-      const uint64_t count = mode.ends_with("-64") ? 64 : 4096;
+      const uint64_t count = mode.ends_with("-4096") ? 4096 : 64;
       const uint64_t parts = count == 64 ? 2 : 128;
       const std::string page(512, 'p');
       const auto host = durableHostName(ns, a, 1);
+      const auto manifestPrefix = objectManifestPrefix(ns, a) + "/";
       auto& owner = log.objects.at(host);
       uint64_t sequence = 0;
       for (uint64_t group = 0; group < parts / 2; ++group) {
@@ -3454,15 +3473,18 @@ struct DurableLogChannelTest {
         const auto segments = log.segmentNumber;
         for (int tick = 1; tick <= ticks; ++tick) {
           log.multipartSealWork = {};
+          const auto pages = store.listCalls[manifestPrefix], keys = store.listedKeys[manifestPrefix];
           log.sealNow("idle").wait(io.waitScope);
+          const auto pagesRead = store.listCalls[manifestPrefix] - pages, keysRead = store.listedKeys[manifestPrefix] - keys;
+          KJ_REQUIRE(pagesRead == expectedPolls && keysRead == 0, pagesRead, keysRead);
           const auto& work = log.multipartSealWork;
           KJ_REQUIRE(work.positions == 1 && work.metadataDecodes == 0 &&
               work.successorPolls == expectedPolls && work.proofPasses == 0 && work.proofDecodes == 0,
               work.positions, work.metadataDecodes, work.successorPolls, work.proofPasses, work.proofDecodes);
           std::cerr << phase << " retained=" << log.records.size() << " parts=" << parts << " tick=" << tick
               << " visits=" << work.positions << " metadata=" << work.metadataDecodes << " polls=" << work.successorPolls
-              << " proof=" << work.proofPasses << " proofDecodes=" << work.proofDecodes
-              << " uploads=" << log.segmentNumber - segments << '\n';
+              << " pages=" << pagesRead << " keys=" << keysRead << " proof=" << work.proofPasses
+              << " proofDecodes=" << work.proofDecodes << " uploads=" << log.segmentNumber - segments << '\n';
         }
         KJ_REQUIRE(log.segmentNumber == segments && log.sealedSeq == 0 && trims.empty());
       };
@@ -3488,19 +3510,106 @@ struct DurableLogChannelTest {
       successor.namespaceId = ns;
       successor.objectId = a;
       successor.shard = 1;
+      successor.shardEpoch = 1;
+      successor.writerNodeId = "new";
+      const uint64_t history = count == 4096 ? 2305 : 8;
+      for (successor.revision = 1; successor.revision < history; ++successor.revision)
+        store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
       successor.shardEpoch = 2;
-      successor.revision = 1;
       successor.writerNodeId = "successor";
-      store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+      const auto checkedKey = objectManifestKey(ns, a, successor.revision);
+      store.objects[checkedKey] = objectManifestJson(successor);
       KJ_REQUIRE(!log.writeManifest(owner, false).wait(io.waitScope));
+      KJ_REQUIRE(store.listCalls[manifestPrefix] == (history + 999) / 1000 &&
+          store.listedKeys[manifestPrefix] == history && store.getCalls[checkedKey] == 1);
+      std::cerr << "manifest-history=" << history << " full-list-pages=" << store.listCalls[manifestPrefix]
+          << " full-list-keys=" << store.listedKeys[manifestPrefix] << '\n';
       idle("awaiting-successor-proof", 1);
+      KJ_REQUIRE(store.getCalls[checkedKey] == 1);
+
+      // StartAfter still works when the last checked key and an intermediate
+      // revision have been removed. Read the newest revision in the range.
+      store.objects.erase(checkedKey);
+      successor.revision += 2;
+      const auto intermediate = objectManifestKey(ns, a, successor.revision);
+      store.objects[intermediate] = objectManifestJson(successor);
+      successor.revision += 2;
       successor.segments.push_back({ref.nodeId, ref.nodeEpoch, ref.segment, ref.firstSeq, ref.lastSeq, 1});
-      ++successor.revision;
-      store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+      if (verifyStore) {
+        const std::string otherId(64, '3');
+        const auto otherHost = durableHostName(ns, otherId, 1);
+        auto& other = log.objects[otherHost];
+        other.objectName = otherHost;
+        other.shardEpoch = 1;
+        other.state = DurableLog::ObjectState::LOCAL;
+        log.locate(other, ns, otherId, 1);
+        add(recoveryPage(ns + "/" + otherId, page), ++sequence, std::nullopt);
+        log.markObjectGone(other);
+        log.sealNow("other-no-successor").wait(io.waitScope);
+
+        auto expectFailure = [&](const char* reason) {
+          const auto error = kj::runCatchingExceptions([&] { log.sealNow(reason).wait(io.waitScope); });
+          KJ_REQUIRE(error != kj::none && isStorageFailure(KJ_ASSERT_NONNULL(error)), reason);
+          KJ_REQUIRE(log.sealedSeq == 0 && trims.empty() && log.records.contains(1) && !log.transferredTailRecords);
+        };
+        addLegacy();
+        store.unreadable.insert(manifestPrefix);
+        expectFailure("list-failed");
+        KJ_REQUIRE(log.readManifest(ns, b).wait(io.waitScope)->revision == neighbor->revision);
+        store.unreadable.erase(manifestPrefix);
+        log.sealNow("other-object-turn").wait(io.waitScope);
+        const auto neighborAfter = log.readManifest(ns, b).wait(io.waitScope);
+        KJ_REQUIRE(neighborAfter.has_value() && neighborAfter->revision > neighbor->revision);
+
+        const auto malformed = objectManifestKey(ns, a, successor.revision);
+        store.objects[malformed] = "{}";
+        expectFailure("invalid-manifest");
+        KJ_REQUIRE(store.getCalls[malformed] == 1 && store.getCalls[intermediate] == 0);
+        log.sealNow("other-object-turn").wait(io.waitScope);
+
+        // A changed suffix can itself take several pages. Take only one on
+        // this turn and leave even the newest valid manifest unread until the
+        // listing is complete.
+        auto waiting = successor;
+        waiting.segments.clear();
+        for (uint64_t offset = 1; offset <= 1000; ++offset) {
+          waiting.revision = successor.revision + 2 * offset;
+          store.objects[objectManifestKey(ns, a, waiting.revision)] = objectManifestJson(waiting);
+        }
+        successor.revision = waiting.revision + 3;
+        const auto latest = objectManifestKey(ns, a, successor.revision);
+        store.objects[latest] = objectManifestJson(successor);
+        const auto pages = store.listCalls[manifestPrefix], keys = store.listedKeys[manifestPrefix];
+        log.sealNow("one-page").wait(io.waitScope);
+        KJ_REQUIRE(store.listCalls[manifestPrefix] == pages + 1 && store.listedKeys[manifestPrefix] == keys + 1000 &&
+            store.getCalls[latest] == 0 && store.getCalls[objectManifestKey(ns, a, waiting.revision)] == 0);
+        log.sealNow("other-object-turn").wait(io.waitScope);
+        store.unreadable.insert(latest);
+        expectFailure("manifest-get-failed");
+        KJ_REQUIRE(store.listCalls[manifestPrefix] == pages + 2 && store.listedKeys[manifestPrefix] == keys + 1001);
+        store.unreadable.erase(latest);
+
+        log.sealNow("other-object-turn").wait(io.waitScope);
+        store.unreadable.insert(key);
+        expectFailure("proof-segment-get-failed");
+        store.unreadable.erase(key);
+        KJ_REQUIRE(store.listCalls[manifestPrefix] == pages + 3 && store.listedKeys[manifestPrefix] == keys + 1001);
+        log.sealNow("other-object-turn").wait(io.waitScope);
+        log.sealNow("retry-same-revision").wait(io.waitScope);
+        KJ_REQUIRE(log.transferredTailRecords == parts && !log.records.contains(1) && !log.records.contains(parts) &&
+            log.records.contains(count + 2), "the other fenced object still has no proof");
+        KJ_REQUIRE(log.sealedSeq == count + 1 && !trims.empty() && trims.back() == count + 1);
+        return;
+      }
+      const auto latest = objectManifestKey(ns, a, successor.revision);
+      store.objects[latest] = objectManifestJson(successor);
+      const auto pagesBefore = store.listCalls[manifestPrefix], keysBefore = store.listedKeys[manifestPrefix];
       log.sealNow("proof").wait(io.waitScope);
+      KJ_REQUIRE(store.listCalls[manifestPrefix] == pagesBefore + 1 && store.listedKeys[manifestPrefix] == keysBefore + 2 &&
+          store.getCalls[intermediate] == 0 && store.getCalls[latest] == 1);
       log.sealNow("trim").wait(io.waitScope);
       KJ_REQUIRE(log.transferredTailRecords == parts && log.records.empty() &&
-          log.sealedSeq == count + 1 && trims.back() == count + 1);
+          log.sealedSeq == count + 1 && !trims.empty() && trims.back() == count + 1);
       return;
     }
     auto wal = recoveryWal(ns + "/" + a, {{partial, false}, {done, true}});
@@ -3652,13 +3761,15 @@ struct DurableLogChannelTest {
       if (mode == "seal-multipart-fenced-published") {
         KJ_REQUIRE(log.multipartPublished.contains(1) && log.multipartPublished.contains(3));
         log.markObjectGone(object);
-        successor.segments.clear();
+        successor.segments.resize(1);  // A readable revision naming only the first part is still pending.
         store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
         // B can finish publication using the same segment. Its trim remains
         // blocked on A until a later poll sees the successor's complete proof.
         log.sealNow("finish-neighbor").wait(io.waitScope);
         KJ_REQUIRE(log.sealedSeq == 0 && trims.empty() && log.records.contains(1) && log.records.contains(3));
+        const auto proofPasses = log.multipartSealWork.proofPasses;
         log.sealNow("require-successor").wait(io.waitScope);
+        KJ_REQUIRE(proofPasses == 1 && log.multipartSealWork.proofPasses == proofPasses);
         KJ_REQUIRE(!log.multipartPublished.contains(1) && !log.multipartPublished.contains(3) &&
             log.records.contains(1) && log.records.contains(3) && log.sealedSeq == 0);
         successor.segments = complete;

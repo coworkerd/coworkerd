@@ -1102,8 +1102,8 @@ private:
   void pumpRebuilds();
   void promoteRebuild(const std::string&);
   kj::Promise<void> rebuildAttempt(std::string objectName, std::string reason, RebuildRun&);
-  kj::Promise<std::optional<ObjectManifest>> readManifest(std::string namespaceId, std::string objectId,
-      uint64_t afterRevision = 0);
+  kj::Promise<std::optional<ObjectManifest>> readManifest(std::string namespaceId, std::string objectId);
+  kj::Promise<ObjectManifest> readManifestRevision(std::string namespaceId, std::string objectId, uint64_t revision);
   kj::Promise<uint64_t> recoveryLowerBound(const ObjectIdentity&, const std::optional<ObjectManifest>&,
       bool preparingLocally);
   kj::Promise<void> downloadSnapshot(const std::string& objectName, const ObjectManifest& manifest,
@@ -1139,7 +1139,7 @@ private:
   kj::Promise<void> forceRecoverySnapshot(std::string objectName, bool healing = false, bool local = false,
       std::string staging = {}, std::function<void()> validate = {});
   kj::Promise<void> healLoop();
-  kj::Promise<void> retireFencedTails(Object& object, const ObjectManifest& manifest);
+  kj::Promise<void> retireFencedTails(Object& object, const ObjectManifest& manifest, bool reportReadFailure = false);
   class ReplayState;
   kj::Promise<std::map<uint32_t, Facet>> replayToAsync(RootStorageRef destination, std::string historyName,
       uint64_t bookkeepingEpoch, std::string staging, std::vector<TransactionRecord> history,
@@ -1212,6 +1212,10 @@ private:
   std::map<std::string, uint64_t> multipartSealPublishedThrough;
   struct MultipartSuccessor {
     uint64_t checkedRevision = 0, inputRevision = 0;
+    // Listing progress survives failed GETs. Only a successful proof check can
+    // advance checkedRevision and suppress the next read of this manifest.
+    uint64_t listedRevision = 0;
+    std::string listingToken;
   };
   std::map<std::string, MultipartSuccessor> multipartSuccessors;
   std::string multipartSuccessorCursor;
