@@ -1,5 +1,7 @@
 #pragma once
 
+#include "native-wire-trace.h"
+
 #include "coworkerd.capnp.h"
 
 #include <capnp/compat/byte-stream.h>
@@ -40,6 +42,7 @@ public:
   }
 
   kj::Own<void> reserveBodySender() { return reserveSender(BODY_WRITE_BYTES, 0); }
+  WriteCredits writeCredits() const { return {sendWindow, wireReserved->bytes, wireReserved->senders}; }
   kj::Own<void> reservePacked(size_t bytes, size_t caps, bool outgoing) {
     KJ_REQUIRE(bytes <= PACKED_BYTES && caps <= PACKED_BYTES / sizeof(capnp::word),
         "native JS RPC value exceeds the transport limit");
@@ -64,11 +67,15 @@ private:
     // Reserve framing for more than one segment per full 8 KiB pump write.
     const auto window = sendWindow + sendWindow / 128 + 2 * (maxPayload + 512);
     constexpr size_t wireLimit = 8 << 20;
-    if (window > wireLimit - *wireReserved)
+    if (window > wireLimit - wireReserved->bytes)
       kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "native session streaming window"));
     auto credit = reserveDirection(window + sourceBytes, true);
-    *wireReserved += window;
-    return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] { *reserved -= window; }));
+    wireReserved->bytes += window;
+    ++wireReserved->senders;
+    return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
+      reserved->bytes -= window;
+      --reserved->senders;
+    }));
   }
 
   kj::Own<void> reserveDirection(size_t charge, bool outgoing) {
@@ -97,7 +104,7 @@ private:
   const size_t sendWindow;
   Reserve reserve;
   std::shared_ptr<std::array<size_t, 2>> reserved = std::make_shared<std::array<size_t, 2>>();
-  std::shared_ptr<size_t> wireReserved = std::make_shared<size_t>();
+  std::shared_ptr<WriteCredits> wireReserved = std::make_shared<WriteCredits>();
   kj::TaskSet draining;
 };
 

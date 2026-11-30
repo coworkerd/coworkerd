@@ -113,11 +113,13 @@ const sharedRetire = scenario === 'shared-application-retiring';
 const cancelRegistration = scenario === 'shared-application-registration-cancel';
 const sharedRegistration = scenario === 'shared-application-concurrent-registration' || cancelRegistration;
 const sharedSlowReader = scenario === 'shared-application-slow-reader';
+const sharedWireBounds = scenario === 'shared-application-wire-bounds';
 const sharedWriteCredits = scenario === 'shared-application-write-credits';
 const sharedWebSocket = scenario === 'shared-application-websocket';
 const sharedJsRpc = scenario === 'shared-application-js-rpc';
 const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined ||
-  sharedFence || sharedRetire || sharedRegistration || sharedSlowReader || sharedWriteCredits || sharedWebSocket || sharedJsRpc;
+  sharedFence || sharedRetire || sharedRegistration || sharedSlowReader || sharedWireBounds ||
+  sharedWriteCredits || sharedWebSocket || sharedJsRpc;
 const coldRegistration = scenario === 'session-registration-cold-abandon';
 const memoryPlacementMiB = httpMemory ? Number(busyArg) : 64;
 if (httpMemory) assert.ok(Number.isInteger(memoryPlacementMiB) && memoryPlacementMiB >= 8 && memoryPlacementMiB <= 64);
@@ -152,6 +154,7 @@ const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(COWORKERD_|WORKERD_)/.test(key))),
   TMPDIR: scratch,
   ...(sharedApplication || coldRegistration ? { COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' } : {}),
+  ...(sharedWireBounds ? { COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST: '1' } : {}),
   ...(sharedFence ? { COWORKERD_TEST_ORDINARY_JOIN_GATE: ordinaryGate } : {}),
   ...(sharedRetire ? { COWORKERD_NATIVE_SHARED_HOLD_OPEN_FOR_TEST: sharedRotationGate } : {}),
   ...(sharedRegistration ? { COWORKERD_NATIVE_SHARED_HOLD_REGISTRATION_FOR_TEST: sharedRegistrationGate } : {}),
@@ -321,6 +324,7 @@ fixtureRun: try {
     let inputGate = "idle";
     let ordinaryHeld = 0;
     let ordinaryDownloadBytes = 0;
+    const heldUploads = new Map();
     const ordinaryEntries = new Map();
     export class Counter extends DurableObject {
       instance = crypto.randomUUID();
@@ -487,18 +491,32 @@ fixtureRun: try {
         }
         if (url.searchParams.has("download")) {
           const total = 16 * 1024 * 1024;
+          let produced = 0;
           const body = new ReadableStream({
             pull(controller) {
               const chunk = new Uint8Array(64 * 1024).fill(117);
               controller.enqueue(chunk);
               ordinaryDownloadBytes += chunk.byteLength;
-              if (ordinaryDownloadBytes === total) controller.close();
+              produced += chunk.byteLength;
+              if (produced === total) controller.close();
             },
           });
           return new Response(body, {headers: {"content-length": String(total)}});
         }
         if (url.searchParams.has("downloadProgress")) {
           return Response.json({instance: isolate, entries: ordinaryEntries.get(marker), ordinaryDownloadBytes});
+        }
+        if (url.searchParams.has("holdUpload")) {
+          await new Promise(resolve => heldUploads.set(marker, resolve));
+          const bytes = new Uint8Array(await request.arrayBuffer());
+          return Response.json({bytes: bytes.length, valid: bytes.every(byte => byte === 121)});
+        }
+        if (url.searchParams.has("releaseUploads")) {
+          for (const release of heldUploads.values()) release();
+          heldUploads.clear();
+        }
+        if (url.searchParams.has("wireState")) {
+          return Response.json({instance: isolate, uploads: heldUploads.size, ordinaryDownloadBytes});
         }
         if (url.searchParams.has("hold")) {
           ++ordinaryHeld;
@@ -686,6 +704,87 @@ fixtureRun: try {
       assert.ok(refunded.bulkReceivePeakBytes >= 2 * answer.length, JSON.stringify(refunded));
       assert.ok(refunded.bulkSendPeakBytes >= 2 * answer.length, JSON.stringify(refunded));
       console.log(JSON.stringify({scenario, session: durable.session, ...answer, refunded}));
+      break fixtureRun;
+    }
+    if (sharedWireBounds) {
+      const url = `http://127.0.0.1:${port}/native-ordinary?nativeOrdinary`;
+      const small = async (marker, extra = '') => {
+        const response = await fetch(`${url}&marker=${marker}${extra}`, {signal: AbortSignal.timeout(5000)});
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      const warm = await small('warm');
+      const endpoint = await observe(() => receipts('ordinary').at(-1), 'warm shared writer');
+      const collectTimes = async prefix => {
+        const times = [];
+        for (let i = 0; i < 20; ++i) {
+          const start = performance.now();
+          const result = await small(`${prefix}-${i}`);
+          times.push(performance.now() - start);
+          assert.equal(result.instance, warm.instance);
+          assert.equal(result.entries, 1);
+        }
+        return times;
+      };
+      const aloneMs = await collectTimes('alone');
+      const uploadSize = 3 * 1024 * 1024;
+      const downloads = [];
+      const uploads = [0, 1].map(index => fetch(`${url}&marker=upload-${index}&holdUpload`, {
+        method: 'POST', body: Buffer.alloc(uploadSize, 121), signal: AbortSignal.timeout(10000),
+      }).then(async response => {
+        assert.equal(response.status, 200);
+        assert.deepEqual(await response.json(), {bytes: uploadSize, valid: true});
+      }));
+      for (const upload of uploads) upload.catch(() => {});
+      try {
+        await observe(async () => (await small('wait-uploads', '&wireState')).uploads === 2, 'two held upload readers');
+        for (let index = 0; index < 2; ++index) {
+          const stream = await new Promise((resolve, reject) => {
+            get(`${url}&marker=download-${index}&download`, {signal: AbortSignal.timeout(10000)}, response => {
+              response.pause();
+              resolve(response);
+            }).once('error', reject);
+          });
+          assert.equal(stream.statusCode, 200);
+          downloads.push(stream);
+        }
+        const besideMs = await collectTimes('beside');
+        const stalled = await small('still-held', '&wireState');
+        assert.equal(stalled.uploads, 2);
+        assert.ok(stalled.ordinaryDownloadBytes > 0 && stalled.ordinaryDownloadBytes < 32 * 1024 * 1024);
+        await small('release', '&releaseUploads');
+        const read = downloads.map(async stream => {
+          let bytes = 0;
+          for await (const piece of stream) {
+            assert.ok(piece.every(byte => byte === 117));
+            bytes += piece.length;
+          }
+          assert.equal(bytes, 16 * 1024 * 1024);
+        });
+        await Promise.all([...uploads, ...read]);
+        const released = await observe(async () => {
+          const resources = await nodeResources();
+          return resources.bulkSendBytes === 0 && resources.bulkReceiveBytes === 0 && resources;
+        }, 'both directions returned bulk credits');
+        const samples = value => [...value.matchAll(/^\[native-write-trace\] (\{[^\n]+\})$/gm)]
+          .map(match => JSON.parse(match[1]))
+          .filter(row => row.session === endpoint.session && row.owner === endpoint.owner &&
+              row.generation === endpoint.generation);
+        const wire = await observe(async () => {
+          const child = await readFile(join(stack, 'logs', 'workerd.log'), 'utf8');
+          const data = {node: samples(sharedDiagnostics), child: samples(child)};
+          return Object.values(data).every(rows => rows.some(row => row.senders >= 2)) && data;
+        }, 'two charged senders sampled on both native endpoints');
+        for (const [side, rows] of Object.entries(wire)) {
+          assert.ok(rows.every(row => row.side === side && row.window > 0 && row.credit <= 8 * 1024 * 1024 &&
+              row.queued + row.active <= 10 * 1024 * 1024 && row.largest <= 68 * 1024 && row.framing > 0),
+            JSON.stringify(rows));
+        }
+        assert.ok(receipts('ordinary').every(row => row.session === endpoint.session));
+        console.log(JSON.stringify({scenario, session: endpoint.session, aloneMs, besideMs, stalled, wire, released}));
+      } finally {
+        for (const stream of downloads) stream.destroy();
+      }
       break fixtureRun;
     }
     if (sharedWebSocket) {

@@ -147,7 +147,7 @@ bool workerdInherits(std::string_view name) {
       "COWORKERD_TRACE_DIR", "COWORKERD_TRACE_PROGRAM", "COWORKERD_TRACE_STACK", "COWORKERD_THREADED_TRACE_FOR_TEST",
       "COWORKERD_THREADED_SOURCE_DELAY_FOR_TEST", "COWORKERD_TEST_ORDINARY_START_LIMIT",
       "COWORKERD_TEST_ORDINARY_JOIN_GATE", "COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST",
-      "COWORKERD_NATIVE_SHARED_SQL_FOR_TEST"};
+      "COWORKERD_NATIVE_SHARED_SQL_FOR_TEST", "COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST"};
   return name.starts_with("LC_") || std::find(std::begin(NAMES), std::end(NAMES), name) != std::end(NAMES);
 }
 // Descriptor numbers each workerd inherits (see process-pool.h); the launcher's own two, which it

@@ -9,6 +9,7 @@
 #include <capnp/compat/json.h>
 #include <capnp/membrane.h>
 #include <kj/function.h>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <string>
@@ -85,6 +86,8 @@ class NativeRpcSession final: public std::enable_shared_from_this<NativeRpcSessi
       v1::rpc::NativeExecutionSession::OpenResults>;
 
 public:
+  ~NativeRpcSession() { writes.sample = kj::none; }
+
   class PreparedOpen {
   public:
     PreparedOpen(PreparedOpen&&) = default;
@@ -243,6 +246,14 @@ public:
       if (!charged->isAcquired()) kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "node native bulk memory"));
       return charged;
     });
+    if (std::getenv("COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST") != nullptr) {
+      writes.sample = kj::Function<void(size_t, size_t, size_t)>(
+          [this, trace = native::WireTrace{}](size_t active, size_t largest, size_t framing) mutable {
+        const auto& id = execution->endpoint;
+        trace.record("node", id.processGeneration, id.executionOwner, id.sessionIncarnation,
+            bulk->writeCredits(), rpc->queuedWriteBytes(), active, largest, framing);
+      });
+    }
   }
 
   kj::Promise<void> onDisconnect() {

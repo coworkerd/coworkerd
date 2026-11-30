@@ -20,6 +20,7 @@ struct RpcMessageCounts {
 
 struct RpcWriteObservation {
   size_t activeBytes = 0;
+  kj::Maybe<kj::Function<void(size_t, size_t, size_t)>> sample;
   kj::Maybe<kj::ForkedPromise<void>> finished;
 
   kj::Promise<void> whenActiveWriteFinishes() {
@@ -44,25 +45,40 @@ public:
     if (counts != nullptr) ++counts->sent;
     auto result = stream.writeMessage(fds, segments);
     if (writes == nullptr) return result;
-    return observeWrite(kj::mv(result), capnp::computeSerializedSizeInWords(segments) * sizeof(capnp::word));
+    const auto bytes = capnp::computeSerializedSizeInWords(segments) * sizeof(capnp::word);
+    return observeWrite(kj::mv(result), bytes, bytes, framing(segments, bytes));
   }
   kj::Promise<void> writeMessages(kj::ArrayPtr<kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>>> messages) override {
     if (counts != nullptr) counts->sent += messages.size();
     auto result = stream.writeMessages(messages);
     if (writes == nullptr) return result;
-    size_t bytes = 0;
-    for (auto segments: messages) bytes += capnp::computeSerializedSizeInWords(segments) * sizeof(capnp::word);
-    return observeWrite(kj::mv(result), bytes);
+    size_t bytes = 0, largest = 0, tables = 0;
+    for (auto segments: messages) {
+      const auto size = capnp::computeSerializedSizeInWords(segments) * sizeof(capnp::word);
+      bytes += size;
+      if (writes->sample != kj::none) {
+        largest = kj::max(largest, size);
+        tables += framing(segments, size);
+      }
+    }
+    return observeWrite(kj::mv(result), bytes, largest, tables);
   }
   kj::Maybe<int> getSendBufferSize() override { return stream.getSendBufferSize(); }
   kj::Promise<void> end() override { return stream.end(); }
 private:
-  kj::Promise<void> observeWrite(kj::Promise<void> result, size_t bytes) {
+  size_t framing(kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>> segments, size_t size) {
+    if (writes->sample == kj::none) return 0;
+    for (auto segment: segments) size -= segment.asBytes().size();
+    return size;
+  }
+  kj::Promise<void> observeWrite(kj::Promise<void> result, size_t bytes, size_t largest, size_t tables) {
     KJ_ASSERT(writes != nullptr && writes->finished == kj::none);
     auto signal = kj::newPromiseAndFulfiller<void>();
     writes->activeBytes = bytes;
     writes->finished = signal.promise.fork();
-    return result.attach(kj::defer([state = writes, complete = kj::mv(signal.fulfiller)]() mutable {
+    KJ_IF_SOME(sample, writes->sample) { sample(bytes, largest, tables); }
+    return result.attach(kj::defer([state = writes, complete = kj::mv(signal.fulfiller), bytes, largest, tables]() mutable {
+      KJ_IF_SOME(sample, state->sample) { sample(bytes, largest, tables); }
       state->activeBytes = 0;
       state->finished = kj::none;
       complete->fulfill();
