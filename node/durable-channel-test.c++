@@ -3028,8 +3028,8 @@ struct DurableLogChannelTest {
     MembershipView membership;
     membership.heldEpochs.insert("9");
     const std::string ns(64, 'a');
-    if (mode == "seal-multipart") {
-      sealMultipartPublication(temp, io, store, config, membership, ns);
+    if (mode.starts_with("seal-multipart")) {
+      sealMultipartPublication(temp, io, store, config, membership, ns, mode);
       return;
     }
     if (mode == "recovery-transaction-segments") {
@@ -3246,7 +3246,7 @@ struct DurableLogChannelTest {
   }
 
   static void sealMultipartPublication(const std::filesystem::path& disk, kj::AsyncIoContext& io,
-      HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership, const std::string& ns) {
+      HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership, const std::string& ns, std::string_view mode) {
     auto& timer = io.provider->getTimer();
     DurableLog::Settings settings{"new", "new-instance", disk, {}};
     settings.config.segmentBytes = 64u << 10;
@@ -3310,6 +3310,61 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(log.readManifest(ns, a).wait(io.waitScope)->segments.size() == 2);
     KJ_REQUIRE(!log.readManifest(ns, b).wait(io.waitScope));
     store.fail.clear();
+    if (mode != "seal-multipart") {
+      // A has published but the old owner still holds both parts until B publishes.
+      auto successor = *log.readManifest(ns, a).wait(io.waitScope);
+      const auto complete = successor.segments;
+      ++successor.shardEpoch;
+      successor.writerNodeId = "successor";
+      ++successor.revision;
+      successor.segments.pop_back();
+      store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+      KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+      KJ_REQUIRE(log.records.size() == 3 && log.transferredTailRecords == 0,
+          "a successor naming only the first part cannot prove a transfer");
+      successor.segments = complete;
+      ++successor.revision;
+      store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+      if (mode == "seal-multipart-fenced-rotation") {
+        log.setNodeEpoch(10).wait(io.waitScope);
+        KJ_REQUIRE(log.earlier.at(9).size() == 3 && log.earlierParts.size() == 2);
+        // The restart path also marks an earlier epoch as restored. A successor's
+        // ownership alone still cannot account for the group's only complete copy.
+        log.restoredEpochs.insert(9);
+        successor.segments.clear();
+        ++successor.revision;
+        store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+        KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+        KJ_REQUIRE(log.earlier.at(9).size() == 3 && log.earlierParts.size() == 2 && !log.restoredUnaccountedRecords);
+        successor.segments = complete;
+        ++successor.revision;
+        store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+        KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+        KJ_REQUIRE(log.earlier.at(9).size() == 1 && log.earlier.at(9).contains(2) && log.earlierParts.empty() &&
+            log.transferredTailRecords == 2 && !log.earlierByObject.contains(ns + "/" + a),
+            "retirement removes both predecessor records and their indexes");
+        return;
+      }
+      auto original = log.records.at(3);
+      auto changed = *decodeTransactionRecord(*original);
+      ++changed.record.txn;
+      log.records.at(3) = std::make_shared<const std::string>(encodeTransactionPart(changed.record, *changed.part));
+      KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+      KJ_REQUIRE(log.records.size() == 3 && log.transferredTailRecords == 0,
+          "a matching first part cannot retire while its confirmed sibling differs");
+      log.records.at(3) = original;
+      KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+      KJ_REQUIRE(log.records.size() == 1 && log.records.contains(2) && log.transferredTailRecords == 2,
+          "a successor naming the whole transaction releases exactly the fenced object's parts");
+      add(recoveryPage(ns + "/" + b, done), 4, std::nullopt);
+      for (uint64_t next : {2, 4}) {
+        log.sealNow("test").wait(io.waitScope);
+        KJ_REQUIRE(log.sealedSeq == next && trims.back() == next);
+      }
+      KJ_REQUIRE(log.records.empty() && log.readManifest(ns, b).wait(io.waitScope)->segments.size() == 2,
+          "unrelated work advances its manifest and the peer trim");
+      return;
+    }
     log.sealNow("test").wait(io.waitScope);
     const auto manifest = log.readManifest(ns, a).wait(io.waitScope);
     KJ_REQUIRE(manifest.has_value() && manifest->revision == 2 && manifest->segments.size() == 2);
@@ -4284,7 +4339,8 @@ int main(int argc, char* argv[]) {
   else if (mode == "recovery-requeue") coworkerd::DurableLogChannelTest::recoveryRequeue();
   else if (mode == "recovery-final-per-object") coworkerd::DurableLogChannelTest::recoveryFinalPerObject();
   else if (mode == "recovery-transaction-cut" || mode == "recovery-transaction-startup" ||
-      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-segments" || mode == "seal-multipart")
+      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-segments" ||
+      mode == "seal-multipart" || mode == "seal-multipart-fenced" || mode == "seal-multipart-fenced-rotation")
     coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
   else if (mode == "recovery-transaction-exclusion") coworkerd::DurableLogChannelTest::recoveryTransactionExclusion();
   else if (mode == "recovery-final-round" || mode == "recovery-live-owner" || mode == "recovery-local-restart")
