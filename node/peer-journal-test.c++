@@ -1092,7 +1092,7 @@ void runProtectedPeerControlTests() {
     auto countedDrop = [&](uint64_t sink) {
       return log.dropPersistentIncoming(sink, 64, [&](size_t index) {
         ++positionReads;
-        return uint64_t(index) + 5;
+        return uint64_t(index) + 1;
       });
     };
     auto& owner = membership.members.at(SOURCE.nodeId);
@@ -1100,16 +1100,6 @@ void runProtectedPeerControlTests() {
     rejected([&] { return countedDrop(stream); }, "current source stream");
     KJ_REQUIRE(positionReads == 0, "a mismatched source must not materialize the DROP list");
     owner.instance = SOURCE.instance;
-    const auto beforeInvalid = worker.snapshot().reservedBytes;
-    rejected([&] { return requestDrop(log, stream, {2, 1}); }, "invalid or oversized");
-    KJ_REQUIRE(worker.snapshot().reservedBytes == beforeInvalid);
-    rejected([&] {
-      return log.dropPersistentIncoming(stream, 1, [&](size_t) -> uint64_t {
-        KJ_REQUIRE(worker.snapshot().reservedBytes > beforeInvalid, "reserve the frame before touching the reader");
-        KJ_FAIL_REQUIRE("DROP reader failed");
-      });
-    }, "DROP reader failed");
-    KJ_REQUIRE(worker.snapshot().reservedBytes == beforeInvalid, "a reader exception releases the reserve");
     KJ_REQUIRE(append(log, stream, 1).wait(io.waitScope).accepted == 1);
     const auto fenced = append(log, stream, 2, true).wait(io.waitScope);
     KJ_REQUIRE(fenced.accepted == 1 && fenced.refusal.starts_with("fenced:"));
@@ -1139,8 +1129,15 @@ void runProtectedPeerControlTests() {
     auto drop = requestDrop(log, stream, {4});
     syncing.wait(timer, io.waitScope);
     auto queued = requestDrop(log, stream, {6});
-    rejected([&] { return countedDrop(stream); }, "control queue");
+    DurableTailAsk otherAsk = ask;
+    otherAsk.ownerNodeId = other.nodeId;
+    auto earlierTail = log.tailFor(otherAsk);
+    KJ_REQUIRE(earlierTail.refusal.empty() && earlierTail.records.size() == 1 && earlierTail.records[0].nodeSeq == 1);
+    // Both jobs belong to the first source. This other source has no admitted
+    // control of its own to keep its already credited record out of recovery.
+    rejected([&] { return countedDrop(otherStream); }, "control queue");
     KJ_REQUIRE(positionReads == 0, "a full queue must not materialize the DROP list");
+    KJ_REQUIRE(log.tailFor(otherAsk).refusal == "peer journal control durability is unresolved");
     const auto retiredStream = stream;
     log.closeIncoming(retiredStream);
     stream = open(log, SOURCE);
@@ -1157,6 +1154,17 @@ void runProtectedPeerControlTests() {
     const auto tail = log.tailFor(ask);
     KJ_REQUIRE(tail.refusal.empty() && tail.droppedTo == 2 && tail.records.size() == 2 &&
         tail.records.front().nodeSeq == 3 && tail.records.back().nodeSeq == 5);
+    // The queue is empty and can issue receipts again. Exclusion of seq 1
+    // remains unresolved for the refusing source, including on reconnect.
+    const auto beforeRefusedAppend = worker.snapshot().reservedBytes;
+    const auto refused = append(log, otherStream, 65).wait(io.waitScope);
+    KJ_REQUIRE(refused.accepted == 0 && refused.refusal == "full: peer journal control durability is unresolved");
+    KJ_REQUIRE(worker.snapshot().reservedBytes == beforeRefusedAppend);
+    log.closeIncoming(otherStream);
+    const auto reconnected = open(log, other);
+    KJ_REQUIRE(append(log, reconnected, 65).wait(io.waitScope).accepted == 0);
+    const auto unresolved = log.tailFor(otherAsk);
+    KJ_REQUIRE(unresolved.refusal == "peer journal control durability is unresolved" && unresolved.records.empty());
   });
 
   // Reopen both files after worker shutdown. Apply the source controls before
@@ -1192,6 +1200,7 @@ void runProtectedPeerControlTests() {
 
   withReceiver("file-budget", [&](DurableLog& log, PeerJournalWorker& worker, MembershipView&) {
     const auto stream = open(log, SOURCE);
+    const auto otherStream = open(log, other);
     log.dropPersistentIncoming(stream, 230, [](size_t index) { return uint64_t(index) + 10; }).wait(io.waitScope);
     const auto used = worker.snapshot().reservedBytes;
     const auto remaining = controlFileBudget - used;
@@ -1205,9 +1214,77 @@ void runProtectedPeerControlTests() {
     }, "control file budget");
     KJ_REQUIRE(reads == 0 && worker.snapshot().reservedBytes == used,
         "capacity checks include the source and frame overhead before reading a position");
-    requestDrop(log, stream, {2}).wait(io.waitScope);
-    KJ_REQUIRE(append(log, stream, 1).wait(io.waitScope).accepted == 1);
+    requestDrop(log, otherStream, {2}).wait(io.waitScope);
+    KJ_REQUIRE(append(log, otherStream, 1).wait(io.waitScope).accepted == 1);
+    KJ_REQUIRE(append(log, stream, 1).wait(io.waitScope).accepted == 0 && !log.tailFor(ask).refusal.empty());
   });
+
+  withReceiver("reservation-rollback", [&](DurableLog& log, PeerJournalWorker& worker, MembershipView& membership) {
+    const auto stream = open(log, SOURCE);
+    const auto otherStream = open(log, other);
+    const auto beforeInvalid = worker.snapshot().reservedBytes;
+    rejected([&] { return requestDrop(log, stream, {2, 1}); }, "invalid or oversized");
+    KJ_REQUIRE(worker.snapshot().reservedBytes == beforeInvalid);
+    rejected([&] {
+      return log.dropPersistentIncoming(otherStream, 1, [&](size_t) -> uint64_t {
+        KJ_REQUIRE(worker.snapshot().reservedBytes > beforeInvalid, "reserve the frame before touching the reader");
+        KJ_FAIL_REQUIRE("DROP reader failed");
+      });
+    }, "DROP reader failed");
+    KJ_REQUIRE(worker.snapshot().reservedBytes == beforeInvalid, "a reader exception releases the reserve");
+    auto successor = SOURCE;
+    ++successor.nodeEpoch;
+    membership.members.at(SOURCE.nodeId).epoch = std::to_string(successor.nodeEpoch);
+    const auto usable = open(log, successor);
+    PausedIo syncing(nextSyncGate);
+    auto first = log.trimPersistentIncoming(usable, 1);
+    syncing.wait(timer, io.waitScope);
+    auto second = log.trimPersistentIncoming(usable, 2);
+    syncing.resume();
+    first.wait(io.waitScope);
+    second.wait(io.waitScope);
+  });
+
+  withReceiver("trim-race", [&](DurableLog& log, PeerJournalWorker&, MembershipView& membership) {
+    const auto stream = open(log, SOURCE);
+    KJ_REQUIRE(append(log, stream, 1).wait(io.waitScope).accepted == 1);
+    PausedIo writing(nextWriteGate);
+    auto late = append(log, stream, 2);
+    writing.wait(timer, io.waitScope);
+    PausedIo syncing(nextSyncGate);
+    auto trim = log.trimPersistentIncoming(stream, 2);
+    syncing.wait(timer, io.waitScope);
+    KJ_REQUIRE(!trim.poll(io.waitScope) && !log.tailFor(ask).refusal.empty());
+    membership.members.at(SOURCE.nodeId).instance = "replacement";
+    syncing.resume();
+    rejected([&] { return kj::mv(trim); }, "stream was retired");
+    writing.resume();
+    const auto refused = late.wait(io.waitScope);
+    KJ_REQUIRE(refused.accepted == 0 && refused.refusal == "the persistent record was retired");
+    const auto tail = log.tailFor(ask);
+    KJ_REQUIRE(tail.refusal.empty() && tail.droppedTo == 2 && tail.records.empty());
+  });
+
+  const auto canceledPath = withReceiver("cancel", [&](DurableLog& log, PeerJournalWorker&, MembershipView&) {
+    const auto stream = open(log, SOURCE);
+    KJ_REQUIRE(append(log, stream, 1).wait(io.waitScope).accepted == 1);
+    PausedIo syncing(nextSyncGate);
+    {
+      auto canceled = requestDrop(log, stream, {1});
+      syncing.wait(timer, io.waitScope);
+      KJ_REQUIRE(!canceled.poll(io.waitScope) && !log.tailFor(ask).refusal.empty());
+    }
+    syncing.resume();
+    const auto deadline = timer.now() + 30 * kj::SECONDS;
+    while (!log.tailFor(ask).refusal.empty()) {
+      KJ_REQUIRE(timer.now() < deadline, "a canceled DROP must still settle the durability barrier");
+      timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+    KJ_REQUIRE(log.tailFor(ask).records.empty() && append(log, stream, 2).wait(io.waitScope).accepted == 2);
+  });
+  const auto [canceledRaw, canceledRetained] = replay(canceledPath, JournalEnd::COMPLETE);
+  const std::vector<uint64_t> expectedCanceledRaw{1, 2};
+  KJ_REQUIRE(canceledRaw == expectedCanceledRaw && canceledRetained == std::vector<uint64_t>{2});
 
   for (const bool failWrite : {true, false}) {
     const auto failedPath = withReceiver(failWrite ? "short-write" : "sync-failure",

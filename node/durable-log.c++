@@ -8314,6 +8314,7 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
     return AppendResult{0, "this persistent stream is not open"};
   }
   auto& buffer = *current;
+  if (buffer.controlFailed) return AppendResult{0, "full: peer journal control durability is unresolved"};
   // Count completion entries even when they carry no payload. Share the owner
   // quota across its epochs, instances and reconnects while their calls drain.
   auto owner = pendingPeerAppendCallsByOwner.find(buffer.nodeId);
@@ -8606,7 +8607,8 @@ bool DurableLog::persistentPeerControlsEnabled() const {
 }
 
 kj::Promise<void> DurableLog::trimPersistentIncoming(uint64_t streamId, uint64_t through) {
-  return controlPersistentIncoming(streamId, 1, [through](const PeerBuffer& buffer) -> PeerJournalControl::Operation {
+  return controlPersistentIncoming(streamId, 1, /*fenceOnRefusal=*/false,
+      [through](const PeerBuffer& buffer) -> PeerJournalControl::Operation {
     KJ_REQUIRE(through >= buffer.droppedTo, "peer journal trim goes backwards");
     return PeerJournalControl::Trim{through};
   });
@@ -8614,7 +8616,8 @@ kj::Promise<void> DurableLog::trimPersistentIncoming(uint64_t streamId, uint64_t
 
 kj::Promise<void> DurableLog::dropPersistentIncoming(uint64_t streamId, size_t positions,
     kj::FunctionParam<uint64_t(size_t)> readPosition) {
-  return controlPersistentIncoming(streamId, positions, [&](const PeerBuffer&) -> PeerJournalControl::Operation {
+  return controlPersistentIncoming(streamId, positions, /*fenceOnRefusal=*/true,
+      [&](const PeerBuffer&) -> PeerJournalControl::Operation {
     std::vector<uint64_t> sequences;
     sequences.reserve(positions);
     for (size_t i = 0; i < positions; ++i) sequences.push_back(readPosition(i));
@@ -8623,9 +8626,15 @@ kj::Promise<void> DurableLog::dropPersistentIncoming(uint64_t streamId, size_t p
 }
 
 kj::Promise<void> DurableLog::controlPersistentIncoming(uint64_t streamId, size_t positions,
+    bool fenceOnRefusal,
     kj::FunctionParam<PeerJournalControl::Operation(const PeerBuffer&)> materialize) {
   auto* buffer = currentPersistentIncoming(streamId);
   KJ_REQUIRE(buffer && persistentControlOwner(*buffer), "peer journal control requires the current source stream");
+  // An authorized DROP may carry an owner exclusion even when the holder
+  // cannot read or journal it. Keep the whole source unknown to recovery and
+  // stop its credit without materializing a refused list or losing its data.
+  bool tracked = false;
+  KJ_DEFER(if (fenceOnRefusal && !tracked) buffer->controlFailed = true);
   auto& worker = hooks.peerJournal;
   KJ_REQUIRE(worker != nullptr && !buffer->controlFailed, "full: peer journal controls are unavailable");
   auto admission = worker->appendControl({buffer->nodeId, buffer->nodeEpoch, buffer->instance, buffer->receiverEpoch},
@@ -8655,6 +8664,7 @@ kj::Promise<void> DurableLog::controlPersistentIncoming(uint64_t streamId, size_
   auto response = settled.addBranch();
   // The control and live-state accounting finish even if its RPC is canceled.
   tasks.add(settled.addBranch().catch_([](kj::Exception&&) {}));
+  tracked = true;
   return response;
 }
 

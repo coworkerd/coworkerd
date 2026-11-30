@@ -764,6 +764,7 @@ private:
   PeerBuffer* currentPersistentIncoming(uint64_t streamId);
   bool persistentControlOwner(const PeerBuffer& buffer) const;
   kj::Promise<void> controlPersistentIncoming(uint64_t streamId, size_t positions,
+      bool fenceOnRefusal,
       kj::FunctionParam<PeerJournalControl::Operation(const PeerBuffer&)> materialize);
   std::string persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record);
   AppendResult creditPersistentRecord(PeerBuffer& buffer, uint64_t sequence, bool partial);
