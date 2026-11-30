@@ -32,6 +32,7 @@ struct OpenEvent {
 };
 
 struct ProcessGeneration;
+struct DurableAttemptMemoryRefused {};
 class ProcessPool;
 class RequestLease;
 
@@ -67,8 +68,10 @@ public:
   bool ordinaryCpuHeadroom = true;
 private:
   friend class ProcessPool;
-  explicit ProcessCall(std::shared_ptr<ProcessGeneration> process);
+  explicit ProcessCall(std::shared_ptr<ProcessGeneration> process,
+      kj::Own<NativeExecutionByteCredit> memory = {});
   std::shared_ptr<ProcessGeneration> process;
+  kj::Own<NativeExecutionByteCredit> memory;
   bool finished = false;
   bool durableResponseComplete = false;
 };
@@ -216,6 +219,7 @@ public:
   Killed killAll(const std::string& reason);
 private:
   std::shared_ptr<ProcessGeneration> ordinaryProcess(const std::string& worker, bool quarantine) const;
+  std::shared_ptr<ProcessCall> admitDurableAttempt(std::shared_ptr<ProcessGeneration> process);
   class Impl;
   std::unique_ptr<Impl> impl;
 };

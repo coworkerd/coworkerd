@@ -2178,8 +2178,10 @@ struct ProcessGeneration {
     contextsDropped += before - openContexts.size();
   }
 };
-ProcessCall::ProcessCall(std::shared_ptr<ProcessGeneration> process)
-    : processId(process->id), generation(process->generation), process(std::move(process)) {
+ProcessCall::ProcessCall(std::shared_ptr<ProcessGeneration> process,
+    kj::Own<NativeExecutionByteCredit> memory)
+    : processId(process->id), generation(process->generation), process(std::move(process)),
+      memory(kj::mv(memory)) {
   ++this->process->inFlight;
 }
 ProcessCall::~ProcessCall() { finish(); }
@@ -4569,13 +4571,24 @@ bool ProcessPool::durableAvailable(const std::string& objectKey) {
   for (const auto& s : impl->slots) if (s.durable && s.id == id && s.current && impl->admitted(*s.current)) return true;
   return false;
 }
+std::shared_ptr<ProcessCall> ProcessPool::admitDurableAttempt(std::shared_ptr<ProcessGeneration> process) {
+  // Holds the call record, identity strings and associated map entries until the
+  // last reference to the call is released. Pending registration and wire
+  // envelopes have their own charges.
+  constexpr uint64_t ATTEMPT_BYTES = 4096;
+  auto memory = kj::heap<NativeExecutionByteCredit>(
+      impl->sharedMemory, NativeExecutionBytes::ATTEMPT, ATTEMPT_BYTES);
+  if (!memory->isAcquired()) throw DurableAttemptMemoryRefused{};
+  auto call = std::shared_ptr<ProcessCall>(new ProcessCall(std::move(process), kj::mv(memory)));
+  ++impl->durableDispatches;
+  return call;
+}
 std::shared_ptr<ProcessCall> ProcessPool::selectDurable(const std::string& objectKey) {
   impl->refresh();
   const auto id = impl->durableSlotFor(objectKey);
   for (const auto& s : impl->slots) {
     if (s.durable && s.id == id && s.current && impl->admitted(*s.current)) {
-      ++impl->durableDispatches;
-      return std::shared_ptr<ProcessCall>(new ProcessCall(s.current));
+      return admitDurableAttempt(s.current);
     }
   }
   return {};
@@ -4591,7 +4604,7 @@ std::shared_ptr<ProcessCall> ProcessPool::selectReplacement(const ProcessCall& r
         !impl->admitted(*current)) continue;
     if (!slot.durable && slot.quarantine != quarantined(retired.workerId)) return {};
     if (slot.quarantine) ++impl->quarantineDispatches;
-    if (slot.durable) ++impl->durableDispatches;
+    if (slot.durable) return admitDurableAttempt(current);
     return std::shared_ptr<ProcessCall>(new ProcessCall(current));
   }
   return {};
@@ -4999,6 +5012,7 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"waiterBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::WAITER)]
       << ",\"sessionBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::SESSION)]
       << ",\"openBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::OPEN)]
+      << ",\"attemptBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)]
       << ",\"bulkSendBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::BULK_SEND)]
       << ",\"bulkReceiveBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::BULK_RECEIVE)]
       << ",\"bulkSendPeakBytes\":" << nativePeak[static_cast<size_t>(NativeExecutionBytes::BULK_SEND)]

@@ -7728,6 +7728,9 @@ private:
         slot->decide(true);
       }
       co_return Ran{std::nullopt, BindingDispatch::Dispatched{std::move(opened.dispatcher), std::move(opened.ready)}};
+    } catch (const coworkerd::DurableAttemptMemoryRefused&) {
+      co_return refused(server.durableStartRefusal(
+          coworkerd::PreExecutionRefusal::CAPACITY, "node attempt memory"));
     } catch (const DurableDispatchRefused& failure) {
       co_return refused(server.refusal(failure.result.code, failure.result.reason, failure.result.status));
     } catch (const ProcessUnavailable& error) {

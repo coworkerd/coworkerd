@@ -771,6 +771,7 @@ fixtureRun: try {
         const firstResources = await nodeResources();
         firstWaiterBytes = firstResources.waiterBytes;
         assert.ok(firstResources.registrationBytes > 0 && firstWaiterBytes > 0);
+        assert.ok(firstResources.attemptBytes > 0);
         for (const marker of ['cold-second', 'cold-third']) {
           const requestDone = request(marker);
           requestDone.catch(() => {});
@@ -781,12 +782,14 @@ fixtureRun: try {
         assert.equal(joined.registrationBytes, firstResources.registrationBytes);
         assert.equal(joined.nativeDescriptors, firstResources.nativeDescriptors);
         assert.ok(joined.waiterBytes > firstWaiterBytes);
+        assert.ok(joined.attemptBytes > firstResources.attemptBytes);
         if (cancelRegistration) {
           caller.abort();
           await assert.rejects(first, {name: 'AbortError'});
           const remaining = await observe(async () => {
             const resources = await nodeResources();
-            return resources.waiterBytes === joined.waiterBytes - firstWaiterBytes && resources;
+            return resources.waiterBytes === joined.waiterBytes - firstWaiterBytes &&
+                resources.attemptBytes === joined.attemptBytes - firstResources.attemptBytes && resources;
           }, 'canceled caller returned its exact waiter credit before registration resumed');
           assert.equal(transportCount('registration-wait-canceled'), 1);
           assert.equal(remaining.registrationBytes, joined.registrationBytes);
@@ -815,7 +818,8 @@ fixtureRun: try {
       assert.equal(transportCount('legacy-route'), 0);
       const released = await observe(async () => {
         const resources = await nodeResources();
-        return resources.waiterBytes === 0 && resources.registrationBytes === 0 && resources.openBytes === 0 && resources;
+        return resources.waiterBytes === 0 && resources.registrationBytes === 0 &&
+            resources.openBytes === 0 && resources.attemptBytes === 0 && resources;
       }, 'all registration, waiter and open credits returned');
       console.log(JSON.stringify({scenario, connects: 1, registrations: 1, joins: 2, legacyRoutes: 0,
         canceledBeforeOpen: cancelRegistration, firstWaiterBytes, released,

@@ -126,7 +126,7 @@ private:
   const bool acquired;
 };
 
-enum class NativeExecutionBytes : uint8_t { REGISTRATION, WAITER, SESSION, OPEN, BULK_SEND, BULK_RECEIVE, COUNT };
+enum class NativeExecutionBytes : uint8_t { REGISTRATION, WAITER, SESSION, OPEN, ATTEMPT, BULK_SEND, BULK_RECEIVE, COUNT };
 
 class NativeExecutionByteBudget {
 public:
