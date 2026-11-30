@@ -1223,7 +1223,7 @@ void runProtectedPeerControlTests() {
     DurableTailAsk otherAsk = ask;
     otherAsk.ownerNodeId = other.nodeId;
     auto earlierTail = log.tailFor(otherAsk);
-    KJ_REQUIRE(earlierTail.refusal.empty() && earlierTail.records.size() == 1 && earlierTail.records[0].nodeSeq == 1);
+    KJ_REQUIRE(earlierTail.refusal.empty() && earlierTail.records.size() == 1 && earlierTail.records[0].record.nodeSeq == 1);
     // Both jobs belong to the first source. This other source has no admitted
     // control of its own to keep its already credited record out of recovery.
     rejected([&] { return countedDrop(otherStream); }, "control queue");
