@@ -123,6 +123,7 @@ configure_file(node/platform-source.h.in "${GENERATED_DIR}/platform-source.h" @O
 
 add_library(coworkerd-node OBJECT
   node/main.c++
+  node/forwarding-loop.c++
   node/process-pool.c++
   node/isolate-saturation.c++
   node/secret-dictionary.c++
@@ -280,6 +281,8 @@ add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)
 add_test(NAME durable-peer-journal COMMAND coworkerd-durable-channel-test peer-journal)
+add_test(NAME durable-persistent-peer-append COMMAND coworkerd-durable-channel-test persistent-peer-append)
+add_test(NAME durable-persistent-peer-append-queue-limit COMMAND coworkerd-durable-channel-test persistent-peer-append-queue-limit)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME durable-recovery-replacement COMMAND coworkerd-durable-channel-test recovery-replacement)
   add_test(NAME durable-recovery-snapshot-superseded COMMAND coworkerd-durable-channel-test recovery-snapshot-superseded)
@@ -324,6 +327,17 @@ add_test(NAME node-ingress-routing-store-publication COMMAND coworkerd-node-cont
 add_test(NAME node-ingress-routing-incremental-reader COMMAND coworkerd-node-contract-test ingress-routing-incremental-reader)
 set_tests_properties(node-ingress-routing-incremental-reader PROPERTIES TIMEOUT 60)
 add_test(NAME node-ingress-routing-differential COMMAND coworkerd-node-contract-test ingress-routing-differential)
+add_executable(coworkerd-forwarding-loop-test EXCLUDE_FROM_ALL node/forwarding-loop-test.c++ node/forwarding-loop.c++)
+target_link_libraries(coworkerd-forwarding-loop-test PRIVATE common)
+function(add_forwarding_loop_case label count)
+  add_test(NAME node-forwarding-loop-${label} COMMAND "${CMAKE_COMMAND}"
+    "-DPROGRAM=$<TARGET_FILE:coworkerd-forwarding-loop-test>" "-DCOUNT=${count}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/node/forwarding-loop-test.cmake")
+  set_tests_properties(node-forwarding-loop-${label} PROPERTIES TIMEOUT 30)
+endfunction()
+add_forwarding_loop_case(one 1)
+add_forwarding_loop_case(two 2)
+add_forwarding_loop_case(four 4)
 add_test(NAME node-admission-credit-lifetime COMMAND coworkerd-node-contract-test admission-credit-lifetime)
 add_test(NAME node-peer-half-close COMMAND coworkerd-node-contract-test peer-half-close)
 add_test(NAME node-peer-session-liveness COMMAND coworkerd-node-contract-test peer-session-liveness)
@@ -337,7 +351,8 @@ endforeach()
 # The object store client's kept-alive connections, against a loopback store of the test's own.
 add_executable(coworkerd-object-store-test EXCLUDE_FROM_ALL common/object-store-test.c++)
 target_link_libraries(coworkerd-object-store-test PRIVATE common)
-foreach(case reuse broken retry-rules timeout create-failure limits heartbeat extra-answer)
+foreach(case reuse broken retry-rules backoff backoff-safety backoff-deadline slow-upload legacy-budgets
+    delete-replacement timeout create-failure limits heartbeat extra-answer)
   add_test(NAME object-store-${case} COMMAND coworkerd-object-store-test ${case})
   set_tests_properties(object-store-${case} PROPERTIES TIMEOUT 60)
 endforeach()
@@ -351,6 +366,7 @@ add_test(NAME node-config-websocket COMMAND coworkerd-config-test websocket)
 add_test(NAME node-config-durable COMMAND coworkerd-config-test durable)
 add_test(NAME node-config-egress COMMAND coworkerd-config-test egress)
 add_test(NAME node-config-liveness-grace COMMAND coworkerd-config-test liveness-grace)
+add_test(NAME node-config-storage-retries COMMAND coworkerd-config-test storage-retries)
 add_executable(coworkerd-v8-sandbox-test EXCLUDE_FROM_ALL node/v8-sandbox-test.c++ node/v8-sandbox.c++)
 target_include_directories(coworkerd-v8-sandbox-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
 target_link_libraries(coworkerd-v8-sandbox-test PRIVATE common)
@@ -365,7 +381,8 @@ endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
-    coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd
+    coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test
+    coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test
   USES_TERMINAL)
 
 # The CLI tests use the Wrangler and Miniflare versions pinned in cli/package-lock.json.
@@ -374,9 +391,11 @@ if(NOT COWORKERD_TEST_NODE)
   set(COWORKERD_TEST_NODE node)
 endif()
 
-foreach(case clean non-atomic http disconnect partial-http read-back recovered init)
+foreach(case clean non-atomic http disconnect partial-http read-back recovered retried-winner retried-conflict
+    committed-503 committed-503-read-back 503-read-back init init-retried)
   add_test(NAME node-storage-check-${case} COMMAND "${COWORKERD_TEST_NODE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/node/storage-probe.test.mjs" "$<TARGET_FILE:coworkerd>" "${case}")
+    "${CMAKE_CURRENT_SOURCE_DIR}/node/storage-probe.test.mjs" "$<TARGET_FILE:coworkerd>" "${case}"
+    "$<TARGET_FILE:coworkerd-apiserver>")
   set_tests_properties(node-storage-check-${case} PROPERTIES TIMEOUT 30)
 endforeach()
 # A configured patched Workerd is external to the CMake targets. This component

@@ -18,46 +18,61 @@ cat > "$build/tsan-control.c++" <<'CPP'
 static int shared;
 static bool synchronized;
 static pthread_barrier_t start;
+static pthread_barrier_t finish;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
-static void writeValue(int value) {
+static void writeValues(int value) {
   pthread_barrier_wait(&start);
-  if (synchronized) pthread_mutex_lock(&lock);
-  shared = value;
-  if (synchronized) pthread_mutex_unlock(&lock);
+  for (int i = 0; i < 100000; ++i) {
+    if (synchronized) pthread_mutex_lock(&lock);
+    shared = value;
+    if (synchronized) pthread_mutex_unlock(&lock);
+  }
+  // Neither thread ends before both have written. With one write each, the
+  // first thread could be gone before the second wrote, and the racing
+  // control then came back clean about one run in four on the hosted runner.
+  pthread_barrier_wait(&finish);
 }
 
 static void* worker(void*) {
-  writeValue(1);
+  writeValues(1);
   return nullptr;
 }
 
 int main(int argc, char**) {
   synchronized = argc == 2;
   pthread_t thread;
-  if (pthread_barrier_init(&start, nullptr, 2) || pthread_create(&thread, nullptr, worker, nullptr)) return 2;
-  writeValue(2);
-  if (pthread_join(thread, nullptr) || pthread_barrier_destroy(&start)) return 3;
+  if (pthread_barrier_init(&start, nullptr, 2) || pthread_barrier_init(&finish, nullptr, 2) ||
+      pthread_create(&thread, nullptr, worker, nullptr)) return 2;
+  writeValues(2);
+  if (pthread_join(thread, nullptr) || pthread_barrier_destroy(&start) || pthread_barrier_destroy(&finish)) return 3;
   return shared == 1 || shared == 2 ? 0 : 2;
 }
 CPP
 "$cxx" -std=c++20 -O0 -g -pthread -fsanitize=thread "$build/tsan-control.c++" -o "$build/tsan-control"
-clean=0
-race=0
-"$build/tsan-control" synchronized > "$build/tsan-synchronized.log" 2>&1 || clean=$?
-"$build/tsan-control" > "$build/tsan-race.log" 2>&1 || race=$?
-printf 'ThreadSanitizer controls: synchronized exit %s, racing exit %s\n' "$clean" "$race"
-cat "$build/tsan-synchronized.log" "$build/tsan-race.log"
-if [[ $clean != 0 || -s "$build/tsan-synchronized.log" || $race != 66 ]] ||
-    ! grep -Fq 'ThreadSanitizer: data race' "$build/tsan-race.log"; then
-  printf 'ThreadSanitizer runtime smoke failed before project tests.\n' >&2
-  exit 1
-fi
+# Each control runs several times: a control that is right only most of the
+# time fails pull requests that have nothing to do with it.
+rounds=20
+for round in $(seq 1 "$rounds"); do
+  clean=0
+  race=0
+  "$build/tsan-control" synchronized > "$build/tsan-synchronized.log" 2>&1 || clean=$?
+  "$build/tsan-control" > "$build/tsan-race.log" 2>&1 || race=$?
+  if [[ $clean != 0 || -s "$build/tsan-synchronized.log" || $race != 66 ]] ||
+      ! grep -Fq 'ThreadSanitizer: data race' "$build/tsan-race.log"; then
+    printf 'ThreadSanitizer controls, round %s of %s: synchronized exit %s, racing exit %s\n' \
+      "$round" "$rounds" "$clean" "$race"
+    cat "$build/tsan-synchronized.log" "$build/tsan-race.log"
+    printf 'ThreadSanitizer runtime smoke failed before project tests.\n' >&2
+    exit 1
+  fi
+done
+printf 'ThreadSanitizer controls: %s rounds, synchronized clean and the race reported in each\n' "$rounds"
 
 cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_CXX_COMPILER="$cxx" \
   -DCMAKE_CXX_FLAGS='-fsanitize=thread -fno-omit-frame-pointer' \
   -DCMAKE_CXX_FLAGS_RELWITHDEBINFO='-O1 -g -DNDEBUG' \
   -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCOWORKERD_TEST_WORKERD=
-cmake --build "$build" --target coworkerd-node-contract-test
-ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^node-ingress-routing-'
+cmake --build "$build" --target coworkerd-node-contract-test coworkerd-forwarding-loop-test
+ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^node-(ingress-routing-|forwarding-loop-)'

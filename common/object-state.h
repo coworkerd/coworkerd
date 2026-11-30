@@ -173,6 +173,8 @@ struct ConditionalPutMeasurement {
   std::vector<uint32_t> createdPerRound;
   std::map<std::string, uint64_t> statuses;  // "200", "412", "409", "error"
   std::vector<ConditionalPutError> errors;
+  uint64_t retriedCreates = 0, retryAttempts = 0, confirmedAfter503 = 0;
+  std::map<std::string, uint64_t> retriedStatuses;  // Terminal statuses for creates that sent another PUT.
   uint64_t elapsedMs = 0;
   bool atomic() const { return rounds > 0 && roundsWithExactlyOne == rounds; }
   std::string json() const;

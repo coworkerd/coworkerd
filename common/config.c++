@@ -337,11 +337,18 @@ ServerConfig ServerConfig::load(const fs::path& path) {
     desired.getStartupTimeoutMs(), desired.getRetryMs(),
     desired.getVersionResolutionForTest().cStr(), desired.getDeploymentApplyDelayMsForTest(),
   };
+  const auto loadStorageRetries = [](auto source, ObjectStoreConfig& store) {
+    store.operationTimeoutMs = source.getOperationTimeoutMs();
+    store.max503Retries = source.getMax503Retries();
+    store.retryInitialBackoffMs = source.getRetryInitialBackoffMs();
+    store.retryMaxBackoffMs = source.getRetryMaxBackoffMs();
+  };
   auto object = desired.getObjectStore();
   result.desiredState.objectStore = {object.getBackend().cStr(), object.getDirectory().cStr(),
     object.getEndpoint().cStr(), object.getBucket().cStr(), object.getRegion().cStr(),
     object.getAccessKey().cStr(), object.getSecretKey().cStr(), object.getTimeoutMs(),
     object.getConnectTimeoutMs(), object.getReadTimeoutMs(), object.getCreateTimeoutMs()};
+  loadStorageRetries(object, result.desiredState.objectStore);
   auto cache = desired.getCache();
   result.desiredState.cache = {cache.getDirectory().cStr(), cache.getMaxBytes(), cache.getPrefetchConcurrency()};
   result.desiredState.pollIntervalMs = desired.getPollIntervalMs();
@@ -400,6 +407,7 @@ ServerConfig ServerConfig::load(const fs::path& path) {
     store.connectTimeoutMs = storage.getConnectTimeoutMs();
     store.readTimeoutMs = storage.getReadTimeoutMs();
     store.createTimeoutMs = storage.getCreateTimeoutMs();
+    loadStorageRetries(storage, store);
     KJ_REQUIRE(!store.endpoint.empty(), "storage.endpoint is required");
     if (given({"storage", "credentialsFile"})) {
       result.storageCredentialsFile = storage.getCredentialsFile().cStr();
@@ -436,6 +444,7 @@ ServerConfig ServerConfig::load(const fs::path& path) {
     KJ_REQUIRE(o.readTimeoutMs >= 100 && o.readTimeoutMs <= 600000, "storage.readTimeoutMs must be 100 to 600000");
     KJ_REQUIRE(o.createTimeoutMs >= o.readTimeoutMs && o.createTimeoutMs <= 600000,
         "storage.createTimeoutMs must be at least storage.readTimeoutMs and at most 600000");
+    o.validateRetries();
   }
   // The membership's backend, and the object store's settings it needs (the schema's MembershipConfig).
   {
