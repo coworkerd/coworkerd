@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 9c4a9072843e070586bcf6a14403b24d2e4f93c1
+          ref: 92bbbc8f2af5242fd876961c6f4b47db9ebc460b
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
@@ -27,8 +27,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p reports
-          test "$(git rev-parse HEAD)" = 9c4a9072843e070586bcf6a14403b24d2e4f93c1
-          test "$(git rev-parse HEAD^{tree})" = 3b19c832eec792e45ab86017504b7e818be37673
+          test "$(git rev-parse HEAD)" = 92bbbc8f2af5242fd876961c6f4b47db9ebc460b
+          test "$(git rev-parse HEAD^{tree})" = 431e3367bab1451660d6834c5bfa3a277df5a463
           git diff --exit-code 3b8bd164b0f6d8006616a2cdfdaec2a2253f198e HEAD -- . \
             ':(exclude)docs/threaded-node-forwarding.md' ':(exclude)tests/cluster/local-http-relay.mjs' ':(exclude)tests/cluster/run.mjs'
           gh api repos/coworkerd/coworkerd/actions/runs/46356861193 --jq '.head_sha' > reports/input-head.txt
@@ -42,22 +42,24 @@ jobs:
           run-id: 46356861193
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}
-      - name: Compare default quarantine drain on the same hosted runner
+      - name: Repeat the normal forwarding drain on fresh hosted clusters
         run: |
           mkdir -p build
           tar -xf "$RUNNER_TEMP/cluster-inputs.tar" -C build
           sha256sum build/{coworkerd,coworkerd-apiserver,coworkerd-launcher,workerd,coworkerd-threaded} | tee reports/binaries.sha256
           node --version | tee reports/node.txt
           npm ci --prefix cli --registry=https://registry.npmjs.org
-          for mode in off on; do
+          failures=0
+          for i in {1..5}; do
             code=0
-            node tests/cluster/run.mjs "$PWD/build" "http-drain-default-quarantine-$mode" > "reports/$mode.log" 2>&1 || code=$?
-            cat "reports/$mode.log"
-            printf '%s=%s\n' "$mode" "$code" | tee -a reports/exits.txt
-            sed -n 's/^  forward-drain //p' "reports/$mode.log" > "reports/drain-$mode.json"
+            node tests/cluster/run.mjs "$PWD/build" forwarding-loop-http-drain > "reports/repeat-$i.log" 2>&1 || code=$?
+            cat "reports/repeat-$i.log"
+            printf '%s=%s\n' "$i" "$code" | tee -a reports/exits.txt
+            if [[ "$code" != 0 ]]; then
+              failures=$((failures + 1))
+            fi
           done
-          jq -e '.loop == null and .start.ingress == 1' reports/drain-off.json
-          jq -e '.loop == "0" and .start.ingress == 1' reports/drain-on.json
+          test "$failures" -eq 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
