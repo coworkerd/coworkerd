@@ -1290,6 +1290,14 @@ async function durableHomeReuse(cluster, shared = false) {
         assert.ok(state.homeResponseSettlingRetries > before.homeResponseSettlingRetries);
         if (shared) assert.equal(state.homeSettlingClaims, 1);
       }, { timeout: 5000, interval: 25 });
+      if (shared) {
+        const competing = json(await call(third, 'b'), 503, 'a second placement cannot claim the same home');
+        assertDurableCapacityRefusal(competing);
+        assert.match(competing.reason, /child registration threads/);
+        const { lifecycle: { durableAdmission: held } } = await snapshot();
+        assert.equal(held.homeSettlingClaims, 1);
+        assert.equal(held.homeRetirements, before.homeRetirements);
+      }
     } finally {
       await unlink(settling);
     }
