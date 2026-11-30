@@ -614,7 +614,7 @@ fixtureRun: try {
         if (seen) return seen;
         await delay(10);
       }
-      assert.fail(`${message}\n${sharedDiagnostics}`);
+      assert.fail(`${message}\n${sharedDiagnostics}\n${sharedNodeOutput.slice(-10000)}`);
     };
     const workerLog = join(stack, 'logs', 'workerd.log');
     const ordinaryEntry = marker => observe(async () => {
@@ -745,6 +745,13 @@ fixtureRun: try {
     }
     if (sharedRetire) {
       const auth = {Authorization: `Bearer ${token}`};
+      const processState = async processId => {
+        const response = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
+          headers: auth, signal: AbortSignal.timeout(5000),
+        });
+        const state = await response.json();
+        return state.processes.entries.find(entry => entry.processId === processId);
+      };
       const rotation = [];
       for (const [role, route] of [['ordinary', '/native-ordinary?nativeOrdinary'], ['durable', '/native-do?nativeShared']]) {
         const previous = ready.find(entry => entry.processClass === role);
@@ -769,14 +776,10 @@ fixtureRun: try {
             method: 'POST', headers: auth, signal: AbortSignal.timeout(5000),
           });
           assert.equal(result.status, 200, await result.text());
-          successor = await observe(async () => {
-            const response = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
-              headers: auth, signal: AbortSignal.timeout(5000),
-            });
-            const state = await response.json();
-            return state.processes.entries.find(entry =>
-              entry.processId === previous.processId && entry.generation > previous.generation && entry.state === 'ready');
-          }, `${role} replacement generation`);
+          await observe(async () => {
+            const state = await processState(previous.processId);
+            return state.retiring.some(entry => entry.generation === previous.generation);
+          }, `${role} cutover fenced the previous generation`);
         } finally {
           await unlink(gate);
         }
@@ -785,6 +788,10 @@ fixtureRun: try {
         assert.equal(response.status, 200, JSON.stringify(body) + diagnostics);
         assert.equal(body.marker, 'across-rotation');
         assert.equal(body.entries, 1);
+        successor = await observe(async () => {
+          const state = await processState(previous.processId);
+          return state.generation > previous.generation && state.state === 'ready' && state;
+        }, `${role} replacement generation`);
         if (role === 'ordinary') {
           const entry = await ordinaryEntry('ordinary-across-rotation');
           assert.equal(entry.invocationId, queued[1]);
