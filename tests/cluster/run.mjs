@@ -190,7 +190,7 @@ async function main(args) {
   const help = [
     'Usage: node tests/cluster/run.mjs <kernel-directory> [case-name | --shard INDEX/COUNT]',
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
-    `Cases: ${[...names, 'fatal-attribution', 'stateless-placement-receipt', 'stateless-thread-rotation',
+    `Cases: ${[...names, 'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
       'websocket-admission-accounting', 'live-request-lease-capacity', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
   ].join('\n');
   if (args[0] === '--help' && args.length === 1) return console.log(help);
@@ -240,12 +240,13 @@ async function main(args) {
     if (!testBinary) throw new Error('fatal-attribution requires COWORKERD_CLUSTER_FATAL_TEST_BINARY');
     suites = [{ selected: [['fatal-attribution', fatalAttribution]], options: { fatalTestBinary: resolve(testBinary) } }];
   } else if (args.length === 2 && !list &&
-      ['stateless-placement-receipt', 'stateless-thread-rotation'].includes(selection)) {
+      ['stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation'].includes(selection)) {
     const testBinary = process.env.COWORKERD_CLUSTER_ORDINARY_TEST_BINARY;
     if (!testBinary) throw new Error(`${selection} requires COWORKERD_CLUSTER_ORDINARY_TEST_BINARY`);
     const ordinaryTestBinary = resolve(testBinary);
-    if (selection === 'stateless-placement-receipt') {
-      suites = [{ selected: [[selection, statelessPlacementReceipt]],
+    if (selection === 'stateless-placement-receipt' || selection === 'stateless-owner-handoff') {
+      const transitionOnly = selection === 'stateless-owner-handoff';
+      suites = [{ selected: [[selection, cluster => statelessPlacementReceipt(cluster, { transitionOnly })]],
         options: { ...statelessPlacementOptions, ordinaryTestBinary } }];
     } else {
       suites = [{ selected: [[selection, statelessRotation]], options: {

@@ -21,7 +21,7 @@ export const statelessPlacementOptions = {
   }),
 };
 
-export async function statelessPlacementReceipt(cluster) {
+export async function statelessPlacementReceipt(cluster, { transitionOnly = false } = {}) {
   const tenant = await cluster.tenant(tenantName);
   const workerId = await eventually('pick a dynamically placed Worker with a remote home', async () => {
     const names = Array.from({ length: 32 }, (_, index) => `${tenantName}/worker-${index}`);
@@ -128,6 +128,7 @@ export async function statelessPlacementReceipt(cluster) {
       await cluster.compose(['exec', '-T', home, 'test', '!', '-e',
         '/tmp/cluster-test-ordinary-join/hold.' + resource]);
     }
+    if (transitionOnly) return;
     const child = (await cluster.state(home)).processes.entries
       .find(entry => entry.processClass === 'ordinary');
     const signalChild = signal => cluster.compose(['exec', '-T', home, 'sh', '-c',
