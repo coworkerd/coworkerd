@@ -32,6 +32,15 @@ async function readFirstEvent(reader, decoder) {
   assert.equal(first, 'data: first\n\n');
 }
 
+async function readEventTail(reader, decoder) {
+  let rest = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return rest + decoder.decode();
+    rest += decoder.decode(value, { stream: true });
+  }
+}
+
 async function proveHeadReuse(url, node, signal) {
   const { port, hostname, host, pathname } = new URL(url);
   const socket = connect({ port: Number(port), host: hostname, signal });
@@ -115,7 +124,7 @@ async function proveStalledReader(cluster, node, url, control) {
   }
 }
 
-export async function localHttpRelay(cluster) {
+async function withLocalHttpRelay(cluster, run) {
   const [node] = cluster.nodes;
   const upstream = cluster.project + '-http-relay-origin';
   await cluster.command('docker', ['run', '--detach', '--rm', '--name', upstream,
@@ -142,10 +151,10 @@ export async function localHttpRelay(cluster) {
       }).listen(8080, '0.0.0.0');
     `]);
   try {
-    const control = path => cluster.command('docker', ['exec', upstream, 'node', '-e', `
+    const control = (path, options) => cluster.command('docker', ['exec', upstream, 'node', '-e', `
       fetch('http://127.0.0.1:8080' + process.argv[1])
         .then(async response => console.log(await response.text()));
-    `, path]);
+    `, path], options);
     await eventually('private HTTP origin is ready', async () => {
       assert.equal(await control('/pending'), '');
     });
@@ -198,6 +207,14 @@ export async function localHttpRelay(cluster) {
     await eventually('the local HTTP Worker is ready', async () => {
       assert.deepEqual(await probe(), { status: 200, text: node });
     });
+    await run({ node, tenant, url, probe, control });
+  } finally {
+    await cluster.command('docker', ['stop', '--time', '2', upstream], { cleanup: true });
+  }
+}
+
+export async function localHttpRelay(cluster) {
+  await withLocalHttpRelay(cluster, async ({ node, tenant, url, probe, control }) => {
     const initialPaths = (await cluster.state(node)).httpForwarder;
     assert.ok(initialPaths, 'node state exposes HTTP forwarder paths');
     const deadline = AbortSignal.any([cluster.signal, AbortSignal.timeout(25000)]);
@@ -235,13 +252,7 @@ export async function localHttpRelay(cluster) {
       });
       assert.equal(await control('/release/events'), 'released');
       assert.equal(await control('/release/waiting'), 'released');
-      let rest = '';
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        rest += decoder.decode(value, { stream: true });
-      }
-      assert.equal(rest + decoder.decode(), 'data: events\n\n');
+      assert.equal(await readEventTail(reader, decoder), 'data: events\n\n');
       const response = await waiting;
       assert.equal(response.status, 200);
       assert.equal(await response.text(), 'waiting');
@@ -283,7 +294,71 @@ export async function localHttpRelay(cluster) {
     });
     assert.deepEqual((await cluster.state(node)).httpForwarder,
       { direct: initialPaths.direct + 8, bridge: initialPaths.bridge + 1 });
-  } finally {
-    await cluster.command('docker', ['stop', '--time', '2', upstream], { cleanup: true });
-  }
+  });
+}
+
+export async function forwardingLoopHttpDrain(cluster) {
+  await withLocalHttpRelay(cluster, async ({ node, url, control }) => {
+    const container = await cluster.compose(['ps', '-q', node], { timeout: 5000 });
+    assert.ok(container, 'the node is running before the drain');
+    const stop = new AbortController();
+    const signal = AbortSignal.any([cluster.signal, stop.signal, AbortSignal.timeout(20000)]);
+    try {
+      const stream = await fetch(url + '/events', { signal });
+      assert.equal(stream.status, 200);
+      assert.equal(stream.headers.get('x-coworkerd-forwarding-loop'), '0');
+      const reader = stream.body.getReader();
+      const decoder = new TextDecoder();
+      await readFirstEvent(reader, decoder);
+      await eventually('the event stream is held at the origin', async () => {
+        assert.equal(await control('/pending', { timeout: 5000 }), 'events');
+      }, { timeout: 5000 });
+
+      // The response tail is still gated when the same loop completes these
+      // ordinary requests on other connections.
+      await Promise.all(Array.from({ length: 3 }, async () => {
+        const response = await fetch(url, { signal, headers: { connection: 'close' } });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get('x-coworkerd-forwarding-loop'), '0');
+        assert.equal(await response.text(), node);
+      }));
+      await eventually('only the held ingress request remains', async () => {
+        assert.equal((await cluster.state(node)).drain.inFlightNow.ingress, 1);
+      }, { timeout: 5000 });
+
+      const start = await fetch(cluster.urls[node] + '/__coworkerd/drain', {
+        method: 'POST', signal, headers: { authorization: `Bearer ${cluster.management}` },
+      });
+      assert.equal(start.status, 200);
+      const record = await start.json();
+      assert.equal(record.draining, true);
+      assert.equal(record.inFlightAtStart.ingress, 1);
+      const refused = await fetch(url, { signal });
+      assert.equal(refused.status, 503);
+      assert.equal(refused.headers.get('x-coworkerd-forwarding-loop'), '0');
+      assert.equal((await refused.json()).code, 'SERVER_DRAINING');
+
+      assert.equal(await control('/pending', { timeout: 5000 }), 'events',
+        'the admitted stream is still open after drain starts');
+      assert.equal(await control('/release/events', { timeout: 5000 }), 'released');
+      assert.equal(await readEventTail(reader, decoder), 'data: events\n\n');
+    } finally {
+      stop.abort();
+    }
+
+    await eventually('the node exits after completing its admitted request', async () => {
+      const status = await cluster.command('docker', ['inspect', '--format',
+        '{{.State.Status}} {{.State.ExitCode}}', container], { timeout: 5000 });
+      assert.equal(status, 'exited 0');
+      const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node], { timeout: 5000 });
+      const prefix = '[server-drain] ';
+      const exit = logs.split('\n').filter(line => line.startsWith(prefix))
+        .map(line => JSON.parse(line.slice(prefix.length))).findLast(row => row.event === 'exit');
+      assert.ok(exit, 'the node logged its final drain record');
+      assert.ok(['drained', 'waited'].includes(exit.record.outcome), JSON.stringify(exit.record));
+      assert.equal(exit.record.inFlightNow.ingress, 0);
+      assert.equal(exit.record.cutIngress, 0);
+      assert.equal(exit.record.killedCalls, 0);
+    }, { timeout: 15000 });
+  });
 }

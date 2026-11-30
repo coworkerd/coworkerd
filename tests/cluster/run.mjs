@@ -15,7 +15,7 @@ import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connec
 import { liveRequestCapacity } from './live-request-load.mjs';
 import { localWebSocketClose } from './local-websocket-close.mjs';
 import { forwardedWebSocket } from './forwarded-websocket.mjs';
-import { configureLocalHttpRelay, localHttpRelay } from './local-http-relay.mjs';
+import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
 
@@ -164,6 +164,11 @@ function defaultSuites() {
       },
     })),
     { selected: [['threaded-alarm-wall-time', alarmRequestLease]], options: { alarmWallMs: 1000 } },
+    { selected: [['forwarding-loop-http-drain', forwardingLoopHttpDrain]], options: {
+      singleNode: true,
+      configureNode: () => ({ ...configureLocalHttpRelay(), drainTimeoutMs: 15000 }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
+    } },
   ];
 }
 
