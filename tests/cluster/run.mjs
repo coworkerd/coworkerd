@@ -214,25 +214,21 @@ function defaultSuites() {
       singleNode: true,
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
     } },
+    ...[false, true].map(forwarding => ({
+      selected: [[`http-drain-default-quarantine-${forwarding ? 'on' : 'off'}`,
+        cluster => forwardingLoopHttpDrain(cluster, forwarding ? '0' : null)]],
+      options: {
+        singleNode: true,
+        configureNode: () => ({ ...configureLocalHttpRelay(), drainTimeoutMs: 15000 }),
+        ...(forwarding && { nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }) }),
+      },
+    })),
   ];
 }
 
-// Run these strict default-quarantine cases by name until the process drain
-// timeout is fixed in #237.
-const quarantineDrainSuites = [false, true].map(forwarding => ({
-  selected: [[`http-drain-default-quarantine-${forwarding ? 'on' : 'off'}`,
-    cluster => forwardingLoopHttpDrain(cluster, forwarding ? '0' : null)]],
-  options: {
-    singleNode: true,
-    configureNode: () => ({ ...configureLocalHttpRelay(), drainTimeoutMs: 15000 }),
-    ...(forwarding && { nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }) }),
-  },
-}));
-
 async function main(args) {
   let suites = defaultSuites();
-  const selectableSuites = [...suites, ...quarantineDrainSuites];
-  const names = selectableSuites.flatMap(({ selected }) => selected.map(([name]) => name));
+  const names = suites.flatMap(({ selected }) => selected.map(([name]) => name));
   const help = [
     'Usage: node tests/cluster/run.mjs <kernel-directory> [case-name | --shard INDEX/COUNT]',
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
@@ -257,7 +253,7 @@ async function main(args) {
     // Each project belongs to exactly one shard. Preserve the sequence within each project.
     suites = suites.filter((_, i) => i % count === index - 1);
   } else if (args.length === 2 && !list && names.includes(selection)) {
-    const suite = selectableSuites.find(({ selected }) => selected.some(([name]) => name === selection));
+    const suite = suites.find(({ selected }) => selected.some(([name]) => name === selection));
     suites = [{ ...suite, selected: suite.selected.filter(([name]) => name === selection) }];
   } else if (args.length === 2 && !list && selection === 'websocket-admission-accounting') {
     suites = [{ selected: [[selection, webSocketAdmissionAccounting]], options: webSocketAdmissionOptions }];
