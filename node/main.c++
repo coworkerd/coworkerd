@@ -6277,7 +6277,6 @@ public:
       return receipt;
     }
     std::vector<uint64_t> sequences;
-    sequences.reserve(input.size());
     for (auto sequence : input) sequences.push_back(sequence);
     log.dropIncoming(streamId, sequences);
     return kj::READY_NOW;

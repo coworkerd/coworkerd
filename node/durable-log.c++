@@ -8589,7 +8589,7 @@ void DurableLog::dropIncoming(uint64_t streamId, const std::vector<uint64_t>& se
   if (found == incoming.end()) return;
   auto& buffer = found->second;
   for (auto sequence : sequences) {
-    if (sequence > buffer.droppedTo) buffer.isolated.insert(sequence);
+    if (!buffer.receiverEpoch || sequence > buffer.droppedTo) buffer.isolated.insert(sequence);
     buffer.fencedSeqs.erase(sequence);
     buffer.forgetPosition(sequence);
     auto entry = buffer.held.find(sequence);
