@@ -726,6 +726,9 @@ private:
     std::string fragment;                  // the pieces of a record whose last call has not come yet
     std::map<uint64_t, std::string> held;  // nodeSeq -> the encoded record
     std::map<uint64_t, LogRecord> positions;  // validated metadata without frame/header bytes
+    // Appended records awaiting a successful credit check. Keep their bytes
+    // for exact retry matching and leave them out of the live recovery tail.
+    std::set<uint64_t> uncredited;
     std::map<std::string, std::set<uint64_t>, std::less<>> byObject;
     void forgetPosition(uint64_t sequence);
     std::set<uint64_t> isolated;          // a late append cannot undo DROP on a replacement stream
@@ -743,9 +746,10 @@ private:
   bool incomingRoom(uint64_t bytes) const;
   void clearIncomingFragment(PeerBuffer& buffer);
   AppendResult prepareIncoming(PeerBuffer& buffer, std::string_view& bytes, bool partial, std::string& reassembled);
-  void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded);
+  void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded, bool credit = true);
   PeerBuffer* currentPersistentIncoming(uint64_t streamId);
   std::string persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record);
+  AppendResult creditPersistentRecord(PeerBuffer& buffer, uint64_t sequence, bool partial);
   kj::Promise<AppendResult> appendPersistentRecord(
       uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset,
       std::chrono::steady_clock::time_point admittedAt);

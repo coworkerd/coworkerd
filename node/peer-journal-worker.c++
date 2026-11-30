@@ -8,7 +8,7 @@ namespace coworkerd {
 
 class PeerJournalWorker::Impl {
 public:
-  explicit Impl(Settings settings): settings(std::move(settings)) {
+  explicit Impl(Settings settings): settings(std::move(settings)), manualClock(this->settings.initialClockForTest) {
     KJ_REQUIRE(this->settings.recordBytes && this->settings.rotationBytes && this->settings.diskBytes &&
         this->settings.queueBytes && this->settings.queueCalls && this->settings.flushInterval.count() > 0,
         "invalid peer journal worker limits");
@@ -34,7 +34,7 @@ public:
 
   kj::Promise<Validation> validate(PeerJournalSource source, std::shared_ptr<const std::string> encoded) {
     std::lock_guard lock(mutex);
-    auto refusal = checkCredit(Clock::now());
+    auto refusal = checkCredit(clockNow());
     if (!refusal.empty()) return Validation{std::nullopt, std::move(refusal)};
     if (!hasQueueRoom(encoded->size())) return Validation{std::nullopt, "full: peer journal work queue"};
     auto pair = kj::newPromiseAndCrossThreadFulfiller<Validation>();
@@ -47,7 +47,7 @@ public:
 
   kj::Promise<Receipt> append(Validated record, Clock::time_point admittedAt) {
     std::lock_guard lock(mutex);
-    const auto now = Clock::now();
+    const auto now = clockNow();
     auto refusal = checkCredit(now);
     if (!refusal.empty()) return Receipt{std::nullopt, std::move(refusal)};
     if (now - admittedAt >= settings.flushInterval) return Receipt{std::nullopt, "full: peer journal sync lag"};
@@ -67,7 +67,7 @@ public:
 
   Snapshot snapshot() const {
     std::lock_guard lock(mutex);
-    const auto now = Clock::now();
+    const auto now = clockNow();
     const auto oldest = oldestUnsynced();
     return {reservedBytes, appendedBytes, syncedBytes,
         oldest ? std::chrono::duration_cast<std::chrono::milliseconds>(now - *oldest) : std::chrono::milliseconds(0),
@@ -76,7 +76,19 @@ public:
 
   std::string creditRefusal() const {
     std::lock_guard lock(mutex);
-    return checkCredit(Clock::now());
+    return checkCredit(clockNow());
+  }
+
+  Clock::time_point now() const {
+    std::lock_guard lock(mutex);
+    return clockNow();
+  }
+
+  void advanceClockForTest(std::chrono::milliseconds elapsed) {
+    std::lock_guard lock(mutex);
+    KJ_REQUIRE(manualClock.has_value() && elapsed.count() >= 0, "this journal needs a forward test clock");
+    *manualClock += elapsed;
+    changed.notify_all();
   }
 
 private:
@@ -100,6 +112,8 @@ private:
   };
 
   // These functions run under the state mutex. No filesystem I/O holds it.
+  Clock::time_point clockNow() const { return manualClock ? *manualClock : Clock::now(); }
+
   std::optional<Clock::time_point> oldestUnsynced() const {
     auto oldest = activeOldest;
     const auto consider = [&](Clock::time_point age) { if (!oldest || age < *oldest) oldest = age; };
@@ -155,7 +169,7 @@ private:
       if (activeOldest && !sealed && !diskFailed) {
         if (appendFault || prepareFailed || (stopping && jobs.empty())) {
           sealActive(false);
-        } else if (prepared && Clock::now() >= *activeOldest + settings.flushInterval / 2) {
+        } else if (prepared && clockNow() >= *activeOldest + settings.flushInterval / 2) {
           sealActive(true);
         }
       }
@@ -168,7 +182,7 @@ private:
         continue;
       }
       if (stopping && (!activeOldest || diskFailed)) break;
-      if (activeOldest && prepared && !sealed && !diskFailed) {
+      if (!manualClock && activeOldest && prepared && !sealed && !diskFailed) {
         changed.wait_until(lock, *activeOldest + settings.flushInterval / 2);
       } else {
         changed.wait(lock);
@@ -203,7 +217,7 @@ private:
     Receipt receipt{std::nullopt, {}};
     {
       std::lock_guard lock(mutex);
-      receipt.refusal = checkCredit(Clock::now());
+      receipt.refusal = checkCredit(clockNow());
       if (receipt.refusal.empty() && activeBytes &&
           job.diskCharge > settings.rotationBytes - std::min(settings.rotationBytes, activeBytes)) {
         if (prepared && !sealed) sealActive(true);
@@ -335,6 +349,7 @@ private:
   }
 
   const Settings settings;
+  std::optional<Clock::time_point> manualClock;
   mutable std::mutex mutex;
   std::condition_variable changed;
   std::deque<Job> jobs;
@@ -363,5 +378,7 @@ kj::Promise<PeerJournalWorker::Receipt> PeerJournalWorker::append(Validated reco
 
 PeerJournalWorker::Snapshot PeerJournalWorker::snapshot() const { return impl->snapshot(); }
 std::string PeerJournalWorker::creditRefusal() const { return impl->creditRefusal(); }
+PeerJournalWorker::Clock::time_point PeerJournalWorker::now() const { return impl->now(); }
+void PeerJournalWorker::advanceClockForTest(std::chrono::milliseconds elapsed) { impl->advanceClockForTest(elapsed); }
 
 }  // namespace coworkerd

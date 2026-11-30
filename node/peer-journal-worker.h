@@ -23,6 +23,7 @@ public:
     uint64_t queueBytes;
     size_t queueCalls;
     std::chrono::milliseconds flushInterval;
+    std::optional<Clock::time_point> initialClockForTest;
   };
 
   class Validated {
@@ -62,6 +63,8 @@ public:
   kj::Promise<Receipt> append(Validated record, Clock::time_point admittedAt);
   Snapshot snapshot() const;
   std::string creditRefusal() const;
+  Clock::time_point now() const;
+  void advanceClockForTest(std::chrono::milliseconds elapsed);
 
 private:
   std::unique_ptr<Impl> impl;

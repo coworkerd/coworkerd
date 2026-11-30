@@ -8224,7 +8224,7 @@ DurableLog::AppendResult DurableLog::prepareIncoming(PeerBuffer& buffer, std::st
   return result;
 }
 
-void DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded) {
+void DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded, bool credit) {
   const auto sequence = record.nodeSeq;
   if (buffer.held.emplace(sequence, encoded).second) {
     buffer.bytes += encoded.size();
@@ -8234,8 +8234,9 @@ void DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std:
     std::string().swap(record.header);
     buffer.byObject[record.objectName].insert(sequence);
     buffer.positions.emplace(sequence, std::move(record));
+    if (!credit) buffer.uncredited.insert(sequence);
   }
-  buffer.acceptedSeq = std::max(buffer.acceptedSeq, sequence);
+  if (credit) buffer.acceptedSeq = std::max(buffer.acceptedSeq, sequence);
 }
 
 // Legacy sessions still answer after memory admission. Protected sessions can
@@ -8306,11 +8307,11 @@ DurableLog::AppendResult DurableLog::appendIncoming(uint64_t streamId, std::stri
 
 kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
     uint64_t streamId, std::string_view bytes, bool partial, uint32_t recordOffset) {
-  auto found = incoming.find(streamId);
-  if (found == incoming.end() || !found->second.receiverEpoch) {
+  auto* current = currentPersistentIncoming(streamId);
+  if (!current) {
     return AppendResult{0, "this persistent stream is not open"};
   }
-  auto& buffer = found->second;
+  auto& buffer = *current;
   // Count completion entries even when they carry no payload. Share the owner
   // quota across its epochs, instances and reconnects while their calls drain.
   auto owner = pendingPeerAppendCallsByOwner.find(buffer.nodeId);
@@ -8332,7 +8333,7 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
   const bool continuingRetry = recordOffset != 0 && buffer.heldRetry.has_value();
   const auto duplicate = buffer.matchHeldAppend(bytes, partial, recordOffset);
   const bool conflictingRetry = continuingRetry && !duplicate;
-  const auto admittedAt = PeerJournalWorker::Clock::now();
+  const auto admittedAt = hooks.peerJournal ? hooks.peerJournal->now() : PeerJournalWorker::Clock::now();
   std::string queued(full || duplicate || conflictingRetry ? std::string_view() : bytes);
   auto reply = kj::newPromiseAndFulfiller<AppendResult>();
   if (owner == pendingPeerAppendCallsByOwner.end()) {
@@ -8352,14 +8353,7 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
       // The compact reply waits behind earlier appends. Recheck the record
       // when its turn comes rather than granting a receipt at queue admission.
       if (recordOffset == 0 || !duplicate) clearIncomingFragment(*buffer);
-      if (duplicate) {
-        auto position = buffer->positions.find(*duplicate);
-        if (position == buffer->positions.end()) return AppendResult{0, "the persistent record was retired"};
-        auto refusal = persistentRecordRefusal(*buffer, position->second);
-        if (refusal.empty() && hooks.peerJournal) refusal = hooks.peerJournal->creditRefusal();
-        const auto through = partial ? *duplicate - 1 : *duplicate;
-        return AppendResult{std::min(through, buffer->answeredSeq()), std::move(refusal)};
-      }
+      if (duplicate) return creditPersistentRecord(*buffer, *duplicate, partial);
       if (conflictingRetry) return AppendResult{0, "conflicting bytes or length for a persistent record"};
       ++bufferRefusals;
       return AppendResult{0, "full: the persistent peer append queue is full"};
@@ -8380,7 +8374,8 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
 
 DurableLog::PeerBuffer* DurableLog::currentPersistentIncoming(uint64_t streamId) {
   auto found = incoming.find(streamId);
-  if (found == incoming.end() || stopped || epochChanging || !nodeEpoch || found->second.receiverEpoch != nodeEpoch) {
+  if (found == incoming.end() || !found->second.streamId || stopped || epochChanging || !nodeEpoch ||
+      found->second.receiverEpoch != nodeEpoch) {
     return nullptr;
   }
   return &found->second;
@@ -8397,6 +8392,23 @@ std::string DurableLog::persistentRecordRefusal(PeerBuffer& buffer, const LogRec
     return "fenced: this node knows a newer epoch of the shard";
   }
   return {};
+}
+
+DurableLog::AppendResult DurableLog::creditPersistentRecord(PeerBuffer& buffer, uint64_t sequence, bool partial) {
+  const auto position = buffer.positions.find(sequence);
+  if (position == buffer.positions.end()) return {0, "the persistent record was retired"};
+  const auto through = partial ? sequence - 1 : sequence;
+  if (auto refusal = persistentRecordRefusal(buffer, position->second); !refusal.empty()) {
+    return {std::min(through, buffer.answeredSeq()), std::move(refusal)};
+  }
+  if (hooks.peerJournal) {
+    if (auto refusal = hooks.peerJournal->creditRefusal(); !refusal.empty()) return {0, std::move(refusal)};
+  }
+  if (!partial && buffer.uncredited.erase(sequence)) {
+    buffer.acceptedSeq = std::max(buffer.acceptedSeq, sequence);
+    buffer.lastAppendMs = monotonicTimeMs();
+  }
+  return {std::min(through, buffer.answeredSeq()), {}};
 }
 
 kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
@@ -8445,15 +8457,12 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
     co_return AppendResult{result.accepted, "invalid record for this persistent peer stream"};
   }
   const auto sequence = record->nodeSeq;
-  if (auto refusal = persistentRecordRefusal(*buffer, *record); !refusal.empty()) {
-    co_return AppendResult{buffer->answeredSeq(), std::move(refusal)};
-  }
   if (auto existing = buffer->held.find(sequence); existing != buffer->held.end()) {
     if (existing->second != *encoded) co_return AppendResult{0, "conflicting bytes for a persistent record"};
-    if (worker) {
-      if (auto refusal = worker->creditRefusal(); !refusal.empty()) co_return AppendResult{0, std::move(refusal)};
-    }
-    co_return AppendResult{std::min(sequence, buffer->answeredSeq()), {}};
+    co_return creditPersistentRecord(*buffer, sequence, false);
+  }
+  if (auto refusal = persistentRecordRefusal(*buffer, *record); !refusal.empty()) {
+    co_return AppendResult{buffer->answeredSeq(), std::move(refusal)};
   }
 
   PeerJournalFile::Position receipt;
@@ -8467,16 +8476,23 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
   KJ_REQUIRE(receipt.end >= receipt.offset && receipt.end - receipt.offset >= encoded->size(),
       "the peer journal returned an incomplete append receipt");
   buffer = currentPersistentIncoming(streamId);
+  // A reconnect rotates the stream id but retains the source's append queue
+  // and records. Remember its receipt even though the old RPC cannot get credit.
+  auto* retained = buffer;
+  if (!retained) {
+    for (auto& [id, candidate] : incoming) {
+      if (candidate.receiverEpoch && candidate.nodeId == source.nodeId &&
+          candidate.nodeEpoch == source.nodeEpoch && candidate.instance == source.instance) {
+        retained = &candidate;
+        break;
+      }
+    }
+  }
+  if (retained && sequence > retained->droppedTo && !retained->isolated.contains(sequence)) {
+    holdIncoming(*retained, std::move(*record), *encoded, false);
+  }
   if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
-  if (auto refusal = persistentRecordRefusal(*buffer, *record); !refusal.empty()) {
-    co_return AppendResult{buffer->answeredSeq(), std::move(refusal)};
-  }
-  if (worker) {
-    if (auto refusal = worker->creditRefusal(); !refusal.empty()) co_return AppendResult{0, std::move(refusal)};
-  }
-  holdIncoming(*buffer, std::move(*record), *encoded);
-  buffer->lastAppendMs = monotonicTimeMs();
-  co_return AppendResult{std::min(sequence, buffer->answeredSeq()), {}};
+  co_return creditPersistentRecord(*buffer, sequence, false);
 }
 
 struct FramedRecordPrefix {
@@ -8527,6 +8543,7 @@ bool DurableLog::PeerBuffer::holdsFramed(std::string_view framed) const {
 }
 
 void DurableLog::PeerBuffer::forgetPosition(uint64_t sequence) {
+  uncredited.erase(sequence);
   auto position = positions.find(sequence);
   if (position == positions.end()) return;
   auto indexed = byObject.find(position->second.objectName);
@@ -8572,6 +8589,13 @@ void DurableLog::dropIncoming(uint64_t streamId, const std::vector<uint64_t>& se
 void DurableLog::closeIncoming(uint64_t streamId) {
   auto found = incoming.find(streamId);
   if (found == incoming.end()) return;
+  if (found->second.receiverEpoch) {
+    auto& buffer = found->second;
+    buffer.streamId = 0;
+    clearIncomingFragment(buffer);
+    buffer.heldRetry.reset();
+    return;
+  }
   incomingBytes -= std::min<uint64_t>(incomingBytes, found->second.bytes);
   incoming.erase(found);
 }
@@ -8776,7 +8800,7 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
   const bool own = ask.ownerNodeId.empty() || ask.ownerNodeId == settings.nodeId;
   const bool current = own && (!ask.ownerNodeEpoch || ask.ownerNodeEpoch == nodeEpoch);
   auto takePeer = [&](const PeerBuffer& buffer, uint64_t sequence, const std::string& bytes) {
-    if (buffer.isolated.contains(sequence)) return;
+    if (buffer.isolated.contains(sequence) || buffer.uncredited.contains(sequence)) return;
     auto metadata = buffer.positions.find(sequence);
     take(bytes, metadata == buffer.positions.end() ? nullptr : &metadata->second);
   };
@@ -8837,7 +8861,8 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
         return record.objectName != wanted && record.nodeEpoch == epoch && record.shardEpoch == shardEpoch && matches(record);
       };
       for (const auto& [streamId, buffer] : incoming) {
-        if (!sourceMatches(buffer) || buffer.nodeEpoch != epoch || buffer.isolated.contains(sequence)) continue;
+        if (!sourceMatches(buffer) || buffer.nodeEpoch != epoch || buffer.isolated.contains(sequence) ||
+            buffer.uncredited.contains(sequence)) continue;
         auto at = buffer.positions.find(sequence);
         if (at != buffer.positions.end() && conflict(at->second))
           answer.refusal = "conflicting bytes for one tail record";

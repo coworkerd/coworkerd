@@ -285,6 +285,7 @@ add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-t
 add_test(NAME durable-peer-journal COMMAND coworkerd-durable-channel-test peer-journal)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME durable-peer-journal-worker COMMAND coworkerd-durable-channel-test peer-journal-worker)
+  add_test(NAME durable-peer-journal-credit COMMAND coworkerd-durable-channel-test peer-journal-credit)
 endif()
 add_test(NAME durable-persistent-peer-append COMMAND coworkerd-durable-channel-test persistent-peer-append)
 add_test(NAME durable-persistent-peer-append-queue-limit COMMAND coworkerd-durable-channel-test persistent-peer-append-queue-limit)
