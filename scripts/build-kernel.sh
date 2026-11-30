@@ -16,6 +16,11 @@ control=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 python3 "$control/workerd-source.py" checkout --commit "$KERNEL_COMMIT"
 test "$(git -C workerd show -s --format=%T HEAD)" = "$KERNEL_TREE"
 
+extra_targets=()
+if [[ -f tests/cluster/stateless-placement-receipt.mjs ]]; then
+  extra_targets+=(//src/workerd/threaded:coworkerd-threaded-ordinary-test)
+fi
+
 cd workerd
 function bazel() {
   # Keep runner and Actions credentials out of repository rules and actions.
@@ -46,7 +51,7 @@ PY
 
 time bazel "${bazel_startup[@]}" build "${build_options[@]}" \
   //src/workerd/server:workerd //src/workerd/threaded:coworkerd-threaded \
-  //src/workerd/threaded:coworkerd-threaded-fatal-test
+  //src/workerd/threaded:coworkerd-threaded-fatal-test "${extra_targets[@]}"
 
 # Each explicit upstream label corresponds to a test source extended in the fork.
 test_targets=(//src/workerd/server/factory/... //src/workerd/threaded/... \
