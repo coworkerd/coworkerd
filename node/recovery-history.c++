@@ -57,6 +57,13 @@ std::shared_ptr<DecodedSegment> newDecodedSegment() {
 }
 constexpr uint32_t RECOVERY_SYNC_THREADS = 128;
 auto recoverySyncThreads = std::make_shared<std::atomic<uint32_t>>(0);
+void requireMultipartReference(const SegmentHeader& header, const ManifestSegment& ref, const LogRecord& record) {
+  KJ_REQUIRE(header.nodeId == ref.nodeId && header.nodeEpoch == ref.nodeEpoch && header.segment == ref.segment &&
+      header.firstSeq == ref.firstSeq && header.lastSeq == ref.lastSeq &&
+      record.nodeSeq >= ref.firstSeq && record.nodeSeq <= ref.lastSeq,
+      "a multipart segment does not match its manifest reference");
+}
+
 struct SegmentDecodeResult { std::optional<TransactionSegment> contents; std::string error; };
 kj::Promise<SegmentDecodeResult> decodeRecoverySegmentAsync(std::string bytes) {
   auto pair = kj::newPromiseAndCrossThreadFulfiller<SegmentDecodeResult>();
@@ -243,12 +250,7 @@ kj::Promise<std::vector<TransactionRecord>> readRecoveryTransactions(HistoryGet 
         if (record.objectName != objectName) continue;
         const auto& header = contents->header;
         const auto& ref = wanted[at + i];
-        if (entry.part) {
-          KJ_REQUIRE(header.nodeId == ref.nodeId && header.nodeEpoch == ref.nodeEpoch && header.segment == ref.segment &&
-              header.firstSeq == ref.firstSeq && header.lastSeq == ref.lastSeq &&
-              record.nodeSeq >= ref.firstSeq && record.nodeSeq <= ref.lastSeq,
-              "a multipart segment does not match its manifest reference");
-        }
+        if (entry.part) requireMultipartReference(header, ref, record);
         if (exclusions.contains({record.shardEpoch, record.nodeSeq}) && header.reason != "earlier-epoch" &&
             header.reason != "recovery-tail" && header.nodeId == ref.nodeId &&
             header.nodeEpoch == ref.nodeEpoch && header.segment == ref.segment) {
@@ -453,6 +455,7 @@ kj::Promise<std::vector<TransactionRecord>> readRecoveryTransactionsDecoded(Segm
           auto& record = entry.record;
           const auto& header = contents.header;
           const auto& ref = wanted[at + i];
+          if (entry.part) requireMultipartReference(header, ref, record);
           if (exclusions.contains({record.shardEpoch, record.nodeSeq}) && header.reason != "earlier-epoch" &&
               header.reason != "recovery-tail" && header.nodeId == ref.nodeId &&
               header.nodeEpoch == ref.nodeEpoch && header.segment == ref.segment) {

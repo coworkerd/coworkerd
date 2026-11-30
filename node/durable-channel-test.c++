@@ -3196,6 +3196,18 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(readFile(object.databasePath(disk, 0)) == commit);
       const auto* image = log.objectOf(durableHostName(ns, objectId, 1));
       KJ_REQUIRE(image->facets.at(0).checkpointedSeq == 3 && image->facets.at(0).txn == 2);
+
+      // The key still names the same cached bytes, but this manifest claims a different range.
+      ++manifest.segments.back().lastSeq;
+      const auto cachedError = kj::runCatchingExceptions([&] {
+        log.readTransactionSegments(manifest, ns + "/" + objectId, nullptr).wait(io.waitScope);
+      });
+      const auto seedReadError = kj::runCatchingExceptions([&] {
+        readRecoveryTransactions(get, manifest, ns + "/" + objectId, 1, {}, {}, nullptr, yield).wait(io.waitScope);
+      });
+      KJ_REQUIRE(cachedError != kj::none && seedReadError != kj::none, "both readers must check the new reference");
+      KJ_REQUIRE(KJ_ASSERT_NONNULL(cachedError).getDescription().contains("manifest reference"));
+      KJ_REQUIRE(KJ_ASSERT_NONNULL(seedReadError).getDescription().contains("manifest reference"));
     };
     verify('1', {0, 1, 2});
     verify('2', {0, 1});  // An uploaded final part is not proof until the manifest references it.
