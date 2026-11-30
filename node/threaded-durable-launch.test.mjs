@@ -104,8 +104,9 @@ const outputGate = scenario === 'http-output-gate' || rpcOutputGate;
 const httpMemory = scenario === 'http-memory';
 const groupRefusal = scenario === 'group-refusal';
 const overlap = scenario === 'http-overlap';
-const sharedExit = scenario === 'shared-application-exit';
-const sharedApplication = scenario === 'shared-application' || sharedExit;
+const sharedExitRole = scenario === 'shared-application-exit' ? 'ordinary'
+  : scenario === 'shared-application-durable-exit' ? 'durable' : undefined;
+const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined;
 const memoryPlacementMiB = httpMemory ? Number(busyArg) : 64;
 if (httpMemory) assert.ok(Number.isInteger(memoryPlacementMiB) && memoryPlacementMiB >= 8 && memoryPlacementMiB <= 64);
 const boundedEvents = events || httpIsolation;
@@ -309,7 +310,10 @@ fixtureRun: try {
         if (query.has("nativeShared")) {
           if (query.has("hold")) {
             this.sharedHeld = (this.sharedHeld ?? 0) + 1;
-            try { await request.text(); } finally { --this.sharedHeld; }
+            try {
+              if (query.has("suspend")) await new Promise(() => {});
+              else await request.text();
+            } finally { --this.sharedHeld; }
           }
           return Response.json({marker: query.get("marker"), held: this.sharedHeld ?? 0,
             instance: this.instance});
@@ -609,6 +613,7 @@ fixtureRun: try {
       assert.equal(completed[0].generation, completed[1].generation);
       assert.equal(completed[1].sequence, completed[0].sequence + 1);
 
+      const durableDescriptors = role === 'durable' ? (await readAdmission(socketPath)).reservedDescriptors : undefined;
       const abort = new AbortController();
       let finished = false;
       const upload = new ReadableStream({start: stream => stream.enqueue(new Uint8Array(8192))});
@@ -626,6 +631,11 @@ fixtureRun: try {
         assert.ok(progressed.held > 0 && !finished, 'the small call must finish while the other upload is suspended');
         assert.equal(progressed.instance, first.instance);
         assert.equal(receipts(role).at(-1).session, completed[0].session);
+        if (durableDescriptors !== undefined) {
+          const active = await readAdmission(socketPath);
+          assert.ok(active.running >= 1);
+          assert.equal(active.reservedDescriptors, durableDescriptors);
+        }
       } finally {
         abort.abort();
       }
@@ -635,16 +645,18 @@ fixtureRun: try {
       assert.equal(receipts(role).at(-1).session, completed[0].session);
       if (role === 'durable') await waitForAdmission(socketPath, 0, 0, {running: 0});
       phases.push({role, session: completed[0].session, owner: completed[0].owner,
-        requests: 2, heldUploadProgress: true, subsequentCall: true});
+        requests: 2, heldUploadProgress: true, subsequentCall: true,
+        ...(durableDescriptors === undefined ? {} : {additionalTransportDescriptors: 0})});
     }
-    if (sharedExit) {
-      const ordinary = ready.find(entry => entry.processClass === 'ordinary');
-      assert.ok(ordinary && ordinary.pid > 0, JSON.stringify(ready));
-      const url = `http://127.0.0.1:${port}/native-ordinary?nativeOrdinary`;
+    if (sharedExitRole) {
+      const victim = ready.find(entry => entry.processClass === sharedExitRole);
+      assert.ok(victim && victim.pid > 0, JSON.stringify(ready));
+      const route = sharedExitRole === 'ordinary' ? '/native-ordinary?nativeOrdinary' : '/native-do?nativeShared';
+      const url = `http://127.0.0.1:${port}${route}`;
       const warmed = await fetch(`${url}&marker=warm-for-exit`, {signal: AbortSignal.timeout(5000)});
       assert.equal(warmed.status, 200);
       await warmed.text();
-      const openedBeforeExit = receipts('ordinary').length;
+      const openedBeforeExit = receipts(sharedExitRole).length;
       const lost = fetch(`${url}&hold&suspend&marker=lost`, {signal: AbortSignal.timeout(5000)});
       lost.catch(() => {});
       let held;
@@ -656,18 +668,19 @@ fixtureRun: try {
         await delay(10);
       }
       assert.ok(held.held > 0, 'the victim must have entered its handler before the kill');
-      const exitAttempts = receipts('ordinary').slice(openedBeforeExit);
+      const exitAttempts = receipts(sharedExitRole).slice(openedBeforeExit);
       assert.ok(exitAttempts.length >= 2, sharedDiagnostics);
       const last = exitAttempts.at(-1);
       assert.equal(last.session, exitAttempts[0].session);
-      assert.equal(last.generation, String(ordinary.generation));
-      process.kill(ordinary.pid, 'SIGKILL');
+      assert.equal(last.generation, String(victim.generation));
+      process.kill(victim.pid, 'SIGKILL');
       const failed = await lost;
       const outcome = await failed.json();
-      assert.equal(failed.status, 503, JSON.stringify(outcome) + diagnostics);
+      assert.ok(failed.status === 503 || (sharedExitRole === 'durable' && failed.status === 502),
+        JSON.stringify(outcome) + diagnostics);
       assert.equal(outcome.code, 'RESULT_UNCERTAIN', JSON.stringify(outcome) + diagnostics);
-      assert.deepEqual(receipts('ordinary').at(-1), last, 'the lost attempt was never reissued');
-      console.log(JSON.stringify({scenario, phases, processExit: {role: 'ordinary', code: outcome.code}}));
+      assert.deepEqual(receipts(sharedExitRole).at(-1), last, 'the lost attempt was never reissued');
+      console.log(JSON.stringify({scenario, phases, processExit: {role: sharedExitRole, code: outcome.code}}));
     } else {
       console.log(JSON.stringify({scenario, phases}));
     }
