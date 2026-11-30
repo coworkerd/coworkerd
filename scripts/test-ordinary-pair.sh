@@ -19,6 +19,7 @@ fi
 export COWORKERD_CLUSTER_ORDINARY_TEST_BINARY="$test_binary"
 # The receipt fixture injects named refusals and withholds receipts in the
 # test child to exercise peer rerouting and timeout without stopping services.
-for test_case in websocket-admission-accounting stateless-placement-receipt stateless-thread-rotation; do
+for test_case in websocket-admission-accounting stateless-placement-receipt stateless-thread-rotation \
+    stateless-cold-wait stateless-cold-cancel; do
   node tests/cluster/run.mjs "$kernel" "$test_case"
 done
