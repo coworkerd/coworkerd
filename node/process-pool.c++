@@ -833,24 +833,11 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
     if (!shared)
       refuseOwner("native execution owner unavailable before submission");
-    capnp::Capability::Client budgetToken = nullptr;
     uint64_t budgetTicket = 0;
     bool ticketSubmitted = false;
     auto cancelBudget = kj::defer([&] {
       if (budgetTicket != 0 && !ticketSubmitted) durableBudgets->finish(budgetTicket);
     });
-    auto issueBudget = [&] {
-      KJ_IF_SOME(token, budgetLifetime) {
-        if (threadedDurable) {
-          KJ_REQUIRE(durableBudgets != nullptr && durableBudgets->connected, "durable budget channel disconnected");
-          KJ_REQUIRE(durableBudgets->nextTicket != 0, "durable budget ticket overflow");
-          budgetTicket = durableBudgets->nextTicket++;
-          KJ_ASSERT(durableBudgets->tokens.emplace(budgetTicket, capnp::Capability::Client(token)).second);
-        } else {
-          budgetToken = kj::heap<ThreadedBudgetLifetime>(connection, capnp::Capability::Client(token));
-        }
-      }
-    };
     bool reselected = false;
     const char* openKind = sharedSql ? "sql" : alarm ? "alarm" : socketEvent ? "socket"
         : loadCheck.isBoolean() && loadCheck.getBoolean() ? "load-check" : preparation ? "trial" : "application";
@@ -872,7 +859,17 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         if (threadedDurable) recordAdmissionRefusal("node-open-memory");
         refuseCapacity("node native open memory");
       }
-      issueBudget();
+      capnp::Capability::Client budgetToken = nullptr;
+      KJ_IF_SOME(token, budgetLifetime) {
+        if (threadedDurable) {
+          KJ_REQUIRE(durableBudgets != nullptr && durableBudgets->connected, "durable budget channel disconnected");
+          KJ_REQUIRE(durableBudgets->nextTicket != 0, "durable budget ticket overflow");
+          budgetTicket = durableBudgets->nextTicket++;
+          KJ_ASSERT(durableBudgets->tokens.emplace(budgetTicket, capnp::Capability::Client(token)).second);
+        } else {
+          budgetToken = kj::heap<ThreadedBudgetLifetime>(connection, capnp::Capability::Client(token));
+        }
+      }
       auto invocationId = json::field(root.asReader(), "invocationId");
       KJ_REQUIRE(invocationId.isString(), "native execution preview needs an invocation identity");
       kj::Maybe<capnp::AnyPointer::Reader> props;
