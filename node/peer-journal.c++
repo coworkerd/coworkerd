@@ -138,8 +138,9 @@ PeerJournalFile::Closed::~Closed() noexcept { closeJournalFd(fd, path); }
 
 void PeerJournalFile::Closed::sync() {
   KJ_REQUIRE(!syncFailed, "the peer journal file has a permanent sync failure", path.c_str());
+  const bool discardEmpty = truncateTo && *truncateTo == 0;
+  struct stat status{};
   if (truncateTo) {
-    struct stat status;
     KJ_SYSCALL(::fstat(fd.get(), &status), path.c_str());
     KJ_REQUIRE(status.st_size >= 0 && uint64_t(status.st_size) >= *truncateTo,
         "the peer journal is shorter than its last complete append", path.c_str());
@@ -150,6 +151,7 @@ void PeerJournalFile::Closed::sync() {
   const auto parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
   auto directory = openFile(parent, O_RDONLY | O_DIRECTORY);
   KJ_DEFER(closeJournalFd(directory, parent));
+  const auto filename = discardEmpty ? path.filename() : std::filesystem::path();
   // The kernel can report a writeback error only once. A subsequent successful
   // syscall would not establish durability for the data involved in that error.
   syncFailed = true;
@@ -158,6 +160,15 @@ void PeerJournalFile::Closed::sync() {
 #else
   KJ_SYSCALL(::fdatasync(fd.get()), path.c_str());
 #endif
+  if (discardEmpty) {
+    // The file issued no receipt. Persist its removal in the same directory
+    // sync that completes repair before the caller returns the disk charge.
+    struct stat entry;
+    KJ_SYSCALL(::fstatat(directory.get(), filename.c_str(), &entry, AT_SYMLINK_NOFOLLOW), path.c_str());
+    KJ_REQUIRE(S_ISREG(entry.st_mode) && entry.st_dev == status.st_dev && entry.st_ino == status.st_ino &&
+        entry.st_size == 0, "the empty peer journal entry changed before retirement", path.c_str());
+    KJ_SYSCALL(::unlinkat(directory.get(), filename.c_str(), 0), path.c_str());
+  }
   KJ_SYSCALL(::fsync(directory.get()), parent.c_str());
   syncFailed = false;
   truncateTo.reset();

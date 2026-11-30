@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cerrno>
 #include <future>
+#include <iterator>
 #include <set>
 #include <thread>
 
@@ -458,6 +459,72 @@ void runPeerJournalWorkerTests() {
   const auto successor = repaired.append(validate(repaired, 3), Clock::now()).wait(io.waitScope);
   KJ_REQUIRE(successor.position.has_value() && successor.position->offset == 0);
   until([&] { return repaired.snapshot().syncedBytes == 2 * entrySize; });
+
+  const auto emptyRepairs = directory / "empty-repairs";
+  std::filesystem::create_directory(emptyRepairs);
+  PeerJournalWorker emptyFiles({emptyRepairs, RECORD_LIMIT, entrySize, entrySize, RECORD_LIMIT, 1,
+      std::chrono::milliseconds(150)});
+  until([&] { return emptyFiles.creditRefusal().empty(); });
+  for (unsigned attempt = 1; attempt <= 24; ++attempt) {
+    auto record = validate(emptyFiles, 1);
+    shortWriteSteps = 2;
+    const auto failed = emptyFiles.append(std::move(record), Clock::now()).wait(io.waitScope);
+    KJ_REQUIRE(!failed.position && failed.refusal == "full: peer journal append failed" && shortWriteSteps == 0);
+    until([&] { return emptyFiles.creditRefusal().empty(); });
+    const auto snapshot = emptyFiles.snapshot();
+    KJ_REQUIRE(snapshot.reservedBytes == 0 && snapshot.appendedBytes == 0 && snapshot.syncedBytes == 0);
+    const auto entries = std::distance(std::filesystem::directory_iterator(emptyRepairs),
+        std::filesystem::directory_iterator());
+    KJ_REQUIRE(entries <= 2, "only the active and prepared files may remain", attempt, entries);
+    KJ_REQUIRE(!std::filesystem::exists(emptyRepairs / (std::to_string(attempt) + ".data")),
+        "a repaired first-write failure left its empty file behind", attempt);
+  }
+  const auto afterFaults = emptyFiles.append(validate(emptyFiles, 1), Clock::now()).wait(io.waitScope);
+  KJ_REQUIRE(afterFaults.position.has_value() && afterFaults.position->offset == 0);
+  until([&] { return emptyFiles.snapshot().syncedBytes == entrySize; });
+
+  const auto emptySyncFailure = directory / "empty-sync-failure";
+  std::filesystem::create_directory(emptySyncFailure);
+  PeerJournalWorker emptyBadDisk({emptySyncFailure, RECORD_LIMIT, entrySize, entrySize, RECORD_LIMIT, 1,
+      std::chrono::milliseconds(150)});
+  until([&] { return emptyBadDisk.creditRefusal().empty(); });
+  auto badFirst = validate(emptyBadDisk, 1);
+  failNextDataSync = true;
+  shortWriteSteps = 2;
+  const auto rejectedFirst = emptyBadDisk.append(std::move(badFirst), Clock::now()).wait(io.waitScope);
+  KJ_REQUIRE(!rejectedFirst.position && shortWriteSteps == 0);
+  until([&] { return emptyBadDisk.creditRefusal() == "full: peer journal disk failure"; });
+  const auto failedCleanup = emptyBadDisk.snapshot();
+  KJ_REQUIRE(failedCleanup.reservedBytes == entrySize && failedCleanup.syncedBytes == 0 && !failNextDataSync.load());
+  KJ_REQUIRE(std::filesystem::is_regular_file(emptySyncFailure / "1.data"));
+
+  const auto changedEntry = directory / "changed-entry";
+  std::filesystem::create_directory(changedEntry);
+  PeerJournalWorker replacedFile({changedEntry, RECORD_LIMIT, entrySize, entrySize, RECORD_LIMIT, 1,
+      std::chrono::milliseconds(150)});
+  until([&] { return replacedFile.creditRefusal().empty(); });
+  auto removeEntered = kj::newPromiseAndCrossThreadFulfiller<void>();
+  std::promise<void> releaseRemove;
+  IoGate removeGate{*removeEntered.fulfiller, releaseRemove.get_future().share(), std::this_thread::get_id()};
+  KJ_DEFER({
+    nextSyncGate = nullptr;
+    if (removeGate.release.wait_for(std::chrono::seconds(0)) != std::future_status::ready) releaseRemove.set_value();
+  });
+  auto replacedFirst = validate(replacedFile, 1);
+  nextSyncGate = &removeGate;
+  shortWriteSteps = 2;
+  KJ_REQUIRE(!replacedFile.append(std::move(replacedFirst), Clock::now()).wait(io.waitScope).position);
+  timer.timeoutAfter(2 * kj::SECONDS, kj::mv(removeEntered.promise)).wait(io.waitScope);
+  const auto filename = changedEntry / "1.data";
+  std::filesystem::rename(filename, changedEntry / "original");
+  PeerJournalFile(filename, RECORD_LIMIT).append(SOURCE, *data(2));
+  releaseRemove.set_value();
+  until([&] { return replacedFile.creditRefusal() == "full: peer journal disk failure"; });
+  KJ_REQUIRE(replacedFile.snapshot().reservedBytes == entrySize);
+  unsigned replacementRecords = 0;
+  const auto replacement = PeerJournalFile::scan(filename, RECORD_LIMIT,
+      [&](PeerJournalFile::Entry&& entry) { KJ_REQUIRE(++replacementRecords == 1 && entry.encoded == *data(2)); });
+  KJ_REQUIRE(replacementRecords == 1 && replacement.end == PeerJournalFile::Scan::End::COMPLETE);
 
   const auto failing = directory / "sync-failure";
   std::filesystem::create_directory(failing);

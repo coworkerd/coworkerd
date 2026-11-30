@@ -318,6 +318,7 @@ private:
       syncingOldest.reset();
       repairPending = false;
       if (batch.failedCharge) {
+        // Sync has also persisted the removal of an empty failed file.
         reservedBytes -= batch.failedCharge;
         appendFault = false;
       }

@@ -47,10 +47,10 @@ public:
   public:
     Closed(Closed&&) noexcept = default;
     ~Closed() noexcept;
-    // A pre-sync failure can be retried. Once a sync syscall fails, this file
-    // cannot provide sync coverage. Keep its credited records readable and
-    // stop admitting new records on that journal pending operator repair.
-    // The parent directory's entry must survive along with the file's bytes.
+    // Pre-sync repair can be retried. A failed sync or empty-file removal
+    // permanently prevents coverage for this file and stops new journal admissions.
+    // Preserve credited records. Remove a failed file with no complete
+    // record and sync its absence in the parent directory before returning.
     // The caller persists any newly created ancestor directories.
     void sync();
     bool hasSyncFailure() const { return syncFailed; }
