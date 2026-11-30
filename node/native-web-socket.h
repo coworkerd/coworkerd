@@ -440,11 +440,18 @@ inline capnp::ByteStream::Client crossBody(capnp::ByteStream::Client stream,
   return kj::heap<BodyReceiver>(kj::mv(stream), std::move(transport));
 }
 
+struct HttpReplyStart {
+  bool started = false;
+  kj::Maybe<kj::ForkedPromise<void>> bodyless;
+};
+
 class SocketContext final: public capnp::HttpService::ClientRequestContext::Server {
 public:
   SocketContext(capnp::HttpService::ClientRequestContext::Client target,
-      std::shared_ptr<BulkTransport> transport, HttpSide side, bool headRequest)
-      : target(kj::mv(target)), transport(std::move(transport)), side(side), headRequest(headRequest) {}
+      std::shared_ptr<BulkTransport> transport, HttpSide side, bool headRequest,
+      std::shared_ptr<HttpReplyStart> reply)
+      : target(kj::mv(target)), transport(std::move(transport)), side(side), headRequest(headRequest),
+        reply(std::move(reply)) {}
 
   kj::Promise<void> startResponse(StartResponseContext context) override {
     auto metadata = context.getParams().getResponse();
@@ -452,8 +459,14 @@ public:
     req.setResponse(metadata);
     const auto size = metadata.getBodySize();
     const auto status = metadata.getStatusCode();
-    if (headRequest || status == 204 || status == 205 || status == 304 || (size.isFixed() && size.getFixed() == 0))
-      return context.tailCall(kj::mv(req));
+    reply->started = true;
+    if (headRequest || status == 204 || status == 205 || status == 304 ||
+        (size.isFixed() && size.getFixed() == 0)) {
+      // With no body writes to order the reply, the HTTP request can return before
+      // this extra RPC hop delivers the status to the caller.
+      reply->bodyless = req.send().ignoreResult().fork();
+      return KJ_ASSERT_NONNULL(reply->bodyless).addBranch();
+    }
     auto started = req.send();
     auto body = crossBody(started.getBody(), transport, side == HttpSide::EXECUTOR);
     capnp::PipelineBuilder<capnp::HttpService::ClientRequestContext::StartResponseResults> pipeline;
@@ -464,6 +477,7 @@ public:
   }
 
   kj::Promise<void> startWebSocket(StartWebSocketContext context) override {
+    reply->started = true;
     auto params = context.getParams();
     auto req = target.startWebSocketRequest();
     req.setHeaders(params.getHeaders());
@@ -487,6 +501,7 @@ private:
   std::shared_ptr<BulkTransport> transport;
   const HttpSide side;
   const bool headRequest;
+  std::shared_ptr<HttpReplyStart> reply;
 };
 
 class HttpBridge final: public capnp::HttpService::Server {
@@ -499,17 +514,25 @@ public:
     auto metadata = params.getRequest();
     auto req = target.requestRequest();
     req.setRequest(metadata);
-    req.setContext(kj::heap<SocketContext>(
-        params.getContext(), transport, side, metadata.getMethod() == capnp::HttpMethod::HEAD));
+    auto reply = std::make_shared<HttpReplyStart>();
+    req.setContext(kj::heap<SocketContext>(params.getContext(), transport, side,
+        metadata.getMethod() == capnp::HttpMethod::HEAD, reply));
     auto size = metadata.getBodySize();
-    if (size.isFixed() && size.getFixed() == 0) return context.tailCall(kj::mv(req));
+    const bool hasBody = !size.isFixed() || size.getFixed() != 0;
     auto opened = req.send();
-    auto body = crossBody(opened.getRequestBody(), transport, side == HttpSide::DIALER);
-    capnp::PipelineBuilder<capnp::HttpService::RequestResults> pipeline;
-    pipeline.setRequestBody(kj::cp(body));
-    context.setPipeline(pipeline.build());
-    context.getResults().setRequestBody(kj::mv(body));
-    return opened.ignoreResult();
+    if (hasBody) {
+      auto body = crossBody(opened.getRequestBody(), transport, side == HttpSide::DIALER);
+      capnp::PipelineBuilder<capnp::HttpService::RequestResults> pipeline;
+      pipeline.setRequestBody(kj::cp(body));
+      context.setPipeline(pipeline.build());
+      context.getResults().setRequestBody(kj::mv(body));
+    }
+    co_await opened.ignoreResult();
+    // Cap'n Proto schedules a local callback on the next event-loop turn.
+    if (!reply->started) co_await kj::yield();
+    KJ_IF_SOME(bodyless, reply->bodyless) {
+      co_await bodyless.addBranch();
+    }
   }
 
   kj::Promise<void> connect(ConnectContext context) override {
