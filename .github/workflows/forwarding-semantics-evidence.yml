@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 81dcef457913fa477cd219b974acba43daa975fb
+          ref: c980dd7c643978ca27cd68528bc4830c87c88f4a
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
@@ -27,8 +27,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p reports
-          test "$(git rev-parse HEAD)" = 81dcef457913fa477cd219b974acba43daa975fb
-          test "$(git rev-parse HEAD^{tree})" = 365579fc63a64a89722eeb0ba1f01c2f7de9169f
+          test "$(git rev-parse HEAD)" = c980dd7c643978ca27cd68528bc4830c87c88f4a
+          test "$(git rev-parse HEAD^{tree})" = 42a4614287b6abc1dc64481e08386dc3087c623c
           git diff --exit-code 235c642c03bf86de1a3563b43547526b0707be3f HEAD -- . \
             ':(exclude)docs/threaded-node-forwarding.md' ':(exclude)tests/cluster/local-http-relay.mjs' ':(exclude)tests/cluster/run.mjs'
           gh api repos/coworkerd/coworkerd/actions/runs/46347067007 --jq '.head_sha' > reports/input-head.txt
