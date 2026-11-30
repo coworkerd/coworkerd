@@ -889,12 +889,28 @@ fixtureRun: try {
           registered.socket.once('error', reject);
         });
         const pending = await readAdmission(socketPath);
-        assert.equal(pending.homes, 1);
+        // "homes" counts loops with an assigned definition. The unclaimed
+        // registration has a live loop and reservations without a definition.
+        assert.equal(pending.homes, 0);
+        assert.equal(pending.workerThreads, empty.workerThreads + 1);
         assert.equal(pending.trees, 0);
+        assert.equal(pending.residentRoots, 0);
         assert.equal(pending.waiting, 0);
+        assert.equal(pending.waitingBytes, 0);
         assert.equal(pending.running, 0);
-        assert.ok(pending.homeReservedDescriptors > 0);
-        assert.equal(pending.reservedDescriptors, 1);
+        assert.equal(pending.homeSessions, 0);
+        assert.equal(pending.objectSqliteConnections, 0);
+        assert.ok(pending.homeReservedDescriptors > empty.homeReservedDescriptors);
+        assert.ok(pending.homeReservedBytes > empty.homeReservedBytes);
+        assert.equal(pending.reservedDescriptors, empty.reservedDescriptors + 1);
+        assert.ok(pending.reservedBytes > empty.reservedBytes);
+        const tasks = join('/proc', String(processInfo.pid), 'task');
+        const threads = await Promise.all((await readdir(tasks)).map(tid =>
+          readFile(join(tasks, tid, 'comm'), 'utf8').catch(error => {
+            if (error.code !== 'ENOENT') throw error;
+            return '';
+          })));
+        assert.equal(threads.filter(name => name.trim() === 'cwkd-home').length, 1);
         const timeout = new AbortController();
         try {
           await Promise.race([ended, delay(2000, undefined, {signal: timeout.signal}).then(() => {
@@ -907,7 +923,12 @@ fixtureRun: try {
         assert.equal(drained.homes, 0);
         for (const resource of ['reservedDescriptors', 'homeReservedDescriptors', 'reservedBytes', 'homeReservedBytes'])
           assert.equal(drained[resource], empty[resource], resource);
-        console.log(JSON.stringify({scenario, heldOnlyHomeAndSocket: true, executionClaims: 0, creditsReturned: true}));
+        console.log(JSON.stringify({scenario, assignedHomes: pending.homes, liveHomeThreads: pending.workerThreads,
+          transportDescriptors: pending.reservedDescriptors - empty.reservedDescriptors,
+          transportBytes: pending.reservedBytes - empty.reservedBytes,
+          homeDescriptors: pending.homeReservedDescriptors - empty.homeReservedDescriptors,
+          homeBytes: pending.homeReservedBytes - empty.homeReservedBytes, trees: pending.trees,
+          executionClaims: pending.waiting + pending.running, creditsReturned: true}));
       } finally {
         registered.socket.destroy();
       }
