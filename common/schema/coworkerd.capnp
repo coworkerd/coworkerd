@@ -162,6 +162,56 @@ interface NativeLeaseControl @0xbbb54ed58665162a $Cxx.allowCancellation {
   whenEnded @0 () -> ();
 }
 
+# Private RPC between a node loop and a registered execution owner. An
+# endpoint identifies an already authenticated handoff. An echo is a fence and
+# cannot authenticate an endpoint by itself.
+struct NativeExecutionEndpoint @0xea59bc24874e1293 {
+  nodeOwner @0 :UInt64;
+  nodeIncarnation @1 :UInt64;
+  processGeneration @2 :UInt64;
+  executionOwner @3 :UInt64;
+  executionIncarnation @4 :UInt64;
+  sessionIncarnation @5 :UInt64;
+}
+
+struct NativeExecutionAttempt @0xc86eefa95bc791bd {
+  endpoint @0 :NativeExecutionEndpoint;
+  invocationId @1 :Text;
+  sequence @2 :UInt64;
+}
+
+enum NativeExecutionRefusal @0xb92212efddbf25e7 {
+  unspecified @0;
+  unavailable @1;
+  capacity @2;
+  leaseExpired @3;
+  storageCloseUnconfirmed @4;
+}
+
+struct NativeExecutionOpenResult @0x869a06fd588662bc {
+  attempt @0 :NativeExecutionAttempt;
+  union {
+    unset @1 :Void;
+    prepared :group {
+      dispatcher @2 :EventDispatcher;
+      budgetAccepted @3 :Bool;
+    }
+    refused :group {
+      reason @4 :NativeExecutionRefusal;
+      resource @5 :Text;
+    }
+  }
+}
+
+interface NativeExecutionSession @0xab2cb2ee744535f9 {
+  # Prepared grants a dispatcher. It is neither proof of execution nor proof
+  # that the attempt can be replayed. A refusal is legal only after the owner
+  # fences this attempt before execution. A dropped reply supplies no proof.
+  open @0 (attempt :NativeExecutionAttempt, cfBlobJson :Text, coworkerdProps :AnyPointer,
+           budgetLifetime :Capability, budgetTicket :UInt64, lease :NativeLeaseControl)
+      -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
+}
+
 interface PeerServer @0xab4d6df924ec776f {
   openInvocation @0 (invocation :RemoteInvocation)
       -> (result :InvocationOpenResult);
