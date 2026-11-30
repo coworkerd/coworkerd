@@ -1076,16 +1076,28 @@ uint64_t encodedLogRecordSize(const LogRecord& record) {
       (record.header.empty() ? 0 : 32) + record.frameBytes.size();
 }
 
-RecoverySegmentBuilder::RecoverySegmentBuilder(SegmentHeader identity, uint64_t targetBytes)
+TransactionSegmentBuilder::TransactionSegmentBuilder(SegmentHeader identity, uint64_t targetBytes)
     : header(std::move(identity)), targetBytes(targetBytes), wireBytes(segmentEnvelopeBudget(header.nodeId, header.reason)) {}
 
-bool RecoverySegmentBuilder::add(const LogRecord& record, std::optional<TransactionPart> part) {
+bool TransactionSegmentBuilder::add(const LogRecord& record, std::optional<TransactionPart> part) {
   const auto size = part ? encodedTransactionPartSize(record) : encodedLogRecordSize(record);
+  return add(record, size, [&] {
+    return std::make_shared<const std::string>(part ? encodeTransactionPart(record, *part) : encodeLogRecord(record));
+  });
+}
+
+bool TransactionSegmentBuilder::addEncoded(const LogRecord& record, std::shared_ptr<const std::string> bytes) {
+  const auto size = bytes->size();
+  return add(record, size, [&] { return std::move(bytes); });
+}
+
+bool TransactionSegmentBuilder::add(const LogRecord& record, uint64_t size,
+    kj::FunctionParam<std::shared_ptr<const std::string>()> retain) {
   const auto key = std::make_pair(record.objectName, record.facetId);
   const auto extra = size + 4 + (index.contains(key) ? 0 : segmentEntryBudget(record));
   if (!encoded.empty() && (header.bytes + size > targetBytes || wireBytes + extra > STORE_SEGMENT_BYTES)) return false;
-  KJ_REQUIRE(wireBytes + extra <= STORE_SEGMENT_BYTES, "a recovered record cannot fit a readable store segment");
-  auto bytes = part ? encodeTransactionPart(record, *part) : encodeLogRecord(record);
+  KJ_REQUIRE(wireBytes + extra <= STORE_SEGMENT_BYTES, "a record cannot fit a readable store segment");
+  auto bytes = retain();
   wireBytes += extra;
   if (encoded.empty()) header.firstSeq = record.nodeSeq;
   header.lastSeq = record.nodeSeq;
@@ -1101,10 +1113,13 @@ bool RecoverySegmentBuilder::add(const LogRecord& record, std::optional<Transact
   return true;
 }
 
-std::string RecoverySegmentBuilder::finish() {
+std::string TransactionSegmentBuilder::finish() {
   header.objects.clear();
   for (const auto& [key, entry] : index) header.objects.push_back(entry);
-  auto bytes = encodeSegment(header, encoded);
+  std::vector<std::string_view> records;
+  records.reserve(encoded.size());
+  for (const auto& bytes : encoded) records.emplace_back(*bytes);
+  auto bytes = encodeSegmentWithRecords(header, records);
   KJ_REQUIRE(bytes.size() <= STORE_SEGMENT_BYTES, "the encoded segment exceeds the store's read ceiling");
   return bytes;
 }
@@ -4211,11 +4226,9 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
     header.nodeEpoch = epoch;
     header.reason = reason;
     header.sealedAtUnixMs = realClockUnixMs();
-    using Key = std::pair<std::string, uint32_t>;
-    std::map<Key, SegmentIndexEntry> index;
+    header.segment = segmentNumber + 1;
+    TransactionSegmentBuilder builder(std::move(header), settings.config.segmentBytes);
     std::set<std::string> segmentObjects;
-    std::vector<std::shared_ptr<const std::string>> encoded;
-    uint64_t wireBytes = segmentEnvelopeBudget(header.nodeId, reason);
     for (auto at = records.upper_bound(scanned); at != records.end() && at->first <= last;
          at = records.upper_bound(scanned)) {
       const auto sequence = at->first;
@@ -4227,45 +4240,25 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
         scanned = sequence;
         continue;
       }
-      const auto size = at->second->size();
-      const Key key{record.objectName, record.facetId};
-      const auto extra = size + 4 + (index.contains(key) ? 0 : segmentEntryBudget(record));
-      if (!encoded.empty() && (header.bytes + size > settings.config.segmentBytes ||
-          wireBytes + extra > STORE_SEGMENT_BYTES)) break;
-      KJ_REQUIRE(wireBytes + extra <= STORE_SEGMENT_BYTES, "a WAL part cannot fit a readable store segment");
-      wireBytes += extra;
-      if (encoded.empty()) header.firstSeq = sequence;
-      header.lastSeq = sequence;
-      header.bytes += size;
-      ++header.records;
-      encoded.push_back(at->second);
+      if (!builder.addEncoded(record, at->second)) break;
       segmentObjects.insert(host);
-      auto& entry = index[key];
-      entry.objectName = record.objectName;
-      entry.facetId = record.facetId;
-      if (!entry.records) entry.firstTxn = record.txn;
-      entry.lastTxn = record.txn + (record.commits ? record.commits - 1 : 0);
-      ++entry.records;
       if (record.kind == LogRecordKind::FRAMES && record.commits)
         frames[record.shipperKey()] = {record.salt1, record.salt2, record.firstFrame + record.frames - 1};
       scanned = sequence;
     }
-    if (encoded.empty()) break;
-    header.segment = ++segmentNumber;  // An interrupted upload may already have created this key.
-    auto body = co_await backgroundValue([header, index = std::move(index), encoded = std::move(encoded)]() mutable {
-      for (auto& [key, entry] : index) header.objects.push_back(std::move(entry));
-      std::vector<std::string_view> records;
-      records.reserve(encoded.size());
-      for (const auto& record : encoded) records.emplace_back(*record);
-      auto bytes = encodeSegmentWithRecords(header, records);
+    const auto identity = builder.segmentHeader();
+    if (!identity.records) break;
+    ++segmentNumber;  // An interrupted upload may already have created this key.
+    auto body = co_await backgroundValue([builder = std::move(builder)]() mutable {
+      auto bytes = builder.finish();
       auto digest = objectSha256(bytes);
       return std::make_pair(std::move(bytes), std::move(digest));
     });
-    if (!current() || !co_await uploadSegment(header, body.first, std::move(body.second), true) || !current()) co_return;
+    if (!current() || !co_await uploadSegment(identity, body.first, std::move(body.second), true) || !current()) co_return;
     for (const auto& host : segmentObjects) {
       auto& publication = publications.at(host);
-      publication.segments.push_back({settings.nodeId, epoch, header.segment,
-          header.firstSeq, header.lastSeq, publication.shardEpoch});
+      publication.segments.push_back({settings.nodeId, epoch, identity.segment,
+          identity.firstSeq, identity.lastSeq, publication.shardEpoch});
     }
     ++segments;
     segmentBytes += body.first.size();
@@ -7425,7 +7418,7 @@ kj::Promise<void> DurableLog::publishRecovery(std::string objectName, const std:
       identity.segment = ++segmentNumber;
       identity.sealedAtUnixMs = realClockUnixMs();
       identity.reason = "recovery-tail";
-      RecoverySegmentBuilder builder(std::move(identity), settings.config.segmentBytes);
+      TransactionSegmentBuilder builder(std::move(identity), settings.config.segmentBytes);
       while (next != held.end() && builder.add(*next->second)) ++next;
       const auto body = builder.finish();
       const auto& header = builder.segmentHeader();

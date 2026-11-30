@@ -3277,7 +3277,7 @@ struct DurableLogChannelTest {
         header.nodeEpoch = 9;
         header.segment = ++segment;
         const auto target = i ? encodedTransactionPartSize(record) : encodedLogRecordSize(record);
-        RecoverySegmentBuilder builder(std::move(header), target);
+        TransactionSegmentBuilder builder(std::move(header), target);
         KJ_REQUIRE(builder.add(record, partOf(i)));
         if (i + 1 < wal.size()) KJ_REQUIRE(!builder.add(wal[i + 1], partOf(i + 1)));
         const auto body = builder.finish();
@@ -3295,7 +3295,7 @@ struct DurableLogChannelTest {
         header.nodeId = "new";
         header.nodeEpoch = 9;
         header.segment = ++segment;
-        RecoverySegmentBuilder builder(std::move(header), encodedTransactionPartSize(other));
+        TransactionSegmentBuilder builder(std::move(header), encodedTransactionPartSize(other));
         KJ_REQUIRE(builder.add(other, partOf(2)));
         store.objects[nodeSegmentKey("new", 9, segment)] = builder.finish();
         manifest.segments.push_back({"new", 9, segment, other.nodeSeq, other.nodeSeq, 1});
