@@ -456,7 +456,7 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPrevi
   auto credit = kj::heap<InvocationSocketCredit>(sharedPreviewBudget, InvocationSocket::NATIVE, false);
   if (!credit->isAcquired()) co_return std::shared_ptr<NativeRpcSession>{};
   auto socket = NativeRpcSession::create(*deferredDeletes);
-  const auto limit = timer->now() + (threadedDurable ? 100 : 1000) * kj::MILLISECONDS;
+  const auto limit = timer->now() + kj::SECONDS;
   try {
     socket->setStream(co_await timer->timeoutAt(limit, connectNative(kj::mv(credit))));
     capnp::ReaderOptions options;

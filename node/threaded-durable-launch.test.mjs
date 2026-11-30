@@ -109,6 +109,7 @@ const sharedExitRole = scenario === 'shared-application-exit' ? 'ordinary'
 const sharedFence = scenario === 'shared-application-fenced';
 const sharedRetire = scenario === 'shared-application-retiring';
 const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined || sharedFence || sharedRetire;
+const coldRegistration = scenario === 'session-registration-cold-abandon';
 const memoryPlacementMiB = httpMemory ? Number(busyArg) : 64;
 if (httpMemory) assert.ok(Number.isInteger(memoryPlacementMiB) && memoryPlacementMiB >= 8 && memoryPlacementMiB <= 64);
 const boundedEvents = events || httpIsolation;
@@ -140,7 +141,7 @@ const sharedRotationGate = join(scratch, 'shared-rotation');
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(COWORKERD_|WORKERD_)/.test(key))),
   TMPDIR: scratch,
-  ...(sharedApplication ? { COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' } : {}),
+  ...(sharedApplication || coldRegistration ? { COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' } : {}),
   ...(sharedFence ? { COWORKERD_TEST_ORDINARY_JOIN_GATE: ordinaryGate } : {}),
   ...(sharedRetire ? { COWORKERD_NATIVE_SHARED_HOLD_OPEN_FOR_TEST: sharedRotationGate } : {}),
   ...(outputGate ? { COWORKERD_DO_TEST_COMMIT_DELAY_MS: '300' } : {}),
@@ -638,7 +639,7 @@ fixtureRun: try {
         return body;
       };
       assert.equal(receipts(role).length, 0, sharedDiagnostics);
-      const initial = await request(role === 'ordinary' ? 'cold' : 'warm');
+      const initial = await request('cold');
       let cold;
       if (role === 'ordinary') {
         const entry = await ordinaryEntry('ordinary-cold');
@@ -656,6 +657,12 @@ fixtureRun: try {
           open.generation === coldReceipt.generation && open.owner === coldReceipt.owner && open.sequence === 1));
         assert.equal(coldReceipt.sequence, 2);
         cold = {receipt: coldReceipt, probe: probeOpens[1], handlerEntries: initial.entries};
+      } else {
+        const coldReceipt = await observe(() => receipts(role)[0], 'cold durable application receipt');
+        assert.equal(receipts(role).length, 1);
+        assert.equal(coldReceipt.sequence, 1);
+        assert.deepEqual(forInvocation(coldReceipt.invocationId).map(open => open.phase), ['submitted', 'prepared']);
+        cold = {receipt: coldReceipt, handlerEntries: initial.entries};
       }
       const start = receipts(role).length;
       const first = await request('first');
@@ -792,12 +799,16 @@ fixtureRun: try {
           const state = await processState(previous.processId);
           return state.generation > previous.generation && state.state === 'ready' && state;
         }, `${role} replacement generation`);
+        const delivered = await observe(() => {
+          const attempts = forInvocation(queued[1]);
+          return attempts.some(open => open.phase === 'prepared') && attempts;
+        }, `${role} successor shared open`);
+        assert.deepEqual(delivered.map(open => [open.phase, open.generation]),
+          [['submitted', successor.generation], ['prepared', successor.generation]]);
         if (role === 'ordinary') {
           const entry = await ordinaryEntry('ordinary-across-rotation');
           assert.equal(entry.invocationId, queued[1]);
           assert.equal(entry.processGeneration, successor.generation);
-          assert.deepEqual(forInvocation(queued[1]).map(open => [open.phase, open.generation]),
-            [['submitted', successor.generation], ['prepared', successor.generation]]);
         } else {
           const dispatches = await observe(() => {
             const logs = Array.from(sharedNodeOutput.matchAll(/^\[do\] (\{[^\n]*\})$/gm), match => JSON.parse(match[1]))
@@ -806,7 +817,6 @@ fixtureRun: try {
           }, 'durable refusal and successor execution');
           assert.deepEqual(dispatches.map(entry => [entry.processGeneration, entry.status]),
             [[previous.generation, 503], [successor.generation, 200]]);
-          assert.deepEqual(forInvocation(queued[1]), [], 'the new durable home still bootstraps through the transition path');
         }
         rotation.push({role, invocationId: queued[1], previousGeneration: previous.generation,
           successorGeneration: successor.generation, handlerEntries: body.entries});
@@ -857,10 +867,8 @@ fixtureRun: try {
     }
     break fixtureRun;
   }
-  if (scenario === 'session-registration') {
+  if (scenario === 'session-registration' || coldRegistration) {
     const route = durablePreface(objectId, 'session-owner', 32);
-    const bootstrap = await sendPreface(socketPath, route);
-    assert.equal(bootstrap.receipt, 'A');
     const processId = processInfo.socket.slice(0, -`-${processInfo.generation}.sock`.length);
     const offer = {
       processIdentity: `${processId}:${processInfo.generation}`,
@@ -872,6 +880,41 @@ fixtureRun: try {
       durableRouteJson: route.slice(1, -1),
     };
     const register = request => sendPreface(socketPath, `S${JSON.stringify(request)}\n`);
+    if (coldRegistration) {
+      const registered = await register(offer);
+      assert.equal(registered.receipt, 'A');
+      try {
+        const ended = new Promise((resolve, reject) => {
+          registered.socket.once('end', resolve);
+          registered.socket.once('error', reject);
+        });
+        const pending = await readAdmission(socketPath);
+        assert.equal(pending.homes, 1);
+        assert.equal(pending.trees, 0);
+        assert.equal(pending.waiting, 0);
+        assert.equal(pending.running, 0);
+        assert.ok(pending.homeReservedDescriptors > 0);
+        assert.equal(pending.reservedDescriptors, 1);
+        const timeout = new AbortController();
+        try {
+          await Promise.race([ended, delay(2000, undefined, {signal: timeout.signal}).then(() => {
+            assert.fail('an empty cold registration must expire');
+          })]);
+        } finally {
+          timeout.abort();
+        }
+        const drained = await waitForAdmission(socketPath, 0, 0, {workerThreads: 0});
+        assert.equal(drained.homes, 0);
+        for (const resource of ['reservedDescriptors', 'homeReservedDescriptors', 'reservedBytes', 'homeReservedBytes'])
+          assert.equal(drained[resource], empty[resource], resource);
+        console.log(JSON.stringify({scenario, heldOnlyHomeAndSocket: true, executionClaims: 0, creditsReturned: true}));
+      } finally {
+        registered.socket.destroy();
+      }
+      break fixtureRun;
+    }
+    const bootstrap = await sendPreface(socketPath, route);
+    assert.equal(bootstrap.receipt, 'A');
     let registered;
     try {
       const before = await waitForAdmission(socketPath, 1);
