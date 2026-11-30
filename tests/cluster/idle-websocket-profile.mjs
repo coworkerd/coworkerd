@@ -8,18 +8,20 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { Cluster, eventually, json, request } from './cluster.mjs';
+import { parkedWorker, parkedWorkerOptions, setParkedHomeHold } from './parked-websocket.mjs';
 
 // The ordinary setup follows websocket-memory.mjs. The hibernating receiver and
 // residency checks follow websocket-frame-memory.mjs and durable-wake-measure.mjs.
 const [kernel, mode, output, countArg = '3072'] = process.argv.slice(2);
-const modes = ['local', 'forwarded', 'threaded', 'upstream', 'wake-cpu', 'local-slots', 'forwarded-slots'];
+const modes = ['local', 'forwarded', 'threaded', 'threaded-phases', 'upstream', 'wake-cpu', 'local-slots', 'forwarded-slots'];
 const count = Number(countArg);
 const warmCount = 32;
 assert.ok(kernel && output && modes.includes(mode) && Number.isSafeInteger(count) && count > warmCount &&
   count <= 8192, 'Usage: node tests/cluster/idle-websocket-profile.mjs <kernel> <mode> <new-jsonl> [connections]');
 const upstream = mode === 'upstream';
 const cpu = mode === 'wake-cpu';
-const durable = upstream || mode === 'threaded' || cpu;
+const phases = mode === 'threaded-phases';
+const durable = upstream || mode === 'threaded' || phases || cpu;
 const forwarded = mode.startsWith('forwarded');
 const fillSlots = mode.endsWith('-slots');
 const processLimit = count + (fillSlots ? 0 : warmCount);
@@ -103,13 +105,15 @@ async function exchange(ws, payload) {
 }
 
 async function openTo(endpoint, size) {
+  const holdIndex = sockets.length;
   while (sockets.length < size) {
     signal.throwIfAborted();
     const batch = Math.min(16, size - sockets.length);
     await Promise.all(Array.from({ length: batch }, async () => {
       const index = sockets.length;
-      const ws = new WebSocket(durable ? new URL(String(cpu ? index + 1 : 0), endpoint) : endpoint,
-        { handshakeTimeout: 20_000, perMessageDeflate: false });
+      const url = durable ? new URL(String(cpu ? index + 1 : 0), endpoint) : endpoint;
+      if (phases && index === holdIndex) url.searchParams.set('hold', '1');
+      const ws = new WebSocket(url, { handshakeTimeout: 20_000, perMessageDeflate: false });
       const entry = { ws };
       sockets.push(entry);
       ws.on('error', () => {});
@@ -130,8 +134,8 @@ function processEntries(state, node) {
   return { daemon: { pid: state.server.pid }, ...entries };
 }
 
-async function verifiedStates(total) {
-  return eventually('verify ' + total + ' idle sockets', async () => {
+async function verifiedStates(total, activeHome = false) {
+  return eventually('verify ' + total + ' idle sockets' + (activeHome ? ' with a resident home' : ''), async () => {
     const states = {};
     for (const node of measuredNodes) {
       const state = await cluster.state(node);
@@ -146,10 +150,15 @@ async function verifiedStates(total) {
         assert.equal(resident?.objects, 0, 'old host has hibernated its actor');
         assert.equal(entries.durable.sandbox?.durableServer, 'upstream');
       } else if (durable) {
-        assert.equal(state.webSockets.parked, total);
-        assert.equal(entries.durable.lifecycle.durableAdmission.residentRoots, 0);
-        assert.equal(entries.durable.lifecycle.durableAdmission.homeSessions, 0);
+        const admission = entries.durable.lifecycle.durableAdmission;
+        assert.equal(state.webSockets.parked, activeHome ? 0 : total);
+        assert.equal(admission.residentRoots, activeHome ? 1 : 0);
+        if (!activeHome) assert.equal(admission.homeSessions, 0);
         assert.equal(entries.durable.sandbox.durableServer, 'threaded');
+        if (phases) {
+          assert.equal(state.webSockets.inUse, total);
+          assert.equal(state.webSockets.homeFrames.reservedBytes, 0);
+        }
       }
       states[node] = state;
     }
@@ -185,8 +194,8 @@ async function read(node, entries, kind) {
     { userTicks: Number(fields[0]), systemTicks: Number(fields[1]) }]));
 }
 
-async function samples(stage, total) {
-  const states = await verifiedStates(total);
+async function samples(stage, total, activeHome = false) {
+  const states = await verifiedStates(total, activeHome);
   const entries = Object.fromEntries(measuredNodes.map(node => [node, processEntries(states[node], node)]));
   const rows = [];
   for (let i = 0; i < 5; ++i) {
@@ -201,6 +210,11 @@ async function samples(stage, total) {
     rows.push(row);
     await delay(200, undefined, { signal });
   }
+  if (phases) {
+    const after = await verifiedStates(total, activeHome);
+    const afterEntries = Object.fromEntries(measuredNodes.map(node => [node, processEntries(after[node], node)]));
+    assert.deepEqual(identifiers(entries), identifiers(afterEntries), 'measured generations stay stable during sampling');
+  }
   const state = Object.fromEntries(measuredNodes.map(node => {
     const { server, configuration, webSockets, placement, durableLog } = states[node];
     const { tenants, ...socketCounts } = webSockets;
@@ -213,6 +227,19 @@ async function samples(stage, total) {
   }
   await record(stage, { total, state, samples: rows, heapProfile: Boolean(profiler) });
   return entries;
+}
+
+function identifiers(entries) {
+  return measuredNodes.map(node => Object.values(entries[node]).map(({ pid, generation }) => [pid, generation]));
+}
+
+async function samplePlateau(stage, count, endpoint) {
+  if (!phases) return samples(stage, count);
+  const active = await samples(stage + '-resident', count, true);
+  await setParkedHomeHold(endpoint, false, signal);
+  const parked = await samples(stage, count);
+  assert.deepEqual(identifiers(parked), identifiers(active), 'parking keeps the measured generations');
+  return parked;
 }
 
 async function ordinaryLoopWaits(ordinary) {
@@ -282,10 +309,12 @@ try {
       if (cluster.nodes.every(node => node === executing || rank(executing) > rank(node))) break;
     }
   }
-  await cluster.deploy(tenant, name, durable ? durableWorker : ordinaryWorker, durable ? {
+  const source = durable ? durableWorker : ordinaryWorker;
+  const options = durable ? {
     wrangler: { migrations: [{ tag: 'v1', new_sqlite_classes: ['Receiver'] }],
       durable_objects: { bindings: [{ name: 'RECEIVER', class_name: 'Receiver' }] } },
-  } : {});
+  } : {};
+  await cluster.deploy(tenant, name, phases ? parkedWorker : source, phases ? parkedWorkerOptions : options);
   if (forwarded) {
     const workerId = tenant.name + '/' + name;
     await eventually('ingress can place upgrades on their execution peer', async () => {
@@ -300,17 +329,30 @@ try {
   endpoint.protocol = 'ws:';
   await openTo(endpoint, warmCount);
   if (durable) assert.ok(sockets.every(entry => typeof entry.actor === 'string'), 'record initial actor identities');
-  const baseline = await samples('baseline', warmCount);
+  const baseline = await samplePlateau('baseline', warmCount, endpoint);
   if (fillSlots) await record('baseline-call-loops', { waits: await ordinaryLoopWaits(baseline[executing].ordinary) });
   await openTo(endpoint, count);
   await delay(2000, undefined, { signal });
-  const loaded = await samples('loaded', count);
+  const loaded = await samplePlateau('loaded', count, endpoint);
   if (fillSlots) await record('loaded-call-loops', { waits: await ordinaryLoopWaits(loaded[executing].ordinary) });
-  const identifiers = entries => measuredNodes.map(node => Object.values(entries[node])
-    .map(({ pid, generation }) => [pid, generation]));
   assert.deepEqual(identifiers(loaded), identifiers(baseline), 'measured generations must remain stable');
   if (cpu) {
     await checkCpu();
+  } else if (phases) {
+    const health = await request(cluster.urls[ingress], endpoint.pathname + 'health');
+    assert.deepEqual(health, { status: 200, text: 'ready' });
+    await setParkedHomeHold(endpoint, true, signal);
+    const adopted = await samples('loaded-adopted', count, true);
+    assert.deepEqual(identifiers(adopted), identifiers(loaded), 'adoption keeps the measured generations');
+    const reply = JSON.parse(await exchange(sockets.at(-1).ws, Buffer.from([0, 128, 255])));
+    assert.notEqual(reply.actor, sockets.at(-1).actor);
+    assert.deepEqual(reply.data, [0, 128, 255]);
+    assert.deepEqual(reply.attachment, { attached: true });
+    await record('wake-proof', { wokeDifferentActor: true, acknowledgedBytes: 3, healthStatus: health.status });
+    await setParkedHomeHold(endpoint, false, signal);
+    for (const { ws } of sockets) ws.terminate();
+    const released = await samples('released', 0);
+    assert.deepEqual(identifiers(released), identifiers(loaded), 'cleanup keeps the measured generations');
   } else if (durable) {
     const reply = await exchange(sockets[0].ws, Buffer.alloc(1024, 42));
     const [actor, ...body] = reply.split(':');

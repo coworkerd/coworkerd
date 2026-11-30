@@ -78,7 +78,7 @@ jobs:
       - name: Run early-answer control and release takeover
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.scope == 'all' || inputs.scope == 'takeover') }}
         run: bash tests/cluster/durable-takeover-control.sh "$KERNEL_DIR" build/durable-acceptance/takeover
-      - name: Measure memory per call-thread start
+      - name: Observe ordinary copy-owner turnover
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && inputs.scope == 'threads' }}
         run: |
           test -z "$(docker ps -q)"

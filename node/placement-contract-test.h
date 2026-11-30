@@ -34,27 +34,6 @@ inline void placementContracts() {
     }
     KJ_REQUIRE(consulted == unsigned(std::string_view(row.band) == "yellow" && (!row.root || row.forwarded)), row.name);
   }
-  using Admission = InitialPlacementAdmission;
-  struct AdmissionCase {
-    const char* name;
-    double leaseMs;
-    uint32_t roots, nested;
-    bool reserved, root;
-    Admission expected;
-  };
-  constexpr AdmissionCase admissions[] = {
-    {"root admission reaches the root limit", 100, 2, 0, false, true, Admission::Saturated},
-    {"binding admission reaches the nested limit", 100, 2, 7, false, false, Admission::Saturated},
-    {"binding admission uses the nested headroom", 100, 2, 0, false, false, Admission::Allowed},
-    {"reserved root checks the count before acquiring its own slot", 100, 2, 0, true, true, Admission::Allowed},
-    {"reserved binding checks the count before acquiring its own slot", 100, 2, 7, true, false, Admission::Allowed},
-    {"expired lease takes precedence over saturation", 0, 2, 7, false, true, Admission::Expired},
-  };
-  for (const auto& row : admissions) {
-    KJ_REQUIRE(initialPlacementAdmission(row.leaseMs, row.roots, row.nested, row.reserved, row.root, 2, 9) ==
-        row.expected, row.name);
-  }
-
   struct BackoffCase {
     const char* name;
     uint32_t prior, advertised, connect, maximum, next, delay;

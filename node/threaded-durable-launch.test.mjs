@@ -166,8 +166,6 @@ const config = {
   durableObjects: {
     processes: 1, threadedTestStorage: true, maxHomes, ...(measure || placement || queues || httpLifecycle || httpMemory ? { residentObjects: 0 } : {}),
   },
-  // Keep enough node slots for each Worker root and its overlapping durable calls.
-  ...(overlap ? { placement: { rootLimit: 128, nestedLimit: 384 } } : {}),
   processPool: { count: exerciseEvents ? 1 : 0, inFlightLimit: overlap ? 32 : Math.max(8, maxHomes ?? 0),
     ...(queueLimit || homeResource ? { threadedExecutable: descriptorLimitedThreaded } : {}) },
   quarantineProcesses: 0,
@@ -212,6 +210,14 @@ function sendPreface(path, preface) {
     });
     socket.once('end', () => reject(new Error('admission closed without a response')));
   });
+}
+
+async function readOrdinaryRoleRefusal(socketPath) {
+  const socket = createConnection(socketPath, () => socket.write('T'));
+  socket.setTimeout(1000, () => socket.destroy(new Error('ordinary role refusal did not close')));
+  const chunks = [];
+  for await (const chunk of socket) chunks.push(chunk);
+  return Buffer.concat(chunks).toString();
 }
 
 function readThreaded(socketPath) {
@@ -276,7 +282,7 @@ async function waitForAdmission(path, waiting, homeSessions = 0, { running, work
 
 let child, exited;
 let diagnostics = '';
-try {
+fixtureRun: try {
   const modules = join(fixture, 'workers', workerId, 'v1');
   await mkdir(modules, { recursive: true });
   if (queueLimit || homeResource) {
@@ -548,9 +554,8 @@ try {
   assert.equal(empty.workerThreads, 0);
   assert.equal(empty.homeReservedBytes, 0);
   assert.equal(empty.homeReservedDescriptors, 0);
-  const ordinary = await sendPreface(socketPath, 'T');
-  ordinary.socket.destroy();
-  assert.equal(ordinary.receipt, 'R');
+  assert.equal(await readOrdinaryRoleRefusal(socketPath), 'R');
+  if (scenario === 'ordinary-role-probe') break fixtureRun;
   const objectId = 'b'.repeat(64);
   const held = [];
   try {
