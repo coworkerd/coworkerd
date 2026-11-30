@@ -2889,7 +2889,7 @@ struct DurableLogChannelTest {
     return std::move(recoveryWal(name, {{page, true}}).front());
   }
 
-  static void multipartPeerConfirmation(std::string_view mismatch = {}) {
+  static void multipartPeerConfirmation(std::string_view scenario = {}) {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-multipart-peers-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
     KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
@@ -2899,7 +2899,8 @@ struct DurableLogChannelTest {
     MembershipView membership;
     DurableLog log({"owner", "instance", temp, {}}, store, io.provider->getNetwork(), io.provider->getTimer(),
         *io.lowLevelProvider, membership, {});
-    log.nodeEpoch = 9;
+    membership.epoch = "9";
+    log.setNodeEpoch(9).wait(io.waitScope);
     using Reply = DurableLog::PeerSink::Accepted;
     using Calls = std::deque<kj::Own<kj::PromiseFulfiller<Reply>>>;
     struct Sink final: DurableLog::PeerSink {
@@ -2927,9 +2928,9 @@ struct DurableLogChannelTest {
     };
     const std::string ns(64, '1'), object(64, '2'), page(512, 'p');
     auto wal = recoveryWal(ns + "/" + object, {{page, false}, {page, true}});
-    if (mismatch == "transaction") ++wal.back().txn;
-    if (mismatch == "generation") ++wal.back().generation;
-    const bool legacyFirst = mismatch == "legacy-first";
+    if (scenario == "transaction") ++wal.back().txn;
+    if (scenario == "generation") ++wal.back().generation;
+    const bool legacyFirst = scenario == "legacy-first";
     if (legacyFirst) wal.front() = recoveryPage(ns + "/" + object, page);
     for (size_t i = 0; i < wal.size(); ++i) {
       auto& record = wal[i];
@@ -2981,19 +2982,47 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(log.confirmed.empty(), "different holders cannot contribute different parts of the same group");
     send("a", 3); answer(a, 3);
     KJ_REQUIRE(log.confirmed.empty(), "a cumulative final receipt cannot prove the earlier part on the other holder");
+    if (scenario == "lease-loss" || scenario == "holder-loss") {
+      const auto& first = wal.front();
+      const auto host = durableHostName(ns, object, first.dataEpoch);
+      auto& active = log.objects[host];
+      log.locate(active, ns, object, first.dataEpoch);
+      active.objectName = host;
+      active.shardEpoch = first.shardEpoch;
+      const std::set<uint64_t> parts{1, 3};
+      if (scenario == "lease-loss") {
+        unsigned losses = 0;
+        log.setLeaseHooks([](uint64_t, double) {
+          return LeaseTracker::Judgment{LeaseTracker::Verdict::EXPIRED, 0, "fixture lease ended"};
+        }, [&](std::string) { ++losses; });
+        send("b", 1);
+        answer(oldB, 1);
+        KJ_REQUIRE(losses == 1 && log.leaseRefusals == 2);
+      } else {
+        log.retirePeer(log.peers.at("b"));
+        log.flushedSeq = 3;
+        log.checkConfirmations();
+        KJ_REQUIRE(log.confirmed.empty() && log.inFlight.size() == 2,
+            "a local flush and the surviving holder cannot substitute for a lost group participant");
+        log.isolate(first.shipperKey(), 0, "fixture confirmation deadline");
+      }
+      KJ_REQUIRE(log.confirmations == 0 && log.confirmed.empty() && log.inFlight.empty());
+      for (const auto seq : parts) KJ_REQUIRE(log.isolated.contains(seq));
+      return;
+    }
     send("b", 1);
     connect("b", replacementB);
     answer(oldB, 1);  // The reply arrives after retirement.
     send("b", 3); answer(replacementB, 3);
     KJ_REQUIRE(log.confirmed.empty(), "a replacement must append the prefix on its own session");
     send("b", 1); answer(replacementB, 1);
-    if (!mismatch.empty()) {
+    if (!scenario.empty()) {
       for (const auto& id : {"a", "b"}) {
         const auto& receipts = log.peers.at(id).multipartReceipts;
         KJ_REQUIRE(receipts.contains(1) && receipts.contains(3));
       }
       KJ_REQUIRE(log.confirmations == 0 && log.confirmed.empty() && log.inFlight.size() == 2,
-          "acknowledged positions cannot join different transactions or WAL generations", mismatch.data());
+          "acknowledged positions cannot join different transactions or WAL generations", scenario.data());
       return;
     }
     KJ_REQUIRE(log.confirmations == 1 && log.inFlight.empty());
@@ -4492,6 +4521,8 @@ int main(int argc, char* argv[]) {
     coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
   else if (mode == "recovery-transaction-exclusion") coworkerd::DurableLogChannelTest::recoveryTransactionExclusion();
   else if (mode == "peer-multipart-confirmation") coworkerd::DurableLogChannelTest::multipartPeerConfirmation();
+  else if (mode == "peer-multipart-lease-loss") coworkerd::DurableLogChannelTest::multipartPeerConfirmation("lease-loss");
+  else if (mode == "peer-multipart-holder-loss") coworkerd::DurableLogChannelTest::multipartPeerConfirmation("holder-loss");
   else if (mode == "peer-multipart-confirmation-identity") {
     coworkerd::DurableLogChannelTest::multipartPeerConfirmation("transaction");
     coworkerd::DurableLogChannelTest::multipartPeerConfirmation("generation");
