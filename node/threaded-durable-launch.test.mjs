@@ -108,7 +108,9 @@ const sharedExitRole = scenario === 'shared-application-exit' ? 'ordinary'
   : scenario === 'shared-application-durable-exit' ? 'durable' : undefined;
 const sharedFence = scenario === 'shared-application-fenced';
 const sharedRetire = scenario === 'shared-application-retiring';
-const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined || sharedFence || sharedRetire;
+const sharedRegistration = scenario === 'shared-application-concurrent-registration';
+const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined ||
+  sharedFence || sharedRetire || sharedRegistration;
 const coldRegistration = scenario === 'session-registration-cold-abandon';
 const memoryPlacementMiB = httpMemory ? Number(busyArg) : 64;
 if (httpMemory) assert.ok(Number.isInteger(memoryPlacementMiB) && memoryPlacementMiB >= 8 && memoryPlacementMiB <= 64);
@@ -138,12 +140,14 @@ const exec = promisify(execFile);
 const scratch = await mkdtemp(join(tmpdir(), 'cwkd-durable-'));
 const ordinaryGate = join(scratch, 'ordinary');
 const sharedRotationGate = join(scratch, 'shared-rotation');
+const sharedRegistrationGate = join(scratch, 'shared-registration');
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(COWORKERD_|WORKERD_)/.test(key))),
   TMPDIR: scratch,
   ...(sharedApplication || coldRegistration ? { COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' } : {}),
   ...(sharedFence ? { COWORKERD_TEST_ORDINARY_JOIN_GATE: ordinaryGate } : {}),
   ...(sharedRetire ? { COWORKERD_NATIVE_SHARED_HOLD_OPEN_FOR_TEST: sharedRotationGate } : {}),
+  ...(sharedRegistration ? { COWORKERD_NATIVE_SHARED_HOLD_REGISTRATION_FOR_TEST: sharedRegistrationGate } : {}),
   ...(outputGate ? { COWORKERD_DO_TEST_COMMIT_DELAY_MS: '300' } : {}),
   ...(homeResource ? { COWORKERD_DO_TEST_FD_HEADROOM: '447' } : {}),
   ...(groupRefusal ? { COWORKERD_DO_TEST_REFUSE_GROUP: '1' } : {}),
@@ -617,6 +621,55 @@ fixtureRun: try {
       }
       assert.fail(`${message}\n${sharedDiagnostics}\n${sharedNodeOutput.slice(-10000)}`);
     };
+    if (sharedRegistration) {
+      const before = sharedDiagnostics.length;
+      const transportCount = phase => [...sharedDiagnostics.slice(before).matchAll(
+        /^\[native-shared-transport-test\] durable (\S+)$/gm)].filter(record => record[1] === phase).length;
+      const request = async marker => {
+        const response = await fetch(`http://127.0.0.1:${port}/native-do?nativeShared&marker=${marker}`, {
+          signal: AbortSignal.timeout(5000),
+        });
+        const body = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(body) + diagnostics);
+        assert.equal(body.marker, marker);
+        assert.equal(body.entries, 1);
+        return body;
+      };
+      await writeFile(sharedRegistrationGate, '');
+      const pending = [request('cold-first')];
+      pending[0].catch(() => {});
+      try {
+        await observe(() => transportCount('registration-held') === 1, 'the first registration reached the gate');
+        for (const marker of ['cold-second', 'cold-third']) {
+          const requestDone = request(marker);
+          requestDone.catch(() => {});
+          pending.push(requestDone);
+        }
+        await observe(() => transportCount('registration-join') === 2, 'both callers joined the pending route lookup');
+        assert.equal(transportCount('connect'), 0);
+        assert.equal(receipts('durable').length, 0);
+      } finally {
+        await unlink(sharedRegistrationGate);
+      }
+      const results = await Promise.all(pending);
+      assert.equal(new Set(results.map(result => result.instance)).size, 1);
+      const completed = await observe(() => {
+        const seen = receipts('durable');
+        return seen.length >= 3 && seen;
+      }, 'three cold application receipts');
+      assert.equal(completed.length, 3);
+      assert.equal(new Set(completed.map(open => open.session)).size, 1);
+      assert.deepEqual(completed.map(open => open.sequence).sort((a, b) => a - b), [1, 2, 3]);
+      for (const attempt of completed) {
+        assert.deepEqual(forInvocation(attempt.invocationId).map(open => open.phase), ['submitted', 'prepared']);
+      }
+      assert.equal(transportCount('connect'), 1);
+      assert.equal(transportCount('register'), 1);
+      assert.equal(transportCount('legacy-route'), 0);
+      console.log(JSON.stringify({scenario, connects: 1, registrations: 1, joins: 2, legacyRoutes: 0,
+        session: completed[0].session, handlerEntries: results.map(result => result.entries)}));
+      break fixtureRun;
+    }
     const workerLog = join(stack, 'logs', 'workerd.log');
     const ordinaryEntry = marker => observe(async () => {
       const log = await readFile(workerLog, 'utf8');

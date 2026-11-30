@@ -487,8 +487,11 @@ private:
     }
   }
   bool sharedRetiring = false;
-  kj::Promise<std::shared_ptr<NativeRpcSession>> getSharedPreview(std::string key, kj::String route,
+  using ExecutionSession = std::shared_ptr<NativeRpcSession>;
+  kj::Promise<ExecutionSession> getSharedPreview(std::string key, kj::String route,
       uint64_t generation, uint64_t fencedSession = 0);
+  kj::Promise<ExecutionSession> registerSharedPreview(std::string key, kj::String route,
+      std::string incarnation, uint64_t generation, uint64_t fencedSession);
   void rememberSharedRoute(std::string key, uint64_t session);
   void forgetSharedRoute(std::string_view route, uint64_t session);
   using SharedRoutes = std::list<std::string>;
@@ -511,7 +514,12 @@ private:
   }
   std::map<uint64_t, SharedExecution> sharedExecutions;
   std::map<std::string_view, SharedRoute, std::less<>> sharedPreview;
-  std::set<std::string> openingSharedPreview;
+  struct PendingRegistration {
+    kj::PromiseFulfillerPair<ExecutionSession> signal = kj::newPromiseAndFulfiller<ExecutionSession>();
+    kj::ForkedPromise<ExecutionSession> result = signal.promise.fork();
+  };
+  // A fence must never join a registration that can still name that session.
+  std::map<std::pair<std::string, uint64_t>, std::shared_ptr<PendingRegistration>> openingSharedPreview;
   void taskFailed(kj::Exception&&) override { filling = false; }
   kj::TaskSet tasks;
 };
@@ -605,17 +613,49 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPrevi
     routes.splice(routes.begin(), routes, found->second.recent);
     co_return execution.socket;
   }
-  // During transition a concurrent caller can still use the previous path.
-  // No invocation has entered the session at this point.
-  auto [opening, inserted] = openingSharedPreview.insert(key);
-  if (!inserted) co_return std::shared_ptr<NativeRpcSession>{};
-  KJ_DEFER(openingSharedPreview.erase(opening));
+  auto registration = std::pair(key, fencedSession);
+  std::shared_ptr<PendingRegistration> pending;
+  if (auto opening = openingSharedPreview.find(registration); opening != openingSharedPreview.end()) {
+    traceSharedTransport("registration-join");
+    pending = opening->second;
+  } else {
+    pending = std::make_shared<PendingRegistration>();
+    KJ_ASSERT(openingSharedPreview.emplace(registration, pending).second);
+    // Each waiter only owns its branch. The route lookup continues for the
+    // others if the caller that started it disconnects.
+    tasks.add(registerSharedPreview(std::move(key), kj::mv(route), incarnation, generation, fencedSession)
+        .then([this, registration, pending](ExecutionSession socket) {
+      openingSharedPreview.erase(registration);
+      pending->signal.fulfiller->fulfill(std::move(socket));
+    }, [this, registration, pending](kj::Exception&& error) {
+      openingSharedPreview.erase(registration);
+      pending->signal.fulfiller->reject(kj::mv(error));
+    }));
+  }
+  auto socket = co_await pending->result.addBranch();
+  if (sharedRetiring || executionIncarnation() != incarnation) co_return ExecutionSession{};
+  co_return socket;
+}
+
+kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::registerSharedPreview(
+    std::string key, kj::String route, std::string incarnation, uint64_t generation, uint64_t fencedSession) {
   auto credit = kj::heap<InvocationSocketCredit>(sharedPreviewBudget, InvocationSocket::NATIVE, false);
   if (!credit->isAcquired()) co_return std::shared_ptr<NativeRpcSession>{};
   auto socket = NativeRpcSession::create(*deferredDeletes);
-  const auto limit = timer->now() + kj::SECONDS;
   NativeExecutionEndpoint endpoint{};
   try {
+    if (threadedDurable) {
+      if (const auto* gate = std::getenv("COWORKERD_NATIVE_SHARED_HOLD_REGISTRATION_FOR_TEST");
+          gate && access(gate, F_OK) == 0) {
+        traceSharedTransport("registration-held");
+        const auto deadline = timer->now() + 5 * kj::SECONDS;
+        do {
+          KJ_REQUIRE(timer->now() < deadline, "native shared registration test gate timed out");
+          co_await timer->afterDelay(5 * kj::MILLISECONDS);
+        } while (access(gate, F_OK) == 0);
+      }
+    }
+    const auto limit = timer->now() + kj::SECONDS;
     socket->setStream(co_await timer->timeoutAt(limit, connectNative(kj::mv(credit))));
     capnp::ReaderOptions options;
     options.traversalLimitInWords = (64ull << 20) / sizeof(capnp::word);
@@ -733,6 +773,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       sharedKey.assign(key.begin(), key.size());
       sharedRoute = kj::mv(route);
       shared = co_await getSharedPreview(sharedKey, kj::str(sharedRoute), call->generation);
+      KJ_REQUIRE(!lease || !lease->isClosed(), "request lease closed before native execution submission");
       if (shared) connection = shared;
     }
     if (shared && !preparation) {
