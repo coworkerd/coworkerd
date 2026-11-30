@@ -4183,8 +4183,19 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
   };
   std::map<std::string, Pending> groups;
   std::map<std::string, SealPublication> publications;
+  struct Boundary {
+    size_t openGroups = 0, closedPositions = 0;
+  };
+  std::map<std::string, Boundary> boundaries;
   std::set<std::string> blocked;
+  auto select = [&](const std::string& host, uint64_t shardEpoch, uint64_t sequence) {
+    auto& candidate = publications.try_emplace(host, SealPublication{epoch, revision, shardEpoch, {}, {}}).first->second;
+    candidate.positions.push_back(sequence);
+    auto& boundary = boundaries[host];
+    if (boundary.openGroups == 0) boundary.closedPositions = candidate.positions.size();
+  };
   auto hold = [&](const std::string& host, uint64_t sequence, const char* reason) {
+    publications.erase(host);
     if (blocked.insert(host).second)
       log("multipart-seal-object-held", "\"object\":" + quote(host) + ",\"sequence\":\"" +
           std::to_string(sequence) + "\",\"reason\":" + quote(reason));
@@ -4202,7 +4213,6 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
       at = records.find(cursor);
       if (at == records.end()) co_return;
     }
-    if (multipartPublished.contains(cursor)) continue;
     const auto entry = parsed.find(cursor);
     // Without an object identity there is no safe way to group this position.
     if (entry == parsed.end()) break;
@@ -4217,23 +4227,19 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
       // The successor owns publication. Revisit its proof once per object and pass,
       // leaving the unresolved records in place while other objects can publish.
       blocked.insert(host);
-      try {
-        auto successor = co_await readManifest(object->namespaceId, object->objectId);
-        if (successor && successor->shardEpoch > object->shardEpoch)
-          co_await retireFencedTails(*object, *successor);
-      } catch (const kj::Exception& error) {
-        log("fenced-tail-pending", "\"object\":" + quote(host) + ",\"error\":" +
-            quote(std::string(error.getDescription().cStr())));
-      }
+      publications.erase(host);
+      auto successor = co_await readManifest(object->namespaceId, object->objectId);
+      if (successor && successor->shardEpoch > object->shardEpoch)
+        co_await retireFencedTails(*object, *successor);
       if (!current()) co_return;
       continue;
     }
+    if (multipartPublished.contains(cursor)) continue;
     const auto shardEpoch = object->shardEpoch;
     if (isolated.contains(cursor)) {
       // Its manifest publishes the exclusion under the live owner epoch.
       // The original record's epoch remains part of the exclusion position.
-      publications.try_emplace(host, SealPublication{epoch, revision, shardEpoch, {}, {}}).first->second
-          .positions.push_back(cursor);
+      select(host, shardEpoch, cursor);
       continue;
     }
     if (!confirmed.contains(cursor)) {
@@ -4265,8 +4271,10 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
           hold(host, cursor, "a transaction overlaps an unfinished WAL group");
           continue;
         }
-        if (!part.final)
+        if (!part.final) {
           groups.emplace(facet, Pending{record, 1, uint64_t(record.firstFrame) + record.frames});
+          ++boundaries[host].openGroups;
+        }
       } else {
         if (group == groups.end() || part.firstSequence != group->second.first.nodeSeq ||
             part.number != group->second.nextPart || !sameTransactionWal(group->second.first, record) ||
@@ -4274,8 +4282,10 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
           hold(host, cursor, "a multipart WAL group has a gap or changed identity");
           continue;
         }
-        if (part.final) groups.erase(group);
-        else {
+        if (part.final) {
+          groups.erase(group);
+          --boundaries[host].openGroups;
+        } else {
           ++group->second.nextPart;
           group->second.nextFrame += record.frames;
         }
@@ -4284,11 +4294,12 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
       hold(host, cursor, "a legacy record interrupts an unfinished WAL group");
       continue;
     }
-    publications.try_emplace(host, SealPublication{epoch, revision, shardEpoch, {}, {}}).first->second
-        .positions.push_back(cursor);
+    select(host, shardEpoch, cursor);
   }
-  for (const auto& [facet, group] : groups) blocked.insert(hostNameOf(group.first));
-  for (const auto& host : blocked) publications.erase(host);
+  // A later hold cannot discard an earlier complete commit of the same object. Only advance
+  // through a position where every interleaved facet of that object had closed its group.
+  for (auto& [host, candidate] : publications) candidate.positions.resize(boundaries.at(host).closedPositions);
+  std::erase_if(publications, [](const auto& entry) { return entry.second.positions.empty(); });
 
   std::set<uint64_t> positions;
   for (const auto& [host, publication] : publications)
@@ -4371,9 +4382,13 @@ kj::Promise<void> DurableLog::finishMultipartSealPrefix() {
   for (auto at = records.upper_bound(sealedSeq); at != records.end(); ++at) {
     const auto sequence = at->first;
     if (!multipartPublished.contains(sequence)) break;
+    const auto& record = parsed.at(sequence);
+    const auto* object = objectOf(hostNameOf(record));
+    // Ownership can change while another object's manifest is being published. The successor's
+    // proof must retire this position before this writer's in-memory mark can contribute to trim.
+    if (!object || object->state == ObjectState::GONE) break;
     if (!first) first = sequence;
     last = sequence;
-    const auto& record = parsed.at(sequence);
     touched.insert(hostNameOf(record));
     if (!isolated.contains(sequence) && record.kind == LogRecordKind::FRAMES && record.commits)
       frames[record.shipperKey()] = {record.salt1, record.salt2, record.firstFrame + record.frames - 1};

@@ -3404,6 +3404,35 @@ struct DurableLogChannelTest {
     auto wal = recoveryWal(ns + "/" + a, {{partial, false}, {done, true}});
     add(std::move(wal[0]), 1, TransactionPart{1, 0, false});
     auto addNeighbor = [&] { add(recoveryPage(ns + "/" + b, done), 2, std::nullopt); };
+    if (mode == "seal-multipart-hot-prefix" || mode == "seal-multipart-hot-open") {
+      addNeighbor();
+      add(std::move(wal[1]), 3, TransactionPart{1, 1, true});
+      const bool open = mode == "seal-multipart-hot-open";
+      // Keep the trailing writes below the automatic byte trigger so the fixture controls
+      // exactly which pass sees the final part arrive.
+      const std::string smallPage(512, 't');
+      auto newest = recoveryWal(ns + "/" + a, {{smallPage, false}, {smallPage, true}});
+      for (auto& record : newest) { record.facetId = 1; ++record.txn; }
+      add(std::move(newest[0]), 4, TransactionPart{4, 0, false});
+      if (!open) log.confirmed.erase(4);
+      // A confirmed legacy commit from a different facet cannot pass position four.
+      add(recoveryPage(ns + "/" + a, smallPage), 5, std::nullopt);
+      log.sealNow("busy").wait(io.waitScope);
+      auto prefix = log.readManifest(ns, a).wait(io.waitScope);
+      KJ_REQUIRE(prefix.has_value() && prefix->segments.size() == 2 && prefix->segments.back().lastSeq == 3);
+      KJ_REQUIRE(log.sealedSeq == 3 && log.records.contains(4) && log.records.contains(5) &&
+          !trims.empty() && trims.back() == 3);
+      log.waitForLogWrites().wait(io.waitScope);
+      log.confirmed.insert(4);
+      add(std::move(newest[1]), 6, TransactionPart{4, 1, true});
+      log.sealNow("completed").wait(io.waitScope);
+      const auto completed = log.readManifest(ns, a).wait(io.waitScope);
+      io.waitScope.poll();
+      KJ_REQUIRE(completed.has_value() && completed->revision > prefix->revision &&
+          log.records.empty() && log.sealedSeq == 6 && !trims.empty() && trims.back() == 6,
+          log.records.size(), log.sealedSeq, trims.size(), trims.empty() ? 0 : trims.back());
+      return;
+    }
     if (mode == "seal-multipart-open-group" || mode == "seal-multipart-invalid-group" ||
         mode == "seal-multipart-unselected-change") {
       const bool invalid = mode == "seal-multipart-invalid-group";
@@ -3513,6 +3542,27 @@ struct DurableLogChannelTest {
       ++successor.shardEpoch;
       successor.writerNodeId = "successor";
       ++successor.revision;
+      if (mode == "seal-multipart-fenced-published") {
+        KJ_REQUIRE(log.multipartPublished.contains(1) && log.multipartPublished.contains(3));
+        object.state = DurableLog::ObjectState::GONE;
+        successor.segments.clear();
+        store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+        // B's interrupted publication completes. Its call to finish the prefix cannot use A's
+        // old in-memory marks. The next selection must actually visit A and ask for proof.
+        log.sealNow("finish-neighbor").wait(io.waitScope);
+        KJ_REQUIRE(log.sealedSeq == 0 && trims.empty() && log.records.contains(1) && log.records.contains(3));
+        log.sealNow("require-successor").wait(io.waitScope);
+        KJ_REQUIRE(!log.multipartPublished.contains(1) && !log.multipartPublished.contains(3) &&
+            log.records.contains(1) && log.records.contains(3) && log.sealedSeq == 0);
+        successor.segments = complete;
+        ++successor.revision;
+        store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+        add(recoveryPage(ns + "/" + b, done), 4, std::nullopt);
+        log.sealNow("successor").wait(io.waitScope);
+        log.sealNow("trim").wait(io.waitScope);
+        KJ_REQUIRE(log.transferredTailRecords == 2 && log.records.empty() && log.sealedSeq == 4 && trims.back() == 4);
+        return;
+      }
       if (mode == "seal-multipart-fenced-pending") {
         successor.segments.clear();
         store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
