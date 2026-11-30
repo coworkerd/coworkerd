@@ -508,7 +508,8 @@ std::optional<LogRecord> decodeRecord(
   }
   if (multipart) {
     if (auto reason = partMetadataError(record, **part, !header.empty())) return fail(reason);
-    if (!record.firstFrame || !walCommitBoundary(record, frames, (**part).final)) {
+    if (!record.firstFrame || uint64_t(record.firstFrame) + record.frames > UINT32_MAX ||
+        !walCommitBoundary(record, frames, (**part).final)) {
       return fail("transaction part WAL commit boundary");
     }
   }
@@ -3619,6 +3620,7 @@ void DurableLog::checkConfirmations() {
           !sameTransactionWal(identity, part) || !part.frames || part.firstFrame != nextFrame ||
           part.commits != uint32_t(flight.part->final)) return false;
       nextFrame += part.frames;
+      if (nextFrame > UINT32_MAX) return false;
     }
     if (first.peers.empty()) {
       if (parts.back() <= flushedSeq) return true;
