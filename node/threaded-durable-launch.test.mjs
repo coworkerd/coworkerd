@@ -111,8 +111,9 @@ const sharedRetire = scenario === 'shared-application-retiring';
 const cancelRegistration = scenario === 'shared-application-registration-cancel';
 const sharedRegistration = scenario === 'shared-application-concurrent-registration' || cancelRegistration;
 const sharedSlowReader = scenario === 'shared-application-slow-reader';
+const sharedWriteCredits = scenario === 'shared-application-write-credits';
 const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined ||
-  sharedFence || sharedRetire || sharedRegistration || sharedSlowReader;
+  sharedFence || sharedRetire || sharedRegistration || sharedSlowReader || sharedWriteCredits;
 const coldRegistration = scenario === 'session-registration-cold-abandon';
 const memoryPlacementMiB = httpMemory ? Number(busyArg) : 64;
 if (httpMemory) assert.ok(Number.isInteger(memoryPlacementMiB) && memoryPlacementMiB >= 8 && memoryPlacementMiB <= 64);
@@ -723,12 +724,62 @@ fixtureRun: try {
         session: completed[0].session, handlerEntries: results.map(result => result.entries)}));
       break fixtureRun;
     }
-    if (sharedSlowReader) {
+    if (sharedWriteCredits || sharedSlowReader) {
       const url = `http://127.0.0.1:${port}/native-ordinary?nativeOrdinary`;
-      const warm = await fetch(`${url}&marker=warm`, {signal: AbortSignal.timeout(5000)});
-      assert.equal(warm.status, 200);
-      const {instance} = await warm.json();
-      const before = receipts('ordinary').at(-1);
+      const request = async marker => {
+        const response = await fetch(`${url}&marker=${marker}`, {signal: AbortSignal.timeout(5000)});
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      const {instance} = await request('warm');
+      const before = await observe(() => receipts('ordinary').at(-1), 'warm ordinary native session');
+      if (sharedWriteCredits) {
+        const baseline = await observe(async () => {
+          const resources = await nodeResources();
+          return resources.openBytes === 0 && resources.waiterBytes === 0 && resources;
+        }, 'idle session with no pending opens');
+        const worker = ready.find(entry => entry.processClass === 'ordinary');
+        const pending = [];
+        const charges = [];
+        process.kill(worker.pid, 'SIGSTOP');
+        try {
+          for (const marker of ['queued-first', 'queued-second']) {
+            const call = request(marker);
+            call.catch(() => {});
+            pending.push(call);
+            const previous = charges.at(-1) ?? baseline;
+            const held = await observe(async () => {
+              const resources = await nodeResources();
+              return resources.openBytes > previous.openBytes && resources;
+            }, `charged ${marker} before the owner could acknowledge the open`);
+            assert.equal(held.nativeDescriptors, baseline.nativeDescriptors);
+            assert.equal(held.sessionBytes, baseline.sessionBytes);
+            assert.equal(held.registrationBytes, 0);
+            assert.ok(held.waiterBytes > previous.waiterBytes);
+            charges.push(held);
+          }
+          assert.equal(receipts('ordinary').length, 1);
+        } finally {
+          process.kill(worker.pid, 'SIGCONT');
+        }
+        const completed = await Promise.all(pending);
+        assert.ok(completed.every(answer => answer.entries === 1 && answer.instance === instance));
+        const later = await observe(() => {
+          const seen = receipts('ordinary').slice(1);
+          return seen.length >= 2 && seen;
+        }, 'both pending opens prepared on the original session');
+        assert.deepEqual(later.map(open => [open.session, open.sequence]),
+          [[before.session, before.sequence + 1], [before.session, before.sequence + 2]]);
+        const released = await observe(async () => {
+          const resources = await nodeResources();
+          return resources.openBytes === baseline.openBytes && resources.waiterBytes === baseline.waiterBytes && resources;
+        }, 'both pending open charges returned');
+        assert.equal(released.sessionBytes, baseline.sessionBytes);
+        assert.equal(released.nativeDescriptors, baseline.nativeDescriptors);
+        console.log(JSON.stringify({scenario, session: before.session,
+          openBytesWhilePending: charges.map(reading => reading.openBytes), released}));
+        break fixtureRun;
+      }
       const stream = await new Promise((resolve, reject) => {
         get(`${url}&marker=bulk&download`, {signal: AbortSignal.timeout(10000)}, response => {
           response.pause();
