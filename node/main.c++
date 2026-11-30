@@ -10797,6 +10797,7 @@ int run(Launch launch) {
       stackDirectory.string(), bindingSocketAddress, sourceSocketAddress, *io.provider, io.unixEventPort,
       *headerTable, suspects);
   runtime.setHostCheckOomGuard([&hostCheck]() { return hostCheck.takeOomExposure(); });
+  runtime.setExecutionIncarnationProvider([&membership] { return membership->view().epoch; });
   if (egressOn) runtime.enableEgress("unix:" + egressSocket);
   // The heartbeats announce the durable processes: a node without one is no Durable Object shard's default owner.
   membership->setDurableProcesses(runtime.durableProcesses());

@@ -131,7 +131,7 @@ bool workerdInherits(std::string_view name) {
       "KJ_CLEAN_SHUTDOWN", "WORKERD_ALL_AUTOGATES", "COWORKERD_SECCOMP_STEADY_PROBE_FOR_TEST",
       "COWORKERD_TRACE_DIR", "COWORKERD_TRACE_PROGRAM", "COWORKERD_TRACE_STACK", "COWORKERD_THREADED_TRACE_FOR_TEST",
       "COWORKERD_THREADED_SOURCE_DELAY_FOR_TEST", "COWORKERD_TEST_ORDINARY_START_LIMIT",
-      "COWORKERD_TEST_ORDINARY_JOIN_GATE"};
+      "COWORKERD_TEST_ORDINARY_JOIN_GATE", "COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST"};
   return name.starts_with("LC_") || std::find(std::begin(NAMES), std::end(NAMES), name) != std::end(NAMES);
 }
 // Descriptor numbers each workerd inherits (see process-pool.h); the launcher's own two, which it
@@ -325,6 +325,9 @@ public:
   kj::Timer* timer = nullptr;
   static constexpr size_t IDLE_CONNECTIONS = NATIVE_PRECONNECTS_PER_GENERATION;
   std::shared_ptr<InvocationSocketBudget> ordinaryBudget;
+  std::shared_ptr<InvocationSocketBudget> sharedPreviewBudget;
+  std::string processIdentity;
+  std::function<std::string()> executionIncarnation;
   std::vector<kj::Own<kj::AsyncIoStream>> idle;
   bool filling = false;
   kj::Promise<void> fill() {
@@ -376,6 +379,10 @@ public:
         kj::mv(ready.promise), kj::mv(refusal.promise)};
   }
 private:
+  kj::Promise<std::shared_ptr<NativeRpcSession>> getSharedPreview(std::string key, kj::String route,
+      uint64_t generation);
+  std::map<std::string, std::shared_ptr<NativeRpcSession>> sharedPreview;
+  std::set<std::string> openingSharedPreview;
   void taskFailed(kj::Exception&&) override { filling = false; }
   kj::TaskSet tasks;
 };
@@ -431,6 +438,40 @@ static kj::String ordinaryRoutingPrefix(
       bytes, cpuHeadroom ? 'g' : 'n', deadline, "\n");
 }
 
+kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPreview(
+    std::string key, kj::String route, uint64_t generation) {
+  auto incarnation = executionIncarnation();
+  if (incarnation.empty()) co_return std::shared_ptr<NativeRpcSession>{};
+  key = incarnation + "\n" + key;
+  if (auto found = sharedPreview.find(key); found != sharedPreview.end()) co_return found->second;
+  // The preview warms through the current route while the owner is cold or another
+  // request is registering it. No invocation has entered the session at this point.
+  if (!openingSharedPreview.insert(key).second) co_return std::shared_ptr<NativeRpcSession>{};
+  KJ_DEFER(openingSharedPreview.erase(key));
+  auto credit = kj::heap<InvocationSocketCredit>(sharedPreviewBudget, InvocationSocket::NATIVE, false);
+  if (!credit->isAcquired()) co_return std::shared_ptr<NativeRpcSession>{};
+  auto socket = NativeRpcSession::create(*deferredDeletes);
+  const auto limit = timer->now() + 100 * kj::MILLISECONDS;
+  try {
+    socket->setStream(co_await timer->timeoutAt(limit, connectNative(kj::mv(credit))));
+    capnp::ReaderOptions options;
+    options.traversalLimitInWords = (64ull << 20) / sizeof(capnp::word);
+    const NativeExecutionEndpoint requested{0, std::move(incarnation), generation, 0, 0, 0};
+    auto confirmed = co_await timer->timeoutAt(limit,
+        socket->registerExecution(options, processIdentity.c_str(), requested, route, threadedDurable));
+    if (confirmed == kj::none) co_return std::shared_ptr<NativeRpcSession>{};
+  } catch (const kj::Exception&) {
+    co_return std::shared_ptr<NativeRpcSession>{};
+  }
+  sharedPreview.emplace(key, socket);
+  tasks.add(socket->onDisconnect().then(
+      [this, key, expected = std::weak_ptr<NativeRpcSession>(socket)] {
+    auto at = sharedPreview.find(key);
+    if (at != sharedPreview.end() && at->second == expected.lock()) sharedPreview.erase(at);
+  }));
+  co_return socket;
+}
+
 kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj::String descriptor,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
@@ -482,6 +523,28 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           uint64_t(ordinaryReceiptBy * 1000000));
     }
     if (trace) prefixMs = mono() - prefixAt;
+    std::shared_ptr<NativeRpcSession> shared;
+    if (sharedPreviewBudget && !sqlCall && !json::field(root.asReader(), "durableAlarm").isObject() &&
+        !json::field(root.asReader(), "durableSocket").isObject()) {
+      auto raw = root.asReader();
+      kj::String route;
+      kj::String key;
+      if (threadedDurable) {
+        auto durable = json::field(raw, "durableTestRoute");
+        route = codec.encodeRaw(durable);
+        key = kj::str(codec.encodeRaw(json::field(durable, "namespaceId")), "\n",
+            codec.encodeRaw(json::field(durable, "objectId")), "\n",
+            codec.encodeRaw(json::field(durable, "dataEpoch")), "\n",
+            codec.encodeRaw(json::field(durable, "shardEpoch")), "\n",
+            codec.encodeRaw(json::field(durable, "openId")), "\n",
+            codec.encodeRaw(json::field(durable, "definition")));
+      } else {
+        route = kj::heapString(prefix.begin() + 1, 64);
+        key = kj::str(route);
+      }
+      shared = co_await getSharedPreview(std::string(key.cStr(), key.size()), kj::mv(route), call->generation);
+      if (shared) connection = shared;
+    }
     KJ_REQUIRE(threadedProtocol == (threadedDurable ? 3u : 5u),
         "native invocation protocol does not match the process role");
     auto retryDelay = 5 * kj::MILLISECONDS;
@@ -518,7 +581,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       })) co_return kj::str("unspecified");
       co_return kj::heapString(resource, size);
     };
-    {
+    if (!shared) {
       SettlingPlacementWait settling(settlingPlacements, settlingLimit);
       for (;;) {
         if (idle.empty()) {
@@ -611,13 +674,14 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         break;
       }
     }
-    onDispatched();
-    if (!threadedDurable) ready->fulfill();
+    if (!shared) {
+      onDispatched();
+      if (!threadedDurable) ready->fulfill();
+    }
     capnp::ReaderOptions options;
     // Native ordinary traffic permits 32 MiB application messages. Preserve
     // the whole-message allowance for the encoding and invocation envelope.
     if (!threadedDurable) options.traversalLimitInWords = (64ull << 20) / sizeof(capnp::word);
-    auto bootstrap = connection->start(options);
     capnp::Capability::Client budgetToken = nullptr;
     uint64_t budgetTicket = 0;
     auto cancelBudget = kj::defer([&] {
@@ -634,6 +698,89 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       }
     }
     v1::rpc::EventDispatcher::Client dispatcher = nullptr;
+    if (shared) {
+      auto invocationId = json::field(root.asReader(), "invocationId");
+      KJ_REQUIRE(invocationId.isString(), "native execution preview needs an invocation identity");
+      kj::Maybe<capnp::AnyPointer::Reader> props;
+      if (nativeProps) props = nativeProps->getRoot<capnp::AnyPointer>().asReader();
+      kj::Maybe<v1::rpc::NativeLeaseControl::Client> nativeLease;
+      if (lease && !threadedDurable) nativeLease = v1::rpc::NativeLeaseControl::Client(
+          kj::heap<NativeLeaseControl>(lease, call));
+      NativeExecutionEndpoint endpoint{};
+      uint64_t sequence = 0;
+      auto submitted = connection->prepareOpen(invocationId.getString(), descriptor, props,
+          kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease)).send([&](const NativeExecutionAttempt& attempt) {
+        endpoint = attempt.endpoint;
+        sequence = attempt.sequence;
+        onDispatched();
+        // A submitted ticket can be returned by the child or by generation
+        // failure. An uncertain session outcome cannot refund it at the node.
+        cancelBudget.cancel();
+      });
+      if (lease) {
+        auto cancel = lease->whenClosed().then(
+            [session = std::weak_ptr<NativeRpcSession>(connection),
+            attempt = NativeExecutionAttempt{endpoint, kj::str(invocationId.getString()), sequence},
+            weak = std::weak_ptr<const ProcessCall>(call)]() mutable -> kj::Promise<void> {
+          auto active = session.lock();
+          if (auto call = weak.lock(); call && call->upgradedToWebSocket) return kj::READY_NOW;
+          if (active) return active->cancelAttempt(kj::mv(attempt)).ignoreResult();
+          return kj::READY_NOW;
+        }).exclusiveJoin(connection->onDisconnect()).catch_([](kj::Exception&&) {});
+        tasks.add(cancel.attach(std::move(lease)));
+      }
+      // A caller dropping its wait cannot abandon the Cap'n Proto question. The
+      // independent cancel request or session teardown settles the attempt.
+      auto reply = kj::newPromiseAndFulfiller<NativeExecutionOpenResult>();
+      auto& waiter = *reply.fulfiller;
+      tasks.add(submitted.then([&waiter](NativeExecutionOpenResult result) {
+        if (waiter.isWaiting()) waiter.fulfill(kj::mv(result));
+      }, [&waiter](kj::Exception&& error) {
+        if (waiter.isWaiting()) waiter.reject(kj::mv(error));
+      }).attach(kj::mv(reply.fulfiller)));
+      auto opened = co_await reply.promise;
+      if (opened.is<NativeExecutionRefused>()) {
+        if (budgetTicket != 0) durableBudgets->tokens.erase(budgetTicket);
+        const auto& denial = opened.get<NativeExecutionRefused>();
+        using Reason = v1::rpc::NativeExecutionRefusal;
+        if (denial.reason == Reason::CAPACITY) {
+          using Owner = v1::rpc::NativeResourceOwner;
+          using Resource = v1::rpc::NativeResource;
+          const char* name = denial.resource == Resource::DESCRIPTORS ? "descriptors"
+              : denial.resource == Resource::THREADS ? "threads"
+              : denial.resource == Resource::ADDRESS_SPACE ? "address-space"
+              : denial.resource == Resource::ENVELOPE ? "native-open-envelope"
+              : denial.owner == Owner::MAILBOX ? "mailbox-bytes" : "memory";
+          if (threadedDurable) recordAdmissionRefusal(name);
+          refuseCapacity(name);
+        }
+        if (denial.reason == Reason::LEASE_EXPIRED) kj::throwRecoverableException(tagRpcError(
+            KJ_EXCEPTION(OVERLOADED, "durable routing lease expired before dispatch"), "LEASE_EXPIRED"));
+        if (denial.reason == Reason::STORAGE_CLOSE_UNCONFIRMED) {
+          confirmRefusal(PreExecutionRefusal::STORAGE_CLOSE_UNCONFIRMED);
+          kj::throwRecoverableException(tagRpcError(
+              KJ_EXCEPTION(DISCONNECTED, "durable storage close is unconfirmed"), "DO_UNAVAILABLE"));
+        }
+        if (denial.reason == Reason::FENCED || denial.reason == Reason::RETIRING) {
+          for (auto it = sharedPreview.begin(); it != sharedPreview.end(); ++it) {
+            if (it->second == shared) { sharedPreview.erase(it); break; }
+          }
+        }
+        refuseOwner(denial.reason == Reason::FENCED ? "shared execution route fenced before dispatch"
+            : denial.reason == Reason::RETIRING ? "shared execution generation is retiring"
+            : "shared execution owner refused before dispatch");
+      }
+      auto& prepared = opened.get<NativeExecutionPrepared>();
+      KJ_REQUIRE(budgetTicket == 0 || prepared.budgetAccepted, "durable execution did not accept its budget ticket");
+      fprintf(stderr, "[native-shared-test] %s generation=%llu owner=%llu session=%llu sequence=%llu\n",
+          threadedDurable ? "durable" : "ordinary", (unsigned long long)endpoint.processGeneration,
+          (unsigned long long)endpoint.owner, (unsigned long long)endpoint.sessionIncarnation,
+          (unsigned long long)sequence);
+      if (refused.get() != nullptr) refused->fulfill(PreExecutionRefusal::NONE);
+      ready->fulfill();
+      co_return kj::mv(prepared.dispatcher);
+    }
+    auto bootstrap = connection->start(options);
     auto receiveDurableDispatcher = [&](auto response) -> kj::Promise<v1::rpc::EventDispatcher::Client> {
       try {
         auto result = co_await kj::mv(response);
@@ -1820,6 +1967,7 @@ public:
   // size a new generation's process-wide WebAssembly memory cap.
   ProcessPool::WorkerLimitsView workerLimits;
   std::function<void()> rootMaintenance;
+  std::function<std::string()> executionIncarnation;
   double nextRootMaintenance = 0;
   BinarySignature configuredBinary;
   uint64_t binaryChecks = 0, binaryChanges = 0, binaryChangedAtUnixMs = 0;
@@ -2969,7 +3117,10 @@ public:
         std::string observedProtocol;
         uint32_t roleHeaders = 0;
         uint32_t walHeaders = 0;
+        uint32_t sessionHeaders = 0;
         bool matchesRole = false, matchesWal = false;
+        bool matchesSession = false;
+        const auto sessionVersion = kj::str(v1::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL);
         response.headers->forEach([&](kj::StringPtr name, kj::StringPtr value) {
           if (strcasecmp(name.cStr(), "x-coworkerd-threaded-protocol") == 0)
             observedProtocol = value.cStr();
@@ -2980,6 +3131,10 @@ public:
           if (strcasecmp(name.cStr(), "x-coworkerd-wal-protocol") == 0) {
             ++walHeaders;
             matchesWal = value == "1";
+          }
+          if (strcasecmp(name.cStr(), "x-coworkerd-execution-session-protocol") == 0) {
+            ++sessionHeaders;
+            matchesSession = value == sessionVersion;
           }
         });
         const auto expectedProtocol = p->durable ? "3" : "5";
@@ -2997,6 +3152,11 @@ public:
             "native process role does not match the slot");
         KJ_REQUIRE(walNegotiated,
             "native process WAL protocol does not match the slot");
+        const bool sharedPreview = std::getenv("COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST") != nullptr;
+        if (sharedPreview && (sessionHeaders != 1 || !matchesSession)) {
+          killProcess(*p, "native execution session readiness protocol mismatch", mono() - p->spawnedAt);
+          co_return;
+        }
         p->threadedProtocol = p->durable ? 3 : 5;
         p->contextsVisible = true;
         if (!p->binary.valid) {
@@ -3014,6 +3174,11 @@ public:
         r->address = co_await provider.getNetwork().parseAddress(text.c_str());
         r->threadedDurable = p->durable;
         if (!p->durable) r->ordinaryBudget = ordinaryBudget;
+        if (sharedPreview && executionIncarnation) {
+          r->sharedPreviewBudget = ordinaryBudget;
+          r->processIdentity = p->id + ":" + std::to_string(p->generation);
+          r->executionIncarnation = executionIncarnation;
+        }
         if (p->durable) r->settlingLimit = settlingPlacementLimit(config.durableInFlightLimit());
         r->durableBudgets = p->durableBudgets;
         r->threadedProtocol = p->threadedProtocol;
@@ -4037,6 +4202,9 @@ uint32_t ProcessPool::memoryLimitMiB() const { return impl->config.memoryLimitMi
 void ProcessPool::setWorkerLimits(WorkerLimitsView view) { impl->workerLimits = std::move(view); }
 void ProcessPool::setRootMaintenance(std::function<void()> maintain) {
   impl->rootMaintenance = std::move(maintain);
+}
+void ProcessPool::setExecutionIncarnationProvider(std::function<std::string()> incarnation) {
+  impl->executionIncarnation = std::move(incarnation);
 }
 void ProcessPool::setHostCheckOomGuard(std::function<bool()> guard) { impl->hostCheckOomGuard = std::move(guard); }
 WorkerLimits ProcessPool::effectiveLimits(const std::string& workerId, bool durable) const { return impl->limitsOf(workerId, durable); }

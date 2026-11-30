@@ -13,7 +13,7 @@ namespace coworkerd {
 
 struct NativeExecutionEndpoint {
   uint64_t nodeOwner;
-  uint64_t nodeIncarnation;
+  std::string nodeIncarnation;
   uint64_t processGeneration;
   uint64_t executionOwner;
   uint64_t executionIncarnation;
@@ -22,13 +22,13 @@ struct NativeExecutionEndpoint {
   bool operator==(const NativeExecutionEndpoint&) const = default;
 
   static NativeExecutionEndpoint read(v1::rpc::NativeExecutionEndpoint::Reader endpoint) {
-    return {endpoint.getNodeOwner(), endpoint.getNodeIncarnation(), endpoint.getProcessGeneration(),
+    return {endpoint.getNodeOwner(), endpoint.getNodeIncarnation().cStr(), endpoint.getProcessGeneration(),
       endpoint.getExecutionOwner(), endpoint.getExecutionIncarnation(), endpoint.getSessionIncarnation()};
   }
 
   void write(v1::rpc::NativeExecutionEndpoint::Builder endpoint) const {
     endpoint.setNodeOwner(nodeOwner);
-    endpoint.setNodeIncarnation(nodeIncarnation);
+    endpoint.setNodeIncarnation(nodeIncarnation.c_str());
     endpoint.setProcessGeneration(processGeneration);
     endpoint.setExecutionOwner(executionOwner);
     endpoint.setExecutionIncarnation(executionIncarnation);
@@ -40,6 +40,17 @@ struct NativeExecutionAttempt {
   NativeExecutionEndpoint endpoint;
   kj::String invocationId;
   uint64_t sequence;
+
+  void write(v1::rpc::NativeExecutionAttempt::Builder attempt) const {
+    endpoint.write(attempt.initEndpoint());
+    attempt.setInvocationId(invocationId);
+    attempt.setSequence(sequence);
+  }
+
+  bool matches(v1::rpc::NativeExecutionAttempt::Reader receipt) const {
+    return NativeExecutionEndpoint::read(receipt.getEndpoint()) == endpoint &&
+        receipt.getSequence() == sequence && receipt.getInvocationId() == invocationId;
+  }
 };
 
 struct NativeExecutionPrepared {
@@ -49,7 +60,8 @@ struct NativeExecutionPrepared {
 
 struct NativeExecutionRefused {
   v1::rpc::NativeExecutionRefusal reason;
-  kj::String resource;
+  v1::rpc::NativeResourceOwner owner;
+  v1::rpc::NativeResource resource;
 };
 
 using NativeExecutionOpenResult = kj::OneOf<NativeExecutionPrepared, NativeExecutionRefused>;
@@ -118,7 +130,8 @@ public:
   kj::Promise<kj::Maybe<NativeExecutionEndpoint>> registerExecution(capnp::ReaderOptions options,
       kj::StringPtr processIdentity, NativeExecutionEndpoint requested, kj::StringPtr route, bool durable) {
     KJ_REQUIRE(rpc.get() == nullptr && !registering && requested.processGeneration != 0 &&
-        requested.nodeIncarnation != 0 && requested.sessionIncarnation != 0 &&
+        !requested.nodeIncarnation.empty() && requested.nodeIncarnation.size() <= 64 &&
+        requested.sessionIncarnation == 0 &&
         requested.executionOwner == 0 && requested.executionIncarnation == 0,
         "invalid native execution registration");
     auto self = shared_from_this();
@@ -130,14 +143,15 @@ public:
     capnp::MallocMessageBuilder message;
     auto offer = message.initRoot<v1::rpc::NativeExecutionRegistration>();
     offer.setProcessIdentity(processIdentity);
+    offer.setProtocol(v1::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL);
     requested.write(offer.initEndpoint());
     if (durable) offer.setDurableRouteJson(route);
     else offer.setOrdinaryRoute(route);
     auto preface = kj::str("S", capnp::JsonCodec().encode(offer.asReader()), "\n");
     KJ_REQUIRE(preface.size() <= 4096, "native execution registration exceeds the preface limit");
     co_await stream().write(preface.asBytes());
-    char decision;
-    co_await stream().read(&decision, 1);
+    kj::byte decision;
+    co_await stream().read(kj::arrayPtr(&decision, 1));
     if (decision == 'R') co_return kj::none;
     KJ_REQUIRE(decision == 'A', "invalid native execution registration receipt");
 
@@ -146,10 +160,12 @@ public:
     receiptOptions.nestingLimit = 4;
     auto envelope = co_await capnp::readMessage(stream(), receiptOptions);
     auto confirmed = NativeExecutionEndpoint::read(envelope->getRoot<v1::rpc::NativeExecutionEndpoint>());
-    KJ_REQUIRE(confirmed.executionOwner != 0 && confirmed.executionIncarnation != 0,
+    KJ_REQUIRE(confirmed.executionOwner != 0 && confirmed.executionIncarnation != 0 &&
+        confirmed.sessionIncarnation != 0,
         "native execution registration did not identify its owner");
     requested.executionOwner = confirmed.executionOwner;
     requested.executionIncarnation = confirmed.executionIncarnation;
+    requested.sessionIncarnation = confirmed.sessionIncarnation;
     KJ_REQUIRE(confirmed == requested, "native execution registration belongs to a different generation or session");
     auto state = kj::heap<ExecutionState>(confirmed);
     startRpc(options);
@@ -177,6 +193,31 @@ public:
     return capnp::membrane(kj::mv(dispatcher), kj::refcounted<InvocationLifetime>(shared_from_this()));
   }
 
+  kj::Promise<void> onDisconnect() {
+    KJ_REQUIRE(execution.get() != nullptr, "cannot monitor an unregistered native execution session");
+    return rpc->onDisconnect();
+  }
+
+  kj::Promise<v1::rpc::NativeExecutionCancelDisposition> cancelAttempt(NativeExecutionAttempt attempt) {
+    KJ_REQUIRE(execution.get() != nullptr && execution->endpoint == attempt.endpoint &&
+        attempt.sequence > 0 && attempt.sequence <= execution->lastSequence, "cannot cancel a different session");
+    auto request = bootstrap.castAs<v1::rpc::NativeExecutionSession>().cancelRequest();
+    attempt.write(request.initAttempt());
+    return request.send().then([self = shared_from_this(), attempt = kj::mv(attempt)](auto response) {
+      KJ_REQUIRE(attempt.matches(response.getAttempt()), "native cancellation reply names a different attempt");
+      using Disposition = v1::rpc::NativeExecutionCancelDisposition;
+      const auto disposition = response.getDisposition();
+      switch (disposition) {
+        case Disposition::UNKNOWN:
+        case Disposition::BEFORE_EXECUTION:
+        case Disposition::EXECUTED:
+          return disposition;
+        default:
+          KJ_FAIL_REQUIRE("native execution cancellation has an unknown disposition");
+      }
+    });
+  }
+
 private:
   NativeRpcSession() = default;
 
@@ -198,8 +239,7 @@ private:
         -> NativeExecutionOpenResult {
       auto result = response.getResult();
       auto receipt = result.getAttempt();
-      KJ_REQUIRE(NativeExecutionEndpoint::read(receipt.getEndpoint()) == attempt.endpoint &&
-          receipt.getSequence() == attempt.sequence && receipt.getInvocationId() == attempt.invocationId,
+      KJ_REQUIRE(attempt.matches(receipt),
           "native execution receipt belongs to a different attempt");
       if (result.isPrepared()) {
         auto prepared = result.getPrepared();
@@ -209,19 +249,24 @@ private:
       KJ_REQUIRE(result.isRefused(), "native execution receipt has no disposition");
       auto refused = result.getRefused();
       using Reason = v1::rpc::NativeExecutionRefusal;
-      auto resource = refused.getResource();
+      const auto owner = refused.getOwner();
+      const auto resource = refused.getResource();
       switch (refused.getReason()) {
         case Reason::CAPACITY:
-          KJ_REQUIRE(resource.size() > 0, "native capacity refusal did not name a resource");
+          KJ_REQUIRE(owner > v1::rpc::NativeResourceOwner::UNSPECIFIED && owner <= v1::rpc::NativeResourceOwner::MAILBOX &&
+              resource > v1::rpc::NativeResource::UNSPECIFIED && resource <= v1::rpc::NativeResource::ENVELOPE,
+              "native capacity refusal did not name a known owner and resource");
           break;
         case Reason::UNAVAILABLE:
         case Reason::LEASE_EXPIRED:
         case Reason::STORAGE_CLOSE_UNCONFIRMED:
+        case Reason::FENCED:
+        case Reason::RETIRING:
           break;
         default:
           KJ_FAIL_REQUIRE("native execution receipt has an unknown refusal");
       }
-      return NativeExecutionRefused{refused.getReason(), kj::str(resource)};
+      return NativeExecutionRefused{refused.getReason(), owner, resource};
     });
   }
 

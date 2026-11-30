@@ -163,7 +163,8 @@ public:
       }
       auto refused = result.initRefused();
       refused.setReason(rpc::NativeExecutionRefusal::CAPACITY);
-      refused.setResource("mailbox-memory");
+      refused.setOwner(rpc::NativeResourceOwner::MAILBOX);
+      refused.setResource(rpc::NativeResource::MEMORY);
       return kj::READY_NOW;
     }
     if (descriptor == "unset") return kj::READY_NOW;
@@ -188,25 +189,27 @@ private:
 
 kj::Promise<void> acknowledgeRegistration(kj::AsyncIoStream& stream, coworkerd::NativeExecutionEndpoint endpoint,
     bool stale = false) {
-  char byte;
-  co_await stream.read(&byte, 1);
+  kj::byte byte;
+  co_await stream.read(kj::arrayPtr(&byte, 1));
   KJ_REQUIRE(byte == 'S');
   std::string body;
   do {
-    co_await stream.read(&byte, 1);
+    co_await stream.read(kj::arrayPtr(&byte, 1));
     KJ_REQUIRE(body.size() < 4096);
     if (byte != '\n') body.push_back(byte);
   } while (byte != '\n');
   capnp::MallocMessageBuilder request;
   auto offer = request.initRoot<rpc::NativeExecutionRegistration>();
   capnp::JsonCodec().decode(kj::arrayPtr(body.data(), body.size()), offer);
-  KJ_REQUIRE(offer.getProcessIdentity() == "fixture:42" && offer.getOrdinaryRoute() == "route");
+  KJ_REQUIRE(offer.getProcessIdentity() == "fixture:42" && offer.getOrdinaryRoute() == "route" &&
+      offer.getProtocol() == rpc::NATIVE_EXECUTION_SESSION_PROTOCOL);
   auto requested = endpoint;
   requested.executionOwner = requested.executionIncarnation = 0;
+  requested.sessionIncarnation = 0;
   KJ_REQUIRE(coworkerd::NativeExecutionEndpoint::read(offer.getEndpoint()) == requested);
   if (stale) ++endpoint.processGeneration;
-  const char accepted = 'A';
-  co_await stream.write(&accepted, 1);
+  const kj::byte accepted = 'A';
+  co_await stream.write(kj::arrayPtr(&accepted, 1));
   capnp::MallocMessageBuilder reply;
   endpoint.write(reply.initRoot<rpc::NativeExecutionEndpoint>());
   co_await capnp::writeMessage(stream, reply);
@@ -224,13 +227,14 @@ void exerciseExecutionReceipts() {
   auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
   session->setStream(io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[0])));
   auto peer = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[1]));
-  const coworkerd::NativeExecutionEndpoint endpoint{0, 1, 42, 3, 2, 1};
+  const coworkerd::NativeExecutionEndpoint endpoint{0, "fixture-epoch", 42, 3, 2, 1};
   coworkerd::CoarseTwoPartyServer server(
       rpc::NativeExecutionSession::Client(kj::heap<ExecutionBootstrap>(endpoint, dispatches, opens)));
   auto listening = acknowledgeRegistration(*peer, endpoint).then([&] { return server.accept(*peer); })
       .eagerlyEvaluate(nullptr);
   auto requested = endpoint;
   requested.executionOwner = requested.executionIncarnation = 0;
+  requested.sessionIncarnation = 0;
   auto registration = timer.timeoutAfter(5 * kj::SECONDS,
       session->registerExecution({}, "fixture:42", requested, "route", false)).wait(io.waitScope);
   KJ_REQUIRE(KJ_REQUIRE_NONNULL(registration) == endpoint);
@@ -299,7 +303,8 @@ void exerciseExecutionReceipts() {
   auto capacity = timer.timeoutAfter(5 * kj::SECONDS,
       capacityAttempt.send(registerAttempt)).wait(io.waitScope);
   auto& refusal = capacity.get<coworkerd::NativeExecutionRefused>();
-  KJ_REQUIRE(refusal.reason == rpc::NativeExecutionRefusal::CAPACITY && refusal.resource == "mailbox-memory");
+  KJ_REQUIRE(refusal.reason == rpc::NativeExecutionRefusal::CAPACITY &&
+      refusal.owner == rpc::NativeResourceOwner::MAILBOX && refusal.resource == rpc::NativeResource::MEMORY);
   try {
     (void)capacityAttempt.send(registerAttempt);
     KJ_FAIL_REQUIRE("the node submitted the same native attempt twice");
@@ -337,8 +342,8 @@ void rejectStaleRegistration() {
   auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
   session->setStream(io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[0])));
   auto peer = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[1]));
-  const coworkerd::NativeExecutionEndpoint endpoint{0, 1, 42, 3, 2, 1};
-  const coworkerd::NativeExecutionEndpoint requested{0, 1, 42, 0, 0, 1};
+  const coworkerd::NativeExecutionEndpoint endpoint{0, "fixture-epoch", 42, 3, 2, 1};
+  const coworkerd::NativeExecutionEndpoint requested{0, "fixture-epoch", 42, 0, 0, 0};
   auto stale = acknowledgeRegistration(*peer, endpoint, true).eagerlyEvaluate(nullptr);
   auto& timer = io.provider->getTimer();
   try {

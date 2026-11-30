@@ -104,6 +104,7 @@ const outputGate = scenario === 'http-output-gate' || rpcOutputGate;
 const httpMemory = scenario === 'http-memory';
 const groupRefusal = scenario === 'group-refusal';
 const overlap = scenario === 'http-overlap';
+const sharedApplication = scenario === 'shared-application';
 const memoryPlacementMiB = httpMemory ? Number(busyArg) : 64;
 if (httpMemory) assert.ok(Number.isInteger(memoryPlacementMiB) && memoryPlacementMiB >= 8 && memoryPlacementMiB <= 64);
 const boundedEvents = events || httpIsolation;
@@ -113,7 +114,7 @@ const queues = scenario === 'queues' || queueLimit || queueMemory;
 const mailboxBytes = queues ? 64 * 1024 : 2 * 1024 * 1024;
 const placementControl = scenario === 'placement-control';
 const placement = scenario === 'placement' || placementControl;
-const exerciseEvents = loadCancel || cpuEvents || warmCopies || boundedEvents || measure || placement || httpLifecycle || outputGate || httpMemory || groupRefusal || overlap;
+const exerciseEvents = loadCancel || cpuEvents || warmCopies || boundedEvents || measure || placement || httpLifecycle || outputGate || httpMemory || groupRefusal || overlap || sharedApplication;
 const homeCount = Number(homeArg);
 const treesPerHome = Number(treeArg);
 const maxHomes = overlap ? 4
@@ -133,6 +134,7 @@ const scratch = await mkdtemp(join(tmpdir(), 'cwkd-durable-'));
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(COWORKERD_|WORKERD_)/.test(key))),
   TMPDIR: scratch,
+  ...(sharedApplication ? { COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' } : {}),
   ...(outputGate ? { COWORKERD_DO_TEST_COMMIT_DELAY_MS: '300' } : {}),
   ...(homeResource ? { COWORKERD_DO_TEST_FD_HEADROOM: '447' } : {}),
   ...(groupRefusal ? { COWORKERD_DO_TEST_REFUSE_GROUP: '1' } : {}),
@@ -282,6 +284,7 @@ async function waitForAdmission(path, waiting, homeSessions = 0, { running, work
 
 let child, exited;
 let diagnostics = '';
+let sharedDiagnostics = '';
 fixtureRun: try {
   const modules = join(fixture, 'workers', workerId, 'v1');
   await mkdir(modules, { recursive: true });
@@ -295,12 +298,21 @@ fixtureRun: try {
     const DEFINITION = "first";
     let isolate;
     let inputGate = "idle";
+    let ordinaryHeld = 0;
     export class Counter extends DurableObject {
       instance = crypto.randomUUID();
       latch;
       async fetch(request) {
         isolate ??= crypto.randomUUID();
         const query = new URL(request.url).searchParams;
+        if (query.has("nativeShared")) {
+          if (query.has("hold")) {
+            this.sharedHeld = (this.sharedHeld ?? 0) + 1;
+            try { await request.text(); } finally { --this.sharedHeld; }
+          }
+          return Response.json({marker: query.get("marker"), held: this.sharedHeld ?? 0,
+            instance: this.instance});
+        }
         if (query.has("definition")) return Response.json({definition: DEFINITION, isolate});
         if (query.has("sliceWaiting")) return Response.json(this.slicePart ?? 0);
         if (query.has("sliceRelease")) {
@@ -429,6 +441,14 @@ fixtureRun: try {
     }
     export default { async fetch(request, env) {
       const url = new URL(request.url);
+      if (url.searchParams.has("nativeOrdinary")) {
+        isolate ??= crypto.randomUUID();
+        if (url.searchParams.has("hold")) {
+          ++ordinaryHeld;
+          try { await request.text(); } finally { --ordinaryHeld; }
+        }
+        return Response.json({marker: url.searchParams.get("marker"), held: ordinaryHeld, instance: isolate});
+      }
       const counter = env.COUNTERS.get(env.COUNTERS.idFromName(url.pathname));
       try {
         const query = url.searchParams;
@@ -510,6 +530,7 @@ fixtureRun: try {
   for (const stream of [child.stdout, child.stderr]) {
     stream.on('data', bytes => { diagnostics = (diagnostics + bytes).slice(-5000); });
   }
+  if (sharedApplication) child.stderr.on('data', bytes => { sharedDiagnostics = (sharedDiagnostics + bytes).slice(-64000); });
   let done = false;
   exited = new Promise(resolve => {
     child.on('error', error => { diagnostics += error.message; });
@@ -557,6 +578,64 @@ fixtureRun: try {
   assert.equal(await readOrdinaryRoleRefusal(socketPath), 'R');
   if (scenario === 'ordinary-role-probe') break fixtureRun;
   const objectId = 'b'.repeat(64);
+  if (sharedApplication) {
+    const receipts = role => [...sharedDiagnostics.matchAll(
+      /\[native-shared-test\] (ordinary|durable) generation=(\d+) owner=(\d+) session=(\d+) sequence=(\d+)/g)]
+      .filter(entry => entry[1] === role)
+      .map(([, , generation, owner, session, sequence]) => ({generation, owner, session, sequence: Number(sequence)}));
+    const phases = [];
+    for (const [role, route] of [['ordinary', '/native-ordinary?nativeOrdinary'], ['durable', '/native-do?nativeShared']]) {
+      const url = `http://127.0.0.1:${port}${route}`;
+      const request = async marker => {
+        const response = await fetch(`${url}&marker=${marker}`, {signal: AbortSignal.timeout(5000)});
+        const body = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(body) + diagnostics);
+        assert.equal(body.marker, marker);
+        return body;
+      };
+      await request('warm');
+      const start = receipts(role).length;
+      const first = await request('first');
+      const second = await request('second');
+      assert.equal(first.instance, second.instance);
+      const completed = receipts(role).slice(start);
+      assert.equal(completed.length, 2, sharedDiagnostics);
+      assert.equal(completed[0].session, completed[1].session);
+      assert.equal(completed[0].owner, completed[1].owner);
+      assert.equal(completed[0].generation, completed[1].generation);
+      assert.equal(completed[1].sequence, completed[0].sequence + 1);
+
+      const abort = new AbortController();
+      let finished = false;
+      const upload = new ReadableStream({start: stream => stream.enqueue(new Uint8Array(8192))});
+      const pending = fetch(`${url}&hold&marker=held`, {
+        method: 'POST', body: upload, duplex: 'half', signal: abort.signal,
+      }).finally(() => { finished = true; });
+      pending.catch(() => {});
+      try {
+        let progressed;
+        for (const until = performance.now() + 1500; performance.now() < until;) {
+          progressed = await request('beside-held-upload');
+          if (progressed.held > 0) break;
+          await delay(10);
+        }
+        assert.ok(progressed.held > 0 && !finished, 'the small call must finish while the other upload is suspended');
+        assert.equal(progressed.instance, first.instance);
+        assert.equal(receipts(role).at(-1).session, completed[0].session);
+      } finally {
+        abort.abort();
+      }
+      await assert.rejects(pending, {name: 'AbortError'});
+      const after = await request('after-cancel');
+      assert.equal(after.instance, first.instance);
+      assert.equal(receipts(role).at(-1).session, completed[0].session);
+      if (role === 'durable') await waitForAdmission(socketPath, 0, 0, {running: 0});
+      phases.push({role, session: completed[0].session, owner: completed[0].owner,
+        requests: 2, heldUploadProgress: true, subsequentCall: true});
+    }
+    console.log(JSON.stringify({scenario, phases}));
+    break fixtureRun;
+  }
   if (scenario === 'session-registration') {
     const route = durablePreface(objectId, 'session-owner', 32);
     const bootstrap = await sendPreface(socketPath, route);
@@ -564,9 +643,10 @@ fixtureRun: try {
     const processId = processInfo.socket.slice(0, -`-${processInfo.generation}.sock`.length);
     const offer = {
       processIdentity: `${processId}:${processInfo.generation}`,
+      protocol: 1,
       endpoint: {
-        nodeOwner: '0', nodeIncarnation: '1', processGeneration: String(processInfo.generation),
-        executionOwner: '0', executionIncarnation: '0', sessionIncarnation: '1',
+        nodeOwner: '0', nodeIncarnation: 'fixture-epoch', processGeneration: String(processInfo.generation),
+        executionOwner: '0', executionIncarnation: '0', sessionIncarnation: '0',
       },
       durableRouteJson: route.slice(1, -1),
     };
@@ -576,6 +656,7 @@ fixtureRun: try {
       const before = await waitForAdmission(socketPath, 1);
       for (const stale of [
         {...offer, processIdentity: 'other-process:1'},
+        {...offer, protocol: 2},
         {...offer, endpoint: {...offer.endpoint, processGeneration: '2'}},
         {...offer, durableRouteJson: durablePreface('c'.repeat(64), 'different-tree', 32).slice(1, -1)},
       ]) {
@@ -585,7 +666,7 @@ fixtureRun: try {
       }
       registered = await register(offer);
       assert.equal(registered.receipt, 'A');
-      const duplicate = await register({...offer, endpoint: {...offer.endpoint, sessionIncarnation: '2'}});
+      const duplicate = await register(offer);
       duplicate.socket.destroy();
       assert.equal(duplicate.receipt, 'R');
       const live = await waitForAdmission(socketPath, 1);
@@ -602,7 +683,7 @@ fixtureRun: try {
       assert.equal(after.reservedDescriptors, before.reservedDescriptors);
       assert.equal(after.reservedBytes, before.reservedBytes);
       console.log(JSON.stringify({scenario, assignedHomes: live.homes, sessionDescriptors: 1,
-        reservedEvents: live.waiting, staleRejected: 3, duplicateRejected: true, creditsReturned: true}));
+        reservedEvents: live.waiting, staleRejected: 4, duplicateRejected: true, creditsReturned: true}));
     } finally {
       registered?.socket.destroy();
       bootstrap.socket.destroy();

@@ -110,6 +110,7 @@ public:
   void setWorkerLimits(WorkerLimitsView view);
   // Poll namespace removals from the node's catalog on the supervisor cadence.
   void setRootMaintenance(std::function<void()> maintain);
+  void setExecutionIncarnationProvider(std::function<std::string()> incarnation);
   // cgroup OOM counters have no victim identity: helper exposure makes a new
   // increment foreign, rather than evidence against a workerd SIGKILL exit.
   void setHostCheckOomGuard(std::function<bool()> guard);
