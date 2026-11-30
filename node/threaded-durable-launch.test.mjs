@@ -290,6 +290,7 @@ async function waitForAdmission(path, waiting, homeSessions = 0, { running, work
 let child, exited;
 let diagnostics = '';
 let sharedDiagnostics = '';
+let sharedNodeOutput = '';
 fixtureRun: try {
   const modules = join(fixture, 'workers', workerId, 'v1');
   await mkdir(modules, { recursive: true });
@@ -304,6 +305,7 @@ fixtureRun: try {
     let isolate;
     let inputGate = "idle";
     let ordinaryHeld = 0;
+    const ordinaryEntries = new Map();
     export class Counter extends DurableObject {
       instance = crypto.randomUUID();
       latch;
@@ -311,6 +313,9 @@ fixtureRun: try {
         isolate ??= crypto.randomUUID();
         const query = new URL(request.url).searchParams;
         if (query.has("nativeShared")) {
+          const marker = query.get("marker");
+          this.sharedEntries ??= new Map();
+          this.sharedEntries.set(marker, (this.sharedEntries.get(marker) ?? 0) + 1);
           if (query.has("hold")) {
             this.sharedHeld = (this.sharedHeld ?? 0) + 1;
             try {
@@ -318,7 +323,7 @@ fixtureRun: try {
               else await request.text();
             } finally { --this.sharedHeld; }
           }
-          return Response.json({marker: query.get("marker"), held: this.sharedHeld ?? 0,
+          return Response.json({marker, entries: this.sharedEntries.get(marker), held: this.sharedHeld ?? 0,
             instance: this.instance});
         }
         if (query.has("definition")) return Response.json({definition: DEFINITION, isolate});
@@ -451,6 +456,8 @@ fixtureRun: try {
       const url = new URL(request.url);
       if (url.searchParams.has("nativeOrdinary")) {
         isolate ??= crypto.randomUUID();
+        const marker = url.searchParams.get("marker");
+        ordinaryEntries.set(marker, (ordinaryEntries.get(marker) ?? 0) + 1);
         if (url.searchParams.has("hold")) {
           ++ordinaryHeld;
           try {
@@ -458,7 +465,7 @@ fixtureRun: try {
             else await request.text();
           } finally { --ordinaryHeld; }
         }
-        return Response.json({marker: url.searchParams.get("marker"), held: ordinaryHeld, instance: isolate});
+        return Response.json({marker, entries: ordinaryEntries.get(marker), held: ordinaryHeld, instance: isolate});
       }
       const counter = env.COUNTERS.get(env.COUNTERS.idFromName(url.pathname));
       try {
@@ -541,7 +548,10 @@ fixtureRun: try {
   for (const stream of [child.stdout, child.stderr]) {
     stream.on('data', bytes => { diagnostics = (diagnostics + bytes).slice(-5000); });
   }
-  if (sharedApplication) child.stderr.on('data', bytes => { sharedDiagnostics = (sharedDiagnostics + bytes).slice(-64000); });
+  if (sharedApplication) {
+    child.stderr.on('data', bytes => { sharedDiagnostics += bytes; });
+    child.stdout.on('data', bytes => { sharedNodeOutput += bytes; });
+  }
   let done = false;
   exited = new Promise(resolve => {
     child.on('error', error => { diagnostics += error.message; });
@@ -590,40 +600,79 @@ fixtureRun: try {
   if (scenario === 'ordinary-role-probe') break fixtureRun;
   const objectId = 'b'.repeat(64);
   if (sharedApplication) {
-    const receipts = role => [...sharedDiagnostics.matchAll(
-      /\[native-shared-test\] (ordinary|durable) generation=(\d+) owner=(\d+) session=(\d+) sequence=(\d+)/g)]
-      .filter(entry => entry[1] === role)
-      .map(([, , generation, owner, session, sequence]) => ({generation, owner, session, sequence: Number(sequence)}));
+    const opens = () => Array.from(sharedDiagnostics.matchAll(/^\[native-shared-test\] (\{[^\n]*\})$/gm),
+      match => JSON.parse(match[1]));
+    const receipts = role => opens().filter(open =>
+      open.role === role && open.kind === 'application' && open.phase === 'prepared');
+    const forInvocation = invocationId => opens().filter(open => open.invocationId === invocationId);
+    const observe = async (read, message) => {
+      for (const until = performance.now() + 2000; performance.now() < until;) {
+        const seen = await read();
+        if (seen) return seen;
+        await delay(10);
+      }
+      assert.fail(`${message}\n${sharedDiagnostics}`);
+    };
+    const workerLog = join(stack, 'logs', 'workerd.log');
+    const ordinaryEntry = marker => observe(async () => {
+      const log = await readFile(workerLog, 'utf8');
+      const entries = Array.from(log.matchAll(/^\[tenant-entry\] (\{[^\n]*\})$/gm), match => JSON.parse(match[1]))
+        .filter(entry => entry.callId === marker);
+      assert.ok(entries.length <= 1, `repeated handler entry for ${marker}: ${JSON.stringify(entries)}`);
+      return entries[0];
+    }, `handler entry for ${marker} was not recorded`);
     const phases = [];
     for (const [role, route] of [['ordinary', '/native-ordinary?nativeOrdinary'], ['durable', '/native-do?nativeShared']]) {
       const url = `http://127.0.0.1:${port}${route}`;
       const request = async marker => {
-        const response = await fetch(`${url}&marker=${marker}`, {signal: AbortSignal.timeout(5000)});
+        const response = await fetch(`${url}&marker=${marker}`, {
+          headers: {'x-placement-call-id': `${role}-${marker}`}, signal: AbortSignal.timeout(5000),
+        });
         const body = await response.json();
         assert.equal(response.status, 200, JSON.stringify(body) + diagnostics);
         assert.equal(body.marker, marker);
+        assert.equal(body.entries, 1, `repeated application handler for ${marker}`);
         return body;
       };
       assert.equal(receipts(role).length, 0, sharedDiagnostics);
       const initial = await request(role === 'ordinary' ? 'cold' : 'warm');
-      const coldReceipt = role === 'ordinary' ? receipts(role)[0] : undefined;
+      let cold;
       if (role === 'ordinary') {
+        const entry = await ordinaryEntry('ordinary-cold');
+        const coldReceipt = await observe(() => receipts(role).find(open => open.invocationId === entry.invocationId),
+          'cold application receipt');
         assert.equal(receipts(role).length, 1, sharedDiagnostics);
-        assert.equal(coldReceipt.sequence, 1);
+        assert.deepEqual(forInvocation(entry.invocationId).map(open => open.phase), ['submitted', 'prepared']);
+        const probe = await observe(() => Array.from(sharedNodeOutput.matchAll(/^\[load-check\] (\{[^\n]*\})$/gm),
+          match => JSON.parse(match[1])).find(row => row.forInvocationId === entry.invocationId), 'cold load check');
+        assert.equal(probe.ok, true);
+        assert.equal(probe.coldLoad, true);
+        const probeOpens = forInvocation(probe.invocationId);
+        assert.deepEqual(probeOpens.map(open => open.phase), ['submitted', 'prepared']);
+        assert.ok(probeOpens.every(open => open.kind === 'load-check' && open.session === coldReceipt.session &&
+          open.generation === coldReceipt.generation && open.owner === coldReceipt.owner && open.sequence === 1));
+        assert.equal(coldReceipt.sequence, 2);
+        cold = {receipt: coldReceipt, probe: probeOpens[1], handlerEntries: initial.entries};
       }
       const start = receipts(role).length;
       const first = await request('first');
       const second = await request('second');
       assert.equal(first.instance, second.instance);
-      const completed = receipts(role).slice(start);
+      const completed = await observe(() => {
+        const seen = receipts(role).slice(start);
+        return seen.length >= 2 && seen;
+      }, `${role} application receipts`);
       assert.equal(completed.length, 2, sharedDiagnostics);
       assert.equal(completed[0].session, completed[1].session);
       assert.equal(completed[0].owner, completed[1].owner);
       assert.equal(completed[0].generation, completed[1].generation);
       assert.equal(completed[1].sequence, completed[0].sequence + 1);
-      if (coldReceipt) {
+      if (cold) {
         assert.equal(first.instance, initial.instance);
-        assert.deepEqual(completed[0], {...coldReceipt, sequence: 2});
+        assert.equal(completed[0].session, cold.receipt.session);
+        assert.equal(completed[0].owner, cold.receipt.owner);
+        assert.equal(completed[0].generation, cold.receipt.generation);
+        assert.equal(completed[0].sequence, cold.receipt.sequence + 1);
       }
 
       const durableDescriptors = role === 'durable' ? (await readAdmission(socketPath)).reservedDescriptors : undefined;
@@ -639,8 +688,8 @@ fixtureRun: try {
       pending.catch(() => {});
       try {
         let progressed;
-        for (const until = performance.now() + 1500; performance.now() < until;) {
-          progressed = await request('beside-held-upload');
+        for (let attempt = 1, until = performance.now() + 1500; performance.now() < until; ++attempt) {
+          progressed = await request(`beside-held-upload-${attempt}`);
           if (progressed.held > 0) break;
           await delay(10);
         }
@@ -651,10 +700,18 @@ fixtureRun: try {
           const last = receipts(role).at(-1);
           await writeFile(`${ordinaryGate}.shared-fence`, '');
           const replacement = await request('after-fenced');
-          const accepted = receipts(role).at(-1);
-          assert.ok(sharedDiagnostics.includes(
-            `[native-shared-test] fenced generation=${last.generation} owner=${last.owner} session=${last.session} sequence=${last.sequence + 1}`),
-            sharedDiagnostics);
+          const entry = await ordinaryEntry('ordinary-after-fenced');
+          const accepted = await observe(() => receipts(role).find(open => open.invocationId === entry.invocationId),
+            'replacement application receipt');
+          const attempts = forInvocation(accepted.invocationId);
+          assert.deepEqual(attempts.map(open => open.phase), ['submitted', 'fenced', 'submitted', 'prepared']);
+          const fenced = attempts[1];
+          assert.deepEqual(attempts[0], {...fenced, phase: 'submitted'});
+          assert.deepEqual(attempts[2], {...accepted, phase: 'submitted'});
+          assert.equal(fenced.generation, last.generation);
+          assert.equal(fenced.owner, last.owner);
+          assert.equal(fenced.session, last.session);
+          assert.equal(fenced.sequence, last.sequence + 1);
           assert.equal(accepted.generation, last.generation);
           assert.notEqual(accepted.owner, last.owner);
           assert.notEqual(accepted.session, last.session);
@@ -662,7 +719,7 @@ fixtureRun: try {
           assert.equal(finished, false, 'reselection must leave the prior session’s other invocation alive');
           subsequentInstance = replacement.instance;
           subsequentSession = accepted.session;
-          reselected = {generation: last.generation, fencedSession: last.session, acceptedSession: accepted.session};
+          reselected = {generation: last.generation, fenced, accepted, handlerEntries: replacement.entries};
         }
         if (durableDescriptors !== undefined) {
           const active = await readAdmission(socketPath);
@@ -679,7 +736,7 @@ fixtureRun: try {
       if (role === 'durable') await waitForAdmission(socketPath, 0, 0, {running: 0});
       phases.push({role, session: completed[0].session, owner: completed[0].owner,
         requests: 2, heldUploadProgress: true, subsequentCall: true,
-        ...(coldReceipt ? {coldStartOnSession: true} : {}),
+        ...(cold ? {coldStartOnSession: cold} : {}),
         ...(reselected ? {reselected} : {}),
         ...(durableDescriptors === undefined ? {} : {additionalTransportDescriptors: 0})});
     }
@@ -692,8 +749,14 @@ fixtureRun: try {
       assert.equal(warmed.status, 200);
       await warmed.text();
       const openedBeforeExit = receipts(sharedExitRole).length;
-      const lost = fetch(`${url}&hold&suspend&marker=lost`, {signal: AbortSignal.timeout(5000)});
+      const lost = fetch(`${url}&hold&suspend&marker=lost`, {
+        headers: {'x-placement-call-id': `${sharedExitRole}-lost`}, signal: AbortSignal.timeout(5000),
+      });
       lost.catch(() => {});
+      const lostReceipt = await observe(() => receipts(sharedExitRole)[openedBeforeExit], 'lost invocation prepared');
+      if (sharedExitRole === 'ordinary') {
+        assert.equal((await ordinaryEntry('ordinary-lost')).invocationId, lostReceipt.invocationId);
+      }
       let held;
       for (const until = performance.now() + 1500; performance.now() < until;) {
         const result = await fetch(`${url}&marker=beside-crash`, {signal: AbortSignal.timeout(5000)});
@@ -707,7 +770,7 @@ fixtureRun: try {
       assert.ok(exitAttempts.length >= 2, sharedDiagnostics);
       const last = exitAttempts.at(-1);
       assert.equal(last.session, exitAttempts[0].session);
-      assert.equal(last.generation, String(victim.generation));
+      assert.equal(last.generation, victim.generation);
       process.kill(victim.pid, 'SIGKILL');
       const failed = await lost;
       const outcome = await failed.json();
@@ -715,7 +778,8 @@ fixtureRun: try {
         JSON.stringify(outcome) + diagnostics);
       assert.equal(outcome.code, 'RESULT_UNCERTAIN', JSON.stringify(outcome) + diagnostics);
       assert.deepEqual(receipts(sharedExitRole).at(-1), last, 'the lost attempt was never reissued');
-      console.log(JSON.stringify({scenario, phases, processExit: {role: sharedExitRole, code: outcome.code}}));
+      assert.deepEqual(forInvocation(lostReceipt.invocationId).map(open => open.phase), ['submitted', 'prepared']);
+      console.log(JSON.stringify({scenario, phases, processExit: {role: sharedExitRole, code: outcome.code, lostReceipt}}));
     } else {
       console.log(JSON.stringify({scenario, phases}));
     }

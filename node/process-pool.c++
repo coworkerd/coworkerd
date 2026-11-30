@@ -714,6 +714,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     };
     v1::rpc::EventDispatcher::Client dispatcher = nullptr;
     bool reselected = false;
+    const auto loadCheck = json::field(root.asReader(), "loadCheck");
+    const auto trial = json::field(root.asReader(), "trial");
+    const char* openKind = loadCheck.isBoolean() && loadCheck.getBoolean() ? "load-check"
+        : trial.isBoolean() && trial.getBoolean() ? "trial" : "application";
     while (shared) {
       KJ_REQUIRE(!lease || !lease->isClosed(), "request lease closed before native execution submission");
       issueBudget();
@@ -726,6 +730,13 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           kj::heap<NativeLeaseControl>(lease, call));
       NativeExecutionEndpoint endpoint{};
       uint64_t sequence = 0;
+      auto traceOpen = [&](const char* phase) {
+        fprintf(stderr, "[native-shared-test] {\"phase\":\"%s\",\"kind\":\"%s\",\"role\":\"%s\","
+            "\"invocationId\":\"%s\",\"generation\":%llu,\"owner\":%llu,\"session\":%llu,\"sequence\":%llu}\n",
+            phase, openKind, threadedDurable ? "durable" : "ordinary", escape(invocationId.getString().cStr()).c_str(),
+            (unsigned long long)endpoint.processGeneration, (unsigned long long)endpoint.executionOwner,
+            (unsigned long long)endpoint.sessionIncarnation, (unsigned long long)sequence);
+      };
       auto submitted = connection->prepareOpen(invocationId.getString(), descriptor, props,
           kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease)).send([&](const NativeExecutionAttempt& attempt) {
         endpoint = attempt.endpoint;
@@ -734,6 +745,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         // A submitted ticket can be returned by the child or by generation
         // failure. An uncertain session outcome cannot refund it at the node.
         ticketSubmitted = true;
+        traceOpen("submitted");
       });
       auto cancelWatch = std::make_shared<kj::Canceler>();
       if (lease) {
@@ -768,6 +780,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         ticketSubmitted = false;
         const auto& denial = opened.get<NativeExecutionRefused>();
         using Reason = v1::rpc::NativeExecutionRefusal;
+        traceOpen(denial.reason == Reason::FENCED ? "fenced"
+            : denial.reason == Reason::RETIRING ? "retiring" : "refused");
         if (denial.reason == Reason::CAPACITY) {
           using Owner = v1::rpc::NativeResourceOwner;
           using Resource = v1::rpc::NativeResource;
@@ -796,9 +810,6 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         // generation with a fresh connection and wire attempt.
         if (denial.reason == Reason::FENCED && !reselected &&
             (!lease || !lease->isClosed()) && executionIncarnation() == endpoint.nodeIncarnation) {
-          fprintf(stderr, "[native-shared-test] fenced generation=%llu owner=%llu session=%llu sequence=%llu\n",
-              (unsigned long long)endpoint.processGeneration, (unsigned long long)endpoint.executionOwner,
-              (unsigned long long)endpoint.sessionIncarnation, (unsigned long long)sequence);
           auto next = co_await getSharedPreview(sharedKey, kj::str(sharedRoute), call->generation);
           if (sharedRetiring) refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
           if (next && (!lease || !lease->isClosed()) &&
@@ -816,10 +827,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       }
       auto& prepared = opened.get<NativeExecutionPrepared>();
       KJ_REQUIRE(budgetTicket == 0 || prepared.budgetAccepted, "durable execution did not accept its budget ticket");
-      fprintf(stderr, "[native-shared-test] %s generation=%llu owner=%llu session=%llu sequence=%llu\n",
-          threadedDurable ? "durable" : "ordinary", (unsigned long long)endpoint.processGeneration,
-          (unsigned long long)endpoint.executionOwner, (unsigned long long)endpoint.sessionIncarnation,
-          (unsigned long long)sequence);
+      traceOpen("prepared");
       if (refused.get() != nullptr) refused->fulfill(PreExecutionRefusal::NONE);
       ready->fulfill();
       co_return kj::mv(prepared.dispatcher);
