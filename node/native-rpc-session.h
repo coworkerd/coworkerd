@@ -54,6 +54,11 @@ struct NativeExecutionAttempt {
   }
 };
 
+struct NativeExecutionRegistrationResult {
+  NativeExecutionEndpoint endpoint;
+  bool reuseRegisteredSession;
+};
+
 struct NativeExecutionPrepared {
   v1::rpc::EventDispatcher::Client dispatcher;
   bool budgetAccepted;
@@ -128,7 +133,7 @@ public:
 
   // A connected stream belongs to the generation address already verified by the pool.
   // The owner acknowledges its identity before either party sends RPC traffic.
-  kj::Promise<kj::Maybe<NativeExecutionEndpoint>> registerExecution(capnp::ReaderOptions options,
+  kj::Promise<kj::Maybe<NativeExecutionRegistrationResult>> registerExecution(capnp::ReaderOptions options,
       kj::StringPtr processIdentity, NativeExecutionEndpoint requested, kj::StringPtr route, bool durable) {
     KJ_REQUIRE(rpc.get() == nullptr && !registering && requested.processGeneration != 0 &&
         !requested.nodeIncarnation.empty() && requested.nodeIncarnation.size() <= 64 &&
@@ -146,15 +151,19 @@ public:
     offer.setProcessIdentity(processIdentity);
     offer.setProtocol(v1::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL);
     requested.write(offer.initEndpoint());
-    if (durable) offer.setDurableRouteJson(route);
-    else offer.setOrdinaryRoute(route);
+    if (durable) {
+      offer.setDurableRouteJson(route);
+      offer.setReuseRegisteredSession(true);
+    } else {
+      offer.setOrdinaryRoute(route);
+    }
     auto preface = kj::str("S", capnp::JsonCodec().encode(offer.asReader()), "\n");
     KJ_REQUIRE(preface.size() <= 4096, "native execution registration exceeds the preface limit");
     co_await stream().write(preface.asBytes());
     kj::byte decision;
     co_await stream().read(kj::arrayPtr(&decision, 1));
     if (decision == 'R') co_return kj::none;
-    KJ_REQUIRE(decision == 'A', "invalid native execution registration receipt");
+    KJ_REQUIRE(decision == 'A' || (decision == 'H' && durable), "invalid native execution registration receipt");
 
     capnp::ReaderOptions receiptOptions;
     receiptOptions.traversalLimitInWords = 64;
@@ -168,10 +177,12 @@ public:
     requested.executionIncarnation = confirmed.executionIncarnation;
     requested.sessionIncarnation = confirmed.sessionIncarnation;
     KJ_REQUIRE(confirmed == requested, "native execution registration belongs to a different generation or session");
-    auto state = kj::heap<ExecutionState>(confirmed);
-    startRpc(options);
-    execution = kj::mv(state);
-    co_return confirmed;
+    if (decision == 'A') {
+      auto state = kj::heap<ExecutionState>(confirmed);
+      startRpc(options);
+      execution = kj::mv(state);
+    }
+    co_return NativeExecutionRegistrationResult{std::move(confirmed), decision == 'H'};
   }
 
   PreparedOpen prepareOpen(kj::StringPtr invocationId, kj::StringPtr descriptor,

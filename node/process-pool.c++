@@ -362,6 +362,7 @@ public:
   void retireSharedSessions() {
     sharedRetiring = true;
     sharedPreview.clear();
+    sharedExecutions.clear();
   }
   kj::Promise<v1::rpc::EventDispatcher::Client> openThreaded(kj::String descriptor,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
@@ -385,8 +386,17 @@ public:
 private:
   bool sharedRetiring = false;
   kj::Promise<std::shared_ptr<NativeRpcSession>> getSharedPreview(std::string key, kj::String route,
-      uint64_t generation);
-  std::map<std::string, std::shared_ptr<NativeRpcSession>> sharedPreview;
+      uint64_t generation, uint64_t fencedSession = 0);
+  void forgetSharedRoute(const std::string& route, uint64_t session);
+  struct SharedExecution {
+    NativeExecutionEndpoint endpoint;
+    std::string route;
+    std::shared_ptr<NativeRpcSession> socket;
+  };
+  // Retain one route hint per live transport. Another tree on the same home
+  // asks that owner to confirm its route and can then reuse the transport.
+  std::map<uint64_t, SharedExecution> sharedExecutions;
+  std::map<std::string, uint64_t> sharedPreview;
   std::set<std::string> openingSharedPreview;
   void taskFailed(kj::Exception&&) override { filling = false; }
   kj::TaskSet tasks;
@@ -443,12 +453,18 @@ static kj::String ordinaryRoutingPrefix(
       bytes, cpuHeadroom ? 'g' : 'n', deadline, "\n");
 }
 
+void RuntimeConnection::forgetSharedRoute(const std::string& route, uint64_t session) {
+  auto at = sharedPreview.find(route);
+  if (at != sharedPreview.end() && at->second == session) sharedPreview.erase(at);
+}
+
 kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPreview(
-    std::string key, kj::String route, uint64_t generation) {
+    std::string key, kj::String route, uint64_t generation, uint64_t fencedSession) {
   auto incarnation = executionIncarnation();
   if (incarnation.empty() || sharedRetiring) co_return std::shared_ptr<NativeRpcSession>{};
   key = incarnation + "\n" + key;
-  if (auto found = sharedPreview.find(key); found != sharedPreview.end()) co_return found->second;
+  if (auto found = sharedPreview.find(key); found != sharedPreview.end() && found->second != fencedSession)
+    co_return sharedExecutions.at(found->second).socket;
   // During transition a concurrent caller can still use the previous path.
   // No invocation has entered the session at this point.
   if (!openingSharedPreview.insert(key).second) co_return std::shared_ptr<NativeRpcSession>{};
@@ -457,6 +473,7 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPrevi
   if (!credit->isAcquired()) co_return std::shared_ptr<NativeRpcSession>{};
   auto socket = NativeRpcSession::create(*deferredDeletes);
   const auto limit = timer->now() + kj::SECONDS;
+  NativeExecutionEndpoint endpoint{};
   try {
     socket->setStream(co_await timer->timeoutAt(limit, connectNative(kj::mv(credit))));
     capnp::ReaderOptions options;
@@ -466,14 +483,32 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPrevi
         socket->registerExecution(options, processIdentity.c_str(), requested, route, threadedDurable));
     if (confirmed == kj::none || sharedRetiring || executionIncarnation() != requested.nodeIncarnation)
       co_return std::shared_ptr<NativeRpcSession>{};
+    auto& registration = KJ_ASSERT_NONNULL(confirmed);
+    endpoint = std::move(registration.endpoint);
+    if (endpoint.sessionIncarnation == fencedSession) co_return std::shared_ptr<NativeRpcSession>{};
+    if (registration.reuseRegisteredSession) {
+      auto existing = sharedExecutions.find(endpoint.sessionIncarnation);
+      if (existing == sharedExecutions.end() || existing->second.endpoint != endpoint)
+        co_return std::shared_ptr<NativeRpcSession>{};
+      sharedPreview.insert_or_assign(key, endpoint.sessionIncarnation);
+      if (existing->second.route != key) forgetSharedRoute(existing->second.route, endpoint.sessionIncarnation);
+      existing->second.route = std::move(key);
+      co_return existing->second.socket;
+    }
   } catch (const kj::Exception&) {
     co_return std::shared_ptr<NativeRpcSession>{};
   }
-  sharedPreview.emplace(key, socket);
+  const auto id = endpoint.sessionIncarnation;
+  KJ_REQUIRE(sharedExecutions.emplace(id, SharedExecution{std::move(endpoint), key, socket}).second,
+      "duplicate live native execution session");
+  sharedPreview.insert_or_assign(key, id);
   tasks.add(socket->onDisconnect().then(
-      [this, key, expected = std::weak_ptr<NativeRpcSession>(socket)] {
-    auto at = sharedPreview.find(key);
-    if (at != sharedPreview.end() && at->second == expected.lock()) sharedPreview.erase(at);
+      [this, id, expected = std::weak_ptr<NativeRpcSession>(socket)] {
+    auto at = sharedExecutions.find(id);
+    if (at != sharedExecutions.end() && at->second.socket == expected.lock()) {
+      forgetSharedRoute(at->second.route, id);
+      sharedExecutions.erase(at);
+    }
   }));
   co_return socket;
 }
@@ -816,16 +851,15 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
               KJ_EXCEPTION(DISCONNECTED, "durable storage close is unconfirmed"), "DO_UNAVAILABLE"));
         }
         if (denial.reason == Reason::FENCED || denial.reason == Reason::RETIRING) {
-          for (auto it = sharedPreview.begin(); it != sharedPreview.end(); ++it) {
-            if (it->second == shared) { sharedPreview.erase(it); break; }
-          }
+          forgetSharedRoute(endpoint.nodeIncarnation + "\n" + sharedKey, endpoint.sessionIncarnation);
         }
         // Only a matching FENCED receipt proves this attempt never entered
         // the owner. Reuse the live lease in the same process and membership
         // generation with a fresh connection and wire attempt.
         if (denial.reason == Reason::FENCED && !reselected &&
             (!lease || !lease->isClosed()) && executionIncarnation() == endpoint.nodeIncarnation) {
-          auto next = co_await getSharedPreview(sharedKey, kj::str(sharedRoute), call->generation);
+          auto next = co_await getSharedPreview(
+              sharedKey, kj::str(sharedRoute), call->generation, endpoint.sessionIncarnation);
           if (sharedRetiring) refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
           if (next && (!lease || !lease->isClosed()) &&
               executionIncarnation() == endpoint.nodeIncarnation) {

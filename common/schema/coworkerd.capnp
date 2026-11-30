@@ -188,6 +188,7 @@ struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
     durableRouteJson @3 :Text;
   }
   protocol @4 :UInt16;
+  reuseRegisteredSession @5 :Bool;
 }
 
 struct NativeExecutionAttempt @0xc86eefa95bc791bd {

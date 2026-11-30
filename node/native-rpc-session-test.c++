@@ -191,7 +191,7 @@ private:
 };
 
 kj::Promise<void> acknowledgeRegistration(kj::AsyncIoStream& stream, coworkerd::NativeExecutionEndpoint endpoint,
-    bool stale = false) {
+    bool stale = false, bool durable = false, kj::byte accepted = 'A') {
   kj::byte byte;
   co_await stream.read(kj::arrayPtr(&byte, 1));
   KJ_REQUIRE(byte == 'S');
@@ -204,14 +204,18 @@ kj::Promise<void> acknowledgeRegistration(kj::AsyncIoStream& stream, coworkerd::
   capnp::MallocMessageBuilder request;
   auto offer = request.initRoot<rpc::NativeExecutionRegistration>();
   capnp::JsonCodec().decode(kj::arrayPtr(body.data(), body.size()), offer);
-  KJ_REQUIRE(offer.getProcessIdentity() == "fixture:42" && offer.getOrdinaryRoute() == "route" &&
+  KJ_REQUIRE(offer.getProcessIdentity() == "fixture:42" &&
       offer.getProtocol() == rpc::NATIVE_EXECUTION_SESSION_PROTOCOL);
+  if (durable) {
+    KJ_REQUIRE(offer.getDurableRouteJson() == "route" && offer.getReuseRegisteredSession());
+  } else {
+    KJ_REQUIRE(offer.getOrdinaryRoute() == "route" && !offer.getReuseRegisteredSession());
+  }
   auto requested = endpoint;
   requested.executionOwner = requested.executionIncarnation = 0;
   requested.sessionIncarnation = 0;
   KJ_REQUIRE(coworkerd::NativeExecutionEndpoint::read(offer.getEndpoint()) == requested);
   if (stale) ++endpoint.processGeneration;
-  const kj::byte accepted = 'A';
   co_await stream.write(kj::arrayPtr(&accepted, 1));
   capnp::MallocMessageBuilder reply;
   endpoint.write(reply.initRoot<rpc::NativeExecutionEndpoint>());
@@ -240,7 +244,8 @@ void exerciseExecutionReceipts() {
   requested.sessionIncarnation = 0;
   auto registration = timer.timeoutAfter(5 * kj::SECONDS,
       session->registerExecution({}, "fixture:42", requested, "route", false)).wait(io.waitScope);
-  KJ_REQUIRE(KJ_REQUIRE_NONNULL(registration) == endpoint);
+  const auto& result = KJ_REQUIRE_NONNULL(registration);
+  KJ_REQUIRE(result.endpoint == endpoint && !result.reuseRegisteredSession);
 
   ExecutionBootstrap::Opens registered;
   auto registerAttempt = [&](const coworkerd::NativeExecutionAttempt& attempt) {
@@ -338,6 +343,33 @@ void exerciseExecutionReceipts() {
   timer.timeoutAfter(5 * kj::SECONDS, deferredDeletes.onEmpty()).wait(io.waitScope);
 }
 
+void exerciseExistingExecutionHint() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  TaskErrors errors;
+  kj::TaskSet deferredDeletes(errors);
+  const coworkerd::NativeExecutionEndpoint endpoint{0, "fixture-epoch", 42, 3, 2, 1};
+  const coworkerd::NativeExecutionEndpoint requested{0, "fixture-epoch", 42, 0, 0, 0};
+  for (bool stale: {false, true}) {
+    int fds[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
+    session->setStream(io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[0])));
+    auto peer = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[1]));
+    auto listening = acknowledgeRegistration(*peer, endpoint, stale, true, 'H').eagerlyEvaluate(nullptr);
+    try {
+      auto reply = timer.timeoutAfter(5 * kj::SECONDS,
+          session->registerExecution({}, "fixture:42", requested, "route", true)).wait(io.waitScope);
+      KJ_REQUIRE(!stale && KJ_REQUIRE_NONNULL(reply).endpoint == endpoint &&
+          KJ_REQUIRE_NONNULL(reply).reuseRegisteredSession);
+    } catch (const kj::Exception& error) {
+      KJ_REQUIRE(stale && error.getDescription().contains("different generation or session"), error);
+    }
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(listening)).wait(io.waitScope);
+    KJ_REQUIRE(session->getFd() == kj::none, "a route confirmation does not retain its lookup socket");
+  }
+}
+
 void rejectStaleRegistration() {
   auto io = kj::setupAsyncIo();
   TaskErrors errors;
@@ -366,5 +398,6 @@ void rejectStaleRegistration() {
 int main() {
   exerciseSession();
   exerciseExecutionReceipts();
+  exerciseExistingExecutionHint();
   rejectStaleRegistration();
 }

@@ -628,8 +628,8 @@ fixtureRun: try {
     const phases = [];
     for (const [role, route] of [['ordinary', '/native-ordinary?nativeOrdinary'], ['durable', '/native-do?nativeShared']]) {
       const url = `http://127.0.0.1:${port}${route}`;
-      const request = async marker => {
-        const response = await fetch(`${url}&marker=${marker}`, {
+      const request = async (marker, target = url) => {
+        const response = await fetch(`${target}&marker=${marker}`, {
           headers: {'x-placement-call-id': `${role}-${marker}`}, signal: AbortSignal.timeout(5000),
         });
         const body = await response.json();
@@ -743,11 +743,31 @@ fixtureRun: try {
       const after = await request('after-cancel');
       assert.equal(after.instance, subsequentInstance);
       assert.equal(receipts(role).at(-1).session, subsequentSession);
-      if (role === 'durable') await waitForAdmission(socketPath, 0, 0, {running: 0});
+      let sharedTrees;
+      if (role === 'durable') {
+        const beforeTree = await waitForAdmission(socketPath, 0, 0, {running: 0});
+        const last = receipts(role).at(-1);
+        const neighbor = await request('first-other-tree', `http://127.0.0.1:${port}/native-other-do?nativeShared`);
+        assert.notEqual(neighbor.instance, first.instance);
+        assert.equal((await request('original-tree-again')).instance, first.instance);
+        const interleaved = await observe(() => {
+          const later = receipts(role).filter(open => open.sequence > last.sequence || open.session !== last.session);
+          return later.length >= 2 && later;
+        }, 'shared receipt for both durable trees');
+        assert.deepEqual(interleaved.map(open => [open.generation, open.owner, open.session, open.sequence]), [
+          [last.generation, last.owner, last.session, last.sequence + 1],
+          [last.generation, last.owner, last.session, last.sequence + 2],
+        ]);
+        const resident = await waitForAdmission(socketPath, 0, 0, {running: 0});
+        assert.equal(resident.homes, beforeTree.homes);
+        assert.equal(resident.trees, beforeTree.trees + 1);
+        sharedTrees = {session: last.session, trees: resident.trees, home: last.owner};
+      }
       phases.push({role, session: completed[0].session, owner: completed[0].owner,
         requests: 2, heldUploadProgress: true, subsequentCall: true,
         ...(cold ? {coldStartOnSession: cold} : {}),
         ...(reselected ? {reselected} : {}),
+        ...(sharedTrees ? {sharedTrees} : {}),
         ...(durableDescriptors === undefined ? {} : {additionalTransportDescriptors: 0})});
     }
     if (sharedRetire) {
@@ -954,6 +974,9 @@ fixtureRun: try {
       const duplicate = await register(offer);
       duplicate.socket.destroy();
       assert.equal(duplicate.receipt, 'R');
+      const existing = await register({...offer, reuseRegisteredSession: true});
+      existing.socket.destroy();
+      assert.equal(existing.receipt, 'H');
       const live = await waitForAdmission(socketPath, 1);
       assert.equal(live.reservedDescriptors, before.reservedDescriptors + 1);
       assert.ok(live.reservedBytes > before.reservedBytes);
