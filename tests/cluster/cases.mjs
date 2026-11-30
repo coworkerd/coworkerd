@@ -947,6 +947,41 @@ async function threadedSqlTransactionLimit(cluster) {
   assert.equal(final.objects.repairs, before.objects.repairs, 'the connection needed no repair');
 }
 
+async function threadedSqlLargeIndex(cluster) {
+  const [owner] = cluster.nodes;
+  await waitForDurableMembership(cluster);
+  const tenant = await cluster.tenant('sql-large-index', { durableObjectNamespaces: 48 });
+  const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
+  const [database] = databases.get(owner);
+  const query = sql => cluster.api(`${database.path}/query`, {
+    method: 'POST', token: tenant.token, body: { sql }, timeout: 45000,
+  });
+  const durableLog = async () => (await cluster.state(owner)).durableLog;
+  const recordLimit = Number((await durableLog()).settings.recordLimitBytes);
+  assert.ok(Number.isSafeInteger(recordLimit) && recordLimit > 0);
+
+  // The indexed blobs alone exceed a record, before SQLite's B-tree overhead.
+  // Populate in separate small commits so CREATE INDEX is the first oversized transaction.
+  const keyBytes = 2048;
+  const batchRows = 64;
+  const batches = Math.floor(recordLimit / (keyBytes * batchRows)) + 2;
+  await query('CREATE TABLE items (id INTEGER PRIMARY KEY, k BLOB NOT NULL)');
+  for (let batch = 0; batch < batches; ++batch) {
+    await query(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<${batchRows})
+      INSERT INTO items(k) SELECT randomblob(${keyBytes}) FROM n`);
+  }
+  const [{ rows, bytes }] = (await query('SELECT count(*) AS rows, sum(length(k)) AS bytes FROM items')).results;
+  assert.equal(rows, batches * batchRows);
+  assert.ok(bytes > recordLimit);
+  console.log(`Building one index with ${bytes} key bytes against a ${recordLimit}-byte record limit`);
+  const before = await durableLog();
+  assert.equal((await query('CREATE INDEX items_by_k ON items(k)')).success, true);
+  const after = await durableLog();
+  assert.ok(after.log.records - before.log.records >= 2, 'the index commit spanned multiple WAL records');
+  const [{ indexed }] = (await query('SELECT count(k) AS indexed FROM items INDEXED BY items_by_k')).results;
+  assert.equal(indexed, rows);
+}
+
 const sqlDatabaseSpillBytes = 4 * 1024 * 1024;
 const sqlProcessSpillBytes = 5 * 1024 * 1024;
 
@@ -5723,6 +5758,12 @@ export const durableGatedCases = {
   },
   'threaded-sql-default-mailbox': {
     test: threadedSqlDefaultMailbox, nodes: ['node-1'], holdPeerAcks: false,
+  },
+  'threaded-sql-large-index': {
+    test: threadedSqlLargeIndex, nodes: ['node-1'], holdPeerAcks: false,
+    configureNode: node => node === 'node-1' ? ({
+      durableObjects: { peerBufferBytes: sqlWalPeerBufferBytes, checkpointBytes: 8 * 1024 * 1024 },
+    }) : ({}),
   },
   'threaded-sql-transaction-limit': {
     test: threadedSqlTransactionLimit, nodes: ['node-1'], holdPeerAcks: false,
