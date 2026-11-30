@@ -948,6 +948,13 @@ private:
     uint64_t epoch, revision, shardEpoch;
     std::vector<ManifestSegment> segments;
   };
+  struct MultipartSeal {
+    uint64_t epoch, revision, first, last, segment;
+    std::map<std::string, SealPublication> remaining;
+    SealedFrames frames;
+    std::set<std::string> published;
+  };
+  kj::Promise<void> publishMultipartSeal();
   kj::Promise<bool> writeManifest(Object& object, bool withSnapshot,
       std::optional<uint64_t> expectedRevision = std::nullopt, const SnapshotImage* image = nullptr,
       const SealPublication* publication = nullptr);
@@ -1169,6 +1176,9 @@ private:
   std::map<uint64_t, std::shared_ptr<const std::string>> records;
   // Changes that invalidate a pending normal-seal selection; appends are outside its fixed prefix.
   uint64_t sealSelectionRevision = 0;
+  // Keep only references once every segment is uploaded. A partial publication
+  // can resume with the same immutable keys after an object-store failure.
+  std::optional<MultipartSeal> multipartSeal;
   std::map<uint64_t, LogRecord> parsed;
   // Sequences in `parsed`, ordered within the logical object (including its facets).
   std::map<std::string, std::set<uint64_t>, std::less<>> unsealedByObject;
