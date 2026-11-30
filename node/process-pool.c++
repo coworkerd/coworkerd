@@ -699,6 +699,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     }
     v1::rpc::EventDispatcher::Client dispatcher = nullptr;
     if (shared) {
+      KJ_REQUIRE(!lease || !lease->isClosed(), "request lease closed before native execution submission");
       auto invocationId = json::field(root.asReader(), "invocationId");
       KJ_REQUIRE(invocationId.isString(), "native execution preview needs an invocation identity");
       kj::Maybe<capnp::AnyPointer::Reader> props;
@@ -774,7 +775,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       KJ_REQUIRE(budgetTicket == 0 || prepared.budgetAccepted, "durable execution did not accept its budget ticket");
       fprintf(stderr, "[native-shared-test] %s generation=%llu owner=%llu session=%llu sequence=%llu\n",
           threadedDurable ? "durable" : "ordinary", (unsigned long long)endpoint.processGeneration,
-          (unsigned long long)endpoint.owner, (unsigned long long)endpoint.sessionIncarnation,
+          (unsigned long long)endpoint.executionOwner, (unsigned long long)endpoint.sessionIncarnation,
           (unsigned long long)sequence);
       if (refused.get() != nullptr) refused->fulfill(PreExecutionRefusal::NONE);
       ready->fulfill();
