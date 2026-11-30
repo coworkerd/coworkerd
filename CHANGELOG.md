@@ -35,6 +35,14 @@
   connections or a lower ingress WebSocket limit. The node refuses startup if its inherited hard
   descriptor limit cannot fit the plan and one ingress WebSocket. [Unreleased operator notes](docs/releases/unreleased.md)
 
+- A running node rechecks the Durable Object format marker of its bucket on the membership
+  heartbeat interval, before it takes ownership of a shard and before it publishes recovery
+  history. When two full reads confirm a change to another recognized format, the node drains
+  with `durable-root-changed` and exits with code 3. Restart it with a release that supports the
+  bucket's format. If the marker cannot be read, that one operation fails and can be retried when
+  the store answers, and the node keeps running. Until now a node compared the marker only when
+  it started. [Troubleshooting](docs/guide/install.md#10-troubleshooting)
+
 ## 0.6.0 (2026-11-29)
 
 Stateless Workers, Durable Objects and databases all run on the threaded server. It is the only backend.
