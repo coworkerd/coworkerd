@@ -166,6 +166,9 @@ function defaultSuites() {
       },
     })),
     { selected: [['egress-limits', egressLimits]], options: { configureNode: configureEgressLimits } },
+    { selected: [['egress-shared-resources', cluster => egressLimits(cluster, true)]],
+      options: { configureNode: configureEgressLimits,
+        nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' }) } },
     { selected: [['dispatch-generation', dispatchGeneration]], options: {
       singleNode: true, platformFixture: () => [],
       nodeEnvironment: () => ({ COWORKERD_TEST_DISPATCH_GENERATION: dispatchGenerationWorker }),
