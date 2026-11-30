@@ -157,13 +157,16 @@ public:
     auto result = context.getResults().initResult();
     result.setAttempt(attempt);
     const auto descriptor = params.getCfBlobJson();
-    if (descriptor == "capacity" || descriptor == "stale") {
+    if (descriptor == "capacity" || descriptor == "stale" || descriptor == "unknown-owner" ||
+        descriptor == "unknown-refusal") {
       if (descriptor == "stale") {
         result.getAttempt().getEndpoint().setExecutionIncarnation(endpoint.executionIncarnation + 1);
       }
       auto refused = result.initRefused();
-      refused.setReason(rpc::NativeExecutionRefusal::CAPACITY);
-      refused.setOwner(rpc::NativeResourceOwner::MAILBOX);
+      refused.setReason(descriptor == "unknown-refusal" ? static_cast<rpc::NativeExecutionRefusal>(65535)
+          : rpc::NativeExecutionRefusal::CAPACITY);
+      refused.setOwner(descriptor == "unknown-owner" ? static_cast<rpc::NativeResourceOwner>(65535)
+          : rpc::NativeResourceOwner::MAILBOX);
       refused.setResource(rpc::NativeResource::MEMORY);
       return kj::READY_NOW;
     }
@@ -313,6 +316,8 @@ void exerciseExecutionReceipts() {
   }
   expectFailure(session->prepareOpen("fourth", "stale").send(registerAttempt), "different attempt");
   expectFailure(session->prepareOpen("fifth", "unset").send(registerAttempt), "no disposition");
+  expectFailure(session->prepareOpen("future-refusal", "unknown-refusal").send(registerAttempt), "unknown refusal");
+  expectFailure(session->prepareOpen("future-owner", "unknown-owner").send(registerAttempt), "known owner and resource");
 
   auto received = kj::newPromiseAndFulfiller<void>();
   auto dropped = kj::newPromiseAndFulfiller<void>();
@@ -328,7 +333,7 @@ void exerciseExecutionReceipts() {
   } catch (const kj::Exception& error) {
     KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED, error);
   }
-  KJ_REQUIRE(opens.size() == 8 && opens == registered && dispatches == 1);
+  KJ_REQUIRE(opens.size() == 10 && opens == registered && dispatches == 1);
   session.reset();
   timer.timeoutAfter(5 * kj::SECONDS, deferredDeletes.onEmpty()).wait(io.waitScope);
 }
