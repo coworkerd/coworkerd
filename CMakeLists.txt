@@ -309,6 +309,7 @@ add_test(NAME durable-segment-equivalence COMMAND coworkerd-durable-channel-test
 add_test(NAME durable-segment-negative-controls COMMAND coworkerd-durable-channel-test segment-negative)
 add_test(NAME durable-segment-cache COMMAND coworkerd-durable-channel-test segment-cache)
 add_test(NAME durable-transaction-boundaries COMMAND coworkerd-durable-channel-test transaction-boundaries)
+add_test(NAME durable-seal-multipart COMMAND coworkerd-durable-channel-test seal-multipart)
 add_test(NAME durable-earlier-segment COMMAND coworkerd-durable-channel-test earlier-segment)
 add_test(NAME durable-earlier-publish-gate COMMAND coworkerd-durable-channel-test publish-gate)
 add_test(NAME durable-restored-tail COMMAND coworkerd-durable-channel-test restored-tail)

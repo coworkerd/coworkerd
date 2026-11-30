@@ -3027,6 +3027,10 @@ struct DurableLogChannelTest {
     MembershipView membership;
     membership.heldEpochs.insert("9");
     const std::string ns(64, 'a');
+    if (mode == "seal-multipart") {
+      sealMultipartPublication(temp, io, store, config, membership, ns);
+      return;
+    }
     if (mode == "recovery-transaction-segments") {
       recoveryTransactionSegments(temp, io, store, config, membership, ns);
       return;
@@ -3238,6 +3242,81 @@ struct DurableLogChannelTest {
     verify('2', {0, 1});  // An uploaded final part is not proof until the manifest references it.
     verify('3', {0, 2});
     verify('4', {0, 1, 2}, true);
+  }
+
+  static void sealMultipartPublication(const std::filesystem::path& disk, kj::AsyncIoContext& io,
+      HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership, const std::string& ns) {
+    auto& timer = io.provider->getTimer();
+    DurableLog::Settings settings{"new", "new-instance", disk, {}};
+    settings.config.segmentBytes = 64u << 10;
+    DurableLog log(settings, config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, {});
+    log.setNodeEpoch(9).wait(io.waitScope);
+    // A 64 KiB WAL page plus framing occupies a segment by itself at this target.
+    const std::string a(64, '1'), b(64, '2'), partial(64u << 10, 'p'), done(64u << 10, 'd');
+    for (const auto& id : {a, b}) {
+      const auto name = durableHostName(ns, id, 1);
+      auto& object = log.objects[name];
+      object.objectName = name;
+      object.shard = 1;
+      object.shardEpoch = 1;
+      object.state = DurableLog::ObjectState::LOCAL;
+      log.locate(object, ns, id, 1);
+    }
+    std::vector<uint64_t> trims;
+    struct Sink final: DurableLog::PeerSink {
+      explicit Sink(std::vector<uint64_t>& trims): trims(trims) {}
+      kj::Promise<Accepted> append(std::string, bool, uint32_t) override { return Accepted{}; }
+      kj::Promise<void> trim(uint64_t through) override { trims.push_back(through); return kj::READY_NOW; }
+      kj::Promise<void> drop(std::vector<uint64_t>) override { return kj::READY_NOW; }
+      std::vector<uint64_t>& trims;
+    };
+    log.peers["holder"].sink = kj::rc<DurableLog::PeerStream::Sink>(kj::heap<Sink>(trims));
+    auto add = [&](LogRecord record, uint64_t sequence, std::optional<TransactionPart> part) {
+      record.nodeEpoch = 9;
+      record.nodeSeq = sequence;
+      auto bytes = part ? encodeTransactionPart(record, *part) : encodeLogRecord(record);
+      log.recordBytes += bytes.size();
+      log.records.emplace(sequence, std::make_shared<const std::string>(std::move(bytes)));
+      log.rememberParsedRecord(record);
+      log.confirmed.insert(sequence);
+      log.nextSeq = log.appendedSeq = sequence;
+    };
+    auto wal = recoveryWal(ns + "/" + a, {{partial, false}, {done, true}});
+    add(std::move(wal[0]), 1, TransactionPart{1, 0, false});
+    add(recoveryPage(ns + "/" + b, done), 2, std::nullopt);
+    log.sealNow("test").wait(io.waitScope);
+    KJ_REQUIRE(store.objects.empty() && log.sealedSeq == 0 && trims.empty(),
+        "a later independent record cannot advance the trim through an incomplete group");
+    add(std::move(wal[1]), 3, TransactionPart{1, 1, true});
+    auto parked = kj::newPromiseAndFulfiller<void>();
+    store.parked = kj::mv(parked.fulfiller);
+    store.hold = nodeSegmentKey("new", 9, 3);
+    auto publishing = log.sealNow("test").eagerlyEvaluate(nullptr);
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(parked.promise)).wait(io.waitScope);
+    KJ_REQUIRE(store.objects.contains(nodeSegmentKey("new", 9, 1)) &&
+        store.objects.contains(nodeSegmentKey("new", 9, 2)) &&
+        !store.objects.contains(nodeSegmentKey("new", 9, 3)));
+    KJ_REQUIRE(!log.readManifest(ns, a).wait(io.waitScope) && log.sealedSeq == 0 && trims.empty());
+    auto& object = log.objects.at(durableHostName(ns, a, 1));
+    // A concurrent write of this object's manifest must not pick up a partial set of references.
+    KJ_REQUIRE(log.writeManifest(object, false).wait(io.waitScope));
+    KJ_REQUIRE(log.readManifest(ns, a).wait(io.waitScope)->segments.empty() && object.segments.empty());
+    // Interrupt after A publishes but before B can publish. The retry must reuse the same uploads.
+    store.fail = objectManifestKey(ns, b, 1);
+    store.gate.fulfiller->fulfill();
+    kj::runCatchingExceptions([&] { publishing.wait(io.waitScope); });
+    KJ_REQUIRE(store.failed > 0 && log.sealedSeq == 0 && trims.empty());
+    KJ_REQUIRE(log.readManifest(ns, a).wait(io.waitScope)->segments.size() == 2);
+    KJ_REQUIRE(!log.readManifest(ns, b).wait(io.waitScope));
+    store.fail.clear();
+    log.sealNow("test").wait(io.waitScope);
+    const auto manifest = log.readManifest(ns, a).wait(io.waitScope);
+    KJ_REQUIRE(manifest.has_value() && manifest->revision == 2 && manifest->segments.size() == 2);
+    KJ_REQUIRE(log.segmentNumber == 3 && manifest->segments.front().segment == 1 && manifest->segments.back().segment == 3);
+    const auto other = log.readManifest(ns, b).wait(io.waitScope);
+    KJ_REQUIRE(other.has_value() && other->segments.size() == 1 && other->segments[0].segment == 2);
+    KJ_REQUIRE(log.readTransactionSegments(*manifest, ns + "/" + a, nullptr).wait(io.waitScope).size() == 2);
+    KJ_REQUIRE(log.sealedSeq == 3 && log.records.empty() && trims.size() == 1 && trims[0] == 3);
   }
 
   static void recoveryTransactionDisk(std::string_view mode, const std::filesystem::path& disk,
@@ -4140,7 +4219,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "recovery-requeue") coworkerd::DurableLogChannelTest::recoveryRequeue();
   else if (mode == "recovery-final-per-object") coworkerd::DurableLogChannelTest::recoveryFinalPerObject();
   else if (mode == "recovery-transaction-cut" || mode == "recovery-transaction-startup" ||
-      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-segments")
+      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-segments" || mode == "seal-multipart")
     coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
   else if (mode == "recovery-transaction-exclusion") coworkerd::DurableLogChannelTest::recoveryTransactionExclusion();
   else if (mode == "recovery-final-round" || mode == "recovery-live-owner" || mode == "recovery-local-restart")
