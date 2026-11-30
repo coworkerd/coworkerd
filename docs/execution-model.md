@@ -4,6 +4,40 @@ A Worker runs on the event loop of an isolate copy. Each active copy has one ten
 
 Each call has a CPU meter and limit. A Worker that keeps a copy busy can use more copies when there are spare cores and resources. Admission is bounded by actual resources such as memory and descriptors. A refusal names the resource and can be retried when the process proves execution did not start. In the complete 0.6.1 model, stateless calls and Durable Object events use long-lived node-to-process sessions. The node keeps the waiting client connection, its buffers and the relay state needed to resume or close it. [Model decision](https://github.com/coworkerd/coworkerd/issues/204#issuecomment-7255913318) · [0.6.1 roadmap](https://github.com/coworkerd/coworkerd/issues/23)
 
+## Relation to Cloudflare's runtime
+
+Coworkerd follows what Cloudflare documents wherever there is something to follow, and a difference is written down with its reason. This model differs from what Cloudflare has said about its production runtime in one respect, on purpose.
+
+**What Cloudflare has said in public.**
+
+- An isolate executes on one thread at a time, and different isolates run on different threads, so one that computes does not hold up another. [Kenton Varda, 2018](https://news.ycombinator.com/item?id=17451147) · [`io/worker.h`](https://github.com/cloudflare/workerd/blob/main/src/workerd/io/worker.h)
+- The production runtime gives each incoming connection a thread, with an event loop in the thread for what goes on concurrently for that connection. In 2019 the connections came from the proxy on the same machine and carried one request at a time, so there were as many threads as requests in flight, most of them waiting for a back end. A green-threading layer was put on top later, described only as a small incremental optimization. [Kenton Varda, 2025](https://news.ycombinator.com/item?id=45339149) · [QCon London 2019, questions](https://www.infoq.com/presentations/cloudflare-v8/)
+- Everything of one event happens on one thread. [Security model, 2020](https://blog.cloudflare.com/mitigating-spectre-and-other-security-threats-the-cloudflare-workers-security-model/)
+- One instance of a Worker handles many requests, concurrently too, in a single-threaded event loop, and two requests need not reach the same instance. [How Workers works](https://developers.cloudflare.com/workers/reference/how-workers-works/)
+- When requests queue behind a busy isolate, more isolates of that Worker are started. [CPU benchmarks, 2025](https://blog.cloudflare.com/unpacking-cloudflare-workers-cpu-performance-benchmarks/)
+- CPU is limited for each request and waiting does not count. [Limits](https://developers.cloudflare.com/workers/platform/limits/)
+- For many idle sockets the documented way is a Durable Object with hibernation: the clients stay connected while the object is out of memory, up to 32,768 connections for an object. [WebSockets](https://developers.cloudflare.com/durable-objects/best-practices/websockets/) · [State](https://developers.cloudflare.com/durable-objects/api/state/)
+- The open-source server runs one thread and one event loop for all its Workers. [workerd#72](https://github.com/cloudflare/workerd/issues/72#issuecomment-1267188930)
+
+**The same here.** An isolate copy executes on one thread at a time. Two tenants are on different threads and the operating system schedules them. One event stays on one thread. Each call has its CPU limit and its meter, and waiting is not counted. A Worker that keeps a copy busy gets more copies. Sockets parked on a Durable Object outlive the object's time in memory.
+
+**Different here.** A thread belongs to an isolate copy, and not to a connection or a request. So a call that waits holds no thread. Up to 0.6.0 the ordinary process had a thread for each call, which is the layout Cloudflare describes, and each open WebSocket, event stream or call waiting for an upstream held one.
+
+**Why.**
+
+- A call that waits should hold no thread. A node is expected to hold idle connections as an event-driven server does, bounded by memory and descriptors. With a thread and a connection for each waiting call the bound came far earlier: in 0.6.0 an idle WebSocket of a stateless Worker cost about 400 KiB between the node and the process (#198), and concurrency stopped at the number of threads. This reason is our own measurement. It makes no statement about how Cloudflare holds idle connections, which is not public; the size of its machines does not explain it, since a count of threads in the tens of thousands on a machine is still far below the connections of one large application.
+- An isolate executes on one thread at a time, so a thread for each connection or call does not make one Worker more parallel. What it spreads over threads is the I/O of that Worker's calls, which is the cost named below.
+- Every call reaches a process through the node. A thread for each connection of the process would be a thread for each session with the node, and a session carries calls of many tenants: one tenant's long turn would hold the thread under another's calls. With the copy as the owner, two tenants never share a thread.
+
+**What it costs, and the answer to it.**
+
+- The I/O of one copy's calls is no longer spread over several threads. A busy Worker gets more copies, each with its own thread.
+- CPU cannot be limited by a timer on a thread that serves one request. It is metered for each turn through the limit enforcer's scope around entering JavaScript, which is the interface the shared library provides for it.
+
+**Where the parts come from.** A loop with many requests as tasks is how the open-source server runs every isolate, and it is the path that upstream's own tests exercise. More isolates for a busy Worker is Cloudflare's practice. Putting one thread under each active copy is ours. The difference is in this server; the library that is shared with Cloudflare is used as it allows, with an isolate that any thread may enter and an I/O context that stays on its thread.
+
+**Not public, and so not compared.** How an idle WebSocket is held in production, for a stateless Worker and for a hibernated Durable Object. Whether a connection to the runtime still carries one request at a time. What the green threads are that were mentioned in 2025, and so whether a waiting request still holds a kernel thread there today. How many threads a machine runs.
+
 ## Stateless isolate copies
 
 ### Ownership and lifetime

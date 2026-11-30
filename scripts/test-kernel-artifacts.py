@@ -218,7 +218,7 @@ class KernelArtifactsTest(unittest.TestCase):
 
         with patch("kernel_artifacts.WORKERD_REPO", self.checkout.as_uri()), \
                 patch("kernel_artifacts.git", side_effect=flaky_git) as calls, \
-                patch("kernel_artifacts.time.sleep") as sleep:
+                patch("kernel_artifacts.pause") as sleep:
             self.assertEqual(fork_default_tree(self.commit), self.tree)
         self.assertEqual([call.kwargs["timeout"] for call in calls.call_args_list if "fetch" in call.args], [60] * 3)
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
@@ -226,7 +226,7 @@ class KernelArtifactsTest(unittest.TestCase):
     def test_default_branch_fetch_fails_closed_after_three_attempts(self):
         failure = subprocess.CalledProcessError(128, "git fetch")
         with patch("kernel_artifacts.git", side_effect=[None, failure, failure, failure]) as calls, \
-                patch("kernel_artifacts.time.sleep"):
+                patch("kernel_artifacts.pause"):
             with self.assertRaisesRegex(ValueError, "could not fetch the workerd default branch after 3 attempts"):
                 fork_default_tree(self.commit)
         self.assertEqual(sum("fetch" in call.args for call in calls.call_args_list), 3)

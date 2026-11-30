@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <array>
+#include <chrono>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -42,6 +43,7 @@ namespace coworkerd {
 
 struct SegmentReadStats;  // node/recovery-history.h
 class SegmentDecodeCache;  // node/recovery-history.h
+class PeerJournalWorker;
 struct TransactionRecord;  // node/durable-transaction.h
 struct TransactionPart {
   uint64_t firstSequence;  // owner sequence of part zero in this source epoch, object and facet
@@ -123,6 +125,8 @@ struct LogRecord {
 // before it can reach a rebuild.
 std::string encodeLogRecord(const LogRecord& record);
 std::optional<LogRecord> decodeLogRecord(std::string_view bytes, std::string* error = nullptr);
+// Applies the same checksum and structural checks without copying the WAL bytes.
+std::optional<LogRecord> decodeLogRecordMetadata(std::string_view bytes);
 // Records one after another, each behind its length (UInt32, little endian), as a stream carries them.
 std::string frameRecords(const std::vector<std::string>& encoded);
 std::vector<std::string> splitRecords(std::string_view bytes, std::string* error = nullptr);
@@ -375,8 +379,10 @@ public:
     // not served and stop counting against the tenant's storage.
     std::function<bool(const std::string& namespaceId)> namespaceActive;
     std::function<kj::Promise<std::shared_ptr<DurableTailConnection>>(DurableTailTarget, DurableTailRound)> connectTail;
-    // Install only when the journal can be recovered and retired. The promise owns
-    // its bytes until the append worker returns a complete filesystem receipt.
+    // The shipping startup leaves this empty until recovery and durable
+    // retirement are available. File operations then go through the worker.
+    std::shared_ptr<PeerJournalWorker> peerJournal;
+    // Component fixture for testing append receipts independently of the worker.
     std::function<kj::Promise<PeerJournalFile::Position>(PeerJournalSource, std::shared_ptr<const std::string>)>
         appendPeerJournal;
   };
@@ -713,7 +719,7 @@ private:
   struct PeerBuffer {
     std::string nodeId, instance;
     uint64_t nodeEpoch = 0, streamId = 0;
-    uint64_t receiverEpoch = 0;  // Nonzero only for an append-before-ACK stream.
+    uint64_t receiverEpoch = 0;  // Receiver epoch negotiated by the current protected stream.
     std::optional<kj::ForkedPromise<void>> appendTail;
     // An uncompleted retry is compared at admission so pipelined calls can
     // release their payloads before the ordered completion runs.
@@ -725,7 +731,14 @@ private:
     double openedAtMs = 0, lastAppendMs = 0;
     std::string fragment;                  // the pieces of a record whose last call has not come yet
     std::map<uint64_t, std::string> held;  // nodeSeq -> the encoded record
-    std::map<uint64_t, LogRecord> positions;  // validated metadata without frame/header bytes
+    struct HeldPosition {
+      LogRecord record;  // validated metadata without frame/header bytes
+      uint64_t receiverEpoch;  // epoch in the append receipt, zero for legacy RAM admission
+    };
+    std::map<uint64_t, HeldPosition> positions;
+    // Appended records awaiting a successful credit check. Keep their bytes
+    // for exact retry matching and leave them out of the live recovery tail.
+    std::set<uint64_t> uncredited;
     std::map<std::string, std::set<uint64_t>, std::less<>> byObject;
     void forgetPosition(uint64_t sequence);
     std::set<uint64_t> isolated;          // a late append cannot undo DROP on a replacement stream
@@ -743,11 +756,13 @@ private:
   bool incomingRoom(uint64_t bytes) const;
   void clearIncomingFragment(PeerBuffer& buffer);
   AppendResult prepareIncoming(PeerBuffer& buffer, std::string_view& bytes, bool partial, std::string& reassembled);
-  void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded);
+  void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded, uint64_t receiptEpoch = 0);
   PeerBuffer* currentPersistentIncoming(uint64_t streamId);
   std::string persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record);
+  AppendResult creditPersistentRecord(PeerBuffer& buffer, uint64_t sequence, bool partial);
   kj::Promise<AppendResult> appendPersistentRecord(
-      uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset);
+      uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset,
+      std::chrono::steady_clock::time_point admittedAt);
 
   void taskFailed(kj::Exception&& error) override;
   void log(const std::string& event, const std::string& fields) const;

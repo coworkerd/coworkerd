@@ -38,6 +38,13 @@ bash "$control/with-launcher-sandbox.sh" node tests/cluster/run.mjs "$raw" sysca
 bash "$control/with-launcher-sandbox.sh" node tests/cluster/run.mjs "$raw" syscalls-enforce \
   2>&1 | tee -a "$stage/cluster.log"
 
+# These functional fixtures use standard Compose. Handoff reads its gate
+# outside the launcher namespace with the separate test child. The production
+# launcher and host AppArmor setup are exercised by the checks above.
+bash "$control/test-ordinary-pair.sh" "$raw" \
+  "$PWD/workerd/bazel-bin/src/workerd/threaded/coworkerd-threaded-ordinary-test" \
+  2>&1 | tee -a "$stage/cluster.log"
+
 python3 "$control/package-kernel.py" --github-run --toolchain "$RUNNER_TEMP/kernel-toolchain.json" \
   --arch "$KERNEL_ARCH" --workerd-commit "$KERNEL_COMMIT" --source "$PWD" --checkout workerd \
   --workerd "$raw/workerd" --threaded "$raw/coworkerd-threaded" --allowlist "$stage/allowlist" --out "$stage/archive"

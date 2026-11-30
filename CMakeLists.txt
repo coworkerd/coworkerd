@@ -31,7 +31,7 @@ execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
 if(capnp_response_patch EQUAL 0)
   set(capnp_http_patches)
 endif()
-foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff ${capnp_http_patches})
+foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff ${capnp_http_patches})
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"
     WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE patch_check
@@ -123,6 +123,7 @@ configure_file(node/platform-source.h.in "${GENERATED_DIR}/platform-source.h" @O
 
 add_library(coworkerd-node OBJECT
   node/main.c++
+  node/forwarding-loop.c++
   node/process-pool.c++
   node/isolate-saturation.c++
   node/secret-dictionary.c++
@@ -134,6 +135,7 @@ add_library(coworkerd-node OBJECT
   node/durable-shards.c++
   node/durable-log.c++
   node/peer-journal.c++
+  node/peer-journal-worker.c++
   node/alarm-publication.c++
   node/alarm-discovery.c++
   node/recovery-history.c++
@@ -202,6 +204,7 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   node/memory-watermark.c++
   node/durable-log.c++
   node/peer-journal.c++
+  node/peer-journal-worker.c++
   node/alarm-publication.c++
   node/alarm-discovery.c++
   node/recovery-history.c++
@@ -214,7 +217,8 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
 target_include_directories(coworkerd-durable-channel-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
 target_link_libraries(coworkerd-durable-channel-test PRIVATE common kj-tls-local)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_link_options(coworkerd-durable-channel-test PRIVATE "LINKER:--wrap=fsync" "LINKER:--wrap=fdatasync")
+  target_link_options(coworkerd-durable-channel-test PRIVATE
+    "LINKER:--wrap=fsync" "LINKER:--wrap=fdatasync" "LINKER:--wrap=close" "LINKER:--wrap=writev")
 endif()
 
 # This gate runs the already built unit/component tests without starting a cluster.
@@ -281,6 +285,11 @@ add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)
 add_test(NAME durable-peer-journal COMMAND coworkerd-durable-channel-test peer-journal)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME durable-peer-journal-worker COMMAND coworkerd-durable-channel-test peer-journal-worker)
+  add_test(NAME durable-peer-journal-credit COMMAND coworkerd-durable-channel-test peer-journal-credit)
+  add_test(NAME durable-peer-journal-epoch COMMAND coworkerd-durable-channel-test peer-journal-epoch)
+endif()
 add_test(NAME durable-persistent-peer-append COMMAND coworkerd-durable-channel-test persistent-peer-append)
 add_test(NAME durable-persistent-peer-append-queue-limit COMMAND coworkerd-durable-channel-test persistent-peer-append-queue-limit)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -329,6 +338,17 @@ add_test(NAME node-ingress-routing-store-publication COMMAND coworkerd-node-cont
 add_test(NAME node-ingress-routing-incremental-reader COMMAND coworkerd-node-contract-test ingress-routing-incremental-reader)
 set_tests_properties(node-ingress-routing-incremental-reader PROPERTIES TIMEOUT 60)
 add_test(NAME node-ingress-routing-differential COMMAND coworkerd-node-contract-test ingress-routing-differential)
+add_executable(coworkerd-forwarding-loop-test EXCLUDE_FROM_ALL node/forwarding-loop-test.c++ node/forwarding-loop.c++)
+target_link_libraries(coworkerd-forwarding-loop-test PRIVATE common)
+function(add_forwarding_loop_case label count)
+  add_test(NAME node-forwarding-loop-${label} COMMAND "${CMAKE_COMMAND}"
+    "-DPROGRAM=$<TARGET_FILE:coworkerd-forwarding-loop-test>" "-DCOUNT=${count}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/node/forwarding-loop-test.cmake")
+  set_tests_properties(node-forwarding-loop-${label} PROPERTIES TIMEOUT 30)
+endfunction()
+add_forwarding_loop_case(one 1)
+add_forwarding_loop_case(two 2)
+add_forwarding_loop_case(four 4)
 add_test(NAME node-admission-credit-lifetime COMMAND coworkerd-node-contract-test admission-credit-lifetime)
 add_test(NAME node-peer-half-close COMMAND coworkerd-node-contract-test peer-half-close)
 add_test(NAME node-peer-session-liveness COMMAND coworkerd-node-contract-test peer-session-liveness)
@@ -373,7 +393,7 @@ add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
     coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test
-    coworkerd coworkerd-apiserver
+    coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test
   USES_TERMINAL)
 
 # The CLI tests use the Wrangler and Miniflare versions pinned in cli/package-lock.json.
