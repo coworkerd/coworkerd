@@ -20,6 +20,8 @@ inline std::optional<PeerCapabilities> parsePeerCapabilities(std::string_view te
   return bits;
 }
 
+// The CONNECT masks only decide what can be offered. The dialing end must also check the
+// holder's explicit answer on this authenticated log stream before sending a multipart record.
 inline bool peerStreamAcceptsMultipart(bool protectedAppend, PeerCapabilities local, PeerCapabilities remote) {
   constexpr auto required = PEER_PROTECTED_APPEND | PEER_MULTIPART_WAL;
   return protectedAppend && (local & remote & required) == required;
