@@ -173,8 +173,8 @@ function defaultSuites() {
   ];
 }
 
-// Keep the default-quarantine comparison available as strict cases while the
-// process drain timeout they expose is under investigation.
+// Run these strict default-quarantine cases by name until the process drain
+// timeout is fixed in #237.
 const quarantineDrainSuites = [false, true].map(forwarding => ({
   selected: [[`http-drain-default-quarantine-${forwarding ? 'on' : 'off'}`,
     cluster => forwardingLoopHttpDrain(cluster, forwarding ? '0' : null)]],
