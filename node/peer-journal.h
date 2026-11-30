@@ -9,6 +9,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
+#include <vector>
 
 namespace coworkerd {
 
@@ -90,6 +92,44 @@ private:
   std::filesystem::path path;
   kj::AutoCloseFd fd;
   uint32_t recordLimit;
+  std::mutex appendMutex;
+  uint64_t through = 0;
+  bool failed = false;
+};
+
+struct PeerJournalControl {
+  struct Trim { uint64_t through; };
+  struct Drop { std::vector<uint64_t> sequences; };
+
+  PeerJournalSource source;
+  std::variant<Trim, Drop> operation;
+};
+
+// A separate, bounded file for already authorized controls. Replay applies a
+// trim as a cumulative prefix and a drop as an exact set of positions within
+// the source node, owner epoch and instance. The receiver epoch preserves the
+// original authority for the control, including across local epoch changes.
+class PeerJournalControlFile {
+public:
+  PeerJournalControlFile(std::filesystem::path path, uint32_t recordLimit, uint64_t fileLimit);
+  ~PeerJournalControlFile() noexcept;
+
+  // A DROP contains strictly increasing, nonzero sequences and is committed
+  // as one record. A receipt covers the file and its parent directory. The
+  // caller persists any newly created ancestor directories. A failed write or
+  // sync seals this handle.
+  PeerJournalFile::Position appendAndSync(const PeerJournalControl& control);
+
+  // Visit the complete, checked prefix in order after appends have stopped.
+  // A complete control may survive even when it missed its live receipt.
+  static PeerJournalFile::Scan scan(const std::filesystem::path& path, uint32_t recordLimit,
+      kj::FunctionParam<void(PeerJournalControl&&)> visit);
+
+private:
+  std::filesystem::path path;
+  kj::AutoCloseFd fd;
+  uint32_t recordLimit;
+  uint64_t fileLimit;
   std::mutex appendMutex;
   uint64_t through = 0;
   bool failed = false;
