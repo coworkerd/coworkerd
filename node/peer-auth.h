@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "peer-capabilities.h"
 
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
@@ -38,10 +39,21 @@ public:
   // Adds the signature headers of a request from this node to `targetServerId`.
   void sign(kj::HttpHeaders& headers, kj::StringPtr method, kj::StringPtr path, const std::string& targetServerId,
       std::string_view body = {});
+  struct ConnectChallenge {
+    std::string keyTag, target, nonce;
+  };
+  // Keep the revision-2 signature for legacy peers. Sign the optional capability
+  // advertisement separately using the same request nonce and a direction tag.
+  ConnectChallenge signConnect(kj::HttpHeaders& headers, const std::string& target, PeerCapabilities bits);
+  enum class ConnectDirection { REQUEST, RESPONSE };
+  void addConnectCapabilities(kj::HttpHeaders&, const ConnectChallenge&, ConnectDirection, PeerCapabilities);
+  PeerCapabilities verifyConnectCapabilities(const kj::HttpHeaders&, const ConnectChallenge&, ConnectDirection) const;
+
   struct Verdict {
     std::string refusal;  // empty: accepted
     std::string keyId;
     std::string keyTag;   // accepted: the key's id and a hash of its secret (a re-issued id is another key)
+    ConnectChallenge connect = {};
   };
   Verdict verify(const kj::HttpHeaders& headers, kj::StringPtr method, kj::StringPtr path, std::string_view body = {});
   // Logs and counts a refused request.
@@ -68,6 +80,9 @@ private:
     kj::Own<kj::PromiseFulfiller<void>> fulfiller;
     kj::ForkedPromise<void> promise = nullptr;
   };
+  ConnectChallenge signRequest(kj::HttpHeaders&, kj::StringPtr method, kj::StringPtr path,
+      const std::string& target, std::string_view body);
+  const Key* connectKey(const ConnectChallenge&) const;
   std::vector<Key> load() const;
   void apply(std::vector<Key> next);
   std::string fileSignature() const;
