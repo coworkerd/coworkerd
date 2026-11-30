@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { eventually, request } from './cluster.mjs';
 
 export const statelessOrigin = { tenant: 'stateless-waits', leaseMs: 30_000, delayMs: 1800 };
@@ -49,20 +51,30 @@ export async function statelessColdWait(cluster) {
     let calls = 0;
     export default { fetch() { return new Response(String(++calls)); } };
   `);
-  const call = () => request(cluster.urls[node], '/' + workerId, { timeout: 8000 });
+  const gate = join(cluster.ordinaryJoinGate, 'hold.load');
+  await writeFile(gate, '');
+  const call = () => request(cluster.urls[node], '/' + workerId, { timeout: 10000 });
   const first = call();
   first.catch(() => {});
   try {
     await eventually('the bootstrap call is waiting on its source', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       assert.ok(lifecycle.copyOwners.some(owner => !owner.ready && owner.inFlight === 1));
-    }, { timeout: 2000, interval: 25 });
+    }, { timeout: 4000, interval: 25 });
     const second = call();
+    second.catch(() => {});
+    await eventually('the second call is parked behind the bootstrap', async () => {
+      const { lifecycle } = (await ordinary(cluster)).child;
+      assert.equal(lifecycle.copyThreads, 1);
+      assert.equal(lifecycle.resourceBudget.descriptors, 8);
+    }, { timeout: 4000, interval: 25 });
+    await rm(gate);
     const replies = await Promise.all([first, second]);
     assert.deepEqual(replies.map(reply => reply.status), [200, 200]);
     assert.deepEqual(replies.map(reply => reply.text).sort(), ['1', '2']);
     assert.deepEqual(await call(), { status: 200, text: '3' });
   } finally {
+    await rm(gate, { force: true });
     await Promise.allSettled([first]);
   }
 }
@@ -76,6 +88,8 @@ export async function statelessColdCancel(cluster) {
     export default { fetch() { return new Response(String(++calls)); } };
   `);
   const path = '/' + workerId;
+  const gate = join(cluster.ordinaryJoinGate, 'hold.load');
+  await writeFile(gate, '');
   const client = new AbortController();
   const cancelled = fetch(cluster.urls[node] + path, { signal: client.signal });
   cancelled.catch(() => {});
@@ -86,13 +100,15 @@ export async function statelessColdCancel(cluster) {
     }, { timeout: 3500, interval: 25 });
     client.abort();
     await assert.rejects(cancelled, { name: 'AbortError' });
-    assert.deepEqual(await request(cluster.urls[node], path, { timeout: 8000 }), { status: 200, text: '1' });
     await eventually('the cancelled bootstrap released its call and owner charge', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       assert.equal(lifecycle.copyThreads, 0);
       assert.equal(lifecycle.resourceBudget.descriptors, 0);
-    }, { timeout: 6000, interval: 50 });
+    }, { timeout: 4000, interval: 50 });
+    await rm(gate);
+    assert.deepEqual(await request(cluster.urls[node], path, { timeout: 8000 }), { status: 200, text: '1' });
   } finally {
+    await rm(gate, { force: true });
     client.abort();
     await Promise.allSettled([cancelled]);
   }

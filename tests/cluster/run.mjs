@@ -73,12 +73,6 @@ const webSocketAdmissionOptions = {
   // Keep the durable pool fixed while checking the descriptor reserve.
   configureNode: () => ({ processPool: { count: 1, inFlightLimit: 512 } }),
 };
-const coldOrdinaryOptions = {
-  singleNode: true,
-  configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 },
-    quarantineProcesses: 1, durableObjects: { processes: 0 } }),
-  nodeEnvironment: () => ({ COWORKERD_THREADED_SOURCE_DELAY_FOR_TEST: '5000' }),
-};
 
 function defaultSuites() {
   const regularCases = { 'ingress-placement-default': ingressPlacementDefault, ...cases };
@@ -156,8 +150,6 @@ function defaultSuites() {
       singleNode: true,
       configureNode: () => ({ quarantineProcesses: 0 }),
     } },
-    { selected: [['stateless-cold-wait', statelessColdWait]], options: coldOrdinaryOptions },
-    { selected: [['stateless-cold-cancel', statelessColdCancel]], options: coldOrdinaryOptions },
     { selected: [['stateless-daemon-admission', statelessDaemonAdmission]], options: {
       singleNode: true, platformFixture: () => [], daemonSampleFixture: true,
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 0 } }),
@@ -198,7 +190,8 @@ async function main(args) {
     'Usage: node tests/cluster/run.mjs <kernel-directory> [case-name | --shard INDEX/COUNT]',
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
     `Cases: ${[...names, 'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
-      'websocket-admission-accounting', 'live-request-lease-capacity', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
+      'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting',
+      'live-request-lease-capacity', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
   ].join('\n');
   if (args[0] === '--help' && args.length === 1) return console.log(help);
   const invalid = () => {
@@ -247,7 +240,8 @@ async function main(args) {
     if (!testBinary) throw new Error('fatal-attribution requires COWORKERD_CLUSTER_FATAL_TEST_BINARY');
     suites = [{ selected: [['fatal-attribution', fatalAttribution]], options: { fatalTestBinary: resolve(testBinary) } }];
   } else if (args.length === 2 && !list &&
-      ['stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation'].includes(selection)) {
+      ['stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
+        'stateless-cold-wait', 'stateless-cold-cancel'].includes(selection)) {
     const testBinary = process.env.COWORKERD_CLUSTER_ORDINARY_TEST_BINARY;
     if (!testBinary) throw new Error(`${selection} requires COWORKERD_CLUSTER_ORDINARY_TEST_BINARY`);
     const ordinaryTestBinary = resolve(testBinary);
@@ -255,6 +249,13 @@ async function main(args) {
       const transitionOnly = selection === 'stateless-owner-handoff';
       suites = [{ selected: [[selection, cluster => statelessPlacementReceipt(cluster, { transitionOnly })]],
         options: { ...statelessPlacementOptions, ordinaryTestBinary } }];
+    } else if (selection === 'stateless-cold-wait' || selection === 'stateless-cold-cancel') {
+      const test = selection === 'stateless-cold-wait' ? statelessColdWait : statelessColdCancel;
+      suites = [{ selected: [[selection, test]], options: {
+        ordinaryTestBinary, singleNode: true, ordinaryJoinGateNode: 'node-1',
+        configureNode: node => ({ ...statelessPlacementOptions.configureNode(node),
+          ingressPlacement: true, loadCheck: false, quarantineProcesses: 1, durableObjects: { processes: 0 } }),
+      } }];
     } else {
       suites = [{ selected: [[selection, statelessRotation]], options: {
         ordinaryTestBinary, singleNode: true,
