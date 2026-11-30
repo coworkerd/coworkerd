@@ -3403,7 +3403,8 @@ struct DurableLogChannelTest {
     auto wal = recoveryWal(ns + "/" + a, {{partial, false}, {done, true}});
     add(std::move(wal[0]), 1, TransactionPart{1, 0, false});
     auto addNeighbor = [&] { add(recoveryPage(ns + "/" + b, done), 2, std::nullopt); };
-    if (mode == "seal-multipart-open-group" || mode == "seal-multipart-invalid-group") {
+    if (mode == "seal-multipart-open-group" || mode == "seal-multipart-invalid-group" ||
+        mode == "seal-multipart-unselected-change") {
       const bool invalid = mode == "seal-multipart-invalid-group";
       addNeighbor();
       if (invalid) {
@@ -3480,19 +3481,21 @@ struct DurableLogChannelTest {
     // A concurrent write of this object's manifest must not pick up a partial set of references.
     KJ_REQUIRE(log.writeManifest(object, false).wait(io.waitScope));
     KJ_REQUIRE(log.readManifest(ns, a).wait(io.waitScope)->segments.empty() && object.segments.empty());
-    // A new record outside the fixed prefix can fail while the last upload is in flight.
-    const std::string unrelated(64, '3');
-    const auto host = durableHostName(ns, unrelated, 1);
-    auto& failed = log.objects[host];
-    failed.objectName = host;
-    failed.shard = failed.shardEpoch = 1;
-    failed.state = DurableLog::ObjectState::LOCAL;
-    log.locate(failed, ns, unrelated, 1);
-    add(recoveryPage(ns + "/" + unrelated, std::string(512, 'x')), 4, std::nullopt);
-    log.confirmed.erase(4);
-    log.isolateRecords({4}, host, "fixture failed a later object");
-    KJ_REQUIRE(log.isolated.contains(4));
-    log.peers["holder"].sink = kj::rc<DurableLog::PeerStream::Sink>(kj::heap<Sink>(trims));
+    if (mode == "seal-multipart") {
+      // A new record outside the fixed prefix can fail while the last upload is in flight.
+      const std::string unrelated(64, '3');
+      const auto host = durableHostName(ns, unrelated, 1);
+      auto& failed = log.objects[host];
+      failed.objectName = host;
+      failed.shard = failed.shardEpoch = 1;
+      failed.state = DurableLog::ObjectState::LOCAL;
+      log.locate(failed, ns, unrelated, 1);
+      add(recoveryPage(ns + "/" + unrelated, std::string(512, 'x')), 4, std::nullopt);
+      log.confirmed.erase(4);
+      log.isolateRecords({4}, host, "fixture failed a later object");
+      KJ_REQUIRE(log.isolated.contains(4));
+      log.peers["holder"].sink = kj::rc<DurableLog::PeerStream::Sink>(kj::heap<Sink>(trims));
+    }
 
     // Interrupt after A publishes but before B can publish. The retry must reuse the same uploads.
     store.fail = objectManifestKey(ns, b, 1);
@@ -3509,6 +3512,29 @@ struct DurableLogChannelTest {
       ++successor.shardEpoch;
       successor.writerNodeId = "successor";
       ++successor.revision;
+      if (mode == "seal-multipart-fenced-pending") {
+        successor.segments.clear();
+        store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+        KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+        log.sealNow("test").wait(io.waitScope);
+        log.sealNow("test").wait(io.waitScope);
+        const auto neighbor = log.readManifest(ns, b).wait(io.waitScope);
+        KJ_REQUIRE(neighbor.has_value() && !neighbor->segments.empty() && log.records.contains(1) &&
+            log.records.contains(3) && !log.sealedSeq && trims.empty(),
+            "a pending fenced transaction holds its own bytes and the global trim while the neighbor publishes");
+        add(recoveryPage(ns + "/" + b, done), 4, std::nullopt);
+        log.sealNow("test").wait(io.waitScope);
+        KJ_REQUIRE(log.readManifest(ns, b).wait(io.waitScope)->revision > neighbor->revision &&
+            log.sealedSeq == 0 && trims.empty(), "new unrelated writes also make progress");
+        successor.segments = complete;
+        ++successor.revision;
+        store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+        log.sealNow("test").wait(io.waitScope);
+        log.sealNow("test").wait(io.waitScope);
+        KJ_REQUIRE(log.transferredTailRecords == 2 && log.records.empty() && log.sealedSeq == 4 &&
+            !trims.empty() && trims.back() == 4, "the later proof unblocks the complete published prefix");
+        return;
+      }
       successor.segments.pop_back();
       store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
       KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
@@ -3549,11 +3575,10 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(log.records.size() == 1 && log.records.contains(2) && log.transferredTailRecords == 2,
           "a successor naming the whole transaction releases exactly the fenced object's parts");
       add(recoveryPage(ns + "/" + b, done), 4, std::nullopt);
-      for (uint64_t next : {2, 4}) {
-        log.sealNow("test").wait(io.waitScope);
-        KJ_REQUIRE(log.sealedSeq == next && trims.back() == next);
-      }
-      KJ_REQUIRE(log.records.empty() && log.readManifest(ns, b).wait(io.waitScope)->segments.size() == 2,
+      log.sealNow("test").wait(io.waitScope);
+      log.sealNow("test").wait(io.waitScope);
+      KJ_REQUIRE(log.sealedSeq == 4 && !trims.empty() && trims.back() == 4 && log.records.empty() &&
+          log.readManifest(ns, b).wait(io.waitScope)->segments.size() == 2,
           "unrelated work advances its manifest and the peer trim");
       return;
     }

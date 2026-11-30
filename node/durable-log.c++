@@ -4208,9 +4208,24 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
     if (entry == parsed.end()) break;
     const auto host = hostNameOf(entry->second);
     if (blocked.contains(host)) continue;
-    const auto* object = objectOf(host);
+    auto* object = objectOf(host);
     if (object == nullptr) {
       hold(host, cursor, "the object has no current manifest writer");
+      continue;
+    }
+    if (object->state == ObjectState::GONE) {
+      // The successor owns publication. Revisit its proof once per object and pass,
+      // leaving the unresolved records in place while other objects can publish.
+      blocked.insert(host);
+      try {
+        auto successor = co_await readManifest(object->namespaceId, object->objectId);
+        if (successor && successor->shardEpoch > object->shardEpoch)
+          co_await retireFencedTails(*object, *successor);
+      } catch (const kj::Exception& error) {
+        log("fenced-tail-pending", "\"object\":" + quote(host) + ",\"error\":" +
+            quote(std::string(error.getDescription().cStr())));
+      }
+      if (!current()) co_return;
       continue;
     }
     const auto shardEpoch = object->shardEpoch;
@@ -4333,7 +4348,12 @@ kj::Promise<void> DurableLog::publishMultipartSeal() {
     if (!multipartSealSelectionCurrent(seal.epoch, seal.revision)) co_return;
     const auto entry = seal.remaining.begin();
     auto* object = objectOf(entry->first);
-    if (object == nullptr || !co_await writeManifest(*object, false, std::nullopt, nullptr, &entry->second)) co_return;
+    if (object == nullptr) co_return;
+    if (!co_await writeManifest(*object, false, std::nullopt, nullptr, &entry->second)) {
+      if (object->state != ObjectState::GONE || !multipartSealSelectionCurrent(seal.epoch, seal.revision)) co_return;
+      seal.remaining.erase(entry);
+      continue;
+    }
     if (nodeEpoch != seal.epoch) co_return;
     multipartPublished.insert(entry->second.positions.begin(), entry->second.positions.end());
     seal.remaining.erase(entry);
@@ -4700,6 +4720,8 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   };
   if (auto local = unsealedByObject.find(wanted); local != unsealedByObject.end()) {
     for (auto sequence : local->second) {
+      // An earlier publication by this writer cannot vouch for the successor's revision.
+      if (multipartPublished.erase(sequence)) changedSealPosition(sequence);
       if (!confirmed.contains(sequence) || isolated.contains(sequence)) continue;
       auto entry = records.find(sequence);
       if (entry == records.end()) continue;
