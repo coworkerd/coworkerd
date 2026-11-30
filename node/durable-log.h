@@ -518,7 +518,7 @@ public:
   // ---- As a peer ----
   // A log stream another node opens here: "" and a stream id, or the refusal.
   std::string openIncoming(const std::string& nodeId, uint64_t nodeEpoch, const std::string& instance,
-      const std::string& destinationEpoch, uint64_t firstSeq, uint64_t& streamId, bool persistent = false);
+      const std::string& destinationEpoch, uint64_t firstSeq, uint64_t& streamId, bool persistent = false, bool multipart = false);
   struct AppendResult {
     uint64_t accepted = 0;
     std::string refusal;
@@ -726,6 +726,7 @@ private:
     std::string nodeId, instance;
     uint64_t nodeEpoch = 0, streamId = 0;
     uint64_t receiverEpoch = 0;  // Receiver epoch negotiated by the current protected stream.
+    bool multipart = false;
     std::optional<kj::ForkedPromise<void>> appendTail;
     // An uncompleted retry is compared at admission so pipelined calls can
     // release their payloads before the ordered completion runs.
@@ -740,6 +741,7 @@ private:
     struct HeldPosition {
       LogRecord record;  // validated metadata without frame/header bytes
       uint64_t receiverEpoch;  // epoch in the append receipt, zero for legacy RAM admission
+      std::optional<TransactionPart> part;
     };
     std::map<uint64_t, HeldPosition> positions;
     // Appended records awaiting a successful credit check. Keep their bytes
@@ -762,7 +764,8 @@ private:
   bool incomingRoom(uint64_t bytes) const;
   void clearIncomingFragment(PeerBuffer& buffer);
   AppendResult prepareIncoming(PeerBuffer& buffer, std::string_view& bytes, bool partial, std::string& reassembled);
-  void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded, uint64_t receiptEpoch = 0);
+  void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded,
+      uint64_t receiptEpoch = 0, std::optional<TransactionPart> part = std::nullopt);
   PeerBuffer* currentPersistentIncoming(uint64_t streamId);
   std::string persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record);
   AppendResult creditPersistentRecord(PeerBuffer& buffer, uint64_t sequence, bool partial);

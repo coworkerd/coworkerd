@@ -437,9 +437,28 @@ const char* partMetadataError(const LogRecord& record, TransactionPart part, boo
   return nullptr;
 }
 
+bool sameTransactionWal(const LogRecord& first, const LogRecord& part) {
+  return first.nodeEpoch == part.nodeEpoch && first.objectName == part.objectName &&
+      first.dataEpoch == part.dataEpoch && first.facetId == part.facetId && first.storageId == part.storageId &&
+      first.shard == part.shard && first.shardEpoch == part.shardEpoch && first.txn == part.txn &&
+      first.generation == part.generation && first.salt1 == part.salt1 && first.salt2 == part.salt2 &&
+      first.pageSize == part.pageSize;
+}
+
+bool walCommitBoundary(const LogRecord& record, std::string_view frames, bool endsAtCommit) {
+  const size_t frameSize = 24 + size_t(record.pageSize);
+  uint32_t commits = 0;
+  bool committed = false;
+  for (size_t offset = 0; offset < frames.size(); offset += frameSize) {
+    const auto* frame = reinterpret_cast<const unsigned char*>(frames.data() + offset);
+    committed = beU32(frame + 4) != 0;
+    commits += committed;
+  }
+  return commits == record.commits && committed == endsAtCommit;
+}
+
 std::optional<LogRecord> decodeRecord(
-    std::string_view bytes, std::optional<TransactionPart>* part, std::string* error, bool copyWal,
-    std::string_view* walFrames = nullptr) {
+    std::string_view bytes, std::optional<TransactionPart>* part, std::string* error, bool copyWal) {
   const auto fail = [&](const char* reason) -> std::optional<LogRecord> {
     if (error != nullptr) *error = reason;
     return std::nullopt;
@@ -489,25 +508,15 @@ std::optional<LogRecord> decodeRecord(
   }
   if (multipart) {
     if (auto reason = partMetadataError(record, **part, !header.empty())) return fail(reason);
+    if (!record.firstFrame || !walCommitBoundary(record, frames, (**part).final)) {
+      return fail("transaction part WAL commit boundary");
+    }
   }
   if (copyWal) {
     record.header.assign(header);
     record.frameBytes.assign(frames);
   }
-  if (walFrames) *walFrames = frames;
   return record;
-}
-
-bool walCommitBoundary(const LogRecord& record, std::string_view frames, bool endsAtCommit) {
-  const size_t frameSize = 24 + size_t(record.pageSize);
-  uint32_t commits = 0;
-  bool committed = false;
-  for (size_t offset = 0; offset < frames.size(); offset += frameSize) {
-    const auto* frame = reinterpret_cast<const unsigned char*>(frames.data() + offset);
-    committed = beU32(frame + 4) != 0;
-    commits += committed;
-  }
-  return commits == record.commits && committed == endsAtCommit;
 }
 
 }  // namespace
@@ -3580,10 +3589,20 @@ void DurableLog::checkConfirmations() {
     if (flight.part) multipart[flight.part->firstSequence].push_back(sequence);
   const auto groupReady = [&](const InFlight& first, const std::vector<uint64_t>& parts) {
     if (parts.front() != first.nodeSeq || parts.back() > appendedSeq) return false;
+    const auto begin = parsed.find(first.nodeSeq);
+    if (begin == parsed.end() || !begin->second.txn || !begin->second.firstFrame) return false;
+    const auto& identity = begin->second;
+    uint64_t nextFrame = identity.firstFrame;
     for (size_t i = 0; i < parts.size(); ++i) {
       const auto& flight = inFlight.at(parts[i]);
-      if (isolated.contains(parts[i]) || flight.shipperKey != first.shipperKey ||
+      const auto record = parsed.find(parts[i]);
+      if (record == parsed.end() || isolated.contains(parts[i]) || flight.shipperKey != first.shipperKey ||
           flight.part->number != i || flight.part->final != (i + 1 == parts.size())) return false;
+      const auto& part = record->second;
+      if (part.kind != LogRecordKind::FRAMES || part.nodeEpoch != nodeEpoch || part.nodeSeq != parts[i] ||
+          !sameTransactionWal(identity, part) || !part.frames || part.firstFrame != nextFrame ||
+          part.commits != uint32_t(flight.part->final)) return false;
+      nextFrame += part.frames;
     }
     if (first.peers.empty()) {
       if (parts.back() <= flushedSeq) return true;
@@ -3612,7 +3631,12 @@ void DurableLog::checkConfirmations() {
     if (isolated.contains(sequence)) continue;
     if (blocked.contains(flight.objectKey)) continue;
     if (flight.part) {
-      if (sequence != flight.part->firstSequence) continue;
+      if (sequence != flight.part->firstSequence) {
+        const auto first = inFlight.find(flight.part->firstSequence);
+        if (first == inFlight.end() || !first->second.part || first->second.objectKey != flight.objectKey)
+          blocked.insert(flight.objectKey);
+        continue;
+      }
       if (groupReady(flight, multipart.at(sequence))) done.push_back(sequence);
       else blocked.insert(flight.objectKey);
       continue;
@@ -4126,12 +4150,9 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
       const auto size = bytes.size();
       if (isTransactionPart(bytes)) {
         auto decoded = co_await backgroundValue([payload = at->second] {
-          std::optional<TransactionPart> part;
-          std::string_view frames;
-          auto record = decodeRecord(*payload, &part, nullptr, false, &frames);
-          KJ_REQUIRE(record.has_value() && part.has_value() && record->firstFrame &&
-              walCommitBoundary(*record, frames, part->final), "a confirmed multipart WAL part is invalid");
-          return TransactionRecord{std::move(*record), part};
+          auto record = decodeTransactionMetadata(*payload);
+          KJ_REQUIRE(record.has_value() && record->part.has_value(), "a confirmed multipart WAL part is invalid");
+          return std::move(*record);
         });
         if (!current()) co_return;
         const auto* record = &decoded.record;
@@ -4148,10 +4169,7 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
           auto& group = active->second;
           const auto& first = group.first;
           KJ_REQUIRE(part->firstSequence == first.nodeSeq && part->number == group.nextPart &&
-              record->txn == first.txn && record->storageId == first.storageId &&
-              record->shard == first.shard && record->shardEpoch == first.shardEpoch &&
-              record->generation == first.generation && record->salt1 == first.salt1 && record->salt2 == first.salt2 &&
-              record->pageSize == first.pageSize && record->firstFrame == group.nextFrame,
+              sameTransactionWal(first, *record) && record->firstFrame == group.nextFrame,
               "a multipart WAL group has a gap or changed identity", cursor);
           if (part->final) groups.erase(active);
           else {
@@ -8916,19 +8934,22 @@ void DurableLog::shardGone(const std::string& namespaceId, uint32_t shard, const
 // ---- As a peer of other nodes ----
 
 std::string DurableLog::openIncoming(const std::string& nodeId, uint64_t ownerEpoch, const std::string& instance,
-    const std::string& destinationEpoch, uint64_t firstSeq, uint64_t& streamId, bool persistent) {
+    const std::string& destinationEpoch, uint64_t firstSeq, uint64_t& streamId, bool persistent, bool multipart) {
   if (!enabled()) return "this node keeps no Durable Object log";
   if (!nodeIdName(nodeId) || !ownerEpoch) return "the session does not name a node and an epoch";
   if (!destinationEpoch.empty() && !membership.heldEpochs.contains(destinationEpoch))
     return "this node does not hold the epoch the stream is for";
   if (persistent && ((!hooks.peerJournal && !hooks.appendPeerJournal) || stopped || epochChanging || !nodeEpoch || instance.empty() ||
       destinationEpoch != std::to_string(nodeEpoch))) return "persistent peer append is unavailable";
+  if (multipart && !persistent) return "multipart WAL requires persistent peer append";
   // One stream per owner epoch: an owner that opens a new one leaves the old one's records where they are until a
   // segment covers them or the owner says they are isolated.
   for (auto it = incoming.begin(); it != incoming.end(); ++it) {
     auto& buffer = it->second;
     if (buffer.nodeId == nodeId && buffer.nodeEpoch == ownerEpoch && buffer.instance == instance &&
         persistent == (buffer.receiverEpoch != 0)) {
+      if (buffer.multipart && !multipart) return "a retained multipart stream requires multipart support";
+      buffer.multipart = multipart;
       streamId = it->first;
       buffer.openedAtMs = monotonicTimeMs();
       // The pieces of a record the previous stream was carrying are not part of what this one sends.
@@ -8956,6 +8977,7 @@ std::string DurableLog::openIncoming(const std::string& nodeId, uint64_t ownerEp
   buffer.instance = instance;
   buffer.streamId = streamId;
   buffer.receiverEpoch = persistent ? nodeEpoch : 0;
+  buffer.multipart = multipart;
   buffer.droppedTo = firstSeq ? firstSeq - 1 : 0;
   buffer.openedAtMs = monotonicTimeMs();
   log("peer-stream", "\"owner\":" + quote(nodeId) + ",\"ownerEpoch\":\"" + std::to_string(ownerEpoch) +
@@ -9015,7 +9037,8 @@ DurableLog::AppendResult DurableLog::prepareIncoming(PeerBuffer& buffer, std::st
   return result;
 }
 
-void DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded, uint64_t receiptEpoch) {
+void DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded,
+    uint64_t receiptEpoch, std::optional<TransactionPart> part) {
   const auto sequence = record.nodeSeq;
   if (buffer.held.emplace(sequence, encoded).second) {
     buffer.bytes += encoded.size();
@@ -9024,7 +9047,7 @@ void DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std:
     std::string().swap(record.frameBytes);
     std::string().swap(record.header);
     buffer.byObject[record.objectName].insert(sequence);
-    buffer.positions.emplace(sequence, PeerBuffer::HeldPosition{std::move(record), receiptEpoch});
+    buffer.positions.emplace(sequence, PeerBuffer::HeldPosition{std::move(record), receiptEpoch, part});
     if (receiptEpoch) buffer.uncredited.insert(sequence);
   }
   if (!receiptEpoch) buffer.acceptedSeq = std::max(buffer.acceptedSeq, sequence);
@@ -9238,26 +9261,30 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
   const PeerJournalSource source{buffer->nodeId, buffer->nodeEpoch, buffer->instance, buffer->receiverEpoch};
   const auto worker = hooks.peerJournal;
   std::optional<PeerJournalWorker::Validated> validated;
-  std::optional<LogRecord> record;
+  std::optional<TransactionRecord> record;
+  if (isTransactionPart(*encoded) && !buffer->multipart) {
+    co_return AppendResult{0, "this protected stream does not support multipart WAL"};
+  }
   if (worker) {
-    auto validation = co_await worker->validate(source, encoded);
+    auto validation = co_await worker->validate(source, encoded, buffer->multipart);
     if (!validation.record) co_return AppendResult{0, std::move(validation.refusal)};
     validated = std::move(validation.record);
-    record = validated->metadata();
+    record.emplace(TransactionRecord{validated->metadata(), validated->transactionPart()});
     buffer = currentPersistentIncoming(streamId);
     if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
   } else {
-    record = decodeLogRecordMetadata(*encoded);
+    record = decodeTransactionMetadata(*encoded);
   }
-  if (!record || record->kind == LogRecordKind::SEAL || record->nodeEpoch != buffer->nodeEpoch || !record->nodeSeq) {
+  if (!record || record->record.kind == LogRecordKind::SEAL ||
+      record->record.nodeEpoch != buffer->nodeEpoch || !record->record.nodeSeq) {
     co_return AppendResult{result.accepted, "invalid record for this persistent peer stream"};
   }
-  const auto sequence = record->nodeSeq;
+  const auto sequence = record->record.nodeSeq;
   if (auto existing = buffer->held.find(sequence); existing != buffer->held.end()) {
     if (existing->second != *encoded) co_return AppendResult{0, "conflicting bytes for a persistent record"};
     co_return creditPersistentRecord(*buffer, sequence, false);
   }
-  if (auto refusal = persistentRecordRefusal(*buffer, *record); !refusal.empty()) {
+  if (auto refusal = persistentRecordRefusal(*buffer, record->record); !refusal.empty()) {
     co_return AppendResult{buffer->answeredSeq(), std::move(refusal)};
   }
 
@@ -9286,7 +9313,7 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
     }
   }
   if (retained && sequence > retained->droppedTo && !retained->isolated.contains(sequence)) {
-    holdIncoming(*retained, std::move(*record), *encoded, source.receiverEpoch);
+    holdIncoming(*retained, std::move(record->record), *encoded, source.receiverEpoch, record->part);
   }
   if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
   co_return creditPersistentRecord(*buffer, sequence, false);
@@ -9599,6 +9626,10 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
   auto takePeer = [&](const PeerBuffer& buffer, uint64_t sequence, const std::string& bytes) {
     if (buffer.isolated.contains(sequence) || buffer.uncredited.contains(sequence)) return;
     auto metadata = buffer.positions.find(sequence);
+    if (metadata != buffer.positions.end() && metadata->second.part) {
+      if (matches(metadata->second.record)) answer.refusal = "this tail includes multipart WAL";
+      return;  // This tail reader still expects legacy records.
+    }
     take(bytes, metadata == buffer.positions.end() ? nullptr : &metadata->second.record);
   };
   auto takeCurrent = [&](uint64_t sequence, const std::string& bytes) {

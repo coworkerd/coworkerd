@@ -17,7 +17,7 @@
 namespace coworkerd {
 
 class PeerJournalWorker;
-struct LogRecord;
+struct TransactionRecord;
 
 struct PeerJournalSource {
   std::string nodeId;
@@ -74,7 +74,7 @@ public:
 
   // Validate the encoded record and return its position after the complete
   // filesystem write. Appends and closure serialize on this file.
-  Position append(const PeerJournalSource& source, std::string_view encoded);
+  Position append(const PeerJournalSource& source, std::string_view encoded, bool multipart = false);
   Closed closeForAppend() &&;
 
   // Scan a file that has stopped changing, such as one left by a process crash.
@@ -87,7 +87,7 @@ public:
 private:
   friend class PeerJournalWorker;
   static bool validateRecord(const PeerJournalSource& source, std::string_view encoded,
-      uint32_t recordLimit, LogRecord& metadata);
+      uint32_t recordLimit, bool multipart, TransactionRecord& metadata);
   static uint64_t entryBytes(const PeerJournalSource& source, size_t encodedBytes);
   Position appendValidated(const PeerJournalSource& source, std::string_view encoded);
 

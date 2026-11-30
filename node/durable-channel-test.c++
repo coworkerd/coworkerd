@@ -2888,7 +2888,7 @@ struct DurableLogChannelTest {
     return std::move(recoveryWal(name, {{page, true}}).front());
   }
 
-  static void multipartPeerConfirmation() {
+  static void multipartPeerConfirmation(std::string_view mismatch = {}) {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-multipart-peers-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
     KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
@@ -2926,6 +2926,8 @@ struct DurableLogChannelTest {
     };
     const std::string ns(64, '1'), object(64, '2'), page(512, 'p');
     auto wal = recoveryWal(ns + "/" + object, {{page, false}, {page, true}});
+    if (mismatch == "transaction") ++wal.back().txn;
+    if (mismatch == "generation") ++wal.back().generation;
     for (size_t i = 0; i < wal.size(); ++i) {
       auto& record = wal[i];
       record.nodeEpoch = 9;
@@ -2969,6 +2971,15 @@ struct DurableLogChannelTest {
     send("b", 3); answer(replacementB, 3);
     KJ_REQUIRE(log.confirmed.empty(), "a replacement must append the prefix on its own session");
     send("b", 1); answer(replacementB, 1);
+    if (!mismatch.empty()) {
+      for (const auto& id : {"a", "b"}) {
+        const auto& receipts = log.peers.at(id).multipartReceipts;
+        KJ_REQUIRE(receipts.contains(1) && receipts.contains(3));
+      }
+      KJ_REQUIRE(log.confirmations == 0 && log.confirmed.empty() && log.inFlight.size() == 2,
+          "acknowledged positions cannot join different transactions or WAL generations", mismatch);
+      return;
+    }
     KJ_REQUIRE(log.confirmations == 1 && log.inFlight.empty());
     const std::set<uint64_t> expected{1, 3};
     KJ_REQUIRE(log.confirmed == expected);
@@ -4087,6 +4098,82 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(retry.accepted == 1 && retry.refusal.empty() && worker->snapshot().appendedBytes == snapshot.appendedBytes);
   }
 
+  static void persistentPeerMultipartIngress() {
+    auto temp = (std::filesystem::temp_directory_path() / "persistent-peer-multipart-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    const auto directory = std::filesystem::path(temp) / "peer-log";
+    std::filesystem::create_directory(directory);
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    constexpr uint32_t mib = 1u << 20;
+    const std::string ns(64, 'a'), object(64, 'b'), other(64, 'c'), page(512, 'p');
+    auto wal = recoveryWal(ns + "/" + object, {{page, false}, {page, true}});
+    wal[1].nodeSeq = 3;  // The unrelated object occupies sequence 2.
+    auto neighboring = recoveryPage(ns + "/" + other, page);
+    neighboring.nodeSeq = 2;
+    const auto first = encodeTransactionPart(wal.front(), {1, 0, false});
+    const auto legacy = encodeLogRecord(neighboring);
+    const auto final = encodeTransactionPart(wal.back(), {1, 1, true});
+    {
+      auto worker = std::make_shared<PeerJournalWorker>(PeerJournalWorker::Settings{directory, mib, mib, 4 * mib,
+          mib, 16, std::chrono::milliseconds(1000), PeerJournalWorker::Clock::time_point{}});
+      const auto deadline = timer.now() + 5 * kj::SECONDS;
+      while (!worker->creditRefusal().empty()) {
+        KJ_REQUIRE(timer.now() < deadline, "peer journal failed to prepare files");
+        timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      MembershipView membership;
+      membership.heldEpochs.insert("9");
+      DurableLog::Hooks hooks;
+      hooks.peerJournal = worker;
+      ObjectStoreConfig store;
+      store.backend = "directory";
+      store.directory = temp;
+      store.endpoint = "unused";
+      DurableLog log({"receiver", "receiver-instance", temp, {}}, store, io.provider->getNetwork(), timer,
+          *io.lowLevelProvider, membership, std::move(hooks));
+      log.nodeEpoch = 9;
+      uint64_t stream = 0;
+      auto open = [&](bool persistent, bool multipart) {
+        return log.openIncoming("sender", 7, "owner", "9", 1, stream, persistent, multipart);
+      };
+      auto append = [&](const std::string& encoded) {
+        return log.appendPersistentIncoming(stream, frameRecords({encoded}), false, 0).wait(io.waitScope);
+      };
+      KJ_REQUIRE(!open(false, true).empty());
+      KJ_REQUIRE(open(false, false).empty());
+      KJ_REQUIRE(!log.appendIncoming(stream, frameRecords({first})).refusal.empty());
+      KJ_REQUIRE(open(true, false).empty() && !append(first).refusal.empty());
+      KJ_REQUIRE(worker->snapshot().appendedBytes == 0);
+
+      KJ_REQUIRE(open(true, true).empty());
+      auto forged = wal.back();
+      forged.commits = 0;  // The WAL frame itself still commits.
+      KJ_REQUIRE(!append(encodeTransactionPart(forged, {1, 1, false})).refusal.empty(),
+          "a nonfinal part cannot end with a SQLite commit");
+      KJ_REQUIRE(worker->snapshot().appendedBytes == 0);
+      KJ_REQUIRE(append(first).accepted == 1 && append(legacy).accepted == 2 && append(final).accepted == 3);
+      const auto& positions = log.incoming.at(stream).positions;
+      KJ_REQUIRE(positions.at(1).part.has_value() && positions.at(1).part->firstSequence == 1 && !positions.at(1).part->final);
+      KJ_REQUIRE(!positions.at(2).part && positions.at(3).part && positions.at(3).part->final);
+      KJ_REQUIRE(!open(true, false).empty());
+      const auto size = worker->snapshot().appendedBytes;
+      KJ_REQUIRE(open(true, true).empty() && append(final).accepted == 3 && worker->snapshot().appendedBytes == size);
+      const auto older = log.tailForPage({ns, "sender", wal[0].shard, 1, 7, 0, object}, true, mib);
+      KJ_REQUIRE(older.records.empty() && older.refusal == "this tail includes multipart WAL");
+      const auto unrelated = log.tailForPage({ns, "sender", neighboring.shard, 1, 7, 0, other}, true, mib);
+      KJ_REQUIRE(unrelated.refusal.empty() && unrelated.count == 1 && unrelated.lastSeq == 2);
+    }
+
+    std::vector<std::string> restored;
+    const auto scan = PeerJournalFile::scan(directory / "1.data", mib, [&](PeerJournalFile::Entry&& entry) {
+      restored.push_back(std::move(entry.encoded));
+    });
+    const std::vector<std::string> expected{first, legacy, final};
+    KJ_REQUIRE(scan.end == PeerJournalFile::Scan::End::COMPLETE && restored == expected);
+  }
+
   static void persistentPeerAppendQueueLimit() {
     auto temp = (std::filesystem::temp_directory_path() / "persistent-peer-queue-limit-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -4272,6 +4359,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "peer-journal-epoch") coworkerd::runPeerJournalReceiverEpochTests();
 #endif
   else if (mode == "persistent-peer-append") coworkerd::DurableLogChannelTest::persistentPeerAppend();
+  else if (mode == "persistent-peer-multipart-ingress") coworkerd::DurableLogChannelTest::persistentPeerMultipartIngress();
   else if (mode == "persistent-peer-append-queue-limit") coworkerd::DurableLogChannelTest::persistentPeerAppendQueueLimit();
   else if (mode == "segment" || mode == "segment-negative") coworkerd::runDurableSegmentTests(mode == "segment-negative");
   else if (mode == "segment-cache") coworkerd::runDurableSegmentCacheTests();
@@ -4304,6 +4392,10 @@ int main(int argc, char* argv[]) {
     coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
   else if (mode == "recovery-transaction-exclusion") coworkerd::DurableLogChannelTest::recoveryTransactionExclusion();
   else if (mode == "peer-multipart-confirmation") coworkerd::DurableLogChannelTest::multipartPeerConfirmation();
+  else if (mode == "peer-multipart-confirmation-identity") {
+    coworkerd::DurableLogChannelTest::multipartPeerConfirmation("transaction");
+    coworkerd::DurableLogChannelTest::multipartPeerConfirmation("generation");
+  }
   else if (mode == "recovery-final-round" || mode == "recovery-live-owner" || mode == "recovery-local-restart")
     coworkerd::DurableLogChannelTest::recoveryCollection(mode == "recovery-live-owner", mode == "recovery-local-restart");
   else if (mode == "restored-tail" || mode == "restored-tail-negative")

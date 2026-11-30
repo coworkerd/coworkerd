@@ -164,10 +164,12 @@ PeerJournalFile::PeerJournalFile(std::filesystem::path path, uint32_t recordLimi
 PeerJournalFile::~PeerJournalFile() noexcept { closeJournalFd(fd, path); }
 
 bool PeerJournalFile::validateRecord(const PeerJournalSource& source, std::string_view encoded,
-    uint32_t recordLimit, LogRecord& metadata) {
-  if (!validSource(source) || encoded.size() > recordLimit) return false;
-  auto record = decodeLogRecordMetadata(encoded);
-  if (!record || record->kind == LogRecordKind::SEAL || record->nodeEpoch != source.nodeEpoch) return false;
+    uint32_t recordLimit, bool multipart, TransactionRecord& metadata) {
+  if (!validSource(source) || encoded.size() > recordLimit || (!multipart && isTransactionPart(encoded))) return false;
+  auto record = decodeTransactionMetadata(encoded);
+  if (!record || record->record.kind == LogRecordKind::SEAL || record->record.nodeEpoch != source.nodeEpoch) {
+    return false;
+  }
   metadata = std::move(*record);
   return true;
 }
@@ -176,9 +178,10 @@ uint64_t PeerJournalFile::entryBytes(const PeerJournalSource& source, size_t enc
   return FIXED_HEADER_BYTES + source.nodeId.size() + source.instance.size() + CRC_BYTES + encodedBytes;
 }
 
-PeerJournalFile::Position PeerJournalFile::append(const PeerJournalSource& source, std::string_view encoded) {
-  LogRecord metadata;
-  KJ_REQUIRE(validateRecord(source, encoded, recordLimit, metadata), "invalid peer journal entry");
+PeerJournalFile::Position PeerJournalFile::append(
+    const PeerJournalSource& source, std::string_view encoded, bool multipart) {
+  TransactionRecord metadata;
+  KJ_REQUIRE(validateRecord(source, encoded, recordLimit, multipart, metadata), "invalid peer journal entry");
   return appendValidated(source, encoded);
 }
 
@@ -288,8 +291,8 @@ PeerJournalFile::Scan PeerJournalFile::scan(const std::filesystem::path& path, u
     if (recordBytes > recordLimit) return {offset, Scan::End::RECORD_LIMIT};
     std::string encoded(recordBytes, '\0');
     readExactly(fd.get(), encoded);
-    LogRecord metadata;
-    if (!validateRecord(source, encoded, recordLimit, metadata)) return {offset, Scan::End::CORRUPT};
+    TransactionRecord metadata;
+    if (!validateRecord(source, encoded, recordLimit, true, metadata)) return {offset, Scan::End::CORRUPT};
     visit({std::move(source), {offset, offset + entryBytes}, std::move(encoded)});
     offset += entryBytes;
   }
