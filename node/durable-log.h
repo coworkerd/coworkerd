@@ -954,6 +954,9 @@ private:
   kj::Promise<void> finishSeal(uint64_t first, uint64_t last, uint64_t segment, uint64_t epoch,
       const std::set<std::string>& touched, const SealedFrames& frames);
   bool sealSelectionCurrent(uint64_t epoch, uint64_t revision) const;
+  bool multipartSealSelectionCurrent(uint64_t epoch, uint64_t revision) const;
+  bool sealEpochCurrent(uint64_t epoch) const;
+  void changedSealPosition(uint64_t sequence);
   bool sealDrainExpired() const;
   // With `offLoop` (holding `body`), the store requests run on a worker thread with a client of their own.
   kj::Promise<bool> uploadSegment(const SegmentHeader& header, const std::string& body,
@@ -1191,6 +1194,7 @@ private:
   std::map<uint64_t, std::shared_ptr<const std::string>> records;
   // Changes that invalidate a pending normal-seal selection; appends are outside its fixed prefix.
   uint64_t sealSelectionRevision = 0;
+  uint64_t multipartSealSelectionThrough = 0, multipartSealSelectionRevision = 0;
   // Keep only references once every segment is uploaded. A partial publication
   // can resume with the same immutable keys after an object-store failure.
   std::optional<MultipartSeal> multipartSeal;

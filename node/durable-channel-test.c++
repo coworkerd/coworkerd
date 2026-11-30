@@ -3415,6 +3415,20 @@ struct DurableLogChannelTest {
     // A concurrent write of this object's manifest must not pick up a partial set of references.
     KJ_REQUIRE(log.writeManifest(object, false).wait(io.waitScope));
     KJ_REQUIRE(log.readManifest(ns, a).wait(io.waitScope)->segments.empty() && object.segments.empty());
+    // A new record outside the fixed prefix can fail while the last upload is in flight.
+    const std::string unrelated(64, '3');
+    const auto host = durableHostName(ns, unrelated, 1);
+    auto& failed = log.objects[host];
+    failed.objectName = host;
+    failed.shard = failed.shardEpoch = 1;
+    failed.state = DurableLog::ObjectState::LOCAL;
+    log.locate(failed, ns, unrelated, 1);
+    add(recoveryPage(ns + "/" + unrelated, std::string(512, 'x')), 4, std::nullopt);
+    log.confirmed.erase(4);
+    log.isolateRecords({4}, host, "fixture failed a later object");
+    KJ_REQUIRE(log.isolated.contains(4));
+    log.peers["holder"].sink = kj::rc<DurableLog::PeerStream::Sink>(kj::heap<Sink>(trims));
+
     // Interrupt after A publishes but before B can publish. The retry must reuse the same uploads.
     store.fail = objectManifestKey(ns, b, 1);
     store.gate.fulfiller->fulfill();
@@ -3485,7 +3499,8 @@ struct DurableLogChannelTest {
     const auto other = log.readManifest(ns, b).wait(io.waitScope);
     KJ_REQUIRE(other.has_value() && other->segments.size() == 1 && other->segments[0].segment == 2);
     KJ_REQUIRE(log.readTransactionSegments(*manifest, ns + "/" + a, nullptr).wait(io.waitScope).size() == 2);
-    KJ_REQUIRE(log.sealedSeq == 3 && log.records.empty() && trims.size() == 1 && trims[0] == 3);
+    KJ_REQUIRE(log.sealedSeq == 3 && log.records.size() == 1 && log.records.contains(4) &&
+        trims.size() == 1 && trims[0] == 3);
   }
 
   static void recoveryTransactionDisk(std::string_view mode, const std::filesystem::path& disk,
