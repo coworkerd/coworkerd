@@ -55,7 +55,9 @@ function requireProbe(probe) {
   assert.equal(probe.concurrency.rounds, 20);
   assert.equal(probe.concurrency.roundsWithExactlyOneCreated, 20);
   assert.ok(Array.isArray(probe.concurrency.errors));
-  assert.ok(Number.isSafeInteger(probe.concurrency.retryAttempts));
+  for (const field of ['confirmedAfter503', 'retriedCreates', 'retryAttempts']) {
+    assert.ok(Number.isSafeInteger(probe.concurrency[field]) && probe.concurrency[field] >= 0, field);
+  }
   assert.equal(probe.concurrency.statuses.error ?? 0, 0);
   assert.equal(probe.concurrency.errors.length, 0);
   assert.equal(probe.ok, true);
@@ -140,9 +142,14 @@ function observed503s(probe, records) {
     const id = writer(row);
     putAttempts.set(id, (putAttempts.get(id) ?? 0) + 1);
   }
+  const complete503s = records.filter(row => row.status === 503 && !row.cause);
   return {
-    completePut503RepliesAcrossTracedAttempts: records.filter(row => row.method === 'PUT' && row.status === 503 && !row.cause).length,
+    completePut503RepliesAcrossTracedAttempts: complete503s.filter(row => row.method === 'PUT').length,
+    complete503RepliesAcrossTracedAttempts: complete503s.length,
     tracedProbeAttempts: groups.size, finalProbe: last ?? null, finalTerminalOutcomesMatched: Boolean(canMatchTerminal),
+    finalRelayRepeatPutRows: last ? groups.get(last).length - putAttempts.size : null,
+    finalComplete503RepliesByMethod: Object.fromEntries(['PUT', 'GET', 'DELETE'].map(method => [method, last ?
+      complete503s.filter(row => row.probe === last && row.method === method).length : null])),
     finalObserved503Writers: [...new Set(replies.map(writer))].map(id => {
       const error = terminalByWriter.get(id);
       const outcome = !canMatchTerminal ? 'unknown' : !error ? 'recovered' :
