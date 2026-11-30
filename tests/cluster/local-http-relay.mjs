@@ -297,7 +297,7 @@ export async function localHttpRelay(cluster) {
   });
 }
 
-export async function forwardingLoopHttpDrain(cluster) {
+export async function forwardingLoopHttpDrain(cluster, loop = '0') {
   await withLocalHttpRelay(cluster, async ({ node, url, control }) => {
     const container = await cluster.compose(['ps', '-q', node], { timeout: 5000 });
     assert.ok(container, 'the node is running before the drain');
@@ -306,7 +306,7 @@ export async function forwardingLoopHttpDrain(cluster) {
     try {
       const stream = await fetch(url + '/events', { signal });
       assert.equal(stream.status, 200);
-      assert.equal(stream.headers.get('x-coworkerd-forwarding-loop'), '0');
+      assert.equal(stream.headers.get('x-coworkerd-forwarding-loop'), loop);
       const reader = stream.body.getReader();
       const decoder = new TextDecoder();
       await readFirstEvent(reader, decoder);
@@ -319,7 +319,7 @@ export async function forwardingLoopHttpDrain(cluster) {
       await Promise.all(Array.from({ length: 3 }, async () => {
         const response = await fetch(url, { signal, headers: { connection: 'close' } });
         assert.equal(response.status, 200);
-        assert.equal(response.headers.get('x-coworkerd-forwarding-loop'), '0');
+        assert.equal(response.headers.get('x-coworkerd-forwarding-loop'), loop);
         assert.equal(await response.text(), node);
       }));
       await eventually('only the held ingress request remains', async () => {
@@ -335,7 +335,7 @@ export async function forwardingLoopHttpDrain(cluster) {
       assert.equal(record.inFlightAtStart.ingress, 1);
       const refused = await fetch(url, { signal });
       assert.equal(refused.status, 503);
-      assert.equal(refused.headers.get('x-coworkerd-forwarding-loop'), '0');
+      assert.equal(refused.headers.get('x-coworkerd-forwarding-loop'), loop);
       assert.equal((await refused.json()).code, 'SERVER_DRAINING');
 
       assert.equal(await control('/pending', { timeout: 5000 }), 'events',
@@ -358,10 +358,22 @@ export async function forwardingLoopHttpDrain(cluster) {
     const exit = logs.split('\n').filter(line => line.startsWith(prefix))
       .map(line => JSON.parse(line.slice(prefix.length))).findLast(row => row.event === 'exit');
     assert.ok(exit, 'the node logged its final drain record');
-    assert.ok(['drained', 'waited'].includes(exit.record.outcome), JSON.stringify(exit.record));
-    assert.equal(exit.record.inFlightNow.ingress, 0);
-    assert.equal(exit.record.cutIngress, 0);
-    assert.equal(exit.record.killedCalls, 0);
-    assert.equal(exit.record.killedProcesses, 0);
+    const record = exit.record;
+    const flight = snapshot => snapshot && ({
+      ingress: snapshot.ingress, roots: snapshot.roots, processCalls: snapshot.processes.inFlight,
+      generations: snapshot.processes.generations.map(({ processId, inFlight, openContexts, drained }) =>
+        ({ processId, inFlight, openContexts, drained })),
+    });
+    console.log('  forward-drain ' + JSON.stringify({
+      loop, outcome: record.outcome, timeoutMs: record.timeoutMs, exitCode: record.exitCode,
+      start: flight(record.inFlightAtStart), deadline: flight(record.inFlightAtDeadline),
+      steps: record.steps.map(({ step, atUnixMs }) => ({ step, ms: atUnixMs - record.startedAtUnixMs })),
+      cutIngress: record.cutIngress, killedCalls: record.killedCalls, killedProcesses: record.killedProcesses,
+    }));
+    assert.ok(['drained', 'waited'].includes(record.outcome), `unexpected process drain outcome: ${record.outcome}`);
+    assert.equal(record.inFlightNow.ingress, 0);
+    assert.equal(record.cutIngress, 0);
+    assert.equal(record.killedCalls, 0);
+    assert.equal(record.killedProcesses, 0);
   });
 }
