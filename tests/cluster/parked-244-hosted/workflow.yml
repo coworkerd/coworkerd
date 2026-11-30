@@ -1,0 +1,81 @@
+name: Parked WebSocket first attempts (#244)
+
+on:
+  push:
+    branches: [codex/244-parked-hosted]
+    paths: [.github/workflows/parked-244-hosted.yml]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  repeat:
+    name: Parked WebSocket repeats (shard ${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 145
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - name: Check out campaign
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: campaign
+          persist-credentials: false
+      - name: Check out exact #244 product and fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: c452fc1c18fdf72235a0bc6c4eca49f55c47dfc9
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install CLI dependencies
+        run: npm ci --prefix product/cli --registry=https://registry.npmjs.org
+      - name: Verify and stage original CI artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          reference=campaign/tests/cluster/parked-244-hosted/inputs.json
+          artifact=$(jq -er .referenceArtifact "$reference")
+          run=$(jq -er .referenceRun "$reference")
+          product=$(jq -er .product "$reference")
+          digest=$(jq -er .zipSha256 "$reference")
+          gh api "/repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact" \
+            --jq . > "$RUNNER_TEMP/parked244-artifact.json"
+          jq -e --arg product "$product" --arg digest "sha256:$digest" --argjson run "$run" \
+            '.workflow_run.head_sha == $product and .workflow_run.id == $run and .digest == $digest and .expired == false' \
+            "$RUNNER_TEMP/parked244-artifact.json"
+          gh api "/repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > "$RUNNER_TEMP/parked244.zip"
+          printf '%s  %s\n' "$digest" "$RUNNER_TEMP/parked244.zip" | sha256sum --check
+          unzip -p "$RUNNER_TEMP/parked244.zip" cluster-inputs.tar > "$RUNNER_TEMP/parked244.tar"
+          printf '%s  %s\n' "$(jq -er .tarSha256 "$reference")" "$RUNNER_TEMP/parked244.tar" | sha256sum --check
+          mkdir "$RUNNER_TEMP/parked244-bin"
+          tar -xf "$RUNNER_TEMP/parked244.tar" -C "$RUNNER_TEMP/parked244-bin"
+      - name: Repeat the ordinary parked lifecycle case
+        timeout-minutes: 125
+        run: |
+          uname -sm
+          nproc
+          free -m
+          docker version --format 'Docker Engine {{.Server.Version}}'
+          docker compose version
+          node campaign/tests/cluster/parked-244-hosted/repeat.mjs product "$RUNNER_TEMP/parked244-bin" "$RUNNER_TEMP/parked244-results" "$SHARD"
+      - name: Preserve every first attempt and failure diagnostic
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parked-244-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/parked244-results/
+            product/build/cluster-diagnostics/
+            ${{ runner.temp }}/parked244-artifact.json
+          if-no-files-found: warn

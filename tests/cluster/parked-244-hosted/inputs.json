@@ -1,0 +1,10 @@
+{
+  "product": "c452fc1c18fdf72235a0bc6c4eca49f55c47dfc9",
+  "tree": "a60daf70bff45da1c8f2fd27740b941a2834318d",
+  "workerd": "dfc32881542c25533a426a546dea1cbb98428704",
+  "referenceRun": 46389799577,
+  "referenceAttempt": 1,
+  "referenceArtifact": 15365241230,
+  "zipSha256": "defa58c8c85d7b7acafda13f16e4dd57c83ad253135dac1c1df8f83c4132c7d4",
+  "tarSha256": "597e37001dc1d9f65569eca2d6ac9ab74dd289ad417f944e751bcb146bcc14df"
+}
