@@ -702,6 +702,12 @@ but its sync failed, the WAL remains truncated. A later request retries normally
 the object unavailable rather than automatically starting repair. Have another node take over its shard,
 for example by draining this node; the new owner rebuilds from storage and peers.
 
+`durableLog.log.trimProof.blocked` is true when a handoff proof read failure holds the head of the WAL and keeps
+trim from advancing. `oldestFailureAgeMs` gives the age in milliseconds of the oldest unresolved failure holding
+that head, or `0` when `blocked` is false. `lastRecoveryAgoMs` gives the milliseconds since a previously failing
+proof last released the head, or `null` until this daemon observes such a recovery. A handoff simply waiting for
+proof keeps `blocked` false. The `fenced-tail-proof-failed` log entry identifies the affected object.
+
 `openCache` counts
 objects marked open within the current daemon lifetime.
 `localRecovery.writeFailed`, `writeFailures`, `startupReady`, `startupMarkerFailures` and `startupCleanupFailures`
