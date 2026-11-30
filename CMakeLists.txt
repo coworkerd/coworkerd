@@ -195,6 +195,7 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   node/durable-channel-test.c++
   node/durable-tail-test.c++
   node/durable-segment-test.c++
+  node/durable-transaction-test.c++
   node/peer-journal-test.c++
   ${DURABLE_TAIL_TEST_SOURCES}
   ${DURABLE_TAIL_TEST_HEADERS}
@@ -292,6 +293,7 @@ endforeach()
 add_test(NAME durable-segment-equivalence COMMAND coworkerd-durable-channel-test segment)
 add_test(NAME durable-segment-negative-controls COMMAND coworkerd-durable-channel-test segment-negative)
 add_test(NAME durable-segment-cache COMMAND coworkerd-durable-channel-test segment-cache)
+add_test(NAME durable-transaction-boundaries COMMAND coworkerd-durable-channel-test transaction-boundaries)
 add_test(NAME durable-earlier-segment COMMAND coworkerd-durable-channel-test earlier-segment)
 add_test(NAME durable-earlier-publish-gate COMMAND coworkerd-durable-channel-test publish-gate)
 add_test(NAME durable-restored-tail COMMAND coworkerd-durable-channel-test restored-tail)

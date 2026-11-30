@@ -1,4 +1,5 @@
 #include "durable-log.h"
+#include "durable-transaction.h"
 #include "event-loop-trace.h"
 #include "background-value.h"
 #include "recovery-history.h"
@@ -371,9 +372,14 @@ std::optional<DurableObjectRef> parseDurableHostName(const std::string& name) {
   return ref;
 }
 
-std::string encodeLogRecord(const LogRecord& record) {
+namespace {
+
+constexpr uint8_t TRANSACTION_PART_KIND = 5;
+constexpr uint64_t TRANSACTION_PART_BYTES = 13;  // UInt64 first sequence, UInt32 part number, UInt8 final flag
+
+std::string encodeRecord(const LogRecord& record, std::optional<TransactionPart> part) {
   std::string out;
-  putU8(out, uint8_t(record.kind));
+  putU8(out, part ? TRANSACTION_PART_KIND : uint8_t(record.kind));
   putU64(out, record.nodeSeq);
   putU64(out, record.nodeEpoch);
   putU64(out, record.shardEpoch);
@@ -394,6 +400,11 @@ std::string encodeLogRecord(const LogRecord& record) {
   putU32(out, record.frames);
   putU32(out, record.commits);
   putU64(out, record.segment);
+  if (part) {
+    putU64(out, part->firstSequence);
+    putU32(out, part->number);
+    putU8(out, part->final);
+  }
   putU8(out, record.header.empty() ? 0 : 1);
   if (!record.header.empty()) {
     KJ_REQUIRE(record.header.size() == 32, "a WAL header is 32 bytes");
@@ -404,7 +415,25 @@ std::string encodeLogRecord(const LogRecord& record) {
   return out;
 }
 
-std::optional<LogRecord> decodeLogRecord(std::string_view bytes, std::string* error) {
+const char* frameShapeError(const LogRecord& record) {
+  if (record.pageSize < 512 || record.pageSize > 65536 || !record.frames) return "frames";
+  if (record.frameBytes.size() != uint64_t(record.frames) * (24 + record.pageSize)) return "frame bytes";
+  return nullptr;
+}
+
+const char* partMetadataError(const LogRecord& record, TransactionPart part) {
+  if (record.kind != LogRecordKind::FRAMES || !record.nodeSeq || !record.txn)
+    return "invalid transaction part identity";
+  if (!part.firstSequence ||
+      (part.number == 0 ? part.firstSequence != record.nodeSeq : part.firstSequence >= record.nodeSeq))
+    return "invalid transaction first sequence";
+  if (part.number != 0 && !record.header.empty()) return "WAL header in a continuation part";
+  if (!part.final && part.number == std::numeric_limits<uint32_t>::max()) return "transaction part number overflow";
+  if (record.commits != uint32_t(part.final)) return "transaction part commit count";
+  return nullptr;
+}
+
+std::optional<LogRecord> decodeRecord(std::string_view bytes, std::optional<TransactionPart>* part, std::string* error) {
   const auto fail = [&](const char* reason) -> std::optional<LogRecord> {
     if (error != nullptr) *error = reason;
     return std::nullopt;
@@ -416,8 +445,9 @@ std::optional<LogRecord> decodeLogRecord(std::string_view bytes, std::string* er
   Reader in{body};
   LogRecord record;
   const auto kind = in.u8();
-  if (kind < 1 || kind > 4) return fail("kind");
-  record.kind = LogRecordKind(kind);
+  const bool multipart = kind == TRANSACTION_PART_KIND && part != nullptr;
+  if (!multipart && (kind < 1 || kind > 4)) return fail("kind");
+  record.kind = multipart ? LogRecordKind::FRAMES : LogRecordKind(kind);
   record.nodeSeq = in.u64();
   record.nodeEpoch = in.u64();
   record.shardEpoch = in.u64();
@@ -438,14 +468,49 @@ std::optional<LogRecord> decodeLogRecord(std::string_view bytes, std::string* er
   record.frames = in.u32();
   record.commits = in.u32();
   record.segment = in.u64();
+  if (multipart) {
+    const auto firstSequence = in.u64();
+    const auto number = in.u32();
+    const auto final = in.u8();
+    if (final > 1) return fail("transaction part final flag");
+    *part = TransactionPart{firstSequence, number, final != 0};
+  }
   if (in.u8() != 0) record.header = in.block(32);
   record.frameBytes = in.sized();
   if (!in.ok || in.at != body.size()) return fail("length");
   if (record.kind == LogRecordKind::FRAMES) {
-    if (record.pageSize < 512 || record.pageSize > 65536 || !record.frames) return fail("frames");
-    if (record.frameBytes.size() != uint64_t(record.frames) * (24 + record.pageSize)) return fail("frame bytes");
+    if (auto reason = frameShapeError(record)) return fail(reason);
+  }
+  if (multipart) {
+    if (auto reason = partMetadataError(record, **part)) return fail(reason);
   }
   return record;
+}
+
+}  // namespace
+
+std::string encodeLogRecord(const LogRecord& record) {
+  return encodeRecord(record, std::nullopt);
+}
+
+std::optional<LogRecord> decodeLogRecord(std::string_view bytes, std::string* error) {
+  return decodeRecord(bytes, nullptr, error);
+}
+
+std::string encodeTransactionPart(const LogRecord& record, TransactionPart part) {
+  if (auto reason = partMetadataError(record, part)) KJ_FAIL_REQUIRE(reason);
+  return encodeRecord(record, part);
+}
+
+uint64_t encodedTransactionPartSize(const LogRecord& record) {
+  return encodedLogRecordSize(record) + TRANSACTION_PART_BYTES;
+}
+
+std::optional<TransactionRecord> decodeTransactionRecord(std::string_view bytes, std::string* error) {
+  std::optional<TransactionPart> part;
+  auto record = decodeRecord(bytes, &part, error);
+  if (!record) return std::nullopt;
+  return TransactionRecord{std::move(*record), part};
 }
 
 std::string frameRecords(const std::vector<std::string>& encoded) {
@@ -782,6 +847,72 @@ kj::Promise<bool> DatabaseReplay::finishAsync() {
   const bool synced = co_await synchronizeRecoveryFile(fd);
   ::close(fd); fd = -1;
   co_return synced;
+}
+
+TransactionBoundaryValidator::Result TransactionBoundaryValidator::push(
+    const TransactionRecord& entry, std::string* error) {
+  const auto refuse = [&](const char* reason) {
+    failed = true;
+    if (error != nullptr) *error = reason;
+    return Result::INVALID;
+  };
+  if (failed) return refuse("transaction history already failed validation");
+  const auto& record = entry.record;
+  const auto& part = entry.part;
+  if (record.kind == LogRecordKind::SEAL) return refuse("seal marker in facet history");
+  if (haveFacet && (record.objectName != objectName || record.facetId != facetId))
+    return refuse("record belongs to another facet");
+  if (part) {
+    if (auto reason = partMetadataError(record, *part)) return refuse(reason);
+  }
+  if (pending) {
+    const auto& group = *pending;
+    if (!part || part->number != group.nextPart) return refuse("missing or out-of-order transaction part");
+    if (part->firstSequence != group.firstSequence || record.nodeSeq <= group.lastSequence ||
+        record.nodeEpoch != group.nodeEpoch || record.shardEpoch != group.shardEpoch ||
+        record.shard != group.shard || record.dataEpoch != group.dataEpoch || record.storageId != group.storageId ||
+        record.txn != group.txn || record.generation != group.generation)
+      return refuse("transaction part changed identity or WAL generation");
+  } else if (part && part->number != 0) {
+    return refuse("transaction starts without part zero");
+  }
+
+  if (record.kind == LogRecordKind::FRAMES) {
+    if (auto reason = frameShapeError(record)) return refuse(reason);
+    if (!record.firstFrame || uint64_t(record.firstFrame) + record.frames > std::numeric_limits<uint32_t>::max())
+      return refuse("invalid WAL frame range");
+    const size_t frameSize = 24 + size_t(record.pageSize);
+    uint32_t commits = 0;
+    bool endsAtCommit = false;
+    for (size_t offset = 0; offset < record.frameBytes.size(); offset += frameSize) {
+      const auto* frame = reinterpret_cast<const unsigned char*>(record.frameBytes.data() + offset);
+      endsAtCommit = beU32(frame + 4) != 0;
+      commits += endsAtCommit;
+    }
+    if (commits != record.commits || endsAtCommit != (!part || part->final))
+      return refuse("WAL commit frames disagree with the record boundary");
+  }
+  if (!wal.apply(record, error)) {
+    failed = true;
+    return Result::INVALID;
+  }
+  if (!haveFacet) {
+    haveFacet = true;
+    objectName = record.objectName;
+    facetId = record.facetId;
+  }
+  if (!part || part->final) {
+    pending.reset();
+    return Result::COMPLETE;
+  }
+  if (pending) {
+    pending->nextPart = part->number + 1;
+    pending->lastSequence = record.nodeSeq;
+  } else {
+    pending = Pending{record.nodeEpoch, record.shardEpoch, record.dataEpoch, record.txn, record.generation,
+        part->firstSequence, record.nodeSeq, record.shard, part->number + 1, record.storageId};
+  }
+  return Result::INCOMPLETE;
 }
 
 // ---- The replicator ----
