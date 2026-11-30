@@ -324,17 +324,25 @@ public:
     while (idle.size() < IDLE_CONNECTIONS) {
       // Speculative sockets share the actual ledger. Leave the planned demand
       // headroom available to clients and calls, regardless of the target generation.
-      auto socket = co_await connectNative(true);
-      if (socket.get() == nullptr) break;
-      idle.push_back(kj::mv(socket));
+      kj::Own<InvocationSocketCredit> credit;
+      if (ordinaryBudget) {
+        credit = reserveNative(true);
+        if (credit.get() == nullptr) break;
+      }
+      idle.push_back(co_await connectNative(kj::mv(credit)));
     }
   }
-  kj::Promise<kj::Own<kj::AsyncIoStream>> connectNative(bool speculative = false) {
-    if (!ordinaryBudget) co_return co_await address->connect();
+  kj::Own<InvocationSocketCredit> reserveNative(bool speculative) {
+    // KJ stores a null Own as an absent result. Resolve budget refusal before
+    // creating the connection promise, which must fulfill with a live stream.
     auto credit = kj::heap<InvocationSocketCredit>(ordinaryBudget, InvocationSocket::NATIVE, speculative);
-    if (!credit->isAcquired()) co_return kj::Own<kj::AsyncIoStream>();
+    if (!credit->isAcquired()) return {};
+    return credit;
+  }
+  kj::Promise<kj::Own<kj::AsyncIoStream>> connectNative(kj::Own<InvocationSocketCredit> credit) {
     auto socket = co_await address->connect();
-    co_return kj::mv(socket).attach(kj::mv(credit));
+    if (credit.get() != nullptr) socket = kj::mv(socket).attach(kj::mv(credit));
+    co_return kj::mv(socket);
   }
   void replenish() {
     if (!filling) tasks.add(fill());
@@ -527,15 +535,19 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       SettlingPlacementWait settling(settlingPlacements, settlingLimit);
       for (;;) {
         if (idle.empty()) {
+          kj::Own<InvocationSocketCredit> credit;
+          if (ordinaryBudget) {
+            credit = reserveNative(false);
+            if (credit.get() == nullptr) refuseCapacity("node descriptors");
+          }
           try {
-            connection->stream = co_await timer->timeoutAt(waitUntil + kj::SECONDS, connectNative());
+            connection->stream = co_await timer->timeoutAt(waitUntil + kj::SECONDS, connectNative(kj::mv(credit)));
           } catch (const kj::Exception& error) {
             if (threadedDurable) throw;
             // There is no stream yet and none of this call's preface was sent.
             if (descriptorLimitError(error)) refuseCapacity("node descriptors");
             refuseOwner("native connection unavailable before dispatch");
           }
-          if (connection->stream.get() == nullptr) refuseCapacity("node descriptors");
         }
         else { connection->stream = kj::mv(idle.back()); idle.pop_back(); }
         replenish();
