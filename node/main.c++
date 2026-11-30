@@ -1713,9 +1713,10 @@ public:
     out << "]}";
     return out.str();
   }
-  std::shared_ptr<coworkerd::ProcessCall> selectProcess(const std::string& worker) {
+  std::shared_ptr<coworkerd::ProcessCall> selectProcess(
+      const std::string& worker, const coworkerd::ProcessCall* retired = nullptr) {
     auto started = monotonicTimeMs();
-    auto call = runtime.select(worker);
+    auto call = retired ? runtime.selectReplacement(*retired) : runtime.select(worker);
     phaseTiming("process-selection", started);
     if (!call) throw ProcessUnavailable{runtime.quarantined(worker), {}, false, runtime.fullProcessLimit(worker)};
     return call;
@@ -2118,7 +2119,8 @@ public:
     probe.elapsedMs = monotonicTimeMs() - started;
     co_return probe;
   }
-  kj::Promise<LoadCheck> loadCheck(std::shared_ptr<const VersionDefinition> version, std::string entrypoint, double deadline, bool root) {
+  kj::Promise<LoadCheck> loadCheck(std::shared_ptr<const VersionDefinition> version, std::string entrypoint,
+      double deadline, bool root, std::optional<uint64_t> replacementSequence = std::nullopt) {
     if (!serverConfig.loadCheck || !version->hasCode()) co_return LoadCheck{};
     if (const auto hint = runtime.threadedGenerationHint(version->workerId)) {
       const auto key = loadKey(hint->first, hint->second, loadRevision(*version), entrypoint);
@@ -2174,13 +2176,13 @@ public:
       }
       // Cancellation or the initiating caller's deadline cannot poison a
       // later caller's check. Select the current generation again.
-      co_return co_await loadCheck(std::move(version), std::move(entrypoint), deadline, root);
+      co_return co_await loadCheck(std::move(version), std::move(entrypoint), deadline, root, replacementSequence);
     }
     auto signal = kj::newPromiseAndFulfiller<void>();
     shared = std::make_shared<PendingThreadedLoad>(kj::mv(signal.promise), kj::mv(signal.fulfiller));
     threadedLoads.emplace(key, shared);
     LoadCheck result;
-    result.sequence = nextSequence++;
+    result.sequence = replacementSequence ? *replacementSequence : nextSequence++;
     const auto forInvocation = invocationId(result.sequence);
     const std::string entrypointName = entrypoint.empty() ? "default" : entrypoint;
     std::string category, detail, message;
@@ -2450,8 +2452,11 @@ public:
 
   // An object event inherits the caller's tree when there is a caller lease. Events without a caller start a tree.
   OpenEvent openDurable(std::shared_ptr<const VersionDefinition> version, const DurableTarget& target,
-      std::optional<ChildAllocation> allocation, std::shared_ptr<AdmissionSlot> slot, coworkerd::DurableLog& durableLog) {
-    auto process = runtime.selectDurable(target.key());
+      std::optional<ChildAllocation> allocation, std::shared_ptr<AdmissionSlot> slot,
+      coworkerd::DurableLog& durableLog, const coworkerd::ProcessCall* retired = nullptr) {
+    std::shared_ptr<coworkerd::ProcessCall> process;
+    if (!retired) process = runtime.selectDurable(target.key());
+    else if (runtime.durableProcessFor(target.key()) == retired->processId) process = runtime.selectReplacement(*retired);
     if (!process) {
       throw ProcessUnavailable{false, {}, false, runtime.fullProcessLimit(version->workerId, target.key())};
     }
@@ -2529,7 +2534,7 @@ public:
     }
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
-    const auto sequence = nextSequence++;
+    const auto sequence = retired ? retired->invocationSequence : nextSequence++;
     auto id = invocationId(sequence);
     // The request is the object's next event for its log lines.
     startObjectLogEvent(id, target.key());
@@ -2545,8 +2550,8 @@ public:
           allocation->expiresAtMonotonicMs, allocation->pins, std::move(slot), std::move(process), allocation->ingressServerId, false, &target,
           &*root);
     }
-    auto tree = coworkerd::invocationName(serverConfig.serverId, epoch(), "-tree-", nextTreeSequence++);
-    const auto expires = nowMonotonicMs + static_cast<double>(
+    auto tree = retired ? retired->treeId : coworkerd::invocationName(serverConfig.serverId, epoch(), "-tree-", nextTreeSequence++);
+    const auto expires = retired ? retired->invocationDeadlineMonotonicMs : nowMonotonicMs + static_cast<double>(
         target.alarmAtUnixMs ? leaseConfig.alarmWallMs : leaseConfig.ttlMs);
     auto pins = std::make_shared<const VersionPins>(VersionPins{{version->workerId, coworkerd::versionPin(*version)}});
     InvocationLeaseState lease{tree, budget, 0, expires, pins, serverConfig.serverId};
@@ -2655,11 +2660,12 @@ public:
   OpenEvent executeAllocated(
       std::shared_ptr<const VersionDefinition> version,
       std::string kind,
-      ChildAllocation allocation, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {}) {
+      ChildAllocation allocation, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
+      const coworkerd::ProcessCall* retired = nullptr) {
     if (slot) { slot->timing = allocation.timing; slot->entrypoint = allocation.entrypoint; slot->nativeProps = allocation.nativeProps; }
     KJ_REQUIRE(!allocation.nativeProps || slot, "loopback props require an invocation admission slot");
-    auto process = selectProcess(version->workerId);
-    auto sequence = check.sequence ? check.sequence : nextSequence++;
+    auto process = selectProcess(version->workerId, retired);
+    auto sequence = retired ? retired->invocationSequence : check.sequence ? check.sequence : nextSequence++;
     auto invocationId = this->invocationId(sequence);
     const auto budget = invocationBudget(*version);
     InvocationLeaseState lease{
@@ -2854,6 +2860,8 @@ private:
     pathMark(timing, "descriptor");
     process->workerId = version->workerId; process->versionId = version->versionId;
     process->invocationId = invocationId; process->treeId = treeId;
+    process->invocationSequence = sequence;
+    process->invocationDeadlineMonotonicMs = expiresAtMonotonicMs;
     if (slot) { slot->process = process; slot->ingressNodeId = ingressServerId; }
     if (executions.size() == MAX_EXECUTION_RECORDS) {
       executions.pop_front();
@@ -5878,7 +5886,8 @@ public:
     pathMark(allocation.timing, "placement-logs");
     std::string failures = "["; size_t attempted = 0;
     bool packagesUnavailable = true;  // every candidate tried failed to load the package
-    auto attemptHere = [&](bool preferIdle) -> kj::Promise<InvocationAttempt> {
+    auto attemptHereOnce = [&](bool preferIdle, std::shared_ptr<coworkerd::ProcessCall>& retired)
+        -> kj::Promise<InvocationAttempt> {
       InvocationAttempt result;
       pathMark(allocation.timing, "admission-start");
       auto admitted = co_await server.admit(version->workerId, version->definitionHash, allocation.ingressRoot,
@@ -5902,7 +5911,8 @@ public:
                    current.refused) {
           result = {nullptr, std::move(current.refused), true};
         } else if (auto check = co_await server.loadCheck(version, allocation.entrypoint, allocation.expiresAtMonotonicMs,
-                       allocation.ingressRoot); check.refusal) {
+                       allocation.ingressRoot, retired ? std::optional{retired->invocationSequence} : std::nullopt);
+                   check.refusal) {
           // Nothing of the call ran: another candidate only for a package this Server lacks.
           const bool retry = rerouteAfter(*check.refusal);
           result = {nullptr, std::move(check.refusal), retry};
@@ -5915,7 +5925,8 @@ public:
             co_return InvocationAttempt{nullptr, server.refusal("LEASE_EXPIRED", "lease expired before execution", 410), true};
           }
           try {
-            auto opened = server.executeAllocated(version, allocation.ingressRoot ? "ingress" : "binding", allocation, slot, check);
+            auto opened = server.executeAllocated(version, allocation.ingressRoot ? "ingress" : "binding",
+                allocation, slot, check, retired.get());
             // Commit placement only after the native admission decision.
             co_await kj::mv(opened.ready);
             result = {std::move(opened.dispatcher), std::nullopt, false};
@@ -5924,10 +5935,22 @@ public:
           } catch (const kj::Exception& error) {
             auto refusal = server.ordinaryOpenFailure(*slot, error);
             const bool retry = refusal.notExecuted && rerouteAfter(refusal);
+            if (!retired && retry && slot->process &&
+                slot->process->preExecutionRefusal == coworkerd::PreExecutionRefusal::RETIRING) {
+              retired = slot->process;
+              slot->finish();
+            }
             result = {nullptr, std::move(refusal), retry};
           }
         }
       }
+      co_return result;
+    };
+    auto attemptHere = [&](bool preferIdle) -> kj::Promise<InvocationAttempt> {
+      std::shared_ptr<coworkerd::ProcessCall> retired;
+      auto result = co_await attemptHereOnce(preferIdle, retired);
+      if (retired && !requestLeaseEnded(allocation.requestLease))
+        co_return co_await attemptHereOnce(preferIdle, retired);
       co_return result;
     };
     auto invocationFor = [&](uint8_t remainingHops, bool preferIdle) {
@@ -7553,9 +7576,11 @@ private:
 
   // The request on this node's durable process for the object (the shard is this node's).
   kj::Promise<Ran> runHere(Request request, std::shared_ptr<const VersionDefinition> version, Line line, double started,
-      double deadline, const coworkerd::DurableAlarm* alarm = nullptr) {
+      double deadline, const coworkerd::DurableAlarm* alarm = nullptr,
+      std::shared_ptr<coworkerd::ProcessCall> retired = {}) {
     const auto target = request.target;
     const bool disposable = server.usesDisposableDurableStorage();
+    const auto requestedVersion = version;
     auto refused = [&](const InvocationRejection& refusal) {
       server.observeLocalRefusal(refusal, "durableObject");
       log(line, target, nullptr, refusal.status, refusal.code, started);
@@ -7655,7 +7680,7 @@ private:
           }
         }
       }
-      auto opened = server.openDurable(version, target, std::move(request.allocation), slot, durableLog);
+      auto opened = server.openDurable(version, target, request.allocation, slot, durableLog, retired.get());
       if (!disposable) {
         durableLog.objectDispatched({target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
             target.dataEpoch, target.shardEpoch, target.shard}, slot->process->processId, slot->process->generation);
@@ -7674,6 +7699,15 @@ private:
           auto refusal = server.durableStartRefusal(reason);
           server.observeLocalRefusal(refusal, "durableObject");
           log(line, target, slot->process.get(), refusal.status, refusal.code, started);
+          if (!retired && reason == coworkerd::PreExecutionRefusal::RETIRING &&
+              (!request.allocation || !requestLeaseEnded(request.allocation->requestLease)) &&
+              remainingLeaseMs(deadline) > 0) {
+            auto previous = slot->process;
+            slot->finish();
+            ++line.attempt;
+            co_return co_await runHere(std::move(request), requestedVersion, std::move(line),
+                started, deadline, alarm, std::move(previous));
+          }
           co_return Ran{std::nullopt, {rejectedDispatcher(factory, headerTable, refusal, deadline, target.isDatabase())}};
         }
         slot->decide(true);

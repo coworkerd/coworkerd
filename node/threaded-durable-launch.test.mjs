@@ -107,7 +107,8 @@ const overlap = scenario === 'http-overlap';
 const sharedExitRole = scenario === 'shared-application-exit' ? 'ordinary'
   : scenario === 'shared-application-durable-exit' ? 'durable' : undefined;
 const sharedFence = scenario === 'shared-application-fenced';
-const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined || sharedFence;
+const sharedRetire = scenario === 'shared-application-retiring';
+const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined || sharedFence || sharedRetire;
 const memoryPlacementMiB = httpMemory ? Number(busyArg) : 64;
 if (httpMemory) assert.ok(Number.isInteger(memoryPlacementMiB) && memoryPlacementMiB >= 8 && memoryPlacementMiB <= 64);
 const boundedEvents = events || httpIsolation;
@@ -135,11 +136,13 @@ if (queues) assert.ok(Number.isInteger(treesPerHome) && treesPerHome >= 1 && tre
 const exec = promisify(execFile);
 const scratch = await mkdtemp(join(tmpdir(), 'cwkd-durable-'));
 const ordinaryGate = join(scratch, 'ordinary');
+const sharedRotationGate = join(scratch, 'shared-rotation');
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(COWORKERD_|WORKERD_)/.test(key))),
   TMPDIR: scratch,
   ...(sharedApplication ? { COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST: '1' } : {}),
   ...(sharedFence ? { COWORKERD_TEST_ORDINARY_JOIN_GATE: ordinaryGate } : {}),
+  ...(sharedRetire ? { COWORKERD_NATIVE_SHARED_HOLD_OPEN_FOR_TEST: sharedRotationGate } : {}),
   ...(outputGate ? { COWORKERD_DO_TEST_COMMIT_DELAY_MS: '300' } : {}),
   ...(homeResource ? { COWORKERD_DO_TEST_FD_HEADROOM: '447' } : {}),
   ...(groupRefusal ? { COWORKERD_DO_TEST_REFUSE_GROUP: '1' } : {}),
@@ -740,7 +743,69 @@ fixtureRun: try {
         ...(reselected ? {reselected} : {}),
         ...(durableDescriptors === undefined ? {} : {additionalTransportDescriptors: 0})});
     }
-    if (sharedExitRole) {
+    if (sharedRetire) {
+      const auth = {Authorization: `Bearer ${token}`};
+      const rotation = [];
+      for (const [role, route] of [['ordinary', '/native-ordinary?nativeOrdinary'], ['durable', '/native-do?nativeShared']]) {
+        const previous = ready.find(entry => entry.processClass === role);
+        const url = `http://127.0.0.1:${port}${route}`;
+        const warm = await fetch(`${url}&marker=before-rotation`, {signal: AbortSignal.timeout(5000)});
+        assert.equal(warm.status, 200);
+        await warm.text();
+        const beforeQueue = sharedDiagnostics.length;
+        const gate = `${sharedRotationGate}.${role}`;
+        await writeFile(gate, '');
+        const pending = fetch(`${url}&marker=across-rotation`, {
+          headers: {'x-placement-call-id': `${role}-across-rotation`}, signal: AbortSignal.timeout(7000),
+        });
+        pending.catch(() => {});
+        let queued, successor;
+        try {
+          queued = await observe(() => sharedDiagnostics.slice(beforeQueue).match(
+            /\[native-shared-rotation-test\] queued (\S+) generation=(\d+)/), `${role} invocation waiting to send`);
+          assert.equal(Number(queued[2]), previous.generation);
+          assert.deepEqual(forInvocation(queued[1]), []);
+          const result = await fetch(`http://127.0.0.1:${port}/__coworkerd/rotate?process=${previous.processId}`, {
+            method: 'POST', headers: auth, signal: AbortSignal.timeout(5000),
+          });
+          assert.equal(result.status, 200, await result.text());
+          successor = await observe(async () => {
+            const response = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
+              headers: auth, signal: AbortSignal.timeout(5000),
+            });
+            const state = await response.json();
+            return state.processes.entries.find(entry =>
+              entry.processId === previous.processId && entry.generation > previous.generation && entry.state === 'ready');
+          }, `${role} replacement generation`);
+        } finally {
+          await unlink(gate);
+        }
+        const response = await pending;
+        const body = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(body) + diagnostics);
+        assert.equal(body.marker, 'across-rotation');
+        assert.equal(body.entries, 1);
+        if (role === 'ordinary') {
+          const entry = await ordinaryEntry('ordinary-across-rotation');
+          assert.equal(entry.invocationId, queued[1]);
+          assert.equal(entry.processGeneration, successor.generation);
+          assert.deepEqual(forInvocation(queued[1]).map(open => [open.phase, open.generation]),
+            [['submitted', successor.generation], ['prepared', successor.generation]]);
+        } else {
+          const dispatches = await observe(() => {
+            const logs = Array.from(sharedNodeOutput.matchAll(/^\[do\] (\{[^\n]*\})$/gm), match => JSON.parse(match[1]))
+              .filter(entry => entry.invocationId === queued[1]);
+            return logs.length >= 2 && logs;
+          }, 'durable refusal and successor execution');
+          assert.deepEqual(dispatches.map(entry => [entry.processGeneration, entry.status]),
+            [[previous.generation, 503], [successor.generation, 200]]);
+          assert.deepEqual(forInvocation(queued[1]), [], 'the new durable home still bootstraps through the transition path');
+        }
+        rotation.push({role, invocationId: queued[1], previousGeneration: previous.generation,
+          successorGeneration: successor.generation, handlerEntries: body.entries});
+      }
+      console.log(JSON.stringify({scenario, phases, rotation}));
+    } else if (sharedExitRole) {
       const victim = ready.find(entry => entry.processClass === sharedExitRole);
       assert.ok(victim && victim.pid > 0, JSON.stringify(ready));
       const route = sharedExitRole === 'ordinary' ? '/native-ordinary?nativeOrdinary' : '/native-do?nativeShared';

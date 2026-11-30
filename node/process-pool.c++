@@ -532,6 +532,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     std::shared_ptr<NativeRpcSession> shared;
     std::string sharedKey;
     kj::String sharedRoute;
+    const auto loadCheck = json::field(root.asReader(), "loadCheck");
+    const auto trial = json::field(root.asReader(), "trial");
+    const bool preparation = trial.isBoolean() && trial.getBoolean();
     if (sharedPreviewBudget && !sqlCall && !json::field(root.asReader(), "durableAlarm").isObject() &&
         !json::field(root.asReader(), "durableSocket").isObject()) {
       auto raw = root.asReader();
@@ -554,6 +557,20 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       sharedRoute = kj::mv(route);
       shared = co_await getSharedPreview(sharedKey, kj::str(sharedRoute), call->generation);
       if (shared) connection = shared;
+    }
+    if (shared && !preparation) {
+      if (const auto* fixture = std::getenv("COWORKERD_NATIVE_SHARED_HOLD_OPEN_FOR_TEST")) {
+        auto gate = kj::str(fixture, threadedDurable ? ".durable" : ".ordinary");
+        if (access(gate.cStr(), F_OK) == 0) {
+          fprintf(stderr, "[native-shared-rotation-test] queued %s generation=%llu\n",
+              call->invocationId.c_str(), (unsigned long long)call->generation);
+          const auto deadline = timer->now() + 5 * kj::SECONDS;
+          do {
+            KJ_REQUIRE(timer->now() < deadline, "native shared rotation test gate timed out");
+            co_await timer->afterDelay(5 * kj::MILLISECONDS);
+          } while (access(gate.cStr(), F_OK) == 0);
+        }
+      }
     }
     KJ_REQUIRE(threadedProtocol == (threadedDurable ? 3u : 5u),
         "native invocation protocol does not match the process role");
@@ -714,10 +731,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     };
     v1::rpc::EventDispatcher::Client dispatcher = nullptr;
     bool reselected = false;
-    const auto loadCheck = json::field(root.asReader(), "loadCheck");
-    const auto trial = json::field(root.asReader(), "trial");
     const char* openKind = loadCheck.isBoolean() && loadCheck.getBoolean() ? "load-check"
-        : trial.isBoolean() && trial.getBoolean() ? "trial" : "application";
+        : preparation ? "trial" : "application";
     while (shared) {
       KJ_REQUIRE(!lease || !lease->isClosed(), "request lease closed before native execution submission");
       issueBudget();
@@ -4166,6 +4181,22 @@ std::shared_ptr<ProcessCall> ProcessPool::selectDurable(const std::string& objec
       ++impl->durableDispatches;
       return std::shared_ptr<ProcessCall>(new ProcessCall(s.current));
     }
+  }
+  return {};
+}
+
+std::shared_ptr<ProcessCall> ProcessPool::selectReplacement(const ProcessCall& retired) {
+  KJ_REQUIRE(retired.preExecutionRefusal == PreExecutionRefusal::RETIRING,
+      "process replacement requires a retiring refusal");
+  impl->refresh();
+  for (const auto& slot: impl->slots) {
+    const auto& current = slot.current;
+    if (slot.id != retired.processId || !current || current->generation <= retired.generation ||
+        !impl->admitted(*current)) continue;
+    if (!slot.durable && slot.quarantine != quarantined(retired.workerId)) return {};
+    if (slot.quarantine) ++impl->quarantineDispatches;
+    if (slot.durable) ++impl->durableDispatches;
+    return std::shared_ptr<ProcessCall>(new ProcessCall(current));
   }
   return {};
 }

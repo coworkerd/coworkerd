@@ -55,6 +55,8 @@ public:
   const std::string processId;
   const uint64_t generation;
   std::string invocationId, treeId, workerId, versionId;
+  uint64_t invocationSequence = 0;
+  double invocationDeadlineMonotonicMs = 0;
   double startedAtMonotonicMs = 0;
   uint64_t startedAtUnixMs = 0;
   bool dispatched = false;
@@ -135,6 +137,7 @@ public:
   bool durableCloseRecoveryPending(const std::string& objectKey) const;
   bool durableAvailable(const std::string& objectKey);
   std::shared_ptr<ProcessCall> selectDurable(const std::string& objectKey);
+  std::shared_ptr<ProcessCall> selectReplacement(const ProcessCall& retired);
   // The calls in flight on the durable processes (every live generation).
   uint32_t durableInFlight();
   // The node no longer owns the objects its durable processes run (its membership expired): each live durable generation
