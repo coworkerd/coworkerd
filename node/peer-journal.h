@@ -102,9 +102,17 @@ private:
 struct PeerJournalControl {
   struct Trim { uint64_t through; };
   struct Drop { std::vector<uint64_t> sequences; };
+  // Authorization compares the identity at each held position before writing
+  // this control. The source identity above applies to the whole group.
+  struct DropGroup {
+    std::string objectName;
+    uint64_t dataEpoch, shardEpoch, txn, firstSequence;
+    uint32_t facet;
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+  };
 
   PeerJournalSource source;
-  std::variant<Trim, Drop> operation;
+  std::variant<Trim, Drop, DropGroup> operation;
 };
 
 // A separate, bounded file for already authorized controls. Replay verifies
@@ -118,8 +126,9 @@ public:
   ~PeerJournalControlFile() noexcept;
 
   // Reject a TRIM below this handle's last synced watermark for that source.
-  // A DROP contains strictly increasing, nonzero sequences and fits in one
-  // record. A receipt covers the file and its parent directory. The caller
+  // A DROP contains strictly increasing, nonzero sequences. A DROP_GROUP
+  // contains the entire group identity and exact positions in one record.
+  // A receipt covers the file and its parent directory. The caller
   // persists any newly created ancestor directories. A failed write or sync
   // seals this handle.
   PeerJournalFile::Position appendAndSync(const PeerJournalControl& control);

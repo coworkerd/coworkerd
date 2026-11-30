@@ -1,6 +1,7 @@
 #include "peer-journal.h"
 
 #include "durable-log.h"
+#include "durable-transaction.h"
 #include "support.h"
 
 #include <kj/debug.h>
@@ -30,7 +31,9 @@ constexpr size_t CONTROL_HEADER_BYTES = CONTROL_HEADER_FIELDS_BYTES + CRC_BYTES;
 constexpr size_t CONTROL_IDENTITY_FIELDS_BYTES = 21;
 constexpr size_t SEQUENCE_BYTES = 8;
 constexpr size_t MIN_CONTROL_BODY_BYTES = CONTROL_IDENTITY_FIELDS_BYTES + 2 + SEQUENCE_BYTES;
-enum class ControlType : uint8_t { TRIM = 1, DROP = 2 };
+constexpr size_t GROUP_FIELDS_BYTES = 38;  // object length, four UInt64 identities and facet
+constexpr size_t SEQUENCE_RANGE_BYTES = 16;
+enum class ControlType : uint8_t { TRIM = 1, DROP = 2, DROP_GROUP = 3 };
 
 void put(std::string& out, uint64_t value, size_t bytes) {
   for (size_t i = 0; i < bytes; ++i) out.push_back(char(value >> (8 * i)));
@@ -98,6 +101,13 @@ void syncFile(int fd, const std::filesystem::path& path) {
 bool validControl(const PeerJournalControl& control) {
   if (!validSource(control.source)) return false;
   if (const auto* trim = std::get_if<PeerJournalControl::Trim>(&control.operation)) return trim->through != 0;
+  if (const auto* group = std::get_if<PeerJournalControl::DropGroup>(&control.operation)) {
+    if (group->objectName.size() > UINT16_MAX) return false;
+    const auto ref = parseDurableHostName(group->objectName + "/" + std::to_string(group->dataEpoch));
+    return ref.has_value() &&
+        ref->namespaceId + "/" + ref->objectId == group->objectName &&
+        group->shardEpoch && group->txn && validTransactionRanges(group->firstSequence, group->ranges);
+  }
   const auto& sequences = std::get<PeerJournalControl::Drop>(control.operation).sequences;
   return !sequences.empty() && sequences.front() != 0 &&
       std::adjacent_find(sequences.begin(), sequences.end(), std::greater_equal<>()) == sequences.end();
@@ -107,18 +117,35 @@ std::optional<PeerJournalControl> decodeControl(std::string_view body) {
   const auto type = ControlType(body[0]);
   const auto nodeIdBytes = get(body, 17, 2);
   const auto instanceBytes = get(body, 19, 2);
-  const auto sequencesOffset = CONTROL_IDENTITY_FIELDS_BYTES + nodeIdBytes + instanceBytes;
-  if (sequencesOffset >= body.size() || (body.size() - sequencesOffset) % SEQUENCE_BYTES != 0) return std::nullopt;
-  const auto count = (body.size() - sequencesOffset) / SEQUENCE_BYTES;
+  const auto operationOffset = CONTROL_IDENTITY_FIELDS_BYTES + nodeIdBytes + instanceBytes;
+  if (operationOffset >= body.size()) return std::nullopt;
+  const auto count = (body.size() - operationOffset) / SEQUENCE_BYTES;
   PeerJournalControl control{{std::string(body.substr(CONTROL_IDENTITY_FIELDS_BYTES, nodeIdBytes)), get(body, 1, 8),
       std::string(body.substr(CONTROL_IDENTITY_FIELDS_BYTES + nodeIdBytes, instanceBytes)), get(body, 9, 8)},
       PeerJournalControl::Trim{0}};
-  if (type == ControlType::TRIM && count == 1) {
-    control.operation = PeerJournalControl::Trim{get(body, sequencesOffset, SEQUENCE_BYTES)};
+  if (type == ControlType::DROP_GROUP) {
+    const auto groupBytes = body.substr(operationOffset);
+    if (groupBytes.size() < GROUP_FIELDS_BYTES) return std::nullopt;
+    const auto objectBytes = get(groupBytes, 0, 2);
+    if (groupBytes.size() - GROUP_FIELDS_BYTES < objectBytes) return std::nullopt;
+    const auto ranges = groupBytes.substr(GROUP_FIELDS_BYTES + objectBytes);
+    if (ranges.size() % SEQUENCE_RANGE_BYTES || ranges.size() / SEQUENCE_RANGE_BYTES > MAX_TRANSACTION_PARTS)
+      return std::nullopt;
+    PeerJournalControl::DropGroup group{std::string(groupBytes.substr(GROUP_FIELDS_BYTES, objectBytes)),
+        get(groupBytes, 2, 8), get(groupBytes, 10, 8), get(groupBytes, 18, 8), get(groupBytes, 26, 8),
+        uint32_t(get(groupBytes, 34, 4)), {}};
+    group.ranges.reserve(ranges.size() / SEQUENCE_RANGE_BYTES);
+    for (size_t at = 0; at < ranges.size(); at += SEQUENCE_RANGE_BYTES)
+      group.ranges.emplace_back(get(ranges, at, 8), get(ranges, at + 8, 8));
+    control.operation = std::move(group);
+  } else if ((body.size() - operationOffset) % SEQUENCE_BYTES != 0) {
+    return std::nullopt;
+  } else if (type == ControlType::TRIM && count == 1) {
+    control.operation = PeerJournalControl::Trim{get(body, operationOffset, SEQUENCE_BYTES)};
   } else if (type == ControlType::DROP) {
     std::vector<uint64_t> sequences;
     sequences.reserve(count);
-    for (auto offset = sequencesOffset; offset < body.size(); offset += SEQUENCE_BYTES) {
+    for (auto offset = operationOffset; offset < body.size(); offset += SEQUENCE_BYTES) {
       sequences.push_back(get(body, offset, SEQUENCE_BYTES));
     }
     control.operation = PeerJournalControl::Drop{std::move(sequences)};
@@ -281,11 +308,13 @@ PeerJournalControlFile::~PeerJournalControlFile() noexcept { closeJournalFd(fd, 
 PeerJournalFile::Position PeerJournalControlFile::appendAndSync(const PeerJournalControl& control) {
   const auto* trim = std::get_if<PeerJournalControl::Trim>(&control.operation);
   const auto* drop = std::get_if<PeerJournalControl::Drop>(&control.operation);
+  const auto* group = std::get_if<PeerJournalControl::DropGroup>(&control.operation);
   const auto count = drop ? drop->sequences.size() : 1;
   KJ_REQUIRE(count <= recordLimit / SEQUENCE_BYTES && validControl(control), "invalid peer journal control");
   const auto& source = control.source;
-  const uint64_t bodyBytes = CONTROL_IDENTITY_FIELDS_BYTES + source.nodeId.size() + source.instance.size() +
-      uint64_t(count) * SEQUENCE_BYTES;
+  const uint64_t operationBytes = group ? GROUP_FIELDS_BYTES + group->objectName.size() +
+      uint64_t(group->ranges.size()) * SEQUENCE_RANGE_BYTES : uint64_t(count) * SEQUENCE_BYTES;
+  const uint64_t bodyBytes = CONTROL_IDENTITY_FIELDS_BYTES + source.nodeId.size() + source.instance.size() + operationBytes;
   KJ_REQUIRE(bodyBytes <= recordLimit, "peer journal control exceeds the record limit");
   const auto entryBytes = CONTROL_HEADER_BYTES + bodyBytes + CRC_BYTES;
 
@@ -304,14 +333,26 @@ PeerJournalFile::Position PeerJournalControlFile::appendAndSync(const PeerJourna
   put(header, crc32c(header), CRC_BYTES);
   std::string body;
   body.reserve(bodyBytes + CRC_BYTES);
-  put(body, uint8_t(drop ? ControlType::DROP : ControlType::TRIM), 1);
+  put(body, uint8_t(group ? ControlType::DROP_GROUP : drop ? ControlType::DROP : ControlType::TRIM), 1);
   put(body, source.nodeEpoch, 8);
   put(body, source.receiverEpoch, 8);
   put(body, source.nodeId.size(), 2);
   put(body, source.instance.size(), 2);
   body += source.nodeId;
   body += source.instance;
-  if (drop) {
+  if (group) {
+    put(body, group->objectName.size(), 2);
+    put(body, group->dataEpoch, 8);
+    put(body, group->shardEpoch, 8);
+    put(body, group->txn, 8);
+    put(body, group->firstSequence, 8);
+    put(body, group->facet, 4);
+    body += group->objectName;
+    for (const auto& [first, last] : group->ranges) {
+      put(body, first, 8);
+      put(body, last, 8);
+    }
+  } else if (drop) {
     for (auto sequence : drop->sequences) put(body, sequence, SEQUENCE_BYTES);
   } else {
     put(body, trim->through, SEQUENCE_BYTES);

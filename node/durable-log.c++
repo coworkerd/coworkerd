@@ -1599,24 +1599,21 @@ DurableLog::RecoveryEvent DurableLog::recoveryEvent(RecoveryKind kind, const Obj
   return {kind, object.objectName, generation, object.shardEpoch, 0, object.dataEpoch, object.shard};
 }
 
-namespace {
-// Bound both the size of the sequence-range list and the number of individual
-// positions that replay may expand, even for a single encoded range.
-constexpr uint32_t MAX_RECOVERY_GROUP_POSITIONS = 4096;
-}
-
-bool DurableLog::validRecoveryGroup(const RecoveryGroup& group) {
-  if (!group.key.first || !group.key.second || !group.txn || group.ranges.empty() ||
-      group.ranges.front().first != group.key.second) return false;
+bool validTransactionRanges(uint64_t firstSequence, std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+  if (!firstSequence || ranges.empty() || ranges.front().first != firstSequence) return false;
   uint64_t previous = 0, count = 0;
-  for (const auto& [first, last] : group.ranges) {
+  for (const auto& [first, last] : ranges) {
     if (first == 0 || last < first || (previous && first - 1 <= previous)) return false;
     const auto length = last - first + 1;
-    if (length > MAX_RECOVERY_GROUP_POSITIONS - count) return false;
+    if (length > MAX_TRANSACTION_PARTS - count) return false;
     count += length;
     previous = last;
   }
   return true;
+}
+
+bool DurableLog::validRecoveryGroup(const RecoveryGroup& group) {
+  return group.key.first && group.txn && validTransactionRanges(group.key.second, group.ranges);
 }
 
 std::string DurableLog::recoveryGroupSource(const RecoveryEvent& event) {
@@ -1812,7 +1809,7 @@ kj::Promise<void> DurableLog::readRecovery(bool slice) {
         group.key = {in.u64(), in.u64()};
         group.sourceDataEpoch = in.u64(); group.txn = in.u64(); group.facet = in.u32();
         const auto count = in.u32();
-        if (count > MAX_RECOVERY_GROUP_POSITIONS || body.size() - in.at != uint64_t(count) * 16) {
+        if (count > MAX_TRANSACTION_PARTS || body.size() - in.at != uint64_t(count) * 16) {
           info.complete = false; break;
         }
         group.ranges.reserve(count);

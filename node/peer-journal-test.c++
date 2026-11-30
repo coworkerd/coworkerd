@@ -1,5 +1,6 @@
 #include "peer-journal.h"
 #include "durable-log.h"
+#include "durable-transaction.h"
 #include "peer-journal-worker.h"
 
 #include <fcntl.h>
@@ -367,6 +368,7 @@ void closeFailurePreservesSync(const std::filesystem::path& path) {
 
 using Trim = PeerJournalControl::Trim;
 using Drop = PeerJournalControl::Drop;
+using DropGroup = PeerJournalControl::DropGroup;
 using JournalEnd = PeerJournalFile::Scan::End;
 
 void controlsSurviveProcessKill(const std::filesystem::path& path) {
@@ -519,6 +521,80 @@ void checksControlSuffixes(const std::filesystem::path& directory) {
   scanPrefix(unknown, JournalEnd::CORRUPT);
 }
 
+void groupsAreSingleControlFrames(const std::filesystem::path& directory) {
+  const auto path = directory / "group-drop";
+  const PeerJournalSource holder{SOURCE.nodeId, SOURCE.nodeEpoch, SOURCE.instance, SOURCE.receiverEpoch + 1};
+  const DropGroup group{"objects/example", 12, 16, 17, 5, 3, {{5, 6}, {8, 8}}};
+  PeerJournalFile::Position prefix, groupFrame;
+  {
+    PeerJournalControlFile writer(path, RECORD_LIMIT, RECORD_LIMIT);
+    prefix = writer.appendAndSync({SOURCE, Trim{4}});
+    auto reject = [&](const DropGroup& invalid) {
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.appendAndSync({holder, invalid}); }) != nullptr);
+      KJ_REQUIRE(std::filesystem::file_size(path) == prefix.end);
+    };
+    auto invalid = group;
+    invalid.objectName += "/12";
+    reject(invalid);
+    invalid = group;
+    invalid.firstSequence = 6;
+    reject(invalid);
+    invalid = group;
+    invalid.txn = 0;
+    reject(invalid);
+    invalid = group;
+    invalid.ranges = {{5, 6}, {6, 8}};
+    reject(invalid);
+    invalid.ranges = {{5, 6}, {7, 8}};
+    reject(invalid);
+    invalid.ranges = {{5, 5 + MAX_TRANSACTION_PARTS}};
+    reject(invalid);
+    groupFrame = writer.appendAndSync({holder, group});
+    KJ_REQUIRE(groupFrame.offset == prefix.end);
+  }
+
+  auto scan = [&](const auto& file, JournalEnd expected) {
+    const bool complete = expected == JournalEnd::COMPLETE;
+    unsigned visited = 0;
+    const auto result = PeerJournalControlFile::scan(file, RECORD_LIMIT, [&](PeerJournalControl&& control) {
+      if (++visited == 1) {
+        KJ_REQUIRE(std::get<Trim>(control.operation).through == 4);
+        return;
+      }
+      KJ_REQUIRE(complete && visited == 2, "an incomplete group may not expose any positions");
+      const auto& actual = std::get<DropGroup>(control.operation);
+      KJ_REQUIRE(control.source.nodeId == holder.nodeId && control.source.nodeEpoch == holder.nodeEpoch &&
+          control.source.instance == holder.instance && control.source.receiverEpoch == holder.receiverEpoch);
+      KJ_REQUIRE(actual.objectName == group.objectName && actual.dataEpoch == group.dataEpoch &&
+          actual.shardEpoch == group.shardEpoch && actual.txn == group.txn &&
+          actual.firstSequence == group.firstSequence && actual.facet == group.facet &&
+          actual.ranges == group.ranges, "sequence 7 belongs to an interleaved record");
+    });
+    KJ_REQUIRE(result.end == expected && result.through == (complete ? groupFrame.end : prefix.end) &&
+        visited == (complete ? 2 : 1));
+  };
+
+  scan(path, JournalEnd::COMPLETE);
+  const auto torn = directory / "torn-group-drop";
+  std::filesystem::copy_file(path, torn);
+  std::filesystem::resize_file(torn, groupFrame.end - 12);
+  scan(torn, JournalEnd::TORN);
+  std::filesystem::resize_file(torn, groupFrame.offset + 1);
+  scan(torn, JournalEnd::TORN);
+
+  const auto corrupt = directory / "corrupt-group-drop";
+  std::filesystem::copy_file(path, corrupt);
+  int rawFd;
+  KJ_SYSCALL(rawFd = ::open(corrupt.c_str(), O_RDWR | O_CLOEXEC));
+  const kj::AutoCloseFd fd(rawFd);
+  char positionByte;
+  const auto offset = groupFrame.end - 5;
+  KJ_REQUIRE(::pread(fd.get(), &positionByte, 1, offset) == 1);
+  positionByte ^= 1;
+  KJ_REQUIRE(::pwrite(fd.get(), &positionByte, 1, offset) == 1);
+  scan(corrupt, JournalEnd::CORRUPT);
+}
+
 #ifdef __linux__
 void controlWriteAndSyncFailuresSeal(const std::filesystem::path& directory) {
   const auto torn = directory / "short-control-write";
@@ -586,6 +662,7 @@ void runPeerJournalControlTests() {
   rejectsInvalidOrOversizeControls(directory);
   rejectsBackwardTrim(directory / "backward-trim");
   checksControlSuffixes(directory);
+  groupsAreSingleControlFrames(directory);
 #ifdef __linux__
   controlWriteAndSyncFailuresSeal(directory);
 #endif
