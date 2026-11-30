@@ -337,8 +337,8 @@ endforeach()
 # The object store client's kept-alive connections, against a loopback store of the test's own.
 add_executable(coworkerd-object-store-test EXCLUDE_FROM_ALL common/object-store-test.c++)
 target_link_libraries(coworkerd-object-store-test PRIVATE common)
-foreach(case reuse broken retry-rules backoff backoff-safety backoff-deadline delete-replacement timeout create-failure
-    limits heartbeat extra-answer)
+foreach(case reuse broken retry-rules backoff backoff-safety backoff-deadline slow-upload legacy-budgets
+    delete-replacement timeout create-failure limits heartbeat extra-answer)
   add_test(NAME object-store-${case} COMMAND coworkerd-object-store-test ${case})
   set_tests_properties(object-store-${case} PROPERTIES TIMEOUT 60)
 endforeach()
@@ -378,7 +378,7 @@ if(NOT COWORKERD_TEST_NODE)
 endif()
 
 foreach(case clean non-atomic http disconnect partial-http read-back recovered retried-winner retried-conflict
-    committed-503 503-read-back init init-retried)
+    committed-503 committed-503-read-back 503-read-back init init-retried)
   add_test(NAME node-storage-check-${case} COMMAND "${COWORKERD_TEST_NODE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/node/storage-probe.test.mjs" "$<TARGET_FILE:coworkerd>" "${case}"
     "$<TARGET_FILE:coworkerd-apiserver>")

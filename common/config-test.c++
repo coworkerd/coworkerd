@@ -228,13 +228,13 @@ void storageRetriesConfiguration(Fixture& fixture) {
   const auto defaults = fixture.load("{}").desiredState.objectStore;
   KJ_REQUIRE(defaults.operationTimeoutMs == 0 && defaults.max503Retries == 3 &&
       defaults.retryInitialBackoffMs == 100 && defaults.retryMaxBackoffMs == 400);
-  const std::string options = R"({"endpoint":"http://127.0.0.1:9","operationTimeoutMs":4000,"max503Retries":0,)"
+  const std::string options = R"({"endpoint":"http://127.0.0.1:9","operationTimeoutMs":32000,"max503Retries":0,)"
       R"("retryInitialBackoffMs":35,"retryMaxBackoffMs":95})";
   for (const auto& json : {
       R"({"desiredState":{"backend":"file"},"storage":)" + options + "}",
       R"({"desiredState":{"objectStore":)" + options + "}}"}) {
     const auto store = fixture.load(json).desiredState.objectStore;
-    KJ_REQUIRE(store.operationTimeoutMs == 4000 && store.max503Retries == 0 &&
+    KJ_REQUIRE(store.operationTimeoutMs == 32000 && store.max503Retries == 0 &&
         store.retryInitialBackoffMs == 35 && store.retryMaxBackoffMs == 95, json.c_str());
   }
   std::string refusal;
@@ -242,6 +242,13 @@ void storageRetriesConfiguration(Fixture& fixture) {
     fixture.load(R"({"desiredState":{"objectStore":{"retryInitialBackoffMs":401}}})");
   } catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
   KJ_REQUIRE(refusal.find("retryInitialBackoffMs") != std::string::npos, refusal.c_str());
+  for (auto ms : {1, 31999, 900001}) {
+    refusal.clear();
+    try {
+      fixture.load(R"({"desiredState":{"objectStore":{"operationTimeoutMs":)" + std::to_string(ms) + "}}}");
+    } catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
+    KJ_REQUIRE(refusal.find("operationTimeoutMs") != std::string::npos, ms, refusal.c_str());
+  }
 }
 
 }

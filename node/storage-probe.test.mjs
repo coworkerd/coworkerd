@@ -21,7 +21,8 @@ let markWinner;
 const winnerReady = new Promise(resolve => { markWinner = resolve; });
 const replayWinner = ['retried-winner', 'init-retried'].includes(scenario);
 const replayConflict = scenario === 'retried-conflict';
-const committed503 = scenario === 'committed-503';
+const committed503 = ['committed-503', 'committed-503-read-back'].includes(scenario);
+let confirmationReads = 0;
 const exhausted = ['http', 'init'].includes(scenario);
 const credentials = { accessKey: 'decaf0', secretKey: 'decaf1' };
 const readerCredentials = { accessKey: 'decaf2', secretKey: 'decaf3' };
@@ -109,6 +110,11 @@ const store = createServer(async (request, response) => {
     return reply(response, 404);
   }
   if (firstRound && ['read-back', '503-read-back'].includes(scenario)) return reply(response, 502, s3Error('BadGateway'));
+  if (firstRound && committed503) {
+    ++confirmationReads;
+    if (scenario === 'committed-503-read-back' && confirmationReads === 1)
+      return reply(response, 503, s3Error('SlowDown'));
+  }
   return objects.has(key) ? reply(response, 200, objects.get(key)) : reply(response, 404);
 });
 
@@ -240,10 +246,13 @@ try {
     assert.equal(concurrency.retriedCreates, retriedCreates);
     assert.equal(concurrency.retryAttempts, exhausted ? 3 : retriedCreates);
     assert.deepEqual(concurrency.retriedStatuses, retriedStatuses);
+    assert.equal(concurrency.confirmedAfter503, committed503 ? 1 : 0);
+    if (committed503) assert.equal(confirmationReads, scenario === 'committed-503-read-back' ? 2 : 1);
     const native = readNativeProbeOutput('[init] ' + JSON.stringify({ contract }));
     const validate = () => checkNativeProbe({
       ...native, mode: 'direct', endpointMatches: true, diagnosis: summarizeDirectProbe(native.concurrency),
     });
+    assert.equal(native.concurrency.confirmedAfter503, concurrency.confirmedAfter503);
     const relay = classifyNativeProbe(native.concurrency, relayRecords);
     const validateRelay = () => checkNativeProbe({ ...native, mode: 'relay', endpointMatches: true, diagnosis: relay });
     assert.deepEqual(relay.namedErrors, expectedErrors);

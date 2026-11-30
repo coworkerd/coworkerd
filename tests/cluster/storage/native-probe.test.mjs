@@ -73,12 +73,13 @@ test('the relay retains intermediate 503s and validates the product’s terminal
   const read = (statuses, errors) => {
     const contract = { ok: true, conditionalPutAtomic: true, policy: { ok: true },
       concurrency: { writers: 2, rounds: 1, statuses, errors, retriedCreates: 1,
-        retryAttempts: 1, retriedStatuses: { 412: 1 } } };
+        retryAttempts: 1, retriedStatuses: { 412: 1 }, confirmedAfter503: 1 } };
     const probe = readNativeProbeOutput('[init] ' + JSON.stringify({ contract }));
     return { ...probe, mode: 'relay', endpointMatches: true, diagnosis: classifyNativeProbe(probe.concurrency, relay) };
   };
   const recovered = read({ 200: 1, 412: 1 }, []);
   assert.deepEqual(recovered.concurrency.retriedStatuses, { 412: 1 });
+  assert.equal(recovered.concurrency.confirmedAfter503, 1);
   assert.equal(recovered.diagnosis.observedHttpErrors[0].status, 503);
   assert.deepEqual(recovered.diagnosis.namedErrors, []);
   assert.doesNotThrow(() => checkNativeProbe(recovered));

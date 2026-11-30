@@ -39,7 +39,7 @@ struct ObjectStoreConfig {
   uint32_t idleConnections = 64;
   uint32_t idleConnectionMs = 2000;
   uint32_t writeIdleConnectionMs = 1000;
-  // A complete S3 operation, including retries, read-back and listing pages. Zero derives it from the phase settings.
+  // Budget starting at the first retryable 503 for one request or listing page. Zero derives it from the phase settings.
   uint32_t operationTimeoutMs = 0;
   uint32_t max503Retries = 3;
   uint32_t retryInitialBackoffMs = 100;
@@ -144,6 +144,7 @@ struct CreateResult {
   // The create's outcome required reading the key after an ambiguous answer or a transport failure.
   bool readBack = false;
   uint32_t retries = 0;  // Additional conditional PUTs actually attempted.
+  bool confirmedAfter503 = false;  // Read-back confirmed our bytes after a retryable PUT reply.
 };
 
 // The terminal failure of create(), with the HTTP status, filtered S3 code, a fixed request category and retry count.
@@ -193,7 +194,7 @@ public:
   // One LIST page with max-keys=1; does not follow continuation tokens.
   kj::Promise<bool> hasAny(std::string prefix);
   // DELETE. A key that does not exist is removed as well (S3 answers 204 either way).
-  // A complete 503 is returned as a failure because another writer could recreate the key before a retry.
+  // A DELETE is sent once because the key may be recreated after an ambiguous response.
   kj::Promise<ObjectResponse> remove(std::string key);
   // Also used by the independent authentication probe (bucket creation and
   // unsigned requests). Normal callers use the operations above.
@@ -246,15 +247,15 @@ private:
   kj::HttpHeaderId lastModifiedHeader;
   // After `table`: the kept clients read their answers' headers with it.
   Lane lanes[2];
-  kj::TimePoint operationDeadline(bool create = false) const;
+  kj::TimePoint recoveryDeadline(bool create = false) const;
   // Returns false when the limit or the operation deadline leaves no time for another attempt.
   kj::Promise<bool> waitToRetry503(uint32_t retries, kj::TimePoint deadline);
-  // An optional deadline lets a listing or a conditional create and its read-back share one budget.
+  // A read-back inherits the create's 503 budget when one is running. Otherwise a retryable reply starts its own.
   kj::Promise<ObjectResponse> send(Call call, kj::Maybe<kj::TimePoint> deadline = kj::none);
   // One attempt, every phase bounded (connect, write, answer, each read): on a kept connection of the call's lane
   // unless `fresh` or none is young enough for it, else on a new one, with an HTTP client of its
   // own. Kept again only after its whole answer was read and its client destroyed; any failure on it closes it.
-  kj::Promise<ObjectResponse> exchange(const Call& call, kj::TimePoint deadline, bool fresh = false);
+  kj::Promise<ObjectResponse> exchange(const Call& call, kj::Maybe<kj::TimePoint> deadline, bool fresh = false);
   // The newest kept connection of the lane that is younger than `maxIdleMs` and still open, after closing the ones
   // past the lane's limit.
   kj::Maybe<kj::Own<Connection>> takeKept(Lane& lane, uint32_t maxIdleMs);

@@ -82,11 +82,17 @@ bool stateSegment(std::string_view segment) {
 }
 constexpr kj::Exception::DetailTypeId S3_REQUEST_DETAIL = 0x636f776b2d733372ull;
 
+bool expired(kj::Timer& timer, kj::Maybe<kj::TimePoint> deadline) {
+  KJ_IF_SOME(limit, deadline) { return timer.now() >= limit; }
+  return false;
+}
+
 // One phase of a request bounded in time: its timeout counted and named (connect, write, answer, read).
 template <typename T>
-kj::Promise<T> within(kj::Timer& timer, kj::TimePoint deadline, uint32_t ms, kj::Promise<T> promise, uint64_t& timeouts,
-    const char* phase) {
-  return timer.timeoutAt(std::min(deadline, timer.now() + ms * kj::MILLISECONDS), kj::mv(promise))
+kj::Promise<T> within(kj::Timer& timer, kj::Maybe<kj::TimePoint> deadline, uint32_t ms, kj::Promise<T> promise,
+    uint64_t& timeouts, const char* phase) {
+  const auto phaseLimit = timer.now() + ms * kj::MILLISECONDS;
+  return timer.timeoutAt(std::min(deadline.orDefault(phaseLimit), phaseLimit), kj::mv(promise))
       .catch_([&timeouts, phase](kj::Exception&& error) -> kj::Promise<T> {
         if (error.getType() != kj::Exception::Type::OVERLOADED) return kj::mv(error);
         ++timeouts;
@@ -332,7 +338,10 @@ std::string ObjectStoreConnections::json() const {
 }
 
 void ObjectStoreConfig::validateRetries() const {
-  KJ_REQUIRE(operationTimeoutMs <= 600000, "storage.operationTimeoutMs must be at most 600000");
+  const auto minimumMs = uint64_t{connectTimeoutMs} + std::max(readTimeoutMs, createTimeoutMs);
+  KJ_REQUIRE(operationTimeoutMs == 0 || (operationTimeoutMs >= minimumMs && operationTimeoutMs <= 900000),
+      "storage.operationTimeoutMs must be 0 or between connectTimeoutMs plus the larger reply timeout and 900000",
+      minimumMs);
   KJ_REQUIRE(max503Retries <= 10, "storage.max503Retries must be at most 10");
   KJ_REQUIRE(retryInitialBackoffMs > 0 && retryMaxBackoffMs >= retryInitialBackoffMs && retryMaxBackoffMs <= 60000,
       "storage retry backoff must satisfy 1 <= retryInitialBackoffMs <= retryMaxBackoffMs <= 60000");
@@ -408,11 +417,14 @@ kj::Exception ObjectStore::sanitized(const kj::Exception& error) {
   return result;
 }
 
-kj::TimePoint ObjectStore::operationDeadline(bool create) const {
-  auto now = timer.now();
+kj::TimePoint ObjectStore::recoveryDeadline(bool create) const {
+  const auto now = timer.now();
   if (settings.operationTimeoutMs != 0) return now + settings.operationTimeoutMs * kj::MILLISECONDS;
-  const auto answerMs = create ? settings.createTimeoutMs : settings.readTimeoutMs;
-  return now + settings.connectTimeoutMs * kj::MILLISECONDS + std::max(30000u, answerMs) * kj::MILLISECONDS;
+  // Leave room for read-back and at least one replay, including a full create answer wait and the backoff.
+  const auto connectionAndAnswer = int64_t{settings.connectTimeoutMs} +
+      (create ? settings.createTimeoutMs : settings.readTimeoutMs);
+  const auto backoff = int64_t{settings.max503Retries} * settings.retryMaxBackoffMs;
+  return now + std::max(int64_t{30000}, 2 * connectionAndAnswer + backoff) * kj::MILLISECONDS;
 }
 
 kj::Promise<bool> ObjectStore::waitToRetry503(uint32_t retries, kj::TimePoint deadline) {
@@ -426,13 +438,10 @@ kj::Promise<bool> ObjectStore::waitToRetry503(uint32_t retries, kj::TimePoint de
   co_return timer.now() < deadline;
 }
 
-kj::Promise<ObjectResponse> ObjectStore::send(Call call, kj::Maybe<kj::TimePoint> sharedDeadline) {
+kj::Promise<ObjectResponse> ObjectStore::send(Call call, kj::Maybe<kj::TimePoint> deadline) {
   KJ_REQUIRE(safeKey(call.key), "invalid object key");
-  const auto deadline = sharedDeadline.orDefault(operationDeadline());
   if (settings.backend == "directory") co_return co_await exchange(call, deadline);
-  if (timer.now() >= deadline) kj::throwFatalException(operationTimeout());
   const bool read = call.method == kj::HttpMethod::GET || call.method == kj::HttpMethod::HEAD;
-  const bool canRetryTransport = read || call.method == kj::HttpMethod::DELETE;
   bool fresh = false, retriedTransport = false;
   uint32_t retries503 = 0;
   std::optional<ObjectResponse> last503;
@@ -447,15 +456,16 @@ kj::Promise<ObjectResponse> ObjectStore::send(Call call, kj::Maybe<kj::TimePoint
     }
     KJ_IF_SOME(error, failure) {
       if (error.getType() != kj::Exception::Type::OVERLOADED) ++statistics.failures;
-      if (timer.now() >= deadline && last503 && error.getDetail(S3_HTTP_DETAIL) == kj::none)
+      if (expired(timer, deadline) && last503 && error.getDetail(S3_HTTP_DETAIL) == kj::none)
         co_return std::move(*last503);
-      if (!canRetryTransport || retriedTransport || timer.now() >= deadline) kj::throwFatalException(sanitized(error));
+      if (!read || retriedTransport || expired(timer, deadline)) kj::throwFatalException(sanitized(error));
       retriedTransport = true;
       fresh = true;
       ++statistics.retries;
       continue;
     }
-    // A DELETE that took effect before returning 503 could remove a replacement object on replay.
+    // A DELETE may already have taken effect after any failure, including a lost reply. A replay could remove
+    // a new value at the same key, for example a republished alarm marker or code object.
     if (call.method == kj::HttpMethod::DELETE || !retryable503(response, call.method)) co_return response;
     if (!read && retries503 == 0) {
       // A delayed mutable overwrite could replace a newer value. Replay only when the key commits to these bytes.
@@ -464,7 +474,8 @@ kj::Promise<ObjectResponse> ObjectStore::send(Call call, kj::Maybe<kj::TimePoint
           !contentKey(call.key) || call.key.size() - slash - 1 != 64 ||
           std::string_view(call.key).substr(slash + 1) != objectSha256(call.bytes)) co_return response;
     }
-    if (!(co_await waitToRetry503(retries503, deadline))) co_return response;
+    if (deadline == kj::none) deadline = recoveryDeadline();
+    if (!(co_await waitToRetry503(retries503, KJ_ASSERT_NONNULL(deadline)))) co_return response;
     last503 = std::move(response);
     fresh = false;
     ++retries503;
@@ -529,7 +540,7 @@ kj::Promise<void> ObjectStore::sweepKept(Lane& lane) {
   lane.sweeping = false;
 }
 
-kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::TimePoint deadline, bool fresh) {
+kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj::TimePoint> deadline, bool fresh) {
   const auto method = call.method;
   const auto& key = call.key;
   const auto& bytes = call.bytes;
@@ -623,7 +634,7 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::TimePoin
   // answer's within readTimeoutMs of the one before, and the answer itself within readTimeoutMs -- a create's within
   // createTimeoutMs.
   const auto target = path + (query.empty() ? "" : '?' + query);
-  if (timer.now() >= deadline) kj::throwFatalException(operationTimeout());
+  if (expired(timer, deadline)) kj::throwFatalException(operationTimeout());
   auto& lane = lanes[static_cast<size_t>(call.lane)];
   auto& counts = *lane.counts;
   const bool write = method == kj::HttpMethod::PUT || method == kj::HttpMethod::POST;
@@ -778,7 +789,8 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
   KJ_REQUIRE(!key.empty(), "create needs a key");
   KJ_REQUIRE(safeKey(key), "invalid object key");
   const Call call{kj::HttpMethod::PUT, key, std::move(bytes), true, {}, true, nullptr, std::move(payloadSha256)};
-  const auto deadline = operationDeadline(true);
+  // A lost reply already had a read-back and one replay before HTTP backoff was added. Keep their phase budgets.
+  kj::Maybe<kj::TimePoint> deadline;
   uint32_t attempts = 0, retries503 = 0;
   bool retriedTransport = false;
   std::optional<ObjectResponse> last503;
@@ -805,14 +817,15 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
       }
 
       // A 503 can follow a committed create. The key also resolves a lost answer, or a conflict after either.
-      if (timer.now() < deadline) {
+      if (busy && deadline == kj::none) deadline = recoveryDeadline(true);
+      if (!expired(timer, deadline)) {
         ++statistics.createsReadBack;
         ObjectResponse back;
         try {
           back = co_await send({kj::HttpMethod::GET, key, ""}, deadline);
         } catch (kj::Exception& error) {
           ++statistics.createsUnknown;
-          if (timer.now() >= deadline && error.getDetail(S3_HTTP_DETAIL) == kj::none) {
+          if (expired(timer, deadline) && error.getDetail(S3_HTTP_DETAIL) == kj::none) {
             if (busy) failHttp("object create failed: ", response);
             if (last503) failHttp("object create failed: ", *last503);
           }
@@ -822,20 +835,21 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
         if (back.status == 200) {
           const bool own = back.bytes == call.bytes;
           ++(own ? statistics.createsConfirmed : statistics.createsFoundOther);
-          co_return CreateResult{own, own ? 200u : 412u, back.dateUnixMs, true, attempts - 1};
+          co_return CreateResult{own, own ? 200u : 412u, back.dateUnixMs, true, attempts - 1,
+              own && (busy || last503.has_value())};
         }
         if (back.status != 404) {
           ++statistics.createsUnknown;
           failHttp("object store read failed: ", back, true);
         }
-        if (busy && (co_await waitToRetry503(retries503, deadline))) {
+        if (busy && (co_await waitToRetry503(retries503, KJ_ASSERT_NONNULL(deadline)))) {
           last503 = std::move(response);
           ++retries503;
           ++statistics.retries503;
           ++statistics.retries;
           continue;
         }
-        if (failure != kj::none && !retriedTransport && timer.now() < deadline) {
+        if (failure != kj::none && !retriedTransport && !expired(timer, deadline)) {
           retriedTransport = true;
           ++statistics.retries;
           continue;
@@ -844,7 +858,7 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
       ++statistics.createsUnknown;
       if (busy) failHttp("object create failed: ", response);
       KJ_IF_SOME(error, failure) {
-        if (timer.now() >= deadline && last503 && error.getDetail(S3_HTTP_DETAIL) == kj::none)
+        if (expired(timer, deadline) && last503 && error.getDetail(S3_HTTP_DETAIL) == kj::none)
           failHttp("object create failed: ", *last503);
         kj::throwFatalException(sanitized(error));
       }
@@ -883,12 +897,11 @@ kj::Promise<ObjectListing> ObjectStore::list(std::string prefix, uint32_t maxKey
   KJ_REQUIRE(maxKeys >= 1 && maxKeys <= 1000, "a listing page holds 1 to 1000 keys");
   ObjectListing listing;
   std::string token;
-  const auto deadline = operationDeadline();
   while (true) {
     Call call{kj::HttpMethod::GET, "", "", true,
         {{"list-type", "2"}, {"max-keys", std::to_string(maxKeys)}, {"prefix", prefix}}};
     if (!token.empty()) call.query.emplace_back("continuation-token", token);
-    auto response = co_await send(std::move(call), deadline);
+    auto response = co_await send(std::move(call));
     if (response.status != 200) failHttp("object listing failed: ", response);
     const std::string_view xml(response.bytes);
     requireStorage(xml.find("<ListBucketResult") != std::string_view::npos, "object listing answer is not a listing");

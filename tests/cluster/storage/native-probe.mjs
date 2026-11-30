@@ -92,7 +92,7 @@ export function readNativeProbeOutput(logs) {
   const init = { attempts: integer(startup?.attempts), seconds: integer(startup?.seconds) };
   if (!contract) return { init };
   const { writers, rounds, elapsedMs, statuses, createdPerRound, roundsWithExactlyOneCreated,
-    roundsWithMoreThanOne, roundsWithNone, errors, retriedCreates, retryAttempts, retriedStatuses } = contract.concurrency ?? {};
+    roundsWithMoreThanOne, roundsWithNone, errors, retriedCreates, retryAttempts, retriedStatuses, confirmedAfter503 } = contract.concurrency ?? {};
   const known = new Set(['200', '409', '412', 'error']);
   const counts = Object.entries(statuses ?? {}).filter(([status, count]) =>
     (status === 'error' || /^[1-5][0-9]{2}$/.test(status)) && Number.isSafeInteger(count) && count >= 0);
@@ -111,6 +111,7 @@ export function readNativeProbeOutput(logs) {
       roundsWithExactlyOneCreated: integer(roundsWithExactlyOneCreated),
       roundsWithMoreThanOne: integer(roundsWithMoreThanOne), roundsWithNone: integer(roundsWithNone), validCounts,
       ...(finalErrors !== undefined ? { errors: finalErrors } : {}),
+      ...(Number.isSafeInteger(confirmedAfter503) && confirmedAfter503 >= 0 ? { confirmedAfter503 } : {}),
       ...(Number.isSafeInteger(retriedCreates) && Number.isSafeInteger(retryAttempts) ? {
         retriedCreates, retryAttempts, retriedStatuses: retryOutcomes,
       } : {}) },

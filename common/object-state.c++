@@ -327,7 +327,7 @@ std::string ConditionalPutMeasurement::json() const {
   index = 0;
   for (const auto& [status, count] : retriedStatuses)
     out << (index++ ? "," : "") << json::quote(status) << ":" << count;
-  out << "},\"elapsedMs\":" << elapsedMs << "}";
+  out << "},\"confirmedAfter503\":" << confirmedAfter503 << ",\"elapsedMs\":" << elapsedMs << "}";
   return out.str();
 }
 
@@ -374,6 +374,7 @@ kj::Promise<ConditionalPutMeasurement> measureConditionalPut(ObjectStore& store,
         status = std::to_string(result->status);
         retries = result->retries;
         if (result->created) ++created;
+        if (result->confirmedAfter503) ++measurement.confirmedAfter503;
       } else {
         auto& failure = std::get<ObjectCreateFailure>(outcome);
         status = "error";
