@@ -713,7 +713,7 @@ private:
   struct PeerBuffer {
     std::string nodeId, instance;
     uint64_t nodeEpoch = 0, streamId = 0;
-    uint64_t receiverEpoch = 0;  // Nonzero only for an append-before-ACK stream.
+    uint64_t receiverEpoch = 0;  // Receiver epoch negotiated by the current protected stream.
     std::optional<kj::ForkedPromise<void>> appendTail;
     // An uncompleted retry is compared at admission so pipelined calls can
     // release their payloads before the ordered completion runs.
@@ -725,7 +725,11 @@ private:
     double openedAtMs = 0, lastAppendMs = 0;
     std::string fragment;                  // the pieces of a record whose last call has not come yet
     std::map<uint64_t, std::string> held;  // nodeSeq -> the encoded record
-    std::map<uint64_t, LogRecord> positions;  // validated metadata without frame/header bytes
+    struct HeldPosition {
+      LogRecord record;  // validated metadata without frame/header bytes
+      uint64_t receiverEpoch;  // epoch in the append receipt, zero for legacy RAM admission
+    };
+    std::map<uint64_t, HeldPosition> positions;
     // Appended records awaiting a successful credit check. Keep their bytes
     // for exact retry matching and leave them out of the live recovery tail.
     std::set<uint64_t> uncredited;
@@ -746,7 +750,7 @@ private:
   bool incomingRoom(uint64_t bytes) const;
   void clearIncomingFragment(PeerBuffer& buffer);
   AppendResult prepareIncoming(PeerBuffer& buffer, std::string_view& bytes, bool partial, std::string& reassembled);
-  void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded, bool credit = true);
+  void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded, uint64_t receiptEpoch = 0);
   PeerBuffer* currentPersistentIncoming(uint64_t streamId);
   std::string persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record);
   AppendResult creditPersistentRecord(PeerBuffer& buffer, uint64_t sequence, bool partial);

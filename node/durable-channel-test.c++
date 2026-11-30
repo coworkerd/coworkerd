@@ -3555,6 +3555,7 @@ namespace coworkerd { void runPeerJournalTests(); }
 #ifdef __linux__
 namespace coworkerd { void runPeerJournalWorkerTests(); }
 namespace coworkerd { void runPeerJournalCreditTests(); }
+namespace coworkerd { void runPeerJournalReceiverEpochTests(); }
 #endif
 
 int main(int argc, char* argv[]) {
@@ -3567,6 +3568,7 @@ int main(int argc, char* argv[]) {
     coworkerd::DurableLogChannelTest::persistentPeerAppendWorker();
   }
   else if (mode == "peer-journal-credit") coworkerd::runPeerJournalCreditTests();
+  else if (mode == "peer-journal-epoch") coworkerd::runPeerJournalReceiverEpochTests();
 #endif
   else if (mode == "persistent-peer-append") coworkerd::DurableLogChannelTest::persistentPeerAppend();
   else if (mode == "persistent-peer-append-queue-limit") coworkerd::DurableLogChannelTest::persistentPeerAppendQueueLimit();
