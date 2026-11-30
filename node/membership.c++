@@ -153,6 +153,7 @@ public:
   void ownSuspects(std::function<std::string()> callback) override { ownSuspectsCallback = std::move(callback); }
 
   void setDurableProcesses(uint32_t count) override { state.durableProcesses = count; }
+  void setPeerCapabilities(PeerCapabilities capabilities) override { peerCapabilities = capabilities; }
 
   kj::Promise<void> writeSuspects(std::string bytes) override {
     KJ_REQUIRE(epoch && !stopping && !state.identityTaken && !state.selfExpired, "no live epoch to write the suspects object for",
@@ -319,6 +320,7 @@ private:
   std::map<std::pair<std::string, uint64_t>, std::string> suspectsEtags;
   // The registrations this process created (its epochs, once read back).
   std::set<uint64_t> created;
+  PeerCapabilities peerCapabilities = 0;
   // (node, epoch) -> its heartbeat's record, read once for its address.
   std::map<std::pair<std::string, uint64_t>, MemberRecord> addresses;
   LeaseTracker lease;
@@ -358,12 +360,13 @@ private:
     record.startedAtUnixMs = startedAtUnixMs;
     record.writtenAtUnixMs = nowUnixMs();
     record.durableProcesses = state.durableProcesses;
+    record.peerCapabilities = peerCapabilities;
     return record;
   }
 
   Member selfMember() const {
     return {serverId, config.advertisedAddress, std::to_string(epoch), startedAtUnixMs, state.draining ? "draining" : "active",
-        state.lastHeartbeatAtUnixMs, 0, state.durableProcesses, instance};
+        state.lastHeartbeatAtUnixMs, 0, state.durableProcesses, instance, peerCapabilities};
   }
 
   kj::Promise<std::pair<ObjectListing, ClockSample>> timedList(std::string prefix) {
@@ -797,7 +800,8 @@ private:
       auto record = co_await addressOf(live.id, live.epoch);
       if (!record) continue;
       next[live.id] = {live.id, record->address, std::to_string(live.epoch), record->startedAtUnixMs,
-          live.draining ? "draining" : "active", live.heartbeatUnixMs, live.ageMs, record->durableProcesses, record->instance};
+          live.draining ? "draining" : "active", live.heartbeatUnixMs, live.ageMs, record->durableProcesses,
+          record->instance, record->peerCapabilities};
     }
     std::erase_if(addresses, [&](const auto& entry) { return !seen.contains(entry.first); });
     // The suspects objects ride this listing: a live member's is read only when its ETag changed since the last read.
@@ -1106,7 +1110,8 @@ std::string MembershipView::json() const {
       auto value = memberJson(member);
       value.pop_back();
       output << (index++ ? "," : "") << value << ",\"heartbeatUnixMs\":" << member.heartbeatUnixMs
-             << ",\"heartbeatAgeMs\":" << member.heartbeatAgeMs << ",\"durableProcesses\":" << member.durableProcesses << "}";
+             << ",\"heartbeatAgeMs\":" << member.heartbeatAgeMs << ",\"durableProcesses\":" << member.durableProcesses
+             << ",\"peerCapabilities\":\"" << member.peerCapabilities << "\"}";
     }
     output << "]}";
     return output.str();
