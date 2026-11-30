@@ -420,6 +420,11 @@ std::string encodeRecord(const LogRecord& record, std::optional<TransactionPart>
   return out;
 }
 
+// SQLite numbers frames from one. The position after the last uint32 frame is a 64-bit cursor.
+bool validWalFrameRange(const LogRecord& record) {
+  return record.firstFrame && record.frames && uint64_t(record.firstFrame) + record.frames - 1 <= UINT32_MAX;
+}
+
 const char* frameShapeError(const LogRecord& record, size_t frameBytes) {
   if (record.pageSize < 512 || record.pageSize > 65536 || !record.frames) return "frames";
   if (frameBytes != uint64_t(record.frames) * (24 + record.pageSize)) return "frame bytes";
@@ -509,7 +514,7 @@ std::optional<LogRecord> decodeRecord(
   }
   if (multipart) {
     if (auto reason = partMetadataError(record, **part, !header.empty())) return fail(reason);
-    if (!record.firstFrame || uint64_t(record.firstFrame) + record.frames > UINT32_MAX ||
+    if (!validWalFrameRange(record) ||
         !walCommitBoundary(record, frames, (**part).final)) {
       return fail("transaction part WAL commit boundary");
     }
@@ -862,6 +867,7 @@ bool DatabaseReplay::apply(const LogRecord& record, std::string* error) {
   if (!haveHeader) return refuse("frames without their generation's header");
   if (record.pageSize != pageSize || record.salt1 != salt1 || record.salt2 != salt2)
     return refuse("frames of another generation");
+  if (!validWalFrameRange(record)) return refuse("invalid WAL frame range");
   if (record.firstFrame != nextFrame) return refuse("a gap in the frames");
   const size_t frameSize = 24 + size_t(pageSize);
   const auto* frames = reinterpret_cast<const unsigned char*>(record.frameBytes.data());
@@ -893,7 +899,7 @@ bool DatabaseReplay::apply(const LogRecord& record, std::string* error) {
   }
   cksum1 = s1;
   cksum2 = s2;
-  nextFrame = record.firstFrame + record.frames;
+  nextFrame = uint64_t(record.firstFrame) + record.frames;
   ++records;
   return true;
 }
@@ -941,7 +947,7 @@ TransactionBoundaryValidator::Result TransactionBoundaryValidator::push(
 
   if (record.kind == LogRecordKind::FRAMES) {
     if (auto reason = frameShapeError(record, record.frameBytes.size())) return refuse(reason);
-    if (!record.firstFrame || uint64_t(record.firstFrame) + record.frames > std::numeric_limits<uint32_t>::max())
+    if (!validWalFrameRange(record))
       return refuse("invalid WAL frame range");
     if (!walCommitBoundary(record, record.frameBytes, !part || part->final))
       return refuse("WAL commit frames disagree with the record boundary");
@@ -3626,10 +3632,9 @@ void DurableLog::checkConfirmations() {
           flight.part->number != i || flight.part->final != (i + 1 == parts.size())) return false;
       const auto& part = record->second;
       if (part.kind != LogRecordKind::FRAMES || part.nodeEpoch != nodeEpoch || part.nodeSeq != parts[i] ||
-          !sameTransactionWal(identity, part) || !part.frames || part.firstFrame != nextFrame ||
+          !sameTransactionWal(identity, part) || !validWalFrameRange(part) || part.firstFrame != nextFrame ||
           part.commits != uint32_t(flight.part->final)) return false;
       nextFrame += part.frames;
-      if (nextFrame > UINT32_MAX) return false;
     }
     if (first.peers.empty()) {
       if (parts.back() <= flushedSeq) return true;
