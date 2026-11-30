@@ -45,7 +45,6 @@ class DurableRootGuard;
 struct SegmentReadStats;  // node/recovery-history.h
 class SegmentDecodeCache;  // node/recovery-history.h
 class PeerJournalWorker;
-struct TransactionRecord;  // node/durable-transaction.h
 struct TransactionPart {
   uint64_t firstSequence;  // owner sequence of part zero in this source epoch, object and facet
   uint32_t number;         // zero-based within the transaction
@@ -122,6 +121,12 @@ struct LogRecord {
     return objectName + "/" + std::to_string(dataEpoch) + "/" + std::to_string(facetId);
   }
 };
+
+struct TransactionRecord {
+  LogRecord record;
+  std::optional<TransactionPart> part;  // absent on legacy records
+};
+
 // The record includes a CRC32C. Peers check it when accepting records so a corrupt record is refused
 // before it can reach a rebuild.
 std::string encodeLogRecord(const LogRecord& record);
@@ -279,9 +284,10 @@ struct DurableTailAsk {
   uint32_t shard = 0;
   uint64_t shardEpoch = 0, ownerNodeEpoch = 0, afterSeq = 0;
   std::string objectId;  // Empty means the legacy shard-wide request.
+  bool acceptMultipart = false;
 };
 struct DurableTailAnswer {
-  std::vector<LogRecord> records;
+  std::vector<TransactionRecord> records;
   uint64_t firstSeq = 0, lastSeq = 0, droppedTo = 0;
   uint32_t count = 0;
   bool more = false;
@@ -342,6 +348,7 @@ public:
   public:
     virtual ~PeerSink() noexcept(false) = default;
     virtual bool usesPersistentAppend() const { return false; }
+    virtual bool supportsMultipartAppend() const { return false; }
     // The records, each behind its length: the answer is the highest sequence the peer holds of this stream, or a
     // refusal (its buffer is full, or this owner has been fenced).
     struct Accepted {
@@ -519,7 +526,7 @@ public:
   // ---- As a peer ----
   // A log stream another node opens here: "" and a stream id, or the refusal.
   std::string openIncoming(const std::string& nodeId, uint64_t nodeEpoch, const std::string& instance,
-      const std::string& destinationEpoch, uint64_t firstSeq, uint64_t& streamId, bool persistent = false);
+      const std::string& destinationEpoch, uint64_t firstSeq, uint64_t& streamId, bool persistent = false, bool multipart = false);
   struct AppendResult {
     uint64_t accepted = 0;
     std::string refusal;
@@ -663,6 +670,7 @@ private:
     size_t bytes = 0;
     uint32_t endsAtFrame = 0;
     uint64_t generation = 0;
+    std::optional<TransactionPart> part;
   };
   // A durable process's channel.
   struct Channel {
@@ -692,6 +700,7 @@ private:
     std::string bytes;
     bool partial = false;
     uint32_t recordOffset = 0;
+    bool multipart = false;
   };
   struct PeerStream {
     // Requests retain their sink until they settle, even after this session has been retired.
@@ -713,6 +722,9 @@ private:
     // append carries the peer's highest sequence, which can be above them: a record counts as held by a peer only
     // when the peer took it -- the answer to its last (or only) piece.
     std::set<uint64_t> refusedSeqs;
+    // Exact durable end-of-record receipts for this session, never inferred
+    // from the cumulative highest sequence or borrowed from a retired session.
+    std::set<uint64_t> multipartReceipts;
     // A record refused because the peer's buffer was full is sent again on the same session after a growing
     // wait (FULL_RETRY_FIRST_MS, doubled, at most FULL_RETRIES times) until it is taken or no longer waits.
     struct Retry { uint32_t attempts = 0; bool pending = false; };
@@ -723,6 +735,7 @@ private:
     std::string nodeId, instance;
     uint64_t nodeEpoch = 0, streamId = 0;
     uint64_t receiverEpoch = 0;  // Receiver epoch negotiated by the current protected stream.
+    bool multipart = false;
     std::optional<kj::ForkedPromise<void>> appendTail;
     // An uncompleted retry is compared at admission so pipelined calls can
     // release their payloads before the ordered completion runs.
@@ -737,6 +750,7 @@ private:
     struct HeldPosition {
       LogRecord record;  // validated metadata without frame/header bytes
       uint64_t receiverEpoch;  // epoch in the append receipt, zero for legacy RAM admission
+      std::optional<TransactionPart> part;
     };
     std::map<uint64_t, HeldPosition> positions;
     // Appended records awaiting a successful credit check. Keep their bytes
@@ -759,7 +773,8 @@ private:
   bool incomingRoom(uint64_t bytes) const;
   void clearIncomingFragment(PeerBuffer& buffer);
   AppendResult prepareIncoming(PeerBuffer& buffer, std::string_view& bytes, bool partial, std::string& reassembled);
-  void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded, uint64_t receiptEpoch = 0);
+  void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded,
+      uint64_t receiptEpoch = 0, std::optional<TransactionPart> part = std::nullopt);
   PeerBuffer* currentPersistentIncoming(uint64_t streamId);
   std::string persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record);
   AppendResult creditPersistentRecord(PeerBuffer& buffer, uint64_t sequence, bool partial);

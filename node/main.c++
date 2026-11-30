@@ -23,6 +23,7 @@
 #include "support.h"
 #include "membership.h"
 #include "durable-log.h"
+#include "durable-transaction.h"
 #include "database-seed.h"
 #include "durable-shards.h"
 #include "durable-root-guard.h"
@@ -5608,7 +5609,7 @@ private:
                std::string_view(reinterpret_cast<const char*>(records.begin()), records.size()), &error)) {
         auto record = coworkerd::decodeLogRecord(encoded);
         KJ_REQUIRE(record.has_value(), "a peer tail contains an invalid record");
-        answer.records.push_back(std::move(*record));
+        answer.records.push_back({std::move(*record), std::nullopt});
       }
       KJ_REQUIRE(error.empty(), "a peer tail is truncated", error.c_str());
       KJ_REQUIRE(answer.count == answer.records.size(), "a peer tail's record count does not match");
@@ -6354,7 +6355,10 @@ public:
       co_return;
     }
     std::vector<std::string> encoded;
-    for (const auto& record : answer.records) encoded.push_back(coworkerd::encodeLogRecord(record));
+    for (const auto& entry : answer.records) {
+      encoded.push_back(entry.part ? coworkerd::encodeTransactionPart(entry.record, *entry.part)
+                                   : coworkerd::encodeLogRecord(entry.record));
+    }
     const auto bytes = coworkerd::frameRecords(encoded);
     result.setRecords(kj::arrayPtr(reinterpret_cast<const kj::byte*>(bytes.data()), bytes.size()));
     result.setFirstSeq(answer.firstSeq);

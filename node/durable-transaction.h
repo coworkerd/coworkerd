@@ -1,13 +1,9 @@
 #pragma once
 
 #include "durable-log.h"
+#include <span>
 
 namespace coworkerd {
-
-struct TransactionRecord {
-  LogRecord record;
-  std::optional<TransactionPart> part;  // absent on legacy records
-};
 
 // Wire kind 5 uses the legacy frames layout with the first owner sequence,
 // part number and final flag before the optional WAL header. The record CRC
@@ -15,7 +11,13 @@ struct TransactionRecord {
 // boundaries. The legacy decoder refuses kind 5.
 std::string encodeTransactionPart(const LogRecord& record, TransactionPart part);
 uint64_t encodedTransactionPartSize(const LogRecord& record);
+bool isTransactionPart(std::string_view bytes);
 std::optional<TransactionRecord> decodeTransactionRecord(std::string_view bytes, std::string* error = nullptr);
+std::optional<TransactionRecord> decodeTransactionMetadata(std::string_view bytes, std::string* error = nullptr);
+// Both owner and holder journals expand at most this many positions from one
+// exclusion frame. The emitter must also fit the encoded ranges in a control.
+constexpr uint32_t MAX_TRANSACTION_PARTS = 4096;
+bool validTransactionRanges(uint64_t firstSequence, std::span<const std::pair<uint64_t, uint64_t>> ranges);
 
 struct TransactionSegment {
   SegmentHeader header;
