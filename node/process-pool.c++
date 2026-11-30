@@ -833,6 +833,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
     if (!shared)
       refuseOwner("native execution owner unavailable before submission");
+    capnp::Capability::Client budgetToken = nullptr;
     uint64_t budgetTicket = 0;
     bool ticketSubmitted = false;
     auto cancelBudget = kj::defer([&] {
