@@ -3633,17 +3633,33 @@ struct DurableLogChannelTest {
         KJ_REQUIRE(neighbor.has_value() && !neighbor->segments.empty() && log.records.contains(1) &&
             log.records.contains(3) && !log.sealedSeq && trims.empty(),
             "a pending fenced transaction holds its own bytes and the global trim while the neighbor publishes");
-        add(recoveryPage(ns + "/" + b, done), 4, std::nullopt);
-        log.sealNow("test").wait(io.waitScope);
-        KJ_REQUIRE(log.readManifest(ns, b).wait(io.waitScope)->revision > neighbor->revision &&
-            log.sealedSeq == 0 && trims.empty(), "new unrelated writes also make progress");
+        // While A awaits proof, each new B commit causes one upload. Empty ticks cannot
+        // resend the history that B has already published, even when the global trim stays at zero.
+        store.measuredSegmentPrefix = nodeLogPrefix("new");
+        uint64_t expectedBytes = 0;
+        const uint64_t finalSequence = 27;
+        auto revision = neighbor->revision;
+        for (uint64_t seq = 4; seq <= finalSequence; ++seq) {
+          add(recoveryPage(ns + "/" + b, done), seq, std::nullopt);
+          log.sealNow("neighbor").wait(io.waitScope);
+          const auto latest = log.readManifest(ns, b).wait(io.waitScope);
+          KJ_REQUIRE(latest.has_value() && latest->revision == revision + 1 &&
+              !latest->segments.empty() && latest->segments.back().lastSeq == seq);
+          revision = latest->revision;
+          const auto key = nodeSegmentKey("new", 9, latest->segments.back().segment);
+          expectedBytes += store.objects.at(key).size();
+          log.sealNow("unchanged").wait(io.waitScope);
+          KJ_REQUIRE(log.sealedSeq == 0 && trims.empty() && store.segmentUploads.size() == seq - 3 &&
+              store.segmentUploads.at(key) == 1 && store.segmentUploadBytes == expectedBytes &&
+              log.readManifest(ns, b).wait(io.waitScope)->revision == revision);
+        }
         successor.segments = complete;
         ++successor.revision;
         store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
         log.sealNow("test").wait(io.waitScope);
         log.sealNow("test").wait(io.waitScope);
-        KJ_REQUIRE(log.transferredTailRecords == 2 && log.records.empty() && log.sealedSeq == 4 &&
-            !trims.empty() && trims.back() == 4, "the later proof unblocks the complete published prefix");
+        KJ_REQUIRE(log.transferredTailRecords == 2 && log.records.empty() && log.sealedSeq == finalSequence &&
+            !trims.empty() && trims.back() == finalSequence && store.segmentUploadBytes == expectedBytes, "the later proof unblocks the complete published prefix");
         return;
       }
       successor.segments.pop_back();
