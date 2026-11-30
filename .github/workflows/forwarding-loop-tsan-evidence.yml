@@ -1,0 +1,56 @@
+name: Forwarding loop TSan repeat evidence
+on:
+  push:
+    branches: [codex/95-forwarding-loop-tsan-evidence]
+permissions:
+  contents: read
+jobs:
+  forwarding-loop-tsan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CXX: clang++-19
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 86a19d3fecbc1cb7c270f3f57e7444f4db8e39cb
+          persist-credentials: false
+      - name: Verify source and install build tools
+        run: |
+          mkdir -p reports
+          {
+            printf 'head=%s\ntree=%s\nworkflow=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})" "$GITHUB_SHA"
+            uname -a
+          } | tee reports/source.txt
+          test "$(git rev-parse HEAD)" = 86a19d3fecbc1cb7c270f3f57e7444f4db8e39cb
+          test "$(git rev-parse HEAD^{tree})" = e10c9e76ae7112a8757e1aac4e6900ff0bbd9c6e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 llvm-19 libclang-rt-19-dev libstdc++-14-dev cmake ninja-build libssl-dev
+          clang++-19 --version | tee reports/compiler.txt
+      - name: Qualify TSan and build the focused instrumented tests
+        run: |
+          sudo -n sysctl -w vm.mmap_rnd_bits=28 || true
+          bash scripts/check-routing-tsan.sh build/routing-tsan 2>&1 | tee reports/focused.log
+          sha256sum build/routing-tsan/coworkerd-forwarding-loop-test | tee reports/binary.sha256
+      - name: Repeat the 1 2 and 4 loop cases under TSan
+        env:
+          TSAN_OPTIONS: halt_on_error=1:exitcode=66:external_symbolizer_path=/usr/bin/llvm-symbolizer-19
+        run: |
+          ctest --test-dir build/routing-tsan --no-tests=error --output-on-failure --parallel 3 \
+            --repeat until-fail:20 -R '^node-forwarding-loop-(one|two|four)$' 2>&1 | tee reports/repeat.log
+          for case in one two four; do
+            count=$(grep -Ec "Test +#[0-9]+: node-forwarding-loop-${case} +[.]+ +Passed" reports/repeat.log)
+            printf '%s consecutive passes: %s\n' "$case" "$count" | tee -a reports/repeat-summary.txt
+            test "$count" = 20
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: forwarding-loop-tsan-evidence
+          path: reports/
+          if-no-files-found: error
