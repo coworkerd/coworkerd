@@ -28,19 +28,23 @@ std::optional<TransactionSegment> decodeTransactionSegment(const std::string& by
 // Build one store segment within its byte ceiling. A group may span several
 // segments. The caller must publish their references together after validating
 // the complete group.
-class RecoverySegmentBuilder {
+class TransactionSegmentBuilder {
 public:
-  RecoverySegmentBuilder(SegmentHeader header, uint64_t targetBytes);
+  TransactionSegmentBuilder(SegmentHeader header, uint64_t targetBytes);
   bool add(const LogRecord& record, std::optional<TransactionPart> part = std::nullopt);
+  // The owner already holds the encoded record. Share it until finish().
+  bool addEncoded(const LogRecord& record, std::shared_ptr<const std::string> bytes);
   std::string finish();
   const SegmentHeader& segmentHeader() const { return header; }
 
 private:
+  bool add(const LogRecord& record, uint64_t size, kj::FunctionParam<std::shared_ptr<const std::string>()> retain);
+
   SegmentHeader header;
   uint64_t targetBytes;
   uint64_t wireBytes;
   std::map<std::pair<std::string, uint32_t>, SegmentIndexEntry> index;
-  std::vector<std::string> encoded;
+  std::vector<std::shared_ptr<const std::string>> encoded;
 };
 
 // Validate one facet in replay order after its snapshot cut. A caller keeps
