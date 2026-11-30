@@ -177,6 +177,7 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
 struct NativeExecutionAttempt @0xc86eefa95bc791bd {
   endpoint @0 :NativeExecutionEndpoint;
   invocationId @1 :Text;
+  # Assigned in wire submission order. A sequence need only exceed the previous one.
   sequence @2 :UInt64;
 }
 

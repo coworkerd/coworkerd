@@ -4,6 +4,7 @@
 #include "rpc-clock.h"
 
 #include <capnp/membrane.h>
+#include <kj/function.h>
 #include <limits>
 #include <memory>
 
@@ -55,7 +56,32 @@ using NativeExecutionOpenResult = kj::OneOf<NativeExecutionPrepared, NativeExecu
 // The socket and RPC system belong to the dialing node loop. The process
 // pool owns routing and preconnected sockets separately.
 class NativeRpcSession final: public std::enable_shared_from_this<NativeRpcSession> {
+  using ExecutionOpenRequest = capnp::Request<v1::rpc::NativeExecutionSession::OpenParams,
+      v1::rpc::NativeExecutionSession::OpenResults>;
+
 public:
+  class PreparedOpen {
+  public:
+    PreparedOpen(PreparedOpen&&) = default;
+    KJ_DISALLOW_COPY(PreparedOpen);
+
+    // Registration is synchronous and must finish before this open enters the wire queue.
+    // Destroying an unsent open drops its payload and capabilities without issuing a sequence.
+    kj::Promise<NativeExecutionOpenResult> send(
+        kj::FunctionParam<void(const NativeExecutionAttempt&)> registerAttempt) {
+      KJ_REQUIRE(session != nullptr, "native execution open already submitted");
+      return session->submitOpen(*this, registerAttempt);
+    }
+
+  private:
+    friend class NativeRpcSession;
+    PreparedOpen(std::shared_ptr<NativeRpcSession> session, ExecutionOpenRequest request)
+        : session(std::move(session)), request(kj::mv(request)) {}
+
+    std::shared_ptr<NativeRpcSession> session;
+    ExecutionOpenRequest request;
+  };
+
   static std::shared_ptr<NativeRpcSession> create(kj::TaskSet& deferredDeletes) {
     return std::shared_ptr<NativeRpcSession>(new NativeRpcSession,
         [&deferredDeletes](NativeRpcSession* session) {
@@ -91,34 +117,44 @@ public:
     execution = kj::heap<ExecutionState>(endpoint);
   }
 
-  NativeExecutionAttempt newAttempt(kj::StringPtr invocationId) {
-    KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
-    KJ_REQUIRE(invocationId.size() > 0 && execution->lastSequence != std::numeric_limits<uint64_t>::max(),
-        "invalid native invocation identity or exhausted attempt sequence");
-    return {execution->endpoint, kj::str(invocationId), ++execution->lastSequence};
-  }
-
-  // Keep the attempt identity available to the caller before submitting the
-  // open, so its lease, credits and cancel route can be registered together.
-  kj::Promise<NativeExecutionOpenResult> sendOpen(NativeExecutionAttempt attempt, kj::StringPtr descriptor,
+  PreparedOpen prepareOpen(kj::StringPtr invocationId, kj::StringPtr descriptor,
       kj::Maybe<capnp::AnyPointer::Reader> props = kj::none,
       capnp::Capability::Client budgetLifetime = nullptr, uint64_t budgetTicket = 0,
       kj::Maybe<v1::rpc::NativeLeaseControl::Client> lease = kj::none) {
-    KJ_REQUIRE(execution.get() != nullptr && execution->endpoint == attempt.endpoint &&
-        attempt.sequence > execution->lastSentSequence && attempt.sequence <= execution->lastSequence,
-        "invalid or already submitted native execution attempt");
+    KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
+    KJ_REQUIRE(invocationId.size() > 0, "native invocation needs an identity");
     auto request = bootstrap.castAs<v1::rpc::NativeExecutionSession>().openRequest();
-    auto wireAttempt = request.initAttempt();
-    attempt.endpoint.write(wireAttempt.initEndpoint());
-    wireAttempt.setInvocationId(attempt.invocationId);
-    wireAttempt.setSequence(attempt.sequence);
+    request.initAttempt().setInvocationId(invocationId);
     request.setCfBlobJson(descriptor);
     KJ_IF_SOME(value, props) { request.getCoworkerdProps().set(value); }
     request.setBudgetLifetime(kj::mv(budgetLifetime));
     request.setBudgetTicket(budgetTicket);
     KJ_IF_SOME(control, lease) { request.setLease(kj::mv(control)); }
-    execution->lastSentSequence = attempt.sequence;
-    return request.send().then([self = shared_from_this(), attempt = kj::mv(attempt)](auto response)
+    return PreparedOpen(shared_from_this(), kj::mv(request));
+  }
+
+  v1::rpc::EventDispatcher::Client retainInvocation(v1::rpc::EventDispatcher::Client dispatcher) {
+    return capnp::membrane(kj::mv(dispatcher), kj::refcounted<InvocationLifetime>(shared_from_this()));
+  }
+
+private:
+  NativeRpcSession() = default;
+
+  kj::Promise<NativeExecutionOpenResult> submitOpen(PreparedOpen& open,
+      kj::FunctionParam<void(const NativeExecutionAttempt&)> registerAttempt) {
+    auto& state = *execution;
+    KJ_REQUIRE(!state.submitting, "cannot submit another native open during attempt registration");
+    KJ_REQUIRE(state.lastSequence != std::numeric_limits<uint64_t>::max(), "native attempt sequence exhausted");
+    auto self = std::move(open.session);
+    auto request = kj::mv(open.request);
+    auto wireAttempt = request.getAttempt();
+    auto attempt = NativeExecutionAttempt{state.endpoint, kj::str(wireAttempt.getInvocationId()), ++state.lastSequence};
+    attempt.endpoint.write(wireAttempt.initEndpoint());
+    wireAttempt.setSequence(attempt.sequence);
+    state.submitting = true;
+    KJ_DEFER(state.submitting = false);
+    registerAttempt(attempt);
+    return request.send().then([self = std::move(self), attempt = kj::mv(attempt)](auto response)
         -> NativeExecutionOpenResult {
       auto result = response.getResult();
       auto receipt = result.getAttempt();
@@ -149,13 +185,6 @@ public:
     });
   }
 
-  v1::rpc::EventDispatcher::Client retainInvocation(v1::rpc::EventDispatcher::Client dispatcher) {
-    return capnp::membrane(kj::mv(dispatcher), kj::refcounted<InvocationLifetime>(shared_from_this()));
-  }
-
-private:
-  NativeRpcSession() = default;
-
   capnp::Capability::Client startRpc(capnp::ReaderOptions options) {
     KJ_REQUIRE(rpc.get() == nullptr, "native RPC session is already established");
     rpc = kj::heap<CoarseTwoPartyClient>(stream(), options);
@@ -181,7 +210,7 @@ private:
     explicit ExecutionState(NativeExecutionEndpoint endpoint): endpoint(endpoint) {}
     NativeExecutionEndpoint endpoint;
     uint64_t lastSequence = 0;
-    uint64_t lastSentSequence = 0;
+    bool submitting = false;
   };
 
   kj::Own<kj::AsyncIoStream> socket;

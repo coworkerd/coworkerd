@@ -5,6 +5,8 @@
 #include <sys/socket.h>
 
 #include <future>
+#include <string>
+#include <vector>
 
 namespace {
 namespace rpc = coworkerd::v1::rpc;
@@ -140,7 +142,9 @@ void exerciseSession() {
 
 class ExecutionBootstrap final: public rpc::NativeExecutionSession::Server {
 public:
-  ExecutionBootstrap(coworkerd::NativeExecutionEndpoint endpoint, uint& dispatches, uint& opens)
+  using Opens = std::vector<std::pair<std::string, uint64_t>>;
+
+  ExecutionBootstrap(coworkerd::NativeExecutionEndpoint endpoint, uint& dispatches, Opens& opens)
       : endpoint(endpoint), dispatches(dispatches), opens(opens) {}
 
   kj::Promise<void> open(OpenContext context) override {
@@ -149,7 +153,7 @@ public:
     KJ_REQUIRE(coworkerd::NativeExecutionEndpoint::read(attempt.getEndpoint()) == endpoint);
     KJ_REQUIRE(attempt.getSequence() > lastSequence);
     lastSequence = attempt.getSequence();
-    ++opens;
+    opens.emplace_back(attempt.getInvocationId().cStr(), lastSequence);
     auto result = context.getResults().initResult();
     result.setAttempt(attempt);
     const auto descriptor = params.getCfBlobJson();
@@ -178,7 +182,7 @@ public:
 private:
   coworkerd::NativeExecutionEndpoint endpoint;
   uint& dispatches;
-  uint& opens;
+  Opens& opens;
   uint64_t lastSequence = 0;
 };
 
@@ -188,7 +192,7 @@ void exerciseExecutionReceipts() {
   TaskErrors errors;
   kj::TaskSet deferredDeletes(errors);
   uint dispatches = 0;
-  uint opens = 0;
+  ExecutionBootstrap::Opens opens;
   int fds[2];
   KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
   auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
@@ -200,9 +204,40 @@ void exerciseExecutionReceipts() {
   auto listening = server.accept(*peer).eagerlyEvaluate(nullptr);
   session->startExecution({}, endpoint);
 
+  ExecutionBootstrap::Opens registered;
+  auto registerAttempt = [&](const coworkerd::NativeExecutionAttempt& attempt) {
+    KJ_REQUIRE(attempt.endpoint == endpoint);
+    registered.emplace_back(attempt.invocationId.cStr(), attempt.sequence);
+  };
+  {
+    auto a = session->prepareOpen("A", "accepted");
+    {
+      auto abandoned = session->prepareOpen("abandoned", "accepted");
+    }
+    auto b = session->prepareOpen("B", "accepted");
+    auto sentB = b.send([&](const coworkerd::NativeExecutionAttempt& attempt) {
+      KJ_REQUIRE(opens.empty(), "the attempt must be registered before the peer can see it");
+      registerAttempt(attempt);
+      try {
+        (void)a.send(registerAttempt);
+        KJ_FAIL_REQUIRE("attempt registration submitted another request reentrantly");
+      } catch (const kj::Exception& error) {
+        KJ_REQUIRE(error.getDescription().contains("during attempt registration"), error);
+      }
+    });
+    auto sentA = a.send(registerAttempt);
+    auto firstReady = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(sentB)).wait(io.waitScope);
+    auto secondReady = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(sentA)).wait(io.waitScope);
+    KJ_REQUIRE(firstReady.is<coworkerd::NativeExecutionPrepared>() &&
+        secondReady.is<coworkerd::NativeExecutionPrepared>());
+    const ExecutionBootstrap::Opens expected{{"B", 1}, {"A", 2}};
+    KJ_REQUIRE(opens == expected && registered == expected,
+        "every submitted open arrives in submission order, and an abandoned open consumes no sequence");
+  }
+
   auto open = [&](kj::StringPtr id, kj::StringPtr descriptor, uint64_t ticket = 0) {
     return timer.timeoutAfter(5 * kj::SECONDS,
-        session->sendOpen(session->newAttempt(id), descriptor, kj::none, nullptr, ticket)).wait(io.waitScope);
+        session->prepareOpen(id, descriptor, kj::none, nullptr, ticket).send(registerAttempt)).wait(io.waitScope);
   };
   auto expectFailure = [&](kj::Promise<coworkerd::NativeExecutionOpenResult> response, kj::StringPtr expected) {
     try {
@@ -217,8 +252,9 @@ void exerciseExecutionReceipts() {
   auto started = kj::newPromiseAndFulfiller<void>();
   auto canceled = kj::newPromiseAndFulfiller<void>();
   {
-    auto waiting = session->sendOpen(session->newAttempt("first"), "held", kj::none, nullptr, 0,
-        rpc::NativeLeaseControl::Client(kj::heap<WaitingLease>(*started.fulfiller, *canceled.fulfiller)));
+    auto waiting = session->prepareOpen("first", "held", kj::none, nullptr, 0,
+        rpc::NativeLeaseControl::Client(kj::heap<WaitingLease>(*started.fulfiller, *canceled.fulfiller)))
+        .send(registerAttempt);
     timer.timeoutAfter(5 * kj::SECONDS, kj::mv(started.promise)).wait(io.waitScope);
     auto prepared = open("second", "accepted", 7);
     auto& ready = prepared.get<coworkerd::NativeExecutionPrepared>();
@@ -228,26 +264,25 @@ void exerciseExecutionReceipts() {
   }
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(canceled.promise)).wait(io.waitScope);
 
-  auto capacityAttempt = session->newAttempt("third");
-  coworkerd::NativeExecutionAttempt duplicate{capacityAttempt.endpoint, kj::str(capacityAttempt.invocationId),
-    capacityAttempt.sequence};
+  auto capacityAttempt = session->prepareOpen("third", "capacity");
   auto capacity = timer.timeoutAfter(5 * kj::SECONDS,
-      session->sendOpen(kj::mv(capacityAttempt), "capacity")).wait(io.waitScope);
+      capacityAttempt.send(registerAttempt)).wait(io.waitScope);
   auto& refusal = capacity.get<coworkerd::NativeExecutionRefused>();
   KJ_REQUIRE(refusal.reason == rpc::NativeExecutionRefusal::CAPACITY && refusal.resource == "mailbox-memory");
   try {
-    auto unexpected = session->sendOpen(kj::mv(duplicate), "capacity");
+    (void)capacityAttempt.send(registerAttempt);
     KJ_FAIL_REQUIRE("the node submitted the same native attempt twice");
   } catch (const kj::Exception& error) {
     KJ_REQUIRE(error.getDescription().contains("already submitted"), error);
   }
-  expectFailure(session->sendOpen(session->newAttempt("fourth"), "stale"), "different attempt");
-  expectFailure(session->sendOpen(session->newAttempt("fifth"), "unset"), "no disposition");
+  expectFailure(session->prepareOpen("fourth", "stale").send(registerAttempt), "different attempt");
+  expectFailure(session->prepareOpen("fifth", "unset").send(registerAttempt), "no disposition");
 
   auto received = kj::newPromiseAndFulfiller<void>();
   auto dropped = kj::newPromiseAndFulfiller<void>();
-  auto unanswered = session->sendOpen(session->newAttempt("sixth"), "held", kj::none, nullptr, 0,
-      rpc::NativeLeaseControl::Client(kj::heap<WaitingLease>(*received.fulfiller, *dropped.fulfiller)));
+  auto unanswered = session->prepareOpen("sixth", "held", kj::none, nullptr, 0,
+      rpc::NativeLeaseControl::Client(kj::heap<WaitingLease>(*received.fulfiller, *dropped.fulfiller)))
+      .send(registerAttempt);
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(received.promise)).wait(io.waitScope);
   listening = nullptr;
   peer = nullptr;
@@ -257,7 +292,7 @@ void exerciseExecutionReceipts() {
   } catch (const kj::Exception& error) {
     KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED, error);
   }
-  KJ_REQUIRE(opens == 6 && dispatches == 1);
+  KJ_REQUIRE(opens.size() == 8 && opens == registered && dispatches == 1);
   session.reset();
   timer.timeoutAfter(5 * kj::SECONDS, deferredDeletes.onEmpty()).wait(io.waitScope);
 }
