@@ -45,13 +45,13 @@ public:
     UNAVAILABLE,   // 503 ServiceUnavailable
     OTHER_503,     // 503 with an unrecognized code
     LATE_LISTING,  // A listing after lateMs
-    LATE_NOT_FOUND,
     LISTING,       // An empty ListObjectsV2 page
     LIST_MORE,     // An empty truncated ListObjectsV2 page, delayed by lateMs
     ANSWER_CLOSE,  // 200 with Connection: close, then the store closes the connection
     CLOSE_AFTER,   // 200, then the store closes the connection without saying so
     DROP,          // the whole request read, the connection closed without an answer
     HOLD,          // answered once release() is called
+    HOLD_NOT_FOUND,  // answers 404 once release() is called
     HOLD_UNAVAILABLE,  // answers 503 once release() is called
     HOLD_DROP,     // closes without answering once release() is called
     LATE,          // answered after lateMs
@@ -218,6 +218,7 @@ private:
         case Act::CLOSE_AFTER: co_await answer(*stream, request, 200, false); co_return;
         case Act::DROP: co_return;
         case Act::HOLD:
+        case Act::HOLD_NOT_FOUND:
         case Act::HOLD_UNAVAILABLE:
         case Act::HOLD_DROP: {
           auto pair = kj::newPromiseAndFulfiller<void>();
@@ -227,14 +228,13 @@ private:
           if (act == Act::HOLD_UNAVAILABLE) {
             co_await respond(*stream, request, 503, "<Error><Code>ServiceUnavailable</Code></Error>");
           } else {
-            co_await answer(*stream, request, 200, false);
+            co_await answer(*stream, request, act == Act::HOLD_NOT_FOUND ? 404 : 200, false);
           }
           break;
         }
-        case Act::LATE_NOT_FOUND:
         case Act::LATE:
           co_await timer.afterDelay(lateMs * kj::MILLISECONDS);
-          co_await answer(*stream, request, act == Act::LATE ? 200 : 404, false);
+          co_await answer(*stream, request, 200, false);
           break;
         case Act::EXTRA:
         case Act::EXTRA_LATE:
@@ -680,26 +680,45 @@ void slowUpload() {
 void legacyBudgets() {
   using Act = FakeStore::Act;
   auto io = kj::setupAsyncIo();
-  auto& timer = io.provider->getTimer();
-  auto& network = io.provider->getNetwork();
+  const auto started = kj::origin<kj::TimePoint>();
+  kj::TimerImpl timer(started);
   FakeStore fake(io);
   auto config = fake.config();
   config.connectTimeoutMs = 20;
   config.readTimeoutMs = 100;
   config.createTimeoutMs = 150;
   config.operationTimeoutMs = 170;
-  ObjectStore store(config, network, timer);
-  fake.lateMs = 75;
-  bool first = true;
+  ObjectStore store(config, io.provider->getNetwork(), timer);
   fake.decide = [&](const Seen& request) {
-    if (request.method == "GET") return Act::LATE_NOT_FOUND;
-    return std::exchange(first, false) ? Act::HOLD : Act::LATE;
+    if (request.method == "GET") return Act::HOLD_NOT_FOUND;
+    return fake.seen.size() == 1 ? Act::HOLD_DROP : Act::HOLD;
   };
-  const auto started = timer.now();
-  const auto result = within(io, store.create("do/lost-create", "mine"));
+
+  // Drive the client clock only after the loopback request arrives and its answer timer is armed.
+  // Waiting on the real I/O loop here cannot consume the client's phase budget.
+  auto awaitAnswer = [&](size_t requests, const char* method, uint32_t timeoutMs) {
+    const auto expected = timer.now() + timeoutMs * kj::MILLISECONDS;
+    auto next = [&]() { return timer.nextEvent().orDefault(timer.now()); };
+    for (size_t i = 0; i < 1000 && (fake.seen.size() < requests || next() != expected); ++i) pause(io, 1);
+    KJ_REQUIRE(fake.seen.size() == requests && fake.seen.back().method == method, requests, method);
+    KJ_REQUIRE(next() == expected, "held reply must get the full phase timeout",
+        method, timeoutMs, (next() - timer.now()) / kj::MILLISECONDS);
+  };
+
+  auto create = store.create("do/lost-create", "mine");
+  awaitAnswer(1, "PUT", config.createTimeoutMs);
+  timer.advanceTo(started + config.createTimeoutMs * kj::MILLISECONDS);
+  awaitAnswer(2, "GET", config.readTimeoutMs);
+  timer.advanceTo(timer.now() + 75 * kj::MILLISECONDS);
+  fake.release();
+  awaitAnswer(3, "PUT", config.createTimeoutMs);
+  timer.advanceTo(timer.now() + 75 * kj::MILLISECONDS);
+  fake.release();
+
+  const auto result = within(io, kj::mv(create));
   KJ_REQUIRE(result.created && result.readBack && result.retries == 1 && !result.confirmedAfter503);
   KJ_REQUIRE(timer.now() - started > config.operationTimeoutMs * kj::MILLISECONDS);
-  KJ_REQUIRE(store.stats().readTimeouts == 1 && store.stats().retries503 == 0);
+  KJ_REQUIRE(store.stats().readTimeouts == 1 && store.stats().retries503 == 0, store.stats().json().c_str());
 }
 
 // The first deletion takes effect and a second writer republishes the marker before the first response fails.
