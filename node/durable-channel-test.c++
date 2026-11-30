@@ -2877,6 +2877,94 @@ struct DurableLogChannelTest {
     return std::move(recoveryWal(name, {{page, true}}).front());
   }
 
+  static void multipartPeerConfirmation() {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-multipart-peers-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    ObjectStoreConfig store;
+    store.backend = "directory"; store.directory = temp; store.endpoint = "unused";
+    MembershipView membership;
+    DurableLog log({"owner", "instance", temp, {}}, store, io.provider->getNetwork(), io.provider->getTimer(),
+        *io.lowLevelProvider, membership, {});
+    log.nodeEpoch = 9;
+    using Reply = DurableLog::PeerSink::Accepted;
+    using Calls = std::deque<kj::Own<kj::PromiseFulfiller<Reply>>>;
+    struct Sink final: DurableLog::PeerSink {
+      Sink(Calls& calls, bool persistent): calls(calls), persistent(persistent) {}
+      bool usesPersistentAppend() const override { return persistent; }
+      bool supportsMultipartAppend() const override { return true; }
+      kj::Promise<Accepted> append(std::string bytes, bool partial, uint32_t) override {
+        KJ_REQUIRE(!partial && isTransactionPart(std::string_view(bytes).substr(4)));
+        auto pending = kj::newPromiseAndFulfiller<Accepted>();
+        calls.push_back(kj::mv(pending.fulfiller));
+        return kj::mv(pending.promise);
+      }
+      kj::Promise<void> trim(uint64_t) override { return kj::READY_NOW; }
+      kj::Promise<void> drop(std::vector<uint64_t>) override { return kj::READY_NOW; }
+      Calls& calls;
+      bool persistent;
+    };
+    auto connect = [&](const std::string& id, Calls& calls, bool persistent = true) {
+      auto& peer = log.peers[id];
+      log.retirePeer(peer);
+      peer.nodeId = id;
+      peer.ownerEpoch = log.nodeEpoch;
+      peer.broken = false;
+      peer.sink = kj::rc<DurableLog::PeerStream::Sink>(kj::heap<Sink>(calls, persistent));
+    };
+    const std::string ns(64, '1'), object(64, '2'), page(512, 'p');
+    auto wal = recoveryWal(ns + "/" + object, {{page, false}, {page, true}});
+    for (size_t i = 0; i < wal.size(); ++i) {
+      auto& record = wal[i];
+      record.nodeEpoch = 9;
+      record.nodeSeq = 1 + i * 2;
+      const TransactionPart part{1, uint32_t(i), i == 1};
+      auto bytes = std::make_shared<const std::string>(encodeTransactionPart(record, part));
+      log.records.emplace(record.nodeSeq, bytes);
+      log.rememberParsedRecord(record);
+      auto& flight = log.inFlight[record.nodeSeq];
+      flight.nodeSeq = record.nodeSeq;
+      flight.part = part;
+      flight.objectKey = record.key();
+      flight.shipperKey = record.shipperKey();
+      flight.peers = {"a", "b"};
+    }
+    log.appendedSeq = 3;
+    Calls a, oldB, replacementB, mixed;
+    connect("a", a);
+    connect("b", mixed, false);
+    auto send = [&](const std::string& id, uint64_t sequence) {
+      log.sendOne(log.peers.at(id), sequence, *log.records.at(sequence));
+    };
+    auto answer = [&](Calls& calls, uint64_t sequence) {
+      KJ_REQUIRE(!calls.empty());
+      auto pending = std::move(calls.front());
+      calls.pop_front();
+      pending->fulfill(Reply{sequence, {}});
+      io.waitScope.poll();
+    };
+    send("b", 1);
+    KJ_REQUIRE(mixed.empty() && log.confirmed.empty() && log.peers.at("b").refusedSeqs.contains(1));
+    connect("b", oldB);
+    send("a", 1); answer(a, 1);
+    send("b", 3); answer(oldB, 3);
+    KJ_REQUIRE(log.confirmed.empty(), "different holders cannot contribute different parts of the same group");
+    send("a", 3); answer(a, 3);
+    KJ_REQUIRE(log.confirmed.empty(), "a cumulative final receipt cannot prove the earlier part on the other holder");
+    send("b", 1);
+    connect("b", replacementB);
+    answer(oldB, 1);  // The reply arrives after retirement.
+    send("b", 3); answer(replacementB, 3);
+    KJ_REQUIRE(log.confirmed.empty(), "a replacement must append the prefix on its own session");
+    send("b", 1); answer(replacementB, 1);
+    KJ_REQUIRE(log.confirmations == 1 && log.inFlight.empty());
+    const std::set<uint64_t> expected{1, 3};
+    KJ_REQUIRE(log.confirmed == expected);
+    auto oldReader = log.tailForPage({ns, "owner", 1, 1, 9, 0, object}, true, 4096);
+    KJ_REQUIRE(!oldReader.refusal.empty() && oldReader.records.empty());
+  }
+
   static void recoveryTransactionExclusion() {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-group-exclusion-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -4180,6 +4268,7 @@ int main(int argc, char* argv[]) {
       mode == "recovery-transaction-rotation" || mode == "recovery-transaction-segments" || mode == "seal-multipart")
     coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
   else if (mode == "recovery-transaction-exclusion") coworkerd::DurableLogChannelTest::recoveryTransactionExclusion();
+  else if (mode == "peer-multipart-confirmation") coworkerd::DurableLogChannelTest::multipartPeerConfirmation();
   else if (mode == "recovery-final-round" || mode == "recovery-live-owner" || mode == "recovery-local-restart")
     coworkerd::DurableLogChannelTest::recoveryCollection(mode == "recovery-live-owner", mode == "recovery-local-restart");
   else if (mode == "restored-tail" || mode == "restored-tail-negative")

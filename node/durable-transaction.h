@@ -15,7 +15,9 @@ struct TransactionRecord {
 // boundaries. The legacy decoder refuses kind 5.
 std::string encodeTransactionPart(const LogRecord& record, TransactionPart part);
 uint64_t encodedTransactionPartSize(const LogRecord& record);
+bool isTransactionPart(std::string_view bytes);
 std::optional<TransactionRecord> decodeTransactionRecord(std::string_view bytes, std::string* error = nullptr);
+std::optional<TransactionRecord> decodeTransactionMetadata(std::string_view bytes, std::string* error = nullptr);
 
 struct TransactionSegment {
   SegmentHeader header;

@@ -533,9 +533,20 @@ uint64_t encodedTransactionPartSize(const LogRecord& record) {
   return encodedLogRecordSize(record) + TRANSACTION_PART_BYTES;
 }
 
+bool isTransactionPart(std::string_view bytes) {
+  return !bytes.empty() && uint8_t(bytes.front()) == TRANSACTION_PART_KIND;
+}
+
 std::optional<TransactionRecord> decodeTransactionRecord(std::string_view bytes, std::string* error) {
   std::optional<TransactionPart> part;
   auto record = decodeRecord(bytes, &part, error, true);
+  if (!record) return std::nullopt;
+  return TransactionRecord{std::move(*record), part};
+}
+
+std::optional<TransactionRecord> decodeTransactionMetadata(std::string_view bytes, std::string* error) {
+  std::optional<TransactionPart> part;
+  auto record = decodeRecord(bytes, &part, error, false);
   if (!record) return std::nullopt;
   return TransactionRecord{std::move(*record), part};
 }
@@ -3254,13 +3265,14 @@ void DurableLog::sendOne(PeerStream& peer, uint64_t sequence, const std::string&
   // One record goes in pieces of at most APPEND_CHUNK_BYTES, in order on the same stream; the peer takes it whole at
   // the piece that is not partial.
   const auto framed = frameRecords({encoded});
+  const bool multipart = isTransactionPart(encoded);
   size_t at = 0;
   while (framed.size() - at > APPEND_CHUNK_BYTES) {
-    peer.queue.push_back(Queued{sequence, framed.substr(at, APPEND_CHUNK_BYTES), true, uint32_t(at)});
+    peer.queue.push_back(Queued{sequence, framed.substr(at, APPEND_CHUNK_BYTES), true, uint32_t(at), multipart});
     peer.queuedBytes += APPEND_CHUNK_BYTES;
     at += APPEND_CHUNK_BYTES;
   }
-  peer.queue.push_back(Queued{sequence, framed.substr(at), false, uint32_t(at)});
+  peer.queue.push_back(Queued{sequence, framed.substr(at), false, uint32_t(at), multipart});
   peer.queuedBytes += framed.size() - at;
   pumpPeer(peer);
 }
@@ -3290,6 +3302,7 @@ void DurableLog::retirePeer(PeerStream& peer) {
   peer.queuedBytes = peer.inFlightBytes = 0;
   peer.firstSeq = peer.ackedSeq = peer.sentSeq = 0;
   peer.refusedSeqs.clear();
+  peer.multipartReceipts.clear();
   peer.fullRetries.clear();
 }
 
@@ -3354,22 +3367,27 @@ void DurableLog::pumpPeer(PeerStream& peer) {
     const auto size = item.bytes.size();
     const auto sequence = item.sequence;
     const bool partial = item.partial;
+    const bool multipart = item.multipart;
     peer.queuedBytes -= std::min(peer.queuedBytes, uint64_t(size));
     if (isolated.contains(item.sequence)) continue;
+    auto& sink = KJ_ASSERT_NONNULL(peer.sink);
+    const bool persistent = sink->value->usesPersistentAppend();
+    if (multipart && (!persistent || !sink->value->supportsMultipartAppend())) {
+      peer.refusedSeqs.insert(sequence);
+      continue;
+    }
     peer.inFlightBytes += size;
     ++peer.appends;
     peer.sentSeq = std::max(peer.sentSeq, item.sequence);
     const auto nodeId = peer.nodeId;
     const auto session = peer.session;
-    auto& sink = KJ_ASSERT_NONNULL(peer.sink);
-    const bool persistent = sink->value->usesPersistentAppend();
     auto reply = sink->value->append(std::move(item.bytes), item.partial, item.recordOffset);
     if (persistent && peer.appendReplyTail) {
       // An immediate full refusal can overtake an earlier receipt on the wire.
       // Hold the send-window charge until the reply is accounted for in order.
       reply = peer.appendReplyTail->addBranch().then([reply = kj::mv(reply)]() mutable { return kj::mv(reply); });
     }
-    auto handled = reply.then([this, nodeId, session, size, sequence, partial](PeerSink::Accepted accepted) {
+    auto handled = reply.then([this, nodeId, session, size, sequence, partial, multipart](PeerSink::Accepted accepted) {
       auto* current = currentPeer(nodeId, session);
       if (current == nullptr) return;
       current->inFlightBytes -= std::min(current->inFlightBytes, uint64_t(size));
@@ -3401,6 +3419,8 @@ void DurableLog::pumpPeer(PeerStream& peer) {
       }
       current->lastRefusal.clear();
       current->lastAckMs = monotonicTimeMs();
+      const bool newPartReceipt = multipart && !partial && accepted.sequence >= sequence &&
+          !isolated.contains(sequence) && current->multipartReceipts.insert(sequence).second;
       // An answer accounts for its own record and those before it -- not for one sent after it whose own answer,
       // possibly a refusal, has not come back yet (the peer's highest sequence can come from an earlier stream). A
       // piece that is not a record's last accounts only for the records before it: the record is held once its last
@@ -3408,6 +3428,8 @@ void DurableLog::pumpPeer(PeerStream& peer) {
       onPeerAck(nodeId, std::min(accepted.sequence, partial ? sequence - 1 : sequence));
       if (!partial && !current->refusedSeqs.empty() && current->refusedSeqs.erase(sequence)) {
         current->fullRetries.erase(sequence);
+        checkConfirmations();
+      } else if (newPartReceipt) {
         checkConfirmations();
       }
       pumpPeer(*current);
@@ -3556,6 +3578,35 @@ void DurableLog::checkConfirmations() {
     if (auto* object = objectOf(name)) isolateObjectPending(*object, "the owner epoch was fenced");
   }
   if (recoveryWriteFailed) return;
+  std::map<uint64_t, std::vector<uint64_t>> multipart;
+  for (const auto& [sequence, flight] : inFlight)
+    if (flight.part) multipart[flight.part->firstSequence].push_back(sequence);
+  const auto groupReady = [&](const InFlight& first, const std::vector<uint64_t>& parts) {
+    if (parts.front() != first.nodeSeq || parts.back() > appendedSeq) return false;
+    for (size_t i = 0; i < parts.size(); ++i) {
+      const auto& flight = inFlight.at(parts[i]);
+      if (isolated.contains(parts[i]) || flight.shipperKey != first.shipperKey ||
+          flight.part->number != i || flight.part->final != (i + 1 == parts.size())) return false;
+    }
+    if (first.peers.empty()) {
+      if (parts.back() <= flushedSeq) return true;
+      logFlushRequested = true;
+      return false;
+    }
+    // This group keeps its selected holders. A disconnected or downgraded
+    // holder doesn't lower the required count or fall back to a local flush.
+    for (const auto& id : first.peers) {
+      auto found = peers.find(id);
+      if (found == peers.end()) return false;
+      const auto* peer = currentPeer(id, found->second.session);
+      if (peer == nullptr || peer->broken || peer->sink == kj::none) return false;
+      const auto& sink = KJ_ASSERT_NONNULL(peer->sink);
+      if (!sink->value->usesPersistentAppend() || !sink->value->supportsMultipartAppend()) return false;
+      for (const auto sequence : parts)
+        if (!peer->multipartReceipts.contains(sequence) || peer->refusedSeqs.contains(sequence)) return false;
+    }
+    return true;
+  };
   std::set<std::string> blocked;
   const auto configured = peerCount();
   std::vector<uint64_t> done;
@@ -3563,6 +3614,12 @@ void DurableLog::checkConfirmations() {
     if (sequence > appendedSeq) break;
     if (isolated.contains(sequence)) continue;
     if (blocked.contains(flight.objectKey)) continue;
+    if (flight.part) {
+      if (sequence != flight.part->firstSequence) continue;
+      if (groupReady(flight, multipart.at(sequence))) done.push_back(sequence);
+      else blocked.insert(flight.objectKey);
+      continue;
+    }
     uint32_t held = 0, reachable = 0;
     for (const auto& peer : flight.peers) {
       auto found = peers.find(peer);
@@ -3605,15 +3662,25 @@ void DurableLog::checkConfirmations() {
     if (lease.verdict != LeaseTracker::Verdict::HELD) break;
     const auto& flight = found->second;
     const auto took = now - flight.sentAtMs;
+    // A multipart request is answered once, by its final record, after marking
+    // the entire transaction confirmed in the same lease-checked turn.
+    const auto group = multipart.find(sequence);
+    const auto& response = group == multipart.end() ? flight : inFlight.at(group->second.back());
+    const auto request = response.request;
+    auto channel = request ? channels.find(response.processId) : channels.end();
     ++confirmations;
     confirmMsTotal += took;
     if (confirmSamples.size() < CONFIRM_SAMPLES) confirmSamples.push_back(took);
-    if (flight.request) {
-      auto channel = channels.find(flight.processId);
-      if (channel != channels.end()) answer(channel->second, flight.request, ACK_OK);
+    if (group == multipart.end()) {
+      confirmed.insert(sequence);
+      inFlight.erase(found);
+    } else {
+      for (const auto position : group->second) {
+        confirmed.insert(position);
+        inFlight.erase(position);
+      }
     }
-    confirmed.insert(sequence);
-    inFlight.erase(found);
+    if (channel != channels.end()) answer(channel->second, request, ACK_OK);
   }
   if (lease.verdict == LeaseTracker::Verdict::WAIT) {
     ++leaseWaits;
@@ -3708,12 +3775,11 @@ void DurableLog::isolateRecords(const std::vector<uint64_t>& positions,
   std::map<RecoveryGroupKey, RecoveryEvent> groups;
   const auto readPart = [&](uint64_t sequence) -> std::optional<TransactionPart> {
     const auto found = records.find(sequence);
-    if (found == records.end() || found->second->empty() ||
-        uint8_t(found->second->front()) != TRANSACTION_PART_KIND) return std::nullopt;
-    std::optional<TransactionPart> part;
-    KJ_REQUIRE(decodeRecord(*found->second, &part, nullptr, false).has_value() && part.has_value(),
+    if (found == records.end() || !isTransactionPart(*found->second)) return std::nullopt;
+    auto decoded = decodeTransactionMetadata(*found->second);
+    KJ_REQUIRE(decoded.has_value() && decoded->part.has_value(),
         "an excluded local WAL part cannot be decoded", sequence);
-    return part;
+    return decoded->part;
   };
   for (auto sequence : positions) {
     auto record = parsed.find(sequence);
@@ -3883,7 +3949,7 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
         last = sequence;
       } else {
         if (!confirmed.contains(sequence)) break;
-        if (!record.empty() && uint8_t(record.front()) == TRANSACTION_PART_KIND) {
+        if (isTransactionPart(record)) {
           if (encoded.empty()) co_await sealMultipart(std::move(reason), selectionEnd);
           if (encoded.empty()) co_return;
           break;
@@ -4013,6 +4079,7 @@ kj::Promise<void> DurableLog::finishSeal(uint64_t first, uint64_t last, uint64_t
   pendingLogAppends.push_back({markerBytes, 0, false});
   driveLogWrites();
   for (auto& [id, peer] : peers) {
+    peer.multipartReceipts.erase(peer.multipartReceipts.begin(), peer.multipartReceipts.upper_bound(last));
     if (peer.sink == kj::none) continue;
     auto& sink = KJ_ASSERT_NONNULL(peer.sink);
     tasks.add(sink->value->trim(last).catch_([](kj::Exception&&) {}).attach(sink.addRef()));
@@ -4060,7 +4127,7 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
       auto active = groups.find(facet);
       const auto& bytes = *at->second;
       const auto size = bytes.size();
-      if (!bytes.empty() && uint8_t(bytes.front()) == TRANSACTION_PART_KIND) {
+      if (isTransactionPart(bytes)) {
         auto decoded = co_await backgroundValue([payload = at->second] {
           std::optional<TransactionPart> part;
           std::string_view frames;
@@ -6138,7 +6205,7 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
         ++decodedCount;
         auto decoded = decodeTransactionRecord(*encoded->second);
         if (!decoded) {
-          KJ_REQUIRE(encoded->second->empty() || uint8_t(encoded->second->front()) != TRANSACTION_PART_KIND,
+          KJ_REQUIRE(!isTransactionPart(*encoded->second),
               "cannot read a local WAL transaction part", sequence);
           continue;
         }
@@ -9540,6 +9607,11 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
   auto takeCurrent = [&](uint64_t sequence, const std::string& bytes) {
     if (!confirmed.contains(sequence) || isolated.contains(sequence)) return;
     auto metadata = parsed.find(sequence);
+    if (isTransactionPart(bytes)) {
+      if (remote && metadata != parsed.end() && matches(metadata->second))
+        answer.refusal = "this tail includes multipart WAL";
+      return;  // Local recovery reads it directly from the owner log.
+    }
     take(bytes, metadata == parsed.end() ? nullptr : &metadata->second);
   };
   auto takeEarlier = [&](const LogRecord& record) {

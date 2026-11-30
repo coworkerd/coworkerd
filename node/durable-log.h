@@ -341,6 +341,7 @@ public:
   public:
     virtual ~PeerSink() noexcept(false) = default;
     virtual bool usesPersistentAppend() const { return false; }
+    virtual bool supportsMultipartAppend() const { return false; }
     // The records, each behind its length: the answer is the highest sequence the peer holds of this stream, or a
     // refusal (its buffer is full, or this owner has been fenced).
     struct Accepted {
@@ -660,6 +661,7 @@ private:
     size_t bytes = 0;
     uint32_t endsAtFrame = 0;
     uint64_t generation = 0;
+    std::optional<TransactionPart> part;
   };
   // A durable process's channel.
   struct Channel {
@@ -689,6 +691,7 @@ private:
     std::string bytes;
     bool partial = false;
     uint32_t recordOffset = 0;
+    bool multipart = false;
   };
   struct PeerStream {
     // Requests retain their sink until they settle, even after this session has been retired.
@@ -710,6 +713,9 @@ private:
     // append carries the peer's highest sequence, which can be above them: a record counts as held by a peer only
     // when the peer took it -- the answer to its last (or only) piece.
     std::set<uint64_t> refusedSeqs;
+    // Exact durable end-of-record receipts for this session, never inferred
+    // from the cumulative highest sequence or borrowed from a retired session.
+    std::set<uint64_t> multipartReceipts;
     // A record refused because the peer's buffer was full is sent again on the same session after a growing
     // wait (FULL_RETRY_FIRST_MS, doubled, at most FULL_RETRIES times) until it is taken or no longer waits.
     struct Retry { uint32_t attempts = 0; bool pending = false; };
