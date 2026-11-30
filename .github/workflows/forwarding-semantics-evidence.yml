@@ -1,4 +1,4 @@
-name: Forwarding HTTP drain and concurrency evidence
+name: Forwarding drain first-try hosted campaign
 on:
   push:
     branches: [codex/95-forwarding-semantics-evidence]
@@ -6,64 +6,75 @@ permissions:
   actions: read
   contents: read
 jobs:
-  forwarding-semantics:
+  forwarding-drain:
+    name: Forwarding drain first tries (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     defaults:
       run:
         shell: bash
+    env:
+      SHARD: ${{ matrix.shard }}
+      SOURCE_HEAD: d42c87cfdef38f731a8bde56c12b4b4491d20f41
+      SOURCE_TREE: 0f42c4e340a402253d347e8757f9b51e2b84ab56
+      BUILD_RUN: '46368322391'
+      BUILD_ARTIFACT_ID: '15353588156'
+      BUILD_ARTIFACT_DIGEST: sha256:dd671f003a9d6301b7c429e2e8d470ed24f16ab0669ccf96b99e366d3a55fa56
+      BUILD_TAR_SHA: fb020a4788959167631908b91931883cac94396c37510cfb226a3cd92e6428be
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 92bbbc8f2af5242fd876961c6f4b47db9ebc460b
+          ref: d42c87cfdef38f731a8bde56c12b4b4491d20f41
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: '22'
           package-manager-cache: false
-      - name: Verify candidate and product provenance
+      - name: Verify exact checkout and input metadata
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          test "$GITHUB_RUN_ATTEMPT" = 1
           mkdir -p reports
-          test "$(git rev-parse HEAD)" = 92bbbc8f2af5242fd876961c6f4b47db9ebc460b
-          test "$(git rev-parse HEAD^{tree})" = 431e3367bab1451660d6834c5bfa3a277df5a463
-          git diff --exit-code 3b8bd164b0f6d8006616a2cdfdaec2a2253f198e HEAD -- . \
-            ':(exclude)docs/threaded-node-forwarding.md' ':(exclude)tests/cluster/local-http-relay.mjs' ':(exclude)tests/cluster/run.mjs'
-          gh api repos/coworkerd/coworkerd/actions/runs/46356861193 --jq '.head_sha' > reports/input-head.txt
-          test "$(cat reports/input-head.txt)" = 3b8bd164b0f6d8006616a2cdfdaec2a2253f198e
-          gh api repos/coworkerd/coworkerd/actions/artifacts/15348174798 > reports/input-artifact.json
-          jq -e '.digest == "sha256:861c0b50d558452284391f8141a6af62b009355b1b68174b28f8554036228e44" and .expired == false' reports/input-artifact.json
-          printf 'head=%s\ntree=%s\nworkflow=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})" "$GITHUB_SHA" | tee reports/source.txt
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/attempts/1" > reports/build-run.json
+          jq -e --arg head "$SOURCE_HEAD" '.head_sha == $head and .run_attempt == 1 and .conclusion == "success"' reports/build-run.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$BUILD_ARTIFACT_ID" > reports/input-artifact.json
+          jq -e --arg digest "$BUILD_ARTIFACT_DIGEST" --arg run "$BUILD_RUN" --arg head "$SOURCE_HEAD" \
+            '.name == "cluster-inputs" and .digest == $digest and .expired == false and (.workflow_run.id | tostring) == $run and .workflow_run.head_sha == $head' reports/input-artifact.json
+          git show "$GITHUB_SHA:.github/campaigns/forwarding-drain-repeats.mjs" > "$RUNNER_TEMP/forwarding-drain-repeats.mjs"
+          git show "$GITHUB_SHA:.github/campaigns/forwarding-drain-inputs.sha256" > reports/binaries.sha256
+          printf 'head=%s\ntree=%s\nworkflow=%s\nrun=%s\nattempt=%s\nshard=%s\n' \
+            "$SOURCE_HEAD" "$SOURCE_TREE" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$SHARD" | tee reports/source.txt
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: cluster-inputs
-          run-id: 46356861193
+          run-id: 46368322391
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}
-      - name: Repeat the normal forwarding drain on fresh hosted clusters
+      - name: Stage and verify the existing CI binaries
         run: |
           mkdir -p build
+          printf '%s  %s\n' "$BUILD_TAR_SHA" "$RUNNER_TEMP/cluster-inputs.tar" | sha256sum -c - | tee reports/tar-check.txt
           tar -xf "$RUNNER_TEMP/cluster-inputs.tar" -C build
-          sha256sum build/{coworkerd,coworkerd-apiserver,coworkerd-launcher,workerd,coworkerd-threaded} | tee reports/binaries.sha256
+          (cd build && sha256sum -c ../reports/binaries.sha256) | tee reports/binary-check.txt
           node --version | tee reports/node.txt
           npm ci --prefix cli --registry=https://registry.npmjs.org
-          failures=0
-          for i in {1..5}; do
-            code=0
-            node tests/cluster/run.mjs "$PWD/build" forwarding-loop-http-drain > "reports/repeat-$i.log" 2>&1 || code=$?
-            cat "reports/repeat-$i.log"
-            printf '%s=%s\n' "$i" "$code" | tee -a reports/exits.txt
-            if [[ "$code" != 0 ]]; then
-              failures=$((failures + 1))
-            fi
-          done
-          test "$failures" -eq 0
+      - name: Run 64 first tries on fresh Compose projects
+        run: |
+          unset COWORKERD_CLUSTER_RELEASE_IMAGE COWORKERD_CLUSTER_COWCTL COWORKERD_CLUSTER_BIN_DIR
+          node "$RUNNER_TEMP/forwarding-drain-repeats.mjs"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
+        if: ${{ always() && github.run_attempt == 1 }}
         with:
-          name: forwarding-semantics-evidence
+          name: forwarding-drain-a1-shard-${{ matrix.shard }}
           path: |
             reports/
             build/cluster-diagnostics/
