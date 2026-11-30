@@ -557,6 +557,58 @@ fixtureRun: try {
   assert.equal(await readOrdinaryRoleRefusal(socketPath), 'R');
   if (scenario === 'ordinary-role-probe') break fixtureRun;
   const objectId = 'b'.repeat(64);
+  if (scenario === 'session-registration') {
+    const route = durablePreface(objectId, 'session-owner', 32);
+    const bootstrap = await sendPreface(socketPath, route);
+    assert.equal(bootstrap.receipt, 'A');
+    const processId = processInfo.socket.slice(0, -`-${processInfo.generation}.sock`.length);
+    const offer = {
+      processIdentity: `${processId}:${processInfo.generation}`,
+      endpoint: {
+        nodeOwner: '0', nodeIncarnation: '1', processGeneration: String(processInfo.generation),
+        executionOwner: '0', executionIncarnation: '0', sessionIncarnation: '1',
+      },
+      durableRouteJson: route.slice(1, -1),
+    };
+    const register = request => sendPreface(socketPath, `S${JSON.stringify(request)}\n`);
+    let registered;
+    try {
+      const before = await waitForAdmission(socketPath, 1);
+      for (const stale of [
+        {...offer, processIdentity: 'other-process:1'},
+        {...offer, endpoint: {...offer.endpoint, processGeneration: '2'}},
+        {...offer, durableRouteJson: durablePreface('c'.repeat(64), 'different-tree', 32).slice(1, -1)},
+      ]) {
+        const response = await register(stale);
+        response.socket.destroy();
+        assert.equal(response.receipt, 'R');
+      }
+      registered = await register(offer);
+      assert.equal(registered.receipt, 'A');
+      const duplicate = await register({...offer, endpoint: {...offer.endpoint, sessionIncarnation: '2'}});
+      duplicate.socket.destroy();
+      assert.equal(duplicate.receipt, 'R');
+      const live = await waitForAdmission(socketPath, 1);
+      assert.equal(live.reservedDescriptors, before.reservedDescriptors + 1);
+      assert.ok(live.reservedBytes > before.reservedBytes);
+      registered.socket.destroy();
+      registered = undefined;
+      let after;
+      for (const until = performance.now() + 2000; performance.now() < until;) {
+        after = await waitForAdmission(socketPath, 1);
+        if (after.reservedDescriptors === before.reservedDescriptors) break;
+        await delay(10);
+      }
+      assert.equal(after.reservedDescriptors, before.reservedDescriptors);
+      assert.equal(after.reservedBytes, before.reservedBytes);
+      console.log(JSON.stringify({scenario, assignedHomes: live.homes, sessionDescriptors: 1,
+        reservedEvents: live.waiting, staleRejected: 3, duplicateRejected: true, creditsReturned: true}));
+    } finally {
+      registered?.socket.destroy();
+      bootstrap.socket.destroy();
+    }
+    break fixtureRun;
+  }
   const held = [];
   try {
     for (const [id, sequence, bytes, expected] of [

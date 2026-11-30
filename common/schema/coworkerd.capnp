@@ -174,6 +174,17 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
   sessionIncarnation @5 :UInt64;
 }
 
+# One bounded JSON line follows the private generation socket's 'S' preface.
+# Only the selected owner fills in executionOwner and executionIncarnation.
+struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
+  processIdentity @0 :Text;
+  endpoint @1 :NativeExecutionEndpoint;
+  union {
+    ordinaryRoute @2 :Text;
+    durableRouteJson @3 :Text;
+  }
+}
+
 struct NativeExecutionAttempt @0xc86eefa95bc791bd {
   endpoint @0 :NativeExecutionEndpoint;
   invocationId @1 :Text;

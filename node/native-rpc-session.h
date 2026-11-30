@@ -3,6 +3,7 @@
 #include "coworkerd.capnp.h"
 #include "rpc-clock.h"
 
+#include <capnp/compat/json.h>
 #include <capnp/membrane.h>
 #include <kj/function.h>
 #include <limits>
@@ -95,7 +96,7 @@ public:
   }
 
   void setStream(kj::Own<kj::AsyncIoStream> next) {
-    KJ_REQUIRE(rpc.get() == nullptr, "cannot replace an established native session stream");
+    KJ_REQUIRE(rpc.get() == nullptr && !registering, "cannot replace an active native session stream");
     socket = kj::mv(next);
   }
   kj::AsyncIoStream& stream() {
@@ -108,13 +109,52 @@ public:
   }
 
   v1::rpc::WorkerdBootstrap::Client start(capnp::ReaderOptions options) {
+    KJ_REQUIRE(!registering, "native execution registration is in progress");
     return startRpc(options).castAs<v1::rpc::WorkerdBootstrap>();
   }
 
-  // The caller gets this identity from the handoff before any RPC bytes are sent.
-  void startExecution(capnp::ReaderOptions options, NativeExecutionEndpoint endpoint) {
+  // A connected stream belongs to the generation address already verified by the pool.
+  // The owner acknowledges its identity before either party sends RPC traffic.
+  kj::Promise<kj::Maybe<NativeExecutionEndpoint>> registerExecution(capnp::ReaderOptions options,
+      kj::StringPtr processIdentity, NativeExecutionEndpoint requested, kj::StringPtr route, bool durable) {
+    KJ_REQUIRE(rpc.get() == nullptr && !registering && requested.processGeneration != 0 &&
+        requested.nodeIncarnation != 0 && requested.sessionIncarnation != 0 &&
+        requested.executionOwner == 0 && requested.executionIncarnation == 0,
+        "invalid native execution registration");
+    auto self = shared_from_this();
+    registering = true;
+    KJ_DEFER({
+      registering = false;
+      if (execution.get() == nullptr) socket = nullptr;
+    });
+    capnp::MallocMessageBuilder message;
+    auto offer = message.initRoot<v1::rpc::NativeExecutionRegistration>();
+    offer.setProcessIdentity(processIdentity);
+    requested.write(offer.initEndpoint());
+    if (durable) offer.setDurableRouteJson(route);
+    else offer.setOrdinaryRoute(route);
+    auto preface = kj::str("S", capnp::JsonCodec().encode(offer.asReader()), "\n");
+    KJ_REQUIRE(preface.size() <= 4096, "native execution registration exceeds the preface limit");
+    co_await stream().write(preface.asBytes());
+    char decision;
+    co_await stream().read(&decision, 1);
+    if (decision == 'R') co_return kj::none;
+    KJ_REQUIRE(decision == 'A', "invalid native execution registration receipt");
+
+    capnp::ReaderOptions receiptOptions;
+    receiptOptions.traversalLimitInWords = 64;
+    receiptOptions.nestingLimit = 4;
+    auto envelope = co_await capnp::readMessage(stream(), receiptOptions);
+    auto confirmed = NativeExecutionEndpoint::read(envelope->getRoot<v1::rpc::NativeExecutionEndpoint>());
+    KJ_REQUIRE(confirmed.executionOwner != 0 && confirmed.executionIncarnation != 0,
+        "native execution registration did not identify its owner");
+    requested.executionOwner = confirmed.executionOwner;
+    requested.executionIncarnation = confirmed.executionIncarnation;
+    KJ_REQUIRE(confirmed == requested, "native execution registration belongs to a different generation or session");
+    auto state = kj::heap<ExecutionState>(confirmed);
     startRpc(options);
-    execution = kj::heap<ExecutionState>(endpoint);
+    execution = kj::mv(state);
+    co_return confirmed;
   }
 
   PreparedOpen prepareOpen(kj::StringPtr invocationId, kj::StringPtr descriptor,
@@ -217,6 +257,7 @@ private:
   kj::Own<CoarseTwoPartyClient> rpc;
   capnp::Capability::Client bootstrap = nullptr;
   kj::Own<ExecutionState> execution;
+  bool registering = false;
 };
 
 }  // namespace coworkerd
