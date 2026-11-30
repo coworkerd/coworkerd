@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -177,6 +178,14 @@ async function main(args) {
   const [kernelDirectory, selection, shard] = args;
   const list = kernelDirectory === '--list';
   if (!kernelDirectory) return invalid();
+  // Temporary hosted verification branch. The ordinary PR does not carry this wrapper.
+  if (process.env.GITHUB_ACTIONS === 'true' && !list && selection === '--shard' && shard === '1/4') {
+    const repeated = spawnSync('bash', ['tests/cluster/repeat-case.sh', kernelDirectory,
+      'websocket-forwarded-placement', '10', 'build/227-hosted-repeats'], { stdio: 'inherit' });
+    if (repeated.error) throw repeated.error;
+    process.exitCode = repeated.status ?? 1;
+    return;
+  }
   if (selection === '--shard' && args.length === 3) {
     const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(shard);
     if (!match) return invalid();
