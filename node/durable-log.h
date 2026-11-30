@@ -1217,6 +1217,8 @@ private:
     // advance checkedRevision and suppress the next read of this manifest.
     uint64_t listedRevision = 0;
     std::string listingToken;
+    uint64_t proofRetryRevision = 0;
+    kj::TimePoint proofRetryAt = kj::origin<kj::TimePoint>();
   };
   std::map<std::string, MultipartSuccessor> multipartSuccessors;
   std::string multipartSuccessorCursor;

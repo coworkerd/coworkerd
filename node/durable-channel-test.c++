@@ -3421,6 +3421,7 @@ struct DurableLogChannelTest {
     const bool verifyStore = mode == "seal-multipart-proof-store";
     const bool measure = verifyStore || mode.starts_with("seal-multipart-idle-");
     settings.config.segmentBytes = measure ? 16u << 20 : 64u << 10;
+    if (verifyStore) settings.config.segmentIntervalMs = 100;
     DurableLog log(settings, config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, {});
     log.setNodeEpoch(9).wait(io.waitScope);
     // A 64 KiB WAL page plus framing occupies a segment by itself at this target.
@@ -3600,14 +3601,46 @@ struct DurableLogChannelTest {
 
         log.sealNow("other-object-turn").wait(io.waitScope);
         store.unreadable.insert(key);
-        expectFailure("proof-segment-get-failed");
-        store.unreadable.erase(key);
-        KJ_REQUIRE(store.listCalls[manifestPrefix] == pages + 3 && store.listedKeys[manifestPrefix] == keys + 1001);
+        constexpr uint64_t failedReads = 5;
+        const auto initialSegmentGets = store.getCalls[key];
+        const auto retryInterval = settings.config.segmentIntervalMs * kj::MILLISECONDS;
+        for (uint64_t failure = 0; failure < failedReads; ++failure) {
+          const auto started = timer.now();
+          const auto gets = store.getCalls[key];
+          expectFailure("proof-segment-get-failed");
+          KJ_REQUIRE(store.getCalls[key] > gets, "each failure is a real segment GET");
+          KJ_REQUIRE(store.listCalls[manifestPrefix] == pages + 3 + failure &&
+              store.listedKeys[manifestPrefix] == keys + 1001);
+          const auto& scheduled = log.multipartSuccessors.at(host);
+          KJ_REQUIRE(scheduled.proofRetryRevision == successor.revision && scheduled.proofRetryAt >= started + retryInterval);
+          log.sealNow("other-object-turn").wait(io.waitScope);
+          if (failure + 1 < failedReads) timer.atTime(scheduled.proofRetryAt).wait(io.waitScope);
+        }
+        // Exercise a seal before the deadline deterministically, even when
+        // the test is preempted between the failed GET and this turn.
+        auto& retry = log.multipartSuccessors.at(host);
+        const auto readyAt = retry.proofRetryAt;
+        const auto waitingManifestGets = store.getCalls[latest], waitingSegmentGets = store.getCalls[key];
+        retry.proofRetryAt = timer.now() + kj::HOURS;
+        log.sealNow("proof-cooldown").wait(io.waitScope);
+        KJ_REQUIRE(store.getCalls[latest] == waitingManifestGets && store.getCalls[key] == waitingSegmentGets);
+        KJ_REQUIRE(log.sealedSeq == 0 && trims.empty());
+        retry.proofRetryAt = readyAt;
         log.sealNow("other-object-turn").wait(io.waitScope);
+        timer.atTime(readyAt).wait(io.waitScope);
+        store.unreadable.erase(key);
+        const auto failedGets = store.getCalls[key];
         log.sealNow("retry-same-revision").wait(io.waitScope);
-        KJ_REQUIRE(log.transferredTailRecords == parts && !log.records.contains(1) && !log.records.contains(parts) &&
-            log.records.contains(count + 2), "the other fenced object still has no proof");
+        KJ_REQUIRE(store.getCalls[key] == failedGets + 1 && log.transferredTailRecords == parts &&
+            !log.records.contains(1) && !log.records.contains(parts) && log.records.contains(count + 2),
+            "the other fenced object still has no proof");
         KJ_REQUIRE(log.sealedSeq == count + 1 && !trims.empty() && trims.back() == count + 1);
+        const auto manifestGets = store.getCalls[latest], proofPasses = log.multipartSealWork.proofPasses;
+        for (int tick = 0; tick < 8; ++tick) log.sealNow("proof-already-checked").wait(io.waitScope);
+        KJ_REQUIRE(store.getCalls[latest] == manifestGets && store.getCalls[key] == failedGets + 1 &&
+            log.multipartSealWork.proofPasses == proofPasses && log.sealedSeq == count + 1);
+        std::cerr << "proof-retry revision=" << successor.revision << " failed-gets=" << failedGets - initialSegmentGets
+            << " recovery-gets=1 quiet-gets=0 trim=" << log.sealedSeq << '\n';
         return;
       }
       const auto latest = objectManifestKey(ns, a, successor.revision);
