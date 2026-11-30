@@ -61,7 +61,9 @@ public:
     RATE_LIMIT = 429, INTERNAL_ERROR = 500, BAD_GATEWAY = 502, GATEWAY_TIMEOUT = 504,
   };
 
-  FakeStore(kj::AsyncIoContext& io): io(io), timer(io.provider->getTimer()) {
+  explicit FakeStore(kj::AsyncIoContext& io): FakeStore(io, io.provider->getTimer()) {}
+
+  FakeStore(kj::AsyncIoContext& io, kj::Timer& timer): io(io), timer(timer) {
     listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
     accepting = acceptLoop().eagerlyEvaluate(nullptr);
   }
@@ -597,34 +599,68 @@ void backoffSafety() {
 void backoffDeadline() {
   using Act = FakeStore::Act;
   auto io = kj::setupAsyncIo();
-  FakeStore fake(io);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  FakeStore fake(io, timer);
+  auto& network = io.provider->getNetwork();
   auto config = fake.config();
   config.connectTimeoutMs = 20;
   config.readTimeoutMs = config.createTimeoutMs = 100;
   config.operationTimeoutMs = 120;
+  const auto recoveryBudget = config.operationTimeoutMs * kj::MILLISECONDS;
+  const auto readBudget = config.readTimeoutMs * kj::MILLISECONDS;
+
+  // Let loopback I/O arm the expected timer while the test clock stands still. The real timer is only a watchdog.
+  auto awaitTimer = [&](size_t requests, kj::TimePoint earliest, kj::Maybe<kj::TimePoint> latest = kj::none) {
+    const auto end = latest.orDefault(earliest);
+    KJ_CONTEXT("waiting for the next timer after a store request", requests,
+        (earliest - timer.now()) / kj::MILLISECONDS, (end - timer.now()) / kj::MILLISECONDS);
+    const auto next = within(io, [&]() -> kj::Promise<kj::TimePoint> {
+      for (;;) {
+        KJ_IF_SOME(event, timer.nextEvent()) {
+          if (fake.seen.size() >= requests && event >= earliest && event <= end) co_return event;
+        }
+        co_await io.provider->getTimer().afterDelay(kj::MILLISECONDS);
+      }
+    }());
+    KJ_REQUIRE(fake.seen.size() == requests, fake.seen.size(), requests);
+    return next;
+  };
+
   config.retryInitialBackoffMs = config.retryMaxBackoffMs = 500;
-  ObjectStore noTimeToRetry(config, io.provider->getNetwork(), io.provider->getTimer());
+  ObjectStore noTimeToRetry(config, network, timer);
   fake.decide = [](const Seen&) { return Act::SLOW_DOWN; };
   auto result = within(io, noTimeToRetry.get("do/no-time"));
   KJ_REQUIRE(result.status == 503 && objectErrorCode(result.bytes) == "SlowDown");
   KJ_REQUIRE(fake.seen.size() == 1 && noTimeToRetry.stats().retries == 0);
 
-  config.retryInitialBackoffMs = config.retryMaxBackoffMs = 100;
-  ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
+  // Keep the jitter range (40–80 ms) distinct from the connect and answer timers.
+  config.retryInitialBackoffMs = config.retryMaxBackoffMs = 80;
+  ObjectStore store(config, network, timer);
   bool first = true;
-  fake.decide = [&](const Seen&) { return std::exchange(first, false) ? Act::UNAVAILABLE : Act::LATE; };
-  result = within(io, store.get("do/retry-times-out"), 240);
+  fake.decide = [&](const Seen&) { return std::exchange(first, false) ? Act::UNAVAILABLE : Act::HOLD; };
+  const auto getStarted = timer.now();
+  auto get = store.get("do/retry-times-out");
+  timer.advanceTo(awaitTimer(2, getStarted + 40 * kj::MILLISECONDS, getStarted + 80 * kj::MILLISECONDS));
+  timer.advanceTo(awaitTimer(3, getStarted + recoveryBudget));
+  result = within(io, kj::mv(get));
   KJ_REQUIRE(result.status == 503 && objectErrorCode(result.bytes) == "ServiceUnavailable" && fake.seen.size() == 3);
   KJ_REQUIRE(store.stats().readTimeouts == 1 && store.stats().retries503 == 1);
-  fake.decide = [](const Seen& request) { return request.method == "PUT" ? Act::UNAVAILABLE : Act::LATE; };
+
+  fake.decide = [](const Seen& request) { return request.method == "PUT" ? Act::UNAVAILABLE : Act::HOLD; };
+  const auto createStarted = timer.now();
+  auto create = store.create("do/read-back-times-out", "mine");
+  // The first read-back uses its read timeout. A transport retry has only the rest of the recovery budget.
+  timer.advanceTo(awaitTimer(5, createStarted + readBudget));
+  timer.advanceTo(awaitTimer(6, createStarted + recoveryBudget));
   try {
-    within(io, store.create("do/read-back-times-out", "mine"), 240);
+    within(io, kj::mv(create));
     KJ_FAIL_REQUIRE("the read-back should have timed out");
   } catch (const kj::Exception& error) {
     KJ_REQUIRE(isStorageFailure(error) && error.getDescription().endsWith("HTTP 503 ServiceUnavailable"),
         error.getDescription());
   }
   KJ_REQUIRE(fake.count("PUT") == 1);
+  fake.release();
 
   // Healthy pages retain their phase budgets even when their combined wait exceeds the 503 recovery budget.
   fake.lateMs = 75;
@@ -632,21 +668,36 @@ void backoffDeadline() {
     return request.target.find("continuation-token=") == std::string::npos ? Act::LIST_MORE : Act::LATE_LISTING;
   };
   const auto before = fake.seen.size();
-  KJ_REQUIRE(within(io, store.list("do/")).pages == 2 && fake.seen.size() == before + 2);
+  const auto listStarted = timer.now();
+  auto listing = store.list("do/");
+  for (size_t page = 1; page <= 2; ++page) {
+    timer.advanceTo(awaitTimer(before + page, timer.now() + fake.lateMs * kj::MILLISECONDS));
+  }
+  KJ_REQUIRE(within(io, kj::mv(listing)).pages == 2 && fake.seen.size() == before + 2);
+  KJ_REQUIRE(timer.now() - listStarted > recoveryBudget);
 
   // A caller can cancel the operation during backoff, without any retry escaping its shorter budget.
   config.operationTimeoutMs = 1000;
-  config.retryInitialBackoffMs = config.retryMaxBackoffMs = 200;
-  ObjectStore callerBound(config, io.provider->getNetwork(), io.provider->getTimer());
+  config.retryInitialBackoffMs = config.retryMaxBackoffMs = 300;
+  ObjectStore callerBound(config, network, timer);
   fake.decide = [](const Seen&) { return Act::UNAVAILABLE; };
+  const auto callerStarted = timer.now();
+  auto call = callerBound.get("do/caller-deadline");
+  const auto retryAt = awaitTimer(before + 3, callerStarted + 150 * kj::MILLISECONDS,
+      callerStarted + 300 * kj::MILLISECONDS);
+  // Arm the caller deadline while the clock is still at the start of the call.
+  const auto callerDeadline = callerStarted + 30 * kj::MILLISECONDS;
+  auto bounded = timer.timeoutAt(callerDeadline, kj::mv(call));
+  timer.advanceTo(callerDeadline);
   bool canceled = false;
   try {
-    within(io, callerBound.get("do/caller-deadline"), 30);
+    within(io, kj::mv(bounded));
   } catch (const kj::Exception& error) {
     canceled = error.getType() == kj::Exception::Type::OVERLOADED && !isStorageFailure(error);
   }
   KJ_REQUIRE(canceled);
-  pause(io, 220);
+  timer.advanceTo(retryAt);
+  io.waitScope.poll();
   KJ_REQUIRE(fake.seen.size() == before + 3 && callerBound.stats().retries == 0);
 }
 
