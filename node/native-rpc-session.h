@@ -186,7 +186,8 @@ public:
         case Resource::ADDRESS_SPACE: reason = "child registration address-space"; break;
         default: KJ_FAIL_REQUIRE("invalid native execution registration resource");
       }
-      throw tagRpcError(KJ_EXCEPTION(OVERLOADED, reason), NATIVE_REGISTRATION_CAPACITY);
+      throw tagRpcError(kj::Exception(kj::Exception::Type::OVERLOADED, __FILE__, __LINE__, kj::str(reason)),
+          NATIVE_REGISTRATION_CAPACITY);
     }
     KJ_REQUIRE(decision == 'A' || (decision == 'H' && durable), "invalid native execution registration receipt");
 
