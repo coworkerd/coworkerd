@@ -8,14 +8,17 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <future>
+#include <set>
 
 #ifdef __linux__
 namespace {
 std::atomic<bool> failNextDataSync = false;
 std::atomic<unsigned> dataSyncCalls = 0;
+std::atomic<bool> failNextClose = false;
 }
 extern "C" int __real_fdatasync(int fd);
 extern "C" int __wrap_fdatasync(int fd) {
@@ -25,6 +28,15 @@ extern "C" int __wrap_fdatasync(int fd) {
     return -1;
   }
   return __real_fdatasync(fd);
+}
+extern "C" int __real_close(int fd);
+extern "C" int __wrap_close(int fd) {
+  const int result = __real_close(fd);
+  if (result == 0 && failNextClose.exchange(false)) {
+    errno = EIO;
+    return -1;
+  }
+  return result;
 }
 #endif
 
@@ -66,8 +78,9 @@ void rejectsInvalidRecords(const std::filesystem::path& path) {
 
 void serializesWriters(const std::filesystem::path& path) {
   PeerJournalFile writer(path, RECORD_LIMIT);
+  std::array<PeerJournalFile::Position, 16> positions{};
   auto append = [&](unsigned start) {
-    for (unsigned i = start; i < start + 8; ++i) writer.append(SOURCE, encodedRecord(SOURCE.nodeEpoch, i));
+    for (unsigned i = start; i < start + 8; ++i) positions[i - 1] = writer.append(SOURCE, encodedRecord(SOURCE.nodeEpoch, i));
   };
   auto first = std::async(std::launch::async, append, 1);
   auto second = std::async(std::launch::async, append, 9);
@@ -75,7 +88,10 @@ void serializesWriters(const std::filesystem::path& path) {
   second.get();
   std::set<uint64_t> sequences;
   const auto scan = PeerJournalFile::scan(path, RECORD_LIMIT, [&](PeerJournalFile::Entry&& entry) {
-    KJ_REQUIRE(sequences.insert(decodeLogRecord(entry.encoded)->nodeSeq).second);
+    const auto sequence = decodeLogRecord(entry.encoded)->nodeSeq;
+    KJ_REQUIRE(sequence > 0 && sequence <= positions.size() && sequences.insert(sequence).second);
+    const auto& receipt = positions[sequence - 1];
+    KJ_REQUIRE(receipt.offset == entry.position.offset && receipt.end == entry.position.end);
   });
   KJ_REQUIRE(sequences.size() == 16 && scan.end == PeerJournalFile::Scan::End::COMPLETE);
 }
@@ -260,6 +276,25 @@ void failedSyncIsPermanent(const std::filesystem::path& path) {
   });
   KJ_REQUIRE(entries == 1 && scan.end == PeerJournalFile::Scan::End::COMPLETE);
 }
+
+void closeFailurePreservesSync(const std::filesystem::path& path) {
+  const auto record = encodedRecord(SOURCE.nodeEpoch, 1);
+  PeerJournalFile writer(path, RECORD_LIMIT);
+  const auto receipt = writer.append(SOURCE, record);
+  {
+    auto closed = std::move(writer).closeForAppend();
+    failNextClose = true;  // Directory close after the completed syncs.
+    closed.sync();
+    KJ_REQUIRE(!failNextClose.load() && !closed.hasSyncFailure());
+    failNextClose = true;  // Journal descriptor destruction.
+  }
+  KJ_REQUIRE(!failNextClose.load());
+  unsigned entries = 0;
+  const auto scan = PeerJournalFile::scan(path, RECORD_LIMIT, [&](PeerJournalFile::Entry&& entry) {
+    KJ_REQUIRE(++entries == 1 && entry.encoded == record);
+  });
+  KJ_REQUIRE(entries == 1 && scan.through == receipt.end && scan.end == PeerJournalFile::Scan::End::COMPLETE);
+}
 #endif
 
 }  // namespace
@@ -276,6 +311,7 @@ void runPeerJournalTests() {
   shortWritePreservesCreditedPrefix(directory / "short-write");
 #ifdef __linux__
   failedSyncIsPermanent(directory / "sync-error");
+  closeFailurePreservesSync(directory / "close-error");
 #endif
 }
 

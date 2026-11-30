@@ -210,8 +210,11 @@ struct Reader {
     return value;
   }
   std::string block(size_t length) {
+    return std::string(blockView(length));
+  }
+  std::string_view blockView(size_t length) {
     if (!need(length)) return {};
-    std::string value(bytes.substr(at, length));
+    const auto value = bytes.substr(at, length);
     at += length;
     return value;
   }
@@ -404,7 +407,7 @@ std::string encodeLogRecord(const LogRecord& record) {
   return out;
 }
 
-std::optional<LogRecord> decodeLogRecord(std::string_view bytes, std::string* error) {
+static std::optional<LogRecord> decodeLogRecordImpl(std::string_view bytes, std::string* error, bool copyWal) {
   const auto fail = [&](const char* reason) -> std::optional<LogRecord> {
     if (error != nullptr) *error = reason;
     return std::nullopt;
@@ -438,14 +441,26 @@ std::optional<LogRecord> decodeLogRecord(std::string_view bytes, std::string* er
   record.frames = in.u32();
   record.commits = in.u32();
   record.segment = in.u64();
-  if (in.u8() != 0) record.header = in.block(32);
-  record.frameBytes = in.sized();
+  const auto header = in.u8() != 0 ? in.blockView(32) : std::string_view();
+  const auto frames = in.blockView(in.u32());
   if (!in.ok || in.at != body.size()) return fail("length");
   if (record.kind == LogRecordKind::FRAMES) {
     if (record.pageSize < 512 || record.pageSize > 65536 || !record.frames) return fail("frames");
-    if (record.frameBytes.size() != uint64_t(record.frames) * (24 + record.pageSize)) return fail("frame bytes");
+    if (frames.size() != uint64_t(record.frames) * (24 + record.pageSize)) return fail("frame bytes");
+  }
+  if (copyWal) {
+    record.header.assign(header);
+    record.frameBytes.assign(frames);
   }
   return record;
+}
+
+std::optional<LogRecord> decodeLogRecord(std::string_view bytes, std::string* error) {
+  return decodeLogRecordImpl(bytes, error, true);
+}
+
+std::optional<LogRecord> decodeLogRecordMetadata(std::string_view bytes) {
+  return decodeLogRecordImpl(bytes, nullptr, false);
 }
 
 std::string frameRecords(const std::vector<std::string>& encoded) {

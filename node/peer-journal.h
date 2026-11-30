@@ -12,6 +12,9 @@
 
 namespace coworkerd {
 
+class PeerJournalWorker;
+struct LogRecord;
+
 struct PeerJournalSource {
   std::string nodeId;
   uint64_t nodeEpoch;
@@ -42,6 +45,8 @@ public:
 
   class Closed {
   public:
+    Closed(Closed&&) noexcept = default;
+    ~Closed() noexcept;
     // A pre-sync failure can be retried. Once a sync syscall fails, this file
     // cannot provide sync coverage. Keep its credited records readable and
     // stop admitting new records on that journal pending operator repair.
@@ -61,6 +66,7 @@ public:
 
   // Prepare the next file exclusively so no restart can overwrite a retained file.
   PeerJournalFile(std::filesystem::path path, uint32_t recordLimit);
+  ~PeerJournalFile() noexcept;
 
   // Validate the encoded record and return its position after the complete
   // filesystem write. Appends and closure serialize on this file.
@@ -75,6 +81,12 @@ public:
       kj::FunctionParam<void(Entry&&)> visit);
 
 private:
+  friend class PeerJournalWorker;
+  static bool validateRecord(const PeerJournalSource& source, std::string_view encoded,
+      uint32_t recordLimit, LogRecord& metadata);
+  static uint64_t entryBytes(const PeerJournalSource& source, size_t encodedBytes);
+  Position appendValidated(const PeerJournalSource& source, std::string_view encoded);
+
   std::filesystem::path path;
   kj::AutoCloseFd fd;
   uint32_t recordLimit;

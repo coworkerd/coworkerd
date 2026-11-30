@@ -117,6 +117,8 @@ struct LogRecord {
 // before it can reach a rebuild.
 std::string encodeLogRecord(const LogRecord& record);
 std::optional<LogRecord> decodeLogRecord(std::string_view bytes, std::string* error = nullptr);
+// Applies the same checksum and structural checks without copying the WAL bytes.
+std::optional<LogRecord> decodeLogRecordMetadata(std::string_view bytes);
 // Records one after another, each behind its length (UInt32, little endian), as a stream carries them.
 std::string frameRecords(const std::vector<std::string>& encoded);
 std::vector<std::string> splitRecords(std::string_view bytes, std::string* error = nullptr);

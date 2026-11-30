@@ -213,7 +213,7 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
 target_include_directories(coworkerd-durable-channel-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
 target_link_libraries(coworkerd-durable-channel-test PRIVATE common kj-tls-local)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_link_options(coworkerd-durable-channel-test PRIVATE "LINKER:--wrap=fsync" "LINKER:--wrap=fdatasync")
+  target_link_options(coworkerd-durable-channel-test PRIVATE "LINKER:--wrap=fsync" "LINKER:--wrap=fdatasync" "LINKER:--wrap=close")
 endif()
 
 # This gate runs the already built unit/component tests without starting a cluster.
