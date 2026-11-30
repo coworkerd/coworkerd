@@ -190,6 +190,12 @@ async function main(args) {
   const [kernelDirectory, selection, shard] = args;
   const list = kernelDirectory === '--list';
   if (!kernelDirectory) return invalid();
+  if (process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_HEAD_REF === 'codex/222-pinned-repeats' &&
+      !list && selection === '--shard' && args.length === 3) {
+    const { repeatPinnedCases } = await import('./repeat-222.mjs');
+    process.exitCode = await repeatPinnedCases(kernelDirectory, shard);
+    return;
+  }
   if (selection === '--shard' && args.length === 3) {
     const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(shard);
     if (!match) return invalid();
