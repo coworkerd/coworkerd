@@ -104,7 +104,8 @@ const outputGate = scenario === 'http-output-gate' || rpcOutputGate;
 const httpMemory = scenario === 'http-memory';
 const groupRefusal = scenario === 'group-refusal';
 const overlap = scenario === 'http-overlap';
-const sharedApplication = scenario === 'shared-application';
+const sharedExit = scenario === 'shared-application-exit';
+const sharedApplication = scenario === 'shared-application' || sharedExit;
 const memoryPlacementMiB = httpMemory ? Number(busyArg) : 64;
 if (httpMemory) assert.ok(Number.isInteger(memoryPlacementMiB) && memoryPlacementMiB >= 8 && memoryPlacementMiB <= 64);
 const boundedEvents = events || httpIsolation;
@@ -445,7 +446,10 @@ fixtureRun: try {
         isolate ??= crypto.randomUUID();
         if (url.searchParams.has("hold")) {
           ++ordinaryHeld;
-          try { await request.text(); } finally { --ordinaryHeld; }
+          try {
+            if (url.searchParams.has("suspend")) await new Promise(() => {});
+            else await request.text();
+          } finally { --ordinaryHeld; }
         }
         return Response.json({marker: url.searchParams.get("marker"), held: ordinaryHeld, instance: isolate});
       }
@@ -633,7 +637,40 @@ fixtureRun: try {
       phases.push({role, session: completed[0].session, owner: completed[0].owner,
         requests: 2, heldUploadProgress: true, subsequentCall: true});
     }
-    console.log(JSON.stringify({scenario, phases}));
+    if (sharedExit) {
+      const ordinary = ready.find(entry => entry.processClass === 'ordinary');
+      assert.ok(ordinary && ordinary.pid > 0, JSON.stringify(ready));
+      const url = `http://127.0.0.1:${port}/native-ordinary?nativeOrdinary`;
+      const warmed = await fetch(`${url}&marker=warm-for-exit`, {signal: AbortSignal.timeout(5000)});
+      assert.equal(warmed.status, 200);
+      await warmed.text();
+      const openedBeforeExit = receipts('ordinary').length;
+      const lost = fetch(`${url}&hold&suspend&marker=lost`, {signal: AbortSignal.timeout(5000)});
+      lost.catch(() => {});
+      let held;
+      for (const until = performance.now() + 1500; performance.now() < until;) {
+        const result = await fetch(`${url}&marker=beside-crash`, {signal: AbortSignal.timeout(5000)});
+        assert.equal(result.status, 200);
+        held = await result.json();
+        if (held.held > 0) break;
+        await delay(10);
+      }
+      assert.ok(held.held > 0, 'the victim must have entered its handler before the kill');
+      const exitAttempts = receipts('ordinary').slice(openedBeforeExit);
+      assert.ok(exitAttempts.length >= 2, sharedDiagnostics);
+      const last = exitAttempts.at(-1);
+      assert.equal(last.session, exitAttempts[0].session);
+      assert.equal(last.generation, String(ordinary.generation));
+      process.kill(ordinary.pid, 'SIGKILL');
+      const failed = await lost;
+      const outcome = await failed.json();
+      assert.equal(failed.status, 503, JSON.stringify(outcome) + diagnostics);
+      assert.equal(outcome.code, 'RESULT_UNCERTAIN', JSON.stringify(outcome) + diagnostics);
+      assert.deepEqual(receipts('ordinary').at(-1), last, 'the lost attempt was never reissued');
+      console.log(JSON.stringify({scenario, phases, processExit: {role: 'ordinary', code: outcome.code}}));
+    } else {
+      console.log(JSON.stringify({scenario, phases}));
+    }
     break fixtureRun;
   }
   if (scenario === 'session-registration') {
