@@ -745,23 +745,49 @@ fixtureRun: try {
       assert.equal(receipts(role).at(-1).session, subsequentSession);
       let sharedTrees;
       if (role === 'durable') {
+        const transports = () => {
+          const records = Array.from(sharedDiagnostics.matchAll(/^\[native-shared-transport-test\] durable (\S+)$/gm),
+            match => match[1]);
+          return {
+            connects: records.filter(phase => phase === 'connect').length,
+            registrations: records.filter(phase => phase === 'register').length,
+            legacyRoutes: records.filter(phase => phase === 'legacy-route').length,
+          };
+        };
         const beforeTree = await waitForAdmission(socketPath, 0, 0, {running: 0});
         const last = receipts(role).at(-1);
-        const neighbor = await request('first-other-tree', `http://127.0.0.1:${port}/native-other-do?nativeShared`);
+        const beforeWarm = transports();
+        const neighborUrl = `http://127.0.0.1:${port}/native-other-do?nativeShared`;
+        const neighbor = await request('first-other-tree', neighborUrl);
         assert.notEqual(neighbor.instance, first.instance);
-        assert.equal((await request('original-tree-again')).instance, first.instance);
+        const warm = transports();
+        assert.deepEqual(warm, {...beforeWarm, connects: beforeWarm.connects + 1, registrations: beforeWarm.registrations + 1});
+        const handlerEntries = [];
+        for (const [index, target] of [url, neighborUrl, url, neighborUrl].entries()) {
+          const answer = await request(`alternate-${index}`, target);
+          assert.equal(answer.instance, target === url ? first.instance : neighbor.instance);
+          handlerEntries.push(answer.entries);
+        }
         const interleaved = await observe(() => {
           const later = receipts(role).filter(open => open.sequence > last.sequence || open.session !== last.session);
-          return later.length >= 2 && later;
+          return later.length >= 5 && later;
         }, 'shared receipt for both durable trees');
-        assert.deepEqual(interleaved.map(open => [open.generation, open.owner, open.session, open.sequence]), [
-          [last.generation, last.owner, last.session, last.sequence + 1],
-          [last.generation, last.owner, last.session, last.sequence + 2],
-        ]);
+        assert.deepEqual(interleaved.map(open => [open.generation, open.owner, open.session, open.sequence]),
+          Array.from({length: 5}, (_, index) => [last.generation, last.owner, last.session, last.sequence + index + 1]));
+        const end = transports();
+        const connections = {
+          connects: end.connects - warm.connects,
+          registrations: end.registrations - warm.registrations,
+          legacyRoutes: end.legacyRoutes - warm.legacyRoutes,
+        };
+        const sessions = new Set(interleaved.slice(1).map(open => open.session)).size;
+        assert.deepEqual(connections, {connects: 0, registrations: 0, legacyRoutes: 0},
+          JSON.stringify({pattern: 'A/B/A/B', ...connections, sessions, handlerEntries}));
         const resident = await waitForAdmission(socketPath, 0, 0, {running: 0});
         assert.equal(resident.homes, beforeTree.homes);
         assert.equal(resident.trees, beforeTree.trees + 1);
-        sharedTrees = {session: last.session, trees: resident.trees, home: last.owner};
+        sharedTrees = {session: last.session, trees: resident.trees, home: last.owner,
+          alternating: {pattern: 'A/B/A/B', ...connections, sessions, handlerEntries}};
       }
       phases.push({role, session: completed[0].session, owner: completed[0].owner,
         requests: 2, heldUploadProgress: true, subsequentCall: true,

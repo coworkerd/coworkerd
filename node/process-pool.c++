@@ -352,6 +352,7 @@ public:
     return credit;
   }
   kj::Promise<kj::Own<kj::AsyncIoStream>> connectNative(kj::Own<InvocationSocketCredit> credit) {
+    traceSharedTransport("connect");
     auto socket = co_await address->connect();
     if (credit.get() != nullptr) socket = kj::mv(socket).attach(kj::mv(credit));
     co_return kj::mv(socket);
@@ -384,6 +385,11 @@ public:
         kj::mv(ready.promise), kj::mv(refusal.promise)};
   }
 private:
+  void traceSharedTransport(const char* phase) const {
+    if (sharedPreviewBudget) {
+      fprintf(stderr, "[native-shared-transport-test] %s %s\n", threadedDurable ? "durable" : "ordinary", phase);
+    }
+  }
   bool sharedRetiring = false;
   kj::Promise<std::shared_ptr<NativeRpcSession>> getSharedPreview(std::string key, kj::String route,
       uint64_t generation, uint64_t fencedSession = 0);
@@ -479,6 +485,7 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::getSharedPrevi
     capnp::ReaderOptions options;
     options.traversalLimitInWords = (64ull << 20) / sizeof(capnp::word);
     const NativeExecutionEndpoint requested{0, std::move(incarnation), generation, 0, 0, 0};
+    traceSharedTransport("register");
     auto confirmed = co_await timer->timeoutAt(limit,
         socket->registerExecution(options, processIdentity.c_str(), requested, route, threadedDurable));
     if (confirmed == kj::none || sharedRetiring || executionIncarnation() != requested.nodeIncarnation)
@@ -677,6 +684,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         };
         auto receiptDeadline = waitUntil + kj::SECONDS;
         if (!threadedDurable) receiptDeadline = kj::min(receiptDeadline, ordinaryDeadline());
+        traceSharedTransport("legacy-route");
         co_await timer->timeoutAt(receiptDeadline, connection->stream().write(prefix.asBytes()));
         if (trace) writtenMs = mono() - writeAt;
         char decision;
