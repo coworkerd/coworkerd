@@ -15,6 +15,7 @@ import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connec
 import { liveRequestCapacity } from './live-request-load.mjs';
 import { localWebSocketClose } from './local-websocket-close.mjs';
 import { forwardedWebSocket } from './forwarded-websocket.mjs';
+import { parkedWebSocketLifecycle } from './parked-websocket.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
@@ -176,6 +177,10 @@ function defaultSuites() {
       // Exercise the one ordinary generation serving the request at drain.
       configureNode: () => ({ ...configureLocalHttpRelay(), quarantineProcesses: 0, drainTimeoutMs: 15000 }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
+    } },
+    { selected: [['websocket-parked-lifecycle', parkedWebSocketLifecycle]], options: {
+      singleNode: true,
+      configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
     } },
   ];
 }

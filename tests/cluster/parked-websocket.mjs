@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createRequire } from 'node:module';
+import { eventually, request } from './cluster.mjs';
+
+export const parkedWorkerOptions = { wrangler: {
+  migrations: [{ tag: 'v1', new_sqlite_classes: ['Receiver'] }],
+  durable_objects: { bindings: [{ name: 'RECEIVER', class_name: 'Receiver' }] },
+} };
+
+export const parkedWorker = `
+  import { DurableObject } from 'cloudflare:workers';
+  export class Receiver extends DurableObject {
+    actor = crypto.randomUUID();
+    sequence = 0;
+    release;
+    fetch(request) {
+      const url = new URL(request.url);
+      const hold = url.pathname.endsWith('/hold');
+      if (url.pathname.endsWith('/release')) {
+        if (!this.release) return new Response('no hold', { status: 409 });
+        this.release();
+        this.release = undefined;
+        return new Response(null, { status: 204 });
+      }
+      if (hold || url.searchParams.has('hold')) {
+        if (this.release) return new Response('already held', { status: 409 });
+        const pending = new Promise(resolve => { this.release = resolve; });
+        this.ctx.waitUntil(pending);
+      }
+      if (hold) return new Response(null, { status: 204 });
+      const [client, socket] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(socket, ['retained']);
+      socket.serializeAttachment({ attached: true });
+      this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('tick', 'tock'));
+      return new Response(null, { status: 101, webSocket: client, headers: { 'x-actor': this.actor } });
+    }
+    webSocketMessage(socket, data) {
+      socket.send(JSON.stringify({ actor: this.actor, sequence: ++this.sequence,
+        data: typeof data === 'string' ? data : Array.from(new Uint8Array(data)),
+        attachment: socket.deserializeAttachment(), tags: this.ctx.getTags(socket) }));
+    }
+    webSocketClose(socket, code, reason, wasClean) {
+      if (wasClean) socket.close(code, reason);
+    }
+  }
+  export default { fetch(request, env) {
+    if (new URL(request.url).pathname.endsWith('/health')) return new Response('ready');
+    return env.RECEIVER.getByName('same-object').fetch(request);
+  } };
+`;
+
+export async function setParkedHomeHold(endpoint, enabled, signal) {
+  const action = enabled ? 'hold' : 'release';
+  const url = new URL(endpoint.pathname.replace(/\/$/, '') + '/' + action, endpoint);
+  url.protocol = 'http:';
+  const response = await fetch(url, { headers: { connection: 'close' }, signal });
+  assert.equal(response.status, 204, action + ' the home');
+}
+
+export async function parkedWebSocketLifecycle(cluster) {
+  const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
+  const [node] = cluster.nodes;
+  const tenant = await cluster.tenant('parked-lifecycle');
+  await cluster.deploy(tenant, 'socket', parkedWorker, parkedWorkerOptions);
+  const path = `/${tenant.name}/socket`;
+  const health = async () => assert.deepEqual(await request(cluster.urls[node], path + '/health'),
+    { status: 200, text: 'ready' });
+  await eventually('the ordinary Worker is ready', health);
+
+  const url = new URL(path + '/?hold', cluster.urls[node]);
+  url.protocol = 'ws:';
+  const ws = new WebSocket(url, { handshakeTimeout: 10000, perMessageDeflate: false });
+  ws.on('error', () => {});
+  const next = event => once(ws, event, { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]) });
+  let originalActor;
+  ws.once('upgrade', response => { originalActor = response.headers['x-actor']; });
+
+  const roles = (open, parked, roots) => eventually('socket places and home residency settle', async () => {
+    const state = await cluster.state(node);
+    const { webSockets } = state;
+    assert.equal(webSockets.inUse, open, 'ingress place');
+    assert.equal(webSockets.ingress.open, open, 'ingress relay');
+    assert.equal(webSockets.parked, parked, 'parked transport');
+    assert.equal(webSockets.homeFrames.reservedBytes, 0, 'frame credit returned');
+    if (open === 0) assert.equal(webSockets.execution.open, 0, 'execution relays released');
+    const ready = processClass => state.processes.entries.find(row => row.processClass === processClass && row.state === 'ready');
+    const ordinary = ready('ordinary');
+    const durable = ready('durable');
+    assert.equal(ordinary?.inFlight, 0, 'ordinary node admission returned');
+    assert.equal(durable?.lifecycle?.durableAdmission?.residentRoots, roots, 'resident roots');
+    if (roots === 0) assert.equal(durable.lifecycle.durableAdmission.homeSessions, 0, 'home sessions');
+    return state;
+  }, { timeout: 25000 });
+
+  try {
+    await next('open');
+    assert.ok(originalActor);
+    await roles(1, 0, 1);
+    await setParkedHomeHold(url, false, AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]));
+    const parked = await roles(1, 1, 0);
+    await health();
+
+    const automatic = next('message');
+    ws.send('tick');
+    assert.equal((await automatic)[0].toString(), 'tock');
+    assert.equal((await roles(1, 1, 0)).webSockets.socketWakes, parked.webSockets.socketWakes);
+
+    const replies = [];
+    const receive = data => replies.push(data.toString());
+    ws.on('message', receive);
+    try {
+      ws.send('first');
+      ws.send(Buffer.from([0, 128, 255]));
+      await eventually('both frames arrive in order after adoption', () => assert.equal(replies.length, 2));
+    } finally {
+      ws.off('message', receive);
+    }
+    const messages = replies.map(reply => JSON.parse(reply));
+    const [{ actor }] = messages;
+    assert.notEqual(actor, originalActor);
+    assert.deepEqual(messages, ['first', [0, 128, 255]].map((data, i) => ({
+      actor, sequence: i + 1, data, attachment: { attached: true }, tags: ['retained'],
+    })));
+    await roles(1, 1, 0);
+
+    const closed = next('close');
+    ws.close(1000, 'parked-close');
+    const [code, reason] = await closed;
+    assert.deepEqual([code, reason.toString()], [1000, 'parked-close']);
+    await roles(0, 0, 0);
+    await health();
+  } finally {
+    ws.terminate();
+  }
+}

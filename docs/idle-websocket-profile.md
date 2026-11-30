@@ -115,6 +115,27 @@ node tests/cluster/waiting-http-profile.mjs "$kernel" slow slow-rss.jsonl
 
 For each mode, rerun with `COWORKERD_74_HEAP_PROFILE` set to a fresh writable directory using the [gperftools wrapper below](#reproduction-and-uncertainty) and a new JSONL output name. The driver signals the daemon at both plateaus and records the live requested byte totals and checksums for `node-1.0001.heap` and `node-1.0002.heap`. The RSS slopes above use the production allocator runs.
 
+## Parked Durable Object ownership
+
+On product `235c642c03bf86de1a3563b43547526b0707be3f` with Workerd `0dc60056c344e6622317b082184035daa98ae096`, a local pass-through has three owners. The public ingress and both execution roles run in the same daemon for this route, so their process memory is reported together.
+
+| Owner | Resident home | Parked | After a home adopts the parked socket |
+| --- | --- | --- | --- |
+| Node | The ingress place and client transport, ordinary execution relay, and managed Durable Object relay. The managed registry identifies the current home invocation and generation. | The same client and ordinary relay path. The managed relay drops its home process reference and keeps the socket identity, frame position, tags, attachment, automatic response and any facet startup data. Automatic responses stay on the node. | The same socket and relay path. The managed relay reattaches to the adopted home invocation and resumes ordered delivery using the saved snapshot. |
+| Ordinary child | The accepted invocation transport and the reverse Binding fetch transport carrying the upgrade. | Both transports still carry the socket. The node's ordinary `inFlight` count has already returned. | The same transports remain open. An incoming application frame can wake the Durable Object without starting a new ordinary request for the original upgrade. |
+| Durable child | The home owns the actor and its managed WebSocket endpoint. Acknowledging managed transport configuration settles the initial upgrade's unused home response pipe. | The actor root and home session have retired. The child process stays available to run a later event. | The new home recreates the managed endpoint and actor state from the snapshot before running the event. |
+
+Current home adoption restores an endpoint for the Durable Object. The planned pass-through handoff transfers the socket away from the original ordinary invocation and Binding fetch after authenticated acknowledgement. The #209 acceptance check for that handoff is release of both ordinary attempt references with the client socket still live. [Managed upgrade and home registration](../node/main.c%2B%2B#L4922) · [Parked record](../node/parked-websocket.h#L73) · [Home adoption](../node/main.c%2B%2B#L8385) · [Execution model](execution-model.md#waiting-connections-in-the-node-209)
+
+Use the `threaded-phases` mode to sample the resident and parked states at 32 and a larger number of sockets on one object, then sample the loaded population again after home adoption. One fixture `waitUntil` per resident plateau keeps the home present through the readings. Each stage records the node, ordinary child and durable child identities, RSS, PSS, FD and thread counts and role-specific lifecycle state. The driver checks that process identities remain stable, an unrelated HTTP request succeeds while the sockets stay open, a replacement actor can answer with the saved attachment, and relay places and frame credits return after disconnect. The optional heap capture is a separate node-only run. The original `threaded` mode still reproduces the historical parked-only measurement.
+
+```sh
+node tests/cluster/idle-websocket-profile.mjs "$kernel" threaded-phases parked-phases.jsonl 512
+node tests/cluster/run.mjs "$kernel" websocket-parked-lifecycle
+```
+
+The profile uses a configured ingress allowance to reach both populations. For capacity tests, use the ordinary node defaults and constrain memory and descriptors in separate runs. The existing descriptor planner reserves two daemon descriptors per ingress place against the process pool reserve and hard `RLIMIT_NOFILE`, with a default of 2,048 places. A parked pass-through used about three additional daemon FDs and two ordinary-child FDs per socket in the historical run. The per-route charges depend on transport ownership. Apply the resource ceiling after the shared resource accounting covers every forwarding loop and the ordinary and Binding endpoints through their #207/#208 lifecycle transitions. The durable frame byte budget remains a separate charge for queued application messages. [Ingress descriptor planner](../node/ingress-descriptors.h) · [Admission and session contracts](execution-model.md#nodeprocess-sessions-208)
+
 ## Where the daemon heap goes
 
 We took signal-triggered gperftools 2.16 profiles at 32 and 1,024 idle connections in separate runs and subtracted live allocation requests by stack. The table uses KiB per added connection. This profiler substitutes tcmalloc for the node's allocator, so these are requested bytes. The RSS table uses the uninstrumented shipping allocator, whose committed pages, rounding and retained free memory differ. [Allocation deltas and snapshot checksums](idle-websocket-profile/heap-attribution.jsonl) · [Heap snapshots](idle-websocket-profile/heap-profiles.tar.gz).
