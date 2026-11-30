@@ -54,16 +54,19 @@ inline constexpr uint64_t invocationSocketLimit(uint64_t softLimit, uint64_t fix
 // accepted client and an accepted Binding channel each hold one descriptor.
 enum class InvocationSocket : uint8_t { NATIVE, INGRESS, BINDING };
 struct InvocationSocketBudget {
-  explicit InvocationSocketBudget(uint64_t limit): limit(limit) {}
+  explicit InvocationSocketBudget(uint64_t limit, uint64_t demandReserve = 0)
+      : limit(limit), demandReserve(demandReserve) {}
 
   uint64_t owned(InvocationSocket kind) const { return counts[static_cast<uint8_t>(kind)]; }
   uint64_t remaining() const {
     return remainingBudget(limit, counts[0] + counts[1] + counts[2]);
   }
+  bool canPreconnect() const { return remaining() > std::max<uint64_t>(1, demandReserve); }
   void open(InvocationSocket kind) { ++counts[static_cast<uint8_t>(kind)]; }
   void close(InvocationSocket kind) { --counts[static_cast<uint8_t>(kind)]; }
 
   const uint64_t limit;
+  const uint64_t demandReserve;
 private:
   std::array<uint64_t, 3> counts{};
 };

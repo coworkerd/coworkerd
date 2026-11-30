@@ -59,7 +59,7 @@ async function deployment(cluster) {
   }
 }
 
-async function webSocketAdmission(cluster) {
+async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
   const [node, otherNode] = cluster.nodes;
   const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
   const source = `export default { async fetch(request) {
@@ -104,7 +104,23 @@ async function webSocketAdmission(cluster) {
   }
   async function open(ingress, tenant) {
     const socket = connect(ingress, tenant);
-    await waitFor(socket, 'open');
+    const failed = new AbortController();
+    socket.once('unexpected-response', (_request, response) => {
+      void (async () => {
+        let body = '';
+        try {
+          for await (const chunk of response) body += chunk;
+          failed.abort(new Error(`WebSocket handshake got HTTP ${response.statusCode} for ${tenant.name}: ${body}`));
+        } catch (error) {
+          failed.abort(error);
+        }
+      })();
+    });
+    try {
+      await once(socket, 'open', { signal: AbortSignal.any([failed.signal, AbortSignal.timeout(5000)]) });
+    } catch (error) {
+      throw failed.signal.reason ?? error;
+    }
     return socket;
   }
   const decline = () => new Promise((resolve, reject) => {
@@ -147,7 +163,21 @@ async function webSocketAdmission(cluster) {
       'the node raises the configured soft limit to exactly the planned descriptors');
     assert.ok(soft <= hard);
     assert.equal(hard, 524288, 'the hard limit remains the one supplied by the host');
+    const descriptorState = (places, native) => eventually(`${places} open WebSockets and ${native} native descriptors`, async () => {
+      const state = await cluster.state(node);
+      const descriptors = state.processes.invocationDescriptors;
+      assert.equal(state.webSockets.inUse, places);
+      assert.equal(descriptors.limit, 7);
+      assert.equal(descriptors.demandReserve, 7);
+      assert.equal(descriptors.native, native);
+      assert.ok(descriptors.ingress >= places + 1, 'ingress includes both upgrades and this state request');
+      assert.equal(descriptors.remaining, Math.max(0, descriptors.limit - descriptors.native -
+        descriptors.ingress - descriptors.binding));
+      return descriptors;
+    });
+    if (handshakesOnly) console.log('Before upgrades', await descriptorState(0, 0));
     const a = await open(node, first);
+    if (handshakesOnly) console.log('First upgrade', await descriptorState(1, 1));
     const b = await open(node, second);
     const full = await state();
     assert.equal(full.inUse, 2);
@@ -155,6 +185,16 @@ async function webSocketAdmission(cluster) {
     assert.equal(full.ingress.open, 2);
     assert.equal(full.execution.open, 2);
     assert.deepEqual(full.places, { [first.name]: 1, [second.name]: 1 });
+    if (handshakesOnly) {
+      console.log('Both upgrades', await descriptorState(2, 2));
+      for (const [client, remaining] of [[a, 1], [b, 0]]) {
+        const closed = waitFor(client, 'close');
+        client.close(1000, 'done');
+        assert.equal((await closed)[0], 1000);
+        console.log('After close', await descriptorState(remaining, remaining));
+      }
+      return;
+    }
     const denied = await decline();
     assert.equal(denied.statusCode, 503);
     let body = '';
@@ -5576,6 +5616,7 @@ export const cases = { 'version-provenance': versionProvenance, deployment, 'sql
   'durable-takeover': durableTakeover };
 
 export const webSocketCases = { 'websocket-admission': webSocketAdmission };
+export const webSocketAdmissionAccounting = cluster => webSocketAdmission(cluster, { handshakesOnly: true });
 
 export const durableGatedCases = {
   'invocation-budget-lifetime': { test: cluster => invocationBudgetLifetime(cluster, true), budgetLifetime },

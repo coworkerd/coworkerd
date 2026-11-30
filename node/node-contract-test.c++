@@ -1281,6 +1281,24 @@ void ordinaryResourceAdmission() {
   sockets.close(InvocationSocket::INGRESS);
   sockets.close(InvocationSocket::NATIVE);
   KJ_REQUIRE(sockets.remaining() == 3);
+
+  // A node planned for three generations and two upgrades has seven demand
+  // descriptors. Its speculative work must leave all seven available.
+  InvocationSocketBudget justEnough(7, 7);
+  KJ_REQUIRE(!justEnough.canPreconnect() && justEnough.remaining() == 7);
+  InvocationSocketBudget withSpare(9, 7);
+  KJ_REQUIRE(withSpare.canPreconnect());
+  withSpare.open(InvocationSocket::NATIVE);
+  KJ_REQUIRE(withSpare.canPreconnect());
+  withSpare.open(InvocationSocket::NATIVE);
+  KJ_REQUIRE(!withSpare.canPreconnect() && withSpare.remaining() == 7);
+  withSpare.open(InvocationSocket::INGRESS);
+  withSpare.open(InvocationSocket::NATIVE);
+  KJ_REQUIRE(withSpare.remaining() == 5);
+  withSpare.close(InvocationSocket::INGRESS);
+  withSpare.close(InvocationSocket::NATIVE);
+  withSpare.close(InvocationSocket::NATIVE);
+  KJ_REQUIRE(withSpare.canPreconnect() && withSpare.remaining() == 8);
 }
 
 void ingressDescriptorPlan() {

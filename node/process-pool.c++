@@ -330,8 +330,9 @@ public:
     filling = true;
     auto done = kj::defer([this] { filling = false; });
     while (idle.size() < IDLE_CONNECTIONS) {
-      // Keep a descriptor available for demand-driven connects to other generations.
-      if (ordinaryBudget && ordinaryBudget->remaining() <= 1) break;
+      // Speculative sockets share the actual ledger. Leave the planned demand
+      // headroom available to clients and calls, regardless of the target generation.
+      if (ordinaryBudget && !ordinaryBudget->canPreconnect()) break;
       idle.push_back(co_await connectNative());
     }
   }
@@ -1901,7 +1902,8 @@ public:
       kj::AsyncIoProvider& provider, kj::UnixEventPort& eventPort, const kj::HttpHeaderTable& headers,
       Suspects& suspects)
       : config(std::move(config)),
-        ordinaryBudget(std::make_shared<InvocationSocketBudget>(this->config.ordinaryNodeDescriptors)),
+        ordinaryBudget(std::make_shared<InvocationSocketBudget>(this->config.ordinaryNodeDescriptors,
+            this->config.ordinaryDemandDescriptors)),
         directory(std::move(directory)), runDirectory(this->directory + "/run"), bindingAddress(std::move(bindingAddress)),
         sourceAddress(std::move(sourceAddress)), provider(provider), eventPort(eventPort), headers(headers), suspects(suspects) {
     if (auto* text = std::getenv("COWORKERD_MEMORY_LIMIT_MIB")) {
@@ -4308,6 +4310,7 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"restartMaxMs\":" << impl->config.restartMaxMs
       << ",\"v8Sandbox\":" << (impl->config.sandboxPlanJson.empty() ? std::string("null") : impl->config.sandboxPlanJson)
       << "},\"invocationDescriptors\":{\"limit\":" << impl->ordinaryBudget->limit
+      << ",\"demandReserve\":" << impl->ordinaryBudget->demandReserve
       << ",\"native\":" << impl->ordinaryBudget->owned(InvocationSocket::NATIVE)
       << ",\"ingress\":" << impl->ordinaryBudget->owned(InvocationSocket::INGRESS)
       << ",\"binding\":" << impl->ordinaryBudget->owned(InvocationSocket::BINDING)

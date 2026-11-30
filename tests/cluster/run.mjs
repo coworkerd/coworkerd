@@ -1,7 +1,8 @@
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketLocalPlacement } from './cases.mjs';
+import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
+  webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementSaturation, ingressPlacementAllBusy,
@@ -66,6 +67,12 @@ async function runSuite(selected, kernel, signal, options) {
   }
 }
 
+const webSocketAdmissionOptions = {
+  webSocketsPerNode: 2,
+  // Keep the durable pool fixed while checking the descriptor reserve.
+  configureNode: () => ({ processPool: { count: 1, inFlightLimit: 512 } }),
+};
+
 function defaultSuites() {
   const regularCases = { 'ingress-placement-default': ingressPlacementDefault, ...cases };
   const placementCases = {
@@ -82,11 +89,7 @@ function defaultSuites() {
   return [
     // Keep the shared projects together, including the owner kill at the end of the regular group.
     { selected: Object.entries(regularCases) },
-    { selected: Object.entries(webSocketCases), options: {
-      webSocketsPerNode: 2,
-      // Keep the durable pool fixed while checking the descriptor reserve.
-      configureNode: () => ({ processPool: { count: 1, inFlightLimit: 512 } }),
-    } },
+    { selected: Object.entries(webSocketCases), options: webSocketAdmissionOptions },
     { selected: [['websocket-local-placement', webSocketLocalPlacement]], options: {
       singleNode: true,
       configureNode: () => ({
@@ -188,7 +191,7 @@ async function main(args) {
     'Usage: node tests/cluster/run.mjs <kernel-directory> [case-name | --shard INDEX/COUNT]',
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
     `Cases: ${[...names, 'fatal-attribution', 'stateless-placement-receipt', 'stateless-thread-rotation',
-      'live-request-lease-capacity', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
+      'websocket-admission-accounting', 'live-request-lease-capacity', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
   ].join('\n');
   if (args[0] === '--help' && args.length === 1) return console.log(help);
   const invalid = () => {
@@ -209,6 +212,8 @@ async function main(args) {
   } else if (args.length === 2 && !list && names.includes(selection)) {
     const suite = suites.find(({ selected }) => selected.some(([name]) => name === selection));
     suites = [{ ...suite, selected: suite.selected.filter(([name]) => name === selection) }];
+  } else if (args.length === 2 && !list && selection === 'websocket-admission-accounting') {
+    suites = [{ selected: [[selection, webSocketAdmissionAccounting]], options: webSocketAdmissionOptions }];
   } else if (args.length === 2 && !list && selection === 'live-request-lease-capacity') {
     suites = [{
       selected: [[selection, liveRequestCapacity]],

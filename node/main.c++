@@ -10488,9 +10488,11 @@ void applyNodeDescriptorLimit(ServerConfig& config) {
           coworkerd::OTHER_INGRESS_DESCRIPTORS + coworkerd::DESCRIPTORS_PER_WEBSOCKET,
       "hard limit", hard);
   const auto fixedDescriptors = poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS;
-  const auto desired = std::max(soft, fixedDescriptors + minimumOrdinaryDescriptors +
-      uint64_t(plan.webSockets) * coworkerd::DESCRIPTORS_PER_WEBSOCKET);
+  const auto demandDescriptors = minimumOrdinaryDescriptors +
+      uint64_t(plan.webSockets) * coworkerd::DESCRIPTORS_PER_WEBSOCKET;
+  const auto desired = std::max(soft, fixedDescriptors + demandDescriptors);
   config.processPool.ordinaryNodeDescriptors = coworkerd::invocationSocketLimit(desired, fixedDescriptors);
+  config.processPool.ordinaryDemandDescriptors = demandDescriptors;
   if (soft < desired) {
     limits.rlim_cur = static_cast<rlim_t>(desired);
     KJ_SYSCALL(setrlimit(RLIMIT_NOFILE, &limits), "cannot set node descriptor soft limit", desired);
