@@ -1,0 +1,42 @@
+#pragma once
+
+#include "config.h"
+
+#include <capnp/rpc-twoparty.h>
+#include <kj/async-io.h>
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace coworkerd {
+
+kj::Own<kj::ConnectionReceiver> newFairIngressListener(
+    kj::Own<kj::ConnectionReceiver> listener, ServerConfig::TcpKeepalive keepalive, kj::Timer& timer);
+
+// The control loop owns the Gateway capability. Each forwarding thread takes
+// its listener and one end of a private control channel before accepting.
+class ForwardingLoops {
+public:
+  ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, capnp::Capability::Client gateway,
+      const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive);
+  ~ForwardingLoops() noexcept(false);
+  KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);
+
+  uint16_t port() const { return boundPort; }
+  kj::Promise<void> run();
+  void beginDrain();
+  void stopAccepting();
+  kj::Promise<void> drain();
+
+private:
+  class Loop;
+  capnp::TwoPartyServer owner;
+  uint16_t boundPort = 0;
+  std::atomic<bool> draining{false};
+  std::vector<std::unique_ptr<Loop>> loops;
+};
+
+}  // namespace coworkerd
