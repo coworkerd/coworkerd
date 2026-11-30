@@ -178,7 +178,9 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
 # The node supplies its owner and incarnation and states the expected process
 # generation. The process confirms that generation and assigns the selected
 # execution owner, owner incarnation and session incarnation.
-const nativeExecutionSessionProtocol :UInt16 = 4;
+# Registration accepts with A (or H for reuse), refuses without a resource
+# with R, or refuses with L followed by one NativeResource ordinal.
+const nativeExecutionSessionProtocol :UInt16 = 5;
 
 struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
   processIdentity @0 :Text;

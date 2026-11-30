@@ -709,7 +709,8 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::registerShared
       co_return existing->second.socket;
     }
   } catch (const kj::Exception& error) {
-    if (rpcFailureCode(error) == NATIVE_NODE_CAPACITY) throw;
+    const auto code = rpcFailureCode(error);
+    if (code == NATIVE_NODE_CAPACITY || code == NATIVE_REGISTRATION_CAPACITY) throw;
     if (descriptorLimitError(error))
       kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(OVERLOADED, "node descriptors"), NATIVE_NODE_CAPACITY));
     co_return std::shared_ptr<NativeRpcSession>{};
@@ -819,7 +820,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       } catch (const kj::Exception& error) {
         auto code = rpcFailureCode(error);
         if (code == "LEASE_EXPIRED") throw refuseEndedLease();
-        if (code != NATIVE_NODE_CAPACITY) throw;
+        if (code != NATIVE_NODE_CAPACITY && code != NATIVE_REGISTRATION_CAPACITY) throw;
         if (threadedDurable) recordAdmissionRefusal(error.getDescription());
         refuseCapacity(error.getDescription());
       }
@@ -4915,6 +4916,8 @@ OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, kj::StringPtr des
   // From this send onward, a lost connection or a dead child is never retried.
   auto result = p->runtime->open(descriptor, std::move(nativeProps), kj::mv(budgetLifetime), [call] { call->dispatched = true; }, [call](PreExecutionRefusal reason, kj::StringPtr message) {
     call->preExecutionRefusal = reason;
+    if (reason == PreExecutionRefusal::CAPACITY && message.startsWith("child registration "))
+      call->capacityRefusalReason.assign(message.begin(), message.size());
     if (call->onNativeRefused) call->onNativeRefused(reason, message);
   }, threadedSql ? call : nullptr, std::move(requestLease), call);
   result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_([call](kj::Exception&& error) -> kj::Promise<void> {

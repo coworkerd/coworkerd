@@ -1227,7 +1227,7 @@ fixtureRun: try {
     const processId = processInfo.socket.slice(0, -`-${processInfo.generation}.sock`.length);
     const offer = {
       processIdentity: `${processId}:${processInfo.generation}`,
-      protocol: 4,
+      protocol: 5,
       endpoint: {
         nodeOwner: '0', nodeIncarnation: 'fixture-epoch', processGeneration: String(processInfo.generation),
         executionOwner: '0', executionIncarnation: '0', sessionIncarnation: '0',

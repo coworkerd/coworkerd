@@ -4,6 +4,7 @@
 #include "native-resource-plan.h"
 #include "native-js-value.h"
 #include "rpc-clock.h"
+#include "rpc-error.h"
 
 #include <capnp/compat/json.h>
 #include <capnp/membrane.h>
@@ -56,6 +57,8 @@ struct NativeExecutionAttempt {
         receipt.getSequence() == sequence && receipt.getInvocationId() == invocationId;
   }
 };
+
+inline constexpr char NATIVE_REGISTRATION_CAPACITY[] = "NATIVE_REGISTRATION_CAPACITY";
 
 struct NativeExecutionRegistrationResult {
   NativeExecutionEndpoint endpoint;
@@ -168,6 +171,20 @@ public:
     kj::byte decision;
     co_await stream().read(kj::arrayPtr(&decision, 1));
     if (decision == 'R') co_return kj::none;
+    if (decision == 'L') {
+      kj::byte resource;
+      co_await stream().read(kj::arrayPtr(&resource, 1));
+      using Resource = v1::rpc::NativeResource;
+      const char* reason;
+      switch (static_cast<Resource>(resource)) {
+        case Resource::MEMORY: reason = "child registration memory"; break;
+        case Resource::DESCRIPTORS: reason = "child registration descriptors"; break;
+        case Resource::THREADS: reason = "child registration threads"; break;
+        case Resource::ADDRESS_SPACE: reason = "child registration address-space"; break;
+        default: KJ_FAIL_REQUIRE("invalid native execution registration resource");
+      }
+      throw tagRpcError(KJ_EXCEPTION(OVERLOADED, reason), NATIVE_REGISTRATION_CAPACITY);
+    }
     KJ_REQUIRE(decision == 'A' || (decision == 'H' && durable), "invalid native execution registration receipt");
 
     capnp::ReaderOptions receiptOptions;

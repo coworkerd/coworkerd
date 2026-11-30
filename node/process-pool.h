@@ -61,6 +61,7 @@ public:
   uint64_t startedAtUnixMs = 0;
   bool dispatched = false;
   PreExecutionRefusal preExecutionRefusal = PreExecutionRefusal::NONE;
+  std::string capacityRefusalReason;
   bool upgradedToWebSocket = false;
   std::function<void(PreExecutionRefusal, kj::StringPtr)> onNativeRefused;
   bool ordinaryCpuHeadroom = true;

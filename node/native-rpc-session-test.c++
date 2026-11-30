@@ -370,6 +370,50 @@ void exerciseExistingExecutionHint() {
   }
 }
 
+kj::Promise<void> refuseRegistration(kj::AsyncIoStream& stream, kj::byte resource) {
+  char byte;
+  do {
+    co_await stream.read(kj::arrayPtr(&byte, 1).asBytes());
+  } while (byte != '\n');
+  const kj::byte reply[] = {'L', resource};
+  co_await stream.write(kj::arrayPtr(reply, 2));
+}
+
+void reportRegistrationResource() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  TaskErrors errors;
+  kj::TaskSet deferredDeletes(errors);
+  using Resource = coworkerd::v1::rpc::NativeResource;
+  for (auto resource: {Resource::DESCRIPTORS, Resource::MEMORY, Resource::UNSPECIFIED}) {
+    int fds[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
+    session->setStream(io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[0])));
+    auto peer = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[1]));
+    auto listening = refuseRegistration(*peer, static_cast<kj::byte>(resource)).eagerlyEvaluate(nullptr);
+    const coworkerd::NativeExecutionEndpoint requested{0, "fixture-epoch", 42, 0, 0, 0};
+    try {
+      (void)timer.timeoutAfter(5 * kj::SECONDS,
+          session->registerExecution({}, "fixture:42", requested, "route", false)).wait(io.waitScope);
+      KJ_FAIL_REQUIRE("resource refusal became a registered session");
+    } catch (const kj::Exception& error) {
+      const auto code = coworkerd::rpcFailureCode(error);
+      if (resource == Resource::UNSPECIFIED) {
+        KJ_EXPECT(code != coworkerd::NATIVE_REGISTRATION_CAPACITY);
+        KJ_EXPECT(error.getDescription().contains("invalid native execution registration resource"));
+      } else {
+        KJ_EXPECT(code == coworkerd::NATIVE_REGISTRATION_CAPACITY);
+        KJ_EXPECT(error.getType() == kj::Exception::Type::OVERLOADED);
+        KJ_EXPECT(error.getDescription().contains(
+            resource == Resource::MEMORY ? "memory" : "descriptors"));
+      }
+    }
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(listening)).wait(io.waitScope);
+    KJ_EXPECT(session->getFd() == kj::none);
+  }
+}
+
 void rejectStaleRegistration() {
   auto io = kj::setupAsyncIo();
   TaskErrors errors;
@@ -648,6 +692,7 @@ int main() {
   exerciseExecutionReceipts();
   exerciseExistingExecutionHint();
   rejectStaleRegistration();
+  reportRegistrationResource();
   exerciseNativeWebSocket();
   exerciseNativeBodyWindow();
   exerciseLargeNativeJsValue();

@@ -1736,9 +1736,10 @@ public:
     return value;
   }
 
-  InvocationRejection durableStartRefusal(coworkerd::PreExecutionRefusal reason) {
+  InvocationRejection durableStartRefusal(coworkerd::PreExecutionRefusal reason, std::string capacityReason = {}) {
     const auto contract = coworkerd::durableStartRefusalContract(reason);
-    auto value = refusal(contract.code, contract.reason, contract.status);
+    auto value = refusal(contract.code, capacityReason.empty() ? contract.reason : std::move(capacityReason),
+        contract.status);
     value.notExecuted = contract.notExecuted;
     value.retryable = contract.retryable;
     return value;
@@ -7710,7 +7711,7 @@ private:
         if (reason != coworkerd::PreExecutionRefusal::NONE) {
           slot->outcome = {};
           slot->decide(false);
-          auto refusal = server.durableStartRefusal(reason);
+          auto refusal = server.durableStartRefusal(reason, slot->process->capacityRefusalReason);
           server.observeLocalRefusal(refusal, "durableObject");
           log(line, target, slot->process.get(), refusal.status, refusal.code, started);
           if (!retired && reason == coworkerd::PreExecutionRefusal::RETIRING &&
