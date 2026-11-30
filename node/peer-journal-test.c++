@@ -1,30 +1,105 @@
 #include "peer-journal.h"
 #include "durable-log.h"
+#include "peer-journal-worker.h"
 
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <future>
+#include <initializer_list>
+#include <iterator>
+#include <set>
+#include <thread>
 
 #ifdef __linux__
 namespace {
 std::atomic<bool> failNextDataSync = false;
 std::atomic<unsigned> dataSyncCalls = 0;
+std::atomic<bool> failNextClose = false;
+struct IoGate {
+  kj::CrossThreadPromiseFulfiller<void>& entered;
+  std::shared_future<void> release;
+  std::thread::id loop;
+  std::atomic<bool> offLoop = false;
+};
+std::atomic<IoGate*> nextWriteGate = nullptr;
+std::atomic<IoGate*> nextSyncGate = nullptr;
+std::atomic<unsigned> shortWriteSteps = 0;
+
+void enterGate(std::atomic<IoGate*>& next) {
+  if (auto* gate = next.exchange(nullptr)) {
+    gate->offLoop = std::this_thread::get_id() != gate->loop;
+    const bool blocked = gate->offLoop.load();
+    const auto released = gate->release;
+    gate->entered.fulfill();
+    if (blocked) released.wait();
+  }
+}
+
+struct PausedIo {
+  explicit PausedIo(std::atomic<IoGate*>& slot): slot(slot) { slot = &gate; }
+  ~PausedIo() {
+    auto* armed = &gate;
+    slot.compare_exchange_strong(armed, nullptr);
+    resume();
+  }
+  void resume() {
+    if (released) return;
+    released = true;
+    permission.set_value();
+  }
+  void wait(kj::Timer& timer, kj::WaitScope& scope) {
+    timer.timeoutAfter(30 * kj::SECONDS, kj::mv(entered.promise)).wait(scope);
+    KJ_REQUIRE(gate.offLoop.load());
+  }
+  std::atomic<IoGate*>& slot;
+  kj::PromiseCrossThreadFulfillerPair<void> entered = kj::newPromiseAndCrossThreadFulfiller<void>();
+  std::promise<void> permission;
+  IoGate gate{*entered.fulfiller, permission.get_future().share(), std::this_thread::get_id()};
+  bool released = false;
+};
 }
 extern "C" int __real_fdatasync(int fd);
 extern "C" int __wrap_fdatasync(int fd) {
+  enterGate(nextSyncGate);
   ++dataSyncCalls;
   if (failNextDataSync.exchange(false)) {
     errno = EIO;
     return -1;
   }
   return __real_fdatasync(fd);
+}
+extern "C" ssize_t __real_writev(int fd, const struct iovec* iov, int count);
+extern "C" ssize_t __wrap_writev(int fd, const struct iovec* iov, int count) {
+  enterGate(nextWriteGate);
+  if (shortWriteSteps == 2) {
+    --shortWriteSteps;
+    const iovec shortHeader{iov[0].iov_base, 7};
+    return __real_writev(fd, &shortHeader, 1);
+  }
+  if (shortWriteSteps == 1) {
+    --shortWriteSteps;
+    errno = EIO;
+    return -1;
+  }
+  return __real_writev(fd, iov, count);
+}
+extern "C" int __real_close(int fd);
+extern "C" int __wrap_close(int fd) {
+  const int result = __real_close(fd);
+  if (result == 0 && failNextClose.exchange(false)) {
+    errno = EIO;
+    return -1;
+  }
+  return result;
 }
 #endif
 
@@ -66,8 +141,9 @@ void rejectsInvalidRecords(const std::filesystem::path& path) {
 
 void serializesWriters(const std::filesystem::path& path) {
   PeerJournalFile writer(path, RECORD_LIMIT);
+  std::array<PeerJournalFile::Position, 16> positions{};
   auto append = [&](unsigned start) {
-    for (unsigned i = start; i < start + 8; ++i) writer.append(SOURCE, encodedRecord(SOURCE.nodeEpoch, i));
+    for (unsigned i = start; i < start + 8; ++i) positions[i - 1] = writer.append(SOURCE, encodedRecord(SOURCE.nodeEpoch, i));
   };
   auto first = std::async(std::launch::async, append, 1);
   auto second = std::async(std::launch::async, append, 9);
@@ -75,28 +151,25 @@ void serializesWriters(const std::filesystem::path& path) {
   second.get();
   std::set<uint64_t> sequences;
   const auto scan = PeerJournalFile::scan(path, RECORD_LIMIT, [&](PeerJournalFile::Entry&& entry) {
-    KJ_REQUIRE(sequences.insert(decodeLogRecord(entry.encoded)->nodeSeq).second);
+    const auto sequence = decodeLogRecord(entry.encoded)->nodeSeq;
+    KJ_REQUIRE(sequence > 0 && sequence <= positions.size() && sequences.insert(sequence).second);
+    const auto& receipt = positions[sequence - 1];
+    KJ_REQUIRE(receipt.offset == entry.position.offset && receipt.end == entry.position.end);
   });
   KJ_REQUIRE(sequences.size() == 16 && scan.end == PeerJournalFile::Scan::End::COMPLETE);
 }
 
-void survivesProcessKill(const std::filesystem::path& path) {
+void killAfterReceipt(kj::FunctionParam<void(int)> write) {
   int pipe[2];
   KJ_SYSCALL(::pipe(pipe));
   const kj::AutoCloseFd readEnd(pipe[0]);
   kj::AutoCloseFd writeEnd(pipe[1]);
-  const auto record = encodedRecord(SOURCE.nodeEpoch, 1);
   pid_t child;
   KJ_SYSCALL(child = ::fork());
   if (child == 0) {
     ::close(readEnd.get());
     try {
-      PeerJournalFile writer(path, RECORD_LIMIT);
-      writer.append(SOURCE, record);
-      // Use a real IPC receipt, then keep the unsynchronized descriptor open
-      // until the parent kills this process. No graceful close is involved.
-      KJ_SYSCALL(::write(writeEnd.get(), "a", 1));
-      ::pause();
+      write(writeEnd.get());
     } catch (...) {
       _exit(1);
     }
@@ -108,7 +181,7 @@ void survivesProcessKill(const std::filesystem::path& path) {
   struct pollfd ready{readEnd.get(), POLLIN, 0};
   int result;
   KJ_SYSCALL(result = ::poll(&ready, 1, 5000));
-  KJ_REQUIRE(result == 1, "the child never signaled append completion");
+  KJ_REQUIRE(result == 1, "the child never signaled journal completion");
   char receipt;
   KJ_REQUIRE(::read(readEnd.get(), &receipt, 1) == 1 && receipt == 'a');
   KJ_SYSCALL(::kill(child, SIGKILL));
@@ -116,6 +189,17 @@ void survivesProcessKill(const std::filesystem::path& path) {
   KJ_SYSCALL(::waitpid(child, &status, 0));
   reaped = true;
   KJ_REQUIRE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+}
+
+void survivesProcessKill(const std::filesystem::path& path) {
+  const auto record = encodedRecord(SOURCE.nodeEpoch, 1);
+  killAfterReceipt([&](int receipt) {
+    PeerJournalFile writer(path, RECORD_LIMIT);
+    writer.append(SOURCE, record);
+    // Keep the unsynchronized descriptor open until the parent kills this process.
+    KJ_SYSCALL(::write(receipt, "a", 1));
+    ::pause();
+  });
 
   unsigned entries = 0;
   const auto scan = PeerJournalFile::scan(path, RECORD_LIMIT, [&](PeerJournalFile::Entry&& entry) {
@@ -260,6 +344,219 @@ void failedSyncIsPermanent(const std::filesystem::path& path) {
   });
   KJ_REQUIRE(entries == 1 && scan.end == PeerJournalFile::Scan::End::COMPLETE);
 }
+
+void closeFailurePreservesSync(const std::filesystem::path& path) {
+  const auto record = encodedRecord(SOURCE.nodeEpoch, 1);
+  PeerJournalFile writer(path, RECORD_LIMIT);
+  const auto receipt = writer.append(SOURCE, record);
+  {
+    auto closed = std::move(writer).closeForAppend();
+    failNextClose = true;  // Directory close after the completed syncs.
+    closed.sync();
+    KJ_REQUIRE(!failNextClose.load() && !closed.hasSyncFailure());
+    failNextClose = true;  // Journal descriptor destruction.
+  }
+  KJ_REQUIRE(!failNextClose.load());
+  unsigned entries = 0;
+  const auto scan = PeerJournalFile::scan(path, RECORD_LIMIT, [&](PeerJournalFile::Entry&& entry) {
+    KJ_REQUIRE(++entries == 1 && entry.encoded == record);
+  });
+  KJ_REQUIRE(entries == 1 && scan.through == receipt.end && scan.end == PeerJournalFile::Scan::End::COMPLETE);
+}
+#endif
+
+using Trim = PeerJournalControl::Trim;
+using Drop = PeerJournalControl::Drop;
+using JournalEnd = PeerJournalFile::Scan::End;
+
+void controlsSurviveProcessKill(const std::filesystem::path& path) {
+  const PeerJournalSource newerReceiver{SOURCE.nodeId, SOURCE.nodeEpoch, SOURCE.instance, SOURCE.receiverEpoch + 1};
+  const PeerJournalSource otherInstance{SOURCE.nodeId, SOURCE.nodeEpoch, "other-process", SOURCE.receiverEpoch};
+  killAfterReceipt([&](int receipt) {
+    PeerJournalControlFile writer(path, RECORD_LIMIT, RECORD_LIMIT);
+    const auto trim = writer.appendAndSync({SOURCE, Trim{4}});
+    const auto drop = writer.appendAndSync({newerReceiver, Drop{{5, 7, UINT64_MAX}}});
+    const auto other = writer.appendAndSync({otherInstance, Drop{{5}}});
+    KJ_REQUIRE(trim.offset == 0 && trim.end == drop.offset && drop.end == other.offset &&
+        other.end == std::filesystem::file_size(path));
+    KJ_SYSCALL(::write(receipt, "a", 1));
+    ::pause();
+  });
+
+  std::vector<PeerJournalControl> restored;
+  const auto scan = PeerJournalControlFile::scan(path, RECORD_LIMIT,
+      [&](PeerJournalControl&& control) { restored.push_back(std::move(control)); });
+  KJ_REQUIRE(scan.end == JournalEnd::COMPLETE && scan.through == std::filesystem::file_size(path) &&
+      restored.size() == 3);
+  const PeerJournalSource expected[] = {SOURCE, newerReceiver, otherInstance};
+  for (size_t i = 0; i < restored.size(); ++i) {
+    const auto& source = restored[i].source;
+    KJ_REQUIRE(source.nodeId == expected[i].nodeId && source.nodeEpoch == expected[i].nodeEpoch &&
+        source.instance == expected[i].instance && source.receiverEpoch == expected[i].receiverEpoch);
+  }
+  KJ_REQUIRE(std::get<Trim>(restored[0].operation).through == 4);
+  const std::vector<uint64_t> expectedDrop{5, 7, UINT64_MAX};
+  KJ_REQUIRE(std::get<Drop>(restored[1].operation).sequences == expectedDrop);
+  KJ_REQUIRE(std::get<Drop>(restored[2].operation).sequences == std::vector<uint64_t>{5});
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { PeerJournalControlFile duplicate(path, RECORD_LIMIT, RECORD_LIMIT); }) !=
+      nullptr, "a restart must never replace a retained control file");
+}
+
+void rejectsInvalidOrOversizeControls(const std::filesystem::path& directory) {
+  const auto probe = directory / "probe";
+  const auto trim = PeerJournalControlFile(probe, RECORD_LIMIT, RECORD_LIMIT).appendAndSync({SOURCE, Trim{4}});
+  const auto path = directory / "bounded";
+  PeerJournalControlFile writer(path, RECORD_LIMIT, 2 * trim.end);
+  const auto first = writer.appendAndSync({SOURCE, Trim{4}});
+  const PeerJournalSource unbound{SOURCE.nodeId, SOURCE.nodeEpoch, SOURCE.instance, 0};
+  for (const PeerJournalControl& invalid : std::initializer_list<PeerJournalControl>{
+      {unbound, Trim{4}}, {SOURCE, Trim{0}}, {SOURCE, Drop{{}}}, {SOURCE, Drop{{0, 4}}},
+      {SOURCE, Drop{{5, 4}}}, {SOURCE, Drop{{4, 4}}}, {SOURCE, Drop{{5, 7}}}}) {
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.appendAndSync(invalid); }) != nullptr);
+    KJ_REQUIRE(std::filesystem::file_size(path) == first.end);
+  }
+  const auto second = writer.appendAndSync({SOURCE, Drop{{5}}});
+  KJ_REQUIRE(second.offset == first.end && second.end == 2 * trim.end);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.appendAndSync({SOURCE, Trim{7}}); }) != nullptr &&
+      std::filesystem::file_size(path) == second.end);
+
+  constexpr uint32_t smallLimit = 32;
+  const auto small = directory / "record-limit";
+  PeerJournalControlFile smallWriter(small, smallLimit, RECORD_LIMIT);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { smallWriter.appendAndSync({SOURCE, Trim{4}}); }) != nullptr &&
+      std::filesystem::file_size(small) == 0);
+  const auto scanned = PeerJournalControlFile::scan(path, smallLimit,
+      [](PeerJournalControl&&) { KJ_FAIL_REQUIRE("visited an oversized control"); });
+  KJ_REQUIRE(scanned.end == JournalEnd::RECORD_LIMIT && scanned.through == 0);
+}
+
+void rejectsBackwardTrim(const std::filesystem::path& path) {
+  const PeerJournalSource newerReceiver{SOURCE.nodeId, SOURCE.nodeEpoch, SOURCE.instance, SOURCE.receiverEpoch + 1};
+  uint64_t end;
+  {
+    PeerJournalControlFile writer(path, RECORD_LIMIT, RECORD_LIMIT);
+    auto reject = [&](const PeerJournalSource& source, uint64_t watermark) {
+      const auto before = std::filesystem::file_size(path);
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.appendAndSync({source, Trim{watermark}}); }) != nullptr);
+      KJ_REQUIRE(std::filesystem::file_size(path) == before);
+    };
+    writer.appendAndSync({SOURCE, Trim{9}});
+    reject(SOURCE, 4);
+    reject(newerReceiver, 5);
+    const PeerJournalSource independentSources[] = {
+      {"source-b", SOURCE.nodeEpoch, SOURCE.instance, SOURCE.receiverEpoch},
+      {SOURCE.nodeId, SOURCE.nodeEpoch + 1, SOURCE.instance, SOURCE.receiverEpoch},
+      {SOURCE.nodeId, SOURCE.nodeEpoch, "other-process", SOURCE.receiverEpoch},
+    };
+    for (const auto& source : independentSources) writer.appendAndSync({source, Trim{4}});
+    writer.appendAndSync({newerReceiver, Trim{9}});
+    end = writer.appendAndSync({newerReceiver, Trim{12}}).end;
+    reject(SOURCE, 10);
+  }
+  std::vector<uint64_t> seen;
+  const auto scan = PeerJournalControlFile::scan(path, RECORD_LIMIT, [&](PeerJournalControl&& control) {
+    seen.push_back(std::get<Trim>(control.operation).through);
+  });
+  const std::vector<uint64_t> expected{9, 4, 4, 4, 9, 12};
+  KJ_REQUIRE(scan.end == JournalEnd::COMPLETE && scan.through == end && seen == expected);
+}
+
+void checksControlSuffixes(const std::filesystem::path& directory) {
+  const auto path = directory / "complete";
+  PeerJournalFile::Position first, second, third;
+  {
+    PeerJournalControlFile writer(path, RECORD_LIMIT, RECORD_LIMIT);
+    first = writer.appendAndSync({SOURCE, Trim{4}});
+    second = writer.appendAndSync({SOURCE, Drop{{5, 7}}});
+    third = writer.appendAndSync({SOURCE, Trim{9}});
+  }
+  unsigned complete = 0;
+  const auto original = PeerJournalControlFile::scan(path, RECORD_LIMIT, [&](PeerJournalControl&&) { ++complete; });
+  KJ_REQUIRE(original.end == JournalEnd::COMPLETE && original.through == third.end && complete == 3);
+
+  auto scanPrefix = [&](const std::filesystem::path& file, JournalEnd expected) {
+    unsigned controls = 0;
+    const auto scan = PeerJournalControlFile::scan(file, RECORD_LIMIT, [&](PeerJournalControl&& control) {
+      KJ_REQUIRE(++controls == 1 && std::get<Trim>(control.operation).through == 4);
+    });
+    KJ_REQUIRE(scan.end == expected && scan.through == first.end && controls == 1);
+  };
+  const auto torn = directory / "torn-drop";
+  std::filesystem::copy_file(path, torn);
+  std::filesystem::resize_file(torn, second.end - 5);
+  scanPrefix(torn, JournalEnd::TORN);
+
+  auto checkCorruption = [&](const char* name, uint64_t offset) {
+    const auto bad = directory / name;
+    std::filesystem::copy_file(path, bad);
+    int rawFd;
+    KJ_SYSCALL(rawFd = ::open(bad.c_str(), O_RDWR | O_CLOEXEC));
+    const kj::AutoCloseFd fd(rawFd);
+    char byte;
+    KJ_REQUIRE(::pread(fd.get(), &byte, 1, offset) == 1);
+    byte ^= 1;
+    KJ_REQUIRE(::pwrite(fd.get(), &byte, 1, offset) == 1);
+    KJ_REQUIRE(std::filesystem::file_size(bad) == third.end);
+    scanPrefix(bad, JournalEnd::CORRUPT);
+  };
+  checkCorruption("bad-control-length", second.offset + 5);
+  checkCorruption("bad-control-payload", second.end - 5);
+
+  const auto unknown = directory / "unknown-control-kind";
+  std::filesystem::copy_file(path, unknown);
+  int rawFd;
+  KJ_SYSCALL(rawFd = ::open(unknown.c_str(), O_RDWR | O_CLOEXEC));
+  const kj::AutoCloseFd fd(rawFd);
+  constexpr size_t headerBytes = 12;
+  constexpr size_t crcBytes = 4;
+  const auto bodyOffset = second.offset + headerBytes;
+  std::string body(second.end - bodyOffset - crcBytes, '\0');
+  KJ_REQUIRE(::pread(fd.get(), body.data(), body.size(), bodyOffset) == ssize_t(body.size()));
+  body[0] = char(0xff);
+  const auto checksum = crc32c(body);
+  for (size_t i = 0; i < crcBytes; ++i) body.push_back(char(checksum >> (8 * i)));
+  KJ_REQUIRE(::pwrite(fd.get(), body.data(), body.size(), bodyOffset) == ssize_t(body.size()));
+  scanPrefix(unknown, JournalEnd::CORRUPT);
+}
+
+#ifdef __linux__
+void controlWriteAndSyncFailuresSeal(const std::filesystem::path& directory) {
+  const auto torn = directory / "short-control-write";
+  const auto unsynced = directory / "control-sync-error";
+  for (const auto& path : {torn, unsynced}) {
+    const bool failWrite = path == torn;
+    PeerJournalFile::Position first;
+    {
+      PeerJournalControlFile writer(path, RECORD_LIMIT, RECORD_LIMIT);
+      const auto before = dataSyncCalls.load();
+      first = writer.appendAndSync({SOURCE, Trim{4}});
+      KJ_REQUIRE(dataSyncCalls.load() == before + 1);
+      shortWriteSteps = failWrite ? 2 : 0;
+      failNextDataSync = !failWrite;
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.appendAndSync({SOURCE, Trim{7}}); }) != nullptr);
+      const auto sizeAfterFailure = std::filesystem::file_size(path);
+      KJ_REQUIRE(shortWriteSteps == 0 && !failNextDataSync.load());
+      const auto syncsAfterFailure = dataSyncCalls.load();
+      KJ_REQUIRE(syncsAfterFailure == before + (failWrite ? 1 : 2));
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { writer.appendAndSync({SOURCE, Trim{9}}); }) != nullptr);
+      KJ_REQUIRE(std::filesystem::file_size(path) == sizeAfterFailure && dataSyncCalls.load() == syncsAfterFailure);
+    }
+    unsigned controls = 0;
+    const auto scan = PeerJournalControlFile::scan(path, RECORD_LIMIT, [&](PeerJournalControl&& control) {
+      if (++controls == 1) {
+        KJ_REQUIRE(std::get<Trim>(control.operation).through == 4);
+      } else {
+        KJ_REQUIRE(controls == 2 && !failWrite && std::get<Trim>(control.operation).through == 7);
+      }
+    });
+    if (failWrite) {
+      KJ_REQUIRE(scan.end == JournalEnd::TORN && scan.through == first.end && controls == 1);
+    } else {
+      // A complete control that missed its receipt may still survive on disk.
+      KJ_REQUIRE(scan.end == JournalEnd::COMPLETE && scan.through > first.end && controls == 2);
+    }
+  }
+}
 #endif
 
 }  // namespace
@@ -276,7 +573,447 @@ void runPeerJournalTests() {
   shortWritePreservesCreditedPrefix(directory / "short-write");
 #ifdef __linux__
   failedSyncIsPermanent(directory / "sync-error");
+  closeFailurePreservesSync(directory / "close-error");
 #endif
 }
+
+void runPeerJournalControlTests() {
+  auto temp = (std::filesystem::temp_directory_path() / "peer-journal-controls-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+  const std::filesystem::path directory(temp);
+  controlsSurviveProcessKill(directory / "control-crash");
+  rejectsInvalidOrOversizeControls(directory);
+  rejectsBackwardTrim(directory / "backward-trim");
+  checksControlSuffixes(directory);
+#ifdef __linux__
+  controlWriteAndSyncFailuresSeal(directory);
+#endif
+}
+
+#ifdef __linux__
+void runPeerJournalWorkerTests() {
+  auto temp = (std::filesystem::temp_directory_path() / "peer-journal-worker-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+  const std::filesystem::path directory(temp);
+  const auto entrySize = PeerJournalFile(directory / "probe", RECORD_LIMIT)
+      .append(SOURCE, encodedRecord(SOURCE.nodeEpoch, 1)).end;
+  const auto live = directory / "live";
+  std::filesystem::create_directory(live);
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  auto until = [&](auto condition) {
+    const auto deadline = timer.now() + 30 * kj::SECONDS;
+    while (!condition()) {
+      KJ_REQUIRE(timer.now() < deadline, "peer journal worker did not reach the expected state");
+      timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+  };
+  auto data = [](uint64_t sequence) {
+    return std::make_shared<const std::string>(encodedRecord(SOURCE.nodeEpoch, sequence));
+  };
+  using Clock = PeerJournalWorker::Clock;
+  PeerJournalWorker worker({live, RECORD_LIMIT, entrySize, 4 * entrySize, RECORD_LIMIT, 1,
+      std::chrono::milliseconds(400), Clock::time_point{}});
+  until([&] { return worker.creditRefusal().empty(); });
+  auto validate = [&](PeerJournalWorker& target, uint64_t sequence) {
+    auto result = target.validate(SOURCE, data(sequence)).wait(io.waitScope);
+    KJ_REQUIRE(result.record.has_value() && result.refusal.empty());
+    return std::move(*result.record);
+  };
+
+  auto writeEntered = kj::newPromiseAndCrossThreadFulfiller<void>();
+  std::promise<void> releaseWrite;
+  IoGate write{*writeEntered.fulfiller, releaseWrite.get_future().share(), std::this_thread::get_id()};
+  KJ_DEFER({ nextWriteGate = nullptr; if (write.release.wait_for(std::chrono::seconds(0)) != std::future_status::ready) releaseWrite.set_value(); });
+  auto firstRecord = validate(worker, 1);
+  nextWriteGate = &write;
+  auto first = worker.append(std::move(firstRecord), worker.now());
+  timer.timeoutAfter(30 * kj::SECONDS, kj::mv(writeEntered.promise)).wait(io.waitScope);
+  const auto refusal = worker.validate(SOURCE, data(2)).wait(io.waitScope);
+  KJ_REQUIRE(write.offLoop.load() && !first.poll(io.waitScope) && refusal.refusal == "full: peer journal work queue");
+  KJ_REQUIRE(worker.snapshot().appendedBytes == 0 && worker.snapshot().reservedBytes == entrySize);
+  releaseWrite.set_value();
+  KJ_REQUIRE(first.wait(io.waitScope).position.has_value());
+
+  auto syncEntered = kj::newPromiseAndCrossThreadFulfiller<void>();
+  std::promise<void> releaseSync;
+  IoGate sync{*syncEntered.fulfiller, releaseSync.get_future().share(), std::this_thread::get_id()};
+  KJ_DEFER({ nextSyncGate = nullptr; if (sync.release.wait_for(std::chrono::seconds(0)) != std::future_status::ready) releaseSync.set_value(); });
+  nextSyncGate = &sync;
+  auto second = worker.append(validate(worker, 2), worker.now());
+  timer.timeoutAfter(30 * kj::SECONDS, kj::mv(syncEntered.promise)).wait(io.waitScope);
+  KJ_REQUIRE(sync.offLoop.load() && second.wait(io.waitScope).position.has_value());
+  auto third = worker.append(validate(worker, 3), worker.now()).wait(io.waitScope);
+  KJ_REQUIRE(third.position.has_value(), third.refusal.c_str());
+  auto blocked = worker.append(validate(worker, 4), worker.now()).wait(io.waitScope);
+  KJ_REQUIRE(!blocked.position && blocked.refusal == "full: peer journal has no prepared file");
+  KJ_REQUIRE(worker.snapshot().appendedBytes == 3 * entrySize && worker.snapshot().syncedBytes == 0);
+  KJ_REQUIRE(worker.snapshot().reservedBytes == 3 * entrySize);
+
+  worker.advanceClockForTest(std::chrono::milliseconds(400));
+  KJ_REQUIRE(worker.creditRefusal() == "full: peer journal sync lag");
+  const auto behind = worker.validate(SOURCE, data(4)).wait(io.waitScope);
+  KJ_REQUIRE(behind.refusal == "full: peer journal sync lag" && worker.snapshot().syncedBytes == 0);
+  releaseSync.set_value();
+  until([&] { return worker.snapshot().syncedBytes == 3 * entrySize; });
+  KJ_REQUIRE(worker.creditRefusal().empty());
+  KJ_REQUIRE(worker.append(validate(worker, 4), worker.now()).wait(io.waitScope).position.has_value());
+  const auto diskFull = worker.append(validate(worker, 5), worker.now()).wait(io.waitScope);
+  KJ_REQUIRE(!diskFull.position && diskFull.refusal == "full: peer journal disk budget");
+
+  worker.advanceClockForTest(std::chrono::milliseconds(200));
+  until([&] { return worker.snapshot().syncedBytes == 4 * entrySize; });
+  for (unsigned sequence = 1; sequence <= 4; ++sequence) {
+    unsigned records = 0;
+    const auto scanned = PeerJournalFile::scan(live / (std::to_string(sequence) + ".data"), RECORD_LIMIT,
+        [&](PeerJournalFile::Entry&& entry) { KJ_REQUIRE(++records == 1 && entry.encoded == *data(sequence)); });
+    KJ_REQUIRE(scanned.end == PeerJournalFile::Scan::End::COMPLETE && records == 1);
+  }
+
+  const auto repair = directory / "short-write";
+  std::filesystem::create_directory(repair);
+  PeerJournalWorker repaired({repair, RECORD_LIMIT, 4 * entrySize, 4 * entrySize, RECORD_LIMIT, 1,
+      std::chrono::milliseconds(1000), Clock::time_point{}});
+  until([&] { return repaired.creditRefusal().empty(); });
+  KJ_REQUIRE(repaired.append(validate(repaired, 1), repaired.now()).wait(io.waitScope).position.has_value());
+  auto repairEntered = kj::newPromiseAndCrossThreadFulfiller<void>();
+  std::promise<void> releaseRepair;
+  IoGate repairGate{*repairEntered.fulfiller, releaseRepair.get_future().share(), std::this_thread::get_id()};
+  KJ_DEFER({
+    nextSyncGate = nullptr;
+    shortWriteSteps = 0;
+    if (repairGate.release.wait_for(std::chrono::seconds(0)) != std::future_status::ready) releaseRepair.set_value();
+  });
+  nextSyncGate = &repairGate;
+  shortWriteSteps = 2;
+  const auto failedWrite = repaired.append(validate(repaired, 2), repaired.now()).wait(io.waitScope);
+  timer.timeoutAfter(30 * kj::SECONDS, kj::mv(repairEntered.promise)).wait(io.waitScope);
+  KJ_REQUIRE(!failedWrite.position && failedWrite.refusal == "full: peer journal append failed" && shortWriteSteps == 0);
+  KJ_REQUIRE(repaired.creditRefusal() == "full: peer journal repair required");
+  KJ_REQUIRE(repaired.snapshot().syncedBytes == 0 && std::filesystem::file_size(repair / "1.data") == entrySize);
+  releaseRepair.set_value();
+  until([&] { return repaired.snapshot().syncedBytes == entrySize && repaired.creditRefusal().empty(); });
+  KJ_REQUIRE(repaired.snapshot().reservedBytes == entrySize);
+  const auto successor = repaired.append(validate(repaired, 3), repaired.now()).wait(io.waitScope);
+  KJ_REQUIRE(successor.position.has_value() && successor.position->offset == 0);
+  repaired.advanceClockForTest(std::chrono::milliseconds(500));
+  until([&] { return repaired.snapshot().syncedBytes == 2 * entrySize; });
+
+  const auto emptyRepairs = directory / "empty-repairs";
+  std::filesystem::create_directory(emptyRepairs);
+  PeerJournalWorker emptyFiles({emptyRepairs, RECORD_LIMIT, entrySize, entrySize, RECORD_LIMIT, 1,
+      std::chrono::milliseconds(150), Clock::time_point{}});
+  until([&] { return emptyFiles.creditRefusal().empty(); });
+  for (unsigned attempt = 1; attempt <= 24; ++attempt) {
+    auto record = validate(emptyFiles, 1);
+    shortWriteSteps = 2;
+    const auto failed = emptyFiles.append(std::move(record), emptyFiles.now()).wait(io.waitScope);
+    KJ_REQUIRE(!failed.position && failed.refusal == "full: peer journal append failed" && shortWriteSteps == 0);
+    until([&] { return emptyFiles.creditRefusal().empty(); });
+    const auto snapshot = emptyFiles.snapshot();
+    KJ_REQUIRE(snapshot.reservedBytes == 0 && snapshot.appendedBytes == 0 && snapshot.syncedBytes == 0);
+    const auto entries = std::distance(std::filesystem::directory_iterator(emptyRepairs),
+        std::filesystem::directory_iterator());
+    KJ_REQUIRE(entries <= 2, "only the active and prepared files may remain", attempt, entries);
+    KJ_REQUIRE(!std::filesystem::exists(emptyRepairs / (std::to_string(attempt) + ".data")),
+        "a repaired first-write failure left its empty file behind", attempt);
+  }
+  const auto afterFaults = emptyFiles.append(validate(emptyFiles, 1), emptyFiles.now()).wait(io.waitScope);
+  KJ_REQUIRE(afterFaults.position.has_value() && afterFaults.position->offset == 0);
+  emptyFiles.advanceClockForTest(std::chrono::milliseconds(75));
+  until([&] { return emptyFiles.snapshot().syncedBytes == entrySize; });
+
+  const auto emptySyncFailure = directory / "empty-sync-failure";
+  std::filesystem::create_directory(emptySyncFailure);
+  PeerJournalWorker emptyBadDisk({emptySyncFailure, RECORD_LIMIT, entrySize, entrySize, RECORD_LIMIT, 1,
+      std::chrono::milliseconds(150), Clock::time_point{}});
+  until([&] { return emptyBadDisk.creditRefusal().empty(); });
+  auto badFirst = validate(emptyBadDisk, 1);
+  failNextDataSync = true;
+  shortWriteSteps = 2;
+  const auto rejectedFirst = emptyBadDisk.append(std::move(badFirst), emptyBadDisk.now()).wait(io.waitScope);
+  KJ_REQUIRE(!rejectedFirst.position && shortWriteSteps == 0);
+  until([&] { return emptyBadDisk.creditRefusal() == "full: peer journal disk failure"; });
+  const auto failedCleanup = emptyBadDisk.snapshot();
+  KJ_REQUIRE(failedCleanup.reservedBytes == entrySize && failedCleanup.syncedBytes == 0 && !failNextDataSync.load());
+  KJ_REQUIRE(std::filesystem::is_regular_file(emptySyncFailure / "1.data"));
+
+  const auto changedEntry = directory / "changed-entry";
+  std::filesystem::create_directory(changedEntry);
+  PeerJournalWorker replacedFile({changedEntry, RECORD_LIMIT, entrySize, entrySize, RECORD_LIMIT, 1,
+      std::chrono::milliseconds(150), Clock::time_point{}});
+  until([&] { return replacedFile.creditRefusal().empty(); });
+  auto removeEntered = kj::newPromiseAndCrossThreadFulfiller<void>();
+  std::promise<void> releaseRemove;
+  IoGate removeGate{*removeEntered.fulfiller, releaseRemove.get_future().share(), std::this_thread::get_id()};
+  KJ_DEFER({
+    nextSyncGate = nullptr;
+    if (removeGate.release.wait_for(std::chrono::seconds(0)) != std::future_status::ready) releaseRemove.set_value();
+  });
+  auto replacedFirst = validate(replacedFile, 1);
+  nextSyncGate = &removeGate;
+  shortWriteSteps = 2;
+  KJ_REQUIRE(!replacedFile.append(std::move(replacedFirst), replacedFile.now()).wait(io.waitScope).position);
+  timer.timeoutAfter(30 * kj::SECONDS, kj::mv(removeEntered.promise)).wait(io.waitScope);
+  const auto filename = changedEntry / "1.data";
+  std::filesystem::rename(filename, changedEntry / "original");
+  PeerJournalFile(filename, RECORD_LIMIT).append(SOURCE, *data(2));
+  releaseRemove.set_value();
+  until([&] { return replacedFile.creditRefusal() == "full: peer journal disk failure"; });
+  KJ_REQUIRE(replacedFile.snapshot().reservedBytes == entrySize);
+  unsigned replacementRecords = 0;
+  const auto replacement = PeerJournalFile::scan(filename, RECORD_LIMIT,
+      [&](PeerJournalFile::Entry&& entry) { KJ_REQUIRE(++replacementRecords == 1 && entry.encoded == *data(2)); });
+  KJ_REQUIRE(replacementRecords == 1 && replacement.end == PeerJournalFile::Scan::End::COMPLETE);
+
+  const auto failing = directory / "sync-failure";
+  std::filesystem::create_directory(failing);
+  PeerJournalWorker badDisk({failing, RECORD_LIMIT, entrySize, 4 * entrySize, RECORD_LIMIT, 1,
+      std::chrono::milliseconds(50), Clock::time_point{}});
+  until([&] { return badDisk.creditRefusal().empty(); });
+  failNextDataSync = true;
+  KJ_REQUIRE(badDisk.append(validate(badDisk, 1), badDisk.now()).wait(io.waitScope).position.has_value());
+  badDisk.advanceClockForTest(std::chrono::milliseconds(25));
+  until([&] { return badDisk.creditRefusal() == "full: peer journal disk failure"; });
+  KJ_REQUIRE(badDisk.snapshot().syncedBytes == 0 && !failNextDataSync.load());
+  unsigned retained = 0;
+  const auto scanned = PeerJournalFile::scan(failing / "1.data", RECORD_LIMIT,
+      [&](PeerJournalFile::Entry&& entry) { KJ_REQUIRE(++retained == 1 && entry.encoded == *data(1)); });
+  KJ_REQUIRE(retained == 1 && scanned.end == PeerJournalFile::Scan::End::COMPLETE);
+}
+
+void runPeerJournalCreditTests() {
+  auto temp = (std::filesystem::temp_directory_path() / "peer-journal-credit-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+  const std::filesystem::path directory(temp);
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  constexpr auto interval = std::chrono::milliseconds(100);
+  const auto lag = "full: peer journal sync lag";
+  const auto failed = "full: peer journal disk failure";
+  auto until = [&](auto condition) {
+    const auto deadline = timer.now() + 30 * kj::SECONDS;
+    while (!condition()) {
+      KJ_REQUIRE(timer.now() < deadline, "peer journal credit test did not reach the expected state");
+      timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+  };
+  auto makeWorker = [&](const char* name) {
+    auto path = directory / name;
+    std::filesystem::create_directory(path);
+    auto worker = std::make_shared<PeerJournalWorker>(PeerJournalWorker::Settings{
+        path, RECORD_LIMIT, RECORD_LIMIT, RECORD_LIMIT, RECORD_LIMIT, 4, interval,
+        PeerJournalWorker::Clock::time_point{}});
+    until([&] { return worker->creditRefusal().empty(); });
+    return worker;
+  };
+  auto encoded = [](uint64_t sequence) { return encodedRecord(SOURCE.nodeEpoch, sequence); };
+  auto frame = [&](uint64_t sequence) { return frameRecords({encoded(sequence)}); };
+  auto validate = [&](PeerJournalWorker& worker, uint64_t sequence) {
+    return worker.validate(SOURCE, std::make_shared<const std::string>(encoded(sequence))).wait(io.waitScope);
+  };
+
+  {
+    auto worker = makeWorker("queued");
+    auto first = validate(*worker, 1);
+    auto second = validate(*worker, 2);
+    auto third = validate(*worker, 3);
+    KJ_REQUIRE(first.record.has_value() && second.record.has_value() && third.record.has_value());
+    PausedIo writing(nextWriteGate);
+    auto writingFirst = worker->append(std::move(*first.record), worker->now());
+    writing.wait(timer, io.waitScope);
+    auto queuedSecond = worker->append(std::move(*second.record), worker->now());
+    KJ_REQUIRE(!queuedSecond.poll(io.waitScope));
+    worker->advanceClockForTest(interval);
+    auto validation = worker->validate(SOURCE, std::make_shared<const std::string>(encoded(4)));
+    KJ_REQUIRE(validation.poll(io.waitScope), "behind validation must refuse while the write lane is blocked");
+    const auto validationRefusal = validation.wait(io.waitScope);
+    KJ_REQUIRE(!validationRefusal.record && validationRefusal.refusal == lag);
+    auto late = worker->append(std::move(*third.record), worker->now());
+    KJ_REQUIRE(late.poll(io.waitScope), "behind admission must refuse while the write lane is blocked");
+    KJ_REQUIRE(late.wait(io.waitScope).refusal == lag);
+    writing.resume();
+    const auto firstReceipt = writingFirst.wait(io.waitScope);
+    const auto secondReceipt = queuedSecond.wait(io.waitScope);
+    KJ_REQUIRE(firstReceipt.position.has_value() && !secondReceipt.position && secondReceipt.refusal == lag);
+    KJ_REQUIRE(worker->snapshot().appendedBytes == firstReceipt.position->end);
+  }
+
+  auto worker = makeWorker("receiver");
+  MembershipView membership;
+  membership.heldEpochs.insert(std::to_string(SOURCE.receiverEpoch));
+  ObjectStoreConfig store;
+  store.backend = "directory";
+  store.directory = temp;
+  store.endpoint = "unused";
+  DurableLog::Hooks hooks;
+  hooks.peerJournal = worker;
+  DurableLog log({"receiver", "instance", directory, {}}, store, io.provider->getNetwork(), timer,
+      *io.lowLevelProvider, membership, std::move(hooks));
+  log.setNodeEpoch(SOURCE.receiverEpoch).wait(io.waitScope);
+  auto open = [&] {
+    uint64_t stream = 0;
+    KJ_REQUIRE(log.openIncoming(SOURCE.nodeId, SOURCE.nodeEpoch, SOURCE.instance,
+        std::to_string(SOURCE.receiverEpoch), 1, stream, true).empty());
+    return stream;
+  };
+  auto stream = open();
+  auto submit = [&](uint64_t sequence) {
+    return log.appendPersistentIncoming(stream, frame(sequence), false, 0);
+  };
+  const auto journalFile = directory / "receiver" / "1.data";
+  PausedIo writing(nextWriteGate);
+  PausedIo syncing(nextSyncGate);
+  auto reply = submit(1);
+  writing.wait(timer, io.waitScope);
+  worker->advanceClockForTest(interval);
+  writing.resume();
+  syncing.wait(timer, io.waitScope);
+  const auto behindAfterWrite = reply.wait(io.waitScope);
+  KJ_REQUIRE(behindAfterWrite.accepted == 0 && behindAfterWrite.refusal == lag);
+  const auto appended = worker->snapshot();
+  KJ_REQUIRE(appended.appendedBytes > 0 && appended.syncedBytes == 0 && appended.reservedBytes == appended.appendedBytes);
+  KJ_REQUIRE(std::filesystem::file_size(journalFile) == appended.appendedBytes);
+  DurableTailAsk ask;
+  ask.ownerNodeId = SOURCE.nodeId;
+  ask.ownerNodeEpoch = SOURCE.nodeEpoch;
+  KJ_REQUIRE(log.tailFor(ask).records.empty(), "withheld appends aren't in the live recovery tail");
+  const auto behindAtAdmission = submit(2).wait(io.waitScope);
+  KJ_REQUIRE(behindAtAdmission.accepted == 0 && behindAtAdmission.refusal == lag);
+
+  syncing.resume();
+  until([&] { return worker->snapshot().syncedBytes == appended.appendedBytes; });
+  const auto retired = stream;
+  log.closeIncoming(retired);
+  KJ_REQUIRE(log.appendPersistentIncoming(retired, frame(1), false, 0).wait(io.waitScope).accepted == 0);
+  stream = open();
+  auto conflict = *decodeLogRecord(encoded(1));
+  ++conflict.txn;
+  const auto conflictReply = log.appendPersistentIncoming(stream, frameRecords({encodeLogRecord(conflict)}), false, 0)
+      .wait(io.waitScope);
+  KJ_REQUIRE(conflictReply.accepted == 0 && conflictReply.refusal.starts_with("conflicting"));
+  const auto retryBytes = frame(1);
+  const auto splitAt = retryBytes.size() / 2;
+  const auto prefix = log.appendPersistentIncoming(stream, std::string_view(retryBytes).substr(0, splitAt), true, 0)
+      .wait(io.waitScope);
+  KJ_REQUIRE(prefix.accepted == 0 && prefix.refusal.empty());
+  const auto retry = log.appendPersistentIncoming(stream, std::string_view(retryBytes).substr(splitAt), false, splitAt)
+      .wait(io.waitScope);
+  KJ_REQUIRE(retry.accepted == 1 && retry.refusal.empty() && log.tailFor(ask).records.size() == 1);
+  KJ_REQUIRE(worker->snapshot().appendedBytes == appended.appendedBytes &&
+      worker->snapshot().reservedBytes == appended.reservedBytes);
+  KJ_REQUIRE(std::filesystem::file_size(journalFile) == appended.appendedBytes);
+
+  KJ_REQUIRE(submit(2).wait(io.waitScope).accepted == 2);
+  const auto beforeFailedSync = worker->snapshot();
+  failNextDataSync = true;
+  worker->advanceClockForTest(interval / 2);
+  until([&] { return worker->creditRefusal() == failed; });
+  const auto duplicateAfterFailure = submit(1).wait(io.waitScope);
+  const auto newAfterFailure = submit(3).wait(io.waitScope);
+  KJ_REQUIRE(duplicateAfterFailure.accepted == 0 && duplicateAfterFailure.refusal == failed);
+  KJ_REQUIRE(newAfterFailure.accepted == 0 && newAfterFailure.refusal == failed);
+  KJ_REQUIRE(worker->snapshot().syncedBytes == beforeFailedSync.syncedBytes &&
+      worker->snapshot().reservedBytes == beforeFailedSync.reservedBytes &&
+      worker->snapshot().appendedBytes == beforeFailedSync.appendedBytes && !failNextDataSync.load());
+}
+
+void runPeerJournalReceiverEpochTests() {
+  auto temp = (std::filesystem::temp_directory_path() / "peer-journal-receiver-epoch-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+  const auto path = std::filesystem::path(temp) / "peer-log";
+  std::filesystem::create_directory(path);
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  constexpr auto interval = std::chrono::milliseconds(100);
+  auto worker = std::make_shared<PeerJournalWorker>(PeerJournalWorker::Settings{
+      path, RECORD_LIMIT, RECORD_LIMIT, RECORD_LIMIT, RECORD_LIMIT, 4, interval,
+      PeerJournalWorker::Clock::time_point{}});
+  auto until = [&](auto condition) {
+    const auto deadline = timer.now() + 30 * kj::SECONDS;
+    while (!condition()) {
+      KJ_REQUIRE(timer.now() < deadline, "peer journal epoch test did not reach the expected state");
+      timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+  };
+  until([&] { return worker->creditRefusal().empty(); });
+  ObjectStoreConfig store;
+  store.backend = "directory";
+  store.directory = temp;
+  store.endpoint = "unused";
+  MembershipView membership;
+  DurableLog::Hooks hooks;
+  hooks.peerJournal = worker;
+  DurableLog log({"receiver", "instance", temp, {}}, store, io.provider->getNetwork(), timer,
+      *io.lowLevelProvider, membership, std::move(hooks));
+  auto enterEpoch = [&](uint64_t epoch) {
+    membership.epoch = std::to_string(epoch);
+    membership.heldEpochs = {membership.epoch};
+    log.setNodeEpoch(epoch).wait(io.waitScope);
+    uint64_t stream = 0;
+    KJ_REQUIRE(log.openIncoming(SOURCE.nodeId, SOURCE.nodeEpoch, SOURCE.instance, membership.epoch,
+        1, stream, true).empty());
+    return stream;
+  };
+  auto frame = [](uint64_t sequence) { return frameRecords({encodedRecord(SOURCE.nodeEpoch, sequence)}); };
+  const auto oldStream = enterEpoch(SOURCE.receiverEpoch);
+  KJ_REQUIRE(log.appendPersistentIncoming(oldStream, frame(1), false, 0).wait(io.waitScope).accepted == 1);
+  const auto first = worker->snapshot();
+  PausedIo writing(nextWriteGate);
+  auto oldReply = log.appendPersistentIncoming(oldStream, frame(2), false, 0);
+  writing.wait(timer, io.waitScope);
+
+  const auto newEpoch = SOURCE.receiverEpoch + 1;
+  const auto currentStream = enterEpoch(newEpoch);
+  KJ_REQUIRE(currentStream != oldStream);
+  const auto staleStream = log.appendPersistentIncoming(oldStream, frame(1), false, 0).wait(io.waitScope);
+  KJ_REQUIRE(staleStream.accepted == 0 && !staleStream.refusal.empty());
+  auto queuedRetry = log.appendPersistentIncoming(currentStream, frame(2), false, 0);
+  KJ_REQUIRE(!queuedRetry.poll(io.waitScope), "the new stream must wait for the prior append to settle");
+  writing.resume();
+  const auto retired = oldReply.wait(io.waitScope);
+  KJ_REQUIRE(retired.accepted == 0 && !retired.refusal.empty());
+  const auto refusedRetry = queuedRetry.wait(io.waitScope);
+  KJ_REQUIRE(refusedRetry.accepted == 0 && refusedRetry.refusal.find("receiver epoch") != std::string::npos,
+      refusedRetry.accepted, refusedRetry.refusal.c_str());
+  const auto previouslyCredited = log.appendPersistentIncoming(currentStream, frame(1), false, 0).wait(io.waitScope);
+  KJ_REQUIRE(previouslyCredited.accepted == 0 && previouslyCredited.refusal.find("receiver epoch") != std::string::npos);
+
+  const auto prior = worker->snapshot();
+  KJ_REQUIRE(prior.reservedBytes == 2 * first.reservedBytes && prior.appendedBytes == 2 * first.appendedBytes);
+  auto changed = *decodeLogRecord(encodedRecord(SOURCE.nodeEpoch, 2));
+  ++changed.txn;
+  const auto conflict = log.appendPersistentIncoming(currentStream, frameRecords({encodeLogRecord(changed)}), false, 0)
+      .wait(io.waitScope);
+  KJ_REQUIRE(conflict.accepted == 0 && conflict.refusal.starts_with("conflicting"));
+  const auto freshFrame = frame(3);
+  const auto split = freshFrame.size() / 2;
+  const auto prefix = log.appendPersistentIncoming(currentStream, std::string_view(freshFrame).substr(0, split), true, 0)
+      .wait(io.waitScope);
+  KJ_REQUIRE(prefix.accepted == 0 && prefix.refusal.empty(), "the new epoch must start with its own credit watermark");
+  const auto fresh = log.appendPersistentIncoming(currentStream, std::string_view(freshFrame).substr(split), false, split)
+      .wait(io.waitScope);
+  KJ_REQUIRE(fresh.accepted == 3 && fresh.refusal.empty());
+
+  worker->advanceClockForTest(interval / 2);
+  until([&] { return worker->snapshot().syncedBytes == 3 * first.appendedBytes; });
+  std::vector<std::pair<uint64_t, uint64_t>> records;
+  auto scan = PeerJournalFile::scan(path / "1.data", RECORD_LIMIT, [&](PeerJournalFile::Entry&& entry) {
+    records.emplace_back(decodeLogRecord(entry.encoded)->nodeSeq, entry.source.receiverEpoch);
+  });
+  const std::vector<std::pair<uint64_t, uint64_t>> expected{
+      {1, SOURCE.receiverEpoch}, {2, SOURCE.receiverEpoch}, {3, newEpoch}};
+  KJ_REQUIRE(scan.end == PeerJournalFile::Scan::End::COMPLETE && records == expected);
+  DurableTailAsk ask;
+  ask.ownerNodeId = SOURCE.nodeId;
+  ask.ownerNodeEpoch = SOURCE.nodeEpoch;
+  const auto tail = log.tailFor(ask);
+  KJ_REQUIRE(tail.records.size() == 2 && tail.records.front().nodeSeq == 1 && tail.records.back().nodeSeq == 3);
+}
+#endif
 
 }  // namespace coworkerd
