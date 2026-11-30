@@ -2468,6 +2468,10 @@ struct DurableLogChannelTest {
       }
       auto bytes = co_await body.readAllBytes();
       std::string text(bytes.asChars().begin(), bytes.size());
+      if (!measuredSegmentPrefix.empty() && key.starts_with(measuredSegmentPrefix)) {
+        ++segmentUploads[key];
+        segmentUploadBytes += text.size();
+      }
       if (!hold.empty() && key.find(hold) != std::string::npos) {
         ++held;
         if (parked) parked->fulfill();
@@ -2487,6 +2491,9 @@ struct DurableLogChannelTest {
       co_await send(response, 200, "");
     }
     std::map<std::string, std::string> objects;
+    std::string measuredSegmentPrefix;
+    std::map<std::string, uint64_t> segmentUploads;
+    uint64_t segmentUploadBytes = 0;
     std::set<std::string> unreadable;
     std::map<std::string, kj::ForkedPromise<void>> reads;
     std::set<std::string> heldReads;
@@ -3719,6 +3726,7 @@ struct DurableLogChannelTest {
       return std::make_unique<DurableLog>(std::move(settings), config, io.provider->getNetwork(), timer,
           *io.lowLevelProvider, membership, DurableLog::Hooks{});
     };
+    store.measuredSegmentPrefix = nodeLogPrefix("new");
     auto log = makeLog();
     log->setNodeEpoch(7).wait(io.waitScope);
     KJ_REQUIRE(log->writeCacheMarker(false));
@@ -3753,7 +3761,14 @@ struct DurableLogChannelTest {
     store.fail = objectManifestKey(ns, publishedFirst ? b : a, 1);
     kj::runCatchingExceptions([&] { log->sealNow("before-restart").wait(io.waitScope); });
     KJ_REQUIRE(store.failed > 0 && log->sealedSeq == 0 && log->records.size() == 3);
-    for (uint64_t number : {1, 2, 3}) KJ_REQUIRE(store.objects.contains(nodeSegmentKey("new", 7, number)));
+    std::map<std::string, uint64_t> expectedUploads;
+    uint64_t expectedBytes = 0;
+    for (uint64_t number : {1, 2, 3}) {
+      const auto key = nodeSegmentKey("new", 7, number);
+      expectedUploads.emplace(key, 1);
+      expectedBytes += store.objects.at(key).size();
+    }
+    KJ_REQUIRE(store.segmentUploads == expectedUploads && store.segmentUploadBytes == expectedBytes);
     const auto before = log->readManifest(ns, a).wait(io.waitScope);
     KJ_REQUIRE(bool(before) == publishedFirst && !log->readManifest(ns, b).wait(io.waitScope));
     if (before) KJ_REQUIRE(before->segments.size() == 2);
@@ -3782,6 +3797,12 @@ struct DurableLogChannelTest {
             !identities.contains({"new", 7, 3}), "unreferenced uploads cannot supply the recovered group");
       }
     }
+    // Recovery writes one current-epoch segment. Count request bodies as well as stored keys so a
+    // repeated conditional upload cannot disappear behind the store's immutable-key response.
+    const auto successor = nodeSegmentKey("new", 9, 1);
+    expectedUploads.emplace(successor, 1);
+    expectedBytes += store.objects.at(successor).size();
+    KJ_REQUIRE(store.segmentUploads == expectedUploads && store.segmentUploadBytes == expectedBytes);
   }
 
   static void recoveryTransactionDisk(std::string_view mode, const std::filesystem::path& disk,
