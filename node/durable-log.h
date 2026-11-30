@@ -42,6 +42,7 @@ namespace coworkerd {
 
 struct SegmentReadStats;  // node/recovery-history.h
 class SegmentDecodeCache;  // node/recovery-history.h
+struct TransactionRecord;  // node/durable-transaction.h
 
 // ---- The objects of the store ----
 //   nodes/<nodeId>/wal/<nodeEpoch>/<segment>           a segment of the node's log (immutable, 20 digits wide)
@@ -1056,10 +1057,14 @@ private:
       std::vector<ManifestFacet> facets, uint64_t snapshotShardEpoch,
       std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void(const LogRecord&)> beforeWrite,
       std::function<void()> check, std::function<void(double)> observeFsync = {});
-  kj::Promise<std::map<uint32_t, Facet>> replayRebuildFiles(const std::string& objectName, RootStorageRef storage,
+  struct RebuildReplay {
+    std::map<uint32_t, Facet> facets;
+    std::vector<uint64_t> discardedLocalParts;
+  };
+  kj::Promise<RebuildReplay> replayRebuildFiles(const std::string& objectName, RootStorageRef storage,
       uint64_t targetEpoch, std::string staging, std::vector<LogRecord> history, std::vector<ManifestFacet> facets,
       uint64_t snapshotShardEpoch, std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void()> check,
-      std::function<void(double)> observeFsync);
+      std::function<void(double)> observeFsync, std::vector<TransactionRecord> localParts, bool snapshotCut);
   kj::Promise<void> measureRecoveryLoop();
   kj::Promise<void> sweepSegmentCache();
   kj::Promise<std::optional<uint32_t>> replaceRebuiltFiles(const std::string& objectName, RootStorageRef storage,

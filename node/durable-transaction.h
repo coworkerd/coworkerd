@@ -32,7 +32,10 @@ class TransactionBoundaryValidator {
 public:
   enum class Result { COMPLETE, INCOMPLETE, INVALID };
 
-  Result push(const TransactionRecord& entry, std::string* error = nullptr);
+  Result push(const TransactionRecord& entry, std::string* error = nullptr) {
+    return push(entry.record, entry.part, error);
+  }
+  Result push(const LogRecord& record, std::optional<TransactionPart> part, std::string* error = nullptr);
   bool hasUnfinishedTransaction() const { return pending.has_value(); }
 
 private:

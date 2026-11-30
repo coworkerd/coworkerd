@@ -1,5 +1,6 @@
 #include "durable-log.h"
 #include "durable-tail-legacy-test.capnp.h"
+#include "durable-transaction.h"
 #include "durable-shards.h"
 #include "parked-websocket.h"
 
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <fstream>
 #include <future>
+#include <initializer_list>
 #include <iostream>
 #include <optional>
 #include <random>
@@ -162,9 +164,9 @@ struct DurableLogChannelTest {
         records[id].facetId = id;
       }
       auto rebuilt = log.replayRebuildFiles(name, root, 1, stage, std::move(records), std::move(facets), 1,
-          {}, [] {}, [](double) {}).wait(io.waitScope);
+          {}, [] {}, [](double) {}, {}, false).wait(io.waitScope);
       std::set<uint32_t> stagingFacets{0, 1};
-      const auto gap = log.replaceRebuiltFiles(name, root, stage, stagingFacets, rebuilt).wait(io.waitScope);
+      const auto gap = log.replaceRebuiltFiles(name, root, stage, stagingFacets, rebuilt.facets).wait(io.waitScope);
       KJ_REQUIRE(!gap && stagingFacets.empty() && log.pendingRebuildFiles.empty());
       if (audit) KJ_REQUIRE(observed == expected.size(), observed);
     };
@@ -2818,22 +2820,24 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(!shards.heldPredecessor(reusedNs, 0, 2, 1));
   }
 
-  static LogRecord recoveryPage(const std::string& name, const std::string& page) {
+  static std::vector<LogRecord> recoveryWal(const std::string& name,
+      std::initializer_list<std::pair<std::string_view, bool>> pages) {
+    KJ_REQUIRE(pages.size() != 0);
     auto record = testRecord(name.substr(0, 64), 7, 1, 1, 1);
     record.objectName = name;
     record.kind = LogRecordKind::FRAMES;
-    record.pageSize = page.size();
+    record.pageSize = pages.begin()->first.size();
     record.frames = record.firstFrame = record.commits = record.generation = 1;
     auto setWord = [](std::string& bytes, size_t at, uint32_t word) {
       for (unsigned i = 0; i < 4; ++i) bytes[at + i] = char(word >> (24 - 8 * i));
     };
-    auto word = [](const std::string& bytes, size_t at) {
+    auto word = [](std::string_view bytes, size_t at) {
       uint32_t value = 0;
       for (unsigned i = 0; i < 4; ++i) value = (value << 8) | uint8_t(bytes[at + i]);
       return value;
     };
     uint32_t first = 0, second = 0;
-    auto checksum = [&](const std::string& bytes, size_t at, size_t end) {
+    auto checksum = [&](std::string_view bytes, size_t at, size_t end) {
       for (; at < end; at += 8) {
         first += word(bytes, at) + second;
         second += word(bytes, at + 4) + first;
@@ -2842,19 +2846,129 @@ struct DurableLogChannelTest {
     record.header.resize(32);
     setWord(record.header, 0, 0x377f0683);
     setWord(record.header, 4, 3007000);
-    setWord(record.header, 8, page.size());
+    setWord(record.header, 8, record.pageSize);
     checksum(record.header, 0, 24);
     setWord(record.header, 24, first);
     setWord(record.header, 28, second);
-    record.frameBytes.resize(24);
-    setWord(record.frameBytes, 0, 1);  // page one
-    setWord(record.frameBytes, 4, 1);  // one page at commit
-    checksum(record.frameBytes, 0, 8);
-    checksum(page, 0, page.size());
-    setWord(record.frameBytes, 16, first);
-    setWord(record.frameBytes, 20, second);
-    record.frameBytes += page;
-    return record;
+    std::vector<LogRecord> records;
+    for (const auto& [page, commit] : pages) {
+      KJ_REQUIRE(page.size() == record.pageSize);
+      auto next = record;
+      next.nodeSeq = next.firstFrame = records.size() + 1;
+      if (!records.empty()) next.header.clear();
+      next.commits = commit;
+      next.frameBytes.resize(24);
+      setWord(next.frameBytes, 0, 1);  // All frames change the same page.
+      setWord(next.frameBytes, 4, commit ? 1 : 0);
+      checksum(next.frameBytes, 0, 8);
+      checksum(page, 0, page.size());
+      setWord(next.frameBytes, 16, first);
+      setWord(next.frameBytes, 20, second);
+      next.frameBytes += page;
+      records.push_back(std::move(next));
+    }
+    return records;
+  }
+
+  static LogRecord recoveryPage(const std::string& name, const std::string& page) {
+    return std::move(recoveryWal(name, {{page, true}}).front());
+  }
+
+  static void recoveryTransactionCut() {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-recovery-transaction-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    kj::HttpHeaderTable::Builder builder;
+    const auto ifNoneMatch = builder.add("If-None-Match");
+    auto table = builder.build();
+    HeldStore store(*table, ifNoneMatch);
+    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+    kj::HttpServer server(timer, *table, store);
+    auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
+    ObjectStoreConfig config;
+    config.bucket = "b";
+    config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
+    config.accessKey = "test-only";
+    config.secretKey = "test-only";
+    MembershipView membership;
+    membership.heldEpochs.insert("9");
+    const std::string ns(64, 'a');
+    store.objects[shardEpochKey(ns, 1, 1)] = shardEpochJson(
+        {ns, "old", "first", "old-instance", "nonce", "", 1, 1, 7, 1, 1});
+    store.objects[shardEpochKey(ns, 1, 2)] = shardEpochJson(
+        {ns, "new", "timeout", "new-instance", "nonce", "old", 1, 2, 9, 2, 1, 1, 7});
+    store.objects[shardEpochKey(ns, 2, 1)] = shardEpochJson(
+        {ns, "new", "first", "new-instance", "nonce", "", 2, 1, 9, 1, 1});
+    DurableLog log({"new", "new-instance", temp, {}, true, 0, 1000}, config, io.provider->getNetwork(),
+        timer, *io.lowLevelProvider, membership, {});
+    log.nodeEpoch = 9;
+    std::filesystem::create_directories(log.logDirectory());
+    KJ_REQUIRE(log.initializeRecovery());
+
+    const std::string prior(512, 'a'), earlierPart(512, 'b'), laterPart(512, 'c'), committed(512, 'd');
+    auto verify = [&](char id, bool final, bool gap, bool cut = true) {
+      const std::string objectId(64, id);
+      const DurableLog::ObjectIdentity identity{ns, objectId, "", cut ? 2u : 1u, cut ? 2u : 1u, cut ? 1u : 2u};
+      const auto host = durableHostName(ns, objectId, identity.dataEpoch);
+      auto wal = recoveryWal(ns + "/" + objectId,
+          {{prior, true}, {earlierPart, false}, {laterPart, false}, {committed, true}});
+      const auto firstSeq = log.appendedSeq + 1;
+      for (size_t i = 0; i < (final ? wal.size() : wal.size() - 1); ++i) {
+        if (gap && i == 2) continue;
+        auto& record = wal[i];
+        record.nodeSeq = firstSeq + i;
+        record.nodeEpoch = log.nodeEpoch;
+        record.shard = identity.shard;
+        record.shardEpoch = identity.shardEpoch;
+        record.dataEpoch = identity.dataEpoch;
+        record.txn = i ? 2 : 1;
+        auto bytes = i ? encodeTransactionPart(record, {firstSeq + 1, uint32_t(i - 1), i == 3})
+                       : encodeLogRecord(record);
+        log.records.emplace(record.nodeSeq, std::make_shared<const std::string>(std::move(bytes)));
+        log.rememberParsedRecord(record);
+        log.appendedSeq = record.nodeSeq;
+      }
+      log.nextSeq = log.appendedSeq;
+      const auto ready = timer.timeoutAfter(5 * kj::SECONDS, log.openObject(identity, false)).wait(io.waitScope);
+      if (gap || (!cut && final)) {
+        KJ_REQUIRE(!ready.ready && ready.code == "STORAGE_UNAVAILABLE", ready.code.c_str(), ready.reason.c_str());
+        KJ_REQUIRE(!log.readManifest(ns, objectId).wait(io.waitScope), "unsafe replay cannot publish a new manifest");
+        return;
+      }
+      KJ_REQUIRE(ready.ready, ready.code.c_str(), ready.reason.c_str());
+      const auto* image = log.objectOf(host);
+      const auto expectedSeq = firstSeq + (final ? 3 : 0);
+      const auto& expectedPage = final ? committed : prior;
+      const auto& facet = image->facets.at(0);
+      KJ_REQUIRE(readFile(log.databasePath(*image, 0)) == expectedPage, "installed database has only complete commits");
+      KJ_REQUIRE(facet.checkpointedSeq == expectedSeq && facet.txn == (final ? 2 : 1));
+      const auto position = readFile(image->positionPath(temp));
+      KJ_REQUIRE(position.find("\"checkpointedSeq\":\"" + std::to_string(expectedSeq) + "\"") != std::string::npos);
+      const auto manifest = log.readManifest(ns, objectId).wait(io.waitScope);
+      KJ_REQUIRE(manifest.has_value() && manifest->hasSnapshot == cut);
+      if (cut) {
+        KJ_REQUIRE(manifest->snapshotShardEpoch == identity.shardEpoch);
+        KJ_REQUIRE(manifest->facets.size() == 1 && manifest->facets[0].upToSeq == expectedSeq);
+        KJ_REQUIRE(store.objects.at(objectSnapshotPartKey(ns, objectId, manifest->snapshotSequence, 0, 0)) == expectedPage);
+      } else {
+        const auto published = log.readSegments(*manifest, ns + "/" + objectId).wait(io.waitScope);
+        KJ_REQUIRE(published.size() == 1 && published.front().nodeSeq == expectedSeq);
+      }
+      if (!final) {
+        const std::vector<std::pair<uint64_t, uint64_t>> excluded{{identity.shardEpoch, firstSeq + 1},
+            {identity.shardEpoch, firstSeq + 2}};
+        KJ_REQUIRE(manifest->isolated == excluded, "the complete unfinished group is excluded from future recovery");
+        KJ_REQUIRE(log.isolated.contains(firstSeq + 1) && log.isolated.contains(firstSeq + 2));
+      }
+    };
+    verify('1', false, false);
+    verify('2', true, false);
+    verify('3', true, true);
+    verify('4', false, false, false);
+    verify('5', true, false, false);
+    KJ_REQUIRE(log.replayStops == 2, "a fragmented history and unsupported publication both fail closed");
   }
 
   static void recoveryFinalPerObject() {
@@ -3536,6 +3650,7 @@ int main(int argc, char* argv[]) {
 #endif
   else if (mode == "recovery-requeue") coworkerd::DurableLogChannelTest::recoveryRequeue();
   else if (mode == "recovery-final-per-object") coworkerd::DurableLogChannelTest::recoveryFinalPerObject();
+  else if (mode == "recovery-transaction-cut") coworkerd::DurableLogChannelTest::recoveryTransactionCut();
   else if (mode == "recovery-final-round" || mode == "recovery-live-owner" || mode == "recovery-local-restart")
     coworkerd::DurableLogChannelTest::recoveryCollection(mode == "recovery-live-owner", mode == "recovery-local-restart");
   else if (mode == "restored-tail" || mode == "restored-tail-negative")
