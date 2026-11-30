@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 
-// The packaged probe collapses exceptions to "error". The relay can attribute
-// an HTTP exception when ObjectStore::create received a non-contract reply.
-// A transport symptom alone cannot identify the final exception after read-back.
+// Older packaged probes reported only an aggregate error count. Newer probes
+// report terminal errors, while the relay also sees replies resolved by retry or read-back.
 export function classifyNativeProbe(concurrency, records) {
   const { writers, rounds, statuses } = concurrency;
   const newest = records.map(record => record.probe).sort((a, b) =>
@@ -20,12 +19,13 @@ export function classifyNativeProbe(concurrency, records) {
     }
   }
   const reportedErrors = statuses.error ?? 0;
-  const namedErrors = [...unexpectedResponses.values()];
-  // An exact count with distinct writers is needed before attributing the
-  // opaque aggregate errors to the captured HTTP replies.
-  const unattributedErrors = namedErrors.length === reportedErrors ? 0 : reportedErrors;
-  return { expectedWriters: rounds * writers, observedWriters: firstAttempts.size, reportedErrors,
-    namedErrors, unattributedErrors, unexpectedResponseCountMatches: namedErrors.length === reportedErrors };
+  const observedHttpErrors = [...unexpectedResponses.values()];
+  const namedErrors = concurrency.errors ?? observedHttpErrors;
+  // Older binaries need an exact count before attributing aggregate errors to replies.
+  const unexpectedResponseCountMatches = namedErrors.length === reportedErrors;
+  return { expectedWriters: rounds * writers, observedWriters: firstAttempts.size, reportedErrors, namedErrors,
+    unattributedErrors: unexpectedResponseCountMatches ? 0 : reportedErrors, unexpectedResponseCountMatches,
+    ...(concurrency.errors ? { observedHttpErrors } : {}) };
 }
 
 const diagnosticPatterns = {
@@ -38,6 +38,26 @@ const diagnosticPatterns = {
 };
 const integer = value => Number.isSafeInteger(value) ? value : undefined;
 const boolean = value => typeof value === 'boolean' ? value : undefined;
+
+function readNativeErrors(entries, writers, rounds) {
+  if (!Array.isArray(entries)) return undefined;
+  const seen = new Set();
+  return entries.flatMap(entry => {
+    const { round, writer, phase, status, code, category, retries } = entry ?? {};
+    const id = `${round}/${writer}`;
+    if (!Number.isInteger(round) || round < 0 || round >= rounds || !Number.isInteger(writer) || writer < 0 ||
+        writer >= writers || !['create', 'read-back'].includes(phase) || seen.has(id)) return [];
+    const failure = { round, writer, phase };
+    if (Number.isInteger(status) && status >= 100 && status <= 599) failure.status = status;
+    if (typeof code === 'string' && /^[A-Za-z0-9]{1,64}$/.test(code)) failure.code = code;
+    if (['refused', 'reset', 'disconnected', 'timed-out', 'request-failed'].includes(category))
+      failure.category = category;
+    if (Number.isSafeInteger(retries) && retries > 0) failure.retries = retries;
+    if (failure.status === undefined && failure.category === undefined) return [];
+    seen.add(id);
+    return [failure];
+  });
+}
 
 // Preserve only counts and fixed categories. Init and gateway messages can
 // contain storage targets, request IDs or other data outside the probe scope.
@@ -72,11 +92,14 @@ export function readNativeProbeOutput(logs) {
   const init = { attempts: integer(startup?.attempts), seconds: integer(startup?.seconds) };
   if (!contract) return { init };
   const { writers, rounds, elapsedMs, statuses, createdPerRound, roundsWithExactlyOneCreated,
-    roundsWithMoreThanOne, roundsWithNone } = contract.concurrency ?? {};
+    roundsWithMoreThanOne, roundsWithNone, errors, retriedCreates, retryAttempts, retriedStatuses, confirmedAfter503 } = contract.concurrency ?? {};
   const known = new Set(['200', '409', '412', 'error']);
   const counts = Object.entries(statuses ?? {}).filter(([status, count]) =>
     (status === 'error' || /^[1-5][0-9]{2}$/.test(status)) && Number.isSafeInteger(count) && count >= 0);
   const statusCounts = Object.fromEntries(counts);
+  const finalErrors = readNativeErrors(errors, integer(writers) ?? 0, integer(rounds) ?? 0);
+  const retryOutcomes = Object.fromEntries(Object.entries(retriedStatuses ?? {}).filter(([status, count]) =>
+    known.has(status) && Number.isSafeInteger(count) && count >= 0));
   const validCounts = counts.length === Object.keys(statuses ?? {}).length && counts.every(([status]) => known.has(status)) &&
     integer(writers) > 0 && integer(rounds) > 0 && Object.hasOwn(statusCounts, '200') &&
     counts.reduce((total, [, count]) => total + count, 0) === writers * rounds;
@@ -86,7 +109,12 @@ export function readNativeProbeOutput(logs) {
     concurrency: { writers: integer(writers), rounds: integer(rounds), elapsedMs: integer(elapsedMs),
       statuses: statusCounts, createdPerRound: Array.isArray(createdPerRound) ? createdPerRound.map(integer) : undefined,
       roundsWithExactlyOneCreated: integer(roundsWithExactlyOneCreated),
-      roundsWithMoreThanOne: integer(roundsWithMoreThanOne), roundsWithNone: integer(roundsWithNone), validCounts },
+      roundsWithMoreThanOne: integer(roundsWithMoreThanOne), roundsWithNone: integer(roundsWithNone), validCounts,
+      ...(finalErrors !== undefined ? { errors: finalErrors } : {}),
+      ...(Number.isSafeInteger(confirmedAfter503) && confirmedAfter503 >= 0 ? { confirmedAfter503 } : {}),
+      ...(Number.isSafeInteger(retriedCreates) && Number.isSafeInteger(retryAttempts) ? {
+        retriedCreates, retryAttempts, retriedStatuses: retryOutcomes,
+      } : {}) },
   };
 }
 
@@ -96,6 +124,7 @@ export function checkNativeProbe(probe) {
   assert.equal(probe.concurrency.validCounts, true, 'the native probe returned incomplete or unexpected status counts');
   const { unattributedErrors } = probe.diagnosis;
   assert.equal(unattributedErrors, 0, `the ${probe.mode} native probe reported ${unattributedErrors} unattributed errors`);
+  assert.equal(probe.concurrency.statuses.error ?? 0, 0, 'the native probe reported terminal create failures');
   assert.equal(probe.ok, true);
   assert.equal(probe.conditionalPutAtomic, true);
   assert.equal(probe.policy, true);
