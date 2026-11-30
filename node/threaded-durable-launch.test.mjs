@@ -274,7 +274,7 @@ async function waitForAdmission(path, waiting, homeSessions = 0, { running, work
 
 let child, exited;
 let diagnostics = '';
-try {
+fixtureRun: try {
   const modules = join(fixture, 'workers', workerId, 'v1');
   await mkdir(modules, { recursive: true });
   if (queueLimit || homeResource) {
@@ -549,6 +549,7 @@ try {
   const ordinary = await sendPreface(socketPath, 'T');
   ordinary.socket.destroy();
   assert.equal(ordinary.receipt, 'R');
+  if (scenario === 'ordinary-role-probe') break fixtureRun;
   const objectId = 'b'.repeat(64);
   const held = [];
   try {
