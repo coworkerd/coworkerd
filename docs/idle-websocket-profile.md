@@ -117,7 +117,7 @@ For each mode, rerun with `COWORKERD_74_HEAP_PROFILE` set to a fresh writable di
 
 ## Parked Durable Object ownership
 
-On product `235c642c03bf86de1a3563b43547526b0707be3f` with Workerd `0dc60056c344e6622317b082184035daa98ae096`, a local pass-through has three owners. The public ingress and both execution roles run in the same daemon for this route, so their process memory is reported together.
+On product `3b8bd164b0f6d8006616a2cdfdaec2a2253f198e` with Workerd `0dc60056c344e6622317b082184035daa98ae096`, a local pass-through has three owners. The public ingress and both execution roles run in the same daemon for this route, so their process memory is reported together.
 
 | Owner | Resident home | Parked | After a home adopts the parked socket |
 | --- | --- | --- | --- |
@@ -134,7 +134,40 @@ node tests/cluster/idle-websocket-profile.mjs "$kernel" threaded-phases parked-p
 node tests/cluster/run.mjs "$kernel" websocket-parked-lifecycle
 ```
 
-The profile uses a configured ingress allowance to reach both populations. For capacity tests, use the ordinary node defaults and constrain memory and descriptors in separate runs. The existing descriptor planner reserves two daemon descriptors per ingress place against the process pool reserve and hard `RLIMIT_NOFILE`, with a default of 2,048 places. A parked pass-through used about three additional daemon FDs and two ordinary-child FDs per socket in the historical run. The per-route charges depend on transport ownership. Apply the resource ceiling after the shared resource accounting covers every forwarding loop and the ordinary and Binding endpoints through their #207/#208 lifecycle transitions. The durable frame byte budget remains a separate charge for queued application messages. [Ingress descriptor planner](../node/ingress-descriptors.h) · [Admission and session contracts](execution-model.md#nodeprocess-sessions-208)
+### Native ARM64 readings
+
+Two fresh Linux ARM64 clusters ran the same Release binaries, kernel and fixture `bae5b63ae5ca183e3747ba463da7e0ce7644d114`. The single node and both children stayed in the same generation within each run. The Docker Linux 6.12.76 guest had ten CPUs and 7.75 GiB RAM. Unrelated container CPU was at most 0.01% in the sampled guard intervals. Each cell subtracts the median of five 32-socket samples from the median of five 512-socket samples and divides by 480. [Raw samples, identities, binary digests and exits](idle-websocket-profile/parked-native-rss.jsonl)
+
+| Process | Resident RSS, KiB/socket, runs 1 / 2 | Parked RSS, KiB/socket, runs 1 / 2 | Added FDs/socket, resident and parked |
+| --- | ---: | ---: | ---: |
+| Node daemon | 425.39 / 448.19 | 425.25 / 448.48 | about 3 |
+| Ordinary child | 222.53 / 223.78 | 222.45 / 223.54 | 2 |
+| Durable child | 226.81 / 234.38 | 19.12 / 17.52 | 0 |
+
+At 512 sockets, parking dropped the durable child's RSS by 100,804 and 104,956 KiB and returned its four resident-root descriptors. The home count stayed at one and the resident root count dropped from one to zero. Re-adoption restored four descriptors and added 176 and 396 KiB of RSS on this immediate plateau, after the original upgrade traffic. The ordinary child kept 3,272 FDs through all three 512-socket phases. The daemon retained 512 ingress places and 1,024 execution relays through those phases. Thread counts stayed at 5, 571 and 22 for the daemon, ordinary child and durable child. Anonymous PSS followed the same pattern as RSS.
+
+The production-allocator samples after disconnect had zero ingress places, execution relays, and reserved frame bytes. Daemon FDs fell from 1,625 and 1,622 to 86, and ordinary FDs fell from 3,272 to 2,248. Their RSS stayed near the loaded plateau. In the separate heap run, daemon live requests fell from 183,591,074 bytes parked to 3,277,513 bytes after disconnect. The older #198 parked reading used a different product, kernel, fixture and population. Use these same-binary comparisons to assess the phase change. [Original #198 methodology](#reproduction-and-uncertainty)
+
+### Live node allocations by stack
+
+The separate gperftools 2.16 run used the same 32→512 populations. Requested heap rose from 13,149,808 to 183,782,635 bytes with the home resident and from 13,051,518 to 183,591,074 bytes with the sockets parked. The table divides each stack's signed live-byte difference by `480 × 1024`. The compressed report contains the individual signed stacks, allocation counts and six snapshot checksums. [Symbolized allocation stacks and totals](idle-websocket-profile/parked-native-heap-stacks.json.gz)
+
+| Node allocation | Resident, KiB/socket | Parked, KiB/socket |
+| --- | ---: | ---: |
+| 1 KiB allocation class | 154.00 | 153.80 |
+| `CoarseTwoPartyClient` ordinary invocation read-ahead | 64.00 | 64.00 |
+| `CoarseTwoPartyServer::Accepted` reverse Binding read-ahead | 64.00 | 64.00 |
+| `GatewayService::routeRequest` frame | 9.93 | 9.93 |
+| KJ HTTP input buffers | 8.00 | 8.00 |
+| RPC connection-state objects | 4.95 | 4.95 |
+| `WebSocketRelay` objects | 3.08 | 3.08 |
+| Cap’n Proto message segments | 0.26 | 0.26 |
+| Other allocation stacks | 38.93 | 38.95 |
+| **Total** | **347.15** | **346.96** |
+
+Within the parked 1 KiB class, the largest named stack groups touch the HTTP-over-Cap’n-Proto adapters (31.00 KiB/socket), RPC system (30.00), `WebSocketRelay` (21.00), KJ HTTP server connection (19.93) and gateway (17.93). Each stack is assigned once, so these are groupings of observed stacks. They include promise branches for disconnection, WebSocket writers and settlement. At a fixed 512 sockets, parking changed node live heap by −191,561 bytes and re-adoption by +127,596 bytes. Both 64 KiB-per-socket read-ahead stacks persisted across the resident and parked populations.
+
+The profile uses a configured ingress allowance to reach both populations. The existing descriptor planner reserves two daemon descriptors per ingress place against the process pool reserve and hard `RLIMIT_NOFILE`, with a default of 2,048 places. The three daemon FDs and two ordinary-child FDs per parked socket include existing transport ownership. After authenticated pass-through handoff and resource-based admission are in place, run the parked fill with production defaults and independent memory and descriptor constraints. Record the first named refusal, the successful HTTP and socket traffic before it, and progress after returning resources on the same generation. Account for queued durable messages through the separate frame byte budget. [Ingress descriptor planner](../node/ingress-descriptors.h) · [Admission and session contracts](execution-model.md#nodeprocess-sessions-208) · [Maintainer’s acceptance order](https://github.com/coworkerd/coworkerd/issues/209#issuecomment-7270182344)
 
 ## Where the daemon heap goes
 
