@@ -59,7 +59,7 @@ struct InvocationBudget {
   }
 };
 
-enum class PreExecutionRefusal { NONE, CAPACITY, STORAGE_CLOSE_UNCONFIRMED, UNAVAILABLE, RETIRING };
+enum class PreExecutionRefusal { NONE, CAPACITY, STORAGE_CLOSE_UNCONFIRMED, UNAVAILABLE, RETIRING, LEASE_EXPIRED };
 
 struct DurableStartRefusal {
   uint32_t status;
@@ -82,6 +82,9 @@ inline constexpr DurableStartRefusal durableStartRefusalContract(PreExecutionRef
   }
   if (refusal == PreExecutionRefusal::RETIRING) {
     return {503, "DO_UNAVAILABLE", "The process generation is retiring. The operation did not execute.", true, true};
+  }
+  if (refusal == PreExecutionRefusal::LEASE_EXPIRED) {
+    return {410, "LEASE_EXPIRED", "The caller ended before the operation started.", true, false};
   }
   return {503, "RESULT_UNCERTAIN", "execution result uncertain", false, false};
 }

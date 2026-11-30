@@ -108,9 +108,11 @@ const sharedExitRole = scenario === 'shared-application-exit' ? 'ordinary'
   : scenario === 'shared-application-durable-exit' ? 'durable' : undefined;
 const sharedFence = scenario === 'shared-application-fenced';
 const sharedRetire = scenario === 'shared-application-retiring';
-const sharedRegistration = scenario === 'shared-application-concurrent-registration';
+const cancelRegistration = scenario === 'shared-application-registration-cancel';
+const sharedRegistration = scenario === 'shared-application-concurrent-registration' || cancelRegistration;
+const sharedSlowReader = scenario === 'shared-application-slow-reader';
 const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined ||
-  sharedFence || sharedRetire || sharedRegistration;
+  sharedFence || sharedRetire || sharedRegistration || sharedSlowReader;
 const coldRegistration = scenario === 'session-registration-cold-abandon';
 const memoryPlacementMiB = httpMemory ? Number(busyArg) : 64;
 if (httpMemory) assert.ok(Number.isInteger(memoryPlacementMiB) && memoryPlacementMiB >= 8 && memoryPlacementMiB <= 64);
@@ -313,6 +315,7 @@ fixtureRun: try {
     let isolate;
     let inputGate = "idle";
     let ordinaryHeld = 0;
+    let ordinaryDownloadBytes = 0;
     const ordinaryEntries = new Map();
     export class Counter extends DurableObject {
       instance = crypto.randomUUID();
@@ -466,6 +469,21 @@ fixtureRun: try {
         isolate ??= crypto.randomUUID();
         const marker = url.searchParams.get("marker");
         ordinaryEntries.set(marker, (ordinaryEntries.get(marker) ?? 0) + 1);
+        if (url.searchParams.has("download")) {
+          const total = 16 * 1024 * 1024;
+          const body = new ReadableStream({
+            pull(controller) {
+              const chunk = new Uint8Array(64 * 1024).fill(117);
+              controller.enqueue(chunk);
+              ordinaryDownloadBytes += chunk.byteLength;
+              if (ordinaryDownloadBytes === total) controller.close();
+            },
+          });
+          return new Response(body, {headers: {"content-length": String(total)}});
+        }
+        if (url.searchParams.has("downloadProgress")) {
+          return Response.json({instance: isolate, entries: ordinaryEntries.get(marker), ordinaryDownloadBytes});
+        }
         if (url.searchParams.has("hold")) {
           ++ordinaryHeld;
           try {
@@ -621,13 +639,21 @@ fixtureRun: try {
       }
       assert.fail(`${message}\n${sharedDiagnostics}\n${sharedNodeOutput.slice(-10000)}`);
     };
+    const nodeResources = async () => {
+      const response = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
+        headers: {Authorization: `Bearer ${token}`}, signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(response.status, 200);
+      const {processes} = await response.json();
+      return {...processes.nativeExecutionMemory, nativeDescriptors: processes.invocationDescriptors.native};
+    };
     if (sharedRegistration) {
       const before = sharedDiagnostics.length;
       const transportCount = phase => [...sharedDiagnostics.slice(before).matchAll(
         /^\[native-shared-transport-test\] durable (\S+)$/gm)].filter(record => record[1] === phase).length;
-      const request = async marker => {
+      const request = async (marker, signal = AbortSignal.timeout(5000)) => {
         const response = await fetch(`http://127.0.0.1:${port}/native-do?nativeShared&marker=${marker}`, {
-          signal: AbortSignal.timeout(5000),
+          signal,
         });
         const body = await response.json();
         assert.equal(response.status, 200, JSON.stringify(body) + diagnostics);
@@ -636,16 +662,37 @@ fixtureRun: try {
         return body;
       };
       await writeFile(sharedRegistrationGate, '');
-      const pending = [request('cold-first')];
-      pending[0].catch(() => {});
+      const caller = new AbortController();
+      const first = request('cold-first', AbortSignal.any([caller.signal, AbortSignal.timeout(5000)]));
+      const pending = cancelRegistration ? [] : [first];
+      first.catch(() => {});
+      let firstWaiterBytes;
       try {
         await observe(() => transportCount('registration-held') === 1, 'the first registration reached the gate');
+        const firstResources = await nodeResources();
+        firstWaiterBytes = firstResources.waiterBytes;
+        assert.ok(firstResources.registrationBytes > 0 && firstWaiterBytes > 0);
         for (const marker of ['cold-second', 'cold-third']) {
           const requestDone = request(marker);
           requestDone.catch(() => {});
           pending.push(requestDone);
         }
         await observe(() => transportCount('registration-join') === 2, 'both callers joined the pending route lookup');
+        const joined = await nodeResources();
+        assert.equal(joined.registrationBytes, firstResources.registrationBytes);
+        assert.equal(joined.nativeDescriptors, firstResources.nativeDescriptors);
+        assert.ok(joined.waiterBytes > firstWaiterBytes);
+        if (cancelRegistration) {
+          caller.abort();
+          await assert.rejects(first, {name: 'AbortError'});
+          const remaining = await observe(async () => {
+            const resources = await nodeResources();
+            return resources.waiterBytes === joined.waiterBytes - firstWaiterBytes && resources;
+          }, 'canceled caller returned its exact waiter credit before registration resumed');
+          assert.equal(transportCount('registration-wait-canceled'), 1);
+          assert.equal(remaining.registrationBytes, joined.registrationBytes);
+          assert.equal(remaining.nativeDescriptors, joined.nativeDescriptors);
+        }
         assert.equal(transportCount('connect'), 0);
         assert.equal(receipts('durable').length, 0);
       } finally {
@@ -655,19 +702,66 @@ fixtureRun: try {
       assert.equal(new Set(results.map(result => result.instance)).size, 1);
       const completed = await observe(() => {
         const seen = receipts('durable');
-        return seen.length >= 3 && seen;
-      }, 'three cold application receipts');
-      assert.equal(completed.length, 3);
+        return seen.length >= results.length && seen;
+      }, 'cold application receipts for surviving callers');
+      assert.equal(completed.length, results.length);
       assert.equal(new Set(completed.map(open => open.session)).size, 1);
-      assert.deepEqual(completed.map(open => open.sequence).sort((a, b) => a - b), [1, 2, 3]);
+      assert.deepEqual(completed.map(open => open.sequence).sort((a, b) => a - b),
+        results.map((_, index) => index + 1));
       for (const attempt of completed) {
         assert.deepEqual(forInvocation(attempt.invocationId).map(open => open.phase), ['submitted', 'prepared']);
       }
       assert.equal(transportCount('connect'), 1);
       assert.equal(transportCount('register'), 1);
       assert.equal(transportCount('legacy-route'), 0);
+      const released = await observe(async () => {
+        const resources = await nodeResources();
+        return resources.waiterBytes === 0 && resources.registrationBytes === 0 && resources.openBytes === 0 && resources;
+      }, 'all registration, waiter and open credits returned');
       console.log(JSON.stringify({scenario, connects: 1, registrations: 1, joins: 2, legacyRoutes: 0,
+        canceledBeforeOpen: cancelRegistration, firstWaiterBytes, released,
         session: completed[0].session, handlerEntries: results.map(result => result.entries)}));
+      break fixtureRun;
+    }
+    if (sharedSlowReader) {
+      const url = `http://127.0.0.1:${port}/native-ordinary?nativeOrdinary`;
+      const warm = await fetch(`${url}&marker=warm`, {signal: AbortSignal.timeout(5000)});
+      assert.equal(warm.status, 200);
+      const {instance} = await warm.json();
+      const before = receipts('ordinary').at(-1);
+      const stream = await new Promise((resolve, reject) => {
+        get(`${url}&marker=bulk&download`, {signal: AbortSignal.timeout(10000)}, response => {
+          response.pause();
+          resolve(response);
+        }).once('error', reject);
+      });
+      const total = 16 * 1024 * 1024;
+      assert.equal(stream.statusCode, 200);
+      const start = performance.now();
+      const small = await fetch(`${url}&marker=neighbor&downloadProgress`, {signal: AbortSignal.timeout(5000)});
+      assert.equal(small.status, 200);
+      const neighbor = await small.json();
+      const neighborMs = performance.now() - start;
+      assert.equal(neighbor.instance, instance);
+      assert.equal(neighbor.entries, 1);
+      assert.ok(neighbor.ordinaryDownloadBytes > 0 && neighbor.ordinaryDownloadBytes < total,
+        JSON.stringify(neighbor));
+      const attempts = await observe(() => {
+        const seen = receipts('ordinary').filter(open => open.session === before.session && open.sequence > before.sequence);
+        return seen.length >= 2 && seen;
+      }, 'bulk and neighbor used the same native session');
+      assert.deepEqual(attempts.map(open => open.sequence), [before.sequence + 1, before.sequence + 2]);
+      let received = 0;
+      for await (const piece of stream) {
+        assert.ok(piece.every(byte => byte === 117));
+        received += piece.length;
+      }
+      assert.equal(received, total);
+      const released = await observe(async () => {
+        const resources = await nodeResources();
+        return resources.waiterBytes === 0 && resources.openBytes === 0 && resources;
+      }, 'the bulk and neighbor open credits returned');
+      console.log(JSON.stringify({scenario, session: before.session, neighborMs, received, ...neighbor, released}));
       break fixtureRun;
     }
     const workerLog = join(stack, 'logs', 'workerd.log');

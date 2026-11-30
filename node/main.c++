@@ -3034,6 +3034,11 @@ public:
   }
 
   InvocationRejection ordinaryOpenFailure(const AdmissionSlot& slot, const kj::Exception& error) {
+    if (rpcFailureCode(error) == "LEASE_EXPIRED") {
+      auto value = refusal("LEASE_EXPIRED", error.getDescription().cStr(), 410);
+      value.notExecuted = true;
+      return value;
+    }
     if (!slot.notExecuted || slot.rejectionCode.empty())
       return refusal("RESULT_UNCERTAIN", error.getDescription().cStr());
     auto value = refusal(slot.rejectionCode, slot.rejectionReason);
@@ -5168,6 +5173,7 @@ public:
   kj::Promise<void> waitForDrain(WaitForDrainContext context) override {
     return lease->whenClosing().then([context = kj::mv(context), lease = lease]() mutable {
       context.getResults().setRemainingMs(lease->remainingMs());
+      context.getResults().setAbandoned(lease->wasAbandoned());
     });
   }
   kj::Promise<void> waitForEnd(WaitForEndContext) override { return lease->whenClosed(); }
@@ -5182,7 +5188,9 @@ std::shared_ptr<coworkerd::RequestLease> watchCallerLease(kj::Timer& timer, rpc:
     if (auto current = weak.lock()) {
       const auto remaining = result.getRemainingMs();
       KJ_REQUIRE(std::isfinite(remaining) && remaining >= 0 && remaining <= 30000, "invalid caller drain time");
-      current->beginDrain(static_cast<int64_t>(remaining * 1000000) * kj::NANOSECONDS);
+      const auto duration = static_cast<int64_t>(remaining * 1000000) * kj::NANOSECONDS;
+      if (result.getAbandoned()) current->abandon(duration);
+      else current->beginDrain(duration);
     }
   });
   auto ended = caller.waitForEndRequest().send().ignoreResult().then([weak]() {
@@ -9805,7 +9813,8 @@ private:
       webSocket->versionId = selected.version->versionId;
     }
     auto requestLease = std::make_shared<coworkerd::RequestLease>(server.clock());
-    auto drainRequest = kj::defer([&requestLease]() { requestLease->beginDrain(); });
+    // The forwarder has already begun a normal drain after a complete response.
+    auto drainRequest = kj::defer([&requestLease]() { requestLease->abandon(); });
     if (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selected.version->workerId)) {
       auto allocation = server.allocateRoot(selected.pins, deadline);
       allocation.requestLease = requestLease;
@@ -10830,7 +10839,7 @@ int run(Launch launch) {
             << "\"}" << std::endl;
   coworkerd::ProcessPool runtime(serverConfig.processPool,
       stackDirectory.string(), bindingSocketAddress, sourceSocketAddress, *io.provider, io.unixEventPort,
-      *headerTable, suspects);
+      *headerTable, suspects, serverConfig.memoryBudgetBytes);
   runtime.setHostCheckOomGuard([&hostCheck]() { return hostCheck.takeOomExposure(); });
   runtime.setExecutionIncarnationProvider([&membership] { return membership->view().epoch; });
   if (egressOn) runtime.enableEgress("unix:" + egressSocket);

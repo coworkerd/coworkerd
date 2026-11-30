@@ -751,17 +751,28 @@ void liveRequestLease() {
   RequestLease root(clock);
   auto closing = root.whenClosing();
   auto closed = root.whenClosed();
+  auto interrupted = root.whenPendingCallInterrupted();
   clock.advanceTo(start + 120 * kj::SECONDS);
   KJ_REQUIRE(!closing.poll(waitScope) && !closed.poll(waitScope) && std::isinf(root.remainingMs()));
   root.beginDrain();
   KJ_REQUIRE(closing.poll(waitScope) && root.remainingMs() == 30'000);
+  root.abandon();
+  KJ_REQUIRE(!root.wasAbandoned() && !interrupted.poll(waitScope));
   clock.advanceTo(start + 140 * kj::SECONDS);
   root.beginDrain();
   KJ_REQUIRE(root.remainingMs() == 10'000, "a duplicate drain must keep the original deadline");
   clock.advanceTo(start + 149999 * kj::MILLISECONDS);
   KJ_REQUIRE(!closed.poll(waitScope));
   clock.advanceTo(start + 150 * kj::SECONDS);
-  KJ_REQUIRE(closed.poll(waitScope) && root.isClosed() && root.remainingMs() == 0);
+  KJ_REQUIRE(closed.poll(waitScope) && interrupted.poll(waitScope) && root.isClosed() && root.remainingMs() == 0);
+
+  RequestLease dropped(clock);
+  auto waiting = dropped.whenPendingCallInterrupted();
+  dropped.abandon();
+  KJ_REQUIRE(waiting.poll(waitScope) && dropped.wasAbandoned() && dropped.remainingMs() == 30'000);
+  KJ_REQUIRE(!dropped.whenPendingCallInterrupted().poll(waitScope));
+  dropped.close();
+  KJ_REQUIRE(dropped.whenPendingCallInterrupted().poll(waitScope));
 
   RequestLease alarm(clock);
   alarm.startFixed(15 * kj::MINUTES);
@@ -1356,6 +1367,23 @@ void nativeConfig() {
 }
 
 void ordinaryResourceAdmission() {
+  auto execution = std::make_shared<NativeExecutionByteBudget>(500);
+  {
+    NativeExecutionByteCredit registration(execution, NativeExecutionBytes::REGISTRATION, 100);
+    NativeExecutionByteCredit session(execution, NativeExecutionBytes::SESSION, 250);
+    KJ_REQUIRE(registration.isAcquired() && session.isAcquired());
+    {
+      NativeExecutionByteCredit waiter(execution, NativeExecutionBytes::WAITER, 150);
+      NativeExecutionByteCredit refused(execution, NativeExecutionBytes::OPEN, 1);
+      KJ_REQUIRE(waiter.isAcquired() && !refused.isAcquired());
+      KJ_REQUIRE((execution->snapshot() == NativeExecutionByteBudget::Totals{100, 150, 250, 0}));
+    }
+    NativeExecutionByteCredit open(execution, NativeExecutionBytes::OPEN, 150);
+    KJ_REQUIRE(open.isAcquired());
+    KJ_REQUIRE((execution->snapshot() == NativeExecutionByteBudget::Totals{100, 0, 250, 150}));
+  }
+  KJ_REQUIRE((execution->snapshot() == NativeExecutionByteBudget::Totals{}));
+
   constexpr uint64_t MiB = 1ull << 20;
   constexpr uint64_t budget = 200 * MiB;
   KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 8) * MiB, budget) == nullptr);

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <capnp/rpc-twoparty.h>
+#include <capnp/serialize.h>
 #include <kj/async-io.h>
+#include <kj/debug.h>
 #include <kj/time.h>
 
 // Cap'n Proto two-party connections whose network times its outgoing messages with the coarse monotonic clock.
@@ -16,30 +18,59 @@ struct RpcMessageCounts {
   uint64_t sent = 0, received = 0;
 };
 
+struct RpcWriteObservation {
+  size_t activeBytes = 0;
+  kj::Maybe<kj::ForkedPromise<void>> finished;
+
+  kj::Promise<void> whenActiveWriteFinishes() {
+    KJ_IF_SOME(write, finished) { return write.addBranch(); }
+    return kj::READY_NOW;
+  }
+};
+
 class CountedRpcStream final: public capnp::MessageStream {
 public:
-  CountedRpcStream(kj::AsyncIoStream& connection, RpcMessageCounts& counts): stream(connection), counts(counts) {}
+  CountedRpcStream(kj::AsyncIoStream& connection, RpcMessageCounts* counts, RpcWriteObservation* writes = nullptr)
+      : stream(connection), counts(counts), writes(writes) {}
   kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>> tryReadMessage(
       kj::ArrayPtr<kj::OwnFd> fdSpace, capnp::ReaderOptions options, kj::ArrayPtr<capnp::word> scratch) override {
     return stream.tryReadMessage(fdSpace, options, scratch).then([this](auto message) {
-      if (message != kj::none) ++counts.received;
+      if (counts != nullptr && message != kj::none) ++counts->received;
       return message;
     });
   }
   kj::Promise<void> writeMessage(kj::ArrayPtr<const int> fds,
       kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>> segments) override {
-    ++counts.sent;
-    return stream.writeMessage(fds, segments);
+    if (counts != nullptr) ++counts->sent;
+    auto result = stream.writeMessage(fds, segments);
+    if (writes == nullptr) return result;
+    return observeWrite(kj::mv(result), capnp::computeSerializedSizeInWords(segments) * sizeof(capnp::word));
   }
   kj::Promise<void> writeMessages(kj::ArrayPtr<kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>>> messages) override {
-    counts.sent += messages.size();
-    return stream.writeMessages(messages);
+    if (counts != nullptr) counts->sent += messages.size();
+    auto result = stream.writeMessages(messages);
+    if (writes == nullptr) return result;
+    size_t bytes = 0;
+    for (auto segments: messages) bytes += capnp::computeSerializedSizeInWords(segments) * sizeof(capnp::word);
+    return observeWrite(kj::mv(result), bytes);
   }
   kj::Maybe<int> getSendBufferSize() override { return stream.getSendBufferSize(); }
   kj::Promise<void> end() override { return stream.end(); }
 private:
+  kj::Promise<void> observeWrite(kj::Promise<void> result, size_t bytes) {
+    KJ_ASSERT(writes != nullptr && writes->finished == kj::none);
+    auto signal = kj::newPromiseAndFulfiller<void>();
+    writes->activeBytes = bytes;
+    writes->finished = signal.promise.fork();
+    return result.attach(kj::defer([state = writes, complete = kj::mv(signal.fulfiller)]() mutable {
+      state->activeBytes = 0;
+      state->finished = kj::none;
+      complete->fulfill();
+    }));
+  }
   capnp::AsyncIoMessageStream stream;
-  RpcMessageCounts& counts;
+  RpcMessageCounts* counts;
+  RpcWriteObservation* writes;
 };
 
 class CoarseTwoPartyClient {
@@ -48,8 +79,12 @@ public:
       : network(connection, capnp::rpc::twoparty::Side::CLIENT, options, kj::systemCoarseMonotonicClock()),
         rpcSystem(capnp::makeRpcClient(network)) {}
   CoarseTwoPartyClient(kj::AsyncIoStream& connection, RpcMessageCounts& counts)
-      : counted(kj::heap<CountedRpcStream>(connection, counts)),
+      : counted(kj::heap<CountedRpcStream>(connection, &counts)),
         network(*counted, capnp::rpc::twoparty::Side::CLIENT, capnp::ReaderOptions(), kj::systemCoarseMonotonicClock()),
+        rpcSystem(capnp::makeRpcClient(network)) {}
+  CoarseTwoPartyClient(kj::AsyncIoStream& connection, capnp::ReaderOptions options, RpcWriteObservation& writes)
+      : counted(kj::heap<CountedRpcStream>(connection, nullptr, &writes)),
+        network(*counted, capnp::rpc::twoparty::Side::CLIENT, options, kj::systemCoarseMonotonicClock()),
         rpcSystem(capnp::makeRpcClient(network)) {}
   KJ_DISALLOW_COPY_AND_MOVE(CoarseTwoPartyClient);
   // As capnp::TwoPartyClient::bootstrap().
@@ -61,6 +96,7 @@ public:
     return rpcSystem.bootstrap(vatId);
   }
   kj::Promise<void> onDisconnect() { return network.onDisconnect(); }
+  size_t queuedWriteBytes() { return network.getCurrentQueueSize(); }
 
 private:
   kj::Own<CountedRpcStream> counted;
@@ -87,7 +123,7 @@ private:
         : network(connection, capnp::rpc::twoparty::Side::SERVER, capnp::ReaderOptions(), kj::systemCoarseMonotonicClock()),
           rpcSystem(capnp::makeRpcServer(network, kj::cp(bootstrap))) {}
     Accepted(kj::AsyncIoStream& connection, capnp::Capability::Client& bootstrap, RpcMessageCounts& counts)
-        : counted(kj::heap<CountedRpcStream>(connection, counts)),
+        : counted(kj::heap<CountedRpcStream>(connection, &counts)),
           network(*counted, capnp::rpc::twoparty::Side::SERVER, capnp::ReaderOptions(), kj::systemCoarseMonotonicClock()),
           rpcSystem(capnp::makeRpcServer(network, kj::cp(bootstrap))) {}
     kj::Own<CountedRpcStream> counted;

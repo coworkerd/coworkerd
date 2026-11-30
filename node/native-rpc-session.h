@@ -1,6 +1,7 @@
 #pragma once
 
 #include "coworkerd.capnp.h"
+#include "native-resource-plan.h"
 #include "rpc-clock.h"
 
 #include <capnp/compat/json.h>
@@ -9,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace coworkerd {
 
@@ -179,7 +181,7 @@ public:
     KJ_REQUIRE(confirmed == requested, "native execution registration belongs to a different generation or session");
     if (decision == 'A') {
       auto state = kj::heap<ExecutionState>(confirmed);
-      startRpc(options);
+      startRpc(options, true);
       execution = kj::mv(state);
     }
     co_return NativeExecutionRegistrationResult{std::move(confirmed), decision == 'H'};
@@ -208,6 +210,20 @@ public:
   kj::Promise<void> onDisconnect() {
     KJ_REQUIRE(execution.get() != nullptr, "cannot monitor an unregistered native execution session");
     return rpc->onDisconnect();
+  }
+
+  std::shared_ptr<NativeExecutionByteBudget> openBudget() {
+    KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
+    return execution->openBytes;
+  }
+
+  kj::Promise<void> whenActiveWriteFinishes() { return writes.whenActiveWriteFinishes(); }
+  size_t activeWriteBytes() const { return writes.activeBytes; }
+  size_t queuedWriteBytes() { return rpc->queuedWriteBytes(); }
+
+  void retainFailedOpen(kj::Own<NativeExecutionByteCredit> node, kj::Own<NativeExecutionByteCredit> session) {
+    // A broken writer may still own an unsent batch until the RPC system is destroyed.
+    failedOpens.emplace_back(kj::mv(node), kj::mv(session));
   }
 
   kj::Promise<v1::rpc::NativeExecutionCancelDisposition> cancelAttempt(NativeExecutionAttempt attempt) {
@@ -282,9 +298,10 @@ private:
     });
   }
 
-  capnp::Capability::Client startRpc(capnp::ReaderOptions options) {
+  capnp::Capability::Client startRpc(capnp::ReaderOptions options, bool observeWrites = false) {
     KJ_REQUIRE(rpc.get() == nullptr, "native RPC session is already established");
-    rpc = kj::heap<CoarseTwoPartyClient>(stream(), options);
+    rpc = observeWrites ? kj::heap<CoarseTwoPartyClient>(stream(), options, writes)
+                        : kj::heap<CoarseTwoPartyClient>(stream(), options);
     bootstrap = rpc->bootstrap();
     return bootstrap;
   }
@@ -308,9 +325,13 @@ private:
     NativeExecutionEndpoint endpoint;
     uint64_t lastSequence = 0;
     bool submitting = false;
+    // This cap covers pending opens. ByteStream controllers retain their own windows.
+    std::shared_ptr<NativeExecutionByteBudget> openBytes = std::make_shared<NativeExecutionByteBudget>(2ull << 20);
   };
 
   kj::Own<kj::AsyncIoStream> socket;
+  RpcWriteObservation writes;
+  std::vector<std::pair<kj::Own<NativeExecutionByteCredit>, kj::Own<NativeExecutionByteCredit>>> failedOpens;
   kj::Own<CoarseTwoPartyClient> rpc;
   capnp::Capability::Client bootstrap = nullptr;
   kj::Own<ExecutionState> execution;

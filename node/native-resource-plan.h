@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ingress-descriptors.h"
+#include <kj/debug.h>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -122,6 +123,52 @@ public:
 private:
   const std::shared_ptr<InvocationSocketBudget> budget;
   const InvocationSocket kind;
+  const bool acquired;
+};
+
+enum class NativeExecutionBytes : uint8_t { REGISTRATION, WAITER, SESSION, OPEN, COUNT };
+
+class NativeExecutionByteBudget {
+public:
+  using Totals = std::array<uint64_t, static_cast<size_t>(NativeExecutionBytes::COUNT)>;
+  explicit NativeExecutionByteBudget(uint64_t limit): limit(limit) {}
+
+  Totals snapshot() const { return byKind; }
+  bool reserve(NativeExecutionBytes kind, uint64_t bytes) {
+    if (bytes > limit - used) return false;
+    used += bytes;
+    byKind[static_cast<size_t>(kind)] += bytes;
+    return true;
+  }
+  void release(NativeExecutionBytes kind, uint64_t bytes) {
+    auto& reserved = byKind[static_cast<size_t>(kind)];
+    KJ_ASSERT(bytes <= reserved && bytes <= used);
+    reserved -= bytes;
+    used -= bytes;
+  }
+
+  const uint64_t limit;
+private:
+  // All owners of this ledger run on the process pool's node loop.
+  uint64_t used = 0;
+  Totals byKind{};
+};
+
+class NativeExecutionByteCredit {
+public:
+  NativeExecutionByteCredit(std::shared_ptr<NativeExecutionByteBudget> budget,
+      NativeExecutionBytes kind, uint64_t bytes)
+      : budget(std::move(budget)), kind(kind), bytes(bytes), acquired(this->budget->reserve(kind, bytes)) {}
+  NativeExecutionByteCredit(const NativeExecutionByteCredit&) = delete;
+  NativeExecutionByteCredit& operator=(const NativeExecutionByteCredit&) = delete;
+  ~NativeExecutionByteCredit() {
+    if (acquired) budget->release(kind, bytes);
+  }
+  bool isAcquired() const { return acquired; }
+private:
+  const std::shared_ptr<NativeExecutionByteBudget> budget;
+  const NativeExecutionBytes kind;
+  const uint64_t bytes;
   const bool acquired;
 };
 

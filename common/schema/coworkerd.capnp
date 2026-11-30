@@ -352,7 +352,7 @@ struct InvocationOpenResult {
 # The direct caller's side of one open invocation. State is pushed once;
 # session keepalive detects silent partitions independently of invocation count.
 interface CallerLease $Cxx.allowCancellation {
-  waitForDrain @0 () -> (remainingMs :Float64);
+  waitForDrain @0 () -> (remainingMs :Float64, abandoned :Bool);
   waitForEnd @1 () -> ();
 }
 
