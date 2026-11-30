@@ -359,6 +359,7 @@ ObjectStore::ObjectStore(ObjectStoreConfig config, kj::Network& network, kj::Tim
   hashHeader = builder.add("x-amz-content-sha256");
   authorizationHeader = builder.add("authorization");
   ifNoneMatchHeader = builder.add("If-None-Match");
+  etagHeader = builder.add("ETag");
   lastModifiedHeader = builder.add("Last-Modified");
   table = builder.build();
   KJ_REQUIRE(settings.timeoutMs > 0 && settings.connectTimeoutMs > 0 && settings.readTimeoutMs > 0 && settings.createTimeoutMs > 0,
@@ -573,6 +574,7 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
   kj::HttpHeaders headers(*table);
   headers.setPtr(kj::HttpHeaderId::HOST, host.c_str());
   if (call.ifNoneMatch) headers.setPtr(ifNoneMatchHeader, "*");
+  if (!call.ifNoneMatchTag.empty()) headers.setPtr(ifNoneMatchHeader, call.ifNoneMatchTag.c_str());
   std::string timestamp, authorization;
   // The query in canonical order (names and values encoded, sorted by name): the signature covers it.
   std::vector<std::pair<std::string, std::string>> parameters;
@@ -730,7 +732,11 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
       KJ_REQUIRE(body.size() <= 64 * 1024 * 1024, "object store answer larger than 64 MiB");
     }
     response.body = nullptr;
-    result = ObjectResponse{response.statusCode, std::move(body), date, lastModified};
+    std::string etag;
+    KJ_IF_SOME(value, response.headers->get(etagHeader)) {
+      etag.assign(value.begin(), value.size());
+    }
+    result = ObjectResponse{response.statusCode, std::move(body), date, lastModified, std::move(etag)};
   } catch (...) {
     failure = kj::getCaughtExceptionAsKj();
   }
@@ -782,6 +788,20 @@ kj::Promise<ObjectResponse> ObjectStore::put(std::string key, std::string bytes,
 }
 kj::Promise<ObjectResponse> ObjectStore::get(std::string key) {
   return request(kj::HttpMethod::GET, std::move(key));
+}
+
+bool ObjectStore::strongETag(std::string_view tag) {
+  return tag.size() >= 2 && tag.front() == '"' && tag.back() == '"' &&
+      std::all_of(tag.begin() + 1, tag.end() - 1, [](unsigned char c) {
+        return c > 32 && c < 127 && c != '"';
+      });
+}
+
+kj::Promise<ObjectResponse> ObjectStore::getIfChanged(std::string key, std::string etag) {
+  KJ_REQUIRE(strongETag(etag), "conditional read requires a single strong ETag");
+  Call call{kj::HttpMethod::GET, std::move(key), {}, true};
+  call.ifNoneMatchTag = std::move(etag);
+  return send(std::move(call));
 }
 
 kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes, std::string payloadSha256) {

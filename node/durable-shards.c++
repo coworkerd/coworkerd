@@ -1,4 +1,5 @@
 #include "durable-shards.h"
+#include "durable-root-guard.h"
 #include "json.h"
 #include "object-state.h"
 #include "support.h"
@@ -66,7 +67,7 @@ std::string hintJson(const ShardEpoch& record, bool released) {
       quote(std::to_string(record.nodeEpoch)) + ",\"released\":" + (released ? "true" : "false") + ",\"writtenAtUnixMs\":" +
       std::to_string(realClockUnixMs()) + "}";
 }
-std::optional<Hint> parseHint(const std::string& bytes) {
+std::optional<Hint> parseShardHint(const std::string& bytes) {
   try {
     capnp::MallocMessageBuilder message;
     auto value = message.initRoot<capnp::JsonValue>();
@@ -450,7 +451,7 @@ kj::Promise<DurableShards::Latest> DurableShards::readLatest(std::string namespa
     auto answer = co_await store->get(shardOwnerKey(namespaceId, shard));
     requireStorage(answer.status == 200 || answer.status == 404, "the shard's owner hint could not be read: HTTP " +
         std::to_string(answer.status));
-    if (answer.status == 200) hint = parseHint(answer.bytes);
+    if (answer.status == 200) hint = parseShardHint(answer.bytes);
     if (!hint) ++hintMisses;
     if (hint) {
       ++recordReads;
@@ -636,6 +637,11 @@ kj::Promise<ShardRoute> DurableShards::acquireNow(std::string namespaceId, uint3
       route.nodeId = settings.nodeId; route.nodeEpoch = found->second.nodeEpoch;
       route.epoch = found->second.epoch; route.dataEpoch = found->second.dataEpoch; route.source = "held";
       co_return route;
+    }
+    if (rootGuard) {
+      co_await rootGuard->check();
+      rootGuard->ensureCurrent();
+      if (!eligible()) co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "membership changed before shard acquisition");
     }
     ++acquireAttempts;
     ShardEpoch record;

@@ -26,6 +26,7 @@
 #include "durable-transaction.h"
 #include "database-seed.h"
 #include "durable-shards.h"
+#include "durable-root-guard.h"
 #include "parked-websocket.h"
 #include "platform-definition.h"
 #include "object-state.h"
@@ -9935,9 +9936,15 @@ public:
   // (objectStore) Another process holds this node's id: the same drain, ending with exit code 3 (the supervisor
   // restarts it, as a new epoch).
   void identityTaken(std::string reason) {
-    exitCode = 3;
+    if (!begun) exitCode = 3;
     server.drainStep("identity-taken", "\"reason\":\"" + jsonEscape(cleanReason(reason)) + "\"");
     begin("identity-taken");
+  }
+
+  void rootFormatChanged(std::string reason) {
+    if (!begun) exitCode = 3;
+    server.drainStep("durable-root-changed", "\"reason\":\"" + jsonEscape(reason) + "\"");
+    begin("durable-root-changed");
   }
 
   void begin(std::string trigger) {
@@ -10836,10 +10843,26 @@ int run(Launch launch) {
       [&io]() { return coworkerd::WorkerdOutput::tenantLines(*io.lowLevelProvider); }});
   bool shuttingDown = false;
   int exitCode = 0;
+  std::optional<coworkerd::ObjectStore> rootStore;
+  std::optional<coworkerd::DurableRootGuard> rootGuard;
   auto shutdown = shutdownSignals->next(io.unixEventPort)
       .then([&shuttingDown](int signal) { shuttingDown = true; return signal; }).fork();
   try {
     desiredState->start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
+    if (!shuttingDown && (serverConfig.desiredState.backend == "objectStore" ||
+        (serverConfig.membership.backend == "objectStore" && runtime.durableProcesses() > 0))) {
+      rootStore.emplace(serverConfig.desiredState.objectStore, io.provider->getNetwork(), timer);
+      auto marker = desiredState->startupRootFormat();
+      // File-backed deployment may still use store-backed shard ownership.
+      if (!marker) {
+        auto read = coworkerd::readStartupDurableRoot(*rootStore, timer, serverConfig.desiredState.retryMs,
+            serverConfig.desiredState.startupTimeoutMs);
+        read.then([&marker](coworkerd::ObjectResponse answer) { marker = std::move(answer); })
+            .exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
+      }
+      if (marker) rootGuard.emplace(*rootStore, timer, std::move(*marker));
+    }
+    if (shuttingDown) return 0;
     membership->start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
     tenantUsage.start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
     if (shuttingDown) {
@@ -11112,6 +11135,12 @@ int run(Launch launch) {
     drain.identityTaken(std::move(reason));
   });
 
+  if (rootGuard) {
+    rootGuard->onFence = [&drain](std::string reason) { drain.rootFormatChanged(std::move(reason)); };
+    shards.setRootGuard(*rootGuard);
+    durableLog.setRootGuard(*rootGuard);
+  }
+
   // This machine's Durable Object files are judged and this node's own log read before anything is served.
   durableLog.setNodeEpoch(std::strtoull(membership->view().epoch.c_str(), nullptr, 10)).wait(waitScope);
   durableLog.start().wait(waitScope);
@@ -11157,6 +11186,8 @@ int run(Launch launch) {
       .exclusiveJoin(sampleWorkerSaturation(server, timer))
       .exclusiveJoin(runLogClock(timer))
       .exclusiveJoin(membership->run())
+      .exclusiveJoin(rootGuard ? rootGuard->watch(server.placementConfig().membership.heartbeatIntervalMs)
+                               : kj::Promise<void>(kj::NEVER_DONE))
       .exclusiveJoin(watchShardOwnership(server, runtime, shards, *membership, timer, leaseDroppedShards))
       .exclusiveJoin(durableLog.run())
       .exclusiveJoin(coworkerd::eventLoopTrace::runTimer(timer))
