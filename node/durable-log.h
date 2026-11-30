@@ -960,6 +960,11 @@ private:
   bool multipartSealSelectionCurrent(uint64_t epoch, uint64_t revision) const;
   bool sealEpochCurrent(uint64_t epoch) const;
   void changedSealPosition(uint64_t sequence);
+  void confirmSealPosition(uint64_t sequence);
+  void queueMultipartSeal(const LogRecord& record);
+  void invalidateMultipartProof(const std::string& objectName);
+  void markObjectGone(Object& object);
+  kj::Promise<void> pollMultipartSuccessor();
   bool sealDrainExpired() const;
   // With `offLoop` (holding `body`), the store requests run on a worker thread with a client of their own.
   kj::Promise<bool> uploadSegment(const SegmentHeader& header, const std::string& body,
@@ -1097,7 +1102,8 @@ private:
   void pumpRebuilds();
   void promoteRebuild(const std::string&);
   kj::Promise<void> rebuildAttempt(std::string objectName, std::string reason, RebuildRun&);
-  kj::Promise<std::optional<ObjectManifest>> readManifest(std::string namespaceId, std::string objectId);
+  kj::Promise<std::optional<ObjectManifest>> readManifest(std::string namespaceId, std::string objectId,
+      uint64_t afterRevision = 0);
   kj::Promise<uint64_t> recoveryLowerBound(const ObjectIdentity&, const std::optional<ObjectManifest>&,
       bool preparingLocally);
   kj::Promise<void> downloadSnapshot(const std::string& objectName, const ObjectManifest& manifest,
@@ -1199,6 +1205,19 @@ private:
   uint64_t sealSelectionRevision = 0;
   uint64_t multipartSealScanThrough = 0, multipartSealSelectionRevision = 0;
   std::set<uint64_t> multipartSealSelected;
+  bool multipartSealActive = false;
+  // Dirty hosts select from the existing per-object WAL index. A manifest can
+  // cover an object's prefix while another object still pins the node-wide WAL.
+  std::set<std::string> multipartSealDirty;
+  std::map<std::string, uint64_t> multipartSealPublishedThrough;
+  struct MultipartSuccessor {
+    uint64_t checkedRevision = 0, inputRevision = 0;
+  };
+  std::map<std::string, MultipartSuccessor> multipartSuccessors;
+  std::string multipartSuccessorCursor;
+  struct MultipartSealWork {
+    uint64_t positions = 0, metadataDecodes = 0, successorPolls = 0, proofPasses = 0, proofDecodes = 0;
+  } multipartSealWork;
   // Keep only references once every segment is uploaded. A partial publication
   // can resume with the same immutable keys after an object-store failure.
   std::optional<MultipartSeal> multipartSeal;

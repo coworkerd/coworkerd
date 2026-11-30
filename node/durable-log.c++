@@ -1524,6 +1524,14 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
   inFlight.clear();
   confirmed.clear();
   multipartPublished.clear();
+  multipartSealActive = false;
+  multipartSealDirty.clear();
+  multipartSealPublishedThrough.clear();
+  for (auto& [host, proof] : multipartSuccessors) {
+    proof.checkedRevision = 0;
+    ++proof.inputRevision;
+    fencedTailReadAttempts.erase(host);
+  }
   if (recoveryFd >= 0) { ::close(recoveryFd); recoveryFd = -1; }
   nodeEpoch = epoch;
   if (alarmPublication) alarmPublication->setNodeEpoch(epoch);
@@ -3712,11 +3720,11 @@ void DurableLog::checkConfirmations() {
     confirmMsTotal += took;
     if (confirmSamples.size() < CONFIRM_SAMPLES) confirmSamples.push_back(took);
     if (group == multipart.end()) {
-      confirmed.insert(sequence);
+      confirmSealPosition(sequence);
       inFlight.erase(found);
     } else {
       for (const auto position : group->second) {
-        confirmed.insert(position);
+        confirmSealPosition(position);
         inFlight.erase(position);
       }
     }
@@ -3949,10 +3957,85 @@ bool DurableLog::multipartSealSelectionCurrent(uint64_t epoch, uint64_t revision
   return sealEpochCurrent(epoch) && multipartSealSelectionRevision == revision;
 }
 
+void DurableLog::queueMultipartSeal(const LogRecord& record) {
+  if (multipartSealActive) multipartSealDirty.insert(hostNameOf(record));
+  invalidateMultipartProof(record.objectName);
+}
+
+void DurableLog::invalidateMultipartProof(const std::string& objectName) {
+  if (multipartSuccessors.empty()) return;
+  const auto prefix = objectName + "/";
+  for (auto entry = multipartSuccessors.lower_bound(prefix);
+       entry != multipartSuccessors.end() && entry->first.starts_with(prefix); ++entry) {
+    entry->second.checkedRevision = 0;
+    ++entry->second.inputRevision;
+    fencedTailReadAttempts.erase(entry->first);
+  }
+}
+
+void DurableLog::confirmSealPosition(uint64_t sequence) {
+  if (confirmed.insert(sequence).second) {
+    if (auto record = parsed.find(sequence); record != parsed.end()) queueMultipartSeal(record->second);
+  }
+}
+
 void DurableLog::changedSealPosition(uint64_t sequence) {
   ++sealSelectionRevision;
   if (sequence <= multipartSealScanThrough || multipartSealSelected.contains(sequence))
     ++multipartSealSelectionRevision;
+  if (auto record = parsed.find(sequence); record != parsed.end()) queueMultipartSeal(record->second);
+}
+
+void DurableLog::markObjectGone(Object& object) {
+  if (object.state == ObjectState::GONE) return;
+  object.state = ObjectState::GONE;
+  if (!multipartSealActive) return;
+  const auto logical = object.namespaceId + "/" + object.objectId;
+  const auto local = unsealedByObject.find(logical);
+  if (local == unsealedByObject.end()) return;
+  multipartSuccessors.try_emplace(object.objectName);
+  // Clear this owner's publication marks even if the host is reopened before
+  // the next poll. A later trim must not mistake them for successor proof.
+  const auto through = multipartSealPublishedThrough.find(object.objectName);
+  if (through != multipartSealPublishedThrough.end()) {
+    for (auto sequence : local->second) {
+      if (sequence > through->second) break;
+      if (parsed.at(sequence).dataEpoch == object.dataEpoch) multipartPublished.erase(sequence);
+    }
+    multipartSealPublishedThrough.erase(through);
+  }
+}
+
+kj::Promise<void> DurableLog::pollMultipartSuccessor() {
+  if (multipartSuccessors.empty()) co_return;
+  // A quiet tick checks one object. Rotate even when a read fails so that a
+  // held object cannot keep later objects from discovering their proof.
+  auto next = multipartSuccessors.upper_bound(multipartSuccessorCursor);
+  if (next == multipartSuccessors.end()) next = multipartSuccessors.begin();
+  const auto host = next->first;
+  multipartSuccessorCursor = host;
+  auto* object = objectOf(host);
+  const auto logical = host.substr(0, host.rfind('/'));
+  if (object == nullptr || object->state != ObjectState::GONE ||
+      (!unsealedByObject.contains(logical) && !earlierByObject.contains(logical))) {
+    multipartSuccessors.erase(next);
+    co_return;
+  }
+  const auto epoch = nodeEpoch;
+  const auto ownership = object->shardEpoch;
+  const auto input = next->second.inputRevision;
+  try {
+    ++multipartSealWork.successorPolls;
+    auto successor = co_await readManifest(object->namespaceId, object->objectId, next->second.checkedRevision);
+    if (!sealEpochCurrent(epoch) || object->state != ObjectState::GONE || object->shardEpoch != ownership) co_return;
+    auto proof = multipartSuccessors.find(host);
+    if (!successor || proof == multipartSuccessors.end() || proof->second.inputRevision != input) co_return;
+    if (successor->shardEpoch > ownership) co_await retireFencedTails(*object, *successor);
+    else proof->second.checkedRevision = std::max(proof->second.checkedRevision, successor->revision);
+  } catch (const kj::Exception& error) {
+    log("fenced-tail-proof-failed", "\"object\":" + quote(host) + ",\"error\":" +
+        quote(std::string(error.getDescription().cStr())));
+  }
 }
 
 // Seals the records this node's peers hold, in sequence order up to a complete transaction boundary.
@@ -3961,19 +4044,30 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
   if (!enabled() || sealing || epochChanging || (stopped && reason != "drain") || sealDrainExpired() ||
       recoveryPublishWaiters || !nodeEpoch || recoveryWriteFailed || (startupAttempted && !startupReady)) co_return;
   sealing = true;
-  const auto release = kj::defer([this]() { sealing = false; });
+  const auto release = kj::defer([this]() {
+    sealing = false;
+    if (records.empty()) {
+      multipartSealActive = false;
+      multipartSealDirty.clear();
+    }
+  });
+  const auto epoch = nodeEpoch;
+  co_await pollMultipartSuccessor();
+  if (!sealEpochCurrent(epoch)) co_return;
   if (multipartSeal) {
     if (multipartSealSelectionCurrent(multipartSeal->epoch, multipartSeal->revision)) {
       co_await publishMultipartSeal();
       co_return;
     }
+    if (multipartSeal->epoch == nodeEpoch)
+      for (const auto& [host, publication] : multipartSeal->remaining) multipartSealDirty.insert(host);
     multipartSeal.reset();
     multipartSealSelected.clear();
   }
   const auto selectionEpoch = nodeEpoch;
   const auto selectionRevision = sealSelectionRevision;
   const auto selectionEnd = records.empty() ? 0 : records.rbegin()->first;
-  if (!multipartPublished.empty()) {
+  if (multipartSealActive) {
     co_await sealMultipart(std::move(reason), selectionEnd);
     co_return;
   }
@@ -4172,11 +4266,34 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
   const auto epoch = nodeEpoch;
   const auto revision = multipartSealSelectionRevision;
   const auto current = [&] { return multipartSealSelectionCurrent(epoch, revision); };
+  auto dirty = std::exchange(multipartSealDirty, {});
   multipartSealScanThrough = selectionEnd;
   KJ_DEFER({
+    if (nodeEpoch == epoch) multipartSealDirty.merge(dirty);
     multipartSealScanThrough = 0;
     if (!multipartSeal) multipartSealSelected.clear();
   });
+  if (!multipartSealActive) {
+    // Enroll the already-retained work once. Writes arriving while this scan
+    // yields queue separately and stay dirty for the following selection.
+    multipartSealActive = true;
+    bool seeded = false;
+    KJ_DEFER({ if (!seeded && nodeEpoch == epoch) multipartSealActive = false; });
+    uint64_t cursor = sealedSeq;
+    auto sliceStarted = monotonicTimeMs();
+    for (auto at = parsed.upper_bound(cursor); at != parsed.end() && at->first <= selectionEnd;
+         at = parsed.upper_bound(cursor)) {
+      cursor = at->first;
+      ++multipartSealWork.positions;
+      dirty.insert(hostNameOf(at->second));
+      if (monotonicTimeMs() - sliceStarted >= 0.5) {
+        co_await timer.afterDelay(1 * kj::MICROSECONDS);
+        if (!current()) co_return;
+        sliceStarted = monotonicTimeMs();
+      }
+    }
+    seeded = true;
+  }
   struct Pending {
     LogRecord first;
     uint32_t nextPart;
@@ -4202,100 +4319,102 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
           std::to_string(sequence) + "\",\"reason\":" + quote(reason));
   };
 
-  uint64_t cursor = sealedSeq;
   auto sliceStarted = monotonicTimeMs();
-  for (auto at = records.upper_bound(cursor); at != records.end() && at->first <= selectionEnd;
-       at = records.upper_bound(cursor)) {
-    cursor = at->first;
-    if (monotonicTimeMs() - sliceStarted >= 0.5) {
-      co_await timer.afterDelay(1 * kj::MICROSECONDS);
-      if (!current()) co_return;
-      sliceStarted = monotonicTimeMs();
-      at = records.find(cursor);
-      if (at == records.end()) co_return;
-    }
-    const auto entry = parsed.find(cursor);
-    // Without an object identity there is no safe way to group this position.
-    if (entry == parsed.end()) break;
-    const auto host = hostNameOf(entry->second);
-    if (blocked.contains(host)) continue;
+  for (const auto& host : dirty) {
+    const auto logical = host.substr(0, host.rfind('/'));
     auto* object = objectOf(host);
-    if (object == nullptr) {
-      hold(host, cursor, "the object has no current manifest writer");
-      continue;
-    }
+    if (object == nullptr) continue;  // Opening the object queues it again.
     if (object->state == ObjectState::GONE) {
-      // The successor owns publication. Revisit its proof once per object and pass,
-      // leaving the unresolved records in place while other objects can publish.
-      blocked.insert(host);
-      publications.erase(host);
-      auto successor = co_await readManifest(object->namespaceId, object->objectId);
-      if (successor && successor->shardEpoch > object->shardEpoch)
-        co_await retireFencedTails(*object, *successor);
-      if (!current()) co_return;
+      multipartSuccessors.try_emplace(host);
       continue;
     }
-    if (multipartPublished.contains(cursor)) continue;
-    const auto shardEpoch = object->shardEpoch;
-    if (isolated.contains(cursor)) {
-      // Its manifest publishes the exclusion under the live owner epoch.
-      // The original record's epoch remains part of the exclusion position.
-      select(host, shardEpoch, cursor);
-      continue;
-    }
-    if (!confirmed.contains(cursor)) {
-      blocked.insert(host);
-      continue;
-    }
-    const auto planned = publications.find(host);
-    if (entry->second.shardEpoch != shardEpoch ||
-        (planned != publications.end() && planned->second.shardEpoch != shardEpoch)) {
-      hold(host, cursor, "a retained record belongs to another ownership epoch");
-      continue;
-    }
-
-    const auto facet = entry->second.shipperKey();
-    auto group = groups.find(facet);
-    if (isTransactionPart(*at->second)) {
-      auto decoded = co_await backgroundValue([bytes = at->second] { return decodeTransactionMetadata(*bytes); });
-      if (!current()) co_return;
-      if (!decoded || !decoded->part || decoded->record.nodeSeq != cursor ||
-          decoded->record.nodeEpoch != epoch || decoded->record.shipperKey() != facet ||
-          decoded->record.shardEpoch != shardEpoch) {
-        hold(host, cursor, "a retained WAL part has invalid metadata");
+    uint64_t cursor = sealedSeq;
+    if (const auto published = multipartSealPublishedThrough.find(host);
+        published != multipartSealPublishedThrough.end()) cursor = std::max(cursor, published->second);
+    while (!blocked.contains(host)) {
+      const auto local = unsealedByObject.find(logical);
+      if (local == unsealedByObject.end()) break;
+      const auto next = local->second.upper_bound(cursor);
+      if (next == local->second.end() || *next > selectionEnd) break;
+      ++multipartSealWork.positions;
+      cursor = *next;
+      if (monotonicTimeMs() - sliceStarted >= 0.5) {
+        co_await timer.afterDelay(1 * kj::MICROSECONDS);
+        if (!current()) co_return;
+        sliceStarted = monotonicTimeMs();
+      }
+      const auto entry = parsed.find(cursor);
+      if (entry == parsed.end()) co_return;
+      if (hostNameOf(entry->second) != host) continue;
+      const auto at = records.find(cursor);
+      if (at == records.end()) co_return;
+      if (object->state == ObjectState::GONE) {
+        hold(host, cursor, "the object was fenced during selection");
+        break;
+      }
+      if (multipartPublished.contains(cursor)) continue;
+      const auto shardEpoch = object->shardEpoch;
+      if (isolated.contains(cursor)) {
+        // Its manifest publishes the exclusion under the live owner epoch.
+        // The original record's epoch remains part of the exclusion position.
+        select(host, shardEpoch, cursor);
         continue;
       }
-      const auto& part = *decoded->part;
-      const auto& record = decoded->record;
-      if (part.number == 0) {
-        if (group != groups.end()) {
-          hold(host, cursor, "a transaction overlaps an unfinished WAL group");
-          continue;
-        }
-        if (!part.final) {
-          groups.emplace(facet, Pending{record, 1, uint64_t(record.firstFrame) + record.frames});
-          ++boundaries[host].openGroups;
-        }
-      } else {
-        if (group == groups.end() || part.firstSequence != group->second.first.nodeSeq ||
-            part.number != group->second.nextPart || !sameTransactionWal(group->second.first, record) ||
-            record.firstFrame != group->second.nextFrame) {
-          hold(host, cursor, "a multipart WAL group has a gap or changed identity");
-          continue;
-        }
-        if (part.final) {
-          groups.erase(group);
-          --boundaries[host].openGroups;
-        } else {
-          ++group->second.nextPart;
-          group->second.nextFrame += record.frames;
-        }
+      if (!confirmed.contains(cursor)) {
+        blocked.insert(host);
+        continue;
       }
-    } else if (group != groups.end()) {
-      hold(host, cursor, "a legacy record interrupts an unfinished WAL group");
-      continue;
+      const auto planned = publications.find(host);
+      if (entry->second.shardEpoch != shardEpoch ||
+          (planned != publications.end() && planned->second.shardEpoch != shardEpoch)) {
+        hold(host, cursor, "a retained record belongs to another ownership epoch");
+        continue;
+      }
+
+      const auto facet = entry->second.shipperKey();
+      auto group = groups.find(facet);
+      if (isTransactionPart(*at->second)) {
+        ++multipartSealWork.metadataDecodes;
+        auto decoded = co_await backgroundValue([bytes = at->second] { return decodeTransactionMetadata(*bytes); });
+        if (!current()) co_return;
+        if (!decoded || !decoded->part || decoded->record.nodeSeq != cursor ||
+            decoded->record.nodeEpoch != epoch || decoded->record.shipperKey() != facet ||
+            decoded->record.shardEpoch != shardEpoch) {
+          hold(host, cursor, "a retained WAL part has invalid metadata");
+          continue;
+        }
+        const auto& part = *decoded->part;
+        const auto& record = decoded->record;
+        if (part.number == 0) {
+          if (group != groups.end()) {
+            hold(host, cursor, "a transaction overlaps an unfinished WAL group");
+            continue;
+          }
+          if (!part.final) {
+            groups.emplace(facet, Pending{record, 1, uint64_t(record.firstFrame) + record.frames});
+            ++boundaries[host].openGroups;
+          }
+        } else {
+          if (group == groups.end() || part.firstSequence != group->second.first.nodeSeq ||
+              part.number != group->second.nextPart || !sameTransactionWal(group->second.first, record) ||
+              record.firstFrame != group->second.nextFrame) {
+            hold(host, cursor, "a multipart WAL group has a gap or changed identity");
+            continue;
+          }
+          if (part.final) {
+            groups.erase(group);
+            --boundaries[host].openGroups;
+          } else {
+            ++group->second.nextPart;
+            group->second.nextFrame += record.frames;
+          }
+        }
+      } else if (group != groups.end()) {
+        hold(host, cursor, "a legacy record interrupts an unfinished WAL group");
+        continue;
+      }
+      select(host, shardEpoch, cursor);
     }
-    select(host, shardEpoch, cursor);
   }
   // A later hold cannot discard an earlier complete commit of the same object. Only advance
   // through a position where every interleaved facet of that object had closed its group.
@@ -4306,6 +4425,7 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
   for (const auto& [host, publication] : publications)
     positions.insert(publication.positions.begin(), publication.positions.end());
   if (positions.empty()) {
+    dirty.clear();
     co_await finishMultipartSealPrefix();
     co_return;
   }
@@ -4351,6 +4471,7 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
   }
   // Each manifest sees that object's entire reference set in one revision.
   multipartSeal.emplace(MultipartSeal{epoch, revision, std::move(publications)});
+  dirty.clear();
   co_await publishMultipartSeal();
 }
 
@@ -4368,6 +4489,7 @@ kj::Promise<void> DurableLog::publishMultipartSeal() {
     }
     if (nodeEpoch != seal.epoch) co_return;
     multipartPublished.insert(entry->second.positions.begin(), entry->second.positions.end());
+    multipartSealPublishedThrough[entry->first] = entry->second.positions.back();
     seal.remaining.erase(entry);
   }
   if (!multipartSealSelectionCurrent(seal.epoch, seal.revision)) co_return;
@@ -4381,6 +4503,7 @@ kj::Promise<void> DurableLog::finishMultipartSealPrefix() {
   std::set<std::string> touched;
   SealedFrames frames;
   for (auto at = records.upper_bound(sealedSeq); at != records.end(); ++at) {
+    ++multipartSealWork.positions;
     const auto sequence = at->first;
     if (!multipartPublished.contains(sequence)) break;
     const auto& record = parsed.at(sequence);
@@ -4527,7 +4650,7 @@ kj::Promise<bool> DurableLog::writeManifest(Object& object, bool withSnapshot,
   auto validImage = [&]() {
     if (recoveryWriteFailed) return false;
     if (publication && (!multipartSealSelectionCurrent(publication->epoch, publication->revision) ||
-        publication->shardEpoch != object.shardEpoch)) return false;
+        publication->shardEpoch != object.shardEpoch || object.state == ObjectState::GONE)) return false;
     if (image == nullptr) return true;
     if (object.state != image->state || object.shardEpoch != image->shardEpoch || object.dataEpoch != image->dataEpoch ||
         nodeEpoch != image->nodeEpoch || object.snapshotVersion != image->version) return false;
@@ -4556,7 +4679,7 @@ kj::Promise<bool> DurableLog::writeManifest(Object& object, bool withSnapshot,
       ++manifestFences;
       log("manifest-fenced", "\"object\":" + quote(object.objectName) + ",\"ours\":\"" +
               std::to_string(object.shardEpoch) + "\",\"theirs\":\"" + std::to_string(previous->shardEpoch) + "\"");
-      object.state = ObjectState::GONE;
+      markObjectGone(object);
       co_await retireFencedTails(object, *previous);
       co_return false;
     }
@@ -4673,11 +4796,11 @@ kj::Promise<bool> DurableLog::writeManifest(Object& object, bool withSnapshot,
 // The object's latest manifest: the revisions are listed and the largest read (the design leaves the `current` hint
 // out of this path -- a reader lists, and only when it rebuilds, which is the cheaper of the two).
 kj::Promise<std::optional<ObjectManifest>> DurableLog::readManifest(std::string namespaceId,
-    std::string objectId) {
+    std::string objectId, uint64_t afterRevision) {
   const auto prefix = objectManifestPrefix(namespaceId, objectId);
   auto listing = co_await store->list(prefix + "/");
   const auto revision = latestRevision(listing, prefix);
-  if (!revision) co_return std::nullopt;
+  if (revision <= afterRevision) co_return std::nullopt;
   auto object = co_await store->get(objectManifestKey(namespaceId, objectId, revision));
   requireStorage(object.status == 200, "the listed Durable Object manifest could not be read");
   auto manifest = parseObjectManifest(object.bytes);
@@ -4692,6 +4815,7 @@ kj::Promise<std::optional<ObjectManifest>> DurableLog::readManifest(std::string 
 void DurableLog::rememberParsedRecord(const LogRecord& record) {
   parsed[record.nodeSeq] = record;
   unsealedByObject[record.objectName].insert(record.nodeSeq);
+  queueMultipartSeal(record);
 }
 
 void DurableLog::forgetParsedRecord(uint64_t sequence) {
@@ -4703,15 +4827,23 @@ void DurableLog::forgetParsedRecord(uint64_t sequence) {
     local->second.erase(sequence);
     if (local->second.empty()) unsealedByObject.erase(local);
   }
+  if (multipartSealActive) {
+    const auto through = multipartSealPublishedThrough.find(hostNameOf(metadata->second));
+    if (through != multipartSealPublishedThrough.end() && through->second == sequence)
+      multipartSealPublishedThrough.erase(through);
+  }
+  invalidateMultipartProof(metadata->second.objectName);
   parsed.erase(metadata);
 }
 
 void DurableLog::indexEarlierRecord(EarlierPosition position, const LogRecord& record) {
   earlierByObject[record.objectName].insert(position);
+  invalidateMultipartProof(record.objectName);
 }
 
 void DurableLog::unindexEarlierRecord(EarlierPosition position, const LogRecord& record) {
   earlierParts.erase(position);
+  invalidateMultipartProof(record.objectName);
   auto indexed = earlierByObject.find(record.objectName);
   KJ_DASSERT(indexed != earlierByObject.end() && indexed->second.contains(position));
   if (indexed == earlierByObject.end()) return;
@@ -4722,8 +4854,17 @@ void DurableLog::unindexEarlierRecord(EarlierPosition position, const LogRecord&
 // A newer snapshot is a cut, not a per-record receipt. Report unaccounted
 // confirmed bytes distinctly from a proven transfer and keep the old segment.
 kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectManifest& manifest) {
-  auto& attempts = fencedTailReadAttempts[object.objectName];
-  if (attempts.first != manifest.revision) attempts = {manifest.revision, 0};
+  ++multipartSealWork.proofPasses;
+  const auto remember = multipartSuccessors.find(object.objectName);
+  const auto input = remember == multipartSuccessors.end() ? std::nullopt : std::optional(remember->second.inputRevision);
+  const auto epoch = nodeEpoch, ownership = object.shardEpoch;
+  bool checked = false;
+  KJ_DEFER({
+    const auto proof = multipartSuccessors.find(object.objectName);
+    if (checked && input && nodeEpoch == epoch && object.state == ObjectState::GONE &&
+        object.shardEpoch == ownership && proof != multipartSuccessors.end() && proof->second.inputRevision == *input)
+      proof->second.checkedRevision = std::max(proof->second.checkedRevision, manifest.revision);
+  });
   const auto wanted = object.namespaceId + "/" + object.objectId;
   using Position = std::pair<uint64_t, uint64_t>;
   using Group = std::pair<uint64_t, uint64_t>;  // source node epoch and first owner sequence
@@ -4742,10 +4883,15 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   if (auto local = unsealedByObject.find(wanted); local != unsealedByObject.end()) {
     for (auto sequence : local->second) {
       // An earlier publication by this writer cannot vouch for the successor's revision.
-      if (multipartPublished.erase(sequence)) changedSealPosition(sequence);
+      if (multipartPublished.erase(sequence)) {
+        if (const auto entry = parsed.find(sequence); entry != parsed.end())
+          multipartSealPublishedThrough.erase(hostNameOf(entry->second));
+        changedSealPosition(sequence);
+      }
       if (!confirmed.contains(sequence) || isolated.contains(sequence)) continue;
       auto entry = records.find(sequence);
       if (entry == records.end()) continue;
+      ++multipartSealWork.proofDecodes;
       if (auto decoded = decodeTransactionRecord(*entry->second)) take(decoded->record, decoded->part);
     }
   }
@@ -4755,11 +4901,16 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
       take(earlier.at(epoch).at(sequence), part == earlierParts.end() ? std::nullopt : std::optional(part->second));
     }
   }
-  if (held.empty()) co_return;
+  if (held.empty()) { checked = true; co_return; }
   std::set<Position> transferred, excluded;
   for (const auto& position : manifest.isolated) excluded.insert(position);
-  if (attempts.second < 5) {
-    ++attempts.second;
+  const auto attempt = [&]() {
+    auto& attempts = fencedTailReadAttempts[object.objectName];
+    if (attempts.first != manifest.revision) attempts = {manifest.revision, 0};
+    if (attempts.second < 5) return ++attempts.second;
+    return uint32_t{0};
+  }();
+  if (attempt) {
     try {
       std::map<uint32_t, uint64_t> snapshot;
       for (const auto& facet : manifest.facets) snapshot.emplace(facet.facetId, facet.upToSeq);
@@ -4777,9 +4928,9 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
       }
     } catch (const kj::Exception& error) {
       log("fenced-tail-pending", "\"object\":" + quote(object.objectName) + ",\"revision\":\"" +
-          std::to_string(manifest.revision) + "\",\"attempt\":" + std::to_string(attempts.second) +
+          std::to_string(manifest.revision) + "\",\"attempt\":" + std::to_string(attempt ? attempt : 5) +
           ",\"error\":" + quote(std::string(error.getDescription().cStr())));
-      if (attempts.second < 5) co_return;
+      if (attempt < 5) co_return;
     }
   }
   auto superseded = [&](const Position& position, const Held& record) {
@@ -4831,6 +4982,7 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   for (auto sequence : localSequences) {
     auto entry = records.find(sequence);
     if (entry == records.end()) continue;
+    ++multipartSealWork.proofDecodes;
     auto decoded = decodeTransactionRecord(*entry->second);
     if (!decoded) continue;
     const auto& record = decoded->record;
@@ -4840,9 +4992,9 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
     if ((decoded->part || held.at(position).group) && sha256Hex(*entry->second) != held.at(position).digest) continue;
     recordBytes -= std::min<uint64_t>(recordBytes, entry->second->size());
     noteEarlierRetired(record.nodeEpoch, record);
+    changedSealPosition(sequence);
     forgetParsedRecord(sequence);
     confirmed.erase(sequence);
-    changedSealPosition(sequence);
     records.erase(entry);
   }
   std::vector<EarlierPosition> precedingSequences;
@@ -4868,8 +5020,9 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   }
   if (released.size() < held.size())
     log("fenced-tail-pending", "\"object\":" + quote(object.objectName) + ",\"revision\":\"" +
-        std::to_string(manifest.revision) + "\",\"attempt\":" + std::to_string(attempts.second) +
+        std::to_string(manifest.revision) + "\",\"attempt\":" + std::to_string(attempt ? attempt : 5) +
         ",\"records\":" + std::to_string(held.size() - released.size()));
+  checked = true;
 }
 
 // A snapshot: after a checkpoint the database file holds every transaction of the generations before it, so the
@@ -5784,7 +5937,8 @@ kj::Promise<DurableLog::ObjectReady> DurableLog::openObject(ObjectIdentity ident
     co_return ObjectReady{false, 503, "DO_RECOVERING", "the node's recovery metadata budget is full"};
   }
   auto& object = objects[objectName];
-  if (object.objectName.empty()) {
+  const bool newHost = object.objectName.empty();
+  if (newHost) {
     object.objectName = objectName;
     object.namespaceId = identity.namespaceId;
     object.objectId = identity.objectId;
@@ -5802,6 +5956,7 @@ kj::Promise<DurableLog::ObjectReady> DurableLog::openObject(ObjectIdentity ident
     settledRebuilds.erase(objectName);
   }
   if (identity.shardEpoch >= object.shardEpoch) {
+    const bool sealOwnerChanged = newHost || identity.shardEpoch > object.shardEpoch || object.state == ObjectState::GONE;
     if (identity.shardEpoch > object.shardEpoch) {
       ++object.snapshotVersion;
       // Snapshot watermarks belong to a shard epoch. Sequence numbers from a
@@ -5809,7 +5964,12 @@ kj::Promise<DurableLog::ObjectReady> DurableLog::openObject(ObjectIdentity ident
       for (auto& [id, facet] : object.facets) facet.lastSeq = facet.checkpointedSeq = 0;
     }
     object.shardEpoch = identity.shardEpoch;
-    if (object.state == ObjectState::GONE) object.state = ObjectState::UNKNOWN;
+    if (object.state == ObjectState::GONE) {
+      multipartSuccessors.erase(objectName);
+      object.state = ObjectState::UNKNOWN;
+    }
+    if (sealOwnerChanged && multipartSealActive && unsealedByObject.contains(identity.namespaceId + "/" + identity.objectId))
+      multipartSealDirty.insert(objectName);
   }
   object.lastAccessMs = monotonicTimeMs();
   scheduleIdleCheckpoint(object);
@@ -6301,7 +6461,7 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
   auto collecting = fetchTails(identity, manifest, tailStart, run, kj::mv(localPreparation)).eagerlyEvaluate(nullptr);
   if (manifest) {
     if (manifest->shardEpoch > object->shardEpoch) {
-      object->state = ObjectState::GONE;
+      markObjectGone(*object);
       ++manifestFences;
       log("rebuild-fenced", "\"object\":" + quote(objectName) + ",\"ours\":\"" + std::to_string(object->shardEpoch) +
               "\",\"theirs\":\"" + std::to_string(manifest->shardEpoch) + "\"");
@@ -9053,7 +9213,7 @@ void DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, uint
   for (auto& [name, object] : objects) {
     if (object.namespaceId != namespaceId || object.shard != shard || object.shardEpoch > boundary) continue;
     isolateObjectPending(object, reason);
-    object.state = ObjectState::GONE;
+    markObjectGone(object);
     ++object.snapshotVersion;
     if (auto canceler = rebuildCancelers.find(name); canceler != rebuildCancelers.end())
       canceler->second->cancel("the recovery owner epoch was fenced");
@@ -9072,7 +9232,7 @@ void DurableLog::shardGone(const std::string& namespaceId, uint32_t shard, const
   uint32_t count = 0;
   for (auto& [name, object] : objects) {
     if (object.namespaceId != namespaceId || object.shard != shard) continue;
-    object.state = ObjectState::GONE;
+    markObjectGone(object);
     if (auto canceler = rebuildCancelers.find(name); canceler != rebuildCancelers.end())
       canceler->second->cancel("the shard was lost during object recovery");
     ++count;

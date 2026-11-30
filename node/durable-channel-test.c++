@@ -3392,7 +3392,8 @@ struct DurableLogChannelTest {
       std::string_view mode) {
     auto& timer = io.provider->getTimer();
     DurableLog::Settings settings{"new", "new-instance", disk, {}};
-    settings.config.segmentBytes = 64u << 10;
+    const bool measure = mode.starts_with("seal-multipart-idle-");
+    settings.config.segmentBytes = measure ? 16u << 20 : 64u << 10;
     DurableLog log(settings, config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, {});
     log.setNodeEpoch(9).wait(io.waitScope);
     // A 64 KiB WAL page plus framing occupies a segment by itself at this target.
@@ -3415,16 +3416,93 @@ struct DurableLogChannelTest {
       std::vector<uint64_t>& trims;
     };
     log.peers["holder"].sink = kj::rc<DurableLog::PeerStream::Sink>(kj::heap<Sink>(trims));
-    auto add = [&](LogRecord record, uint64_t sequence, std::optional<TransactionPart> part) {
-      record.nodeEpoch = 9;
+    auto add = [&](LogRecord record, uint64_t sequence, std::optional<TransactionPart> part, bool confirm = true) {
+      record.nodeEpoch = log.nodeEpoch;
       record.nodeSeq = sequence;
       auto bytes = part ? encodeTransactionPart(record, *part) : encodeLogRecord(record);
       log.recordBytes += bytes.size();
       log.records.emplace(sequence, std::make_shared<const std::string>(std::move(bytes)));
       log.rememberParsedRecord(record);
-      log.confirmed.insert(sequence);
+      if (confirm) log.confirmSealPosition(sequence);
       log.nextSeq = log.appendedSeq = sequence;
     };
+    if (measure) {
+      const uint64_t count = mode.ends_with("-64") ? 64 : 4096;
+      const uint64_t parts = count == 64 ? 2 : 128;
+      const std::string page(512, 'p');
+      const auto host = durableHostName(ns, a, 1);
+      auto& owner = log.objects.at(host);
+      uint64_t sequence = 0;
+      for (uint64_t group = 0; group < parts / 2; ++group) {
+        auto wal = recoveryWal(ns + "/" + a, {{page, false}, {page, true}});
+        const auto first = sequence + 1;
+        for (uint32_t part = 0; part < wal.size(); ++part) {
+          wal[part].facetId = group;
+          add(std::move(wal[part]), ++sequence, TransactionPart{first, part, part + 1 == wal.size()}, false);
+        }
+      }
+      auto addLegacy = [&] {
+        auto record = recoveryPage(ns + "/" + b, page);
+        record.txn = record.generation = ++sequence;
+        add(std::move(record), sequence, std::nullopt);
+      };
+      while (sequence < count) addLegacy();
+      log.sealNow("warm").wait(io.waitScope);
+      KJ_REQUIRE(log.sealedSeq == 0 && log.records.size() == count && log.segmentNumber == 1);
+      auto idle = [&](const char* phase, uint64_t expectedPolls) {
+        constexpr int ticks = 8;
+        const auto segments = log.segmentNumber;
+        for (int tick = 1; tick <= ticks; ++tick) {
+          log.multipartSealWork = {};
+          log.sealNow("idle").wait(io.waitScope);
+          const auto& work = log.multipartSealWork;
+          KJ_REQUIRE(work.positions == 1 && work.metadataDecodes == 0 &&
+              work.successorPolls == expectedPolls && work.proofPasses == 0 && work.proofDecodes == 0,
+              work.positions, work.metadataDecodes, work.successorPolls, work.proofPasses, work.proofDecodes);
+          std::cerr << phase << " retained=" << log.records.size() << " parts=" << parts << " tick=" << tick
+              << " visits=" << work.positions << " metadata=" << work.metadataDecodes << " polls=" << work.successorPolls
+              << " proof=" << work.proofPasses << " proofDecodes=" << work.proofDecodes
+              << " uploads=" << log.segmentNumber - segments << '\n';
+        }
+        KJ_REQUIRE(log.segmentNumber == segments && log.sealedSeq == 0 && trims.empty());
+      };
+      idle("awaiting-confirmation", 0);
+      addLegacy();
+      log.multipartSealWork = {};
+      log.sealNow("independent").wait(io.waitScope);
+      KJ_REQUIRE(log.multipartSealWork.positions == 2 && log.multipartSealWork.metadataDecodes == 0);
+      const auto neighbor = log.readManifest(ns, b).wait(io.waitScope);
+      KJ_REQUIRE(neighbor.has_value() && neighbor->segments.size() == 2 && log.sealedSeq == 0 && trims.empty());
+      for (uint64_t position = 1; position <= parts; ++position) log.confirmSealPosition(position);
+      SegmentHeader header;
+      header.nodeId = "new";
+      header.nodeEpoch = 9;
+      header.segment = 9;
+      TransactionSegmentBuilder builder(std::move(header), settings.config.segmentBytes);
+      for (uint64_t position = 1; position <= parts; ++position)
+        KJ_REQUIRE(builder.addEncoded(log.parsed.at(position), log.records.at(position)));
+      const auto ref = builder.segmentHeader();
+      const auto key = nodeSegmentKey(ref.nodeId, ref.nodeEpoch, ref.segment);
+      store.objects[key] = builder.finish();
+      ObjectManifest successor;
+      successor.namespaceId = ns;
+      successor.objectId = a;
+      successor.shard = 1;
+      successor.shardEpoch = 2;
+      successor.revision = 1;
+      successor.writerNodeId = "successor";
+      store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+      KJ_REQUIRE(!log.writeManifest(owner, false).wait(io.waitScope));
+      idle("awaiting-successor-proof", 1);
+      successor.segments.push_back({ref.nodeId, ref.nodeEpoch, ref.segment, ref.firstSeq, ref.lastSeq, 1});
+      ++successor.revision;
+      store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
+      log.sealNow("proof").wait(io.waitScope);
+      log.sealNow("trim").wait(io.waitScope);
+      KJ_REQUIRE(log.transferredTailRecords == parts && log.records.empty() &&
+          log.sealedSeq == count + 1 && trims.back() == count + 1);
+      return;
+    }
     auto wal = recoveryWal(ns + "/" + a, {{partial, false}, {done, true}});
     add(std::move(wal[0]), 1, TransactionPart{1, 0, false});
     auto addNeighbor = [&] { add(recoveryPage(ns + "/" + b, done), 2, std::nullopt); };
@@ -3441,14 +3519,19 @@ struct DurableLogChannelTest {
       if (!open) log.confirmed.erase(4);
       // A confirmed legacy commit from a different facet cannot pass position four.
       add(recoveryPage(ns + "/" + a, smallPage), 5, std::nullopt);
+      if (!open) add(std::move(newest[1]), 6, TransactionPart{4, 1, true}, false);
       log.sealNow("busy").wait(io.waitScope);
       auto prefix = log.readManifest(ns, a).wait(io.waitScope);
       KJ_REQUIRE(prefix.has_value() && prefix->segments.size() == 2 && prefix->segments.back().lastSeq == 3);
       KJ_REQUIRE(log.sealedSeq == 3 && log.records.contains(4) && log.records.contains(5) &&
           !trims.empty() && trims.back() == 3);
       log.waitForLogWrites().wait(io.waitScope);
-      log.confirmed.insert(4);
-      add(std::move(newest[1]), 6, TransactionPart{4, 1, true});
+      log.multipartSealWork = {};
+      log.sealNow("quiet").wait(io.waitScope);
+      KJ_REQUIRE(log.multipartSealWork.positions == 1 && log.multipartSealWork.metadataDecodes == 0);
+      log.confirmSealPosition(4);
+      if (open) add(std::move(newest[1]), 6, TransactionPart{4, 1, true});
+      else log.confirmSealPosition(6);  // A confirmation alone must wake the parked object.
       log.sealNow("completed").wait(io.waitScope);
       const auto completed = log.readManifest(ns, a).wait(io.waitScope);
       io.waitScope.poll();
@@ -3508,7 +3591,7 @@ struct DurableLogChannelTest {
             log.segmentNumber == neighbor->segments[0].segment && log.sealedSeq == 0 && trims.empty());
       } else {
         add(std::move(wal[1]), 3, TransactionPart{1, 1, true});
-        log.confirmed.insert(1);
+        log.confirmSealPosition(1);
         log.sealNow("complete").wait(io.waitScope);
         const auto manifest = log.readManifest(ns, a).wait(io.waitScope);
         KJ_REQUIRE(manifest.has_value() && manifest->segments.size() == 2);
@@ -3568,11 +3651,11 @@ struct DurableLogChannelTest {
       ++successor.revision;
       if (mode == "seal-multipart-fenced-published") {
         KJ_REQUIRE(log.multipartPublished.contains(1) && log.multipartPublished.contains(3));
-        object.state = DurableLog::ObjectState::GONE;
+        log.markObjectGone(object);
         successor.segments.clear();
         store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
-        // B's interrupted publication completes. Its call to finish the prefix cannot use A's
-        // old in-memory marks. The next selection must actually visit A and ask for proof.
+        // B can finish publication using the same segment. Its trim remains
+        // blocked on A until a later poll sees the successor's complete proof.
         log.sealNow("finish-neighbor").wait(io.waitScope);
         KJ_REQUIRE(log.sealedSeq == 0 && trims.empty() && log.records.contains(1) && log.records.contains(3));
         log.sealNow("require-successor").wait(io.waitScope);
@@ -3627,15 +3710,20 @@ struct DurableLogChannelTest {
         successor.segments.clear();
         ++successor.revision;
         store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
-        KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+        log.sealNow("check-old-epoch").wait(io.waitScope);
         KJ_REQUIRE(log.earlier.at(9).size() == 3 && log.earlierParts.size() == 2 && !log.restoredUnaccountedRecords);
         successor.segments = complete;
         ++successor.revision;
         store.objects[objectManifestKey(ns, a, successor.revision)] = objectManifestJson(successor);
-        KJ_REQUIRE(!log.writeManifest(object, false).wait(io.waitScope));
+        log.sealNow("proof-for-old-epoch").wait(io.waitScope);
         KJ_REQUIRE(log.earlier.at(9).size() == 1 && log.earlier.at(9).contains(2) && log.earlierParts.empty() &&
             log.transferredTailRecords == 2 && !log.earlierByObject.contains(ns + "/" + a),
             "retirement removes both predecessor records and their indexes");
+        add(recoveryPage(ns + "/" + b, done), 1, std::nullopt);
+        log.sealNow("new-epoch").wait(io.waitScope);
+        const auto neighbor = log.readManifest(ns, b).wait(io.waitScope);
+        KJ_REQUIRE(neighbor.has_value() && neighbor->segments.back().nodeEpoch == 10 &&
+            neighbor->segments.back().firstSeq == 1 && log.sealedSeq == 1 && log.records.empty());
         return;
       }
       auto original = log.records.at(3);
