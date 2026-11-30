@@ -324,7 +324,8 @@ fixtureRun: try {
     let inputGate = "idle";
     let ordinaryHeld = 0;
     let ordinaryDownloadBytes = 0;
-    const heldUploads = new Map();
+    const heldUploads = new Set();
+    let releaseHeldUploads = false;
     const ordinaryEntries = new Map();
     export class Counter extends DurableObject {
       instance = crypto.randomUUID();
@@ -507,14 +508,16 @@ fixtureRun: try {
           return Response.json({instance: isolate, entries: ordinaryEntries.get(marker), ordinaryDownloadBytes});
         }
         if (url.searchParams.has("holdUpload")) {
-          await new Promise(resolve => heldUploads.set(marker, resolve));
-          const bytes = new Uint8Array(await request.arrayBuffer());
-          return Response.json({bytes: bytes.length, valid: bytes.every(byte => byte === 121)});
+          heldUploads.add(marker);
+          try {
+            while (!releaseHeldUploads) await scheduler.wait(5);
+            const bytes = new Uint8Array(await request.arrayBuffer());
+            return Response.json({bytes: bytes.length, valid: bytes.every(byte => byte === 121)});
+          } finally {
+            heldUploads.delete(marker);
+          }
         }
-        if (url.searchParams.has("releaseUploads")) {
-          for (const release of heldUploads.values()) release();
-          heldUploads.clear();
-        }
+        if (url.searchParams.has("releaseUploads")) releaseHeldUploads = true;
         if (url.searchParams.has("wireState")) {
           return Response.json({instance: isolate, uploads: heldUploads.size, ordinaryDownloadBytes});
         }
@@ -732,8 +735,9 @@ fixtureRun: try {
       const uploads = [0, 1].map(index => fetch(`${url}&marker=upload-${index}&holdUpload`, {
         method: 'POST', body: Buffer.alloc(uploadSize, 121), signal: AbortSignal.timeout(10000),
       }).then(async response => {
-        assert.equal(response.status, 200);
-        assert.deepEqual(await response.json(), {bytes: uploadSize, valid: true});
+        const answer = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(answer));
+        assert.deepEqual(answer, {bytes: uploadSize, valid: true});
       }));
       for (const upload of uploads) upload.catch(() => {});
       try {
