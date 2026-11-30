@@ -392,19 +392,25 @@ fixtureRun: try {
         }
         if (query.has("facet")) {
           const facet = this.ctx.facets.get("facet", () => ({class: this.ctx.exports.Counter}));
-          return facet.fetch(query.has("overlapHold")
-            ? "https://fixture.invalid/?overlapHold"
-            : query.has("overlapState") ? "https://fixture.invalid/?overlapState"
-            : "https://fixture.invalid/", request.method === "POST"
+          const target = new URL("https://fixture.invalid/");
+          for (const action of ["overlapHold", "overlapState", "overlapRelease"]) {
+            if (query.has(action)) target.searchParams.set(action, "");
+          }
+          return facet.fetch(target.href, request.method === "POST"
             ? { method: "POST", body: await request.text() } : {});
         }
         if (query.has("overlapState")) return Response.json(this.heldPayloads ?? 0);
+        if (query.has("overlapRelease")) {
+          this.overlapReleased = true;
+          return Response.json(this.heldPayloads);
+        }
         if (query.has("overlapHold")) {
           const payload = await request.text();
           await this.ctx.storage.put("overlap", payload);
           this.heldPayloads = (this.heldPayloads ?? 0) + 1;
-          try { await new Promise(resolve => setTimeout(resolve, 2500)); }
-          finally { --this.heldPayloads; }
+          try {
+            while (!this.overlapReleased) await scheduler.wait(10);
+          } finally { --this.heldPayloads; }
           return Response.json({instance: this.instance, isolate, bytes: payload.length});
         }
         if (query.has("gateState")) return Response.json(inputGate);
@@ -1931,29 +1937,36 @@ fixtureRun: try {
         held.push(promise);
       }
     }
-    let loaded, counts;
-    for (const until = performance.now() + 2000; performance.now() < until;) {
-      loaded = await readAdmission(socketPath);
-      // Wait until the held calls have reached their handlers before adding observation calls.
-      if (loaded.running === held.length) {
-        counts = await Promise.all(facets.map((_, index) => request(`/overlap-${index}?facet&overlapState`)));
-        if (counts.every(count => count === 4)) break;
-      }
-      await delay(10);
-    }
-    assert.deepEqual(counts, [4, 4, 4, 4], 'all bodies must be read and written before sampling');
-    for (const until = performance.now() + 500; performance.now() < until;) {
-      loaded = await readAdmission(socketPath);
-      if (loaded.running === held.length) break;
-      await delay(10);
-    }
-    assert.equal(loaded.running, 16, JSON.stringify(loaded));
+    const loaded = await waitForAdmission(socketPath, 0, 0, { running: held.length });
     assert.equal(loaded.residentRoots, 4);
     const full = await readProcessResources(processInfo.pid);
+    const counts = await Promise.all(facets.map((_, index) => request(`/overlap-${index}?facet&overlapState`)));
+    assert.deepEqual(counts, [4, 4, 4, 4], 'all bodies must be read and written before releasing them');
+    // The observer replies have ended, but the child may still be holding
+    // their event records while the same facets have unfinished requests.
+    // Each retained observer accounts for one record and no session socket.
+    const observed = await readAdmission(socketPath);
+    const retainedObservers = observed.running - held.length;
+    assert.ok(retainedObservers >= 0 && retainedObservers <= counts.length, JSON.stringify(observed));
+    assert.equal(observed.reservedBytes, loaded.reservedBytes + retainedObservers * 4096);
+    assert.equal(observed.reservedDescriptors, loaded.reservedDescriptors);
+    let foreground;
+    for (const until = performance.now() + 1000; performance.now() < until;) {
+      const response = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
+        headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(1000),
+      }).then(reply => reply.json());
+      foreground = response.placement.inFlight.nested;
+      if (foreground === held.length) break;
+      await delay(10);
+    }
+    assert.equal(foreground, held.length, 'finished observations return node foreground credit');
+
     // Mailbox limits apply to waiting events; these delivered events are suspended at await.
     const interleaved = await request('/overlap-0');
     assert.equal(interleaved.isolate, facets[0].isolate);
     const neighbor = await request('/overlap-neighbor', {method: 'POST', body: 'still available'});
+    const released = await Promise.all(facets.map((_, index) => request(`/overlap-${index}?facet&overlapRelease`)));
+    assert.deepEqual(released, [4, 4, 4, 4]);
     const replies = await Promise.all(held);
     for (const [index, reply] of replies.entries()) {
       assert.equal(reply.instance, facets[Math.floor(index / 4)].instance);
@@ -1979,7 +1992,7 @@ fixtureRun: try {
     assert.equal(sameChild.state, 'ready');
     console.log(JSON.stringify({scenario, roots: 4, facets: 4, events: held.length, bodyBytes,
       confirmedBodies: counts.reduce((sum, count) => sum + count, 0), baseline, warm, full, after: await readProcessResources(processInfo.pid),
-      quiet, loaded, drained, pid: sameChild.pid, generation: sameChild.generation}));
+      quiet, loaded, observed, foreground, drained, pid: sameChild.pid, generation: sameChild.generation}));
   } else if (groupRefusal) {
     const refused = await fetch(`http://127.0.0.1:${port}/group-refused`, {
       method: 'POST', body: 'must not reach the actor', signal: AbortSignal.timeout(5000),
