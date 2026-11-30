@@ -78,22 +78,23 @@ struct GroupedDecode { std::shared_ptr<DecodedSegment> segment; std::string erro
 GroupedDecode decodeGrouped(std::string bytes) {
   GroupedDecode result;
   const auto began = monotonicTimeMs();
-  auto contents = decodeSegment(bytes, &result.error);
+  auto contents = decodeTransactionSegment(bytes, &result.error);
   const auto decoded = monotonicTimeMs();
   if (contents) {
     auto segment = newDecodedSegment();
     segment->encodedBytes = bytes.size();
     segment->header = std::move(contents->header);
     segment->records = contents->records.size();
-    for (auto& record : contents->records) {
-      segment->bytes += sizeof(LogRecord) + record.frameBytes.size() + record.header.size() +
+    for (auto& entry : contents->records) {
+      const auto& record = entry.record;
+      segment->bytes += sizeof(TransactionRecord) + record.frameBytes.size() + record.header.size() +
           record.objectName.size() + record.storageId.size() + record.facetName.size();
       auto group = segment->byObject.find(record.objectName);
       if (group == segment->byObject.end()) {
-        group = segment->byObject.emplace(record.objectName, std::vector<LogRecord>()).first;
+        group = segment->byObject.emplace(record.objectName, std::vector<TransactionRecord>()).first;
         segment->bytes += group->first.size() + 64;
       }
-      group->second.push_back(std::move(record));
+      group->second.push_back(std::move(entry));
     }
     segment->decodeMs = decoded - began;
     segment->groupMs = monotonicTimeMs() - decoded;
@@ -386,10 +387,10 @@ bool SegmentDecodeCache::sweep() {
   }
   return !table.empty();
 }
-kj::Promise<std::vector<LogRecord>> readRecoverySegmentsDecoded(SegmentDecodeCache& cache, HistoryGet get,
+kj::Promise<std::vector<TransactionRecord>> readRecoveryTransactionsDecoded(SegmentDecodeCache& cache, HistoryGet get,
     const ObjectManifest& manifest, const std::string& objectName, uint32_t parallelism, HistoryLog log,
     SegmentReadStats* stats) {
-  std::vector<LogRecord> out;
+  std::vector<TransactionRecord> out;
   std::map<uint64_t, std::optional<ShardEpoch>> owners;
   const std::set<std::pair<uint64_t, uint64_t>> exclusions(manifest.isolated.begin(), manifest.isolated.end());
   std::vector<ManifestSegment> wanted = manifest.segments;
@@ -422,7 +423,8 @@ kj::Promise<std::vector<LogRecord>> readRecoverySegmentsDecoded(SegmentDecodeCac
       auto group = contents.byObject.find(objectName);
       if (group != contents.byObject.end()) {
         for (const auto& kept : group->second) {
-          LogRecord record = kept;
+          auto entry = kept;
+          auto& record = entry.record;
           const auto& header = contents.header;
           const auto& ref = wanted[at + i];
           if (exclusions.contains({record.shardEpoch, record.nodeSeq}) && header.reason != "earlier-epoch" &&
@@ -444,7 +446,7 @@ kj::Promise<std::vector<LogRecord>> readRecoverySegmentsDecoded(SegmentDecodeCac
                 std::to_string(record.nodeSeq) + "\"");
           }
           if (stats) ++stats->records;
-          out.push_back(std::move(record));
+          out.push_back(std::move(entry));
         }
       }
       if (stats) stats->selectMs += monotonicTimeMs() - selectBegan;
@@ -452,6 +454,19 @@ kj::Promise<std::vector<LogRecord>> readRecoverySegmentsDecoded(SegmentDecodeCac
     at = until;
   }
   co_return out;
+}
+kj::Promise<std::vector<LogRecord>> readRecoverySegmentsDecoded(SegmentDecodeCache& cache, HistoryGet get,
+    const ObjectManifest& manifest, const std::string& objectName, uint32_t parallelism, HistoryLog log,
+    SegmentReadStats* stats) {
+  auto history = co_await readRecoveryTransactionsDecoded(cache, std::move(get), manifest, objectName,
+      parallelism, std::move(log), stats);
+  std::vector<LogRecord> records;
+  records.reserve(history.size());
+  for (auto& entry : history) {
+    KJ_REQUIRE(!entry.part, "this reader does not support multipart WAL");
+    records.push_back(std::move(entry.record));
+  }
+  co_return records;
 }
 kj::Promise<void> downloadRecoverySnapshot(HistoryGet get, const ObjectManifest& manifest, const RootStorageRef& ref, const std::filesystem::path& stack,
     const std::string& staging, uint64_t partBytes, uint32_t parallelism, HistoryCheck check, HistoryYield yield, std::function<void(double)> observeFsync) {

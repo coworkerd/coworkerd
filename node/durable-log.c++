@@ -599,20 +599,22 @@ std::string encodeSegment(const SegmentHeader& header, const std::vector<std::st
   return out;
 }
 
-std::optional<SegmentContents> decodeSegment(const std::string& bytes, std::string* error) {
-  const auto fail = [&](const char* reason) -> std::optional<SegmentContents> {
+namespace {
+template <typename Segment, typename Decode>
+std::optional<Segment> decodeSegmentRecords(const std::string& bytes, std::string* error, Decode decode) {
+  const auto fail = [&](const char* reason) -> std::optional<Segment> {
     if (error != nullptr) *error = reason;
     return std::nullopt;
   };
   const size_t magic = std::strlen(SEGMENT_MAGIC);
   if (bytes.size() < magic + 4 + SEGMENT_DIGEST) return fail("too short");
   if (bytes.compare(0, magic, SEGMENT_MAGIC) != 0) return fail("magic");
-  const auto body = bytes.substr(0, bytes.size() - SEGMENT_DIGEST);
-  if (sha256Bytes(body) != bytes.substr(bytes.size() - SEGMENT_DIGEST)) return fail("digest");
-  Reader in{std::string_view(body).substr(magic)};
-  const auto headerText = in.sized();
+  const auto body = std::string_view(bytes).substr(0, bytes.size() - SEGMENT_DIGEST);
+  if (sha256Bytes(body) != std::string_view(bytes).substr(body.size())) return fail("digest");
+  Reader in{body.substr(magic)};
+  const auto headerText = in.blockView(in.u32());
   if (!in.ok) return fail("header length");
-  SegmentContents contents;
+  Segment contents;
   try {
     capnp::MallocMessageBuilder message;
     auto value = message.initRoot<capnp::JsonValue>();
@@ -629,15 +631,23 @@ std::optional<SegmentContents> decodeSegment(const std::string& bytes, std::stri
     return fail("header");
   }
   while (in.at < in.bytes.size()) {
-    const auto encoded = in.sized();
+    const auto encoded = in.blockView(in.u32());
     if (!in.ok) return fail("a record is cut short");
-    std::string reason;
-    auto record = decodeLogRecord(encoded, &reason);
+    auto record = decode(encoded, nullptr);
     if (!record) return fail("a record does not check out");
     contents.records.push_back(std::move(*record));
   }
   if (contents.records.size() != contents.header.records) return fail("record count");
   return contents;
+}
+}  // namespace
+
+std::optional<SegmentContents> decodeSegment(const std::string& bytes, std::string* error) {
+  return decodeSegmentRecords<SegmentContents>(bytes, error, decodeLogRecord);
+}
+
+std::optional<TransactionSegment> decodeTransactionSegment(const std::string& bytes, std::string* error) {
+  return decodeSegmentRecords<TransactionSegment>(bytes, error, decodeTransactionRecord);
 }
 
 std::string objectManifestJson(const ObjectManifest& manifest) {
@@ -1033,6 +1043,39 @@ double percentile(std::vector<double> values, double fraction) {
 uint64_t encodedLogRecordSize(const LogRecord& record) {
   return 116 + record.objectName.size() + record.storageId.size() + record.facetName.size() +
       (record.header.empty() ? 0 : 32) + record.frameBytes.size();
+}
+
+RecoverySegmentBuilder::RecoverySegmentBuilder(SegmentHeader identity, uint64_t targetBytes)
+    : header(std::move(identity)), targetBytes(targetBytes), wireBytes(segmentEnvelopeBudget(header.nodeId, header.reason)) {}
+
+bool RecoverySegmentBuilder::add(const LogRecord& record, std::optional<TransactionPart> part) {
+  const auto size = part ? encodedTransactionPartSize(record) : encodedLogRecordSize(record);
+  const auto key = std::make_pair(record.objectName, record.facetId);
+  const auto extra = size + 4 + (index.contains(key) ? 0 : segmentEntryBudget(record));
+  if (!encoded.empty() && (header.bytes + size > targetBytes || wireBytes + extra > STORE_SEGMENT_BYTES)) return false;
+  KJ_REQUIRE(wireBytes + extra <= STORE_SEGMENT_BYTES, "a recovered record cannot fit a readable store segment");
+  auto bytes = part ? encodeTransactionPart(record, *part) : encodeLogRecord(record);
+  wireBytes += extra;
+  if (encoded.empty()) header.firstSeq = record.nodeSeq;
+  header.lastSeq = record.nodeSeq;
+  header.bytes += size;
+  ++header.records;
+  encoded.push_back(std::move(bytes));
+  auto& entry = index[key];
+  entry.objectName = record.objectName;
+  entry.facetId = record.facetId;
+  if (!entry.records) entry.firstTxn = record.txn;
+  entry.lastTxn = record.txn + (record.commits ? record.commits - 1 : 0);
+  ++entry.records;
+  return true;
+}
+
+std::string RecoverySegmentBuilder::finish() {
+  header.objects.clear();
+  for (const auto& [key, entry] : index) header.objects.push_back(entry);
+  auto bytes = encodeSegment(header, encoded);
+  KJ_REQUIRE(bytes.size() <= STORE_SEGMENT_BYTES, "the encoded segment exceeds the store's read ceiling");
+  return bytes;
 }
 
 EarlierSegmentBuild buildEarlierSegment(SegmentHeader header, EarlierSegmentInput input) {
@@ -5705,11 +5748,20 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
   setRebuildPhase(run, RebuildPhase::REPLAY);
   std::vector<LogRecord> history;
   std::vector<TransactionRecord> localParts;
-  if (manifest) history = co_await readSegments(*manifest, object->namespaceId + "/" + object->objectId, &segmentStats);
+  std::vector<TransactionRecord> publishedParts;
+  std::set<std::pair<uint64_t, uint64_t>> durableRecords;
+  auto addPublished = [&](std::vector<TransactionRecord> published) {
+    for (auto& entry : published) {
+      durableRecords.emplace(entry.record.shardEpoch, entry.record.nodeSeq);
+      if (entry.part) publishedParts.push_back(std::move(entry));
+      else history.push_back(std::move(entry.record));
+    }
+  };
+  if (manifest)
+    addPublished(co_await readTransactionSegments(*manifest, object->namespaceId + "/" + object->objectId, &segmentStats));
   check();
   lap(laps.segments);
-  std::set<std::pair<uint64_t, uint64_t>> durableRecords;
-  for (const auto& record : history) durableRecords.emplace(record.shardEpoch, record.nodeSeq);
+  const auto firstPublishedRecords = history.size();
   object = objectOf(objectName);
   KJ_REQUIRE(object != nullptr, "an object being rebuilt is gone");
   // What no segment covers: this node's own unsealed records for the object, and what the peers of its shard hold
@@ -5780,12 +5832,18 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
       check();
       facets = manifest->facets;
     }
-    auto published = co_await readSegments(*manifest, historyName, &segmentStats);
+    auto published = co_await readTransactionSegments(*manifest, historyName, &segmentStats);
     check();
-    for (auto& record : published) {
-      durableRecords.emplace(record.shardEpoch, record.nodeSeq);
-      history.push_back(std::move(record));
+    if (!publishedParts.empty() || std::any_of(published.begin(), published.end(), [](const auto& entry) {
+          return entry.part.has_value();
+        })) {
+      // For multipart history the latest manifest's own references define the
+      // published group. A superseded revision cannot supply any of its parts.
+      history.erase(history.begin(), history.begin() + firstPublishedRecords);
+      publishedParts.clear();
+      durableRecords.clear();
     }
+    addPublished(std::move(published));
   }
   lap(laps.latest);
   object = objectOf(objectName);
@@ -5851,11 +5909,12 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
   // Finish and synchronize the new image before touching any original file or facet entry.
   for (const auto& record : history) stagingFacets.insert(record.facetId);
   for (const auto& entry : localParts) stagingFacets.insert(entry.record.facetId);
+  for (const auto& entry : publishedParts) stagingFacets.insert(entry.record.facetId);
   lap(laps.prepare);
   auto replay = co_await replayRebuildFiles(objectName, storage, targetEpoch, staging, std::move(history),
       facets, snapshotShardEpoch, drop, check, [this, objectName](double ms) {
         log("recovery-fsync", "\"object\":" + quote(objectName) + ",\"stage\":\"replay\",\"ms\":" + std::to_string(ms));
-      }, std::move(localParts));
+      }, std::move(localParts), std::move(publishedParts));
   check();
   excludeUnfinishedParts(*object, replay);
   lap(laps.replay);
@@ -6053,6 +6112,66 @@ kj::Promise<std::vector<LogRecord>> DurableLog::readSegments(const ObjectManifes
   return readRecoverySegmentsDecoded(*segmentCache, [this](std::string key) { return store->get(std::move(key)); },
       manifest, objectName, settings.config.recoverParallelism,
       [this](const std::string& event, const std::string& fields) { log(event, fields); }, stats);
+}
+
+namespace {
+bool sameTransactionPart(const LogRecord& a, TransactionPart partA, const LogRecord& b, TransactionPart partB) {
+  return encodeTransactionPart(a, partA) == encodeTransactionPart(b, partB);
+}
+
+void requirePublishedTransactions(const std::vector<TransactionRecord>& history, uint64_t snapshotEpoch,
+    const std::map<uint32_t, uint64_t>& snapshot, const std::set<std::pair<uint64_t, uint64_t>>& excluded) {
+  using Position = std::pair<uint64_t, uint64_t>;
+  std::map<Position, const TransactionRecord*> ordered;
+  std::map<uint32_t, TransactionBoundaryValidator> facets;
+  for (const auto& entry : history) {
+    const auto& record = entry.record;
+    const auto covered = snapshot.find(record.facetId);
+    if (record.shardEpoch < snapshotEpoch || (record.shardEpoch == snapshotEpoch &&
+        covered != snapshot.end() && record.nodeSeq <= covered->second)) continue;
+    const Position position{record.shardEpoch, record.nodeSeq};
+    if (excluded.contains(position) && !record.ownerSealed) {
+      KJ_REQUIRE(!entry.part, "a manifest excludes a published WAL part", record.nodeSeq);
+      continue;
+    }
+    auto [stored, inserted] = ordered.try_emplace(position, &entry);
+    if (!inserted && (entry.part || stored->second->part)) {
+      KJ_REQUIRE(entry.part.has_value() && stored->second->part.has_value() &&
+          sameTransactionPart(record, *entry.part, stored->second->record, *stored->second->part),
+          "conflicting published WAL parts", record.nodeSeq);
+    }
+    if (entry.part) facets.try_emplace(record.facetId);
+  }
+  for (const auto& [position, entry] : ordered) {
+    const auto facet = facets.find(entry->record.facetId);
+    if (facet == facets.end()) continue;
+    std::string error;
+    const auto result = facet->second.push(*entry, &error);
+    KJ_REQUIRE(result != TransactionBoundaryValidator::Result::INVALID,
+        "published WAL transaction is invalid", position.second, error.c_str());
+  }
+  for (const auto& [facet, validator] : facets)
+    KJ_REQUIRE(!validator.hasUnfinishedTransaction(), "published WAL transaction is incomplete", facet);
+}
+}  // namespace
+
+kj::Promise<std::vector<TransactionRecord>> DurableLog::readTransactionSegments(
+    const ObjectManifest& manifest, const std::string& objectName, SegmentReadStats* stats) {
+  if (!sweepingSegments) { sweepingSegments = true; tasks.add(sweepSegmentCache()); }
+  auto history = co_await readRecoveryTransactionsDecoded(*segmentCache,
+      [this](std::string key) { return store->get(std::move(key)); }, manifest, objectName,
+      settings.config.recoverParallelism,
+      [this](const std::string& event, const std::string& fields) { log(event, fields); }, stats);
+  if (std::none_of(history.begin(), history.end(), [](const auto& entry) { return entry.part.has_value(); }))
+    co_return history;
+  std::map<uint32_t, uint64_t> snapshot;
+  for (const auto& facet : manifest.facets) snapshot.emplace(facet.facetId, facet.upToSeq);
+  co_return co_await backgroundValue([history = std::move(history), snapshotEpoch = manifest.snapshotShardEpoch,
+      snapshot = std::move(snapshot), excluded = std::set(manifest.isolated.begin(), manifest.isolated.end())]() mutable {
+    // Only the records named by this revision can prove a published group.
+    requirePublishedTransactions(history, snapshotEpoch, snapshot, excluded);
+    return std::move(history);
+  });
 }
 
 kj::Promise<void> DurableLog::sweepSegmentCache() {
@@ -6810,40 +6929,16 @@ kj::Promise<void> DurableLog::publishRecovery(std::string objectName, const std:
   for (const auto& [sourceEpoch, held] : groups) {
     auto next = held.begin();
     while (next != held.end()) {
-      std::vector<std::string> encoded;
-      SegmentHeader header;
-      header.nodeId = settings.nodeId;
-      header.nodeEpoch = publishingEpoch;
-      header.segment = ++segmentNumber;
-      header.sealedAtUnixMs = realClockUnixMs();
-      header.reason = "recovery-tail";
-      std::map<uint32_t, SegmentIndexEntry> facets;
-      uint64_t wireBytes = segmentEnvelopeBudget(header.nodeId, header.reason);
-      while (next != held.end()) {
-        const auto& [sequence, pointer] = *next;
-        const auto& record = *pointer;
-        auto bytes = encodeLogRecord(record);
-        const auto extra = bytes.size() + 4 +
-            (facets.contains(record.facetId) ? 0 : segmentEntryBudget(record));
-        if (!encoded.empty() && (header.bytes + bytes.size() > settings.config.segmentBytes ||
-            wireBytes + extra > STORE_SEGMENT_BYTES)) break;
-        KJ_REQUIRE(wireBytes + extra <= STORE_SEGMENT_BYTES, "a recovered record cannot fit a readable store segment");
-        wireBytes += extra;
-        if (!header.firstSeq) header.firstSeq = sequence;
-        header.lastSeq = sequence;
-        header.bytes += bytes.size();
-        ++header.records;
-        encoded.push_back(std::move(bytes));
-        auto& entry = facets[record.facetId];
-        entry.objectName = record.objectName;
-        entry.facetId = record.facetId;
-        if (!entry.records) entry.firstTxn = record.txn;
-        entry.lastTxn = record.txn + (record.commits ? record.commits - 1 : 0);
-        ++entry.records;
-        ++next;
-      }
-      for (const auto& [facet, entry] : facets) header.objects.push_back(entry);
-      const auto body = encodeSegment(header, encoded);
+      SegmentHeader identity;
+      identity.nodeId = settings.nodeId;
+      identity.nodeEpoch = publishingEpoch;
+      identity.segment = ++segmentNumber;
+      identity.sealedAtUnixMs = realClockUnixMs();
+      identity.reason = "recovery-tail";
+      RecoverySegmentBuilder builder(std::move(identity), settings.config.segmentBytes);
+      while (next != held.end() && builder.add(*next->second)) ++next;
+      const auto body = builder.finish();
+      const auto& header = builder.segmentHeader();
       requireStorage(co_await uploadSegment(header, body), "recovery publication was interrupted by an epoch change");
       object = objectOf(objectName);
       KJ_REQUIRE(nodeEpoch == publishingEpoch && object != nullptr &&
@@ -7115,10 +7210,11 @@ public:
       requireSynced(facetId, synced);
     }
   }
-  void replayAll(std::vector<LogRecord>& history, std::vector<TransactionRecord>& localParts) {
+  void replayAll(std::vector<LogRecord>& history, std::vector<TransactionRecord>& localParts,
+      std::vector<TransactionRecord>& publishedParts) {
     for (auto& record : history) add(std::move(record));
     history.clear();
-    if (!localParts.empty() && !validateTransactionCut(localParts)) return;
+    if ((!localParts.empty() || !publishedParts.empty()) && !validateTransactionCut(localParts, publishedParts)) return;
     for (const auto& [position, record] : ordered)
       if (!apply(record)) break;
     if (!failure) {
@@ -7161,28 +7257,43 @@ private:
         (found != covered.end() && record.shardEpoch == snapshotShardEpoch && record.nodeSeq <= found->second);
   }
 
-  bool validateTransactionCut(std::vector<TransactionRecord>& localParts) {
+  bool validateTransactionCut(std::vector<TransactionRecord>& localParts,
+      std::vector<TransactionRecord>& publishedParts) {
     using Position = std::pair<uint64_t, uint64_t>;
     using Result = TransactionBoundaryValidator::Result;
     struct FacetBoundary {
       TransactionBoundaryValidator validator;
       std::vector<Position> pending;
     };
-    std::map<Position, TransactionPart> parts;
+    struct Part { TransactionPart descriptor; bool published; };
+    std::map<Position, Part> parts;
     std::map<uint32_t, FacetBoundary> boundaries;
-    for (auto& entry : localParts) {
-      auto& record = entry.record;
-      const Position position{record.shardEpoch, record.nodeSeq};
-      if (drop.contains(position)) continue;
-      const auto facetId = record.facetId;
-      if (!ordered.try_emplace(position, std::move(record)).second) {
-        failure = Failure{facetId, position.first, position.second, ordered.size(), "conflicting local WAL part"};
-        return false;
+    auto mergeParts = [&](std::vector<TransactionRecord>& input, bool published) {
+      for (auto& entry : input) {
+        auto& record = entry.record;
+        const Position position{record.shardEpoch, record.nodeSeq};
+        if (published && inSnapshot(record)) continue;
+        if (drop.contains(position) && !record.ownerSealed) {
+          if (!published) continue;
+          failure = Failure{record.facetId, position.first, position.second, ordered.size(), "published WAL part is excluded"};
+          return false;
+        }
+        const auto facetId = record.facetId;
+        const auto [retained, added] = ordered.try_emplace(position, std::move(record));
+        if (!added) {
+          const auto prior = parts.find(position);
+          if (prior != parts.end() && prior->second.published &&
+              sameTransactionPart(record, *entry.part, retained->second, prior->second.descriptor)) continue;
+          failure = Failure{facetId, position.first, position.second, ordered.size(), "conflicting WAL parts"};
+          return false;
+        }
+        parts.emplace(position, Part{*entry.part, published});
+        boundaries.try_emplace(facetId);
       }
-      parts.emplace(position, *entry.part);
-      boundaries.try_emplace(facetId);
-    }
-    localParts.clear();
+      input.clear();
+      return true;
+    };
+    if (!mergeParts(publishedParts, true) || !mergeParts(localParts, false)) return false;
 
     // Validate against the same ordered history used to build the files. Keep
     // positions for pending parts, leaving their bytes in the existing replay
@@ -7191,14 +7302,14 @@ private:
       auto facet = boundaries.find(record.facetId);
       if (facet == boundaries.end() || inSnapshot(record)) continue;
       const auto found = parts.find(position);
-      const auto part = found == parts.end() ? std::nullopt : std::optional(found->second);
+      const auto part = found == parts.end() ? std::nullopt : std::optional(found->second.descriptor);
       std::string error;
       switch (facet->second.validator.push(record, part, &error)) {
         case Result::INCOMPLETE:
           facet->second.pending.push_back(position);
           break;
         case Result::COMPLETE:
-          if (part) {
+          if (part && !found->second.published) {
             completeParts.insert(facet->second.pending.begin(), facet->second.pending.end());
             completeParts.insert(position);
           }
@@ -7211,6 +7322,10 @@ private:
     }
     for (const auto& [facet, boundary] : boundaries) {
       for (const auto& position : boundary.pending) {
+        if (parts.at(position).published) {
+          failure = Failure{facet, position.first, position.second, ordered.size(), "published WAL transaction is incomplete"};
+          return false;
+        }
         discardedLocalParts.emplace_back(ordered.at(position).nodeEpoch, position.second);
         ordered.erase(position);
       }
@@ -7269,14 +7384,15 @@ kj::Promise<DurableLog::RebuildReplay> DurableLog::replayRebuildFiles(const std:
     RootStorageRef storage, uint64_t targetEpoch, std::string staging, std::vector<LogRecord> history,
     std::vector<ManifestFacet> facets, uint64_t snapshotShardEpoch,
     std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void()> check,
-    std::function<void(double)> observeFsync, std::vector<TransactionRecord> localParts) {
+    std::function<void(double)> observeFsync, std::vector<TransactionRecord> localParts,
+    std::vector<TransactionRecord> publishedParts) {
   auto work = runRebuildFileJob(objectName, [stack = settings.stackDirectory, objectName,
       storage = std::move(storage), targetEpoch, staging = std::move(staging), history = std::move(history),
       facets = std::move(facets), snapshotShardEpoch, drop = std::move(drop),
-      localParts = std::move(localParts)]() mutable {
+      localParts = std::move(localParts), publishedParts = std::move(publishedParts)]() mutable {
     auto result = std::make_shared<ReplayState>(std::move(stack), std::move(storage), objectName, targetEpoch,
         std::move(staging), std::move(facets), snapshotShardEpoch, std::move(drop), nullptr);
-    result->replayAll(history, localParts);
+    result->replayAll(history, localParts, publishedParts);
     return result;
   });
   auto result = co_await kj::mv(work);

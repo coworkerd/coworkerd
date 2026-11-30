@@ -1044,6 +1044,8 @@ private:
       std::function<void(double)> observeFsync = {});
   kj::Promise<std::vector<LogRecord>> readSegments(const ObjectManifest& manifest, const std::string& objectName,
       SegmentReadStats* stats = nullptr);
+  kj::Promise<std::vector<TransactionRecord>> readTransactionSegments(
+      const ObjectManifest& manifest, const std::string& objectName, SegmentReadStats* stats);
   struct TailRecovery {
     struct Source { uint64_t shardEpoch, nodeEpoch; bool ownerComplete; };
     std::vector<Source> sources;
@@ -1085,7 +1087,8 @@ private:
   kj::Promise<RebuildReplay> replayRebuildFiles(const std::string& objectName, RootStorageRef storage,
       uint64_t targetEpoch, std::string staging, std::vector<LogRecord> history, std::vector<ManifestFacet> facets,
       uint64_t snapshotShardEpoch, std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void()> check,
-      std::function<void(double)> observeFsync, std::vector<TransactionRecord> localParts);
+      std::function<void(double)> observeFsync, std::vector<TransactionRecord> localParts,
+      std::vector<TransactionRecord> publishedParts);
   void excludeUnfinishedParts(Object& object, const RebuildReplay& replay);
   kj::Promise<void> measureRecoveryLoop();
   kj::Promise<void> sweepSegmentCache();

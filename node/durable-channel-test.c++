@@ -166,7 +166,7 @@ struct DurableLogChannelTest {
         records[id].facetId = id;
       }
       auto rebuilt = log.replayRebuildFiles(name, root, 1, stage, std::move(records), std::move(facets), 1,
-          {}, [] {}, [](double) {}, {}).wait(io.waitScope);
+          {}, [] {}, [](double) {}, {}, {}).wait(io.waitScope);
       std::set<uint32_t> stagingFacets{0, 1};
       const auto gap = log.replaceRebuiltFiles(name, root, stage, stagingFacets, rebuilt.facets).wait(io.waitScope);
       KJ_REQUIRE(!gap && stagingFacets.empty() && log.pendingRebuildFiles.empty());
@@ -2897,6 +2897,10 @@ struct DurableLogChannelTest {
     MembershipView membership;
     membership.heldEpochs.insert("9");
     const std::string ns(64, 'a');
+    if (mode == "recovery-transaction-segments") {
+      recoveryTransactionSegments(temp, io, store, config, membership, ns);
+      return;
+    }
     if (mode != "recovery-transaction-cut") {
       recoveryTransactionDisk(mode, temp, io, store, config, membership, ns);
       return;
@@ -2975,6 +2979,83 @@ struct DurableLogChannelTest {
     verify('4', false, false, false);
     verify('5', true, false, false);
     KJ_REQUIRE(log.replayStops == 1, "a fragmented history fails closed");
+  }
+
+  static void recoveryTransactionSegments(const std::filesystem::path& disk, kj::AsyncIoContext& io,
+      HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership, const std::string& ns) {
+    auto& timer = io.provider->getTimer();
+    store.objects[shardEpochKey(ns, 1, 1)] = shardEpochJson(
+        {ns, "new", "first", "new-instance", "nonce", "", 1, 1, 9, 1, 1});
+    DurableLog log({"new", "new-instance", disk, {}, true, 0, 1000}, config, io.provider->getNetwork(),
+        timer, *io.lowLevelProvider, membership, {});
+    log.setNodeEpoch(9).wait(io.waitScope);
+    const std::string initial(512, 'a'), partial(512, 'b'), commit(512, 'c');
+    uint64_t segment = 0;
+    auto verify = [&](char id, std::vector<size_t> referenced, bool conflicting = false) {
+      const std::string objectId(64, id);
+      const auto object = makeRootStorageRef(ns, objectId, 1);
+      ObjectManifest manifest;
+      manifest.namespaceId = ns;
+      manifest.objectId = objectId;
+      manifest.shard = 1;
+      manifest.shardEpoch = manifest.revision = 1;
+      auto wal = recoveryWal(ns + "/" + objectId, {{initial, true}, {partial, false}, {commit, true}});
+      for (auto& record : wal) {
+        record.nodeEpoch = 9;
+        record.txn = record.nodeSeq == 1 ? 1 : 2;
+      }
+      auto partOf = [](size_t i) -> std::optional<TransactionPart> {
+        if (i == 0) return std::nullopt;
+        return TransactionPart{2, uint32_t(i - 1), i == 2};
+      };
+      for (size_t i = 0; i < wal.size(); ++i) {
+        const auto& record = wal[i];
+        SegmentHeader header;
+        header.nodeId = "new";
+        header.nodeEpoch = 9;
+        header.segment = ++segment;
+        const auto target = i ? encodedTransactionPartSize(record) : encodedLogRecordSize(record);
+        RecoverySegmentBuilder builder(std::move(header), target);
+        KJ_REQUIRE(builder.add(record, partOf(i)));
+        if (i + 1 < wal.size()) KJ_REQUIRE(!builder.add(wal[i + 1], partOf(i + 1)));
+        const auto body = builder.finish();
+        KJ_REQUIRE(builder.segmentHeader().records == 1 && builder.segmentHeader().bytes == target);
+        if (i) KJ_REQUIRE(!decodeSegment(body), "a legacy segment decoder must refuse multipart WAL");
+        store.objects[nodeSegmentKey("new", 9, segment)] = body;
+        if (std::find(referenced.begin(), referenced.end(), i) != referenced.end()) {
+          manifest.segments.push_back({"new", 9, segment, record.nodeSeq, record.nodeSeq, 1});
+        }
+      }
+      if (conflicting) {
+        auto other = wal.back();
+        ++other.sentAtMonotonicNs;
+        SegmentHeader header;
+        header.nodeId = "new";
+        header.nodeEpoch = 9;
+        header.segment = ++segment;
+        RecoverySegmentBuilder builder(std::move(header), encodedTransactionPartSize(other));
+        KJ_REQUIRE(builder.add(other, partOf(2)));
+        store.objects[nodeSegmentKey("new", 9, segment)] = builder.finish();
+        manifest.segments.push_back({"new", 9, segment, other.nodeSeq, other.nodeSeq, 1});
+      }
+      store.objects[objectManifestKey(ns, objectId, 1)] = objectManifestJson(manifest);
+      const auto ready = timer.timeoutAfter(5 * kj::SECONDS, log.openObject({ns, objectId, "", 1, 1, 1}, false))
+          .wait(io.waitScope);
+      if (conflicting || referenced.size() != wal.size()) {
+        KJ_REQUIRE(!ready.ready && ready.code == "STORAGE_UNAVAILABLE", ready.code.c_str(), ready.reason.c_str());
+        KJ_REQUIRE(!std::filesystem::exists(object.databasePath(disk, 0)));
+        KJ_REQUIRE(log.readManifest(ns, objectId).wait(io.waitScope)->revision == 1);
+        return;
+      }
+      KJ_REQUIRE(ready.ready, ready.code.c_str(), ready.reason.c_str());
+      KJ_REQUIRE(readFile(object.databasePath(disk, 0)) == commit);
+      const auto* image = log.objectOf(durableHostName(ns, objectId, 1));
+      KJ_REQUIRE(image->facets.at(0).checkpointedSeq == 3 && image->facets.at(0).txn == 2);
+    };
+    verify('1', {0, 1, 2});
+    verify('2', {0, 1});  // An uploaded final part is not proof until the manifest references it.
+    verify('3', {0, 2});
+    verify('4', {0, 1, 2}, true);
   }
 
   static void recoveryTransactionDisk(std::string_view mode, const std::filesystem::path& disk,
@@ -3824,7 +3905,8 @@ int main(int argc, char* argv[]) {
   else if (mode == "recovery-requeue") coworkerd::DurableLogChannelTest::recoveryRequeue();
   else if (mode == "recovery-final-per-object") coworkerd::DurableLogChannelTest::recoveryFinalPerObject();
   else if (mode == "recovery-transaction-cut" || mode == "recovery-transaction-startup" ||
-      mode == "recovery-transaction-rotation") coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
+      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-segments")
+    coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
   else if (mode == "recovery-final-round" || mode == "recovery-live-owner" || mode == "recovery-local-restart")
     coworkerd::DurableLogChannelTest::recoveryCollection(mode == "recovery-live-owner", mode == "recovery-local-restart");
   else if (mode == "restored-tail" || mode == "restored-tail-negative")
