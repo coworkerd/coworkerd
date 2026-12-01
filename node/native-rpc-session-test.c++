@@ -247,6 +247,7 @@ void exerciseExecutionReceipts() {
   const auto& result = KJ_REQUIRE_NONNULL(registration);
   KJ_REQUIRE(result.endpoint == endpoint && !result.reuseRegisteredSession);
 
+  auto submitted = session->whenFirstOpenSubmitted();
   ExecutionBootstrap::Opens registered;
   auto registerAttempt = [&](const coworkerd::NativeExecutionAttempt& attempt) {
     KJ_REQUIRE(attempt.endpoint == endpoint);
@@ -257,6 +258,7 @@ void exerciseExecutionReceipts() {
     {
       auto abandoned = session->prepareOpen("abandoned", "accepted");
     }
+    KJ_REQUIRE(!submitted.poll(io.waitScope));
     auto b = session->prepareOpen("B", "accepted");
     auto sentB = b.send([&](const coworkerd::NativeExecutionAttempt& attempt) {
       KJ_REQUIRE(opens.empty(), "the attempt must be registered before the peer can see it");
@@ -269,6 +271,8 @@ void exerciseExecutionReceipts() {
       }
     });
     auto sentA = a.send(registerAttempt);
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(submitted)).wait(io.waitScope);
+    KJ_REQUIRE(!session->abandonUnopened());
     auto firstReady = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(sentB)).wait(io.waitScope);
     auto secondReady = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(sentA)).wait(io.waitScope);
     KJ_REQUIRE(firstReady.is<coworkerd::NativeExecutionPrepared>() &&

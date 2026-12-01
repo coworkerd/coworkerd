@@ -285,6 +285,21 @@ public:
     return rpc->onDisconnect();
   }
 
+  kj::Promise<void> whenFirstOpenSubmitted() {
+    KJ_REQUIRE(execution.get() != nullptr && execution->firstSubmission.get() == nullptr);
+    if (execution->submittedOpen) return kj::READY_NOW;
+    auto signal = kj::newPromiseAndFulfiller<void>();
+    execution->firstSubmission = kj::mv(signal.fulfiller);
+    return kj::mv(signal.promise);
+  }
+
+  bool abandonUnopened() {
+    if (execution.get() == nullptr || execution->submittedOpen || execution->draining) return false;
+    execution->draining = true;
+    execution->firstSubmission = nullptr;
+    return true;
+  }
+
   std::shared_ptr<NativeExecutionByteBudget> openBudget() {
     KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
     return execution->openBytes;
@@ -393,7 +408,15 @@ private:
     state.submitting = true;
     KJ_DEFER(state.submitting = false);
     registerAttempt(attempt);
-    return request.send().then([self = std::move(self), attempt = kj::mv(attempt), values = kj::mv(open.values)](auto response) mutable
+    auto sent = request.send();
+    if (!state.submittedOpen) {
+      state.submittedOpen = true;
+      if (state.firstSubmission.get() != nullptr) {
+        state.firstSubmission->fulfill();
+        state.firstSubmission = nullptr;
+      }
+    }
+    return sent.then([self = std::move(self), attempt = kj::mv(attempt), values = kj::mv(open.values)](auto response) mutable
         -> NativeExecutionOpenResult {
       auto result = response.getResult();
       auto receipt = result.getAttempt();
@@ -458,6 +481,8 @@ private:
     explicit ExecutionState(NativeExecutionEndpoint endpoint): endpoint(endpoint) {}
     NativeExecutionEndpoint endpoint;
     uint64_t lastSequence = 0;
+    bool submittedOpen = false;
+    kj::Own<kj::PromiseFulfiller<void>> firstSubmission;
     bool submitting = false;
     bool draining = false;
     // This cap covers pending opens. ByteStream controllers retain their own windows.

@@ -737,6 +737,16 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::registerShared
   }, [this, id, expected](kj::Exception&&) {
     forgetSharedExecution(id, expected);
   }));
+  if (!threadedDurable) {
+    // Only the source loop knows whether it actually issued an Open.
+    // Release an abandoned registration without risking an unread Open.
+    auto expires = timer->afterDelay(REQUEST_DRAIN_LIMIT).then([this, id, expected] {
+      if (auto active = expected.lock(); active && active->abandonUnopened())
+        forgetSharedExecution(id, expected);
+    });
+    tasks.add(kj::mv(expires).exclusiveJoin(socket->whenFirstOpenSubmitted())
+        .exclusiveJoin(socket->onDisconnect()).catch_([](kj::Exception&&) {}));
+  }
   rememberSharedRoute(std::move(key), id);
   co_return socket;
 }
