@@ -6339,8 +6339,11 @@ public:
     ask.afterSeq = parameters.getAfterSeq();
     ask.objectId = parameters.getObjectId().cStr();
     std::string refusal;
-    if (!destination.empty() && !server.holdsEpoch(destination) &&
-        !durableLog.canAnswerRestoredTail(ask, destination, &refusal)) {
+    const auto holdsDestination = [&] {
+      return destination.empty() || server.holdsEpoch(destination) ||
+          durableLog.canAnswerRestoredTail(ask, destination, &refusal);
+    };
+    if (!holdsDestination()) {
       context.getResults().initResult().setRefused(
           refusal.empty() ? "this node does not hold the epoch the request is for" : refusal.c_str());
       co_return;
@@ -6348,10 +6351,14 @@ public:
     // A request of a newer epoch of the shard than this node knows raises its peer floor first (checked against
     // the object store); the answer is computed after the raise, so it has every append taken before it.
     co_await durableLog.raisePeerFence(ask);
+    auto answer = co_await durableLog.readRemoteTail(ask);
     auto result = context.getResults().initResult();
-    auto answer = durableLog.tailFor(ask);
     if (!answer.refusal.empty()) {
       result.setRefused(answer.refusal.c_str());
+      co_return;
+    }
+    if (!holdsDestination()) {
+      result.setRefused(refusal.empty() ? "this node does not hold the epoch the request is for" : refusal.c_str());
       co_return;
     }
     std::vector<std::string> encoded;

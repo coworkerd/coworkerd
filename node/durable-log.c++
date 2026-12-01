@@ -3061,10 +3061,31 @@ kj::Promise<std::string> DurableLog::pageOwnerWalPart(uint64_t epoch, OwnerWalPa
   auto bytes = co_await ownerWalReader->submit([path = ownerWalPath(epoch), part = std::move(part), chunkOffset](int&) {
     return readOwnerWalPart(path, part, chunkOffset);
   });
-  ++ownerWalReads;
-  ownerWalReadBytes += bytes.size();
-  largestOwnerWalRead = std::max<uint64_t>(largestOwnerWalRead, bytes.size());
+  noteOwnerWalRead(bytes.size());
   co_return std::move(bytes);
+}
+
+void DurableLog::noteOwnerWalRead(size_t bytes) {
+  ++ownerWalReads;
+  ownerWalReadBytes += bytes;
+  largestOwnerWalRead = std::max<uint64_t>(largestOwnerWalRead, bytes);
+}
+
+kj::Promise<TransactionRecord> DurableLog::pageOwnerTailRecord(OwnerTailRead read) {
+  if (!ownerWalReader) ownerWalReader = std::make_unique<FileWorker>();
+  const auto size = read.part.size;
+  const auto path = ownerWalPath(std::get<0>(read.position));
+  auto record = co_await ownerWalReader->submit(
+      [path, read = std::move(read), hook = ownerTailReadHookForTest](int&) {
+    if (hook) hook();
+    const auto bytes = readOwnerWalPart(path, read.part, {});
+    auto decoded = decodeTransactionRecord(bytes);
+    requireStorage(decoded && decoded->part && std::make_tuple(decoded->record.nodeEpoch, decoded->record.nodeSeq,
+        decoded->record.shardEpoch) == read.position, "an indexed owner tail record has the wrong position");
+    return std::move(*decoded);
+  });
+  noteOwnerWalRead(size);
+  co_return std::move(record);
 }
 
 kj::Promise<void> DurableLog::writeLogBatch(std::vector<LogAppend> batch, bool flush) {
@@ -4217,6 +4238,7 @@ void DurableLog::advanceMultipartSealOwner(const Object& object) {
 void DurableLog::markObjectGone(Object& object) {
   if (object.state == ObjectState::GONE) return;
   object.state = ObjectState::GONE;
+  ++object.ownershipLossGeneration;
   if (!multipartSealActive || !unsealedByObject.contains(object.namespaceId + "/" + object.objectId)) return;
   clearMultipartPublication(object);
   trackMultipartSuccessor(object);
@@ -10108,6 +10130,54 @@ DurableTailAnswer DurableLog::tailFor(const DurableTailAsk& ask, bool remote) {
   return tailForPage(ask, remote, TAIL_ANSWER_BYTES);
 }
 
+namespace {
+DurableTailAnswer refuseTail(std::string reason) {
+  DurableTailAnswer answer;
+  answer.refusal = std::move(reason);
+  return answer;
+}
+}
+
+kj::Promise<DurableTailAnswer> DurableLog::readRemoteTail(DurableTailAsk ask) {
+  return readRemoteTailPage(std::move(ask), TAIL_ANSWER_BYTES);
+}
+
+kj::Promise<DurableTailAnswer> DurableLog::readRemoteTailPage(DurableTailAsk ask, size_t pageBytes) {
+  OwnerTailPage disk;
+  auto answer = tailForPage(ask, true, pageBytes, &disk);
+  if (!answer.refusal.empty()) co_return refuseTail(std::move(answer.refusal));
+  if (disk.reads.empty()) co_return std::move(answer);
+  const auto epoch = nodeEpoch;
+  const auto memberEpoch = membership.epoch;
+  const auto shardEpoch = knownEpoch(ask.namespaceId, ask.shard);
+  const auto source = std::to_string(ask.ownerNodeEpoch);
+  const auto held = membership.heldEpochs.contains(source);
+  auto current = [&] {
+    return !epochChanging && nodeEpoch == epoch && membership.epoch == memberEpoch &&
+        knownEpoch(ask.namespaceId, ask.shard) == shardEpoch && membership.heldEpochs.contains(source) == held;
+  };
+  auto permit = co_await ownerTailPages.acquire();
+  if (!current()) co_return refuseTail("the owner tail changed while waiting for local WAL");
+  disk.loaded.reserve(disk.reads.size());
+  try {
+    for (const auto& read : disk.reads) {
+      auto loaded = co_await pageOwnerTailRecord(read);
+      if (!current()) co_return refuseTail("the owner tail changed while reading local WAL");
+      disk.loaded.push_back(std::move(loaded));
+    }
+  } catch (const kj::Exception& error) {
+    co_return refuseTail(error.getDescription().cStr());
+  }
+
+  // Re-select from live state. It checks exclusions, conflict, ownership
+  // and page boundaries in one turn, without keeping borrowed pointers
+  // into the owner log or holder buffers across a disk read.
+  answer = tailForPage(ask, true, pageBytes, &disk);
+  if (!answer.refusal.empty()) co_return refuseTail(std::move(answer.refusal));
+  if (!disk.revalidated) co_return refuseTail("the owner tail changed while reading local WAL");
+  co_return std::move(answer);
+}
+
 // A peer answering a newer owner's tail request first raises its floor for the shard,
 // so that an older owner -- one whose clock stood still while its machine was frozen, or an older version without the
 // lease check -- cannot have an append confirmed here after the newer owner has cut its tail. The number in the
@@ -10195,8 +10265,10 @@ kj::Promise<void> DurableLog::checkPeerFence(std::string namespaceId, uint32_t s
   }));
 }
 
-DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote, size_t pageBytes) {
+DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote, size_t pageBytes,
+    OwnerTailPage* diskPage) {
   DurableTailAnswer answer;
+  const bool revalidating = diskPage && !diskPage->loaded.empty();
   if (!enabled()) {
     answer.refusal = "this node keeps no Durable Object log";
     return answer;
@@ -10227,6 +10299,7 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
         restoredTailControlForTest == RestoredTailControl::SHARD_ONLY)
         ? shardPending : restoredObjectPending(info, ask.ownerNodeEpoch, named);
     if (stillPending) {
+      if (revalidating) return refuseTail("the restored owner shard still has unpublished records");
       if (std::find(earlierPriority.begin(), earlierPriority.end(), ask.ownerNodeEpoch) == earlierPriority.end())
         earlierPriority.push_back(ask.ownerNodeEpoch);
       tasks.add(timer.afterDelay(0 * kj::MILLISECONDS).then([this]() { return resealEarlier(); }));
@@ -10237,6 +10310,7 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
           (named.empty() ? std::string() : ",\"objectId\":" + quote(ask.objectId.substr(0, 12))));
       return answer;
     }
+    if (revalidating) return refuseTail("the owner tail changed while reading local WAL");
     // The shard's owner proof (and its fence) stays what it was: only once the whole shard is published.
     if (remote && ask.shardEpoch > 1 && !shardPending)
       fenceOwner(ask.namespaceId, ask.shard, ask.shardEpoch - 1, "a remote complete owner proof", true);
@@ -10248,11 +10322,13 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
         "\"" + (named.empty() ? std::string() : ",\"objectId\":" + quote(ask.objectId.substr(0, 12))));
     return answer;
   }
-  if (remote && ask.ownerNodeId == settings.nodeId && ask.shardEpoch > 1)
-    fenceOwner(ask.namespaceId, ask.shard, ask.shardEpoch - 1, "a remote complete owner proof", true);
-  ++tailAnswers;
+  if (!revalidating) {
+    if (remote && ask.ownerNodeId == settings.nodeId && ask.shardEpoch > 1)
+      fenceOwner(ask.namespaceId, ask.shard, ask.shardEpoch - 1, "a remote complete owner proof", true);
+    ++tailAnswers;
+  }
   answer.ownerConfirmed = ask.ownerNodeId == settings.nodeId;
-  struct TailPayload { const std::string* resident; const OwnerWalPart* disk; };
+  struct TailPayload { const std::string* resident; const OwnerWalPart* disk; const LogRecord* diskMetadata; };
   std::map<std::tuple<uint64_t, uint64_t, uint64_t>, TailPayload> ordered;
   std::deque<std::string> temporary;
   auto matches = [&](const LogRecord& record) {
@@ -10274,7 +10350,7 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
       return;
     }
     const auto position = std::make_tuple(metadata->nodeEpoch, metadata->nodeSeq, metadata->shardEpoch);
-    auto [entry, added] = ordered.emplace(position, TailPayload{encoded, disk});
+    auto [entry, added] = ordered.emplace(position, TailPayload{encoded, disk, disk ? metadata : nullptr});
     if (!added) {
       const auto& other = entry->second;
       const bool same = !disk && !other.disk ? *encoded == *other.resident :
@@ -10391,41 +10467,62 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
   }
   if (!answer.refusal.empty()) return answer;
   size_t bytes = 0;
-  for (auto it = ordered.begin(); it != ordered.end(); ++it) {
-    const auto& payload = it->second;
+  auto end = ordered.begin();
+  for (; end != ordered.end(); ++end) {
+    const auto& payload = end->second;
     const auto size = payload.disk ? payload.disk->size : payload.resident->size();
-    if (size > tailRecordBytes()) {
-      answer.refusal = "a historical record exceeds the recoverable RPC limit";
-      return answer;
-    }
-    if (bytes && bytes + size > pageBytes) {
-      answer.more = true;
-      break;
-    }
-    std::string read;
-    if (payload.disk) {
-      try {
-        read = readOwnerWalPart(ownerWalPath(std::get<0>(it->first)), *payload.disk, {});
-        ++ownerWalReads;
-        ownerWalReadBytes += read.size();
-        largestOwnerWalRead = std::max<uint64_t>(largestOwnerWalRead, read.size());
-      } catch (const kj::Exception& error) {
-        answer = {};
-        answer.refusal = error.getDescription().cStr();
-        return answer;
-      }
-    }
-    auto record = decodeTransactionRecord(payload.disk ? read : *payload.resident);
-    if (!record) { answer.refusal = "a buffered tail record failed validation"; return answer; }
-    if (!answer.firstSeq) answer.firstSeq = record->record.nodeSeq;
-    answer.lastSeq = std::max(answer.lastSeq, record->record.nodeSeq);
+    if (size > tailRecordBytes()) return refuseTail("a historical record exceeds the recoverable RPC limit");
+    if (bytes && bytes + size > pageBytes) break;
     bytes += size;
-    answer.records.push_back(std::move(*record));
-    ++answer.count;
     if (size > pageBytes) {
-      answer.more = std::next(it) != ordered.end();
+      ++end;
       break;  // One over-budget record occupies the page alone.
     }
+  }
+  answer.more = end != ordered.end();
+
+  const auto ownership = [&](const TailPayload& payload) {
+    const auto owner = objects.find(hostNameOf(*payload.diskMetadata));
+    return owner == objects.end() ? std::make_tuple(uint64_t(0), uint64_t(0), ObjectState::UNKNOWN) :
+        std::make_tuple(owner->second.shardEpoch, owner->second.ownershipLossGeneration, owner->second.state);
+  };
+  if (!revalidating) {
+    size_t slot = 0;
+    for (auto it = ordered.begin(); it != end; ++it, ++slot) {
+      const auto& payload = it->second;
+      if (!payload.disk) continue;
+      if (!diskPage) return refuseTail("the owner tail requires a disk read");
+      diskPage->reads.push_back({it->first, ownership(payload), slot, *payload.disk});
+    }
+    // Stage disk locations alone until the async reader has its permit.
+    if (diskPage && !diskPage->reads.empty()) return answer;
+  }
+  size_t loaded = 0;
+  for (auto it = ordered.begin(); it != end; ++it) {
+    const auto& payload = it->second;
+    std::optional<TransactionRecord> record;
+    if (payload.disk) {
+      KJ_DASSERT(revalidating);
+      if (loaded >= diskPage->reads.size()) return refuseTail("the owner tail changed while reading local WAL");
+      const auto& read = diskPage->reads[loaded];
+      const auto& live = *payload.disk;
+      if (read.position != it->first || read.owner != ownership(payload) || read.slot != answer.records.size() ||
+          read.part.offset != live.offset || read.part.device != live.device || read.part.inode != live.inode ||
+          read.part.size != live.size || read.part.digest != live.digest)
+        return refuseTail("the owner tail changed while reading local WAL");
+      record.emplace(std::move(diskPage->loaded[loaded++]));
+    } else {
+      record = decodeTransactionRecord(*payload.resident);
+    }
+    if (!record) return refuseTail("a buffered tail record failed validation");
+    if (!answer.firstSeq) answer.firstSeq = record->record.nodeSeq;
+    answer.lastSeq = std::max(answer.lastSeq, record->record.nodeSeq);
+    answer.records.push_back(std::move(*record));
+    ++answer.count;
+  }
+  if (revalidating) {
+    if (loaded != diskPage->reads.size()) return refuseTail("the owner tail changed while reading local WAL");
+    diskPage->revalidated = true;
   }
   return answer;
 }
@@ -10755,9 +10852,8 @@ std::string DurableLog::memoryJson() const {
   out.count("predecessorLogs", predecessorLogs.size());
   out.count("ownerFences", ownerFenceThrough.size());
   out.count("carriedRecoveryObjects", carriedRecoveryObjects.size());
-  uint64_t pendingBytes = 0;
-  for (const auto& [seq, r] : inFlight) pendingBytes += r.bytes;
-  out.count("inFlight", inFlight.size(), pendingBytes);  // Removed on confirmation or isolation/timeout.
+  // This table holds confirmation metadata. confirm.unconfirmedBytes reports logical WAL bytes.
+  out.count("inFlight", inFlight.size(), 0);
   out.count("incoming", incoming.size(), incomingBytes);  // Streams retire with owner identity; peerBufferBytes caps payload.
   uint64_t held = 0, heldBytes = 0, dropped = 0, fragmentBytes = 0;
   std::ostringstream streams; streams << '['; bool first = true;
@@ -10793,7 +10889,7 @@ std::string DurableLog::memoryJson() const {
   for (const auto& [id, channel] : channels) channelFacets += channel.openFacets.size();
   out.count("channelOpenFacets", channelFacets);
   out.count("peers", peers.size());  // Streams are reconciled to current peer identities; node-id metadata is retained.
-  out.count("peerQueue", queued, queuedBytes);  // Drained by append window; discarded on peer retirement.
+  out.count("peerQueue", queued, queuedBytes);  // Counts bytes owned by the queue. Disk markers carry no payload.
   out.count("rebuilding", rebuilding.size());  // Settled promise released by next openObject(), never its continuation.
   out.count("manifestGates", manifestGates.size());  // Only objects with local manifest writers or healers.
   out.count("settledRebuilds", settledRebuilds.size());  // Same next-open cleanup as rebuilding.

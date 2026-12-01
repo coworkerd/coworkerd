@@ -24,7 +24,9 @@
 #endif
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -3225,6 +3227,7 @@ struct DurableLogChannelTest {
         flight.part = part;
         flight.objectKey = record.key();
         flight.shipperKey = record.shipperKey();
+        flight.bytes = bytes->size();
         flight.peers = {"holder"};
       }
       log.pendingLogAppends.push_back({bytes, record.nodeSeq, flush});
@@ -3245,6 +3248,7 @@ struct DurableLogChannelTest {
     auto records = recoveryWal(name, pages);
     const auto path = log.ownerWalPath(9);
     uint64_t offset = legacyBytes + 4, payloadBytes = 0;
+    std::string firstFramesOnDisk;
     size_t frame = 0;
     for (size_t index = 0; index < parts; ++index) {
       if (index == 1) {
@@ -3260,6 +3264,7 @@ struct DurableLogChannelTest {
       for (size_t next = frame + 1; next < frame + count; ++next) record.frameBytes += records.at(next).frameBytes;
       record.frames = uint32_t(count);
       record.commits = index + 1 == parts;
+      if (index == 0) firstFramesOnDisk = record.frameBytes;
       frame += count;
       const auto size = append(std::move(record), TransactionPart{2, uint32_t(index), index + 1 == parts}, false);
       const auto sequence = uint64_t(index + 2);
@@ -3272,10 +3277,33 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(std::filesystem::file_size(path) == offset && log.recordBytes == legacyBytes + payloadBytes &&
         log.records.at(1)->size() == legacyBytes && log.confirmed.size() == 1);
 
+    auto memoryBytes = [](const DurableLog& source, const char* table) {
+      capnp::MallocMessageBuilder result;
+      auto root = result.initRoot<json::Json>();
+      const auto bytes = source.memoryJson();
+      capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);
+      return uint64_t(json::field(json::field(root, table), "bytes").getNumber());
+    };
+    auto metadataBytes = [&](const auto& entries) {
+      uint64_t size = 0;
+      for (const auto& [sequence, record] : entries) {
+        if (sequence > 1) {
+          KJ_REQUIRE(record.frameBytes.empty() && record.frameBytes.capacity() < page.size() &&
+              record.header.empty() && record.header.capacity() < page.size());
+        }
+        size += record.header.size() + record.frameBytes.size() +
+            record.objectName.size() + record.storageId.size() + record.facetName.size();
+      }
+      return size;
+    };
+    const auto parsedBytes = metadataBytes(log.parsed);
+    KJ_REQUIRE(memoryBytes(log, "records") == legacyBytes && memoryBytes(log, "parsed") == parsedBytes &&
+        memoryBytes(log, "inFlight") == 0);
+
     struct Receiving {
       std::string frame;
       std::vector<uint64_t> positions;
-      uint64_t last = 0, window = 0;
+      uint64_t last = 0, window = 0, queued = 0;
       bool holdFinal = false;
       kj::Own<kj::PromiseFulfiller<DurableLog::PeerSink::Accepted>> final;
     };
@@ -3287,7 +3315,15 @@ struct DurableLogChannelTest {
       bool supportsMultipartAppend() const override { return true; }
       kj::Promise<Accepted> append(std::string bytes, bool partial, uint32_t offset) override {
         KJ_REQUIRE(offset == received.frame.size() && bytes.size() <= (4u << 20));
-        received.window = std::max(received.window, log.peers.at("holder").inFlightBytes);
+        const auto& peer = log.peers.at("holder");
+        received.window = std::max(received.window, peer.inFlightBytes);
+        uint64_t queuedBytes = 0;
+        for (const auto& item : peer.queue) {
+          if (item.readFromOwnerLog) KJ_REQUIRE(item.bytes.empty());
+          queuedBytes += item.bytes.size();
+        }
+        KJ_REQUIRE(peer.queuedBytes == queuedBytes);
+        received.queued = std::max(received.queued, queuedBytes);
         received.frame += bytes;
         if (partial) return Accepted{received.last, {}};
         const auto record = decodeTransactionMetadata(std::string_view(received.frame).substr(4));
@@ -3333,6 +3369,7 @@ struct DurableLogChannelTest {
     log.openPeer("holder").wait(io.waitScope);
     until([&] { return received.final.get() != nullptr; });
     KJ_REQUIRE(received.positions.size() == parts + 1 && received.window <= (8u << 20) &&
+        received.queued == 0 && memoryBytes(log, "peerQueue") == 0 &&
         log.confirmed.size() == 1 && log.confirmations == 0);
     for (size_t i = 0; i < received.positions.size(); ++i) KJ_REQUIRE(received.positions[i] == i + 1);
     const auto resendBytes = log.ownerWalReadBytes, resendPeak = log.largestOwnerWalRead;
@@ -3342,21 +3379,88 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(log.confirmed.size() == parts + 1 && log.inFlight.empty());
 
     DurableTailAsk ask{ns, "owner", 1, 1, 9, 1, id, true};
+    const auto pageLimit = log.ownerWalParts.at({9, 2}).size;
+    auto pausedTail = [&](auto update, bool useDefaultPageLimit = false) {
+      struct Pause {
+        std::atomic<bool> started{false};
+        std::promise<void> resume;
+      };
+      auto pause = std::make_shared<Pause>();
+      log.ownerTailReadHookForTest = [pause] {
+        if (pause->started.exchange(true)) return;
+        KJ_REQUIRE(pause->resume.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+      };
+      auto waiting = (useDefaultPageLimit ? log.readRemoteTail(ask) : log.readRemoteTailPage(ask, pageLimit))
+          .eagerlyEvaluate(nullptr);
+      bool resumed = false;
+      auto resume = [&] {
+        if (!resumed) {
+          pause->resume.set_value();
+          resumed = true;
+        }
+      };
+      KJ_DEFER({ resume(); log.ownerTailReadHookForTest = {}; });
+      until([&] { return pause->started.load(); });
+      const auto before = log.ownerWalReads;
+      DurableTailAsk other{ns, "owner", 1, ask.shardEpoch, 9, 0, neighbor};
+      const auto reply = timer.timeoutAfter(2 * kj::SECONDS, log.readRemoteTail(other)).wait(io.waitScope);
+      KJ_REQUIRE(reply.refusal.empty() && reply.ownerConfirmed && reply.count == 1 && reply.lastSeq == 1 &&
+          reply.records.front().record.frameBytes == recoveryPage(ns + "/" + neighbor, page).frameBytes &&
+          log.ownerWalReads == before && !waiting.poll(io.waitScope));
+      update();
+      resume();
+      return waiting.wait(io.waitScope);
+    };
+    auto refusedWithoutEvidence = [](const DurableTailAnswer& answer) {
+      return !answer.refusal.empty() && !answer.ownerConfirmed && !answer.more && answer.records.empty() &&
+          !answer.firstSeq && !answer.lastSeq && !answer.count && !answer.droppedTo;
+    };
     const auto firstPageReads = log.ownerWalReads;
-    const auto firstPage = log.tailForPage(ask, true, log.ownerWalParts.at({9, 2}).size);
-    KJ_REQUIRE(firstPage.refusal.empty() && firstPage.count == 1 && firstPage.lastSeq == 2 && firstPage.more &&
-        log.ownerWalReads == firstPageReads + 1);
+    const auto firstReadBytes = log.ownerWalReadBytes;
+    const auto firstPage = pausedTail([] {});
+    KJ_REQUIRE(firstPage.refusal.empty() && firstPage.ownerConfirmed && firstPage.count == 1 &&
+        firstPage.firstSeq == 2 && firstPage.lastSeq == 2 && firstPage.more && firstPage.records.front().part &&
+        firstPage.records.front().part->number == 0 && firstPage.records.front().record.frameBytes == firstFramesOnDisk &&
+        log.ownerWalReads == firstPageReads + 1 && log.ownerWalReadBytes - firstReadBytes == pageLimit);
+    auto next = ask;
+    next.afterSeq = firstPage.lastSeq;
+    const auto nextLimit = log.ownerWalParts.at({9, 3}).size;
+    const auto nextReadBytes = log.ownerWalReadBytes;
+    const auto nextPage = log.readRemoteTailPage(next, nextLimit - 1).wait(io.waitScope);
+    KJ_REQUIRE(nextPage.refusal.empty() && nextPage.count == 1 && nextPage.firstSeq == 3 && nextPage.lastSeq == 3 &&
+        nextPage.more && nextPage.records.front().part && nextPage.records.front().part->number == 1 &&
+        log.ownerWalReadBytes - nextReadBytes == nextLimit);
+    auto legacyAsk = ask;
+    legacyAsk.acceptMultipart = false;
+    const auto beforeLegacy = log.ownerWalReads;
+    KJ_REQUIRE(refusedWithoutEvidence(log.readRemoteTail(legacyAsk).wait(io.waitScope)) &&
+        log.ownerWalReads == beforeLegacy);
 
     if (mode.ends_with("-rotation")) {
-      log.setNodeEpoch(10).wait(io.waitScope);
+      // An exclusion, a live owner advance, and node rotation each invalidate a page selected before I/O.
+      KJ_REQUIRE(refusedWithoutEvidence(pausedTail([&] { log.isolated.insert(2); }, true)));
+      log.isolated.erase(2);
+      KJ_REQUIRE(refusedWithoutEvidence(pausedTail([&] {
+        KJ_REQUIRE(log.openObject({ns, id, "", 1, 2, 1}, false).wait(io.waitScope).ready);
+      })));
+      KJ_REQUIRE(refusedWithoutEvidence(pausedTail([&] { log.setNodeEpoch(10).wait(io.waitScope); })));
       KJ_REQUIRE(log.ownerWalParts.size() == parts && log.records.empty() &&
           log.earlier.at(9).at(2).frameBytes.empty() && log.earlier.at(9).at(parts + 1).frameBytes.empty());
+      KJ_REQUIRE(memoryBytes(log, "earlierRecords") == metadataBytes(log.earlier.at(9)));
       const auto before = log.ownerWalReads;
-      const auto tail = log.tailForPage(ask, true, log.ownerWalParts.at({9, 2}).size);
+      const auto tail = log.readRemoteTailPage(ask, pageLimit).wait(io.waitScope);
       KJ_REQUIRE(tail.refusal.empty() && tail.count == 1 && tail.records.front().record.nodeEpoch == 9 &&
-          log.ownerWalReads == before + 1);
+          tail.records.front().record.frameBytes == firstFramesOnDisk && log.ownerWalReads == before + 1);
       KJ_REQUIRE(append(recoveryPage(ns + "/" + neighbor, page), {}, true) == legacyBytes);
       KJ_REQUIRE(log.records.contains(1) && !log.ownerWalParts.contains({10, 1}));
+      // The neighboring RPC repeats the same shard fence while this page is
+      // in flight. An unchanged fence leaves both answers valid.
+      ask.shardEpoch = 3;
+      const auto sameFence = pausedTail([] {});
+      KJ_REQUIRE(sameFence.refusal.empty() && sameFence.ownerConfirmed && sameFence.count == 1 &&
+          sameFence.records.front().record.frameBytes == firstFramesOnDisk);
+      std::cerr << "owner-tail unrelated-while-paused=1 exclusion-refused=1 owner-advance-refused=1 "
+          "rotation-refused=1 repeated-fence-accepted=1\n";
       return;
     }
 
@@ -3365,18 +3469,19 @@ struct DurableLogChannelTest {
     log.waitForLogWrites().wait(io.waitScope);
     log.settings.config.segmentBytes = 6u << 20;
     std::filesystem::rename(path, saved);
-    const auto missing = log.tailForPage(ask, true, log.ownerWalParts.at({9, 2}).size);
-    KJ_REQUIRE(!missing.refusal.empty() && !missing.ownerConfirmed && missing.records.empty());
+    const auto missing = log.readRemoteTailPage(ask, pageLimit).wait(io.waitScope);
+    KJ_REQUIRE(refusedWithoutEvidence(missing));
     const auto readError = kj::runCatchingExceptions([&] { log.sealNow("missing-owner-log").wait(io.waitScope); });
     KJ_REQUIRE(readError != kj::none && isStorageFailure(KJ_ASSERT_NONNULL(readError)));
     KJ_REQUIRE(log.sealedSeq == 1 && !log.readManifest(ns, id).wait(io.waitScope) && log.ownerWalParts.size() == parts);
     std::filesystem::copy_file(saved, path);
-    const auto replaced = log.tailForPage(ask, true, log.ownerWalParts.at({9, 2}).size);
-    KJ_REQUIRE(!replaced.refusal.empty() && !replaced.ownerConfirmed && replaced.records.empty());
+    const auto replaced = log.readRemoteTailPage(ask, pageLimit).wait(io.waitScope);
+    KJ_REQUIRE(refusedWithoutEvidence(replaced));
     std::filesystem::rename(saved, path);
 
     // A new process restores offsets from the same framed WAL for the
     // predecessor rather than retaining the decoded multipart bytes.
+    uint64_t restoredMetadataBytes = 0;
     {
       DurableLog restarted(settings, config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, {});
       restarted.readOwnLog(false).wait(io.waitScope);
@@ -3388,7 +3493,9 @@ struct DurableLogChannelTest {
           restored->record.frameBytes == firstPage.records.front().record.frameBytes);
       // Restored evidence retains the existing requirement to publish before
       // it can answer as a complete predecessor, even when the bytes are readable.
-      KJ_REQUIRE(restarted.tailForPage(ask, true, log.ownerWalParts.at({9, 2}).size).records.empty());
+      KJ_REQUIRE(restarted.readRemoteTailPage(ask, pageLimit).wait(io.waitScope).records.empty());
+      restoredMetadataBytes = metadataBytes(restarted.earlier.at(9));
+      KJ_REQUIRE(memoryBytes(restarted, "earlierRecords") == restoredMetadataBytes);
     }
     const auto beforeSeal = log.ownerWalReadBytes;
     log.sealNow("owner-paged-seal").wait(io.waitScope);
@@ -3398,7 +3505,9 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(log.ownerWalReadBytes - beforeSeal == payloadBytes && log.records.empty() && log.ownerWalParts.empty() &&
         log.sealedSeq == parts + 1);
     std::cerr << "owner-wal parts=" << parts << " unsealed-multipart-bytes=" << payloadBytes
-        << " resident-multipart-bytes=0 resend-bytes=" << resendBytes << " largest-resend-read=" << resendPeak
+        << " resident-multipart-bytes=0 parsed-metadata-bytes=" << parsedBytes
+        << " earlier-records-bytes=" << restoredMetadataBytes << " peer-queue-peak-bytes=" << received.queued
+        << " first-tail-read-bytes=" << pageLimit << " resend-bytes=" << resendBytes << " largest-resend-read=" << resendPeak
         << " seal-payload-bytes=" << log.ownerWalReadBytes - beforeSeal << " trim=" << log.sealedSeq << '\n';
   }
 
