@@ -10,15 +10,17 @@ import { Cluster, eventually } from './cluster.mjs';
 
 const [kernelArg, sizeArg, output, mode, ...extra] = process.argv.slice(2);
 const releaseSmoke = mode === '--release-smoke';
+const releaseCounts = mode === '--release-counts';
+const bounded = releaseSmoke || releaseCounts;
 assert.ok(kernelArg && ['2', '16'].includes(sizeArg) && output &&
-  (mode === undefined || releaseSmoke) && extra.length === 0,
-  'Usage: node tests/cluster/websocket-default-capacity.mjs <verified-kernel> <2|16> <new-jsonl> [--release-smoke]');
+  (mode === undefined || bounded) && extra.length === 0,
+  'Usage: node tests/cluster/websocket-default-capacity.mjs <verified-kernel> <2|16> <new-jsonl> [--release-smoke|--release-counts]');
 
 const bytes = Number(sizeArg) * 1024 ** 3;
 const timeoutMs = 3000;
 const descriptorLimit = Number(process.env.COWORKERD_FILL_NOFILE ?? 0);
 assert.ok(Number.isSafeInteger(descriptorLimit) && descriptorLimit >= 0, 'COWORKERD_FILL_NOFILE must be an integer');
-assert.ok(!releaseSmoke || descriptorLimit === 0, 'The release smoke uses default descriptor limits');
+assert.ok(!bounded || descriptorLimit === 0, 'The bounded release checks use default descriptor limits');
 const expectedResource = descriptorLimit > 0 ? 'descriptors' : undefined;
 const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
 const controller = new AbortController();
@@ -38,13 +40,17 @@ const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-default-ws-'
   singleNode: true,
   // Use provisioned cgroup memory and omit the local-routing and pool settings
   // that the shared cluster fixture normally supplies.
-  nodeComposeResources: { mem_limit: bytes, memswap_limit: bytes, cpus: releaseSmoke ? 2 : 6,
+  nodeComposeResources: { mem_limit: bytes, memswap_limit: bytes, cpus: bounded ? 2 : 6,
     ...(descriptorLimit > 0 && { ulimits: { nofile: { soft: descriptorLimit, hard: descriptorLimit } } }) },
   configureNode: () => ({ ingressPlacement: undefined, processPool: undefined }),
 });
 const [node] = cluster.nodes;
 const sockets = [];
 const clientCloseCodes = {};
+const tenantName = 'websocket-defaults';
+const workerName = 'idle';
+const workerId = tenantName + '/' + workerName;
+const boundedCount = 600;
 const worker = `
   export default { fetch(request) {
     if (request.headers.get('upgrade') !== 'websocket') return new Response('available');
@@ -162,6 +168,10 @@ function stateEvidence(current) {
       ordinaryServer: entry.sandbox?.ordinaryServer, restartCount: entry.restartCount, exitCount: entry.exitCount,
       rotationCount: entry.rotationCount, openContexts: entry.openContexts, dispatchedCount: entry.dispatchedCount,
       resourceBudget: entry.lifecycle?.resourceBudget, limitEvents: entry.limitEvents,
+      ...(releaseCounts && {
+        residentWorkers: entry.lifecycle?.residentWorkers?.filter(row => row.workerId === workerId),
+        incoming: entry.incoming, retiring: entry.retiring,
+      }),
     })),
     readiness: current.readiness.ready,
     drain: { draining: current.drain.draining, phase: current.drain.phase },
@@ -202,6 +212,18 @@ async function readState(phase, expectedOpen, releasedFrom) {
     assert.equal(last.webSockets.execution.open, expectedOpen, 'webSockets.execution.open');
     assert.equal(last.placement.inFlight.total, 0);
     assert.equal(inFlight, 0);
+    if (releaseCounts) {
+      // This row is published by the child on the lifecycle channel for this
+      // generation. Only the fixture's upgraded invocations remain active.
+      const { residentWorkers, incoming, retiring } = last.ordinary[0];
+      assert.equal(incoming, null);
+      assert.deepEqual(retiring, []);
+      assert.ok(Array.isArray(residentWorkers), 'child lifecycle sample');
+      assert.ok(residentWorkers.every(row => row.versionId === 'v1' && !row.loading &&
+        Number.isSafeInteger(row.active) && row.active >= 0), 'child lifecycle reports ready Worker copies');
+      assert.equal(residentWorkers.reduce((total, worker) => total + worker.active, 0),
+        expectedOpen, 'child active contexts for WebSocket fixture');
+    }
     if (releasedFrom) {
       assert.ok(last.descriptors.ingress < releasedFrom.descriptors.ingress, 'ingress descriptor credit returned');
       assert.ok(last.memory.ingressBytes < releasedFrom.memory.ingressBytes, 'ingress byte credit returned');
@@ -239,22 +261,22 @@ async function readState(phase, expectedOpen, releasedFrom) {
 try {
   await record('setup', { requestedBytes: bytes, dockerMemoryBytes: Number(dockerMemory),
     architecture, kernelVersion, nodeVersion: process.version, timeoutMs, descriptorLimit,
-    mode: releaseSmoke ? 'release-smoke' : 'capacity', project: cluster.project });
+    mode: mode?.slice(2) ?? 'capacity', project: cluster.project });
   await cluster.start();
   const config = JSON.parse(await readFile(join(cluster.directory, node + '.json'), 'utf8'));
   for (const field of ['ingress', 'ingressPlacement', 'processPool', 'placement', 'quarantineProcesses',
     'durableObjects', 'memoryBudgetBytes']) {
     assert.ok(!Object.hasOwn(config, field), 'Expected the product default for ' + field);
   }
-  const tenant = await cluster.tenant('websocket-defaults');
-  await cluster.deploy(tenant, 'idle', worker);
-  const { activeVersion, versions, valid } = await cluster.api(tenant.path + '/workers/idle');
+  const tenant = await cluster.tenant(tenantName);
+  await cluster.deploy(tenant, workerName, worker);
+  const { activeVersion, versions, valid } = await cluster.api(tenant.path + '/workers/' + workerName);
   assert.equal(activeVersion, 'v1');
   assert.equal(valid, true);
   const { definitionHash, contentHash } = versions.find(version => version.versionId === activeVersion);
   assert.match(contentHash, /^[a-f0-9]{64}$/);
   await record('deployment', { activeVersion, definitionHash, contentHash });
-  const url = new URL('/' + tenant.name + '/idle', cluster.urls[node]);
+  const url = new URL('/' + workerId, cluster.urls[node]);
   const socketUrl = new URL(url);
   socketUrl.protocol = 'ws:';
 
@@ -278,7 +300,17 @@ try {
     return { resource, receipt };
   };
   let full;
-  if (releaseSmoke) {
+  if (releaseCounts) {
+    for (let index = 0; index < boundedCount; ++index) {
+      assert.ok(sockets.every(socket => socket.readyState === WebSocket.OPEN), 'a previous socket closed during setup');
+      const attempt = await upgrade(socketUrl);
+      if (attempt.outcome !== 'open') await record('upgrade-failed', { index: index + 1, attempt, clients: clients() });
+      assert.equal(attempt.outcome, 'open', JSON.stringify(attempt));
+    }
+    const message = await echo(sockets[0], 'all-open');
+    full = await readState('all-open', boundedCount);
+    await record('all-open', { open: sockets.length, message, full });
+  } else if (releaseSmoke) {
     for (let index = 0; index < 2; ++index) {
       const attempt = await upgrade(socketUrl);
       assert.equal(attempt.outcome, 'open', JSON.stringify(attempt));
@@ -337,12 +369,26 @@ try {
   const survivorEcho = await echo(sockets[0], 'survived-close');
   await record('after-close', { open: sockets.length, plain: recovered, survivorEcho, state: recovery });
 
-  const replacement = await upgrade(socketUrl);
-  assert.equal(replacement.outcome, 'open', JSON.stringify(replacement));
-  const replacementEcho = await echo(sockets.at(-1), 'new-connection');
-  assert.ok(sockets.every(connection => connection.readyState === WebSocket.OPEN));
-  await record('complete', { ceiling, releaseCount, replacement, replacementEcho,
-    state: await readState('complete', sockets.length) });
+  if (releaseCounts) {
+    const remaining = sockets.length;
+    for (let closed = 0; closed < remaining; closed += 16) {
+      const batch = await closeNormally(sockets.splice(0, 16));
+      assert.deepEqual(batch, Array(Math.min(16, remaining - closed)).fill(1000));
+    }
+    const drained = await readState('all-closed', 0);
+    await record('all-closed', { state: drained });
+    assert.equal(drained.memory.ingressBytes, initial.memory.ingressBytes);
+    assert.deepEqual(drained.clients.closeCodes, { 1000: boundedCount });
+    assert.deepEqual(drained.webSockets.ingress.closeCodes, { 1000: boundedCount });
+    assert.deepEqual(drained.webSockets.execution.closeCodes, { 1000: boundedCount });
+  } else {
+    const replacement = await upgrade(socketUrl);
+    assert.equal(replacement.outcome, 'open', JSON.stringify(replacement));
+    const replacementEcho = await echo(sockets.at(-1), 'new-connection');
+    assert.ok(sockets.every(connection => connection.readyState === WebSocket.OPEN));
+    await record('complete', { ceiling, releaseCount, replacement, replacementEcho,
+      state: await readState('complete', sockets.length) });
+  }
 
   if (releaseSmoke) {
     const finalCloseCodes = await closeNormally(sockets.splice(0));
