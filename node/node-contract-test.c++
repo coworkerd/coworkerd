@@ -1328,6 +1328,18 @@ void ordinaryResourceAdmission() {
   }
   KJ_REQUIRE((execution->snapshot() == NativeExecutionByteBudget::Totals{}));
 
+  // A cancellation frame's lifetime uses the same real memory budget as
+  // other retained execution data.
+  auto sql = std::make_shared<NativeExecutionByteBudget>(96 * 1024);
+  {
+    NativeExecutionByteCredit first(sql, NativeExecutionBytes::SQL_CANCEL, 48 * 1024);
+    NativeExecutionByteCredit second(sql, NativeExecutionBytes::SQL_CANCEL, 40 * 1024);
+    NativeExecutionByteCredit excess(sql, NativeExecutionBytes::SQL_CANCEL, 9 * 1024);
+    KJ_REQUIRE(first.isAcquired() && second.isAcquired() && !excess.isAcquired());
+    KJ_REQUIRE(sql->snapshot()[static_cast<size_t>(NativeExecutionBytes::SQL_CANCEL)] == 88 * 1024);
+  }
+  KJ_REQUIRE((sql->snapshot() == NativeExecutionByteBudget::Totals{}));
+
   constexpr uint64_t MiB = 1ull << 20;
   constexpr uint64_t budget = 200 * MiB;
   KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 8) * MiB, budget) == nullptr);

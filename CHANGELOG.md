@@ -31,7 +31,7 @@
 - Durable admission now accounts for retained memory and actual descriptors. The compatibility field
   `processPool.inFlightLimit` no longer sets a durable call ceiling, and startup configuration no longer
   emits `processPool.durableInFlightLimit`. In authenticated node state, `processes.nativeExecutionMemory`
-  shows retained bytes by use, and `processes.invocationDescriptors` includes `egressClient` and
+  shows retained bytes by use, including `sqlCancelBytes`, and `processes.invocationDescriptors` includes `egressClient` and
   `egressUpstream`. The default WebSocket ceiling is 2,048, subject to the host descriptor limit.
   [Cluster state reference](docs/cluster-state.md)
 

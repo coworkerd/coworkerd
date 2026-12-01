@@ -115,7 +115,7 @@ private:
 
 enum class NativeExecutionBytes : uint8_t {
   REGISTRATION, WAITER, SESSION, OPEN, ATTEMPT, BULK_SEND, BULK_RECEIVE,
-  INGRESS, BINDING, EGRESS, COUNT
+  INGRESS, BINDING, EGRESS, SQL_CANCEL, COUNT
 };
 
 class NativeExecutionByteBudget {

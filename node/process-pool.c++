@@ -318,15 +318,11 @@ std::string hex(const unsigned char* bytes, unsigned int length) {
 }
 struct DurableBudgetRegistry {
   struct SqlFrame {
-    SqlFrame(uint64_t ticket, kj::Array<capnp::word> words, std::shared_ptr<size_t> reserved, size_t charge)
-        : ticket(ticket), words(kj::mv(words)), reserved(std::move(reserved)), charge(charge) {
-      *this->reserved += charge;
-    }
-    ~SqlFrame() { *reserved -= charge; }
+    SqlFrame(uint64_t ticket, kj::Array<capnp::word> words, kj::Own<NativeExecutionByteCredit> memory)
+        : ticket(ticket), words(kj::mv(words)), memory(kj::mv(memory)) {}
     uint64_t ticket;
     kj::Array<capnp::word> words;
-    std::shared_ptr<size_t> reserved;
-    size_t charge;
+    kj::Own<NativeExecutionByteCredit> memory;
   };
 
   struct SqlAttempt {
@@ -341,7 +337,8 @@ struct DurableBudgetRegistry {
     bool canceled = false;
   };
 
-  bool reserveSql(uint64_t ticket, const NativeExecutionAttempt& attempt) {
+  bool reserveSql(uint64_t ticket, const NativeExecutionAttempt& attempt,
+      const std::shared_ptr<NativeExecutionByteBudget>& pool) {
     capnp::MallocMessageBuilder message;
     auto cancel = message.initRoot<v1::rpc::NativeSqlCancel>();
     cancel.setBudgetTicket(ticket);
@@ -350,13 +347,15 @@ struct DurableBudgetRegistry {
     const uint64_t size = payload.asBytes().size();
     if (size > 512) return false;
     constexpr size_t FRAME_METADATA = 192;
-    constexpr size_t CONTROL_BYTES = 64 * 1024;
-    const size_t charge = size + sizeof(size) + FRAME_METADATA;
-    if (charge > CONTROL_BYTES - *sqlReserved) return false;
+    const size_t charge = size + sizeof(size) + FRAME_METADATA + sizeof(NativeExecutionByteCredit);
+    // Reserve before issuing the Open. Cancellation then needs no fresh
+    // memory, even if the node has reached its limit by the time it cancels.
+    auto credit = kj::heap<NativeExecutionByteCredit>(pool, NativeExecutionBytes::SQL_CANCEL, charge);
+    if (!credit->isAcquired()) return false;
     auto buffer = kj::heapArray<capnp::word>(payload.size() + 1);
     memcpy(buffer.asBytes().begin(), &size, sizeof(size));
     memcpy(buffer.slice(1).asBytes().begin(), payload.asBytes().begin(), size);
-    auto frame = std::make_shared<SqlFrame>(ticket, kj::mv(buffer), sqlReserved, charge);
+    auto frame = std::make_shared<SqlFrame>(ticket, kj::mv(buffer), kj::mv(credit));
     KJ_ASSERT(sqlAttempts.emplace(ticket, SqlAttempt{attempt.endpoint.sessionIncarnation, std::move(frame)}).second);
     return true;
   }
@@ -421,7 +420,6 @@ struct DurableBudgetRegistry {
   bool connected = true;
   bool drainPending = false;
   std::map<uint64_t, capnp::Capability::Client> tokens;
-  std::shared_ptr<size_t> sqlReserved = std::make_shared<size_t>(0);
   std::map<uint64_t, SqlAttempt> sqlAttempts;
   std::list<std::shared_ptr<SqlFrame>> sqlOutgoing;
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> controlWake;
@@ -1027,7 +1025,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         sequence = attempt.sequence;
         if (sqlCall) {
           KJ_REQUIRE(budgetTicket != 0, "shared SQL must have a durable budget ticket");
-          if (!durableBudgets->reserveSql(budgetTicket, attempt))
+          if (!durableBudgets->reserveSql(budgetTicket, attempt, sharedMemory))
             refuseCapacity("native SQL cancellation memory");
           auto identified = std::make_shared<NativeExecutionAttempt>(
               NativeExecutionAttempt{endpoint, kj::str(attempt.invocationId), sequence});
@@ -4959,6 +4957,7 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"ingressBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::INGRESS)]
       << ",\"bindingBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::BINDING)]
       << ",\"egressBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::EGRESS)]
+      << ",\"sqlCancelBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::SQL_CANCEL)]
       << ",\"bulkSendPeakBytes\":" << nativePeak[static_cast<size_t>(NativeExecutionBytes::BULK_SEND)]
       << ",\"bulkReceivePeakBytes\":" << nativePeak[static_cast<size_t>(NativeExecutionBytes::BULK_RECEIVE)]
       << ",\"queuedWriteBytes\":" << nativeQueued << ",\"activeWriteBytes\":" << nativeWriting
