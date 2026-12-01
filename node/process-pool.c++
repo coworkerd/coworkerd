@@ -394,7 +394,18 @@ struct DurableBudgetRegistry {
 
   void queueSql(SqlAttempt& attempt) {
     sqlOutgoing.splice(sqlOutgoing.end(), attempt.unsent);
-    KJ_IF_SOME(wake, sqlWake) {
+    wakeControlWriter();
+  }
+
+  bool requestExecutionDrain() {
+    if (!connected) return false;
+    drainPending = true;
+    wakeControlWriter();
+    return true;
+  }
+
+  void wakeControlWriter() {
+    KJ_IF_SOME(wake, controlWake) {
       if (wake->isWaiting()) wake->fulfill();
     }
   }
@@ -408,11 +419,12 @@ struct DurableBudgetRegistry {
 
   uint64_t nextTicket = 1;
   bool connected = true;
+  bool drainPending = false;
   std::map<uint64_t, capnp::Capability::Client> tokens;
   std::shared_ptr<size_t> sqlReserved = std::make_shared<size_t>(0);
   std::map<uint64_t, SqlAttempt> sqlAttempts;
   std::list<std::shared_ptr<SqlFrame>> sqlOutgoing;
-  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> sqlWake;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> controlWake;
 };
 
 class RuntimeConnection final: private kj::TaskSet::ErrorHandler,
@@ -433,6 +445,12 @@ public:
     if (credit.get() != nullptr) socket = kj::mv(socket).attach(kj::mv(credit));
     co_return kj::mv(socket);
   }
+  void beginSharedDrain() {
+    // The successor is already the placement target. Retain these references
+    // until the child fences each session and receives its observer response.
+    sharedRetiring = true;
+  }
+  bool awaitingSharedDrain() const { return !sharedExecutions.empty(); }
   void retireSharedSessions() {
     sharedRetiring = true;
     sharedSessionRoutes.clear();
@@ -477,6 +495,7 @@ private:
       std::string incarnation, uint64_t generation, uint64_t fencedSession);
   void rememberSharedRoute(std::string key, uint64_t session);
   void forgetSharedRoute(std::string_view route, uint64_t session);
+  void forgetSharedExecution(uint64_t session, const std::weak_ptr<NativeRpcSession>& expected);
   using SharedRoutes = std::list<std::string>;
   struct SharedExecution {
     NativeExecutionEndpoint endpoint;
@@ -591,6 +610,7 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::findSharedSess
   key = incarnation + "\n" + key;
   if (auto found = sharedSessionRoutes.find(key); found != sharedSessionRoutes.end() && found->second.session != fencedSession) {
     auto& execution = sharedExecutions.at(found->second.session);
+    if (execution.socket->isDraining()) co_return ExecutionSession{};
     auto& routes = execution.routes;
     routes.splice(routes.begin(), routes, found->second.recent);
     co_return execution.socket;
@@ -680,7 +700,8 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::registerShared
     if (endpoint.sessionIncarnation == fencedSession) co_return std::shared_ptr<NativeRpcSession>{};
     if (registration.reuseRegisteredSession) {
       auto existing = sharedExecutions.find(endpoint.sessionIncarnation);
-      if (existing == sharedExecutions.end() || existing->second.endpoint != endpoint)
+      if (existing == sharedExecutions.end() || existing->second.endpoint != endpoint ||
+          existing->second.socket->isDraining())
         co_return std::shared_ptr<NativeRpcSession>{};
       rememberSharedRoute(std::move(key), endpoint.sessionIncarnation);
       co_return existing->second.socket;
@@ -696,17 +717,30 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::registerShared
   socket->enableBulkTransfer(sharedMemory);
   KJ_REQUIRE(sharedExecutions.emplace(id, SharedExecution{std::move(endpoint), socket, {}}).second,
       "duplicate live native execution session");
-  tasks.add(socket->onDisconnect().then(
-      [this, id, expected = std::weak_ptr<NativeRpcSession>(socket)] {
+  std::weak_ptr<NativeRpcSession> expected = socket;
+  tasks.add(socket->onDisconnect().then([this, id, expected] {
     if (durableBudgets) durableBudgets->cancelSessionSql(id);
-    auto at = sharedExecutions.find(id);
-    if (at != sharedExecutions.end() && at->second.socket == expected.lock()) {
-      while (!at->second.routes.empty()) forgetSharedRoute(at->second.routes.back(), id);
-      sharedExecutions.erase(at);
+    forgetSharedExecution(id, expected);
+  }));
+  tasks.add(socket->observeDrain([durable = threadedDurable, id, generation] {
+    if (traceNativeSessions()) {
+      fprintf(stderr, "[native-shared-drain-test] notified %s generation=%llu session=%llu\n",
+          durable ? "durable" : "ordinary", (unsigned long long)generation, (unsigned long long)id);
     }
+  }).then([this, id, expected] {
+    forgetSharedExecution(id, expected);
+  }, [this, id, expected](kj::Exception&&) {
+    forgetSharedExecution(id, expected);
   }));
   rememberSharedRoute(std::move(key), id);
   co_return socket;
+}
+
+void RuntimeConnection::forgetSharedExecution(uint64_t id, const std::weak_ptr<NativeRpcSession>& expected) {
+  auto at = sharedExecutions.find(id);
+  if (at == sharedExecutions.end() || at->second.socket != expected.lock()) return;
+  while (!at->second.routes.empty()) forgetSharedRoute(at->second.routes.back(), id);
+  sharedExecutions.erase(at);
 }
 
 kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj::String descriptor,
@@ -829,6 +863,14 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       kj::throwRecoverableException(tagRpcError(
           KJ_EXCEPTION(DISCONNECTED, reason), "PROCESS_UNAVAILABLE"));
     };
+    if (shared && shared->isDraining()) {
+      if (traceNativeSessions()) {
+        fprintf(stderr, "[native-shared-drain-test] blocked %s generation=%llu invocation=%s\n",
+            threadedDurable ? "durable" : "ordinary", (unsigned long long)call->generation,
+            call->invocationId.c_str());
+      }
+      refuseOwner("shared execution session is draining", PreExecutionRefusal::RETIRING);
+    }
     if (sharedRetiring)
       refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
     if (!shared)
@@ -3260,18 +3302,37 @@ public:
       p->drainEvents();
     }
   }
-  kj::Promise<void> writeDurableSqlControl(ProcessGeneration& p, kj::UnixEventPort::FdObserver& observer) {
-    auto& registry = *p.durableBudgets;
+  bool requestExecutionDrain(ProcessGeneration& process) {
+    if (process.durableBudgets) return process.durableBudgets->requestExecutionDrain();
+    // Ordinary generations have no other writer on this control socket.
+    auto drain = v1::rpc::NATIVE_EXECUTION_DRAIN_CONTROL;
+    const auto bytes = kj::arrayPtr(&drain, 1).asBytes();
     size_t offset = 0;
+    while (offset < bytes.size()) {
+      const auto sent = send(process.parentWrite, bytes.begin() + offset, bytes.size() - offset,
+          MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (sent < 0 && errno == EINTR) continue;
+      if (sent <= 0) return false;
+      offset += sent;
+    }
+    return true;
+  }
+
+  kj::Promise<void> writeDurableParentControl(ProcessGeneration& p, kj::UnixEventPort::FdObserver& observer) {
+    auto& registry = *p.durableBudgets;
+    auto drain = v1::rpc::NATIVE_EXECUTION_DRAIN_CONTROL;
+    size_t offset = 0;
+    bool writingDrain = false;
     for (;;) {
-      if (registry.sqlOutgoing.empty()) {
+      if (offset == 0) writingDrain = registry.drainPending;
+      if (!writingDrain && registry.sqlOutgoing.empty()) {
         auto ready = kj::newPromiseAndFulfiller<void>();
-        registry.sqlWake = kj::mv(ready.fulfiller);
-        KJ_DEFER(registry.sqlWake = kj::none);
+        registry.controlWake = kj::mv(ready.fulfiller);
+        KJ_DEFER(registry.controlWake = kj::none);
         co_await ready.promise;
         continue;
       }
-      auto bytes = registry.sqlOutgoing.front()->words.asBytes();
+      auto bytes = writingDrain ? kj::arrayPtr(&drain, 1).asBytes() : registry.sqlOutgoing.front()->words.asBytes();
       const auto written = send(p.parentWrite, bytes.begin() + offset, bytes.size() - offset,
           MSG_DONTWAIT | MSG_NOSIGNAL);
       if (written < 0 && errno == EINTR) continue;
@@ -3282,9 +3343,13 @@ public:
       if (written <= 0) co_return;
       offset += written;
       if (offset == bytes.size()) {
-        fprintf(stderr, "[native-shared-sql-test] sent generation=%llu ticket=%llu\n",
-            (unsigned long long)p.generation, (unsigned long long)registry.sqlOutgoing.front()->ticket);
-        registry.sqlOutgoing.pop_front();
+        if (writingDrain) {
+          registry.drainPending = false;
+        } else {
+          fprintf(stderr, "[native-shared-sql-test] sent generation=%llu ticket=%llu\n",
+              (unsigned long long)p.generation, (unsigned long long)registry.sqlOutgoing.front()->ticket);
+          registry.sqlOutgoing.pop_front();
+        }
         offset = 0;
       }
     }
@@ -3328,7 +3393,7 @@ public:
     auto& registry = *p->durableBudgets;
     KJ_DEFER(registry.disconnect());
     kj::UnixEventPort::FdObserver observer(eventPort, p->parentWrite, kj::UnixEventPort::FdObserver::OBSERVE_READ_WRITE);
-    auto channel = readDurableBudgets(*p, observer).exclusiveJoin(writeDurableSqlControl(*p, observer));
+    auto channel = readDurableBudgets(*p, observer).exclusiveJoin(writeDurableParentControl(*p, observer));
     co_await kj::mv(channel);
     registry.disconnect();
     if (p->pid > 0 && !p->closing && !p->plannedExit && !closingAll) {
@@ -4010,7 +4075,13 @@ public:
       r.contextsAtSwitch = old->openContexts.size();
       r.backgroundAtSwitch = old->backgroundContexts();
       old->retiring = true;
-      if (old->runtime != nullptr) old->runtime->retireSharedSessions();
+      if (old->runtime != nullptr) {
+        old->runtime->beginSharedDrain();
+        if (!requestExecutionDrain(*old)) {
+          KJ_LOG(WARNING, "could not start native execution drain", old->id.c_str(), old->generation);
+          old->runtime->retireSharedSessions();
+        }
+      }
       if (old->state == "ready") old->state = "draining";
       s.retiring.push_back(old);
       event(*old, "drain", r.reason);
@@ -4022,6 +4093,7 @@ public:
   }
   // Drained: no call in flight and, where workerd reports it, no open request context.
   bool drained(Rotation& r, double now) {
+    if (r.old->runtime != nullptr && r.old->runtime->awaitingSharedDrain()) return false;
     return generationDrained(*r.old, r.switchedAt, now, drainAllowance(*r.old), r.lastLifecycleCheck, r.clearedContexts);
   }
   uint64_t drainAllowance(const ProcessGeneration& process) const {

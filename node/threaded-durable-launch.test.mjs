@@ -1249,7 +1249,35 @@ fixtureRun: try {
         const url = `http://127.0.0.1:${port}${route}`;
         const warm = await fetch(`${url}&marker=before-rotation`, {signal: AbortSignal.timeout(5000)});
         assert.equal(warm.status, 200);
-        await warm.text();
+        const warmBody = await warm.json();
+        const warmOpen = await observe(() => receipts(role).at(-1), 'old session is ready before rotation');
+        assert.equal(warmOpen.generation, previous.generation);
+        const beforeHeld = receipts(role).length;
+        let input;
+        const upload = new ReadableStream({start(controller) {
+          input = controller;
+          controller.enqueue(new Uint8Array(8192));
+        }});
+        let heldFinished = false;
+        const held = fetch(`${url}&hold&marker=accepted-before-rotation`, {
+          method: 'POST', body: upload, duplex: 'half',
+          headers: {'x-placement-call-id': `${role}-accepted-before-rotation`},
+          signal: AbortSignal.timeout(15000),
+        }).then(async response => {
+          const body = await response.json();
+          assert.equal(response.status, 200, JSON.stringify(body) + diagnostics);
+          return body;
+        }).finally(() => { heldFinished = true; });
+        held.catch(() => {});
+        const accepted = await observe(() => receipts(role).at(beforeHeld), 'old session accepted the held call');
+        assert.deepEqual([accepted.generation, accepted.owner, accepted.session],
+          [previous.generation, warmOpen.owner, warmOpen.session]);
+        await observe(async () => {
+          const response = await fetch(`${url}&marker=held-before-rotation-probe`, {signal: AbortSignal.timeout(5000)});
+          assert.equal(response.status, 200);
+          const state = await response.json();
+          return state.instance === warmBody.instance && state.held > 0;
+        }, `${role} old handler must be running before rotation`);
         const beforeQueue = sharedDiagnostics.length;
         const gate = `${sharedRotationGate}.${role}`;
         await writeFile(gate, '');
@@ -1271,9 +1299,25 @@ fixtureRun: try {
             const state = await processState(previous.processId);
             return state.retiring.some(entry => entry.generation === previous.generation);
           }, `${role} cutover fenced the previous generation`);
+          const notice = `[native-shared-drain-test] notified ${role} generation=${previous.generation} session=${accepted.session}`;
+          await observe(() => sharedDiagnostics.slice(beforeQueue).includes(notice),
+            `${role} old session must receive the child's drain notice`);
+          assert.equal(heldFinished, false, 'the accepted response is held through notification');
+          assert.deepEqual(forInvocation(queued[1]), [], 'no open was sent while cutover was pending');
         } finally {
           await unlink(gate);
         }
+        const blocked = `[native-shared-drain-test] blocked ${role} generation=${previous.generation} invocation=${queued[1]}`;
+        await observe(() => sharedDiagnostics.slice(beforeQueue).includes(blocked),
+          `${role} drain notice fences a selected open at submission`);
+        assert.equal(heldFinished, false);
+        input.close();
+        const oldBody = await held;
+        assert.equal(oldBody.marker, 'accepted-before-rotation');
+        assert.equal(oldBody.instance, warmBody.instance);
+        assert.equal(oldBody.entries, 1);
+        assert.deepEqual(forInvocation(accepted.invocationId).map(open => [open.phase, open.generation]),
+          [['submitted', previous.generation], ['prepared', previous.generation]]);
         const response = await pending;
         const body = await response.json();
         assert.equal(response.status, 200, JSON.stringify(body) + diagnostics);
@@ -1303,7 +1347,9 @@ fixtureRun: try {
             [[previous.generation, 503], [successor.generation, 200]]);
         }
         rotation.push({role, invocationId: queued[1], previousGeneration: previous.generation,
-          successorGeneration: successor.generation, handlerEntries: body.entries});
+          successorGeneration: successor.generation, handlerEntries: body.entries,
+          drainNoticeSession: accepted.session, blockedBeforeSend: true,
+          acceptedInvocationId: accepted.invocationId, acceptedHandlerEntries: oldBody.entries});
       }
       console.log(JSON.stringify({scenario, phases, rotation}));
     } else if (sharedExitRole) {
@@ -1356,7 +1402,7 @@ fixtureRun: try {
     const processId = processInfo.socket.slice(0, -`-${processInfo.generation}.sock`.length);
     const offer = {
       processIdentity: `${processId}:${processInfo.generation}`,
-      protocol: 7,
+      protocol: 8,
       endpoint: {
         nodeOwner: '0', nodeIncarnation: 'fixture-epoch', processGeneration: String(processInfo.generation),
         executionOwner: '0', executionIncarnation: '0', sessionIncarnation: '0',

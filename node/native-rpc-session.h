@@ -280,6 +280,17 @@ public:
     failedOpens.emplace_back(kj::mv(node), kj::mv(session));
   }
 
+  bool isDraining() const {
+    return execution.get() != nullptr && execution->draining;
+  }
+
+  kj::Promise<void> observeDrain(kj::Function<void()> onNotice) {
+    KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
+    auto request = bootstrap.castAs<v1::rpc::NativeExecutionSession>().observeDrainRequest();
+    request.setObserver(kj::heap<DrainObserver>(weak_from_this(), kj::mv(onNotice)));
+    return request.send().ignoreResult();
+  }
+
   kj::Promise<v1::rpc::NativeExecutionCancelDisposition> cancelAttempt(NativeExecutionAttempt attempt) {
     KJ_REQUIRE(execution.get() != nullptr && execution->endpoint == attempt.endpoint &&
         attempt.sequence > 0 && attempt.sequence <= execution->lastSequence, "cannot cancel a different session");
@@ -302,6 +313,26 @@ public:
 
 private:
   NativeRpcSession() = default;
+
+  class DrainObserver final: public v1::rpc::NativeExecutionDrainObserver::Server {
+  public:
+    DrainObserver(std::weak_ptr<NativeRpcSession> session, kj::Function<void()> onNotice)
+        : session(std::move(session)), onNotice(kj::mv(onNotice)) {}
+
+    kj::Promise<void> draining(DrainingContext context) override {
+      auto active = session.lock();
+      KJ_REQUIRE(active && active->execution.get() != nullptr && !active->isDraining() &&
+          NativeExecutionEndpoint::read(context.getParams().getEndpoint()) == active->execution->endpoint,
+          "native execution drain notice names a different or already draining session");
+      active->execution->draining = true;
+      onNotice();
+      return kj::READY_NOW;
+    }
+
+  private:
+    std::weak_ptr<NativeRpcSession> session;
+    kj::Function<void()> onNotice;
+  };
 
   class SharedDispatcher final: public v1::rpc::EventDispatcher::Server {
   public:
@@ -331,6 +362,7 @@ private:
   kj::Promise<NativeExecutionOpenResult> submitOpen(PreparedOpen& open,
       kj::FunctionParam<void(const NativeExecutionAttempt&)> registerAttempt) {
     auto& state = *execution;
+    KJ_REQUIRE(!state.draining, "cannot open a native execution attempt on a draining session");
     KJ_REQUIRE(!state.submitting, "cannot submit another native open during attempt registration");
     KJ_REQUIRE(state.lastSequence != std::numeric_limits<uint64_t>::max(), "native attempt sequence exhausted");
     auto self = std::move(open.session);
@@ -408,6 +440,7 @@ private:
     NativeExecutionEndpoint endpoint;
     uint64_t lastSequence = 0;
     bool submitting = false;
+    bool draining = false;
     // This cap covers pending opens. ByteStream controllers retain their own windows.
     std::shared_ptr<NativeExecutionByteBudget> openBytes = std::make_shared<NativeExecutionByteBudget>(2ull << 20);
   };

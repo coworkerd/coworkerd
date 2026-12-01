@@ -180,7 +180,9 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
 # execution owner, owner incarnation and session incarnation.
 # Registration accepts with A (or H for reuse), refuses without a resource
 # with R, or refuses with L followed by one NativeResource ordinal.
-const nativeExecutionSessionProtocol :UInt16 = 7;
+const nativeExecutionSessionProtocol :UInt16 = 8;
+# A zero length prefix on the inherited parent socket starts generation drain.
+const nativeExecutionDrainControl :UInt64 = 0;
 
 struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
   processIdentity @0 :Text;
@@ -271,6 +273,13 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
   # An absent or expired attempt record supplies no proof of non-execution.
   cancel @1 (attempt :NativeExecutionAttempt)
       -> (attempt :NativeExecutionAttempt, disposition :NativeExecutionCancelDisposition);
+  # Installed once per session. The child calls the observer after fencing opens.
+  # The response confirms that the observer acknowledged the notification.
+  observeDrain @2 (observer :NativeExecutionDrainObserver) -> () $Cxx.allowCancellation;
+}
+
+interface NativeExecutionDrainObserver @0xdbb3f96b35a336ee {
+  draining @0 (endpoint :NativeExecutionEndpoint) -> ();
 }
 
 # These capabilities are exchanged only on the authenticated native execution hop.
