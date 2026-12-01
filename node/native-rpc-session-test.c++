@@ -402,7 +402,7 @@ void reportRegistrationResource() {
     } catch (const kj::Exception& error) {
       const auto code = coworkerd::rpcFailureCode(error);
       if (resource == Resource::UNSPECIFIED) {
-        KJ_REQUIRE(code != coworkerd::NATIVE_REGISTRATION_CAPACITY);
+        KJ_REQUIRE(code == coworkerd::NATIVE_REGISTRATION_UNCERTAIN);
         KJ_REQUIRE(error.getDescription().contains("invalid native execution registration resource"));
       } else {
         KJ_REQUIRE(code == coworkerd::NATIVE_REGISTRATION_CAPACITY);
@@ -425,7 +425,8 @@ void reportRegistrationUnavailable() {
   const kj::byte timeout[] = {'U', static_cast<kj::byte>(Cause::COPY_HANDOFF_TIMEOUT)};
   const kj::byte unknownCause[] = {'U', 255};
   const kj::byte unknownKind[] = {'?', static_cast<kj::byte>(Cause::COPY_HANDOFF_TIMEOUT)};
-  const kj::byte truncated[] = {'U'};
+  const kj::byte truncatedUnavailable[] = {'U'};
+  const kj::byte truncatedCapacity[] = {'L'};
   struct TestCase {
     kj::ArrayPtr<const kj::byte> reply;
     const char* code;
@@ -437,7 +438,8 @@ void reportRegistrationUnavailable() {
         "native execution owner unavailable before submission"},
     {kj::arrayPtr(unknownKind, 2), coworkerd::NATIVE_REGISTRATION_UNCERTAIN,
         "invalid native execution registration receipt"},
-    {kj::arrayPtr(truncated, 1), coworkerd::NATIVE_REGISTRATION_UNCERTAIN, nullptr},
+    {kj::arrayPtr(truncatedUnavailable, 1), coworkerd::NATIVE_REGISTRATION_UNCERTAIN, nullptr},
+    {kj::arrayPtr(truncatedCapacity, 1), coworkerd::NATIVE_REGISTRATION_UNCERTAIN, nullptr},
   };
   for (const auto& test: cases) {
     int fds[2];

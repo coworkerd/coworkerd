@@ -178,32 +178,32 @@ public:
     co_await stream().write(preface.asBytes());
     kj::byte decision;
     co_await stream().read(kj::arrayPtr(&decision, 1));
-    if (decision == 'U') {
-      kj::byte cause;
+    if (decision == 'U' || decision == 'L') {
+      kj::byte detail;
       try {
-        co_await stream().read(kj::arrayPtr(&cause, 1));
+        co_await stream().read(kj::arrayPtr(&detail, 1));
       } catch (kj::Exception& error) {
         throw tagRpcError(kj::mv(error), NATIVE_REGISTRATION_UNCERTAIN);
       }
-      using Cause = v1::rpc::NativeRegistrationUnavailableCause;
-      const auto reason = static_cast<Cause>(cause) == Cause::COPY_HANDOFF_TIMEOUT ? "copy-handoff-timeout"
-          : "native execution owner unavailable before submission";
-      throw tagRpcError(kj::Exception(kj::Exception::Type::DISCONNECTED, __FILE__, __LINE__, kj::str(reason)),
-          NATIVE_REGISTRATION_UNAVAILABLE);
-    }
-    if (decision == 'L') {
-      kj::byte resource;
-      co_await stream().read(kj::arrayPtr(&resource, 1));
+      if (decision == 'U') {
+        using Cause = v1::rpc::NativeRegistrationUnavailableCause;
+        const auto reason = static_cast<Cause>(detail) == Cause::COPY_HANDOFF_TIMEOUT ? "copy-handoff-timeout"
+            : "native execution owner unavailable before submission";
+        throw tagRpcError(kj::Exception(kj::Exception::Type::DISCONNECTED, __FILE__, __LINE__, kj::str(reason)),
+            NATIVE_REGISTRATION_UNAVAILABLE);
+      }
       using Resource = v1::rpc::NativeResource;
       const char* reason;
-      switch (static_cast<Resource>(resource)) {
+      switch (static_cast<Resource>(detail)) {
         case Resource::MEMORY: reason = durable ? "child registration memory"
             : "ordinary admission resource unavailable: memory"; break;
         case Resource::DESCRIPTORS: reason = durable ? "child registration descriptors"
             : "ordinary admission resource unavailable: descriptors"; break;
         case Resource::THREADS: reason = "child registration threads"; break;
         case Resource::ADDRESS_SPACE: reason = "child registration address-space"; break;
-        default: KJ_FAIL_REQUIRE("invalid native execution registration resource");
+        default:
+          throw tagRpcError(KJ_EXCEPTION(DISCONNECTED, "invalid native execution registration resource"),
+              NATIVE_REGISTRATION_UNCERTAIN);
       }
       throw tagRpcError(kj::Exception(kj::Exception::Type::OVERLOADED, __FILE__, __LINE__, kj::str(reason)),
           NATIVE_REGISTRATION_CAPACITY);
