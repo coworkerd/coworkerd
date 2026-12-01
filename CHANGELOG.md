@@ -19,7 +19,8 @@
 
 - Pair the node with the matching execution-session kernel. Ordinary copies and durable homes share
   an authenticated transport for multiple calls. Each call retains its own execution receipt and
-  cancellation. Ordinary startup waits within the request deadline, up to 30 seconds.
+  cancellation. Ordinary startup waits within the request deadline, up to 30 seconds. A quiet
+  ordinary owner closes sessions that remain open 750 ms after it fences the copy.
 
 - Kernel provenance now identifies the pinned workerd fork commit in both daemons' `--version` output
   and in the product release record alongside the kernel archive digest. The node state endpoint and

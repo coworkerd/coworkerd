@@ -544,8 +544,12 @@ private:
 
 class NativeLeaseControl final: public v1::rpc::NativeLeaseControl::Server {
 public:
-  NativeLeaseControl(std::shared_ptr<RequestLease> lease, std::shared_ptr<const ProcessCall> call)
-      : lease(std::move(lease)), call(std::move(call)) {}
+  NativeLeaseControl(std::shared_ptr<RequestLease> lease, std::shared_ptr<const ProcessCall> call,
+      kj::Own<kj::PromiseFulfiller<void>> released)
+      : lease(std::move(lease)), call(std::move(call)), released(kj::mv(released)) {}
+  ~NativeLeaseControl() noexcept(false) {
+    if (released->isWaiting()) released->fulfill();
+  }
   kj::Promise<void> whenEnded(WhenEndedContext) override {
     return lease->whenClosed().then([call = call]() -> kj::Promise<void> {
       if (call->upgradedToWebSocket) return kj::NEVER_DONE;
@@ -555,6 +559,7 @@ public:
 private:
   std::shared_ptr<RequestLease> lease;
   std::shared_ptr<const ProcessCall> call;
+  kj::Own<kj::PromiseFulfiller<void>> released;
 };
 
 // Match the child's registry identity before the child chooses a loop. The
@@ -1001,8 +1006,13 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       kj::Maybe<capnp::AnyPointer::Reader> props;
       if (nativeProps) props = nativeProps->getRoot<capnp::AnyPointer>().asReader();
       kj::Maybe<v1::rpc::NativeLeaseControl::Client> nativeLease;
-      if (lease && !threadedDurable) nativeLease = v1::rpc::NativeLeaseControl::Client(
-          kj::heap<NativeLeaseControl>(lease, call));
+      kj::Promise<void> ordinaryLeaseReleased = kj::NEVER_DONE;
+      if (lease && !threadedDurable) {
+        auto release = kj::newPromiseAndFulfiller<void>();
+        nativeLease = v1::rpc::NativeLeaseControl::Client(
+            kj::heap<NativeLeaseControl>(lease, call, kj::mv(release.fulfiller)));
+        ordinaryLeaseReleased = kj::mv(release.promise);
+      }
       NativeExecutionEndpoint endpoint{};
       uint64_t sequence = 0;
       auto traceOpen = [&](const char* phase) {
@@ -1076,15 +1086,24 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       // receipt. A prepared durable event keeps its own lifetime.
       if (lease && (!threadedDurable || (!sqlCall && !alarm))) {
         auto ends = threadedDurable ? lease->whenPendingCallInterrupted() : lease->whenClosed();
-        auto cancel = kj::mv(ends).then(
+        auto shouldCancel = kj::mv(ends).then([] { return true; })
+            .exclusiveJoin(connection->onDisconnect().then([] { return false; }));
+        // A live owner holds the lease capability through attempt settlement.
+        // Its release only stops cancellation and carries no execution proof.
+        if (!threadedDurable) {
+          shouldCancel = kj::mv(shouldCancel).exclusiveJoin(
+              kj::mv(ordinaryLeaseReleased).then([] { return false; }));
+        }
+        auto cancel = kj::mv(shouldCancel).then(
             [session = std::weak_ptr<NativeRpcSession>(connection),
             attempt = NativeExecutionAttempt{endpoint, kj::str(invocationId.getString()), sequence},
-            weak = std::weak_ptr<const ProcessCall>(call)]() mutable -> kj::Promise<void> {
+            weak = std::weak_ptr<const ProcessCall>(call)](bool ended) mutable -> kj::Promise<void> {
+          if (!ended) return kj::READY_NOW;
           auto active = session.lock();
           if (auto call = weak.lock(); call && call->upgradedToWebSocket) return kj::READY_NOW;
           if (active) return active->cancelAttempt(kj::mv(attempt)).ignoreResult();
           return kj::READY_NOW;
-        }).exclusiveJoin(connection->onDisconnect());
+        });
         tasks.add(cancelWatch->wrap(kj::mv(cancel)).catch_([](kj::Exception&&) {})
             .attach(std::shared_ptr<RequestLease>(lease), std::shared_ptr<kj::Canceler>(cancelWatch)));
       }
