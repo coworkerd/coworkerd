@@ -30,7 +30,6 @@
 #include <cstring>
 #include <fstream>
 #include <future>
-#include <initializer_list>
 #include <iostream>
 #include <optional>
 #include <random>
@@ -2884,8 +2883,8 @@ struct DurableLogChannelTest {
   }
 
   static std::vector<LogRecord> recoveryWal(const std::string& name,
-      std::initializer_list<std::pair<std::string_view, bool>> pages) {
-    KJ_REQUIRE(pages.size() != 0);
+      const std::vector<std::pair<std::string_view, bool>>& pages) {
+    KJ_REQUIRE(!pages.empty());
     auto record = testRecord(name.substr(0, 64), 7, 1, 1, 1);
     record.objectName = name;
     record.kind = LogRecordKind::FRAMES;
@@ -3171,6 +3170,238 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(carriedState.groupExclusions.at({9, 2}).group->ranges == exact);
   }
 
+  static void ownerWalPaging(const std::filesystem::path& disk, kj::AsyncIoContext& io, const ObjectStoreConfig& config,
+      MembershipView& membership, const std::string& ns, std::string_view mode) {
+    auto& timer = io.provider->getTimer();
+    const std::string id(64, '1'), neighbor(64, '2'), page(64u << 10, 'p');
+    const auto name = ns + "/" + id;
+    const size_t parts = mode.ends_with("-12") ? 12 : 4;
+    DurableLog::Settings settings{"owner", "owner-instance", disk, {}};
+    settings.config.segmentBytes = 32u << 20;
+    DurableLog log(settings, config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, {});
+    log.setNodeEpoch(9).wait(io.waitScope);
+    if (mode.ends_with("-append-failure")) {
+      auto wal = recoveryWal(name, {{page, false}, {page, true}});
+      for (uint64_t sequence = 1; sequence <= 2; ++sequence) {
+        auto& record = wal.at(sequence - 1);
+        record.nodeEpoch = 9;
+        record.nodeSeq = sequence == 1 ? 1 : 3;
+        auto bytes = std::make_shared<const std::string>(
+            encodeTransactionPart(record, {1, uint32_t(sequence - 1), sequence == 2}));
+        log.records.emplace(sequence, bytes);
+        log.pendingLogAppends.push_back({bytes, sequence, false});
+      }
+      log.driveLogWrites();
+      log.waitForLogWrites().wait(io.waitScope);
+      KJ_REQUIRE(log.logAppendFailed && log.appendedSeq == 0 && log.confirmed.empty() &&
+          log.ownerWalParts.empty() && log.records.at(1) && log.records.at(2));
+      DurableLog restarted(settings, config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, {});
+      restarted.readOwnLog(false).wait(io.waitScope);
+      KJ_REQUIRE(restarted.ownerWalParts.size() == 1 && restarted.earlier.at(9).size() == 1);
+      const auto& prefix = restarted.ownerWalParts.at({9, 1});
+      KJ_REQUIRE(!prefix.part.final && prefix.offset == 0 && restarted.earlier.at(9).at(1).frameBytes.empty());
+      return;
+    }
+    for (const auto& objectId : {id, neighbor}) {
+      auto& object = log.objects[durableHostName(ns, objectId, 1)];
+      object.objectName = durableHostName(ns, objectId, 1);
+      object.shard = object.shardEpoch = 1;
+      object.state = DurableLog::ObjectState::LOCAL;
+      log.locate(object, ns, objectId, 1);
+    }
+    auto append = [&](LogRecord record, std::optional<TransactionPart> part, bool flush) {
+      record.nodeEpoch = log.nodeEpoch;
+      record.nodeSeq = ++log.nextSeq;
+      auto bytes = std::make_shared<const std::string>(
+          part ? encodeTransactionPart(record, *part) : encodeLogRecord(record));
+      log.recordBytes += bytes->size();
+      log.records.emplace(record.nodeSeq, bytes);
+      std::string().swap(record.frameBytes);
+      std::string().swap(record.header);
+      log.rememberParsedRecord(record);
+      if (part) {
+        auto& flight = log.inFlight[record.nodeSeq];
+        flight.nodeSeq = record.nodeSeq;
+        flight.part = part;
+        flight.objectKey = record.key();
+        flight.shipperKey = record.shipperKey();
+        flight.peers = {"holder"};
+      }
+      log.pendingLogAppends.push_back({bytes, record.nodeSeq, flush});
+      log.driveLogWrites();
+      log.waitForLogWrites().wait(io.waitScope);
+      KJ_REQUIRE(!log.logAppendFailed && log.appendedSeq == record.nodeSeq);
+      return bytes->size();
+    };
+    const auto legacyBytes = append(recoveryPage(ns + "/" + neighbor, page), {}, true);
+    log.confirmSealPosition(1);
+
+    // The first part spans two RPC chunks. Continuations form one valid WAL
+    // transaction, and an internal framed marker sits between two of them.
+    const size_t firstFrames = 80, laterFrames = 8;
+    const size_t frames = firstFrames + laterFrames * (parts - 1);
+    std::vector<std::pair<std::string_view, bool>> pages(frames, {page, false});
+    pages.back().second = true;
+    auto records = recoveryWal(name, pages);
+    const auto path = log.ownerWalPath(9);
+    uint64_t offset = legacyBytes + 4, payloadBytes = 0;
+    size_t frame = 0;
+    for (size_t index = 0; index < parts; ++index) {
+      if (index == 1) {
+        LogRecord marker;
+        marker.kind = LogRecordKind::SEAL;
+        marker.nodeEpoch = 9;
+        auto bytes = std::make_shared<const std::string>(encodeLogRecord(marker));
+        offset += bytes->size() + 4;
+        log.pendingLogAppends.push_back({std::move(bytes), 0, false});
+      }
+      const size_t count = index == 0 ? firstFrames : laterFrames;
+      auto record = std::move(records.at(frame));
+      for (size_t next = frame + 1; next < frame + count; ++next) record.frameBytes += records.at(next).frameBytes;
+      record.frames = uint32_t(count);
+      record.commits = index + 1 == parts;
+      frame += count;
+      const auto size = append(std::move(record), TransactionPart{2, uint32_t(index), index + 1 == parts}, false);
+      const auto sequence = uint64_t(index + 2);
+      const auto& saved = log.ownerWalParts.at({9, sequence});
+      KJ_REQUIRE(!log.records.at(sequence) && saved.offset == offset && saved.size == size);
+      offset += size + 4;
+      payloadBytes += size;
+    }
+    std::vector<LogRecord>().swap(records);
+    KJ_REQUIRE(std::filesystem::file_size(path) == offset && log.recordBytes == legacyBytes + payloadBytes &&
+        log.records.at(1)->size() == legacyBytes && log.confirmed.size() == 1);
+
+    struct Receiving {
+      std::string frame;
+      std::vector<uint64_t> positions;
+      uint64_t last = 0, window = 0;
+      bool holdFinal = false;
+      kj::Own<kj::PromiseFulfiller<DurableLog::PeerSink::Accepted>> final;
+    };
+    struct Sink final: DurableLog::PeerSink {
+      Receiving& received;
+      DurableLog& log;
+      Sink(Receiving& received, DurableLog& log): received(received), log(log) {}
+      bool usesPersistentAppend() const override { return true; }
+      bool supportsMultipartAppend() const override { return true; }
+      kj::Promise<Accepted> append(std::string bytes, bool partial, uint32_t offset) override {
+        KJ_REQUIRE(offset == received.frame.size() && bytes.size() <= (4u << 20));
+        received.window = std::max(received.window, log.peers.at("holder").inFlightBytes);
+        received.frame += bytes;
+        if (partial) return Accepted{received.last, {}};
+        const auto record = decodeTransactionMetadata(std::string_view(received.frame).substr(4));
+        KJ_REQUIRE(record.has_value());
+        const auto sequence = record->record.nodeSeq;
+        received.positions.push_back(sequence);
+        received.frame.clear();
+        received.last = sequence;
+        if (record->part && record->part->final && received.holdFinal) {
+          auto reply = kj::newPromiseAndFulfiller<Accepted>();
+          received.final = kj::mv(reply.fulfiller);
+          return kj::mv(reply.promise);
+        }
+        return Accepted{sequence, {}};
+      }
+      kj::Promise<void> trim(uint64_t) override { return kj::READY_NOW; }
+      kj::Promise<void> drop(std::vector<uint64_t>) override { return kj::READY_NOW; }
+    };
+    Receiving received;
+    log.hooks.openStream = [&](std::string peer, uint64_t epoch, uint64_t first)
+        -> kj::Promise<kj::Own<DurableLog::PeerSink>> {
+      KJ_REQUIRE(peer == "holder" && epoch == 9 && first == 1);
+      return kj::Own<DurableLog::PeerSink>(kj::heap<Sink>(received, log));
+    };
+    auto until = [&](auto ready) {
+      const auto deadline = timer.now() + 10 * kj::SECONDS;
+      while (!ready()) {
+        KJ_REQUIRE(timer.now() < deadline, "the owner WAL fixture did not make progress");
+        timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+      }
+    };
+
+    const auto saved = path.string() + ".saved";
+    std::filesystem::rename(path, saved);
+    log.openPeer("holder").wait(io.waitScope);
+    until([&] { return log.peers.at("holder").broken; });
+    KJ_REQUIRE(received.positions == std::vector<uint64_t>{1} && log.ownerWalParts.size() == parts &&
+        log.inFlight.size() == parts && log.confirmed.size() == 1 && log.ownerWalReads == 0);
+    std::filesystem::rename(saved, path);
+
+    received = {};
+    received.holdFinal = true;
+    log.openPeer("holder").wait(io.waitScope);
+    until([&] { return received.final.get() != nullptr; });
+    KJ_REQUIRE(received.positions.size() == parts + 1 && received.window <= (8u << 20) &&
+        log.confirmed.size() == 1 && log.confirmations == 0);
+    for (size_t i = 0; i < received.positions.size(); ++i) KJ_REQUIRE(received.positions[i] == i + 1);
+    const auto resendBytes = log.ownerWalReadBytes, resendPeak = log.largestOwnerWalRead;
+    KJ_REQUIRE(resendBytes == payloadBytes + 4 * parts && resendPeak == (4u << 20));
+    received.final->fulfill({uint64_t(parts + 1), {}});
+    until([&] { return log.confirmations == 1; });
+    KJ_REQUIRE(log.confirmed.size() == parts + 1 && log.inFlight.empty());
+
+    DurableTailAsk ask{ns, "owner", 1, 1, 9, 1, id, true};
+    const auto firstPageReads = log.ownerWalReads;
+    const auto firstPage = log.tailForPage(ask, true, log.ownerWalParts.at({9, 2}).size);
+    KJ_REQUIRE(firstPage.refusal.empty() && firstPage.count == 1 && firstPage.lastSeq == 2 && firstPage.more &&
+        log.ownerWalReads == firstPageReads + 1);
+
+    if (mode.ends_with("-rotation")) {
+      log.setNodeEpoch(10).wait(io.waitScope);
+      KJ_REQUIRE(log.ownerWalParts.size() == parts && log.records.empty() &&
+          log.earlier.at(9).at(2).frameBytes.empty() && log.earlier.at(9).at(parts + 1).frameBytes.empty());
+      const auto before = log.ownerWalReads;
+      const auto tail = log.tailForPage(ask, true, log.ownerWalParts.at({9, 2}).size);
+      KJ_REQUIRE(tail.refusal.empty() && tail.count == 1 && tail.records.front().record.nodeEpoch == 9 &&
+          log.ownerWalReads == before + 1);
+      KJ_REQUIRE(append(recoveryPage(ns + "/" + neighbor, page), {}, true) == legacyBytes);
+      KJ_REQUIRE(log.records.contains(1) && !log.ownerWalParts.contains({10, 1}));
+      return;
+    }
+
+    log.sealNow("seal-legacy-prefix").wait(io.waitScope);
+    KJ_REQUIRE(log.sealedSeq == 1 && log.ownerWalParts.size() == parts);
+    log.waitForLogWrites().wait(io.waitScope);
+    log.settings.config.segmentBytes = 6u << 20;
+    std::filesystem::rename(path, saved);
+    const auto missing = log.tailForPage(ask, true, log.ownerWalParts.at({9, 2}).size);
+    KJ_REQUIRE(!missing.refusal.empty() && !missing.ownerConfirmed && missing.records.empty());
+    const auto readError = kj::runCatchingExceptions([&] { log.sealNow("missing-owner-log").wait(io.waitScope); });
+    KJ_REQUIRE(readError != kj::none && isStorageFailure(KJ_ASSERT_NONNULL(readError)));
+    KJ_REQUIRE(log.sealedSeq == 1 && !log.readManifest(ns, id).wait(io.waitScope) && log.ownerWalParts.size() == parts);
+    std::filesystem::copy_file(saved, path);
+    const auto replaced = log.tailForPage(ask, true, log.ownerWalParts.at({9, 2}).size);
+    KJ_REQUIRE(!replaced.refusal.empty() && !replaced.ownerConfirmed && replaced.records.empty());
+    std::filesystem::rename(saved, path);
+
+    // A new process restores offsets from the same framed WAL for the
+    // predecessor rather than retaining the decoded multipart bytes.
+    {
+      DurableLog restarted(settings, config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, {});
+      restarted.readOwnLog(false).wait(io.waitScope);
+      KJ_REQUIRE(restarted.ownerWalParts.size() == parts && restarted.earlier.at(9).at(2).frameBytes.empty() &&
+          restarted.ownerWalParts.at({9, 2}).offset == log.ownerWalParts.at({9, 2}).offset);
+      const auto restored = decodeTransactionRecord(restarted.pageOwnerWalPart(9, restarted.ownerWalParts.at({9, 2}))
+          .wait(io.waitScope));
+      KJ_REQUIRE(restored.has_value() && restored->part.has_value() &&
+          restored->record.frameBytes == firstPage.records.front().record.frameBytes);
+      // Restored evidence retains the existing requirement to publish before
+      // it can answer as a complete predecessor, even when the bytes are readable.
+      KJ_REQUIRE(restarted.tailForPage(ask, true, log.ownerWalParts.at({9, 2}).size).records.empty());
+    }
+    const auto beforeSeal = log.ownerWalReadBytes;
+    log.sealNow("owner-paged-seal").wait(io.waitScope);
+    const auto manifest = log.readManifest(ns, id).wait(io.waitScope);
+    KJ_REQUIRE(manifest.has_value() && manifest->segments.size() > 1 &&
+        log.readTransactionSegments(*manifest, name, nullptr).wait(io.waitScope).size() == parts);
+    KJ_REQUIRE(log.ownerWalReadBytes - beforeSeal == payloadBytes && log.records.empty() && log.ownerWalParts.empty() &&
+        log.sealedSeq == parts + 1);
+    std::cerr << "owner-wal parts=" << parts << " unsealed-multipart-bytes=" << payloadBytes
+        << " resident-multipart-bytes=0 resend-bytes=" << resendBytes << " largest-resend-read=" << resendPeak
+        << " seal-payload-bytes=" << log.ownerWalReadBytes - beforeSeal << " trim=" << log.sealedSeq << '\n';
+  }
+
   static void recoveryTransactionCut(std::string_view mode) {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-recovery-transaction-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -3192,6 +3423,10 @@ struct DurableLogChannelTest {
     MembershipView membership;
     membership.heldEpochs.insert("9");
     const std::string ns(64, 'a');
+    if (mode.starts_with("seal-multipart-owner-wal-")) {
+      ownerWalPaging(temp, io, config, membership, ns, mode);
+      return;
+    }
     if (mode.starts_with("seal-multipart-restart-")) {
       sealMultipartRestart(temp, io, store, config, membership, ns, mode == "seal-multipart-restart-publication");
       return;

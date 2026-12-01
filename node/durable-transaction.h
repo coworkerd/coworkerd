@@ -34,6 +34,7 @@ public:
   bool add(const LogRecord& record, std::optional<TransactionPart> part = std::nullopt);
   // The owner already holds the encoded record. Share it until finish().
   bool addEncoded(const LogRecord& record, std::shared_ptr<const std::string> bytes);
+  bool canAdd(const LogRecord& record, uint64_t size) const;
   std::string finish();
   const SegmentHeader& segmentHeader() const { return header; }
 

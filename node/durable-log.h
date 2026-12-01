@@ -702,6 +702,7 @@ private:
     bool partial = false;
     uint32_t recordOffset = 0;
     bool multipart = false;
+    bool readFromOwnerLog = false;
   };
   struct PeerStream {
     // Requests retain their sink until they settle, even after this session has been retired.
@@ -712,7 +713,7 @@ private:
     std::string nodeId, identity;
     uint64_t session = 0, ownerEpoch = 0;
     kj::Maybe<kj::Rc<Sink>> sink;
-    bool connecting = false, broken = false;
+    bool connecting = false, broken = false, readingOwnerLog = false;
     uint64_t firstSeq = 0, ackedSeq = 0, sentSeq = 0, appends = 0, refusals = 0;
     std::string lastRefusal;
     double openedAtMs = 0, lastAckMs = 0, attemptedAtMs = 0;
@@ -872,6 +873,20 @@ private:
   Object* objectOf(const std::string& objectName);
   class FileWorker;
   class RebuildFileWorkers;
+  struct OwnerWalPart {
+    TransactionPart part;
+    uint64_t offset, device, inode;
+    uint32_t size;
+    std::string digest;
+    // Checksums of payload bytes covered by each framed RPC chunk.
+    std::vector<uint32_t> chunks;
+  };
+  static OwnerWalPart locateOwnerWalPart(TransactionPart part, uint64_t offset, uint64_t device, uint64_t inode,
+      std::string_view bytes);
+  static std::string readOwnerWalPart(const std::filesystem::path& path, const OwnerWalPart& part,
+      std::optional<uint32_t> chunkOffset);
+  std::filesystem::path ownerWalPath(uint64_t epoch) const;
+  kj::Promise<std::string> pageOwnerWalPart(uint64_t epoch, OwnerWalPart part, std::optional<uint32_t> chunkOffset = {});
   struct LogAppend {
     std::shared_ptr<const std::string> encoded;
     uint64_t sequence;  // Zero for a seal marker, which does not advance the record watermark.
@@ -886,6 +901,8 @@ private:
   uint64_t recordLimitBytes() const;
   void takeRecord(Channel& channel, LogRecord&& record, uint64_t request);
   void sendOne(PeerStream& peer, uint64_t sequence, const std::string& encoded);
+  void sendRecord(PeerStream& peer, uint64_t sequence, const std::shared_ptr<const std::string>& encoded);
+  kj::Promise<void> sendOwnerWalChunk(std::string nodeId, uint64_t session, uint64_t sequence, uint32_t offset);
   void pumpPeer(PeerStream& peer);
   std::string peerIdentity(const std::string& nodeId) const;
   PeerStream* currentPeer(const std::string& nodeId, uint64_t session);
@@ -1190,6 +1207,7 @@ private:
   uint64_t sealedSeq = 0;           // every record up to here is in a segment
   uint64_t segmentNumber = 0;
   std::unique_ptr<FileWorker> logWorker;
+  std::unique_ptr<FileWorker> ownerWalReader;
   std::unique_ptr<RebuildFileWorkers> rebuildFileWorkers;
   bool epochChanging = false, logWriting = false, logFlushRequested = false;
   bool logAppendFailed = false;     // no more appends after a possibly partial record
@@ -1204,7 +1222,10 @@ private:
   std::map<std::string, RecoveryState> recoveryStates;
   std::filesystem::path logPath;
   // The records this node holds: those not yet in a segment (by sequence), and how many bytes they take.
+  // A null payload has an indexed, fully appended multipart frame in ownerWalParts.
   std::map<uint64_t, std::shared_ptr<const std::string>> records;
+  std::map<std::pair<uint64_t, uint64_t>, OwnerWalPart> ownerWalParts;
+  uint64_t ownerWalReads = 0, ownerWalReadBytes = 0, largestOwnerWalRead = 0;
   // Changes that invalidate a pending normal-seal selection; appends are outside its fixed prefix.
   uint64_t sealSelectionRevision = 0;
   uint64_t multipartSealScanThrough = 0, multipartSealSelectionRevision = 0;
