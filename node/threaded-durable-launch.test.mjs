@@ -306,17 +306,18 @@ function durablePreface(objectId, invocationId, queuedBytes, expiry = process.hr
   }) + '\n';
 }
 
-async function waitForAdmission(path, waiting, homeSessions = 0, { running, workerThreads } = {}) {
+async function waitForAdmission(path, waiting, homeSessions = 0, { running, workerThreads, retainedAttemptBytes } = {}) {
   let state;
   const until = performance.now() + 2000;
   do {
     state = await readAdmission(path);
     if (state.waiting === waiting && state.homeSessions === homeSessions &&
         (running === undefined || state.running === running) &&
+        (retainedAttemptBytes === undefined || state.retainedAttemptBytes === retainedAttemptBytes) &&
         (workerThreads === undefined || state.workerThreads === workerThreads)) return state;
     await delay(20);
   } while (performance.now() < until);
-  const expected = JSON.stringify({ waiting, homeSessions, running, workerThreads });
+  const expected = JSON.stringify({ waiting, homeSessions, running, workerThreads, retainedAttemptBytes });
   assert.fail(`Admission counters did not reach ${expected}: ${JSON.stringify(state)}`);
 }
 
@@ -2117,7 +2118,7 @@ fixtureRun: try {
     for (let index = 0; index < 4; ++index) {
       facets.push(await request(`/overlap-${index}?facet`, {method: 'POST', body: `facet ${index}`}));
     }
-    const quiet = await waitForAdmission(socketPath, 0, 0, { running: 0 });
+    const quiet = await waitForAdmission(socketPath, 0, 0, { running: 0, retainedAttemptBytes: 0 });
     const warm = await readProcessResources(processInfo.pid);
     const held = [];
     const bodyBytes = 16 * 1024;
@@ -2156,16 +2157,19 @@ fixtureRun: try {
     const counts = observations.map(({held}) => held);
     assert.deepEqual(counts, [4, 4, 4, 4], 'all bodies must be read and written before releasing them');
     // The held uploads have reached EOF, and the observers have no body on either leg.
-    // The child may still retain their event records alongside the 16 held events.
+    // A finished observer can still retain one attempt alongside the 16 held events.
     const observed = await readAdmission(socketPath);
-    const retainedObservers = observed.running - held.length;
-    assert.ok(retainedObservers >= 0 && retainedObservers <= counts.length, JSON.stringify(observed));
+    const activeObservers = observed.running - held.length;
+    const retainedObservers = observed.retainedAttemptBytes / 4096;
+    assert.ok(activeObservers >= 0 && Number.isInteger(retainedObservers) && retainedObservers >= 0 &&
+      activeObservers + retainedObservers <= counts.length, JSON.stringify(observed));
     assert.equal(observed.waiting, 0);
     assert.equal(observed.waitingBytes, 0);
     assert.equal(observed.homeSessions, 0);
     assert.equal(observed.trees, quiet.trees);
     assert.equal(observed.residentRoots, quiet.residentRoots);
-    assert.equal(observed.reservedBytes, quiet.reservedBytes + observed.running * 4096, JSON.stringify(observed));
+    assert.equal(observed.reservedBytes, quiet.reservedBytes + observed.running * 4096 + observed.retainedAttemptBytes,
+      JSON.stringify(observed));
     assert.equal(observed.reservedDescriptors, quiet.reservedDescriptors);
     let foreground;
     for (const until = performance.now() + 1000; performance.now() < until;) {
@@ -2193,8 +2197,7 @@ fixtureRun: try {
       assert.deepEqual(await request(`/overlap-${index}?facet`), facets[index]);
     }
     assert.deepEqual(await request('/overlap-neighbor'), neighbor);
-    // The home session count drops before its running event credit is returned.
-    const drained = await waitForAdmission(socketPath, 0, 0, { running: 0 });
+    const drained = await waitForAdmission(socketPath, 0, 0, { running: 0, retainedAttemptBytes: 0 });
     assert.equal(drained.running, 0);
     assert.equal(drained.reservedBytes, quiet.reservedBytes + 16 * 1024);
     assert.equal(drained.reservedDescriptors, quiet.reservedDescriptors + 4);
