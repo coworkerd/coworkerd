@@ -1667,8 +1667,10 @@ fixtureRun: try {
         ['wrong process identity', {...offer, processIdentity: 'other-process:1'}],
         ['obsolete protocol', {...offer, protocol: offer.protocol - 1}],
         ['wrong process generation', {...offer, endpoint: {...offer.endpoint, processGeneration: '2'}}],
-        ['different tree from the admitted route',
-          {...offer, durableRouteJson: durablePreface('c'.repeat(64), 'different-tree', 32).slice(1, -1)}],
+        ['stale definition for the admitted tree', {
+          ...offer,
+          durableRouteJson: JSON.stringify({...JSON.parse(offer.durableRouteJson), definition: 'stale-definition'}),
+        }],
       ]) {
         await assertRefusal(stale, 'U', 0, description);
       }
