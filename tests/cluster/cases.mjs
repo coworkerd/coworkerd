@@ -214,7 +214,7 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
       }
       return;
     }
-    const denied = await decline();
+    const denied = await decline(first);
     assert.equal(denied.statusCode, 503);
     let body = '';
     for await (const chunk of denied) body += chunk;
@@ -251,7 +251,7 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
       pending.destroy();
     }
 
-    const declined = await decline();
+    const declined = await decline(first);
     declined.on('error', () => {});
     try {
       assert.equal(declined.statusCode, 403);
@@ -1179,7 +1179,7 @@ async function threadedDatabaseAdmission(cluster) {
   console.log('Three busy homes refused a fourth database. Idle admission preserved the queued read and confirmed rows.');
 }
 
-async function durableHomeReuse(cluster, shared = false) {
+async function durableHomeReuse(cluster) {
   const [owner] = cluster.nodes;
   const tenants = [];
   for (const name of ['home-first', 'home-second', 'home-third']) {
@@ -1256,8 +1256,8 @@ async function durableHomeReuse(cluster, shared = false) {
     const { durableAdmission: state } = child.lifecycle;
     assert.equal(state.running, 1);
     assert.equal(state.waiting, 0);
-    assert.equal(state.homeSessions, shared ? 0 : 1);
-    if (shared) assert.equal(state.homeSettlingClaims, 0);
+    assert.equal(state.homeSessions, 0);
+    assert.equal(state.homeSettlingClaims, 0);
     return state;
   };
   try {
@@ -1286,17 +1286,15 @@ async function durableHomeReuse(cluster, shared = false) {
         const { lifecycle: { durableAdmission: state } } = await snapshot();
         assert.equal(state.homeRetirements, before.homeRetirements);
         assert.ok(state.homeResponseSettlingRetries > before.homeResponseSettlingRetries);
-        if (shared) assert.equal(state.homeSettlingClaims, 1);
+        assert.equal(state.homeSettlingClaims, 1);
       }, { timeout: 5000, interval: 25 });
-      if (shared) {
-        const refusals = await threadRefusals();
-        const competing = json(await call(third, 'b'), 503, 'a second placement cannot claim the same home');
-        assertDurableCapacityRefusal(competing);
-        assert.equal(await threadRefusals(), refusals + 1);
-        const { lifecycle: { durableAdmission: held } } = await snapshot();
-        assert.equal(held.homeSettlingClaims, 1);
-        assert.equal(held.homeRetirements, before.homeRetirements);
-      }
+      const refusals = await threadRefusals();
+      const competing = json(await call(third, 'b'), 503, 'a second placement cannot claim the same home');
+      assertDurableCapacityRefusal(competing);
+      assert.equal(await threadRefusals(), refusals + 1);
+      const { lifecycle: { durableAdmission: held } } = await snapshot();
+      assert.equal(held.homeSettlingClaims, 1);
+      assert.equal(held.homeRetirements, before.homeRetirements);
     } finally {
       await unlink(settling);
     }
@@ -1308,6 +1306,7 @@ async function durableHomeReuse(cluster, shared = false) {
       const state = await onlyProtectedSession();
       assert.equal(state.residentRoots, 3, 'the publication includes the newcomer and both protected roots');
       assert.equal(state.workerThreads, 2);
+      assert.equal(state.nativeSocketReservedDescriptors, 2);
       assert.equal(state.homeRetirements, 1);
       assert.equal(state.admissionRetirements, 2);
     }, { interval: 25 });
@@ -5761,7 +5760,7 @@ export const durableGatedCases = {
     configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 2 } }),
   },
   'durable-threaded-shared-home-reuse': {
-    test: cluster => durableHomeReuse(cluster, true), nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
+    test: durableHomeReuse, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     controlDurableLifecycle: true,
     nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
     configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 2 } }),

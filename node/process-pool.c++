@@ -1089,6 +1089,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           using Resource = v1::rpc::NativeResource;
           const char* name = denial.resource == Resource::DESCRIPTORS ? "descriptors"
               : denial.resource == Resource::THREADS ? "threads"
+              : denial.owner == Owner::COPY && denial.resource == Resource::ADDRESS_SPACE ? "copy-address-space"
+              : denial.owner == Owner::COPY && denial.resource == Resource::MEMORY ? "copy-memory"
               : denial.resource == Resource::ADDRESS_SPACE ? "address-space"
               : denial.resource == Resource::ENVELOPE ? "native-open-envelope"
               : denial.resource == Resource::WAL_ENTRIES ? "wal-home"

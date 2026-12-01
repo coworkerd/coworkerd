@@ -454,6 +454,14 @@ export async function statelessStreamingBuffers(cluster) {
     } };
   `);
   assert.equal((await request(url, path)).status, 200);
+  const warmDescriptors = await eventually('the warm ordinary owner has one native transport', async () => {
+    const { lifecycle } = (await ordinary(cluster)).child;
+    assert.equal(lifecycle.copyThreads, 1);
+    assert.ok(lifecycle.residentWorkers.some(copy => copy.workerId === workerId));
+    // Six owner-loop descriptors and one registered execution socket.
+    assert.equal(lifecycle.resourceBudget.descriptors, 7);
+    return lifecycle.resourceBudget.descriptors;
+  }, { timeout: 4000, interval: 40 });
   const expected = Buffer.alloc(512 * 1024, 0x61);
   const transfers = [];
   // Exercise ordinary upload and response beyond the fixed envelope floor.
@@ -465,12 +473,12 @@ export async function statelessStreamingBuffers(cluster) {
       assert.equal(response.status, 200);
       transfers.push(response);
     }
-    await eventually('both native streaming contexts and their socket credits are live', async () => {
+    await eventually('both native streaming contexts share the warm execution socket', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       const active = lifecycle.residentWorkers.filter(copy => copy.workerId === workerId && copy.active);
       assert.equal(active.length, 1);
       assert.equal(active[0].active, 2);
-      assert.equal(lifecycle.resourceBudget.descriptors, 8);
+      assert.equal(lifecycle.resourceBudget.descriptors, warmDescriptors);
       assert.ok(lifecycle.resourceBudget.processRssBytes > 0);
       const budget = lifecycle.resourceBudget;
       assert.equal(budget.claimHeadroomBytes, budget.memoryMaximum - budget.admissionMaximum);
