@@ -3016,7 +3016,7 @@ private:
     leases.holdBudget(invocationId, generation);
     auto opened = runtime.open(process, descriptor, version->definitionHash,
         slot ? slot->nativeProps : NativeProps(), kj::mv(token), threadedSql,
-        slot ? slot->requestLease : nullptr);
+        slot ? slot->requestLease : nullptr, threadedDurable ? slot : nullptr);
     opened.dispatcher = rpc::EventDispatcher::Client(
         kj::heap<RpcDescriptorDispatcher>(kj::mv(opened.dispatcher), slot));
     pathMark(timing, "open-runtime-send");

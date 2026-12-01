@@ -470,14 +470,24 @@ public:
   OpenEvent open(kj::StringPtr descriptor, std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
       kj::Maybe<capnp::Capability::Client> budgetLifetime, std::function<void()> onDispatched,
       std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused, std::shared_ptr<ProcessCall> sqlCall,
-      std::shared_ptr<RequestLease> lease, std::shared_ptr<const ProcessCall> call) {
+      std::shared_ptr<RequestLease> lease, std::shared_ptr<const ProcessCall> call,
+      std::shared_ptr<void> pendingDurableAdmission) {
     auto ready = kj::newPromiseAndFulfiller<void>();
     auto refusal = threadedDurable ? kj::newPromiseAndFulfiller<PreExecutionRefusal>()
         : kj::PromiseFulfillerPair<PreExecutionRefusal>{PreExecutionRefusal::NONE, {}};
-    return {v1::rpc::EventDispatcher::Client(openThreaded(kj::str(descriptor), std::move(nativeProps),
+    v1::rpc::EventDispatcher::Client dispatcher(openThreaded(kj::str(descriptor), std::move(nativeProps),
         kj::mv(budgetLifetime), std::move(onDispatched), std::move(onRefused), kj::mv(ready.fulfiller),
-        kj::mv(refusal.fulfiller), std::move(sqlCall), std::move(lease), std::move(call))),
-        kj::mv(ready.promise), kj::mv(refusal.promise)};
+        kj::mv(refusal.fulfiller), std::move(sqlCall), std::move(lease), std::move(call)));
+    if (pendingDurableAdmission) {
+      // The application can drop its dispatcher before the child's cancel or
+      // refusal arrives. Keep the charged preparation and its decision alive
+      // through the receipt, then leave the prepared event to its own owner.
+      auto observed = kj::mv(refusal.promise).fork();
+      tasks.add(observed.addBranch().ignoreResult()
+          .attach(kj::cp(dispatcher), std::move(pendingDurableAdmission)).catch_([](kj::Exception&&) {}));
+      refusal.promise = observed.addBranch();
+    }
+    return {kj::mv(dispatcher), kj::mv(ready.promise), kj::mv(refusal.promise)};
   }
 private:
   void traceSharedTransport(const char* phase) const {
@@ -809,6 +819,11 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           double(REQUEST_DRAIN_LIMIT / kj::MILLISECONDS));
       ordinaryReceiptDeadline = timer->now() + int64_t(remaining * 1000000) * kj::NANOSECONDS;
     }
+    const bool beganDuringDrain = lease && lease->wasAbandoned();
+    auto maySubmit = [&] {
+      return !lease || (!lease->isClosed() &&
+          (!threadedDurable || beganDuringDrain || !lease->wasAbandoned()));
+    };
     kj::String invocation;
     uint64_t envelopeBytes = descriptor.size();
     if (nativeProps) {
@@ -848,7 +863,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           escape(invocation.cStr()).c_str(), resource.cStr());
     };
     auto findShared = [&](uint64_t fencedSession = 0) -> kj::Promise<ExecutionSession> {
-      if (lease && lease->isClosed()) throw refuseEndedLease();
+      if (!maySubmit()) throw refuseEndedLease();
       KJ_IF_SOME(deadline, ordinaryReceiptDeadline) {
         if (timer->now() >= deadline) throw refuseRegistrationDeadline();
       }
@@ -919,7 +934,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         refuseCapacity("node waiter memory");
       }
       shared = co_await findShared();
-      if (lease && lease->isClosed()) throw refuseEndedLease();
+      if (!maySubmit()) throw refuseEndedLease();
       if (shared) connection = shared;
       else waitingBytes = nullptr;
     }
@@ -970,7 +985,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     const char* openKind = sharedSql ? "sql" : alarm ? "alarm" : socketEvent ? "socket"
         : loadCheck.isBoolean() && loadCheck.getBoolean() ? "load-check" : preparation ? "trial" : "application";
     for (;;) {
-      if (lease && lease->isClosed()) throw refuseEndedLease();
+      if (!maySubmit()) throw refuseEndedLease();
       KJ_IF_SOME(deadline, ordinaryReceiptDeadline) {
         if (timer->now() >= deadline) throw refuseRegistrationDeadline();
       }
@@ -1188,7 +1203,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         // the owner. Reuse the live lease in the same process and membership
         // generation with a fresh connection and wire attempt.
         if (denial.reason == Reason::FENCED && !reselected &&
-            (!lease || !lease->isClosed()) && executionIncarnation() == endpoint.nodeIncarnation) {
+            maySubmit() && executionIncarnation() == endpoint.nodeIncarnation) {
           if (!threadedDurable) {
             connection.reset();
             shared.reset();
@@ -1196,7 +1211,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           attemptRecord = nextAttempt();
           auto next = co_await findShared(endpoint.sessionIncarnation);
           if (sharedRetiring) refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
-          if (next && (!lease || !lease->isClosed()) &&
+          if (next && maySubmit() &&
               executionIncarnation() == endpoint.nodeIncarnation) {
             shared = std::move(next);
             connection = shared;
@@ -4878,7 +4893,7 @@ kj::Promise<void> ProcessPool::sampleWorkerSaturation() {
 
 OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, kj::StringPtr descriptor, const std::string& hash,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
-    bool threadedSql, std::shared_ptr<RequestLease> requestLease) {
+    bool threadedSql, std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
   auto p = call->process;
   call->startedAtMonotonicMs = mono(); call->startedAtUnixMs = wall();
   p->calls.emplace(call->invocationId, call.get()); p->heat.touch(hash, mono());
@@ -4893,8 +4908,9 @@ OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, kj::StringPtr des
   // From this send onward, a lost connection or a dead child is never retried.
   auto result = p->runtime->open(descriptor, std::move(nativeProps), kj::mv(budgetLifetime), [call] { call->dispatched = true; }, [call](PreExecutionRefusal reason, kj::StringPtr message) {
     call->preExecutionRefusal = reason;
+    if (call->threadedDurableRole()) call->dispatched = false;
     if (call->onNativeRefused) call->onNativeRefused(reason, message);
-  }, threadedSql ? call : nullptr, std::move(requestLease), call);
+  }, threadedSql ? call : nullptr, std::move(requestLease), call, std::move(pendingDurableAdmission));
   result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_([call](kj::Exception&& error) -> kj::Promise<void> {
     return call->rejectAfterCrash(kj::mv(error));
   }).attach(std::shared_ptr<ProcessCall>(call));
