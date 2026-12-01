@@ -112,6 +112,7 @@ const sharedExitRole = scenario === 'shared-application-exit' ? 'ordinary'
 const sharedFence = scenario === 'shared-application-fenced';
 const sharedRetire = scenario === 'shared-application-retiring';
 const plannedRotation = scenario === 'shared-application-planned-rotation';
+const coldPlacement = scenario === 'shared-application-cold-placement';
 const cancelRegistration = scenario === 'shared-application-registration-cancel';
 const sharedRegistration = scenario === 'shared-application-concurrent-registration' || cancelRegistration;
 const sharedSlowReader = scenario === 'shared-application-slow-reader';
@@ -120,7 +121,7 @@ const sharedWriteCredits = scenario === 'shared-application-write-credits';
 const sharedWebSocket = scenario === 'shared-application-websocket';
 const sharedJsRpc = scenario === 'shared-application-js-rpc';
 const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined ||
-  sharedFence || sharedRetire || plannedRotation || sharedRegistration || sharedSlowReader || sharedWireBounds ||
+  sharedFence || sharedRetire || plannedRotation || coldPlacement || sharedRegistration || sharedSlowReader || sharedWireBounds ||
   sharedWriteCredits || sharedWebSocket || sharedJsRpc;
 const coldRegistration = scenario === 'session-registration-cold-abandon';
 const registrationCapacity = scenario === 'session-registration-capacity';
@@ -137,7 +138,7 @@ const exerciseEvents = loadCancel || cpuEvents || warmCopies || boundedEvents ||
 const homeCount = Number(homeArg);
 const treesPerHome = Number(treeArg);
 const maxHomes = overlap ? 4
-  : homeReservation || warmCopies || loadCancel ? 2
+  : homeReservation || warmCopies || loadCancel || coldPlacement ? 2
   : cpuEvents ? 1
   : queues || measure || placement || httpLifecycle || httpMemory ? homeCount
   : undefined;
@@ -160,7 +161,9 @@ const env = {
     ? { COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' } : {}),
   ...(sharedWireBounds ? { COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST: '1' } : {}),
   ...(sharedFence ? { COWORKERD_TEST_ORDINARY_JOIN_GATE: ordinaryGate } : {}),
-  ...(sharedRetire || plannedRotation ? { COWORKERD_NATIVE_SHARED_HOLD_OPEN_FOR_TEST: sharedRotationGate } : {}),
+  ...(sharedRetire || plannedRotation || coldPlacement
+    ? { COWORKERD_NATIVE_SHARED_HOLD_OPEN_FOR_TEST: sharedRotationGate } : {}),
+  ...(coldPlacement ? { COWORKERD_DO_TEST_TREES_PER_COPY: '2' } : {}),
   ...(sharedRegistration ? { COWORKERD_NATIVE_SHARED_HOLD_REGISTRATION_FOR_TEST: sharedRegistrationGate } : {}),
   ...(outputGate ? { COWORKERD_DO_TEST_COMMIT_DELAY_MS: '300' } : {}),
   ...(homeResource ? { COWORKERD_DO_TEST_FD_HEADROOM: '447' } : {}),
@@ -1089,6 +1092,66 @@ fixtureRun: try {
       assert.ok(entries.length <= 1, `repeated handler entry for ${marker}: ${JSON.stringify(entries)}`);
       return entries[0];
     }, `handler entry for ${marker} was not recorded`);
+    if (coldPlacement) {
+      const origin = `http://127.0.0.1:${port}`;
+      const state = async () => {
+        const response = await fetch(`${origin}/__coworkerd/state`, {
+          headers: {Authorization: `Bearer ${token}`}, signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      const gate = `${sharedRotationGate}.durable`;
+      await writeFile(gate, '');
+      const pending = Promise.all([0, 1, 2, 3].map(async index => {
+        const marker = `cold-placement-${index}`;
+        const response = await fetch(`${origin}/${marker}?nativeShared&marker=${marker}`, {
+          headers: {'x-placement-call-id': marker}, signal: AbortSignal.timeout(5000),
+        });
+        const text = await response.text();
+        assert.equal(response.status, 200, text);
+        const body = JSON.parse(text);
+        assert.equal(body.marker, marker);
+        assert.equal(body.entries, 1);
+        return {marker, ingressId: (await ordinaryEntry(marker)).invocationId, handlerEntries: body.entries};
+      }));
+      pending.catch(() => {});
+      try {
+        await observe(() => Array.from(sharedDiagnostics.matchAll(
+          /^\[native-shared-rotation-test\] queued \S+ generation=\d+$/gm)).length === 4,
+        'all cold registrations finished before sending their first open');
+        // The original cold session timer elapsed at 250 ms. All leases are still live.
+        await delay(300);
+      } finally {
+        await unlink(gate);
+      }
+      const calls = await pending;
+      const settled = await observe(async () => {
+        const snapshot = await state();
+        const rows = snapshot.executions.filter(row => row.kind === 'durable');
+        return calls.every(call => rows.some(row => row.parentInvocationId === call.ingressId && row.httpStatus === 200))
+          && {rows, process: snapshot.processes.entries.find(entry => entry.processId === processInfo.processId)};
+      }, 'all cold calls reached the durable handler');
+      assert.equal(settled.process.pid, processInfo.pid);
+      assert.equal(settled.process.generation, processInfo.generation);
+      const homes = new Map();
+      for (const call of calls) {
+        const rows = settled.rows.filter(row => row.parentInvocationId === call.ingressId);
+        assert.equal(rows.length, 1);
+        const [row] = rows;
+        assert.equal(row.processId, processInfo.processId);
+        assert.equal(row.processGeneration, processInfo.generation);
+        assert.equal(row.openAttempts.length, 1);
+        const [attempt] = row.openAttempts;
+        assert.equal(attempt.outcome, 'prepared');
+        assert.ok(attempt.owner > 0 && attempt.session > 0 && attempt.sequence > 0);
+        homes.set(attempt.owner, (homes.get(attempt.owner) ?? 0) + 1);
+        console.log(JSON.stringify({scenario, ...call, invocationId: row.invocationId,
+          generation: row.processGeneration, status: row.httpStatus, attempt}));
+      }
+      assert.deepEqual([...homes.values()].sort(), [2, 2]);
+      break fixtureRun;
+    }
     if (plannedRotation) {
       const previous = ready.find(entry => entry.processClass === 'durable');
       const auth = {Authorization: `Bearer ${token}`};
@@ -1551,7 +1614,8 @@ fixtureRun: try {
     break fixtureRun;
   }
   if (scenario === 'session-registration' || coldRegistration || registrationCapacity) {
-    const route = durablePreface(objectId, 'session-owner', 32);
+    const registrationExpiry = process.hrtime.bigint() + (coldRegistration ? 1_000_000_000n : 5_000_000_000n);
+    const route = durablePreface(objectId, 'session-owner', 32, registrationExpiry);
     const processId = processInfo.socket.slice(0, -`-${processInfo.generation}.sock`.length);
     const {headers} = await readThreadedResponse(socketPath);
     const version = headers.match(/^X-Coworkerd-Execution-Session-Protocol: (\d+)\r?$/im);
@@ -1609,7 +1673,7 @@ fixtureRun: try {
       assert.equal(registered.receipt, 'A');
       try {
         const ended = new Promise((resolve, reject) => {
-          registered.socket.once('end', resolve);
+          registered.socket.once('end', () => resolve(process.hrtime.bigint()));
           registered.socket.once('error', reject);
         });
         const pending = await readAdmission(socketPath);
@@ -1637,9 +1701,10 @@ fixtureRun: try {
         assert.equal(threads.filter(name => name.trim() === 'cwkd-home').length, 1);
         const timeout = new AbortController();
         try {
-          await Promise.race([ended, delay(2000, undefined, {signal: timeout.signal}).then(() => {
+          const closedAt = await Promise.race([ended, delay(2000, undefined, {signal: timeout.signal}).then(() => {
             assert.fail('an empty cold registration must expire');
           })]);
+          assert.ok(closedAt >= registrationExpiry, 'an acknowledged cold registration keeps its original lease');
         } finally {
           timeout.abort();
         }

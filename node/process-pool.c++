@@ -699,7 +699,10 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::registerShared
       co_return std::shared_ptr<NativeRpcSession>{};
     auto& registration = KJ_ASSERT_NONNULL(confirmed);
     endpoint = std::move(registration.endpoint);
-    if (endpoint.sessionIncarnation == fencedSession) co_return std::shared_ptr<NativeRpcSession>{};
+    // Durable registration binds the exact route again, even if the owner
+    // keeps its session. Ordinary registration must replace the fenced copy.
+    if (!threadedDurable && endpoint.sessionIncarnation == fencedSession)
+      co_return std::shared_ptr<NativeRpcSession>{};
     if (registration.reuseRegisteredSession) {
       auto existing = sharedExecutions.find(endpoint.sessionIncarnation);
       if (existing == sharedExecutions.end() || existing->second.endpoint != endpoint ||
