@@ -32,24 +32,31 @@ public:
   BulkTransport(kj::Maybe<int> fd, Reserve reserve)
       : sendWindow(socketWindow(fd)), reserve(kj::mv(reserve)), draining(*this) {}
 
-  kj::Own<void> reserveMessage(size_t bytes, bool outgoing) {
+  kj::Promise<kj::Own<void>> reserveOutgoingMessage(size_t bytes) {
     KJ_REQUIRE(bytes <= MESSAGE_BYTES, "native message is too large");
-    // Account for the complete local RPC value as well as queued chunks.
+    // Keep the source charged if it waits for space to write.
+    auto source = reserveDirection(bytes + MESSAGE_OVERHEAD, true);
+    auto window = co_await reserveValueWindow(bytes);
+    co_return kj::mv(source).attach(kj::mv(window));
+  }
+
+  kj::Own<void> reserveIncomingMessage(size_t bytes) {
+    KJ_REQUIRE(bytes <= MESSAGE_BYTES, "native message is too large");
     // A receiving bridge can briefly own both its array and the local RPC body.
-    constexpr size_t overhead = 16 << 10;
-    if (outgoing) return reserveSender(FRAGMENT_BYTES, bytes + overhead);
-    return reserveDirection(2 * bytes + overhead, false);
+    return reserveDirection(2 * bytes + MESSAGE_OVERHEAD, false);
   }
 
   kj::Promise<kj::Own<void>> reserveBodyChunk(size_t bytes) {
     KJ_REQUIRE(bytes > 0 && bytes <= BODY_WRITE_BYTES, "invalid native body chunk size");
-    const auto window = bytes + 4096;
-    const auto limit = bytes <= FRAGMENT_BYTES ? WIRE_LIMIT : BULK_WIRE_LIMIT;
-    while (window > limit - kj::min(limit, wireReserved->bytes)) {
-      if (wireReserved->available == kj::none) wireReserved->available.emplace();
-      co_await KJ_ASSERT_NONNULL(wireReserved->available).ready.addBranch();
-    }
-    co_return reserveWrite(window, 2 * bytes + 4096);
+    return reserveWrite(bytes, bytes + 4096, 2 * bytes + 4096);
+  }
+
+  kj::Promise<kj::Own<void>> reserveValueWindow(size_t bytes) {
+    // The value pump writes at most one fragment for a small value. Larger
+    // pumps can fill the RPC flow window with two extra calls.
+    const auto window = bytes <= FRAGMENT_BYTES ? bytes + 4096
+        : sendWindow + sendWindow / 128 + 2 * (FRAGMENT_BYTES + 512);
+    return reserveWrite(bytes, window, window);
   }
   WriteCredits writeCredits() const { return {sendWindow, wireReserved->bytes, wireReserved->senders}; }
   kj::Own<void> reservePacked(size_t bytes, size_t caps, bool outgoing) {
@@ -58,7 +65,6 @@ public:
     const auto charge = 2 * bytes + 128 * caps + (16 << 10);
     return reserveDirection(charge, outgoing);
   }
-  kj::Own<void> reservePackedWindow() { return reserveSender(FRAGMENT_BYTES, 0); }
   kj::Own<void> reserveBodyWrite(size_t bytes) {
     KJ_REQUIRE(bytes > 0 && bytes <= BODY_WRITE_BYTES, "native body write is too large");
     return reserveDirection(2 * bytes + 4096, false);
@@ -71,6 +77,7 @@ public:
   capnp::ByteStreamFactory bytes;
 
 private:
+  static constexpr size_t MESSAGE_OVERHEAD = 16 << 10;
   static constexpr size_t WIRE_LIMIT = 8 << 20;
   static constexpr size_t BULK_WIRE_LIMIT = WIRE_LIMIT - (256 << 10);
 
@@ -93,20 +100,18 @@ private:
     }
   };
 
-  kj::Own<void> reserveSender(size_t maxPayload, size_t sourceBytes) {
-    // Whole-value pumps use the native RPC flow window and can submit two
-    // extra calls before the runtime blocks a producer.
-    const auto window = sendWindow + sendWindow / 128 + 2 * (maxPayload + 512);
-    if (window > BULK_WIRE_LIMIT - kj::min(BULK_WIRE_LIMIT, wireReserved->bytes))
+  kj::Promise<kj::Own<void>> reserveWrite(size_t bytes, size_t window, size_t charge) {
+    const auto limit = bytes <= FRAGMENT_BYTES ? WIRE_LIMIT : BULK_WIRE_LIMIT;
+    if (window > limit)
       kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "native session streaming window"));
-    return reserveWrite(window, window + sourceBytes);
-  }
-
-  kj::Own<void> reserveWrite(size_t window, size_t charge) {
+    while (wireReserved->bytes > limit - window) {
+      if (wireReserved->available == kj::none) wireReserved->available.emplace();
+      co_await KJ_ASSERT_NONNULL(wireReserved->available).ready.addBranch();
+    }
     auto credit = reserveDirection(charge, true);
     wireReserved->bytes += window;
     ++wireReserved->senders;
-    return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
+    co_return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
       reserved->release(window);
     }));
   }
@@ -253,7 +258,7 @@ public:
     KJ_REQUIRE(!last || last->state == MessageAssembly::State::DELIVERED,
         "previous native WebSocket message did not finish");
     const auto size = params.getBytes();
-    auto credit = transport->reserveMessage(size, false);
+    auto credit = transport->reserveIncomingMessage(size);
     last = std::make_shared<MessageAssembly>(kj::cp(target), params.getText(), size, kj::mv(credit));
     ++sequence;
     auto results = context.getResults();
@@ -311,7 +316,7 @@ private:
     KJ_REQUIRE(!closed && !sending && sequence != kj::maxValue, "invalid native WebSocket send");
     sending = true;
     KJ_DEFER(sending = false);
-    auto credit = transport->reserveMessage(value.size(), true);
+    auto credit = co_await transport->reserveOutgoingMessage(value.size());
     auto request = target.startMessageRequest();
     request.setSequence(++sequence);
     request.setText(text);

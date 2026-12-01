@@ -44,8 +44,7 @@ public:
 
   kj::Promise<void> send(SendContext context) override {
     KJ_REQUIRE(memory.get() != nullptr, "native JS RPC value already transferred");
-    auto window = transport->reservePackedWindow();
-    auto credit = kj::mv(memory).attach(kj::mv(window));
+    auto credit = kj::mv(memory);
     auto content = kj::mv(words);
     auto transferred = kj::mv(caps);
     auto params = context.getParams();
@@ -57,6 +56,8 @@ public:
     KJ_DEFER(if (!complete) {
       transport->holdCanceledSend(receipt.abortRequest().send().ignoreResult(), kj::mv(credit));
     });
+    auto window = co_await transport->reserveValueWindow(content.asBytes().size());
+    credit = kj::mv(credit).attach(kj::mv(window));
     PayloadInput input(content.asBytes());
     const auto size = content.asBytes().size();
     const auto copied = co_await input.pumpTo(*target, size);

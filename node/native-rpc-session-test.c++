@@ -496,7 +496,8 @@ public:
 
   kj::Promise<void> sendText(SendTextContext context) override {
     auto text = context.getParams().getText();
-    KJ_REQUIRE(text.size() == 79'001 && text[79'000] == 'z');
+    const size_t expected = messages == 0 ? 137 : 79'001;
+    KJ_REQUIRE(text.size() == expected && text[expected - 1] == 'z');
     ++messages;
     return kj::READY_NOW;
   }
@@ -545,37 +546,42 @@ void exerciseNativeWebSocket() {
   coworkerd::CoarseTwoPartyClient client(*left);
   auto receiver = client.bootstrap().castAs<native::WireSocket>();
   capnp::WebSocket::Client source = kj::heap<native::SocketSender>(kj::cp(receiver), sending);
-  {
+  for (const size_t textBytes: {137, 79'001}) {
     auto message = source.sendTextRequest();
-    auto chars = message.initText(79'001).asArray();
+    auto chars = message.initText(textBytes).asArray();
     std::memset(chars.begin(), 'z', chars.size());
     timer.timeoutAfter(2 * kj::SECONDS, message.send()).wait(wait);
+    KJ_REQUIRE(used[0] == 0 && used[1] == 0, "complete text releases both directions");
   }
-  KJ_REQUIRE(messages == 1 && used[0] == 0 && used[1] == 0, "complete text releases both directions");
+  KJ_REQUIRE(messages == 2);
   {
     auto request = source.sendDataRequest();
-    auto data = request.initData(95'731);
+    constexpr size_t binaryBytes = 95'731;
+    auto data = request.initData(binaryBytes);
     std::memset(data.begin(), 73, data.size());
     auto completed = request.send();
     const auto limit = timer.now() + 2 * kj::SECONDS;
     while (!stalled && timer.now() < limit) timer.afterDelay(kj::MILLISECONDS).wait(wait);
     KJ_REQUIRE(stalled, "the complete binary message reached the slow consumer");
-    KJ_REQUIRE(messages == 2 && used[0] > 0 && used[1] > 0 && !completed.poll(wait));
+    const auto socketWindow = sending->writeCredits().window;
+    const auto window = socketWindow + socketWindow / 128 + 2 * (native::BulkTransport::FRAGMENT_BYTES + 512);
+    KJ_REQUIRE(messages == 3 && !completed.poll(wait));
+    KJ_REQUIRE(used[0] == 2 * binaryBytes + (16 << 10) && used[1] == binaryBytes + (16 << 10) + window);
     hold.fulfiller->fulfill();
     timer.timeoutAfter(2 * kj::SECONDS, kj::mv(completed)).wait(wait);
   }
   KJ_REQUIRE(used[0] == 0 && used[1] == 0);
 
   auto start = receiver.startMessageRequest();
-  start.setSequence(3);
+  start.setSequence(4);
   start.setBytes(20'000);
   auto assembling = timer.timeoutAfter(2 * kj::SECONDS, start.send()).wait(wait);
   auto part = assembling.getBody().writeRequest();
   part.initBytes(8192);
   part.send().wait(wait);
-  KJ_REQUIRE(used[0] > 20'000 && messages == 2);
+  KJ_REQUIRE(used[0] > 20'000 && messages == 3);
   assembling.getReceipt().abortRequest().send().wait(wait);
-  KJ_REQUIRE(used[0] == 0 && used[1] == 0 && messages == 2, "partial message cancelled without delivery");
+  KJ_REQUIRE(used[0] == 0 && used[1] == 0 && messages == 3, "partial message cancelled without delivery");
 }
 
 class HeldBody final: public capnp::ByteStream::Server {
@@ -666,14 +672,45 @@ void exerciseNativeBodyWindow() {
   KJ_REQUIRE(waiting != kj::none && !others.empty());
   KJ_REQUIRE(used[1] == singleWindow * (others.size() + 1));
   KJ_REQUIRE(sender->writeCredits().bytes < (8 << 20));
-  // A small neighbor can reserve space, and the next bulk write resumes
-  // after an earlier chunk releases its charge.
-  auto neighbor = sender->reserveBodyChunk(32).wait(wait);
+  // Synthetic credit owners leave the protected space for both kinds of small writes.
+  const auto bulkWire = sender->writeCredits().bytes;
+  const auto bulkMemory = used[1];
+  constexpr size_t smallBodyBytes = 32;
+  constexpr size_t smallBodyWire = smallBodyBytes + 4096;
+  constexpr size_t smallValueWire = smallBytes + 4096;
+  constexpr size_t smallValueSource = smallBytes + (16 << 10);
+  auto neighbor = timer.timeoutAfter(2 * kj::SECONDS, sender->reserveBodyChunk(smallBodyBytes)).wait(wait);
+  auto message = timer.timeoutAfter(2 * kj::SECONDS, sender->reserveOutgoingMessage(smallBytes)).wait(wait);
+  KJ_REQUIRE(sender->writeCredits().bytes == bulkWire + smallBodyWire + smallValueWire);
+  KJ_REQUIRE(sender->writeCredits().bytes <= (8 << 20));
+  KJ_REQUIRE(used[1] == bulkMemory + 2 * smallBodyBytes + 4096 + smallValueSource + smallValueWire);
   KJ_REQUIRE(!KJ_ASSERT_NONNULL(waiting).poll(wait));
+  message = nullptr;
+  neighbor = nullptr;
+  KJ_REQUIRE(sender->writeCredits().bytes == bulkWire && used[1] == bulkMemory);
+
+  // One release admits the waiting chunk without dropping the original write.
   others.pop_back();
   others.push_back(timer.timeoutAfter(2 * kj::SECONDS, kj::mv(KJ_ASSERT_NONNULL(waiting))).wait(wait));
+  constexpr size_t bulkValueBytes = native::BulkTransport::FRAGMENT_BYTES + 1;
+  constexpr size_t bulkValueSource = bulkValueBytes + (16 << 10);
+  {
+    auto canceled = sender->reserveOutgoingMessage(bulkValueBytes);
+    KJ_REQUIRE(!canceled.poll(wait));
+    KJ_REQUIRE(used[1] == bulkMemory + bulkValueSource);
+    canceled = nullptr;
+    KJ_REQUIRE(used[1] == bulkMemory && sender->writeCredits().bytes == bulkWire);
+  }
+  auto whole = sender->reserveOutgoingMessage(bulkValueBytes);
+  KJ_REQUIRE(!whole.poll(wait));
+  KJ_REQUIRE(used[1] == bulkMemory + bulkValueSource);
   others.clear();
-  neighbor = nullptr;
+  auto wholeCredit = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(whole)).wait(wait);
+  const auto socketWindow = sender->writeCredits().window;
+  const auto wholeWire = socketWindow + socketWindow / 128 + 2 * (native::BulkTransport::FRAGMENT_BYTES + 512);
+  KJ_REQUIRE(sender->writeCredits().bytes == native::BulkTransport::BODY_WRITE_BYTES + 4096 + wholeWire);
+  KJ_REQUIRE(used[0] == singleWindow && used[1] == singleWindow + bulkValueSource + wholeWire);
+  wholeCredit = nullptr;
   KJ_REQUIRE(used[1] == singleWindow);
 
   pendingWrite = nullptr;
