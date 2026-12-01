@@ -8,7 +8,7 @@ import { Cluster } from './cluster.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementHopLimit, ingressPlacementSaturation, ingressPlacementAllBusy,
   ingressPlacementUnrelatedStreams, ingressPlacementLiveSaturation, placementHoldBudget, placementHoldWorker,
-  placementStreamWorker } from './ingress-placement.mjs';
+  placementHopDescriptorLimit, placementStreamWorker } from './ingress-placement.mjs';
 import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
@@ -255,8 +255,9 @@ function defaultSuites() {
     { selected: [['ingress-placement-hop-limit', ingressPlacementHopLimit]], options: {
       fourNodes: true,
       budgetLifetime: placementHoldBudget,
-      // 768 fixed descriptors, one ordinary invocation and two descriptors for one WebSocket place.
-      nodeComposeResources: { ulimits: { nofile: { soft: 771, hard: 771 } } },
+      nodeComposeResources: { ulimits: { nofile: {
+        soft: placementHopDescriptorLimit, hard: placementHopDescriptorLimit,
+      } } },
       nodeEnvironment: () => ({
         COWORKERD_WORKER_BUSY_PERMILLE_FOR_TEST: '0', COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: '0',
       }),
@@ -266,6 +267,7 @@ function defaultSuites() {
         placements: [{ workerId: placementHoldWorker, nodeId: node }],
         ingress: { webSocketsPerNode: 1 },
         loadCheck: false,
+        processPool: { count: 1 },
         quarantineProcesses: 0, durableObjects: { processes: 0 },
       }),
     } },
