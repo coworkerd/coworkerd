@@ -321,7 +321,7 @@ private:
 
     kj::Promise<void> draining(DrainingContext context) override {
       auto active = session.lock();
-      KJ_REQUIRE(active && active->execution.get() != nullptr && !active->isDraining() &&
+      KJ_REQUIRE(active != nullptr && active->execution.get() != nullptr && !active->isDraining() &&
           NativeExecutionEndpoint::read(context.getParams().getEndpoint()) == active->execution->endpoint,
           "native execution drain notice names a different or already draining session");
       active->execution->draining = true;
