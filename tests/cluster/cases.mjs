@@ -3853,7 +3853,8 @@ async function durableAdmissionRefusal(cluster) {
   const savedWal = await call(objectOwner, { target, op: 'background-result?kind=wal' });
   assert.deepEqual(json(savedWal, 200, 'confirmed background write after reopening'),
     { value: 'confirmed after release' });
-  await objectAdmission();
+  const reopened = await objectAdmission();
+  assert.equal(reopened.admissionRetirements, beforeWal.admissionRetirements + 2);
 
   const sql = (sql, timeout = 10000) => request(cluster.urls.apiserver, `${db.path}/query`, {
     method: 'POST', token: tenant.token, body: { sql }, timeout,
