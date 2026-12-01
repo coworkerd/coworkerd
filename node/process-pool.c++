@@ -1070,10 +1070,12 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         });
       }
       auto cancelWatch = std::make_shared<kj::Canceler>();
-      // A durable event has its own routing deadline and cancellation. SQL
-      // cancellation uses the exact submitted attempt recorded above.
-      if (lease && !threadedDurable) {
-        auto cancel = lease->whenClosed().then(
+      // A canceled caller used to close its dedicated socket while a durable
+      // dispatcher was pending. Carry that cancellation only until the
+      // receipt. A prepared durable event keeps its own lifetime.
+      if (lease && (!threadedDurable || (!sqlCall && !alarm))) {
+        auto ends = threadedDurable ? lease->whenPendingCallInterrupted() : lease->whenClosed();
+        auto cancel = kj::mv(ends).then(
             [session = std::weak_ptr<NativeRpcSession>(connection),
             attempt = NativeExecutionAttempt{endpoint, kj::str(invocationId.getString()), sequence},
             weak = std::weak_ptr<const ProcessCall>(call)]() mutable -> kj::Promise<void> {
@@ -1089,7 +1091,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       // independent cancel request or session teardown settles the attempt.
       auto reply = kj::newPromiseAndFulfiller<NativeExecutionOpenResult>();
       auto& waiter = *reply.fulfiller;
-      tasks.add(submitted.then([&waiter, attemptRecord, budgetTicket](NativeExecutionOpenResult result) {
+      auto receiptWatch = threadedDurable ? cancelWatch : nullptr;
+      tasks.add(submitted.then([&waiter, attemptRecord, budgetTicket, receiptWatch](NativeExecutionOpenResult result) {
+        if (receiptWatch) receiptWatch->cancel("the durable open receipt arrived");
         if (attemptRecord) {
           if (result.is<NativeExecutionRefused>()) {
             attemptRecord->outcome = Outcome::REFUSED;
@@ -1100,7 +1104,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           }
         }
         if (waiter.isWaiting()) waiter.fulfill(kj::mv(result));
-      }, [&waiter, connection, openCredit, attemptRecord](kj::Exception&& error) {
+      }, [&waiter, connection, openCredit, attemptRecord, receiptWatch](kj::Exception&& error) {
+        if (receiptWatch) receiptWatch->cancel("the durable open ended");
         if (attemptRecord) attemptRecord->outcome = Outcome::UNCERTAIN;
         if (error.getType() == kj::Exception::Type::DISCONNECTED && connection->queuedWriteBytes() != 0)
           connection->retainFailedOpen(kj::mv(openCredit->node), kj::mv(openCredit->session));
