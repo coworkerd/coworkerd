@@ -2174,12 +2174,13 @@ fixtureRun: try {
     const counts = observations.map(({held}) => held);
     assert.deepEqual(counts, [4, 4, 4, 4], 'all bodies must be read and written before releasing them');
     // The held uploads have reached EOF, and the observers have no body on either leg.
+    // Wait for observer foreground credit to return to the child ledger.
     // A finished observer can still retain one attempt alongside the 16 held events.
-    const observed = await readAdmission(socketPath);
-    const activeObservers = observed.running - held.length;
+    const observed = await waitForAdmission(socketPath, 0, 0, { running: held.length });
+    assert.equal(observed.running, 16);
     const retainedObservers = observed.retainedAttemptBytes / 4096;
-    assert.ok(activeObservers >= 0 && Number.isInteger(retainedObservers) && retainedObservers >= 0 &&
-      activeObservers + retainedObservers <= counts.length, JSON.stringify(observed));
+    assert.ok(Number.isInteger(retainedObservers) && retainedObservers >= 0 &&
+      retainedObservers <= counts.length, JSON.stringify(observed));
     assert.equal(observed.waiting, 0);
     assert.equal(observed.waitingBytes, 0);
     assert.equal(observed.homeSessions, 0);
