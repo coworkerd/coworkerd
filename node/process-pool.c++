@@ -610,10 +610,12 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::findSharedSess
   key = incarnation + "\n" + key;
   if (auto found = sharedSessionRoutes.find(key); found != sharedSessionRoutes.end() && found->second.session != fencedSession) {
     auto& execution = sharedExecutions.at(found->second.session);
-    if (execution.socket->isDraining()) co_return ExecutionSession{};
-    auto& routes = execution.routes;
-    routes.splice(routes.begin(), routes, found->second.recent);
-    co_return execution.socket;
+    if (!execution.socket->isDraining()) {
+      auto& routes = execution.routes;
+      routes.splice(routes.begin(), routes, found->second.recent);
+      co_return execution.socket;
+    }
+    if (threadedDurable) co_return ExecutionSession{};
   }
   auto registration = std::pair(key, fencedSession);
   std::shared_ptr<PendingRegistration> pending;
@@ -899,6 +901,13 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       kj::throwRecoverableException(tagRpcError(
           KJ_EXCEPTION(DISCONNECTED, reason), "PROCESS_UNAVAILABLE"));
     };
+    if (!threadedDurable && !sharedRetiring && shared && shared->isDraining()) {
+      // Release the old owner before parking a request behind its join.
+      connection.reset();
+      shared.reset();
+      shared = co_await findShared();
+      connection = shared;
+    }
     if (shared && shared->isDraining()) {
       if (traceNativeSessions()) {
         fprintf(stderr, "[native-shared-drain-test] blocked %s generation=%llu invocation=%s\n",
@@ -1129,6 +1138,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         // generation with a fresh connection and wire attempt.
         if (denial.reason == Reason::FENCED && !reselected &&
             (!lease || !lease->isClosed()) && executionIncarnation() == endpoint.nodeIncarnation) {
+          if (!threadedDurable) {
+            connection.reset();
+            shared.reset();
+          }
           attemptRecord = nextAttempt();
           auto next = co_await findShared(endpoint.sessionIncarnation);
           if (sharedRetiring) refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
