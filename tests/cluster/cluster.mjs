@@ -196,7 +196,7 @@ export class Cluster {
     if (this.budgetLifetime) {
       overrides['budget-origin'] = {
         image: 'node:22-trixie', networks: ['backend'],
-        command: ['node', '-e', `require("node:http").createServer((_, res) => {
+        command: ['node', '-e', this.budgetLifetime.originSource ?? `require("node:http").createServer((_, res) => {
           const delay = ${JSON.stringify(this.budgetLifetime.delayMs ?? 0)};
           if (delay > 0) setTimeout(() => res.end("origin"), delay);
           else res.end("origin");
@@ -229,6 +229,7 @@ export class Cluster {
         peerAuth: { keyFile: `${secrets}/cluster-key.json` },
         storage: { endpoint: 'http://storage:8333', credentialsFile: `${secrets}/server.json` },
         egress: { clusterAddresses: ['apiserver:8940'], ...(this.budgetLifetime ? {
+          timeoutMs: this.budgetLifetime.originTimeoutMs,
           tenants: [{ tenant: this.budgetLifetime.tenant, allowInternal: ['budget-origin:8080'] }],
         } : {}) },
         // Pin stateless ingress to the receiving node and its sole ordinary process.

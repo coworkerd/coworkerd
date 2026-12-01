@@ -193,9 +193,11 @@ Stateless Service Binding subcalls first try the caller's node by default (`plac
 4. A refusal before execution, or a connection that was never established, moves on to the next candidate; a load failure of the version itself (other than a package the node could not get), a load check that could not finish (`RESULT_UNCERTAIN`), the call's own lease running out (`410 LEASE_EXPIRED`: no candidate is avoided for it) and anything that happens after the call was sent end the decision.
 5. The first pass tries up to `initialPlacementHops` (3 by default). In the usual cold path that
    means the home, X, and the highest-ranked remaining candidate. When all candidates tried refuse,
-   the call ends with `503 PLACEMENT_EXHAUSTED` and lists the refusals. If every attempt failed
-   to load the code package in its load check, the call ends with `503 LOAD_FAILED`. A candidate
-   that cannot fetch or verify the code refuses before that check with `VERSION_UNAVAILABLE`.
+   the call ends with `503 PLACEMENT_EXHAUSTED` and lists the refusals. Candidate codes such as
+   `OVERLOADED`, `PROCESS_UNAVAILABLE`, `SECRET_UNAVAILABLE` and `VERSION_UNAVAILABLE` appear only
+   in the `attempts` list in that response. If every attempt failed to load the code package in
+   its load check, the call ends with `503 LOAD_FAILED`. A candidate that cannot fetch or verify
+   the code refuses before that check with `VERSION_UNAVAILABLE`.
    The exhausted response carries proof that nothing ran only when the individual refusals establish it.
 
 Coworkerd makes two deliberate departures from the published Workers placement design. The

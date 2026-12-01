@@ -94,8 +94,9 @@ Binding calls try up to `initialPlacementHops` distinct nodes (three by default)
 continue after a refusal that proves nothing ran or when a connection could never be established.
 `RESULT_UNCERTAIN`, `LEASE_EXPIRED` and a `LOAD_FAILED` other than `package-unavailable` end placement.
 If all candidates tried refuse, `503 PLACEMENT_EXHAUSTED` lists each candidate's `nodeId` and refusal
-under `attempts`. If all attempts failed with `LOAD_FAILED` and `package-unavailable`, the answer
-retains that code and category.
+under `attempts`. Candidate codes such as `OVERLOADED`, `PROCESS_UNAVAILABLE`, `SECRET_UNAVAILABLE`
+and `VERSION_UNAVAILABLE` appear only inside `attempts` in that response. If all attempts failed
+with `LOAD_FAILED` and `package-unavailable`, the answer retains that code and category.
 
 The fields in the call answers that refer to a node are called `nodeId`; `/v1`'s deployment answers name the node that ran the trial load in the trial record's `server` fields (`versions[].server`, `attempts[].server`) and as `nodeId` in its verdict, and a `LOAD_FAILED` answer also as a top-level `nodeId`.
 

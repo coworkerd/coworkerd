@@ -73,41 +73,61 @@ function assertSoftRefusal(attempt, nodeId, code) {
   }, { code, dispatched: false, retryable: true });
 }
 
-export const placementHoldWorker = 'ingress-hop-limit/hold';
+const placementHoldTenant = 'ingress-hop-limit';
+export const placementHoldWorker = placementHoldTenant + '/hold';
+export const placementHoldBudget = {
+  tenant: placementHoldTenant,
+  leaseMs: 120_000,
+  originTimeoutMs: 120_000,
+  originSource: `
+    const held = new Set();
+    require('node:http').createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/hold') {
+        held.add(res);
+        res.once('close', () => held.delete(res));
+        res.write('held\\n');
+      } else if (req.method === 'POST' && req.url === '/release') {
+        const count = held.size;
+        for (const stream of held) stream.end('released\\n');
+        res.end(String(count));
+      } else {
+        res.writeHead(404).end();
+      }
+    }).listen(8080, '0.0.0.0');
+  `,
+};
 
 export async function ingressPlacementHopLimit(cluster) {
   const [home, ingress] = cluster.nodes;
-  const { tenant, workerId, call, ranked } = await placementWorker(cluster, { tenantName: 'ingress-hop-limit' });
+  const { tenant, workerId, call, ranked } = await placementWorker(cluster, { tenantName: placementHoldTenant });
   const [third, fourth] = ranked.filter(node => node !== home && node !== ingress);
   const expected = [home, ingress, third];
-  await cluster.deploy(tenant, 'hold', `export default { fetch(request) {
-    let timer;
-    const body = new ReadableStream({
-      start(controller) {
-        controller.enqueue(new Uint8Array([1]));
-        timer = setTimeout(() => controller.close(), 25000);
-      },
-      cancel() { clearTimeout(timer); },
+  await cluster.deploy(tenant, 'hold', `export default { async fetch(request) {
+    const origin = await fetch('http://budget-origin:8080/hold', { signal: request.signal });
+    return new Response(origin.body, {
+      status: origin.status,
+      headers: { 'x-execution-node': request.cf.nodeId },
     });
-    return new Response(body, { headers: { 'x-execution-node': request.cf.nodeId } });
-  } };`);
+  } };`, { wrangler: { compatibility_flags: ['enable_request_signal'] } });
+  const readBudget = async node => (await cluster.state(node)).processes.invocationDescriptors;
   const held = new AbortController();
+  const signal = AbortSignal.any([cluster.signal, held.signal, AbortSignal.timeout(60_000)]);
   try {
-    await Promise.all(expected.map(async node => {
-      const readBudget = async () => (await cluster.state(node)).processes.invocationDescriptors;
-      const { limit } = await readBudget();
+    const streams = (await Promise.all(expected.map(async node => {
+      const { limit } = await readBudget(node);
       assert.equal(limit, 3, `${node} has the configured native descriptor allowance`);
+      const responses = [];
       for (let i = 0; i < limit; ++i) {
-        const response = await fetch(`${cluster.urls[node]}/${placementHoldWorker}`, {
-          signal: AbortSignal.any([held.signal, AbortSignal.timeout(30000)]),
-        });
+        const response = await fetch(`${cluster.urls[node]}/${placementHoldWorker}`, { signal });
         assert.equal(response.status, 200);
         assert.equal(response.headers.get('x-execution-node'), node);
+        responses.push(response);
       }
-      const budget = await readBudget();
+      const budget = await readBudget(node);
       assert.equal(budget.native, limit);
       assert.equal(budget.remaining, 0);
-    }));
+      return responses;
+    }))).flat();
 
     const result = json(await call(), 503, 'three capacity refusals exhaust default placement');
     assert.equal(result.code, 'PLACEMENT_EXHAUSTED');
@@ -133,6 +153,18 @@ export async function ingressPlacementHopLimit(cluster) {
     const direct = await request(cluster.urls[fourth], `/${workerId}`);
     assert.equal(json(direct, 200, 'skipped candidate has capacity for the same Worker').nodeId, fourth);
     console.log(`Capacity refusals on ${expected.join(', ')} exhausted placement. ${fourth} served the direct control`);
+
+    const released = await cluster.compose(['exec', '-T', 'budget-origin', 'node', '-e', `
+      fetch('http://127.0.0.1:8080/release', { method: 'POST', signal: AbortSignal.timeout(5000) })
+        .then(async response => console.log(await response.text()));
+    `], { timeout: 10000 });
+    assert.equal(released, String(streams.length), 'all held streams remained open until explicit release');
+    await Promise.all(streams.map(async response => assert.equal(await response.text(), 'held\nreleased\n')));
+    await eventually('all held streams return their native descriptors', async () => {
+      const budgets = await Promise.all(expected.map(readBudget));
+      assert.deepEqual(budgets.map(budget => budget.native), [0, 0, 0]);
+    }, { timeout: 5000 });
+    console.log(`Explicitly released ${released} streams and recovered all native descriptors`);
   } finally {
     held.abort();
   }

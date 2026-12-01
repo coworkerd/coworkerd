@@ -6,7 +6,8 @@ import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAd
 import { Cluster } from './cluster.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementHopLimit, ingressPlacementSaturation, ingressPlacementAllBusy,
-  ingressPlacementUnrelatedStreams, ingressPlacementLiveSaturation, placementHoldWorker, placementStreamWorker } from './ingress-placement.mjs';
+  ingressPlacementUnrelatedStreams, ingressPlacementLiveSaturation, placementHoldBudget, placementHoldWorker,
+  placementStreamWorker } from './ingress-placement.mjs';
 import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
@@ -226,6 +227,7 @@ function defaultSuites() {
     })),
     { selected: [['ingress-placement-hop-limit', ingressPlacementHopLimit]], options: {
       fourNodes: true,
+      budgetLifetime: placementHoldBudget,
       // 768 fixed descriptors, one ordinary invocation and two descriptors for one WebSocket place.
       nodeComposeResources: { ulimits: { nofile: { soft: 771, hard: 771 } } },
       nodeEnvironment: () => ({
