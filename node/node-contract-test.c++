@@ -1416,9 +1416,10 @@ void ingressDescriptorPlan() {
     uint64_t effectiveSoft;
   };
   for (const auto& row : {
-      Case{"low inherited soft", 1024, 524288, 0, 0, 0, 524288},
-      Case{"service soft limit", 65536, 65536, 0, 0, 0, 65536},
-      Case{"unlimited", UINT64_MAX, UINT64_MAX, 0, 0, 0, UINT64_MAX},
+      Case{"low inherited soft", 1024, 524288, 0, 2048, 2048, 5251},
+      Case{"service soft limit", 65536, 65536, 0, 2048, 2048, 65536},
+      Case{"unlimited", UINT64_MAX, UINT64_MAX, 0, 2048, 2048, UINT64_MAX},
+      Case{"default clamped by hard limit", 1024, 1158, 0, 2048, 1, 1157},
       Case{"one configured slot", 1024, 1158, 5, 5, 1, 1157},
       Case{"zero configured slots", 1024, 1156, 5, 5, 0, 1024},
       Case{"above hard limit", 1024, 65536, 40000, 40000, 32190, 65535},
