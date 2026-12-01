@@ -427,6 +427,8 @@ void reportRegistrationUnavailable() {
   kj::TaskSet deferredDeletes(errors);
   using Cause = coworkerd::v1::rpc::NativeRegistrationUnavailableCause;
   const kj::byte timeout[] = {'U', static_cast<kj::byte>(Cause::COPY_HANDOFF_TIMEOUT)};
+  const kj::byte loadTimeout[] = {'U', static_cast<kj::byte>(Cause::COPY_LOAD_TIMEOUT)};
+  const kj::byte startup[] = {'U', static_cast<kj::byte>(Cause::STARTUP)};
   const kj::byte unknownCause[] = {'U', 255};
   const kj::byte unknownKind[] = {'?', static_cast<kj::byte>(Cause::COPY_HANDOFF_TIMEOUT)};
   const kj::byte truncatedUnavailable[] = {'U'};
@@ -438,6 +440,8 @@ void reportRegistrationUnavailable() {
   };
   const TestCase cases[] = {
     {kj::arrayPtr(timeout, 2), coworkerd::NATIVE_REGISTRATION_UNAVAILABLE, "copy-handoff-timeout"},
+    {kj::arrayPtr(loadTimeout, 2), coworkerd::NATIVE_REGISTRATION_UNAVAILABLE, "copy-load-timeout"},
+    {kj::arrayPtr(startup, 2), coworkerd::NATIVE_REGISTRATION_UNAVAILABLE, "startup"},
     {kj::arrayPtr(unknownCause, 2), coworkerd::NATIVE_REGISTRATION_UNAVAILABLE,
         "native execution owner unavailable before submission"},
     {kj::arrayPtr(unknownKind, 2), coworkerd::NATIVE_REGISTRATION_UNCERTAIN,

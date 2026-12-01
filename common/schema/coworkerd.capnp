@@ -202,6 +202,11 @@ struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
 enum NativeRegistrationUnavailableCause @0xcad9e210a517fd41 {
   unspecified @0;
   copyHandoffTimeout @1;
+  copyLoadTimeout @2;
+  startup @3;
+  loopStart @4;
+  memorySampleUnavailable @5;
+  generationDraining @6;
 }
 
 struct NativeExecutionAttempt @0xc86eefa95bc791bd {

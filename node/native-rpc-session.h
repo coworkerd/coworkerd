@@ -187,8 +187,16 @@ public:
       }
       if (decision == 'U') {
         using Cause = v1::rpc::NativeRegistrationUnavailableCause;
-        const auto reason = static_cast<Cause>(detail) == Cause::COPY_HANDOFF_TIMEOUT ? "copy-handoff-timeout"
-            : "native execution owner unavailable before submission";
+        const char* reason;
+        switch (static_cast<Cause>(detail)) {
+          case Cause::COPY_HANDOFF_TIMEOUT: reason = "copy-handoff-timeout"; break;
+          case Cause::COPY_LOAD_TIMEOUT: reason = "copy-load-timeout"; break;
+          case Cause::STARTUP: reason = "startup"; break;
+          case Cause::LOOP_START: reason = "loop-start"; break;
+          case Cause::MEMORY_SAMPLE_UNAVAILABLE: reason = "memory-sample-unavailable"; break;
+          case Cause::GENERATION_DRAINING: reason = "generation-draining"; break;
+          default: reason = "native execution owner unavailable before submission"; break;
+        }
         throw tagRpcError(kj::Exception(kj::Exception::Type::DISCONNECTED, __FILE__, __LINE__, kj::str(reason)),
             NATIVE_REGISTRATION_UNAVAILABLE);
       }
