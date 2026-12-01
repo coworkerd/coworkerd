@@ -56,34 +56,60 @@ export async function statelessColdWait(cluster) {
   await writeFile(gate, '');
   const path = '/' + workerId;
   const call = () => request(cluster.urls[node], path, { timeout: 20000 });
+  const snapshot = async () => {
+    const { processes, executions } = await cluster.state(node);
+    const child = processes.entries.find(entry => entry.processClass === 'ordinary');
+    assert.ok(child?.lifecycle);
+    const { copyOwners, copyThreads, resourceBudget } = child.lifecycle;
+    const attempts = executions.filter(row => row.target === workerId + '@v1' &&
+      row.processId === child.processId && row.processGeneration === child.generation);
+    return { pid: child.pid, generation: child.generation, copyOwners, copyThreads,
+      descriptors: resourceBudget.descriptors, attempts };
+  };
+  // Each cold call has its own Open and shares the owner's one native socket.
+  const waitForColdCalls = (count, inFlight, initial) => eventually(
+    `${count} prepared Opens and ${inFlight} active calls on one bootstrapping owner`, async () => {
+      const current = await snapshot();
+      const details = JSON.stringify(current);
+      assert.equal(current.copyThreads, 1, details);
+      assert.equal(current.copyOwners.length, 1, details);
+      assert.equal(current.copyOwners[0].ready, false, details);
+      assert.equal(current.copyOwners[0].inFlight, inFlight, details);
+      assert.equal(current.descriptors, 7, details);
+      assert.equal(current.attempts.length, count, details);
+      const opens = current.attempts.map(row => {
+        assert.equal(row.openAttempts?.length, 1, details);
+        assert.equal(row.openAttempts[0].outcome, 'prepared', details);
+        return row.openAttempts[0];
+      }).sort((a, b) => a.sequence - b.sequence);
+      const [firstOpen] = opens;
+      for (const [index, open] of opens.entries()) {
+        assert.deepEqual([open.owner, open.ownerIncarnation, open.session, open.sequence],
+          [firstOpen.owner, firstOpen.ownerIncarnation, firstOpen.session, firstOpen.sequence + index], details);
+      }
+      if (initial) {
+        assert.deepEqual([current.pid, current.generation], [initial.pid, initial.generation], details);
+        assert.deepEqual(firstOpen, initial.attempts[0].openAttempts[0], details);
+      }
+      return current;
+    }, { timeout: 4000, interval: 25 });
   const first = call();
   first.catch(() => {});
   try {
-    await eventually('the bootstrap call is waiting on its source', async () => {
-      const { lifecycle } = (await ordinary(cluster)).child;
-      assert.ok(lifecycle.copyOwners.some(owner => !owner.ready && owner.inFlight === 1));
-    }, { timeout: 4000, interval: 25 });
+    const initial = await waitForColdCalls(1, 1);
     const second = call();
     second.catch(() => {});
-    await eventually('the second call is parked behind the bootstrap', async () => {
-      const { lifecycle } = (await ordinary(cluster)).child;
-      assert.equal(lifecycle.copyThreads, 1);
-      assert.equal(lifecycle.resourceBudget.descriptors, 8);
-    }, { timeout: 4000, interval: 25 });
+    await waitForColdCalls(2, 2, initial);
     const controller = new AbortController();
     const cancelled = fetch(cluster.urls[node] + path, { signal: controller.signal });
     cancelled.catch(() => {});
     try {
-      await eventually('the third call also has a parked descriptor', async () => {
-        assert.equal((await ordinary(cluster)).child.lifecycle.resourceBudget.descriptors, 9);
-      }, { timeout: 4000, interval: 25 });
+      await waitForColdCalls(3, 3, initial);
     } finally {
       controller.abort();
     }
     await assert.rejects(cancelled, { name: 'AbortError' });
-    await eventually('closing a parked call returns only its descriptor', async () => {
-      assert.equal((await ordinary(cluster)).child.lifecycle.resourceBudget.descriptors, 8);
-    }, { timeout: 4000, interval: 25 });
+    const remaining = await waitForColdCalls(3, 2, initial);
     assert.equal(await Promise.race([second.then(() => 'answered'), delay(2050, 'waiting')]), 'waiting',
       'the parked call must survive the original two-second native receipt deadline');
     await rm(gate);
@@ -91,6 +117,9 @@ export async function statelessColdWait(cluster) {
     assert.deepEqual(replies.map(reply => reply.status), [200, 200]);
     assert.deepEqual(replies.map(reply => reply.text).sort(), ['1', '2']);
     assert.deepEqual(await call(), { status: 200, text: '3' });
+    const { owner, session } = initial.attempts[0].openAttempts[0];
+    console.log(JSON.stringify({event: 'ordinary-cold-owner-wait', owner, session, descriptors: remaining.descriptors,
+      generation: remaining.generation, prepared: remaining.attempts.length, survivors: replies.map(reply => reply.text)}));
   } finally {
     await rm(gate, { force: true });
     await Promise.allSettled([first]);
