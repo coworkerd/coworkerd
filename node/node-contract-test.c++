@@ -553,6 +553,15 @@ void durableAdmissionBudget() {
   const auto capacity = durableStartRefusalContract(Refusal::CAPACITY);
   KJ_REQUIRE(capacity.status == 503 && std::string_view(capacity.code) == "OVERLOADED" &&
       capacity.notExecuted && capacity.retryable);
+  const auto unavailable = durableStartRefusalContract(Refusal::UNAVAILABLE);
+  KJ_REQUIRE(unavailable.status == 503 && std::string_view(unavailable.code) == "DO_UNAVAILABLE" &&
+      unavailable.notExecuted && unavailable.retryable);
+  const auto canceled = durableStartRefusalContract(Refusal::LEASE_EXPIRED);
+  KJ_REQUIRE(canceled.status == 410 && std::string_view(canceled.code) == "LEASE_EXPIRED" &&
+      canceled.notExecuted && !canceled.retryable);
+  const auto unanswered = durableStartRefusalContract(Refusal::NONE);
+  KJ_REQUIRE(unanswered.status == 503 && std::string_view(unanswered.code) == "RESULT_UNCERTAIN" &&
+      !unanswered.notExecuted && !unanswered.retryable);
 }
 
 void peerHalfClose() {

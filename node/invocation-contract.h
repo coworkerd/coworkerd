@@ -80,6 +80,10 @@ inline constexpr DurableStartRefusal durableStartRefusalContract(PreExecutionRef
         "The durable process refused the call before it started. The operation did not execute and can be retried.",
         true, true};
   }
+  if (refusal == PreExecutionRefusal::UNAVAILABLE) {
+    return {503, "DO_UNAVAILABLE", "The durable execution owner was unavailable before the operation started.",
+        true, true};
+  }
   if (refusal == PreExecutionRefusal::RETIRING) {
     return {503, "DO_UNAVAILABLE", "The process generation is retiring. The operation did not execute.", true, true};
   }
