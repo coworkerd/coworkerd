@@ -5644,6 +5644,8 @@ async function threadedSocketRetirement(cluster) {
       assert.equal(state.running, baseline.running);
       assert.equal(state.waiting, baseline.waiting);
     }, { timeout: 2000, interval: 25 });
+    console.log(JSON.stringify({event: 'durable-close-wait-canceled', invocationId: waiting.invocationId,
+      generation, ...waiting.openAttempts[0], baselineBytes: baseline.reservedBytes, resourcesReturned: true}));
     let settled = false;
     const racingRequest = call('/status', { timeout: 7000 })
       .then(response => { settled = true; return response; });
