@@ -246,12 +246,14 @@ export async function statelessCopyGrowth(cluster) {
     const reply = await request(url, path);
     assert.equal(reply.status, 200);
     assert.equal(JSON.parse(reply.text).call, 1);
-    const grown = await eventually('the busy logical Worker got exactly one additional copy', async () => {
+    await eventually('the busy logical Worker got exactly one additional copy', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       assert.equal(lifecycle.copyThreadStarts, before.copyThreadStarts + 1);
       assert.equal(lifecycle.copyThreads, 2);
       assert.equal(lifecycle.residentWorkers.filter(copy => copy.workerId === workerId).length, 2);
-      return lifecycle;
+      assert.ok(lifecycle.resourceBudget.copyThreadChargeBytes > 0);
+      assert.equal(lifecycle.resourceBudget.copyThreadReservedBytes,
+        2 * lifecycle.resourceBudget.copyThreadChargeBytes);
     }, { timeout: 5000, interval: 50 });
     assert.equal((await busy).status, 200);
     const quiet = await eventually('both quiet owners return their descriptors and stack reserves', async () => {
@@ -259,8 +261,7 @@ export async function statelessCopyGrowth(cluster) {
       assert.equal(lifecycle.copyThreads, 0);
       assert.equal(lifecycle.resourceBudget.descriptors, 0);
       assert.equal(lifecycle.residentWorkers.filter(copy => copy.workerId === workerId).length, 2);
-      assert.ok(grown.resourceBudget.memoryBytes - lifecycle.resourceBudget.memoryBytes >=
-        2 * grown.resourceBudget.copyThreadChargeBytes);
+      assert.equal(lifecycle.resourceBudget.copyThreadReservedBytes, 0);
       return lifecycle;
     });
     assert.equal((await request(url, path)).status, 200);
