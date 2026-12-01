@@ -150,7 +150,7 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     const limitedState = await cluster.state(node);
     assert.equal(limitedState.webSockets.limitPerNode, 2);
     const otherState = await cluster.state(otherNode);
-    assert.equal(otherState.webSockets.limitPerNode, 0);
+    assert.equal(otherState.webSockets.limitPerNode, 2048);
     const descriptorLimits = async (member, state) => {
       const output = await cluster.compose(['exec', '-T', member, 'cat', `/proc/${state.server.pid}/limits`]);
       const limits = output.match(/^Max open files\s+(\d+)\s+(\d+)\s/m);
@@ -160,7 +160,8 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     const [soft, hard] = await descriptorLimits(otherNode, otherState);
     const { count, quarantineProcesses, durableProcesses } = otherState.processes.configuration;
     const fixed = 512 + 128 * (count + quarantineProcesses + 1 + durableProcesses);
-    assert.equal(soft, hard, 'the default uses the descriptors the OS makes available');
+    const defaultSoft = Math.max(1024, fixed + count + quarantineProcesses + 2 * otherState.webSockets.limitPerNode);
+    assert.equal(soft, defaultSoft, 'the default reserves descriptors for the default WebSocket ceiling');
     assert.equal(hard, 524288);
     assert.equal(otherState.processes.invocationDescriptors.limit, soft - fixed);
     if (handshakesOnly) {
@@ -168,10 +169,11 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
       assert.deepEqual(await descriptorLimits(node, limitedState), [limitedSoft, hard]);
       assert.equal(limitedState.processes.invocationDescriptors.limit, limitedSoft - fixed);
     }
-    const descriptorState = places => eventually(`${places} open WebSockets and accounted descriptors`, async () => {
+    const descriptorState = (places, native) => eventually(`${places} open WebSockets and accounted descriptors`, async () => {
       const state = await cluster.state(node);
       const descriptors = state.processes.invocationDescriptors;
       assert.equal(state.webSockets.inUse, places);
+      if (native !== undefined) assert.equal(descriptors.native, native);
       assert.equal(descriptors.acceptedStreamReserve, 32);
       assert.ok(descriptors.ingress >= places + 1, 'ingress includes both upgrades and this state request');
       const accepted = descriptors.ingress + descriptors.binding + descriptors.egressClient;
@@ -204,7 +206,7 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     assert.deepEqual(full.places, { [first.name]: 1, [second.name]: 1 });
     if (handshakesOnly) {
       assert.equal(streamingDecline.complete, false, 'the declined HTTP response is still streaming');
-      console.log('Both upgrades beside the declined response', await descriptorState(2));
+      console.log('Both upgrades beside the declined response', await descriptorState(2, 2));
       streamingDecline.destroy();
       for (const [client, remaining] of [[a, 1], [b, 0]]) {
         const closed = waitFor(client, 'close');
@@ -212,6 +214,16 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
         assert.equal((await closed)[0], 1000);
         console.log('After close', await descriptorState(remaining));
       }
+      console.log('Idle execution sessions released', await eventually('both idle execution sessions return their charges', async () => {
+        const current = await cluster.state(node);
+        assert.equal(current.webSockets.inUse, 0);
+        assert.equal(current.processes.invocationDescriptors.native, 0);
+        const memory = current.processes.nativeExecutionMemory;
+        assert.equal(memory.sessionBytes, 0);
+        assert.equal(memory.attemptBytes, 0);
+        return { descriptors: current.processes.invocationDescriptors.native,
+          sessionBytes: memory.sessionBytes, attemptBytes: memory.attemptBytes };
+      }, { timeout: 5000, interval: 25 }));
       return;
     }
     const denied = await decline(first);
