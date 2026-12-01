@@ -12,7 +12,8 @@ import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
 import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner, statelessColdWait, statelessColdCancel,
-  statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers } from './stateless-copy-lifecycle.mjs';
+  statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers, statelessTenantWaitingIsolation }
+  from './stateless-copy-lifecycle.mjs';
 import { statelessPlacementOptions, statelessPlacementReceipt } from './stateless-placement-receipt.mjs';
 import { statelessDaemonAdmission } from './stateless-daemon-admission.mjs';
 import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connectedRequestLease,
@@ -179,6 +180,13 @@ function defaultSuites() {
     { selected: [['stateless-waits', statelessWaits]], options: {
       singleNode: true, budgetLifetime: statelessOrigin,
       configureNode: () => ({ processPool: { inFlightLimit: 1 } }),
+    } },
+    { selected: [['stateless-tenant-waiting-isolation', statelessTenantWaitingIsolation]], options: {
+      singleNode: true, nodeComposeResources: { cpus: 6, mem_limit: '2g', memswap_limit: '2g' },
+      configureNode: () => ({
+        ingressPlacement: true, processPool: { count: 1 }, quarantineProcesses: 0,
+        durableObjects: { processes: 0, peers: 0 },
+      }),
     } },
     { selected: [['stateless-warm-owner', statelessWarmOwner]], options: {
       singleNode: true,

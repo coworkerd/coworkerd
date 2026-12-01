@@ -132,6 +132,127 @@ export async function statelessColdCancel(cluster) {
   }
 }
 
+export async function statelessTenantWaitingIsolation(cluster) {
+  const [node] = cluster.nodes;
+  const url = cluster.urls[node];
+  const blocked = await cluster.tenant('waiting-isolation');
+  const waitingWorker = blocked.name + '/wait';
+  await cluster.deploy(blocked, 'wait', `
+    export default { async fetch(request) {
+      if (request.method !== 'POST') return new Response('ready');
+      const id = new URL(request.url).searchParams.get('id');
+      const payload = await request.text();
+      return Response.json({id, payload, node: request.cf.nodeId});
+    } };
+  `);
+  const neighbors = [];
+  for (const name of ['waiting-neighbor-a', 'waiting-neighbor-b']) {
+    const tenant = await cluster.tenant(name);
+    await cluster.deploy(tenant, 'probe', `
+      export default { fetch() { return new Response(${JSON.stringify(name)}); } };
+    `);
+    neighbors.push(tenant);
+  }
+
+  assert.deepEqual(await request(url, '/' + waitingWorker), { status: 200, text: 'ready' });
+  const sample = async () => {
+    const state = await cluster.state(node);
+    const children = state.processes.entries.filter(entry => entry.processClass === 'ordinary');
+    assert.equal(children.length, 1);
+    const [child] = children;
+    assert.ok(child.pid > 0 && child.lifecycle && child.state === 'ready');
+    const active = child.lifecycle.residentWorkers
+      .filter(copy => copy.workerId === waitingWorker)
+      .reduce((total, copy) => total + copy.active, 0);
+    return {pid: child.pid, generation: child.generation, roots: state.placement.inFlight.roots,
+      active, attempts: state.processes.nativeExecutionMemory.attemptBytes};
+  };
+  const baseline = await eventually('waiting tenant warmed and the node is quiet', async () => {
+    const current = await sample();
+    assert.equal(current.roots, 0);
+    assert.equal(current.active, 0);
+    assert.equal(current.attempts, 0);
+    return current;
+  });
+  const sameChild = current => {
+    assert.equal(current.pid, baseline.pid);
+    assert.equal(current.generation, baseline.generation);
+  };
+
+  const waiting = 520;
+  const batchSize = 26;
+  const controller = new AbortController();
+  const signal = AbortSignal.any([cluster.signal, controller.signal, AbortSignal.timeout(45_000)]);
+  const offers = [];
+  const encoder = new TextEncoder();
+  let completed = 0;
+  let firstError;
+  try {
+    for (let index = 0; index < waiting; ++index) {
+      const id = String(index);
+      let input;
+      const upload = new ReadableStream({ start(stream) {
+        input = stream;
+        stream.enqueue(encoder.encode('hold-' + id));
+      } });
+      const call = fetch(url + '/' + waitingWorker + '?id=' + id, {
+        method: 'POST', body: upload, duplex: 'half', signal,
+      }).then(async response => {
+        const body = await response.text();
+        assert.equal(response.status, 200, id + ' ' + body);
+        assert.deepEqual(JSON.parse(body), {id, payload: 'hold-' + id + '-done', node});
+      }).catch(error => {
+        firstError ??= error;
+        throw error;
+      }).finally(() => { ++completed; });
+      call.catch(() => {});
+      offers.push({ input, call });
+      if ((index + 1) % batchSize === 0) await delay(10, undefined, { signal });
+    }
+    const held = await eventually('520 accepted calls wait for their upload tail', async () => {
+      if (firstError) throw firstError;
+      assert.equal(completed, 0);
+      const current = await sample();
+      sameChild(current);
+      assert.equal(current.roots, waiting);
+      assert.equal(current.active, waiting);
+      return current;
+    }, { timeout: 10000, interval: 40 });
+
+    for (const tenant of neighbors) {
+      const probe = await request(url, '/' + tenant.name + '/probe', { timeout: 3000 });
+      assert.deepEqual(probe, { status: 200, text: tenant.name });
+      assert.equal(completed, 0, 'the probe must finish with every upload still held');
+      const current = await sample();
+      sameChild(current);
+      assert.equal(current.active, waiting);
+    }
+
+    for (let start = 0; start < offers.length; start += batchSize) {
+      const batch = offers.slice(start, start + batchSize);
+      for (const { input } of batch) {
+        input.enqueue(encoder.encode('-done'));
+        input.close();
+      }
+      await Promise.all(batch.map(({call}) => call));
+    }
+    assert.equal(completed, waiting);
+    const quiet = await eventually('all waiting invocations and their charges returned', async () => {
+      const current = await sample();
+      sameChild(current);
+      assert.equal(current.roots, baseline.roots);
+      assert.equal(current.active, baseline.active);
+      assert.equal(current.attempts, baseline.attempts);
+      return current;
+    });
+    console.log(JSON.stringify({waiting, neighbors: neighbors.map(({name}) => name),
+      completed, held, quiet}));
+  } finally {
+    controller.abort();
+    await Promise.allSettled(offers.map(({call}) => call));
+  }
+}
+
 export async function statelessWaits(cluster) {
   const url = cluster.urls[cluster.nodes[0]];
   const tenant = await cluster.tenant(statelessOrigin.tenant);
