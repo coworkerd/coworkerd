@@ -523,7 +523,7 @@ struct ServerConfig {
   peerListenAddress @1 :Text;
   peers @2 :List(Peer);
   placements @3 :List(Placement);
-  initialPlacementHops @4 :UInt8 = 8;
+  initialPlacementHops @4 :UInt8 = 3;
   disableAlreadyPlacedForTest @5 :Bool = false;
   peerTimeoutMs @6 :UInt32 = 2000;
   clockOffsetMsForTest @7 :Int64 = 0;

@@ -60,14 +60,14 @@ export class Cluster {
     controlDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
     budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
     databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false, ordinaryJoinGateNode, ordinaryTestBinary,
-    composeOverlay, useComposeNodeConfig = false, daemonSampleFixture = false,
+    composeOverlay, useComposeNodeConfig = false, daemonSampleFixture = false, fourNodes = false,
   } = {}) {
     this.directory = directory;
     this.kernel = kernel;
     this.signal = signal;
     this.project = `coworkerd-test-${randomBytes(6).toString('hex')}`;
     this.urls = {};
-    this.nodes = singleNode ? nodes.slice(0, 1) : nodes;
+    this.nodes = singleNode ? nodes.slice(0, 1) : fourNodes ? [...nodes, 'node-4'] : nodes;
     this.env = {
       ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(COMPOSE_|COWORKERD_|COWCTL_)/.test(name))),
       COWORKERD_VERSION: this.project,
@@ -182,10 +182,21 @@ export class Cluster {
     if (this.ordinaryJoinGate) await mkdir(this.ordinaryJoinGate, { mode: 0o755 });
     if (this.daemonSampleDirectory) await mkdir(this.daemonSampleDirectory, { mode: 0o755 });
     const overrides = {};
+    const extraNode = this.nodes[3];
+    if (extraNode) {
+      overrides.secrets = { environment: { COWORKERD_NODE_IDS: this.nodes.join(',') } };
+      overrides[extraNode] = {
+        image: this.image, init: true, stop_grace_period: '45s',
+        depends_on: { init: { condition: 'service_completed_successfully' } },
+        healthcheck: { test: ['CMD', 'coworkerd-entrypoint', 'healthcheck'], interval: '1s', retries: 60 },
+        networks: { frontend: {}, backend: { aliases: [`${extraNode}-peer`] } },
+        ports: ['127.0.0.1:0:8930'],
+      };
+    }
     if (this.budgetLifetime) {
       overrides['budget-origin'] = {
         image: 'node:22-trixie', networks: ['backend'],
-        command: ['node', '-e', `require("node:http").createServer((_, res) => {
+        command: ['node', '-e', this.budgetLifetime.originSource ?? `require("node:http").createServer((_, res) => {
           const delay = ${JSON.stringify(this.budgetLifetime.delayMs ?? 0)};
           if (delay > 0) setTimeout(() => res.end("origin"), delay);
           else res.end("origin");
@@ -218,6 +229,7 @@ export class Cluster {
         peerAuth: { keyFile: `${secrets}/cluster-key.json` },
         storage: { endpoint: 'http://storage:8333', credentialsFile: `${secrets}/server.json` },
         egress: { clusterAddresses: ['apiserver:8940'], ...(this.budgetLifetime ? {
+          timeoutMs: this.budgetLifetime.originTimeoutMs,
           tenants: [{ tenant: this.budgetLifetime.tenant, allowInternal: ['budget-origin:8080'] }],
         } : {}) },
         // Pin stateless ingress to the receiving node and its sole ordinary process.
@@ -237,14 +249,23 @@ export class Cluster {
         } : {}),
         ...this.configureNode?.(node),
       }));
+      const extraService = overrides[node];
       overrides[node] = {
+        ...extraService,
         ...this.nodeComposeResources,
         ...(this.publishPeerPorts && { ports: ['127.0.0.1:0:8934'] }),
         ...(this.webSocketsPerNode ? { ulimits: { nofile: { soft: 1024, hard: 524288 } } } : {}),
         // Keep a killed owner down so that only a different node can recover the object.
         restart: 'no',
-        environment: { ...this.nodeEnvironment?.(node), ...(!this.useComposeNodeConfig && { COWORKERD_CONFIG: target }) },
+        environment: {
+          ...(extraService && { COWORKERD_NODE_ID: node }),
+          ...this.nodeEnvironment?.(node), ...(!this.useComposeNodeConfig && { COWORKERD_CONFIG: target }),
+        },
         volumes: [
+          ...(extraService ? [
+            `${node}-data:/var/lib/coworkerd`,
+            { type: 'volume', source: 'secrets', target: secrets, read_only: true, volume: { subpath: `nodes/${node}` } },
+          ] : []),
           ...(!this.useComposeNodeConfig ? [{ type: 'bind', source: config, target, read_only: true }] : []),
           ...(this.nodeVolumes?.(node) ?? []),
         ],
@@ -298,7 +319,10 @@ export class Cluster {
           target: '/tmp/coworkerd-fatal-test', read_only: true });
       }
     }
-    await writeFile(this.override, JSON.stringify({ services: overrides }));
+    await writeFile(this.override, JSON.stringify({
+      services: overrides,
+      ...(extraNode && { volumes: { [`${extraNode}-data`]: {} } }),
+    }));
     console.log(`Preparing ${this.image}`);
     await this.prepareImage();
     this.built = true;

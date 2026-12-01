@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Behavior change.** Dynamic stateless placement tries at most three distinct nodes by default.
+  Set `initialPlacementHops` to increase the limit.
+
 - A WebSocket that the client closes first, and whose close the Worker answers, now ends the
   Worker's request as completed. The process ended it as a disconnect, and the node recorded the
   invocation as failed with an internal error.

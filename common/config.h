@@ -251,7 +251,7 @@ struct ServerConfig {
   std::string peerListenAddress;
   std::map<std::string, std::string> peers;
   std::map<std::string, std::string> placements;
-  uint8_t initialPlacementHops = 8;
+  uint8_t initialPlacementHops = 3;
   bool disableAlreadyPlacedForTest = false;
   uint32_t peerTimeoutMs = 2000;
   int64_t clockOffsetMsForTest = 0;
