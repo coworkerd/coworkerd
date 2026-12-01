@@ -678,7 +678,9 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::registerShared
         } while (access(gate, F_OK) == 0);
       }
     }
-    const auto limit = timer->now() + (threadedDurable ? 2250 : 1000) * kj::MILLISECONDS;
+    // Registration can be shared by callers with different deadlines. Each
+    // caller withdraws independently, and the last withdrawal closes it.
+    const auto limit = timer->now() + (threadedDurable ? 6 * kj::SECONDS : REQUEST_DRAIN_LIMIT);
     auto stream = co_await timer->timeoutAt(limit, connectNative(kj::mv(credit)));
     auto memory = kj::heap<NativeExecutionByteCredit>(sharedMemory, NativeExecutionBytes::SESSION,
         nativeEndpointBytes(KJ_REQUIRE_NONNULL(stream->getFd())));
@@ -782,6 +784,15 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     capnp::JsonCodec codec;
     auto root = builder.initRoot<capnp::JsonValue>();
     codec.decodeRaw(descriptor.asArray(), root);
+    kj::Maybe<kj::TimePoint> ordinaryReceiptDeadline;
+    if (!threadedDurable) {
+      const auto expiry = json::field(json::field(root.asReader(), "lease"), "expiresAtMonotonicMs");
+      KJ_REQUIRE(expiry.isNumber() && std::isfinite(expiry.getNumber()) && expiry.getNumber() > 0,
+          "missing ordinary invocation deadline");
+      const auto remaining = std::clamp(expiry.getNumber() - mono(), 0.0,
+          double(REQUEST_DRAIN_LIMIT / kj::MILLISECONDS));
+      ordinaryReceiptDeadline = timer->now() + int64_t(remaining * 1000000) * kj::NANOSECONDS;
+    }
     kj::String invocation;
     uint64_t envelopeBytes = descriptor.size();
     if (nativeProps) {
@@ -812,13 +823,26 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       confirmRefusal(PreExecutionRefusal::LEASE_EXPIRED, reason);
       return tagRpcError(KJ_EXCEPTION(DISCONNECTED, reason), "LEASE_EXPIRED");
     };
+    auto refuseRegistrationDeadline = [&]() {
+      confirmRefusal(PreExecutionRefusal::UNAVAILABLE, "copy-lease-timeout");
+      return tagRpcError(KJ_EXCEPTION(DISCONNECTED, "copy-lease-timeout"), "PROCESS_UNAVAILABLE");
+    };
     auto recordAdmissionRefusal = [&](kj::StringPtr resource) {
       fprintf(stderr, "[durable-admission] {\"invocationId\":\"%s\",\"resource\":\"%s\"}\n",
           escape(invocation.cStr()).c_str(), resource.cStr());
     };
     auto findShared = [&](uint64_t fencedSession = 0) -> kj::Promise<ExecutionSession> {
       if (lease && lease->isClosed()) throw refuseEndedLease();
+      KJ_IF_SOME(deadline, ordinaryReceiptDeadline) {
+        if (timer->now() >= deadline) throw refuseRegistrationDeadline();
+      }
       auto registration = findSharedSession(sharedKey, kj::str(sharedRoute), call->generation, fencedSession);
+      KJ_IF_SOME(deadline, ordinaryReceiptDeadline) {
+        registration = kj::mv(registration).exclusiveJoin(timer->atTime(deadline).then([]() -> ExecutionSession {
+          throw tagRpcError(KJ_EXCEPTION(DISCONNECTED, "native registration deadline expired"),
+              "NATIVE_REGISTRATION_DEADLINE");
+        }));
+      }
       if (lease) {
         registration = kj::mv(registration).exclusiveJoin(lease->whenPendingCallInterrupted().then(
             [this]() -> kj::Promise<ExecutionSession> {
@@ -832,6 +856,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       } catch (const kj::Exception& error) {
         auto code = rpcFailureCode(error);
         if (code == "LEASE_EXPIRED") throw refuseEndedLease();
+        if (code == "NATIVE_REGISTRATION_DEADLINE") throw refuseRegistrationDeadline();
         if (code == NATIVE_REGISTRATION_UNAVAILABLE) {
           confirmRefusal(PreExecutionRefusal::UNAVAILABLE, error.getDescription());
           throw tagRpcError(error.clone(), "PROCESS_UNAVAILABLE");
@@ -930,6 +955,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         : loadCheck.isBoolean() && loadCheck.getBoolean() ? "load-check" : preparation ? "trial" : "application";
     for (;;) {
       if (lease && lease->isClosed()) throw refuseEndedLease();
+      KJ_IF_SOME(deadline, ordinaryReceiptDeadline) {
+        if (timer->now() >= deadline) throw refuseRegistrationDeadline();
+      }
       KJ_REQUIRE(!sqlCall || !sqlCall->sqlClientGone, "SQL client disconnected before native execution submission");
       struct OpenWriteCredit {
         kj::Own<NativeExecutionByteCredit> node;
@@ -1089,7 +1117,13 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         // request builder. Keep the charge until that active write settles.
         return connection->whenActiveWriteFinishes();
       }).attach(kj::mv(reply.fulfiller), std::move(openCredit), kj::mv(settleAttempt)));
-      auto opened = co_await reply.promise;
+      auto receipt = kj::mv(reply.promise);
+      KJ_IF_SOME(deadline, ordinaryReceiptDeadline) {
+        // Submission has happened. Timing out this caller's wait does not
+        // prove refusal or discard the independent receipt observer.
+        receipt = timer->timeoutAt(deadline, kj::mv(receipt));
+      }
+      auto opened = co_await receipt;
       if (opened.is<NativeExecutionRefused>()) {
         cancelPendingSql.cancel();
         cancelWatch->cancel("native execution was refused");
