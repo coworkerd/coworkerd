@@ -32,7 +32,7 @@
   `processPool.inFlightLimit` no longer sets a durable call ceiling, and startup configuration no longer
   emits `processPool.durableInFlightLimit`. In authenticated node state, `processes.nativeExecutionMemory`
   shows retained bytes by use, and `processes.invocationDescriptors` includes `egressClient` and
-  `egressUpstream`. The WebSocket default remains 2,048, subject to the host descriptor limit.
+  `egressUpstream`. The default WebSocket ceiling is 2,048, subject to the host descriptor limit.
   [Cluster state reference](docs/cluster-state.md)
 
 - A running node rechecks the Durable Object format marker of its bucket on the membership

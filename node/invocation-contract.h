@@ -88,7 +88,7 @@ inline constexpr DurableStartRefusal durableStartRefusalContract(PreExecutionRef
     return {503, "DO_UNAVAILABLE", "The process generation is retiring. The operation did not execute.", true, true};
   }
   if (refusal == PreExecutionRefusal::LEASE_EXPIRED) {
-    return {410, "LEASE_EXPIRED", "The caller ended before the operation started.", true, false};
+    return {503, "LEASE_EXPIRED", "The durable routing lease expired before the operation started.", true, false};
   }
   return {503, "RESULT_UNCERTAIN", "execution result uncertain", false, false};
 }

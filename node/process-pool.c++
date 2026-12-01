@@ -1070,42 +1070,26 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         });
       }
       auto cancelWatch = std::make_shared<kj::Canceler>();
-      std::shared_ptr<kj::Canceler> pendingCaller;
-      // Once submitted, the child owns the alarm's wall timeout. It must run
-      // its timeout handler to preserve the alarm and report a counted retry.
-      if (lease && !alarm) {
-        auto ends = lease->whenClosed();
-        if (threadedDurable && !sqlCall) {
-          // A disconnected caller no longer needs a dispatcher that is still
-          // being prepared. Once prepared, the normal lease drain applies.
-          pendingCaller = std::make_shared<kj::Canceler>();
-          ends = kj::mv(ends).exclusiveJoin(pendingCaller->wrap(lease->whenPendingCallInterrupted())
-              .catch_([](kj::Exception&&) -> kj::Promise<void> { return kj::NEVER_DONE; }));
-        }
-        auto cancel = kj::mv(ends).then(
+      // A durable event has its own routing deadline and cancellation. SQL
+      // cancellation uses the exact submitted attempt recorded above.
+      if (lease && !threadedDurable) {
+        auto cancel = lease->whenClosed().then(
             [session = std::weak_ptr<NativeRpcSession>(connection),
             attempt = NativeExecutionAttempt{endpoint, kj::str(invocationId.getString()), sequence},
-            sql = std::weak_ptr<ProcessCall>(sqlCall),
             weak = std::weak_ptr<const ProcessCall>(call)]() mutable -> kj::Promise<void> {
           auto active = session.lock();
           if (auto call = weak.lock(); call && call->upgradedToWebSocket) return kj::READY_NOW;
-          if (auto call = sql.lock()) {
-            call->sqlClientDisconnected();
-            return kj::READY_NOW;
-          }
           if (active) return active->cancelAttempt(kj::mv(attempt)).ignoreResult();
           return kj::READY_NOW;
         }).exclusiveJoin(connection->onDisconnect());
         tasks.add(cancelWatch->wrap(kj::mv(cancel)).catch_([](kj::Exception&&) {})
-            .attach(std::shared_ptr<RequestLease>(lease), std::shared_ptr<kj::Canceler>(cancelWatch),
-                std::shared_ptr<kj::Canceler>(pendingCaller)));
+            .attach(std::shared_ptr<RequestLease>(lease), std::shared_ptr<kj::Canceler>(cancelWatch)));
       }
       // A caller dropping its wait cannot abandon the Cap'n Proto question. The
       // independent cancel request or session teardown settles the attempt.
       auto reply = kj::newPromiseAndFulfiller<NativeExecutionOpenResult>();
       auto& waiter = *reply.fulfiller;
-      tasks.add(submitted.then([&waiter, attemptRecord, budgetTicket, pendingCaller](NativeExecutionOpenResult result) {
-        if (pendingCaller) pendingCaller->cancel("the native open receipt arrived");
+      tasks.add(submitted.then([&waiter, attemptRecord, budgetTicket](NativeExecutionOpenResult result) {
         if (attemptRecord) {
           if (result.is<NativeExecutionRefused>()) {
             attemptRecord->outcome = Outcome::REFUSED;
@@ -1116,8 +1100,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           }
         }
         if (waiter.isWaiting()) waiter.fulfill(kj::mv(result));
-      }, [&waiter, connection, openCredit, attemptRecord, pendingCaller](kj::Exception&& error) {
-        if (pendingCaller) pendingCaller->cancel("the native open ended");
+      }, [&waiter, connection, openCredit, attemptRecord](kj::Exception&& error) {
         if (attemptRecord) attemptRecord->outcome = Outcome::UNCERTAIN;
         if (error.getType() == kj::Exception::Type::DISCONNECTED && connection->queuedWriteBytes() != 0)
           connection->retainFailedOpen(kj::mv(openCredit->node), kj::mv(openCredit->session));
