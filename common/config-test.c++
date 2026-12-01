@@ -79,6 +79,12 @@ void admissionConfiguration(Fixture& fixture) {
   KJ_REQUIRE(KJ_ASSERT_NONNULL(tooLarge).getDescription().contains("for durable processes"));
 }
 
+void placementConfiguration(Fixture& fixture) {
+  KJ_REQUIRE(coworkerd::ServerConfig{}.initialPlacementHops == 3);
+  KJ_REQUIRE(fixture.load("{}").initialPlacementHops == 3);
+  KJ_REQUIRE(fixture.load(R"({"initialPlacementHops":4})").initialPlacementHops == 4);
+}
+
 void memoryConfiguration(Fixture& fixture) {
   const auto config = fixture.load(R"({"memoryWatermarkEnabled":true,"memoryBudgetBytes":2147483648,"processPool":{"count":4}})");
   KJ_REQUIRE(config.memoryWatermarkEnabled && config.memoryBudgetBytes == 2147483648ULL && config.processPool.count == 4,
@@ -229,6 +235,7 @@ int main(int argc, char** argv) {
     const std::string_view label = argv[1];
     if (label == "idle") idleConfiguration(fixture);
     else if (label == "admission") admissionConfiguration(fixture);
+    else if (label == "placement") placementConfiguration(fixture);
     else if (label == "memory") memoryConfiguration(fixture);
     else if (label == "websocket") webSocketConfiguration(fixture);
     else if (label == "durable") durableConfiguration(fixture);

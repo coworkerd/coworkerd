@@ -191,7 +191,20 @@ Stateless Service Binding subcalls first try the caller's node by default (`plac
 2. Otherwise the order is the home, then X, then the others by rank. Executing on X after the home refused keeps the call local: the overflow stays where it arrived, at no extra hop, and the Worker is warm there for the next request.
 3. Candidates that refused or could not be reached recently move behind the others for a short avoidance period, at most `placement.avoidMaxMs` (2 s), without being removed.
 4. A refusal before execution, or a connection that was never established, moves on to the next candidate; a load failure of the version itself (other than a package the node could not get), a load check that could not finish (`RESULT_UNCERTAIN`), the call's own lease running out (`410 LEASE_EXPIRED`: no candidate is avoided for it) and anything that happens after the call was sent end the decision.
-5. The first pass tries up to `initialPlacementHops` (8) candidates. When every attempt failed, the call ends with `503 PLACEMENT_EXHAUSTED`, not executed, listing each candidate's refusal -- or with `503 LOAD_FAILED` when every attempt failed in its load check because the code package itself could not be loaded; the codes of other refusals reach the client only inside that list. A candidate that cannot fetch or verify the code refuses before that, with `VERSION_UNAVAILABLE`.
+5. The first pass tries up to `initialPlacementHops` (3 by default). In the usual cold path that
+   means the home, X, and the highest-ranked remaining candidate. When all candidates tried refuse,
+   the call ends with `503 PLACEMENT_EXHAUSTED` and lists the refusals. If every attempt failed
+   to load the code package in its load check, the call ends with `503 LOAD_FAILED`. A candidate
+   that cannot fetch or verify the code refuses before that check with `VERSION_UNAVAILABLE`.
+   The exhausted response carries proof that nothing ran only when the individual refusals establish it.
+
+Coworkerd makes two deliberate departures from the published Workers placement design. The
+third attempt gives private clusters a place to spill when their ingress and home are full, including
+when they are the same node. Cloudflare can steer new connections away from overloaded machines at
+its edge. The 5% chance of trying the home ahead of an eligible warm local copy helps copies
+created during a burst converge back to the home as load falls.
+[Workers placement](https://blog.cloudflare.com/eliminating-cold-starts-2-shard-and-conquer/) ·
+[Cloudflare's edge load balancer](https://blog.cloudflare.com/unimog-cloudflares-edge-load-balancer/)
 
 With `ingressPlacement` off (it is on by default), and for a Worker with a static entry in `placements`, ingress requests execute where they arrive. A static entry also sends the Worker's Binding calls to its one node, without other candidates; it is an operations tool.
 
@@ -209,9 +222,9 @@ other work in that cgroup and its descendants. The denominator uses the node's C
 every visible ancestor quota. A node without that reading can still use the isolate signal.
 
 Each soft refusal explicitly reports that the call has not been dispatched and can be retried.
-If the first pass finds no candidate that can serve, the ingress revisits each candidate that sent
-an explicit soft refusal, with the saturation preference disabled. Among candidates with the
-same health priority, it tries the fewest in-flight calls first. Worker saturation reports
+If the first pass finds no candidate that can serve, the ingress can revisit candidates from that
+same pass that sent an explicit soft refusal, with the saturation preference disabled. Among
+candidates with the same health priority, it tries the fewest in-flight calls first. Worker saturation reports
 stateless roots and Binding calls for that Worker. CPU saturation and refusals from older peers
 that lack the Worker count use the node-wide count. Each ingress rotates ties across its fallback decisions.
 Nodes under avoidance go behind other candidates, and a draining or expired ingress tries itself

@@ -89,7 +89,13 @@ REPLACE` on a key it chose) or send an **idempotency key**: a value the client m
 stores with the result and answers with the stored result when it sees the key again. Codes marked "Not executed"
 above never need one.
 
-For a Worker without a static placement -- an ingress request while ingress placement is on (the default), and every Binding call --, a refusal another node may not share (every code but `RESULT_UNCERTAIN`, `LEASE_EXPIRED` -- the deadline is the call's own, so the call ends with it, and no node is avoided for it -- and a `LOAD_FAILED` other than `package-unavailable`) sends the call to the next candidate node, at most `initialPlacementHops` (8) of them; when every candidate tried refuses, the answer is `503 PLACEMENT_EXHAUSTED` (or `503 LOAD_FAILED` with `package-unavailable` when none could fetch or verify the code package), listing each candidate's `nodeId` and refusal under `attempts`, so codes such as `SECRET_UNAVAILABLE`, `OVERLOADED`, `PROCESS_UNAVAILABLE` or the code bundle's `VERSION_UNAVAILABLE` then appear only there.
+For a Worker without a static placement, ingress requests with placement enabled and stateless
+Binding calls try up to `initialPlacementHops` distinct nodes (three by default). Placement can
+continue after a refusal that proves nothing ran or when a connection could never be established.
+`RESULT_UNCERTAIN`, `LEASE_EXPIRED` and a `LOAD_FAILED` other than `package-unavailable` end placement.
+If all candidates tried refuse, `503 PLACEMENT_EXHAUSTED` lists each candidate's `nodeId` and refusal
+under `attempts`. If all attempts failed with `LOAD_FAILED` and `package-unavailable`, the answer
+retains that code and category.
 
 The fields in the call answers that refer to a node are called `nodeId`; `/v1`'s deployment answers name the node that ran the trial load in the trial record's `server` fields (`versions[].server`, `attempts[].server`) and as `nodeId` in its verdict, and a `LOAD_FAILED` answer also as a top-level `nodeId`.
 

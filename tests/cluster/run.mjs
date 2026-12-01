@@ -5,8 +5,8 @@ import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAd
   webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
-import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementSaturation, ingressPlacementAllBusy,
-  ingressPlacementUnrelatedStreams, ingressPlacementLiveSaturation, placementStreamWorker } from './ingress-placement.mjs';
+import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementHopLimit, ingressPlacementSaturation, ingressPlacementAllBusy,
+  ingressPlacementUnrelatedStreams, ingressPlacementLiveSaturation, placementHoldWorker, placementStreamWorker } from './ingress-placement.mjs';
 import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
@@ -84,7 +84,7 @@ function defaultSuites() {
     'ingress-placement': { test: ingressPlacementEnabled },
     'isolate-busy': { test: isolateBusy },
     'ingress-placement-saturation': { test: ingressPlacementSaturation, isolatePermilleOnThird: 899 },
-    'ingress-placement-all-busy': { test: ingressPlacementAllBusy, isolatePermilleOnThird: 900 },
+    'ingress-placement-all-busy': { test: ingressPlacementAllBusy, isolatePermilleOnThird: 900, fourNodes: true },
     'ingress-placement-unrelated-streams': {
       test: ingressPlacementUnrelatedStreams, isolatePermilleOnThird: 900,
       placements: [{ workerId: placementStreamWorker, nodeId: 'node-3' }],
@@ -137,17 +137,18 @@ function defaultSuites() {
         },
       };
     }),
-    ...Object.entries(placementCases).map(([name, { test, isolatePermilleOnThird, placements }]) => ({
+    ...Object.entries(placementCases).map(([name, { test, isolatePermilleOnThird, placements, fourNodes }]) => ({
       selected: [[name, test]],
       options: {
+        fourNodes,
         configureNode: () => ({
           ingressPlacement: true,
           ...(placements && { placements }),
-          ...(isolatePermilleOnThird && { initialPlacementHops: 3, peerTimeoutMs: 1200 }),
+          ...(isolatePermilleOnThird && { peerTimeoutMs: 1200 }),
           placement: { homeProbability: 1 },
         }),
         nodeEnvironment: isolatePermilleOnThird ? node => ({
-          COWORKERD_WORKER_BUSY_PERMILLE_FOR_TEST: { 'node-1': 900, 'node-2': 899, 'node-3': isolatePermilleOnThird }[node],
+          COWORKERD_WORKER_BUSY_PERMILLE_FOR_TEST: { 'node-1': 900, 'node-2': 899 }[node] ?? isolatePermilleOnThird,
           COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: node === 'node-2' ? 950 : 949,
         }) : undefined,
       },
@@ -223,6 +224,22 @@ function defaultSuites() {
         ...(forwarding && { nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }) }),
       },
     })),
+    { selected: [['ingress-placement-hop-limit', ingressPlacementHopLimit]], options: {
+      fourNodes: true,
+      // 768 fixed descriptors, one ordinary invocation and two descriptors for one WebSocket place.
+      nodeComposeResources: { ulimits: { nofile: { soft: 771, hard: 771 } } },
+      nodeEnvironment: () => ({
+        COWORKERD_WORKER_BUSY_PERMILLE_FOR_TEST: '0', COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: '0',
+      }),
+      configureNode: node => ({
+        ingressPlacement: node === 'node-2',
+        placement: { homeProbability: 1 },
+        placements: [{ workerId: placementHoldWorker, nodeId: node }],
+        ingress: { webSocketsPerNode: 1 },
+        loadCheck: false,
+        quarantineProcesses: 0, durableObjects: { processes: 0 },
+      }),
+    } },
   ];
 }
 
