@@ -3893,22 +3893,34 @@ async function durableAdmissionRefusal(cluster) {
   await writeFile(gate, '');
   const held = sql('INSERT INTO ledger VALUES (0)');
   void held.catch(() => {});
-  let queued;
+  const queued = [];
+  const queueRead = async () => {
+    const read = sql(rows);
+    void read.catch(() => {});
+    queued.push(read);
+    return eventually('the database home accounts for each queued read', async () => {
+      const snapshot = await durableGeneration(cluster, databaseOwner);
+      assert.equal(snapshot.lifecycle.durableAdmission.running, 1);
+      assert.equal(snapshot.lifecycle.durableAdmission.waiting, queued.length);
+      assert.ok(snapshot.lifecycle.durableAdmission.waitingBytes <= refusalTestMailboxBytes);
+      return snapshot;
+    });
+  };
   try {
     await eventually('the first SQL write is held by the output gate', async () => {
       const states = await Promise.all(peers.map(node => cluster.state(node)));
       assert.ok(states.every(state => state.durableLog.peers.heldAcksForTest > 0));
     });
-    queued = sql(rows);
-    void queued.catch(() => {});
-    const before = await eventually('one read fills the database mailbox', async () => {
-      const snapshot = await durableGeneration(cluster, databaseOwner);
-      assert.equal(snapshot.lifecycle.durableAdmission.running, 1);
-      assert.equal(snapshot.lifecycle.durableAdmission.waiting, 1);
-      assert.ok(snapshot.lifecycle.durableAdmission.waitingBytes > refusalTestMailboxBytes / 2);
-      assert.ok(snapshot.lifecycle.durableAdmission.waitingBytes <= refusalTestMailboxBytes);
-      return snapshot;
-    });
+    let before = await queueRead();
+    const oneReadBytes = before.lifecycle.durableAdmission.waitingBytes;
+    assert.ok(oneReadBytes > 0);
+    let occupied = oneReadBytes;
+    while (refusalTestMailboxBytes - occupied >= oneReadBytes) {
+      before = await queueRead();
+      const next = before.lifecycle.durableAdmission.waitingBytes;
+      assert.ok(next > occupied);
+      occupied = next;
+    }
     const http = json(await sql(insert), 503, 'public HTTP SQL refused before dispatch');
     assertDurableCapacityRefusal(http);
     const binding = json(await d1(), 503, 'D1 refused before dispatch');
@@ -3925,10 +3937,11 @@ async function durableAdmissionRefusal(cluster) {
     });
   } finally {
     await unlink(gate);
-    await Promise.allSettled([held, queued]);
+    await Promise.allSettled([held, ...queued]);
   }
   assert.equal(json(await held, 200, 'held insert after release').success, true);
-  assert.deepEqual(json(await queued, 200, 'queued read after refusals').results, [{ value: 0 }]);
+  for (const read of queued)
+    assert.deepEqual(json(await read, 200, 'queued read after refusals').results, [{ value: 0 }]);
   assert.equal(json(await sql(insert), 200, 'HTTP SQL retry').success, true);
   assert.equal(json(await d1(), 200, 'D1 retry').success, true);
   assert.equal(json(await d1('exec'), 200, 'D1 exec retry').count, 1);
