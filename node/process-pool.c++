@@ -975,20 +975,18 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         if (timer->now() >= deadline) throw refuseRegistrationDeadline();
       }
       KJ_REQUIRE(!sqlCall || !sqlCall->sqlClientGone, "SQL client disconnected before native execution submission");
-      struct OpenWriteCredit {
-        kj::Own<NativeExecutionByteCredit> node;
-        kj::Own<NativeExecutionByteCredit> session;
-      };
       // Charge the copied invocation envelope, framing, and RPC question before
       // Cap'n Proto builds the request, including for a fenced resubmission.
       const auto openBytes = envelopeBytes + (4ull << 10);
-      auto openCredit = std::make_shared<OpenWriteCredit>(OpenWriteCredit{
-        kj::heap<NativeExecutionByteCredit>(sharedMemory, NativeExecutionBytes::OPEN, openBytes),
-        kj::heap<NativeExecutionByteCredit>(connection->openBudget(), NativeExecutionBytes::OPEN, openBytes)
-      });
-      if (!openCredit->node->isAcquired() || !openCredit->session->isAcquired()) {
-        if (threadedDurable) recordAdmissionRefusal("node-open-memory");
-        refuseCapacity("node native open memory");
+      std::shared_ptr<NativeRpcSession::OpenWriteCredit> openCredit;
+      try {
+        openCredit = connection->reserveOpenWrite(sharedMemory, openBytes);
+      } catch (const kj::Exception& error) {
+        if (error.getType() == kj::Exception::Type::OVERLOADED) {
+          if (threadedDurable) recordAdmissionRefusal("node-open-memory");
+          confirmRefusal(PreExecutionRefusal::CAPACITY, error.getDescription());
+        }
+        throw;
       }
       capnp::Capability::Client budgetToken = nullptr;
       KJ_IF_SOME(token, budgetLifetime) {
@@ -1060,7 +1058,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         traceOpen("submitted");
         if (attemptRecord) {
           *attemptRecord = {Outcome::PENDING_RECEIPT, v1::rpc::NativeExecutionRefusal::UNSPECIFIED,
-            endpoint.executionOwner, endpoint.executionIncarnation, endpoint.sessionIncarnation, sequence};
+              endpoint.executionOwner, endpoint.executionIncarnation, endpoint.sessionIncarnation, sequence,
+              openBytes};
         }
       });
       auto cancelPendingSql = kj::defer([&] {

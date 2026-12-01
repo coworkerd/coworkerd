@@ -42,6 +42,7 @@ struct NativeOpenAttempt {
   Outcome outcome = Outcome::QUEUED;
   v1::rpc::NativeExecutionRefusal refusal = v1::rpc::NativeExecutionRefusal::UNSPECIFIED;
   uint64_t owner = 0, ownerIncarnation = 0, session = 0, sequence = 0;
+  uint64_t reservedOpenBytes = 0;
 };
 
 struct NativeInvocationOutcomes {

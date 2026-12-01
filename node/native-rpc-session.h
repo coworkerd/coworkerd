@@ -308,9 +308,22 @@ public:
     return true;
   }
 
-  std::shared_ptr<NativeExecutionByteBudget> openBudget() {
+  struct OpenWriteCredit {
+    kj::Own<NativeExecutionByteCredit> node;
+    kj::Own<NativeExecutionByteCredit> session;
+  };
+  static constexpr uint64_t OPEN_WRITE_LIMIT = 2ull << 20;
+
+  std::shared_ptr<OpenWriteCredit> reserveOpenWrite(
+      std::shared_ptr<NativeExecutionByteBudget> node, uint64_t bytes) {
     KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
-    return execution->openBytes;
+    auto credit = std::make_shared<OpenWriteCredit>(OpenWriteCredit{
+      kj::heap<NativeExecutionByteCredit>(std::move(node), NativeExecutionBytes::OPEN, bytes),
+      kj::heap<NativeExecutionByteCredit>(execution->openBytes, NativeExecutionBytes::OPEN, bytes)
+    });
+    if (!credit->node->isAcquired() || !credit->session->isAcquired())
+      kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "node native open memory"));
+    return credit;
   }
 
   kj::Promise<void> whenActiveWriteFinishes() { return writes.whenActiveWriteFinishes(); }
@@ -494,7 +507,8 @@ private:
     bool submitting = false;
     bool draining = false;
     // This cap covers pending opens. ByteStream controllers retain their own windows.
-    std::shared_ptr<NativeExecutionByteBudget> openBytes = std::make_shared<NativeExecutionByteBudget>(2ull << 20);
+    std::shared_ptr<NativeExecutionByteBudget> openBytes =
+        std::make_shared<NativeExecutionByteBudget>(OPEN_WRITE_LIMIT);
   };
 
   kj::Own<kj::AsyncIoStream> socket;

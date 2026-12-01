@@ -300,11 +300,32 @@ void exerciseExecutionReceipts() {
 
   auto started = kj::newPromiseAndFulfiller<void>();
   auto canceled = kj::newPromiseAndFulfiller<void>();
+  using coworkerd::NativeExecutionBytes;
+  auto nodeOpenMemory = std::make_shared<coworkerd::NativeExecutionByteBudget>(4ull << 20);
+  const auto openKind = static_cast<size_t>(NativeExecutionBytes::OPEN);
+  constexpr uint64_t heldOpenBytes = 4096 + 4;
   {
+    auto heldOpenCredit = session->reserveOpenWrite(nodeOpenMemory, heldOpenBytes);
     auto waiting = session->prepareOpen("first", "held", kj::none, nullptr, 0,
         rpc::NativeLeaseControl::Client(kj::heap<WaitingLease>(*started.fulfiller, *canceled.fulfiller)))
         .send(registerAttempt).fork();
     timer.timeoutAfter(5 * kj::SECONDS, kj::mv(started.promise)).wait(io.waitScope);
+    auto busyRemainder = session->reserveOpenWrite(nodeOpenMemory,
+        coworkerd::NativeRpcSession::OPEN_WRITE_LIMIT - heldOpenBytes);
+    KJ_REQUIRE(nodeOpenMemory->snapshot()[openKind] == coworkerd::NativeRpcSession::OPEN_WRITE_LIMIT);
+    const auto sentBefore = registered.size();
+    try {
+      (void)session->reserveOpenWrite(nodeOpenMemory, heldOpenBytes);
+      KJ_FAIL_REQUIRE("a busy session admitted another open after using its entire memory budget");
+    } catch (const kj::Exception& error) {
+      KJ_REQUIRE(error.getType() == kj::Exception::Type::OVERLOADED &&
+          error.getDescription().contains("node native open memory"), error);
+    }
+    KJ_REQUIRE(registered.size() == sentBefore && opens.size() == sentBefore);
+    KJ_REQUIRE(nodeOpenMemory->snapshot()[openKind] == coworkerd::NativeRpcSession::OPEN_WRITE_LIMIT,
+        "refusal must return the node side of the failed reservation");
+    busyRemainder.reset();
+    KJ_REQUIRE(nodeOpenMemory->snapshot()[openKind] == heldOpenBytes);
     expectFailure(timer.timeoutAfter(1 * kj::MILLISECONDS, waiting.addBranch()), "timed out");
     auto receiptObserver = waiting.addBranch();
     auto prepared = open("second", "accepted", 7);
@@ -315,6 +336,7 @@ void exerciseExecutionReceipts() {
     KJ_REQUIRE(std::count_if(opens.begin(), opens.end(),
         [](const auto& open) { return open.first == "first"; }) == 1);
   }
+  KJ_REQUIRE(nodeOpenMemory->snapshot()[openKind] == 0);
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(canceled.promise)).wait(io.waitScope);
 
   auto capacityAttempt = session->prepareOpen("third", "capacity");

@@ -3422,7 +3422,8 @@ public:
           output << "{\"outcome\":\"" << nativeOpenOutcomeName(attempt.outcome) << '"';
           if (attempt.sequence != 0)
             output << ",\"owner\":" << attempt.owner << ",\"ownerIncarnation\":" << attempt.ownerIncarnation
-                   << ",\"session\":" << attempt.session << ",\"sequence\":" << attempt.sequence;
+                   << ",\"session\":" << attempt.session << ",\"sequence\":" << attempt.sequence
+                   << ",\"reservedOpenBytes\":" << attempt.reservedOpenBytes;
           if (attempt.refusal != OpenRefusal::UNSPECIFIED)
             output << ",\"refusal\":\"" << openRefusals[static_cast<uint16_t>(attempt.refusal)].getProto().getName().cStr() << '"';
           output << '}';

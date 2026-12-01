@@ -2491,11 +2491,18 @@ async function threadedSqlDeadline(cluster) {
 
   await eventually('SQL homes are idle before the live write deadlines', () => activity(0));
   const opensBeforeDeadline = await openSamples();
-  const sqlExecutions = async () => (await cluster.state(owner)).executions.filter(row =>
+  const openBytes = state => state.processes.nativeExecutionMemory.openBytes;
+  const idle = await eventually('the node has returned earlier SQL open credits', async () => {
+    const state = await cluster.state(owner);
+    assert.equal(openBytes(state), 0);
+    return state;
+  });
+  const baseline = openBytes(idle);
+  const sqlExecutions = state => state.executions.filter(row =>
     row.processId === original.processId && row.processGeneration === original.generation &&
     row.target.startsWith(`${tenant.name}/__databases@`));
-  const earlier = new Set((await sqlExecutions()).map(row => row.invocationId));
-  const newAttempts = async () => (await sqlExecutions()).filter(row => !earlier.has(row.invocationId))
+  const earlier = new Set(sqlExecutions(idle).map(row => row.invocationId));
+  const newAttempts = state => sqlExecutions(state).filter(row => !earlier.has(row.invocationId))
     .flatMap(row => row.openAttempts ?? []);
   const timedWrites = Promise.all([
     withTiming('HTTP write deadline', () => sql(databases[0], write), checkHttp),
@@ -2504,7 +2511,7 @@ async function threadedSqlDeadline(cluster) {
   void timedWrites.catch(() => {});
   await eventually('both writes are running before requests queue behind them', () => activity(2));
   const writers = await eventually('both writers were prepared on distinct sessions', async () => {
-    const opens = await newAttempts();
+    const opens = newAttempts(await cluster.state(owner));
     assert.equal(opens.length, 2);
     assert.ok(opens.every(open => open.outcome === 'prepared'));
     assert.notEqual(opens[0].session, opens[1].session);
@@ -2512,24 +2519,33 @@ async function threadedSqlDeadline(cluster) {
   });
   const queued = Promise.all([sql(databases[0], read), binding(2, 'read')]);
   void queued.catch(() => {});
-  await eventually('the HTTP and D1 reads await receipts on the writing sessions', async () => {
-    const pending = (await newAttempts()).filter(open => open.outcome === 'pendingReceipt');
+  const pendingOpenBytes = await eventually('both writing sessions retain their next read Open', async () => {
+    const state = await cluster.state(owner);
+    const pending = newAttempts(state).filter(open => open.outcome === 'pendingReceipt');
     assert.equal(pending.length, 2);
     for (const writer of writers) {
       const reader = pending.find(open => open.session === writer.session);
       assert.ok(reader);
       assert.equal(reader.owner, writer.owner);
       assert.equal(reader.sequence, writer.sequence + 1);
+      assert.ok(reader.reservedOpenBytes > 4096);
     }
     // The synchronous queries occupy both owner loops, ahead of the read RPCs.
     await activity(2, null);
+    const retained = pending.reduce((bytes, open) => bytes + open.reservedOpenBytes, 0);
+    assert.equal(openBytes(state), baseline + retained);
+    return pending.map(open => open.reservedOpenBytes);
   });
   await timedWrites;
   const [queuedHttp, queuedBinding] = await queued;
   checkQueuedHttp(queuedHttp);
   checkQueuedBinding(queuedBinding);
   assert.equal(await openSamples(), opensBeforeDeadline, 'the HTTP and D1 queries reused their open databases');
-  await eventually('the deadline test leaves the same process idle', () => activity(0));
+  await eventually('the same process returns both retained SQL open credits', async () => {
+    await activity(0);
+    assert.equal(openBytes(await cluster.state(owner)), baseline);
+  });
+  console.log(JSON.stringify({event: 'sql-waiting-open-credit', pendingOpenBytes, baseline, returned: true}));
 
   await interruptSqlWriter(cluster, {
     owner, tenant, db: databases[0], write, read, sql, activity, shared: true,
