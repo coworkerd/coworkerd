@@ -743,6 +743,19 @@ void RuntimeConnection::forgetSharedExecution(uint64_t id, const std::weak_ptr<N
   sharedExecutions.erase(at);
 }
 
+static v1::rpc::NativeExecutionRefusal localOpenRefusal(PreExecutionRefusal refusal) {
+  using Reason = v1::rpc::NativeExecutionRefusal;
+  switch (refusal) {
+    case PreExecutionRefusal::NONE: return Reason::UNSPECIFIED;
+    case PreExecutionRefusal::CAPACITY: return Reason::CAPACITY;
+    case PreExecutionRefusal::STORAGE_CLOSE_UNCONFIRMED: return Reason::STORAGE_CLOSE_UNCONFIRMED;
+    case PreExecutionRefusal::UNAVAILABLE: return Reason::UNAVAILABLE;
+    case PreExecutionRefusal::RETIRING: return Reason::RETIRING;
+    case PreExecutionRefusal::LEASE_EXPIRED: return Reason::LEASE_EXPIRED;
+  }
+  KJ_UNREACHABLE;
+}
+
 kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj::String descriptor,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
@@ -751,6 +764,16 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
   auto lifetime = shared_from_this();
   KJ_REQUIRE(deferredDeletes != nullptr);
   ExecutionSession connection;
+  using Outcome = NativeOpenAttempt::Outcome;
+  const auto outcomes = call->nativeOutcomes;
+  auto nextAttempt = [&]() -> NativeOpenAttempt* {
+    if (!outcomes) return nullptr;
+    KJ_ASSERT(outcomes->openCount < outcomes->opens.size());
+    return &outcomes->opens[outcomes->openCount++];
+  };
+  auto* attemptRecord = nextAttempt();
+  KJ_DEFER(if (attemptRecord && attemptRecord->outcome == Outcome::QUEUED)
+      attemptRecord->outcome = Outcome::NOT_SENT);
   try {
     capnp::MallocMessageBuilder builder;
     capnp::JsonCodec codec;
@@ -770,6 +793,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     kj::String sharedRoute;
     kj::Own<NativeExecutionByteCredit> waitingBytes;
     auto confirmRefusal = [&](PreExecutionRefusal reason, kj::StringPtr message = "") {
+      if (attemptRecord && attemptRecord->outcome == Outcome::QUEUED) {
+        attemptRecord->outcome = Outcome::NOT_SENT;
+        attemptRecord->refusal = localOpenRefusal(reason);
+      }
       onRefused(reason, message);
       if (refused.get() != nullptr) refused->fulfill(kj::mv(reason));
     };
@@ -931,6 +958,12 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
             (unsigned long long)endpoint.sessionIncarnation, (unsigned long long)sequence,
             (unsigned long long)budgetTicket);
       };
+      // After the send boundary, only a validated reply can establish a refusal or preparation.
+      // Keep observing it independently of the caller's wait.
+      auto settleAttempt = kj::defer([outcomes, attemptRecord] {
+        if (attemptRecord && attemptRecord->outcome == Outcome::PENDING_RECEIPT)
+          attemptRecord->outcome = Outcome::UNCERTAIN;
+      });
       auto submitted = connection->prepareOpen(invocationId.getString(), descriptor, props,
           kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease), !threadedDurable && call->ordinaryCpuHeadroom)
           .send([&](const NativeExecutionAttempt& attempt) {
@@ -958,6 +991,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         // failure. An uncertain session outcome cannot refund it at the node.
         ticketSubmitted = true;
         traceOpen("submitted");
+        if (attemptRecord) {
+          *attemptRecord = {Outcome::PENDING_RECEIPT, v1::rpc::NativeExecutionRefusal::UNSPECIFIED,
+            endpoint.executionOwner, endpoint.executionIncarnation, endpoint.sessionIncarnation, sequence};
+        }
       });
       auto cancelPendingSql = kj::defer([&] {
         if (sqlCall) sqlCall->sqlClientDisconnected();
@@ -1001,9 +1038,19 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       // independent cancel request or session teardown settles the attempt.
       auto reply = kj::newPromiseAndFulfiller<NativeExecutionOpenResult>();
       auto& waiter = *reply.fulfiller;
-      tasks.add(submitted.then([&waiter](NativeExecutionOpenResult result) {
+      tasks.add(submitted.then([&waiter, attemptRecord, budgetTicket](NativeExecutionOpenResult result) {
+        if (attemptRecord) {
+          if (result.is<NativeExecutionRefused>()) {
+            attemptRecord->outcome = Outcome::REFUSED;
+            attemptRecord->refusal = result.get<NativeExecutionRefused>().reason;
+          } else {
+            attemptRecord->outcome = budgetTicket == 0 || result.get<NativeExecutionPrepared>().budgetAccepted
+                ? Outcome::PREPARED : Outcome::UNCERTAIN;
+          }
+        }
         if (waiter.isWaiting()) waiter.fulfill(kj::mv(result));
-      }, [&waiter, connection, openCredit](kj::Exception&& error) {
+      }, [&waiter, connection, openCredit, attemptRecord](kj::Exception&& error) {
+        if (attemptRecord) attemptRecord->outcome = Outcome::UNCERTAIN;
         if (error.getType() == kj::Exception::Type::DISCONNECTED && connection->queuedWriteBytes() != 0)
           connection->retainFailedOpen(kj::mv(openCredit->node), kj::mv(openCredit->session));
         if (waiter.isWaiting()) waiter.reject(kj::mv(error));
@@ -1011,7 +1058,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         // A Return can arrive while the enclosing write batch still owns the
         // request builder. Keep the charge until that active write settles.
         return connection->whenActiveWriteFinishes();
-      }).attach(kj::mv(reply.fulfiller), std::move(openCredit)));
+      }).attach(kj::mv(reply.fulfiller), std::move(openCredit), kj::mv(settleAttempt)));
       auto opened = co_await reply.promise;
       if (opened.is<NativeExecutionRefused>()) {
         cancelPendingSql.cancel();
@@ -1055,6 +1102,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         // generation with a fresh connection and wire attempt.
         if (denial.reason == Reason::FENCED && !reselected &&
             (!lease || !lease->isClosed()) && executionIncarnation() == endpoint.nodeIncarnation) {
+          attemptRecord = nextAttempt();
           auto next = co_await findShared(endpoint.sessionIncarnation);
           if (sharedRetiring) refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
           if (next && (!lease || !lease->isClosed()) &&

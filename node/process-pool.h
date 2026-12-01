@@ -14,6 +14,7 @@
 #include <kj/async-io.h>
 #include <kj/async-unix.h>
 #include <kj/compat/http.h>
+#include <array>
 #include <functional>
 #include <map>
 #include <memory>
@@ -35,6 +36,22 @@ struct ProcessGeneration;
 struct DurableAttemptMemoryRefused {};
 class ProcessPool;
 class RequestLease;
+
+struct NativeOpenAttempt {
+  enum class Outcome { QUEUED, NOT_SENT, PENDING_RECEIPT, REFUSED, PREPARED, UNCERTAIN };
+  Outcome outcome = Outcome::QUEUED;
+  v1::rpc::NativeExecutionRefusal refusal = v1::rpc::NativeExecutionRefusal::UNSPECIFIED;
+  uint64_t owner = 0, ownerIncarnation = 0, session = 0, sequence = 0;
+};
+
+struct NativeInvocationOutcomes {
+  // A matching FENCED receipt permits one more open in this generation.
+  // A retiring generation's replacement has its own execution record.
+  std::array<NativeOpenAttempt, 2> opens;
+  size_t openCount = 0;
+  unsigned httpStatus = 0;
+  bool resultUncertain = false;
+};
 
 class ProcessCall final {
 public:
@@ -64,6 +81,7 @@ public:
   PreExecutionRefusal preExecutionRefusal = PreExecutionRefusal::NONE;
   bool upgradedToWebSocket = false;
   std::function<void(PreExecutionRefusal, kj::StringPtr)> onNativeRefused;
+  std::shared_ptr<NativeInvocationOutcomes> nativeOutcomes;
   bool ordinaryCpuHeadroom = true;
 private:
   friend class ProcessPool;

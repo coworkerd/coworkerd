@@ -55,6 +55,7 @@
 #include <capnp/membrane.h>
 #include <capnp/message.h>
 #include <capnp/rpc-twoparty.h>
+#include <capnp/schema.h>
 #include <kj/async-io.h>
 #include <kj/async-unix.h>
 #include <kj/compat/http.h>
@@ -356,7 +357,21 @@ struct ExecutionRecord {
   bool coldStart = false;
   bool dispatched = true;
   InvocationLeaseGeneration leaseGeneration{};
+  std::shared_ptr<coworkerd::NativeInvocationOutcomes> nativeOutcomes;
 };
+
+const char* nativeOpenOutcomeName(coworkerd::NativeOpenAttempt::Outcome outcome) {
+  using Outcome = coworkerd::NativeOpenAttempt::Outcome;
+  switch (outcome) {
+    case Outcome::QUEUED: return "queued";
+    case Outcome::NOT_SENT: return "notSent";
+    case Outcome::PENDING_RECEIPT: return "pendingReceipt";
+    case Outcome::REFUSED: return "refused";
+    case Outcome::PREPARED: return "prepared";
+    case Outcome::UNCERTAIN: return "uncertain";
+  }
+  KJ_UNREACHABLE;
+}
 
 struct DebitRecord {
   uint64_t sequence;
@@ -540,7 +555,13 @@ struct AdmissionSlot {
     if (notExecuted && process) process->dispatched = false;
     if (executionDecision) { auto callback = std::move(executionDecision); callback(executed); }
   }
-  void report(uint status, const std::string& code) { if (outcome) { auto callback = std::move(outcome); outcome = {}; callback(status, code); } }
+  void report(uint status, const std::string& code) {
+    if (status != 0 && process && process->nativeOutcomes && process->nativeOutcomes->httpStatus == 0) {
+      process->nativeOutcomes->httpStatus = status;
+      process->nativeOutcomes->resultUncertain = code == "RESULT_UNCERTAIN";
+    }
+    if (outcome) { auto callback = std::move(outcome); outcome = {}; callback(status, code); }
+  }
   explicit AdmissionSlot(coworkerd::AdmissionCredits::Reservation credit,
       kj::Own<coworkerd::NativeExecutionByteCredit> memory)
       : credit(std::move(credit)), memory(kj::mv(memory)) {}
@@ -2886,6 +2907,7 @@ private:
       executions.pop_front();
       ++droppedExecutions;
     }
+    process->nativeOutcomes = std::make_shared<coworkerd::NativeInvocationOutcomes>();
     executions.push_back(std::make_shared<ExecutionRecord>(ExecutionRecord{
       sequence, process->processId, process->generation,
       treeId,
@@ -2903,6 +2925,7 @@ private:
       coldLoaded,
       true,
       generation,
+      process->nativeOutcomes,
     }));
     const bool ingress = executions.back()->kind == "ingress";
     const bool peerIngress = ingress && !ingressServerId.empty() && ingressServerId != serverConfig.serverId;
@@ -3223,6 +3246,10 @@ public:
     // replaces its record while a response holds this snapshot.
     const auto stateDebits = debits;
     const auto stateExecutions = executions;
+    // Native replies can settle while stateJson yields between slices.
+    std::vector<coworkerd::NativeInvocationOutcomes> stateNativeOutcomes;
+    stateNativeOutcomes.reserve(stateExecutions.size());
+    for (const auto& execution: stateExecutions) stateNativeOutcomes.push_back(*execution->nativeOutcomes);
     const auto capturedDropped = droppedExecutions;
     const auto capturedUnix = wallTimeMsForTest();
     const auto capturedMonotonic = monotonicTimeMs();
@@ -3364,6 +3391,8 @@ public:
       output << "\"" << jsonEscape(origin) << "\":" << count;
     }
     output << "},\"executions\":[";
+    using OpenRefusal = rpc::NativeExecutionRefusal;
+    const auto openRefusals = capnp::Schema::from<OpenRefusal>().getEnumerants();
     for (size_t begin = 0; begin < stateExecutions.size(); begin += RECORD_SLICE) {
       coworkerd::eventLoopTrace::Span span(coworkerd::eventLoopTrace::STATE_SLICE);
       for (size_t index = begin; index < std::min(stateExecutions.size(), begin + RECORD_SLICE); ++index) {
@@ -3383,7 +3412,27 @@ public:
              << ",\"ingressNodeId\":\"" << jsonEscape(record.ingressServerId)
              << "\",\"coldStart\":" << (record.coldStart ? "true" : "false")
              << ",\"dispatched\":" << (record.dispatched ? "true" : "false")
-             << ",\"expiresAtMonotonicMs\":" << record.expiresAtMonotonicMs << "}";
+             << ",\"expiresAtMonotonicMs\":" << record.expiresAtMonotonicMs;
+      const auto& native = stateNativeOutcomes[index];
+      if (native.openCount != 0) {
+        output << ",\"openAttempts\":[";
+        for (size_t i = 0; i < native.openCount; ++i) {
+          if (i > 0) output << ',';
+          const auto& attempt = native.opens[i];
+          output << "{\"outcome\":\"" << nativeOpenOutcomeName(attempt.outcome) << '"';
+          if (attempt.sequence != 0)
+            output << ",\"owner\":" << attempt.owner << ",\"ownerIncarnation\":" << attempt.ownerIncarnation
+                   << ",\"session\":" << attempt.session << ",\"sequence\":" << attempt.sequence;
+          if (attempt.refusal != OpenRefusal::UNSPECIFIED)
+            output << ",\"refusal\":\"" << openRefusals[static_cast<uint16_t>(attempt.refusal)].getProto().getName().cStr() << '"';
+          output << '}';
+        }
+        output << ']';
+        if (native.httpStatus != 0)
+          output << ",\"httpStatus\":" << native.httpStatus
+                 << ",\"resultUncertain\":" << (native.resultUncertain ? "true" : "false");
+      }
+      output << '}';
       }
       span.finish(3);
       co_await timer.afterDelay(1 * kj::MICROSECONDS);

@@ -111,6 +111,7 @@ const sharedExitRole = scenario === 'shared-application-exit' ? 'ordinary'
   : scenario === 'shared-application-durable-exit' ? 'durable' : undefined;
 const sharedFence = scenario === 'shared-application-fenced';
 const sharedRetire = scenario === 'shared-application-retiring';
+const plannedRotation = scenario === 'shared-application-planned-rotation';
 const cancelRegistration = scenario === 'shared-application-registration-cancel';
 const sharedRegistration = scenario === 'shared-application-concurrent-registration' || cancelRegistration;
 const sharedSlowReader = scenario === 'shared-application-slow-reader';
@@ -119,7 +120,7 @@ const sharedWriteCredits = scenario === 'shared-application-write-credits';
 const sharedWebSocket = scenario === 'shared-application-websocket';
 const sharedJsRpc = scenario === 'shared-application-js-rpc';
 const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined ||
-  sharedFence || sharedRetire || sharedRegistration || sharedSlowReader || sharedWireBounds ||
+  sharedFence || sharedRetire || plannedRotation || sharedRegistration || sharedSlowReader || sharedWireBounds ||
   sharedWriteCredits || sharedWebSocket || sharedJsRpc;
 const coldRegistration = scenario === 'session-registration-cold-abandon';
 const registrationCapacity = scenario === 'session-registration-capacity';
@@ -159,7 +160,7 @@ const env = {
     ? { COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' } : {}),
   ...(sharedWireBounds ? { COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST: '1' } : {}),
   ...(sharedFence ? { COWORKERD_TEST_ORDINARY_JOIN_GATE: ordinaryGate } : {}),
-  ...(sharedRetire ? { COWORKERD_NATIVE_SHARED_HOLD_OPEN_FOR_TEST: sharedRotationGate } : {}),
+  ...(sharedRetire || plannedRotation ? { COWORKERD_NATIVE_SHARED_HOLD_OPEN_FOR_TEST: sharedRotationGate } : {}),
   ...(sharedRegistration ? { COWORKERD_NATIVE_SHARED_HOLD_REGISTRATION_FOR_TEST: sharedRegistrationGate } : {}),
   ...(outputGate ? { COWORKERD_DO_TEST_COMMIT_DELAY_MS: '300' } : {}),
   ...(homeResource ? { COWORKERD_DO_TEST_FD_HEADROOM: '447' } : {}),
@@ -341,6 +342,14 @@ fixtureRun: try {
       async fetch(request) {
         isolate ??= crypto.randomUUID();
         const query = new URL(request.url).searchParams;
+        if (query.has("plannedRotation")) {
+          const audit = query.getAll("audit");
+          if (audit.length > 0) return Response.json(Object.fromEntries(await this.ctx.storage.get(audit)));
+          const marker = query.get("marker");
+          const entries = (await this.ctx.storage.get(marker) ?? 0) + 1;
+          await this.ctx.storage.put(marker, entries);
+          return Response.json({marker, entries});
+        }
         if (query.has("nativeShared")) {
           const marker = query.get("marker");
           this.sharedEntries ??= new Map();
@@ -1062,6 +1071,120 @@ fixtureRun: try {
       assert.ok(entries.length <= 1, `repeated handler entry for ${marker}: ${JSON.stringify(entries)}`);
       return entries[0];
     }, `handler entry for ${marker} was not recorded`);
+    if (plannedRotation) {
+      const previous = ready.find(entry => entry.processClass === 'durable');
+      const auth = {Authorization: `Bearer ${token}`};
+      const nodeUrl = `http://127.0.0.1:${port}`;
+      const url = `${nodeUrl}/planned-rotation?plannedRotation`;
+      const state = async () => {
+        const response = await fetch(`${nodeUrl}/__coworkerd/state`, {headers: auth, signal: AbortSignal.timeout(5000)});
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      const request = async marker => {
+        const response = await fetch(`${url}&marker=${marker}`, {
+          headers: {'x-placement-call-id': marker}, signal: AbortSignal.timeout(8000),
+        });
+        const text = await response.text();
+        assert.equal(response.status, 200, text);
+        assert.deepEqual(JSON.parse(text), {marker, entries: 1});
+        const entry = await ordinaryEntry(marker);
+        return {marker, ingressId: entry.invocationId, status: response.status};
+      };
+      const auditEntries = async calls => {
+        const query = calls.map(call => `audit=${call.marker}`).join('&');
+        const response = await fetch(`${url}&${query}`, {signal: AbortSignal.timeout(5000)});
+        assert.equal(response.status, 200);
+        const entries = await response.json();
+        assert.deepEqual(entries, Object.fromEntries(calls.map(call => [call.marker, 1])));
+        return entries;
+      };
+      const serial = [await request('serial-before-1'), await request('serial-before-2')];
+      // Threaded test storage is disposable at generation exit.
+      const beforeEntries = await auditEntries(serial);
+      const parallelMarkers = ['parallel-1', 'parallel-2', 'parallel-3'];
+      const across = ['serial-across', ...parallelMarkers];
+      const gate = `${sharedRotationGate}.durable`;
+      await writeFile(gate, '');
+      const beforeQueue = sharedDiagnostics.length;
+      const crossing = across.map(request);
+      const completed = Promise.all(crossing);
+      completed.catch(() => {});
+      let queuedIds;
+      try {
+        queuedIds = await observe(async () => {
+          const queued = Array.from(sharedDiagnostics.slice(beforeQueue).matchAll(
+            /\[native-shared-rotation-test\] queued (\S+) generation=(\d+)/g));
+          if (queued.length < across.length) return;
+          assert.equal(queued.length, across.length);
+          const ids = new Set(queued.map(([, id, generation]) => {
+            assert.equal(Number(generation), previous.generation);
+            return id;
+          }));
+          assert.equal(ids.size, across.length);
+          const rows = (await state()).executions.filter(row => ids.has(row.invocationId));
+          assert.equal(rows.length, across.length);
+          for (const row of rows) assert.deepEqual(row.openAttempts, [{outcome: 'queued'}]);
+          return ids;
+        }, 'all crossing calls are queued before send');
+        const rotate = await fetch(`${nodeUrl}/__coworkerd/rotate?process=${previous.processId}`, {
+          method: 'POST', headers: auth, signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(rotate.status, 200, await rotate.text());
+        const notice = `[native-shared-drain-test] notified durable generation=${previous.generation} `;
+        await observe(async () => {
+          const slot = (await state()).processes.entries.find(entry => entry.processId === previous.processId);
+          return slot.retiring.some(entry => entry.generation === previous.generation) &&
+            sharedDiagnostics.slice(beforeQueue).includes(notice);
+        }, 'the old generation entered drain and notified its session');
+      } finally {
+        await unlink(gate);
+      }
+      const [serialAcross, ...parallel] = await completed;
+      const successor = await observe(async () => {
+        const slot = (await state()).processes.entries.find(entry => entry.processId === previous.processId);
+        return slot.generation > previous.generation && slot.state === 'ready' && slot;
+      }, 'planned durable successor is ready');
+      assert.equal(successor.generation, previous.generation + 1);
+      const serialAfter = await request('serial-after');
+      const afterEntries = await auditEntries([serialAcross, serialAfter, ...parallel]);
+      serial.push(serialAcross, serialAfter);
+      const calls = [...serial, ...parallel];
+      const entries = {...beforeEntries, ...afterEntries};
+      const rows = await observe(async () => {
+        const {executions} = await state();
+        const durable = executions.filter(row => row.kind === 'durable');
+        return calls.every(call => durable.some(row => row.parentInvocationId === call.ingressId && row.httpStatus === 200))
+          && durable;
+      }, 'all durable handler replies are recorded');
+      for (const [index, call] of calls.entries()) {
+        const attempts = rows.filter(row => row.parentInvocationId === call.ingressId);
+        const moved = across.includes(call.marker);
+        const generation = index < 2 ? previous.generation : successor.generation;
+        assert.deepEqual(attempts.map(row => row.processGeneration),
+          moved ? [previous.generation, generation] : [generation]);
+        const success = attempts.at(-1);
+        assert.equal(success.processId, previous.processId);
+        assert.equal(success.resultUncertain, false);
+        assert.equal(success.openAttempts.length, 1);
+        const [receipt] = success.openAttempts;
+        assert.equal(receipt.outcome, 'prepared');
+        for (const field of ['owner', 'ownerIncarnation', 'session', 'sequence']) assert.ok(receipt[field] > 0);
+        if (moved) {
+          const [refused] = attempts;
+          assert.equal(refused.invocationId, success.invocationId);
+          assert.equal(refused.dispatched, false);
+          assert.ok(queuedIds.delete(refused.invocationId));
+          assert.deepEqual(refused.openAttempts, [{outcome: 'notSent', refusal: 'retiring'}]);
+        }
+        console.log(JSON.stringify({scenario, ...call, invocationId: success.invocationId,
+          handlerEntries: entries[call.marker], attempts: attempts.map(row => ({processId: row.processId,
+            generation: row.processGeneration, openAttempts: row.openAttempts, httpStatus: row.httpStatus,
+            resultUncertain: row.resultUncertain}))}));
+      }
+      assert.equal(queuedIds.size, 0);
+      break fixtureRun;
+    }
     const phases = [];
     for (const [role, route] of [['ordinary', '/native-ordinary?nativeOrdinary'], ['durable', '/native-do?nativeShared']]) {
       const url = `http://127.0.0.1:${port}${route}`;
