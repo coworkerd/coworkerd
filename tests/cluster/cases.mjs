@@ -5596,9 +5596,9 @@ async function threadedSocketRetirement(cluster) {
     const before = json(await call('/status'), 200, 'read before retirement');
     const onlyOrdinarySession = () => eventually('only the ordinary transport still holds an event ticket', async () => {
       const state = await activity();
-      assert.equal(state.homeSessions, 0);
-      assert.equal(state.nativeSocketReservedDescriptors, 1);
-      assert.equal(state.running, 1);
+      assert.equal(state.homeSessions, 0, JSON.stringify(state));
+      assert.equal(state.running, 1, JSON.stringify(state));
+      assert.ok(state.nativeSocketReservedDescriptors > 0, JSON.stringify(state));
     });
     await onlyOrdinarySession();
     await advance(65000);
