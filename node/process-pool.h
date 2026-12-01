@@ -32,6 +32,7 @@ struct OpenEvent {
 };
 
 struct ProcessGeneration;
+struct DurableAttemptMemoryRefused {};
 class ProcessPool;
 class RequestLease;
 
@@ -55,6 +56,8 @@ public:
   const std::string processId;
   const uint64_t generation;
   std::string invocationId, treeId, workerId, versionId;
+  uint64_t invocationSequence = 0;
+  double invocationDeadlineMonotonicMs = 0;
   double startedAtMonotonicMs = 0;
   uint64_t startedAtUnixMs = 0;
   bool dispatched = false;
@@ -64,8 +67,10 @@ public:
   bool ordinaryCpuHeadroom = true;
 private:
   friend class ProcessPool;
-  explicit ProcessCall(std::shared_ptr<ProcessGeneration> process);
+  explicit ProcessCall(std::shared_ptr<ProcessGeneration> process,
+      kj::Own<NativeExecutionByteCredit> memory = {});
   std::shared_ptr<ProcessGeneration> process;
+  kj::Own<NativeExecutionByteCredit> memory;
   bool finished = false;
   bool durableResponseComplete = false;
 };
@@ -87,7 +92,7 @@ public:
   ProcessPool(ProcessPoolConfig config,
       std::string directory, std::string bindingAddress, std::string sourceAddress,
       kj::AsyncIoProvider& provider, kj::UnixEventPort& eventPort, const kj::HttpHeaderTable& headers,
-      Suspects& suspects);
+      Suspects& suspects, uint64_t configuredNodeMemory = 0);
   ~ProcessPool() noexcept(false);
   kj::Promise<void> run();
   bool available(const std::string& worker);
@@ -110,6 +115,7 @@ public:
   void setWorkerLimits(WorkerLimitsView view);
   // Poll namespace removals from the node's catalog on the supervisor cadence.
   void setRootMaintenance(std::function<void()> maintain);
+  void setExecutionIncarnationProvider(std::function<std::string()> incarnation);
   // cgroup OOM counters have no victim identity: helper exposure makes a new
   // increment foreign, rather than evidence against a workerd SIGKILL exit.
   void setHostCheckOomGuard(std::function<bool()> guard);
@@ -118,7 +124,7 @@ public:
   bool hot(const std::string& worker, const std::string& hash, uint32_t idleMs) const;
   std::shared_ptr<ProcessCall> select(const std::string& worker);
   std::shared_ptr<InvocationSocketBudget> invocationSocketBudget() const;
-  std::optional<uint32_t> fullProcessLimit(const std::string& worker, const std::string& objectKey = "");
+  std::shared_ptr<NativeExecutionByteBudget> invocationMemoryBudget() const;
   kj::Promise<void> sampleWorkerSaturation();
   bool workerSaturated(const std::string& worker, std::string_view planRevision, double nowMs) const;
   // Scheduling hint only: no refresh, process admission, or dispatch commitment.
@@ -134,6 +140,7 @@ public:
   bool durableCloseRecoveryPending(const std::string& objectKey) const;
   bool durableAvailable(const std::string& objectKey);
   std::shared_ptr<ProcessCall> selectDurable(const std::string& objectKey);
+  std::shared_ptr<ProcessCall> selectReplacement(const ProcessCall& retired);
   // The calls in flight on the durable processes (every live generation).
   uint32_t durableInFlight();
   // The node no longer owns the objects its durable processes run (its membership expired): each live durable generation
@@ -211,6 +218,7 @@ public:
   Killed killAll(const std::string& reason);
 private:
   std::shared_ptr<ProcessGeneration> ordinaryProcess(const std::string& worker, bool quarantine) const;
+  std::shared_ptr<ProcessCall> admitDurableAttempt(std::shared_ptr<ProcessGeneration> process);
   class Impl;
   std::unique_ptr<Impl> impl;
 };

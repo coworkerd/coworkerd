@@ -6,6 +6,7 @@
 #include <kj/compat/http.h>
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -35,6 +36,9 @@ struct EgressSource {
 
 enum class EgressDebit { charged, exhausted, expired };
 
+class NativeExecutionByteBudget;
+struct InvocationSocketBudget;
+
 class EgressService final: public kj::HttpService {
 public:
   // `clusterEndpoints`: the cluster's own HOST[:PORT]s this node knows (members, the object store, its own
@@ -45,7 +49,9 @@ public:
       const kj::HttpHeaderTable& headerTable, std::function<std::vector<std::string>()> clusterEndpoints,
       std::function<std::optional<EgressSource>(const std::string&)> source,
       std::function<EgressDebit(const std::string& invocationId, bool fromDurableProcess)> charge,
-      std::function<void(const std::string& tenant, uint64_t bytes)> metered = {});
+      std::function<void(const std::string& tenant, uint64_t bytes)> metered = {},
+      std::shared_ptr<NativeExecutionByteBudget> memory = {},
+      std::shared_ptr<InvocationSocketBudget> sockets = {});
   ~EgressService() noexcept(false);
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
