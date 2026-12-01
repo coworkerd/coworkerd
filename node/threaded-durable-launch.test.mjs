@@ -250,7 +250,7 @@ async function readOrdinaryRoleRefusal(socketPath) {
   return Buffer.concat(chunks).toString();
 }
 
-function readThreaded(socketPath) {
+function readThreadedResponse(socketPath) {
   return new Promise((resolve, reject) => {
     const socket = createConnection(socketPath, () => {
       socket.write('GET /__coworkerd/threaded HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
@@ -266,12 +266,19 @@ function readThreaded(socketPath) {
         assert.match(response, /^HTTP\/1\.1 200 /);
         const headersEnd = response.indexOf('\r\n\r\n');
         assert.ok(headersEnd > 0);
-        resolve(JSON.parse(response.slice(headersEnd + 4)));
+        resolve({
+          headers: response.slice(0, headersEnd),
+          body: JSON.parse(response.slice(headersEnd + 4)),
+        });
       } catch (error) {
         reject(error);
       }
     });
   });
+}
+
+async function readThreaded(socketPath) {
+  return (await readThreadedResponse(socketPath)).body;
 }
 
 async function readAdmission(socketPath) {
@@ -1546,27 +1553,34 @@ fixtureRun: try {
   if (scenario === 'session-registration' || coldRegistration || registrationCapacity) {
     const route = durablePreface(objectId, 'session-owner', 32);
     const processId = processInfo.socket.slice(0, -`-${processInfo.generation}.sock`.length);
+    const {headers} = await readThreadedResponse(socketPath);
+    const version = headers.match(/^X-Coworkerd-Execution-Session-Protocol: (\d+)\r?$/im);
+    assert.ok(version, 'threaded readiness advertises its session registration protocol');
     const offer = {
       processIdentity: `${processId}:${processInfo.generation}`,
-      protocol: 8,
+      protocol: Number(version[1]),
       endpoint: {
         nodeOwner: '0', nodeIncarnation: 'fixture-epoch', processGeneration: String(processInfo.generation),
         executionOwner: '0', executionIncarnation: '0', sessionIncarnation: '0',
       },
       durableRouteJson: route.slice(1, -1),
     };
-    const register = request => sendPreface(socketPath, `S${JSON.stringify(request)}\n`);
+    const encodeRegistration = request => `S${JSON.stringify(request)}\n`;
+    const register = request => sendPreface(socketPath, encodeRegistration(request));
+    const assertRefusal = async (request, kind, detail) => {
+      const socket = createConnection(socketPath, () => socket.write(encodeRegistration(request)));
+      socket.setTimeout(1000, () => socket.destroy(new Error('typed registration refusal did not close')));
+      const chunks = [];
+      for await (const chunk of socket) chunks.push(chunk);
+      assert.deepEqual(Buffer.concat(chunks), Buffer.from([kind.charCodeAt(0), detail]));
+    };
     if (registrationCapacity) {
       // The fixture has six admission descriptors: five for the cold
       // home and one for its first native session.
       const held = await register(offer);
       assert.equal(held.receipt, 'A');
-      const blocked = createConnection(socketPath, () => blocked.write(`S${JSON.stringify(offer)}\n`));
-      blocked.setTimeout(1000, () => blocked.destroy(new Error('typed refusal timed out')));
       try {
-        const chunks = [];
-        for await (const chunk of blocked) chunks.push(chunk);
-        assert.deepEqual(Buffer.concat(chunks), Buffer.from(['L'.charCodeAt(0), 2]));
+        await assertRefusal(offer, 'L', 2);
         const admission = await readAdmission(socketPath);
         assert.equal(admission.trees, 0);
         assert.equal(admission.waiting + admission.running, 0);
@@ -1651,15 +1665,11 @@ fixtureRun: try {
         {...offer, endpoint: {...offer.endpoint, processGeneration: '2'}},
         {...offer, durableRouteJson: durablePreface('c'.repeat(64), 'different-tree', 32).slice(1, -1)},
       ]) {
-        const response = await register(stale);
-        response.socket.destroy();
-        assert.equal(response.receipt, 'R');
+        await assertRefusal(stale, 'U', 0);
       }
       registered = await register(offer);
       assert.equal(registered.receipt, 'A');
-      const duplicate = await register(offer);
-      duplicate.socket.destroy();
-      assert.equal(duplicate.receipt, 'R');
+      await assertRefusal(offer, 'U', 0);
       const existing = await register({...offer, reuseRegisteredSession: true});
       existing.socket.destroy();
       assert.equal(existing.receipt, 'H');
