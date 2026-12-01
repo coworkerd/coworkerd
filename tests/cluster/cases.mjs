@@ -5592,7 +5592,8 @@ async function threadedSocketRetirement(cluster) {
     const before = json(await call('/status'), 200, 'read before retirement');
     const onlyOrdinarySession = () => eventually('only the ordinary transport still holds an event ticket', async () => {
       const state = await activity();
-      assert.equal(state.homeSessions, 1);
+      assert.equal(state.homeSessions, 0);
+      assert.equal(state.nativeSocketReservedDescriptors, 1);
       assert.equal(state.running, 1);
     });
     await onlyOrdinarySession();
@@ -5603,6 +5604,42 @@ async function threadedSocketRetirement(cluster) {
     assert.equal(ordinary.readyState, Socket.OPEN, 'the ordinary socket remains open until the managed socket is parked');
     assert.deepEqual(JSON.parse(await send(ordinary, 'mutate')), Array(4).fill('InvalidStateError'),
       'an ordinary handler cannot change the managed transport after the snapshot');
+    const baseline = await activity();
+    const canceledOpen = new AbortController();
+    const canceledRequest = fetch(cluster.urls[ingress] + path + '/status', { signal: canceledOpen.signal });
+    void canceledRequest.catch(() => {});
+    const currentOpens = async () => (await cluster.state(owner.nodeId)).executions.filter(row =>
+      row.target.startsWith(`${tenant.name}/sleeper@`) &&
+      row.kind === 'durable' && row.processGeneration === generation);
+    let waiting;
+    try {
+      waiting = await eventually('the open waits at the home and holds only its close-wait bytes', async () => {
+        const pending = (await currentOpens()).filter(row =>
+          row.openAttempts?.some(open => open.outcome === 'pendingReceipt'));
+        assert.equal(pending.length, 1);
+        const state = await activity();
+        assert.equal(state.running, baseline.running);
+        assert.equal(state.waiting, baseline.waiting);
+        assert.equal(state.reservedDescriptors, baseline.reservedDescriptors);
+        assert.ok(state.reservedBytes > baseline.reservedBytes);
+        return pending[0];
+      }, { timeout: 2000, interval: 25 });
+    } finally {
+      canceledOpen.abort();
+    }
+    await assert.rejects(canceledRequest, { name: 'AbortError' });
+    await eventually('cancel returns the close-wait bytes before parking can finish', async () => {
+      const row = (await currentOpens()).find(row => row.invocationId === waiting.invocationId);
+      assert.equal(row.dispatched, false);
+      assert.deepEqual(row.openAttempts, [{
+        ...waiting.openAttempts[0], outcome: 'refused', refusal: 'leaseExpired',
+      }]);
+      const state = await activity();
+      assert.equal(state.reservedBytes, baseline.reservedBytes);
+      assert.equal(state.reservedDescriptors, baseline.reservedDescriptors);
+      assert.equal(state.running, baseline.running);
+      assert.equal(state.waiting, baseline.waiting);
+    }, { timeout: 2000, interval: 25 });
     let settled = false;
     const racingRequest = call('/status', { timeout: 7000 })
       .then(response => { settled = true; return response; });
