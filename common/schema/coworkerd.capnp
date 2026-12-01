@@ -178,9 +178,11 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
 # The node supplies its owner and incarnation and states the expected process
 # generation. The process confirms that generation and assigns the selected
 # execution owner, owner incarnation and session incarnation.
-# Registration accepts with A (or H for reuse), refuses without a resource
-# with R, or refuses with L followed by one NativeResource ordinal.
-const nativeExecutionSessionProtocol :UInt16 = 8;
+# Registration accepts with A (or H for reuse), refuses with U followed by
+# one NativeRegistrationUnavailableCause ordinal, or refuses with L followed
+# by one NativeResource ordinal. U proves that no execution was claimed,
+# regardless of whether the node recognizes the cause.
+const nativeExecutionSessionProtocol :UInt16 = 9;
 # A zero length prefix on the inherited parent socket starts generation drain.
 const nativeExecutionDrainControl :UInt64 = 0;
 
@@ -195,6 +197,11 @@ struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
   reuseRegisteredSession @5 :Bool;
   excludedOrdinaryOwner @6 :UInt64;
   excludedOrdinaryIncarnation @7 :UInt64;
+}
+
+enum NativeRegistrationUnavailableCause @0xcad9e210a517fd41 {
+  unspecified @0;
+  copyHandoffTimeout @1;
 }
 
 struct NativeExecutionAttempt @0xc86eefa95bc791bd {

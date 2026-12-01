@@ -371,13 +371,13 @@ void exerciseExistingExecutionHint() {
   }
 }
 
-kj::Promise<void> refuseRegistration(kj::AsyncIoStream& stream, kj::byte resource) {
+kj::Promise<void> refuseRegistration(kj::AsyncIoStream& stream, kj::ArrayPtr<const kj::byte> receipt) {
   char byte;
   do {
     co_await stream.read(kj::arrayPtr(&byte, 1).asBytes());
   } while (byte != '\n');
-  const kj::byte reply[] = {'L', resource};
-  co_await stream.write(kj::arrayPtr(reply, 2));
+  co_await stream.write(receipt);
+  stream.shutdownWrite();
 }
 
 void reportRegistrationResource() {
@@ -392,7 +392,8 @@ void reportRegistrationResource() {
     auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
     session->setStream(io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[0])));
     auto peer = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[1]));
-    auto listening = refuseRegistration(*peer, static_cast<kj::byte>(resource)).eagerlyEvaluate(nullptr);
+    const kj::byte reply[] = {'L', static_cast<kj::byte>(resource)};
+    auto listening = refuseRegistration(*peer, kj::arrayPtr(reply, 2)).eagerlyEvaluate(nullptr);
     const coworkerd::NativeExecutionEndpoint requested{0, "fixture-epoch", 42, 0, 0, 0};
     try {
       (void)timer.timeoutAfter(5 * kj::SECONDS,
@@ -409,6 +410,50 @@ void reportRegistrationResource() {
         KJ_REQUIRE(error.getDescription().contains(
             resource == Resource::MEMORY ? "memory" : "descriptors"));
       }
+    }
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(listening)).wait(io.waitScope);
+    KJ_REQUIRE(session->getFd() == kj::none);
+  }
+}
+
+void reportRegistrationUnavailable() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  TaskErrors errors;
+  kj::TaskSet deferredDeletes(errors);
+  using Cause = coworkerd::v1::rpc::NativeRegistrationUnavailableCause;
+  const kj::byte timeout[] = {'U', static_cast<kj::byte>(Cause::COPY_HANDOFF_TIMEOUT)};
+  const kj::byte unknownCause[] = {'U', 255};
+  const kj::byte unknownKind[] = {'?', static_cast<kj::byte>(Cause::COPY_HANDOFF_TIMEOUT)};
+  const kj::byte truncated[] = {'U'};
+  struct TestCase {
+    kj::ArrayPtr<const kj::byte> reply;
+    const char* code;
+    const char* reason;
+  };
+  const TestCase cases[] = {
+    {kj::arrayPtr(timeout, 2), coworkerd::NATIVE_REGISTRATION_UNAVAILABLE, "copy-handoff-timeout"},
+    {kj::arrayPtr(unknownCause, 2), coworkerd::NATIVE_REGISTRATION_UNAVAILABLE,
+        "native execution owner unavailable before submission"},
+    {kj::arrayPtr(unknownKind, 2), coworkerd::NATIVE_REGISTRATION_UNCERTAIN,
+        "invalid native execution registration receipt"},
+    {kj::arrayPtr(truncated, 1), coworkerd::NATIVE_REGISTRATION_UNCERTAIN, nullptr},
+  };
+  for (const auto& test: cases) {
+    int fds[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
+    session->setStream(io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[0])));
+    auto peer = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[1]));
+    auto listening = refuseRegistration(*peer, test.reply).eagerlyEvaluate(nullptr);
+    const coworkerd::NativeExecutionEndpoint requested{0, "fixture-epoch", 42, 0, 0, 0};
+    try {
+      (void)timer.timeoutAfter(5 * kj::SECONDS,
+          session->registerExecution({}, "fixture:42", requested, "route", false)).wait(io.waitScope);
+      KJ_FAIL_REQUIRE("refused registration became a session");
+    } catch (const kj::Exception& error) {
+      KJ_REQUIRE(coworkerd::rpcFailureCode(error) == test.code, error);
+      if (test.reason != nullptr) KJ_REQUIRE(error.getDescription() == test.reason, error);
     }
     timer.timeoutAfter(5 * kj::SECONDS, kj::mv(listening)).wait(io.waitScope);
     KJ_REQUIRE(session->getFd() == kj::none);
@@ -726,6 +771,7 @@ int main() {
   exerciseExistingExecutionHint();
   rejectStaleRegistration();
   reportRegistrationResource();
+  reportRegistrationUnavailable();
   exerciseNativeWebSocket();
   exerciseNativeBodyWindow();
   exerciseLargeNativeJsValue();

@@ -708,7 +708,8 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> RuntimeConnection::registerShared
     }
   } catch (const kj::Exception& error) {
     const auto code = rpcFailureCode(error);
-    if (code == NATIVE_NODE_CAPACITY || code == NATIVE_REGISTRATION_CAPACITY) throw;
+    if (code == NATIVE_NODE_CAPACITY || code == NATIVE_REGISTRATION_CAPACITY ||
+        code == NATIVE_REGISTRATION_UNAVAILABLE || code == NATIVE_REGISTRATION_UNCERTAIN) throw;
     if (descriptorLimitError(error))
       kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(OVERLOADED, "node descriptors"), NATIVE_NODE_CAPACITY));
     co_return std::shared_ptr<NativeRpcSession>{};
@@ -829,6 +830,14 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       } catch (const kj::Exception& error) {
         auto code = rpcFailureCode(error);
         if (code == "LEASE_EXPIRED") throw refuseEndedLease();
+        if (code == NATIVE_REGISTRATION_UNAVAILABLE) {
+          confirmRefusal(PreExecutionRefusal::UNAVAILABLE, error.getDescription());
+          throw tagRpcError(error.clone(), "PROCESS_UNAVAILABLE");
+        }
+        if (code == NATIVE_REGISTRATION_UNCERTAIN) {
+          if (attemptRecord) attemptRecord->outcome = Outcome::UNCERTAIN;
+          throw;
+        }
         if (code != NATIVE_NODE_CAPACITY && code != NATIVE_REGISTRATION_CAPACITY) throw;
         if (threadedDurable) recordAdmissionRefusal(error.getDescription());
         refuseCapacity(error.getDescription());
@@ -1097,6 +1106,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
               : denial.resource == Resource::RESIDENT_OBJECTS ? "resident-target"
               : denial.owner == Owner::MAILBOX ? "mailbox-bytes" : "memory";
           if (threadedDurable) recordAdmissionRefusal(name);
+          if (!threadedDurable && denial.owner == Owner::PROCESS &&
+              (denial.resource == Resource::MEMORY || denial.resource == Resource::DESCRIPTORS))
+            refuseCapacity(kj::str("ordinary admission resource unavailable: ", name));
           refuseCapacity(name);
         }
         if (denial.reason == Reason::LEASE_EXPIRED) {
