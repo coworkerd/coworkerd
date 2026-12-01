@@ -7,7 +7,7 @@ each stays below it, then one event alone exceeds its budget across repeated awa
 must reset only its actor tree, preserving stored state, the neighboring object and the ready child.
 
 The `load-cancel` mode holds the first definition's cold load open with the source delay hook.
-A TCP reset from its only caller ends the home's session and cancels the load. A second
+A TCP reset from its only caller ends the home event and cancels the load. A second
 definition on the same home must answer with its own code, the abandoned load must be counted
 as canceled, and the first definition must still load afterwards on the other home.
 
@@ -276,6 +276,16 @@ function readThreaded(socketPath) {
 
 async function readAdmission(socketPath) {
   return (await readThreaded(socketPath)).durableAdmission;
+}
+
+function assertOnlyNativeSocketReservations(admission, expectedSockets) {
+  const {nativeSocketReservedBytes, nativeSocketReservedDescriptors, reservedBytes, reservedDescriptors} = admission;
+  const state = JSON.stringify(admission);
+  assert.equal(nativeSocketReservedDescriptors, expectedSockets, state);
+  assert.ok(Number.isSafeInteger(nativeSocketReservedBytes) &&
+    (expectedSockets === 0 ? nativeSocketReservedBytes === 0 : nativeSocketReservedBytes > 0), state);
+  assert.equal(reservedBytes, nativeSocketReservedBytes, state);
+  assert.equal(reservedDescriptors, nativeSocketReservedDescriptors, state);
 }
 
 async function readProcessResources(pid) {
@@ -1928,11 +1938,13 @@ fixtureRun: try {
       let loading;
       do {
         loading = await readThreaded(socketPath);
-        if (loading.durableAdmission.homeSessions === 1 && loading.durableAdmission.running === 1) break;
+        if (loading.durableAdmission.running === 1) break;
         await delay(10);
       } while (performance.now() < until);
-      assert.equal(loading.durableAdmission.homeSessions, 1, 'the call reached the durable home');
       assert.equal(loading.durableAdmission.running, 1, 'the durable event started');
+      assert.equal(loading.durableAdmission.homes, 1, 'the call reached the durable home');
+      assert.equal(loading.durableAdmission.nativeSocketReservedDescriptors, 1);
+      assert.equal(loading.durableAdmission.homeSessions, 0);
       assert.equal(loading.durableAdmission.residentRoots, 0);
       assert.equal(loading.compilations, before.compilations, 'the cold definition is still loading');
       resetAt = performance.now();
@@ -1996,7 +2008,7 @@ fixtureRun: try {
     }
     assert.equal(idle.residentRoots, 0, JSON.stringify(idle));
     assert.equal(idle.trees, 0);
-    assert.equal(idle.reservedBytes, 0);
+    assertOnlyNativeSocketReservations(idle, 2);
     // Reverse creation order: choosing the lowest empty home would destroy both warm copies.
     for (const index of [1, 0]) {
       const woken = await request(paths[index]);
@@ -2063,7 +2075,7 @@ fixtureRun: try {
       console.log(JSON.stringify({event: 'http-idle-observed', round, admission: idle}));
       assert.equal(idle.residentRoots, 0, JSON.stringify(idle));
       assert.equal(idle.trees, 0);
-      assert.equal(idle.reservedBytes, 0);
+      assertOnlyNativeSocketReservations(idle, 1);
       assert.ok(idle.idleRetirements >= before.idleRetirements + paths.length);
       for (const [index, path] of paths.entries()) {
         const previous = records[index];
@@ -2208,8 +2220,8 @@ fixtureRun: try {
     assert.match(JSON.parse(refusal).error, /OVERLOADED/);
     const empty = await waitForAdmission(socketPath, 0);
     assert.equal(empty.groupCreationRefusals, 1);
-    for (const field of ['trees', 'residentRoots', 'homes', 'running', 'reservedBytes',
-      'reservedDescriptors']) assert.equal(empty[field], 0, field);
+    for (const field of ['trees', 'residentRoots', 'homes', 'running']) assert.equal(empty[field], 0, field);
+    assertOnlyNativeSocketReservations(empty, 1);
     const request = async (path, options) => {
       const response = await fetch(`http://127.0.0.1:${port}${path}`, {
         ...options, signal: AbortSignal.timeout(5000),
@@ -2262,7 +2274,7 @@ fixtureRun: try {
     const evicted = await untilState(state => state.pressureRetirements > 0 && state.trees === 0 &&
       state.maxHomeMemoryBytes < memoryPlacementMiB * 1024 * 1024, 'idle-first memory eviction');
     assert.equal(evicted.isolateResets, 0);
-    assert.equal(evicted.reservedBytes, 0);
+    assertOnlyNativeSocketReservations(evicted, 1);
     resources.afterIdleEviction = await readProcessResources(processInfo.pid);
     const reopened = await request('/memory-idle');
     assert.notEqual(reopened.instance, initial.instance);
