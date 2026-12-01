@@ -106,6 +106,7 @@ const outputGate = scenario === 'http-output-gate' || rpcOutputGate;
 const httpMemory = scenario === 'http-memory';
 const groupRefusal = scenario === 'group-refusal';
 const overlap = scenario === 'http-overlap';
+const overlapRequestsPerFacet = 4;
 const sharedExitRole = scenario === 'shared-application-exit' ? 'ordinary'
   : scenario === 'shared-application-durable-exit' ? 'durable' : undefined;
 const sharedFence = scenario === 'shared-application-fenced';
@@ -400,7 +401,15 @@ fixtureRun: try {
             ? { method: "POST", body: await request.text() } : {});
         }
         if (query.has("overlapState")) {
-          return new Response(null, {status: 204, headers: {"x-held-payloads": String(this.heldPayloads ?? 0)}});
+          const heldAtEntry = this.heldPayloads ?? 0;
+          if (heldAtEntry < ${overlapRequestsPerFacet}) {
+            this.overlapReady ??= Promise.withResolvers();
+            await this.overlapReady.promise;
+          }
+          return new Response(null, {status: 204, headers: {
+            "x-held-payloads": String(this.heldPayloads),
+            "x-held-payloads-at-entry": String(heldAtEntry),
+          }});
         }
         if (query.has("overlapRelease")) {
           this.overlapReleased = true;
@@ -410,6 +419,7 @@ fixtureRun: try {
           const payload = await request.text();
           await this.ctx.storage.put("overlap", payload);
           this.heldPayloads = (this.heldPayloads ?? 0) + 1;
+          if (this.heldPayloads === ${overlapRequestsPerFacet}) this.overlapReady?.resolve();
           try {
             while (!this.overlapReleased) await scheduler.wait(10);
           } finally { --this.heldPayloads; }
@@ -1978,7 +1988,7 @@ fixtureRun: try {
     const bodyBytes = 16 * 1024;
     const payload = new Uint8Array(bodyBytes).fill(120);
     for (let index = 0; index < 4; ++index) {
-      for (let event = 0; event < 4; ++event) {
+      for (let event = 0; event < overlapRequestsPerFacet; ++event) {
         // Reading this stream to EOF requires the native hop to end it after acknowledging its writes.
         const body = new ReadableStream({
           start(controller) {
@@ -1997,13 +2007,18 @@ fixtureRun: try {
     assert.equal(loaded.residentRoots, 4);
     assert.equal(loaded.reservedDescriptors, quiet.reservedDescriptors, 'held events share the warm session');
     const full = await readProcessResources(processInfo.pid);
-    const counts = await Promise.all(facets.map(async (_, index) => {
+    // Admission counts an event as running before the facet finishes its upload and write.
+    const observations = await Promise.all(facets.map(async (_, index) => {
       const response = await fetch(`http://127.0.0.1:${port}/overlap-${index}?facet&overlapState`, {
         signal: AbortSignal.timeout(6000),
       });
       assert.equal(response.status, 204, (await response.text()) + '\n' + diagnostics);
-      return Number(response.headers.get('x-held-payloads'));
+      return {
+        held: Number(response.headers.get('x-held-payloads')),
+        heldAtEntry: Number.parseInt(response.headers.get('x-held-payloads-at-entry'), 10),
+      };
     }));
+    const counts = observations.map(({held}) => held);
     assert.deepEqual(counts, [4, 4, 4, 4], 'all bodies must be read and written before releasing them');
     // The held uploads have reached EOF, and the observers have no body on either leg.
     // The child may still retain their event records alongside the 16 held events.
@@ -2036,7 +2051,7 @@ fixtureRun: try {
     assert.deepEqual(released, [4, 4, 4, 4]);
     const replies = await Promise.all(held);
     for (const [index, reply] of replies.entries()) {
-      assert.equal(reply.instance, facets[Math.floor(index / 4)].instance);
+      assert.equal(reply.instance, facets[Math.floor(index / overlapRequestsPerFacet)].instance);
       assert.equal(reply.bytes, bodyBytes);
     }
     for (let index = 0; index < 4; ++index) {
@@ -2058,6 +2073,7 @@ fixtureRun: try {
     assert.equal(sameChild.generation, processInfo.generation);
     assert.equal(sameChild.state, 'ready');
     console.log(JSON.stringify({scenario, roots: 4, facets: 4, events: held.length, bodyBytes,
+      observationStartedWith: observations.map(({heldAtEntry}) => heldAtEntry),
       confirmedBodies: counts.reduce((sum, count) => sum + count, 0), baseline, warm, full, after: await readProcessResources(processInfo.pid),
       quiet, loaded, observed, foreground, drained, pid: sameChild.pid, generation: sameChild.generation}));
   } else if (groupRefusal) {
