@@ -4,6 +4,7 @@
 #include <kj/timer.h>
 #include <sys/socket.h>
 
+#include <algorithm>
 #include <future>
 #include <string>
 #include <vector>
@@ -257,6 +258,7 @@ void exerciseExecutionReceipts() {
     auto a = session->prepareOpen("A", "accepted");
     {
       auto abandoned = session->prepareOpen("abandoned", "accepted");
+      timer.afterDelay(1 * kj::MILLISECONDS).wait(io.waitScope);
     }
     KJ_REQUIRE(!submitted.poll(io.waitScope));
     auto b = session->prepareOpen("B", "accepted");
@@ -301,13 +303,17 @@ void exerciseExecutionReceipts() {
   {
     auto waiting = session->prepareOpen("first", "held", kj::none, nullptr, 0,
         rpc::NativeLeaseControl::Client(kj::heap<WaitingLease>(*started.fulfiller, *canceled.fulfiller)))
-        .send(registerAttempt);
+        .send(registerAttempt).fork();
     timer.timeoutAfter(5 * kj::SECONDS, kj::mv(started.promise)).wait(io.waitScope);
+    expectFailure(timer.timeoutAfter(1 * kj::MILLISECONDS, waiting.addBranch()), "timed out");
+    auto receiptObserver = waiting.addBranch();
     auto prepared = open("second", "accepted", 7);
     auto& ready = prepared.get<coworkerd::NativeExecutionPrepared>();
     KJ_REQUIRE(ready.budgetAccepted);
     timer.timeoutAfter(5 * kj::SECONDS, ready.dispatcher.getHttpServiceRequest().send()).wait(io.waitScope);
-    KJ_REQUIRE(!waiting.poll(io.waitScope) && dispatches == 1);
+    KJ_REQUIRE(!receiptObserver.poll(io.waitScope) && dispatches == 1);
+    KJ_REQUIRE(std::count_if(opens.begin(), opens.end(),
+        [](const auto& open) { return open.first == "first"; }) == 1);
   }
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(canceled.promise)).wait(io.waitScope);
 
