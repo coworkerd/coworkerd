@@ -397,7 +397,7 @@ private:
       switch (refused.getReason()) {
         case Reason::CAPACITY:
           KJ_REQUIRE(owner > v1::rpc::NativeResourceOwner::UNSPECIFIED && owner <= v1::rpc::NativeResourceOwner::MAILBOX &&
-              resource > v1::rpc::NativeResource::UNSPECIFIED && resource <= v1::rpc::NativeResource::WAL_ENTRIES,
+              resource > v1::rpc::NativeResource::UNSPECIFIED && resource <= v1::rpc::NativeResource::RESIDENT_OBJECTS,
               "native capacity refusal did not name a known owner and resource");
           break;
         case Reason::UNAVAILABLE:

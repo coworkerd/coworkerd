@@ -1094,6 +1094,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
               : denial.resource == Resource::ADDRESS_SPACE ? "address-space"
               : denial.resource == Resource::ENVELOPE ? "native-open-envelope"
               : denial.resource == Resource::WAL_ENTRIES ? "wal-home"
+              : denial.resource == Resource::RESIDENT_OBJECTS ? "resident-target"
               : denial.owner == Owner::MAILBOX ? "mailbox-bytes" : "memory";
           if (threadedDurable) recordAdmissionRefusal(name);
           refuseCapacity(name);

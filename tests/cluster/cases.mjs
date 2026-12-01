@@ -3594,6 +3594,8 @@ function assertDurableCapacityRefusal(result) {
   assert.equal(result.reason, 'The durable process refused the call before it started. The operation did not execute and can be retried.');
 }
 
+const refusalTestMailboxBytes = 8 * 1024;
+
 async function durableAdmissionRefusal(cluster) {
   await waitForDurableMembership(cluster);
   const [objectOwner, databaseOwner] = cluster.nodes;
@@ -3879,6 +3881,8 @@ async function durableAdmissionRefusal(cluster) {
       const snapshot = await durableGeneration(cluster, databaseOwner);
       assert.equal(snapshot.lifecycle.durableAdmission.running, 1);
       assert.equal(snapshot.lifecycle.durableAdmission.waiting, 1);
+      assert.ok(snapshot.lifecycle.durableAdmission.waitingBytes > refusalTestMailboxBytes / 2);
+      assert.ok(snapshot.lifecycle.durableAdmission.waitingBytes <= refusalTestMailboxBytes);
       return snapshot;
     });
     const http = json(await sql(insert), 503, 'public HTTP SQL refused before dispatch');
@@ -5857,7 +5861,7 @@ export const durableGatedCases = {
     configureNode: node => node === 'node-1' ? ({
       durableObjects: { residentObjects: 1, confirmTimeoutMs: 25000 },
     }) : ({}),
-    nodeEnvironment: node => node === 'node-2' ? { COWORKERD_DO_TEST_MAILBOX_EVENTS: '1' } : {},
+    nodeEnvironment: node => node === 'node-2' ? { COWORKERD_DO_TEST_MAILBOX_BYTES: String(refusalTestMailboxBytes) } : {},
   },
   'durable-threaded-copy-reservation-refusal': {
     test: durableCopyReservationRefusal, nodes: ['node-1'],

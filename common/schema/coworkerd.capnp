@@ -238,6 +238,7 @@ enum NativeResource @0xb0015c042e8fab25 {
   addressSpace @4;
   envelope @5;
   walEntries @6;
+  residentObjects @7;
 }
 
 struct NativeExecutionOpenResult @0x869a06fd588662bc {
