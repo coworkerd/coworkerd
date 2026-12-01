@@ -1191,6 +1191,76 @@ async function threadedDatabaseAdmission(cluster) {
   console.log('Three busy homes refused a fourth database. Idle admission preserved the queued read and confirmed rows.');
 }
 
+async function durableIdleSharedReopen(cluster) {
+  const [node] = cluster.nodes;
+  const tenant = await cluster.tenant('durable-idle-reopen');
+  const path = `/${tenant.name}/counter`;
+  await cluster.deploy(tenant, 'counter', `
+    import { DurableObject } from 'cloudflare:workers';
+    export class Counter extends DurableObject {
+      instance = crypto.randomUUID();
+      async fetch() {
+        const deliveries = (await this.ctx.storage.get('deliveries') ?? 0) + 1;
+        await this.ctx.storage.put('deliveries', deliveries);
+        return Response.json({ deliveries, instance: this.instance });
+      }
+    }
+    export default { fetch(request, env) { return env.COUNTER.getByName('stable').fetch(request); } };
+  `, { wrangler: { migrations: [{ tag: 'v1', new_sqlite_classes: ['Counter'] }],
+    durable_objects: { bindings: [{ name: 'COUNTER', class_name: 'Counter' }] } } });
+  const call = async () => json(await request(cluster.urls[node], path), 200, 'durable idle reopen');
+  const executionRows = async () => (await cluster.state(node)).executions.filter(row =>
+    row.target.startsWith(`${tenant.name}/counter@`) && row.kind === 'durable');
+  const prepared = async count => eventually(`${count} durable opens prepared exactly once`, async () => {
+    const rows = await executionRows();
+    assert.equal(rows.length, count);
+    for (const row of rows) {
+      assert.equal(row.dispatched, true, JSON.stringify(row));
+      assert.equal(row.openAttempts.length, 1, JSON.stringify(row));
+      assert.equal(row.openAttempts[0].outcome, 'prepared', JSON.stringify(row));
+    }
+    return rows;
+  }, { interval: 25 });
+  const registrations = async () => {
+    const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node]);
+    return Array.from(logs.matchAll(/^\[native-shared-transport-test\] durable (connect|register)$/gm),
+      match => match[1]);
+  };
+
+  const first = await call();
+  assert.equal(first.deliveries, 1);
+  const [initial] = await prepared(1);
+  const before = await durableGeneration(cluster, node);
+  const priorRegistrations = await registrations();
+  assert.deepEqual(priorRegistrations, ['connect', 'register']);
+  const control = name => join(cluster.durableLifecycleGate, name);
+  await writeFile(control('idle-offset-next'), '180000');
+  await rename(control('idle-offset-next'), control('idle-offset-ms'));
+  await eventually('idle retirement drops the tree and preserves the cached home', async () => {
+    const child = await durableGeneration(cluster, node);
+    const admission = child.lifecycle.durableAdmission;
+    assert.equal(child.pid, before.pid);
+    assert.equal(child.generation, before.generation);
+    assert.equal(admission.residentRoots, 0);
+    assert.equal(admission.workerThreads, 1);
+    assert.equal(admission.nativeSocketReservedDescriptors, 1);
+  }, { interval: 50 });
+
+  const reopened = await call();
+  assert.equal(reopened.deliveries, 2);
+  assert.notEqual(reopened.instance, first.instance);
+  const rows = await prepared(2);
+  const next = rows.find(row => row.invocationId !== initial.invocationId);
+  const from = initial.openAttempts[0];
+  const to = next.openAttempts[0];
+  assert.equal(next.processGeneration, initial.processGeneration);
+  assert.deepEqual([to.owner, to.session, to.sequence], [from.owner, from.session, from.sequence + 1]);
+  assert.deepEqual(await registrations(), priorRegistrations);
+  console.log(JSON.stringify({ event: 'durable-idle-shared-reopen', owner: to.owner, session: to.session,
+    originalSequence: from.sequence, reopenedSequence: to.sequence, deliveries: reopened.deliveries,
+    durableConnections: priorRegistrations.filter(phase => phase === 'connect').length }));
+}
+
 async function durableHomeReuse(cluster) {
   const [owner] = cluster.nodes;
   const tenants = [];
@@ -5873,6 +5943,12 @@ export const durableGatedCases = {
     test: threadedDatabaseAdmission, nodes: ['node-1'],
     controlDurableLifecycle: true, confirmTimeoutMs: 15000,
     configureNode: () => ({ durableObjects: { confirmTimeoutMs: 15000, maxHomes: 3 } }),
+  },
+  'durable-threaded-idle-shared-reopen': {
+    test: durableIdleSharedReopen, nodes: ['node-1'], singleNode: true, controlDurableLifecycle: true,
+    holdPeerAcks: false,
+    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
+    configureNode: () => ({ durableObjects: { peers: 0, processes: 1 } }),
   },
   'durable-threaded-home-reuse': {
     test: durableHomeReuse, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
