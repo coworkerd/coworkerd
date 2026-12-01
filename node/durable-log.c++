@@ -102,7 +102,7 @@ private:
   double deadline = monotonicTimeMs() + 0.75;
 };
 
-std::optional<std::string> readLocalHistory(const std::filesystem::path& path) {
+std::optional<std::string> readLocalHistory(const std::filesystem::path& path, struct stat* identity = nullptr) {
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) return std::nullopt;
   const auto close = kj::defer([fd]() { ::close(fd); });
@@ -117,6 +117,7 @@ std::optional<std::string> readLocalHistory(const std::filesystem::path& path) {
     offset += size_t(n);
   }
   if (::fstat(fd, &after) != 0 || after.st_size != before.st_size) return std::nullopt;
+  if (identity) *identity = before;
   return bytes;
 }
 // The same snapshot checks as readLocalHistory, without one large zero-fill
@@ -1099,12 +1100,18 @@ bool TransactionSegmentBuilder::addEncoded(const LogRecord& record, std::shared_
   return add(record, size, [&] { return std::move(bytes); });
 }
 
+bool TransactionSegmentBuilder::canAdd(const LogRecord& record, uint64_t size) const {
+  const auto extra = size + 4 + (index.contains({record.objectName, record.facetId}) ? 0 : segmentEntryBudget(record));
+  if (!encoded.empty() && (header.bytes + size > targetBytes || wireBytes + extra > STORE_SEGMENT_BYTES)) return false;
+  KJ_REQUIRE(wireBytes + extra <= STORE_SEGMENT_BYTES, "a record cannot fit a readable store segment");
+  return true;
+}
+
 bool TransactionSegmentBuilder::add(const LogRecord& record, uint64_t size,
     kj::FunctionParam<std::shared_ptr<const std::string>()> retain) {
   const auto key = std::make_pair(record.objectName, record.facetId);
   const auto extra = size + 4 + (index.contains(key) ? 0 : segmentEntryBudget(record));
-  if (!encoded.empty() && (header.bytes + size > targetBytes || wireBytes + extra > STORE_SEGMENT_BYTES)) return false;
-  KJ_REQUIRE(wireBytes + extra <= STORE_SEGMENT_BYTES, "a record cannot fit a readable store segment");
+  if (!canAdd(record, size)) return false;
   auto bytes = retain();
   wireBytes += extra;
   if (encoded.empty()) header.firstSeq = record.nodeSeq;
@@ -1491,19 +1498,27 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
     if (object != nullptr) markRepair(*object, "the node's log epoch changed before confirmation");
   }
   for (const auto& [sequence, encoded] : records) {
-    auto decoded = decodeTransactionRecord(*encoded);
+    const auto position = std::make_pair(nodeEpoch, sequence);
+    const auto disk = ownerWalParts.find(position);
+    auto decoded = disk != ownerWalParts.end() ? std::optional(TransactionRecord{parsed.at(sequence), disk->second.part}) :
+        decodeTransactionRecord(*encoded);
     KJ_REQUIRE(decoded.has_value(), "a local record cannot be decoded");
     auto& record = decoded->record;
-    if (decoded->part)
+    if (decoded->part) {
       KJ_REQUIRE(record.nodeEpoch == nodeEpoch && record.nodeSeq == sequence, "local WAL part has the wrong position");
-    if (isolated.contains(sequence) || recoveryExcluded(record, decoded->part))
+    }
+    if (isolated.contains(sequence) || recoveryExcluded(record, decoded->part)) {
       earlierExcluded[nodeEpoch][sequence] = std::move(record);
-    else {
+      if (disk != ownerWalParts.end()) ownerWalParts.erase(disk);
+    } else {
       auto& pending = earlier[nodeEpoch];
-      if (auto prior = pending.find(sequence); prior != pending.end())
-        unindexEarlierRecord({nodeEpoch, sequence}, prior->second);
-      indexEarlierRecord({nodeEpoch, sequence}, record);
-      if (decoded->part) earlierParts.emplace(EarlierPosition{nodeEpoch, sequence}, *decoded->part);
+      if (auto prior = pending.find(sequence); prior != pending.end()) {
+        auto page = ownerWalParts.extract(position);
+        unindexEarlierRecord(position, prior->second);
+        if (!page.empty()) ownerWalParts.insert(std::move(page));
+      }
+      indexEarlierRecord(position, record);
+      if (decoded->part) earlierParts.emplace(position, *decoded->part);
       pending[sequence] = std::move(record);
     }
   }
@@ -1555,7 +1570,7 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
   records.clear();
   parsed.clear();
   unsealedByObject.clear();
-  recordBytes = 0;
+  recordBytes = pagedRecordBytes = 0;
   isolated.clear();
   logPath = path;
   if (logPath.empty()) co_return;
@@ -2064,7 +2079,11 @@ kj::Promise<void> DurableLog::readOwnLog(bool slice) {
   for (const auto& file : files) {
     const auto epoch = decimal(file.stem().string());
     if (!logWorker) logWorker = std::make_unique<FileWorker>();
-    auto fileBytes = co_await logWorker->submit([file](int&) { return readLocalHistory(file); });
+    auto [fileBytes, identity] = co_await logWorker->submit([file](int&) {
+      struct stat identity{};
+      auto bytes = readLocalHistory(file, &identity);
+      return std::make_pair(std::move(bytes), identity);
+    });
     if (!fileBytes) {
       recoveryReadIncomplete = true;
       predecessorLogs[epoch].complete = false;
@@ -2076,7 +2095,7 @@ kj::Promise<void> DurableLog::readOwnLog(bool slice) {
     fileNames += (fileNames.size() > 1 ? "," : "") + quote(file.filename().string());
     uint64_t sealedTo = 0;
     std::map<uint64_t, LogRecord> unsealed;
-    std::map<uint64_t, TransactionPart> parts;
+    std::map<uint64_t, OwnerWalPart> parts;
     std::string splitError;
     const auto pieces = co_await startupFrames(bytes, splitError, timer, slice);
     bool complete = splitError.empty();
@@ -2084,7 +2103,8 @@ kj::Promise<void> DurableLog::readOwnLog(bool slice) {
     for (const auto encoded : pieces) {
       if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
       std::string error;
-      auto decoded = decodeTransactionRecord(encoded, &error);
+      auto decoded = isTransactionPart(encoded) ? decodeTransactionMetadata(encoded, &error) :
+          decodeTransactionRecord(encoded, &error);
       if (!decoded || decoded->record.nodeEpoch != epoch) {
         // Only the tail of the file can be cut short (one write per record, no flush): the rest is as it was.
         ++broken;
@@ -2107,8 +2127,11 @@ kj::Promise<void> DurableLog::readOwnLog(bool slice) {
       position.shard = record->shard;
       position.shardEpoch = std::max(position.shardEpoch, record->shardEpoch);
       const auto sequence = record->nodeSeq;
-      if (decoded->part) parts.insert_or_assign(sequence, *decoded->part);
-      else if (!parts.empty()) parts.erase(sequence);
+      if (decoded->part) {
+        const auto offset = uint64_t(encoded.data() - bytes.data()) - 4;
+        parts.insert_or_assign(sequence, locateOwnerWalPart(*decoded->part, offset,
+            uint64_t(identity.st_dev), uint64_t(identity.st_ino), encoded));
+      } else if (!parts.empty()) parts.erase(sequence);
       unsealed[sequence] = std::move(*record);
     }
     while (!unsealed.empty() && unsealed.begin()->first <= sealedTo) {
@@ -2132,7 +2155,7 @@ kj::Promise<void> DurableLog::readOwnLog(bool slice) {
       if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
       const auto& record = entry->second;
       const auto part = parts.find(entry->first);
-      if (!recoveryExcluded(record, part == parts.end() ? std::nullopt : std::optional(part->second))) {
+      if (!recoveryExcluded(record, part == parts.end() ? std::nullopt : std::optional(part->second.part))) {
         ++entry;
       } else {
         earlierExcluded[epoch][entry->first] = std::move(entry->second);
@@ -2151,8 +2174,10 @@ kj::Promise<void> DurableLog::readOwnLog(bool slice) {
       for (const auto& [sequence, record] : held) {
         if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
         indexEarlierRecord({epoch, sequence}, record);
-        if (auto part = parts.find(sequence); part != parts.end())
-          earlierParts.emplace(EarlierPosition{epoch, sequence}, part->second);
+        if (auto part = parts.find(sequence); part != parts.end()) {
+          earlierParts.emplace(EarlierPosition{epoch, sequence}, part->second.part);
+          ownerWalParts.insert_or_assign(EarlierPosition{epoch, sequence}, std::move(part->second));
+        }
       }
     }
   }
@@ -2196,8 +2221,12 @@ kj::Promise<void> DurableLog::classifyEarlier(bool slice) {
   for (const auto& [epoch, pending] : earlier) for (const auto& [sequence, record] : pending) {
     if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
     const auto part = earlierParts.find({epoch, sequence});
-    const auto bytes = part == earlierParts.end() ? encodeLogRecord(record) : encodeTransactionPart(record, part->second);
-    groups[record.objectName].push_back({hostNameOf(record), sha256Hex(bytes), epoch, sequence, record.shardEpoch, bytes.size(), record.facetId});
+    const auto disk = ownerWalParts.find({epoch, sequence});
+    const auto bytes = disk != ownerWalParts.end() ? std::string() :
+        part == earlierParts.end() ? encodeLogRecord(record) : encodeTransactionPart(record, part->second);
+    groups[record.objectName].push_back({hostNameOf(record),
+        disk == ownerWalParts.end() ? sha256Hex(bytes) : disk->second.digest, epoch, sequence, record.shardEpoch,
+        disk == ownerWalParts.end() ? bytes.size() : disk->second.size, record.facetId});
     targets.emplace(record.objectName, record.shardEpoch, record.nodeSeq);
   }
   constexpr uint64_t MAX_SEGMENT_READS = 256, MAX_OLD_MANIFEST_READS = 256, RECEIPT_BYTES = 64ull << 20;
@@ -2968,6 +2997,100 @@ void DurableLog::driveLogWrites() {
   }
 }
 
+std::filesystem::path DurableLog::ownerWalPath(uint64_t epoch) const {
+  return logDirectory() / (wide(epoch) + ".log");
+}
+
+DurableLog::OwnerWalPart DurableLog::locateOwnerWalPart(TransactionPart part, uint64_t offset,
+    uint64_t device, uint64_t inode, std::string_view bytes) {
+  OwnerWalPart location{part, offset, device, inode, uint32_t(bytes.size()), sha256Hex(bytes), {}};
+  const auto framedSize = bytes.size() + 4;
+  for (size_t at = 0; at < framedSize; at += APPEND_CHUNK_BYTES) {
+    const auto begin = std::max<size_t>(at, 4) - 4;
+    const auto end = std::min(at + APPEND_CHUNK_BYTES, framedSize) - 4;
+    location.chunks.push_back(crc32c(bytes.substr(begin, end - begin)));
+  }
+  return location;
+}
+
+std::string DurableLog::readOwnerWalPart(const std::filesystem::path& path, const OwnerWalPart& part,
+    std::optional<uint32_t> chunkOffset) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) failStorage("the owner append log cannot be opened");
+  const auto close = kj::defer([fd]() { ::close(fd); });
+  struct stat file;
+  requireStorage(::fstat(fd, &file) == 0 && S_ISREG(file.st_mode) && file.st_size >= 0 &&
+      uint64_t(file.st_dev) == part.device && uint64_t(file.st_ino) == part.inode &&
+      uint64_t(file.st_size) >= part.offset && uint64_t(file.st_size) - part.offset >= uint64_t(part.size) + 4,
+      "the owner append log no longer contains the indexed WAL frame");
+  auto readExact = [&](char* bytes, size_t size, uint64_t at) {
+    while (size != 0) {
+      const auto n = ::pread(fd, bytes, size, off_t(part.offset + at));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) failStorage("the owner WAL frame could not be read completely");
+      bytes += n;
+      size -= size_t(n);
+      at += size_t(n);
+    }
+  };
+  auto checkLength = [&](const char* prefix) {
+    uint32_t length = 0;
+    for (size_t i = 0; i < 4; ++i) length |= uint32_t(uint8_t(prefix[i])) << (8 * i);
+    requireStorage(length == part.size, "the owner WAL frame has a different length");
+  };
+  if (chunkOffset) {
+    const auto at = *chunkOffset;
+    const auto framedSize = uint64_t(part.size) + 4;
+    KJ_REQUIRE(at % APPEND_CHUNK_BYTES == 0 && at < framedSize, "invalid owner WAL chunk offset");
+    std::string chunk(std::min<uint64_t>(framedSize - at, APPEND_CHUNK_BYTES), '\0');
+    readExact(chunk.data(), chunk.size(), at);
+    if (at == 0) checkLength(chunk.data());
+    requireStorage(crc32c(std::string_view(chunk).substr(at == 0 ? 4 : 0)) == part.chunks.at(at / APPEND_CHUNK_BYTES),
+        "the owner WAL frame chunk changed after append");
+    return chunk;
+  }
+  char prefix[4];
+  readExact(prefix, sizeof(prefix), 0);
+  checkLength(prefix);
+  std::string bytes(part.size, '\0');
+  readExact(bytes.data(), bytes.size(), sizeof(prefix));
+  requireStorage(sha256Hex(bytes) == part.digest, "the owner WAL frame changed after append");
+  return bytes;
+}
+
+kj::Promise<std::string> DurableLog::pageOwnerWalPart(uint64_t epoch, OwnerWalPart part,
+    std::optional<uint32_t> chunkOffset) {
+  if (!ownerWalReader) ownerWalReader = std::make_unique<FileWorker>();
+  auto bytes = co_await ownerWalReader->submit([path = ownerWalPath(epoch), part = std::move(part), chunkOffset](int&) {
+    return readOwnerWalPart(path, part, chunkOffset);
+  });
+  noteOwnerWalRead(bytes.size());
+  co_return std::move(bytes);
+}
+
+void DurableLog::noteOwnerWalRead(size_t bytes) {
+  ++ownerWalReads;
+  ownerWalReadBytes += bytes;
+  largestOwnerWalRead = std::max<uint64_t>(largestOwnerWalRead, bytes);
+}
+
+kj::Promise<TransactionRecord> DurableLog::pageOwnerTailRecord(OwnerTailRead read) {
+  if (!ownerWalReader) ownerWalReader = std::make_unique<FileWorker>();
+  const auto size = read.part.size;
+  const auto path = ownerWalPath(std::get<0>(read.position));
+  auto record = co_await ownerWalReader->submit(
+      [path, read = std::move(read), hook = ownerTailReadHookForTest](int&) {
+    if (hook) hook();
+    const auto bytes = readOwnerWalPart(path, read.part, {});
+    auto decoded = decodeTransactionRecord(bytes);
+    requireStorage(decoded && decoded->part && std::make_tuple(decoded->record.nodeEpoch, decoded->record.nodeSeq,
+        decoded->record.shardEpoch) == read.position, "an indexed owner tail record has the wrong position");
+    return std::move(*decoded);
+  });
+  noteOwnerWalRead(size);
+  co_return std::move(record);
+}
+
 kj::Promise<void> DurableLog::writeLogBatch(std::vector<LogAppend> batch, bool flush) {
   const auto before = appendedSeq;
   auto through = appendedSeq;
@@ -2979,16 +3102,38 @@ kj::Promise<void> DurableLog::writeLogBatch(std::vector<LogAppend> batch, bool f
     size_t partialBytes = 0;
     bool flushFailed = false;
     std::optional<uint64_t> testDelayMs;
+    std::vector<std::pair<uint64_t, OwnerWalPart>> parts;
   };
-  const auto outcome = co_await logWorker->submit(
-      [batch = std::move(batch), flush, trigger = slowFlushForTest](int& fd) {
+  const auto epoch = nodeEpoch;
+  auto outcome = co_await logWorker->submit(
+      [batch = std::move(batch), flush, epoch, limit = recordLimitBytes(), trigger = slowFlushForTest](int& fd) {
     auto fail = [&](int error, size_t partialBytes, bool flushFailed) {
       if (fd >= 0) ::close(std::exchange(fd, -1));
-      return Outcome{error, partialBytes, flushFailed, std::nullopt};
+      return Outcome{error, partialBytes, flushFailed, std::nullopt, {}};
     };
     if (fd < 0) return fail(EBADF, 0, false);
+    Outcome result;
+    struct stat file{};
+    const bool indexing = std::any_of(batch.begin(), batch.end(), [](const LogAppend& append) {
+      return append.sequence && isTransactionPart(*append.encoded);
+    });
+    uint64_t offset = 0;
+    if (indexing) {
+      if (::fstat(fd, &file) != 0) return fail(errno, 0, false);
+      if (!S_ISREG(file.st_mode) || file.st_size < 0) return fail(EINVAL, 0, false);
+      offset = uint64_t(file.st_size);
+    }
     for (const auto& append : batch) {
       const auto& encoded = *append.encoded;
+      if (append.sequence && isTransactionPart(encoded)) {
+        // A rejected frame leaves the batch without a complete append prefix through its last sequence.
+        if (encoded.size() > limit) return fail(EFBIG, 0, false);
+        const auto metadata = decodeTransactionMetadata(encoded);
+        if (!metadata || !metadata->part || metadata->record.nodeEpoch != epoch ||
+            metadata->record.nodeSeq != append.sequence) return fail(EINVAL, 0, false);
+        result.parts.emplace_back(append.sequence,
+            locateOwnerWalPart(*metadata->part, offset, uint64_t(file.st_dev), uint64_t(file.st_ino), encoded));
+      }
       unsigned char length[4];
       for (unsigned i = 0; i < sizeof(length); ++i) length[i] = uint8_t(encoded.size() >> (8 * i));
       // Retry short writes without ever letting a subsequent record follow an
@@ -3008,10 +3153,10 @@ kj::Promise<void> DurableLog::writeLogBatch(std::vector<LogAppend> batch, bool f
           parts[part].iov_len -= remaining;
         }
       }
+      offset += sizeof(length) + encoded.size();
     }
-    if (!flush) return Outcome{};
+    if (!flush) return result;
     if (!syncFile(fd)) return fail(errno, 0, true);
-    Outcome result;
     if (!trigger.empty()) {
       std::error_code code;
       if (std::filesystem::exists(trigger, code)) {
@@ -3025,7 +3170,7 @@ kj::Promise<void> DurableLog::writeLogBatch(std::vector<LogAppend> batch, bool f
       }
     }
     return result;
-  }).catch_([](kj::Exception&&) { return Outcome{EIO, 0, false, std::nullopt}; });
+  }).catch_([](kj::Exception&&) { return Outcome{EIO, 0, false, std::nullopt, {}}; });
   // Run the event-loop work before releasing the batch slot. A callback
   // failure still has to let the next batch and drain waiters make progress.
   auto completionError = kj::runCatchingExceptions([&]() {
@@ -3036,6 +3181,14 @@ kj::Promise<void> DurableLog::writeLogBatch(std::vector<LogAppend> batch, bool f
           std::to_string(outcome.partialBytes) + "\"");
       failLogWrites(outcome.flushFailed ? "the local log could not be flushed" : "the node's append log could not accept this write");
     } else {
+      for (auto& [sequence, part] : outcome.parts) {
+        auto record = records.find(sequence);
+        if (record == records.end()) continue;
+        const auto size = part.size;
+        ownerWalParts.insert_or_assign(std::make_pair(epoch, sequence), std::move(part));
+        pagedRecordBytes += size;
+        record->second.reset();
+      }
       appendedSeq = through;
       if (flush) {
         flushedSeq = through;
@@ -3271,7 +3424,7 @@ void DurableLog::sendAppendedRecords(uint64_t from, uint64_t through) {
       // A newly opened session takes the entire backlog. An already usable one takes only this record.
       if (found != peers.end() && !found->second.connecting && found->second.sink != kj::none &&
           currentPeer(id, found->second.session) != nullptr && found->second.sentSeq < sequence) {
-        sendOne(found->second, sequence, *records.at(sequence));
+        sendRecord(found->second, sequence, records.at(sequence));
       }
     }
   }
@@ -3317,6 +3470,47 @@ void DurableLog::sendOne(PeerStream& peer, uint64_t sequence, const std::string&
   pumpPeer(peer);
 }
 
+void DurableLog::sendRecord(PeerStream& peer, uint64_t sequence, const std::shared_ptr<const std::string>& encoded) {
+  if (encoded) {
+    sendOne(peer, sequence, *encoded);
+    return;
+  }
+  peer.queue.push_back(Queued{sequence, {}, false, 0, true, true});
+  pumpPeer(peer);
+}
+
+kj::Promise<void> DurableLog::sendOwnerWalChunk(std::string nodeId, uint64_t session, uint64_t sequence,
+    uint32_t offset) {
+  const auto epoch = nodeEpoch;
+  const auto frame = ownerWalParts.find({epoch, sequence});
+  if (frame == ownerWalParts.end()) co_return;
+  const auto framedSize = uint64_t(frame->second.size) + 4;
+  try {
+    auto bytes = co_await pageOwnerWalPart(epoch, frame->second, offset);
+    auto* peer = currentPeer(nodeId, session);
+    if (peer == nullptr) co_return;
+    peer->readingOwnerLog = false;
+    if (!ownerWalParts.contains({epoch, sequence}) || isolated.contains(sequence)) {
+      peer->queue.pop_front();
+    } else {
+      const auto next = offset + uint32_t(bytes.size());
+      const bool partial = next < framedSize;
+      if (partial) peer->queue.front().recordOffset = next;
+      else peer->queue.pop_front();
+      peer->queuedBytes += bytes.size();
+      peer->queue.push_front(Queued{sequence, std::move(bytes), partial, offset, true});
+    }
+    pumpPeer(*peer);
+  } catch (const kj::Exception& error) {
+    auto* peer = currentPeer(nodeId, session);
+    if (peer == nullptr) co_return;
+    retirePeer(*peer);
+    peer->lastRefusal = error.getDescription().cStr();
+    log("owner-wal-resend-failed", "\"peer\":" + quote(nodeId) + ",\"sequence\":\"" + std::to_string(sequence) +
+        "\",\"error\":" + quote(peer->lastRefusal));
+  }
+}
+
 // A session is tied to both ends' identities. Membership can change between a send and its continuation,
 // before the background loop observes it, so every continuation checks the live view as well as its token.
 std::string DurableLog::peerIdentity(const std::string& nodeId) const {
@@ -3337,6 +3531,7 @@ void DurableLog::retirePeer(PeerStream& peer) {
   peer.sink = kj::none;
   peer.connecting = false;
   peer.broken = true;
+  peer.readingOwnerLog = false;
   peer.queue.clear();
   peer.appendReplyTail.reset();
   peer.queuedBytes = peer.inFlightBytes = 0;
@@ -3402,6 +3597,26 @@ void DurableLog::pumpPeer(PeerStream& peer) {
   while (!peer.queue.empty() && peer.inFlightBytes < APPEND_WINDOW_BYTES) {
     if (peer.broken || peer.connecting || peer.sink == kj::none ||
         currentPeer(peer.nodeId, peer.session) == nullptr) return;
+    if (peer.queue.front().readFromOwnerLog) {
+      if (peer.readingOwnerLog) return;
+      const auto& next = peer.queue.front();
+      auto& sink = KJ_ASSERT_NONNULL(peer.sink);
+      if (!sink->value->usesPersistentAppend() || !sink->value->supportsMultipartAppend()) {
+        peer.refusedSeqs.insert(next.sequence);
+        peer.queue.pop_front();
+        continue;
+      }
+      const auto page = ownerWalParts.find({nodeEpoch, next.sequence});
+      if (isolated.contains(next.sequence) || page == ownerWalParts.end()) {
+        peer.queue.pop_front();
+        continue;
+      }
+      const auto size = std::min<uint64_t>(uint64_t(page->second.size) + 4 - next.recordOffset, APPEND_CHUNK_BYTES);
+      if (peer.inFlightBytes + size > APPEND_WINDOW_BYTES) return;
+      peer.readingOwnerLog = true;
+      tasks.add(sendOwnerWalChunk(peer.nodeId, peer.session, next.sequence, next.recordOffset));
+      return;
+    }
     auto item = std::move(peer.queue.front());
     peer.queue.pop_front();
     const auto size = item.bytes.size();
@@ -3529,7 +3744,7 @@ void DurableLog::retryRefused(const std::string& nodeId, uint64_t session, uint6
   if (!current->refusedSeqs.contains(sequence) || isolated.contains(sequence) || !inFlight.contains(sequence) ||
       record == records.end()) return;
   ++fullRetriesSent;
-  sendOne(*current, sequence, *record->second);
+  sendRecord(*current, sequence, record->second);
 }
 
 // The open floor is captured before awaiting the connection. If sealing moves it meanwhile, discard this
@@ -3582,7 +3797,7 @@ kj::Promise<void> DurableLog::openPeer(std::string nodeId) {
             ownerFenced(record->second.objectName.substr(0, record->second.objectName.find('/')), record->second.shard,
                 record->second.shardEpoch)) continue;
       }
-      sendOne(*entry, sequence, *encoded);
+      sendRecord(*entry, sequence, encoded);
     }
   } catch (const kj::Exception& error) {
     auto* entry = currentPeer(nodeId, session);
@@ -3830,7 +4045,9 @@ void DurableLog::isolateRecords(const std::vector<uint64_t>& positions,
   std::map<RecoveryGroupKey, RecoveryEvent> groups;
   const auto readPart = [&](uint64_t sequence) -> std::optional<TransactionPart> {
     const auto found = records.find(sequence);
-    if (found == records.end() || !isTransactionPart(*found->second)) return std::nullopt;
+    if (found == records.end()) return std::nullopt;
+    if (!found->second) return ownerWalParts.at({nodeEpoch, sequence}).part;
+    if (!isTransactionPart(*found->second)) return std::nullopt;
     auto decoded = decodeTransactionMetadata(*found->second);
     KJ_REQUIRE(decoded.has_value() && decoded->part.has_value(),
         "an excluded local WAL part cannot be decoded", sequence);
@@ -4027,6 +4244,7 @@ void DurableLog::advanceMultipartSealOwner(const Object& object) {
 void DurableLog::markObjectGone(Object& object) {
   if (object.state == ObjectState::GONE) return;
   object.state = ObjectState::GONE;
+  ++object.ownershipLossGeneration;
   if (!multipartSealActive || !unsealedByObject.contains(object.namespaceId + "/" + object.objectId)) return;
   clearMultipartPublication(object);
   trackMultipartSuccessor(object);
@@ -4162,19 +4380,19 @@ kj::Promise<void> DurableLog::sealNow(std::string reason) {
   }
   for (const auto& [sequence, payload] : records) {
     if (sequence > selectionEnd) break;
-    const auto& record = *payload;
     {
       eventLoopTrace::Span build(eventLoopTrace::SEAL_BUILD);
       if (isolated.contains(sequence)) {
         if (!first) first = sequence;
         last = sequence;
       } else {
-        if (isTransactionPart(record)) {
+        if (!payload || isTransactionPart(*payload)) {
           if (encoded.empty()) co_await sealMultipart(std::move(reason), selectionEnd);
           if (encoded.empty()) co_return;
           break;
         }
         if (!confirmed.contains(sequence)) break;
+        const auto& record = *payload;
         auto found = parsed.find(sequence);
         if (found == parsed.end()) break;
         const auto& entry = found->second;
@@ -4283,7 +4501,15 @@ kj::Promise<void> DurableLog::finishSeal(uint64_t first, uint64_t last, uint64_t
   for (uint64_t sequence = (first ? first : last); sequence <= last; ++sequence) {
     auto found = records.find(sequence);
     if (found != records.end()) {
-      recordBytes -= found->second->size();
+      if (found->second) {
+        recordBytes -= found->second->size();
+      } else {
+        auto part = ownerWalParts.find({nodeEpoch, sequence});
+        KJ_ASSERT(part != ownerWalParts.end());
+        recordBytes -= part->second.size;
+        pagedRecordBytes -= part->second.size;
+        ownerWalParts.erase(part);
+      }
       records.erase(found);
     }
     forgetParsedRecord(sequence);
@@ -4434,10 +4660,15 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
 
       const auto facet = entry->second.shipperKey();
       auto group = groups.find(facet);
-      if (isTransactionPart(*at->second)) {
-        ++multipartSealWork.metadataDecodes;
-        auto decoded = co_await backgroundValue([bytes = at->second] { return decodeTransactionMetadata(*bytes); });
-        if (!current()) co_return;
+      if (!at->second || isTransactionPart(*at->second)) {
+        std::optional<TransactionRecord> decoded;
+        if (at->second) {
+          ++multipartSealWork.metadataDecodes;
+          decoded = co_await backgroundValue([bytes = at->second] { return decodeTransactionMetadata(*bytes); });
+          if (!current()) co_return;
+        } else {
+          decoded.emplace(TransactionRecord{entry->second, ownerWalParts.at({epoch, cursor}).part});
+        }
         if (!decoded || !decoded->part || decoded->record.nodeSeq != cursor ||
             decoded->record.nodeEpoch != epoch || decoded->record.shipperKey() != facet ||
             decoded->record.shardEpoch != shardEpoch) {
@@ -4508,8 +4739,16 @@ kj::Promise<void> DurableLog::sealMultipart(std::string reason, uint64_t selecti
     for (; next != multipartSealSelected.end(); ++next) {
       const auto sequence = *next;
       if (isolated.contains(sequence)) continue;
+      auto payload = records.at(sequence);
+      if (!payload) {
+        const auto& part = ownerWalParts.at({epoch, sequence});
+        if (!builder.canAdd(parsed.at(sequence), part.size)) break;
+        auto bytes = co_await pageOwnerWalPart(epoch, part);
+        if (!current()) co_return;
+        payload = std::make_shared<const std::string>(std::move(bytes));
+      }
       const auto& record = parsed.at(sequence);
-      if (!builder.addEncoded(record, records.at(sequence))) break;
+      if (!builder.addEncoded(record, std::move(payload))) break;
       segmentObjects.insert(hostNameOf(record));
     }
     const auto identity = builder.segmentHeader();
@@ -4906,6 +5145,7 @@ void DurableLog::indexEarlierRecord(EarlierPosition position, const LogRecord& r
 
 void DurableLog::unindexEarlierRecord(EarlierPosition position, const LogRecord& record) {
   earlierParts.erase(position);
+  ownerWalParts.erase(position);
   invalidateMultipartProof(record);
   auto indexed = earlierByObject.find(record.objectName);
   KJ_DASSERT(indexed != earlierByObject.end() && indexed->second.contains(position));
@@ -4949,12 +5189,13 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   auto encode = [](const LogRecord& record, std::optional<TransactionPart> part) {
     return part ? encodeTransactionPart(record, *part) : encodeLogRecord(record);
   };
-  auto take = [&](const LogRecord& record, std::optional<TransactionPart> part) {
+  auto take = [&](const LogRecord& record, std::optional<TransactionPart> part, const OwnerWalPart* disk = nullptr) {
     if (record.objectName != wanted || record.shardEpoch >= manifest.shardEpoch ||
         (source && record.shardEpoch > *source)) return;
-    auto encoded = encode(record, part);
+    const auto encoded = disk ? std::string() : encode(record, part);
     held.emplace(Position{record.shardEpoch, record.nodeSeq},
-        Held{record.nodeEpoch, encoded.size(), sha256Hex(encoded), restoredEpochs.contains(record.nodeEpoch),
+        Held{record.nodeEpoch, disk ? disk->size : encoded.size(), disk ? disk->digest : sha256Hex(encoded),
+            restoredEpochs.contains(record.nodeEpoch),
             part ? std::optional(Group{record.nodeEpoch, part->firstSequence}) : std::nullopt});
   };
   if (auto local = unsealedByObject.find(wanted); local != unsealedByObject.end()) {
@@ -4969,14 +5210,21 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
       if (!confirmed.contains(sequence) || isolated.contains(sequence)) continue;
       auto entry = records.find(sequence);
       if (entry == records.end()) continue;
-      ++multipartSealWork.proofDecodes;
-      if (auto decoded = decodeTransactionRecord(*entry->second)) take(decoded->record, decoded->part);
+      if (!entry->second) {
+        const auto& part = ownerWalParts.at({nodeEpoch, sequence});
+        take(parsed.at(sequence), part.part, &part);
+      } else {
+        ++multipartSealWork.proofDecodes;
+        if (auto decoded = decodeTransactionRecord(*entry->second)) take(decoded->record, decoded->part);
+      }
     }
   }
   if (auto old = earlierByObject.find(wanted); old != earlierByObject.end()) {
     for (auto [epoch, sequence] : old->second) {
       const auto part = earlierParts.find({epoch, sequence});
-      take(earlier.at(epoch).at(sequence), part == earlierParts.end() ? std::nullopt : std::optional(part->second));
+      const auto disk = ownerWalParts.find({epoch, sequence});
+      take(earlier.at(epoch).at(sequence), part == earlierParts.end() ? std::nullopt : std::optional(part->second),
+          disk == ownerWalParts.end() ? nullptr : &disk->second);
     }
   }
   // Local publication marks may have changed while gathering the held tail.
@@ -5073,15 +5321,22 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
   for (auto sequence : localSequences) {
     auto entry = records.find(sequence);
     if (entry == records.end()) continue;
-    ++multipartSealWork.proofDecodes;
-    auto decoded = decodeTransactionRecord(*entry->second);
+    const auto disk = ownerWalParts.find({nodeEpoch, sequence});
+    if (entry->second) ++multipartSealWork.proofDecodes;
+    auto decoded = entry->second ? decodeTransactionRecord(*entry->second) :
+        std::optional(TransactionRecord{parsed.at(sequence), disk->second.part});
     if (!decoded) continue;
     const auto& record = decoded->record;
     // Legacy duplicates retire by position. Multipart records must still match the selected bytes.
     const Position position{record.shardEpoch, record.nodeSeq};
     if (record.objectName != wanted || !released.contains(position)) continue;
-    if ((decoded->part || held.at(position).group) && sha256Hex(*entry->second) != held.at(position).digest) continue;
-    recordBytes -= std::min<uint64_t>(recordBytes, entry->second->size());
+    if ((decoded->part || held.at(position).group) &&
+        (disk == ownerWalParts.end() ? sha256Hex(*entry->second) : disk->second.digest) != held.at(position).digest) continue;
+    recordBytes -= std::min<uint64_t>(recordBytes, entry->second ? entry->second->size() : disk->second.size);
+    if (disk != ownerWalParts.end()) {
+      pagedRecordBytes -= disk->second.size;
+      ownerWalParts.erase(disk);
+    }
     noteEarlierRetired(record.nodeEpoch, record);
     changedSealPosition(sequence);
     forgetParsedRecord(sequence);
@@ -5098,9 +5353,11 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
     const Position source{record.shardEpoch, record.nodeSeq};
     if (record.objectName != wanted || !released.contains(source)) continue;
     auto part = earlierParts.find(position);
+    const auto disk = ownerWalParts.find(position);
     if ((part != earlierParts.end() || held.at(source).group) &&
-        sha256Hex(encode(record, part == earlierParts.end() ? std::nullopt : std::optional(part->second))) != held.at(source).digest)
-      continue;
+        (disk == ownerWalParts.end()
+              ? sha256Hex(encode(record, part == earlierParts.end() ? std::nullopt : std::optional(part->second)))
+              : disk->second.digest) != held.at(source).digest) continue;
     noteEarlierRetired(epoch->first, record);
     unindexEarlierRecord(position, record);
     epoch->second.erase(entry);
@@ -6618,12 +6875,14 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
   // of whichever owner wrote last.
   const auto historyName = object->namespaceId + "/" + object->objectId;
   std::set<std::pair<uint64_t, uint64_t>> localUnsealed;
+  std::vector<std::pair<EarlierPosition, OwnerWalPart>> diskParts;
+  const auto localEpoch = nodeEpoch;
   {
     eventLoopTrace::Span local(eventLoopTrace::RECOVERY_LOCAL_HISTORY);
     size_t decodedCount = 0;
     // The encoded unsealed log is node-wide. Decode only this object's sequences, in the
-    // same order as the log, from the same event-loop turn as before. Do not hold a view
-    // across an await: selection and its exclusion checks are one read of the local tail.
+    // same order as the log. Capture the disk positions before yielding and
+    // recheck exclusions after reading the bytes.
     if (auto localRecords = unsealedByObject.find(historyName); localRecords != unsealedByObject.end()) {
       for (auto sequence : localRecords->second) {
         if (isolated.contains(sequence)) continue;
@@ -6631,6 +6890,11 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
         auto encoded = records.find(sequence);
         KJ_DASSERT(encoded != records.end());
         if (encoded == records.end()) continue;
+        if (!encoded->second) {
+          const auto position = std::make_pair(localEpoch, sequence);
+          diskParts.emplace_back(position, ownerWalParts.at(position));
+          continue;
+        }
         ++decodedCount;
         auto decoded = decodeTransactionRecord(*encoded->second);
         if (!decoded) {
@@ -6656,12 +6920,25 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
     for (const auto& position : retained->second) {
       const auto& record = earlier.at(position.first).at(position.second);
       if (auto part = earlierParts.find(position); part != earlierParts.end()) {
-        localParts.push_back({record, part->second});
+        if (auto disk = ownerWalParts.find(position); disk != ownerWalParts.end())
+          diskParts.emplace_back(position, disk->second);
+        else localParts.push_back({record, part->second});
       } else {
         localUnsealed.emplace(record.shardEpoch, record.nodeSeq);
         history.push_back(record);
       }
     }
+  }
+  for (const auto& [position, part] : diskParts) {
+    auto bytes = co_await pageOwnerWalPart(position.first, part);
+    check();
+    requireStorage(nodeEpoch == localEpoch, "the owner log epoch changed while reading local history");
+    auto decoded = decodeTransactionRecord(bytes);
+    requireStorage(decoded && decoded->part && decoded->record.nodeEpoch == position.first &&
+        decoded->record.nodeSeq == position.second, "an indexed owner WAL part has the wrong position");
+    if ((position.first == localEpoch && isolated.contains(position.second)) ||
+        recoveryExcluded(decoded->record, decoded->part)) continue;
+    localParts.push_back(std::move(*decoded));
   }
   lap(laps.local);
   auto latest = co_await readManifest(object->namespaceId, object->objectId);
@@ -9849,7 +10126,8 @@ bool DurableLog::canAnswerRestoredTail(const DurableTailAsk& ask, const std::str
     std::string* refusal) {
   if (refusal != nullptr) refusal->clear();
   if (ask.ownerNodeId != settings.nodeId || !ask.ownerNodeEpoch || ask.ownerNodeEpoch == nodeEpoch ||
-      destinationEpoch != std::to_string(ask.ownerNodeEpoch) || membership.heldEpochs.contains(destinationEpoch)) return false;
+      destinationEpoch != std::to_string(ask.ownerNodeEpoch) ||
+      (membership.heldEpochs.contains(destinationEpoch) && !restoredEpochs.contains(ask.ownerNodeEpoch))) return false;
   auto found = predecessorLogs.find(ask.ownerNodeEpoch);
   if (diskTrusted && sameBootCache && found != predecessorLogs.end() && found->second.complete) return true;
   ++restoredLogUnavailableAnswers;
@@ -9867,6 +10145,54 @@ bool DurableLog::canAnswerRestoredTail(const DurableTailAsk& ask, const std::str
 // new owner can tell how far the history reaches.
 DurableTailAnswer DurableLog::tailFor(const DurableTailAsk& ask, bool remote) {
   return tailForPage(ask, remote, TAIL_ANSWER_BYTES);
+}
+
+namespace {
+DurableTailAnswer refuseTail(std::string reason) {
+  DurableTailAnswer answer;
+  answer.refusal = std::move(reason);
+  return answer;
+}
+}
+
+kj::Promise<DurableTailAnswer> DurableLog::readRemoteTail(DurableTailAsk ask) {
+  return readRemoteTailPage(std::move(ask), TAIL_ANSWER_BYTES);
+}
+
+kj::Promise<DurableTailAnswer> DurableLog::readRemoteTailPage(DurableTailAsk ask, size_t pageBytes) {
+  OwnerTailPage disk;
+  auto answer = tailForPage(ask, true, pageBytes, &disk);
+  if (!answer.refusal.empty()) co_return refuseTail(std::move(answer.refusal));
+  if (disk.reads.empty()) co_return std::move(answer);
+  const auto epoch = nodeEpoch;
+  const auto memberEpoch = membership.epoch;
+  const auto shardEpoch = knownEpoch(ask.namespaceId, ask.shard);
+  const auto source = std::to_string(ask.ownerNodeEpoch);
+  const auto held = membership.heldEpochs.contains(source);
+  auto current = [&] {
+    return !epochChanging && nodeEpoch == epoch && membership.epoch == memberEpoch &&
+        knownEpoch(ask.namespaceId, ask.shard) == shardEpoch && membership.heldEpochs.contains(source) == held;
+  };
+  auto permit = co_await ownerTailPages.acquire();
+  if (!current()) co_return refuseTail("the owner tail changed while waiting for local WAL");
+  disk.loaded.reserve(disk.reads.size());
+  try {
+    for (const auto& read : disk.reads) {
+      auto loaded = co_await pageOwnerTailRecord(read);
+      if (!current()) co_return refuseTail("the owner tail changed while reading local WAL");
+      disk.loaded.push_back(std::move(loaded));
+    }
+  } catch (const kj::Exception& error) {
+    co_return refuseTail(error.getDescription().cStr());
+  }
+
+  // Re-select from live state. It checks exclusions, conflict, ownership
+  // and page boundaries in one turn, without keeping borrowed pointers
+  // into the owner log or holder buffers across a disk read.
+  answer = tailForPage(ask, true, pageBytes, &disk);
+  if (!answer.refusal.empty()) co_return refuseTail(std::move(answer.refusal));
+  if (!disk.revalidated) co_return refuseTail("the owner tail changed while reading local WAL");
+  co_return std::move(answer);
 }
 
 // A peer answering a newer owner's tail request first raises its floor for the shard,
@@ -9956,8 +10282,10 @@ kj::Promise<void> DurableLog::checkPeerFence(std::string namespaceId, uint32_t s
   }));
 }
 
-DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote, size_t pageBytes) {
+DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote, size_t pageBytes,
+    OwnerTailPage* diskPage) {
   DurableTailAnswer answer;
+  const bool revalidating = diskPage && !diskPage->loaded.empty();
   if (!enabled()) {
     answer.refusal = "this node keeps no Durable Object log";
     return answer;
@@ -9967,8 +10295,10 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
     return answer;
   }
   const auto sourceEpoch = std::to_string(ask.ownerNodeEpoch);
-  if (ask.ownerNodeId == settings.nodeId && ask.ownerNodeEpoch && ask.ownerNodeEpoch != nodeEpoch &&
-      !membership.heldEpochs.contains(sourceEpoch)) {
+  // Restored bytes require the predecessor proof even if the membership view also claims this source.
+  if (ask.ownerNodeId == settings.nodeId && ask.ownerNodeEpoch &&
+      (restoredEpochs.contains(ask.ownerNodeEpoch) ||
+          (ask.ownerNodeEpoch != nodeEpoch && !membership.heldEpochs.contains(sourceEpoch)))) {
     if (!canAnswerRestoredTail(ask, sourceEpoch)) {
       answer.refusal = "this node does not hold the epoch; the complete predecessor log is unavailable";
       return answer;
@@ -9988,6 +10318,7 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
         restoredTailControlForTest == RestoredTailControl::SHARD_ONLY)
         ? shardPending : restoredObjectPending(info, ask.ownerNodeEpoch, named);
     if (stillPending) {
+      if (revalidating) return refuseTail("the restored owner shard still has unpublished records");
       if (std::find(earlierPriority.begin(), earlierPriority.end(), ask.ownerNodeEpoch) == earlierPriority.end())
         earlierPriority.push_back(ask.ownerNodeEpoch);
       tasks.add(timer.afterDelay(0 * kj::MILLISECONDS).then([this]() { return resealEarlier(); }));
@@ -9998,6 +10329,7 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
           (named.empty() ? std::string() : ",\"objectId\":" + quote(ask.objectId.substr(0, 12))));
       return answer;
     }
+    if (revalidating) return refuseTail("the owner tail changed while reading local WAL");
     // The shard's owner proof (and its fence) stays what it was: only once the whole shard is published.
     if (remote && ask.shardEpoch > 1 && !shardPending)
       fenceOwner(ask.namespaceId, ask.shard, ask.shardEpoch - 1, "a remote complete owner proof", true);
@@ -10009,11 +10341,14 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
         "\"" + (named.empty() ? std::string() : ",\"objectId\":" + quote(ask.objectId.substr(0, 12))));
     return answer;
   }
-  if (remote && ask.ownerNodeId == settings.nodeId && ask.shardEpoch > 1)
-    fenceOwner(ask.namespaceId, ask.shard, ask.shardEpoch - 1, "a remote complete owner proof", true);
-  ++tailAnswers;
+  if (!revalidating) {
+    if (remote && ask.ownerNodeId == settings.nodeId && ask.shardEpoch > 1)
+      fenceOwner(ask.namespaceId, ask.shard, ask.shardEpoch - 1, "a remote complete owner proof", true);
+    ++tailAnswers;
+  }
   answer.ownerConfirmed = ask.ownerNodeId == settings.nodeId;
-  std::map<std::tuple<uint64_t, uint64_t, uint64_t>, const std::string*> ordered;
+  struct TailPayload { const std::string* resident; const OwnerWalPart* disk; const LogRecord* diskMetadata; };
+  std::map<std::tuple<uint64_t, uint64_t, uint64_t>, TailPayload> ordered;
   std::deque<std::string> temporary;
   auto matches = [&](const LogRecord& record) {
     return record.kind != LogRecordKind::SEAL && record.shard == ask.shard && record.nodeSeq > ask.afterSeq &&
@@ -10021,21 +10356,26 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
         (!ask.shardEpoch || record.shardEpoch <= ask.shardEpoch) &&
         (ask.namespaceId.empty() || record.objectName.starts_with(ask.namespaceId + "/"));
   };
-  auto take = [&](const std::string& encoded, const LogRecord* metadata) {
+  auto take = [&](const std::string* encoded, const LogRecord* metadata, const OwnerWalPart* disk = nullptr) {
     std::optional<TransactionRecord> decoded;
     if (metadata == nullptr) {
-      decoded = decodeTransactionMetadata(encoded);
+      decoded = decodeTransactionMetadata(*encoded);
       if (!decoded) { answer.refusal = "a buffered tail record failed validation"; return; }
       metadata = &decoded->record;
     }
     if (!matches(*metadata)) return;
-    if (!ask.acceptMultipart && isTransactionPart(encoded)) {
+    if (!ask.acceptMultipart && (disk || isTransactionPart(*encoded))) {
       answer.refusal = "this tail includes multipart WAL";
       return;
     }
     const auto position = std::make_tuple(metadata->nodeEpoch, metadata->nodeSeq, metadata->shardEpoch);
-    auto [entry, added] = ordered.emplace(position, &encoded);
-    if (!added && *entry->second != encoded) answer.refusal = "conflicting bytes for one tail record";
+    auto [entry, added] = ordered.emplace(position, TailPayload{encoded, disk, disk ? metadata : nullptr});
+    if (!added) {
+      const auto& other = entry->second;
+      const bool same = !disk && !other.disk ? *encoded == *other.resident :
+          (disk ? disk->digest : sha256Hex(*encoded)) == (other.disk ? other.disk->digest : sha256Hex(*other.resident));
+      if (!same) answer.refusal = "conflicting bytes for one tail record";
+    }
   };
   const auto wanted = ask.objectId.empty() ? std::string() : ask.namespaceId + "/" + ask.objectId;
   auto sourceMatches = [&](const PeerBuffer& buffer) {
@@ -10051,14 +10391,15 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
   auto takePeer = [&](const PeerBuffer& buffer, uint64_t sequence, const std::string& bytes) {
     if (buffer.isolated.contains(sequence) || buffer.uncredited.contains(sequence)) return;
     auto metadata = buffer.positions.find(sequence);
-    take(bytes, metadata == buffer.positions.end() ? nullptr : &metadata->second.record);
+    take(&bytes, metadata == buffer.positions.end() ? nullptr : &metadata->second.record);
   };
-  auto takeCurrent = [&](uint64_t sequence, const std::string& bytes) {
+  auto takeCurrent = [&](uint64_t sequence, const std::shared_ptr<const std::string>& bytes) {
     if (!confirmed.contains(sequence) || isolated.contains(sequence)) return;
     auto metadata = parsed.find(sequence);
     // Local recovery reads the local WAL directly.
-    if (!remote && isTransactionPart(bytes)) return;
-    take(bytes, metadata == parsed.end() ? nullptr : &metadata->second);
+    if (!remote && (!bytes || isTransactionPart(*bytes))) return;
+    if (bytes) take(bytes.get(), metadata == parsed.end() ? nullptr : &metadata->second);
+    else take(nullptr, &parsed.at(sequence), &ownerWalParts.at({nodeEpoch, sequence}));
   };
   auto takeEarlier = [&](const LogRecord& record) {
     if (!matches(record)) return;
@@ -10068,11 +10409,15 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
         answer.refusal = "this tail includes multipart WAL";
         return;
       }
+      if (auto disk = ownerWalParts.find({record.nodeEpoch, record.nodeSeq}); disk != ownerWalParts.end()) {
+        take(nullptr, &record, &disk->second);
+        return;
+      }
       temporary.push_back(encodeTransactionPart(record, part->second));
     } else {
       temporary.push_back(encodeLogRecord(record));
     }
-    take(temporary.back(), &record);
+    take(&temporary.back(), &record);
   };
   for (const auto& [streamId, buffer] : incoming) {
     if (!sourceMatches(buffer)) continue;
@@ -10089,10 +10434,10 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
   if (current) {
     if (wanted.empty()) {
       for (auto it = records.upper_bound(ask.afterSeq); it != records.end() && it->first <= appendedSeq; ++it)
-        takeCurrent(it->first, *it->second);
+        takeCurrent(it->first, it->second);
     } else if (auto index = unsealedByObject.find(wanted); index != unsealedByObject.end()) {
       for (auto seq = index->second.upper_bound(ask.afterSeq); seq != index->second.end() && *seq <= appendedSeq; ++seq)
-        takeCurrent(*seq, *records.at(*seq));
+        takeCurrent(*seq, records.at(*seq));
     }
   }
   if (own) {
@@ -10141,27 +10486,62 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
   }
   if (!answer.refusal.empty()) return answer;
   size_t bytes = 0;
-  for (auto it = ordered.begin(); it != ordered.end(); ++it) {
-    const auto& encoded = *it->second;
-    if (encoded.size() > tailRecordBytes()) {
-      answer.refusal = "a historical record exceeds the recoverable RPC limit";
-      return answer;
-    }
-    if (bytes && bytes + encoded.size() > pageBytes) {
-      answer.more = true;
-      break;
-    }
-    auto record = decodeTransactionRecord(encoded);
-    if (!record) { answer.refusal = "a buffered tail record failed validation"; return answer; }
-    if (!answer.firstSeq) answer.firstSeq = record->record.nodeSeq;
-    answer.lastSeq = std::max(answer.lastSeq, record->record.nodeSeq);
-    bytes += encoded.size();
-    answer.records.push_back(std::move(*record));
-    ++answer.count;
-    if (encoded.size() > pageBytes) {
-      answer.more = std::next(it) != ordered.end();
+  auto end = ordered.begin();
+  for (; end != ordered.end(); ++end) {
+    const auto& payload = end->second;
+    const auto size = payload.disk ? payload.disk->size : payload.resident->size();
+    if (size > tailRecordBytes()) return refuseTail("a historical record exceeds the recoverable RPC limit");
+    if (bytes && bytes + size > pageBytes) break;
+    bytes += size;
+    if (size > pageBytes) {
+      ++end;
       break;  // One over-budget record occupies the page alone.
     }
+  }
+  answer.more = end != ordered.end();
+
+  const auto ownership = [&](const TailPayload& payload) {
+    const auto owner = objects.find(hostNameOf(*payload.diskMetadata));
+    return owner == objects.end() ? std::make_tuple(uint64_t(0), uint64_t(0), ObjectState::UNKNOWN) :
+        std::make_tuple(owner->second.shardEpoch, owner->second.ownershipLossGeneration, owner->second.state);
+  };
+  if (!revalidating) {
+    size_t slot = 0;
+    for (auto it = ordered.begin(); it != end; ++it, ++slot) {
+      const auto& payload = it->second;
+      if (!payload.disk) continue;
+      if (!diskPage) return refuseTail("the owner tail requires a disk read");
+      diskPage->reads.push_back({it->first, ownership(payload), slot, *payload.disk});
+    }
+    // Stage disk locations alone until the async reader has its permit.
+    if (diskPage && !diskPage->reads.empty()) return answer;
+  }
+  size_t loaded = 0;
+  for (auto it = ordered.begin(); it != end; ++it) {
+    const auto& payload = it->second;
+    std::optional<TransactionRecord> record;
+    if (payload.disk) {
+      KJ_DASSERT(revalidating);
+      if (loaded >= diskPage->reads.size()) return refuseTail("the owner tail changed while reading local WAL");
+      const auto& read = diskPage->reads[loaded];
+      const auto& live = *payload.disk;
+      if (read.position != it->first || read.owner != ownership(payload) || read.slot != answer.records.size() ||
+          read.part.offset != live.offset || read.part.device != live.device || read.part.inode != live.inode ||
+          read.part.size != live.size || read.part.digest != live.digest)
+        return refuseTail("the owner tail changed while reading local WAL");
+      record.emplace(std::move(diskPage->loaded[loaded++]));
+    } else {
+      record = decodeTransactionRecord(*payload.resident);
+    }
+    if (!record) return refuseTail("a buffered tail record failed validation");
+    if (!answer.firstSeq) answer.firstSeq = record->record.nodeSeq;
+    answer.lastSeq = std::max(answer.lastSeq, record->record.nodeSeq);
+    answer.records.push_back(std::move(*record));
+    ++answer.count;
+  }
+  if (revalidating) {
+    if (loaded != diskPage->reads.size()) return refuseTail("the owner tail changed while reading local WAL");
+    diskPage->revalidated = true;
   }
   return answer;
 }
@@ -10465,7 +10845,8 @@ std::string DurableLog::json() const {
 
 std::string DurableLog::memoryJson() const {
   MemoryContainers out;
-  out.count("records", records.size(), recordBytes);  // Erased after successful seal and manifests; unsealed backlog.
+  out.count("records", records.size(), recordBytes - pagedRecordBytes);  // Unsealed payload still resident on the owner.
+  out.count("ownerWalParts", ownerWalParts.size());  // Disk positions, erased when the owner retires their records.
   uint64_t parsedBytes = 0, earlierEntries = 0, earlierBytes = 0;
   const auto payload = [](const LogRecord& r) { return r.header.size() + r.frameBytes.size() +
       r.objectName.size() + r.storageId.size() + r.facetName.size(); };
@@ -10487,9 +10868,8 @@ std::string DurableLog::memoryJson() const {
   out.count("predecessorLogs", predecessorLogs.size());
   out.count("ownerFences", ownerFenceThrough.size());
   out.count("carriedRecoveryObjects", carriedRecoveryObjects.size());
-  uint64_t pendingBytes = 0;
-  for (const auto& [seq, r] : inFlight) pendingBytes += r.bytes;
-  out.count("inFlight", inFlight.size(), pendingBytes);  // Removed on confirmation or isolation/timeout.
+  // This table holds confirmation metadata. confirm.unconfirmedBytes reports logical WAL bytes.
+  out.count("inFlight", inFlight.size(), 0);
   out.count("incoming", incoming.size(), incomingBytes);  // Streams retire with owner identity; peerBufferBytes caps payload.
   uint64_t held = 0, heldBytes = 0, dropped = 0, fragmentBytes = 0;
   std::ostringstream streams; streams << '['; bool first = true;
@@ -10525,7 +10905,7 @@ std::string DurableLog::memoryJson() const {
   for (const auto& [id, channel] : channels) channelFacets += channel.openFacets.size();
   out.count("channelOpenFacets", channelFacets);
   out.count("peers", peers.size());  // Streams are reconciled to current peer identities; node-id metadata is retained.
-  out.count("peerQueue", queued, queuedBytes);  // Drained by append window; discarded on peer retirement.
+  out.count("peerQueue", queued, queuedBytes);  // Counts bytes owned by the queue. Disk markers carry no payload.
   out.count("rebuilding", rebuilding.size());  // Settled promise released by next openObject(), never its continuation.
   out.count("manifestGates", manifestGates.size());  // Only objects with local manifest writers or healers.
   out.count("settledRebuilds", settledRebuilds.size());  // Same next-open cleanup as rebuilding.

@@ -540,8 +540,9 @@ public:
   void trimIncoming(uint64_t streamId, uint64_t upTo);
   void dropIncoming(uint64_t streamId, const std::vector<uint64_t>& sequences);
   void closeIncoming(uint64_t streamId);
-  // What this node holds of another node's log for one shard.
+  // Serve buffered tail data without disk I/O. The remote RPC can also page the owner WAL.
   DurableTailAnswer tailFor(const DurableTailAsk& ask, bool remote = true);
+  kj::Promise<DurableTailAnswer> readRemoteTail(DurableTailAsk ask);
   // Before a tail is answered, a newer epoch of the shard than this node knows raises the node's floor for the
   // shard -- only once the object store shows that epoch (an epoch object is created by its owner alone, and only if
   // absent). Nothing this node holds is dropped; appends of older epochs are refused from then on. A number the store
@@ -609,6 +610,7 @@ private:
     std::vector<std::pair<uint64_t, uint64_t>> isolatedRecords;
     bool snapshotting = false;
     uint64_t snapshotVersion = 0;  // changed content, checkpoint, isolation or rebuild invalidates a local image
+    uint64_t ownershipLossGeneration = 0;  // Distinguishes a new transition to GONE after reopening.
     uint64_t bytes = 0;            // the databases together, as the last checkpoint reported
     bool overLimit = false;
     double lastAccessMs = 0, lastCheckpointAskMs = 0;
@@ -702,6 +704,7 @@ private:
     bool partial = false;
     uint32_t recordOffset = 0;
     bool multipart = false;
+    bool readFromOwnerLog = false;
   };
   struct PeerStream {
     // Requests retain their sink until they settle, even after this session has been retired.
@@ -712,7 +715,7 @@ private:
     std::string nodeId, identity;
     uint64_t session = 0, ownerEpoch = 0;
     kj::Maybe<kj::Rc<Sink>> sink;
-    bool connecting = false, broken = false;
+    bool connecting = false, broken = false, readingOwnerLog = false;
     uint64_t firstSeq = 0, ackedSeq = 0, sentSeq = 0, appends = 0, refusals = 0;
     std::string lastRefusal;
     double openedAtMs = 0, lastAckMs = 0, attemptedAtMs = 0;
@@ -853,7 +856,6 @@ private:
   // ---- the channel to a durable process ----
   friend struct DurableLogChannelTest;
   friend struct DurableTailTest;
-  DurableTailAnswer tailForPage(const DurableTailAsk& ask, bool remote, size_t pageBytes);
   kj::Promise<void> readChannel(Channel& channel);
   bool consumeChannelInbox(Channel& channel, bool sliced);
   void onMessage(Channel& channel, std::string_view message);
@@ -872,6 +874,36 @@ private:
   Object* objectOf(const std::string& objectName);
   class FileWorker;
   class RebuildFileWorkers;
+  struct OwnerWalPart {
+    TransactionPart part;
+    uint64_t offset, device, inode;
+    uint32_t size;
+    std::string digest;
+    // Checksums of payload bytes covered by each framed RPC chunk.
+    std::vector<uint32_t> chunks;
+  };
+  struct OwnerTailRead {
+    std::tuple<uint64_t, uint64_t, uint64_t> position;  // node epoch, sequence, shard epoch
+    std::tuple<uint64_t, uint64_t, ObjectState> owner;  // live shard epoch, ownership loss generation, state
+    size_t slot;
+    OwnerWalPart part;
+  };
+  struct OwnerTailPage {
+    std::vector<OwnerTailRead> reads;
+    std::vector<TransactionRecord> loaded;
+    bool revalidated = false;
+  };
+  DurableTailAnswer tailForPage(const DurableTailAsk& ask, bool remote, size_t pageBytes,
+      OwnerTailPage* disk = nullptr);
+  kj::Promise<DurableTailAnswer> readRemoteTailPage(DurableTailAsk ask, size_t pageBytes);
+  kj::Promise<TransactionRecord> pageOwnerTailRecord(OwnerTailRead read);
+  void noteOwnerWalRead(size_t bytes);
+  static OwnerWalPart locateOwnerWalPart(TransactionPart part, uint64_t offset, uint64_t device, uint64_t inode,
+      std::string_view bytes);
+  static std::string readOwnerWalPart(const std::filesystem::path& path, const OwnerWalPart& part,
+      std::optional<uint32_t> chunkOffset);
+  std::filesystem::path ownerWalPath(uint64_t epoch) const;
+  kj::Promise<std::string> pageOwnerWalPart(uint64_t epoch, OwnerWalPart part, std::optional<uint32_t> chunkOffset = {});
   struct LogAppend {
     std::shared_ptr<const std::string> encoded;
     uint64_t sequence;  // Zero for a seal marker, which does not advance the record watermark.
@@ -886,6 +918,8 @@ private:
   uint64_t recordLimitBytes() const;
   void takeRecord(Channel& channel, LogRecord&& record, uint64_t request);
   void sendOne(PeerStream& peer, uint64_t sequence, const std::string& encoded);
+  void sendRecord(PeerStream& peer, uint64_t sequence, const std::shared_ptr<const std::string>& encoded);
+  kj::Promise<void> sendOwnerWalChunk(std::string nodeId, uint64_t session, uint64_t sequence, uint32_t offset);
   void pumpPeer(PeerStream& peer);
   std::string peerIdentity(const std::string& nodeId) const;
   PeerStream* currentPeer(const std::string& nodeId, uint64_t session);
@@ -1190,6 +1224,7 @@ private:
   uint64_t sealedSeq = 0;           // every record up to here is in a segment
   uint64_t segmentNumber = 0;
   std::unique_ptr<FileWorker> logWorker;
+  std::unique_ptr<FileWorker> ownerWalReader;
   std::unique_ptr<RebuildFileWorkers> rebuildFileWorkers;
   bool epochChanging = false, logWriting = false, logFlushRequested = false;
   bool logAppendFailed = false;     // no more appends after a possibly partial record
@@ -1204,7 +1239,11 @@ private:
   std::map<std::string, RecoveryState> recoveryStates;
   std::filesystem::path logPath;
   // The records this node holds: those not yet in a segment (by sequence), and how many bytes they take.
+  // A null payload has an indexed, fully appended multipart frame in ownerWalParts.
   std::map<uint64_t, std::shared_ptr<const std::string>> records;
+  std::map<std::pair<uint64_t, uint64_t>, OwnerWalPart> ownerWalParts;
+  uint64_t ownerWalReads = 0, ownerWalReadBytes = 0, largestOwnerWalRead = 0;
+  std::function<void()> ownerTailReadHookForTest;
   // Changes that invalidate a pending normal-seal selection; appends are outside its fixed prefix.
   uint64_t sealSelectionRevision = 0;
   uint64_t multipartSealScanThrough = 0, multipartSealSelectionRevision = 0;
@@ -1242,7 +1281,7 @@ private:
   std::map<std::string, std::set<uint64_t>, std::less<>> unsealedByObject;
   void rememberParsedRecord(const LogRecord& record);
   void forgetParsedRecord(uint64_t sequence);
-  uint64_t recordBytes = 0;
+  uint64_t recordBytes = 0, pagedRecordBytes = 0;  // Logical active-epoch bytes and their disk-backed subset.
   // Records confirmed by the peers, and records isolated: never confirmed, never sealed.
   std::set<uint64_t> confirmed;
   std::set<uint64_t> isolated;
@@ -1348,6 +1387,8 @@ private:
   std::function<std::shared_ptr<const ObjectResponse>(const std::string&, uint32_t, uint64_t, uint64_t)> predecessorEpochHook;
   uint64_t reusedPredecessorEpochs = 0;
   RecoveryGate tailPages{timer, settings.config.recoverParallelism};
+  // Disk-backed inbound RPC replies stage at most one page on this node.
+  RecoveryGate ownerTailPages{timer, 1};
   double localTailSliceEndMs = 0;
   std::optional<kj::ForkedPromise<void>> nextLocalTailSlice;
   struct OwnerRead {
