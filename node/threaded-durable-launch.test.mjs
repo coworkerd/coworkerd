@@ -1567,12 +1567,16 @@ fixtureRun: try {
     };
     const encodeRegistration = request => `S${JSON.stringify(request)}\n`;
     const register = request => sendPreface(socketPath, encodeRegistration(request));
-    const assertRefusal = async (request, kind, detail) => {
+    const assertRefusal = async (request, kind, detail, description) => {
       const socket = createConnection(socketPath, () => socket.write(encodeRegistration(request)));
-      socket.setTimeout(1000, () => socket.destroy(new Error('typed registration refusal did not close')));
+      socket.setTimeout(1000, () => socket.destroy(new Error(`${description}: typed registration refusal did not close`)));
       const chunks = [];
-      for await (const chunk of socket) chunks.push(chunk);
-      assert.deepEqual(Buffer.concat(chunks), Buffer.from([kind.charCodeAt(0), detail]));
+      const tag = kind.charCodeAt(0);
+      for await (const chunk of socket) {
+        if (chunks.length === 0) assert.equal(chunk[0], tag, description);
+        chunks.push(chunk);
+      }
+      assert.deepEqual(Buffer.concat(chunks), Buffer.from([tag, detail]), description);
     };
     if (registrationCapacity) {
       // The fixture has six admission descriptors: five for the cold
@@ -1580,7 +1584,7 @@ fixtureRun: try {
       const held = await register(offer);
       assert.equal(held.receipt, 'A');
       try {
-        await assertRefusal(offer, 'L', 2);
+        await assertRefusal(offer, 'L', 2, 'registration descriptor cap');
         const admission = await readAdmission(socketPath);
         assert.equal(admission.trees, 0);
         assert.equal(admission.waiting + admission.running, 0);
@@ -1659,17 +1663,18 @@ fixtureRun: try {
     let registered;
     try {
       const before = await waitForAdmission(socketPath, 1);
-      for (const stale of [
-        {...offer, processIdentity: 'other-process:1'},
-        {...offer, protocol: offer.protocol - 1},
-        {...offer, endpoint: {...offer.endpoint, processGeneration: '2'}},
-        {...offer, durableRouteJson: durablePreface('c'.repeat(64), 'different-tree', 32).slice(1, -1)},
+      for (const [description, stale] of [
+        ['wrong process identity', {...offer, processIdentity: 'other-process:1'}],
+        ['obsolete protocol', {...offer, protocol: offer.protocol - 1}],
+        ['wrong process generation', {...offer, endpoint: {...offer.endpoint, processGeneration: '2'}}],
+        ['different tree from the admitted route',
+          {...offer, durableRouteJson: durablePreface('c'.repeat(64), 'different-tree', 32).slice(1, -1)}],
       ]) {
-        await assertRefusal(stale, 'U', 0);
+        await assertRefusal(stale, 'U', 0, description);
       }
       registered = await register(offer);
       assert.equal(registered.receipt, 'A');
-      await assertRefusal(offer, 'U', 0);
+      await assertRefusal(offer, 'U', 0, 'duplicate peer without reuse');
       const existing = await register({...offer, reuseRegisteredSession: true});
       existing.socket.destroy();
       assert.equal(existing.receipt, 'H');
