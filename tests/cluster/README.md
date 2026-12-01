@@ -5,6 +5,9 @@ Dockerfile and Compose topology with three nodes, an API server and the pinned S
 gets a new Compose project, volumes, credentials and loopback ports. The runner deletes its containers, volumes,
 network, image tag and temporary projects when it exits.
 
+`ingress-placement-hop-limit` adds a fourth node to verify that three ordinary capacity refusals
+exhaust the default budget while the fourth node can still serve the same Worker.
+
 ## Requirements and commands
 
 Use Linux x86-64 or arm64 with [Docker Engine 28 or later and Docker Compose](../../docs/guide/install.md),
@@ -255,9 +258,9 @@ ordinary request adds hold time to the same isolate's reading.
 Run `ingress-placement-saturation` and `ingress-placement-all-busy` through the same runner
 to test deterministic readings at the isolate and CPU thresholds. These cases check that an
 ordinary request skips busy nodes and executes once on the idle candidate, that a lost peer
-open stops placement, and that explicit soft refusals can be revisited. The all-busy case
-checks tie rotation and even placement of sleeping roots, then verifies hard refusal when
-both slots on each node are full. The `ingress-placement-unrelated-streams` case checks
+open stops placement, and that explicit soft refusals can be revisited. The four-node all-busy case
+checks that fallback rotates ties and spreads sleeping roots across the three nodes from the
+first pass. The `ingress-placement-unrelated-streams` case checks
 that a second tenant's 24 idle response streams do not steer the hot Worker's overflow
 away from their peer.
 
