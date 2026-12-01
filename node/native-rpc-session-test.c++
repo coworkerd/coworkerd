@@ -529,16 +529,20 @@ void exerciseNativeWebSocket() {
 
 class HeldBody final: public capnp::ByteStream::Server {
 public:
-  explicit HeldBody(bool& stalled): stalled(stalled) {}
+  HeldBody(size_t& received, kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>>& acknowledge)
+      : received(received), acknowledge(acknowledge) {}
 
   kj::Promise<void> write(WriteContext context) override {
-    KJ_REQUIRE(context.getParams().getBytes().size() == coworkerd::native::BulkTransport::BODY_WRITE_BYTES);
-    stalled = true;
-    return kj::Promise<void>(kj::NEVER_DONE).attach(kj::defer([&pending = stalled] { pending = false; }));
+    KJ_REQUIRE(acknowledge == kj::none);
+    received = context.getParams().getBytes().size();
+    auto write = kj::newPromiseAndFulfiller<void>();
+    acknowledge = kj::mv(write.fulfiller);
+    return write.promise.attach(kj::defer([&pending = acknowledge] { pending = kj::none; }));
   }
 
 private:
-  bool& stalled;
+  size_t& received;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>>& acknowledge;
 };
 
 void exerciseNativeBodyWindow() {
@@ -557,8 +561,9 @@ void exerciseNativeBodyWindow() {
   };
   auto sender = std::make_shared<native::BulkTransport>(left->getFd(), capacity);
   auto receiver = std::make_shared<native::BulkTransport>(right->getFd(), capacity);
-  bool stalled = false;
-  capnp::ByteStream::Client downstream = kj::heap<HeldBody>(stalled);
+  size_t received = 0;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> acknowledge;
+  capnp::ByteStream::Client downstream = kj::heap<HeldBody>(received, acknowledge);
   coworkerd::CoarseTwoPartyServer server(capnp::Capability::Client(
       kj::heap<native::BodyReceiver>(kj::mv(downstream), receiver)));
   TaskErrors errors;
@@ -569,14 +574,33 @@ void exerciseNativeBodyWindow() {
   auto borrow = source.getSubstreamRequest();
   borrow.setCallback(kj::heap<capnp::ByteStream::SubstreamCallback::Server>());
   auto substream = timer.timeoutAfter(2 * kj::SECONDS, borrow.send()).wait(wait).getSubstream();
+
+  // Acknowledging a small write returns both byte charges while the stream stays open.
+  constexpr size_t smallBytes = 137;
+  {
+    KJ_REQUIRE(used[0] == 0 && used[1] == 0);
+    auto write = substream.writeRequest();
+    write.initBytes(smallBytes);
+    auto written = write.send().eagerlyEvaluate(nullptr);
+    const auto deadline = timer.now() + 2 * kj::SECONDS;
+    while (acknowledge == kj::none && timer.now() < deadline) timer.afterDelay(kj::MILLISECONDS).wait(wait);
+    KJ_REQUIRE(acknowledge != kj::none && received == smallBytes && !written.poll(wait));
+    KJ_REQUIRE(used[0] == 2 * smallBytes + 4096 && used[1] == 2 * smallBytes + 4096);
+    KJ_REQUIRE(sender->writeCredits().bytes == smallBytes + 4096 && sender->writeCredits().senders == 1);
+    KJ_ASSERT_NONNULL(acknowledge)->fulfill();
+    timer.timeoutAfter(2 * kj::SECONDS, kj::mv(written)).wait(wait);
+    KJ_REQUIRE(acknowledge == kj::none && used[0] == 0 && used[1] == 0);
+    KJ_REQUIRE(sender->writeCredits().bytes == 0 && sender->writeCredits().senders == 0);
+  }
+
   auto streamWrite = substream.writeRequest();
   streamWrite.initBytes(native::BulkTransport::BODY_WRITE_BYTES);
   auto pendingWrite = streamWrite.send().eagerlyEvaluate(nullptr);
   const auto deadline = timer.now() + 2 * kj::SECONDS;
-  while (!stalled && timer.now() < deadline) timer.afterDelay(kj::MILLISECONDS).wait(wait);
-  KJ_REQUIRE(stalled, "a live body holds reservations on both endpoints");
-  const auto singleWindow = used[1];
-  KJ_REQUIRE(singleWindow > 0 && used[0] > 0);
+  while (acknowledge == kj::none && timer.now() < deadline) timer.afterDelay(kj::MILLISECONDS).wait(wait);
+  KJ_REQUIRE(acknowledge != kj::none && received == native::BulkTransport::BODY_WRITE_BYTES);
+  constexpr auto singleWindow = 2 * native::BulkTransport::BODY_WRITE_BYTES + 4096;
+  KJ_REQUIRE(used[0] == singleWindow && used[1] == singleWindow);
 
   std::vector<kj::Own<void>> others;
   kj::Maybe<kj::Promise<kj::Own<void>>> waiting;
@@ -605,9 +629,11 @@ void exerciseNativeBodyWindow() {
   substream = nullptr;
   source = nullptr;
   const auto refunded = timer.now() + 2 * kj::SECONDS;
-  while ((used[0] != 0 || used[1] != 0 || stalled) && timer.now() < refunded)
+  while ((used[0] != 0 || used[1] != 0 || acknowledge != kj::none) && timer.now() < refunded)
     timer.afterDelay(kj::MILLISECONDS).wait(wait);
-  KJ_REQUIRE(!stalled && used[0] == 0 && used[1] == 0, "body cancellation acknowledges and refunds both endpoints");
+  KJ_REQUIRE(acknowledge == kj::none && used[0] == 0 && used[1] == 0,
+      "body cancellation acknowledges and refunds both endpoints");
+  KJ_REQUIRE(sender->writeCredits().bytes == 0 && sender->writeCredits().senders == 0);
 }
 
 class SmallJsCall final: public rpc::JsRpcTarget::Server {

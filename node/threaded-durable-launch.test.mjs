@@ -399,7 +399,9 @@ fixtureRun: try {
           return facet.fetch(target.href, request.method === "POST"
             ? { method: "POST", body: await request.text() } : {});
         }
-        if (query.has("overlapState")) return Response.json(this.heldPayloads ?? 0);
+        if (query.has("overlapState")) {
+          return new Response(null, {status: 204, headers: {"x-held-payloads": String(this.heldPayloads ?? 0)}});
+        }
         if (query.has("overlapRelease")) {
           this.overlapReleased = true;
           return Response.json(this.heldPayloads);
@@ -1974,10 +1976,18 @@ fixtureRun: try {
     const warm = await readProcessResources(processInfo.pid);
     const held = [];
     const bodyBytes = 16 * 1024;
+    const payload = new Uint8Array(bodyBytes).fill(120);
     for (let index = 0; index < 4; ++index) {
       for (let event = 0; event < 4; ++event) {
+        // Reading this stream to EOF requires the native hop to end it after acknowledging its writes.
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(payload);
+            controller.close();
+          },
+        });
         const promise = request(`/overlap-${index}?facet&overlapHold`, {
-          method: 'POST', body: 'x'.repeat(bodyBytes),
+          method: 'POST', body, duplex: 'half',
         });
         promise.catch(() => {});
         held.push(promise);
@@ -1985,17 +1995,28 @@ fixtureRun: try {
     }
     const loaded = await waitForAdmission(socketPath, 0, 0, { running: held.length });
     assert.equal(loaded.residentRoots, 4);
+    assert.equal(loaded.reservedDescriptors, quiet.reservedDescriptors, 'held events share the warm session');
     const full = await readProcessResources(processInfo.pid);
-    const counts = await Promise.all(facets.map((_, index) => request(`/overlap-${index}?facet&overlapState`)));
+    const counts = await Promise.all(facets.map(async (_, index) => {
+      const response = await fetch(`http://127.0.0.1:${port}/overlap-${index}?facet&overlapState`, {
+        signal: AbortSignal.timeout(6000),
+      });
+      assert.equal(response.status, 204, (await response.text()) + '\n' + diagnostics);
+      return Number(response.headers.get('x-held-payloads'));
+    }));
     assert.deepEqual(counts, [4, 4, 4, 4], 'all bodies must be read and written before releasing them');
-    // The observer replies have ended, but the child may still be holding
-    // their event records while the same facets have unfinished requests.
-    // Each retained observer accounts for one record and no session socket.
+    // The held uploads have reached EOF, and the observers have no body on either leg.
+    // The child may still retain their event records alongside the 16 held events.
     const observed = await readAdmission(socketPath);
     const retainedObservers = observed.running - held.length;
     assert.ok(retainedObservers >= 0 && retainedObservers <= counts.length, JSON.stringify(observed));
-    assert.equal(observed.reservedBytes, loaded.reservedBytes + retainedObservers * 4096);
-    assert.equal(observed.reservedDescriptors, loaded.reservedDescriptors);
+    assert.equal(observed.waiting, 0);
+    assert.equal(observed.waitingBytes, 0);
+    assert.equal(observed.homeSessions, 0);
+    assert.equal(observed.trees, quiet.trees);
+    assert.equal(observed.residentRoots, quiet.residentRoots);
+    assert.equal(observed.reservedBytes, quiet.reservedBytes + observed.running * 4096, JSON.stringify(observed));
+    assert.equal(observed.reservedDescriptors, quiet.reservedDescriptors);
     let foreground;
     for (const until = performance.now() + 1000; performance.now() < until;) {
       const response = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
