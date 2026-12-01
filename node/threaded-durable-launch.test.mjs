@@ -1742,14 +1742,24 @@ fixtureRun: try {
       registered = await register(offer);
       assert.equal(registered.receipt, 'A');
       await assertRefusal(offer, 'U', 0, 'duplicate peer without reuse');
-      const existing = await register({...offer, reuseRegisteredSession: true});
-      existing.socket.destroy();
-      assert.equal(existing.receipt, 'H');
       const live = await waitForAdmission(socketPath, 1);
       assert.equal(live.reservedDescriptors, before.reservedDescriptors + 1);
       assert.ok(live.reservedBytes > before.reservedBytes);
+      // This raw peer received A but has no RPC observer to publish it.
+      // A second socket can wait for publication, but must never get H for it.
+      const lookup = assertRefusal({...offer, reuseRegisteredSession: true}, 'U', 0, 'unpublished peer disconnected');
+      void lookup.catch(() => {});
+      let pendingLookup;
+      for (const until = performance.now() + 750; performance.now() < until;) {
+        pendingLookup = await waitForAdmission(socketPath, 1);
+        if (pendingLookup.reservedDescriptors === before.reservedDescriptors + 2) break;
+        await delay(10);
+      }
+      assert.equal(pendingLookup?.reservedDescriptors, before.reservedDescriptors + 2,
+        'the publication waiter holds its real lookup descriptor');
       registered.socket.destroy();
       registered = undefined;
+      await lookup;
       let after;
       for (const until = performance.now() + 2000; performance.now() < until;) {
         after = await waitForAdmission(socketPath, 1);
@@ -1759,7 +1769,8 @@ fixtureRun: try {
       assert.equal(after.reservedDescriptors, before.reservedDescriptors);
       assert.equal(after.reservedBytes, before.reservedBytes);
       console.log(JSON.stringify({scenario, assignedHomes: live.homes, sessionDescriptors: 1,
-        reservedEvents: live.waiting, staleRejected: 4, duplicateRejected: true, creditsReturned: true}));
+        reservedEvents: live.waiting, staleRejected: 4, duplicateRejected: true,
+        unpublishedLookupRefused: true, creditsReturned: true}));
     } finally {
       registered?.socket.destroy();
       bootstrap.socket.destroy();
