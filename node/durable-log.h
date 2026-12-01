@@ -1281,7 +1281,7 @@ private:
   std::map<std::string, std::set<uint64_t>, std::less<>> unsealedByObject;
   void rememberParsedRecord(const LogRecord& record);
   void forgetParsedRecord(uint64_t sequence);
-  uint64_t recordBytes = 0;
+  uint64_t recordBytes = 0, pagedRecordBytes = 0;  // Logical active-epoch bytes and their disk-backed subset.
   // Records confirmed by the peers, and records isolated: never confirmed, never sealed.
   std::set<uint64_t> confirmed;
   std::set<uint64_t> isolated;

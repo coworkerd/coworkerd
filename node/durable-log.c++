@@ -1500,22 +1500,25 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
   for (const auto& [sequence, encoded] : records) {
     const auto position = std::make_pair(nodeEpoch, sequence);
     const auto disk = ownerWalParts.find(position);
-    const auto page = disk == ownerWalParts.end() ? std::nullopt : std::optional(disk->second);
-    auto decoded = page ? std::optional(TransactionRecord{parsed.at(sequence), page->part}) :
+    auto decoded = disk != ownerWalParts.end() ? std::optional(TransactionRecord{parsed.at(sequence), disk->second.part}) :
         decodeTransactionRecord(*encoded);
     KJ_REQUIRE(decoded.has_value(), "a local record cannot be decoded");
     auto& record = decoded->record;
-    if (decoded->part)
+    if (decoded->part) {
       KJ_REQUIRE(record.nodeEpoch == nodeEpoch && record.nodeSeq == sequence, "local WAL part has the wrong position");
-    if (isolated.contains(sequence) || recoveryExcluded(record, decoded->part))
+    }
+    if (isolated.contains(sequence) || recoveryExcluded(record, decoded->part)) {
       earlierExcluded[nodeEpoch][sequence] = std::move(record);
-    else {
+      if (disk != ownerWalParts.end()) ownerWalParts.erase(disk);
+    } else {
       auto& pending = earlier[nodeEpoch];
-      if (auto prior = pending.find(sequence); prior != pending.end())
-        unindexEarlierRecord({nodeEpoch, sequence}, prior->second);
-      indexEarlierRecord({nodeEpoch, sequence}, record);
-      if (decoded->part) earlierParts.emplace(EarlierPosition{nodeEpoch, sequence}, *decoded->part);
-      if (page) ownerWalParts.insert_or_assign(position, *page);
+      if (auto prior = pending.find(sequence); prior != pending.end()) {
+        auto page = ownerWalParts.extract(position);
+        unindexEarlierRecord(position, prior->second);
+        if (!page.empty()) ownerWalParts.insert(std::move(page));
+      }
+      indexEarlierRecord(position, record);
+      if (decoded->part) earlierParts.emplace(position, *decoded->part);
       pending[sequence] = std::move(record);
     }
   }
@@ -1567,7 +1570,7 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
   records.clear();
   parsed.clear();
   unsealedByObject.clear();
-  recordBytes = 0;
+  recordBytes = pagedRecordBytes = 0;
   isolated.clear();
   logPath = path;
   if (logPath.empty()) co_return;
@@ -3123,6 +3126,7 @@ kj::Promise<void> DurableLog::writeLogBatch(std::vector<LogAppend> batch, bool f
     for (const auto& append : batch) {
       const auto& encoded = *append.encoded;
       if (append.sequence && isTransactionPart(encoded)) {
+        // A rejected frame leaves the batch without a complete append prefix through its last sequence.
         if (encoded.size() > limit) return fail(EFBIG, 0, false);
         const auto metadata = decodeTransactionMetadata(encoded);
         if (!metadata || !metadata->part || metadata->record.nodeEpoch != epoch ||
@@ -3180,7 +3184,9 @@ kj::Promise<void> DurableLog::writeLogBatch(std::vector<LogAppend> batch, bool f
       for (auto& [sequence, part] : outcome.parts) {
         auto record = records.find(sequence);
         if (record == records.end()) continue;
+        const auto size = part.size;
         ownerWalParts.insert_or_assign(std::make_pair(epoch, sequence), std::move(part));
+        pagedRecordBytes += size;
         record->second.reset();
       }
       appendedSeq = through;
@@ -4495,8 +4501,15 @@ kj::Promise<void> DurableLog::finishSeal(uint64_t first, uint64_t last, uint64_t
   for (uint64_t sequence = (first ? first : last); sequence <= last; ++sequence) {
     auto found = records.find(sequence);
     if (found != records.end()) {
-      recordBytes -= found->second ? found->second->size() : ownerWalParts.at({nodeEpoch, sequence}).size;
-      ownerWalParts.erase({nodeEpoch, sequence});
+      if (found->second) {
+        recordBytes -= found->second->size();
+      } else {
+        auto part = ownerWalParts.find({nodeEpoch, sequence});
+        KJ_ASSERT(part != ownerWalParts.end());
+        recordBytes -= part->second.size;
+        pagedRecordBytes -= part->second.size;
+        ownerWalParts.erase(part);
+      }
       records.erase(found);
     }
     forgetParsedRecord(sequence);
@@ -5320,7 +5333,10 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
     if ((decoded->part || held.at(position).group) &&
         (disk == ownerWalParts.end() ? sha256Hex(*entry->second) : disk->second.digest) != held.at(position).digest) continue;
     recordBytes -= std::min<uint64_t>(recordBytes, entry->second ? entry->second->size() : disk->second.size);
-    if (disk != ownerWalParts.end()) ownerWalParts.erase(disk);
+    if (disk != ownerWalParts.end()) {
+      pagedRecordBytes -= disk->second.size;
+      ownerWalParts.erase(disk);
+    }
     noteEarlierRetired(record.nodeEpoch, record);
     changedSealPosition(sequence);
     forgetParsedRecord(sequence);
@@ -10110,7 +10126,8 @@ bool DurableLog::canAnswerRestoredTail(const DurableTailAsk& ask, const std::str
     std::string* refusal) {
   if (refusal != nullptr) refusal->clear();
   if (ask.ownerNodeId != settings.nodeId || !ask.ownerNodeEpoch || ask.ownerNodeEpoch == nodeEpoch ||
-      destinationEpoch != std::to_string(ask.ownerNodeEpoch) || membership.heldEpochs.contains(destinationEpoch)) return false;
+      destinationEpoch != std::to_string(ask.ownerNodeEpoch) ||
+      (membership.heldEpochs.contains(destinationEpoch) && !restoredEpochs.contains(ask.ownerNodeEpoch))) return false;
   auto found = predecessorLogs.find(ask.ownerNodeEpoch);
   if (diskTrusted && sameBootCache && found != predecessorLogs.end() && found->second.complete) return true;
   ++restoredLogUnavailableAnswers;
@@ -10278,8 +10295,10 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
     return answer;
   }
   const auto sourceEpoch = std::to_string(ask.ownerNodeEpoch);
-  if (ask.ownerNodeId == settings.nodeId && ask.ownerNodeEpoch && ask.ownerNodeEpoch != nodeEpoch &&
-      !membership.heldEpochs.contains(sourceEpoch)) {
+  // Restored bytes require the predecessor proof even if the membership view also claims this source.
+  if (ask.ownerNodeId == settings.nodeId && ask.ownerNodeEpoch &&
+      (restoredEpochs.contains(ask.ownerNodeEpoch) ||
+          (ask.ownerNodeEpoch != nodeEpoch && !membership.heldEpochs.contains(sourceEpoch)))) {
     if (!canAnswerRestoredTail(ask, sourceEpoch)) {
       answer.refusal = "this node does not hold the epoch; the complete predecessor log is unavailable";
       return answer;
@@ -10826,10 +10845,7 @@ std::string DurableLog::json() const {
 
 std::string DurableLog::memoryJson() const {
   MemoryContainers out;
-  uint64_t residentWalBytes = 0;
-  for (const auto& [sequence, bytes] : records)
-    if (bytes) residentWalBytes += bytes->size();
-  out.count("records", records.size(), residentWalBytes);  // Unsealed payload still resident on the owner.
+  out.count("records", records.size(), recordBytes - pagedRecordBytes);  // Unsealed payload still resident on the owner.
   out.count("ownerWalParts", ownerWalParts.size());  // Disk positions, erased when the owner retires their records.
   uint64_t parsedBytes = 0, earlierEntries = 0, earlierBytes = 0;
   const auto payload = [](const LogRecord& r) { return r.header.size() + r.frameBytes.size() +

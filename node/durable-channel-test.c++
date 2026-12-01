@@ -3297,8 +3297,14 @@ struct DurableLogChannelTest {
       return size;
     };
     const auto parsedBytes = metadataBytes(log.parsed);
-    KJ_REQUIRE(memoryBytes(log, "records") == legacyBytes && memoryBytes(log, "parsed") == parsedBytes &&
-        memoryBytes(log, "inFlight") == 0);
+    KJ_REQUIRE(memoryBytes(log, "records") == legacyBytes && memoryBytes(log, "parsed") == parsedBytes);
+    auto unconfirmedBytes = [&] {
+      capnp::MallocMessageBuilder result;
+      auto root = result.initRoot<json::Json>();
+      const auto bytes = log.json();
+      capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);
+      return json::integer(json::field(root, "confirm"), "unconfirmedBytes");
+    };
 
     struct Receiving {
       std::string frame;
@@ -3370,17 +3376,17 @@ struct DurableLogChannelTest {
     until([&] { return received.final.get() != nullptr; });
     KJ_REQUIRE(received.positions.size() == parts + 1 && received.window <= (8u << 20) &&
         received.queued == 0 && memoryBytes(log, "peerQueue") == 0 &&
-        log.confirmed.size() == 1 && log.confirmations == 0);
+        log.confirmed.size() == 1 && log.confirmations == 0 && unconfirmedBytes() == payloadBytes);
     for (size_t i = 0; i < received.positions.size(); ++i) KJ_REQUIRE(received.positions[i] == i + 1);
     const auto resendBytes = log.ownerWalReadBytes, resendPeak = log.largestOwnerWalRead;
     KJ_REQUIRE(resendBytes == payloadBytes + 4 * parts && resendPeak == (4u << 20));
     received.final->fulfill({uint64_t(parts + 1), {}});
     until([&] { return log.confirmations == 1; });
-    KJ_REQUIRE(log.confirmed.size() == parts + 1 && log.inFlight.empty());
+    KJ_REQUIRE(log.confirmed.size() == parts + 1 && log.inFlight.empty() && unconfirmedBytes() == 0);
 
     DurableTailAsk ask{ns, "owner", 1, 1, 9, 1, id, true};
     const auto pageLimit = log.ownerWalParts.at({9, 2}).size;
-    auto pausedTail = [&](auto update, bool useDefaultPageLimit = false) {
+    auto pausedTail = [&](auto update, bool useDefaultPageLimit = false, bool cancel = false) {
       struct Pause {
         std::atomic<bool> started{false};
         std::promise<void> resume;
@@ -3408,6 +3414,14 @@ struct DurableLogChannelTest {
           reply.records.front().record.frameBytes == recoveryPage(ns + "/" + neighbor, page).frameBytes &&
           log.ownerWalReads == before && !waiting.poll(io.waitScope));
       update();
+      if (cancel) {
+        KJ_REQUIRE(log.ownerTailPages.active() == 1);
+        waiting = kj::Promise<DurableTailAnswer>(nullptr);
+        KJ_REQUIRE(log.ownerTailPages.active() == 0);
+        auto next = timer.timeoutAfter(2 * kj::SECONDS, log.readRemoteTailPage(ask, pageLimit));
+        resume();
+        return next.wait(io.waitScope);
+      }
       resume();
       return waiting.wait(io.waitScope);
     };
@@ -3443,10 +3457,27 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(refusedWithoutEvidence(pausedTail([&] {
         KJ_REQUIRE(log.openObject({ns, id, "", 1, 2, 1}, false).wait(io.waitScope).ready);
       })));
+      const auto afterCancel = pausedTail([] {}, false, true);
+      KJ_REQUIRE(afterCancel.refusal.empty() && afterCancel.count == 1 &&
+          afterCancel.records.front().record.frameBytes == firstFramesOnDisk);
+
+      // Abort a different transaction after its first part reaches disk. Its
+      // exclusion survives rotation, while its payload index can be freed.
+      const auto aborted = log.nextSeq + 1;
+      auto prefix = recoveryWal(ns + "/" + neighbor, {{page, false}});
+      append(std::move(prefix.front()), TransactionPart{aborted, 0, false}, false);
+      log.isolate(log.parsed.at(aborted).shipperKey(), aborted, "the writer abandoned this transaction");
+      KJ_REQUIRE(log.ownerWalParts.contains({9, aborted}) && log.isolated.contains(aborted) &&
+          !log.recoveryWriteFailed);
       KJ_REQUIRE(refusedWithoutEvidence(pausedTail([&] { log.setNodeEpoch(10).wait(io.waitScope); })));
-      KJ_REQUIRE(log.ownerWalParts.size() == parts && log.records.empty() &&
+      KJ_REQUIRE(log.ownerWalParts.size() == parts && !log.ownerWalParts.contains({9, aborted}) &&
+          log.records.empty() && memoryBytes(log, "records") == 0 &&
           log.earlier.at(9).at(2).frameBytes.empty() && log.earlier.at(9).at(parts + 1).frameBytes.empty());
-      KJ_REQUIRE(memoryBytes(log, "earlierRecords") == metadataBytes(log.earlier.at(9)));
+      const auto& exclusion = log.earlierExcluded.at(9).at(aborted);
+      KJ_REQUIRE(log.recoveryExcluded(exclusion, TransactionPart{aborted, 0, false}) &&
+          std::filesystem::exists(path));
+      KJ_REQUIRE(memoryBytes(log, "earlierRecords") ==
+          metadataBytes(log.earlier.at(9)) + metadataBytes(log.earlierExcluded.at(9)));
       const auto before = log.ownerWalReads;
       const auto tail = log.readRemoteTailPage(ask, pageLimit).wait(io.waitScope);
       KJ_REQUIRE(tail.refusal.empty() && tail.count == 1 && tail.records.front().record.nodeEpoch == 9 &&
@@ -3460,7 +3491,7 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(sameFence.refusal.empty() && sameFence.ownerConfirmed && sameFence.count == 1 &&
           sameFence.records.front().record.frameBytes == firstFramesOnDisk);
       std::cerr << "owner-tail unrelated-while-paused=1 exclusion-refused=1 owner-advance-refused=1 "
-          "rotation-refused=1 repeated-fence-accepted=1\n";
+          "rotation-refused=1 cancellation-released-permit=1 repeated-fence-accepted=1 excluded-index-retired=1\n";
       return;
     }
 
@@ -3479,21 +3510,71 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(refusedWithoutEvidence(replaced));
     std::filesystem::rename(saved, path);
 
+    {
+      // Change a payload byte in place, leaving the indexed inode, length
+      // and first resend chunk intact.
+      const auto& indexed = log.ownerWalParts.at({9, 2});
+      constexpr uint32_t secondChunk = 4u << 20;
+      const auto offset = std::streamoff(indexed.offset + secondChunk + 128);
+      std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+      file.seekg(offset);
+      const auto original = file.get();
+      KJ_REQUIRE(original != std::char_traits<char>::eof());
+      auto writeByte = [&](char value) {
+        file.seekp(offset);
+        file.put(value);
+        file.flush();
+        KJ_REQUIRE(file.good());
+      };
+      writeByte(char(original ^ 1));
+      KJ_DEFER(writeByte(char(original)));
+      const auto changed = log.readRemoteTailPage(ask, pageLimit).wait(io.waitScope);
+      KJ_REQUIRE(refusedWithoutEvidence(changed) && changed.refusal.find("frame changed after append") != std::string::npos);
+      KJ_REQUIRE(log.pageOwnerWalPart(9, indexed, 0).wait(io.waitScope).size() == secondChunk);
+      const auto error = kj::runCatchingExceptions([&] {
+        log.pageOwnerWalPart(9, indexed, secondChunk).wait(io.waitScope);
+      });
+      KJ_REQUIRE(error != kj::none && isStorageFailure(KJ_ASSERT_NONNULL(error)) &&
+          std::string_view(KJ_ASSERT_NONNULL(error).getDescription().cStr()).find("chunk changed after append") !=
+              std::string_view::npos);
+    }
+
     // A new process restores offsets from the same framed WAL for the
     // predecessor rather than retaining the decoded multipart bytes.
     uint64_t restoredMetadataBytes = 0;
     {
-      DurableLog restarted(settings, config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, {});
-      restarted.readOwnLog(false).wait(io.waitScope);
+      const auto oldBoot = std::getenv("COWORKERD_BOOT_ID_FOR_TEST");
+      const auto savedBoot = oldBoot ? std::optional<std::string>(oldBoot) : std::nullopt;
+      KJ_REQUIRE(::setenv("COWORKERD_BOOT_ID_FOR_TEST", "owner-wal-restart", 1) == 0);
+      KJ_DEFER({
+        if (savedBoot) ::setenv("COWORKERD_BOOT_ID_FOR_TEST", savedBoot->c_str(), 1);
+        else ::unsetenv("COWORKERD_BOOT_ID_FOR_TEST");
+      });
+      KJ_REQUIRE(log.writeCacheMarker(false));
+      MembershipView restartedMembership;
+      restartedMembership.epoch = "10";
+      restartedMembership.heldEpochs.insert(restartedMembership.epoch);
+      auto restartedSettings = settings;
+      restartedSettings.instance = "owner-restarted";
+      DurableLog restarted(restartedSettings, config, io.provider->getNetwork(), timer, *io.lowLevelProvider,
+          restartedMembership, {});
+      restarted.setNodeEpoch(10).wait(io.waitScope);
+      restarted.start().wait(io.waitScope);
+      KJ_REQUIRE(restarted.startupReady && restarted.restoredEpochs.contains(9) &&
+          restarted.canAnswerRestoredTail(ask, "9") && !restartedMembership.heldEpochs.contains("9"));
       KJ_REQUIRE(restarted.ownerWalParts.size() == parts && restarted.earlier.at(9).at(2).frameBytes.empty() &&
           restarted.ownerWalParts.at({9, 2}).offset == log.ownerWalParts.at({9, 2}).offset);
       const auto restored = decodeTransactionRecord(restarted.pageOwnerWalPart(9, restarted.ownerWalParts.at({9, 2}))
           .wait(io.waitScope));
       KJ_REQUIRE(restored.has_value() && restored->part.has_value() &&
           restored->record.frameBytes == firstPage.records.front().record.frameBytes);
-      // Restored evidence retains the existing requirement to publish before
-      // it can answer as a complete predecessor, even when the bytes are readable.
-      KJ_REQUIRE(restarted.readRemoteTailPage(ask, pageLimit).wait(io.waitScope).records.empty());
+      // Being eligible to answer the destination is not a proof that this
+      // object's restored history has been published.
+      const auto pending = restarted.readRemoteTailPage(ask, pageLimit).wait(io.waitScope);
+      KJ_REQUIRE(refusedWithoutEvidence(pending) && pending.refusal == "the restored owner shard still has unpublished records");
+      restartedMembership.heldEpochs.insert("9");
+      const auto heldPending = restarted.readRemoteTailPage(ask, pageLimit).wait(io.waitScope);
+      KJ_REQUIRE(refusedWithoutEvidence(heldPending) && heldPending.refusal == pending.refusal);
       restoredMetadataBytes = metadataBytes(restarted.earlier.at(9));
       KJ_REQUIRE(memoryBytes(restarted, "earlierRecords") == restoredMetadataBytes);
     }
@@ -3503,12 +3584,14 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(manifest.has_value() && manifest->segments.size() > 1 &&
         log.readTransactionSegments(*manifest, name, nullptr).wait(io.waitScope).size() == parts);
     KJ_REQUIRE(log.ownerWalReadBytes - beforeSeal == payloadBytes && log.records.empty() && log.ownerWalParts.empty() &&
+        log.recordBytes == 0 && log.pagedRecordBytes == 0 && memoryBytes(log, "records") == 0 &&
         log.sealedSeq == parts + 1);
     std::cerr << "owner-wal parts=" << parts << " unsealed-multipart-bytes=" << payloadBytes
         << " resident-multipart-bytes=0 parsed-metadata-bytes=" << parsedBytes
         << " earlier-records-bytes=" << restoredMetadataBytes << " peer-queue-peak-bytes=" << received.queued
         << " first-tail-read-bytes=" << pageLimit << " resend-bytes=" << resendBytes << " largest-resend-read=" << resendPeak
-        << " seal-payload-bytes=" << log.ownerWalReadBytes - beforeSeal << " trim=" << log.sealedSeq << '\n';
+        << " seal-payload-bytes=" << log.ownerWalReadBytes - beforeSeal << " trim=" << log.sealedSeq
+        << " restart-refused=1 restored-held-refused=1 same-inode-integrity-checked=1" << '\n';
   }
 
   static void recoveryTransactionCut(std::string_view mode) {
