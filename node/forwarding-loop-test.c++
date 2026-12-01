@@ -85,7 +85,7 @@ void test(unsigned count) {
   capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
   auto table = builder.build();
   OwnerService owner(*table);
-  auto sockets = std::make_shared<coworkerd::InvocationSocketBudget>(8, 7, 2);
+  auto sockets = std::make_shared<coworkerd::InvocationSocketBudget>(8, 2);
   coworkerd::ForwardingLoops forwarding(*io.lowLevelProvider,
       factory.kjToCapnp(kj::Own<kj::HttpService>(&owner, kj::NullDisposer::instance)),
       "127.0.0.1:0", count, {}, sockets);
@@ -162,8 +162,9 @@ void test(unsigned count) {
   const auto live = sockets->snapshot();
   KJ_REQUIRE(live.owned(InvocationSocket::INGRESS) >= 1 && live.acceptedFromReserve >= 1,
       "a live client on the forwarding loop shares the control loop's budget");
-  KJ_REQUIRE(!sockets->open(InvocationSocket::NATIVE, true),
-      "speculative native preconnect preserves headroom with a forwarded client");
+  KJ_REQUIRE(sockets->open(InvocationSocket::NATIVE));
+  KJ_REQUIRE(sockets->snapshot().owned(InvocationSocket::NATIVE) == 1,
+      "the descriptor ledger includes native sockets created alongside forwarded clients");
   forwarding.beginDrain();
   forwarding.stopAccepting();
   forwarding.drain().wait(io.waitScope);
@@ -172,8 +173,9 @@ void test(unsigned count) {
   const auto drained = sockets->snapshot();
   KJ_REQUIRE(drained.owned(InvocationSocket::INGRESS) == 0 && drained.acceptedFromReserve == 0,
       "drain retires all forwarded stream credits");
-  KJ_REQUIRE(sockets->open(InvocationSocket::NATIVE, true));
+  KJ_REQUIRE(drained.owned(InvocationSocket::NATIVE) == 1);
   sockets->close(InvocationSocket::NATIVE);
+  KJ_REQUIRE(sockets->snapshot().remaining == sockets->limit);
   KJ_REQUIRE(kj::runCatchingExceptions([&] { address->connect().wait(io.waitScope); }) != kj::none,
       "draining must close all public listeners");
   KJ_REQUIRE(!loopFailure.poll(io.waitScope), "the loops should stay available to drain until shutdown");

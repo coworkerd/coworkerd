@@ -80,8 +80,10 @@ PID and generation after release. They do not execute Worker events or exercise 
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { get } from 'node:http';
+import { createRequire } from 'node:module';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -104,6 +106,22 @@ const outputGate = scenario === 'http-output-gate' || rpcOutputGate;
 const httpMemory = scenario === 'http-memory';
 const groupRefusal = scenario === 'group-refusal';
 const overlap = scenario === 'http-overlap';
+const sharedExitRole = scenario === 'shared-application-exit' ? 'ordinary'
+  : scenario === 'shared-application-durable-exit' ? 'durable' : undefined;
+const sharedFence = scenario === 'shared-application-fenced';
+const sharedRetire = scenario === 'shared-application-retiring';
+const cancelRegistration = scenario === 'shared-application-registration-cancel';
+const sharedRegistration = scenario === 'shared-application-concurrent-registration' || cancelRegistration;
+const sharedSlowReader = scenario === 'shared-application-slow-reader';
+const sharedWireBounds = scenario === 'shared-application-wire-bounds';
+const sharedWriteCredits = scenario === 'shared-application-write-credits';
+const sharedWebSocket = scenario === 'shared-application-websocket';
+const sharedJsRpc = scenario === 'shared-application-js-rpc';
+const sharedApplication = scenario === 'shared-application' || sharedExitRole !== undefined ||
+  sharedFence || sharedRetire || sharedRegistration || sharedSlowReader || sharedWireBounds ||
+  sharedWriteCredits || sharedWebSocket || sharedJsRpc;
+const coldRegistration = scenario === 'session-registration-cold-abandon';
+const registrationCapacity = scenario === 'session-registration-capacity';
 const memoryPlacementMiB = httpMemory ? Number(busyArg) : 64;
 if (httpMemory) assert.ok(Number.isInteger(memoryPlacementMiB) && memoryPlacementMiB >= 8 && memoryPlacementMiB <= 64);
 const boundedEvents = events || httpIsolation;
@@ -113,7 +131,7 @@ const queues = scenario === 'queues' || queueLimit || queueMemory;
 const mailboxBytes = queues ? 64 * 1024 : 2 * 1024 * 1024;
 const placementControl = scenario === 'placement-control';
 const placement = scenario === 'placement' || placementControl;
-const exerciseEvents = loadCancel || cpuEvents || warmCopies || boundedEvents || measure || placement || httpLifecycle || outputGate || httpMemory || groupRefusal || overlap;
+const exerciseEvents = loadCancel || cpuEvents || warmCopies || boundedEvents || measure || placement || httpLifecycle || outputGate || httpMemory || groupRefusal || overlap || sharedApplication;
 const homeCount = Number(homeArg);
 const treesPerHome = Number(treeArg);
 const maxHomes = overlap ? 4
@@ -130,11 +148,21 @@ if (placementControl) assert.equal(Number(busyArg), 4000);
 if (queues) assert.ok(Number.isInteger(treesPerHome) && treesPerHome >= 1 && treesPerHome <= 4096);
 const exec = promisify(execFile);
 const scratch = await mkdtemp(join(tmpdir(), 'cwkd-durable-'));
+const ordinaryGate = join(scratch, 'ordinary');
+const sharedRotationGate = join(scratch, 'shared-rotation');
+const sharedRegistrationGate = join(scratch, 'shared-registration');
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(COWORKERD_|WORKERD_)/.test(key))),
   TMPDIR: scratch,
+  ...(sharedApplication || coldRegistration || registrationCapacity
+    ? { COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' } : {}),
+  ...(sharedWireBounds ? { COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST: '1' } : {}),
+  ...(sharedFence ? { COWORKERD_TEST_ORDINARY_JOIN_GATE: ordinaryGate } : {}),
+  ...(sharedRetire ? { COWORKERD_NATIVE_SHARED_HOLD_OPEN_FOR_TEST: sharedRotationGate } : {}),
+  ...(sharedRegistration ? { COWORKERD_NATIVE_SHARED_HOLD_REGISTRATION_FOR_TEST: sharedRegistrationGate } : {}),
   ...(outputGate ? { COWORKERD_DO_TEST_COMMIT_DELAY_MS: '300' } : {}),
   ...(homeResource ? { COWORKERD_DO_TEST_FD_HEADROOM: '447' } : {}),
+  ...(registrationCapacity ? { COWORKERD_DO_TEST_FD_HEADROOM: '506' } : {}),
   ...(groupRefusal ? { COWORKERD_DO_TEST_REFUSE_GROUP: '1' } : {}),
   ...(loadCancel ? { COWORKERD_THREADED_SOURCE_DELAY_FOR_TEST: '2500',
     COWORKERD_LEASE_TTL_MS: '4000' } : {}),
@@ -167,7 +195,7 @@ const config = {
     processes: 1, threadedTestStorage: true, maxHomes, ...(measure || placement || queues || httpLifecycle || httpMemory ? { residentObjects: 0 } : {}),
   },
   processPool: { count: exerciseEvents ? 1 : 0, inFlightLimit: overlap ? 32 : Math.max(8, maxHomes ?? 0),
-    ...(queueLimit || homeResource ? { threadedExecutable: descriptorLimitedThreaded } : {}) },
+    ...(queueLimit || homeResource || registrationCapacity ? { threadedExecutable: descriptorLimitedThreaded } : {}) },
   quarantineProcesses: 0,
   sandbox: { mode: 'off', syscalls: { mode: 'off' } },
   peerListenAddress: '127.0.0.1:0',
@@ -282,10 +310,12 @@ async function waitForAdmission(path, waiting, homeSessions = 0, { running, work
 
 let child, exited;
 let diagnostics = '';
+let sharedDiagnostics = '';
+let sharedNodeOutput = '';
 fixtureRun: try {
   const modules = join(fixture, 'workers', workerId, 'v1');
   await mkdir(modules, { recursive: true });
-  if (queueLimit || homeResource) {
+  if (queueLimit || homeResource || registrationCapacity) {
     await copyFile(new URL('./threaded-durable-fd-limit.test.sh', import.meta.url), descriptorLimitedThreaded);
     await chmod(descriptorLimitedThreaded, 0o755);
     await symlink(threaded, `${descriptorLimitedThreaded}.target`);
@@ -295,12 +325,35 @@ fixtureRun: try {
     const DEFINITION = "first";
     let isolate;
     let inputGate = "idle";
+    let ordinaryHeld = 0;
+    let ordinaryDownloadBytes = 0;
+    const heldUploads = new Set();
+    let releaseHeldUploads = false;
+    const ordinaryEntries = new Map();
     export class Counter extends DurableObject {
       instance = crypto.randomUUID();
       latch;
+      echoNativeValue(bytes) {
+        this.sharedRpcCalls = (this.sharedRpcCalls ?? 0) + 1;
+        return {bytes, count: this.sharedRpcCalls};
+      }
       async fetch(request) {
         isolate ??= crypto.randomUUID();
         const query = new URL(request.url).searchParams;
+        if (query.has("nativeShared")) {
+          const marker = query.get("marker");
+          this.sharedEntries ??= new Map();
+          this.sharedEntries.set(marker, (this.sharedEntries.get(marker) ?? 0) + 1);
+          if (query.has("hold")) {
+            this.sharedHeld = (this.sharedHeld ?? 0) + 1;
+            try {
+              if (query.has("suspend")) await new Promise(() => {});
+              else await request.text();
+            } finally { --this.sharedHeld; }
+          }
+          return Response.json({marker, entries: this.sharedEntries.get(marker), held: this.sharedHeld ?? 0,
+            instance: this.instance});
+        }
         if (query.has("definition")) return Response.json({definition: DEFINITION, isolate});
         if (query.has("sliceWaiting")) return Response.json(this.slicePart ?? 0);
         if (query.has("sliceRelease")) {
@@ -339,19 +392,25 @@ fixtureRun: try {
         }
         if (query.has("facet")) {
           const facet = this.ctx.facets.get("facet", () => ({class: this.ctx.exports.Counter}));
-          return facet.fetch(query.has("overlapHold")
-            ? "https://fixture.invalid/?overlapHold"
-            : query.has("overlapState") ? "https://fixture.invalid/?overlapState"
-            : "https://fixture.invalid/", request.method === "POST"
+          const target = new URL("https://fixture.invalid/");
+          for (const action of ["overlapHold", "overlapState", "overlapRelease"]) {
+            if (query.has(action)) target.searchParams.set(action, "");
+          }
+          return facet.fetch(target.href, request.method === "POST"
             ? { method: "POST", body: await request.text() } : {});
         }
         if (query.has("overlapState")) return Response.json(this.heldPayloads ?? 0);
+        if (query.has("overlapRelease")) {
+          this.overlapReleased = true;
+          return Response.json(this.heldPayloads);
+        }
         if (query.has("overlapHold")) {
           const payload = await request.text();
           await this.ctx.storage.put("overlap", payload);
           this.heldPayloads = (this.heldPayloads ?? 0) + 1;
-          try { await new Promise(resolve => setTimeout(resolve, 2500)); }
-          finally { --this.heldPayloads; }
+          try {
+            while (!this.overlapReleased) await scheduler.wait(10);
+          } finally { --this.heldPayloads; }
           return Response.json({instance: this.instance, isolate, bytes: payload.length});
         }
         if (query.has("gateState")) return Response.json(inputGate);
@@ -429,9 +488,76 @@ fixtureRun: try {
     }
     export default { async fetch(request, env) {
       const url = new URL(request.url);
+      if (url.searchParams.has("nativeOrdinary")) {
+        isolate ??= crypto.randomUUID();
+        const marker = url.searchParams.get("marker");
+        ordinaryEntries.set(marker, (ordinaryEntries.get(marker) ?? 0) + 1);
+        if (url.searchParams.has("websocket")) {
+          const pair = new WebSocketPair();
+          pair[1].binaryType = "arraybuffer";
+          pair[1].accept();
+          pair[1].addEventListener("message", event => pair[1].send(event.data));
+          return new Response(null, {status: 101, webSocket: pair[0]});
+        }
+        if (url.searchParams.has("download")) {
+          const total = 16 * 1024 * 1024;
+          let produced = 0;
+          const body = new ReadableStream({
+            pull(controller) {
+              const chunk = new Uint8Array(64 * 1024).fill(117);
+              controller.enqueue(chunk);
+              ordinaryDownloadBytes += chunk.byteLength;
+              produced += chunk.byteLength;
+              if (produced === total) controller.close();
+            },
+          });
+          return new Response(body, {headers: {"content-length": String(total)}});
+        }
+        if (url.searchParams.has("downloadProgress")) {
+          return Response.json({instance: isolate, entries: ordinaryEntries.get(marker), ordinaryDownloadBytes});
+        }
+        if (url.searchParams.has("holdUpload")) {
+          heldUploads.add(marker);
+          try {
+            while (!releaseHeldUploads) await scheduler.wait(5);
+            const reader = request.body.getReader();
+            let bytes = 0;
+            let valid = true;
+            for (;;) {
+              const {value, done} = await reader.read();
+              if (done) break;
+              bytes += value.byteLength;
+              valid = valid && value.every(byte => byte === 121);
+            }
+            return Response.json({bytes, valid});
+          } finally {
+            heldUploads.delete(marker);
+          }
+        }
+        if (url.searchParams.has("releaseUploads")) releaseHeldUploads = true;
+        if (url.searchParams.has("wireState")) {
+          return Response.json({instance: isolate, uploads: heldUploads.size, ordinaryDownloadBytes});
+        }
+        if (url.searchParams.has("hold")) {
+          ++ordinaryHeld;
+          try {
+            if (url.searchParams.has("suspend")) await new Promise(() => {});
+            else await request.text();
+          } finally { --ordinaryHeld; }
+        }
+        return Response.json({marker, entries: ordinaryEntries.get(marker), held: ordinaryHeld, instance: isolate});
+      }
       const counter = env.COUNTERS.get(env.COUNTERS.idFromName(url.pathname));
       try {
         const query = url.searchParams;
+        if (query.has("sharedJsRpc")) {
+          const value = new Uint8Array(3 * 1024 * 1024 + 31).fill(83);
+          value[value.length - 1] = 79;
+          const returned = await counter.echoNativeValue(value);
+          const valid = returned.bytes.length === value.length &&
+            returned.bytes.every((byte, index) => index === value.length - 1 ? byte === 79 : byte === 83);
+          return Response.json({valid, length: returned.bytes.length, count: returned.count});
+        }
         if (query.has("rpcWrite")) return Response.json(await counter.writeThroughRpc());
         if (query.has("roundTrip")) return Response.json(await counter.roundTrip());
         if (query.has("rpcCpu")) {
@@ -510,6 +636,10 @@ fixtureRun: try {
   for (const stream of [child.stdout, child.stderr]) {
     stream.on('data', bytes => { diagnostics = (diagnostics + bytes).slice(-5000); });
   }
+  if (sharedApplication) {
+    child.stderr.on('data', bytes => { sharedDiagnostics += bytes; });
+    child.stdout.on('data', bytes => { sharedNodeOutput += bytes; });
+  }
   let done = false;
   exited = new Promise(resolve => {
     child.on('error', error => { diagnostics += error.message; });
@@ -557,6 +687,857 @@ fixtureRun: try {
   assert.equal(await readOrdinaryRoleRefusal(socketPath), 'R');
   if (scenario === 'ordinary-role-probe') break fixtureRun;
   const objectId = 'b'.repeat(64);
+  if (sharedApplication) {
+    const opens = () => Array.from(sharedDiagnostics.matchAll(/^\[native-shared-test\] (\{[^\n]*\})$/gm),
+      match => JSON.parse(match[1]));
+    const receipts = role => opens().filter(open =>
+      open.role === role && open.kind === 'application' && open.phase === 'prepared');
+    const forInvocation = invocationId => opens().filter(open => open.invocationId === invocationId);
+    const observe = async (read, message) => {
+      for (const until = performance.now() + 2000; performance.now() < until;) {
+        const seen = await read();
+        if (seen) return seen;
+        await delay(10);
+      }
+      assert.fail(`${message}\n${sharedDiagnostics}\n${sharedNodeOutput.slice(-10000)}`);
+    };
+    const nodeResources = async () => {
+      const response = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
+        headers: {Authorization: `Bearer ${token}`}, signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(response.status, 200);
+      const {processes} = await response.json();
+      return {...processes.nativeExecutionMemory, nativeDescriptors: processes.invocationDescriptors.native};
+    };
+    if (sharedJsRpc) {
+      const response = await fetch(`http://127.0.0.1:${port}/native-object?sharedJsRpc`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      const answer = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(answer) + diagnostics);
+      assert.deepEqual(answer, {valid: true, length: 3 * 1024 * 1024 + 31, count: 1});
+      const durable = await observe(() => receipts('durable').at(-1), 'JS RPC ran on a native durable session');
+      const refunded = await observe(async () => {
+        const resources = await nodeResources();
+        return resources.bulkReceiveBytes === 0 && resources.bulkSendBytes === 0 && resources;
+      }, 'completed JS RPC released both native transfer charges');
+      assert.ok(refunded.bulkReceivePeakBytes >= 2 * answer.length, JSON.stringify(refunded));
+      assert.ok(refunded.bulkSendPeakBytes >= 2 * answer.length, JSON.stringify(refunded));
+      console.log(JSON.stringify({scenario, session: durable.session, ...answer, refunded}));
+      break fixtureRun;
+    }
+    if (sharedWireBounds) {
+      const url = `http://127.0.0.1:${port}/native-ordinary?nativeOrdinary`;
+      const small = async (marker, extra = '') => {
+        const response = await fetch(`${url}&marker=${marker}${extra}`, {signal: AbortSignal.timeout(5000)});
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      const warm = await small('warm');
+      const endpoint = await observe(() => receipts('ordinary').at(-1), 'warm shared writer');
+      const collectTimes = async prefix => {
+        const times = [];
+        for (let i = 0; i < 20; ++i) {
+          const start = performance.now();
+          const result = await small(`${prefix}-${i}`);
+          times.push(performance.now() - start);
+          assert.equal(result.instance, warm.instance);
+          assert.equal(result.entries, 1);
+        }
+        return times;
+      };
+      const aloneMs = await collectTimes('alone');
+      const uploadSize = 3 * 1024 * 1024;
+      const downloads = [];
+      const uploads = [0, 1].map(index => fetch(`${url}&marker=upload-${index}&holdUpload`, {
+        method: 'POST', body: Buffer.alloc(uploadSize, 121), signal: AbortSignal.timeout(10000),
+      }).then(async response => {
+        const answer = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(answer));
+        assert.deepEqual(answer, {bytes: uploadSize, valid: true});
+      }));
+      for (const upload of uploads) upload.catch(() => {});
+      try {
+        await observe(async () => (await small('wait-uploads', '&wireState')).uploads === 2, 'two held upload readers');
+        for (let index = 0; index < 2; ++index) {
+          const stream = await new Promise((resolve, reject) => {
+            get(`${url}&marker=download-${index}&download`, {signal: AbortSignal.timeout(10000)}, response => {
+              response.pause();
+              resolve(response);
+            }).once('error', reject);
+          });
+          assert.equal(stream.statusCode, 200);
+          downloads.push(stream);
+        }
+        const besideMs = await collectTimes('beside');
+        const stalled = await small('still-held', '&wireState');
+        assert.equal(stalled.uploads, 2);
+        assert.ok(stalled.ordinaryDownloadBytes > 0 && stalled.ordinaryDownloadBytes < 32 * 1024 * 1024);
+        await small('release', '&releaseUploads');
+        const read = downloads.map(async stream => {
+          let bytes = 0;
+          for await (const piece of stream) {
+            assert.ok(piece.every(byte => byte === 117));
+            bytes += piece.length;
+          }
+          assert.equal(bytes, 16 * 1024 * 1024);
+        });
+        await Promise.all([...uploads, ...read]);
+        const released = await observe(async () => {
+          const resources = await nodeResources();
+          return resources.bulkSendBytes === 0 && resources.bulkReceiveBytes === 0 && resources;
+        }, 'both directions returned bulk credits');
+        const samples = value => [...value.matchAll(/^\[native-write-trace\] (\{[^\n]+\})$/gm)]
+          .map(match => JSON.parse(match[1]))
+          .filter(row => row.session === endpoint.session && row.owner === endpoint.owner &&
+              row.generation === endpoint.generation);
+        const wire = await observe(async () => {
+          const child = await readFile(join(stack, 'logs', 'workerd.log'), 'utf8');
+          const data = {node: samples(sharedDiagnostics), child: samples(child)};
+          return Object.values(data).every(rows => rows.some(row => row.senders >= 2)) && data;
+        }, 'two charged senders sampled on both native endpoints');
+        for (const [side, rows] of Object.entries(wire)) {
+          assert.ok(rows.every(row => row.side === side && row.window > 0 && row.credit <= 8 * 1024 * 1024 &&
+              row.queued + row.active <= 10 * 1024 * 1024 && row.largest <= 68 * 1024 && row.framing > 0),
+            JSON.stringify(rows));
+        }
+        assert.ok(receipts('ordinary').every(row => row.session === endpoint.session));
+        console.log(JSON.stringify({scenario, session: endpoint.session, aloneMs, besideMs, stalled, wire, released}));
+      } finally {
+        for (const stream of downloads) stream.destroy();
+      }
+      break fixtureRun;
+    }
+    if (sharedWebSocket) {
+      const Ws = createRequire(new URL('../cli/package.json', import.meta.url))('ws');
+      const url = `127.0.0.1:${port}/native-ordinary?nativeOrdinary`;
+      const small = async marker => {
+        const response = await fetch(`http://${url}&marker=${marker}`, {signal: AbortSignal.timeout(4000)});
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      const warm = await small('warm');
+      const original = await observe(() => receipts('ordinary').at(-1), 'warm ordinary shared session');
+      const socket = new Ws(`ws://${url}&websocket&marker=upgrade`, {handshakeTimeout: 4000});
+      try {
+        await once(socket, 'open');
+        const text = 'héllo'.repeat(28_000) + '\0end';
+        const textEcho = once(socket, 'message', {signal: AbortSignal.timeout(4000)});
+        socket.send(text);
+        const [returnedText, wasBinary] = await textEcho;
+        assert.equal(wasBinary, false);
+        assert.equal(returnedText.toString(), text);
+        const data = Buffer.alloc(8 * 1024 * 1024 + 23, 117);
+        data[data.length - 1] = 81;
+        const binaryEcho = once(socket, 'message', {signal: AbortSignal.timeout(6000)});
+        binaryEcho.catch(() => {});
+        socket.pause();
+        socket.send(data);
+        const started = performance.now();
+        const neighbor = await small('neighbor');
+        const neighborMs = performance.now() - started;
+        assert.equal(neighbor.entries, 1);
+        assert.equal(neighbor.instance, warm.instance);
+        assert.ok(socket.isPaused);
+        socket.resume();
+        const [echo, binary] = await binaryEcho;
+        assert.equal(binary, true, String(echo.subarray(0, 100)));
+        assert.deepEqual(echo, data);
+        const attempts = await observe(() => {
+          const pending = receipts('ordinary').slice(1);
+          return pending.length >= 2 && pending;
+        }, 'upgrade and small request shared the warm native session');
+        assert.deepEqual(attempts.map(open => [open.session, open.sequence]),
+          [[original.session, original.sequence + 1], [original.session, original.sequence + 2]]);
+        const refunded = await observe(async () => {
+          const resources = await nodeResources();
+          return resources.bulkSendBytes === 0 && resources.bulkReceiveBytes === 0 && resources;
+        }, 'both WebSocket directions returned their reservations');
+        assert.ok(refunded.bulkSendPeakBytes >= data.length, JSON.stringify(refunded));
+        assert.ok(refunded.bulkReceivePeakBytes >= 2 * data.length, JSON.stringify(refunded));
+        const closed = once(socket, 'close', {signal: AbortSignal.timeout(5000)});
+        socket.close(1000, 'fixture done');
+        assert.equal((await closed)[0], 1000);
+        console.log(JSON.stringify({scenario, bytes: echo.length, neighborMs, session: original.session, refunded}));
+      } finally {
+        socket.terminate();
+      }
+      break fixtureRun;
+    }
+    if (sharedRegistration) {
+      const before = sharedDiagnostics.length;
+      const transportCount = phase => [...sharedDiagnostics.slice(before).matchAll(
+        /^\[native-shared-transport-test\] durable (\S+)$/gm)].filter(record => record[1] === phase).length;
+      const request = async (marker, signal = AbortSignal.timeout(5000)) => {
+        const response = await fetch(`http://127.0.0.1:${port}/native-do?nativeShared&marker=${marker}`, {
+          signal,
+        });
+        const body = await response.json().catch(error => {
+          throw new Error(`read ${marker} response body, status ${response.status}`, {cause: error});
+        });
+        assert.equal(response.status, 200, JSON.stringify(body) + diagnostics);
+        assert.equal(body.marker, marker);
+        assert.equal(body.entries, 1);
+        return body;
+      };
+      await writeFile(sharedRegistrationGate, '');
+      const caller = new AbortController();
+      const first = request('cold-first', AbortSignal.any([caller.signal, AbortSignal.timeout(5000)]));
+      const pending = cancelRegistration ? [] : [first];
+      first.catch(() => {});
+      const attemptBytes = {};
+      let firstWaiterBytes;
+      try {
+        await observe(() => transportCount('registration-held') === 1, 'the first registration reached the gate');
+        const firstResources = await nodeResources();
+        firstWaiterBytes = firstResources.waiterBytes;
+        assert.ok(firstResources.registrationBytes > 0 && firstWaiterBytes > 0);
+        assert.equal(firstResources.attemptBytes, 4096);
+        attemptBytes.first = firstResources.attemptBytes;
+        for (const marker of ['cold-second', 'cold-third']) {
+          const requestDone = request(marker);
+          requestDone.catch(() => {});
+          pending.push(requestDone);
+        }
+        await observe(() => transportCount('registration-join') === 2, 'both callers joined the pending route lookup');
+        const joined = await nodeResources();
+        assert.equal(joined.registrationBytes, firstResources.registrationBytes);
+        assert.equal(joined.nativeDescriptors, firstResources.nativeDescriptors);
+        assert.ok(joined.waiterBytes > firstWaiterBytes);
+        assert.equal(joined.attemptBytes, 3 * firstResources.attemptBytes);
+        attemptBytes.joined = joined.attemptBytes;
+        if (cancelRegistration) {
+          caller.abort();
+          await assert.rejects(first, {name: 'AbortError'});
+          const remaining = await observe(async () => {
+            const resources = await nodeResources();
+            return resources.waiterBytes === joined.waiterBytes - firstWaiterBytes &&
+                resources.attemptBytes === joined.attemptBytes - firstResources.attemptBytes && resources;
+          }, 'canceled caller returned its exact waiter credit before registration resumed');
+          assert.equal(transportCount('registration-wait-canceled'), 1);
+          attemptBytes.afterCancellation = remaining.attemptBytes;
+          assert.equal(remaining.registrationBytes, joined.registrationBytes);
+          assert.equal(remaining.nativeDescriptors, joined.nativeDescriptors);
+        }
+        assert.equal(transportCount('connect'), 0);
+        assert.equal(receipts('durable').length, 0);
+      } finally {
+        await unlink(sharedRegistrationGate);
+      }
+      const results = await Promise.all(pending);
+      assert.equal(new Set(results.map(result => result.instance)).size, 1);
+      const completed = await observe(() => {
+        const seen = receipts('durable');
+        return seen.length >= results.length && seen;
+      }, 'cold application receipts for surviving callers');
+      assert.equal(completed.length, results.length);
+      assert.equal(new Set(completed.map(open => open.session)).size, 1);
+      assert.deepEqual(completed.map(open => open.sequence).sort((a, b) => a - b),
+        results.map((_, index) => index + 1));
+      for (const attempt of completed) {
+        assert.deepEqual(forInvocation(attempt.invocationId).map(open => open.phase), ['submitted', 'prepared']);
+      }
+      assert.equal(transportCount('connect'), 1);
+      assert.equal(transportCount('register'), 1);
+      assert.equal(transportCount('legacy-route'), 0);
+      const released = await observe(async () => {
+        const resources = await nodeResources();
+        return resources.waiterBytes === 0 && resources.registrationBytes === 0 &&
+            resources.openBytes === 0 && resources.attemptBytes === 0 && resources;
+      }, 'all registration, waiter, open and attempt credits returned');
+      attemptBytes.afterSettlement = released.attemptBytes;
+      console.log(JSON.stringify({scenario, connects: 1, registrations: 1, joins: 2, legacyRoutes: 0,
+        canceledBeforeOpen: cancelRegistration, firstWaiterBytes, attemptBytes, released,
+        session: completed[0].session, handlerEntries: results.map(result => result.entries)}));
+      break fixtureRun;
+    }
+    if (sharedWriteCredits || sharedSlowReader) {
+      const url = `http://127.0.0.1:${port}/native-ordinary?nativeOrdinary`;
+      const request = async marker => {
+        const response = await fetch(`${url}&marker=${marker}`, {signal: AbortSignal.timeout(5000)});
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      const {instance} = await request('warm');
+      const before = await observe(() => receipts('ordinary').at(-1), 'warm ordinary native session');
+      if (sharedWriteCredits) {
+        const baseline = await observe(async () => {
+          const resources = await nodeResources();
+          return resources.openBytes === 0 && resources.waiterBytes === 0 && resources;
+        }, 'idle session with no pending opens');
+        const worker = ready.find(entry => entry.processClass === 'ordinary');
+        const pending = [];
+        const charges = [];
+        process.kill(worker.pid, 'SIGSTOP');
+        try {
+          for (const marker of ['queued-first', 'queued-second']) {
+            const call = request(marker);
+            call.catch(() => {});
+            pending.push(call);
+            const previous = charges.at(-1) ?? baseline;
+            const held = await observe(async () => {
+              const resources = await nodeResources();
+              return resources.openBytes > previous.openBytes && resources;
+            }, `charged ${marker} before the owner could acknowledge the open`);
+            assert.equal(held.nativeDescriptors, baseline.nativeDescriptors);
+            assert.equal(held.sessionBytes, baseline.sessionBytes);
+            assert.equal(held.registrationBytes, 0);
+            assert.ok(held.waiterBytes > previous.waiterBytes);
+            charges.push(held);
+          }
+          assert.equal(receipts('ordinary').length, 1);
+        } finally {
+          process.kill(worker.pid, 'SIGCONT');
+        }
+        const completed = await Promise.all(pending);
+        assert.ok(completed.every(answer => answer.entries === 1 && answer.instance === instance));
+        const later = await observe(() => {
+          const seen = receipts('ordinary').slice(1);
+          return seen.length >= 2 && seen;
+        }, 'both pending opens prepared on the original session');
+        assert.deepEqual(later.map(open => [open.session, open.sequence]),
+          [[before.session, before.sequence + 1], [before.session, before.sequence + 2]]);
+        const released = await observe(async () => {
+          const resources = await nodeResources();
+          return resources.openBytes === baseline.openBytes && resources.waiterBytes === baseline.waiterBytes && resources;
+        }, 'both pending open charges returned');
+        assert.equal(released.sessionBytes, baseline.sessionBytes);
+        assert.equal(released.nativeDescriptors, baseline.nativeDescriptors);
+        console.log(JSON.stringify({scenario, session: before.session,
+          openBytesWhilePending: charges.map(reading => reading.openBytes), released}));
+        break fixtureRun;
+      }
+      const stream = await new Promise((resolve, reject) => {
+        get(`${url}&marker=bulk&download`, {signal: AbortSignal.timeout(10000)}, response => {
+          response.pause();
+          resolve(response);
+        }).once('error', reject);
+      });
+      const total = 16 * 1024 * 1024;
+      assert.equal(stream.statusCode, 200);
+      const start = performance.now();
+      const small = await fetch(`${url}&marker=neighbor&downloadProgress`, {signal: AbortSignal.timeout(5000)});
+      assert.equal(small.status, 200);
+      const neighbor = await small.json();
+      const neighborMs = performance.now() - start;
+      assert.equal(neighbor.instance, instance);
+      assert.equal(neighbor.entries, 1);
+      assert.ok(neighbor.ordinaryDownloadBytes > 0 && neighbor.ordinaryDownloadBytes < total,
+        JSON.stringify(neighbor));
+      const attempts = await observe(() => {
+        const seen = receipts('ordinary').filter(open => open.session === before.session && open.sequence > before.sequence);
+        return seen.length >= 2 && seen;
+      }, 'bulk and neighbor used the same native session');
+      assert.deepEqual(attempts.map(open => open.sequence), [before.sequence + 1, before.sequence + 2]);
+      let received = 0;
+      for await (const piece of stream) {
+        assert.ok(piece.every(byte => byte === 117));
+        received += piece.length;
+      }
+      assert.equal(received, total);
+      const released = await observe(async () => {
+        const resources = await nodeResources();
+        return resources.waiterBytes === 0 && resources.openBytes === 0 && resources;
+      }, 'the bulk and neighbor open credits returned');
+      console.log(JSON.stringify({scenario, session: before.session, neighborMs, received, ...neighbor, released}));
+      break fixtureRun;
+    }
+    const workerLog = join(stack, 'logs', 'workerd.log');
+    const ordinaryEntry = marker => observe(async () => {
+      const log = await readFile(workerLog, 'utf8');
+      const entries = Array.from(log.matchAll(/^\[tenant-entry\] (\{[^\n]*\})$/gm), match => JSON.parse(match[1]))
+        .filter(entry => entry.callId === marker);
+      assert.ok(entries.length <= 1, `repeated handler entry for ${marker}: ${JSON.stringify(entries)}`);
+      return entries[0];
+    }, `handler entry for ${marker} was not recorded`);
+    const phases = [];
+    for (const [role, route] of [['ordinary', '/native-ordinary?nativeOrdinary'], ['durable', '/native-do?nativeShared']]) {
+      const url = `http://127.0.0.1:${port}${route}`;
+      const request = async (marker, target = url) => {
+        const response = await fetch(`${target}&marker=${marker}`, {
+          headers: {'x-placement-call-id': `${role}-${marker}`}, signal: AbortSignal.timeout(5000),
+        });
+        const body = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(body) + diagnostics);
+        assert.equal(body.marker, marker);
+        assert.equal(body.entries, 1, `repeated application handler for ${marker}`);
+        return body;
+      };
+      assert.equal(receipts(role).length, 0, sharedDiagnostics);
+      const initial = await request('cold');
+      let cold;
+      if (role === 'ordinary') {
+        const entry = await ordinaryEntry('ordinary-cold');
+        const coldReceipt = await observe(() => receipts(role).find(open => open.invocationId === entry.invocationId),
+          'cold application receipt');
+        assert.equal(receipts(role).length, 1, sharedDiagnostics);
+        assert.deepEqual(forInvocation(entry.invocationId).map(open => open.phase), ['submitted', 'prepared']);
+        const probe = await observe(() => Array.from(sharedNodeOutput.matchAll(/^\[load-check\] (\{[^\n]*\})$/gm),
+          match => JSON.parse(match[1])).find(row => row.forInvocationId === entry.invocationId), 'cold load check');
+        assert.equal(probe.ok, true);
+        assert.equal(probe.coldLoad, true);
+        const probeOpens = forInvocation(probe.invocationId);
+        assert.deepEqual(probeOpens.map(open => open.phase), ['submitted', 'prepared']);
+        assert.ok(probeOpens.every(open => open.kind === 'load-check' && open.session === coldReceipt.session &&
+          open.generation === coldReceipt.generation && open.owner === coldReceipt.owner && open.sequence === 1));
+        assert.equal(coldReceipt.sequence, 2);
+        cold = {receipt: coldReceipt, probe: probeOpens[1], handlerEntries: initial.entries};
+      } else {
+        const coldReceipt = await observe(() => receipts(role)[0], 'cold durable application receipt');
+        assert.equal(receipts(role).length, 1);
+        assert.equal(coldReceipt.sequence, 1);
+        assert.deepEqual(forInvocation(coldReceipt.invocationId).map(open => open.phase), ['submitted', 'prepared']);
+        cold = {receipt: coldReceipt, handlerEntries: initial.entries};
+      }
+      const start = receipts(role).length;
+      const first = await request('first');
+      const second = await request('second');
+      assert.equal(first.instance, second.instance);
+      const completed = await observe(() => {
+        const seen = receipts(role).slice(start);
+        return seen.length >= 2 && seen;
+      }, `${role} application receipts`);
+      assert.equal(completed.length, 2, sharedDiagnostics);
+      assert.equal(completed[0].session, completed[1].session);
+      assert.equal(completed[0].owner, completed[1].owner);
+      assert.equal(completed[0].generation, completed[1].generation);
+      assert.equal(completed[1].sequence, completed[0].sequence + 1);
+      if (cold) {
+        assert.equal(first.instance, initial.instance);
+        assert.equal(completed[0].session, cold.receipt.session);
+        assert.equal(completed[0].owner, cold.receipt.owner);
+        assert.equal(completed[0].generation, cold.receipt.generation);
+        assert.equal(completed[0].sequence, cold.receipt.sequence + 1);
+      }
+
+      const durableDescriptors = role === 'durable' ? (await readAdmission(socketPath)).reservedDescriptors : undefined;
+      let subsequentInstance = first.instance;
+      let subsequentSession = completed[0].session;
+      let reselected;
+      const abort = new AbortController();
+      let finished = false;
+      let heldOutcome;
+      const upload = new ReadableStream({start: stream => stream.enqueue(new Uint8Array(8192))});
+      const pending = fetch(`${url}&hold&marker=held`, {
+        method: 'POST', body: upload, duplex: 'half', signal: abort.signal,
+      }).then(response => {
+        heldOutcome = response.status;
+        return response;
+      }, error => {
+        heldOutcome = String(error);
+        throw error;
+      }).finally(() => { finished = true; });
+      pending.catch(() => {});
+      try {
+        let progressed;
+        for (let attempt = 1, until = performance.now() + 1500; performance.now() < until; ++attempt) {
+          progressed = await request(`beside-held-upload-${attempt}`);
+          if (progressed.held > 0) break;
+          await delay(10);
+        }
+        if (finished) {
+          heldOutcome = await pending.then(async response => ({
+            status: response.status, body: await response.text(),
+          })).catch(error => String(error));
+        }
+        assert.ok(progressed.held > 0 && !finished,
+          JSON.stringify({reason: 'the small call must finish during the suspended upload', progressed, finished, heldOutcome}));
+        assert.equal(progressed.instance, first.instance);
+        assert.equal(receipts(role).at(-1).session, completed[0].session);
+        if (role === 'ordinary' && sharedFence) {
+          const last = receipts(role).at(-1);
+          await writeFile(`${ordinaryGate}.shared-fence`, '');
+          const replacement = await request('after-fenced');
+          const entry = await ordinaryEntry('ordinary-after-fenced');
+          const accepted = await observe(() => receipts(role).find(open => open.invocationId === entry.invocationId),
+            'replacement application receipt');
+          const attempts = forInvocation(accepted.invocationId);
+          assert.deepEqual(attempts.map(open => open.phase), ['submitted', 'fenced', 'submitted', 'prepared']);
+          const fenced = attempts[1];
+          assert.deepEqual(attempts[0], {...fenced, phase: 'submitted'});
+          assert.deepEqual(attempts[2], {...accepted, phase: 'submitted'});
+          assert.equal(fenced.generation, last.generation);
+          assert.equal(fenced.owner, last.owner);
+          assert.equal(fenced.session, last.session);
+          assert.equal(fenced.sequence, last.sequence + 1);
+          assert.equal(accepted.generation, last.generation);
+          assert.notEqual(accepted.owner, last.owner);
+          assert.notEqual(accepted.session, last.session);
+          assert.equal(accepted.sequence, 1);
+          assert.equal(finished, false, 'reselection must leave the prior session’s other invocation alive');
+          subsequentInstance = replacement.instance;
+          subsequentSession = accepted.session;
+          reselected = {generation: last.generation, fenced, accepted, handlerEntries: replacement.entries};
+        }
+        if (durableDescriptors !== undefined) {
+          const active = await readAdmission(socketPath);
+          assert.ok(active.running >= 1);
+          assert.equal(active.reservedDescriptors, durableDescriptors);
+        }
+      } finally {
+        abort.abort();
+      }
+      await assert.rejects(pending, {name: 'AbortError'});
+      const after = await request('after-cancel');
+      assert.equal(after.instance, subsequentInstance);
+      assert.equal(receipts(role).at(-1).session, subsequentSession);
+      let sharedTrees;
+      if (role === 'durable') {
+        const transports = () => {
+          const records = Array.from(sharedDiagnostics.matchAll(/^\[native-shared-transport-test\] durable (\S+)$/gm),
+            match => match[1]);
+          return {
+            connects: records.filter(phase => phase === 'connect').length,
+            registrations: records.filter(phase => phase === 'register').length,
+            legacyRoutes: records.filter(phase => phase === 'legacy-route').length,
+          };
+        };
+        const beforeTree = await waitForAdmission(socketPath, 0, 0, {running: 0});
+        const last = receipts(role).at(-1);
+        const beforeWarm = transports();
+        const neighborUrl = `http://127.0.0.1:${port}/native-other-do?nativeShared`;
+        const neighbor = await request('first-other-tree', neighborUrl);
+        assert.notEqual(neighbor.instance, first.instance);
+        const warm = transports();
+        assert.deepEqual(warm, {...beforeWarm, connects: beforeWarm.connects + 1, registrations: beforeWarm.registrations + 1});
+        const handlerEntries = [];
+        for (const [index, target] of [url, neighborUrl, url, neighborUrl].entries()) {
+          const answer = await request(`alternate-${index}`, target);
+          assert.equal(answer.instance, target === url ? first.instance : neighbor.instance);
+          handlerEntries.push(answer.entries);
+        }
+        const interleaved = await observe(() => {
+          const later = receipts(role).filter(open => open.sequence > last.sequence || open.session !== last.session);
+          return later.length >= 5 && later;
+        }, 'shared receipt for both durable trees');
+        assert.deepEqual(interleaved.map(open => [open.generation, open.owner, open.session, open.sequence]),
+          Array.from({length: 5}, (_, index) => [last.generation, last.owner, last.session, last.sequence + index + 1]));
+        const end = transports();
+        const connections = {
+          connects: end.connects - warm.connects,
+          registrations: end.registrations - warm.registrations,
+          legacyRoutes: end.legacyRoutes - warm.legacyRoutes,
+        };
+        const sessions = new Set(interleaved.slice(1).map(open => open.session)).size;
+        assert.deepEqual(connections, {connects: 0, registrations: 0, legacyRoutes: 0},
+          JSON.stringify({pattern: 'A/B/A/B', ...connections, sessions, handlerEntries}));
+        const resident = await waitForAdmission(socketPath, 0, 0, {running: 0});
+        assert.equal(resident.homes, beforeTree.homes);
+        assert.equal(resident.trees, beforeTree.trees + 1);
+        sharedTrees = {session: last.session, trees: resident.trees, home: last.owner,
+          alternating: {pattern: 'A/B/A/B', ...connections, sessions, handlerEntries}};
+      }
+      phases.push({role, session: completed[0].session, owner: completed[0].owner,
+        requests: 2, heldUploadProgress: true, subsequentCall: true,
+        ...(cold ? {coldStartOnSession: cold} : {}),
+        ...(reselected ? {reselected} : {}),
+        ...(sharedTrees ? {sharedTrees} : {}),
+        ...(durableDescriptors === undefined ? {} : {additionalTransportDescriptors: 0})});
+    }
+    if (sharedRetire) {
+      const auth = {Authorization: `Bearer ${token}`};
+      const processState = async processId => {
+        const response = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
+          headers: auth, signal: AbortSignal.timeout(5000),
+        });
+        const state = await response.json();
+        return state.processes.entries.find(entry => entry.processId === processId);
+      };
+      const rotation = [];
+      for (const [role, route] of [['ordinary', '/native-ordinary?nativeOrdinary'], ['durable', '/native-do?nativeShared']]) {
+        const previous = ready.find(entry => entry.processClass === role);
+        const url = `http://127.0.0.1:${port}${route}`;
+        const warm = await fetch(`${url}&marker=before-rotation`, {signal: AbortSignal.timeout(5000)});
+        assert.equal(warm.status, 200);
+        const warmBody = await warm.json();
+        const warmOpen = await observe(() => receipts(role).at(-1), 'old session is ready before rotation');
+        assert.equal(warmOpen.generation, previous.generation);
+        const beforeHeld = receipts(role).length;
+        let input;
+        const upload = new ReadableStream({start(controller) {
+          input = controller;
+          controller.enqueue(new Uint8Array(8192));
+        }});
+        let heldFinished = false;
+        const held = fetch(`${url}&hold&marker=accepted-before-rotation`, {
+          method: 'POST', body: upload, duplex: 'half',
+          headers: {'x-placement-call-id': `${role}-accepted-before-rotation`},
+          signal: AbortSignal.timeout(15000),
+        }).then(async response => {
+          const body = await response.json();
+          assert.equal(response.status, 200, JSON.stringify(body) + diagnostics);
+          return body;
+        }).finally(() => { heldFinished = true; });
+        held.catch(() => {});
+        const accepted = await observe(() => receipts(role).at(beforeHeld), 'old session accepted the held call');
+        assert.deepEqual([accepted.generation, accepted.owner, accepted.session],
+          [previous.generation, warmOpen.owner, warmOpen.session]);
+        await observe(async () => {
+          const response = await fetch(`${url}&marker=held-before-rotation-probe`, {signal: AbortSignal.timeout(5000)});
+          assert.equal(response.status, 200);
+          const state = await response.json();
+          return state.instance === warmBody.instance && state.held > 0;
+        }, `${role} old handler must be running before rotation`);
+        const beforeQueue = sharedDiagnostics.length;
+        const gate = `${sharedRotationGate}.${role}`;
+        await writeFile(gate, '');
+        const pending = fetch(`${url}&marker=across-rotation`, {
+          headers: {'x-placement-call-id': `${role}-across-rotation`}, signal: AbortSignal.timeout(7000),
+        });
+        pending.catch(() => {});
+        let queued, successor;
+        try {
+          queued = await observe(() => sharedDiagnostics.slice(beforeQueue).match(
+            /\[native-shared-rotation-test\] queued (\S+) generation=(\d+)/), `${role} invocation waiting to send`);
+          assert.equal(Number(queued[2]), previous.generation);
+          assert.deepEqual(forInvocation(queued[1]), []);
+          const result = await fetch(`http://127.0.0.1:${port}/__coworkerd/rotate?process=${previous.processId}`, {
+            method: 'POST', headers: auth, signal: AbortSignal.timeout(5000),
+          });
+          assert.equal(result.status, 200, await result.text());
+          await observe(async () => {
+            const state = await processState(previous.processId);
+            return state.retiring.some(entry => entry.generation === previous.generation);
+          }, `${role} cutover fenced the previous generation`);
+          const notice = `[native-shared-drain-test] notified ${role} generation=${previous.generation} session=${accepted.session}`;
+          await observe(() => sharedDiagnostics.slice(beforeQueue).includes(notice),
+            `${role} old session must receive the child's drain notice`);
+          assert.equal(heldFinished, false, 'the accepted response is held through notification');
+          assert.deepEqual(forInvocation(queued[1]), [], 'no open was sent while cutover was pending');
+        } finally {
+          await unlink(gate);
+        }
+        const blocked = `[native-shared-drain-test] blocked ${role} generation=${previous.generation} invocation=${queued[1]}`;
+        await observe(() => sharedDiagnostics.slice(beforeQueue).includes(blocked),
+          `${role} drain notice fences a selected open at submission`);
+        assert.equal(heldFinished, false);
+        input.close();
+        const oldBody = await held;
+        assert.equal(oldBody.marker, 'accepted-before-rotation');
+        assert.equal(oldBody.instance, warmBody.instance);
+        assert.equal(oldBody.entries, 1);
+        assert.deepEqual(forInvocation(accepted.invocationId).map(open => [open.phase, open.generation]),
+          [['submitted', previous.generation], ['prepared', previous.generation]]);
+        const response = await pending;
+        const body = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(body) + diagnostics);
+        assert.equal(body.marker, 'across-rotation');
+        assert.equal(body.entries, 1);
+        successor = await observe(async () => {
+          const state = await processState(previous.processId);
+          return state.generation > previous.generation && state.state === 'ready' && state;
+        }, `${role} replacement generation`);
+        const delivered = await observe(() => {
+          const attempts = forInvocation(queued[1]);
+          return attempts.some(open => open.phase === 'prepared') && attempts;
+        }, `${role} successor shared open`);
+        assert.deepEqual(delivered.map(open => [open.phase, open.generation]),
+          [['submitted', successor.generation], ['prepared', successor.generation]]);
+        if (role === 'ordinary') {
+          const entry = await ordinaryEntry('ordinary-across-rotation');
+          assert.equal(entry.invocationId, queued[1]);
+          assert.equal(entry.processGeneration, successor.generation);
+        } else {
+          const dispatches = await observe(() => {
+            const logs = Array.from(sharedNodeOutput.matchAll(/^\[do\] (\{[^\n]*\})$/gm), match => JSON.parse(match[1]))
+              .filter(entry => entry.invocationId === queued[1]);
+            return logs.length >= 2 && logs;
+          }, 'durable refusal and successor execution');
+          assert.deepEqual(dispatches.map(entry => [entry.processGeneration, entry.status]),
+            [[previous.generation, 503], [successor.generation, 200]]);
+        }
+        rotation.push({role, invocationId: queued[1], previousGeneration: previous.generation,
+          successorGeneration: successor.generation, handlerEntries: body.entries,
+          drainNoticeSession: accepted.session, blockedBeforeSend: true,
+          acceptedInvocationId: accepted.invocationId, acceptedHandlerEntries: oldBody.entries});
+      }
+      console.log(JSON.stringify({scenario, phases, rotation}));
+    } else if (sharedExitRole) {
+      const victim = ready.find(entry => entry.processClass === sharedExitRole);
+      assert.ok(victim && victim.pid > 0, JSON.stringify(ready));
+      const route = sharedExitRole === 'ordinary' ? '/native-ordinary?nativeOrdinary' : '/native-do?nativeShared';
+      const url = `http://127.0.0.1:${port}${route}`;
+      const warmed = await fetch(`${url}&marker=warm-for-exit`, {signal: AbortSignal.timeout(5000)});
+      assert.equal(warmed.status, 200);
+      await warmed.text();
+      const openedBeforeExit = receipts(sharedExitRole).length;
+      const lost = fetch(`${url}&hold&suspend&marker=lost`, {
+        headers: {'x-placement-call-id': `${sharedExitRole}-lost`}, signal: AbortSignal.timeout(5000),
+      });
+      lost.catch(() => {});
+      const lostReceipt = await observe(() => receipts(sharedExitRole)[openedBeforeExit], 'lost invocation prepared');
+      if (sharedExitRole === 'ordinary') {
+        assert.equal((await ordinaryEntry('ordinary-lost')).invocationId, lostReceipt.invocationId);
+      }
+      let held;
+      for (const until = performance.now() + 1500; performance.now() < until;) {
+        const result = await fetch(`${url}&marker=beside-crash`, {signal: AbortSignal.timeout(5000)});
+        assert.equal(result.status, 200);
+        held = await result.json();
+        if (held.held > 0) break;
+        await delay(10);
+      }
+      assert.ok(held.held > 0, 'the victim must have entered its handler before the kill');
+      const exitAttempts = receipts(sharedExitRole).slice(openedBeforeExit);
+      assert.ok(exitAttempts.length >= 2, sharedDiagnostics);
+      const last = exitAttempts.at(-1);
+      assert.equal(last.session, exitAttempts[0].session);
+      assert.equal(last.generation, victim.generation);
+      process.kill(victim.pid, 'SIGKILL');
+      const failed = await lost;
+      const outcome = await failed.json();
+      assert.ok(failed.status === 503 || (sharedExitRole === 'durable' && failed.status === 502),
+        JSON.stringify(outcome) + diagnostics);
+      assert.equal(outcome.code, 'RESULT_UNCERTAIN', JSON.stringify(outcome) + diagnostics);
+      assert.deepEqual(receipts(sharedExitRole).at(-1), last, 'the lost attempt was never reissued');
+      assert.deepEqual(forInvocation(lostReceipt.invocationId).map(open => open.phase), ['submitted', 'prepared']);
+      console.log(JSON.stringify({scenario, phases, processExit: {role: sharedExitRole, code: outcome.code, lostReceipt}}));
+    } else {
+      console.log(JSON.stringify({scenario, phases}));
+    }
+    break fixtureRun;
+  }
+  if (scenario === 'session-registration' || coldRegistration || registrationCapacity) {
+    const route = durablePreface(objectId, 'session-owner', 32);
+    const processId = processInfo.socket.slice(0, -`-${processInfo.generation}.sock`.length);
+    const offer = {
+      processIdentity: `${processId}:${processInfo.generation}`,
+      protocol: 8,
+      endpoint: {
+        nodeOwner: '0', nodeIncarnation: 'fixture-epoch', processGeneration: String(processInfo.generation),
+        executionOwner: '0', executionIncarnation: '0', sessionIncarnation: '0',
+      },
+      durableRouteJson: route.slice(1, -1),
+    };
+    const register = request => sendPreface(socketPath, `S${JSON.stringify(request)}\n`);
+    if (registrationCapacity) {
+      // The fixture has six admission descriptors: five for the cold
+      // home and one for its first native session.
+      const held = await register(offer);
+      assert.equal(held.receipt, 'A');
+      const blocked = createConnection(socketPath, () => blocked.write(`S${JSON.stringify(offer)}\n`));
+      blocked.setTimeout(1000, () => blocked.destroy(new Error('typed refusal timed out')));
+      try {
+        const chunks = [];
+        for await (const chunk of blocked) chunks.push(chunk);
+        assert.deepEqual(Buffer.concat(chunks), Buffer.from(['L'.charCodeAt(0), 2]));
+        const admission = await readAdmission(socketPath);
+        assert.equal(admission.trees, 0);
+        assert.equal(admission.waiting + admission.running, 0);
+        assert.equal(admission.reservedDescriptors, empty.reservedDescriptors + 1);
+      } finally {
+        held.socket.destroy();
+      }
+      const drained = await waitForAdmission(socketPath, 0, 0, {workerThreads: 0});
+      for (const resource of ['reservedDescriptors', 'homeReservedDescriptors', 'reservedBytes', 'homeReservedBytes'])
+        assert.equal(drained[resource], empty[resource], resource);
+      const next = await register(offer);
+      try {
+        assert.equal(next.receipt, 'A');
+      } finally {
+        next.socket.destroy();
+      }
+      console.log(JSON.stringify({scenario, resource: 'descriptors', executed: 0, admittedAgain: true}));
+      break fixtureRun;
+    }
+    if (coldRegistration) {
+      const registered = await register(offer);
+      assert.equal(registered.receipt, 'A');
+      try {
+        const ended = new Promise((resolve, reject) => {
+          registered.socket.once('end', resolve);
+          registered.socket.once('error', reject);
+        });
+        const pending = await readAdmission(socketPath);
+        // "homes" counts loops with an assigned definition. The unclaimed
+        // registration has a live loop and reservations without a definition.
+        assert.equal(pending.homes, 0);
+        assert.equal(pending.workerThreads, empty.workerThreads + 1);
+        assert.equal(pending.trees, 0);
+        assert.equal(pending.residentRoots, 0);
+        assert.equal(pending.waiting, 0);
+        assert.equal(pending.waitingBytes, 0);
+        assert.equal(pending.running, 0);
+        assert.equal(pending.homeSessions, 0);
+        assert.equal(pending.objectSqliteConnections, 0);
+        assert.ok(pending.homeReservedDescriptors > empty.homeReservedDescriptors);
+        assert.ok(pending.homeReservedBytes > empty.homeReservedBytes);
+        assert.equal(pending.reservedDescriptors, empty.reservedDescriptors + 1);
+        assert.ok(pending.reservedBytes > empty.reservedBytes);
+        const tasks = join('/proc', String(processInfo.pid), 'task');
+        const threads = await Promise.all((await readdir(tasks)).map(tid =>
+          readFile(join(tasks, tid, 'comm'), 'utf8').catch(error => {
+            if (error.code !== 'ENOENT') throw error;
+            return '';
+          })));
+        assert.equal(threads.filter(name => name.trim() === 'cwkd-home').length, 1);
+        const timeout = new AbortController();
+        try {
+          await Promise.race([ended, delay(2000, undefined, {signal: timeout.signal}).then(() => {
+            assert.fail('an empty cold registration must expire');
+          })]);
+        } finally {
+          timeout.abort();
+        }
+        const drained = await waitForAdmission(socketPath, 0, 0, {workerThreads: 0});
+        assert.equal(drained.homes, 0);
+        for (const resource of ['reservedDescriptors', 'homeReservedDescriptors', 'reservedBytes', 'homeReservedBytes'])
+          assert.equal(drained[resource], empty[resource], resource);
+        console.log(JSON.stringify({scenario, assignedHomes: pending.homes, liveHomeThreads: pending.workerThreads,
+          transportDescriptors: pending.reservedDescriptors - empty.reservedDescriptors,
+          transportBytes: pending.reservedBytes - empty.reservedBytes,
+          homeDescriptors: pending.homeReservedDescriptors - empty.homeReservedDescriptors,
+          homeBytes: pending.homeReservedBytes - empty.homeReservedBytes, trees: pending.trees,
+          executionClaims: pending.waiting + pending.running, creditsReturned: true}));
+      } finally {
+        registered.socket.destroy();
+      }
+      break fixtureRun;
+    }
+    const bootstrap = await sendPreface(socketPath, route);
+    assert.equal(bootstrap.receipt, 'A');
+    let registered;
+    try {
+      const before = await waitForAdmission(socketPath, 1);
+      for (const stale of [
+        {...offer, processIdentity: 'other-process:1'},
+        {...offer, protocol: offer.protocol - 1},
+        {...offer, endpoint: {...offer.endpoint, processGeneration: '2'}},
+        {...offer, durableRouteJson: durablePreface('c'.repeat(64), 'different-tree', 32).slice(1, -1)},
+      ]) {
+        const response = await register(stale);
+        response.socket.destroy();
+        assert.equal(response.receipt, 'R');
+      }
+      registered = await register(offer);
+      assert.equal(registered.receipt, 'A');
+      const duplicate = await register(offer);
+      duplicate.socket.destroy();
+      assert.equal(duplicate.receipt, 'R');
+      const existing = await register({...offer, reuseRegisteredSession: true});
+      existing.socket.destroy();
+      assert.equal(existing.receipt, 'H');
+      const live = await waitForAdmission(socketPath, 1);
+      assert.equal(live.reservedDescriptors, before.reservedDescriptors + 1);
+      assert.ok(live.reservedBytes > before.reservedBytes);
+      registered.socket.destroy();
+      registered = undefined;
+      let after;
+      for (const until = performance.now() + 2000; performance.now() < until;) {
+        after = await waitForAdmission(socketPath, 1);
+        if (after.reservedDescriptors === before.reservedDescriptors) break;
+        await delay(10);
+      }
+      assert.equal(after.reservedDescriptors, before.reservedDescriptors);
+      assert.equal(after.reservedBytes, before.reservedBytes);
+      console.log(JSON.stringify({scenario, assignedHomes: live.homes, sessionDescriptors: 1,
+        reservedEvents: live.waiting, staleRejected: 4, duplicateRejected: true, creditsReturned: true}));
+    } finally {
+      registered?.socket.destroy();
+      bootstrap.socket.destroy();
+    }
+    break fixtureRun;
+  }
   const held = [];
   try {
     for (const [id, sequence, bytes, expected] of [
@@ -1002,29 +1983,36 @@ fixtureRun: try {
         held.push(promise);
       }
     }
-    let loaded, counts;
-    for (const until = performance.now() + 2000; performance.now() < until;) {
-      loaded = await readAdmission(socketPath);
-      // Wait until the held calls have reached their handlers before adding observation calls.
-      if (loaded.running === held.length) {
-        counts = await Promise.all(facets.map((_, index) => request(`/overlap-${index}?facet&overlapState`)));
-        if (counts.every(count => count === 4)) break;
-      }
-      await delay(10);
-    }
-    assert.deepEqual(counts, [4, 4, 4, 4], 'all bodies must be read and written before sampling');
-    for (const until = performance.now() + 500; performance.now() < until;) {
-      loaded = await readAdmission(socketPath);
-      if (loaded.running === held.length) break;
-      await delay(10);
-    }
-    assert.equal(loaded.running, 16, JSON.stringify(loaded));
+    const loaded = await waitForAdmission(socketPath, 0, 0, { running: held.length });
     assert.equal(loaded.residentRoots, 4);
     const full = await readProcessResources(processInfo.pid);
+    const counts = await Promise.all(facets.map((_, index) => request(`/overlap-${index}?facet&overlapState`)));
+    assert.deepEqual(counts, [4, 4, 4, 4], 'all bodies must be read and written before releasing them');
+    // The observer replies have ended, but the child may still be holding
+    // their event records while the same facets have unfinished requests.
+    // Each retained observer accounts for one record and no session socket.
+    const observed = await readAdmission(socketPath);
+    const retainedObservers = observed.running - held.length;
+    assert.ok(retainedObservers >= 0 && retainedObservers <= counts.length, JSON.stringify(observed));
+    assert.equal(observed.reservedBytes, loaded.reservedBytes + retainedObservers * 4096);
+    assert.equal(observed.reservedDescriptors, loaded.reservedDescriptors);
+    let foreground;
+    for (const until = performance.now() + 1000; performance.now() < until;) {
+      const response = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
+        headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(1000),
+      }).then(reply => reply.json());
+      foreground = response.placement.inFlight.nested;
+      if (foreground === held.length) break;
+      await delay(10);
+    }
+    assert.equal(foreground, held.length, 'finished observations return node foreground credit');
+
     // Mailbox limits apply to waiting events; these delivered events are suspended at await.
     const interleaved = await request('/overlap-0');
     assert.equal(interleaved.isolate, facets[0].isolate);
     const neighbor = await request('/overlap-neighbor', {method: 'POST', body: 'still available'});
+    const released = await Promise.all(facets.map((_, index) => request(`/overlap-${index}?facet&overlapRelease`)));
+    assert.deepEqual(released, [4, 4, 4, 4]);
     const replies = await Promise.all(held);
     for (const [index, reply] of replies.entries()) {
       assert.equal(reply.instance, facets[Math.floor(index / 4)].instance);
@@ -1050,7 +2038,7 @@ fixtureRun: try {
     assert.equal(sameChild.state, 'ready');
     console.log(JSON.stringify({scenario, roots: 4, facets: 4, events: held.length, bodyBytes,
       confirmedBodies: counts.reduce((sum, count) => sum + count, 0), baseline, warm, full, after: await readProcessResources(processInfo.pid),
-      quiet, loaded, drained, pid: sameChild.pid, generation: sameChild.generation}));
+      quiet, loaded, observed, foreground, drained, pid: sameChild.pid, generation: sameChild.generation}));
   } else if (groupRefusal) {
     const refused = await fetch(`http://127.0.0.1:${port}/group-refused`, {
       method: 'POST', body: 'must not reach the actor', signal: AbortSignal.timeout(5000),
@@ -1596,13 +2584,21 @@ fixtureRun: try {
       generation: sameChild.generation, admission: counters}));
   }
   assert.deepEqual((await readdir(fixture)).sort(),
-    ['node.json', ...(queueLimit || homeResource ? ['threaded-fd-limit', 'threaded-fd-limit.target'] : []), 'workers']);
+    ['node.json', ...(queueLimit || homeResource || registrationCapacity ? ['threaded-fd-limit', 'threaded-fd-limit.target'] : []), 'workers']);
   child.kill('SIGTERM');
   await exited;
   assert.equal(child.exitCode, 0);
   assert.deepEqual(await readdir(scratch), ['fixture']);
 } catch (error) {
   console.error(diagnostics);
+  if (sharedApplication) console.error(sharedDiagnostics.slice(-16_000));
+  if (sharedApplication) console.error(sharedDiagnostics.split('\n').filter(line =>
+    /request failed|exception|error|failed/i.test(line)).slice(-30).join('\n'));
+  const stack = (await readdir(scratch)).find(name => name.startsWith('coworkerd-durable-test-'));
+  if (stack) {
+    const log = await readFile(join(scratch, stack, 'logs', 'workerd.log'), 'utf8').catch(() => '');
+    if (log) console.error(log.slice(-16_000));
+  }
   throw error;
 } finally {
   if (child?.pid && child.exitCode === null && child.signalCode === null) {

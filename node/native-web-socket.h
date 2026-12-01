@@ -1,0 +1,597 @@
+#pragma once
+
+#include "native-wire-trace.h"
+
+#include "coworkerd.capnp.h"
+
+#include <capnp/compat/byte-stream.h>
+#include <capnp/compat/http-over-capnp.h>
+#include <kj/debug.h>
+
+#include <array>
+#include <cstring>
+#include <memory>
+#include <sys/socket.h>
+
+namespace coworkerd::native {
+
+using WireSocket = v1::rpc::NativeWebSocket;
+using MessageReceipt = v1::rpc::NativeMessageReceipt;
+using WireBodyStream = v1::rpc::NativeBodyStream;
+
+// Only the native hop uses this bridge. The ordinary HTTP and peer WebSocket
+// adapters still exchange complete logical messages with each other locally.
+class BulkTransport final: private kj::TaskSet::ErrorHandler {
+public:
+  static constexpr size_t FRAGMENT_BYTES = 8 << 10;
+  static constexpr size_t BODY_WRITE_BYTES = 64 << 10;
+  static constexpr size_t MESSAGE_BYTES = 32 << 20;
+  static constexpr size_t PACKED_BYTES = 64 << 20;
+  using Reserve = kj::Function<kj::Own<void>(size_t bytes, bool outgoing)>;
+
+  BulkTransport(kj::Maybe<int> fd, Reserve reserve)
+      : sendWindow(socketWindow(fd)), reserve(kj::mv(reserve)), draining(*this) {}
+
+  kj::Own<void> reserveMessage(size_t bytes, bool outgoing) {
+    KJ_REQUIRE(bytes <= MESSAGE_BYTES, "native message is too large");
+    // Account for the complete local RPC value as well as queued chunks.
+    // A receiving bridge can briefly own both its array and the local RPC body.
+    constexpr size_t overhead = 16 << 10;
+    if (outgoing) return reserveSender(FRAGMENT_BYTES, bytes + overhead);
+    return reserveDirection(2 * bytes + overhead, false);
+  }
+
+  kj::Promise<kj::Own<void>> reserveBodyChunk(size_t bytes) {
+    KJ_REQUIRE(bytes > 0 && bytes <= BODY_WRITE_BYTES, "invalid native body chunk size");
+    const auto window = bytes + 4096;
+    const auto limit = bytes <= FRAGMENT_BYTES ? WIRE_LIMIT : BULK_WIRE_LIMIT;
+    while (window > limit - kj::min(limit, wireReserved->bytes)) {
+      if (wireReserved->available == kj::none) wireReserved->available.emplace();
+      co_await KJ_ASSERT_NONNULL(wireReserved->available).ready.addBranch();
+    }
+    co_return reserveWrite(window, 2 * bytes + 4096);
+  }
+  WriteCredits writeCredits() const { return {sendWindow, wireReserved->bytes, wireReserved->senders}; }
+  kj::Own<void> reservePacked(size_t bytes, size_t caps, bool outgoing) {
+    KJ_REQUIRE(bytes <= PACKED_BYTES && caps <= PACKED_BYTES / sizeof(capnp::word),
+        "native JS RPC value exceeds the transport limit");
+    const auto charge = 2 * bytes + 128 * caps + (16 << 10);
+    return reserveDirection(charge, outgoing);
+  }
+  kj::Own<void> reservePackedWindow() { return reserveSender(FRAGMENT_BYTES, 0); }
+  kj::Own<void> reserveBodyWrite(size_t bytes) {
+    KJ_REQUIRE(bytes > 0 && bytes <= BODY_WRITE_BYTES, "native body write is too large");
+    return reserveDirection(2 * bytes + 4096, false);
+  }
+
+  void holdCanceledSend(kj::Promise<void> settled, kj::Own<void> credit = {}) {
+    draining.add(kj::mv(settled).attach(kj::mv(credit)));
+  }
+
+  capnp::ByteStreamFactory bytes;
+
+private:
+  static constexpr size_t WIRE_LIMIT = 8 << 20;
+  static constexpr size_t BULK_WIRE_LIMIT = WIRE_LIMIT - (256 << 10);
+
+  struct SendWindow {
+    struct Availability {
+      kj::PromiseFulfillerPair<void> signal = kj::newPromiseAndFulfiller<void>();
+      kj::ForkedPromise<void> ready = kj::mv(signal.promise).fork();
+    };
+    size_t bytes = 0;
+    size_t senders = 0;
+    kj::Maybe<Availability> available;
+
+    void release(size_t window) {
+      bytes -= window;
+      --senders;
+      KJ_IF_SOME(wait, available) {
+        wait.signal.fulfiller->fulfill();
+        available = kj::none;
+      }
+    }
+  };
+
+  kj::Own<void> reserveSender(size_t maxPayload, size_t sourceBytes) {
+    // Whole-value pumps use the native RPC flow window and can submit two
+    // extra calls before the runtime blocks a producer.
+    const auto window = sendWindow + sendWindow / 128 + 2 * (maxPayload + 512);
+    if (window > BULK_WIRE_LIMIT - kj::min(BULK_WIRE_LIMIT, wireReserved->bytes))
+      kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "native session streaming window"));
+    return reserveWrite(window, window + sourceBytes);
+  }
+
+  kj::Own<void> reserveWrite(size_t window, size_t charge) {
+    auto credit = reserveDirection(charge, true);
+    wireReserved->bytes += window;
+    ++wireReserved->senders;
+    return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
+      reserved->release(window);
+    }));
+  }
+
+  kj::Own<void> reserveDirection(size_t charge, bool outgoing) {
+    constexpr auto limit = 160u << 20;
+    auto& used = (*reserved)[outgoing];
+    if (charge > limit - used) kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "native message budget"));
+    auto processCredit = reserve(charge, outgoing);
+    used += charge;
+    return kj::mv(processCredit).attach(kj::defer([total = reserved, outgoing, charge] {
+      (*total)[outgoing] -= charge;
+    }));
+  }
+
+  static size_t socketWindow(kj::Maybe<int> fd) {
+    constexpr size_t fallback = 65536;
+    KJ_IF_SOME(socket, fd) {
+      int size = 0;
+      socklen_t length = sizeof(size);
+      if (getsockopt(socket, SOL_SOCKET, SO_SNDBUF, &size, &length) == 0 &&
+          length == sizeof(size) && size > 0) return kj::max(fallback, size_t(size));
+    }
+    return fallback;
+  }
+
+  void taskFailed(kj::Exception&&) override {}
+  const size_t sendWindow;
+  Reserve reserve;
+  std::shared_ptr<std::array<size_t, 2>> reserved = std::make_shared<std::array<size_t, 2>>();
+  std::shared_ptr<SendWindow> wireReserved = std::make_shared<SendWindow>();
+  kj::TaskSet draining;
+};
+
+class PayloadInput final: public kj::AsyncInputStream {
+public:
+  explicit PayloadInput(kj::ArrayPtr<const kj::byte> remaining): remaining(remaining) {}
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t, size_t maxBytes) override {
+    const auto length = kj::min(remaining.size(), maxBytes);
+    if (length != 0) std::memcpy(buffer, remaining.begin(), length);
+    remaining = remaining.slice(length);
+    return length;
+  }
+
+private:
+  kj::ArrayPtr<const kj::byte> remaining;
+};
+
+struct MessageAssembly {
+  enum class State { READING, DELIVERING, DELIVERED, ABORTED };
+
+  MessageAssembly(capnp::WebSocket::Client target, bool text, size_t size, kj::Own<void> credit)
+      : target(kj::mv(target)), text(text), memory(kj::mv(credit)), bytes(kj::heapArray<kj::byte>(size)) {}
+
+  void abort() {
+    if (state == State::ABORTED || state == State::DELIVERED) return;
+    state = State::ABORTED;
+    delivery.cancel("native message canceled");
+    bytes = nullptr;
+    memory = nullptr;
+  }
+
+  capnp::WebSocket::Client target;
+  const bool text;
+  kj::Own<void> memory;
+  kj::Array<kj::byte> bytes;
+  size_t received = 0;
+  State state = State::READING;
+  kj::Canceler delivery;
+};
+
+class MessageBody final: public capnp::ByteStream::Server {
+public:
+  explicit MessageBody(std::shared_ptr<MessageAssembly> assembly): assembly(std::move(assembly)) {}
+  ~MessageBody() noexcept(false) { assembly->abort(); }
+
+  kj::Promise<void> write(WriteContext context) override {
+    const auto fragment = context.getParams().getBytes();
+    auto& frame = *assembly;
+    if (frame.state != MessageAssembly::State::READING ||
+        fragment.size() == 0 || fragment.size() > BulkTransport::FRAGMENT_BYTES ||
+        fragment.size() > frame.bytes.size() - frame.received) {
+      frame.abort();
+      return KJ_EXCEPTION(FAILED, "invalid native message fragment");
+    }
+    frame.bytes.slice(frame.received, frame.received + fragment.size()).copyFrom(fragment);
+    frame.received += fragment.size();
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> end(EndContext) override {
+    auto& frame = *assembly;
+    if (frame.state != MessageAssembly::State::READING || frame.received != frame.bytes.size()) {
+      frame.abort();
+      kj::throwRecoverableException(KJ_EXCEPTION(FAILED, "incomplete native message"));
+    }
+    frame.state = MessageAssembly::State::DELIVERING;
+    auto memory = kj::mv(frame.memory);
+    kj::Promise<void> sent = nullptr;
+    if (frame.text) {
+      auto request = frame.target.sendTextRequest();
+      request.initText(frame.bytes.size()).asArray().asBytes().copyFrom(frame.bytes);
+      sent = request.send();
+    } else {
+      auto request = frame.target.sendDataRequest();
+      request.setData(frame.bytes);
+      sent = request.send();
+    }
+    frame.bytes = nullptr;
+    KJ_DEFER(if (frame.state == MessageAssembly::State::DELIVERING) frame.abort());
+    co_await frame.delivery.wrap(kj::mv(sent));
+    frame.state = MessageAssembly::State::DELIVERED;
+  }
+
+private:
+  std::shared_ptr<MessageAssembly> assembly;
+};
+
+class MessageAbort final: public MessageReceipt::Server {
+public:
+  explicit MessageAbort(std::shared_ptr<MessageAssembly> assembly): assembly(std::move(assembly)) {}
+  kj::Promise<void> abort(AbortContext) override {
+    assembly->abort();
+    return kj::READY_NOW;
+  }
+
+private:
+  std::shared_ptr<MessageAssembly> assembly;
+};
+
+class SocketReceiver final: public WireSocket::Server {
+public:
+  SocketReceiver(capnp::WebSocket::Client target, std::shared_ptr<BulkTransport> transport)
+      : target(kj::mv(target)), transport(std::move(transport)) {}
+  ~SocketReceiver() noexcept(false) {
+    if (last) last->abort();
+  }
+
+  kj::Promise<void> startMessage(StartMessageContext context) override {
+    const auto params = context.getParams();
+    KJ_REQUIRE(!closed && sequence != kj::maxValue && params.getSequence() == sequence + 1,
+        "unexpected native WebSocket message sequence");
+    KJ_REQUIRE(!last || last->state == MessageAssembly::State::DELIVERED,
+        "previous native WebSocket message did not finish");
+    const auto size = params.getBytes();
+    auto credit = transport->reserveMessage(size, false);
+    last = std::make_shared<MessageAssembly>(kj::cp(target), params.getText(), size, kj::mv(credit));
+    ++sequence;
+    auto results = context.getResults();
+    results.setBody(kj::heap<MessageBody>(last));
+    results.setReceipt(kj::heap<MessageAbort>(last));
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> close(CloseContext context) override {
+    KJ_REQUIRE(!closed && (!last || last->state == MessageAssembly::State::DELIVERED ||
+        last->state == MessageAssembly::State::ABORTED), "native WebSocket close overtook a message");
+    closed = true;
+    auto params = context.getParams();
+    auto req = target.closeRequest();
+    req.setCode(params.getCode());
+    req.setReason(params.getReason());
+    return context.tailCall(kj::mv(req));
+  }
+
+private:
+  capnp::WebSocket::Client target;
+  std::shared_ptr<BulkTransport> transport;
+  std::shared_ptr<MessageAssembly> last;
+  uint64_t sequence = 0;
+  bool closed = false;
+};
+
+class SocketSender final: public capnp::WebSocket::Server {
+public:
+  SocketSender(WireSocket::Client target, std::shared_ptr<BulkTransport> transport)
+      : target(kj::mv(target)), transport(std::move(transport)) {}
+
+  kj::Promise<void> sendText(SendTextContext context) override {
+    auto bytes = context.getParams().getText().asBytes();
+    return send(bytes, true).attach(kj::mv(context));
+  }
+
+  kj::Promise<void> sendData(SendDataContext context) override {
+    auto bytes = context.getParams().getData();
+    return send(bytes, false).attach(kj::mv(context));
+  }
+
+  kj::Promise<void> close(CloseContext context) override {
+    KJ_REQUIRE(!closed && !sending, "native WebSocket close overtook a message");
+    closed = true;
+    auto params = context.getParams();
+    auto req = target.closeRequest();
+    req.setCode(params.getCode());
+    req.setReason(params.getReason());
+    return context.tailCall(kj::mv(req));
+  }
+
+private:
+  kj::Promise<void> send(kj::ArrayPtr<const kj::byte> value, bool text) {
+    KJ_REQUIRE(!closed && !sending && sequence != kj::maxValue, "invalid native WebSocket send");
+    sending = true;
+    KJ_DEFER(sending = false);
+    auto credit = transport->reserveMessage(value.size(), true);
+    auto request = target.startMessageRequest();
+    request.setSequence(++sequence);
+    request.setText(text);
+    request.setBytes(value.size());
+    auto started = request.send();
+    auto receipt = started.getReceipt();
+    bool delivered = false;
+    KJ_DEFER(if (!delivered) {
+      closed = true;
+      transport->holdCanceledSend(receipt.abortRequest().send().ignoreResult(), kj::mv(credit));
+    });
+    auto output = transport->bytes.capnpToKjExplicitEnd(started.getBody());
+    PayloadInput input(value);
+    const auto copied = co_await input.pumpTo(*output, value.size());
+    KJ_REQUIRE(copied == value.size(), "native message pump truncated the payload");
+    co_await output->end();
+    delivered = true;
+  }
+
+  WireSocket::Client target;
+  std::shared_ptr<BulkTransport> transport;
+  uint64_t sequence = 0;
+  bool sending = false;
+  bool closed = false;
+};
+
+enum class HttpSide { DIALER, EXECUTOR };
+
+struct BodyDestination {
+  explicit BodyDestination(capnp::ByteStream::Client target): target(kj::mv(target)) {}
+
+  void abort() {
+    if (ended) return;
+    ended = true;
+    stopped.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "native body closed"));
+    writes.cancel("native body canceled");
+    target = nullptr;
+  }
+
+  capnp::ByteStream::Client target;
+  kj::PromiseFulfillerPair<void> stopped = kj::newPromiseAndFulfiller<void>();
+  kj::ForkedPromise<void> onStop = stopped.promise.fork();
+  kj::Canceler writes;
+  bool ended = false;
+};
+
+class BodyAbort final: public MessageReceipt::Server {
+public:
+  explicit BodyAbort(std::shared_ptr<BodyDestination> body): body(std::move(body)) {}
+
+  kj::Promise<void> abort(AbortContext) override {
+    body->abort();
+    return kj::READY_NOW;
+  }
+
+private:
+  std::shared_ptr<BodyDestination> body;
+};
+
+class BodyReceiver final: public WireBodyStream::Server {
+public:
+  BodyReceiver(capnp::ByteStream::Client target, std::shared_ptr<BulkTransport> transport)
+      : destination(std::make_shared<BodyDestination>(kj::mv(target))), transport(std::move(transport)) {}
+
+  ~BodyReceiver() noexcept(false) { destination->abort(); }
+
+  kj::Promise<void> getReceipt(GetReceiptContext context) override {
+    context.getResults().setReceipt(kj::heap<BodyAbort>(destination));
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> writeChunk(WriteChunkContext context) override {
+    auto& body = *destination;
+    KJ_REQUIRE(!body.ended, "native body already closed");
+    auto fragment = context.getParams().getBytes();
+    auto credit = transport->reserveBodyWrite(fragment.size());
+    auto send = body.target.writeRequest();
+    send.setBytes(fragment);
+    return body.writes.wrap(send.send()).attach(kj::mv(credit));
+  }
+
+  kj::Promise<void> end(EndContext) override {
+    auto& body = *destination;
+    KJ_REQUIRE(!body.ended, "native body already closed");
+    co_await body.writes.wrap(body.target.endRequest().send().ignoreResult());
+    body.ended = true;
+    body.target = nullptr;
+  }
+
+  kj::Maybe<kj::Promise<capnp::Capability::Client>> shortenPath() override {
+    // Keep the accounting on this hop while propagating a broken downstream.
+    auto broken = destination->target.whenResolved().then([]() -> kj::Promise<capnp::Capability::Client> {
+      return kj::NEVER_DONE;
+    });
+    return kj::mv(broken).exclusiveJoin(destination->onStop.addBranch().then([]() -> kj::Promise<capnp::Capability::Client> {
+      return kj::NEVER_DONE;
+    }));
+  }
+
+private:
+  std::shared_ptr<BodyDestination> destination;
+  std::shared_ptr<BulkTransport> transport;
+};
+
+class BodyOutput final: public capnp::ExplicitEndOutputStream {
+public:
+  BodyOutput(WireBodyStream::Client target, std::shared_ptr<BulkTransport> transport)
+      : target(kj::mv(target)), transport(std::move(transport)),
+        output(this->transport->bytes.capnpToKjExplicitEnd(kj::cp(this->target))) {}
+
+  ~BodyOutput() noexcept(false) {
+    if (ended) return;
+    KJ_IF_SOME(signal, receipt) {
+      transport->holdCanceledSend(signal.abortRequest().send().ignoreResult());
+    }
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const kj::byte> bytes) override {
+    KJ_REQUIRE(!ended, "native body already closed");
+    while (bytes.size() != 0) {
+      const auto length = kj::min(bytes.size(), BulkTransport::BODY_WRITE_BYTES);
+      co_await sendChunk(bytes.first(length));
+      bytes = bytes.slice(length);
+    }
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+    for (auto piece: pieces) co_await write(piece);
+  }
+
+  kj::Promise<void> end() override {
+    KJ_REQUIRE(!ended, "native body already closed");
+    co_await output->end();
+    ended = true;
+  }
+
+  kj::Promise<void> whenWriteDisconnected() override { return output->whenWriteDisconnected(); }
+
+private:
+  kj::Promise<void> sendChunk(kj::ArrayPtr<const kj::byte> bytes) {
+    auto credit = co_await transport->reserveBodyChunk(bytes.size());
+    if (receipt == kj::none) receipt = target.getReceiptRequest().send().getReceipt();
+    auto request = target.writeChunkRequest();
+    request.setBytes(bytes);
+    auto settled = request.send().ignoreResult().attach(kj::mv(credit)).fork();
+    bool acknowledged = false;
+    // A canceled local write still owns its serialized bytes until the
+    // remote write finishes or acknowledges the separate body abort.
+    KJ_DEFER(if (!acknowledged) transport->holdCanceledSend(settled.addBranch()));
+    co_await settled.addBranch();
+    acknowledged = true;
+  }
+
+  WireBodyStream::Client target;
+  std::shared_ptr<BulkTransport> transport;
+  kj::Own<capnp::ExplicitEndOutputStream> output;
+  kj::Maybe<MessageReceipt::Client> receipt;
+  bool ended = false;
+};
+
+inline capnp::ByteStream::Client crossBody(capnp::ByteStream::Client stream,
+    std::shared_ptr<BulkTransport> transport, bool outgoing) {
+  // The local Cap'n Proto bridge can borrow this stream with getSubstream().
+  // The KJ output stops shortening here so every remote write is charged.
+  if (outgoing) return transport->bytes.kjToCapnp(
+      kj::heap<BodyOutput>(stream.castAs<WireBodyStream>(), transport));
+  return kj::heap<BodyReceiver>(kj::mv(stream), std::move(transport));
+}
+
+struct HttpReplyStart {
+  bool started = false;
+  kj::Maybe<kj::ForkedPromise<void>> bodyless;
+};
+
+class SocketContext final: public capnp::HttpService::ClientRequestContext::Server {
+public:
+  SocketContext(capnp::HttpService::ClientRequestContext::Client target,
+      std::shared_ptr<BulkTransport> transport, HttpSide side, bool headRequest,
+      std::shared_ptr<HttpReplyStart> reply)
+      : target(kj::mv(target)), transport(std::move(transport)), side(side), headRequest(headRequest),
+        reply(std::move(reply)) {}
+
+  kj::Promise<void> startResponse(StartResponseContext context) override {
+    auto metadata = context.getParams().getResponse();
+    auto req = target.startResponseRequest();
+    req.setResponse(metadata);
+    const auto size = metadata.getBodySize();
+    const auto status = metadata.getStatusCode();
+    reply->started = true;
+    if (headRequest || status == 204 || status == 205 || status == 304 ||
+        (size.isFixed() && size.getFixed() == 0)) {
+      // With no body writes to order the reply, the HTTP request can return before
+      // this extra RPC hop delivers the status to the caller.
+      reply->bodyless = req.send().ignoreResult().fork();
+      return KJ_ASSERT_NONNULL(reply->bodyless).addBranch();
+    }
+    auto started = req.send();
+    auto body = crossBody(started.getBody(), transport, side == HttpSide::EXECUTOR);
+    capnp::PipelineBuilder<capnp::HttpService::ClientRequestContext::StartResponseResults> pipeline;
+    pipeline.setBody(kj::cp(body));
+    context.setPipeline(pipeline.build());
+    context.getResults().setBody(kj::mv(body));
+    return started.ignoreResult();
+  }
+
+  kj::Promise<void> startWebSocket(StartWebSocketContext context) override {
+    reply->started = true;
+    auto params = context.getParams();
+    auto req = target.startWebSocketRequest();
+    req.setHeaders(params.getHeaders());
+    req.setUpSocket(cross(params.getUpSocket(), side == HttpSide::DIALER));
+    auto upgrade = req.send();
+    auto down = cross(upgrade.getDownSocket(), side == HttpSide::EXECUTOR);
+    capnp::PipelineBuilder<capnp::HttpService::ClientRequestContext::StartWebSocketResults> pipeline;
+    pipeline.setDownSocket(kj::cp(down));
+    context.setPipeline(pipeline.build());
+    context.getResults().setDownSocket(kj::mv(down));
+    return upgrade.ignoreResult();
+  }
+
+private:
+  capnp::WebSocket::Client cross(capnp::WebSocket::Client socket, bool outgoing) {
+    if (outgoing) return kj::heap<SocketSender>(socket.castAs<WireSocket>(), transport);
+    return kj::heap<SocketReceiver>(kj::mv(socket), transport);
+  }
+
+  capnp::HttpService::ClientRequestContext::Client target;
+  std::shared_ptr<BulkTransport> transport;
+  const HttpSide side;
+  const bool headRequest;
+  std::shared_ptr<HttpReplyStart> reply;
+};
+
+class HttpBridge final: public capnp::HttpService::Server {
+public:
+  HttpBridge(capnp::HttpService::Client target, std::shared_ptr<BulkTransport> transport, HttpSide side)
+      : target(kj::mv(target)), transport(std::move(transport)), side(side) {}
+
+  kj::Promise<void> request(RequestContext context) override {
+    auto params = context.getParams();
+    auto metadata = params.getRequest();
+    auto req = target.requestRequest();
+    req.setRequest(metadata);
+    auto reply = std::make_shared<HttpReplyStart>();
+    req.setContext(kj::heap<SocketContext>(params.getContext(), transport, side,
+        metadata.getMethod() == capnp::HttpMethod::HEAD, reply));
+    auto size = metadata.getBodySize();
+    const bool hasBody = !size.isFixed() || size.getFixed() != 0;
+    auto opened = req.send();
+    if (hasBody) {
+      auto body = crossBody(opened.getRequestBody(), transport, side == HttpSide::DIALER);
+      capnp::PipelineBuilder<capnp::HttpService::RequestResults> pipeline;
+      pipeline.setRequestBody(kj::cp(body));
+      context.setPipeline(pipeline.build());
+      context.getResults().setRequestBody(kj::mv(body));
+    }
+    co_await opened.ignoreResult();
+    // Cap'n Proto schedules a local callback on the next event-loop turn.
+    if (!reply->started) co_await kj::yield();
+    KJ_IF_SOME(bodyless, reply->bodyless) {
+      co_await bodyless.addBranch();
+    }
+  }
+
+  kj::Promise<void> connect(ConnectContext context) override {
+    auto params = context.getParams();
+    auto req = target.connectRequest();
+    req.setHost(params.getHost());
+    req.setHeaders(params.getHeaders());
+    req.setDown(params.getDown());
+    req.setContext(params.getContext());
+    req.setSettings(params.getSettings());
+    return context.tailCall(kj::mv(req));
+  }
+
+private:
+  capnp::HttpService::Client target;
+  std::shared_ptr<BulkTransport> transport;
+  const HttpSide side;
+};
+
+} // namespace coworkerd::native
+
