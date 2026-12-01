@@ -1191,6 +1191,59 @@ async function threadedDatabaseAdmission(cluster) {
   console.log('Three busy homes refused a fourth database. Idle admission preserved the queued read and confirmed rows.');
 }
 
+async function durableDatabaseOwnerDrain(cluster) {
+  const [node] = cluster.nodes;
+  const tenant = await cluster.tenant('durable-db-owner-drain');
+  const path = `${tenant.path}/databases/ledger`;
+  await waitForDurableMembership(cluster);
+  await cluster.api(path, { method: 'POST', token: tenant.token });
+  await waitForDatabaseCatalog(cluster);
+  const query = body => cluster.api(`${path}/query`, { method: 'POST', body, token: tenant.token });
+  const traces = () => cluster.compose(['logs', '--no-color', '--no-log-prefix', node]);
+  const executions = async () => (await cluster.state(node)).executions.filter(row =>
+    row.target.startsWith(`${tenant.name}/__databases@`));
+  const prepared = async (expected, excluded = new Set()) => eventually(
+    `the database has ${expected} prepared opens`, async () => {
+      const rows = (await executions()).filter(row => !excluded.has(row.invocationId));
+      assert.equal(rows.length, expected);
+      assert.ok(rows.every(row => row.openAttempts?.length === 1 &&
+        row.openAttempts[0].outcome === 'prepared' && row.dispatched), JSON.stringify(rows));
+      return rows;
+    }, { interval: 25 });
+  const baseline = await durableGeneration(cluster, node);
+  const seed = await query([{ sql: 'CREATE TABLE ledger (id INTEGER PRIMARY KEY)' },
+    { sql: 'INSERT INTO ledger VALUES (19)' }]);
+  assert.deepEqual(seed.map(statement => statement.success), [true, true]);
+  const [original] = await prepared(1);
+  const previous = original.openAttempts[0];
+  const notice = `[native-shared-drain-test] notified durable generation=${baseline.generation} session=${previous.session}`;
+  assert.equal((await traces()).includes(notice), false);
+  const gate = join(cluster.durableLifecycleGate, 'idle-offset-next');
+  await writeFile(gate, '180000');
+  await rename(gate, join(cluster.durableLifecycleGate, 'idle-offset-ms'));
+  await eventually('the durable owner notifies its peer before returning its connection', async () => {
+    assert.ok((await traces()).includes(notice));
+    const child = await durableGeneration(cluster, node);
+    assert.equal(child.pid, baseline.pid);
+    assert.equal(child.generation, baseline.generation);
+    const admission = child.lifecycle.durableAdmission;
+    assert.equal(admission.workerThreads, 0);
+    assert.equal(admission.nativeSocketReservedDescriptors, 0);
+    assert.equal(admission.residentRoots, 0);
+  }, { interval: 50 });
+
+  assert.deepEqual((await query({ sql: 'SELECT id FROM ledger' })).results, [{ id: 19 }]);
+  const [replacement] = await prepared(1, new Set([original.invocationId]));
+  const next = replacement.openAttempts[0];
+  assert.equal(replacement.processGeneration, original.processGeneration);
+  assert.notEqual(next.owner, previous.owner);
+  assert.notEqual(next.session, previous.session);
+  assert.equal(next.sequence, 1);
+  assert.ok((await traces()).includes(notice));
+  console.log(JSON.stringify({ event: 'durable-database-owner-drain', generation: baseline.generation,
+    oldOwner: previous.owner, oldSession: previous.session, newOwner: next.owner, newSession: next.session }));
+}
+
 async function durableIdleSharedReopen(cluster) {
   const [node] = cluster.nodes;
   const tenant = await cluster.tenant('durable-idle-reopen');
@@ -5943,6 +5996,12 @@ export const durableGatedCases = {
     test: threadedDatabaseAdmission, nodes: ['node-1'],
     controlDurableLifecycle: true, confirmTimeoutMs: 15000,
     configureNode: () => ({ durableObjects: { confirmTimeoutMs: 15000, maxHomes: 3 } }),
+  },
+  'durable-threaded-database-owner-drain': {
+    test: durableDatabaseOwnerDrain, nodes: ['node-1'], singleNode: true, controlDurableLifecycle: true,
+    holdPeerAcks: false,
+    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
+    configureNode: () => ({ durableObjects: { peers: 0, processes: 1 } }),
   },
   'durable-threaded-idle-shared-reopen': {
     test: durableIdleSharedReopen, nodes: ['node-1'], singleNode: true, controlDurableLifecycle: true,
