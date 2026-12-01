@@ -2450,7 +2450,7 @@ async function threadedSqlDeadline(cluster) {
     assert.equal(snapshot.pid, original.pid);
     assert.equal(snapshot.generation, original.generation);
     assert.equal(snapshot.lifecycle.durableAdmission.running, running);
-    assert.equal(snapshot.lifecycle.durableAdmission.waiting, waiting);
+    if (waiting !== null) assert.equal(snapshot.lifecycle.durableAdmission.waiting, waiting);
   };
   const apiserverUrl = new URL(cluster.urls.apiserver);
   const halfClosed = createConnection({ host: apiserverUrl.hostname, port: Number(apiserverUrl.port) });
@@ -2479,15 +2479,39 @@ async function threadedSqlDeadline(cluster) {
 
   await eventually('SQL homes are idle before the live write deadlines', () => activity(0));
   const opensBeforeDeadline = await openSamples();
+  const sqlExecutions = async () => (await cluster.state(owner)).executions.filter(row =>
+    row.processId === original.processId && row.processGeneration === original.generation &&
+    row.target.startsWith(`${tenant.name}/__databases@`));
+  const earlier = new Set((await sqlExecutions()).map(row => row.invocationId));
+  const newAttempts = async () => (await sqlExecutions()).filter(row => !earlier.has(row.invocationId))
+    .flatMap(row => row.openAttempts ?? []);
   const timedWrites = Promise.all([
     withTiming('HTTP write deadline', () => sql(databases[0], write), checkHttp),
     withTiming('D1 write deadline', () => binding(2, 'write'), checkBinding),
   ]);
   void timedWrites.catch(() => {});
   await eventually('both writes are running before requests queue behind them', () => activity(2));
+  const writers = await eventually('both writers were prepared on distinct sessions', async () => {
+    const opens = await newAttempts();
+    assert.equal(opens.length, 2);
+    assert.ok(opens.every(open => open.outcome === 'prepared'));
+    assert.notEqual(opens[0].session, opens[1].session);
+    return opens;
+  });
   const queued = Promise.all([sql(databases[0], read), binding(2, 'read')]);
   void queued.catch(() => {});
-  await eventually('an HTTP and a D1 query are queued behind the writes', () => activity(2, 2));
+  await eventually('the HTTP and D1 reads await receipts on the writing sessions', async () => {
+    const pending = (await newAttempts()).filter(open => open.outcome === 'pendingReceipt');
+    assert.equal(pending.length, 2);
+    for (const writer of writers) {
+      const reader = pending.find(open => open.session === writer.session);
+      assert.ok(reader);
+      assert.equal(reader.owner, writer.owner);
+      assert.equal(reader.sequence, writer.sequence + 1);
+    }
+    // The synchronous queries occupy both owner loops, ahead of the read RPCs.
+    await activity(2, null);
+  });
   await timedWrites;
   const [queuedHttp, queuedBinding] = await queued;
   checkQueuedHttp(queuedHttp);
@@ -2496,7 +2520,7 @@ async function threadedSqlDeadline(cluster) {
   await eventually('the deadline test leaves the same process idle', () => activity(0));
 
   await interruptSqlWriter(cluster, {
-    owner, tenant, db: databases[0], write, read, sql, activity,
+    owner, tenant, db: databases[0], write, read, sql, activity, shared: true,
   });
 }
 
@@ -5804,6 +5828,7 @@ export const durableGatedCases = {
   },
   'threaded-sql-deadline': {
     test: threadedSqlDeadline, nodes: ['node-1'],
+    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
   },
   'threaded-shared-sql-cancel': {
     test: threadedSharedSqlCancel, nodes: ['node-1'], holdPeerAcks: false,
