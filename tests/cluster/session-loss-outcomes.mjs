@@ -8,6 +8,7 @@ export const sessionLossOptions = {
   nodeComposeResources: { cpus: 6, mem_limit: '5g', memswap_limit: '5g' },
   budgetLifetime: {
     tenant: tenantName,
+    leaseMs: 30000,
     originSource: `
       const entries = [];
       require('node:http').createServer(async (req, res) => {
