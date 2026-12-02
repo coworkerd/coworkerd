@@ -226,7 +226,8 @@ target_include_directories(coworkerd-durable-channel-test PRIVATE "${CMAKE_CURRE
 target_link_libraries(coworkerd-durable-channel-test PRIVATE common kj-tls-local)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(coworkerd-durable-channel-test PRIVATE
-    "LINKER:--wrap=fsync" "LINKER:--wrap=fdatasync" "LINKER:--wrap=close" "LINKER:--wrap=writev")
+    "LINKER:--wrap=fsync" "LINKER:--wrap=fdatasync" "LINKER:--wrap=close" "LINKER:--wrap=writev"
+    "LINKER:--wrap=pread")
 endif()
 
 # This gate runs the already built unit/component tests without starting a cluster.

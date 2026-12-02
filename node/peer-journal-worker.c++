@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <system_error>
 #include <thread>
 #include <variant>
 
@@ -37,6 +38,7 @@ public:
     appendThread.join();
     syncThread.join();
     if (controlThread.joinable()) controlThread.join();
+    if (readThread.joinable()) readThread.join();
   }
 
   kj::Promise<Validation> validate(
@@ -137,12 +139,34 @@ public:
     return {reservedBytes + controlReservedBytes + materializingControlBytes,
         appendedBytes + controlSyncedBytes, syncedBytes + controlSyncedBytes,
         oldest ? std::chrono::duration_cast<std::chrono::milliseconds>(now - *oldest) : std::chrono::milliseconds(0),
-        checkCredit(now)};
+        checkCredit(now), diskFailed || controlFailed || prepareFailed, failedSyncFile};
   }
 
   std::string creditRefusal() const {
     std::lock_guard lock(mutex);
     return checkCredit(clockNow());
+  }
+
+  kj::Promise<StagedRead> readSynced(
+      PeerJournalDataLocation location, PeerJournalSource expected, uint64_t ownerSequence) {
+    std::lock_guard lock(mutex);
+    KJ_REQUIRE(!stopping, "the peer journal is stopping");
+    KJ_REQUIRE(location.generation != 0 && location.generation <= syncedDataGeneration,
+        "peer journal generation is not covered by a completed sync", location.generation);
+    KJ_REQUIRE(leasedRead.expired(), "full: peer journal read staging is in use");
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<StagedRead>();
+    auto lease = std::make_shared<ReadLease>();
+    if (!readThread.joinable()) {
+      try {
+        readThread = std::thread([this] { runReads(); });
+      } catch (const std::system_error& error) {
+        KJ_FAIL_REQUIRE("cannot start peer journal read worker", error.what());
+      }
+    }
+    leasedRead = lease;
+    pendingRead.emplace(ReadJob{location, std::move(expected), ownerSequence, std::move(lease), kj::mv(pair.fulfiller)});
+    changed.notify_all();
+    return kj::mv(pair.promise);
   }
 
   Clock::time_point now() const {
@@ -176,8 +200,56 @@ private:
     uint64_t charge;
     kj::Own<kj::CrossThreadPromiseFulfiller<Receipt>> reply;
   };
+  struct ReadJob {
+    PeerJournalDataLocation location;
+    PeerJournalSource source;
+    uint64_t ownerSequence;
+    std::shared_ptr<ReadLease> lease;
+    kj::Own<kj::CrossThreadPromiseFulfiller<StagedRead>> reply;
+  };
+
+  void runReads() {
+    std::unique_lock lock(mutex);
+    for (;;) {
+      changed.wait(lock, [this] { return stopping || pendingRead.has_value(); });
+      if (!pendingRead) return;
+      auto job = std::move(*pendingRead);
+      pendingRead.reset();
+      lock.unlock();
+      if (job.reply->isWaiting()) {
+        try {
+          const auto location = job.location;
+          const PeerJournalFile::Reader reader(settings.directory / (std::to_string(location.generation) + ".data"),
+              settings.recordBytes);
+          auto entry = reader.read(location.frame);
+          const bool matches = entry.source == job.source && entry.nodeSequence == job.ownerSequence;
+          KJ_REQUIRE(matches, "peer journal frame identity differs from its receipt", location.generation,
+              location.frame.offset, job.ownerSequence);
+          job.reply->fulfill(StagedRead(std::move(job.lease), std::move(entry)));
+        } catch (kj::Exception& error) {
+          job.lease.reset();
+          job.reply->reject(kj::mv(error));
+        } catch (const std::exception& error) {
+          job.lease.reset();
+          job.reply->reject(KJ_EXCEPTION(FAILED, "peer journal read failed", error.what()));
+        } catch (...) {
+          job.lease.reset();
+          job.reply->reject(KJ_EXCEPTION(FAILED, "unknown peer journal read failure"));
+        }
+      }
+      lock.lock();
+    }
+  }
+
+  struct DataFile {
+    DataFile(const std::filesystem::path& directory, uint64_t generation, uint32_t recordLimit)
+        : generation(generation), file(directory / (std::to_string(generation) + ".data"), recordLimit) {}
+    const uint64_t generation;
+    PeerJournalFile file;
+  };
   struct Sealed {
     PeerJournalFile::Closed file;
+    uint64_t generation;
     uint64_t through;
     Clock::time_point oldest;
     uint64_t failedCharge;
@@ -232,7 +304,8 @@ private:
     // the descriptor without a syscall. The next write uses the prepared file.
     auto prior = std::move(active);
     if (replace) takePrepared();
-    sealed.emplace(Sealed{std::move(*prior).closeForAppend(), appendedBytes, *activeOldest, failedCharge});
+    sealed.emplace(Sealed{std::move(prior->file).closeForAppend(), prior->generation, appendedBytes,
+        *activeOldest, failedCharge});
     activeOldest.reset();
     activeBytes = failedCharge = 0;
     changed.notify_all();
@@ -305,7 +378,8 @@ private:
     const bool writeAttempted = receipt.refusal.empty();
     if (writeAttempted) {
       try {
-        receipt.position = active->appendValidated(job.record.source, *job.record.bytes);
+        receipt.position = active->file.appendValidated(job.record.source, *job.record.bytes);
+        receipt.dataGeneration = active->generation;
       } catch (...) {
         receipt.refusal = "full: peer journal append failed";
       }
@@ -342,12 +416,13 @@ private:
         changed.wait(lock, [&] { return appendDone || sealed || shouldPrepare(); });
         if (shouldPrepare()) {
           lock.unlock();
-          std::unique_ptr<PeerJournalFile> file;
+          std::unique_ptr<DataFile> file;
           try {
-            file = std::make_unique<PeerJournalFile>(settings.directory / (std::to_string(number++) + ".data"),
-                settings.recordBytes);
+            KJ_REQUIRE(number != UINT64_MAX, "peer journal file generations exhausted");
+            file = std::make_unique<DataFile>(settings.directory, number++, settings.recordBytes);
           } catch (const kj::Exception& error) {
-            KJ_LOG(ERROR, "peer journal file preparation failed", settings.directory.c_str(), error.getDescription());
+            KJ_LOG(ERROR, "peer journal file preparation failed; restart required",
+                settings.directory.c_str(), error.getDescription());
             lock.lock();
             prepareFailed = true;
             changed.notify_all();
@@ -375,7 +450,7 @@ private:
       failDisk("unknown peer journal sync worker error");
     }
     // This also closes an unused prepared descriptor off the node loop.
-    std::unique_ptr<PeerJournalFile> unused;
+    std::unique_ptr<DataFile> unused;
     std::optional<Sealed> unsynced;
     {
       std::lock_guard lock(mutex);
@@ -391,21 +466,22 @@ private:
         batch.file.sync();
       } catch (const kj::Exception& error) {
         if (batch.file.hasSyncFailure()) {
-          failDisk(error.getDescription().cStr());
+          failDisk(error.getDescription().cStr(), batch.file.filename());
           return false;
         }
         KJ_LOG(ERROR, "peer journal pre-sync repair failed", error.getDescription());
         std::unique_lock lock(mutex);
         repairPending = true;
         if (changed.wait_for(lock, std::chrono::milliseconds(100), [this] { return stopping; })) {
-          diskFailed = true;
-          changed.notify_all();
+          lock.unlock();
+          failDisk("stopped with an unrepaired peer journal file");
           return false;
         }
         continue;
       }
       std::lock_guard lock(mutex);
       syncedBytes = batch.through;
+      syncedDataGeneration = batch.generation;
       syncingOldest.reset();
       repairPending = false;
       if (batch.failedCharge) {
@@ -435,7 +511,7 @@ private:
               settings.recordBytes, settings.controlFileBytes);
           receipt = {file->appendAndSync(*job.control), {}};
         } catch (...) {
-          KJ_LOG(ERROR, "peer journal control write or sync failed", settings.directory.c_str());
+          KJ_LOG(ERROR, "peer journal control write or sync failed; restart required", settings.directory.c_str());
         }
       }
       lock.lock();
@@ -450,11 +526,19 @@ private:
     }
   }
 
-  void failDisk(const char* reason) {
-    KJ_LOG(ERROR, "peer journal worker disk failure", settings.directory.c_str(), reason);
-    std::lock_guard lock(mutex);
-    diskFailed = true;
-    changed.notify_all();
+  void failDisk(const char* reason, const std::string& failedFile = {}) {
+    {
+      std::lock_guard lock(mutex);
+      if (!failedFile.empty()) failedSyncFile = failedFile;
+      diskFailed = true;
+      changed.notify_all();
+    }
+    if (failedFile.empty()) {
+      KJ_LOG(ERROR, "peer journal worker disk failure; restart required", settings.directory.c_str(), reason);
+    } else {
+      KJ_LOG(ERROR, "peer journal restart required after sealing a failed sync file",
+          settings.directory.c_str(), failedFile.c_str(), reason);
+    }
   }
 
   const Settings settings;
@@ -463,18 +547,23 @@ private:
   std::condition_variable changed;
   std::deque<Job> jobs;
   std::deque<ControlJob> controls;
+  std::optional<ReadJob> pendingRead;
+  std::weak_ptr<ReadLease> leasedRead;
   std::multiset<Clock::time_point> pendingAppends;
-  std::unique_ptr<PeerJournalFile> active, prepared;
+  std::unique_ptr<DataFile> active, prepared;
   std::optional<Sealed> sealed;
   std::optional<Clock::time_point> activeOldest, syncingOldest;
   uint64_t activeBytes = 0, reservedBytes = 0, appendedBytes = 0, syncedBytes = 0, queuedBytes = 0, failedCharge = 0;
+  // The sync lane completes sealed data files in generation order.
+  uint64_t syncedDataGeneration = 0;
   size_t queuedCalls = 0;
   uint64_t controlReservedBytes = 0, materializingControlBytes = 0, controlQueuedBytes = 0, controlSyncedBytes = 0;
   size_t controlQueuedCalls = 0;
   bool initialized = false, stopping = false, appendDone = false;
   bool diskFailed = false, prepareFailed = false, appendFault = false, repairPending = false;
   bool controlFailed = false;
-  std::thread syncThread, appendThread, controlThread;
+  std::string failedSyncFile;
+  std::thread syncThread, appendThread, controlThread, readThread;
 };
 
 PeerJournalWorker::PeerJournalWorker(Settings settings): impl(std::make_unique<Impl>(std::move(settings))) {}
@@ -487,6 +576,11 @@ kj::Promise<PeerJournalWorker::Validation> PeerJournalWorker::validate(
 
 kj::Promise<PeerJournalWorker::Receipt> PeerJournalWorker::append(Validated record, Clock::time_point admittedAt) {
   return impl->append(std::move(record), admittedAt);
+}
+
+kj::Promise<PeerJournalWorker::StagedRead> PeerJournalWorker::readSynced(
+    PeerJournalDataLocation location, PeerJournalSource expected, uint64_t ownerSequence) {
+  return impl->readSynced(location, std::move(expected), ownerSequence);
 }
 
 PeerJournalWorker::ControlAdmission PeerJournalWorker::appendControl(PeerJournalSource source, size_t positions,

@@ -9737,7 +9737,8 @@ DurableLog::AppendResult DurableLog::prepareIncoming(PeerBuffer& buffer, std::st
 }
 
 void DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded,
-    uint64_t receiptEpoch, std::optional<TransactionPart> part) {
+    uint64_t receiptEpoch, std::optional<TransactionPart> part,
+    std::optional<PeerJournalDataLocation> journalLocation) {
   const auto sequence = record.nodeSeq;
   if (buffer.held.emplace(sequence, encoded).second) {
     buffer.bytes += encoded.size();
@@ -9746,7 +9747,7 @@ void DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std:
     std::string().swap(record.frameBytes);
     std::string().swap(record.header);
     buffer.byObject[record.objectName].insert(sequence);
-    buffer.positions.emplace(sequence, PeerBuffer::HeldPosition{std::move(record), receiptEpoch, part});
+    buffer.positions.emplace(sequence, PeerBuffer::HeldPosition{std::move(record), receiptEpoch, part, journalLocation});
     if (receiptEpoch) buffer.uncredited.insert(sequence);
   }
   if (!receiptEpoch) buffer.acceptedSeq = std::max(buffer.acceptedSeq, sequence);
@@ -9922,6 +9923,7 @@ DurableLog::AppendResult DurableLog::creditPersistentRecord(PeerBuffer& buffer, 
   if (position->second.receiverEpoch != buffer.receiverEpoch) {
     return {0, "the persistent record belongs to an earlier receiver epoch"};
   }
+  if (hooks.peerJournal && !position->second.journalLocation) return {0, "the persistent record has no journal location"};
   const auto through = partial ? sequence - 1 : sequence;
   if (auto refusal = persistentRecordRefusal(buffer, position->second.record); !refusal.empty()) {
     return {std::min(through, buffer.answeredSeq()), std::move(refusal)};
@@ -9996,10 +9998,13 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
   }
 
   PeerJournalFile::Position receipt;
+  std::optional<PeerJournalDataLocation> journalLocation;
   if (worker) {
     auto appended = co_await worker->append(std::move(*validated), admittedAt);
     if (!appended.position) co_return AppendResult{0, std::move(appended.refusal)};
+    KJ_REQUIRE(appended.dataGeneration != 0, "the peer journal returned a receipt without a file generation");
     receipt = *appended.position;
+    journalLocation = PeerJournalDataLocation{appended.dataGeneration, receipt};
   } else {
     receipt = co_await hooks.appendPeerJournal(source, encoded);
   }
@@ -10020,7 +10025,7 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
     }
   }
   if (retained && sequence > retained->droppedTo && !retained->isolated.contains(sequence)) {
-    holdIncoming(*retained, std::move(record->record), *encoded, source.receiverEpoch, record->part);
+    holdIncoming(*retained, std::move(record->record), *encoded, source.receiverEpoch, record->part, journalLocation);
   }
   if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
   co_return creditPersistentRecord(*buffer, sequence, false);
@@ -10794,7 +10799,9 @@ std::string DurableLog::json() const {
     const auto journal = hooks.peerJournal->snapshot();
     out << ",\"journal\":{\"reservedBytes\":\"" << journal.reservedBytes << "\",\"appendedBytes\":\""
         << journal.appendedBytes << "\",\"syncedBytes\":\"" << journal.syncedBytes << "\",\"oldestUnsyncedMs\":"
-        << journal.oldestUnsynced.count() << ",\"refusal\":" << quote(journal.refusal) << "}";
+        << journal.oldestUnsynced.count() << ",\"refusal\":" << quote(journal.refusal)
+        << ",\"restartRequired\":" << (journal.restartRequired ? "true" : "false")
+        << ",\"failedSyncFile\":" << (journal.failedSyncFile.empty() ? "null" : quote(journal.failedSyncFile)) << "}";
   }
   out << "},\"channels\":[";
   first = true;

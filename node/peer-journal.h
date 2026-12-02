@@ -6,8 +6,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory_resource>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -26,6 +28,7 @@ struct PeerJournalSource {
   uint64_t nodeEpoch;
   std::string instance;
   uint64_t receiverEpoch;
+  bool operator==(const PeerJournalSource&) const = default;
 };
 
 // One file of the peer's data journal. The caller owns admission, rotation and
@@ -41,12 +44,33 @@ public:
     PeerJournalSource source;
     Position position;
     std::string encoded;
+    uint64_t nodeSequence;
   };
 
   struct Scan {
     enum class End { COMPLETE, TORN, CORRUPT, RECORD_LIMIT };
     uint64_t through;
     End end;
+  };
+
+  // Pin a selected data file for indexed reads and fix its length at open.
+  // Use only with files closed for append. Open and read off the node loop.
+  // The caller owns generation selection and live eligibility.
+  class Reader {
+  public:
+    Reader(std::filesystem::path path, uint32_t recordLimit);
+    Reader(Reader&&) noexcept = default;
+    ~Reader() noexcept;
+
+    // Read one complete checked frame at exactly the supplied extent.
+    // Throw on an extent mismatch, invalid frame, read limit or I/O failure.
+    Entry read(Position position) const;
+
+  private:
+    std::filesystem::path path;
+    kj::AutoCloseFd fd;
+    const uint32_t recordLimit;
+    const uint64_t bytes;
   };
 
   class Closed {
@@ -60,6 +84,7 @@ public:
     // The caller persists any newly created ancestor directories.
     void sync();
     bool hasSyncFailure() const { return syncFailed; }
+    std::string filename() const { return path.filename().string(); }
 
   private:
     friend class PeerJournalFile;
@@ -91,6 +116,8 @@ private:
   static bool validateRecord(const PeerJournalSource& source, std::string_view encoded,
       uint32_t recordLimit, bool multipart, TransactionRecord& metadata);
   static uint64_t entryBytes(const PeerJournalSource& source, size_t encodedBytes);
+  static Scan scanFrame(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit,
+      kj::FunctionParam<void(Entry&&)>& visit);
   Position appendValidated(const PeerJournalSource& source, std::string_view encoded);
 
   std::filesystem::path path;
@@ -101,12 +128,19 @@ private:
   bool failed = false;
 };
 
+// A complete frame within one holder journal's named generation.
+struct PeerJournalDataLocation {
+  uint64_t generation;
+  PeerJournalFile::Position frame;
+};
+
 struct PeerJournalControl {
   struct Trim { uint64_t through; };
   struct Drop { std::vector<uint64_t> sequences; };
   // Authorization compares the identity at each held position before writing
   // this control. The source identity above applies to the whole group.
   struct DropGroup {
+    using Identity = std::tuple<std::string_view, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t>;
     std::string objectName;
     uint64_t dataEpoch, shardEpoch, txn, firstSequence;
     uint32_t facet;
@@ -116,6 +150,8 @@ struct PeerJournalControl {
     // source identity, framing and CRC before materializing a control.
     static std::optional<uint64_t> payloadBytes(size_t objectBytes, size_t rangeCount);
     bool namesPosition(uint64_t sequence) const;
+    Identity identity() const;
+    static Identity identityOf(const LogRecord& record, const TransactionPart& part);
     // Compare identity separately from membership in ranges to fence a late
     // continuation. The caller has already checked the journal source.
     bool matches(const LogRecord& record, const TransactionPart& part) const;
@@ -124,6 +160,50 @@ struct PeerJournalControl {
 
   PeerJournalSource source;
   Operation operation;
+};
+
+// Replay the checked control frames for one owner and instance. A receiver
+// epoch change does not create a new source. The caller supplies a bounded
+// index allocator and discards staged replay if a file or operation fails.
+class PeerJournalControlReplay {
+public:
+  enum class Disposition { KEEP, RETIRED, EXCLUDED, CONFLICT };
+
+  PeerJournalControlReplay(const PeerJournalSource& source, std::pmr::memory_resource& indexMemory);
+  PeerJournalControlReplay(const PeerJournalControlReplay&) = delete;
+  PeerJournalControlReplay& operator=(const PeerJournalControlReplay&) = delete;
+  void apply(const PeerJournalControl& checked);
+  uint64_t trimmedThrough() const;
+  Disposition classify(const PeerJournalSource& source, const LogRecord& record,
+      const TransactionPart* part) const;
+
+private:
+  using GroupView = PeerJournalControl::DropGroup::Identity;
+  struct Group {
+    std::pmr::string objectName;
+    uint64_t dataEpoch, shardEpoch, txn, firstSequence;
+    uint32_t facet;
+    GroupView view() const { return {objectName, dataEpoch, shardEpoch, txn, firstSequence, facet}; }
+  };
+  struct GroupLess {
+    using is_transparent = void;
+    bool operator()(const Group& a, const Group& b) const { return a.view() < b.view(); }
+    bool operator()(const Group& a, const GroupView& b) const { return a.view() < b; }
+    bool operator()(const GroupView& a, const Group& b) const { return a < b.view(); }
+  };
+  struct Range { uint64_t end; const Group* group; };
+
+  bool matches(const PeerJournalSource& source) const;
+  void applyGroup(const PeerJournalControl::DropGroup& operation);
+
+  std::pmr::memory_resource& indexMemory;
+  const std::pmr::string nodeId, instance;
+  const uint64_t nodeEpoch;
+  uint64_t trimmed = 0;
+  bool failed = false;
+  std::pmr::set<uint64_t> dropped;
+  std::pmr::set<Group, GroupLess> groups;
+  std::pmr::map<uint64_t, Range> ranges;
 };
 
 // A separate, bounded file for already authorized controls. Replay verifies
@@ -168,6 +248,24 @@ private:
   bool failed = false;
 };
 
+// The holder's disk identity outlives process instances and membership epochs.
+// The caller owns the stack and supplies its verified, stable 64-hex-digit ID.
+// Journal files live in directory / "files". Use these blocking methods off
+// the node loop while the journal is stopped.
+class PeerJournalIdentity {
+public:
+  // Create a journal in a new directory. Never initialize an existing one,
+  // even if its marker is missing. Return a synced 32-hex-digit journal ID.
+  static std::string create(const std::filesystem::path& directory, const std::string& nodeId,
+      std::string_view stackId);
+
+  // Return null only when the journal directory is absent. An incomplete,
+  // unreadable, damaged or mismatched identity throws and remains unknown.
+  // The identity identifies the disk journal, not its record coverage.
+  static std::optional<std::string> load(const std::filesystem::path& directory, const std::string& nodeId,
+      std::string_view stackId);
+};
+
 // Startup scan for the data and control files in a quiescent journal directory.
 // The caller owns the directory and must validate its holder identity. Results
 // describe the files present on disk, without proving that no file is missing
@@ -190,10 +288,49 @@ public:
     std::optional<PeerJournalFile::Scan> checked;
   };
 
+  struct MissingGeneration {
+    Kind kind;
+    uint64_t generation;
+  };
+
   struct Scan {
     End end = End::CLEAN;
     uint64_t diskBytes = 0;
     std::vector<Extent> extents;
+    std::optional<MissingGeneration> firstMissing;
+  };
+
+  struct StartupScan {
+    enum class Status { ABSENT, SCANNED, INCOMPLETE };
+    Status status = Status::INCOMPLETE;
+    std::optional<std::string> journalId;
+    std::optional<Scan> files;
+    std::string refusal;
+  };
+
+  class StartupControls {
+  public:
+    explicit StartupControls(std::pmr::memory_resource& indexMemory): sources(&indexMemory) {}
+    StartupControls(StartupControls&&) noexcept = default;
+    StartupControls(const StartupControls&) = delete;
+    const PeerJournalControlReplay* find(const PeerJournalSource& source) const;
+
+  private:
+    friend class PeerJournalRecovery;
+    using Source = std::tuple<std::pmr::string, uint64_t, std::pmr::string>;
+    using SourceView = std::tuple<std::string_view, uint64_t, std::string_view>;
+    struct SourceLess {
+      using is_transparent = void;
+      bool operator()(const SourceView& a, const SourceView& b) const { return a < b; }
+    };
+
+    void apply(const PeerJournalControl& control);
+    std::pmr::map<Source, PeerJournalControlReplay, SourceLess> sources;
+  };
+
+  struct StartupReplay {
+    StartupScan scan;
+    std::optional<StartupControls> controls;  // Present only for SCANNED.
   };
 
   // Preflight the directory bounds and names before calling either visitor.
@@ -204,6 +341,33 @@ public:
   static Scan scan(const std::filesystem::path& directory, Limits limits,
       kj::FunctionParam<void(uint64_t generation, PeerJournalControl&&)> visitControl,
       kj::FunctionParam<void(uint64_t generation, PeerJournalFile::Entry&&)> visitData);
+
+  // Inspect a stopped journal off the node loop under its verified binding.
+  // Report local failures so membership can continue while it waits for
+  // coverage. Identify an empty unpublished journal for operator cleanup.
+  // A reserved "rewrite" directory marks interrupted publication.
+  // Refuse gaps until startup can verify durable retirement evidence. A
+  // successful scan alone cannot detect a missing last generation or prove sync.
+  static StartupScan scanStartup(const std::filesystem::path& directory, const std::string& nodeId,
+      std::string_view stackId, Limits limits,
+      kj::FunctionParam<void(uint64_t generation, PeerJournalControl&&)> visitControl,
+      kj::FunctionParam<void(uint64_t generation, PeerJournalFile::Entry&&)> visitData);
+
+  // Replay checked controls before staging data. A visitor can use the replay
+  // for this record's source during the call, or receives null if that source
+  // has no controls. The caller discards staged data unless the scan succeeds.
+  // A successful scan carries the checked prefixes, including repairable tails.
+  // Startup must establish sync coverage separately.
+  // The bounded index allocator must outlive the result and its control state.
+  static StartupReplay replayStartup(const std::filesystem::path& directory, const std::string& nodeId,
+      std::string_view stackId, Limits limits, std::pmr::memory_resource& indexMemory,
+      kj::FunctionParam<void(uint64_t generation, PeerJournalFile::Entry&&,
+          const PeerJournalControlReplay*)> stageData);
+
+private:
+  static Scan scanFiles(const std::filesystem::path& directory, Limits limits, bool requireContiguousGenerations,
+      kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
+      kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData);
 };
 
 }  // namespace coworkerd

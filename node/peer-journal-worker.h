@@ -10,6 +10,7 @@ namespace coworkerd {
 // durable exclusions must be installed before a node exposes this worker.
 class PeerJournalWorker {
   class Impl;
+  struct ReadLease {};
 
 public:
   using Clock = std::chrono::steady_clock;
@@ -53,16 +54,34 @@ public:
   struct Receipt {
     std::optional<PeerJournalFile::Position> position;
     std::string refusal;
+    uint64_t dataGeneration = 0;  // Set only on successful data append.
   };
   struct ControlAdmission {
     std::optional<kj::Promise<Receipt>> completion;
     std::string refusal;
     std::shared_ptr<const PeerJournalControl> control = {};
   };
+  class StagedRead {
+  public:
+    StagedRead(StagedRead&&) noexcept = default;
+    const PeerJournalFile::Entry& entry() const { return frame; }
+
+  private:
+    friend class Impl;
+    StagedRead(std::shared_ptr<ReadLease> lease, PeerJournalFile::Entry frame)
+        : lease(std::move(lease)), frame(std::move(frame)) {}
+    // Destroy the frame before releasing its staging slot.
+    std::shared_ptr<ReadLease> lease;
+    PeerJournalFile::Entry frame;
+  };
   struct Snapshot {
     uint64_t reservedBytes, appendedBytes, syncedBytes;
     std::chrono::milliseconds oldestUnsynced;
     std::string refusal;
+    bool restartRequired;
+    // Set only for a permanent data-file sync failure. This file cannot earn
+    // coverage again and the holder remains closed until restart.
+    std::string failedSyncFile;
   };
 
   explicit PeerJournalWorker(Settings settings);
@@ -73,6 +92,12 @@ public:
   kj::Promise<Validation> validate(
       PeerJournalSource source, std::shared_ptr<const std::string> encoded, bool multipart = false);
   kj::Promise<Receipt> append(Validated record, Clock::time_point admittedAt);
+  // One off-loop read from a generation covered by a completed sync. Refuse
+  // while an earlier read or its result holds the one-frame staging slot.
+  // The caller rechecks live fences, controls and eligibility after the read
+  // and reserves its own staging for any copies retained after this result.
+  kj::Promise<StagedRead> readSynced(
+      PeerJournalDataLocation location, PeerJournalSource expected, uint64_t ownerSequence);
   // Charge one framed position for TRIM or the full DROP position count.
   // The materializer runs synchronously after disk and queue admission.
   ControlAdmission appendControl(PeerJournalSource source, size_t positions,

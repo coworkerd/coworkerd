@@ -5,6 +5,8 @@
 #include "support.h"
 
 #include <kj/debug.h>
+#include <kj/encoding.h>
+#include <openssl/rand.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -36,6 +38,13 @@ constexpr size_t GROUP_FIELDS_BYTES = 38;  // object length, four UInt64 identit
 constexpr size_t SEQUENCE_RANGE_BYTES = 16;
 enum class ControlType : uint8_t { TRIM = 1, DROP = 2, DROP_GROUP = 3 };
 
+constexpr std::string_view IDENTITY_MAGIC = "CWI1";
+constexpr size_t STACK_ID_DIGITS = 64;
+constexpr size_t JOURNAL_ID_BYTES = 16;
+constexpr char IDENTITY_FILE[] = "identity";
+constexpr char PENDING_IDENTITY_FILE[] = "identity.pending";
+constexpr char JOURNAL_FILES[] = "files";
+
 void put(std::string& out, uint64_t value, size_t bytes) {
   for (size_t i = 0; i < bytes; ++i) out.push_back(char(value >> (8 * i)));
 }
@@ -52,6 +61,12 @@ kj::AutoCloseFd openFile(const std::filesystem::path& path, int flags) {
   return kj::AutoCloseFd(fd);
 }
 
+kj::AutoCloseFd openFileAt(int directory, const char* name, int flags, const std::filesystem::path& path) {
+  int fd;
+  KJ_SYSCALL(fd = ::openat(directory, name, flags | O_CLOEXEC | O_NOFOLLOW, 0600), path.c_str());
+  return kj::AutoCloseFd(fd);
+}
+
 void readExactly(int fd, std::string& out) {
   size_t read = 0;
   while (read < out.size()) {
@@ -60,6 +75,23 @@ void readExactly(int fd, std::string& out) {
     KJ_REQUIRE(count > 0, "peer journal file ended before its recorded size");
     read += size_t(count);
   }
+}
+
+void readExactlyAt(int fd, std::string& out, uint64_t offset) {
+  size_t read = 0;
+  while (read < out.size()) {
+    ssize_t count;
+    KJ_SYSCALL(count = ::pread(fd, out.data() + read, out.size() - read, static_cast<off_t>(offset + read)));
+    KJ_REQUIRE(count > 0, "peer journal file ended before its recorded extent", offset);
+    read += size_t(count);
+  }
+}
+
+uint64_t dataFileSize(int fd, const std::filesystem::path& path) {
+  struct stat status;
+  KJ_SYSCALL(::fstat(fd, &status), path.c_str());
+  KJ_REQUIRE(S_ISREG(status.st_mode) && status.st_size >= 0, "invalid peer journal file", path.c_str());
+  return status.st_size;
 }
 
 bool validSource(const PeerJournalSource& source) {
@@ -104,6 +136,36 @@ void syncFile(int fd, const std::filesystem::path& path) {
 #else
   KJ_SYSCALL(::fdatasync(fd), path.c_str());
 #endif
+}
+
+bool isLowerHex(std::string_view value) {
+  return std::all_of(value.begin(), value.end(), [](char digit) {
+    return (digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f');
+  });
+}
+
+std::string journalIdentityPrefix(const std::string& nodeId, std::string_view stackId) {
+  KJ_REQUIRE(nodeIdName(nodeId) && stackId.size() == STACK_ID_DIGITS && isLowerHex(stackId),
+      "invalid peer journal binding");
+  std::string prefix(IDENTITY_MAGIC);
+  put(prefix, nodeId.size(), 2);
+  prefix += nodeId;
+  prefix += stackId;
+  return prefix;
+}
+
+bool isUnpublishedEmptyJournal(const std::filesystem::path& directory) {
+  if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory)) ||
+      std::filesystem::exists(std::filesystem::symlink_status(directory / IDENTITY_FILE))) return false;
+  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+    const auto name = entry.path().filename();
+    const auto status = entry.symlink_status();
+    if (name == PENDING_IDENTITY_FILE && std::filesystem::is_regular_file(status)) continue;
+    if (name == JOURNAL_FILES && std::filesystem::is_directory(status) &&
+        std::filesystem::is_empty(entry.path())) continue;
+    return false;
+  }
+  return true;
 }
 
 bool validControl(const PeerJournalControl& control) {
@@ -264,49 +326,71 @@ void PeerJournalFile::Closed::sync() {
   truncateTo.reset();
 }
 
+PeerJournalFile::Reader::Reader(std::filesystem::path path, uint32_t recordLimit)
+    : path(std::move(path)), fd(openFile(this->path, O_RDONLY | O_NONBLOCK)),
+      recordLimit(recordLimit), bytes(dataFileSize(fd.get(), this->path)) {}
+
+PeerJournalFile::Reader::~Reader() noexcept { closeJournalFd(fd, path); }
+
+PeerJournalFile::Entry PeerJournalFile::Reader::read(Position position) const {
+  KJ_REQUIRE(position.offset < position.end && position.end <= bytes, "invalid peer journal read extent",
+      path.c_str(), position.offset, position.end);
+  std::optional<Entry> entry;
+  auto keep = [&](Entry&& frame) { entry.emplace(std::move(frame)); };
+  kj::FunctionParam<void(Entry&&)> visit(keep);
+  const auto result = scanFrame(fd.get(), position.offset, position.end, recordLimit, visit);
+  KJ_REQUIRE(result.end == Scan::End::COMPLETE && result.through == position.end,
+      "peer journal frame differs from its recorded extent or failed verification",
+      path.c_str(), position.offset, position.end, static_cast<unsigned>(result.end));
+  return std::move(*entry);
+}
+
+PeerJournalFile::Scan PeerJournalFile::scanFrame(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit,
+    kj::FunctionParam<void(Entry&&)>& visit) {
+  if (bound - offset < FIXED_HEADER_BYTES) return {offset, Scan::End::TORN};
+  std::string header(FIXED_HEADER_BYTES, '\0');
+  readExactlyAt(fd, header, offset);
+  if (!header.starts_with(MAGIC) || get(header, HEADER_FIELDS_BYTES, CRC_BYTES) !=
+      crc32c(std::string_view(header).substr(0, HEADER_FIELDS_BYTES))) return {offset, Scan::End::CORRUPT};
+  const auto recordBytes = get(header, 4, 4);
+  const auto nodeIdBytes = get(header, 24, 2);
+  const auto instanceBytes = get(header, 26, 2);
+  const auto identityBytes = nodeIdBytes + instanceBytes;
+  if (recordBytes == 0 || nodeIdBytes == 0 || instanceBytes == 0) return {offset, Scan::End::CORRUPT};
+  const auto headerBytes = FIXED_HEADER_BYTES + identityBytes + CRC_BYTES;
+  if (bound - offset < headerBytes) return {offset, Scan::End::TORN};
+  std::string identity(identityBytes + CRC_BYTES, '\0');
+  readExactlyAt(fd, identity, offset + FIXED_HEADER_BYTES);
+  if (get(identity, identityBytes, CRC_BYTES) != crc32c(std::string_view(identity).substr(0, identityBytes))) {
+    return {offset, Scan::End::CORRUPT};
+  }
+
+  PeerJournalSource source{identity.substr(0, nodeIdBytes), get(header, 8, 8),
+      identity.substr(nodeIdBytes, instanceBytes), get(header, 16, 8)};
+  if (!validSource(source)) return {offset, Scan::End::CORRUPT};
+  const auto entryBytes = PeerJournalFile::entryBytes(source, recordBytes);
+  if (bound - offset < entryBytes) return {offset, Scan::End::TORN};
+  if (recordBytes > recordLimit) return {offset, Scan::End::RECORD_LIMIT};
+  std::string encoded(recordBytes, '\0');
+  readExactlyAt(fd, encoded, offset + headerBytes);
+  TransactionRecord metadata;
+  if (!validateRecord(source, encoded, recordLimit, true, metadata)) return {offset, Scan::End::CORRUPT};
+  const auto through = offset + entryBytes;
+  visit({std::move(source), {offset, through}, std::move(encoded), metadata.record.nodeSeq});
+  return {through, Scan::End::COMPLETE};
+}
+
 PeerJournalFile::Scan PeerJournalFile::scan(const std::filesystem::path& path, uint32_t recordLimit,
     kj::FunctionParam<void(Entry&&)> visit) {
   const auto fd = openFile(path, O_RDONLY | O_NONBLOCK);
-  struct stat stat;
-  KJ_SYSCALL(::fstat(fd.get(), &stat), path.c_str());
-  KJ_REQUIRE(S_ISREG(stat.st_mode) && stat.st_size >= 0, "invalid peer journal file", path.c_str());
-  const uint64_t size = stat.st_size;
+  const auto size = dataFileSize(fd.get(), path);
   uint64_t offset = 0;
   while (offset < size) {
-    if (size - offset < FIXED_HEADER_BYTES) return {offset, Scan::End::TORN};
-    std::string header(FIXED_HEADER_BYTES, '\0');
-    readExactly(fd.get(), header);
-    if (!header.starts_with(MAGIC) || get(header, HEADER_FIELDS_BYTES, CRC_BYTES) !=
-        crc32c(std::string_view(header).substr(0, HEADER_FIELDS_BYTES))) return {offset, Scan::End::CORRUPT};
-    const auto recordBytes = get(header, 4, 4);
-    const auto nodeIdBytes = get(header, 24, 2);
-    const auto instanceBytes = get(header, 26, 2);
-    const auto identityBytes = nodeIdBytes + instanceBytes;
-    if (recordBytes == 0 || nodeIdBytes == 0 || instanceBytes == 0) return {offset, Scan::End::CORRUPT};
-    const auto headerBytes = FIXED_HEADER_BYTES + identityBytes + CRC_BYTES;
-    if (size - offset < headerBytes) return {offset, Scan::End::TORN};
-    std::string identity(identityBytes + CRC_BYTES, '\0');
-    readExactly(fd.get(), identity);
-    if (get(identity, identityBytes, CRC_BYTES) != crc32c(std::string_view(identity).substr(0, identityBytes))) {
-      return {offset, Scan::End::CORRUPT};
-    }
-
-    PeerJournalSource source{identity.substr(0, nodeIdBytes), get(header, 8, 8),
-        identity.substr(nodeIdBytes, instanceBytes), get(header, 16, 8)};
-    if (!validSource(source)) return {offset, Scan::End::CORRUPT};
-    const auto entryBytes = PeerJournalFile::entryBytes(source, recordBytes);
-    if (size - offset < entryBytes) return {offset, Scan::End::TORN};
-    if (recordBytes > recordLimit) return {offset, Scan::End::RECORD_LIMIT};
-    std::string encoded(recordBytes, '\0');
-    readExactly(fd.get(), encoded);
-    TransactionRecord metadata;
-    if (!validateRecord(source, encoded, recordLimit, true, metadata)) return {offset, Scan::End::CORRUPT};
-    visit({std::move(source), {offset, offset + entryBytes}, std::move(encoded)});
-    offset += entryBytes;
+    const auto result = scanFrame(fd.get(), offset, size, recordLimit, visit);
+    if (result.end != Scan::End::COMPLETE) return result;
+    offset = result.through;
   }
-  KJ_SYSCALL(::fstat(fd.get(), &stat), path.c_str());
-  KJ_REQUIRE(stat.st_size >= 0 && uint64_t(stat.st_size) == size,
-      "peer journal file changed during scan", path.c_str());
+  KJ_REQUIRE(dataFileSize(fd.get(), path) == size, "peer journal file changed during scan", path.c_str());
   return {offset, Scan::End::COMPLETE};
 }
 
@@ -322,8 +406,91 @@ bool PeerJournalControl::DropGroup::namesPosition(uint64_t sequence) const {
 }
 
 bool PeerJournalControl::DropGroup::matches(const LogRecord& record, const TransactionPart& part) const {
-  return record.objectName == objectName && record.dataEpoch == dataEpoch && record.shardEpoch == shardEpoch &&
-      record.facetId == facet && record.txn == txn && part.firstSequence == firstSequence;
+  return identity() == identityOf(record, part);
+}
+
+PeerJournalControl::DropGroup::Identity PeerJournalControl::DropGroup::identity() const {
+  return {objectName, dataEpoch, shardEpoch, txn, firstSequence, facet};
+}
+
+PeerJournalControl::DropGroup::Identity PeerJournalControl::DropGroup::identityOf(
+    const LogRecord& record, const TransactionPart& part) {
+  return {record.objectName, record.dataEpoch, record.shardEpoch, record.txn, part.firstSequence, record.facetId};
+}
+
+PeerJournalControlReplay::PeerJournalControlReplay(const PeerJournalSource& source,
+    std::pmr::memory_resource& indexMemory)
+    : indexMemory(indexMemory), nodeId(source.nodeId, &indexMemory), instance(source.instance, &indexMemory),
+      nodeEpoch(source.nodeEpoch), dropped(&indexMemory), groups(&indexMemory), ranges(&indexMemory) {
+  KJ_REQUIRE(validSource(source), "invalid peer journal replay source");
+}
+
+bool PeerJournalControlReplay::matches(const PeerJournalSource& source) const {
+  return std::string_view(nodeId) == source.nodeId && nodeEpoch == source.nodeEpoch &&
+      std::string_view(instance) == source.instance && source.receiverEpoch != 0;
+}
+
+uint64_t PeerJournalControlReplay::trimmedThrough() const {
+  KJ_REQUIRE(!failed, "peer journal control replay already failed");
+  return trimmed;
+}
+
+void PeerJournalControlReplay::apply(const PeerJournalControl& checked) {
+  KJ_REQUIRE(!failed, "peer journal control replay already failed");
+  failed = true;
+  KJ_REQUIRE(validControl(checked), "invalid peer journal replay control");
+  KJ_REQUIRE(matches(checked.source), "peer journal control belongs to a different source");
+  if (const auto* trim = std::get_if<PeerJournalControl::Trim>(&checked.operation)) {
+    trimmed = std::max(trimmed, trim->through);
+    dropped.erase(dropped.begin(), dropped.upper_bound(trimmed));
+  } else if (const auto* drop = std::get_if<PeerJournalControl::Drop>(&checked.operation)) {
+    dropped.insert(std::upper_bound(drop->sequences.begin(), drop->sequences.end(), trimmed), drop->sequences.end());
+  } else {
+    applyGroup(std::get<PeerJournalControl::DropGroup>(checked.operation));
+  }
+  failed = false;
+}
+
+void PeerJournalControlReplay::applyGroup(const PeerJournalControl::DropGroup& operation) {
+  auto group = groups.find(operation.identity());
+  if (group == groups.end()) {
+    group = groups.emplace(Group{std::pmr::string(operation.objectName, &indexMemory), operation.dataEpoch,
+        operation.shardEpoch, operation.txn, operation.firstSequence, operation.facet}).first;
+  }
+  for (auto [first, last] : operation.ranges) {
+    auto next = ranges.lower_bound(first);
+    if (next != ranges.begin() && std::prev(next)->second.end >= first) --next;
+    if (next != ranges.end() && next->first <= first && next->second.end >= last) {
+      KJ_REQUIRE(next->second.group == &*group, "peer journal group exclusions claim the same position");
+      continue;
+    }
+    while (next != ranges.end() && next->first <= last) {
+      KJ_REQUIRE(next->second.group == &*group, "peer journal group exclusions claim the same position");
+      first = std::min(first, next->first);
+      last = std::max(last, next->second.end);
+      next = ranges.erase(next);
+    }
+    ranges.emplace_hint(next, first, Range{last, &*group});
+  }
+}
+
+PeerJournalControlReplay::Disposition PeerJournalControlReplay::classify(
+    const PeerJournalSource& source, const LogRecord& record, const TransactionPart* part) const {
+  using DropGroup = PeerJournalControl::DropGroup;
+  if (failed || !matches(source) || record.nodeEpoch != nodeEpoch || !record.nodeSeq) return Disposition::CONFLICT;
+  if (record.nodeSeq <= trimmed) return Disposition::RETIRED;
+  const auto position = ranges.upper_bound(record.nodeSeq);
+  if (position != ranges.begin()) {
+    const auto& range = std::prev(position)->second;
+    if (record.nodeSeq <= range.end) {
+      return part && range.group->view() == DropGroup::identityOf(record, *part) ?
+          Disposition::EXCLUDED : Disposition::CONFLICT;
+    }
+  }
+  if (dropped.contains(record.nodeSeq) || (part && groups.contains(DropGroup::identityOf(record, *part)))) {
+    return Disposition::EXCLUDED;
+  }
+  return Disposition::KEEP;
 }
 
 PeerJournalControlFile::PeerJournalControlFile(std::filesystem::path path, uint32_t recordLimit, uint64_t fileLimit)
@@ -452,8 +619,165 @@ PeerJournalFile::Scan PeerJournalControlFile::scan(const std::filesystem::path& 
   return {offset, End::COMPLETE};
 }
 
+std::string PeerJournalIdentity::create(const std::filesystem::path& directory, const std::string& nodeId,
+    std::string_view stackId) {
+  auto marker = journalIdentityPrefix(nodeId, stackId);
+  unsigned char random[JOURNAL_ID_BYTES];
+  KJ_REQUIRE(RAND_bytes(random, sizeof(random)) == 1, "cannot name the peer journal");
+  const auto hex = kj::encodeHex(kj::arrayPtr(random, sizeof(random)));
+  const std::string journalId(hex.begin(), hex.size());
+  marker += journalId;
+  std::string crc;
+  put(crc, crc32c(marker), CRC_BYTES);
+
+  const auto parentPath = directory.has_parent_path() ? directory.parent_path() : std::filesystem::path(".");
+  const auto name = directory.filename();
+  KJ_REQUIRE(!name.empty() && name != "." && name != "..", "invalid peer journal directory", directory.c_str());
+  auto parent = openFile(parentPath, O_RDONLY | O_DIRECTORY);
+  KJ_DEFER(closeJournalFd(parent, parentPath));
+  KJ_SYSCALL(::mkdirat(parent.get(), name.c_str(), 0700), directory.c_str());
+  auto root = openFileAt(parent.get(), name.c_str(), O_RDONLY | O_DIRECTORY, directory);
+  KJ_DEFER(closeJournalFd(root, directory));
+  KJ_SYSCALL(::mkdirat(root.get(), JOURNAL_FILES, 0700), directory.c_str());
+
+  const auto pendingPath = directory / PENDING_IDENTITY_FILE;
+  auto pending = openFileAt(root.get(), PENDING_IDENTITY_FILE, O_WRONLY | O_CREAT | O_EXCL, pendingPath);
+  KJ_DEFER(closeJournalFd(pending, pendingPath));
+  writeEntry(pending.get(), pendingPath, marker, crc);
+  syncFile(pending.get(), pendingPath);
+  // The ready name appears only after the contents have synced. Keep a
+  // failure before publication distinguishable from an initialized journal.
+  KJ_SYSCALL(::linkat(root.get(), PENDING_IDENTITY_FILE, root.get(), IDENTITY_FILE, 0), directory.c_str());
+  KJ_SYSCALL(::unlinkat(root.get(), PENDING_IDENTITY_FILE, 0), directory.c_str());
+  KJ_SYSCALL(::fsync(root.get()), directory.c_str());
+  KJ_SYSCALL(::fsync(parent.get()), parentPath.c_str());
+  return journalId;
+}
+
+std::optional<std::string> PeerJournalIdentity::load(const std::filesystem::path& directory,
+    const std::string& nodeId, std::string_view stackId) {
+  const auto prefix = journalIdentityPrefix(nodeId, stackId);
+  const auto parentPath = directory.has_parent_path() ? directory.parent_path() : std::filesystem::path(".");
+  const auto name = directory.filename();
+  KJ_REQUIRE(!name.empty() && name != "." && name != "..", "invalid peer journal directory", directory.c_str());
+  auto parent = openFile(parentPath, O_RDONLY | O_DIRECTORY);
+  KJ_DEFER(closeJournalFd(parent, parentPath));
+  int rootFd;
+  do {
+    rootFd = ::openat(parent.get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  } while (rootFd < 0 && errno == EINTR);
+  if (rootFd < 0 && errno == ENOENT) return std::nullopt;
+  if (rootFd < 0) KJ_FAIL_SYSCALL("openat(peer journal directory)", errno, directory.c_str());
+  kj::AutoCloseFd root(rootFd);
+  KJ_DEFER(closeJournalFd(root, directory));
+
+  const auto filesPath = directory / JOURNAL_FILES;
+  auto files = openFileAt(root.get(), JOURNAL_FILES, O_RDONLY | O_DIRECTORY, filesPath);
+  KJ_DEFER(closeJournalFd(files, filesPath));
+  const auto identityPath = directory / IDENTITY_FILE;
+  auto identity = openFileAt(root.get(), IDENTITY_FILE, O_RDONLY | O_NONBLOCK, identityPath);
+  KJ_DEFER(closeJournalFd(identity, identityPath));
+  struct stat status;
+  KJ_SYSCALL(::fstat(identity.get(), &status), identityPath.c_str());
+  const size_t bodyBytes = prefix.size() + 2 * JOURNAL_ID_BYTES;
+  KJ_REQUIRE(S_ISREG(status.st_mode) && status.st_size >= 0 && uint64_t(status.st_size) == bodyBytes + CRC_BYTES,
+      "invalid peer journal identity file", identityPath.c_str());
+  std::string marker(bodyBytes + CRC_BYTES, '\0');
+  readExactly(identity.get(), marker);
+  const auto body = std::string_view(marker).substr(0, bodyBytes);
+  KJ_REQUIRE(body.starts_with(prefix) && get(marker, bodyBytes, CRC_BYTES) == crc32c(body),
+      "peer journal identity is damaged or belongs to another node or stack", identityPath.c_str());
+  const auto journalId = body.substr(prefix.size());
+  KJ_REQUIRE(isLowerHex(journalId), "invalid peer journal identifier", identityPath.c_str());
+  // A previous process may have stopped between publication and directory
+  // sync. Do not return the identity until both names have durable entries.
+  KJ_SYSCALL(::fsync(root.get()), directory.c_str());
+  KJ_SYSCALL(::fsync(parent.get()), parentPath.c_str());
+  return std::string(journalId);
+}
+
 PeerJournalRecovery::Scan PeerJournalRecovery::scan(const std::filesystem::path& directory, Limits limits,
     kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
+    kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData) {
+  return scanFiles(directory, limits, false, kj::mv(visitControl), kj::mv(visitData));
+}
+
+PeerJournalRecovery::StartupScan PeerJournalRecovery::scanStartup(const std::filesystem::path& directory,
+    const std::string& nodeId, std::string_view stackId, Limits limits,
+    kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
+    kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData) {
+  StartupScan result;
+  try {
+    if (isUnpublishedEmptyJournal(directory)) {
+      result.refusal = "peer journal has no published identity or records. Verify it was never initialized, "
+          "then remove the empty journal directory before retrying initialization: " + directory.string();
+      return result;
+    }
+    result.journalId = PeerJournalIdentity::load(directory, nodeId, stackId);
+    if (!result.journalId) {
+      result.status = StartupScan::Status::ABSENT;
+      return result;
+    }
+    if (std::filesystem::exists(std::filesystem::symlink_status(directory / "rewrite"))) {
+      result.refusal = "peer journal rewrite publication is incomplete";
+      return result;
+    }
+    result.files = scanFiles(directory / JOURNAL_FILES, limits, true, kj::mv(visitControl), kj::mv(visitData));
+    if (const auto& missing = result.files->firstMissing) {
+      const auto suffix = missing->kind == Kind::CONTROL ? ".control" : ".data";
+      result.refusal = "peer journal generation is missing without retirement evidence: " +
+          std::to_string(missing->generation) + suffix;
+    } else if (result.files->end == End::INCOMPLETE) {
+      result.refusal = "peer journal scan has incomplete coverage";
+    } else {
+      result.status = StartupScan::Status::SCANNED;
+    }
+  } catch (const kj::Exception& error) {
+    result.refusal = error.getDescription().cStr();
+  } catch (const std::filesystem::filesystem_error& error) {
+    result.refusal = error.what();
+  } catch (const std::bad_alloc&) {
+    result.refusal = "peer journal startup memory allocation failed";
+  }
+  return result;
+}
+
+const PeerJournalControlReplay* PeerJournalRecovery::StartupControls::find(const PeerJournalSource& source) const {
+  const auto found = sources.find(SourceView{source.nodeId, source.nodeEpoch, source.instance});
+  return found == sources.end() ? nullptr : &found->second;
+}
+
+void PeerJournalRecovery::StartupControls::apply(const PeerJournalControl& control) {
+  const auto& source = control.source;
+  const SourceView key{source.nodeId, source.nodeEpoch, source.instance};
+  auto found = sources.lower_bound(key);
+  if (found == sources.end() || sources.key_comp()(key, found->first)) {
+    auto& indexMemory = *sources.get_allocator().resource();
+    found = sources.try_emplace(found,
+        Source{std::pmr::string(source.nodeId, &indexMemory), source.nodeEpoch,
+            std::pmr::string(source.instance, &indexMemory)},
+        source, indexMemory);
+  }
+  found->second.apply(control);
+}
+
+PeerJournalRecovery::StartupReplay PeerJournalRecovery::replayStartup(const std::filesystem::path& directory,
+    const std::string& nodeId, std::string_view stackId, Limits limits, std::pmr::memory_resource& indexMemory,
+    kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&, const PeerJournalControlReplay*)> stageData) {
+  StartupReplay result;
+  auto& controls = result.controls.emplace(indexMemory);
+  result.scan = scanStartup(directory, nodeId, stackId, limits,
+      [&](uint64_t, PeerJournalControl&& control) { controls.apply(control); },
+      [&](uint64_t generation, PeerJournalFile::Entry&& entry) {
+    const auto* replay = controls.find(entry.source);
+    stageData(generation, std::move(entry), replay);
+  });
+  if (result.scan.status != StartupScan::Status::SCANNED) result.controls.reset();
+  return result;
+}
+
+PeerJournalRecovery::Scan PeerJournalRecovery::scanFiles(const std::filesystem::path& directory, Limits limits,
+    bool requireContiguousGenerations, kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
     kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData) {
   KJ_REQUIRE(std::filesystem::is_directory(std::filesystem::symlink_status(directory)),
       "invalid peer journal directory", directory.c_str());
@@ -480,6 +804,22 @@ PeerJournalRecovery::Scan PeerJournalRecovery::scan(const std::filesystem::path&
   std::sort(result.extents.begin(), result.extents.end(), [](const Extent& a, const Extent& b) {
     return std::tie(a.kind, a.generation) < std::tie(b.kind, b.generation);
   });
+  if (requireContiguousGenerations) {
+    Kind lane = Kind::CONTROL;
+    uint64_t expected = 1;
+    for (const auto& extent : result.extents) {
+      if (extent.kind != lane) {
+        lane = extent.kind;
+        expected = 1;
+      }
+      if (extent.generation != expected) {
+        result.end = End::INCOMPLETE;
+        result.firstMissing = MissingGeneration{lane, expected};
+        return result;
+      }
+      ++expected;
+    }
+  }
   using FileEnd = PeerJournalFile::Scan::End;
   for (auto current = result.extents.begin(); current != result.extents.end(); ++current) {
     auto& extent = *current;
@@ -495,7 +835,7 @@ PeerJournalRecovery::Scan PeerJournalRecovery::scan(const std::filesystem::path&
       });
     }
     const bool complete = extent.checked->end == FileEnd::COMPLETE;
-    KJ_REQUIRE(complete ? extent.checked->through == extent.bytes : extent.checked->through < extent.bytes,
+    KJ_REQUIRE((complete ? extent.checked->through == extent.bytes : extent.checked->through < extent.bytes),
         "peer journal file changed since discovery", directory.c_str(), extent.generation);
     if (complete) continue;
     const auto hasLaterBytes = [&](const Extent& later) { return later.kind == extent.kind && later.bytes != 0; };
