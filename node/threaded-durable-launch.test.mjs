@@ -2705,8 +2705,9 @@ fixtureRun: try {
 
     if (httpIsolation) {
       for (let attempt = 0; attempt < 3; ++attempt) {
-        // The HTTP response can arrive before its event finishes retiring.
-        const before = await waitForAdmission(socketPath, 0, 0, { running: 0 });
+        // Foreground completion can precede return of the session attempt's credit.
+        const before = await waitForAdmission(socketPath, 0, 0,
+          { running: 0, retainedAttemptBytes: 0 });
         let caller;
         const aborted = new Promise((resolve, reject) => {
           caller = get(`http://127.0.0.1:${port}/first?hold&cancelable`, response => {
@@ -2729,9 +2730,11 @@ fixtureRun: try {
         // Send a TCP reset explicitly while response headers are pending.
         caller.socket.resetAndDestroy();
         assert.equal((await aborted).code, 'ECONNRESET');
-        const drained = await waitForAdmission(socketPath, 0, 0, { running: 0 });
+        const drained = await waitForAdmission(socketPath, 0, 0,
+          { running: 0, retainedAttemptBytes: 0 });
         for (const field of ['reservedBytes', 'reservedDescriptors', 'residentRoots',
           'actorResets', 'isolateResets']) assert.equal(drained[field], before[field], field);
+        console.log(JSON.stringify({event: 'http-cancellation-settled', attempt: attempt + 1, before, drained}));
         assert.equal(await request('/first?aborts'), attempt + 1);
         assert.deepEqual(await request('/first'), initial);
         assert.deepEqual(await request('/other'), other);
