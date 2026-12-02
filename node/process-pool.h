@@ -54,6 +54,11 @@ struct NativeInvocationOutcomes {
   bool resultUncertain = false;
 };
 
+struct DiagnosticBodylessPipeline {
+  kj::Maybe<kj::ForkedPromise<void>> receipt;
+  kj::Maybe<v1::rpc::EventDispatcher::Client> replacement;
+};
+
 class ProcessCall final {
 public:
   ~ProcessCall();
@@ -84,6 +89,7 @@ public:
   std::function<void(PreExecutionRefusal, kj::StringPtr)> onNativeRefused;
   std::shared_ptr<NativeInvocationOutcomes> nativeOutcomes;
   bool ordinaryCpuHeadroom = true;
+  std::shared_ptr<DiagnosticBodylessPipeline> diagnosticBodylessPipeline;
 private:
   friend class ProcessPool;
   explicit ProcessCall(std::shared_ptr<ProcessGeneration> process,

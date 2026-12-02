@@ -98,9 +98,10 @@ public:
     // Registration is synchronous and must finish before this open enters the wire queue.
     // Destroying an unsent open drops its payload and capabilities without issuing a sequence.
     kj::Promise<NativeExecutionOpenResult> send(
-        kj::FunctionParam<void(const NativeExecutionAttempt&)> registerAttempt) {
+        kj::FunctionParam<void(const NativeExecutionAttempt&)> registerAttempt,
+        v1::rpc::EventDispatcher::Client* promisedDispatcher = nullptr) {
       KJ_REQUIRE(session != nullptr, "native execution open already submitted");
-      return session->submitOpen(*this, registerAttempt);
+      return session->submitOpen(*this, registerAttempt, promisedDispatcher);
     }
 
   private:
@@ -415,7 +416,8 @@ private:
   };
 
   kj::Promise<NativeExecutionOpenResult> submitOpen(PreparedOpen& open,
-      kj::FunctionParam<void(const NativeExecutionAttempt&)> registerAttempt) {
+      kj::FunctionParam<void(const NativeExecutionAttempt&)> registerAttempt,
+      v1::rpc::EventDispatcher::Client* promisedDispatcher) {
     auto& state = *execution;
     KJ_REQUIRE(!state.draining, "cannot open a native execution attempt on a draining session");
     KJ_REQUIRE(!state.submitting, "cannot submit another native open during attempt registration");
@@ -430,6 +432,20 @@ private:
     KJ_DEFER(state.submitting = false);
     registerAttempt(attempt);
     auto sent = request.send();
+    if (promisedDispatcher != nullptr) {
+      // The generated union pipeline omits getPrepared(). The result is
+      // pointer0 in OpenResults; its prepared dispatcher is pointer1. A
+      // refused result leaves that pointer null, breaking dependent calls.
+      auto& root = static_cast<v1::rpc::NativeExecutionSession::OpenResults::Pipeline&>(sent);
+      capnp::AnyPointer::Pipeline pipeline(capnp::PipelineHook::from(root).addRef());
+      auto dispatcher = v1::rpc::EventDispatcher::Client(
+          pipeline.getPointerField(0).getPointerField(1).asCap());
+      if (open.values.get() != nullptr)
+        dispatcher = capnp::reverseMembrane(kj::mv(dispatcher), open.values->addRef());
+      dispatcher = self->retainInvocation(kj::mv(dispatcher));
+      if (self->bulk) dispatcher = kj::heap<SharedDispatcher>(kj::mv(dispatcher), self->bulk);
+      *promisedDispatcher = kj::mv(dispatcher);
+    }
     if (!state.submittedOpen) {
       state.submittedOpen = true;
       if (state.firstSubmission.get() != nullptr) {

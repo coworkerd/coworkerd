@@ -2352,8 +2352,10 @@ public:
 
   OpenEvent open(std::shared_ptr<const VersionDefinition> version, std::string kind,
       SharedVersionPins pins, double deadline = 0, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
-      std::shared_ptr<coworkerd::RequestLease> requestLease = {}) {
+      std::shared_ptr<coworkerd::RequestLease> requestLease = {}, bool diagnosticBodylessPipeline = false) {
     auto process = selectProcess(version->workerId);
+    if (diagnosticBodylessPipeline)
+      process->diagnosticBodylessPipeline = std::make_shared<coworkerd::DiagnosticBodylessPipeline>();
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
     auto sequence = check.sequence ? check.sequence : nextSequence++;
@@ -2701,10 +2703,12 @@ public:
       std::shared_ptr<const VersionDefinition> version,
       std::string kind,
       ChildAllocation allocation, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
-      const coworkerd::ProcessCall* retired = nullptr) {
+      const coworkerd::ProcessCall* retired = nullptr, bool diagnosticBodylessPipeline = false) {
     if (slot) { slot->timing = allocation.timing; slot->entrypoint = allocation.entrypoint; slot->nativeProps = allocation.nativeProps; }
     KJ_REQUIRE(!allocation.nativeProps || slot, "loopback props require an invocation admission slot");
     auto process = selectProcess(version->workerId, retired);
+    if (diagnosticBodylessPipeline)
+      process->diagnosticBodylessPipeline = std::make_shared<coworkerd::DiagnosticBodylessPipeline>();
     auto sequence = retired ? retired->invocationSequence : check.sequence ? check.sequence : nextSequence++;
     auto invocationId = this->invocationId(sequence);
     const auto budget = invocationBudget(*version);
@@ -5024,8 +5028,9 @@ private:
 class AdmissionHttpService final: public kj::HttpService {
 public:
   AdmissionHttpService(kj::Own<kj::HttpService> inner, std::shared_ptr<AdmissionSlot> slot,
-      const kj::HttpHeaderTable& headers, std::optional<double> localIngressAt)
-      : inner(std::move(inner)), slot(std::move(slot)), headers(headers), localIngressAt(localIngressAt) {}
+      const kj::HttpHeaderTable& headers, std::optional<double> localIngressAt,
+      capnp::HttpOverCapnpFactory& factory)
+      : inner(std::move(inner)), slot(std::move(slot)), headers(headers), localIngressAt(localIngressAt), factory(factory) {}
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& requestHeaders,
       kj::AsyncInputStream& body, Response& response) override {
     auto finish = kj::defer([this, slot = slot] {
@@ -5069,6 +5074,30 @@ public:
           .catch_([process = slot->process](kj::Exception&& error) -> kj::Promise<void> {
         return process->rejectAfterCrash(kj::mv(error));
       });
+      if (slot->process && slot->process->diagnosticBodylessPipeline) {
+        auto state = slot->process->diagnosticBodylessPipeline;
+        request = kj::mv(request).catch_([this, state, method, url, &requestHeaders, &body,
+            response = tracked.get()](kj::Exception&& error) mutable -> kj::Promise<void> {
+          const bool prepared = co_await KJ_REQUIRE_NONNULL(state->receipt).addBranch().then(
+              [] { return true; }, [](kj::Exception&&) { return false; });
+          // Let the ingress's original open-refusal path answer. A broken
+          // promised capability must not race it with a generic HTTP error.
+          if (!prepared) co_return co_await kj::Promise<void>(kj::NEVER_DONE);
+          KJ_IF_SOME(replacement, state->replacement) {
+            // The process pool set this only after a matching FENCED refusal
+            // and the existing single reselection returned Prepared.
+            KJ_REQUIRE((method == kj::HttpMethod::GET || method == kj::HttpMethod::HEAD) &&
+                body.tryGetLength().orDefault(1) == 0 && !response->hasStarted());
+            auto dispatcher = rpc::EventDispatcher::Client(
+                kj::heap<RpcDescriptorDispatcher>(kj::cp(replacement), slot));
+            auto getHttp = dispatcher.getHttpServiceRequest().send();
+            auto service = factory.capnpToKj(getHttp.getHttp());
+            auto retry = service->request(method, url, requestHeaders, body, *response);
+            co_return co_await kj::mv(retry).attach(kj::mv(service), kj::mv(getHttp), kj::mv(dispatcher));
+          }
+          throw kj::mv(error);
+        });
+      }
       co_await kj::mv(request).attach(std::move(finish));
       answered = true;
       phaseTiming("request-through-body", started, slot->process);
@@ -5155,6 +5184,7 @@ private:
   std::shared_ptr<AdmissionSlot> slot;
   const kj::HttpHeaderTable& headers;
   std::optional<double> localIngressAt;
+  capnp::HttpOverCapnpFactory& factory;
 };
 class AdmissionDispatcher final: public rpc::EventDispatcher::Server {
 public:
@@ -5194,7 +5224,7 @@ private:
       });
     }
     auto service = kj::heap<AdmissionHttpService>(
-        factory.capnpToKj(call.getHttp(), {}, kj::mv(onResponseComplete)), slot, headers, localIngressAt);
+        factory.capnpToKj(call.getHttp(), {}, kj::mv(onResponseComplete)), slot, headers, localIngressAt, factory);
     phaseTiming("in-flight-wrapper", started, slot->process);
     return service;
   }
@@ -5922,7 +5952,8 @@ public:
 
   // `forwarded`: the call went to another node; `placedOn`: the node it went to.
   kj::Promise<rpc::EventDispatcher::Client> place(std::shared_ptr<const VersionDefinition> version,
-      ChildAllocation allocation, bool* forwarded = nullptr, std::string* placedOn = nullptr) {
+      ChildAllocation allocation, bool* forwarded = nullptr, std::string* placedOn = nullptr,
+      std::function<void(OpenEvent&)> diagnosticBeforeReceipt = {}) {
     if (allocation.timing) allocation.timing->treeId = allocation.treeId;
     pathMark(allocation.timing, "placement-start");
     const auto& config = server.placementConfig();
@@ -6021,7 +6052,8 @@ public:
           }
           try {
             auto opened = server.executeAllocated(version, allocation.ingressRoot ? "ingress" : "binding",
-                allocation, slot, check, retired.get());
+                allocation, slot, check, retired.get(), bool(diagnosticBeforeReceipt));
+            if (diagnosticBeforeReceipt) diagnosticBeforeReceipt(opened);
             // Commit placement only after the native admission decision.
             co_await kj::mv(opened.ready);
             result = {std::move(opened.dispatcher), std::nullopt, false};
@@ -9110,7 +9142,8 @@ public:
       kj::HttpHeaders headers,
       kj::AsyncInputStream& requestBody,
       kj::HttpService::Response& response, std::shared_ptr<coworkerd::RequestLease> requestLease,
-      SharedPathTiming timing, std::string target, std::unique_ptr<IngressWebSocket> webSocket) {
+      SharedPathTiming timing, std::string target, std::unique_ptr<IngressWebSocket> webSocket,
+      bool* diagnosticPrepared = nullptr) {
     const auto requestLength = requestBody.tryGetLength();
     const bool bodylessRead = (method == kj::HttpMethod::GET || method == kj::HttpMethod::HEAD) &&
         requestLength.orDefault(1) == 0;
@@ -9137,6 +9170,12 @@ public:
     auto body = kj::newOneWayPipe(requestLength);
     auto ownHeaders = kj::heap(kj::mv(headers));
     auto backend = workerService->request(method, url, *ownHeaders, *body.in, ref);
+    kj::Promise<void> diagnosticReceipt = kj::READY_NOW;
+    if (diagnosticPrepared != nullptr) {
+      KJ_REQUIRE(bodylessRead && !webSocket);
+      diagnosticReceipt = kj::mv(opened.ready);
+      opened.ready = kj::READY_NOW;
+    }
     ref.track(kj::mv(backend).attach(kj::mv(body.in), kj::mv(workerService), kj::mv(getHttp), kj::mv(url),
         kj::mv(ownHeaders), kj::mv(opened.ready)));
     auto upload = requestBody.pumpTo(*body.out)
@@ -9145,6 +9184,10 @@ public:
       // of retaining it until the response pump also finishes, which would deadlock duplex echo.
       out = nullptr;
     });
+    if (diagnosticPrepared != nullptr) {
+      co_await kj::mv(diagnosticReceipt);
+      *diagnosticPrepared = true;
+    }
     co_await kj::joinPromisesFailFast(kj::arr(kj::mv(upload), ref.whenDone()));
     pathMark(timing, "response-end");
     if (timing) timing->emit();
@@ -9949,7 +9992,25 @@ private:
       if (webSocket) webSocket->treeId = allocation.treeId;
       bool proxy = false;
       std::string placedOn;
-      auto dispatcher = co_await peerForwarder.place(selected.version, allocation, &proxy, &placedOn);
+      kj::Maybe<kj::Promise<void>> earlyHttp;
+      bool diagnosticPrepared = false;
+      std::function<void(OpenEvent&)> beforeReceipt;
+      if (!webSocket && (method == kj::HttpMethod::GET || method == kj::HttpMethod::HEAD) &&
+          requestBody.tryGetLength().orDefault(1) == 0) {
+        beforeReceipt = [&](OpenEvent& opened) {
+          auto ready = kj::mv(opened.ready).fork();
+          opened.ready = ready.addBranch();
+          earlyHttp = forwarder.forward({kj::cp(opened.dispatcher), ready.addBranch()}, method,
+              kj::str("http://", host.c_str(), url), headers.clone(), requestBody, response, requestLease,
+              timing, selected.version->key(), nullptr, &diagnosticPrepared).eagerlyEvaluate(nullptr);
+        };
+      }
+      auto dispatcher = co_await peerForwarder.place(selected.version, allocation, &proxy, &placedOn,
+          std::move(beforeReceipt));
+      if (!proxy && !placedOn.empty()) {
+        KJ_IF_SOME(pending, earlyHttp) co_return co_await kj::mv(pending);
+      }
+      earlyHttp = kj::none;
       if (webSocket) { webSocket->forwarded = proxy; webSocket->executingNodeId = placedOn; }
       if (proxy) server.proxyIngress(true);
       auto proxySlot = kj::defer([&] { if (proxy) server.proxyIngress(false); });
@@ -10004,8 +10065,21 @@ private:
     try {
     auto targetKey = selected.version->key();
     auto opening = slot;
+    const bool bodylessPipeline = !webSocket &&
+        (method == kj::HttpMethod::GET || method == kj::HttpMethod::HEAD) && requestBody.tryGetLength().orDefault(1) == 0;
     auto opened = server.open(std::move(selected.version), "ingress", std::move(selected.pins), deadline,
-        std::move(slot), check, requestLease);
+        std::move(slot), check, requestLease, bodylessPipeline);
+    if (bodylessPipeline) {
+      bool prepared = false;
+      try {
+        co_return co_await forwarder.forward(std::move(opened), method, kj::str("http://", host.c_str(), url),
+            headers.clone(), requestBody, response, requestLease, timing, std::move(targetKey),
+            std::move(webSocket), &prepared);
+      } catch (const kj::Exception& error) {
+        if (prepared) throw;
+        processFailure = server.ordinaryOpenFailure(*opening, error);
+      }
+    } else {
     try {
       co_await kj::mv(opened.ready);
     } catch (const kj::Exception& error) {
@@ -10017,6 +10091,7 @@ private:
       co_return co_await forwarder.forward(
           std::move(opened), method, kj::str("http://", host.c_str(), url), headers.clone(),
           requestBody, response, requestLease, timing, std::move(targetKey), std::move(webSocket));
+    }
     }
     } catch (const ProcessUnavailable& error) {
       processFailure = server.processRefusal(error, true);

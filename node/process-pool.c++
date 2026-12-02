@@ -465,7 +465,8 @@ public:
       std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
       kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
       std::shared_ptr<ProcessCall> sqlCall, std::shared_ptr<RequestLease> lease,
-      std::shared_ptr<const ProcessCall> call);
+      std::shared_ptr<const ProcessCall> call,
+      kj::Own<kj::PromiseFulfiller<v1::rpc::EventDispatcher::Client>> earlyDispatcher = {});
   kj::Own<kj::NetworkAddress> address;
   OpenEvent open(kj::StringPtr descriptor, std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
       kj::Maybe<capnp::Capability::Client> budgetLifetime, std::function<void()> onDispatched,
@@ -475,6 +476,18 @@ public:
     auto ready = kj::newPromiseAndFulfiller<void>();
     auto refusal = threadedDurable ? kj::newPromiseAndFulfiller<PreExecutionRefusal>()
         : kj::PromiseFulfillerPair<PreExecutionRefusal>{PreExecutionRefusal::NONE, {}};
+    if (call && call->diagnosticBodylessPipeline) {
+      KJ_REQUIRE(!threadedDurable && !pendingDurableAdmission);
+      auto early = kj::newPromiseAndFulfiller<v1::rpc::EventDispatcher::Client>();
+      auto diagnostic = call->diagnosticBodylessPipeline;
+      diagnostic->receipt = kj::mv(ready.promise).fork();
+      tasks.add(openThreaded(kj::str(descriptor), std::move(nativeProps), kj::mv(budgetLifetime),
+          std::move(onDispatched), std::move(onRefused), kj::mv(ready.fulfiller),
+          kj::mv(refusal.fulfiller), std::move(sqlCall), std::move(lease), std::move(call),
+          kj::mv(early.fulfiller)).ignoreResult().catch_([](kj::Exception&&) {}));
+      return {v1::rpc::EventDispatcher::Client(kj::mv(early.promise)),
+          KJ_REQUIRE_NONNULL(diagnostic->receipt).addBranch(), kj::mv(refusal.promise)};
+    }
     v1::rpc::EventDispatcher::Client dispatcher(openThreaded(kj::str(descriptor), std::move(nativeProps),
         kj::mv(budgetLifetime), std::move(onDispatched), std::move(onRefused), kj::mv(ready.fulfiller),
         kj::mv(refusal.fulfiller), std::move(sqlCall), std::move(lease), std::move(call)));
@@ -791,7 +804,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
     kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
-    std::shared_ptr<ProcessCall> sqlCall, std::shared_ptr<RequestLease> lease, std::shared_ptr<const ProcessCall> call) {
+    std::shared_ptr<ProcessCall> sqlCall, std::shared_ptr<RequestLease> lease, std::shared_ptr<const ProcessCall> call,
+    kj::Own<kj::PromiseFulfiller<v1::rpc::EventDispatcher::Client>> earlyDispatcher) {
   auto lifetime = shared_from_this();
   KJ_REQUIRE(deferredDeletes != nullptr);
   ExecutionSession connection;
@@ -1044,6 +1058,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
         if (attemptRecord && attemptRecord->outcome == Outcome::PENDING_RECEIPT)
           attemptRecord->outcome = Outcome::UNCERTAIN;
       });
+      v1::rpc::EventDispatcher::Client promisedDispatcher = nullptr;
       auto submitted = connection->prepareOpen(invocationId.getString(), descriptor, props,
           kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease), !threadedDurable && call->ordinaryCpuHeadroom)
           .send([&](const NativeExecutionAttempt& attempt) {
@@ -1076,7 +1091,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
               endpoint.executionOwner, endpoint.executionIncarnation, endpoint.sessionIncarnation, sequence,
               openBytes};
         }
-      });
+      }, earlyDispatcher.get() != nullptr && earlyDispatcher->isWaiting() ? &promisedDispatcher : nullptr);
+      if (earlyDispatcher.get() != nullptr && earlyDispatcher->isWaiting())
+        earlyDispatcher->fulfill(kj::mv(promisedDispatcher));
       auto cancelPendingSql = kj::defer([&] {
         if (sqlCall) sqlCall->sqlClientDisconnected();
       });
@@ -1229,11 +1246,14 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       KJ_REQUIRE(!sqlCall || !sqlCall->sqlClientGone, "SQL client disconnected before native application entry");
       cancelPendingSql.cancel();
       traceOpen("prepared");
+      if (call->diagnosticBodylessPipeline && reselected)
+        call->diagnosticBodylessPipeline->replacement = kj::cp(prepared.dispatcher);
       if (refused.get() != nullptr) refused->fulfill(PreExecutionRefusal::NONE);
       ready->fulfill();
       co_return kj::mv(prepared.dispatcher);
     }
   } catch (const kj::Exception& error) {
+    if (earlyDispatcher.get() != nullptr && earlyDispatcher->isWaiting()) earlyDispatcher->reject(error.clone());
     if (refused.get() != nullptr && refused->isWaiting()) refused->fulfill(PreExecutionRefusal::NONE);
     if (ready->isWaiting()) ready->reject(error.clone());
     throw;

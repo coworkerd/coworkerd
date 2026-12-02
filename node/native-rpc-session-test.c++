@@ -356,6 +356,33 @@ void exerciseExecutionReceipts() {
   expectFailure(session->prepareOpen("future-refusal", "unknown-refusal").send(registerAttempt), "unknown refusal");
   expectFailure(session->prepareOpen("future-owner", "unknown-owner").send(registerAttempt), "known owner and resource");
 
+  // Send against the promised dispatcher before observing either open receipt.
+  // A refused result has no dispatcher, so no getHttpService handler may run.
+  {
+    const auto before = dispatches;
+    rpc::EventDispatcher::Client promised = nullptr;
+    auto receipt = session->prepareOpen("pipeline-refused", "capacity").send(registerAttempt, &promised);
+    auto http = promised.getHttpServiceRequest().send();
+    auto result = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(receipt)).wait(io.waitScope);
+    KJ_REQUIRE(result.is<coworkerd::NativeExecutionRefused>());
+    auto& denied = result.get<coworkerd::NativeExecutionRefused>();
+    KJ_REQUIRE(denied.reason == rpc::NativeExecutionRefusal::CAPACITY &&
+        denied.owner == rpc::NativeResourceOwner::MAILBOX && denied.resource == rpc::NativeResource::MEMORY);
+    bool rejected = false;
+    try { timer.timeoutAfter(5 * kj::SECONDS, kj::mv(http)).wait(io.waitScope); }
+    catch (const kj::Exception&) { rejected = true; }
+    KJ_REQUIRE(rejected && dispatches == before, "refused promised dispatcher entered a handler");
+  }
+  {
+    const auto before = dispatches;
+    rpc::EventDispatcher::Client promised = nullptr;
+    auto receipt = session->prepareOpen("pipeline-prepared", "accepted").send(registerAttempt, &promised);
+    auto http = promised.getHttpServiceRequest().send();
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(http)).wait(io.waitScope);
+    auto result = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(receipt)).wait(io.waitScope);
+    KJ_REQUIRE(result.is<coworkerd::NativeExecutionPrepared>() && dispatches == before + 1);
+  }
+
   auto received = kj::newPromiseAndFulfiller<void>();
   auto dropped = kj::newPromiseAndFulfiller<void>();
   auto unanswered = session->prepareOpen("sixth", "held", kj::none, nullptr, 0,
@@ -370,7 +397,7 @@ void exerciseExecutionReceipts() {
   } catch (const kj::Exception& error) {
     KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED, error);
   }
-  KJ_REQUIRE(opens.size() == 10 && opens == registered && dispatches == 1);
+  KJ_REQUIRE(opens.size() == 12 && opens == registered && dispatches == 2);
   session.reset();
   timer.timeoutAfter(5 * kj::SECONDS, deferredDeletes.onEmpty()).wait(io.waitScope);
 }
