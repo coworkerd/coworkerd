@@ -178,6 +178,7 @@ function stateEvidence(current) {
     placement: { ingressPlacement: current.placement.ingressPlacement, inFlight: current.placement.inFlight },
     descriptors: current.processes.invocationDescriptors,
     memory: current.processes.nativeExecutionMemory,
+    daemonMemory: current.memory,
     webSockets: current.webSockets,
     clients: clients(),
   };
@@ -250,6 +251,7 @@ async function readState(phase, expectedOpen, releasedFrom) {
     placement: last.placement,
     descriptors: last.descriptors,
     memory: last.memory,
+    daemonMemory: last.daemonMemory,
     clients: last.clients,
     webSockets: last.webSockets,
     socketCounts: { limit: last.webSockets.limitPerNode, inUse: last.webSockets.inUse,
@@ -349,14 +351,31 @@ try {
     assert.ok(ceiling > 0 && sockets.every(socket => socket.readyState === WebSocket.OPEN));
     full = await readState('resource-boundary', ceiling);
     const atCeiling = await plain(url);
-    if (!available(atCeiling)) capacity(atCeiling);
+    if (full.daemonMemory.daemonWebSocketRefusal === 'node memory' || expectedResource === 'descriptors') {
+      assert.ok(available(atCeiling), 'plain HTTP serves beside the WebSocket refusal');
+    } else if (!available(atCeiling)) {
+      capacity(atCeiling);
+    }
     await record('resource-boundary', { open: ceiling, largestOpenBeforeRefusal, below, atCeiling, full, refusals });
   }
 
   const ceiling = sockets.length;
   assert.ok(ceiling >= 2, 'the release check needs a connection to keep serving');
-  const releaseCount = releaseSmoke ? 1 : Math.min(16, ceiling - 1);
-  const closeCodes = await closeNormally(sockets.splice(-releaseCount));
+  let closeCodes = await closeNormally(sockets.splice(-(releaseSmoke ? 1 : Math.min(16, ceiling - 1))));
+  if (!bounded && full.daemonMemory.daemonWebSocketRefusal === 'node memory') {
+    for (;;) {
+      const memory = await eventually('sample after socket release', async () => {
+        const memory = (await cluster.state(node)).memory;
+        assert.ok(memory.daemonAdmissionBytes < full.daemonMemory.daemonAdmissionBytes);
+        return memory;
+      }, { timeout: 3000, interval: 100 });
+      if (memory.daemonWebSocketRefusal === null) break;
+      assert.ok(sockets.length > 1, 'admission resumes while an existing socket still serves');
+      const count = Math.min(Math.max(16, Math.ceil(ceiling / 16)), sockets.length - 1);
+      closeCodes = closeCodes.concat(await closeNormally(sockets.splice(-count)));
+    }
+  }
+  const releaseCount = closeCodes.length;
   await record('client-close', { closeCodes, clients: clients() });
   assert.deepEqual(closeCodes, Array(releaseCount).fill(1000));
   const recovered = await eventually('plain request after clients close', async () => {
