@@ -59,7 +59,7 @@ struct InvocationBudget {
   }
 };
 
-enum class PreExecutionRefusal { NONE, CAPACITY, STORAGE_CLOSE_UNCONFIRMED, UNAVAILABLE };
+enum class PreExecutionRefusal { NONE, CAPACITY, STORAGE_CLOSE_UNCONFIRMED, UNAVAILABLE, RETIRING, LEASE_EXPIRED };
 
 struct DurableStartRefusal {
   uint32_t status;
@@ -79,6 +79,16 @@ inline constexpr DurableStartRefusal durableStartRefusalContract(PreExecutionRef
     return {503, "OVERLOADED",
         "The durable process refused the call before it started. The operation did not execute and can be retried.",
         true, true};
+  }
+  if (refusal == PreExecutionRefusal::UNAVAILABLE) {
+    return {503, "DO_UNAVAILABLE", "The durable execution owner was unavailable before the operation started.",
+        true, true};
+  }
+  if (refusal == PreExecutionRefusal::RETIRING) {
+    return {503, "DO_UNAVAILABLE", "The process generation is retiring. The operation did not execute.", true, true};
+  }
+  if (refusal == PreExecutionRefusal::LEASE_EXPIRED) {
+    return {503, "LEASE_EXPIRED", "The durable routing lease expired before the operation started.", true, false};
   }
   return {503, "RESULT_UNCERTAIN", "execution result uncertain", false, false};
 }

@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -5,13 +6,15 @@ import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAd
   webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
-import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementSaturation, ingressPlacementAllBusy,
-  ingressPlacementUnrelatedStreams, ingressPlacementLiveSaturation, placementStreamWorker } from './ingress-placement.mjs';
+import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementHopLimit, ingressPlacementSaturation, ingressPlacementAllBusy,
+  ingressPlacementUnrelatedStreams, ingressPlacementLiveSaturation, placementHoldBudget, placementHoldWorker,
+  placementHopDescriptorLimit, placementStreamWorker } from './ingress-placement.mjs';
 import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
 import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner, statelessColdWait, statelessColdCancel,
-  statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers } from './stateless-copy-lifecycle.mjs';
+  statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers, statelessTenantWaitingIsolation }
+  from './stateless-copy-lifecycle.mjs';
 import { statelessPlacementOptions, statelessPlacementReceipt } from './stateless-placement-receipt.mjs';
 import { statelessDaemonAdmission } from './stateless-daemon-admission.mjs';
 import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connectedRequestLease,
@@ -26,6 +29,7 @@ import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from
 import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
+import { sessionLossOptions, sessionLossOutcomes } from './session-loss-outcomes.mjs';
 
 const leaseCases = {
   'live-request-lease': connectedRequestLease,
@@ -42,6 +46,18 @@ const requestLeaseNode = () => ({
   ingressPlacement: true, placement: { homeProbability: 1, subcalls: 'home' },
   ingress: { tcpKeepalive: { idleSeconds: 1, intervalSeconds: 1, probes: 2 } },
 });
+
+async function checkNativeDurableEvents(cluster, kind, minimum, test) {
+  await test(cluster);
+  const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', ...cluster.nodes]);
+  const receipts = [...logs.matchAll(/^\[native-shared-test\] (\{[^\n]+\})$/gm)]
+    .map(match => JSON.parse(match[1]))
+    .filter(row => row.kind === kind && row.phase === 'prepared' && row.role === 'durable');
+  assert.ok(receipts.length >= minimum, `expected at least ${minimum} prepared native ${kind} events`);
+  assert.equal(new Set(receipts.map(row => row.invocationId)).size, receipts.length);
+  assert.ok(receipts.every(row => row.session > 0 && row.generation > 0 && row.sequence > 0));
+  console.log(`Verified ${receipts.length} prepared native ${kind} events.`);
+}
 
 async function runSuite(selected, kernel, signal, options) {
   const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-cluster-')), kernel, signal, options);
@@ -75,7 +91,7 @@ async function runSuite(selected, kernel, signal, options) {
 const webSocketAdmissionOptions = {
   webSocketsPerNode: 2,
   // Keep the durable pool fixed while checking the descriptor reserve.
-  configureNode: () => ({ processPool: { count: 1, inFlightLimit: 512 } }),
+  configureNode: () => ({ processPool: { count: 1 } }),
 };
 
 function defaultSuites() {
@@ -84,7 +100,7 @@ function defaultSuites() {
     'ingress-placement': { test: ingressPlacementEnabled },
     'isolate-busy': { test: isolateBusy },
     'ingress-placement-saturation': { test: ingressPlacementSaturation, isolatePermilleOnThird: 899 },
-    'ingress-placement-all-busy': { test: ingressPlacementAllBusy, isolatePermilleOnThird: 900 },
+    'ingress-placement-all-busy': { test: ingressPlacementAllBusy, isolatePermilleOnThird: 900, fourNodes: true },
     'ingress-placement-unrelated-streams': {
       test: ingressPlacementUnrelatedStreams, isolatePermilleOnThird: 900,
       placements: [{ workerId: placementStreamWorker, nodeId: 'node-3' }],
@@ -92,6 +108,7 @@ function defaultSuites() {
     'ingress-placement-live-saturation': { test: ingressPlacementLiveSaturation },
   };
   return [
+    { selected: [['native-session-loss-outcomes', sessionLossOutcomes]], options: sessionLossOptions },
     // Keep the shared projects together, including the owner kill at the end of the regular group.
     { selected: Object.entries(regularCases) },
     { selected: Object.entries(webSocketCases), options: webSocketAdmissionOptions },
@@ -137,22 +154,26 @@ function defaultSuites() {
         },
       };
     }),
-    ...Object.entries(placementCases).map(([name, { test, isolatePermilleOnThird, placements }]) => ({
+    ...Object.entries(placementCases).map(([name, { test, isolatePermilleOnThird, placements, fourNodes }]) => ({
       selected: [[name, test]],
       options: {
+        fourNodes,
         configureNode: () => ({
           ingressPlacement: true,
           ...(placements && { placements }),
-          ...(isolatePermilleOnThird && { initialPlacementHops: 3, peerTimeoutMs: 1200 }),
+          ...(isolatePermilleOnThird && { peerTimeoutMs: 1200 }),
           placement: { homeProbability: 1 },
         }),
         nodeEnvironment: isolatePermilleOnThird ? node => ({
-          COWORKERD_WORKER_BUSY_PERMILLE_FOR_TEST: { 'node-1': 900, 'node-2': 899, 'node-3': isolatePermilleOnThird }[node],
+          COWORKERD_WORKER_BUSY_PERMILLE_FOR_TEST: { 'node-1': 900, 'node-2': 899 }[node] ?? isolatePermilleOnThird,
           COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: node === 'node-2' ? 950 : 949,
         }) : undefined,
       },
     })),
     { selected: [['egress-limits', egressLimits]], options: { configureNode: configureEgressLimits } },
+    { selected: [['egress-shared-resources', cluster => egressLimits(cluster, true)]],
+      options: { configureNode: configureEgressLimits,
+        nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
     { selected: [['dispatch-generation', dispatchGeneration]], options: {
       singleNode: true, platformFixture: () => [],
       nodeEnvironment: () => ({ COWORKERD_TEST_DISPATCH_GENERATION: dispatchGenerationWorker }),
@@ -163,6 +184,13 @@ function defaultSuites() {
     { selected: [['stateless-waits', statelessWaits]], options: {
       singleNode: true, budgetLifetime: statelessOrigin,
       configureNode: () => ({ processPool: { inFlightLimit: 1 } }),
+    } },
+    { selected: [['stateless-tenant-waiting-isolation', statelessTenantWaitingIsolation]], options: {
+      singleNode: true, nodeComposeResources: { cpus: 4, mem_limit: '2g', memswap_limit: '2g' },
+      configureNode: () => ({
+        ingressPlacement: true, processPool: { count: 1 }, quarantineProcesses: 0,
+        durableObjects: { processes: 0, peers: 0 },
+      }),
     } },
     { selected: [['stateless-warm-owner', statelessWarmOwner]], options: {
       singleNode: true,
@@ -197,7 +225,8 @@ function defaultSuites() {
         budgetLifetime: { tenant: 'live-request-timers', leaseMs: 30_000 },
       },
     })),
-    { selected: [['threaded-alarm-wall-time', alarmRequestLease]], options: { alarmWallMs: 1000 } },
+    { selected: [['threaded-alarm-wall-time', cluster => checkNativeDurableEvents(cluster, 'alarm', 3, alarmRequestLease)]],
+      options: { alarmWallMs: 1000, nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
     { selected: [['tenant-log-delivery', tenantLogDelivery]], options: {
       singleNode: true,
       configureNode: () => ({
@@ -210,9 +239,11 @@ function defaultSuites() {
       configureNode: () => ({ ...configureLocalHttpRelay(), quarantineProcesses: 0, drainTimeoutMs: 15000 }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
     } },
-    { selected: [['websocket-parked-lifecycle', parkedWebSocketLifecycle]], options: {
+    { selected: [['websocket-parked-lifecycle', cluster => checkNativeDurableEvents(cluster, 'socket', 4,
+      parkedWebSocketLifecycle)]], options: {
       singleNode: true,
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
     } },
     ...[false, true].map(forwarding => ({
       selected: [[`http-drain-default-quarantine-${forwarding ? 'on' : 'off'}`,
@@ -223,6 +254,25 @@ function defaultSuites() {
         ...(forwarding && { nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }) }),
       },
     })),
+    { selected: [['ingress-placement-hop-limit', ingressPlacementHopLimit]], options: {
+      fourNodes: true,
+      budgetLifetime: placementHoldBudget,
+      nodeComposeResources: { ulimits: { nofile: {
+        soft: placementHopDescriptorLimit, hard: placementHopDescriptorLimit,
+      } } },
+      nodeEnvironment: () => ({
+        COWORKERD_WORKER_BUSY_PERMILLE_FOR_TEST: '0', COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: '0',
+      }),
+      configureNode: node => ({
+        ingressPlacement: node === 'node-2',
+        placement: { homeProbability: 1 },
+        placements: [{ workerId: placementHoldWorker, nodeId: node }],
+        ingress: { webSocketsPerNode: 1 },
+        loadCheck: false,
+        processPool: { count: 1 },
+        quarantineProcesses: 0, durableObjects: { processes: 0 },
+      }),
+    } },
   ];
 }
 
@@ -291,7 +341,13 @@ async function main(args) {
     if (selection === 'stateless-placement-receipt' || selection === 'stateless-owner-handoff') {
       const transitionOnly = selection === 'stateless-owner-handoff';
       suites = [{ selected: [[selection, cluster => statelessPlacementReceipt(cluster, { transitionOnly })]],
-        options: { ...statelessPlacementOptions, ordinaryTestBinary } }];
+        options: { ...statelessPlacementOptions, ordinaryTestBinary,
+          // The local Open now waits to the caller's deadline. Leave the
+          // ingress lease longer than its independent peer timeout.
+          ...(!transitionOnly && {
+            nodeEnvironment: node => node === 'node-1' ? { COWORKERD_LEASE_TTL_MS: '3000' } : {},
+          }),
+        } }];
     } else if (selection === 'stateless-cold-wait' || selection === 'stateless-cold-cancel') {
       const test = selection === 'stateless-cold-wait' ? statelessColdWait : statelessColdCancel;
       suites = [{ selected: [[selection, test]], options: {

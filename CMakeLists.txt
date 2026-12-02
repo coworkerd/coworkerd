@@ -316,11 +316,20 @@ add_test(NAME durable-seal-multipart COMMAND coworkerd-durable-channel-test seal
 add_test(NAME durable-seal-multipart-fenced COMMAND coworkerd-durable-channel-test seal-multipart-fenced)
 add_test(NAME durable-seal-multipart-fenced-pending COMMAND coworkerd-durable-channel-test seal-multipart-fenced-pending)
 add_test(NAME durable-seal-multipart-fenced-rotation COMMAND coworkerd-durable-channel-test seal-multipart-fenced-rotation)
-foreach(case hot-prefix hot-open fenced-published)
+foreach(case hot-prefix hot-open fenced-published published-rotation fenced-requeue owner-advance exclusion-wake unopened)
   add_test(NAME durable-seal-multipart-${case} COMMAND coworkerd-durable-channel-test seal-multipart-${case})
 endforeach()
 add_test(NAME durable-seal-multipart-open-group COMMAND coworkerd-durable-channel-test seal-multipart-open-group)
 add_test(NAME durable-seal-multipart-invalid-group COMMAND coworkerd-durable-channel-test seal-multipart-invalid-group)
+foreach(case 4 12 rotation append-failure)
+  add_test(NAME durable-seal-multipart-owner-wal-${case} COMMAND coworkerd-durable-channel-test seal-multipart-owner-wal-${case})
+endforeach()
+foreach(case store drain reopen)
+  add_test(NAME durable-seal-multipart-proof-${case} COMMAND coworkerd-durable-channel-test seal-multipart-proof-${case})
+endforeach()
+foreach(size 64 4096)
+  add_test(NAME durable-seal-multipart-idle-${size} COMMAND coworkerd-durable-channel-test seal-multipart-idle-${size})
+endforeach()
 add_test(NAME durable-seal-multipart-unselected-change COMMAND coworkerd-durable-channel-test seal-multipart-unselected-change)
 add_test(NAME durable-seal-multipart-restart-upload COMMAND coworkerd-durable-channel-test seal-multipart-restart-upload)
 add_test(NAME durable-seal-multipart-restart-publication
@@ -396,6 +405,7 @@ add_executable(coworkerd-config-test EXCLUDE_FROM_ALL common/config-test.c++)
 target_link_libraries(coworkerd-config-test PRIVATE common)
 add_test(NAME node-config-idle COMMAND coworkerd-config-test idle)
 add_test(NAME node-config-call-admission COMMAND coworkerd-config-test admission)
+add_test(NAME node-config-placement COMMAND coworkerd-config-test placement)
 add_test(NAME node-config-memory COMMAND coworkerd-config-test memory)
 add_test(NAME node-config-websocket COMMAND coworkerd-config-test websocket)
 add_test(NAME node-config-durable COMMAND coworkerd-config-test durable)
@@ -475,6 +485,18 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}")
     set_tests_properties(node-threaded-durable-launch PROPERTIES TIMEOUT 20)
+    add_test(NAME node-shared-application-planned-rotation COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
+      "${COWORKERD_TEST_THREADED_PATH}" shared-application-planned-rotation)
+    set_tests_properties(node-shared-application-planned-rotation PROPERTIES TIMEOUT 30)
+    add_test(NAME node-shared-application-cold-placement COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
+      "${COWORKERD_TEST_THREADED_PATH}" shared-application-cold-placement)
+    set_tests_properties(node-shared-application-cold-placement PROPERTIES TIMEOUT 30)
+    add_test(NAME node-native-cold-registration-expiry COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
+      "${COWORKERD_TEST_THREADED_PATH}" session-registration-cold-abandon)
+    set_tests_properties(node-native-cold-registration-expiry PROPERTIES TIMEOUT 20)
     add_test(NAME node-threaded-durable-home-reservation COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}" home-reservation)

@@ -70,13 +70,15 @@ void idleConfiguration(Fixture& fixture) {
 
 void admissionConfiguration(Fixture& fixture) {
   const auto config = fixture.load(R"({"processPool":{"inFlightLimit":400}})");
-  KJ_REQUIRE(config.processPool.durableInFlightLimit() == 400);
-  KJ_REQUIRE(fixture.load("{}").processPool.durableInFlightLimit() == 512);
+  KJ_REQUIRE(config.processPool.inFlightLimit == 400);
   fixture.load(R"({"processPool":{"inFlightLimit":16384}})").processPool.validate();
-  const auto tooLarge = kj::runCatchingExceptions([&] {
-    fixture.load(R"({"processPool":{"inFlightLimit":16385}})").processPool.validate();
-  });
-  KJ_REQUIRE(KJ_ASSERT_NONNULL(tooLarge).getDescription().contains("for durable processes"));
+  fixture.load(R"({"processPool":{"inFlightLimit":16385}})").processPool.validate();
+}
+
+void placementConfiguration(Fixture& fixture) {
+  KJ_REQUIRE(coworkerd::ServerConfig{}.initialPlacementHops == 3);
+  KJ_REQUIRE(fixture.load("{}").initialPlacementHops == 3);
+  KJ_REQUIRE(fixture.load(R"({"initialPlacementHops":4})").initialPlacementHops == 4);
 }
 
 void memoryConfiguration(Fixture& fixture) {
@@ -229,6 +231,7 @@ int main(int argc, char** argv) {
     const std::string_view label = argv[1];
     if (label == "idle") idleConfiguration(fixture);
     else if (label == "admission") admissionConfiguration(fixture);
+    else if (label == "placement") placementConfiguration(fixture);
     else if (label == "memory") memoryConfiguration(fixture);
     else if (label == "websocket") webSocketConfiguration(fixture);
     else if (label == "durable") durableConfiguration(fixture);

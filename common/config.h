@@ -20,7 +20,7 @@ namespace coworkerd {
 struct ProcessPoolConfig {
   static constexpr uint32_t DURABLE_CPU_CEILING_MS = 30000;
   uint32_t count = 1;
-  uint32_t inFlightLimit = 512;
+  uint32_t inFlightLimit = 512;  // Accepted for compatibility with existing configurations.
   uint32_t basePort = 9000;  // ignored (workerd listens on an inherited Unix socket)
   uint32_t probeIntervalMs = 50;
   uint32_t stuckTimeoutMs = 3000;
@@ -89,7 +89,6 @@ struct ProcessPoolConfig {
   uint32_t threadedResidentLimit = 1840;
   uint32_t ordinaryCopyLingerMs = 1000;
   uint64_t ordinaryNodeDescriptors = 256;
-  uint64_t ordinaryDemandDescriptors = 0;
   // The V8 sandbox's memory protection keys (ServerConfig.sandbox.protectionKeys): auto (keys when
   // this machine has them, else guard regions), off (guard regions) or required (no start without
   // keys). This build has the guard-region mode only. COWORKERD_SANDBOX_PROTECTION_KEYS overrides it.
@@ -101,8 +100,6 @@ struct ProcessPoolConfig {
   // The largest Wasm memory the plan allows a process's isolates (0: no cap of the sandbox's).
   uint32_t sandboxWasmCapMiB = 0;
   std::string sandboxPlanJson, sandboxWarning;
-  bool inFlightLimitGiven = false;
-  uint32_t durableInFlightLimit() const { return inFlightLimitGiven ? inFlightLimit : 512; }
   uint32_t processCpuLimitMs(bool durable) const {
     return durable ? std::min(cpuLimitMs, DURABLE_CPU_CEILING_MS) : cpuLimitMs;
   }
@@ -254,7 +251,7 @@ struct ServerConfig {
   std::string peerListenAddress;
   std::map<std::string, std::string> peers;
   std::map<std::string, std::string> placements;
-  uint8_t initialPlacementHops = 8;
+  uint8_t initialPlacementHops = 3;
   bool disableAlreadyPlacedForTest = false;
   uint32_t peerTimeoutMs = 2000;
   int64_t clockOffsetMsForTest = 0;

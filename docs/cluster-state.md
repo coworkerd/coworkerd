@@ -191,7 +191,22 @@ Stateless Service Binding subcalls first try the caller's node by default (`plac
 2. Otherwise the order is the home, then X, then the others by rank. Executing on X after the home refused keeps the call local: the overflow stays where it arrived, at no extra hop, and the Worker is warm there for the next request.
 3. Candidates that refused or could not be reached recently move behind the others for a short avoidance period, at most `placement.avoidMaxMs` (2 s), without being removed.
 4. A refusal before execution, or a connection that was never established, moves on to the next candidate; a load failure of the version itself (other than a package the node could not get), a load check that could not finish (`RESULT_UNCERTAIN`), the call's own lease running out (`410 LEASE_EXPIRED`: no candidate is avoided for it) and anything that happens after the call was sent end the decision.
-5. The first pass tries up to `initialPlacementHops` (8) candidates. When every attempt failed, the call ends with `503 PLACEMENT_EXHAUSTED`, not executed, listing each candidate's refusal -- or with `503 LOAD_FAILED` when every attempt failed in its load check because the code package itself could not be loaded; the codes of other refusals reach the client only inside that list. A candidate that cannot fetch or verify the code refuses before that, with `VERSION_UNAVAILABLE`.
+5. The first pass tries up to `initialPlacementHops` (3 by default). In the usual cold path that
+   means the home, X, and the highest-ranked remaining candidate. When all candidates tried refuse,
+   the call ends with `503 PLACEMENT_EXHAUSTED` and lists the refusals. Candidate codes such as
+   `OVERLOADED`, `PROCESS_UNAVAILABLE`, `SECRET_UNAVAILABLE` and `VERSION_UNAVAILABLE` appear only
+   in the `attempts` list in that response. If every attempt failed to load the code package in
+   its load check, the call ends with `503 LOAD_FAILED`. A candidate that cannot fetch or verify
+   the code refuses before that check with `VERSION_UNAVAILABLE`.
+   The exhausted response carries proof that nothing ran only when the individual refusals establish it.
+
+Coworkerd makes two deliberate departures from the published Workers placement design. The
+third attempt gives private clusters a place to spill when their ingress and home are full, including
+when they are the same node. Cloudflare can steer new connections away from overloaded machines at
+its edge. The 5% chance of trying the home ahead of an eligible warm local copy helps copies
+created during a burst converge back to the home as load falls.
+[Workers placement](https://blog.cloudflare.com/eliminating-cold-starts-2-shard-and-conquer/) ·
+[Cloudflare's edge load balancer](https://blog.cloudflare.com/unimog-cloudflares-edge-load-balancer/)
 
 With `ingressPlacement` off (it is on by default), and for a Worker with a static entry in `placements`, ingress requests execute where they arrive. A static entry also sends the Worker's Binding calls to its one node, without other candidates; it is an operations tool.
 
@@ -209,9 +224,9 @@ other work in that cgroup and its descendants. The denominator uses the node's C
 every visible ancestor quota. A node without that reading can still use the isolate signal.
 
 Each soft refusal explicitly reports that the call has not been dispatched and can be retried.
-If the first pass finds no candidate that can serve, the ingress revisits each candidate that sent
-an explicit soft refusal, with the saturation preference disabled. Among candidates with the
-same health priority, it tries the fewest in-flight calls first. Worker saturation reports
+If the first pass finds no candidate that can serve, the ingress can revisit candidates from that
+same pass that sent an explicit soft refusal, with the saturation preference disabled. Among
+candidates with the same health priority, it tries the fewest in-flight calls first. Worker saturation reports
 stateless roots and Binding calls for that Worker. CPU saturation and refusals from older peers
 that lack the Worker count use the node-wide count. Each ingress rotates ties across its fallback decisions.
 Nodes under avoidance go behind other candidates, and a draining or expired ingress tries itself
@@ -222,7 +237,7 @@ by code and successful second-pass placements under the `saturationFallback` dec
 
 The authenticated node state (`GET /__coworkerd/state`) reports `httpForwarder.direct` and `httpForwarder.bridge`. They count ordinary public HTTP dispatches by the transport selected at ingress since the node started. Direct dispatch qualifies for a same-node GET or HEAD with a known-empty request body and a resolved local dispatcher. The bridge count includes remote dispatches and other requests handled by the forwarder. The counters are updated before settlement and exclude WebSocket upgrades.
 
-**Ordinary resource admission.** A node checks daemon RSS and descriptor headroom before a new call reaches the Worker. The child checks its own RSS and descriptor headroom before acknowledging ownership. A proven resource refusal is `503 OVERLOADED` with the resource named in its reason. The memory band also applies to placement. Yellow refuses cold forwarded roots and nested calls, and red refuses all forwarded roots and nested calls. The separate daemon memory check applies to local ingress too. The state endpoint reports the daemon memory observation and headroom under `memoryWatermark`, and tracked socket ownership under `processes.invocationDescriptors`. The `ingress`, `binding`, and `native` fields count all owned sockets. `acceptedFromReserve` counts the accepted HTTP and Binding sockets already covered by `acceptedStreamReserve`, the 32-descriptor share of the 256-descriptor miscellaneous reserve assigned to those streams. `remaining` is the demand headroom after charging native sockets and accepted sockets above that share.
+**Invocation resources.** A node checks daemon RSS and charges tracked descriptors and retained bytes before submitting a new call. The execution owner reserves its initial state before acknowledging the open. A proven shortage can return `503 OVERLOADED` before dispatch. The memory band also applies to placement. Yellow refuses cold forwarded roots and nested calls, and red refuses all forwarded roots and nested calls. The daemon memory check covers local ingress too. Under `processes.invocationDescriptors`, `ingress`, `binding`, `egressClient` and `egressUpstream` count sockets owned for those routes, and `native` counts execution sockets. `acceptedFromReserve` counts the accepted streams covered by the 32-descriptor fixed share. `remaining` accounts for all tracked sockets beyond that share. `processes.nativeExecutionMemory` shows the budget and bytes owned by registrations, waiters, sessions, submitted opens, attempts, buffered values and the public and internal stream routes.
 
 **Stateless isolate busy time.** The threaded kernel reports `isolateBusy` on each loaded stateless
 isolate in the node's lifecycle snapshot. The reading covers the 3,000 ms sliding window ending at

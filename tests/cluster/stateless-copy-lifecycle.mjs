@@ -56,34 +56,60 @@ export async function statelessColdWait(cluster) {
   await writeFile(gate, '');
   const path = '/' + workerId;
   const call = () => request(cluster.urls[node], path, { timeout: 20000 });
+  const snapshot = async () => {
+    const { processes, executions } = await cluster.state(node);
+    const child = processes.entries.find(entry => entry.processClass === 'ordinary');
+    assert.ok(child?.lifecycle);
+    const { copyOwners, copyThreads, resourceBudget } = child.lifecycle;
+    const attempts = executions.filter(row => row.target === workerId + '@v1' &&
+      row.processId === child.processId && row.processGeneration === child.generation);
+    return { pid: child.pid, generation: child.generation, copyOwners, copyThreads,
+      descriptors: resourceBudget.descriptors, attempts };
+  };
+  // Each cold call has its own Open and shares the owner's one native socket.
+  const waitForColdCalls = (count, inFlight, initial) => eventually(
+    `${count} prepared Opens and ${inFlight} active calls on one bootstrapping owner`, async () => {
+      const current = await snapshot();
+      const details = JSON.stringify(current);
+      assert.equal(current.copyThreads, 1, details);
+      assert.equal(current.copyOwners.length, 1, details);
+      assert.equal(current.copyOwners[0].ready, false, details);
+      assert.equal(current.copyOwners[0].inFlight, inFlight, details);
+      assert.equal(current.descriptors, 7, details);
+      assert.equal(current.attempts.length, count, details);
+      const opens = current.attempts.map(row => {
+        assert.equal(row.openAttempts?.length, 1, details);
+        assert.equal(row.openAttempts[0].outcome, 'prepared', details);
+        return row.openAttempts[0];
+      }).sort((a, b) => a.sequence - b.sequence);
+      const [firstOpen] = opens;
+      for (const [index, open] of opens.entries()) {
+        assert.deepEqual([open.owner, open.ownerIncarnation, open.session, open.sequence],
+          [firstOpen.owner, firstOpen.ownerIncarnation, firstOpen.session, firstOpen.sequence + index], details);
+      }
+      if (initial) {
+        assert.deepEqual([current.pid, current.generation], [initial.pid, initial.generation], details);
+        assert.deepEqual(firstOpen, initial.attempts[0].openAttempts[0], details);
+      }
+      return current;
+    }, { timeout: 4000, interval: 25 });
   const first = call();
   first.catch(() => {});
   try {
-    await eventually('the bootstrap call is waiting on its source', async () => {
-      const { lifecycle } = (await ordinary(cluster)).child;
-      assert.ok(lifecycle.copyOwners.some(owner => !owner.ready && owner.inFlight === 1));
-    }, { timeout: 4000, interval: 25 });
+    const initial = await waitForColdCalls(1, 1);
     const second = call();
     second.catch(() => {});
-    await eventually('the second call is parked behind the bootstrap', async () => {
-      const { lifecycle } = (await ordinary(cluster)).child;
-      assert.equal(lifecycle.copyThreads, 1);
-      assert.equal(lifecycle.resourceBudget.descriptors, 8);
-    }, { timeout: 4000, interval: 25 });
+    await waitForColdCalls(2, 2, initial);
     const controller = new AbortController();
     const cancelled = fetch(cluster.urls[node] + path, { signal: controller.signal });
     cancelled.catch(() => {});
     try {
-      await eventually('the third call also has a parked descriptor', async () => {
-        assert.equal((await ordinary(cluster)).child.lifecycle.resourceBudget.descriptors, 9);
-      }, { timeout: 4000, interval: 25 });
+      await waitForColdCalls(3, 3, initial);
     } finally {
       controller.abort();
     }
     await assert.rejects(cancelled, { name: 'AbortError' });
-    await eventually('closing a parked call returns only its descriptor', async () => {
-      assert.equal((await ordinary(cluster)).child.lifecycle.resourceBudget.descriptors, 8);
-    }, { timeout: 4000, interval: 25 });
+    const remaining = await waitForColdCalls(3, 2, initial);
     assert.equal(await Promise.race([second.then(() => 'answered'), delay(2050, 'waiting')]), 'waiting',
       'the parked call must survive the original two-second native receipt deadline');
     await rm(gate);
@@ -91,6 +117,9 @@ export async function statelessColdWait(cluster) {
     assert.deepEqual(replies.map(reply => reply.status), [200, 200]);
     assert.deepEqual(replies.map(reply => reply.text).sort(), ['1', '2']);
     assert.deepEqual(await call(), { status: 200, text: '3' });
+    const { owner, session } = initial.attempts[0].openAttempts[0];
+    console.log(JSON.stringify({event: 'ordinary-cold-owner-wait', owner, session, descriptors: remaining.descriptors,
+      generation: remaining.generation, prepared: remaining.attempts.length, survivors: replies.map(reply => reply.text)}));
   } finally {
     await rm(gate, { force: true });
     await Promise.allSettled([first]);
@@ -129,6 +158,127 @@ export async function statelessColdCancel(cluster) {
     await rm(gate, { force: true });
     client.abort();
     await Promise.allSettled([cancelled]);
+  }
+}
+
+export async function statelessTenantWaitingIsolation(cluster) {
+  const [node] = cluster.nodes;
+  const url = cluster.urls[node];
+  const blocked = await cluster.tenant('waiting-isolation');
+  const waitingWorker = blocked.name + '/wait';
+  await cluster.deploy(blocked, 'wait', `
+    export default { async fetch(request) {
+      if (request.method !== 'POST') return new Response('ready');
+      const id = new URL(request.url).searchParams.get('id');
+      const payload = await request.text();
+      return Response.json({id, payload, node: request.cf.nodeId});
+    } };
+  `);
+  const neighbors = [];
+  for (const name of ['waiting-neighbor-a', 'waiting-neighbor-b']) {
+    const tenant = await cluster.tenant(name);
+    await cluster.deploy(tenant, 'probe', `
+      export default { fetch() { return new Response(${JSON.stringify(name)}); } };
+    `);
+    neighbors.push(tenant);
+  }
+
+  assert.deepEqual(await request(url, '/' + waitingWorker), { status: 200, text: 'ready' });
+  const sample = async () => {
+    const state = await cluster.state(node);
+    const children = state.processes.entries.filter(entry => entry.processClass === 'ordinary');
+    assert.equal(children.length, 1);
+    const [child] = children;
+    assert.ok(child.pid > 0 && child.lifecycle && child.state === 'ready');
+    const active = child.lifecycle.residentWorkers
+      .filter(copy => copy.workerId === waitingWorker)
+      .reduce((total, copy) => total + copy.active, 0);
+    return {pid: child.pid, generation: child.generation, roots: state.placement.inFlight.roots,
+      active, attempts: state.processes.nativeExecutionMemory.attemptBytes};
+  };
+  const baseline = await eventually('waiting tenant warmed and the node is quiet', async () => {
+    const current = await sample();
+    assert.equal(current.roots, 0);
+    assert.equal(current.active, 0);
+    assert.equal(current.attempts, 0);
+    return current;
+  });
+  const sameChild = current => {
+    assert.equal(current.pid, baseline.pid);
+    assert.equal(current.generation, baseline.generation);
+  };
+
+  const waiting = 520;
+  const batchSize = 26;
+  const controller = new AbortController();
+  const signal = AbortSignal.any([cluster.signal, controller.signal, AbortSignal.timeout(45_000)]);
+  const offers = [];
+  const encoder = new TextEncoder();
+  let completed = 0;
+  let firstError;
+  try {
+    for (let index = 0; index < waiting; ++index) {
+      const id = String(index);
+      let input;
+      const upload = new ReadableStream({ start(stream) {
+        input = stream;
+        stream.enqueue(encoder.encode('hold-' + id));
+      } });
+      const call = fetch(url + '/' + waitingWorker + '?id=' + id, {
+        method: 'POST', body: upload, duplex: 'half', signal,
+      }).then(async response => {
+        const body = await response.text();
+        assert.equal(response.status, 200, id + ' ' + body);
+        assert.deepEqual(JSON.parse(body), {id, payload: 'hold-' + id + '-done', node});
+      }).catch(error => {
+        firstError ??= error;
+        throw error;
+      }).finally(() => { ++completed; });
+      call.catch(() => {});
+      offers.push({ input, call });
+      if ((index + 1) % batchSize === 0) await delay(10, undefined, { signal });
+    }
+    const held = await eventually('520 accepted calls wait for their upload tail', async () => {
+      if (firstError) throw firstError;
+      assert.equal(completed, 0);
+      const current = await sample();
+      sameChild(current);
+      assert.equal(current.roots, waiting);
+      assert.equal(current.active, waiting);
+      return current;
+    }, { timeout: 10000, interval: 40 });
+
+    for (const tenant of neighbors) {
+      const probe = await request(url, '/' + tenant.name + '/probe', { timeout: 3000 });
+      assert.deepEqual(probe, { status: 200, text: tenant.name });
+      assert.equal(completed, 0, 'the probe must finish with every upload still held');
+      const current = await sample();
+      sameChild(current);
+      assert.equal(current.active, waiting);
+    }
+
+    for (let start = 0; start < offers.length; start += batchSize) {
+      const batch = offers.slice(start, start + batchSize);
+      for (const { input } of batch) {
+        input.enqueue(encoder.encode('-done'));
+        input.close();
+      }
+      await Promise.all(batch.map(({call}) => call));
+    }
+    assert.equal(completed, waiting);
+    const quiet = await eventually('all waiting invocations and their charges returned', async () => {
+      const current = await sample();
+      sameChild(current);
+      assert.equal(current.roots, baseline.roots);
+      assert.equal(current.active, baseline.active);
+      assert.equal(current.attempts, baseline.attempts);
+      return current;
+    });
+    console.log(JSON.stringify({waiting, neighbors: neighbors.map(({name}) => name),
+      completed, held, quiet}));
+  } finally {
+    controller.abort();
+    await Promise.allSettled(offers.map(({call}) => call));
   }
 }
 
@@ -246,12 +396,14 @@ export async function statelessCopyGrowth(cluster) {
     const reply = await request(url, path);
     assert.equal(reply.status, 200);
     assert.equal(JSON.parse(reply.text).call, 1);
-    const grown = await eventually('the busy logical Worker got exactly one additional copy', async () => {
+    await eventually('the busy logical Worker got exactly one additional copy', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       assert.equal(lifecycle.copyThreadStarts, before.copyThreadStarts + 1);
       assert.equal(lifecycle.copyThreads, 2);
       assert.equal(lifecycle.residentWorkers.filter(copy => copy.workerId === workerId).length, 2);
-      return lifecycle;
+      assert.ok(lifecycle.resourceBudget.copyThreadChargeBytes > 0);
+      assert.equal(lifecycle.resourceBudget.copyThreadReservedBytes,
+        2 * lifecycle.resourceBudget.copyThreadChargeBytes);
     }, { timeout: 5000, interval: 50 });
     assert.equal((await busy).status, 200);
     const quiet = await eventually('both quiet owners return their descriptors and stack reserves', async () => {
@@ -259,8 +411,7 @@ export async function statelessCopyGrowth(cluster) {
       assert.equal(lifecycle.copyThreads, 0);
       assert.equal(lifecycle.resourceBudget.descriptors, 0);
       assert.equal(lifecycle.residentWorkers.filter(copy => copy.workerId === workerId).length, 2);
-      assert.ok(grown.resourceBudget.memoryBytes - lifecycle.resourceBudget.memoryBytes >=
-        2 * grown.resourceBudget.copyThreadChargeBytes);
+      assert.equal(lifecycle.resourceBudget.copyThreadReservedBytes, 0);
       return lifecycle;
     });
     assert.equal((await request(url, path)).status, 200);
@@ -332,6 +483,14 @@ export async function statelessStreamingBuffers(cluster) {
     } };
   `);
   assert.equal((await request(url, path)).status, 200);
+  const warmDescriptors = await eventually('the warm ordinary owner has one native transport', async () => {
+    const { lifecycle } = (await ordinary(cluster)).child;
+    assert.equal(lifecycle.copyThreads, 1);
+    assert.ok(lifecycle.residentWorkers.some(copy => copy.workerId === workerId));
+    // Six owner-loop descriptors and one registered execution socket.
+    assert.equal(lifecycle.resourceBudget.descriptors, 7);
+    return lifecycle.resourceBudget.descriptors;
+  }, { timeout: 4000, interval: 40 });
   const expected = Buffer.alloc(512 * 1024, 0x61);
   const transfers = [];
   // Exercise ordinary upload and response beyond the fixed envelope floor.
@@ -343,12 +502,12 @@ export async function statelessStreamingBuffers(cluster) {
       assert.equal(response.status, 200);
       transfers.push(response);
     }
-    await eventually('both native streaming contexts and their socket credits are live', async () => {
+    await eventually('both native streaming contexts share the warm execution socket', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       const active = lifecycle.residentWorkers.filter(copy => copy.workerId === workerId && copy.active);
       assert.equal(active.length, 1);
       assert.equal(active[0].active, 2);
-      assert.equal(lifecycle.resourceBudget.descriptors, 8);
+      assert.equal(lifecycle.resourceBudget.descriptors, warmDescriptors);
       assert.ok(lifecycle.resourceBudget.processRssBytes > 0);
       const budget = lifecycle.resourceBudget;
       assert.equal(budget.claimHeadroomBytes, budget.memoryMaximum - budget.admissionMaximum);

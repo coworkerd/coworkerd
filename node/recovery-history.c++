@@ -201,6 +201,13 @@ kj::Promise<FileDigest> recoveryFileDigestAsync(const std::filesystem::path& pat
   unsigned char bytes[32]; unsigned int length; KJ_REQUIRE(EVP_DigestFinal_ex(digest, bytes, &length) == 1 && length == 32, "cannot finish image digest");
   constexpr char HEX[] = "0123456789abcdef"; for (auto byte : bytes) { result.sha256 += HEX[byte >> 4]; result.sha256 += HEX[byte & 15]; } co_return result;
 }
+namespace {
+void requireSegmentRead(uint status, const std::string& key) {
+  if (status != 200)
+    failStorage("a segment of a Durable Object's log is not on the store (" + key + ", HTTP " + std::to_string(status) + ")");
+}
+}
+
 kj::Promise<std::vector<TransactionRecord>> readRecoveryTransactions(HistoryGet get, const ObjectManifest& manifest,
     const std::string& objectName, uint32_t parallelism, HistoryCheck check, HistoryLog log, HistoryBudget* budget, HistoryYield yield,
     SegmentReadStats* stats) {
@@ -218,8 +225,7 @@ kj::Promise<std::vector<TransactionRecord>> readRecoveryTransactions(HistoryGet 
     for (size_t i = at; i < until; ++i) {
       const auto key = nodeSegmentKey(wanted[i].nodeId, wanted[i].nodeEpoch, wanted[i].segment);
       running.add(get(key).then([key](ObjectResponse response) {
-        KJ_REQUIRE(response.status == 200, "a segment of a Durable Object's log is not on the store", key.c_str(),
-            response.status);
+        requireSegmentRead(response.status, key);
         return std::move(response.bytes);
       }));
     }
@@ -333,13 +339,11 @@ kj::Promise<std::shared_ptr<const DecodedSegment>> SegmentDecodeCache::load(std:
   if (blockingGet) {
     // Download, digest, decode and grouping all on one worker thread.
     decoded = co_await decodeGroupedSegmentAsync({}, blockingGet, key);
-    KJ_REQUIRE(decoded.status == 200, "a segment of a Durable Object's log is not on the store", key.c_str(),
-        decoded.status);
+    requireSegmentRead(decoded.status, key);
   } else {
     const auto began = monotonicTimeMs();
     auto response = co_await get(key);
-    KJ_REQUIRE(response.status == 200, "a segment of a Durable Object's log is not on the store", key.c_str(),
-        response.status);
+    requireSegmentRead(response.status, key);
     const auto downloadMs = monotonicTimeMs() - began;
     decoded = co_await decodeGroupedSegmentAsync(std::move(response.bytes));
     decoded.downloadMs = downloadMs;

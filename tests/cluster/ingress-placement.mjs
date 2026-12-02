@@ -36,8 +36,8 @@ async function checkIngressPlacement(cluster, enabled) {
 export const ingressPlacementDefault = cluster => checkIngressPlacement(cluster, false);
 export const ingressPlacementEnabled = cluster => checkIngressPlacement(cluster, true);
 
-async function saturationWorker(cluster, source) {
-  const tenant = await cluster.tenant('ingress-saturation');
+async function placementWorker(cluster, { tenantName = 'ingress-saturation', source } = {}) {
+  const tenant = await cluster.tenant(tenantName);
   const [home, ingress] = cluster.nodes;
   const names = Array.from({ length: 32 }, (_, i) => `where-${i}`);
   const placements = await eventually('the ingress sees all candidates', async () => {
@@ -55,7 +55,7 @@ async function saturationWorker(cluster, source) {
     return Response.json({ nodeId: request.cf.nodeId });
   } };`);
   const call = (query = '') => request(cluster.urls[ingress], `/${workerId}${query}`, { timeout: 15000 });
-  return { workerId, call };
+  return { tenant, workerId, call, ranked: placements[index].candidates };
 }
 
 async function placementLogs(cluster, workerId, tag) {
@@ -73,9 +73,116 @@ function assertSoftRefusal(attempt, nodeId, code) {
   }, { code, dispatched: false, retryable: true });
 }
 
+const placementHoldTenant = 'ingress-hop-limit';
+export const placementHoldWorker = placementHoldTenant + '/hold';
+export const placementHoldBudget = {
+  tenant: placementHoldTenant,
+  leaseMs: 120_000,
+  originTimeoutMs: 120_000,
+  originSource: `
+    const held = new Set();
+    require('node:http').createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/hold') {
+        held.add(res);
+        res.once('close', () => held.delete(res));
+        res.write('held\\n');
+      } else if (req.method === 'POST' && req.url === '/release') {
+        const count = held.size;
+        for (const stream of held) stream.end('released\\n');
+        res.end(String(count));
+      } else {
+        res.writeHead(404).end();
+      }
+    }).listen(8080, '0.0.0.0');
+  `,
+};
+
+const placementHopNativeSessions = 1;
+const placementHopUpstreams = 2;
+const placementHopSocketAllowance = placementHopNativeSessions + placementHopUpstreams;
+// One ordinary generation and one replacement, fixed ingress, and the shared socket budget.
+export const placementHopDescriptorLimit = 256 + (1 + 1) * 128 + 256 + placementHopSocketAllowance;
+
+export async function ingressPlacementHopLimit(cluster) {
+  const [home, ingress] = cluster.nodes;
+  const { tenant, workerId, call, ranked } = await placementWorker(cluster, { tenantName: placementHoldTenant });
+  const [third, fourth] = ranked.filter(node => node !== home && node !== ingress);
+  const expected = [home, ingress, third];
+  await cluster.deploy(tenant, 'hold', `export default { async fetch(request) {
+    const origin = await fetch('http://budget-origin:8080/hold', { signal: request.signal });
+    return new Response(origin.body, {
+      status: origin.status,
+      headers: { 'x-execution-node': request.cf.nodeId },
+    });
+  } };`, { wrangler: { compatibility_flags: ['enable_request_signal'] } });
+  const readBudget = async node => (await cluster.state(node)).processes.invocationDescriptors;
+  const held = new AbortController();
+  const signal = AbortSignal.any([cluster.signal, held.signal, AbortSignal.timeout(60_000)]);
+  try {
+    const streams = (await Promise.all(expected.map(async node => {
+      const { limit } = await readBudget(node);
+      assert.equal(limit, placementHopSocketAllowance, `${node} has the configured shared descriptor allowance`);
+      const responses = [];
+      for (let i = 0; i < placementHopUpstreams; ++i) {
+        const response = await fetch(`${cluster.urls[node]}/${placementHoldWorker}`, { signal });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get('x-execution-node'), node);
+        responses.push(response);
+      }
+      const budget = await readBudget(node);
+      assert.equal(budget.native, placementHopNativeSessions);
+      assert.equal(budget.egressUpstream, placementHopUpstreams);
+      assert.equal(budget.remaining, 0);
+      return responses;
+    }))).flat();
+
+    const result = json(await call(), 503, 'three capacity refusals exhaust default placement');
+    assert.equal(result.code, 'PLACEMENT_EXHAUSTED');
+    assert.equal(result.hopsExhausted, true);
+    assert.equal(result.dispatched, false);
+    assert.equal(result.retryable, true);
+    assert.deepEqual(result.attempts.map(({ nodeId }) => nodeId), expected);
+    for (const { failure } of result.attempts) {
+      assert.equal(failure.code, 'OVERLOADED');
+      assert.equal(failure.reason, 'node descriptors');
+      assert.equal(failure.dispatched, false);
+      assert.equal(failure.retryable, true);
+    }
+    const attempts = (await placementLogs(cluster, workerId, 'attempt')).sort((a, b) => a.attempt - b.attempt);
+    assert.deepEqual(attempts.map(row => row.nodeId), expected);
+    assert.ok(attempts.every(row => row.retryable && !row.saturationFallback));
+    const { treeId } = attempts[0];
+    for (const node of cluster.nodes) {
+      const records = (await cluster.state(node)).executions.filter(row => row.treeId === treeId);
+      assert.deepEqual(records.map(row => row.dispatched), node === fourth ? [] : [false], node);
+    }
+
+    const direct = await request(cluster.urls[fourth], `/${workerId}`);
+    assert.equal(json(direct, 200, 'skipped candidate has capacity for the same Worker').nodeId, fourth);
+    console.log(`Capacity refusals on ${expected.join(', ')} exhausted placement. ${fourth} served the direct control`);
+
+    const released = await cluster.compose(['exec', '-T', 'budget-origin', 'node', '-e', `
+      fetch('http://127.0.0.1:8080/release', { method: 'POST', signal: AbortSignal.timeout(5000) })
+        .then(async response => console.log(await response.text()));
+    `], { timeout: 10000 });
+    assert.equal(released, String(streams.length), 'all held streams remained open until explicit release');
+    await Promise.all(streams.map(async response => assert.equal(await response.text(), 'held\nreleased\n')));
+    await eventually('the shared native sessions and upstream descriptors return', async () => {
+      const budgets = await Promise.all(expected.map(readBudget));
+      for (const budget of budgets) {
+        assert.equal(budget.native, 0);
+        assert.equal(budget.egressUpstream, 0);
+      }
+    }, { timeout: 5000 });
+    console.log(`Explicitly released ${released} streams and recovered all native descriptors`);
+  } finally {
+    held.abort();
+  }
+}
+
 export async function ingressPlacementSaturation(cluster) {
   const [home, ingress, idle] = cluster.nodes;
-  const { workerId, call } = await saturationWorker(cluster);
+  const { workerId, call } = await placementWorker(cluster);
   assert.equal(json(await call(), 200, 'call finds an idle candidate').nodeId, idle);
   const attempts = (await placementLogs(cluster, workerId, 'attempt')).sort((a, b) => a.attempt - b.attempt);
   assert.equal(attempts.length, 3);
@@ -107,19 +214,22 @@ export async function ingressPlacementSaturation(cluster) {
 }
 
 export async function ingressPlacementAllBusy(cluster) {
-  const [home, ingress, peer] = cluster.nodes;
-  const { workerId, call } = await saturationWorker(cluster);
-  const readRoots = () => Promise.all(cluster.nodes.map(async node =>
+  const [home, ingress] = cluster.nodes;
+  const { workerId, call, ranked } = await placementWorker(cluster);
+  const [peer, skipped] = ranked.filter(node => node !== home && node !== ingress);
+  const candidates = [home, ingress, peer];
+  const readRoots = () => Promise.all(candidates.map(async node =>
     (await cluster.state(node)).placement.inFlight.roots));
-  for (const node of [home, ingress, peer]) {
+  for (const node of candidates) {
     assert.equal(json(await call(), 200, 'all-busy fallback with tied load').nodeId, node);
     await eventually('every root slot was released', async () => assert.deepEqual(await readRoots(), [0, 0, 0]));
   }
 
   const attempts = await placementLogs(cluster, workerId, 'attempt');
+  assert.ok(attempts.every(row => row.nodeId !== skipped), 'fallback stays within the first-pass candidates');
   const firstPass = [[home, 'WORKER_SATURATED'], [ingress, 'NODE_CPU_SATURATED'], [peer, 'WORKER_SATURATED']];
   const fallbacks = attempts.filter(row => row.saturationFallback);
-  assert.equal(fallbacks.length, cluster.nodes.length);
+  assert.equal(fallbacks.length, candidates.length);
   for (const fallback of fallbacks) {
     const probes = attempts.filter(row => row.treeId === fallback.treeId && !row.saturationFallback)
       .sort((a, b) => a.attempt - b.attempt);
@@ -130,7 +240,7 @@ export async function ingressPlacementAllBusy(cluster) {
   const executions = await placementLogs(cluster, workerId, 'execution');
   assert.deepEqual(new Map(executions.map(row => [row.treeId, row.nodeId])),
     new Map(fallbacks.map(row => [row.treeId, row.nodeId])));
-  assert.equal(executions.length, cluster.nodes.length, 'each root executes once');
+  assert.equal(executions.length, candidates.length, 'each root executes once');
 
   const held = [];
   try {
@@ -148,7 +258,7 @@ export async function ingressPlacementAllBusy(cluster) {
     json(await call(), 200, 'another call runs while the waiting calls retain their contexts');
   } finally {
     const served = await Promise.all(held.map(async response => json(await response, 200, 'held root').nodeId));
-    if (held.length === 6) assert.deepEqual(served.sort(), [...cluster.nodes, ...cluster.nodes].sort());
+    if (held.length === 6) assert.deepEqual(served.sort(), [...candidates, ...candidates].sort());
   }
   console.log('All-busy placement balanced the waiting calls and allowed a short call to finish beside them');
 }
@@ -157,7 +267,7 @@ export const placementStreamWorker = 'saturation-neighbor/idle-stream';
 
 export async function ingressPlacementUnrelatedStreams(cluster) {
   const [home, ingress, peer] = cluster.nodes;
-  const { call } = await saturationWorker(cluster);
+  const { call } = await placementWorker(cluster);
   const streamCount = 24;
   const tenant = await cluster.tenant('saturation-neighbor');
   await cluster.deploy(tenant, 'idle-stream', `export default { fetch(request) {
@@ -201,7 +311,7 @@ export async function ingressPlacementUnrelatedStreams(cluster) {
 
 export async function ingressPlacementLiveSaturation(cluster) {
   const [home] = cluster.nodes;
-  const { workerId, call } = await saturationWorker(cluster, `export default { async fetch(request) {
+  const { workerId, call } = await placementWorker(cluster, { source: `export default { async fetch(request) {
     let checksum = 1234;
     if (new URL(request.url).searchParams.has('busy')) {
       const until = Date.now() + 8500;
@@ -212,7 +322,7 @@ export async function ingressPlacementLiveSaturation(cluster) {
       } while (Date.now() < until);
     }
     return Response.json({ nodeId: request.cf.nodeId, checksum });
-  } };`);
+  } };` });
   assert.equal(json(await call(), 200, 'warm call').nodeId, home);
   const read = async () => {
     const state = await cluster.state(home);
