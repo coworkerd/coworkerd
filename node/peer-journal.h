@@ -6,8 +6,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory_resource>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -108,6 +110,7 @@ struct PeerJournalControl {
   // Authorization compares the identity at each held position before writing
   // this control. The source identity above applies to the whole group.
   struct DropGroup {
+    using Identity = std::tuple<std::string_view, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t>;
     std::string objectName;
     uint64_t dataEpoch, shardEpoch, txn, firstSequence;
     uint32_t facet;
@@ -117,6 +120,8 @@ struct PeerJournalControl {
     // source identity, framing and CRC before materializing a control.
     static std::optional<uint64_t> payloadBytes(size_t objectBytes, size_t rangeCount);
     bool namesPosition(uint64_t sequence) const;
+    Identity identity() const;
+    static Identity identityOf(const LogRecord& record, const TransactionPart& part);
     // Compare identity separately from membership in ranges to fence a late
     // continuation. The caller has already checked the journal source.
     bool matches(const LogRecord& record, const TransactionPart& part) const;
@@ -125,6 +130,50 @@ struct PeerJournalControl {
 
   PeerJournalSource source;
   Operation operation;
+};
+
+// Replay the checked control frames for one owner and instance. A receiver
+// epoch change does not create a new source. The caller supplies a bounded
+// index allocator and discards staged replay if a file or operation fails.
+class PeerJournalControlReplay {
+public:
+  enum class Disposition { KEEP, RETIRED, EXCLUDED, CONFLICT };
+
+  PeerJournalControlReplay(const PeerJournalSource& source, std::pmr::memory_resource& indexMemory);
+  PeerJournalControlReplay(const PeerJournalControlReplay&) = delete;
+  PeerJournalControlReplay& operator=(const PeerJournalControlReplay&) = delete;
+  void apply(const PeerJournalControl& checked);
+  uint64_t trimmedThrough() const;
+  Disposition classify(const PeerJournalSource& source, const LogRecord& record,
+      const TransactionPart* part) const;
+
+private:
+  using GroupView = PeerJournalControl::DropGroup::Identity;
+  struct Group {
+    std::pmr::string objectName;
+    uint64_t dataEpoch, shardEpoch, txn, firstSequence;
+    uint32_t facet;
+    GroupView view() const { return {objectName, dataEpoch, shardEpoch, txn, firstSequence, facet}; }
+  };
+  struct GroupLess {
+    using is_transparent = void;
+    bool operator()(const Group& a, const Group& b) const { return a.view() < b.view(); }
+    bool operator()(const Group& a, const GroupView& b) const { return a.view() < b; }
+    bool operator()(const GroupView& a, const Group& b) const { return a < b.view(); }
+  };
+  struct Range { uint64_t end; const Group* group; };
+
+  bool matches(const PeerJournalSource& source) const;
+  void applyGroup(const PeerJournalControl::DropGroup& operation);
+
+  std::pmr::memory_resource& indexMemory;
+  const std::pmr::string nodeId, instance;
+  const uint64_t nodeEpoch;
+  uint64_t trimmed = 0;
+  bool failed = false;
+  std::pmr::set<uint64_t> dropped;
+  std::pmr::set<Group, GroupLess> groups;
+  std::pmr::map<uint64_t, Range> ranges;
 };
 
 // A separate, bounded file for already authorized controls. Replay verifies
