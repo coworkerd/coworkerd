@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { rename, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -6,6 +7,24 @@ import { join } from 'node:path';
 import { eventually, request } from './cluster.mjs';
 
 const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
+
+const connectionSignal = cluster => AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]);
+
+async function publishSample(cluster, bytes) {
+  const path = join(cluster.daemonSampleDirectory, 'sample');
+  await writeFile(path + '.next', String(bytes));
+  await rename(path + '.next', path);
+}
+
+async function sampleDaemon(cluster, node, bytes) {
+  await publishSample(cluster, bytes);
+  return eventually('the daemon sampled the fixture bytes', async () => {
+    const { memory } = await cluster.state(node);
+    assert.equal(memory.daemonAdmissionBytes, bytes);
+    assert.ok(memory.daemonSampleAgeMs < memory.daemonSampleMaxAgeMs);
+    return memory;
+  }, { timeout: 3000, interval: 25 });
+}
 
 export async function webSocketResourceAdmission(cluster, resource) {
   const [node] = cluster.nodes;
@@ -80,20 +99,7 @@ export async function webSocketResourceAdmission(cluster, resource) {
     assert.equal(refusal.dispatched, false);
     assert.equal(refusal.retryable, true);
   }
-  const samplePath = join(cluster.daemonSampleDirectory ?? cluster.directory, 'sample');
-  async function publishSample(bytes) {
-    await writeFile(samplePath + '.next', String(bytes));
-    await rename(samplePath + '.next', samplePath);
-  }
-  async function sample(bytes) {
-    await publishSample(bytes);
-    return eventually('the daemon sampled the fixture bytes', async () => {
-      const memory = (await cluster.state(node)).memory;
-      assert.equal(memory.daemonAdmissionBytes, bytes);
-      assert.ok(memory.daemonSampleAgeMs < memory.daemonSampleMaxAgeMs);
-      return memory;
-    }, { timeout: 3000, interval: 25 });
-  }
+  const sample = bytes => sampleDaemon(cluster, node, bytes);
 
   try {
     await plain();
@@ -134,7 +140,7 @@ export async function webSocketResourceAdmission(cluster, resource) {
       assert.equal(ordinaryResumed.daemonOrdinaryRefusal, null);
       await plain();
       const beforeLoss = await sample(memory.daemonWebSocketResumeBytes);
-      await publishSample(0);
+      await publishSample(cluster, 0);
       const stale = await eventually('the last good daemon sample expires', async () => {
         const state = await cluster.state(node);
         assert.ok(state.memory.daemonSampleAgeMs > memory.daemonSampleMaxAgeMs);
@@ -181,5 +187,128 @@ export async function webSocketResourceAdmission(cluster, resource) {
     await checkPlaces(0);
   } finally {
     for (const socket of sockets) socket.terminate();
+  }
+}
+
+async function closeNormally(cluster, socket) {
+  const closed = once(socket, 'close', { signal: connectionSignal(cluster) });
+  socket.close(1000, 'done');
+  assert.equal((await closed)[0], 1000);
+}
+
+export async function forwardedWebSocketAdmission(cluster) {
+  const [ingress, execution] = cluster.nodes;
+  const tenant = await cluster.tenant('socket-owner');
+  const rank = (name, node) => createHash('sha256').update(`${tenant.name}/${name}\0${node}`)
+    .digest().readBigUInt64BE();
+  let name;
+  for (let index = 0; ; ++index) {
+    name = 'owner-' + index;
+    if (cluster.nodes.every(node => node === execution || rank(name, execution) > rank(name, node))) break;
+  }
+  await cluster.deploy(tenant, name, `export default { fetch(req) {
+    if (req.headers.get('Upgrade') !== 'websocket') return new Response(req.cf.nodeId);
+    const [client, socket] = Object.values(new WebSocketPair());
+    socket.accept();
+    socket.addEventListener('message', event => socket.send(event.data));
+    socket.addEventListener('close', event => socket.close(event.code, event.reason));
+    return new Response(null, { status: 101, webSocket: client, headers: { 'x-owner': req.cf.nodeId } });
+  } };`);
+  const path = `/${tenant.name}/${name}`;
+  const plain = () => request(cluster.urls[ingress], path);
+  await eventually('ordinary ingress uses the execution peer', async () =>
+    assert.deepEqual(await plain(), { status: 200, text: execution }));
+  const baseline = (await cluster.state(execution)).memory;
+  const url = new URL(path, cluster.urls[ingress]);
+  url.protocol = 'ws:';
+  const sockets = [];
+  async function open() {
+    const socket = new WebSocket(url);
+    sockets.push(socket);
+    socket.on('error', () => {});
+    let owner;
+    socket.once('upgrade', res => { owner = res.headers['x-owner']; });
+    await once(socket, 'open', { signal: connectionSignal(cluster) });
+    return { socket, owner };
+  }
+  try {
+    const held = await open();
+    assert.equal(held.owner, execution);
+    const pressure = await sampleDaemon(cluster, execution,
+      baseline.daemonBudgetBytes - baseline.daemonWebSocketClaimHeadroomBytes);
+    assert.equal(pressure.daemonWebSocketRefusal, 'node memory');
+    assert.equal(pressure.daemonOrdinaryRefusal, null);
+    assert.deepEqual(await plain(), { status: 200, text: execution });
+    const alternate = await open();
+    assert.notEqual(alternate.owner, execution, 'the pressured execution peer refuses the new upgrade');
+    const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', execution]);
+    const refusals = logs.split('\n').filter(line => line.startsWith('[refusal] '))
+      .map(line => JSON.parse(line.slice('[refusal] '.length)));
+    assert.ok(refusals.some(row => row.source === 'peerIngress' && row.failure.code === 'OVERLOADED' &&
+      row.failure.reason === 'node memory' && row.failure.dispatched === false));
+    const echo = once(held.socket, 'message', { signal: connectionSignal(cluster) });
+    held.socket.send('held on the execution peer');
+    assert.equal((await echo)[0].toString(), 'held on the execution peer');
+    await closeNormally(cluster, alternate.socket);
+    await sampleDaemon(cluster, execution, baseline.daemonWebSocketResumeBytes - 1);
+    const resumed = await open();
+    assert.equal(resumed.owner, execution);
+    await closeNormally(cluster, resumed.socket);
+    await closeNormally(cluster, held.socket);
+  } finally {
+    for (const socket of sockets) socket.terminate();
+  }
+}
+
+export async function durableWebSocketAdmission(cluster) {
+  const [node] = cluster.nodes;
+  const tenant = await cluster.tenant('socket-home');
+  await cluster.deploy(tenant, 'home', `
+    import { DurableObject } from 'cloudflare:workers';
+    export class Home extends DurableObject {
+      fetch() {
+        const [client, socket] = Object.values(new WebSocketPair());
+        this.ctx.acceptWebSocket(socket);
+        return new Response(null, { status: 101, webSocket: client });
+      }
+      webSocketMessage(socket, data) { socket.send(data); }
+      webSocketClose(socket, code, reason, clean) { if (clean) socket.close(code, reason); }
+    }
+    export default { async fetch(req, env) {
+      const home = env.HOME.getByName('same-home');
+      if (!new URL(req.url).pathname.endsWith('/probe')) return home.fetch(req);
+      // A plain ingress request isolates the home admission decision.
+      const reply = await home.fetch('https://object/socket', { headers: { Upgrade: 'websocket' } });
+      if (reply.status !== 101) return reply;
+      reply.webSocket.accept();
+      reply.webSocket.close(1000, 'probe');
+      return new Response('ready');
+    } };`, { wrangler: { migrations: [{ tag: 'v1', new_sqlite_classes: ['Home'] }],
+    durable_objects: { bindings: [{ name: 'HOME', class_name: 'Home' }] } } });
+  const path = `/${tenant.name}/home`;
+  const url = new URL(path, cluster.urls[node]);
+  url.protocol = 'ws:';
+  const socket = new WebSocket(url, { handshakeTimeout: 10000 });
+  socket.on('error', () => {});
+  try {
+    await once(socket, 'open', { signal: connectionSignal(cluster) });
+    const { memory } = await cluster.state(node);
+    const pressure = await sampleDaemon(cluster, node,
+      memory.daemonBudgetBytes - memory.daemonWebSocketClaimHeadroomBytes);
+    assert.equal(pressure.daemonOrdinaryRefusal, null);
+    const refusal = await request(cluster.urls[node], path + '/probe');
+    assert.equal(refusal.status, 503);
+    const failure = JSON.parse(refusal.text);
+    assert.equal(failure.code, 'OVERLOADED');
+    assert.equal(failure.reason, 'node memory');
+    assert.equal(failure.dispatched, false);
+    const echo = once(socket, 'message', { signal: connectionSignal(cluster) });
+    socket.send('held at the home');
+    assert.equal((await echo)[0].toString(), 'held at the home');
+    await sampleDaemon(cluster, node, memory.daemonWebSocketResumeBytes - 1);
+    assert.deepEqual(await request(cluster.urls[node], path + '/probe'), { status: 200, text: 'ready' });
+    await closeNormally(cluster, socket);
+  } finally {
+    socket.terminate();
   }
 }

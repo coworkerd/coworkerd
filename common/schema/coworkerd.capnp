@@ -469,6 +469,9 @@ struct RemoteInvocation {
   # on soft saturation. The ingress can then retry without this preference.
   preferIdle @20 :Bool;
   callerLease @21 :CallerLease;
+  # The ingress saw a GET WebSocket upgrade. The executing node validates the
+  # request before dispatch and can refuse the open before selecting a process.
+  webSocketUpgrade @22 :Bool;
 }
 
 # A request to a Durable Object from the node where its caller runs to the node that owns the object's shard. The owner
