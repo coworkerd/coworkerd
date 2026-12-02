@@ -316,6 +316,17 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
       '/__coworkerd/placement?workers=' + tenant.name + '/' + name, { token: cluster.management }), 200, 'placement');
     assert.equal(placement.home, home);
   });
+  const readyOrdinary = state => state.processes.entries.find(
+    row => row.processClass === 'ordinary' && row.state === 'ready');
+  assert.deepEqual(await request(cluster.urls[ingress], path + '/health'), { status: 200, text: 'ready' });
+  const warmed = await eventually('the warm-up and load check have finished', async () => {
+    const state = await cluster.state(home);
+    const ordinary = readyOrdinary(state);
+    assert.ok(ordinary?.contextsCompleted > 0);
+    assert.ok(ordinary.lifecycle.copyOwners.every(owner => owner.inFlight === 0));
+    return { contexts: ordinary.openContexts, completed: ordinary.contextsCompleted,
+      attemptBytes: state.processes.nativeExecutionMemory.attemptBytes };
+  });
   const url = new URL(path, cluster.urls[ingress]);
   url.searchParams.set('name', object);
   url.protocol = 'ws:';
@@ -356,12 +367,16 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
       assert.equal(back.webSockets.execution.open, 1);
       assert.equal(back.webSockets.handoffDispositions['forwarded-committed'], 1);
       if (ackGate) assert.equal(back.webSockets.handoffDispositions['forwarded-committed-after-101'], 1);
-      const ordinary = back.processes.entries.find(row => row.processClass === 'ordinary' && row.state === 'ready');
+      const ordinary = readyOrdinary(back);
       const nativeState = { openContexts: ordinary?.openContexts, contextsCompleted: ordinary?.contextsCompleted,
         copyOwners: ordinary?.lifecycle?.copyOwners, residentWorkers: ordinary?.lifecycle?.residentWorkers,
         memory: back.processes.nativeExecutionMemory };
-      assert.equal(ordinary?.openContexts, 0, 'the former ordinary native context is released: ' +
-        JSON.stringify(nativeState));
+      const details = JSON.stringify({ warmed, current: nativeState });
+      assert.equal(ordinary?.openContexts, warmed.contexts, 'the ordinary context returns to baseline: ' + details);
+      assert.equal(ordinary?.contextsCompleted, warmed.completed + 1, 'the upgrade context is complete: ' + details);
+      assert.ok(ordinary.lifecycle.copyOwners.every(owner => owner.inFlight === 0), 'the copy is idle: ' + details);
+      assert.equal(back.processes.nativeExecutionMemory.attemptBytes, warmed.attemptBytes,
+        'the opening attempt bytes return to baseline: ' + details);
       const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', home]);
       assert.ok(logs.split('\n').filter(line => line.startsWith('[phase-time] '))
         .map(line => JSON.parse(line.slice('[phase-time] '.length)))
@@ -369,7 +384,7 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
           ['websocket-workerd-handoff-disconnected', 'websocket-workerd-complete'].includes(row.stage)));
       return back;
     });
-    const ordinary = states.processes.entries.find(row => row.processClass === 'ordinary' && row.state === 'ready');
+    const ordinary = readyOrdinary(states);
     const rotation = await request(cluster.urls[home], '/__coworkerd/rotate?process=' + ordinary.processId,
       { method: 'POST', token: cluster.management });
     assert.equal(rotation.status, 200);
