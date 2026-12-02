@@ -48,9 +48,15 @@ export const parkedWorker = `
     if (new URL(request.url).pathname.endsWith('/health')) return new Response('ready');
     const reply = await env.RECEIVER.getByName('same-object').fetch(request);
     if (reply.status !== 101) return reply;
+    const socket = reply.webSocket;
+    if (new URL(request.url).searchParams.has('listen')) {
+      const listener = () => {};
+      socket.addEventListener('message', listener);
+      socket.removeEventListener('message', listener);
+    }
     const headers = new Headers(reply.headers);
     headers.set('x-upgrade-source', 'ordinary-response');
-    return new Response(null, { status: 101, headers, webSocket: reply.webSocket });
+    return new Response(null, { status: 101, headers, webSocket: socket });
   } };
 `;
 
@@ -65,6 +71,8 @@ export async function setParkedHomeHold(endpoint, enabled, signal) {
 export async function parkedWebSocketLifecycle(cluster) {
   const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
   const [node] = cluster.nodes;
+  const expectHandoff = process.env.COWORKERD_TEST_SOCKET_HANDOFF_COMMIT === '1';
+  const expectProof = expectHandoff || process.env.COWORKERD_TEST_SOCKET_HANDOFF_PROOF === '1';
   const tenant = await cluster.tenant('parked-lifecycle');
   await cluster.deploy(tenant, 'socket', parkedWorker, parkedWorkerOptions);
   const path = `/${tenant.name}/socket`;
@@ -131,13 +139,23 @@ export async function parkedWebSocketLifecycle(cluster) {
       { token: cluster.management });
     const activeRoute = json(await route(), 200, 'active WebSocket route');
     assert.equal(activeRoute.id, managedId);
-    assert.equal(activeRoute.route, 'managed');
+    if (expectHandoff) assert.equal(activeRoute.route, 'local-handoff');
+    else if (!expectProof) assert.equal(activeRoute.route, 'managed');
     assert.equal(activeRoute.parked, false);
     assert.match(activeRoute.processId, /^d\d/);
     await setParkedHomeHold(url, false, AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]));
     const parked = await roles(1, 1, 0);
-    if (process.env.COWORKERD_TEST_SOCKET_HANDOFF_PROOF === '1') {
+    if (expectProof) {
       assert.equal(parked.webSockets.handoffProofs.matched, 1);
+    }
+    if (expectHandoff) {
+      assert.equal(parked.webSockets.handoffDispositions['local-committed'], 1);
+      assert.equal(parked.webSockets.execution.open, 1, 'the ordinary relay retired while the socket stayed open');
+      const ordinary = parked.processes.entries.find(
+        row => row.processClass === 'ordinary' && row.state === 'ready');
+      const rotation = await request(cluster.urls[node], '/__coworkerd/rotate?process=' + ordinary.processId,
+        { method: 'POST', token: cluster.management });
+      assert.equal(rotation.status, 200);
     }
     const parkedRoute = json(await route(), 200, 'parked WebSocket route');
     assert.deepEqual(parkedRoute, { ...activeRoute, parked: true, processId: '' });
@@ -187,5 +205,29 @@ export async function parkedWebSocketLifecycle(cluster) {
     await health();
   } finally {
     ws.terminate();
+  }
+
+  if (expectProof) {
+    const fallbackUrl = new URL(url);
+    fallbackUrl.search = '?listen';
+    const fallback = new WebSocket(fallbackUrl, { handshakeTimeout: 10000, perMessageDeflate: false });
+    const nextFallback = event => once(fallback, event,
+      { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]) });
+    fallback.on('error', () => {});
+    try {
+      await nextFallback('open');
+      const reply = nextFallback('message');
+      fallback.send('listener observed');
+      assert.equal(JSON.parse((await reply)[0].toString()).data, 'listener observed');
+      const closed = nextFallback('close');
+      fallback.close(1000, 'fallback-close');
+      const [code, reason] = await closed;
+      assert.deepEqual([code, reason.toString()], [1000, 'fallback-close']);
+      const released = await roles(0, 0, 0);
+      assert.equal(released.webSockets.handoffProofs.matched, 1, 'a removed listener cannot restore eligibility');
+      if (expectHandoff) assert.equal(released.webSockets.handoffDispositions['local-committed'], 1);
+    } finally {
+      fallback.terminate();
+    }
   }
 }
