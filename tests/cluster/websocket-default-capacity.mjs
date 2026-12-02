@@ -5,6 +5,7 @@ import { appendFile, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Cluster, eventually } from './cluster.mjs';
 
@@ -354,12 +355,16 @@ try {
         const message = await echo(sockets[0], 'below-boundary-' + sockets.length);
         await record('progress', { open: sockets.length, plain: below, message });
       }
+      // Leave the daemon at least one sampling interval between batches so
+      // this case observes the upgrade line before ordinary headroom is used.
+      if (daemonMemoryOnly) await delay(550, undefined, { signal });
     }
 
     const ceiling = sockets.length;
     assert.ok(ceiling > 0 && sockets.every(socket => socket.readyState === WebSocket.OPEN));
     full = await readState('resource-boundary', ceiling);
     const atCeiling = await plain(url);
+    await record('resource-boundary', { open: ceiling, largestOpenBeforeRefusal, below, atCeiling, full, refusals });
     if (daemonMemoryOnly) {
       assert.ok(refusals.every(refusal => refusal.resource === 'node memory'), JSON.stringify(refusals));
       assert.equal(full.daemonMemory.daemonWebSocketRefusal, 'node memory');
@@ -370,7 +375,6 @@ try {
     } else if (!available(atCeiling)) {
       capacity(atCeiling);
     }
-    await record('resource-boundary', { open: ceiling, largestOpenBeforeRefusal, below, atCeiling, full, refusals });
   }
 
   const ceiling = sockets.length;
