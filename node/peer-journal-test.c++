@@ -425,6 +425,96 @@ void checksJournalIdentity(const std::filesystem::path& directory) {
 #endif
 }
 
+void checksBoundStartupLayout(const std::filesystem::path& directory) {
+  using Recovery = PeerJournalRecovery;
+  using Kind = Recovery::Kind;
+  using Status = Recovery::StartupScan::Status;
+  const std::string stackId(64, 'a');
+  const auto files = directory / "files";
+  std::vector<std::pair<Kind, uint64_t>> visited;
+  const auto scan = [&](const std::filesystem::path& path, std::string_view binding) {
+    visited.clear();
+    return Recovery::scanStartup(path, SOURCE.nodeId, binding, {RECORD_LIMIT, RECORD_LIMIT, 4},
+        [&](uint64_t generation, PeerJournalControl&& control) {
+      KJ_REQUIRE(std::get<Trim>(control.operation).through == 4);
+      visited.emplace_back(Kind::CONTROL, generation);
+    }, [&](uint64_t generation, PeerJournalFile::Entry&& entry) {
+      KJ_REQUIRE(entry.encoded == encodedRecord(SOURCE.nodeEpoch, generation + 4));
+      visited.emplace_back(Kind::DATA, generation);
+    });
+  };
+  const auto absent = scan(directory, stackId);
+  KJ_REQUIRE(absent.status == Status::ABSENT && !std::filesystem::exists(directory) && visited.empty());
+  const auto identity = PeerJournalIdentity::create(directory, SOURCE.nodeId, stackId);
+  const auto controlPath = files / "1.control";
+  uint64_t validControlBytes;
+  {
+    PeerJournalControlFile writer(controlPath, RECORD_LIMIT, RECORD_LIMIT);
+    validControlBytes = writer.appendAndSync({SOURCE, Trim{4}}).end;
+    writer.appendAndSync({SOURCE, Trim{5}});
+  }
+  std::filesystem::resize_file(controlPath, validControlBytes + 1);
+  for (uint64_t generation : {1, 2}) {
+    PeerJournalFile writer(files / (std::to_string(generation) + ".data"), RECORD_LIMIT);
+    writer.append(SOURCE, encodedRecord(SOURCE.nodeEpoch, generation + 4));
+  }
+  const auto checked = scan(directory, stackId);
+  const std::vector<std::pair<Kind, uint64_t>> expected{{Kind::CONTROL, 1}, {Kind::DATA, 1}, {Kind::DATA, 2}};
+  KJ_REQUIRE(checked.status == Status::SCANNED && checked.journalId == identity && visited == expected);
+  KJ_REQUIRE(checked.files.has_value() && checked.files->end == Recovery::End::REPAIRABLE_TAIL);
+  const auto& control = checked.files->extents.front();
+  KJ_REQUIRE(control.checked.has_value() && control.checked->through == validControlBytes &&
+      control.checked->end == JournalEnd::TORN);
+  KJ_REQUIRE(std::filesystem::file_size(controlPath) == validControlBytes + 1);
+
+  std::filesystem::rename(files / "2.data", files / "3.data");
+  const auto gap = scan(directory, stackId);
+  KJ_REQUIRE(gap.status == Status::INCOMPLETE && gap.journalId == identity && visited.empty());
+  KJ_REQUIRE(gap.files.has_value() && gap.files->firstMissing.has_value());
+  KJ_REQUIRE(gap.files->firstMissing->kind == Kind::DATA && gap.files->firstMissing->generation == 2);
+  KJ_REQUIRE(std::filesystem::exists(files / "3.data"));
+  std::filesystem::rename(files / "3.data", files / "2.data");
+
+  const auto rewrite = directory / "rewrite";
+  KJ_REQUIRE(std::filesystem::create_directory(rewrite));
+  std::filesystem::copy_file(files / "2.data", rewrite / "2.data");
+  const auto interrupted = scan(directory, stackId);
+  KJ_REQUIRE(interrupted.status == Status::INCOMPLETE && interrupted.journalId == identity && visited.empty());
+  KJ_REQUIRE(!interrupted.files.has_value() && interrupted.refusal.find("rewrite publication") != std::string::npos);
+  KJ_REQUIRE(std::filesystem::exists(rewrite / "2.data"));
+  std::filesystem::remove_all(rewrite);
+
+  const auto unknown = files / "unknown";
+  std::filesystem::copy_file(files / "1.data", unknown);
+  const auto rejected = scan(directory, stackId);
+  KJ_REQUIRE(rejected.status == Status::INCOMPLETE && rejected.journalId == identity && visited.empty());
+  KJ_REQUIRE(!rejected.files.has_value() && rejected.refusal.find("unknown peer journal file type") != std::string::npos);
+  const auto wrongStack = scan(directory, std::string(64, 'b'));
+  KJ_REQUIRE(wrongStack.status == Status::INCOMPLETE && !wrongStack.journalId.has_value() && visited.empty());
+
+  // An init interrupted before publishing identity can be removed by an operator
+  // after verification. Contents from a started journal always block that advice.
+  const auto unpublished = directory.parent_path() / "unpublished";
+  KJ_REQUIRE(std::filesystem::create_directories(unpublished / "files"));
+  std::filesystem::copy_file(directory / "identity", unpublished / "identity.pending");
+  const auto initInterrupted = scan(unpublished, stackId);
+  const auto cleanupAdvice = "remove the empty journal directory";
+  KJ_REQUIRE(initInterrupted.status == Status::INCOMPLETE && !initInterrupted.journalId.has_value() && visited.empty());
+  KJ_REQUIRE(initInterrupted.refusal.find(cleanupAdvice) != std::string::npos &&
+      initInterrupted.refusal.find(unpublished.string()) != std::string::npos);
+  KJ_REQUIRE(std::filesystem::exists(unpublished / "identity.pending"));
+  for (const char* lane : {"files", "rewrite"}) {
+    const auto lanePath = unpublished / lane;
+    std::filesystem::create_directories(lanePath);
+    std::filesystem::copy_file(files / "1.data", lanePath / "1.data");
+    const auto retained = scan(unpublished, stackId);
+    KJ_REQUIRE(retained.status == Status::INCOMPLETE && !retained.journalId.has_value() && visited.empty());
+    KJ_REQUIRE(retained.refusal.find(cleanupAdvice) == std::string::npos &&
+        std::filesystem::exists(lanePath / "1.data"));
+    KJ_REQUIRE(std::filesystem::remove(lanePath / "1.data"));
+  }
+}
+
 void scansJournalDirectory(const std::filesystem::path& directory) {
   using Recovery = PeerJournalRecovery;
   using End = Recovery::End;
@@ -816,6 +906,7 @@ void runPeerJournalTests() {
   checksIncompleteAndCorruptFiles(directory);
   shortWritePreservesCreditedPrefix(directory / "short-write");
   checksJournalIdentity(directory);
+  checksBoundStartupLayout(directory / "bound-startup");
   scansJournalDirectory(directory / "startup");
 #ifdef __linux__
   failedSyncIsPermanent(directory / "sync-error");
