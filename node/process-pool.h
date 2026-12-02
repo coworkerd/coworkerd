@@ -14,6 +14,7 @@
 #include <kj/async-io.h>
 #include <kj/async-unix.h>
 #include <kj/compat/http.h>
+#include <array>
 #include <functional>
 #include <map>
 #include <memory>
@@ -32,8 +33,26 @@ struct OpenEvent {
 };
 
 struct ProcessGeneration;
+struct DurableAttemptMemoryRefused {};
 class ProcessPool;
 class RequestLease;
+
+struct NativeOpenAttempt {
+  enum class Outcome { QUEUED, NOT_SENT, PENDING_RECEIPT, REFUSED, PREPARED, UNCERTAIN };
+  Outcome outcome = Outcome::QUEUED;
+  v1::rpc::NativeExecutionRefusal refusal = v1::rpc::NativeExecutionRefusal::UNSPECIFIED;
+  uint64_t owner = 0, ownerIncarnation = 0, session = 0, sequence = 0;
+  uint64_t reservedOpenBytes = 0;
+};
+
+struct NativeInvocationOutcomes {
+  // A matching FENCED receipt permits one more open in this generation.
+  // A retiring generation's replacement has its own execution record.
+  std::array<NativeOpenAttempt, 2> opens;
+  size_t openCount = 0;
+  unsigned httpStatus = 0;
+  bool resultUncertain = false;
+};
 
 class ProcessCall final {
 public:
@@ -55,17 +74,22 @@ public:
   const std::string processId;
   const uint64_t generation;
   std::string invocationId, treeId, workerId, versionId;
+  uint64_t invocationSequence = 0;
+  double invocationDeadlineMonotonicMs = 0;
   double startedAtMonotonicMs = 0;
   uint64_t startedAtUnixMs = 0;
   bool dispatched = false;
   PreExecutionRefusal preExecutionRefusal = PreExecutionRefusal::NONE;
   bool upgradedToWebSocket = false;
   std::function<void(PreExecutionRefusal, kj::StringPtr)> onNativeRefused;
+  std::shared_ptr<NativeInvocationOutcomes> nativeOutcomes;
   bool ordinaryCpuHeadroom = true;
 private:
   friend class ProcessPool;
-  explicit ProcessCall(std::shared_ptr<ProcessGeneration> process);
+  explicit ProcessCall(std::shared_ptr<ProcessGeneration> process,
+      kj::Own<NativeExecutionByteCredit> memory = {});
   std::shared_ptr<ProcessGeneration> process;
+  kj::Own<NativeExecutionByteCredit> memory;
   bool finished = false;
   bool durableResponseComplete = false;
 };
@@ -87,7 +111,7 @@ public:
   ProcessPool(ProcessPoolConfig config,
       std::string directory, std::string bindingAddress, std::string sourceAddress,
       kj::AsyncIoProvider& provider, kj::UnixEventPort& eventPort, const kj::HttpHeaderTable& headers,
-      Suspects& suspects);
+      Suspects& suspects, uint64_t configuredNodeMemory = 0);
   ~ProcessPool() noexcept(false);
   kj::Promise<void> run();
   bool available(const std::string& worker);
@@ -110,6 +134,7 @@ public:
   void setWorkerLimits(WorkerLimitsView view);
   // Poll namespace removals from the node's catalog on the supervisor cadence.
   void setRootMaintenance(std::function<void()> maintain);
+  void setExecutionIncarnationProvider(std::function<std::string()> incarnation);
   // cgroup OOM counters have no victim identity: helper exposure makes a new
   // increment foreign, rather than evidence against a workerd SIGKILL exit.
   void setHostCheckOomGuard(std::function<bool()> guard);
@@ -118,7 +143,7 @@ public:
   bool hot(const std::string& worker, const std::string& hash, uint32_t idleMs) const;
   std::shared_ptr<ProcessCall> select(const std::string& worker);
   std::shared_ptr<InvocationSocketBudget> invocationSocketBudget() const;
-  std::optional<uint32_t> fullProcessLimit(const std::string& worker, const std::string& objectKey = "");
+  std::shared_ptr<NativeExecutionByteBudget> invocationMemoryBudget() const;
   kj::Promise<void> sampleWorkerSaturation();
   bool workerSaturated(const std::string& worker, std::string_view planRevision, double nowMs) const;
   // Scheduling hint only: no refresh, process admission, or dispatch commitment.
@@ -134,6 +159,7 @@ public:
   bool durableCloseRecoveryPending(const std::string& objectKey) const;
   bool durableAvailable(const std::string& objectKey);
   std::shared_ptr<ProcessCall> selectDurable(const std::string& objectKey);
+  std::shared_ptr<ProcessCall> selectReplacement(const ProcessCall& retired);
   // The calls in flight on the durable processes (every live generation).
   uint32_t durableInFlight();
   // The node no longer owns the objects its durable processes run (its membership expired): each live durable generation
@@ -166,7 +192,7 @@ public:
       const std::string& definitionHash,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps = {},
       kj::Maybe<capnp::Capability::Client> budgetLifetime = kj::none, bool threadedSql = false,
-      std::shared_ptr<RequestLease> requestLease = {});
+      std::shared_ptr<RequestLease> requestLease = {}, std::shared_ptr<void> pendingDurableAdmission = {});
   kj::Promise<std::string> stateJson(uint32_t idleMs, kj::Timer& timer) const;
   std::string culpritRecordsJson() const;
   std::string placementJson(const std::vector<std::string>& workers);
@@ -211,6 +237,7 @@ public:
   Killed killAll(const std::string& reason);
 private:
   std::shared_ptr<ProcessGeneration> ordinaryProcess(const std::string& worker, bool quarantine) const;
+  std::shared_ptr<ProcessCall> admitDurableAttempt(std::shared_ptr<ProcessGeneration> process);
   class Impl;
   std::unique_ptr<Impl> impl;
 };
