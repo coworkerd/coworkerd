@@ -877,17 +877,47 @@ to copies whose disks keep up. [Maintainer ruling](https://github.com/coworkerd/
   Persist trim and exclusion state before compaction reuses space, and replace compacted files atomically
   with a bounded scratch area. Retain the floor independently of the retired payload.
 
-  `durableObjects.peerBufferBytes` still caps buffered payload and in-flight fragments (256 MiB by default).
-  `durableObjects.peerTailBytes` (proposed default 2 GiB per node) caps the journal, including indexes,
-  control records, rotation and compaction space. The default allows one transaction at the 1 GiB
-  default spill limit and leaves roughly another GiB for framing, concurrent writes between uploads
-  and journal maintenance. Charge queued framed bytes to the disk budget at admission and reserve room
-  for control records. After a record is appended, discard its payload from memory as needed and
-  serve it from a bounded disk read. Bounds apply across all incoming streams,
-  including restored tails. A full or failed journal refuses new records through the existing retry and
-  confirmation timeout path. Upload failure, node departure and age leave unretired data in the budget.
-  Recovery pages keep the current per-record and RPC limits. Their total drain budget must allow for the
-  configured disk tail, with bounded reads and staging throughout recovery.
+  **Holder payload residency.** On protected streams, keep the encoded bytes through the append and
+  until a completed sync covers their file extent and directory entry. This keeps unsynced records
+  available to a running holder during rotation and lets an immediate retry use resident bytes.
+  After sync, release the holder's payload copy even if the record is still unuploaded. Keep a bounded
+  index of the journal identity, file generation, offset, length, source and receiver provenance,
+  sequence, checksum, transaction part and credit state. Start with zero retained payload cache for
+  synced records. A stopped upload then increases disk residency without growing the holder's
+  long-lived payload memory. Legacy RAM-ACK streams retain their payload until ordinary retirement.
+  Eviction never earns credit. The filesystem append is still the protected ACK boundary, with sync
+  running in the background. A sync failure leaves the live admission and credit gates closed.
+
+  A running or restarted holder selects recovery pages from the index and reads evicted frames off the
+  event loop using bounded staging. Pin a file generation for each read so rotation and compaction
+  cannot invalidate its offsets. Check the expected extent, CRC, source, sequence and transaction
+  metadata, then recheck eligibility against live floors, trim and exclusions before returning a page.
+  A lost-reply retry can reuse the file receipt after checking the exact bytes and the current credit
+  gates. A length, sequence or checksum match alone is insufficient. Read only bounded chunks for
+  fragmented retries, and hold no new credit while a required read is pending. A missing, unreadable,
+  corrupt or mismatched required frame is incomplete holder evidence. Refuse that page and the affected
+  retry, preserve the journal, report the failed source and position, and leave recovery waiting for
+  verified coverage or the existing holder-loss procedure. An I/O or integrity failure cannot certify
+  an empty tail. These reads do not change the whole-group confirmation or exclusion rules for #71.
+
+  `durableObjects.peerBufferBytes` remains the aggregate holder RAM budget for incoming fragments,
+  queued and unsynced payload, any optional payload cache, and exact-retry buffers (256 MiB by default).
+  Charge transient copies to that budget. Bound index metadata separately in memory, including indexes
+  built during startup. Recovery uses its own bounded read and page staging with capacity for one
+  maximum record so append pressure cannot consume all recovery workspace. In a lag or full-buffer
+  refusal, unsynced bytes remain charged. `durableObjects.peerTailBytes` (proposed default 2 GiB per
+  node) separately caps retained journal files and their indexes and controls, including rotation and
+  compaction space. Charge queued framed bytes at admission and reserve room for controls. The default
+  leaves space for the 1 GiB default transaction spill limit and for concurrent writes and maintenance.
+  A full or failed journal uses the existing retry and confirmation timeout path. Upload failure,
+  node departure and age leave unretired data in its disk budget.
+
+  Keep the existing encoded admission limit for one record. The minimum of the peer memory budget,
+  the RPC and record ceilings, and the local length field still applies, with the current framing
+  headroom. The default remains 67,104,768 bytes. Increasing the disk budget never increases the
+  single-record limit. A smaller peer memory budget still lowers that limit, and #71 streams a large
+  transaction as multiple recoverable records. The normal page size and one-record oversize rule stay
+  in place. Set the total recovery drain budget from the disk tail bound with bounded concurrent reads.
 
 - **Multiple records in one transaction (#71).** Give the new record format a transaction identity within
   the source epoch, object and facet, a part number, and a final marker backed by SQLite's commit frame.
@@ -952,6 +982,12 @@ opted-in loss grace. Verify the missing-holder report. Repeat takeover after a s
 than a segment interval, restoring the store for ownership and manifest operations. For simultaneous
 power loss, verify every confirmed write covered by a completed sync and measure loss from per-copy
 sync coverage and admission times under healthy I/O.
+
+Hold upload while repeatedly syncing a busy holder. Verify that synced payload is released, unsynced
+payload stays charged, and retained journal bytes grow independently of resident payload. Recover and
+retry an evicted record from disk, including fragmented retry, conflict, and a multipart group spanning
+pages and file generations. Pause a read while a floor, trim or exclusion advances. Inject a torn
+suffix, an unreadable frame and a CRC failure and verify that affected coverage stays unknown.
 Use a hosted fixture that drops unflushed pages and identify it in the implementation PR. Keep the
 process-only fixture for restart coverage. Stall sync beyond the budget to verify lag reporting,
 refusal and admission after catch-up. Exercise rotation, disk-full refusal, reclamation after
