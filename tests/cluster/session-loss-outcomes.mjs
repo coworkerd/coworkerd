@@ -45,7 +45,7 @@ export async function sessionLossOutcomes(cluster) {
       }
     }
     export default {
-      async fetch(request, env) {
+      async fetch(request, env, ctx) {
         const query = new URL(request.url).searchParams;
         const stage = query.get('stage');
         const ledger = env.LEDGER.getByName('one');
@@ -67,10 +67,11 @@ export async function sessionLossOutcomes(cluster) {
           await record('committed');
         }
         if (stage === 'partial') {
-          return new Response(new ReadableStream({
-            start(controller) { controller.enqueue(new TextEncoder().encode('prefix:' + marker)); },
-            async pull() { await scheduler.wait(60000); },
-          }), { headers: {'content-length': '4096'} });
+          const {readable, writable} = new FixedLengthStream(4096);
+          const writer = writable.getWriter();
+          ctx.waitUntil(writer.write(new TextEncoder().encode('prefix:' + marker))
+            .then(() => scheduler.wait(60000)));
+          return new Response(readable);
         }
         await scheduler.wait(60000);
         return new Response('unexpected completion');
