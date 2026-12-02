@@ -5,23 +5,26 @@ import { appendFile, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Cluster, eventually } from './cluster.mjs';
 
 const [kernelArg, sizeArg, output, mode, ...extra] = process.argv.slice(2);
 const releaseSmoke = mode === '--release-smoke';
 const releaseCounts = mode === '--release-counts';
+const daemonMemoryOnly = mode === '--daemon-memory';
 const bounded = releaseSmoke || releaseCounts;
 assert.ok(kernelArg && ['2', '16'].includes(sizeArg) && output &&
-  (mode === undefined || bounded) && extra.length === 0,
-  'Usage: node tests/cluster/websocket-default-capacity.mjs <verified-kernel> <2|16> <new-jsonl> [--release-smoke|--release-counts]');
+  (mode === undefined || bounded || daemonMemoryOnly) && extra.length === 0,
+  'Usage: node tests/cluster/websocket-default-capacity.mjs <verified-kernel> <2|16> <new-jsonl> [--release-smoke|--release-counts|--daemon-memory]');
 
 const bytes = Number(sizeArg) * 1024 ** 3;
 const timeoutMs = 3000;
 const descriptorLimit = Number(process.env.COWORKERD_FILL_NOFILE ?? 0);
 assert.ok(Number.isSafeInteger(descriptorLimit) && descriptorLimit >= 0, 'COWORKERD_FILL_NOFILE must be an integer');
 assert.ok(!bounded || descriptorLimit === 0, 'The bounded release checks use default descriptor limits');
-const expectedResource = descriptorLimit > 0 ? 'descriptors' : undefined;
+assert.ok(!daemonMemoryOnly || descriptorLimit === 0, 'The daemon memory check uses default descriptor limits');
+const expectedResource = daemonMemoryOnly ? 'memory' : descriptorLimit > 0 ? 'descriptors' : undefined;
 const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
 const controller = new AbortController();
 for (const name of ['SIGINT', 'SIGTERM']) {
@@ -42,7 +45,12 @@ const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-default-ws-'
   // that the shared cluster fixture normally supplies.
   nodeComposeResources: { mem_limit: bytes, memswap_limit: bytes, cpus: bounded ? 2 : 6,
     ...(descriptorLimit > 0 && { ulimits: { nofile: { soft: descriptorLimit, hard: descriptorLimit } } }) },
-  configureNode: () => ({ ingressPlacement: undefined, processPool: undefined }),
+  configureNode: () => ({
+    ingressPlacement: undefined, processPool: undefined,
+    // Give the ordinary child its share without quarantine or durable slots
+    // so the daemon reaches its own memory line first.
+    ...(daemonMemoryOnly && { quarantineProcesses: 0, durableObjects: { processes: 0 } }),
+  }),
 });
 const [node] = cluster.nodes;
 const sockets = [];
@@ -50,7 +58,8 @@ const clientCloseCodes = {};
 const tenantName = 'websocket-defaults';
 const workerName = 'idle';
 const workerId = tenantName + '/' + workerName;
-const boundedCount = 600;
+const boundedCount = Number(process.env.COWORKERD_FILL_COUNT ?? 600);
+assert.ok(Number.isSafeInteger(boundedCount) && boundedCount >= 2, 'COWORKERD_FILL_COUNT must be at least two');
 const worker = `
   export default { fetch(request) {
     if (request.headers.get('upgrade') !== 'websocket') return new Response('available');
@@ -178,6 +187,7 @@ function stateEvidence(current) {
     placement: { ingressPlacement: current.placement.ingressPlacement, inFlight: current.placement.inFlight },
     descriptors: current.processes.invocationDescriptors,
     memory: current.processes.nativeExecutionMemory,
+    daemonMemory: current.memory,
     webSockets: current.webSockets,
     clients: clients(),
   };
@@ -250,6 +260,7 @@ async function readState(phase, expectedOpen, releasedFrom) {
     placement: last.placement,
     descriptors: last.descriptors,
     memory: last.memory,
+    daemonMemory: last.daemonMemory,
     clients: last.clients,
     webSockets: last.webSockets,
     socketCounts: { limit: last.webSockets.limitPerNode, inUse: last.webSockets.inUse,
@@ -266,6 +277,7 @@ try {
   const config = JSON.parse(await readFile(join(cluster.directory, node + '.json'), 'utf8'));
   for (const field of ['ingress', 'ingressPlacement', 'processPool', 'placement', 'quarantineProcesses',
     'durableObjects', 'memoryBudgetBytes']) {
+    if (daemonMemoryOnly && ['quarantineProcesses', 'durableObjects'].includes(field)) continue;
     assert.ok(!Object.hasOwn(config, field), 'Expected the product default for ' + field);
   }
   const tenant = await cluster.tenant(tenantName);
@@ -284,7 +296,7 @@ try {
   assert.ok(available(warm), JSON.stringify(warm));
   const initial = await readState('initial', 0);
   assert.equal(initial.placement.ingressPlacement, true);
-  assert.equal(initial.socketCounts.limit, 0);
+  assert.ok(initial.socketCounts.limit > 0, 'the default exposes the descriptor-backed ceiling');
   await record('initial', { warm, initial });
 
   const capacity = result => {
@@ -343,20 +355,47 @@ try {
         const message = await echo(sockets[0], 'below-boundary-' + sockets.length);
         await record('progress', { open: sockets.length, plain: below, message });
       }
+      // Leave the daemon at least one sampling interval between batches so
+      // this case observes the upgrade line before ordinary headroom is used.
+      if (daemonMemoryOnly) await delay(550, undefined, { signal });
     }
 
     const ceiling = sockets.length;
     assert.ok(ceiling > 0 && sockets.every(socket => socket.readyState === WebSocket.OPEN));
     full = await readState('resource-boundary', ceiling);
     const atCeiling = await plain(url);
-    if (!available(atCeiling)) capacity(atCeiling);
     await record('resource-boundary', { open: ceiling, largestOpenBeforeRefusal, below, atCeiling, full, refusals });
+    if (daemonMemoryOnly) {
+      assert.ok(refusals.every(refusal => refusal.resource === 'node memory'), JSON.stringify(refusals));
+      assert.equal(full.daemonMemory.daemonWebSocketRefusal, 'node memory');
+      assert.equal(full.daemonMemory.daemonOrdinaryRefusal, null);
+    }
+    if (full.daemonMemory.daemonWebSocketRefusal === 'node memory' || expectedResource === 'descriptors') {
+      assert.ok(available(atCeiling), 'plain HTTP serves beside the WebSocket refusal');
+    } else if (!available(atCeiling)) {
+      capacity(atCeiling);
+    }
   }
 
   const ceiling = sockets.length;
   assert.ok(ceiling >= 2, 'the release check needs a connection to keep serving');
-  const releaseCount = releaseSmoke ? 1 : Math.min(16, ceiling - 1);
-  const closeCodes = await closeNormally(sockets.splice(-releaseCount));
+  let closeCodes = await closeNormally(sockets.splice(-(releaseSmoke ? 1 : Math.min(16, ceiling - 1))));
+  if (!bounded && full.daemonMemory.daemonWebSocketRefusal === 'node memory') {
+    let previousBytes = full.daemonMemory.daemonAdmissionBytes;
+    for (;;) {
+      const memory = await eventually('sample after socket release', async () => {
+        const memory = (await cluster.state(node)).memory;
+        assert.ok(memory.daemonAdmissionBytes < previousBytes);
+        return memory;
+      }, { timeout: 3000, interval: 100 });
+      if (memory.daemonWebSocketRefusal === null) break;
+      previousBytes = memory.daemonAdmissionBytes;
+      assert.ok(sockets.length > 1, 'admission resumes while an existing socket still serves');
+      const count = Math.min(Math.max(16, Math.ceil(ceiling / 16)), sockets.length - 1);
+      closeCodes = closeCodes.concat(await closeNormally(sockets.splice(-count)));
+    }
+  }
+  const releaseCount = closeCodes.length;
   await record('client-close', { closeCodes, clients: clients() });
   assert.deepEqual(closeCodes, Array(releaseCount).fill(1000));
   const recovered = await eventually('plain request after clients close', async () => {

@@ -20,7 +20,9 @@ public:
   void setTestBand(const std::string& value);
   std::string effectiveBand() const;
   const char* ordinaryDaemonRefusal();
+  const char* webSocketDaemonRefusal();
   static const char* ordinaryDaemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing = false);
+  static const char* webSocketDaemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing = false);
   std::string json() const;
   struct DaemonAllocatorSample {
     uint64_t arena = 0, inUse = 0, free = 0, mapped = 0, top = 0;

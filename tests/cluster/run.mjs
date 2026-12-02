@@ -24,6 +24,7 @@ import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connec
 import { liveRequestCapacity } from './live-request-load.mjs';
 import { localWebSocketClose } from './local-websocket-close.mjs';
 import { forwardedWebSocket } from './forwarded-websocket.mjs';
+import { webSocketResourceAdmission } from './websocket-resource-admission.mjs';
 import { parkedWebSocketLifecycle } from './parked-websocket.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
@@ -273,6 +274,20 @@ function defaultSuites() {
         quarantineProcesses: 0, durableObjects: { processes: 0 },
       }),
     } },
+    ...['memory', 'descriptors'].map(resource => ({
+      selected: [[`websocket-admission-${resource}`, cluster => webSocketResourceAdmission(cluster, resource)]],
+      options: {
+        singleNode: true,
+        ...(resource === 'memory' && { platformFixture: () => [], daemonSampleFixture: true }),
+        nodeComposeResources: { ulimits: { nofile: resource === 'memory' ?
+          { soft: 775, hard: 775 } : { soft: 771, hard: 771 } } },
+        // Allow a spare ordinary invocation and three places for the memory case, without idle preconnects.
+        configureNode: () => ({
+          quarantineProcesses: 0, processPool: { count: 1 }, durableObjects: { processes: 0 },
+          ...(resource === 'memory' && { ingress: { webSocketsPerNode: 3 } }),
+        }),
+      },
+    })),
   ];
 }
 

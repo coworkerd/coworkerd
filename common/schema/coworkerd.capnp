@@ -690,7 +690,7 @@ struct ServerConfig {
   }
 
   struct IngressConfig {
-    # Ceiling for all ingress WebSockets on this node. 0 uses the default, capped by the hard descriptor limit.
+    # Optional ceiling for ingress WebSockets. 0 uses the node's resource limits.
     webSocketsPerNode @0 :UInt32;
     tcpKeepalive @1 :TcpKeepalive;
 

@@ -1342,13 +1342,22 @@ void ordinaryResourceAdmission() {
 
   constexpr uint64_t MiB = 1ull << 20;
   constexpr uint64_t budget = 200 * MiB;
-  KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 8) * MiB, budget) == nullptr);
-  KJ_REQUIRE(kj::StringPtr(MemoryWatermark::ordinaryDaemonRefusal((200 - 8) * MiB + 1, budget)) == "node memory");
-  // A subsequent allocator snapshot after closure admits immediately even if the allocator still has the pages.
-  KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 9) * MiB, budget) == nullptr);
-  KJ_REQUIRE(kj::StringPtr(MemoryWatermark::ordinaryDaemonRefusal(0, budget)) == "node memory sample unavailable");
-  KJ_REQUIRE(kj::StringPtr(MemoryWatermark::ordinaryDaemonRefusal((200 - 8) * MiB, budget, true)) == "node memory");
-  KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 12) * MiB, budget, true) == nullptr);
+  using DaemonRefusal = const char* (*)(uint64_t, uint64_t, bool);
+  for (const auto& [size, ordinaryHeadroom, socketHeadroom, margin] : {
+      std::array{budget, 20 * MiB, 40 * MiB, 10 * MiB},
+      std::array{8192 * MiB, 512 * MiB, 1024 * MiB, 256 * MiB}}) {
+    for (const auto& [refusal, headroom] : {
+        std::pair<DaemonRefusal, uint64_t>{MemoryWatermark::ordinaryDaemonRefusal, ordinaryHeadroom},
+        std::pair<DaemonRefusal, uint64_t>{MemoryWatermark::webSocketDaemonRefusal, socketHeadroom}}) {
+      const auto claim = size - headroom;
+      const auto resume = claim - margin;
+      KJ_REQUIRE(refusal(claim, size, false) == nullptr);
+      KJ_REQUIRE(kj::StringPtr(refusal(claim + 1, size, false)) == "node memory");
+      KJ_REQUIRE(kj::StringPtr(refusal(resume + 1, size, true)) == "node memory");
+      KJ_REQUIRE(refusal(resume, size, true) == nullptr);
+      KJ_REQUIRE(kj::StringPtr(refusal(0, size, false)) == "node memory sample unavailable");
+    }
+  }
 
   KJ_REQUIRE(descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "socket()", strerror(EMFILE))));
   KJ_REQUIRE(descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "accept()", strerror(ENFILE))));
@@ -1424,23 +1433,23 @@ void ingressDescriptorPlan() {
   struct Case {
     const char* name;
     uint64_t soft, hard;
-    uint32_t configured, requested, sockets;
+    uint32_t configured, descriptorSockets, sockets;
     uint64_t effectiveSoft;
   };
   for (const auto& row : {
-      Case{"low inherited soft", 1024, 524288, 0, 2048, 2048, 5251},
-      Case{"service soft limit", 65536, 65536, 0, 2048, 2048, 65536},
-      Case{"unlimited", UINT64_MAX, UINT64_MAX, 0, 2048, 2048, UINT64_MAX},
-      Case{"default clamped by hard limit", 1024, 1158, 0, 2048, 1, 1157},
-      Case{"one configured slot", 1024, 1158, 5, 5, 1, 1157},
-      Case{"zero configured slots", 1024, 1156, 5, 5, 0, 1024},
-      Case{"above hard limit", 1024, 65536, 40000, 40000, 32190, 65535},
-      Case{"large override", 1024, 65536, 20000, 20000, 20000, 41155},
-      Case{"small override", 1024, 524288, 2, 2, 2, 1159},
+      Case{"low inherited soft", 1024, 524288, 0, 261566, 261566, 524287},
+      Case{"service soft limit", 65536, 65536, 0, 32190, 32190, 65536},
+      Case{"unlimited", UINT64_MAX, UINT64_MAX, 0, UINT32_MAX, UINT32_MAX, UINT64_MAX},
+      Case{"default clamped by hard limit", 1024, 1158, 0, 1, 1, 1157},
+      Case{"one configured slot", 1024, 1158, 5, 1, 1, 1157},
+      Case{"zero configured slots", 1024, 1156, 5, 0, 0, 1024},
+      Case{"above hard limit", 1024, 65536, 40000, 32190, 32190, 65535},
+      Case{"large override", 1024, 65536, 20000, 32190, 20000, 41155},
+      Case{"small override", 1024, 524288, 2, 261566, 2, 1159},
   }) {
     const auto plan = planIngressDescriptors(row.soft, row.hard, pool, row.configured);
-    KJ_REQUIRE(plan.requested == row.requested && plan.webSockets == row.sockets &&
-        plan.softLimit == row.effectiveSoft, row.name, plan.requested, plan.webSockets, plan.softLimit);
+    KJ_REQUIRE(plan.descriptorWebSockets == row.descriptorSockets && plan.webSockets == row.sockets &&
+        plan.softLimit == row.effectiveSoft, row.name, plan.descriptorWebSockets, plan.webSockets, plan.softLimit);
   }
 }
 
