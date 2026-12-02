@@ -4532,7 +4532,7 @@ public:
       std::string().swap(managedInput->handoffOffer);
     }));
   }
-  bool readyForLocalHandoff() const {
+  bool readyForLocalHandoff() {
     if (closing || outerBroken || managedWrites != 0 || managedInput->aborted ||
         toClient != 0 || !managed->canParkOpen(managedOwner, durableGeneration, 0)) return false;
     return managedInput->local && !managedInput->local->committed && !attached.fulfiller->isWaiting();
