@@ -37,9 +37,12 @@ export async function sessionLossOutcomes(cluster) {
     export class Ledger extends DurableObject {
       async fetch(request) {
         if (request.method === 'POST') {
-          const rows = await this.ctx.storage.get('rows') ?? [];
-          rows.push(await request.text());
-          await this.ctx.storage.put('rows', rows);
+          const marker = await request.text();
+          await this.ctx.storage.transaction(async transaction => {
+            const rows = await transaction.get('rows') ?? [];
+            rows.push(marker);
+            await transaction.put('rows', rows);
+          });
         }
         return Response.json(await this.ctx.storage.get('rows') ?? []);
       }
