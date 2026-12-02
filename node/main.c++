@@ -642,6 +642,7 @@ public:
   struct HandoffProof {
     Relay* ready = nullptr;
     kj::Maybe<kj::Promise<std::string>> awaitingHome;
+    double expiresAt = 0;
   };
   // What a relay counted when it ended: the close code its outer side ended with (1006: no close frame), who closed
   // first, why the node ended it, its messages.
@@ -769,13 +770,14 @@ public:
     if (offer->second.ordinary) return {};
     offer->second.ordinary = true;
     auto* home = offer->second.home;
+    const auto expiresAt = offer->second.expiresAt;
     if (home == nullptr) {
       auto ready = kj::newPromiseAndFulfiller<std::string>();
       offer->second.awaitingHome = kj::mv(ready.fulfiller);
-      return {nullptr, kj::mv(ready.promise)};
+      return {nullptr, kj::mv(ready.promise), expiresAt};
     }
     recordHandoffProofs(offer);
-    return {home, kj::none};
+    return {home, kj::none, expiresAt};
   }
   void recordHandoffDisposition(std::string_view disposition) { ++handoffDispositions[std::string(disposition)]; }
   std::optional<std::string> managedSocketState(std::string_view id) const {
@@ -4532,17 +4534,23 @@ public:
       std::string().swap(managedInput->handoffOffer);
     }));
   }
-  bool readyForLocalHandoff() {
-    if (closing || outerBroken || managedWrites != 0 || managedInput->aborted ||
-        toClient != 0 || !managed->canParkOpen(managedOwner, durableGeneration, 0)) return false;
-    return managedInput->local && !managedInput->local->committed && !attached.fulfiller->isWaiting();
+  bool canAcceptLocalHandoff() {
+    return managed && !closing && !outerBroken && managedInput->local && !managedInput->local->committed &&
+        !managedInput->aborted && !attached.fulfiller->isWaiting() && managed->alive(managedOwner) && !parked();
+  }
+  bool readyForLocalHandoff(const WebSocketRelay* previous = nullptr) {
+    if (!canAcceptLocalHandoff() || managedWrites != 0) return false;
+    // Both node relays observe the same ordered application messages. The
+    // ordinary end is a native pass-through, so a count gap is still in flight.
+    const auto position = managed->handoffPosition(managedOwner, durableGeneration);
+    return position && *position == (previous ? previous->toWorker : 0) &&
+        toClient == (previous ? previous->toClient : 0) && (!previous || previous->bridgeWrites == 0);
   }
   void awaitLocalHandoff() {
     handoffRead = std::make_unique<HandoffRead>();
   }
   bool canReleaseOriginalLegs(const WebSocketRelay& home) const {
-    return started && handoffRead && alsoIngress && !closing && !innerBroken && !outerBroken &&
-        toWorker == 0 && toClient == 0 && tenant == home.tenant;
+    return started && handoffRead && alsoIngress && !closing && !innerBroken && !outerBroken && tenant == home.tenant;
   }
   OriginalLegs releaseOriginalLegs() {
     handedOff = true;
@@ -4552,7 +4560,7 @@ public:
   std::shared_ptr<ManagedInput> commitLocalHandoff(kj::Own<kj::WebSocket> client, double ingressAt,
       std::unique_ptr<HandoffRead> nextClientRead = {}, WebSocketRelay* previous = nullptr) {
     auto& local = *managedInput->local;
-    KJ_ASSERT(readyForLocalHandoff() && !alsoIngress);
+    KJ_ASSERT(readyForLocalHandoff(previous) && !alsoIngress);
     local.committed = true;
     // The public response just sent 101. It has never started its first read.
     // Withdraw the read from the old binding before changing the managed leg.
@@ -4774,6 +4782,7 @@ private:
         if (handoffRead) {
           co_await managedInput->read.wrap(handoffRead->wait(*outer));
           message = handoffRead->take();
+          handoffRead.reset();
         } else {
           message = co_await managedInput->read.wrap(outer->receive(MAX_MESSAGE_BYTES));
         }
@@ -4875,6 +4884,8 @@ private:
       }
       ++(towardWorker ? toWorker : toClient);
       if (towardWorker && hooks.message) hooks.message();
+      ++bridgeWrites;
+      auto written = kj::defer([this]() { --bridgeWrites; });
       bool sent = true;
       try {
         co_await to.send(destination, kj::mv(message));
@@ -5045,6 +5056,7 @@ private:
   kj::PromiseFulfillerPair<void> attached = kj::newPromiseAndFulfiller<void>();
   std::string managedDefinition;
   uint64_t managedWrites = 0;
+  uint32_t bridgeWrites = 0;
   kj::Maybe<kj::Promise<void>> parkWriteTimeout;
   kj::Canceler managedCommands;
   struct Errors final: public kj::TaskSet::ErrorHandler { void taskFailed(kj::Exception&&) override {} } errors;
@@ -5207,7 +5219,7 @@ public:
         }).eagerlyEvaluate(nullptr).fork();
         return kj::mv(pipe.ends[0]);
       }
-      server.webSockets().recordHandoffDisposition("local-leg-busy");
+      if (home.canAcceptLocalHandoff()) handoff.awaitingHome = kj::Promise<std::string>(std::string(home.managedId()));
     }
     WebSocketRelay::Identity identity;
     identity.nodeId = server.placementConfig().serverId;
@@ -5275,8 +5287,10 @@ public:
       running = kj::mv(transport).fork();
       if (localIngressAt) {
         KJ_IF_SOME(wait, handoff.awaitingHome) {
-          lateHandoff = kj::mv(wait).then([this](std::string homeId) {
-            if (!homeId.empty()) completeLateLocalHandoff(homeId);
+          lateHandoff = kj::mv(wait).then([this, expiresAt = handoff.expiresAt](std::string homeId)
+              -> kj::Promise<void> {
+            if (homeId.empty()) return kj::READY_NOW;
+            return completeLateLocalHandoff(std::move(homeId), expiresAt);
           }).eagerlyEvaluate(nullptr);
         }
       }
@@ -5322,27 +5336,33 @@ public:
   }
 
 private:
-  void completeLateLocalHandoff(const std::string& homeId) {
-    if (relay.get() == nullptr || requestLeaseEnded(slot->requestLease)) return;
+  kj::Promise<void> completeLateLocalHandoff(std::string homeId, double expiresAt) {
     auto& server = *slot->server;
-    auto* found = server.webSockets().managedSocket(homeId);
-    if (found == nullptr) return;
-    auto& home = kj::downcast<WebSocketRelay>(*found);
-    if (!relay->canReleaseOriginalLegs(home) || !home.readyForLocalHandoff()) {
-      server.webSockets().recordHandoffDisposition("local-leg-busy");
-      return;
+    while (monotonicTimeMs() < expiresAt && relay.get() != nullptr && !requestLeaseEnded(slot->requestLease)) {
+      auto* found = server.webSockets().managedSocket(homeId);
+      if (found == nullptr) co_return;
+      auto& home = kj::downcast<WebSocketRelay>(*found);
+      if (!relay->canReleaseOriginalLegs(home) || !home.canAcceptLocalHandoff()) {
+        server.webSockets().recordHandoffDisposition("local-leg-unavailable");
+        co_return;
+      }
+      if (home.readyForLocalHandoff(relay.get())) {
+        auto original = relay->releaseOriginalLegs();
+        auto state = home.commitLocalHandoff(kj::mv(original.client), *localIngressAt,
+            std::move(original.pendingClientRead), relay.get());
+        kj::downcast<LocalWebSocketResponse>(inner).keepLocalManagedSocket(std::move(state));
+        localHandoffCommitted = true;
+        server.webSockets().recordHandoffDisposition("local-committed");
+        server.webSockets().recordHandoffDisposition("local-committed-after-101");
+        lateRetirement = retireWebSocketLeg(server.clock(), kj::mv(original.worker)).then([this]() {
+          auto& closed = KJ_ASSERT_NONNULL(localRelayClosed);
+          if (closed.fulfiller->isWaiting()) closed.fulfiller->fulfill(false);
+        }).eagerlyEvaluate(nullptr);
+        co_return;
+      }
+      co_await server.clock().afterDelay(20 * kj::MILLISECONDS);
     }
-    auto original = relay->releaseOriginalLegs();
-    auto state = home.commitLocalHandoff(kj::mv(original.client), *localIngressAt,
-        std::move(original.pendingClientRead), relay.get());
-    kj::downcast<LocalWebSocketResponse>(inner).keepLocalManagedSocket(std::move(state));
-    localHandoffCommitted = true;
-    server.webSockets().recordHandoffDisposition("local-committed");
-    server.webSockets().recordHandoffDisposition("local-committed-after-101");
-    lateRetirement = retireWebSocketLeg(server.clock(), kj::mv(original.worker)).then([this]() {
-      auto& closed = KJ_ASSERT_NONNULL(localRelayClosed);
-      if (closed.fulfiller->isWaiting()) closed.fulfiller->fulfill(false);
-    }).eagerlyEvaluate(nullptr);
+    server.webSockets().recordHandoffDisposition("local-leg-busy");
   }
 
   void localTransportEnded() {

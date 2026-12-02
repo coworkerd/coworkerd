@@ -145,6 +145,9 @@ export async function parkedWebSocketLifecycle(cluster) {
     let activeRoute = json(await route(), 200, 'active WebSocket route');
     if (ackGate) {
       assert.equal(activeRoute.route, 'managed');
+      const earlierReply = next('message');
+      ws.send('before the boundary');
+      assert.equal(JSON.parse((await earlierReply)[0].toString()).data, 'before the boundary');
       ws.send('partially received ', { fin: false });
       await rm(ackGate);
       activeRoute = await eventually('the local route commits after 101', async () => {
