@@ -1,4 +1,5 @@
 #include "peer-journal.h"
+#include "background-value.h"
 #include "durable-log.h"
 #include "durable-transaction.h"
 #include "peer-journal-worker.h"
@@ -1018,6 +1019,25 @@ void runPeerJournalWorkerTests() {
     KJ_REQUIRE(result.record.has_value() && result.refusal.empty());
     return std::move(*result.record);
   };
+  const auto eventLoop = std::this_thread::get_id();
+  auto read = [&](PeerJournalWorker& target, const PeerJournalWorker::Receipt& receipt,
+                  PeerJournalSource expected, uint64_t sequence) {
+    KJ_REQUIRE(receipt.position.has_value());
+    const PeerJournalDataLocation location{receipt.dataGeneration, *receipt.position};
+    return backgroundValue([&target, location, expected = std::move(expected), sequence, eventLoop] {
+      KJ_REQUIRE(std::this_thread::get_id() != eventLoop, "journal read must run off the node loop");
+      return target.readSynced(location, expected, sequence);
+    });
+  };
+  auto refusedRead = [&](PeerJournalWorker& target, const PeerJournalWorker::Receipt& receipt,
+                         const PeerJournalSource& expected, uint64_t sequence, std::string_view reason) {
+    auto fault = kj::runCatchingExceptions([&] { read(target, receipt, expected, sequence).wait(io.waitScope); });
+    KJ_IF_SOME(error, fault) {
+      KJ_REQUIRE(std::string_view(error.getDescription().cStr()).find(reason) != std::string::npos);
+    } else {
+      KJ_FAIL_REQUIRE("unexpected successful peer journal read");
+    }
+  };
 
   auto writeEntered = kj::newPromiseAndCrossThreadFulfiller<void>();
   std::promise<void> releaseWrite;
@@ -1033,6 +1053,7 @@ void runPeerJournalWorkerTests() {
   releaseWrite.set_value();
   const auto firstReceipt = first.wait(io.waitScope);
   KJ_REQUIRE(firstReceipt.position.has_value() && firstReceipt.dataGeneration == 1);
+  refusedRead(worker, firstReceipt, SOURCE, 1, "not covered by a completed sync");
 
   auto syncEntered = kj::newPromiseAndCrossThreadFulfiller<void>();
   std::promise<void> releaseSync;
@@ -1043,6 +1064,7 @@ void runPeerJournalWorkerTests() {
   timer.timeoutAfter(30 * kj::SECONDS, kj::mv(syncEntered.promise)).wait(io.waitScope);
   const auto secondReceipt = second.wait(io.waitScope);
   KJ_REQUIRE(sync.offLoop.load() && secondReceipt.position.has_value() && secondReceipt.dataGeneration == 2);
+  refusedRead(worker, firstReceipt, SOURCE, 1, "not covered by a completed sync");
   auto third = worker.append(validate(worker, 3), worker.now()).wait(io.waitScope);
   KJ_REQUIRE(third.position.has_value() && third.dataGeneration == 3, third.refusal.c_str());
   auto blocked = worker.append(validate(worker, 4), worker.now()).wait(io.waitScope);
@@ -1057,6 +1079,12 @@ void runPeerJournalWorkerTests() {
   releaseSync.set_value();
   until([&] { return worker.snapshot().syncedBytes == 3 * entrySize; });
   KJ_REQUIRE(worker.creditRefusal().empty());
+  const auto recovered = read(worker, firstReceipt, SOURCE, 1).wait(io.waitScope);
+  KJ_REQUIRE(recovered.nodeSequence == 1 && recovered.encoded == *data(1));
+  auto otherReceiver = SOURCE;
+  ++otherReceiver.receiverEpoch;
+  refusedRead(worker, firstReceipt, otherReceiver, 1, "identity differs from its receipt");
+  refusedRead(worker, firstReceipt, SOURCE, 2, "identity differs from its receipt");
   const auto fourth = worker.append(validate(worker, 4), worker.now()).wait(io.waitScope);
   KJ_REQUIRE(fourth.position.has_value() && fourth.dataGeneration == 4);
   const auto diskFull = worker.append(validate(worker, 5), worker.now()).wait(io.waitScope);
@@ -1180,10 +1208,12 @@ void runPeerJournalWorkerTests() {
       std::chrono::milliseconds(50), Clock::time_point{}});
   until([&] { return badDisk.creditRefusal().empty(); });
   failNextDataSync = true;
-  KJ_REQUIRE(badDisk.append(validate(badDisk, 1), badDisk.now()).wait(io.waitScope).position.has_value());
+  const auto failedSyncReceipt = badDisk.append(validate(badDisk, 1), badDisk.now()).wait(io.waitScope);
+  KJ_REQUIRE(failedSyncReceipt.position.has_value());
   badDisk.advanceClockForTest(std::chrono::milliseconds(25));
   until([&] { return badDisk.creditRefusal() == "full: peer journal disk failure"; });
   KJ_REQUIRE(badDisk.snapshot().syncedBytes == 0 && !failNextDataSync.load());
+  refusedRead(badDisk, failedSyncReceipt, SOURCE, 1, "not covered by a completed sync");
   unsigned retained = 0;
   const auto scanned = PeerJournalFile::scan(failing / "1.data", RECORD_LIMIT,
       [&](PeerJournalFile::Entry&& entry) { KJ_REQUIRE(++retained == 1 && entry.encoded == *data(1)); });

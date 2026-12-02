@@ -145,6 +145,22 @@ public:
     return checkCredit(clockNow());
   }
 
+  PeerJournalFile::Entry readSynced(const PeerJournalDataLocation& location,
+      const PeerJournalSource& expected, uint64_t ownerSequence) const {
+    {
+      std::lock_guard lock(mutex);
+      KJ_REQUIRE(location.generation != 0 && location.generation <= syncedDataGeneration,
+          "peer journal generation is not covered by a completed sync", location.generation);
+    }
+    const PeerJournalFile::Reader reader(settings.directory / (std::to_string(location.generation) + ".data"),
+        settings.recordBytes);
+    auto entry = reader.read(location.frame);
+    const bool matches = entry.source == expected && entry.nodeSequence == ownerSequence;
+    KJ_REQUIRE(matches, "peer journal frame identity differs from its receipt", location.generation,
+        location.frame.offset, ownerSequence);
+    return entry;
+  }
+
   Clock::time_point now() const {
     std::lock_guard lock(mutex);
     return clockNow();
@@ -184,6 +200,7 @@ private:
   };
   struct Sealed {
     PeerJournalFile::Closed file;
+    uint64_t generation;
     uint64_t through;
     Clock::time_point oldest;
     uint64_t failedCharge;
@@ -238,7 +255,8 @@ private:
     // the descriptor without a syscall. The next write uses the prepared file.
     auto prior = std::move(active);
     if (replace) takePrepared();
-    sealed.emplace(Sealed{std::move(prior->file).closeForAppend(), appendedBytes, *activeOldest, failedCharge});
+    sealed.emplace(Sealed{std::move(prior->file).closeForAppend(), prior->generation, appendedBytes,
+        *activeOldest, failedCharge});
     activeOldest.reset();
     activeBytes = failedCharge = 0;
     changed.notify_all();
@@ -414,6 +432,7 @@ private:
       }
       std::lock_guard lock(mutex);
       syncedBytes = batch.through;
+      syncedDataGeneration = batch.generation;
       syncingOldest.reset();
       repairPending = false;
       if (batch.failedCharge) {
@@ -484,6 +503,8 @@ private:
   std::optional<Sealed> sealed;
   std::optional<Clock::time_point> activeOldest, syncingOldest;
   uint64_t activeBytes = 0, reservedBytes = 0, appendedBytes = 0, syncedBytes = 0, queuedBytes = 0, failedCharge = 0;
+  // The sync lane completes sealed data files in generation order.
+  uint64_t syncedDataGeneration = 0;
   size_t queuedCalls = 0;
   uint64_t controlReservedBytes = 0, materializingControlBytes = 0, controlQueuedBytes = 0, controlSyncedBytes = 0;
   size_t controlQueuedCalls = 0;
@@ -504,6 +525,11 @@ kj::Promise<PeerJournalWorker::Validation> PeerJournalWorker::validate(
 
 kj::Promise<PeerJournalWorker::Receipt> PeerJournalWorker::append(Validated record, Clock::time_point admittedAt) {
   return impl->append(std::move(record), admittedAt);
+}
+
+PeerJournalFile::Entry PeerJournalWorker::readSynced(const PeerJournalDataLocation& location,
+    const PeerJournalSource& expected, uint64_t ownerSequence) const {
+  return impl->readSynced(location, expected, ownerSequence);
 }
 
 PeerJournalWorker::ControlAdmission PeerJournalWorker::appendControl(PeerJournalSource source, size_t positions,

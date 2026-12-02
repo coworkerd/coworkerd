@@ -26,6 +26,7 @@ struct PeerJournalSource {
   uint64_t nodeEpoch;
   std::string instance;
   uint64_t receiverEpoch;
+  bool operator==(const PeerJournalSource&) const = default;
 };
 
 // One file of the peer's data journal. The caller owns admission, rotation and
@@ -41,6 +42,7 @@ public:
     PeerJournalSource source;
     Position position;
     std::string encoded;
+    uint64_t nodeSequence;
   };
 
   struct Scan {
@@ -49,8 +51,9 @@ public:
     End end;
   };
 
-  // Pin a selected data file for indexed reads. Run opening and reading off
-  // the node loop. The caller owns generation selection and live eligibility.
+  // Pin a selected data file for indexed reads and fix its length at open.
+  // Use only with files closed for append. Open and read off the node loop.
+  // The caller owns generation selection and live eligibility.
   class Reader {
   public:
     Reader(std::filesystem::path path, uint32_t recordLimit);
