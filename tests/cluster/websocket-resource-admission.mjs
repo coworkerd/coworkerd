@@ -15,6 +15,7 @@ export async function webSocketResourceAdmission(cluster, resource) {
     if (request.headers.get('upgrade') !== 'websocket') return new Response('ready');
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
+    server.addEventListener('message', event => server.send(event.data));
     server.addEventListener('close', event => server.close(event.code, event.reason));
     return new Response(null, { status: 101, webSocket: client });
   } };`);
@@ -66,11 +67,17 @@ export async function webSocketResourceAdmission(cluster, resource) {
 
   const plain = async () => assert.deepEqual(await request(cluster.urls[node], path), { status: 200, text: 'ready' });
   const samplePath = join(cluster.daemonSampleDirectory ?? cluster.directory, 'sample');
-  async function sample(bytes) {
+  async function publishSample(bytes) {
     await writeFile(samplePath + '.next', String(bytes));
     await rename(samplePath + '.next', samplePath);
-    await eventually('the daemon sampled the fixture bytes', async () => {
-      assert.equal((await cluster.state(node)).memory.daemonAdmissionBytes, bytes);
+  }
+  async function sample(bytes) {
+    await publishSample(bytes);
+    return eventually('the daemon sampled the fixture bytes', async () => {
+      const memory = (await cluster.state(node)).memory;
+      assert.equal(memory.daemonAdmissionBytes, bytes);
+      assert.ok(memory.daemonSampleAgeMs < memory.daemonSampleMaxAgeMs);
+      return memory;
     }, { timeout: 3000, interval: 25 });
   }
 
@@ -97,7 +104,33 @@ export async function webSocketResourceAdmission(cluster, resource) {
         await plain();
         await checkPlaces(1);
       }
-      await sample(memory.daemonWebSocketResumeBytes);
+      const beforeLoss = await sample(memory.daemonWebSocketResumeBytes);
+      await publishSample(0);
+      const stale = await eventually('the last good daemon sample expires', async () => {
+        const state = await cluster.state(node);
+        assert.ok(state.memory.daemonSampleAgeMs > memory.daemonSampleMaxAgeMs);
+        assert.equal(state.memory.daemonAdmissionBytes, beforeLoss.daemonAdmissionBytes);
+        assert.equal(state.webSockets.inUse, 1);
+        return state.memory;
+      }, { timeout: 3000, interval: 25 });
+      const refusedUpgrade = await upgrade();
+      const refusedHttp = await request(cluster.urls[node], path);
+      for (const refusal of [refusedUpgrade, { ...JSON.parse(refusedHttp.text), status: refusedHttp.status }]) {
+        assert.equal(refusal.status, 503);
+        assert.equal(refusal.code, 'OVERLOADED');
+        assert.equal(refusal.reason, 'node memory sample unavailable');
+        assert.equal(refusal.dispatched, false);
+        assert.equal(refusal.retryable, true);
+      }
+      await checkPlaces(1);
+      const echo = once(socket, 'message', { signal: AbortSignal.timeout(5000) });
+      socket.send('open during sample loss');
+      assert.equal((await echo)[0].toString(), 'open during sample loss');
+      const fresh = await sample(memory.daemonWebSocketResumeBytes - 1);
+      await plain();
+      console.log('Daemon sample expiry:', JSON.stringify({ beforeLoss, stale, fresh,
+        upgradeStatus: refusedUpgrade.status, httpStatus: refusedHttp.status,
+        refusal: refusedUpgrade.reason, heldWebSockets: 1 }));
     } else {
       assert.equal(full.webSockets.limitPerNode, 1);
       const refusal = await upgrade();

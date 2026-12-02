@@ -104,8 +104,13 @@ public:
     const char* webSocketRefusal = nullptr;
     DaemonAllocatorSample allocator;
 
+    std::optional<double> ageMs() const {
+      if (sampledAt == 0) return std::nullopt;
+      return nowMs() - sampledAt;
+    }
     bool stale() const {
-      return sampledAt == 0 || nowMs() - sampledAt > DAEMON_SAMPLE_MAX_AGE_MS;
+      const auto age = ageMs();
+      return !age || *age > DAEMON_SAMPLE_MAX_AGE_MS;
     }
   };
   mutable std::mutex daemonMutex;
@@ -311,6 +316,7 @@ int MemoryWatermark::channelDescriptor() const { return impl->channel; }
 std::string MemoryWatermark::json() const {
   const auto& s = *impl;
   const auto daemon = s.currentDaemonReading();
+  const auto daemonAge = daemon.ageMs();
   auto durations = s.durations; durations[s.band] += nowMs() - s.since;
   std::ostringstream out;
   out << "{\"enabled\":" << (s.enabled ? "true" : "false") << ",\"requested\":" << (s.requested ? "true" : "false")
@@ -322,6 +328,7 @@ std::string MemoryWatermark::json() const {
     << ",\"daemonWebSocketResumeBytes\":" << daemonResumeLine(s.daemonBudget, WEBSOCKET_HEADROOM_CAP)
     << ",\"daemonSampleIntervalMs\":" << DAEMON_SAMPLE_INTERVAL_MS
     << ",\"daemonSampleMaxAgeMs\":" << DAEMON_SAMPLE_MAX_AGE_MS
+    << ",\"daemonSampleAgeMs\":" << (daemonAge ? std::to_string(*daemonAge) : "null")
     << ",\"workingSetBytes\":" << s.workingSet << ",\"currentBytes\":" << s.current
     << ",\"inactiveFileBytes\":" << s.inactiveFile << ",\"budgetBytes\":" << s.budget
     << ",\"budgetSource\":\"" << s.source << "\",\"band\":\"" << BANDS[s.band]
