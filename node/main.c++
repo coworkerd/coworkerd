@@ -9802,7 +9802,7 @@ private:
         co_return co_await sendText(response, 405, "Method Not Allowed",
             "{\"code\":\"METHOD_NOT_ALLOWED\",\"reason\":\"managed socket state requires GET\"}", "application/json");
       }
-      if (id.empty() || id.size() > 64) {
+      if (id.empty()) {
         co_return co_await sendText(response, 400, "Bad Request",
             "{\"code\":\"INVALID_SOCKET_ID\",\"reason\":\"expected a managed socket ID\"}", "application/json");
       }
