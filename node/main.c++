@@ -8383,11 +8383,6 @@ private:
     if (admitted.refused) co_return refused(*admitted.refused);
     auto slot = std::move(admitted.slot);
     slot->durable = true;
-    if (request.peerSocketHandoff) {
-      slot->peerSocketHandoff = std::move(request.peerSocketHandoff);
-    } else if (request.allocation && request.callerObjectId.empty()) {
-      slot->socketHandoffParent = server.socketHandoffParent(*request.allocation);
-    }
     slot->durableObject = {target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
         target.dataEpoch, target.shardEpoch, target.shard};
     if (!disposable) slot->durableLog = &durableLog;
@@ -8465,6 +8460,13 @@ private:
           co_return Ran{std::nullopt, {rejectedDispatcher(factory, headerTable, refusal, deadline, target.isDatabase())}};
         }
         slot->decide(true);
+      }
+      // A pre-dispatch retry can still use the original peer offer. Once a
+      // native attempt can serve the request, only its response may take it.
+      if (request.peerSocketHandoff) {
+        slot->peerSocketHandoff = std::move(request.peerSocketHandoff);
+      } else if (request.allocation && request.callerObjectId.empty()) {
+        slot->socketHandoffParent = server.socketHandoffParent(*request.allocation);
       }
       co_return Ran{std::nullopt, BindingDispatch::Dispatched{std::move(opened.dispatcher), std::move(opened.ready)}};
     } catch (const coworkerd::DurableAttemptMemoryRefused&) {
