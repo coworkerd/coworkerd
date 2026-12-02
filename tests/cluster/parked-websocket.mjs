@@ -357,7 +357,11 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
       assert.equal(back.webSockets.handoffDispositions['forwarded-committed'], 1);
       if (ackGate) assert.equal(back.webSockets.handoffDispositions['forwarded-committed-after-101'], 1);
       const ordinary = back.processes.entries.find(row => row.processClass === 'ordinary' && row.state === 'ready');
-      assert.equal(ordinary?.openContexts, 0, 'the former ordinary native context is released');
+      const nativeState = { openContexts: ordinary?.openContexts, contextsCompleted: ordinary?.contextsCompleted,
+        copyOwners: ordinary?.lifecycle?.copyOwners, residentWorkers: ordinary?.lifecycle?.residentWorkers,
+        memory: back.processes.nativeExecutionMemory };
+      assert.equal(ordinary?.openContexts, 0, 'the former ordinary native context is released: ' +
+        JSON.stringify(nativeState));
       const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', home]);
       assert.ok(logs.split('\n').filter(line => line.startsWith('[phase-time] '))
         .map(line => JSON.parse(line.slice('[phase-time] '.length)))

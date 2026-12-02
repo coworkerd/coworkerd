@@ -4353,10 +4353,11 @@ InvocationRejection readRefusal(rpc::InvocationRejection::Reader value) {
 
 // Settle the old native response endpoints with an internal close after the
 // public socket has left the bridge. Neither side still owns application frames.
-kj::Promise<void> retireWebSocketLeg(kj::Timer& timer, kj::Own<kj::WebSocket> socket) {
+kj::Promise<void> retireWebSocketLeg(kj::Timer& timer, kj::Own<kj::WebSocket> socket,
+    std::string handoffProof = {}) {
   try {
     co_await timer.timeoutAfter(2 * kj::SECONDS, kj::joinPromisesFailFast(kj::arr(
-        socket->close(1000, ""), socket->receive().ignoreResult())));
+        socket->close(1000, handoffProof.c_str()), socket->receive().ignoreResult())));
   } catch (const kj::Exception&) {}
   socket = nullptr;
 }
@@ -5191,6 +5192,7 @@ public:
         marker.starts_with(SOCKET_HANDOFF_PREFIX)) {
       handoff = server.webSockets().proveOrdinaryHandoff(
           std::string_view(marker).substr(SOCKET_HANDOFF_PREFIX.size()), process->invocationId, slot->leaseGeneration);
+      if (handoff.ready != nullptr || handoff.awaitingHome != kj::none) ordinaryHandoffProof = marker;
     }
     kj::HttpHeaders publicHeaders(server.responseHeaders());
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
@@ -5359,12 +5361,15 @@ private:
     } else {
       forwardedManaged = std::move(state);
     }
+    // Once its response bridge is retired, normal request-lease drain rules
+    // apply to legitimate background work in the former ordinary invocation.
+    slot->process->upgradedToWebSocket = false;
     localHandoffCommitted = true;
     slot->server->webSockets().recordHandoffDisposition(
         localIngressAt ? "local-committed" : "forwarded-committed");
   }
   kj::Promise<void> retireOrdinaryLeg(kj::Own<kj::WebSocket> socket) {
-    return retireWebSocketLeg(slot->server->clock(), kj::mv(socket)).then([this]() {
+    return retireWebSocketLeg(slot->server->clock(), kj::mv(socket), std::move(ordinaryHandoffProof)).then([this]() {
       auto& closed = KJ_ASSERT_NONNULL(localRelayClosed);
       if (closed.fulfiller->isWaiting()) closed.fulfiller->fulfill(false);
     }).eagerlyEvaluate(nullptr);
@@ -5417,6 +5422,7 @@ private:
   double startedAt;
   bool started = false;
   bool localHandoffCommitted = false, localSettlementTimedOut = false;
+  std::string ordinaryHandoffProof;
   kj::Maybe<kj::PromiseFulfillerPair<bool>> localRelayClosed;
   std::shared_ptr<WebSocketRelay::ManagedInput> managedInput, forwardedManaged;
   kj::Own<kj::WebSocket> settlingSocket;
