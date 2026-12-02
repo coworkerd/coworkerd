@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "/evidence/analyze-waking-direct-v3.py", line 21, in <module>
+    assert e['ns']<begin,('unpaired exit within/after measurement',e)
+AssertionError: ('unpaired exit within/after measurement', {'comm': 'target', 'pid': 52339, 'tid': 52344, 'cpu': 4, 'ns': 690325442852574, 'event': 'raw_syscalls:sys_exit', 'args': 'NR 98 = 0'})

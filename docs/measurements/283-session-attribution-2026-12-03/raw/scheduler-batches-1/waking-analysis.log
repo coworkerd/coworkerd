@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "/evidence/analyze-waking.py", line 17, in <module>
+    m=re.fullmatch(r'NR (-?\d+) \((.*)\)',e['args']);assert m,e;nr=int(m[1]);assert tid not in active,(side,tid,'nested syscall');active[tid]=dict(enterNs=e['ns'],nr=nr,name=names.get(nr,str(nr)),args=m[2])
+AssertionError: ('candidate', 43836, 'nested syscall')

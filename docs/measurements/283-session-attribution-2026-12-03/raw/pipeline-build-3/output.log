@@ -1,0 +1,27 @@
+-- Kernel tests omitted (no COWORKERD_TEST_WORKERD): node-log-redaction, node-child-memory, node-threaded-durable-launch, node-threaded-durable-rpc-events, node-threaded-durable-rpc-output-gate, node-threaded-durable-rpc-cpu, node-threaded-durable-http-isolation, node-threaded-durable-http-output-gate, node-threaded-durable-http-memory, node-threaded-durable-http-overlap, node-threaded-durable-group-refusal, node-threaded-durable-http, node-threaded-durable-placement, node-threaded-durable-queues, node-threaded-durable-fd-limit and node-threaded-durable-memory-reservation (Linux only)
+-- Native kernel test omitted (no log/receipt): native-error-contract
+-- Configuring done (0.2s)
+-- Generating done (0.0s)
+-- Build files have been written to: /workspace/build/208-linux-arm64
+[1/2] Building CXX object CMakeFiles/coworkerd-node.dir/node/main.c++.o
+In file included from /workspace/node/main.c++:25:
+/workspace/node/durable-log.h:273:41: warning: 'Maybe' is deprecated: Using nullptr as an empty Maybe is deprecated and will be removed. Please use kj::none for this purpose instead. [-Wdeprecated-declarations]
+  273 |   kj::Maybe<kj::Promise<void>> resume = nullptr;
+      |                                         ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1910:3: note: 'Maybe' has been explicitly marked deprecated here
+ 1910 |   KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR
+      |   ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1751:7: note: expanded from macro 'KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR'
+ 1751 |     [[deprecated("Using nullptr as an empty Maybe is deprecated and will be removed. " \
+      |       ^
+/workspace/node/main.c++:7931:11: warning: 'set' is deprecated: Use setPtr() [-Wdeprecated-declarations]
+ 7931 |   headers.set(kj::HttpHeaderId::HOST, "coworkerd-node");
+      |           ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/compat/http.h:337:3: note: 'set' has been explicitly marked deprecated here
+  337 |   KJ_DEPRECATED("Use setPtr()")
+      |   ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:303:20: note: expanded from macro 'KJ_DEPRECATED'
+  303 |     __attribute__((deprecated(reason)))
+      |                    ^
+2 warnings generated.
+[2/2] Linking CXX executable coworkerd

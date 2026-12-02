@@ -1,0 +1,92 @@
+Starting local Bazel server (9.3.1) and connecting to it...
+INFO: Invocation ID: 24229bf4-d0f7-413a-a214-8d505fd78347
+Computing main repo mapping: 
+Computing main repo mapping: 
+Loading: 
+Loading: 10 packages loaded
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (15 packages loaded, 6 targets configured)
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (15 packages loaded, 6 targets configured)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (195 packages loaded, 4039 targets configured)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (414 packages loaded, 15871 targets configured)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (613 packages loaded, 39982 targets configured, 1 aspect application)
+
+INFO: Analyzed target //src/workerd/threaded:coworkerd-threaded (618 packages loaded, 41989 targets configured, 9 aspect applications).
+[11 / 3,429] checking cached actions
+[5,685 / 9,024] [Scann] Compiling src/capnp/rpc-twoparty.c++
+[9,022 / 9,024] [Prepa] Linking src/workerd/threaded/coworkerd-threaded
+[9,022 / 9,024] Linking src/workerd/threaded/coworkerd-threaded; 1s disk-cache, processwrapper-sandbox
+INFO: Found 1 target...
+Target //src/workerd/threaded:coworkerd-threaded up-to-date:
+  bazel-bin/src/workerd/threaded/coworkerd-threaded
+INFO: Elapsed time: 14.363s, Critical Path: 2.64s
+INFO: 4 processes: 9020 action cache hit, 2 internal, 2 processwrapper-sandbox.
+INFO: Build completed successfully, 4 total actions
+INFO: Invocation ID: d1bed3ea-8fe9-4cba-93c1-139ac0c50945
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: 2 targets (0 packages loaded, 0 targets configured)
+Analyzing: 2 targets (0 packages loaded, 0 targets configured)
+
+INFO: Analyzed 2 targets (4 packages loaded, 65 targets configured).
+FAIL: @@+http+capnp-cpp//src/capnp:rpc-twoparty-test (Exit 1) (see /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/testlogs/external/+http+capnp-cpp/src/capnp/rpc-twoparty-test/test.log)
+INFO: From Testing @@+http+capnp-cpp//src/capnp:rpc-twoparty-test:
+==================== Test output for @@+http+capnp-cpp//src/capnp:rpc-twoparty-test:
+[ TEST ] rpc-twoparty-test.c++:150: legacy test: TwoPartyNetwork/Basic
+[ PASS ] rpc-twoparty-test.c++:150: legacy test: TwoPartyNetwork/Basic (452.209μs)
+[ TEST ] rpc-twoparty-test.c++:253: legacy test: TwoPartyNetwork/Pipelining
+[ PASS ] rpc-twoparty-test.c++:253: legacy test: TwoPartyNetwork/Pipelining (837.958μs)
+[ TEST ] rpc-twoparty-test.c++:350: legacy test: TwoPartyNetwork/Release
+[ PASS ] rpc-twoparty-test.c++:350: legacy test: TwoPartyNetwork/Release (33.458292ms)
+[ TEST ] rpc-twoparty-test.c++:402: legacy test: TwoPartyNetwork/Abort
+capnp/rpc.c++:523: NOSENTRY RPC connection broken for non-DISCONNECTED reason.; exception = capnp/rpc.c++:4162: failed: Invalid question ID in Return message.
+stack: /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@e4c3f /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@e15b7 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@10952f
+[ PASS ] rpc-twoparty-test.c++:402: legacy test: TwoPartyNetwork/Abort (143.834μs)
+[ TEST ] rpc-twoparty-test.c++:436: legacy test: TwoPartyNetwork/ConvenienceClasses
+[ PASS ] rpc-twoparty-test.c++:436: legacy test: TwoPartyNetwork/ConvenienceClasses (222.791μs)
+[ TEST ] rpc-twoparty-test.c++:464: legacy test: TwoPartyNetwork/HugeMessage
+[ PASS ] rpc-twoparty-test.c++:464: legacy test: TwoPartyNetwork/HugeMessage (379.875μs)
+[ TEST ] rpc-twoparty-test.c++:535: legacy test: TwoPartyNetwork/BootstrapFactory
+[ PASS ] rpc-twoparty-test.c++:535: legacy test: TwoPartyNetwork/BootstrapFactory (186.875μs)
+[ TEST ] rpc-twoparty-test.c++:549: send FD over RPC
+[ PASS ] rpc-twoparty-test.c++:549: send FD over RPC (514.834μs)
+[ TEST ] rpc-twoparty-test.c++:602: FD per message limit
+[ PASS ] rpc-twoparty-test.c++:602: FD per message limit (50.667μs)
+[ TEST ] rpc-twoparty-test.c++:747: attached FD outlives a capability dropped before the message is written
+[ PASS ] rpc-twoparty-test.c++:747: attached FD outlives a capability dropped before the message is written (42.584μs)
+[ TEST ] rpc-twoparty-test.c++:845: Streaming over RPC
+[ PASS ] rpc-twoparty-test.c++:845: Streaming over RPC (199.833μs)
+[ TEST ] rpc-twoparty-test.c++:911: Streaming over a chain of local and remote RPC calls
+[ PASS ] rpc-twoparty-test.c++:911: Streaming over a chain of local and remote RPC calls (75.916μs)
+[ TEST ] rpc-twoparty-test.c++:990: Streaming over RPC then unwrap with CapabilitySet
+kj/async.c++:1957: failed: Nothing to wait for; this thread would hang forever.
+stack: /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-async-core.so@5690b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-async-core.so@58183 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/7/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/rpc-twoparty-test.runfiles/_main/../+http+capnp-cpp/src/capnp/rpc-twoparty-test@3121b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/7/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/rpc-twoparty-test.runfiles/_main/../+http+capnp-cpp/src/capnp/rpc-twoparty-test@4fd4f /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@32683
+[ FAIL ] rpc-twoparty-test.c++:990: Streaming over RPC then unwrap with CapabilitySet (3.368459ms)
+[ TEST ] rpc-twoparty-test.c++:1083: promise cap resolves between starting request and sending it
+[ PASS ] rpc-twoparty-test.c++:1083: promise cap resolves between starting request and sending it (29.791μs)
+[ TEST ] rpc-twoparty-test.c++:1115: write error propagates to read error
+[ PASS ] rpc-twoparty-test.c++:1115: write error propagates to read error (50.333μs)
+[ TEST ] rpc-twoparty-test.c++:1182: Streaming over RPC no premature cancellation when client dropped
+[ PASS ] rpc-twoparty-test.c++:1182: Streaming over RPC no premature cancellation when client dropped (39.791μs)
+[ TEST ] rpc-twoparty-test.c++:1225: Dropping capability during call doesn't destroy server
+[ PASS ] rpc-twoparty-test.c++:1225: Dropping capability during call doesn't destroy server (22.5μs)
+[ TEST ] rpc-twoparty-test.c++:1309: Two-hop embargo
+[ PASS ] rpc-twoparty-test.c++:1309: Two-hop embargo (96.584μs)
+[ TEST ] rpc-twoparty-test.c++:1384: Two-hop embargo
+[ PASS ] rpc-twoparty-test.c++:1384: Two-hop embargo (86.417μs)
+18 test(s) passed 
+1 test(s) failed 
+================================================================================
+INFO: Found 2 test targets...
+INFO: Elapsed time: 2.034s, Critical Path: 0.21s
+INFO: 10 processes: 46 action cache hit, 1 disk cache hit, 4 internal, 7 processwrapper-sandbox.
+INFO: Build completed, 1 test FAILED, 10 total actions
+@capnp-cpp//src/capnp:rpc-test                                           PASSED in 0.0s
+@capnp-cpp//src/capnp:rpc-twoparty-test                                  FAILED in 0.1s
+  /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/testlogs/external/+http+capnp-cpp/src/capnp/rpc-twoparty-test/test.log
+
+Executed 2 out of 2 tests: 1 test passes and 1 fails locally.
+There were tests whose specified size is too big. Use the --test_verbose_timeout_warnings command line option to see which ones these are.

@@ -1,0 +1,16 @@
+Preparing coworkerd:coworkerd-test-394923d78a28
+Starting Compose project coworkerd-test-394923d78a28
+deployed pipeline-proof/probe v1 (active)
+  package: 3 files, 4608 bytes; built in 2.8 s, deployed in 2.9 s
+  trial load: node-1 (its quarantine process), 19 ms
+  route */pipeline-proof/probe  ->  http://127.0.0.1:61178/pipeline-proof/probe
+  served by 1 node (tenant index revision 3) in 0.5 s
+baseline refusal/reselection/body guards passed
+Preparing coworkerd:coworkerd-test-2af1f5e250eb
+Starting Compose project coworkerd-test-2af1f5e250eb
+deployed pipeline-proof/probe v1 (active)
+  package: 3 files, 4608 bytes; built in 3.1 s, deployed in 3.2 s
+  trial load: node-1 (its quarantine process), 22 ms
+  route */pipeline-proof/probe  ->  http://127.0.0.1:61180/pipeline-proof/probe
+  served by 1 node (tenant index revision 3) in 0.3 s
+candidate refusal/reselection/body guards passed

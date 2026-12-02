@@ -1,0 +1,297 @@
+init-1  | [init] {"event":"storage","bucket":"coworkerd","attempts":4,"seconds":14}
+init-1  | [init] {"contract":{"createIfAbsent":{"firstStatus":200,"secondStatus":412,"secondFoundTheKey":true,"firstBytesKept":true,"ok":true},"listing":{"objects":1,"dateHeader":true,"lastModified":true},"clock":{"skewMs":98,"minSkewMs":-403,"maxSkewMs":598,"toleranceMs":2000,"ok":true},"readIdentityLists":{"prefix":"members/","objects":0,"ok":true},"clusterFormat":{"key":"cluster/format/1","present":false,"status":404},"policy":{"checked":true,"nodeId":"node-1","items":[{"item":"write another node's members/","method":"PUT","key":"members/node-1x/check-1796237958404-32","status":403,"code":"AccessDenied","expected":"denied","ok":true},{"item":"write another node's nodes/","method":"PUT","key":"nodes/node-1x/check-1796237958404-32","status":403,"code":"AccessDenied","expected":"denied","ok":true},{"item":"write cluster/","method":"PUT","key":"cluster/check-1796237958404-32","status":403,"code":"AccessDenied","expected":"denied","ok":true},{"item":"read cluster/credentials/current","method":"GET","key":"cluster/credentials/current","status":403,"code":"AccessDenied","expected":"denied","ok":true},{"item":"write its own members/","method":"PUT","key":"members/node-1/probe/check-1796237958404-32","status":200,"code":"","expected":"allowed","ok":true},{"item":"remove its own members/","method":"DELETE","key":"members/node-1/probe/check-1796237958404-32","status":204,"code":"","expected":"allowed","ok":true},{"item":"write its own nodes/","method":"PUT","key":"nodes/node-1/check-1796237958404-32","status":200,"code":"","expected":"allowed","ok":true},{"item":"remove its own nodes/","method":"DELETE","key":"nodes/node-1/check-1796237958404-32","status":204,"code":"","expected":"allowed","ok":true},{"item":"write its own alarm marker","method":"PUT","key":"alarm-wake/by-owner/node-1/check-1796237958404-32","status":200,"code":"","expected":"allowed","ok":true},{"item":"remove its own alarm marker","method":"DELETE","key":"alarm-wake/by-owner/node-1/check-1796237958404-32","status":204,"code":"","expected":"allowed","ok":true},{"item":"list its own alarm markers","method":"GET","prefix":"alarm-wake/by-owner/node-1/","status":200,"code":"","expectedAllowed":true,"ok":true},{"item":"read cluster/format/1","method":"GET","key":"cluster/format/1","status":404,"code":"NoSuchKey","expected":"allowed","ok":true}],"listMembers":true,"ok":true},"conditionalPutAtomic":true,"concurrency":{"conditionalPutAtomic":true,"writers":8,"rounds":20,"roundsWithExactlyOneCreated":20,"roundsWithMoreThanOne":0,"roundsWithNone":0,"createdPerRound":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"statuses":{"200":20,"412":140},"errors":[],"retriedCreates":0,"retryAttempts":0,"retriedStatuses":{},"confirmedAfter503":0,"elapsedMs":6106},"failedStages":[],"ok":true}}
+init-1  | [init] {"operation":"init","bucket":"coworkerd","format":"created","emptyIndexes":["cluster/tenants","cluster/credentials"],"instance":"2dab1716669a1b98d0cd7316f921c51d","client":{"requests":24,"retries":0,"retries503":0,"connectTimeouts":0,"readTimeouts":0,"failures":0,"createsReadBack":0,"createsConfirmed":0,"createsFoundOther":0,"createsUnknown":0,"connections":{"inUse":0,"idle":1,"created":1,"reused":23,"discardedOnError":0,"closedByPeer":0,"closedByAnswer":0,"closedIdle":0,"closedOverCap":0,"reusedReadFailures":0,"reusedWriteFailures":0},"heartbeatConnections":{"inUse":0,"idle":0,"created":0,"reused":0,"discardedOnError":0,"closedByPeer":0,"closedByAnswer":0,"closedIdle":0,"closedOverCap":0,"reusedReadFailures":0,"reusedWriteFailures":0}}}
+init-1  | [init] {"event":"ready","seconds":14}
+storage-1  | I1202 18:59:10.263523 master.go:400 current: 127.0.0.1:9333 peers:
+storage-1  | I1202 18:59:10.263704 file_util.go:29 Folder /data Permission: -rwx------
+storage-1  | I1202 18:59:10.263797 master.go:400 current: 127.0.0.1:9333 peers:
+storage-1  | I1202 18:59:10.263897 master_server.go:161 Volume Size Limit is 1024 MB
+storage-1  | I1202 18:59:10.263943 collector.go:84 Reporting anonymous cluster statistics to https://telemetry.seaweedfs.com/api/collect every 24h0m0s once 10 GiB are stored, use -telemetry=false to opt out
+storage-1  | I1202 18:59:10.264046 master.go:209 Start Seaweed Master 30GB 4.48 530be3e37 at 127.0.0.1:9333
+storage-1  | I1202 18:59:10.264083 file_util.go:29 Folder /data Permission: -rwx------
+storage-1  | I1202 18:59:10.264530 volume_grpc_client_to_master.go:98 checkWithMaster 127.0.0.1:9333: get master 127.0.0.1:9333 configuration: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial unix /tmp/seaweedfs-master-grpc-19333.sock: connect: no such file or directory"
+storage-1  | I1202 18:59:10.265844 raft_server.go:145 Starting RaftServer with 127.0.0.1:9333
+storage-1  | I1202 18:59:10.266798 raft_server.go:231 current cluster leader: 
+storage-1  | I1202 18:59:10.266814 master_server.go:291 [127.0.0.1:9333.19333]  - is the leader.
+storage-1  | I1202 18:59:10.266926 master.go:279 Start Seaweed Master 30GB 4.48 530be3e37 grpc server at 127.0.0.1:19333
+storage-1  | I1202 18:59:10.266993 grpc_client_server.go:160 gRPC also listening on Unix socket /tmp/seaweedfs-master-grpc-19333.sock
+storage-1  | I1202 18:59:10.267042 master.go:300 bootstrap check in 1.837365082s (peer index 0 of 1)
+storage-1  | I1202 18:59:10.267548 masterclient.go:271 .master masterClient failed to receive from 127.0.0.1:9333: rpc error: code = Unknown desc = raft.Server: Not current leader
+storage-1  | I1202 18:59:11.271784 masterclient.go:617 .master masterClient reconnection attempt #1
+storage-1  | I1202 18:59:11.272157 filer.go:370 Initialized credential manager: filer_etc
+storage-1  | I1202 18:59:11.272355 masterclient.go:271 .master masterClient failed to receive from 127.0.0.1:9333: rpc error: code = Unknown desc = raft.Server: Not current leader
+storage-1  | W1202 18:59:11.272986 filer_server.go:227 skipping default store dir in /data/filerldb2
+storage-1  | I1202 18:59:11.273304 filer_server.go:233 max_file_name_length 255
+storage-1  | I1202 18:59:11.277033 leveldb2_store.go:43 filer store leveldb2 dir: /data/filerldb2
+storage-1  | I1202 18:59:11.277138 file_util.go:29 Folder /data/filerldb2 Permission: -rwx------
+storage-1  | I1202 18:59:11.277982 masterclient.go:271 .filer masterClient failed to receive from 127.0.0.1:9333: rpc error: code = Unknown desc = raft.Server: Not current leader
+storage-1  | I1202 18:59:11.293078 filer.go:224 create filer.store.id to 890598645
+storage-1  | I1202 18:59:11.293095 configuration.go:29 configured filer store to leveldb2
+storage-1  | I1202 18:59:11.293156 filer_server_tus_session.go:637 TUS session cleanup started with interval 1h0m0s
+storage-1  | I1202 18:59:12.058021 volume_grpc_client_to_master.go:107 Volume server start with seed master nodes: [127.0.0.1:9333]
+storage-1  | I1202 18:59:12.058200 grpc_client_server.go:160 gRPC also listening on Unix socket /tmp/seaweedfs-volume-grpc-18080.sock
+storage-1  | I1202 18:59:12.058215 volume.go:626 Start Seaweed volume server 30GB 4.48 530be3e37 at 127.0.0.1:8080
+storage-1  | I1202 18:59:12.058248 volume_grpc_client_to_master.go:181 Heartbeat to: 127.0.0.1:9333
+storage-1  | I1202 18:59:12.058616 volume_grpc_client_to_master.go:127 heartbeat to 127.0.0.1:9333 error: rpc error: code = Unknown desc = raft.Server: Not current leader
+storage-1  | I1202 18:59:12.114695 masterclient.go:650 No existing leader found!
+storage-1  | I1202 18:59:12.114706 raft_server.go:311 Initializing new cluster
+storage-1  | I1202 18:59:12.114734 master_server.go:256 leader change event:  => 127.0.0.1:9333.19333
+storage-1  | I1202 18:59:12.114745 master_server.go:259 [127.0.0.1:9333.19333] 127.0.0.1:9333.19333 becomes leader.
+storage-1  | I1202 18:59:12.115939 cluster_commands.go:40 TopologyId generated and applied on leader: 0ab0dc39-caf3-43de-82c9-5fdcd6ea5c0b
+storage-1  | I1202 18:59:12.115947 raft_common.go:60 TopologyId generated: 0ab0dc39-caf3-43de-82c9-5fdcd6ea5c0b
+storage-1  | I1202 18:59:12.116904 master_server.go:359 snapshot taken to persist TopologyId 0ab0dc39-caf3-43de-82c9-5fdcd6ea5c0b
+storage-1  | I1202 18:59:12.246209 master_grpc_server.go:598 + client .adminShell@29e30046-aa02-41b2-afa4-0f2f2e15471e
+storage-1  | I1202 18:59:12.246447 master_grpc_server.go:613 - client .adminShell@29e30046-aa02-41b2-afa4-0f2f2e15471e
+storage-1  | I1202 18:59:12.246581 master_grpc_server.go:598 + client .adminShell@aa04d590-cbcc-4129-8d7a-3d91a3491119
+storage-1  | I1202 18:59:12.273080 masterclient.go:617 .master masterClient reconnection attempt #2
+storage-1  | I1202 18:59:12.273273 master_grpc_server.go:598 + client .master@127.0.0.1:9333.19333
+storage-1  | I1202 18:59:12.273392 masterclient.go:397 updateVidMap ignore short heartbeat: volume_location:{leader:"127.0.0.1:9333.19333"}
+storage-1  | I1202 18:59:12.273412 masterclient.go:331 + master@127.0.0.1:9333 noticed .master 127.0.0.1:9333.19333
+storage-1  | I1202 18:59:12.279368 masterclient.go:617 .filer masterClient reconnection attempt #1
+storage-1  | I1202 18:59:12.279804 master_grpc_server.go:598 + client .filer@127.0.0.1:8888.18888
+storage-1  | I1202 18:59:12.279914 masterclient.go:331 + master@127.0.0.1:9333 noticed .filer 127.0.0.1:8888.18888
+storage-1  | I1202 18:59:12.279932 masterclient.go:397 updateVidMap ignore short heartbeat: volume_location:{leader:"127.0.0.1:9333.19333"}
+storage-1  | I1202 18:59:12.321890 master_client.go:24 the cluster has 1 filer
+storage-1  | I1202 18:59:12.321901 filer_server.go:304 127.0.0.1:8888 bootstrap from peers [node_type:"filer" address:"127.0.0.1:8888.18888" is_add:true created_at_ns:1796237952279819298]
+storage-1  | I1202 18:59:12.321937 filer.go:159 127.0.0.1:8888 aggregate from peers [127.0.0.1:8888]
+storage-1  | I1202 18:59:12.322140 filer.go:448 Start Seaweed Filer 30GB 4.48 530be3e37 at 127.0.0.1:8888
+storage-1  | I1202 18:59:12.322237 filer.go:477 Registered IAM gRPC service on filer (unauthenticated; set jwt.filer_signing.key in security.toml to require admin Bearer token)
+storage-1  | I1202 18:59:12.322306 grpc_client_server.go:160 gRPC also listening on Unix socket /tmp/seaweedfs-filer-grpc-18888.sock
+storage-1  | I1202 18:59:12.322394 meta_aggregator.go:335 loopSubscribeToOneFiler read 127.0.0.1:8888 start from 2026-12-02 18:58:12.321896673 +0000 UTC 1796237892321896673
+storage-1  | I1202 18:59:12.322790 meta_aggregator.go:462 subscribing remote 127.0.0.1:8888 meta change: 2026-12-02 18:58:12.321896673 +0000 UTC, clientId:1743055951
+storage-1  | I1202 18:59:12.323001 filer_grpc_server_sub_meta.go:1534 + local listener filer:127.0.0.1:8888.18888@@ clientId -1743055951 clientEpoch 1
+storage-1  | I1202 18:59:12.323012 filer_grpc_server_sub_meta.go:973  + filer:127.0.0.1:8888.18888@@ local subscribe / from {Time:2026-12-02 18:58:12.321896673 +0000 UTC Offset:-7 IsOffsetBased:false} clientId:-1743055951
+storage-1  | I1202 18:59:12.354391 master_grpc_server.go:613 - client .adminShell@aa04d590-cbcc-4129-8d7a-3d91a3491119
+storage-1  | I1202 18:59:12.408537 master_grpc_server.go:598 + client .adminShell@76ccc951-ac5b-4958-b194-c15856ea3baa
+storage-1  | I1202 18:59:12.408736 master_grpc_server.go:613 - client .adminShell@76ccc951-ac5b-4958-b194-c15856ea3baa
+storage-1  | I1202 18:59:12.408951 master_grpc_server.go:598 + client .adminShell@1f1ff7f2-cc69-4f4a-b2fa-c6b61fec9799
+storage-1  | I1202 18:59:12.416742 master_grpc_server.go:613 - client .adminShell@1f1ff7f2-cc69-4f4a-b2fa-c6b61fec9799
+storage-1  | [storage-hotload] applied node-1 yes
+storage-1  | I1202 18:59:12.473827 master_grpc_server.go:598 + client .adminShell@49c23fc1-f792-4f05-ac07-a8aab7b3fc8c
+storage-1  | I1202 18:59:12.474353 master_grpc_server.go:613 - client .adminShell@49c23fc1-f792-4f05-ac07-a8aab7b3fc8c
+storage-1  | I1202 18:59:12.474604 master_grpc_server.go:598 + client .adminShell@d7f6f0c1-96f1-40a4-8f15-487f51f4e2e8
+storage-1  | I1202 18:59:12.576624 master_grpc_server.go:613 - client .adminShell@d7f6f0c1-96f1-40a4-8f15-487f51f4e2e8
+storage-1  | I1202 18:59:12.637350 master_grpc_server.go:598 + client .adminShell@893fd1ed-ee3b-41c4-9c6f-ef533095e68a
+storage-1  | I1202 18:59:12.637534 master_grpc_server.go:613 - client .adminShell@893fd1ed-ee3b-41c4-9c6f-ef533095e68a
+storage-1  | I1202 18:59:12.637684 master_grpc_server.go:598 + client .adminShell@b03a68cd-5043-4cf0-90bc-4f61de11ec66
+storage-1  | I1202 18:59:12.693496 master_grpc_server.go:613 - client .adminShell@b03a68cd-5043-4cf0-90bc-4f61de11ec66
+storage-1  | [storage-hotload] applied node-2 yes
+storage-1  | I1202 18:59:12.750469 master_grpc_server.go:598 + client .adminShell@12f31b0f-b023-4e32-890d-e904eebc996a
+storage-1  | I1202 18:59:12.750684 master_grpc_server.go:613 - client .adminShell@12f31b0f-b023-4e32-890d-e904eebc996a
+storage-1  | I1202 18:59:12.750857 master_grpc_server.go:598 + client .adminShell@31c9e198-4256-44d5-a10c-d1ea32559cc4
+storage-1  | I1202 18:59:12.952509 master_grpc_server.go:613 - client .adminShell@31c9e198-4256-44d5-a10c-d1ea32559cc4
+storage-1  | I1202 18:59:13.010899 master_grpc_server.go:598 + client .adminShell@2b8f6d62-6ff8-4614-a463-c2015b1a0cf5
+storage-1  | I1202 18:59:13.011091 master_grpc_server.go:613 - client .adminShell@2b8f6d62-6ff8-4614-a463-c2015b1a0cf5
+storage-1  | I1202 18:59:13.011222 master_grpc_server.go:598 + client .adminShell@852e6ba0-cd10-4caf-8526-49a9d5a6b2b5
+storage-1  | I1202 18:59:13.115551 master_grpc_server.go:613 - client .adminShell@852e6ba0-cd10-4caf-8526-49a9d5a6b2b5
+storage-1  | [storage-hotload] applied node-3 yes
+storage-1  | I1202 18:59:13.270556 s3.go:312 S3 read filer buckets dir: /buckets
+storage-1  | I1202 18:59:13.270595 s3.go:313 S3 read filer maxMB: 4
+storage-1  | I1202 18:59:13.270604 s3.go:315 S3 read master addresses for discovery: [127.0.0.1:9333]
+storage-1  | I1202 18:59:13.270625 s3.go:323 connected to filers [127.0.0.1:8888]
+storage-1  | I1202 18:59:13.270641 s3.go:344 Starting S3 API Server with standard IAM
+storage-1  | I1202 18:59:13.273520 filer_client.go:177 FilerClient: started filer discovery for group '' (refresh interval: 5m0s)
+storage-1  | W1202 18:59:13.273630 s3_sse_s3.go:861 SSE-S3 KeyManager: neither s3.sse.kek.passphrase nor WEED_S3_SSE_KEK_PASSPHRASE is set; the KEK will be stored on the filer in plaintext. Set one to enable encrypted-at-rest KEK storage.
+storage-1  | I1202 18:59:13.273891 s3_sse_s3.go:566 SSE-S3 KeyManager: No KEK configured. SSE-S3 encryption is disabled. Set s3.sse.kek or s3.sse.key in security.toml to enable it.
+storage-1  | E1202 18:59:13.274366 s3api_server.go:403 Failed to load IAM configuration: no signing key found for STS service; please provide 'signingKey' in IAM config, configure 'jwt.filer_signing.key' in security.toml, or ensure SSE-S3 is initialized
+storage-1  | I1202 18:59:13.274562 master_grpc_server.go:598 + client .s3@127.0.0.1:18333
+storage-1  | I1202 18:59:13.276228 masterclient.go:331 + filer@127.0.0.1:8888 noticed .s3 127.0.0.1:18333
+storage-1  | I1202 18:59:13.276246 masterclient.go:331 + master@127.0.0.1:9333 noticed .s3 127.0.0.1:18333
+storage-1  | I1202 18:59:13.276285 masterclient.go:397 updateVidMap ignore short heartbeat: volume_location:{leader:"127.0.0.1:9333.19333"}
+storage-1  | I1202 18:59:13.277933 grpc_client_server.go:160 gRPC also listening on Unix socket /tmp/seaweedfs-s3-grpc-18333.sock
+storage-1  | I1202 18:59:13.277961 s3.go:538 Start Seaweed S3 API Server 30GB 4.48 530be3e37 at http port 8333
+storage-1  | I1202 18:59:13.277963 filer_grpc_server_sub_meta.go:1534 + local listener s3@@ clientId 1706991193 clientEpoch 2
+secrets-1  | [secrets] {"event":"storage-identity","identity":"deploy","generated":true}
+secrets-1  | [secrets] {"event":"storage-identity","identity":"node-node-1","generated":true}
+secrets-1  | [secrets] {"event":"storage-identity","identity":"node-node-2","generated":true}
+secrets-1  | [secrets] {"event":"storage-identity","identity":"node-node-3","generated":true}
+secrets-1  | [secrets] {"event":"storage-identities","written":true}
+secrets-1  | [secrets] {"event":"storage-identity-hotload","identity":"node-node-1","file":"storage/hotload/node-1.weed"}
+secrets-1  | [secrets] {"event":"storage-identity-hotload","identity":"node-node-2","file":"storage/hotload/node-2.weed"}
+secrets-1  | [secrets] {"event":"storage-identity-hotload","identity":"node-node-3","file":"storage/hotload/node-3.weed"}
+secrets-1  | [secrets] {"event":"storage-grpc","written":true}
+secrets-1  | [secrets] {"event":"management-token","generated":true}
+secrets-1  | [secrets] {"event":"admin-credential","generated":true}
+secrets-1  | [secrets] {"event":"secrets-key","generated":true}
+secrets-1  | [secrets] {"event":"cluster-key","generated":true}
+secrets-1  | [secrets] {"event":"placed","file":"apiserver/management-token"}
+secrets-1  | [secrets] {"event":"placed","file":"apiserver/admin-credential"}
+storage-1  | I1202 18:59:13.277976 filer_grpc_server_sub_meta.go:973  + s3@@ local subscribe /etc/ from {Time:2026-12-02 18:59:13.270721215 +0000 UTC Offset:-7 IsOffsetBased:false} clientId:1706991193
+apiserver-1  | [control] {"event":"configuration","version":{"server":"0.0.0-dev","source":"unknown","workerdCommit":"unknown","workerdUpstream":null,"patchSeries":null,"patchSeriesSha256":null,"launcherSha256":"9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4"},"configFile":"/var/lib/coworkerd/control.json","listenAddress":"0.0.0.0:8940","storage":{"endpoint":"http://storage:8333","bucket":"coworkerd","credentials":"file"},"adminCredential":"set","adminCredentialSource":"environment","managementToken":"set","tokenSource":"environment","pathRouting":true,"temporaryDirectory":"/var/lib/coworkerd/control-tmp","maxUploadBytes":167772160,"serverTimeoutMs":2000,"cleanupGraceMs":3600000,"membership":{"backend":"objectStore","ttlSeconds":15,"livenessGraceMs":10000},"usage":{"retentionHours":744,"cleanupIntervalMs":86400000},"clockOffsetMsForTest":0,"desiredState":{"pollIntervalMs":5000,"secretsKeyFile":"/var/lib/coworkerd-secrets/secrets-key.json","secretsKeySource":"config","secretsKey":"a55677f038d0","state":{"tenantsRevision":"1","credentialsRevision":"1","tenants":0,"credentials":0,"writes":0,"conflicts":0,"retries":0,"indexWrites":0,"indexConflicts":0,"credentialWrites":0,"credentialConflicts":0,"unindexed":0,"hintsPending":0,"indexHintPending":false,"credentialsHintPending":false,"repairs":1,"repairedHints":0,"repairedIndexHints":0,"repairedManifests":0,"hostnameRefusals":0,"reverted":0,"polls":0,"pollFailures":0,"lastPollAtUnixMs":0,"lastPollError":"","definitions":0,"definitionFetches":0,"definitionFailures":0,"instance":"9bae43829a8c:7/5d72e59fb26fdfebd7300c8c110e06df","client":{"requests":12,"retries":0,"retries503":0,"connectTimeouts":0,"readTimeouts":0,"failures":0,"createsReadBack":0,"createsConfirmed":0,"createsFoundOther":0,"createsUnknown":0,"connections":{"inUse":0,"idle":1,"created":1,"reused":11,"discardedOnError":0,"closedByPeer":0,"closedByAnswer":0,"closedIdle":0,"closedOverCap":0,"reusedReadFailures":0,"reusedWriteFailures":0},"heartbeatConnections":{"inUse":0,"idle":0,"created":0,"reused":0,"discardedOnError":0,"closedByPeer":0,"closedByAnswer":0,"closedIdle":0,"closedOverCap":0,"reusedReadFailures":0,"reusedWriteFailures":0}}}}}
+apiserver-1  | [control] ready http=0.0.0.0:8940
+storage-1    | I1202 18:59:13.278432 s3api_bucket_owner_index.go:277 bucket owner index ready
+storage-1    | I1202 18:59:13.278435 s3.go:636 Start Lance Namespace Server at http://0.0.0.0:9101
+storage-1    | I1202 18:59:13.279053 s3.go:591 Start Iceberg REST Catalog Server at http://0.0.0.0:8181
+storage-1    | I1202 18:59:13.280269 lock_ring_manager.go:159 LockRing: broadcasting ring update for group "" version 1796237953280243840: [127.0.0.1:8888.18888]
+storage-1    | I1202 18:59:13.280499 masterclient.go:346 LockRing: filer@127.0.0.1:8888 received ring update v1796237953280243840: [127.0.0.1:8888.18888]
+apiserver-1  | [control] {"event":"announce","addresses":["127.0.0.1","172.18.0.2","172.19.0.2","::1"]}
+apiserver-1  | [control] {"event":"usage-cleanup","retentionHours":744,"ok":true,"cleanup":{"cutoff":"2026-11-01T18","listed":0,"removed":0},"observedAtUnixMs":1796237964984}
+apiserver-1  | [control] {"event":"request","method":"GET","path":"/v1/status","status":200,"code":null,"caller":"admin","elapsedMs":8.76658,"observedAtUnixMs":1796237967785}
+apiserver-1  | [state] {"event":"manifest","tenant":"pipeline-proof","revision":1,"generation":0,"attempts":1}
+apiserver-1  | [control] {"event":"request","method":"POST","path":"/v1/tenants","status":200,"code":null,"caller":"admin","elapsedMs":5.83229,"observedAtUnixMs":1796237967797}
+secrets-1  | [secrets] {"event":"placed","file":"apiserver/secrets-key.json"}
+secrets-1    | [secrets] {"event":"placed","file":"nodes/node-1/cluster-key.json"}
+secrets-1    | [secrets] {"event":"placed","file":"nodes/node-1/secrets-key.json"}
+secrets-1    | [secrets] {"event":"placed","file":"nodes/node-1/management-token"}
+secrets-1    | [secrets] {"event":"placed","file":"nodes/node-2/cluster-key.json"}
+secrets-1    | [secrets] {"event":"placed","file":"nodes/node-2/secrets-key.json"}
+storage-1    | I1202 18:59:13.280518 filer.go:181 LockRing: applying master ring update v1796237953280243840: [127.0.0.1:8888]
+storage-1    | I1202 18:59:13.280503 masterclient.go:346 LockRing: s3@127.0.0.1:18333 received ring update v1796237953280243840: [127.0.0.1:8888.18888]
+storage-1    | I1202 18:59:13.413088 master_grpc_server_volume.go:143 volume grow &{Option:{"collection":"coworkerd","replication":{},"ttl":{"Count":0,"Unit":0},"version":3} Count:0 Force:false Reason:grpc assign}
+storage-1    | I1202 18:59:13.413210 node.go:221 topo failed to pick 1 from  0 node candidates
+storage-1    | I1202 18:59:13.413227 volume_growth.go:153 create 7 volume, created 0: Not enough data nodes found!
+storage-1    | I1202 18:59:13.432697 master_client.go:24 the cluster has 1 filer
+storage-1    | I1202 18:59:13.432726 filer_client.go:430 FilerClient: removed 1 filer(s) no longer in group '': [127.0.0.1:8888]
+node-1-1     | [server] {"event":"configuration","version":"0.0.0-dev","form":"serve","configFile":"/tmp/cluster-test-node.json","tokenSource":"environment","configuration":{"nodeId":"node-1","stackDirectory":"/var/lib/coworkerd","threadedExecutable":"/opt/coworkerd/bin/coworkerd-threaded","listenAddress":"0.0.0.0:8930","peerListenAddress":"node-1-peer:8934","advertisedAddress":"node-1-peer:8934","membership":{"backend":"objectStore","ttlSeconds":15,"requestTimeoutMs":750,"startupTimeoutMs":15000,"retryMs":250,"heartbeatIntervalMs":5000,"listIntervalMs":10000,"livenessGraceMs":10000,"clockSkewToleranceMs":2000,"createSettleMs":1000},"desiredState":{"backend":"objectStore","endpoint":"","codeDirectory":"","requestTimeoutMs":750,"startupTimeoutMs":15000,"retryMs":250},"storage":{"backend":"s3","directory":"","endpoint":"http://storage:8333","bucket":"coworkerd","region":"us-east-1","timeoutMs":30000,"credentials":"file","credentialsFile":"/var/lib/coworkerd-secrets/server.json","cacheDirectory":"/var/lib/coworkerd/cache","cacheMaxBytes":67108864,"prefetchConcurrency":2},"hostCheck":{"intervalMs":60000,"sampleMiB":16},"processPool":{"count":1,"quarantineProcesses":0,"inFlightLimit":512,"threadedMemoryBytes":1717986918,"probeIntervalMs":50,"stuckTimeoutMs":3000,"restartBackoffMs":100,"restartMaxMs":2000,"watchdog":true,"idleEvictMs":300000},"limits":{"cpuLimitMs":30000,"memoryLimitMiB":128},"rotation":{"drainTimeoutMs":30000,"termGraceMs":5000,"binaryCheckMs":1000,"maxAgeMs":0,"maxRequests":0,"residentBytes":3006477103,"residentBytesSource":"default: 70% of memory.max (4294967296 bytes)","retryMs":5000},"sandbox":{"mode":"off","launcherPath":"/opt/coworkerd/bin/coworkerd-launcher","protectionKeys":"auto","v8Sandbox":{"setting":"auto","mode":"off","protectionKeys":{"state":"missing: cpu","cpu":false,"kernel":false,"usable":false,"errno":28,"reason":"the CPU has no memory protection keys (no pku in /proc/cpuinfo)"},"build":{"probed":true,"v8Mode":"off","groupPerIsolate":false,"reservationBytes":0,"capacityMeasured":false,"groupCapacity":0},"addressSpaceBytes":281474976710656,"maxMapCount":262144,"addressLimit":0,"measuredLimit":0,"mapLimit":0,"perProcessLimit":0,"configuredResidentLimit":1840,"residentLimit":1840,"configuredProcesses":1,"processes":1,"residentCapacity":0},"syscalls":{"mode":"observe","allowlistPath":"/opt/coworkerd/bin/coworkerd-syscalls-startup.txt","steady":{"mode":"off","allowlistPath":"/opt/coworkerd/bin/coworkerd-syscalls-steady.txt"}}},"placement":{"ingressPlacement":true,"subcalls":"local","idleMs":30000,"homeProbability":1,"avoidMaxMs":2000,"rejectionAvoidMs":100,"connectBackoffMs":100,"initialPlacementHops":1,"peerTimeoutMs":2000,"staticPeers":0,"staticPlacements":0},"memoryWatermark":{"enabled":true,"budgetBytes":0},"suspects":{"baseMs":600000,"maxMs":3600000,"probation":true},"drainTimeoutMs":30000,"loadCheck":false,"ingress":{"webSocketsPerNode":2048,"tcpKeepalive":{"idleSeconds":30,"intervalSeconds":10,"probes":3}},"durableObjects":{"processes":0,"socketFrameBytesPerNode":134217728},"lease":{"mode":"correct","ttlMs":30000,"defaultSubrequests":10000},"logs":{"tenantBufferBytes":1048576,"totalBufferBytes":67108864,"linesPerSecond":100,"maxLineBytes":4096,"workerdLogMaxBytes":268435456,"workerdLogFiles":4},"usage":{"flushIntervalMs":60000,"retentionHours":744,"sampleIntervalMs":1000},"management":{"token":"set"},"egress":{"mode":"on","defaultPolicy":"public","publicPorts":[80,443],"timeoutMs":30000,"concurrency":0,"requestsPerSecond":0,"dnsCacheMs":10000,"caFile":"","systemTrustStore":true,"clusterAddresses":1,"tenants":0},"peerAuth":{"keyFile":"/var/lib/coworkerd-secrets/cluster-key.json","windowMs":30000},"forTest":{"clockOffsetMs":0,"disableAlreadyPlaced":false,"loadBand":"green","versionResolution":"","deploymentApplyDelayMs":0,"drainAnnounceDelayMs":0}}}
+node-1-1     | [server] {"event":"v8-sandbox","plan":{"setting":"auto","mode":"off","protectionKeys":{"state":"missing: cpu","cpu":false,"kernel":false,"usable":false,"errno":28,"reason":"the CPU has no memory protection keys (no pku in /proc/cpuinfo)"},"build":{"probed":true,"v8Mode":"off","groupPerIsolate":false,"reservationBytes":0,"capacityMeasured":false,"groupCapacity":0},"addressSpaceBytes":281474976710656,"maxMapCount":262144,"addressLimit":0,"measuredLimit":0,"mapLimit":0,"perProcessLimit":0,"configuredResidentLimit":1840,"residentLimit":1840,"configuredProcesses":1,"processes":1,"residentCapacity":0}}
+node-1-1     | [peer-auth] {"serverId":"node-1","event":"keys","keyFile":"/var/lib/coworkerd-secrets/cluster-key.json","keys":["k20261202185909"],"signing":"k20261202185909","windowMs":30000}
+secrets-1    | [secrets] {"event":"placed","file":"nodes/node-2/management-token"}
+secrets-1    | [secrets] {"event":"placed","file":"nodes/node-3/cluster-key.json"}
+secrets-1    | [secrets] {"event":"placed","file":"nodes/node-3/secrets-key.json"}
+secrets-1    | [secrets] {"event":"placed","file":"nodes/node-3/management-token"}
+node-1-1     | [memory-policy] {"thpDisableResult":0,"errno":0}
+node-1-1     | [server] {"event":"callback-sockets","binding":"unix:/var/lib/coworkerd/run/binding.sock","source":"unix:/var/lib/coworkerd/run/source.sock","ignoredBindingAddress":"","ignoredSourceAddress":""}
+secrets-1    | [secrets] {"event":"ready","nodes":"node-1,node-2,node-3"}
+apiserver-1  | [control] {"event":"request","method":"POST","path":"/v1/tenants/pipeline-proof/credentials","status":200,"code":null,"caller":"admin","elapsedMs":2.77012,"observedAtUnixMs":1796237967801}
+apiserver-1  | [control] {"event":"request","method":"GET","path":"/v1/tenants/pipeline-proof/workers/probe","status":404,"code":"WORKER_NOT_FOUND","caller":"tenant:pipeline-proof","elapsedMs":0.23225,"observedAtUnixMs":1796237967842}
+apiserver-1  | [state] {"event":"manifest","tenant":"pipeline-proof","revision":2,"generation":1,"attempts":1}
+apiserver-1  | [control] {"event":"request","method":"PUT","path":"/v1/tenants/pipeline-proof/workers/probe/versions/v1","status":200,"code":null,"caller":"tenant:pipeline-proof","elapsedMs":43.2478,"observedAtUnixMs":1796237973119}
+apiserver-1  | [control] {"event":"request","method":"GET","path":"/v1/status","status":200,"code":null,"caller":"tenant:pipeline-proof","elapsedMs":7.43192,"observedAtUnixMs":1796237973130}
+apiserver-1  | [control] {"event":"request","method":"GET","path":"/v1/status","status":200,"code":null,"caller":"tenant:pipeline-proof","elapsedMs":6.017,"observedAtUnixMs":1796237973388}
+apiserver-1  | [control] {"event":"request","method":"GET","path":"/v1/status","status":200,"code":null,"caller":"tenant:pipeline-proof","elapsedMs":9.81717,"observedAtUnixMs":1796237973653}
+apiserver-1  | [control] {"event":"request","method":"GET","path":"/v1/status","status":200,"code":null,"caller":"tenant:pipeline-proof","elapsedMs":7.61213,"observedAtUnixMs":1796237973916}
+apiserver-1  | [control] {"event":"request","method":"GET","path":"/v1/status","status":200,"code":null,"caller":"tenant:pipeline-proof","elapsedMs":10.3935,"observedAtUnixMs":1796237974181}
+apiserver-1  | [control] {"event":"request","method":"GET","path":"/v1/status","status":200,"code":null,"caller":"tenant:pipeline-proof","elapsedMs":8.06887,"observedAtUnixMs":1796237974443}
+apiserver-1  | [control] {"event":"request","method":"GET","path":"/v1/status","status":200,"code":null,"caller":"tenant:pipeline-proof","elapsedMs":9.94896,"observedAtUnixMs":1796237974708}
+apiserver-1  | [control] {"event":"request","method":"GET","path":"/v1/status","status":200,"code":null,"caller":"tenant:pipeline-proof","elapsedMs":10.2153,"observedAtUnixMs":1796237974973}
+apiserver-1  | [control] {"event":"request","method":"GET","path":"/v1/status","status":200,"code":null,"caller":"tenant:pipeline-proof","elapsedMs":9.7895,"observedAtUnixMs":1796237975239}
+apiserver-1  | [control] {"event":"request","method":"GET","path":"/v1/status","status":200,"code":null,"caller":"tenant:pipeline-proof","elapsedMs":9.96717,"observedAtUnixMs":1796237975504}
+apiserver-1  | [control] {"event":"request","method":"GET","path":"/v1/status","status":200,"code":null,"caller":"tenant:pipeline-proof","elapsedMs":9.70554,"observedAtUnixMs":1796237975768}
+apiserver-1  | [control] {"event":"request","method":"GET","path":"/v1/status","status":200,"code":null,"caller":"tenant:pipeline-proof","elapsedMs":7.87625,"observedAtUnixMs":1796237976030}
+node-1-1     | [sandbox] {"mode":"off","active":false,"thpResetViaLauncher":false,"reason":"sandbox.mode is off","launcher":{"path":"/opt/coworkerd/bin/coworkerd-launcher","sha256":"","version":"","protocol":2,"diskSha256":"","changedOnDisk":false},"pendingRestart":null,"root":"/var/lib/coworkerd/sandbox","sharedObjects":[],"check":null,"checkMs":0,"launches":0,"launchFailures":0,"syscalls":{"mode":"observe","active":false,"reason":"sandbox.mode is off","allowlist":{"path":"/opt/coworkerd/bin/coworkerd-syscalls-startup.txt","sha256":"","workerdSha256":"","calls":0,"names":0,"workerdSha256Running":"","workerdSha256s":[],"workerdSha256Matched":""},"steady":{"mode":"off","active":false,"reason":"sandbox.mode is off","allowlist":{"path":"/opt/coworkerd/bin/coworkerd-syscalls-steady.txt","sha256":"","calls":0,"workerdSha256s":[],"workerdSha256Matched":""},"installedBy":"the process itself at its first request; each process reports it under processes[].sandbox.observed (seccompFilters, layers.steadySyscalls)"},"notifications":0,"interrupted":0,"errors":0,"reported":0,"detailsDropped":0,"beyondCap":0,"observedCalls":0,"observed":[],"denied":0,"recentDenials":[]}}
+node-1-1     | [process-pool] {"event":"channels","runDirectory":"/var/lib/coworkerd/run","binding":"unix:/var/lib/coworkerd/run/binding.sock","source":"unix:/var/lib/coworkerd/run/source.sock","memoryBand":true,"ignored":{"processPool.basePort":9000}}
+node-1-1     | [deployment] applied revision=1 generation=0 full=1 keys=1 workers=0 evaluated=0 routes=0 valid=0/0 tenants=0 missingDefinitions=0 applyMicros=63 atUnixMs=1796237964991
+node-1-1     | [deployment] startup read micros=2849 backend=objectStore revision=1 tenants=0 workers=0 routes=0 definitions=0
+node-1-1     | [membership] {"event":"clock","nodeId":"node-1","skewMs":-491,"minSkewMs":-992,"maxSkewMs":9,"toleranceMs":2000,"storage":"http://storage:8333"}
+node-1-1     | [membership] registered node=node-1 epoch=1 address=node-1-peer:8934 ttl-seconds=15 attempts=1
+node-1-1     | [membership-change] {"nodeId":"node-1","member":"node-1","change":"added","state":"active","epoch":"1","revision":1,"observedAtUnixMs":1796237965998}
+node-1-1     | [server] lease mode=correct default-subrequests=10000 ttl-ms=30000 node-id=node-1 placements=0 membership=objectStore epoch=1 load-check=off
+node-1-1     | [server] ready http=0.0.0.0:8930 binding-rpc=unix:/var/lib/coworkerd/run/binding.sock peer-rpc=node-1-peer:8934 source=unix:/var/lib/coworkerd/run/source.sock egress=unix:/var/lib/coworkerd/run/egress.sock threadedExecutable=
+storage-1    | I1202 18:59:13.432735 filer_client.go:433 FilerClient: discovered 1 new filer(s) in group '': [127.0.0.1:8888]
+storage-1    | I1202 18:59:14.420742 master_grpc_server_volume.go:143 volume grow &{Option:{"collection":"coworkerd","replication":{},"ttl":{"Count":0,"Unit":0},"version":3} Count:0 Force:false Reason:grpc assign}
+storage-1    | I1202 18:59:14.420867 node.go:221 topo failed to pick 1 from  0 node candidates
+node-1-1     | [process] {"event":"spawn","processId":"p0","processClass":"ordinary","generation":1,"pid":38,"observedAtUnixMs":1796237966029,"observedAtMonotonicMs":686439604.94972003,"reason":""}
+node-1-1     | [host-check] {"event":"startup","observedAtUnixMs":1796237966036,"host":{"enabled":true,"available":true,"intervalMs":60000,"sampleMiB":16,"rounds":1,"skippedRounds":0,"errors":0,"touchedMiB":16,"chunksAtLeast20ms":0,"chunksAtLeast100ms":0,"maxChunkWallMs":0.25062501430511475,"maxChunkSystemMs":0,"lastStallAtUnixMs":0,"pid":0,"lastError":"","lastResult":{"ok":true,"requestedMiB":16,"touchedMiB":16,"chunkMiB":1,"pageBytes":4096,"chunksAtLeast5ms":0,"chunksAtLeast20ms":0,"chunksAtLeast100ms":0,"stalledMsTotal":0,"wallMs":2.8599579334259033,"userMs":1.0329999999999999,"systemMs":1.9510000000000001,"maxChunkWallMs":0.25062501430511475,"maxChunkSystemMs":0,"startedAtUnixMs":1796237966031,"finishedAtUnixMs":1796237966033,"lastStallAtUnixMs":0,"largest":[{"chunkIndex":7,"wallMs":0.25062501430511475,"userMs":0,"systemMs":0,"observedAtUnixMs":1796237966032},{"chunkIndex":1,"wallMs":0.24804198741912842,"userMs":0,"systemMs":0,"observedAtUnixMs":1796237966031},{"chunkIndex":6,"wallMs":0.20225000381469727,"userMs":0,"systemMs":0,"observedAtUnixMs":1796237966032},{"chunkIndex":2,"wallMs":0.19387495517730713,"userMs":0.876,"systemMs":0,"observedAtUnixMs":1796237966031},{"chunkIndex":11,"wallMs":0.18379199504852295,"userMs":0,"systemMs":0,"observedAtUnixMs":1796237966033},{"chunkIndex":15,"wallMs":0.18149995803833008,"userMs":0,"systemMs":0,"observedAtUnixMs":1796237966033},{"chunkIndex":0,"wallMs":0.15941596031188965,"userMs":0,"systemMs":0,"observedAtUnixMs":1796237966031},{"chunkIndex":9,"wallMs":0.13441705703735352,"userMs":0.14100000000000001,"systemMs":0.85899999999999999,"observedAtUnixMs":1796237966032}],"error":""},"balloon":{"status":"detected","freePageReporting":false,"devices":[{"device":"virtio12","featureBits":"1010000000000000000000000000110010100000000000000000000000000000","freePageReporting":false}]}}}
+node-1-1     | [egress] {"serverId":"node-1","event":"ready","clusterAddresses":7,"clusterRanges":0,"defaultPolicy":"public"}
+node-1-1     | [process] {"event":"ready","processId":"p0","processClass":"ordinary","generation":1,"pid":38,"observedAtUnixMs":1796237966036,"observedAtMonotonicMs":686439612.15242803,"reason":""}
+storage-1    | I1202 18:59:14.420881 volume_growth.go:153 create 7 volume, created 0: Not enough data nodes found!
+storage-1    | I1202 18:59:15.924627 master_grpc_server_volume.go:143 volume grow &{Option:{"collection":"coworkerd","replication":{},"ttl":{"Count":0,"Unit":0},"version":3} Count:0 Force:false Reason:grpc assign}
+storage-1    | I1202 18:59:15.924754 node.go:221 topo failed to pick 1 from  0 node candidates
+storage-1    | I1202 18:59:15.924772 volume_growth.go:153 create 7 volume, created 0: Not enough data nodes found!
+storage-1    | I1202 18:59:17.070215 volume_grpc_client_to_master.go:181 Heartbeat to: 127.0.0.1:9333
+storage-1    | I1202 18:59:17.070860 node.go:523 topo adds child DefaultDataCenter
+storage-1    | I1202 18:59:17.070898 node.go:523 topo:DefaultDataCenter adds child DefaultRack
+storage-1    | I1202 18:59:17.070912 node.go:523 topo:DefaultDataCenter:DefaultRack adds child 127.0.0.1:8080
+storage-1    | I1202 18:59:17.070927 node.go:523 topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080 adds child 
+storage-1    | I1202 18:59:17.070935 master_grpc_server.go:191 added volume server 0: 127.0.0.1:8080 (id=127.0.0.1:8080, ip=127.0.0.1:8080) [42bd6153-6f16-4e4f-935f-8d787a352f45]
+storage-1    | I1202 18:59:17.070950 master_grpc_server.go:75 found new uuid:127.0.0.1:8080 [42bd6153-6f16-4e4f-935f-8d787a352f45] , map[127.0.0.1:8080:[42bd6153-6f16-4e4f-935f-8d787a352f45]]
+storage-1    | I1202 18:59:18.178932 master_grpc_server_volume.go:143 volume grow &{Option:{"collection":"coworkerd","replication":{},"ttl":{"Count":0,"Unit":0},"version":3} Count:0 Force:false Reason:grpc assign}
+storage-1    | I1202 18:59:18.180585 store.go:338 In dir /data (disk ID 0) adds volume:1 collection:coworkerd replicaPlacement:000 ttl:
+storage-1    | I1202 18:59:18.184059 store.go:343 add volume 1 on disk ID 0
+storage-1    | I1202 18:59:18.184206 volume_grpc_client_to_master.go:303 volume server 127.0.0.1:8080 adds volume 1
+storage-1    | I1202 18:59:18.184552 volume_growth.go:395 Created Volume 1 on topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080
+storage-1    | I1202 18:59:18.184578 volume_growth.go:408 Registered Volume 1 on topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080
+storage-1    | I1202 18:59:18.185046 store.go:338 In dir /data (disk ID 0) adds volume:2 collection:coworkerd replicaPlacement:000 ttl:
+node-1-1     | [membership] {"event":"conditional-put","nodeId":"node-1","measurement":{"conditionalPutAtomic":true,"writers":4,"rounds":5,"roundsWithExactlyOneCreated":5,"roundsWithMoreThanOne":0,"roundsWithNone":0,"createdPerRound":[1,1,1,1,1],"statuses":{"200":5,"412":15},"errors":[],"retriedCreates":0,"retryAttempts":0,"retriedStatuses":{},"confirmedAfter503":0,"elapsedMs":2013}}
+node-1-1     | [tenant] {"event":"added","tenant":"pipeline-proof","status":"active","revision":2}
+node-1-1     | [deployment] applied revision=2 generation=0 full=0 keys=0 workers=0 evaluated=0 routes=0 valid=0/0 tenants=1 missingDefinitions=0 applyMicros=97 atUnixMs=1796237971016
+node-1-1     | [tenant] {"event":"log-quota","tenant":"pipeline-proof","drainer":{"ok":true,"tenant":"pipeline-proof","linesPerSecond":100,"bufferBytes":1048576}
+node-1-1     | }
+storage-1    | I1202 18:59:18.187281 store.go:343 add volume 2 on disk ID 0
+storage-1    | I1202 18:59:18.187337 volume_grpc_client_to_master.go:303 volume server 127.0.0.1:8080 adds volume 2
+storage-1    | I1202 18:59:18.187413 volume_growth.go:395 Created Volume 2 on topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080
+storage-1    | I1202 18:59:18.187476 volume_growth.go:408 Registered Volume 2 on topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080
+storage-1    | I1202 18:59:18.187746 store.go:338 In dir /data (disk ID 0) adds volume:3 collection:coworkerd replicaPlacement:000 ttl:
+storage-1    | I1202 18:59:18.189578 store.go:343 add volume 3 on disk ID 0
+node-1-1     | [native-shared-transport-test] ordinary connect
+node-1-1     | [native-shared-transport-test] ordinary register
+node-1-1     | [native-shared-test] {"phase":"submitted","kind":"trial","role":"ordinary","invocationId":"node-1.1-trial-1","generation":1,"owner":1,"session":1,"sequence":1,"budgetTicket":0}
+node-1-1     | [native-shared-test] {"phase":"prepared","kind":"trial","role":"ordinary","invocationId":"node-1.1-trial-1","generation":1,"owner":1,"session":1,"sequence":1,"budgetTicket":0}
+node-1-1     | [cold-start] {"nodeId":"node-1","processId":"p0","processGeneration":1,"invocationId":"node-1.1-trial-1","target":"pipeline-proof/probe@v1","definitionHash":"29f72e9efe8254ed52341cc8500a45ad4d8ab30693dd22555f81c1fc557e0cdb","observedAtUnixMs":1796237973100}
+node-1-1     | [trial-load] {"nodeId":"node-1","target":"pipeline-proof/probe@v1","definitionHash":"29f72e9efe8254ed52341cc8500a45ad4d8ab30693dd22555f81c1fc557e0cdb","ok":true,"category":null,"limit":null,"messageBytes":40,"dispatched":true,"invocationId":"node-1.1-trial-1","processId":"p0","coldLoad":true,"elapsedMs":22.133792042732239,"observedAtUnixMs":1796237973114}
+node-1-1     | [deployment] applied revision=3 generation=1 full=0 keys=4 workers=1 evaluated=1 routes=1 valid=1/1 tenants=1 missingDefinitions=0 applyMicros=175 atUnixMs=1796237976023
+node-1-1     | [native-shared-test] {"phase":"submitted","kind":"application","role":"ordinary","invocationId":"node-1.1-invocation-1","generation":1,"owner":1,"session":1,"sequence":2,"budgetTicket":0}
+node-1-1     | [native-shared-test] {"phase":"prepared","kind":"application","role":"ordinary","invocationId":"node-1.1-invocation-1","generation":1,"owner":1,"session":1,"sequence":2,"budgetTicket":0}
+node-1-1     | [root] {"nodeId":"node-1","treeId":"node-1.1-tree-1","remainingMs":29999.972000002861,"expiresAtMonotonicMs":686479645.29880702,"observedAtUnixMs":1796237976069}
+node-1-1     | [decision] {"nodeId":"node-1","kind":"ingress","decision":"localHome","observedAtUnixMs":1796237976069}
+node-1-1     | [decision-time] 28.416991233825684
+storage-1    | I1202 18:59:18.189637 volume_grpc_client_to_master.go:303 volume server 127.0.0.1:8080 adds volume 3
+storage-1    | I1202 18:59:18.189700 volume_growth.go:395 Created Volume 3 on topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080
+storage-1    | I1202 18:59:18.189721 volume_growth.go:408 Registered Volume 3 on topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080
+storage-1    | I1202 18:59:18.189892 store.go:338 In dir /data (disk ID 0) adds volume:4 collection:coworkerd replicaPlacement:000 ttl:
+storage-1    | I1202 18:59:18.192904 store.go:343 add volume 4 on disk ID 0
+node-1-1     | [allocation] {"placementId":"node-1.1-invocation-1-placement","treeId":"node-1.1-tree-1","parentInvocationId":"","target":"pipeline-proof/probe@v1","charged":0,"remainingAfter":0,"initialHops":1,"kind":"ingress","ingressNodeId":"node-1","rankedCandidates":["node-1"],"expiresAtMonotonicMs":686479645.29880702}
+node-1-1     | [server] execute target=pipeline-proof/probe@v1 kind=ingress tree=node-1.1-tree-1 invocation=node-1.1-invocation-1
+node-1-1     | [execution] {"nodeId":"node-1","processId":"p0","processGeneration":1,"sequence":1,"treeId":"node-1.1-tree-1","invocationId":"node-1.1-invocation-1","target":"pipeline-proof/probe@v1","definitionHash":"29f72e9efe8254ed52341cc8500a45ad4d8ab30693dd22555f81c1fc557e0cdb","kind":"ingress","parentInvocationId":"","subrequestLimit":10000,"depth":0,"expiresAtMonotonicMs":686479645.29880702,"ingressNodeId":"node-1","coldStart":null,"observedAtUnixMs":1796237976069}
+node-1-1     | [attempt] {"placementId":"node-1.1-invocation-1-placement","treeId":"node-1.1-tree-1","parentInvocationId":"","target":"pipeline-proof/probe@v1","nodeId":"node-1","home":"node-1","attempt":1,"rank":1,"hopsRemaining":0,"saturationFallback":false,"startedAtUnixMs":1796237976069,"observedAtUnixMs":1796237976070,"definitionHash":"29f72e9efe8254ed52341cc8500a45ad4d8ab30693dd22555f81c1fc557e0cdb","kind":"ingress","pinsSha256":"0f6763375340318d90512df7f8577e1ad009ce40fb12f25b76ebc6d67284bda5","expiresAtMonotonicMs":686479645.29880702,"retryable":false,"connectionFailure":false,"failure":null}
+storage-1    | I1202 18:59:18.192954 volume_grpc_client_to_master.go:303 volume server 127.0.0.1:8080 adds volume 4
+storage-1    | I1202 18:59:18.193007 volume_growth.go:395 Created Volume 4 on topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080
+storage-1    | I1202 18:59:18.193024 volume_growth.go:408 Registered Volume 4 on topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080
+storage-1    | I1202 18:59:18.193218 store.go:338 In dir /data (disk ID 0) adds volume:5 collection:coworkerd replicaPlacement:000 ttl:
+storage-1    | I1202 18:59:18.196456 store.go:343 add volume 5 on disk ID 0
+storage-1    | I1202 18:59:18.196553 volume_grpc_client_to_master.go:303 volume server 127.0.0.1:8080 adds volume 5
+storage-1    | I1202 18:59:18.196684 volume_growth.go:395 Created Volume 5 on topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080
+storage-1    | I1202 18:59:18.196711 volume_growth.go:408 Registered Volume 5 on topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080
+storage-1    | I1202 18:59:18.197033 store.go:338 In dir /data (disk ID 0) adds volume:6 collection:coworkerd replicaPlacement:000 ttl:
+storage-1    | I1202 18:59:18.198915 store.go:343 add volume 6 on disk ID 0
+storage-1    | I1202 18:59:18.198972 volume_grpc_client_to_master.go:303 volume server 127.0.0.1:8080 adds volume 6
+storage-1    | I1202 18:59:18.199152 volume_growth.go:395 Created Volume 6 on topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080
+storage-1    | I1202 18:59:18.199173 volume_growth.go:408 Registered Volume 6 on topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080
+node-1-1     | [native-shared-test] {"phase":"submitted","kind":"application","role":"ordinary","invocationId":"node-1.1-invocation-2","generation":1,"owner":1,"session":1,"sequence":3,"budgetTicket":0}
+node-1-1     | [root] {"nodeId":"node-1","treeId":"node-1.1-tree-2","remainingMs":29999.992457985878,"expiresAtMonotonicMs":686479658.60468197,"observedAtUnixMs":1796237976083}
+node-1-1     | [decision] {"nodeId":"node-1","kind":"ingress","decision":"localHome","observedAtUnixMs":1796237976083}
+node-1-1     | [decision-time] 18.082976341247559
+storage-1    | I1202 18:59:18.199338 store.go:338 In dir /data (disk ID 0) adds volume:7 collection:coworkerd replicaPlacement:000 ttl:
+storage-1    | I1202 18:59:18.200812 store.go:343 add volume 7 on disk ID 0
+node-1-1     | [allocation] {"placementId":"node-1.1-invocation-2-placement","treeId":"node-1.1-tree-2","parentInvocationId":"","target":"pipeline-proof/probe@v1","charged":0,"remainingAfter":0,"initialHops":1,"kind":"ingress","ingressNodeId":"node-1","rankedCandidates":["node-1"],"expiresAtMonotonicMs":686479658.60468197}
+node-1-1     | [server] execute target=pipeline-proof/probe@v1 kind=ingress tree=node-1.1-tree-2 invocation=node-1.1-invocation-2
+node-1-1     | [execution] {"nodeId":"node-1","processId":"p0","processGeneration":1,"sequence":2,"treeId":"node-1.1-tree-2","invocationId":"node-1.1-invocation-2","target":"pipeline-proof/probe@v1","definitionHash":"29f72e9efe8254ed52341cc8500a45ad4d8ab30693dd22555f81c1fc557e0cdb","kind":"ingress","parentInvocationId":"","subrequestLimit":10000,"depth":0,"expiresAtMonotonicMs":686479658.60468197,"ingressNodeId":"node-1","coldStart":null,"observedAtUnixMs":1796237976083}
+node-1-1     | [native-shared-test] {"phase":"refused","kind":"application","role":"ordinary","invocationId":"node-1.1-invocation-2","generation":1,"owner":1,"session":1,"sequence":3,"budgetTicket":0}
+node-1-1     | [refusal-count] {"nodeId":"node-1","source":"localIngress","code":"OVERLOADED","observedAtUnixMs":1796237976083}
+node-1-1     | [execution-rejected] {"invocationId":"node-1.1-invocation-2","treeId":"node-1.1-tree-2","target":"pipeline-proof/probe@v1","dispatched":false,"code":"OVERLOADED","observedAtUnixMs":1796237976083}
+node-1-1     | [refusal-count] {"nodeId":"node-1","source":"localIngress","code":"OVERLOADED","observedAtUnixMs":1796237976083}
+node-1-1     | [refusal] {"treeId":"node-1.1-tree-2","nodeId":"node-1","source":"localIngress","observedAtUnixMs":1796237976083,"failure":{"code":"OVERLOADED","reason":"ordinary admission resource unavailable: descriptors","loadBand":"green","inFlight":1,"limit":0,"avoidMs":100,"status":503,"dispatched":false,"retryable":true}}
+storage-1    | I1202 18:59:18.200861 volume_grpc_client_to_master.go:303 volume server 127.0.0.1:8080 adds volume 7
+storage-1    | I1202 18:59:18.200935 volume_growth.go:395 Created Volume 7 on topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080
+storage-1    | I1202 18:59:18.200954 volume_growth.go:408 Registered Volume 7 on topo:DefaultDataCenter:DefaultRack:127.0.0.1:8080
+storage-1    | I1202 18:59:18.403459 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/create
+node-1-1     | [attempt] {"placementId":"node-1.1-invocation-2-placement","treeId":"node-1.1-tree-2","parentInvocationId":"","target":"pipeline-proof/probe@v1","nodeId":"node-1","home":"node-1","attempt":1,"rank":1,"hopsRemaining":0,"saturationFallback":false,"startedAtUnixMs":1796237976083,"observedAtUnixMs":1796237976083,"definitionHash":"29f72e9efe8254ed52341cc8500a45ad4d8ab30693dd22555f81c1fc557e0cdb","kind":"ingress","pinsSha256":"0f6763375340318d90512df7f8577e1ad009ce40fb12f25b76ebc6d67284bda5","expiresAtMonotonicMs":686479658.60468197,"retryable":true,"connectionFailure":false,"failure":{"code":"OVERLOADED","reason":"ordinary admission resource unavailable: descriptors","loadBand":"green","inFlight":1,"limit":0,"avoidMs":100,"status":503,"dispatched":false,"retryable":true}}
+node-1-1     | [refusal-count] {"nodeId":"node-1","source":"localIngress","code":"PLACEMENT_EXHAUSTED","observedAtUnixMs":1796237976083}
+storage-1    | I1202 18:59:18.408379 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd members/node-1/probe/check-1796237958404-32
+storage-1    | I1202 18:59:18.409632 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd nodes/node-1/check-1796237958404-32
+storage-1    | I1202 18:59:18.410496 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd alarm-wake/by-owner/node-1/check-1796237958404-32
+storage-1    | I1202 18:59:24.527754 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-0
+storage-1    | I1202 18:59:24.528179 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-18
+storage-1    | I1202 18:59:24.528240 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-16
+storage-1    | I1202 18:59:24.528244 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-15
+storage-1    | I1202 18:59:24.528257 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-17
+storage-1    | I1202 18:59:24.528278 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-14
+storage-1    | I1202 18:59:24.528244 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-19
+storage-1    | I1202 18:59:24.528389 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-10
+storage-1    | I1202 18:59:24.528425 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-13
+storage-1    | I1202 18:59:24.528442 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-11
+storage-1    | I1202 18:59:24.528464 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-12
+storage-1    | I1202 18:59:24.528504 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-5
+storage-1    | I1202 18:59:24.528584 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-4
+storage-1    | I1202 18:59:24.528679 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-1
+storage-1    | I1202 18:59:24.528711 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-9
+storage-1    | I1202 18:59:24.528851 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-3
+storage-1    | I1202 18:59:24.528866 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-2
+storage-1    | I1202 18:59:24.528884 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-8
+storage-1    | I1202 18:59:24.528952 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-6
+storage-1    | I1202 18:59:24.529063 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd check/storage-1796237958395-32/concurrent-3538cb07047c-7
+storage-1    | I1202 18:59:28.045945 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd members/node-1/probe/63ce0a8dd19d-0
+storage-1    | I1202 18:59:28.046308 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd members/node-1/probe/63ce0a8dd19d-2
+storage-1    | I1202 18:59:28.046311 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd members/node-1/probe/63ce0a8dd19d-4
+storage-1    | I1202 18:59:28.046313 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd members/node-1/probe/63ce0a8dd19d-1
+storage-1    | I1202 18:59:28.046314 s3api_object_handlers_delete.go:209 DeleteObjectHandler coworkerd members/node-1/probe/63ce0a8dd19d-3

@@ -1,0 +1,8 @@
+scheduler /evidence/scheduler-overlap-3/trial-1-baseline
+scheduler /evidence/scheduler-overlap-3/trial-2-candidate
+Traceback (most recent call last):
+  File "/evidence/analyze-scheduler.py", line 23, in <module>
+    events=list(rows(d/'sched.txt'));bycpu=collections.defaultdict(list);switches=[];wakes=[]
+  File "/evidence/analyze-scheduler.py", line 8, in rows
+    m=linePattern.match(line);assert m,(str(path),line[:300]);comm,pid,tid,cpu,sec,ns,event,args=m.groups();yield dict(comm=comm.strip(),pid=int(pid),tid=int(tid),cpu=int(cpu),ns=int(sec)*10**9+int(ns.ljust(9,'0')),event=event,args=args)
+AssertionError: ('/evidence/scheduler-overlap-3/trial-1-baseline/scheduler/sched.txt', '             :-1   28853/-1      [002] 688557.457292685:       sched:sched_switch: prev_comm=coworkerd prev_pid=29587 prev_prio=120 prev_state=X ==> next_comm=swapper/2 next_pid=0 next_prio=120\n')

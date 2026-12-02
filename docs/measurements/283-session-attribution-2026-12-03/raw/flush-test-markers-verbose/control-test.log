@@ -1,0 +1,55 @@
+exec ${PAGER:-/usr/bin/less} "$0" || exit 1
+Executing tests from @@+http+capnp-cpp//src/capnp:rpc-twoparty-test
+-----------------------------------------------------------------------------
+[ TEST ] rpc-twoparty-test.c++:150: legacy test: TwoPartyNetwork/Basic
+[ PASS ] rpc-twoparty-test.c++:150: legacy test: TwoPartyNetwork/Basic (508.666μs)
+[ TEST ] rpc-twoparty-test.c++:253: legacy test: TwoPartyNetwork/Pipelining
+[ PASS ] rpc-twoparty-test.c++:253: legacy test: TwoPartyNetwork/Pipelining (361.375μs)
+[ TEST ] rpc-twoparty-test.c++:350: legacy test: TwoPartyNetwork/Release
+[ PASS ] rpc-twoparty-test.c++:350: legacy test: TwoPartyNetwork/Release (35.383958ms)
+[ TEST ] rpc-twoparty-test.c++:402: legacy test: TwoPartyNetwork/Abort
+capnp/rpc.c++:523: NOSENTRY RPC connection broken for non-DISCONNECTED reason.; exception = capnp/rpc.c++:4162: failed: Invalid question ID in Return message.
+stack: /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@e4eef /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@e1867 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@1097df
+capnp/rpc.c++:188: returning failure over rpc; exception = capnp/rpc.c++:4162: failed: Invalid question ID in Return message.
+stack: /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@e4eef /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@e1867 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@1097df
+[ PASS ] rpc-twoparty-test.c++:402: legacy test: TwoPartyNetwork/Abort (145.084μs)
+[ TEST ] rpc-twoparty-test.c++:436: legacy test: TwoPartyNetwork/ConvenienceClasses
+[ PASS ] rpc-twoparty-test.c++:436: legacy test: TwoPartyNetwork/ConvenienceClasses (193.083μs)
+[ TEST ] rpc-twoparty-test.c++:464: legacy test: TwoPartyNetwork/HugeMessage
+capnp/rpc.c++:188: returning failure over rpc; exception = capnp/rpc.c++:3289: context: returning from RPC call; interfaceId = 15980754968839795663; methodId = 11
+capnp/rpc-twoparty.c++:161: failed: expected size < network.receiveOptions.traversalLimitInWords [12500011 < 8388608]; size = 12500011; Trying to send Cap'n Proto message larger than our single-message size limit. The other side probably won't accept it (assuming its traversalLimitInWords matches ours) and would abort the connection, so I won't send it.
+stack: /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@10f45f /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@fb69b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@fb3e7 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@faa87
+[ PASS ] rpc-twoparty-test.c++:464: legacy test: TwoPartyNetwork/HugeMessage (374.458μs)
+[ TEST ] rpc-twoparty-test.c++:535: legacy test: TwoPartyNetwork/BootstrapFactory
+[ PASS ] rpc-twoparty-test.c++:535: legacy test: TwoPartyNetwork/BootstrapFactory (167.041μs)
+[ TEST ] rpc-twoparty-test.c++:549: send FD over RPC
+[ PASS ] rpc-twoparty-test.c++:549: send FD over RPC (443.334μs)
+[ TEST ] rpc-twoparty-test.c++:602: FD per message limit
+[ PASS ] rpc-twoparty-test.c++:602: FD per message limit (46.291μs)
+[ TEST ] rpc-twoparty-test.c++:747: attached FD outlives a capability dropped before the message is written
+[ PASS ] rpc-twoparty-test.c++:747: attached FD outlives a capability dropped before the message is written (42.417μs)
+[ TEST ] rpc-twoparty-test.c++:845: Streaming over RPC
+[ PASS ] rpc-twoparty-test.c++:845: Streaming over RPC (181.125μs)
+[ TEST ] rpc-twoparty-test.c++:911: Streaming over a chain of local and remote RPC calls
+[ PASS ] rpc-twoparty-test.c++:911: Streaming over a chain of local and remote RPC calls (55.792μs)
+[ TEST ] rpc-twoparty-test.c++:990: Streaming over RPC then unwrap with CapabilitySet
+capnp/rpc-twoparty-test.c++:1023: cow283 streaming window filled; count = 483
+capnp/rpc-twoparty-test.c++:1033: cow283 before client whenResolved wait
+capnp/rpc-twoparty-test.c++:1035: cow283 after client whenResolved wait
+capnp/rpc-twoparty-test.c++:1044: cow283 before credit wait after one fulfillment
+capnp/rpc-twoparty-test.c++:1046: cow283 after credit wait after one fulfillment
+capnp/rpc-twoparty-test.c++:1084: cow283 before final local completion
+[ PASS ] rpc-twoparty-test.c++:990: Streaming over RPC then unwrap with CapabilitySet (3.017958ms)
+[ TEST ] rpc-twoparty-test.c++:1091: promise cap resolves between starting request and sending it
+[ PASS ] rpc-twoparty-test.c++:1091: promise cap resolves between starting request and sending it (25μs)
+[ TEST ] rpc-twoparty-test.c++:1123: write error propagates to read error
+[ PASS ] rpc-twoparty-test.c++:1123: write error propagates to read error (48.375μs)
+[ TEST ] rpc-twoparty-test.c++:1190: Streaming over RPC no premature cancellation when client dropped
+[ PASS ] rpc-twoparty-test.c++:1190: Streaming over RPC no premature cancellation when client dropped (38.583μs)
+[ TEST ] rpc-twoparty-test.c++:1233: Dropping capability during call doesn't destroy server
+[ PASS ] rpc-twoparty-test.c++:1233: Dropping capability during call doesn't destroy server (21.125μs)
+[ TEST ] rpc-twoparty-test.c++:1317: Two-hop embargo
+[ PASS ] rpc-twoparty-test.c++:1317: Two-hop embargo (77.709μs)
+[ TEST ] rpc-twoparty-test.c++:1392: Two-hop embargo
+[ PASS ] rpc-twoparty-test.c++:1392: Two-hop embargo (72.875μs)
+19 test(s) passed 

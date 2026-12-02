@@ -1,0 +1,36 @@
+Preparing coworkerd:coworkerd-test-a1d9eb3bc3fd
+Starting Compose project coworkerd-test-a1d9eb3bc3fd
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 2.8 s, deployed in 2.8 s
+  trial load: node-1 (its quarantine process), 19 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61141/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 0.3 s
+baseline 1 local 8 26450 1.7604999999998654 2.402541000000383
+baseline 1 local 32 24039 7.6433750000001055 19.5798749999999
+Preparing coworkerd:coworkerd-test-0b925631648c
+Starting Compose project coworkerd-test-0b925631648c
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 2.5 s, deployed in 2.5 s
+  trial load: node-1 (its quarantine process), 20 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61145/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 0.5 s
+candidate 2 local 8 27770 1.6778330000006463 2.2437909999998737
+candidate 2 local 32 25832 7.1406660000002375 11.122334000000592
+Preparing coworkerd:coworkerd-test-56b4eea07625
+Starting Compose project coworkerd-test-56b4eea07625
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 4.2 s, deployed in 4.3 s
+  trial load: node-1 (its quarantine process), 15 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61149/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 4.0 s
+candidate 3 local 8 27698 1.6749159999999392 2.3306249999996
+candidate 3 local 32 25611 7.138832999999977 11.862207999999555
+Preparing coworkerd:coworkerd-test-c8e012196769
+Starting Compose project coworkerd-test-c8e012196769
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 3.5 s, deployed in 3.6 s
+  trial load: node-1 (its quarantine process), 19 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61153/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 4.6 s
+baseline 4 local 8 25915 1.7644579999996495 2.8478750000003856
+baseline 4 local 32 24481 7.5353329999998095 19.942583999999442

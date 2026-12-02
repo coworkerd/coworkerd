@@ -1,0 +1,206 @@
+Starting local Bazel server (9.3.1) and connecting to it...
+INFO: Invocation ID: db0401b8-9d2b-49e0-9143-be5a9894a532
+Computing main repo mapping: 
+Computing main repo mapping: 
+Loading: 
+Loading: 10 packages loaded
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (15 packages loaded, 6 targets configured)
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (15 packages loaded, 6 targets configured)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (216 packages loaded, 5663 targets configured)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (336 packages loaded, 15266 targets configured)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (593 packages loaded, 39129 targets configured, 1 aspect application)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (618 packages loaded, 41989 targets configured, 9 aspect applications)
+
+INFO: Analyzed target //src/workerd/threaded:coworkerd-threaded (618 packages loaded, 41989 targets configured, 9 aspect applications).
+[158 / 3,575] checking cached actions
+[1,285 / 7,795] checking cached actions
+[3,193 / 9,015] [Prepa] Writing script src/workerd/threaded/coworkerd-threaded.cppmap
+[6,399 / 9,024] Compiling src/capnp/rpc-twoparty.c++; 0s disk-cache, processwrapper-sandbox ... (2 actions, 1 running)
+[8,911 / 9,024] [Scann] Compiling src/workerd/api/streams/writable.c++
+INFO: From Compiling src/workerd/threaded/threaded-server.c++:
+In file included from src/workerd/threaded/threaded-server.c++:41:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:40:30: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   40 |     co_return kj::mv(source).attach(kj::mv(window));
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server.c++:41:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:40:30: warning: 'attach<kj::Own<void>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   40 |     co_return kj::mv(source).attach(kj::mv(window));
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::Own<void>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server.c++:41:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:114:30: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  114 |     co_return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server.c++:41:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:114:30: warning: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:114:47)>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  114 |     co_return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:114:47)>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server.c++:41:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:125:34: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  125 |     return kj::mv(processCredit).attach(kj::defer([total = reserved, outgoing, charge] {
+      |                                  ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server.c++:41:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:125:34: warning: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:125:51)>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  125 |     return kj::mv(processCredit).attach(kj::defer([total = reserved, outgoing, charge] {
+      |                                  ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:125:51)>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server.c++:41:
+src/workerd/threaded/native-js-value.h:61:29: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   61 |     credit = kj::mv(credit).attach(kj::mv(window));
+      |                             ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server.c++:41:
+src/workerd/threaded/native-js-value.h:61:29: warning: 'attach<kj::Own<void>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   61 |     credit = kj::mv(credit).attach(kj::mv(window));
+      |                             ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::Own<void>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+src/workerd/threaded/threaded-server.c++:8155:14: warning: 'set' is deprecated: Use setPtr() [-Wdeprecated-declarations]
+ 8155 |     outgoing.set(state.egressSource, identity);
+      |              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/compat/_virtual_includes/kj-http/kj/compat/http.h:338:3: note: 'set' has been explicitly marked deprecated here
+  338 |   KJ_DEPRECATED("Use setPtr()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+src/workerd/threaded/threaded-server.c++:8668:15: warning: 'set' is deprecated: Use setPtr() [-Wdeprecated-declarations]
+ 8668 |       headers.set(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
+      |               ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/compat/_virtual_includes/kj-http/kj/compat/http.h:338:3: note: 'set' has been explicitly marked deprecated here
+  338 |   KJ_DEPRECATED("Use setPtr()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+src/workerd/threaded/threaded-server.c++:10281:7: warning: add explicit braces to avoid dangling else [-Wdangling-else]
+ 10281 |       KJ_IF_SOME(finish, settle) { finish(); }
+       |       ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:1863:60: note: expanded from macro 'KJ_IF_SOME'
+ 1863 |       if (auto& name = *KJ_UNIQUE_NAME(_##name); false) {} else \
+      |                                                            ^
+src/workerd/threaded/threaded-server.c++:11382:5: warning: add explicit braces to avoid dangling else [-Wdangling-else]
+ 11382 |     KJ_REQUIRE(add(settlingWake), "could not monitor durable placement changes");
+       |     ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/debug.h:327:61: note: expanded from macro 'KJ_REQUIRE'
+  327 |   if (auto _kjCondition = ::kj::_::MAGIC_ASSERT << cond) {} else \
+      |                                                             ^
+12 warnings generated.
+[9,022 / 9,024] Linking src/workerd/threaded/coworkerd-threaded; 0s disk-cache, processwrapper-sandbox
+[9,023 / 9,024] [Prepa] runfiles for //src/workerd/threaded:coworkerd-threaded
+INFO: Found 1 target...
+Target //src/workerd/threaded:coworkerd-threaded up-to-date:
+  bazel-bin/src/workerd/threaded/coworkerd-threaded
+INFO: Elapsed time: 17.807s, Critical Path: 2.78s
+INFO: 139 processes: 8885 action cache hit, 132 disk cache hit, 5 internal, 2 processwrapper-sandbox.
+INFO: Build completed successfully, 139 total actions
+INFO: Invocation ID: 9356ee62-f0d7-46ea-b68a-7f952e8a35f3
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: 2 targets (0 packages loaded, 0 targets configured)
+Analyzing: 2 targets (0 packages loaded, 0 targets configured)
+
+INFO: Analyzed 2 targets (4 packages loaded, 65 targets configured).
+[395 / 408] Compiling external/+http+capnp-cpp/src/capnp/test.capnp.c++; 0s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[399 / 408] Compiling src/capnp/rpc-test.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[400 / 408] Compiling src/capnp/rpc-test.c++; 2s disk-cache, processwrapper-sandbox ... (2 actions running)
+FAIL: @@+http+capnp-cpp//src/capnp:rpc-twoparty-test (Exit 1) (see /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/testlogs/external/+http+capnp-cpp/src/capnp/rpc-twoparty-test/test.log)
+INFO: From Testing @@+http+capnp-cpp//src/capnp:rpc-twoparty-test:
+==================== Test output for @@+http+capnp-cpp//src/capnp:rpc-twoparty-test:
+[ TEST ] rpc-twoparty-test.c++:150: legacy test: TwoPartyNetwork/Basic
+[ PASS ] rpc-twoparty-test.c++:150: legacy test: TwoPartyNetwork/Basic (673.333μs)
+[ TEST ] rpc-twoparty-test.c++:253: legacy test: TwoPartyNetwork/Pipelining
+[ PASS ] rpc-twoparty-test.c++:253: legacy test: TwoPartyNetwork/Pipelining (246.75μs)
+[ TEST ] rpc-twoparty-test.c++:350: legacy test: TwoPartyNetwork/Release
+[ PASS ] rpc-twoparty-test.c++:350: legacy test: TwoPartyNetwork/Release (36.907375ms)
+[ TEST ] rpc-twoparty-test.c++:402: legacy test: TwoPartyNetwork/Abort
+capnp/rpc.c++:523: NOSENTRY RPC connection broken for non-DISCONNECTED reason.; exception = capnp/rpc.c++:4162: failed: Invalid question ID in Return message.
+stack: /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@e4eef /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@e1867 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@1097df
+[ PASS ] rpc-twoparty-test.c++:402: legacy test: TwoPartyNetwork/Abort (188.458μs)
+[ TEST ] rpc-twoparty-test.c++:436: legacy test: TwoPartyNetwork/ConvenienceClasses
+[ PASS ] rpc-twoparty-test.c++:436: legacy test: TwoPartyNetwork/ConvenienceClasses (194.584μs)
+[ TEST ] rpc-twoparty-test.c++:464: legacy test: TwoPartyNetwork/HugeMessage
+[ PASS ] rpc-twoparty-test.c++:464: legacy test: TwoPartyNetwork/HugeMessage (357.25μs)
+[ TEST ] rpc-twoparty-test.c++:535: legacy test: TwoPartyNetwork/BootstrapFactory
+[ PASS ] rpc-twoparty-test.c++:535: legacy test: TwoPartyNetwork/BootstrapFactory (165.291μs)
+[ TEST ] rpc-twoparty-test.c++:549: send FD over RPC
+[ PASS ] rpc-twoparty-test.c++:549: send FD over RPC (484.917μs)
+[ TEST ] rpc-twoparty-test.c++:602: FD per message limit
+[ PASS ] rpc-twoparty-test.c++:602: FD per message limit (46.959μs)
+[ TEST ] rpc-twoparty-test.c++:747: attached FD outlives a capability dropped before the message is written
+[ PASS ] rpc-twoparty-test.c++:747: attached FD outlives a capability dropped before the message is written (41.708μs)
+[ TEST ] rpc-twoparty-test.c++:845: Streaming over RPC
+[ PASS ] rpc-twoparty-test.c++:845: Streaming over RPC (197.291μs)
+[ TEST ] rpc-twoparty-test.c++:911: Streaming over a chain of local and remote RPC calls
+[ PASS ] rpc-twoparty-test.c++:911: Streaming over a chain of local and remote RPC calls (82.459μs)
+[ TEST ] rpc-twoparty-test.c++:990: Streaming over RPC then unwrap with CapabilitySet
+kj/async.c++:1957: failed: Nothing to wait for; this thread would hang forever.
+stack: /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-async-core.so@5690b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-async-core.so@58183 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/156/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/rpc-twoparty-test.runfiles/_main/../+http+capnp-cpp/src/capnp/rpc-twoparty-test@3121b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/156/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/rpc-twoparty-test.runfiles/_main/../+http+capnp-cpp/src/capnp/rpc-twoparty-test@4fd4f /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@32683
+[ FAIL ] rpc-twoparty-test.c++:990: Streaming over RPC then unwrap with CapabilitySet (3.524541ms)
+[ TEST ] rpc-twoparty-test.c++:1083: promise cap resolves between starting request and sending it
+[ PASS ] rpc-twoparty-test.c++:1083: promise cap resolves between starting request and sending it (29.459μs)
+[ TEST ] rpc-twoparty-test.c++:1115: write error propagates to read error
+[ PASS ] rpc-twoparty-test.c++:1115: write error propagates to read error (52.167μs)
+[ TEST ] rpc-twoparty-test.c++:1182: Streaming over RPC no premature cancellation when client dropped
+[ PASS ] rpc-twoparty-test.c++:1182: Streaming over RPC no premature cancellation when client dropped (39.042μs)
+[ TEST ] rpc-twoparty-test.c++:1225: Dropping capability during call doesn't destroy server
+[ PASS ] rpc-twoparty-test.c++:1225: Dropping capability during call doesn't destroy server (22.959μs)
+[ TEST ] rpc-twoparty-test.c++:1309: Two-hop embargo
+[ PASS ] rpc-twoparty-test.c++:1309: Two-hop embargo (94.75μs)
+[ TEST ] rpc-twoparty-test.c++:1384: Two-hop embargo
+[ PASS ] rpc-twoparty-test.c++:1384: Two-hop embargo (88.459μs)
+18 test(s) passed 
+1 test(s) failed 
+================================================================================
+INFO: Found 2 test targets...
+INFO: Elapsed time: 4.996s, Critical Path: 3.37s
+INFO: 56 processes: 10 disk cache hit, 32 internal, 16 processwrapper-sandbox.
+INFO: Build completed, 1 test FAILED, 56 total actions
+@capnp-cpp//src/capnp:rpc-test                                           PASSED in 0.0s
+@capnp-cpp//src/capnp:rpc-twoparty-test                                  FAILED in 0.1s
+  /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/testlogs/external/+http+capnp-cpp/src/capnp/rpc-twoparty-test/test.log
+
+Executed 2 out of 2 tests: 1 test passes and 1 fails locally.
+There were tests whose specified size is too big. Use the --test_verbose_timeout_warnings command line option to see which ones these are.

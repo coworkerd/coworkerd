@@ -1,0 +1,26 @@
+{
+  "baseline": {
+    "sched": {
+      "sourceSha256": "b4e391d2340fce7483bfbc1dc63c343f4847270b852f6847d5ae3ab227880a87",
+      "selectedEvents": 23821,
+      "selectedSha256": "fefcdec6731806bfde7dd1fda2f9989d6f95dbc398ae059be36ad34910539f7c"
+    },
+    "syscalls": {
+      "sourceSha256": "aa92627aabcc8a8102787f9ba58d641a3294afc8594dc107535ebc78dd2a9c71",
+      "selectedEvents": 3022657,
+      "selectedSha256": "30b3a29f1a2a7c43fa7e8a45e96a8266458d1a827307b65b1246db26abe6c573"
+    }
+  },
+  "candidate": {
+    "sched": {
+      "sourceSha256": "b3b6049646965daa121cbc5f2921fba7048370ba886ae50fae1c37398df1ae1d",
+      "selectedEvents": 68573,
+      "selectedSha256": "0913f6c8e4085610bc969ef7caa176fcc9b31a652e5fda579031472b1b18a68e"
+    },
+    "syscalls": {
+      "sourceSha256": "aa78de37554f41663a11880ed243c151ea284a884741ced9bff0b6cc26c26eac",
+      "selectedEvents": 1826757,
+      "selectedSha256": "ee1a81e2c24d69ddc23a46247492b3e11eba4a991c9bbe05f127f88512b82576"
+    }
+  }
+}

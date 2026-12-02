@@ -1,0 +1,44 @@
+exec ${PAGER:-/usr/bin/less} "$0" || exit 1
+Executing tests from @@+http+capnp-cpp//src/capnp:rpc-twoparty-test
+-----------------------------------------------------------------------------
+[ TEST ] rpc-twoparty-test.c++:150: legacy test: TwoPartyNetwork/Basic
+[ PASS ] rpc-twoparty-test.c++:150: legacy test: TwoPartyNetwork/Basic (437.209μs)
+[ TEST ] rpc-twoparty-test.c++:253: legacy test: TwoPartyNetwork/Pipelining
+[ PASS ] rpc-twoparty-test.c++:253: legacy test: TwoPartyNetwork/Pipelining (274.75μs)
+[ TEST ] rpc-twoparty-test.c++:350: legacy test: TwoPartyNetwork/Release
+[ PASS ] rpc-twoparty-test.c++:350: legacy test: TwoPartyNetwork/Release (38.11775ms)
+[ TEST ] rpc-twoparty-test.c++:402: legacy test: TwoPartyNetwork/Abort
+capnp/rpc.c++:523: NOSENTRY RPC connection broken for non-DISCONNECTED reason.; exception = capnp/rpc.c++:4162: failed: Invalid question ID in Return message.
+stack: /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@e4eef /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@e1867 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/capnp/../../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Scapnp_Slibcapnp-rpc.so@1097df
+[ PASS ] rpc-twoparty-test.c++:402: legacy test: TwoPartyNetwork/Abort (158.167μs)
+[ TEST ] rpc-twoparty-test.c++:436: legacy test: TwoPartyNetwork/ConvenienceClasses
+[ PASS ] rpc-twoparty-test.c++:436: legacy test: TwoPartyNetwork/ConvenienceClasses (214.791μs)
+[ TEST ] rpc-twoparty-test.c++:464: legacy test: TwoPartyNetwork/HugeMessage
+[ PASS ] rpc-twoparty-test.c++:464: legacy test: TwoPartyNetwork/HugeMessage (309.917μs)
+[ TEST ] rpc-twoparty-test.c++:535: legacy test: TwoPartyNetwork/BootstrapFactory
+[ PASS ] rpc-twoparty-test.c++:535: legacy test: TwoPartyNetwork/BootstrapFactory (128.541μs)
+[ TEST ] rpc-twoparty-test.c++:549: send FD over RPC
+[ PASS ] rpc-twoparty-test.c++:549: send FD over RPC (495.583μs)
+[ TEST ] rpc-twoparty-test.c++:602: FD per message limit
+[ PASS ] rpc-twoparty-test.c++:602: FD per message limit (45.75μs)
+[ TEST ] rpc-twoparty-test.c++:747: attached FD outlives a capability dropped before the message is written
+[ PASS ] rpc-twoparty-test.c++:747: attached FD outlives a capability dropped before the message is written (45.291μs)
+[ TEST ] rpc-twoparty-test.c++:845: Streaming over RPC
+[ PASS ] rpc-twoparty-test.c++:845: Streaming over RPC (183.666μs)
+[ TEST ] rpc-twoparty-test.c++:911: Streaming over a chain of local and remote RPC calls
+[ PASS ] rpc-twoparty-test.c++:911: Streaming over a chain of local and remote RPC calls (57.75μs)
+[ TEST ] rpc-twoparty-test.c++:990: Streaming over RPC then unwrap with CapabilitySet
+[ PASS ] rpc-twoparty-test.c++:990: Streaming over RPC then unwrap with CapabilitySet (3.329792ms)
+[ TEST ] rpc-twoparty-test.c++:1091: promise cap resolves between starting request and sending it
+[ PASS ] rpc-twoparty-test.c++:1091: promise cap resolves between starting request and sending it (26.375μs)
+[ TEST ] rpc-twoparty-test.c++:1123: write error propagates to read error
+[ PASS ] rpc-twoparty-test.c++:1123: write error propagates to read error (52.583μs)
+[ TEST ] rpc-twoparty-test.c++:1190: Streaming over RPC no premature cancellation when client dropped
+[ PASS ] rpc-twoparty-test.c++:1190: Streaming over RPC no premature cancellation when client dropped (39.584μs)
+[ TEST ] rpc-twoparty-test.c++:1233: Dropping capability during call doesn't destroy server
+[ PASS ] rpc-twoparty-test.c++:1233: Dropping capability during call doesn't destroy server (21.833μs)
+[ TEST ] rpc-twoparty-test.c++:1317: Two-hop embargo
+[ PASS ] rpc-twoparty-test.c++:1317: Two-hop embargo (84.042μs)
+[ TEST ] rpc-twoparty-test.c++:1392: Two-hop embargo
+[ PASS ] rpc-twoparty-test.c++:1392: Two-hop embargo (75.625μs)
+19 test(s) passed 

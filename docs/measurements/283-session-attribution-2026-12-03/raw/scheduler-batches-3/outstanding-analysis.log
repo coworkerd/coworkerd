@@ -1,0 +1,269 @@
+{
+  "baseline": {
+    "ingressLedgerCalls": 19950,
+    "measuredCalls": 10292,
+    "roles": {
+      "node": {
+        "sleepsWithOutstanding": 1759,
+        "sleepsWithoutOutstanding": 0,
+        "blockedIn": {
+          "epoll_pwait": 1740,
+          "futex": 19
+        },
+        "wakingMultiplicity": {
+          "1": 1759
+        },
+        "peerInitiations": 1664,
+        "callsOutstanding": {
+          "32": 1698,
+          "16": 1,
+          "27": 1,
+          "29": 3,
+          "30": 6,
+          "31": 19,
+          "28": 4,
+          "26": 1,
+          "17": 1,
+          "12": 20,
+          "3": 5
+        },
+        "sleepNs": {
+          "n": 1759,
+          "medianUs": 57.584,
+          "p99Us": 1786.5,
+          "minUs": 2.708,
+          "maxUs": 8568.334
+        },
+        "wakingToActivationNs": {
+          "n": 1759,
+          "medianUs": 11.083,
+          "p99Us": 33.084,
+          "minUs": 0.458,
+          "maxUs": 89.041
+        },
+        "activationToRunNs": {
+          "n": 1759,
+          "medianUs": 2.042,
+          "p99Us": 9.792,
+          "minUs": 0.5,
+          "maxUs": 416.792
+        },
+        "wakingToRunNs": {
+          "n": 1759,
+          "medianUs": 13.25,
+          "p99Us": 39.208,
+          "minUs": 1.333,
+          "maxUs": 417.25
+        },
+        "peerWriteEnterToRunNs": {
+          "n": 1247,
+          "medianUs": 14.042,
+          "p99Us": 44.416,
+          "minUs": 2.375,
+          "maxUs": 417.875
+        },
+        "peerWriteExitToRunNs": {
+          "n": 1247,
+          "medianUs": 10.417,
+          "p99Us": 36.917,
+          "minUs": -18.958,
+          "maxUs": 416.667
+        }
+      },
+      "copy": {
+        "sleepsWithOutstanding": 316,
+        "sleepsWithoutOutstanding": 0,
+        "blockedIn": {
+          "futex": 137,
+          "epoll_pwait": 178,
+          "226": 1
+        },
+        "wakingMultiplicity": {
+          "1": 316
+        },
+        "peerInitiations": 58,
+        "callsOutstanding": {
+          "32": 259,
+          "29": 15,
+          "30": 17,
+          "27": 9,
+          "26": 2,
+          "31": 4,
+          "25": 3,
+          "28": 4,
+          "18": 1,
+          "21": 1,
+          "20": 1
+        },
+        "sleepNs": {
+          "n": 316,
+          "medianUs": 20.75,
+          "p99Us": 772.667,
+          "minUs": 4.041,
+          "maxUs": 13529.292
+        },
+        "wakingToActivationNs": {
+          "n": 316,
+          "medianUs": 10.042,
+          "p99Us": 32.959,
+          "minUs": 3.75,
+          "maxUs": 46.25
+        },
+        "activationToRunNs": {
+          "n": 316,
+          "medianUs": 1.875,
+          "p99Us": 5.5,
+          "minUs": 1.375,
+          "maxUs": 15.75
+        },
+        "wakingToRunNs": {
+          "n": 316,
+          "medianUs": 11.959,
+          "p99Us": 38.458,
+          "minUs": 5.292,
+          "maxUs": 49.583
+        },
+        "peerWriteEnterToRunNs": {
+          "n": 6,
+          "medianUs": 14.458,
+          "p99Us": 23.209,
+          "minUs": 11.583,
+          "maxUs": 23.209
+        },
+        "peerWriteExitToRunNs": {
+          "n": 6,
+          "medianUs": 10.041,
+          "p99Us": 12.208,
+          "minUs": 8.0,
+          "maxUs": 12.208
+        }
+      }
+    }
+  },
+  "candidate": {
+    "ingressLedgerCalls": 12555,
+    "measuredCalls": 6498,
+    "roles": {
+      "node": {
+        "sleepsWithOutstanding": 7049,
+        "sleepsWithoutOutstanding": 2,
+        "blockedIn": {
+          "epoll_pwait": 7040,
+          "futex": 9
+        },
+        "wakingMultiplicity": {
+          "1": 7049
+        },
+        "peerInitiations": 6991,
+        "callsOutstanding": {
+          "32": 6977,
+          "31": 62,
+          "30": 8,
+          "1": 2
+        },
+        "sleepNs": {
+          "n": 7049,
+          "medianUs": 82.292,
+          "p99Us": 820.917,
+          "minUs": 3.375,
+          "maxUs": 4546.041
+        },
+        "wakingToActivationNs": {
+          "n": 7049,
+          "medianUs": 10.416,
+          "p99Us": 22.25,
+          "minUs": 0.541,
+          "maxUs": 73.875
+        },
+        "activationToRunNs": {
+          "n": 7049,
+          "medianUs": 1.959,
+          "p99Us": 9.25,
+          "minUs": 0.792,
+          "maxUs": 1120.084
+        },
+        "wakingToRunNs": {
+          "n": 7049,
+          "medianUs": 12.5,
+          "p99Us": 27.917,
+          "minUs": 1.833,
+          "maxUs": 1120.625
+        },
+        "peerWriteEnterToRunNs": {
+          "n": 6500,
+          "medianUs": 12.917,
+          "p99Us": 30.042,
+          "minUs": 2.375,
+          "maxUs": 79.583
+        },
+        "peerWriteExitToRunNs": {
+          "n": 6500,
+          "medianUs": 9.792,
+          "p99Us": 22.5,
+          "minUs": -12.583,
+          "maxUs": 73.375
+        }
+      },
+      "copy": {
+        "sleepsWithOutstanding": 416,
+        "sleepsWithoutOutstanding": 1,
+        "blockedIn": {
+          "epoll_pwait": 409,
+          "futex": 7
+        },
+        "wakingMultiplicity": {
+          "1": 416
+        },
+        "peerInitiations": 409,
+        "callsOutstanding": {
+          "32": 413,
+          "31": 1,
+          "19": 1,
+          "30": 1
+        },
+        "sleepNs": {
+          "n": 416,
+          "medianUs": 1328.166,
+          "p99Us": 6491.667,
+          "minUs": 3.792,
+          "maxUs": 12887.042
+        },
+        "wakingToActivationNs": {
+          "n": 416,
+          "medianUs": 11.625,
+          "p99Us": 39.459,
+          "minUs": 2.209,
+          "maxUs": 85.209
+        },
+        "activationToRunNs": {
+          "n": 416,
+          "medianUs": 2.208,
+          "p99Us": 15.0,
+          "minUs": 1.416,
+          "maxUs": 27.083
+        },
+        "wakingToRunNs": {
+          "n": 416,
+          "medianUs": 13.875,
+          "p99Us": 42.125,
+          "minUs": 5.375,
+          "maxUs": 89.375
+        },
+        "peerWriteEnterToRunNs": {
+          "n": 409,
+          "medianUs": 19.291,
+          "p99Us": 48.333,
+          "minUs": 13.75,
+          "maxUs": 95.25
+        },
+        "peerWriteExitToRunNs": {
+          "n": 409,
+          "medianUs": 7.917,
+          "p99Us": 34.667,
+          "minUs": -4.125,
+          "maxUs": 42.083
+        }
+      }
+    }
+  }
+}

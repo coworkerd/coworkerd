@@ -1,0 +1,6 @@
+[ perf record: Woken up 1 times to write data ]
+[ perf record: Captured and wrote 0.450 MB /dev/shm/local.data (3162 samples) ]
+[ perf record: Woken up 0 times to write data ]
+[ perf record: Captured and wrote 51.913 MB /evidence/sched-storage-bind.data (461654 samples) ]
+{"file": "/evidence/sched-storage-local.data", "kinds": {"203": 1062, "201": 2100}, "duplicateSamples": 0, "lostRecords": 0, "schedulerDiscontinuities": 0}
+{"file": "/evidence/sched-storage-bind.data", "kinds": {"203": 153920, "201": 307734}, "duplicateSamples": 0, "lostRecords": 0, "schedulerDiscontinuities": 0}

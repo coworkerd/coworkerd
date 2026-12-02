@@ -1,0 +1,504 @@
+Extracting Bazel installation...
+Starting local Bazel server (9.3.1) and connecting to it...
+INFO: Invocation ID: 4e57645a-bcf5-42d9-bb10-b81ee76c8ee2
+Computing main repo mapping: 
+Computing main repo mapping: 
+Loading: 
+Loading: 10 packages loaded
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (15 packages loaded, 6 targets configured)
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (15 packages loaded, 6 targets configured)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (168 packages loaded, 2621 targets configured)
+
+DEBUG: /cache/bazel-parent/f8087e59fd95af1ae29e8fcb7ff1a3dc/external/aspect_rules_ts+/ts/extensions.bzl:103:14: WARNING: rules_ts: the 'ext' module extension symbol is deprecated and will be removed in the next
+major release. Rename `use_extension(..., "ext")` to `use_extension(..., "typescript")`.
+DEBUG: /cache/bazel-parent/f8087e59fd95af1ae29e8fcb7ff1a3dc/external/aspect_rules_ts+/ts/extensions.bzl:105:14: WARNING: rules_ts: the 'ts_version', 'ts_version_from' and 'ts_integrity' attributes of the
+TypeScript module extension are deprecated and will be removed in the next major release. Rename
+them to 'version', 'version_from' and 'integrity':
+
+    typescript = use_extension("@aspect_rules_ts//ts:extensions.bzl", "typescript")
+    typescript.deps(version = "...")   # or version_from = "//:package.json"
+    use_repo(typescript, "npm_typescript")
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (246 packages loaded, 13174 targets configured)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (534 packages loaded, 30262 targets configured, 1 aspect application)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (534 packages loaded, 30262 targets configured, 1 aspect application)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (535 packages loaded, 30290 targets configured, 1 aspect application)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (618 packages loaded, 41405 targets configured, 1 aspect application)
+
+INFO: Analyzed target //src/workerd/threaded:coworkerd-threaded (618 packages loaded, 41989 targets configured, 9 aspect applications).
+[564 / 5,376] checking cached actions
+[1,531 / 9,025] [Prepa] Symlinking virtual headers for //src/rust/jsg:lib.rs@cxx
+[1,921 / 9,025] checking cached actions
+[2,746 / 9,025] checking cached actions
+[3,226 / 9,025] Generating inspector files @@+http_archive+v8//:generated_inspector_files; 0s local
+[3,975 / 9,025] Compiling absl/strings/internal/cord_rep_btree.cc; 0s disk-cache ... (3 actions, 0 running)
+[4,710 / 9,025] Compiling crypto/stack/stack.cc; 0s disk-cache ... (2 actions, 0 running)
+[5,689 / 9,025] Compiling absl/strings/internal/charconv_bigint.cc [for tool]; 0s disk-cache ... (3 actions, 0 running)
+INFO: From Compiling src/workerd/jsg/jsvalue.c++:
+src/workerd/jsg/jsvalue.c++:441:30: warning: 'Exec' is deprecated: Use ExecV2 instead [-Wdeprecated-declarations]
+  441 |   auto result = check(inner->Exec(js.v8Context(), input));
+      |                              ^
+external/+http_archive+v8/include/v8-regexp.h:78:3: note: 'Exec' has been explicitly marked deprecated here
+   78 |   V8_DEPRECATE_SOON("Use ExecV2 instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:450:30: warning: 'Exec' is deprecated: Use ExecV2 instead [-Wdeprecated-declarations]
+  450 |   auto result = check(inner->Exec(js.v8Context(), js.str(input)));
+      |                              ^
+external/+http_archive+v8/include/v8-regexp.h:78:3: note: 'Exec' has been explicitly marked deprecated here
+   78 |   V8_DEPRECATE_SOON("Use ExecV2 instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:457:30: warning: 'Exec' is deprecated: Use ExecV2 instead [-Wdeprecated-declarations]
+  457 |   auto result = check(inner->Exec(js.v8Context(), js.str(input)));
+      |                              ^
+external/+http_archive+v8/include/v8-regexp.h:78:3: note: 'Exec' has been explicitly marked deprecated here
+   78 |   V8_DEPRECATE_SOON("Use ExecV2 instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1133:31: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1133 |   return JsArrayBuffer(inner->Buffer());
+      |                               ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1138:17: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1138 |   return inner->Buffer()->IsDetachable();
+      |                 ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1143:17: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1143 |   return inner->Buffer()->WasDetached();
+      |                 ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1150:16: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1150 |   check(inner->Buffer()->Detach({}));
+      |                ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1199:24: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1199 |   auto buffer = inner->Buffer();
+      |                        ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1239:17: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1239 |   return inner->Buffer()->IsResizableByUserJavaScript();
+      |                 ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1253:21: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1253 |   auto buf = inner->Buffer();
+      |                     ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1259:25: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1259 |   auto backing = inner->Buffer()->GetBackingStore();
+      |                         ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1314:22: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1314 |     auto buf = view->Buffer();
+      |                      ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1344:22: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1344 |     auto buf = view->Buffer();
+      |                      ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1374:15: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1374 |     if (view->Buffer()->WasDetached()) [[unlikely]] {
+      |               ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1414:45: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1414 |     return inner.As<v8::ArrayBufferView>()->Buffer()->IsResizableByUserJavaScript();
+      |                                             ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1427:45: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1427 |     return inner.As<v8::ArrayBufferView>()->Buffer()->IsDetachable();
+      |                                             ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1439:45: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1439 |     return inner.As<v8::ArrayBufferView>()->Buffer()->WasDetached();
+      |                                             ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1455:17: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1455 |     check(view->Buffer()->Detach({}));
+      |                 ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1516:22: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1516 |     auto buf = view->Buffer();
+      |                      ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1533:18: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1533 |     return view->Buffer()->IsImmutable();
+      |                  ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1597:21: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1597 |   auto buf = inner->Buffer();
+      |                     ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1602:21: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1602 |   auto buf = inner->Buffer();
+      |                     ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1607:21: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1607 |   auto buf = inner->Buffer();
+      |                     ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1614:21: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1614 |   auto buf = inner->Buffer();
+      |                     ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1629:21: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1629 |   auto buf = inner->Buffer();
+      |                     ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1637:21: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1637 |   auto buf = inner->Buffer();
+      |                     ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/workerd/jsg/jsvalue.c++:1655:21: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1655 |   auto buf = inner->Buffer();
+      |                     ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+27 warnings generated.
+INFO: From Compiling src/workerd/jsg/ser.c++:
+src/workerd/jsg/ser.c++:573:25: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+  573 |     arrayBuffer = view->Buffer();
+      |                         ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+1 warning generated.
+INFO: From Compiling src/workerd/jsg/util.c++:
+src/workerd/jsg/util.c++:1023:34: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1023 |   auto buffer = arrayBufferView->Buffer();
+      |                                  ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+1 warning generated.
+INFO: From Executing genrule @@sqlite3+//:sqlite3_h:
+WARNING: building sqlite3.h without manifest.tags, which is generated by the SCM.
+This means that we cannot record the tag/branch info. We will continue with 
+a placeholder value. To remedy this, run the following command from a 
+check-out:
+
+  fossil set manifest urt
+
+[7,203 / 9,025] Compiling src/workerd/server/workerd-debug-port-client.c++; 0s disk-cache, processwrapper-sandbox ... (3 actions, 1 running)
+[7,425 / 9,025] Compiling src/workerd/server/workerd-debug-port-client.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[7,498 / 9,025] Compiling src/workerd/server/workerd-debug-port-client.c++; 2s disk-cache, processwrapper-sandbox ... (2 actions running)
+[7,577 / 9,025] Compiling src/workerd/io/worker-entrypoint.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[7,653 / 9,025] Compiling src/workerd/io/worker-entrypoint.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[7,748 / 9,025] Compiling src/workerd/api/html-rewriter.c++; 1s disk-cache, processwrapper-sandbox ... ( 1 action running)
+[7,945 / 9,025] Compiling src/workerd/api/html-rewriter.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions, 1 running)
+[8,182 / 9,025] Compiling src/workerd/api/hyperdrive.c++; 0s disk-cache, processwrapper-sandbox ... (2 actions, 1 running)
+[8,365 / 9,025] Compiling src/workerd/api/hyperdrive.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions, 1 running)
+[8,544 / 9,025] Compiling src/workerd/api/hyperdrive.c++; 2s disk-cache, processwrapper-sandbox ... (2 actions, 1 running)
+[8,717 / 9,025] Compiling src/workerd/api/memory-cache.c++; 0s disk-cache, processwrapper-sandbox
+INFO: From Compiling src/rust/jsg/ffi.c++:
+src/rust/jsg/ffi.c++:48:23: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+   48 |   auto buffer = view->Buffer();
+      |                       ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/rust/jsg/ffi.c++:788:82: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+  788 |   return static_cast<uint8_t*>(local_as_ref_from_ffi<v8::ArrayBufferView>(view)->Buffer()->Data());
+      |                                                                                  ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/rust/jsg/ffi.c++:798:67: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+  798 |   return to_ffi(local_as_ref_from_ffi<v8::ArrayBufferView>(view)->Buffer());
+      |                                                                   ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+src/rust/jsg/ffi.c++:1123:53: warning: 'Buffer' is deprecated: Use GetBuffer instead [-Wdeprecated-declarations]
+ 1123 |       local_as_ref_from_ffi<v8::TypedArray>(array)->Buffer()->Data());
+      |                                                     ^
+external/+http_archive+v8/include/v8-array-buffer.h:477:3: note: 'Buffer' has been explicitly marked deprecated here
+  477 |   V8_DEPRECATE_SOON("Use GetBuffer instead")
+      |   ^
+external/+http_archive+v8/include/v8config.h:634:39: note: expanded from macro 'V8_DEPRECATE_SOON'
+  634 | # define V8_DEPRECATE_SOON(message) [[deprecated(message)]]
+      |                                       ^
+4 warnings generated.
+[8,882 / 9,025] Compiling src/workerd/api/memory-cache.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,883 / 9,025] Compiling src/rust/api/inspector.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,893 / 9,025] Compiling src/workerd/api/r2-bucket.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,894 / 9,025] Compiling src/workerd/api/r2-bucket.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,899 / 9,025] Compiling src/workerd/api/r2-bucket.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,900 / 9,025] Compiling src/workerd/api/r2-bucket.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,902 / 9,025] Compiling src/workerd/api/r2-bucket.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,905 / 9,025] Compiling src/workerd/api/r2-multipart.c++; 0s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,906 / 9,025] Compiling src/workerd/api/r2-multipart.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,908 / 9,025] Compiling src/workerd/api/r2-multipart.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,910 / 9,025] Compiling src/workerd/api/node/process.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,911 / 9,025] Compiling src/workerd/api/r2-rpc.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,912 / 9,025] Compiling src/workerd/io/io-context.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,913 / 9,025] Compiling src/workerd/io/io-context.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,915 / 9,025] Compiling src/workerd/threaded/threaded-server.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,916 / 9,025] Compiling src/workerd/threaded/threaded-server.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,921 / 9,025] Compiling src/workerd/threaded/threaded-server.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,922 / 9,025] Compiling src/workerd/threaded/threaded-server.c++; 8s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,923 / 9,025] Compiling src/workerd/threaded/threaded-server.c++; 10s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,925 / 9,025] Compiling src/workerd/threaded/threaded-server.c++; 11s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,926 / 9,025] Compiling src/workerd/threaded/threaded-server.c++; 12s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,927 / 9,025] Compiling src/workerd/threaded/threaded-server.c++; 13s disk-cache, processwrapper-sandbox ... (3 actions running)
+INFO: From Compiling src/workerd/threaded/threaded-server.c++:
+src/workerd/threaded/threaded-server.c++:6952:14: warning: 'set' is deprecated: Use setPtr() [-Wdeprecated-declarations]
+ 6952 |     outgoing.set(state.egressSource, identity);
+      |              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/compat/_virtual_includes/kj-http/kj/compat/http.h:338:3: note: 'set' has been explicitly marked deprecated here
+  338 |   KJ_DEPRECATED("Use setPtr()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+src/workerd/threaded/threaded-server.c++:7487:15: warning: 'set' is deprecated: Use setPtr() [-Wdeprecated-declarations]
+ 7487 |       headers.set(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
+      |               ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/compat/_virtual_includes/kj-http/kj/compat/http.h:338:3: note: 'set' has been explicitly marked deprecated here
+  338 |   KJ_DEPRECATED("Use setPtr()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+2 warnings generated.
+[8,927 / 9,025] Compiling src/workerd/threaded/threaded-server.c++; 14s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,928 / 9,025] Compiling src/workerd/io/trace-stream.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,929 / 9,025] Compiling src/workerd/api/kv.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,930 / 9,025] Compiling src/workerd/api/kv.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,932 / 9,025] Compiling src/workerd/api/workers-module.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,933 / 9,025] Compiling src/workerd/api/capnp.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,934 / 9,025] Compiling src/workerd/io/worker.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,935 / 9,025] Compiling src/workerd/io/worker.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,936 / 9,025] Compiling src/workerd/io/worker.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,936 / 9,025] Compiling src/workerd/io/worker.c++; 7s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,938 / 9,025] Compiling src/workerd/server/workerd-api.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,939 / 9,025] Compiling src/workerd/server/workerd-api.c++; 7s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,939 / 9,025] Compiling src/workerd/server/workerd-api.c++; 8s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,940 / 9,025] Compiling src/workerd/server/workerd-api.c++; 10s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,941 / 9,025] Compiling src/workerd/server/workerd-api.c++; 11s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,941 / 9,025] Compiling src/workerd/server/workerd-api.c++; 12s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,942 / 9,025] Compiling src/workerd/server/workerd-api.c++; 19s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,943 / 9,025] Compiling src/workerd/server/workerd-api.c++; 20s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,944 / 9,025] Compiling src/workerd/server/workerd-api.c++; 22s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,944 / 9,025] Compiling src/workerd/server/workerd-api.c++; 24s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,945 / 9,025] Compiling src/workerd/server/workerd-api.c++; 25s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,945 / 9,025] Compiling src/workerd/server/workerd-api.c++; 26s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,946 / 9,025] Compiling src/workerd/server/workerd-api-templates-7.c++; 8s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,947 / 9,025] Compiling src/workerd/server/workerd-api-templates-7.c++; 9s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,948 / 9,025] Compiling src/workerd/server/workerd-api-templates-7.c++; 10s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,948 / 9,025] Compiling src/workerd/server/workerd-api-templates-7.c++; 12s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,949 / 9,025] Compiling src/workerd/server/workerd-api-templates-0.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,950 / 9,025] Compiling src/workerd/server/workerd-api-templates-0.c++; 7s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,951 / 9,025] Compiling src/workerd/server/workerd-api-templates-6.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,952 / 9,025] Compiling src/workerd/server/workerd-api-templates-6.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,953 / 9,025] Compiling src/workerd/server/workerd-api-templates-6.c++; 8s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,953 / 9,025] Compiling src/workerd/server/workerd-api-templates-6.c++; 9s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,954 / 9,025] Compiling src/workerd/server/workerd-api-templates-6.c++; 10s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,955 / 9,025] Compiling src/workerd/server/workerd-api-templates-6.c++; 13s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,956 / 9,025] Compiling src/workerd/server/workerd-api-templates-1.c++; 9s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,957 / 9,025] Compiling src/workerd/server/workerd-api-templates-1.c++; 10s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,958 / 9,025] Compiling src/workerd/server/workerd-api-templates-5.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,958 / 9,025] Compiling src/workerd/server/workerd-api-templates-5.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,959 / 9,025] Compiling src/workerd/server/workerd-api-templates-5.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,960 / 9,025] Compiling src/workerd/server/workerd-api-templates-5.c++; 7s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,961 / 9,025] Compiling src/workerd/server/workerd-api-templates-5.c++; 9s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,961 / 9,025] Compiling src/workerd/server/workerd-api-templates-5.c++; 11s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,962 / 9,025] Compiling src/workerd/server/workerd-api-templates-2.c++; 12s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,963 / 9,025] Compiling src/workerd/server/workerd-api-templates-2.c++; 13s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,964 / 9,025] Compiling src/workerd/server/workerd-api-templates-2.c++; 14s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,965 / 9,025] Compiling src/workerd/server/workerd-api-templates-4.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,966 / 9,025] Compiling src/workerd/server/workerd-api-templates-4.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,967 / 9,025] Compiling src/workerd/server/workerd-api-templates-4.c++; 7s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,967 / 9,025] Compiling src/workerd/server/workerd-api-templates-4.c++; 9s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,968 / 9,025] Compiling src/workerd/server/workerd-api-templates-3.c++; 8s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,970 / 9,025] Compiling src/workerd/api/http.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,971 / 9,025] Compiling src/workerd/api/streams/writable.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,973 / 9,025] Compiling src/workerd/api/js-readable-stream.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,974 / 9,025] Compiling src/workerd/api/js-readable-stream.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,974 / 9,025] Compiling src/workerd/api/js-readable-stream.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,975 / 9,025] Compiling src/workerd/api/streams/standard.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,977 / 9,025] Compiling src/workerd/api/streams/standard.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,978 / 9,025] Compiling src/workerd/api/streams/internal.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,979 / 9,025] Compiling src/workerd/api/streams/internal.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,980 / 9,025] Compiling src/workerd/api/streams/internal.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,982 / 9,025] Compiling src/workerd/api/messagechannel.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,983 / 9,025] Compiling src/workerd/api/crypto/x509.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,985 / 9,025] Compiling src/workerd/api/per-isolate-bootstrap.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,986 / 9,025] Compiling src/workerd/api/crypto/scrypt.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,988 / 9,025] Compiling src/workerd/api/performance.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,990 / 9,025] Compiling src/workerd/api/crypto/pbkdf2.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,991 / 9,025] Compiling src/workerd/api/queue.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,992 / 9,025] Compiling src/workerd/api/queue.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,994 / 9,025] Compiling src/workerd/api/crypto/keys.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,995 / 9,025] Compiling src/workerd/api/request-io.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,998 / 9,025] Compiling src/workerd/api/crypto/hybridkem.c++; 0s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,999 / 9,025] Compiling src/workerd/api/restore.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[9,001 / 9,025] Compiling src/workerd/api/restore.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,002 / 9,025] Compiling src/workerd/api/crypto/ec.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,004 / 9,025] Compiling src/workerd/api/scheduled.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,005 / 9,025] Compiling src/workerd/api/crypto/digest-bootstrap.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,008 / 9,025] Compiling src/workerd/api/crypto/crypto.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,009 / 9,025] Compiling src/workerd/api/crypto/crypto.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,010 / 9,025] Compiling src/workerd/api/sockets.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,011 / 9,025] Compiling src/workerd/api/sockets.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,012 / 9,025] Compiling src/workerd/api/sockets.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,013 / 9,025] Compiling src/workerd/api/worker-rpc.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,014 / 9,025] Compiling src/workerd/api/worker-rpc.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[9,015 / 9,025] Compiling src/workerd/api/worker-rpc.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,016 / 9,025] Compiling src/workerd/api/sync-kv.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,019 / 9,025] Compiling src/workerd/api/unsafe.c++; 0s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,020 / 9,025] Compiling src/workerd/api/unsafe.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[9,022 / 9,025] Compiling src/workerd/api/trace.c++; 1s disk-cache, processwrapper-sandbox
+[9,023 / 9,025] [Prepa] Linking src/workerd/threaded/coworkerd-threaded
+[9,023 / 9,025] Linking src/workerd/threaded/coworkerd-threaded; 0s disk-cache, processwrapper-sandbox
+[9,025 / 9,025] no actions running
+INFO: Found 1 target...
+Target //src/workerd/threaded:coworkerd-threaded up-to-date:
+  bazel-bin/src/workerd/threaded/coworkerd-threaded
+INFO: Elapsed time: 191.069s, Critical Path: 30.01s
+INFO: 9025 processes: 5726 disk cache hit, 3165 internal, 1 local, 133 processwrapper-sandbox.
+INFO: Build completed successfully, 9025 total actions
+e9461d52c605b61f39d48970586010513dd57b00245add4a07cf4b04d4177fdb  /evidence/diagnostic-kernels/parent/coworkerd-threaded

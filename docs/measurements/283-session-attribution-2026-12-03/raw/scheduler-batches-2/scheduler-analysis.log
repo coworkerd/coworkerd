@@ -1,0 +1,8 @@
+Traceback (most recent call last):
+  File "/evidence/decode-scheduler.py", line 6, in <module>
+    subprocess.run(['perf','script','--ns','-F','trace:comm,pid,tid,cpu,time,event,trace','-i',str(d/(name+'.data'))],stdout=out,stderr=err,check=True)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/subprocess.py", line 577, in run
+    raise CalledProcessError(retcode, process.args,
+                             output=stdout, stderr=stderr)
+subprocess.CalledProcessError: Command '['perf', 'script', '--ns', '-F', 'trace:comm,pid,tid,cpu,time,event,trace', '-i', '/evidence/scheduler-batches-2/trial-1-baseline/scheduler/syscalls.data']' returned non-zero exit status 242.

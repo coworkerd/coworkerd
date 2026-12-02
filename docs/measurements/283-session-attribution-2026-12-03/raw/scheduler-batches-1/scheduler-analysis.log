@@ -1,0 +1,121 @@
+scheduler /evidence/scheduler-batches-1/trial-1-baseline
+scheduler /evidence/scheduler-batches-1/trial-2-candidate
+{
+  "baseline": {
+    "measuredCalls": 10503,
+    "windowNs": [
+      689525502194459,
+      689527505927502
+    ],
+    "nodeHostTid": 41204,
+    "copyHostTid": 41882,
+    "copyNamespaceTid": 132,
+    "nodeOnCpuPercent": 75.87118999264814,
+    "copyOnCpuPercent": 96.33896664746473,
+    "bothOnCpuPercent": 72.2453263950092,
+    "eitherOnCpuPercent": 99.96483024510367,
+    "neitherOnCpuPercent": 0.03516975489633626,
+    "nodeIntervals": 1759,
+    "copyIntervals": 871,
+    "switchEvents": 287378,
+    "wakeEvents": 146230,
+    "outsideWindowSchedulerAnomalies": 0,
+    "onCpuByCpuPercent": {
+      "41204": {
+        "0": 0.06927275092104174,
+        "1": 0.8875206735810665,
+        "2": 20.6742051016823,
+        "3": 12.61070185385968,
+        "4": 17.959079092753175,
+        "5": 23.670410519850872,
+        "6": 0.0,
+        "7": 0.0,
+        "8": 0.0,
+        "9": 0.0
+      },
+      "41882": {
+        "0": 8.03954831022867,
+        "1": 42.89911932145544,
+        "2": 0.0,
+        "3": 28.894640582118704,
+        "4": 16.505658433661914,
+        "5": 0.0,
+        "6": 0.0,
+        "7": 0.0,
+        "8": 0.0,
+        "9": 0.0
+      }
+    },
+    "switchOutStates": {
+      "41204": {
+        "S": 1751,
+        "R": 7
+      },
+      "41882": {
+        "S": 369,
+        "R": 494,
+        "R+": 7
+      }
+    }
+  },
+  "candidate": {
+    "measuredCalls": 7080,
+    "windowNs": [
+      689573488605356,
+      689575495378148
+    ],
+    "nodeHostTid": 43836,
+    "copyHostTid": 44510,
+    "copyNamespaceTid": 136,
+    "nodeOnCpuPercent": 51.433989294389434,
+    "copyOnCpuPercent": 50.39193849106162,
+    "bothOnCpuPercent": 3.2575280699739526,
+    "eitherOnCpuPercent": 98.56839971547711,
+    "neitherOnCpuPercent": 1.4316002845228928,
+    "nodeIntervals": 8685,
+    "copyIntervals": 486,
+    "switchEvents": 244782,
+    "wakeEvents": 124144,
+    "outsideWindowSchedulerAnomalies": 0,
+    "onCpuByCpuPercent": {
+      "43836": {
+        "0": 7.582035724550525,
+        "1": 3.886528126697863,
+        "2": 10.372753000729341,
+        "3": 7.345255755291305,
+        "4": 19.712868271736067,
+        "5": 2.5345484153843363,
+        "6": 0.0,
+        "7": 0.0,
+        "8": 0.0,
+        "9": 0.0
+      },
+      "44510": {
+        "0": 0.7967871631378984,
+        "1": 8.093720756405391,
+        "2": 0.0,
+        "3": 8.985762250657423,
+        "4": 3.0080842854082306,
+        "5": 29.50758403545268,
+        "6": 0.0,
+        "7": 0.0,
+        "8": 0.0,
+        "9": 0.0
+      }
+    },
+    "switchOutStates": {
+      "43836": {
+        "S": 7290,
+        "R": 1395
+      },
+      "44510": {
+        "S": 480,
+        "R": 5
+      }
+    }
+  }
+}
+Traceback (most recent call last):
+  File "/evidence/analyze-blocked.py", line 18, in <module>
+    m=re.fullmatch(r'NR (\d+) \((.*)\)',e['args']);assert m,e;nr=int(m[1]);assert tid not in active,(side,tid,'nested syscall');active[tid]=dict(enterNs=e['ns'],nr=nr,name=names.get(nr,str(nr)),args=m[2])
+AssertionError: ('candidate', 43836, 'nested syscall')

@@ -1,0 +1,10 @@
+[coworkerd-sandbox] {"process":true,"mode":"off","groupPerIsolate":false}
+[threaded-start] {"event":"steady-start"}
+workerd/api/per-isolate-bootstrap.c++:828: warning: NOSENTRY per-isolate bootstrap compile cache failed its compatibility check; scripts will be compiled from source; normalized = primordials; static_cast<int>(check) = 5
+[threaded-worker] {"workerId":"pipeline-proof/probe","definitionHash":"29f72e9efe8254ed52341cc8500a45ad4d8ab30693dd22555f81c1fc557e0cdb","tid":92,"isolate":55068990636032,"compilations":1}
+{"marker":"pipeline-handler","id":"warm","instance":"cd20b2bd-cb76-4ca7-a10d-14290202da1c","calls":1,"body":""}
+[threaded-worker] {"workerId":"pipeline-proof/probe","definitionHash":"29f72e9efe8254ed52341cc8500a45ad4d8ab30693dd22555f81c1fc557e0cdb","tid":109,"isolate":55068988538880,"compilations":1}
+{"marker":"pipeline-handler","id":"fenced-reselected","instance":"95e6cb61-8892-48c9-a8d1-5660aa810d48","calls":1,"body":""}
+{"marker":"pipeline-handler","id":"after-descriptors","instance":"95e6cb61-8892-48c9-a8d1-5660aa810d48","calls":2,"body":""}
+{"marker":"pipeline-handler","id":"after-memory","instance":"95e6cb61-8892-48c9-a8d1-5660aa810d48","calls":3,"body":""}
+{"marker":"pipeline-handler","id":"body-preserved","instance":"95e6cb61-8892-48c9-a8d1-5660aa810d48","calls":4,"body":"not-empty"}

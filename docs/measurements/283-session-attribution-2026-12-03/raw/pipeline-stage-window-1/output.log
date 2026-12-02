@@ -1,0 +1,16 @@
+Preparing coworkerd:coworkerd-test-fbb457127fb4
+Starting Compose project coworkerd-test-fbb457127fb4
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 2.7 s, deployed in 2.8 s
+  trial load: node-1 (its quarantine process), 19 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61200/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 0.8 s
+baseline 1 local 32 23476 7.629291999999623 13.191374999999425
+Preparing coworkerd:coworkerd-test-092418b208ab
+Starting Compose project coworkerd-test-092418b208ab
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 3.0 s, deployed in 3.1 s
+  trial load: node-1 (its quarantine process), 14 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61203/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 5.1 s
+candidate 2 local 32 21653 8.228417000000263 15.644542000000001

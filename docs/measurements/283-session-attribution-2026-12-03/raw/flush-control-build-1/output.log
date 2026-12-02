@@ -1,0 +1,42 @@
+Starting local Bazel server (9.3.1) and connecting to it...
+INFO: Invocation ID: 307824bd-1cc2-46be-b098-25993e16a3f9
+Computing main repo mapping: 
+Computing main repo mapping: 
+Loading: 
+Loading: 10 packages loaded
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (15 packages loaded, 6 targets configured)
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (15 packages loaded, 6 targets configured)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (140 packages loaded, 1923 targets configured)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (278 packages loaded, 13240 targets configured)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (590 packages loaded, 35329 targets configured, 1 aspect application)
+
+INFO: Analyzed target //src/workerd/threaded:coworkerd-threaded (618 packages loaded, 41989 targets configured, 9 aspect applications).
+[1 / 1] no actions running
+[5,726 / 9,024] [Scann] Compiling src/capnp/rpc-twoparty.c++
+[8,766 / 9,024] checking cached actions
+INFO: Found 1 target...
+Target //src/workerd/threaded:coworkerd-threaded up-to-date:
+  bazel-bin/src/workerd/threaded/coworkerd-threaded
+INFO: Elapsed time: 14.742s, Critical Path: 0.57s
+INFO: 4 processes: 9020 action cache hit, 2 disk cache hit, 2 internal.
+INFO: Build completed successfully, 4 total actions
+INFO: Invocation ID: f9b8c58d-5f8e-41cd-858d-6113c21ff0d9
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: 2 targets (0 packages loaded, 0 targets configured)
+Analyzing: 2 targets (0 packages loaded, 0 targets configured)
+
+INFO: Analyzed 2 targets (4 packages loaded, 65 targets configured).
+INFO: Found 2 test targets...
+INFO: Elapsed time: 0.855s, Critical Path: 0.17s
+INFO: 9 processes: 47 action cache hit, 1 disk cache hit, 4 internal, 6 processwrapper-sandbox.
+INFO: Build completed successfully, 9 total actions
+@capnp-cpp//src/capnp:rpc-test                                           PASSED in 0.0s
+@capnp-cpp//src/capnp:rpc-twoparty-test                                  PASSED in 0.1s
+
+Executed 2 out of 2 tests: 2 tests pass.
+There were tests whose specified size is too big. Use the --test_verbose_timeout_warnings command line option to see which ones these are.

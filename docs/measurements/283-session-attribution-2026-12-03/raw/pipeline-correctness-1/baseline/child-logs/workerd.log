@@ -1,0 +1,4 @@
+[coworkerd-sandbox] {"process":true,"mode":"off","groupPerIsolate":false}
+[threaded-start] {"event":"steady-start"}
+workerd/api/per-isolate-bootstrap.c++:828: warning: NOSENTRY per-isolate bootstrap compile cache failed its compatibility check; scripts will be compiled from source; normalized = primordials; static_cast<int>(check) = 5
+[threaded-worker] {"workerId":"pipeline-proof/probe","definitionHash":"29f72e9efe8254ed52341cc8500a45ad4d8ab30693dd22555f81c1fc557e0cdb","tid":104,"isolate":90240477822976,"compilations":1}

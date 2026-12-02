@@ -1,0 +1,29 @@
+Preparing coworkerd:coworkerd-test-b064e14189d6
+Starting Compose project coworkerd-test-b064e14189d6
+deployed pipeline-proof/probe v1 (active)
+  package: 3 files, 4608 bytes; built in 3.2 s, deployed in 3.2 s
+  trial load: node-1 (its quarantine process), 16 ms
+  route */pipeline-proof/probe  ->  http://127.0.0.1:61174/pipeline-proof/probe
+  served by 1 node (tenant index revision 3) in 5.0 s
+node:internal/modules/run_main:107
+    triggerUncaughtException(
+    ^
+
+AssertionError [ERR_ASSERTION]: handler after refusal: HTTP 503
+{"code":"PLACEMENT_EXHAUSTED","reason":"placement hops exhausted","loadBand":"green","inFlight":0,"limit":0,"avoidMs":100,"status":503,"dispatched":false,"retryable":true,"attempts":[{"nodeId":"node-1","failure":{"code":"OVERLOADED","reason":"ordinary admission resource unavailable: memory","loadBand":"green","inFlight":1,"limit":0,"avoidMs":100,"status":503,"dispatched":false,"retryable":true}}],"hopsExhausted":true,"error":"execution rejected before start"}
+
+503 !== 200
+
+    at assertStatus (file:///runner/codes/coworkerd-283-after/tests/cluster/cluster.mjs:28:12)
+    at json (file:///runner/codes/coworkerd-283-after/tests/cluster/cluster.mjs:33:3)
+    at file:///evidence/pipeline-correctness-2/helper.mjs:53:18
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5) {
+  generatedMessage: false,
+  code: 'ERR_ASSERTION',
+  actual: 503,
+  expected: 200,
+  operator: 'strictEqual',
+  diff: 'simple'
+}
+
+Node.js v26.2.0

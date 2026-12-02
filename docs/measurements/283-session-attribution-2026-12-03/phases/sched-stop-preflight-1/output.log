@@ -1,0 +1,5 @@
+Traceback (most recent call last):
+  File "/evidence/sched-stop-selftest.py", line 4, in <module>
+    log=Path('/evidence/sched-stop-selftest.stderr').open('w');p=subprocess.Popen(['perf','record','-a','--clockid','mono','-e','sched:sched_switch','-o','/evidence/sched-stop-selftest.data'],stdout=log,stderr=log);time.sleep(.3);assert p.poll() is None;p.send_signal(signal.SIGINT);code=p.wait(timeout=5);log.close();Path('/evidence/sched-stop-selftest.json').write_text(json.dumps(dict(exit=code,bytes=Path('/evidence/sched-stop-selftest.data').stat().st_size)));assert code==0,code;print('recorder without workload stopped cleanly')
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        ^^^^^^^
+AssertionError: -2

@@ -1,0 +1,263 @@
+{
+  "baseline": {
+    "n": 35052,
+    "callsPerCopy": {
+      "(39, 189)": 17495,
+      "(39, 136)": 17557
+    },
+    "rings": [
+      {
+        "file": "cow283-stage-39-136.bin",
+        "count": 218142,
+        "pid": 39,
+        "tid": 136,
+        "overflow": 0
+      },
+      {
+        "file": "cow283-stage-39-189.bin",
+        "count": 188460,
+        "pid": 39,
+        "tid": 189,
+        "overflow": 0
+      },
+      {
+        "file": "cow283-stage-39-99.bin",
+        "count": 1,
+        "pid": 39,
+        "tid": 99,
+        "overflow": 0
+      }
+    ],
+    "stages": {
+      "node.received -> node.open-runtime-send": {
+        "n": 35052,
+        "medianMicros": 424.917,
+        "p99Micros": 1669.333,
+        "meanMicros": 493.33930943669407,
+        "minMicros": 35.625
+      },
+      "node.open-runtime-send -> child.open-decoded": {
+        "n": 35052,
+        "medianMicros": 2224.041,
+        "p99Micros": 8287.375,
+        "meanMicros": 2594.976807899692,
+        "minMicros": 69.916875
+      },
+      "child.open-decoded -> child.dispatcher-prepared": {
+        "n": 35052,
+        "medianMicros": 1.0,
+        "p99Micros": 5.542,
+        "meanMicros": 1.2076305203697364,
+        "minMicros": 0.583
+      },
+      "child.dispatcher-prepared -> child.http-decoded": {
+        "n": 35052,
+        "medianMicros": 130.084,
+        "p99Micros": 857.375,
+        "meanMicros": 161.79174246833276,
+        "minMicros": 3.917
+      },
+      "node.http-dispatch -> child.http-decoded": {
+        "n": 35052,
+        "medianMicros": 1855.915875,
+        "p99Micros": 8082.292,
+        "meanMicros": 2363.5160466128896,
+        "minMicros": 22.917
+      },
+      "child.http-decoded -> child.entry-request": {
+        "n": 35052,
+        "medianMicros": 210.708,
+        "p99Micros": 601.417,
+        "meanMicros": 207.09223285404542,
+        "minMicros": 32.375
+      },
+      "child.entry-request -> child.js-enter": {
+        "n": 35052,
+        "medianMicros": 218.5,
+        "p99Micros": 693.75,
+        "meanMicros": 229.6997859465936,
+        "minMicros": 6.625
+      },
+      "child.js-enter -> child.js-sync-return": {
+        "n": 35052,
+        "medianMicros": 4.375,
+        "p99Micros": 22.333,
+        "meanMicros": 5.563683555859865,
+        "minMicros": 2.875
+      },
+      "child.js-sync-return -> child.js-resolved": {
+        "n": 35052,
+        "medianMicros": 2.125,
+        "p99Micros": 11.25,
+        "meanMicros": 2.7514169519570926,
+        "minMicros": 1.333
+      },
+      "child.js-resolved -> child.headers-offered": {
+        "n": 35052,
+        "medianMicros": 1.0,
+        "p99Micros": 5.334,
+        "meanMicros": 1.224569382631519,
+        "minMicros": 0.708
+      },
+      "child.headers-offered -> node.workerd-headers": {
+        "n": 35052,
+        "medianMicros": 708.375,
+        "p99Micros": 3762.75,
+        "meanMicros": 916.00551433941,
+        "minMicros": 16.875125
+      },
+      "child.headers-offered -> child.body-complete": {
+        "n": 35052,
+        "medianMicros": 6002.209,
+        "p99Micros": 13179.417,
+        "meanMicros": 6132.614011183385,
+        "minMicros": 95.375
+      },
+      "node.workerd-headers -> node.response-end": {
+        "n": 35052,
+        "medianMicros": 378.874875,
+        "p99Micros": 1725.999875,
+        "meanMicros": 457.65494507446084,
+        "minMicros": 10.999875
+      },
+      "node.received -> node.response-end": {
+        "n": 35052,
+        "medianMicros": 4796.957875,
+        "p99Micros": 12501.290875,
+        "meanMicros": 5071.307638430047,
+        "minMicros": 246.707875
+      }
+    },
+    "semantics": "decoded means RPC handler entry, prepared means results constructed before return, headers-offered means HTTP Response.send entry, body-complete means entry.request continuation; these are not raw socket completion events. Node response-end is its terminal continuation after writes."
+  },
+  "candidate": {
+    "n": 22955,
+    "callsPerCopy": {
+      "(40, 162)": 22955
+    },
+    "rings": [
+      {
+        "file": "cow283-stage-40-113.bin",
+        "count": 3,
+        "pid": 40,
+        "tid": 113,
+        "overflow": 0
+      },
+      {
+        "file": "cow283-stage-40-162.bin",
+        "count": 270450,
+        "pid": 40,
+        "tid": 162,
+        "overflow": 0
+      }
+    ],
+    "stages": {
+      "node.received -> node.open-runtime-send": {
+        "n": 22955,
+        "medianMicros": 41.417,
+        "p99Micros": 386.042,
+        "meanMicros": 56.4689783217164,
+        "minMicros": 28.5
+      },
+      "node.open-runtime-send -> child.open-decoded": {
+        "n": 22955,
+        "medianMicros": 2061.834125,
+        "p99Micros": 5077.25,
+        "meanMicros": 2124.333557454803,
+        "minMicros": 209.042
+      },
+      "child.open-decoded -> child.dispatcher-prepared": {
+        "n": 22955,
+        "medianMicros": 14.375,
+        "p99Micros": 26.083,
+        "meanMicros": 15.059236636898278,
+        "minMicros": 12.25
+      },
+      "child.dispatcher-prepared -> child.http-decoded": {
+        "n": 22955,
+        "medianMicros": 2842.166,
+        "p99Micros": 6492.375,
+        "meanMicros": 2980.3143972555,
+        "minMicros": 1283.125
+      },
+      "node.http-dispatch -> child.http-decoded": {
+        "n": 22955,
+        "medianMicros": 1828.583,
+        "p99Micros": 3892.333,
+        "meanMicros": 1879.6477551731648,
+        "minMicros": 389.5
+      },
+      "child.http-decoded -> child.entry-request": {
+        "n": 22955,
+        "medianMicros": 31.75,
+        "p99Micros": 45.667,
+        "meanMicros": 32.85725049008931,
+        "minMicros": 27.167
+      },
+      "child.entry-request -> child.js-enter": {
+        "n": 22955,
+        "medianMicros": 8.917,
+        "p99Micros": 30.375,
+        "meanMicros": 10.093122326290567,
+        "minMicros": 4.583
+      },
+      "child.js-enter -> child.js-sync-return": {
+        "n": 22955,
+        "medianMicros": 4.833,
+        "p99Micros": 19.208,
+        "meanMicros": 5.65680596819865,
+        "minMicros": 3.083
+      },
+      "child.js-sync-return -> child.js-resolved": {
+        "n": 22955,
+        "medianMicros": 2.083,
+        "p99Micros": 7.291,
+        "meanMicros": 2.4046460466129385,
+        "minMicros": 1.292
+      },
+      "child.js-resolved -> child.headers-offered": {
+        "n": 22955,
+        "medianMicros": 1.084,
+        "p99Micros": 3.125,
+        "meanMicros": 1.2042530603354389,
+        "minMicros": 0.75
+      },
+      "child.headers-offered -> node.workerd-headers": {
+        "n": 22955,
+        "medianMicros": 2903.5,
+        "p99Micros": 5823.833,
+        "meanMicros": 2976.2911465857114,
+        "minMicros": 480.583125
+      },
+      "child.headers-offered -> child.body-complete": {
+        "n": 22955,
+        "medianMicros": 7726.625,
+        "p99Micros": 13855.833,
+        "meanMicros": 8206.437908037466,
+        "minMicros": 1683.167
+      },
+      "node.workerd-headers -> node.response-end": {
+        "n": 22955,
+        "medianMicros": 47.416875,
+        "p99Micros": 144.417,
+        "meanMicros": 55.80270626225224,
+        "minMicros": 12.834
+      },
+      "node.received -> node.response-end": {
+        "n": 22955,
+        "medianMicros": 7760.332875,
+        "p99Micros": 14038.459,
+        "meanMicros": 8260.486100408409,
+        "minMicros": 3620.5
+      },
+      "child.dispatcher-prepared -> node.open-runtime-response": {
+        "n": 22955,
+        "medianMicros": 969.083125,
+        "p99Micros": 3334.625,
+        "meanMicros": 1095.45824363973,
+        "minMicros": 518.749875
+      }
+    },
+    "semantics": "decoded means RPC handler entry, prepared means results constructed before return, headers-offered means HTTP Response.send entry, body-complete means entry.request continuation; these are not raw socket completion events. Node response-end is its terminal continuation after writes."
+  }
+}

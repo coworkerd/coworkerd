@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "/evidence/analyze-scheduler.py", line 36, in <module>
+    assert not(a['ns']<=end and b['ns']>=begin),(side,'in-window scheduler discontinuity',cpu,a,b)
+AssertionError: ('baseline', 'in-window scheduler discontinuity', 0, {'comm': 'kworker/0:0-eve', 'pid': 27797, 'tid': 27797, 'cpu': 0, 'ns': 688561295023104, 'event': 'sched:sched_switch', 'args': 'prev_comm=kworker/0:0 prev_pid=27797 prev_prio=120 prev_state=I ==> next_comm=swapper/0 next_pid=0 next_prio=120', 'prev': 27797, 'state': 'I', 'next': 0}, {'comm': 'kworker/0:0-eve', 'pid': 27797, 'tid': 27797, 'cpu': 0, 'ns': 688561295023104, 'event': 'sched:sched_switch', 'args': 'prev_comm=kworker/0:0 prev_pid=27797 prev_prio=120 prev_state=I ==> next_comm=swapper/0 next_pid=0 next_prio=120', 'prev': 27797, 'state': 'I', 'next': 0})

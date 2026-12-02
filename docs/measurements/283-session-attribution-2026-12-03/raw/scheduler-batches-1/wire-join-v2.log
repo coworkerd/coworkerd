@@ -1,0 +1,16 @@
+{
+  "baseline": {
+    "measuredCalls": 10503,
+    "allCorrelatedCalls": 20347,
+    "connections": 20348,
+    "frames": 529045,
+    "allMeasuredCallsMatched": true
+  },
+  "candidate": {
+    "measuredCalls": 7080,
+    "allCorrelatedCalls": 13556,
+    "connections": 2,
+    "frames": 379609,
+    "allMeasuredCallsMatched": true
+  }
+}

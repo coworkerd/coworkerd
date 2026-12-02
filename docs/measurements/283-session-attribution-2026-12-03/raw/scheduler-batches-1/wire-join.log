@@ -1,0 +1,6 @@
+Traceback (most recent call last):
+  File "/evidence/join-batch-wire.py", line 48, in <module>
+    process(group);assert set(measured)<=set(found),(side,len(measured),len(found),list(set(measured)-set(found))[:5]);assert sum(x['measured']for x in found.values())==len(measured)
+  File "/evidence/join-batch-wire.py", line 25, in process
+    assert identity,(side,e)
+AssertionError: ('baseline', {'index': 529024, 'connection': 'cow283-wire-37-97-1', 'direction': 'read', 'streamIndex': 2, 'streamOffset': 1992, 'length': 144, 'firstChunkNs': 689517246497414, 'lastChunkNs': 689517246497414, 'ioSequences': [1], 'descriptorInvocationIds': [], 'envelope': {'call': {'questionId': 2, 'target': {'promisedAnswer': {'questionId': 1, 'transform': [{'getPointerField': 0}]}}, 'interfaceId': '17439792939827033389', 'methodId': 0, 'params': {'capTable': []}, 'sendResultsTo': {'caller': None}, 'allowThirdPartyTailCall': False, 'noPromisePipelining': False, 'onlyPromisePipeline': False}}})

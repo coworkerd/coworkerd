@@ -1,0 +1,4 @@
+{"file": "/evidence/scheduler-batches-2/trial-1-baseline/scheduler/sched.data", "kinds": {"204": 184843, "201": 363449, "203": 185299, "195": 450}, "duplicateSamples": 0, "lostRecords": 0, "schedulerDiscontinuities": 0}
+{"file": "/evidence/scheduler-batches-2/trial-1-baseline/scheduler/syscalls.data", "kinds": {"23": 1209663, "24": 1209663}, "duplicateSamples": 0, "lostRecords": 0, "schedulerDiscontinuities": 0}
+{"file": "/evidence/scheduler-batches-2/trial-2-candidate/scheduler/sched.data", "kinds": {"204": 133733, "203": 134162, "201": 264207, "195": 440}, "duplicateSamples": 0, "lostRecords": 0, "schedulerDiscontinuities": 0}
+{"file": "/evidence/scheduler-batches-2/trial-2-candidate/scheduler/syscalls.data", "kinds": {"23": 903903, "24": 903902}, "duplicateSamples": 0, "lostRecords": 0, "schedulerDiscontinuities": 0}

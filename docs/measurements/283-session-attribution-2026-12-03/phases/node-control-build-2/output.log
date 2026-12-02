@@ -1,0 +1,281 @@
+-- Kernel tests omitted (no COWORKERD_TEST_WORKERD): node-log-redaction, node-child-memory, node-threaded-durable-launch, node-threaded-durable-rpc-events, node-threaded-durable-rpc-output-gate, node-threaded-durable-rpc-cpu, node-threaded-durable-http-isolation, node-threaded-durable-http-output-gate, node-threaded-durable-http-memory, node-threaded-durable-http-overlap, node-threaded-durable-group-refusal, node-threaded-durable-http, node-threaded-durable-placement, node-threaded-durable-queues, node-threaded-durable-fd-limit and node-threaded-durable-memory-reservation (Linux only)
+-- Native kernel test omitted (no log/receipt): native-error-contract
+-- Configuring done (5.8s)
+-- Generating done (0.0s)
+-- Build files have been written to: /workspace/build/208-linux-arm64
+[1/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/array.c++.o
+[2/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/list.c++.o
+[3/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/common.c++.o
+[4/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/debug.c++.o
+[5/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/memory.c++.o
+[6/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/io.c++.o
+[7/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/mutex.c++.o
+[8/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/source-location.c++.o
+[9/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/exception.c++.o
+[10/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/hash.c++.o
+[11/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/glob-filter.c++.o
+[12/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/string.c++.o
+[13/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/thread.c++.o
+[14/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/arena.c++.o
+[15/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/table.c++.o
+[16/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/units.c++.o
+[17/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/test-helpers.c++.o
+[18/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/refcount.c++.o
+[19/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/string-tree.c++.o
+[20/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/time.c++.o
+[21/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/main.c++.o
+[22/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/encoding.c++.o
+[23/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/filesystem-disk-win32.c++.o
+[24/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/parse/char.c++.o
+[25/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/filesystem-disk-unix.c++.o
+[26/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj.dir/filesystem.c++.o
+[27/144] Linking CXX static library _deps/capnproto-build/src/kj/libkj.a
+[28/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj-async.dir/async-win32.c++.o
+[29/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj-async.dir/async-io-win32.c++.o
+[30/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj-async.dir/async-unix.c++.o
+[31/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj-async.dir/async.c++.o
+[32/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj-async.dir/cidr.c++.o
+[33/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj-async.dir/timer.c++.o
+[34/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/c++.capnp.c++.o
+[35/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/blob.c++.o
+[36/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/arena.c++.o
+[37/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj-async.dir/async-io-unix.c++.o
+[38/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/list.c++.o
+[39/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/any.c++.o
+[40/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/message.c++.o
+[41/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/schema.capnp.c++.o
+[42/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/stream.capnp.c++.o
+[43/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj-async.dir/async-io.c++.o
+[44/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/layout.c++.o
+[45/144] Linking CXX static library _deps/capnproto-build/src/kj/libkj-async.a
+[46/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/serialize.c++.o
+[47/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/serialize-packed.c++.o
+[48/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/schema.c++.o
+[49/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/stringify.c++.o
+[50/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/dynamic.c++.o
+[51/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp-json.dir/compat/json.capnp.c++.o
+[52/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnpc.dir/compiler/type-id.c++.o
+[53/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnpc.dir/compiler/error-reporter.c++.o
+[54/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnpc.dir/compiler/lexer.capnp.c++.o
+[55/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp.dir/schema-loader.c++.o
+[56/144] Linking CXX static library _deps/capnproto-build/src/capnp/libcapnp.a
+[57/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnpc.dir/compiler/grammar.capnp.c++.o
+[58/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp-json.dir/compat/json.c++.o
+[59/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnpc.dir/compiler/lexer.c++.o
+[60/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnpc.dir/compiler/generics.c++.o
+[61/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnpc.dir/compiler/compiler.c++.o
+[62/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnpc.dir/compiler/node-translator.c++.o
+[63/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnpc.dir/serialize-text.c++.o
+[64/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnpc.dir/compiler/parser.c++.o
+[65/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnpc.dir/schema-parser.c++.o
+[66/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj-http.dir/compat/url.c++.o
+[67/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp-rpc.dir/serialize-async.c++.o
+[68/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp-rpc.dir/membrane.c++.o
+[69/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp-rpc.dir/capability.c++.o
+[70/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp-rpc.dir/dynamic-capability.c++.o
+[71/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp-rpc.dir/rpc.capnp.c++.o
+[72/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp-rpc.dir/rpc-twoparty.c++.o
+[73/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp-rpc.dir/rpc-twoparty.capnp.c++.o
+[74/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp-rpc.dir/persistent.capnp.c++.o
+[75/144] Linking CXX static library _deps/capnproto-build/src/capnp/libcapnp-json.a
+[76/144] Linking CXX static library _deps/capnproto-build/src/capnp/libcapnpc.a
+[77/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp_tool.dir/compiler/module-loader.c++.o
+[78/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp_tool.dir/compiler/capnp.c++.o
+[79/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnp-rpc.dir/rpc.c++.o
+[80/144] Linking CXX static library _deps/capnproto-build/src/capnp/libcapnp-rpc.a
+[81/144] Linking CXX executable _deps/capnproto-build/src/capnp/capnp
+[82/144] Building C object CMakeFiles/coworkerd-launcher.dir/launcher/launcher.c.o
+[83/144] Building CXX object _deps/capnproto-build/src/kj/CMakeFiles/kj-http.dir/compat/http.c++.o
+[84/144] Linking CXX static library _deps/capnproto-build/src/kj/libkj-http.a
+[85/144] Building CXX object CMakeFiles/kj-tls-local.dir/_deps/capnproto-src/c++/src/kj/compat/tls.c++.o
+[86/144] Building CXX object CMakeFiles/kj-tls-local.dir/_deps/capnproto-src/c++/src/kj/compat/readiness-io.c++.o
+[87/144] Linking C executable coworkerd-launcher
+[88/144] Linking CXX static library libkj-tls-local.a
+[89/144] Building CXX object _deps/capnproto-build/src/capnp/CMakeFiles/capnpc_cpp.dir/compiler/capnpc-c++.c++.o
+[90/144] Linking CXX executable _deps/capnproto-build/src/capnp/capnpc-c++
+[91/144] Compiling Cap'n Proto schema /workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/capnp/compat/byte-stream.capnp
+[92/144] Compiling Cap'n Proto schema /workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/capnp/compat/http-over-capnp.capnp
+[93/144] Building CXX object CMakeFiles/capnp-http-over.dir/generated/capnp/compat/byte-stream.capnp.c++.o
+[94/144] Building CXX object CMakeFiles/capnp-http-over.dir/generated/capnp/compat/http-over-capnp.capnp.c++.o
+[95/144] Building CXX object CMakeFiles/capnp-http-over.dir/_deps/capnproto-src/c++/src/capnp/compat/byte-stream.c++.o
+[96/144] Building CXX object CMakeFiles/capnp-http-over.dir/_deps/capnproto-src/c++/src/capnp/compat/http-over-capnp.c++.o
+[97/144] Linking CXX static library libcapnp-http-over.a
+[98/144] Compiling Cap'n Proto schema /workspace/common/schema/coworkerd.capnp
+[99/144] Building CXX object CMakeFiles/common.dir/common/json.c++.o
+[100/144] Building CXX object CMakeFiles/common.dir/common/object-state.c++.o
+[101/144] Building CXX object CMakeFiles/common.dir/common/object-store.c++.o
+[102/144] Building CXX object CMakeFiles/common.dir/common/tenant-manifest.c++.o
+[103/144] Building CXX object CMakeFiles/common.dir/common/code-package.c++.o
+[104/144] Building CXX object CMakeFiles/common.dir/common/tenancy.c++.o
+[105/144] Building CXX object CMakeFiles/common.dir/common/cpu-capacity.c++.o
+[106/144] Building CXX object CMakeFiles/common.dir/common/config.c++.o
+[107/144] Building CXX object CMakeFiles/common.dir/common/support.c++.o
+[108/144] Building CXX object CMakeFiles/common.dir/common/log-sink.c++.o
+[109/144] Building CXX object CMakeFiles/common.dir/common/log-cleaning.c++.o
+[110/144] Building CXX object CMakeFiles/common.dir/generated/coworkerd.capnp.c++.o
+[111/144] Building CXX object CMakeFiles/common.dir/common/deployment.c++.o
+/workspace/common/deployment.c++:513:26: warning: operator '?:' has lower precedence than '<<'; '<<' will be evaluated first [-Wparentheses]
+  513 |     KJ_REQUIRE(databases ? apiName(name) : durableClassName(name), "invalid namespace name", name.c_str());
+      |     ~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/debug.h:280:52: note: expanded from macro 'KJ_REQUIRE'
+  280 |   if (auto _kjCondition = ::kj::_::MAGIC_ASSERT << cond) {} else \
+      |                           ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~
+/workspace/common/deployment.c++:513:26: note: place parentheses around the '<<' expression to silence this warning
+  513 |     KJ_REQUIRE(databases ? apiName(name) : durableClassName(name), "invalid namespace name", name.c_str());
+      |     ~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/debug.h:280:52: note: expanded from macro 'KJ_REQUIRE'
+  280 |   if (auto _kjCondition = ::kj::_::MAGIC_ASSERT << cond) {} else \
+      |                           ~~~~~~~~~~~~~~~~~~~~~~~~~^~~~
+/workspace/common/deployment.c++:513:26: note: place parentheses around the '?:' expression to evaluate it first
+  513 |     KJ_REQUIRE(databases ? apiName(name) : durableClassName(name), "invalid namespace name", name.c_str());
+      |                ~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/debug.h:280:52: note: expanded from macro 'KJ_REQUIRE'
+  280 |   if (auto _kjCondition = ::kj::_::MAGIC_ASSERT << cond) {} else \
+      |                                                    ^~~~
+1 warning generated.
+[112/144] Linking CXX static library libcommon.a
+[113/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/forwarding-loop.c++.o
+[114/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/isolate-saturation.c++.o
+[115/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/secret-dictionary.c++.o
+[116/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/async-log.c++.o
+[117/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/memory-watermark.c++.o
+[118/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/host-check.c++.o
+[119/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/suspects.c++.o
+[120/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/membership.c++.o
+[121/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/process-pool.c++.o
+[122/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/durable-shards.c++.o
+[123/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/peer-journal.c++.o
+In file included from /workspace/node/peer-journal.c++:3:
+/workspace/node/durable-log.h:273:41: warning: 'Maybe' is deprecated: Using nullptr as an empty Maybe is deprecated and will be removed. Please use kj::none for this purpose instead. [-Wdeprecated-declarations]
+  273 |   kj::Maybe<kj::Promise<void>> resume = nullptr;
+      |                                         ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1910:3: note: 'Maybe' has been explicitly marked deprecated here
+ 1910 |   KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR
+      |   ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1751:7: note: expanded from macro 'KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR'
+ 1751 |     [[deprecated("Using nullptr as an empty Maybe is deprecated and will be removed. " \
+      |       ^
+1 warning generated.
+[124/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/peer-journal-worker.c++.o
+In file included from /workspace/node/peer-journal-worker.c++:1:
+In file included from /workspace/node/peer-journal-worker.h:3:
+/workspace/node/durable-log.h:273:41: warning: 'Maybe' is deprecated: Using nullptr as an empty Maybe is deprecated and will be removed. Please use kj::none for this purpose instead. [-Wdeprecated-declarations]
+  273 |   kj::Maybe<kj::Promise<void>> resume = nullptr;
+      |                                         ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1910:3: note: 'Maybe' has been explicitly marked deprecated here
+ 1910 |   KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR
+      |   ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1751:7: note: expanded from macro 'KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR'
+ 1751 |     [[deprecated("Using nullptr as an empty Maybe is deprecated and will be removed. " \
+      |       ^
+1 warning generated.
+[125/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/alarm-publication.c++.o
+[126/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/main.c++.o
+In file included from /workspace/node/main.c++:25:
+/workspace/node/durable-log.h:273:41: warning: 'Maybe' is deprecated: Using nullptr as an empty Maybe is deprecated and will be removed. Please use kj::none for this purpose instead. [-Wdeprecated-declarations]
+  273 |   kj::Maybe<kj::Promise<void>> resume = nullptr;
+      |                                         ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1910:3: note: 'Maybe' has been explicitly marked deprecated here
+ 1910 |   KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR
+      |   ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1751:7: note: expanded from macro 'KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR'
+ 1751 |     [[deprecated("Using nullptr as an empty Maybe is deprecated and will be removed. " \
+      |       ^
+/workspace/node/main.c++:7899:11: warning: 'set' is deprecated: Use setPtr() [-Wdeprecated-declarations]
+ 7899 |   headers.set(kj::HttpHeaderId::HOST, "coworkerd-node");
+      |           ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/compat/http.h:337:3: note: 'set' has been explicitly marked deprecated here
+  337 |   KJ_DEPRECATED("Use setPtr()")
+      |   ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:303:20: note: expanded from macro 'KJ_DEPRECATED'
+  303 |     __attribute__((deprecated(reason)))
+      |                    ^
+2 warnings generated.
+[127/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/alarm-discovery.c++.o
+[128/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/database-seed.c++.o
+In file included from /workspace/node/database-seed.c++:1:
+In file included from /workspace/node/database-seed.h:3:
+/workspace/node/durable-log.h:273:41: warning: 'Maybe' is deprecated: Using nullptr as an empty Maybe is deprecated and will be removed. Please use kj::none for this purpose instead. [-Wdeprecated-declarations]
+  273 |   kj::Maybe<kj::Promise<void>> resume = nullptr;
+      |                                         ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1910:3: note: 'Maybe' has been explicitly marked deprecated here
+ 1910 |   KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR
+      |   ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1751:7: note: expanded from macro 'KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR'
+ 1751 |     [[deprecated("Using nullptr as an empty Maybe is deprecated and will be removed. " \
+      |       ^
+/workspace/node/database-seed.c++:265:37: warning: 'set' is deprecated: Use setPtr() [-Wdeprecated-declarations]
+  265 |   kj::HttpHeaders out(headers); out.set(kj::HttpHeaderId::CONTENT_TYPE, "application/json"); auto stream = response.send(status, "database seed", out, text.size());
+      |                                     ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/compat/http.h:337:3: note: 'set' has been explicitly marked deprecated here
+  337 |   KJ_DEPRECATED("Use setPtr()")
+      |   ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:303:20: note: expanded from macro 'KJ_DEPRECATED'
+  303 |     __attribute__((deprecated(reason)))
+      |                    ^
+/workspace/node/database-seed.c++:287:108: warning: 'add' is deprecated: Use addPtrPtr() [-Wdeprecated-declarations]
+  287 |       auto client = kj::newHttpClient(timer, headers, network, kj::none); auto out = incoming.clone(); out.add("X-Coworkerd-Seed-Forwarded", "1");
+      |                                                                                                            ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/compat/http.h:351:3: note: 'add' has been explicitly marked deprecated here
+  351 |   KJ_DEPRECATED("Use addPtrPtr()")
+      |   ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:303:20: note: expanded from macro 'KJ_DEPRECATED'
+  303 |     __attribute__((deprecated(reason)))
+      |                    ^
+3 warnings generated.
+[129/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/recovery-history.c++.o
+In file included from /workspace/node/recovery-history.c++:1:
+In file included from /workspace/node/recovery-history.h:3:
+/workspace/node/durable-log.h:273:41: warning: 'Maybe' is deprecated: Using nullptr as an empty Maybe is deprecated and will be removed. Please use kj::none for this purpose instead. [-Wdeprecated-declarations]
+  273 |   kj::Maybe<kj::Promise<void>> resume = nullptr;
+      |                                         ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1910:3: note: 'Maybe' has been explicitly marked deprecated here
+ 1910 |   KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR
+      |   ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1751:7: note: expanded from macro 'KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR'
+ 1751 |     [[deprecated("Using nullptr as an empty Maybe is deprecated and will be removed. " \
+      |       ^
+1 warning generated.
+[130/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/platform-definition.c++.o
+[131/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/root-objects.c++.o
+In file included from /workspace/node/root-objects.c++:2:
+/workspace/node/durable-log.h:273:41: warning: 'Maybe' is deprecated: Using nullptr as an empty Maybe is deprecated and will be removed. Please use kj::none for this purpose instead. [-Wdeprecated-declarations]
+  273 |   kj::Maybe<kj::Promise<void>> resume = nullptr;
+      |                                         ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1910:3: note: 'Maybe' has been explicitly marked deprecated here
+ 1910 |   KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR
+      |   ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1751:7: note: expanded from macro 'KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR'
+ 1751 |     [[deprecated("Using nullptr as an empty Maybe is deprecated and will be removed. " \
+      |       ^
+1 warning generated.
+[132/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/bundle-cache.c++.o
+[133/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/desired-state.c++.o
+[134/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/tenants.c++.o
+[135/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/usage.c++.o
+[136/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/storage-probe.c++.o
+[137/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/desired-state-store.c++.o
+[138/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/peer-auth.c++.o
+[139/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/egress.c++.o
+[140/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/blob-store.c++.o
+[141/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/v8-sandbox.c++.o
+[142/144] Building CXX object CMakeFiles/coworkerd.dir/node/platform-fixture.c++.o
+[143/144] Building CXX object CMakeFiles/coworkerd-node.dir/node/durable-log.c++.o
+In file included from /workspace/node/durable-log.c++:1:
+/workspace/node/durable-log.h:273:41: warning: 'Maybe' is deprecated: Using nullptr as an empty Maybe is deprecated and will be removed. Please use kj::none for this purpose instead. [-Wdeprecated-declarations]
+  273 |   kj::Maybe<kj::Promise<void>> resume = nullptr;
+      |                                         ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1910:3: note: 'Maybe' has been explicitly marked deprecated here
+ 1910 |   KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR
+      |   ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/common.h:1751:7: note: expanded from macro 'KJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR_ATTR'
+ 1751 |     [[deprecated("Using nullptr as an empty Maybe is deprecated and will be removed. " \
+      |       ^
+/workspace/node/durable-log.c++:6727:17: warning: add explicit braces to avoid dangling else [-Wdangling-else]
+ 6727 |     if (repair) KJ_REQUIRE(beginRepair(*object), "the repair exclusion could not be made durable");
+      |                 ^
+/workspace/build/208-linux-arm64/_deps/capnproto-src/c++/src/kj/debug.h:280:61: note: expanded from macro 'KJ_REQUIRE'
+  280 |   if (auto _kjCondition = ::kj::_::MAGIC_ASSERT << cond) {} else \
+      |                                                             ^
+2 warnings generated.
+[144/144] Linking CXX executable coworkerd

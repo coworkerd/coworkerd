@@ -1,0 +1,236 @@
+Starting local Bazel server (9.3.1) and connecting to it...
+INFO: Invocation ID: 40f6b6b0-d1fb-40e4-b6e4-7d26912233e4
+Computing main repo mapping: 
+Computing main repo mapping: 
+Loading: 
+Loading: 10 packages loaded
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (15 packages loaded, 6 targets configured)
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (15 packages loaded, 6 targets configured)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (182 packages loaded, 4367 targets configured)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (328 packages loaded, 10669 targets configured)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (550 packages loaded, 31394 targets configured, 1 aspect application)
+
+Analyzing: target //src/workerd/threaded:coworkerd-threaded (618 packages loaded, 41993 targets configured, 9 aspect applications)
+
+INFO: Analyzed target //src/workerd/threaded:coworkerd-threaded (618 packages loaded, 41993 targets configured, 9 aspect applications).
+[212 / 3,917] checking cached actions
+[7,335 / 9,026] [Scann] Compiling src/workerd/api/pyodide/pyodide.c++
+[8,255 / 9,026] Compiling src/workerd/api/workers-module.c++; 0s disk-cache, processwrapper-sandbox ... (2 actions running)
+[8,893 / 9,026] Compiling src/workerd/api/workers-module.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,913 / 9,026] Compiling src/workerd/api/node/zlib-util.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,915 / 9,026] Compiling src/workerd/api/streams/writable.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,916 / 9,026] Compiling src/workerd/api/streams/writable.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,919 / 9,026] Compiling src/workerd/api/node/timers.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,922 / 9,026] Compiling src/workerd/io/hibernation-manager.c++; 0s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,923 / 9,026] Compiling src/workerd/api/node/process.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,929 / 9,026] Compiling src/workerd/api/streams/standard.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,930 / 9,026] Compiling src/workerd/api/streams/standard.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,930 / 9,026] Compiling src/workerd/api/streams/standard.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,931 / 9,026] Compiling src/workerd/api/streams/standard.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,932 / 9,026] Compiling src/workerd/api/rtti.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,933 / 9,026] Compiling src/workerd/api/rtti.c++; 7s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,934 / 9,026] Compiling src/workerd/api/rtti.c++; 8s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,935 / 9,026] Compiling src/workerd/api/rtti.c++; 9s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,936 / 9,026] Compiling src/workerd/api/rtti.c++; 11s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,937 / 9,026] Compiling src/workerd/api/rtti.c++; 12s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,939 / 9,026] Compiling src/workerd/api/streams/internal.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,940 / 9,026] Compiling src/workerd/api/streams/internal.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,941 / 9,026] Compiling src/workerd/api/streams/internal.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,942 / 9,026] Compiling src/workerd/io/trace-stream.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,943 / 9,026] Compiling src/workerd/io/worker-modules.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,945 / 9,026] Compiling src/workerd/io/tracer.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,946 / 9,026] Compiling src/workerd/server/workerd-api-templates-7.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,947 / 9,026] Compiling src/workerd/server/workerd-api-templates-7.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,948 / 9,026] Compiling src/workerd/server/workerd-api-templates-7.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,948 / 9,026] Compiling src/workerd/server/workerd-api-templates-7.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,949 / 9,026] Compiling src/workerd/server/workerd-api-templates-7.c++; 7s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,950 / 9,026] Compiling src/workerd/server/workerd-api-templates-7.c++; 8s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,951 / 9,026] Compiling src/workerd/server/workerd-api-templates-7.c++; 9s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,952 / 9,026] Compiling src/workerd/server/workerd-api-templates-7.c++; 10s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,953 / 9,026] Compiling src/workerd/server/workerd-api-templates-7.c++; 11s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,954 / 9,026] Compiling src/workerd/server/workerd-api-templates-7.c++; 13s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,955 / 9,026] Compiling src/workerd/api/actor.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,957 / 9,026] Compiling src/workerd/server/workerd-api-templates-6.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,958 / 9,026] Compiling src/workerd/server/workerd-api-templates-6.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,959 / 9,026] Compiling src/workerd/server/workerd-api-templates-6.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,960 / 9,026] Compiling src/workerd/server/workerd-api-templates-6.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,960 / 9,026] Compiling src/workerd/server/workerd-api-templates-6.c++; 7s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,961 / 9,026] Compiling src/workerd/server/workerd-api-templates-6.c++; 8s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,962 / 9,026] Compiling src/workerd/server/workerd-api-templates-6.c++; 9s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,963 / 9,026] Compiling src/workerd/server/workerd-api-templates-6.c++; 10s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,964 / 9,026] Compiling src/workerd/server/workerd-api-templates-6.c++; 12s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,965 / 9,026] Compiling src/workerd/server/workerd-api-templates-6.c++; 13s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,967 / 9,026] Compiling src/workerd/api/bench.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,967 / 9,026] Compiling src/workerd/api/bench.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,970 / 9,026] Compiling src/workerd/server/workerd-api-templates-5.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,971 / 9,026] Compiling src/workerd/server/workerd-api-templates-5.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,972 / 9,026] Compiling src/workerd/server/workerd-api-templates-5.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,973 / 9,026] Compiling src/workerd/server/workerd-api-templates-5.c++; 7s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,974 / 9,026] Compiling src/workerd/server/workerd-api-templates-5.c++; 8s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,975 / 9,026] Compiling src/workerd/server/workerd-api-templates-5.c++; 9s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,976 / 9,026] Compiling src/workerd/server/workerd-api-templates-5.c++; 10s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,977 / 9,026] Compiling src/workerd/server/workerd-api-templates-5.c++; 12s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,978 / 9,026] Compiling src/workerd/server/workerd-api-templates-5.c++; 14s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,980 / 9,026] Compiling src/workerd/api/crypto/chacha20-poly1305.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,981 / 9,026] Compiling src/workerd/server/workerd-api-templates-4.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,982 / 9,026] Compiling src/workerd/server/workerd-api-templates-4.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,983 / 9,026] Compiling src/workerd/server/workerd-api-templates-4.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,984 / 9,026] Compiling src/workerd/server/workerd-api-templates-4.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,985 / 9,026] Compiling src/workerd/server/workerd-api-templates-4.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,986 / 9,026] Compiling src/workerd/server/workerd-api-templates-4.c++; 7s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,986 / 9,026] Compiling src/workerd/server/workerd-api-templates-4.c++; 9s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,987 / 9,026] Compiling src/workerd/server/workerd-api-templates-4.c++; 10s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,988 / 9,026] Compiling src/workerd/server/workerd-api-templates-4.c++; 11s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,989 / 9,026] Compiling src/workerd/api/filesystem.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,990 / 9,026] Compiling src/workerd/api/web-socket.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,991 / 9,026] Compiling src/workerd/api/web-socket.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[8,992 / 9,026] Compiling src/workerd/server/workerd-api-templates-3.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,993 / 9,026] Compiling src/workerd/server/workerd-api-templates-3.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,995 / 9,026] Compiling src/workerd/server/workerd-api-templates-3.c++; 7s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,996 / 9,026] Compiling src/workerd/server/workerd-api-templates-3.c++; 9s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,998 / 9,026] Compiling src/workerd/api/global-scope.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions running)
+[8,999 / 9,026] Compiling src/workerd/server/workerd-api-templates-2.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,000 / 9,026] Compiling src/workerd/server/workerd-api-templates-2.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[9,001 / 9,026] Compiling src/workerd/server/workerd-api-templates-2.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,002 / 9,026] Compiling src/workerd/server/workerd-api-templates-2.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,003 / 9,026] Compiling src/workerd/server/workerd-api-templates-2.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,004 / 9,026] Compiling src/workerd/server/workerd-api-templates-2.c++; 7s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,005 / 9,026] Compiling src/workerd/server/workerd-api-templates-2.c++; 8s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,006 / 9,026] Compiling src/workerd/server/workerd-api-templates-2.c++; 11s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[9,006 / 9,026] Compiling src/workerd/server/workerd-api-templates-2.c++; 12s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,007 / 9,026] Compiling src/workerd/api/http.c++; 7s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[9,008 / 9,026] Compiling src/workerd/api/sockets.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,009 / 9,026] Compiling src/workerd/server/workerd-api-templates-1.c++; 2s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,010 / 9,026] Compiling src/workerd/server/workerd-api-templates-1.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[9,010 / 9,026] Compiling src/workerd/server/workerd-api-templates-1.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,011 / 9,026] Compiling src/workerd/server/workerd-api-templates-1.c++; 6s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,013 / 9,026] Compiling src/workerd/server/workerd-api-templates-1.c++; 8s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,014 / 9,026] Compiling src/workerd/server/workerd-api-templates-1.c++; 9s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,015 / 9,026] Compiling src/workerd/server/workerd-api-templates-1.c++; 10s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[9,017 / 9,026] Compiling src/workerd/api/messagechannel.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[9,018 / 9,026] Compiling src/workerd/api/queue.c++; 1s disk-cache, processwrapper-sandbox ... (3 actions, 2 running)
+[9,018 / 9,026] Compiling src/workerd/api/queue.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,019 / 9,026] Compiling src/workerd/server/workerd-api-templates-0.c++; 3s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,020 / 9,026] Compiling src/workerd/server/workerd-api-templates-0.c++; 4s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,021 / 9,026] Compiling src/workerd/server/workerd-api-templates-0.c++; 5s disk-cache, processwrapper-sandbox ... (3 actions running)
+[9,022 / 9,026] Compiling src/workerd/threaded/threaded-server.c++; 7s disk-cache, processwrapper-sandbox ... (2 actions running)
+INFO: From Compiling src/workerd/threaded/threaded-server.c++:
+In file included from src/workerd/threaded/threaded-server.c++:43:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:40:30: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   40 |     co_return kj::mv(source).attach(kj::mv(window));
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server.c++:43:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:40:30: warning: 'attach<kj::Own<void>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   40 |     co_return kj::mv(source).attach(kj::mv(window));
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::Own<void>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server.c++:43:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:114:30: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  114 |     co_return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server.c++:43:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:114:30: warning: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:114:47)>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  114 |     co_return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:114:47)>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server.c++:43:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:125:34: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  125 |     return kj::mv(processCredit).attach(kj::defer([total = reserved, outgoing, charge] {
+      |                                  ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server.c++:43:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:125:34: warning: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:125:51)>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  125 |     return kj::mv(processCredit).attach(kj::defer([total = reserved, outgoing, charge] {
+      |                                  ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:125:51)>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server.c++:43:
+src/workerd/threaded/native-js-value.h:61:29: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   61 |     credit = kj::mv(credit).attach(kj::mv(window));
+      |                             ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server.c++:43:
+src/workerd/threaded/native-js-value.h:61:29: warning: 'attach<kj::Own<void>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   61 |     credit = kj::mv(credit).attach(kj::mv(window));
+      |                             ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::Own<void>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+src/workerd/threaded/threaded-server.c++:8157:14: warning: 'set' is deprecated: Use setPtr() [-Wdeprecated-declarations]
+ 8157 |     outgoing.set(state.egressSource, identity);
+      |              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/compat/_virtual_includes/kj-http/kj/compat/http.h:338:3: note: 'set' has been explicitly marked deprecated here
+  338 |   KJ_DEPRECATED("Use setPtr()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+src/workerd/threaded/threaded-server.c++:8670:15: warning: 'set' is deprecated: Use setPtr() [-Wdeprecated-declarations]
+ 8670 |       headers.set(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
+      |               ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/compat/_virtual_includes/kj-http/kj/compat/http.h:338:3: note: 'set' has been explicitly marked deprecated here
+  338 |   KJ_DEPRECATED("Use setPtr()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+src/workerd/threaded/threaded-server.c++:10283:7: warning: add explicit braces to avoid dangling else [-Wdangling-else]
+ 10283 |       KJ_IF_SOME(finish, settle) { finish(); }
+       |       ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:1863:60: note: expanded from macro 'KJ_IF_SOME'
+ 1863 |       if (auto& name = *KJ_UNIQUE_NAME(_##name); false) {} else \
+      |                                                            ^
+src/workerd/threaded/threaded-server.c++:11392:5: warning: add explicit braces to avoid dangling else [-Wdangling-else]
+ 11392 |     KJ_REQUIRE(add(settlingWake), "could not monitor durable placement changes");
+       |     ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/debug.h:327:61: note: expanded from macro 'KJ_REQUIRE'
+  327 |   if (auto _kjCondition = ::kj::_::MAGIC_ASSERT << cond) {} else \
+      |                                                             ^
+12 warnings generated.
+[9,023 / 9,026] Compiling src/workerd/server/workerd-api.c++; 17s disk-cache, processwrapper-sandbox
+[9,024 / 9,026] [Prepa] Linking src/workerd/threaded/coworkerd-threaded
+[9,024 / 9,026] Linking src/workerd/threaded/coworkerd-threaded; 1s disk-cache, processwrapper-sandbox
+INFO: Found 1 target...
+Target //src/workerd/threaded:coworkerd-threaded up-to-date:
+  bazel-bin/src/workerd/threaded/coworkerd-threaded
+[9,026 / 9,026] no actions running
+INFO: Elapsed time: 166.828s, Critical Path: 27.82s
+INFO: 116 processes: 8910 action cache hit, 4 disk cache hit, 3 internal, 109 processwrapper-sandbox.
+INFO: Build completed successfully, 116 total actions
+53a725ac3c76a97e4966e1dd5c6ac1cc26e0235c18c3c70631a0cf0f23f822c1  /evidence/diagnostic-kernels/after/coworkerd-threaded
