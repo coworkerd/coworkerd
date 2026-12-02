@@ -5,6 +5,8 @@
 #include "support.h"
 
 #include <kj/debug.h>
+#include <kj/encoding.h>
+#include <openssl/rand.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -36,6 +38,13 @@ constexpr size_t GROUP_FIELDS_BYTES = 38;  // object length, four UInt64 identit
 constexpr size_t SEQUENCE_RANGE_BYTES = 16;
 enum class ControlType : uint8_t { TRIM = 1, DROP = 2, DROP_GROUP = 3 };
 
+constexpr std::string_view IDENTITY_MAGIC = "CWI1";
+constexpr size_t STACK_ID_DIGITS = 64;
+constexpr size_t JOURNAL_ID_BYTES = 16;
+constexpr char IDENTITY_FILE[] = "identity";
+constexpr char PENDING_IDENTITY_FILE[] = "identity.pending";
+constexpr char JOURNAL_FILES[] = "files";
+
 void put(std::string& out, uint64_t value, size_t bytes) {
   for (size_t i = 0; i < bytes; ++i) out.push_back(char(value >> (8 * i)));
 }
@@ -49,6 +58,12 @@ uint64_t get(std::string_view in, size_t offset, size_t bytes) {
 kj::AutoCloseFd openFile(const std::filesystem::path& path, int flags) {
   int fd;
   KJ_SYSCALL(fd = ::open(path.c_str(), flags | O_CLOEXEC | O_NOFOLLOW, 0600), path.c_str());
+  return kj::AutoCloseFd(fd);
+}
+
+kj::AutoCloseFd openFileAt(int directory, const char* name, int flags, const std::filesystem::path& path) {
+  int fd;
+  KJ_SYSCALL(fd = ::openat(directory, name, flags | O_CLOEXEC | O_NOFOLLOW, 0600), path.c_str());
   return kj::AutoCloseFd(fd);
 }
 
@@ -104,6 +119,22 @@ void syncFile(int fd, const std::filesystem::path& path) {
 #else
   KJ_SYSCALL(::fdatasync(fd), path.c_str());
 #endif
+}
+
+bool isLowerHex(std::string_view value) {
+  return std::all_of(value.begin(), value.end(), [](char digit) {
+    return (digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f');
+  });
+}
+
+std::string journalIdentityPrefix(const std::string& nodeId, std::string_view stackId) {
+  KJ_REQUIRE(nodeIdName(nodeId) && stackId.size() == STACK_ID_DIGITS && isLowerHex(stackId),
+      "invalid peer journal binding");
+  std::string prefix(IDENTITY_MAGIC);
+  put(prefix, nodeId.size(), 2);
+  prefix += nodeId;
+  prefix += stackId;
+  return prefix;
 }
 
 bool validControl(const PeerJournalControl& control) {
@@ -452,6 +483,83 @@ PeerJournalFile::Scan PeerJournalControlFile::scan(const std::filesystem::path& 
   return {offset, End::COMPLETE};
 }
 
+std::string PeerJournalIdentity::create(const std::filesystem::path& directory, const std::string& nodeId,
+    std::string_view stackId) {
+  auto marker = journalIdentityPrefix(nodeId, stackId);
+  unsigned char random[JOURNAL_ID_BYTES];
+  KJ_REQUIRE(RAND_bytes(random, sizeof(random)) == 1, "cannot name the peer journal");
+  const auto hex = kj::encodeHex(kj::arrayPtr(random, sizeof(random)));
+  const std::string journalId(hex.begin(), hex.size());
+  marker += journalId;
+  std::string crc;
+  put(crc, crc32c(marker), CRC_BYTES);
+
+  const auto parentPath = directory.has_parent_path() ? directory.parent_path() : std::filesystem::path(".");
+  const auto name = directory.filename();
+  KJ_REQUIRE(!name.empty() && name != "." && name != "..", "invalid peer journal directory", directory.c_str());
+  auto parent = openFile(parentPath, O_RDONLY | O_DIRECTORY);
+  KJ_DEFER(closeJournalFd(parent, parentPath));
+  KJ_SYSCALL(::mkdirat(parent.get(), name.c_str(), 0700), directory.c_str());
+  auto root = openFileAt(parent.get(), name.c_str(), O_RDONLY | O_DIRECTORY, directory);
+  KJ_DEFER(closeJournalFd(root, directory));
+  KJ_SYSCALL(::mkdirat(root.get(), JOURNAL_FILES, 0700), directory.c_str());
+
+  const auto pendingPath = directory / PENDING_IDENTITY_FILE;
+  auto pending = openFileAt(root.get(), PENDING_IDENTITY_FILE, O_WRONLY | O_CREAT | O_EXCL, pendingPath);
+  KJ_DEFER(closeJournalFd(pending, pendingPath));
+  writeEntry(pending.get(), pendingPath, marker, crc);
+  syncFile(pending.get(), pendingPath);
+  // The ready name appears only after the contents have synced. Keep a
+  // failure before publication distinguishable from an initialized journal.
+  KJ_SYSCALL(::linkat(root.get(), PENDING_IDENTITY_FILE, root.get(), IDENTITY_FILE, 0), directory.c_str());
+  KJ_SYSCALL(::unlinkat(root.get(), PENDING_IDENTITY_FILE, 0), directory.c_str());
+  KJ_SYSCALL(::fsync(root.get()), directory.c_str());
+  KJ_SYSCALL(::fsync(parent.get()), parentPath.c_str());
+  return journalId;
+}
+
+std::optional<std::string> PeerJournalIdentity::load(const std::filesystem::path& directory,
+    const std::string& nodeId, std::string_view stackId) {
+  const auto prefix = journalIdentityPrefix(nodeId, stackId);
+  const auto parentPath = directory.has_parent_path() ? directory.parent_path() : std::filesystem::path(".");
+  const auto name = directory.filename();
+  KJ_REQUIRE(!name.empty() && name != "." && name != "..", "invalid peer journal directory", directory.c_str());
+  auto parent = openFile(parentPath, O_RDONLY | O_DIRECTORY);
+  KJ_DEFER(closeJournalFd(parent, parentPath));
+  int rootFd;
+  do {
+    rootFd = ::openat(parent.get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  } while (rootFd < 0 && errno == EINTR);
+  if (rootFd < 0 && errno == ENOENT) return std::nullopt;
+  if (rootFd < 0) KJ_FAIL_SYSCALL("openat(peer journal directory)", errno, directory.c_str());
+  kj::AutoCloseFd root(rootFd);
+  KJ_DEFER(closeJournalFd(root, directory));
+
+  const auto filesPath = directory / JOURNAL_FILES;
+  auto files = openFileAt(root.get(), JOURNAL_FILES, O_RDONLY | O_DIRECTORY, filesPath);
+  KJ_DEFER(closeJournalFd(files, filesPath));
+  const auto identityPath = directory / IDENTITY_FILE;
+  auto identity = openFileAt(root.get(), IDENTITY_FILE, O_RDONLY | O_NONBLOCK, identityPath);
+  KJ_DEFER(closeJournalFd(identity, identityPath));
+  struct stat status;
+  KJ_SYSCALL(::fstat(identity.get(), &status), identityPath.c_str());
+  const size_t bodyBytes = prefix.size() + 2 * JOURNAL_ID_BYTES;
+  KJ_REQUIRE(S_ISREG(status.st_mode) && status.st_size >= 0 && uint64_t(status.st_size) == bodyBytes + CRC_BYTES,
+      "invalid peer journal identity file", identityPath.c_str());
+  std::string marker(bodyBytes + CRC_BYTES, '\0');
+  readExactly(identity.get(), marker);
+  const auto body = std::string_view(marker).substr(0, bodyBytes);
+  KJ_REQUIRE(body.starts_with(prefix) && get(marker, bodyBytes, CRC_BYTES) == crc32c(body),
+      "peer journal identity is damaged or belongs to another node or stack", identityPath.c_str());
+  const auto journalId = body.substr(prefix.size());
+  KJ_REQUIRE(isLowerHex(journalId), "invalid peer journal identifier", identityPath.c_str());
+  // A previous process may have stopped between publication and directory
+  // sync. Do not return the identity until both names have durable entries.
+  KJ_SYSCALL(::fsync(root.get()), directory.c_str());
+  KJ_SYSCALL(::fsync(parent.get()), parentPath.c_str());
+  return std::string(journalId);
+}
+
 PeerJournalRecovery::Scan PeerJournalRecovery::scan(const std::filesystem::path& directory, Limits limits,
     kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
     kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData) {
@@ -495,7 +603,7 @@ PeerJournalRecovery::Scan PeerJournalRecovery::scan(const std::filesystem::path&
       });
     }
     const bool complete = extent.checked->end == FileEnd::COMPLETE;
-    KJ_REQUIRE(complete ? extent.checked->through == extent.bytes : extent.checked->through < extent.bytes,
+    KJ_REQUIRE((complete ? extent.checked->through == extent.bytes : extent.checked->through < extent.bytes),
         "peer journal file changed since discovery", directory.c_str(), extent.generation);
     if (complete) continue;
     const auto hasLaterBytes = [&](const Extent& later) { return later.kind == extent.kind && later.bytes != 0; };
