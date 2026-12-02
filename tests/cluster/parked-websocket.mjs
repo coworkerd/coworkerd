@@ -82,6 +82,7 @@ export async function parkedWebSocketLifecycle(cluster) {
   ws.once('upgrade', response => {
     originalActor = response.headers['x-actor'];
     upgradeSource = response.headers['x-upgrade-source'];
+    assert.equal(response.headers['x-coworkerd-managed-socket'], undefined);
   });
 
   const assertReply = (reply, data, sequence) => {
@@ -135,6 +136,9 @@ export async function parkedWebSocketLifecycle(cluster) {
     assert.match(activeRoute.processId, /^d\d/);
     await setParkedHomeHold(url, false, AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]));
     const parked = await roles(1, 1, 0);
+    if (process.env.COWORKERD_TEST_SOCKET_HANDOFF_PROOF === '1') {
+      assert.equal(parked.webSockets.handoffProofs.matched, 1);
+    }
     const parkedRoute = json(await route(), 200, 'parked WebSocket route');
     assert.deepEqual(parkedRoute, { ...activeRoute, parked: true, processId: '' });
     await health();

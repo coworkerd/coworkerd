@@ -477,6 +477,13 @@ kj::Promise<void> waitForSocketTestGate(kj::Timer& timer, fs::path marker) {
   while (fs::exists(marker, error)) co_await timer.afterDelay(20 * kj::MILLISECONDS);
 }
 constexpr const char* MANAGED_SOCKET_HEADER = "x-coworkerd-managed-socket";
+constexpr std::string_view SOCKET_HANDOFF_PREFIX = "handoff:";
+constexpr auto SOCKET_HANDOFF_OFFER_LIFETIME = 2 * kj::SECONDS;
+
+struct SocketHandoffParent {
+  std::string invocationId;
+  InvocationLeaseGeneration generation;
+};
 // More Durable Object calls than this in a row are refused (DO_HOP_LIMIT).
 constexpr uint16_t MAX_DURABLE_HOPS = 8;
 constexpr uint16_t MAX_BINDING_DEPTH = 8;
@@ -541,6 +548,7 @@ struct AdmissionSlot {
   struct ObjectActivity { std::string key; uint16_t hops; };
   std::optional<ObjectActivity> objectActivity;
   std::string durableDefinition;
+  std::optional<SocketHandoffParent> socketHandoffParent;
   std::function<void(uint status, const std::string& code)> outcome;
   // Only the platform runtime receives this receipt. A tenant response cannot
   // turn an uncertain execution into a refusal that placement may retry.
@@ -696,6 +704,42 @@ public:
     const auto found = managed.find(id);
     return found == managed.end() ? nullptr : found->second;
   }
+  std::string offerHandoff(const SocketHandoffParent& parent) {
+    std::array<unsigned char, 16> random;
+    if (RAND_bytes(random.data(), random.size()) != 1) return {};
+    static constexpr char HEX[] = "0123456789abcdef";
+    std::string nonce;
+    for (auto byte : random) {
+      nonce += HEX[byte >> 4];
+      nonce += HEX[byte & 15];
+    }
+    const auto expiresAt = monotonicTimeMs() + double(SOCKET_HANDOFF_OFFER_LIFETIME / kj::MILLISECONDS);
+    if (!handoffOffers.emplace(nonce, HandoffOffer{parent, expiresAt}).second) return {};
+    return nonce;
+  }
+  void expireHandoff(std::string_view nonce) {
+    if (auto found = handoffOffers.find(nonce); found != handoffOffers.end()) {
+      ++handoffOutcomes["expired"];
+      handoffOffers.erase(found);
+    }
+  }
+  void acknowledgeHandoffHome(std::string_view nonce) {
+    auto offer = currentHandoff(nonce);
+    if (offer == handoffOffers.end()) return;
+    offer->second.home = true;
+    recordHandoffProofs(offer);
+  }
+  void proveOrdinaryHandoff(std::string_view nonce, const std::string& invocation, InvocationLeaseGeneration generation) {
+    auto offer = currentHandoff(nonce);
+    if (offer == handoffOffers.end()) return;
+    const auto& parent = offer->second.parent;
+    if (parent.invocationId != invocation || parent.generation != generation) {
+      ++handoffOutcomes["ordinary-attempt-mismatch"];
+      return;
+    }
+    offer->second.ordinary = true;
+    recordHandoffProofs(offer);
+  }
   std::optional<std::string> managedSocketState(std::string_view id) const {
     const auto found = managed.find(id);
     if (found == managed.end()) return std::nullopt;
@@ -782,6 +826,7 @@ public:
         [](const auto& entry) { return entry.second->parked(); });
     return out + ",\"places\":" + counts({places.begin(), places.end()}) + ",\"refused\":" + counts(refusedByTenant) +
         ",\"toldToGoAway\":" + counts(goneAway) + ",\"parked\":" + std::to_string(parked) +
+        ",\"handoffProofs\":" + counts(handoffOutcomes) +
         ",\"socketWakes\":" + std::to_string(socketWakes) +
         ",\"homeFrames\":{\"limitBytes\":" + std::to_string(frames.limitBytes()) +
         ",\"reservedBytes\":" + std::to_string(frames.usedBytes()) +
@@ -789,6 +834,27 @@ public:
   }
 
 private:
+  struct HandoffOffer {
+    SocketHandoffParent parent;
+    double expiresAt;
+    bool ordinary = false, home = false;
+  };
+  using HandoffOffers = std::map<std::string, HandoffOffer, std::less<>>;
+  HandoffOffers::iterator currentHandoff(std::string_view nonce) {
+    auto offer = handoffOffers.find(nonce);
+    if (offer != handoffOffers.end() && offer->second.expiresAt <= monotonicTimeMs()) {
+      expireHandoff(nonce);
+      return handoffOffers.end();
+    }
+    return offer;
+  }
+  void recordHandoffProofs(HandoffOffers::iterator offer) {
+    if (!offer->second.ordinary || !offer->second.home) return;
+    ++handoffOutcomes["matched"];
+    handoffOffers.erase(offer);
+  }
+  HandoffOffers handoffOffers;
+  std::map<std::string, uint64_t> handoffOutcomes;
   static size_t index(Role role) { return role == Role::INGRESS ? 0 : 1; }
   template <typename Which>
   uint32_t goAwayWhere(const std::string& cause, Which which, bool countBothRoles = false) {
@@ -1414,6 +1480,14 @@ public:
     return desiredState.assetBytes(asset, deadline - monotonicTimeMs());
   }
   double rootDeadline() const { return monotonicTimeMs() + leaseConfig.ttlMs; }
+
+  std::optional<SocketHandoffParent> socketHandoffParent(const ChildAllocation& allocation) {
+    auto* parent = leases.find(allocation.parentInvocationId);
+    if (parent == nullptr || parent->treeId != allocation.treeId || parent->depth != 0 ||
+        !parent->live(monotonicTimeMs()) ||
+        (!parent->ingressServerId.empty() && parent->ingressServerId != serverConfig.serverId)) return std::nullopt;
+    return SocketHandoffParent{allocation.parentInvocationId, parent->generation};
+  }
 
   const ServerConfig& placementConfig() const {
     return serverConfig;
@@ -4272,6 +4346,7 @@ public:
     }
     bool aborted = false;
     kj::Canceler read;
+    std::string handoffOffer;
     // Destroying this end aborts both directions. Keep it through native response settlement.
     kj::Own<kj::WebSocket> attachmentPipe;
   };
@@ -4291,6 +4366,9 @@ public:
   }
   ~WebSocketRelay() noexcept(false) {
     managedCommands.cancel("the node closed the socket");
+    if (managedInput && !managedInput->handoffOffer.empty()) {
+      registry.expireHandoff(managedInput->handoffOffer);
+    }
     if (durableLog != nullptr && !durableProcessId.empty())
       durableLog->objectConnectionClosed(durableObject, durableProcessId, durableGeneration);
     if (!started) return;
@@ -4344,6 +4422,14 @@ public:
     managedInput = std::make_shared<ManagedInput>();
     managedInput->attachmentPipe = kj::mv(inner);
     return managedInput;
+  }
+  void watchHandoffOffer(std::string offer) {
+    if (offer.empty()) return;
+    managedInput->handoffOffer = std::move(offer);
+    tasks.add(timer.afterDelay(SOCKET_HANDOFF_OFFER_LIFETIME).then([this]() {
+      registry.expireHandoff(managedInput->handoffOffer);
+      std::string().swap(managedInput->handoffOffer);
+    }));
   }
   kj::Promise<void> managedSend(kj::WebSocket::Message message) {
     ++managedWrites;
@@ -4413,6 +4499,7 @@ public:
     const auto configured = managed->configure({nodeEpoch, authority.getShardEpoch()},
         {authority.getInvocationId().cStr(), authority.getGeneration()}, std::move(response));
     if (configured && attached.fulfiller->isWaiting()) {
+      if (!managedInput->handoffOffer.empty()) registry.acknowledgeHandoffHome(managedInput->handoffOffer);
       // The HTTP-over-Cap'n-Proto response still owns one end of the unused
       // upgrade pipe. Finish its response pump so this invocation releases the
       // home, while the node's relay continues on the real transport.
@@ -4905,10 +4992,22 @@ public:
     }
     const bool nodeTransport = slot->durableLog && process->threadedDurableRole() &&
         server.socketDispatch() && validMarker;
+    if (slot->root && !slot->durable && !requestLeaseEnded(slot->requestLease) &&
+        marker.starts_with(SOCKET_HANDOFF_PREFIX)) {
+      server.webSockets().proveOrdinaryHandoff(
+          std::string_view(marker).substr(SOCKET_HANDOFF_PREFIX.size()), process->invocationId, slot->leaseGeneration);
+    }
     kj::HttpHeaders publicHeaders(server.responseHeaders());
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
       if (strcasecmp(name.cStr(), MANAGED_SOCKET_HEADER) != 0) publicHeaders.addPtrPtr(name, value);
     });
+    std::string handoffOffer;
+    if (nodeTransport && slot->socketHandoffParent) {
+      handoffOffer = server.webSockets().offerHandoff(*slot->socketHandoffParent);
+    }
+    KJ_DEFER(if (!handoffOffer.empty()) server.webSockets().expireHandoff(handoffOffer));
+    auto handoffHeader = kj::str(SOCKET_HANDOFF_PREFIX.data(), handoffOffer.c_str());
+    if (!handoffOffer.empty()) publicHeaders.addPtrPtr(MANAGED_SOCKET_HEADER, handoffHeader);
     auto ingress = inner.acceptWebSocket(publicHeaders);
     process->upgradedToWebSocket = true;
     started = true;
@@ -4945,8 +5044,11 @@ public:
     relay->setPlace(process->processId, process->generation);
     if (slot->durable && slot->durableLog != nullptr)
       relay->holdObject(*slot->durableLog, slot->durableObject, process->processId, process->generation);
-    if (nodeTransport) managedInput = relay->useNodeTransport(std::strtoull(server.epoch().c_str(), nullptr, 10),
-        server.socketDispatch(), slot->durableDefinition, facet);
+    if (nodeTransport) {
+      managedInput = relay->useNodeTransport(std::strtoull(server.epoch().c_str(), nullptr, 10),
+          server.socketDispatch(), slot->durableDefinition, facet);
+      relay->watchHandoffOffer(std::exchange(handoffOffer, {}));
+    }
     if (!nodeTransport) server.holdLease(invocation, leaseGeneration);
     // Between two messages the connection is not executing: the node's admission count and the process's calls in flight
     // leave it; its request context stays open in workerd until the connection ends.
@@ -7781,6 +7883,9 @@ private:
     if (admitted.refused) co_return refused(*admitted.refused);
     auto slot = std::move(admitted.slot);
     slot->durable = true;
+    if (request.allocation && request.callerObjectId.empty()) {
+      slot->socketHandoffParent = server.socketHandoffParent(*request.allocation);
+    }
     slot->durableObject = {target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
         target.dataEpoch, target.shardEpoch, target.shard};
     if (!disposable) slot->durableLog = &durableLog;
