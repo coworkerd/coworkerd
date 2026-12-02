@@ -135,6 +135,8 @@ An eligible tree retires after about ten seconds from its last event or the end 
 
 When a threaded tree retires, the node parks the upgraded hibernatable WebSockets accepted by its root and facets. The home transfers them before canceling expired work or closing ordinary sockets. While parking is in progress, changes to hibernatable sockets such as `send()`, `close()`, `serializeAttachment()` and `ctx.setWebSocketAutoResponse()` throw `InvalidStateError`. The node answers WebSocket pings and matching auto-responses while the tree sleeps. An application message or a close requiring a handler opens the tree on its current shard owner and reaches the root or facet that accepted the socket. Each actor gets its sockets, tags, serialized attachments and automatic response configuration before its constructor runs.
 
+On the owning node, the authenticated `GET /__coworkerd/state?managedSocket=<id>` reports the managed relay, its peer and whether the socket is parked. Use the durable execution relay's invocation ID from the `[websocket]` upgrade log. After the registry releases the socket, the lookup returns 404.
+
 For deliveries to threaded homes, the shard owner's node shares a 128 MiB budget across tenants, configured by
 `durableObjects.socketFrameBytesPerNode`. A text or binary message reserves twice its payload size in bytes
 from receipt by the managed relay until the home acknowledges the internal upload, covering the received
