@@ -102,6 +102,12 @@ private:
   bool failed = false;
 };
 
+// A complete frame within one holder journal's named generation.
+struct PeerJournalDataLocation {
+  uint64_t generation;
+  PeerJournalFile::Position frame;
+};
+
 struct PeerJournalControl {
   struct Trim { uint64_t through; };
   struct Drop { std::vector<uint64_t> sequences; };

@@ -53,6 +53,7 @@ public:
   struct Receipt {
     std::optional<PeerJournalFile::Position> position;
     std::string refusal;
+    uint64_t dataGeneration = 0;  // Set only on successful data append.
   };
   struct ControlAdmission {
     std::optional<kj::Promise<Receipt>> completion;

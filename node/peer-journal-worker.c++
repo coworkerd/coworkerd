@@ -176,6 +176,12 @@ private:
     uint64_t charge;
     kj::Own<kj::CrossThreadPromiseFulfiller<Receipt>> reply;
   };
+  struct DataFile {
+    DataFile(const std::filesystem::path& directory, uint64_t generation, uint32_t recordLimit)
+        : generation(generation), file(directory / (std::to_string(generation) + ".data"), recordLimit) {}
+    const uint64_t generation;
+    PeerJournalFile file;
+  };
   struct Sealed {
     PeerJournalFile::Closed file;
     uint64_t through;
@@ -232,7 +238,7 @@ private:
     // the descriptor without a syscall. The next write uses the prepared file.
     auto prior = std::move(active);
     if (replace) takePrepared();
-    sealed.emplace(Sealed{std::move(*prior).closeForAppend(), appendedBytes, *activeOldest, failedCharge});
+    sealed.emplace(Sealed{std::move(prior->file).closeForAppend(), appendedBytes, *activeOldest, failedCharge});
     activeOldest.reset();
     activeBytes = failedCharge = 0;
     changed.notify_all();
@@ -305,7 +311,8 @@ private:
     const bool writeAttempted = receipt.refusal.empty();
     if (writeAttempted) {
       try {
-        receipt.position = active->appendValidated(job.record.source, *job.record.bytes);
+        receipt.position = active->file.appendValidated(job.record.source, *job.record.bytes);
+        receipt.dataGeneration = active->generation;
       } catch (...) {
         receipt.refusal = "full: peer journal append failed";
       }
@@ -342,10 +349,10 @@ private:
         changed.wait(lock, [&] { return appendDone || sealed || shouldPrepare(); });
         if (shouldPrepare()) {
           lock.unlock();
-          std::unique_ptr<PeerJournalFile> file;
+          std::unique_ptr<DataFile> file;
           try {
-            file = std::make_unique<PeerJournalFile>(settings.directory / (std::to_string(number++) + ".data"),
-                settings.recordBytes);
+            KJ_REQUIRE(number != UINT64_MAX, "peer journal file generations exhausted");
+            file = std::make_unique<DataFile>(settings.directory, number++, settings.recordBytes);
           } catch (const kj::Exception& error) {
             KJ_LOG(ERROR, "peer journal file preparation failed; restart required",
                 settings.directory.c_str(), error.getDescription());
@@ -376,7 +383,7 @@ private:
       failDisk("unknown peer journal sync worker error");
     }
     // This also closes an unused prepared descriptor off the node loop.
-    std::unique_ptr<PeerJournalFile> unused;
+    std::unique_ptr<DataFile> unused;
     std::optional<Sealed> unsynced;
     {
       std::lock_guard lock(mutex);
@@ -473,7 +480,7 @@ private:
   std::deque<Job> jobs;
   std::deque<ControlJob> controls;
   std::multiset<Clock::time_point> pendingAppends;
-  std::unique_ptr<PeerJournalFile> active, prepared;
+  std::unique_ptr<DataFile> active, prepared;
   std::optional<Sealed> sealed;
   std::optional<Clock::time_point> activeOldest, syncingOldest;
   uint64_t activeBytes = 0, reservedBytes = 0, appendedBytes = 0, syncedBytes = 0, queuedBytes = 0, failedCharge = 0;
