@@ -4,7 +4,8 @@
 
 - **Behavior change.** Ingress WebSockets are admitted by the node's memory and descriptor budgets by
   default. A positive `ingress.webSocketsPerNode` still caps pending upgrades and open sockets.
-  Refusals identify the exhausted resource. [Inbound WebSocket capacity](docs/guide/install.md#inbound-websocket-capacity)
+  Forwarded upgrades meet the WebSocket memory line at the execution node and at a separate Durable
+  Object home. Refusals identify the exhausted resource. [Inbound WebSocket capacity](docs/guide/install.md#inbound-websocket-capacity)
 
 - **Behavior change.** Dynamic stateless placement tries at most three distinct nodes by default.
   Set `initialPlacementHops` to increase the limit.
