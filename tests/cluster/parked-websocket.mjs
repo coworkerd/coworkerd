@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
-import { eventually, request } from './cluster.mjs';
+import { eventually, json, request } from './cluster.mjs';
 
 export const parkedWorkerOptions = { wrangler: {
   migrations: [{ tag: 'v1', new_sqlite_classes: ['Receiver'] }],
@@ -44,9 +44,13 @@ export const parkedWorker = `
       if (wasClean) socket.close(code, reason);
     }
   }
-  export default { fetch(request, env) {
+  export default { async fetch(request, env) {
     if (new URL(request.url).pathname.endsWith('/health')) return new Response('ready');
-    return env.RECEIVER.getByName('same-object').fetch(request);
+    const reply = await env.RECEIVER.getByName('same-object').fetch(request);
+    if (reply.status !== 101) return reply;
+    const headers = new Headers(reply.headers);
+    headers.set('x-upgrade-source', 'ordinary-response');
+    return new Response(null, { status: 101, headers, webSocket: reply.webSocket });
   } };
 `;
 
@@ -74,7 +78,11 @@ export async function parkedWebSocketLifecycle(cluster) {
   ws.on('error', () => {});
   const next = event => once(ws, event, { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]) });
   let originalActor;
-  ws.once('upgrade', response => { originalActor = response.headers['x-actor']; });
+  let upgradeSource;
+  ws.once('upgrade', response => {
+    originalActor = response.headers['x-actor'];
+    upgradeSource = response.headers['x-upgrade-source'];
+  });
 
   const assertReply = (reply, data, sequence) => {
     assert.ok(typeof reply.actor === 'string' && reply.actor.length > 0, 'reply identifies its actor');
@@ -107,9 +115,28 @@ export async function parkedWebSocketLifecycle(cluster) {
   try {
     await next('open');
     assert.ok(originalActor);
+    assert.equal(upgradeSource, 'ordinary-response');
     await roles(1, 0, 1);
+    const managedId = await eventually('find the durable relay in the upgrade log', async () => {
+      const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node]);
+      const open = logs.split('\n').filter(line => line.startsWith('[websocket] '))
+        .map(line => JSON.parse(line.slice('[websocket] '.length)))
+        .find(event => event.event === 'open' && event.workerId === tenant.name + '/socket' &&
+            event.role === 'execution' && /^d\d/.test(event.processId));
+      assert.ok(open?.invocationId);
+      return open.invocationId;
+    });
+    const route = () => request(cluster.urls[node], '/__coworkerd/state?managedSocket=' + managedId,
+      { token: cluster.management });
+    const activeRoute = json(await route(), 200, 'active WebSocket route');
+    assert.equal(activeRoute.id, managedId);
+    assert.equal(activeRoute.route, 'managed');
+    assert.equal(activeRoute.parked, false);
+    assert.match(activeRoute.processId, /^d\d/);
     await setParkedHomeHold(url, false, AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]));
     const parked = await roles(1, 1, 0);
+    const parkedRoute = json(await route(), 200, 'parked WebSocket route');
+    assert.deepEqual(parkedRoute, { ...activeRoute, parked: true, processId: '' });
     await health();
 
     const automatic = next('message');
@@ -152,6 +179,7 @@ export async function parkedWebSocketLifecycle(cluster) {
     const [code, reason] = await closed;
     assert.deepEqual([code, reason.toString()], [1000, 'parked-close']);
     await roles(0, 0, 0);
+    assert.equal(json(await route(), 404, 'closed WebSocket route').code, 'WEBSOCKET_NOT_FOUND');
     await health();
   } finally {
     ws.terminate();

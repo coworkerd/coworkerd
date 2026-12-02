@@ -619,6 +619,7 @@ public:
     virtual void goAway(const std::string& cause) = 0;
     virtual const coworkerd::DurableLog::ObjectIdentity* durableIdentity() const = 0;
     virtual std::string_view managedId() const { return {}; }
+    virtual std::string_view peerNode() const = 0;
     virtual bool parked() const { return false; }
     virtual bool matchesDurableDefinition(const DurableTarget&, std::string_view) const { return false; }
     Role role = Role::INGRESS;
@@ -694,6 +695,15 @@ public:
   Relay* managedSocket(std::string_view id) {
     const auto found = managed.find(id);
     return found == managed.end() ? nullptr : found->second;
+  }
+  std::optional<std::string> managedSocketState(std::string_view id) const {
+    const auto found = managed.find(id);
+    if (found == managed.end()) return std::nullopt;
+    const auto& relay = *found->second;
+    return "{\"id\":\"" + jsonEscape(std::string(id)) + "\",\"route\":\"managed\",\"parked\":" +
+        (relay.parked() ? "true" : "false") + ",\"peerNodeId\":\"" +
+        jsonEscape(std::string(relay.peerNode())) + "\",\"processId\":\"" +
+        jsonEscape(relay.processId) + "\"}";
   }
   const std::set<Relay*>& managedObject(const std::string& ns, const std::string& object) const {
     static const std::set<Relay*> empty;
@@ -4310,6 +4320,7 @@ public:
   std::string_view managedId() const override {
     return managed ? std::string_view(identity.invocationId) : std::string_view();
   }
+  std::string_view peerNode() const override { return identity.peerNodeId; }
   bool managedAuthority(uint64_t nodeEpoch, rpc::ThreadedSocketAuthority::Reader authority,
       bool closeReply = false) const {
     return managed && (!closing || (closeReply && syntheticClose != SyntheticClose::NONE)) &&
@@ -9782,6 +9793,24 @@ private:
     }
     if (WorkerLogsEndpoint::matches(url)) {
       co_return co_await logs.serve(method, url, response);
+    }
+    constexpr std::string_view socketStatePrefix = "/__coworkerd/state?managedSocket=";
+    const std::string_view stateUrl(url.cStr(), url.size());
+    if (stateUrl.starts_with(socketStatePrefix)) {
+      const auto id = stateUrl.substr(socketStatePrefix.size());
+      if (method != kj::HttpMethod::GET) {
+        co_return co_await sendText(response, 405, "Method Not Allowed",
+            "{\"code\":\"METHOD_NOT_ALLOWED\",\"reason\":\"managed socket state requires GET\"}", "application/json");
+      }
+      if (id.empty() || id.size() > 64) {
+        co_return co_await sendText(response, 400, "Bad Request",
+            "{\"code\":\"INVALID_SOCKET_ID\",\"reason\":\"expected a managed socket ID\"}", "application/json");
+      }
+      if (auto detail = server.webSockets().managedSocketState(id)) {
+        co_return co_await sendText(response, 200, "OK", *detail, "application/json");
+      }
+      co_return co_await sendText(response, 404, "Not Found",
+          "{\"code\":\"WEBSOCKET_NOT_FOUND\",\"reason\":\"no managed socket with that ID\"}", "application/json");
     }
     if (url == "/__coworkerd/state") {
       co_return co_await sendText(
