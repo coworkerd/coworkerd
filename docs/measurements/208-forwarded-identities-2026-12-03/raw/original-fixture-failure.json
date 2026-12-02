@@ -1,0 +1,9 @@
+{
+  "exit": 1,
+  "windows": 0,
+  "stage": "deploy",
+  "code": "TOP_LEVEL_THROW",
+  "reason": "Module-scope crypto.randomUUID is disallowed; moved lazily into fetch.",
+  "originalRunLogSha256": "aebdf411f02195a840e38fca8e283ec5410341c07d109aa0cd23483b0ae1ce78",
+  "originalInstrumentHashes": "57f0a6834e7fd51d791b8160c81e70aa362c728b807f2d234c386bbbd64e9a64  forwarded-identity-client.mjs\nb475c3ab7f460839c27fa38e183999491f7014862e7d3ba0ad1ac5a201df36a7  forwarded-identity-worker.mjs\n028b02d03f802ea9c7abbfb9d5916c1bc7f8223fdaf7bd25a819cf9013e16ae9  forwarded-identity.mjs\n"
+}

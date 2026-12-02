@@ -1,0 +1,74 @@
+{
+  "files": [
+    {
+      "file": "raw/607738741e2d8fa7-w1.json.gz",
+      "originalSha256": "929a5fb0d0a3c1c504eb53bb752bd04b8787628a5e86ffcad5e473f6ccd1069f",
+      "normalization": "Duplicate audit object removed from final client row, retained verbatim as top-level audit. Numeric observations and all identities retained.",
+      "publishedSha256": "45064fc0af0fa52671873e5f4bc627802250a1f73aebbc3f536c963ddf50b780"
+    },
+    {
+      "file": "raw/607738741e2d8fa7-w2.json.gz",
+      "originalSha256": "bee09855b6def6f401b2e0df9db0dbebbf59283fc7f114b4a812b637e30fb6b1",
+      "normalization": "Duplicate audit object removed from final client row, retained verbatim as top-level audit. Numeric observations and all identities retained.",
+      "publishedSha256": "8f5a1d69c891775a042cc5ddf22f585e941fe07e2fac1d23e08d3dd87d4596d4"
+    },
+    {
+      "file": "raw/607738741e2d8fa7-w3.json.gz",
+      "originalSha256": "a01681d081f558049655c14519b467f9aa1587482a58ebb422f720514ec88510",
+      "normalization": "Duplicate audit object removed from final client row, retained verbatim as top-level audit. Numeric observations and all identities retained.",
+      "publishedSha256": "5553469394566dbfd9628e3226dda7e16518dab56ed0363ffd4baeb48ce16515"
+    },
+    {
+      "file": "raw/607738741e2d8fa7-w4.json.gz",
+      "originalSha256": "70137abcb6aaa1ed6228464e95b5f66a12b11716a88dc6fe5e2dba461a29c65a",
+      "normalization": "Duplicate audit object removed from final client row, retained verbatim as top-level audit. Numeric observations and all identities retained.",
+      "publishedSha256": "b91d4261e9c9a5902b0fef120e262f09c49329160cf1556008ed82be522e61fd"
+    },
+    {
+      "file": "raw/607738741e2d8fa7-w5.json.gz",
+      "originalSha256": "f27c506e8c3f34a06bb058f963319e93fcd9a5d499ef0840f907f4a0966a9598",
+      "normalization": "Duplicate audit object removed from final client row, retained verbatim as top-level audit. Numeric observations and all identities retained.",
+      "publishedSha256": "832d089975025eae45af97d4cd5fb9cdd6ee4b8795e88374e1454875401751ce"
+    },
+    {
+      "file": "raw/607738741e2d8fa7-w6.json.gz",
+      "originalSha256": "f6a0c4960ebf60451d7448aba32cb2683155443e331849e317210092005466c9",
+      "normalization": "Duplicate audit object removed from final client row, retained verbatim as top-level audit. Numeric observations and all identities retained.",
+      "publishedSha256": "a5f9b0ae21ad479009994ddbdc7bf324b52efb739102ab50785d807fd07ef3fb"
+    },
+    {
+      "file": "raw/607738741e2d8fa7-w7.json.gz",
+      "originalSha256": "51f72e8effc26742cb666e1f4738fcd6ba9c8f03f5fee7bf3c58beef24cd47da",
+      "normalization": "Duplicate audit object removed from final client row, retained verbatim as top-level audit. Numeric observations and all identities retained.",
+      "publishedSha256": "a1af7bd896731c7c69a522ee9111815b6e1f9cbb7a6a9c1723881ecd0639c382"
+    },
+    {
+      "file": "raw/607738741e2d8fa7-w8.json.gz",
+      "originalSha256": "0617a4b39cbd9ce59cf43ea9536741ff9d494395907fc56af688f8671b21fb5e",
+      "normalization": "Duplicate audit object removed from final client row, retained verbatim as top-level audit. Numeric observations and all identities retained.",
+      "publishedSha256": "1509cd61c88d8e7cf0b03be548319c6cee2d77fe24e4717026b9ff0133256aa2"
+    },
+    {
+      "file": "raw/observations.jsonl.gz",
+      "originalSha256": "c2debfe18e6a3dc23a53524a14400a5197a4517289249339f46a7337fd049b90",
+      "normalization": "Absolute runner roots replaced by placeholders; all values retained.",
+      "publishedSha256": "88ac1978779a001b9d32a309d0e2c49fe43864ad3002bf1b542d60ee55da9511"
+    },
+    {
+      "file": "raw/node-events.jsonl.gz",
+      "originalSha256": "fe6930fc11351c2636b028c070aaa03a1ef4eb68bffc24991242e446cedb9ed4",
+      "normalization": "Selected all complete native-shared-test, execution, load-check and execution-rejected JSON records, with original line numbers. Other logs remain privately retained. No matched JSON parse failures.",
+      "publishedSha256": "87fea040a914c2a221ecb69fba09f4ce18a79d1e40fc57cac235116f7e696080"
+    }
+  ],
+  "eventCounts": {
+    "native-shared-test": 350662,
+    "execution": 175328,
+    "load-check": 2,
+    "execution-rejected": 0
+  },
+  "parseFailures": [],
+  "started": "2026-12-03T00:37:01.982112+08:00",
+  "finished": "2026-12-03T00:38:46.104257+08:00",
+  "runnerExit": 1
+}

@@ -1,0 +1,383 @@
+{
+  "windows": 8,
+  "sent": 175326,
+  "warmReplies": 40641,
+  "timedReplies": 134669,
+  "controlReplies": 16,
+  "handlerEntries": 175326,
+  "duplicateHandlerIds": 0,
+  "handlerWithoutClient": 0,
+  "handlerWithoutCompleteReply": 0,
+  "clientWithoutHandler": 0,
+  "internalLoadProbes": 2,
+  "unexplainedNativeOpens": 0,
+  "windowsWithExtraOpen": 2,
+  "runnerExit": 1,
+  "identityAssertionsPassed": true,
+  "attributionAssertionsPassed": true,
+  "originalHistoricalWindowAttributed": false,
+  "results": [
+    {
+      "window": "607738741e2d8fa7-w1",
+      "sent": 22825,
+      "warmReplies": 5223,
+      "timedReplies": 17600,
+      "controlReplies": 2,
+      "completeReplies": 22825,
+      "handlerEntries": 22825,
+      "duplicateHandlerIds": 0,
+      "handlerWithoutClient": 0,
+      "handlerWithoutCompleteReply": 0,
+      "clientWithoutHandler": 0,
+      "nativeOpens": 22825,
+      "internalLoadProbes": 0,
+      "unexplainedNativeOpens": 0,
+      "nativeSequenceBounds": [
+        3,
+        22828
+      ],
+      "loadLinks": []
+    },
+    {
+      "window": "607738741e2d8fa7-w2",
+      "sent": 22506,
+      "warmReplies": 5224,
+      "timedReplies": 17280,
+      "controlReplies": 2,
+      "completeReplies": 22506,
+      "handlerEntries": 22506,
+      "duplicateHandlerIds": 0,
+      "handlerWithoutClient": 0,
+      "handlerWithoutCompleteReply": 0,
+      "clientWithoutHandler": 0,
+      "nativeOpens": 22506,
+      "internalLoadProbes": 0,
+      "unexplainedNativeOpens": 0,
+      "nativeSequenceBounds": [
+        22828,
+        45334
+      ],
+      "loadLinks": []
+    },
+    {
+      "window": "607738741e2d8fa7-w3",
+      "sent": 22243,
+      "warmReplies": 5057,
+      "timedReplies": 17184,
+      "controlReplies": 2,
+      "completeReplies": 22243,
+      "handlerEntries": 22243,
+      "duplicateHandlerIds": 0,
+      "handlerWithoutClient": 0,
+      "handlerWithoutCompleteReply": 0,
+      "clientWithoutHandler": 0,
+      "nativeOpens": 22243,
+      "internalLoadProbes": 0,
+      "unexplainedNativeOpens": 0,
+      "nativeSequenceBounds": [
+        45334,
+        67577
+      ],
+      "loadLinks": []
+    },
+    {
+      "window": "607738741e2d8fa7-w4",
+      "sent": 21801,
+      "warmReplies": 5154,
+      "timedReplies": 16645,
+      "controlReplies": 2,
+      "completeReplies": 21801,
+      "handlerEntries": 21801,
+      "duplicateHandlerIds": 0,
+      "handlerWithoutClient": 0,
+      "handlerWithoutCompleteReply": 0,
+      "clientWithoutHandler": 0,
+      "nativeOpens": 21802,
+      "internalLoadProbes": 1,
+      "unexplainedNativeOpens": 0,
+      "nativeSequenceBounds": [
+        67577,
+        89379
+      ],
+      "loadLinks": [
+        {
+          "loadCheck": {
+            "nodeId": "node-1",
+            "invocationId": "node-1.1-load-1",
+            "forInvocationId": "node-1.1-invocation-77434",
+            "target": "plain-http-bench/probe-1@v1",
+            "definitionHash": "16bacc1c52ab2dfa24959930aaf3b8a4504b60b82c9458704f0e335c15f31016",
+            "entrypoint": "default",
+            "processId": "p0",
+            "processGeneration": 1,
+            "ok": true,
+            "code": null,
+            "category": null,
+            "detail": null,
+            "reasonBytes": 0,
+            "coldLoad": false,
+            "elapsedMs": 5.681625008583069,
+            "observedAtUnixMs": 1796229476171
+          },
+          "requestIdentity": "607738741e2d8fa7-w4-9849",
+          "phase": "timed",
+          "operation": "load",
+          "client": {
+            "id": "607738741e2d8fa7-w4-9849",
+            "operation": "load",
+            "phase": "timed",
+            "lane": 25,
+            "sentMs": 3704.232,
+            "complete": true,
+            "valid": true,
+            "status": 200,
+            "headers": {
+              "x-diagnostic-count": "1",
+              "x-diagnostic-id": "607738741e2d8fa7-w4-9849",
+              "x-diagnostic-instance": "5f440923-dbc4-4c6a-8efd-1164b7cf27c8",
+              "x-diagnostic-invocation": "node-1.1-invocation-77434",
+              "x-diagnostic-node": "node-1"
+            },
+            "reusedSocket": true,
+            "finishedMs": 3722.492375
+          },
+          "worker": {
+            "id": "607738741e2d8fa7-w4-9849",
+            "window": "607738741e2d8fa7-w4",
+            "operation": "load",
+            "count": 1,
+            "invocations": [
+              "node-1.1-invocation-77434"
+            ],
+            "nodes": [
+              "node-1"
+            ]
+          },
+          "applicationExecution": {
+            "nodeId": "node-1",
+            "processId": "p0",
+            "processGeneration": 1,
+            "sequence": 77434,
+            "treeId": "node-2.1-tree-77433",
+            "invocationId": "node-1.1-invocation-77434",
+            "target": "plain-http-bench/probe-1@v1",
+            "definitionHash": "16bacc1c52ab2dfa24959930aaf3b8a4504b60b82c9458704f0e335c15f31016",
+            "kind": "ingress",
+            "parentInvocationId": "",
+            "subrequestLimit": 10000,
+            "depth": 0,
+            "expiresAtMonotonicMs": 677979845.191599,
+            "ingressNodeId": "node-2",
+            "coldStart": null,
+            "observedAtUnixMs": 1796229476171
+          },
+          "nativeLoadPhases": [
+            {
+              "phase": "submitted",
+              "kind": "load-check",
+              "role": "ordinary",
+              "invocationId": "node-1.1-load-1",
+              "generation": 1,
+              "owner": 1,
+              "session": 1,
+              "sequence": 77435,
+              "budgetTicket": 0
+            },
+            {
+              "phase": "prepared",
+              "kind": "load-check",
+              "role": "ordinary",
+              "invocationId": "node-1.1-load-1",
+              "generation": 1,
+              "owner": 1,
+              "session": 1,
+              "sequence": 77435,
+              "budgetTicket": 0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "window": "607738741e2d8fa7-w5",
+      "sent": 21821,
+      "warmReplies": 5051,
+      "timedReplies": 16768,
+      "controlReplies": 2,
+      "completeReplies": 21821,
+      "handlerEntries": 21821,
+      "duplicateHandlerIds": 0,
+      "handlerWithoutClient": 0,
+      "handlerWithoutCompleteReply": 0,
+      "clientWithoutHandler": 0,
+      "nativeOpens": 21821,
+      "internalLoadProbes": 0,
+      "unexplainedNativeOpens": 0,
+      "nativeSequenceBounds": [
+        89379,
+        111200
+      ],
+      "loadLinks": []
+    },
+    {
+      "window": "607738741e2d8fa7-w6",
+      "sent": 21776,
+      "warmReplies": 5006,
+      "timedReplies": 16768,
+      "controlReplies": 2,
+      "completeReplies": 21776,
+      "handlerEntries": 21776,
+      "duplicateHandlerIds": 0,
+      "handlerWithoutClient": 0,
+      "handlerWithoutCompleteReply": 0,
+      "clientWithoutHandler": 0,
+      "nativeOpens": 21776,
+      "internalLoadProbes": 0,
+      "unexplainedNativeOpens": 0,
+      "nativeSequenceBounds": [
+        111200,
+        132976
+      ],
+      "loadLinks": []
+    },
+    {
+      "window": "607738741e2d8fa7-w7",
+      "sent": 21552,
+      "warmReplies": 5028,
+      "timedReplies": 16522,
+      "controlReplies": 2,
+      "completeReplies": 21552,
+      "handlerEntries": 21552,
+      "duplicateHandlerIds": 0,
+      "handlerWithoutClient": 0,
+      "handlerWithoutCompleteReply": 0,
+      "clientWithoutHandler": 0,
+      "nativeOpens": 21552,
+      "internalLoadProbes": 0,
+      "unexplainedNativeOpens": 0,
+      "nativeSequenceBounds": [
+        132976,
+        154528
+      ],
+      "loadLinks": []
+    },
+    {
+      "window": "607738741e2d8fa7-w8",
+      "sent": 20802,
+      "warmReplies": 4898,
+      "timedReplies": 15902,
+      "controlReplies": 2,
+      "completeReplies": 20802,
+      "handlerEntries": 20802,
+      "duplicateHandlerIds": 0,
+      "handlerWithoutClient": 0,
+      "handlerWithoutCompleteReply": 0,
+      "clientWithoutHandler": 0,
+      "nativeOpens": 20803,
+      "internalLoadProbes": 1,
+      "unexplainedNativeOpens": 0,
+      "nativeSequenceBounds": [
+        154528,
+        175331
+      ],
+      "loadLinks": [
+        {
+          "loadCheck": {
+            "nodeId": "node-1",
+            "invocationId": "node-1.1-load-2",
+            "forInvocationId": "node-1.1-invocation-154527",
+            "target": "plain-http-bench/probe-1@v1",
+            "definitionHash": "16bacc1c52ab2dfa24959930aaf3b8a4504b60b82c9458704f0e335c15f31016",
+            "entrypoint": "default",
+            "processId": "p0",
+            "processGeneration": 1,
+            "ok": true,
+            "code": null,
+            "category": null,
+            "detail": null,
+            "reasonBytes": 0,
+            "coldLoad": false,
+            "elapsedMs": 0.5412499904632568,
+            "observedAtUnixMs": 1796229506454
+          },
+          "requestIdentity": "607738741e2d8fa7-w8-1",
+          "phase": "control",
+          "operation": "begin",
+          "client": {
+            "id": "607738741e2d8fa7-w8-1",
+            "operation": "begin",
+            "phase": "control",
+            "lane": null,
+            "sentMs": 24.449542,
+            "complete": true,
+            "valid": true,
+            "status": 200,
+            "headers": {
+              "x-diagnostic-count": "1",
+              "x-diagnostic-id": "607738741e2d8fa7-w8-1",
+              "x-diagnostic-instance": "5f440923-dbc4-4c6a-8efd-1164b7cf27c8",
+              "x-diagnostic-invocation": "node-1.1-invocation-154527",
+              "x-diagnostic-node": "node-1"
+            },
+            "reusedSocket": false,
+            "finishedMs": 32.759083
+          },
+          "worker": {
+            "id": "607738741e2d8fa7-w8-1",
+            "window": "607738741e2d8fa7-w8",
+            "operation": "begin",
+            "count": 1,
+            "invocations": [
+              "node-1.1-invocation-154527"
+            ],
+            "nodes": [
+              "node-1"
+            ]
+          },
+          "applicationExecution": {
+            "nodeId": "node-1",
+            "processId": "p0",
+            "processGeneration": 1,
+            "sequence": 154527,
+            "treeId": "node-2.1-tree-154526",
+            "invocationId": "node-1.1-invocation-154527",
+            "target": "plain-http-bench/probe-1@v1",
+            "definitionHash": "16bacc1c52ab2dfa24959930aaf3b8a4504b60b82c9458704f0e335c15f31016",
+            "kind": "ingress",
+            "parentInvocationId": "",
+            "subrequestLimit": 10000,
+            "depth": 0,
+            "expiresAtMonotonicMs": 678010134.671821,
+            "ingressNodeId": "node-2",
+            "coldStart": null,
+            "observedAtUnixMs": 1796229506454
+          },
+          "nativeLoadPhases": [
+            {
+              "phase": "submitted",
+              "kind": "load-check",
+              "role": "ordinary",
+              "invocationId": "node-1.1-load-2",
+              "generation": 1,
+              "owner": 1,
+              "session": 1,
+              "sequence": 154529,
+              "budgetTicket": 0
+            },
+            {
+              "phase": "prepared",
+              "kind": "load-check",
+              "role": "ordinary",
+              "invocationId": "node-1.1-load-2",
+              "generation": 1,
+              "owner": 1,
+              "session": 1,
+              "sequence": 154529,
+              "budgetTicket": 0
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
