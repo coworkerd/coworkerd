@@ -7,6 +7,11 @@
   Forwarded upgrades meet the WebSocket memory line at the execution node and at a separate Durable
   Object home. Refusals identify the exhausted resource. [Inbound WebSocket capacity](docs/guide/install.md#inbound-websocket-capacity)
 
+- When a Durable Object takes ownership of a parked WebSocket, the ordinary Worker that passed on
+  the upgrade can release its call and socket state. Handoff works locally and over the authenticated
+  peer routes. Across four paired Linux ARM64 routes, measured RSS per additional parked socket fell
+  from 664–769 KiB to 249–353 KiB. [Parked WebSocket measurements](docs/idle-websocket-profile.md#parked-socket-handoff-by-route)
+
 - **Behavior change.** Dynamic stateless placement tries at most three distinct nodes by default.
   Set `initialPlacementHops` to increase the limit.
 
@@ -41,7 +46,7 @@
   `processPool.inFlightLimit` no longer sets a durable call ceiling, and startup configuration no longer
   emits `processPool.durableInFlightLimit`. In authenticated node state, `processes.nativeExecutionMemory`
   shows retained bytes by use, including `sqlCancelBytes`, and `processes.invocationDescriptors` includes `egressClient` and
-  `egressUpstream`. The default WebSocket ceiling is 2,048, subject to the host descriptor limit.
+  `egressUpstream`.
   [Cluster state reference](docs/cluster-state.md)
 
 - A running node rechecks the Durable Object format marker of its bucket on the membership
