@@ -1048,7 +1048,6 @@ void rejectsMalformedReplayControls() {
 void replaysStartupControls(const std::filesystem::path& directory) {
   using Recovery = PeerJournalRecovery;
   using Status = Recovery::StartupScan::Status;
-  using Disposition = PeerJournalControlReplay::Disposition;
   const std::string stackId(64, 'a');
   const auto identity = PeerJournalIdentity::create(directory, "holder", stackId);
   const auto files = directory / "files";
@@ -1056,6 +1055,7 @@ void replaysStartupControls(const std::filesystem::path& directory) {
   ++later.receiverEpoch;
   const PeerJournalSource otherNode{"source-b", SOURCE.nodeEpoch, SOURCE.instance, SOURCE.receiverEpoch};
   const PeerJournalSource otherInstance{SOURCE.nodeId, SOURCE.nodeEpoch, "new-process", SOURCE.receiverEpoch};
+  const DropGroup group{"objects/example", 12, 16, 17, 9, 3, {{9, 10}}};
   {
     PeerJournalControlFile writer(files / "1.control", RECORD_LIMIT, RECORD_LIMIT);
     writer.appendAndSync({SOURCE, Trim{5}});
@@ -1065,35 +1065,63 @@ void replaysStartupControls(const std::filesystem::path& directory) {
     PeerJournalControlFile writer(files / "2.control", RECORD_LIMIT, RECORD_LIMIT);
     writer.appendAndSync({later, Trim{3}});
     writer.appendAndSync({later, Drop{{6}}});
+    writer.appendAndSync({later, group});
   }
+  const auto partBytes = [&](uint64_t sequence, uint64_t txn, TransactionPart part) {
+    LogRecord record;
+    record.kind = LogRecordKind::FRAMES;
+    record.nodeSeq = sequence;
+    record.nodeEpoch = later.nodeEpoch;
+    record.objectName = group.objectName;
+    record.dataEpoch = group.dataEpoch;
+    record.shardEpoch = group.shardEpoch;
+    record.facetId = group.facet;
+    record.txn = txn;
+    record.firstFrame = part.number + 1;
+    record.frames = 1;
+    record.commits = uint32_t(part.final);
+    record.pageSize = 512;
+    record.frameBytes.assign(24 + record.pageSize, '\0');
+    record.frameBytes[3] = 1;  // SQLite page number.
+    record.frameBytes[7] = char(part.final);  // Database size at commit.
+    return encodeTransactionPart(record, part);
+  };
+  PeerJournalFile::Position keptPart;
   {
     PeerJournalFile writer(files / "1.data", RECORD_LIMIT);
     for (const auto& source : {SOURCE, later, otherNode, otherInstance}) {
       for (uint64_t sequence : {5, 6}) writer.append(source, encodedRecord(source.nodeEpoch, sequence));
     }
     writer.append(later, encodedRecord(later.nodeEpoch, 7));
+    writer.append(SOURCE, partBytes(9, group.txn, {9, 0, false}), true);
+    writer.append(later, partBytes(11, group.txn, {9, 1, true}), true);  // Late part beyond the range.
+    keptPart = writer.append(later, partBytes(12, group.txn + 1, {12, 0, true}), true);
   }
-  std::vector<Disposition> staged;
+  std::vector<std::pair<PeerJournalSource, uint64_t>> staged;
   const auto replay = [&](std::pmr::memory_resource& memory) {
     staged.clear();
     return Recovery::replayStartup(directory, "holder", stackId, {RECORD_LIMIT, RECORD_LIMIT, 4}, memory,
-        [&](uint64_t generation, PeerJournalFile::Entry&& entry, const PeerJournalControlReplay* controls) {
-      KJ_REQUIRE(generation == 1);
-      const auto record = decodeLogRecordMetadata(entry.encoded);
-      KJ_REQUIRE(record.has_value());
-      staged.push_back(controls ? controls->classify(entry.source, *record, nullptr) : Disposition::KEEP);
+        [&](PeerJournalDataLocation location, PeerJournalSource&& source, TransactionRecord&& metadata) {
+      const auto sequence = metadata.record.nodeSeq;
+      KJ_REQUIRE(location.generation == 1 && metadata.record.header.empty() && metadata.record.frameBytes.empty());
+      if (sequence == 12) {
+        KJ_REQUIRE(metadata.part.has_value() && metadata.part->firstSequence == 12 && metadata.part->final);
+        KJ_REQUIRE(location.frame.offset == keptPart.offset && location.frame.end == keptPart.end);
+      } else {
+        KJ_REQUIRE(!metadata.part.has_value());
+      }
+      staged.emplace_back(std::move(source), sequence);
     });
   };
-  const std::vector<Disposition> expected{
-    Disposition::RETIRED, Disposition::EXCLUDED, Disposition::RETIRED, Disposition::EXCLUDED,
-    Disposition::EXCLUDED, Disposition::KEEP, Disposition::KEEP, Disposition::KEEP, Disposition::KEEP,
+  const std::vector<std::pair<PeerJournalSource, uint64_t>> expected{
+    {otherNode, 6}, {otherInstance, 5}, {otherInstance, 6}, {later, 7}, {later, 12},
   };
   std::array<std::byte, 4096> storage;
   std::pmr::monotonic_buffer_resource memory(storage.data(), storage.size(), std::pmr::null_memory_resource());
   {
     const auto restored = replay(memory);
     KJ_REQUIRE(restored.scan.status == Status::SCANNED && restored.scan.journalId == identity);
-    KJ_REQUIRE(staged == expected && restored.controls.has_value());
+    KJ_REQUIRE(restored.controls.has_value() && staged == expected);
     const auto* controls = restored.controls->find(later);
     KJ_REQUIRE(controls != nullptr && controls == restored.controls->find(SOURCE) && controls->trimmedThrough() == 5);
     KJ_REQUIRE(restored.controls->find(otherInstance) == nullptr);
@@ -1103,13 +1131,18 @@ void replaysStartupControls(const std::filesystem::path& directory) {
   KJ_REQUIRE(!exhausted.controls.has_value() && staged.empty());
   KJ_REQUIRE(exhausted.scan.refusal == "peer journal startup memory allocation failed");
 
-  // A later corrupt data file invalidates the staged controls even after
-  // the earlier file reached the provisional visitor.
+  // A later conflicting or damaged frame invalidates the staged controls
+  // even after the earlier file reached the provisional visitor.
   const auto corrupt = files / "2.data";
   {
     PeerJournalFile writer(corrupt, RECORD_LIMIT);
-    writer.append(later, encodedRecord(later.nodeEpoch, 8));
+    writer.append(later, encodedRecord(later.nodeEpoch, 10));  // Claims a position in the excluded group.
   }
+  memory.release();
+  const auto conflict = replay(memory);
+  KJ_REQUIRE(conflict.scan.status == Status::INCOMPLETE && conflict.scan.journalId == identity);
+  KJ_REQUIRE(!conflict.controls.has_value() && staged == expected);
+  KJ_REQUIRE(conflict.scan.refusal.find("startup data conflicts with replayed controls") != std::string::npos);
   int rawFd;
   KJ_SYSCALL(rawFd = ::open(corrupt.c_str(), O_RDWR | O_CLOEXEC));
   const kj::AutoCloseFd fd(rawFd);
