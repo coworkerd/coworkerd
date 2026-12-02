@@ -49,6 +49,25 @@ public:
     End end;
   };
 
+  // Pin a selected data file for indexed reads. Run opening and reading off
+  // the node loop. The caller owns generation selection and live eligibility.
+  class Reader {
+  public:
+    Reader(std::filesystem::path path, uint32_t recordLimit);
+    Reader(Reader&&) noexcept = default;
+    ~Reader() noexcept;
+
+    // Read one complete checked frame at exactly the supplied extent.
+    // Throw on an extent mismatch, invalid frame, read limit or I/O failure.
+    Entry read(Position position) const;
+
+  private:
+    std::filesystem::path path;
+    kj::AutoCloseFd fd;
+    const uint32_t recordLimit;
+    const uint64_t bytes;
+  };
+
   class Closed {
   public:
     Closed(Closed&&) noexcept = default;
@@ -92,6 +111,8 @@ private:
   static bool validateRecord(const PeerJournalSource& source, std::string_view encoded,
       uint32_t recordLimit, bool multipart, TransactionRecord& metadata);
   static uint64_t entryBytes(const PeerJournalSource& source, size_t encodedBytes);
+  static Scan scanFrame(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit,
+      kj::FunctionParam<void(Entry&&)>& visit);
   Position appendValidated(const PeerJournalSource& source, std::string_view encoded);
 
   std::filesystem::path path;
@@ -215,10 +236,24 @@ public:
     std::optional<PeerJournalFile::Scan> checked;
   };
 
+  struct MissingGeneration {
+    Kind kind;
+    uint64_t generation;
+  };
+
   struct Scan {
     End end = End::CLEAN;
     uint64_t diskBytes = 0;
     std::vector<Extent> extents;
+    std::optional<MissingGeneration> firstMissing;
+  };
+
+  struct StartupScan {
+    enum class Status { ABSENT, SCANNED, INCOMPLETE };
+    Status status = Status::INCOMPLETE;
+    std::optional<std::string> journalId;
+    std::optional<Scan> files;
+    std::string refusal;
   };
 
   // Preflight the directory bounds and names before calling either visitor.
@@ -229,6 +264,22 @@ public:
   static Scan scan(const std::filesystem::path& directory, Limits limits,
       kj::FunctionParam<void(uint64_t generation, PeerJournalControl&&)> visitControl,
       kj::FunctionParam<void(uint64_t generation, PeerJournalFile::Entry&&)> visitData);
+
+  // Inspect a stopped journal off the node loop under its verified binding.
+  // Report local failures so membership can continue while it waits for
+  // coverage. Identify an empty unpublished journal for operator cleanup.
+  // A reserved "rewrite" directory marks interrupted publication.
+  // Refuse gaps until startup can verify durable retirement evidence. A
+  // successful scan alone cannot detect a missing last generation or prove sync.
+  static StartupScan scanStartup(const std::filesystem::path& directory, const std::string& nodeId,
+      std::string_view stackId, Limits limits,
+      kj::FunctionParam<void(uint64_t generation, PeerJournalControl&&)> visitControl,
+      kj::FunctionParam<void(uint64_t generation, PeerJournalFile::Entry&&)> visitData);
+
+private:
+  static Scan scanFiles(const std::filesystem::path& directory, Limits limits, bool requireContiguousGenerations,
+      kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
+      kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData);
 };
 
 }  // namespace coworkerd
