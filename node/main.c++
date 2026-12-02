@@ -636,15 +636,19 @@ public:
     std::string direction, cause;
     uint64_t toWorker = 0, toClient = 0;
   };
-  WebSocketRegistry(uint32_t ingressLimit, uint64_t frameLimit)
-      : ingressLimit(ingressLimit), frames(frameLimit) {}
+  WebSocketRegistry(uint32_t ingressLimit, bool limitedByDescriptors, uint64_t frameLimit)
+      : ingressLimit(ingressLimit), limitedByDescriptors(limitedByDescriptors), frames(frameLimit) {}
   uint32_t limit() const { return ingressLimit; }
   uint32_t inUse() const { return ingressInUse; }
+  const char* fullReason() const {
+    return limitedByDescriptors ? "node descriptors" : "the node's ingress WebSocket capacity is full";
+  }
+  void noteRefusal(const std::string& tenant) { ++refusedByTenant[tenant]; }
   coworkerd::DurableSocketFrameBudget& frameBudget() { return frames; }
   // Reserve before dispatch so that upgrades in progress and open connections both count.
   bool reserve(const std::string& tenant) {
-    if (ingressLimit != 0 && ingressInUse >= ingressLimit) {
-      ++refusedByTenant[tenant];
+    if (ingressInUse >= ingressLimit) {
+      noteRefusal(tenant);
       return false;
     }
     ++places[tenant];
@@ -794,6 +798,7 @@ private:
   }
   struct Totals { std::map<std::string, uint64_t> codes, causes; uint64_t toWorker = 0, toClient = 0; };
   const uint32_t ingressLimit;
+  const bool limitedByDescriptors;
   coworkerd::DurableSocketFrameBudget frames;
   uint32_t ingressInUse = 0;
   std::set<Relay*> relays;
@@ -1754,8 +1759,8 @@ public:
         std::min(serverConfig.rejectionAvoidMs, serverConfig.avoidMaxMs)};
   }
 
-  std::optional<InvocationRejection> ordinaryNodeMemoryRefusal(bool root) {
-    const auto* reason = memory.ordinaryDaemonRefusal();
+  std::optional<InvocationRejection> ordinaryNodeMemoryRefusal(bool root, bool upgrade = false) {
+    const auto* reason = upgrade ? memory.webSocketDaemonRefusal() : memory.ordinaryDaemonRefusal();
     if (reason == nullptr) return std::nullopt;
     auto value = refusal("OVERLOADED", reason, 503, root);
     value.notExecuted = value.retryable = true;
@@ -3831,8 +3836,9 @@ private:
   std::map<std::string, uint64_t> nextArrivalOrder;
   LeaseConfig leaseConfig;
   ServerConfig serverConfig;
-  WebSocketRegistry webSocketRegistry{
-      serverConfig.webSocketsPerNode, serverConfig.durableSocketFrameBytesPerNode};
+  WebSocketRegistry webSocketRegistry{serverConfig.webSocketAdmissionLimit,
+      serverConfig.webSocketsPerNode == 0 || serverConfig.webSocketDescriptorLimit < serverConfig.webSocketsPerNode,
+      serverConfig.durableSocketFrameBytesPerNode};
   capnp::CapabilityServerSet<rpc::EventDispatcher> localDispatchers;
   DurableSocketDispatch durableSocketDispatch;
   // What the forked log writers hide on this node, and which calls with secrets it starts
@@ -9934,17 +9940,19 @@ private:
         response, deadline)) co_return;
     if (timing) timing->target = selected.version->key();
     pathMark(timing, "route");
-    if (auto refused = server.ordinaryNodeMemoryRefusal(true)) {
+    const bool upgrade = method == kj::HttpMethod::GET && headers.isWebSocket();
+    if (auto refused = server.ordinaryNodeMemoryRefusal(true, upgrade)) {
+      if (upgrade) server.webSockets().noteRefusal(coworkerd::tenantOf(selected.version->workerId));
       server.observeLocalRefusal(*refused, "localIngress");
       co_return co_await sendText(response, 503, "Service Unavailable", refusalBody(*refused, deadline), "application/json");
     }
     // Only the node holding the client socket charges a place. Refuse a full node before dispatch.
     std::unique_ptr<IngressWebSocket> webSocket;
-    if (method == kj::HttpMethod::GET && headers.isWebSocket()) {
+    if (upgrade) {
       auto& sockets = server.webSockets();
       webSocket = std::make_unique<IngressWebSocket>(sockets, coworkerd::tenantOf(selected.version->workerId));
       if (!webSocket->reserved) {
-        auto refused = server.refusal("WEBSOCKET_NODE_CAPACITY", "the node's ingress WebSocket capacity is full", 503, true);
+        auto refused = server.refusal("WEBSOCKET_NODE_CAPACITY", sockets.fullReason(), 503, true);
         refused.inFlight = sockets.inUse();
         refused.limit = sockets.limit();
         refused.notExecuted = refused.retryable = true;
@@ -10734,9 +10742,10 @@ void applyNodeDescriptorLimit(ServerConfig& config) {
     limits.rlim_cur = static_cast<rlim_t>(desired);
     KJ_SYSCALL(setrlimit(RLIMIT_NOFILE, &limits), "cannot set node descriptor soft limit", desired);
   }
-  config.webSocketsPerNode = plan.webSockets;
-  if (plan.webSockets < plan.requested) {
-    std::cout << "[server] {\"event\":\"warning\",\"subject\":\"ingress-websocket-capacity\",\"requested\":" << plan.requested
+  config.webSocketAdmissionLimit = plan.webSockets;
+  config.webSocketDescriptorLimit = plan.descriptorWebSockets;
+  if (config.webSocketsPerNode > plan.webSockets) {
+    std::cout << "[server] {\"event\":\"warning\",\"subject\":\"ingress-websocket-capacity\",\"requested\":" << config.webSocketsPerNode
               << ",\"effective\":" << plan.webSockets << ",\"hardDescriptorLimit\":" << hard
               << ",\"poolDescriptors\":" << poolDescriptors << '}' << std::endl;
   }
@@ -10806,7 +10815,7 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
       << "},\"suspects\":{\"baseMs\":" << c.suspectBaseMs << ",\"maxMs\":" << c.suspectMaxMs
       << ",\"probation\":" << b(c.suspectProbation)
       << "},\"drainTimeoutMs\":" << c.drainTimeoutMs << ",\"loadCheck\":" << b(c.loadCheck)
-      << ",\"ingress\":{\"webSocketsPerNode\":" << c.webSocketsPerNode
+      << ",\"ingress\":{\"webSocketsPerNode\":" << c.webSocketAdmissionLimit
       << ",\"tcpKeepalive\":{\"idleSeconds\":" << c.ingressKeepalive.idleSeconds
       << ",\"intervalSeconds\":" << c.ingressKeepalive.intervalSeconds << ",\"probes\":" << c.ingressKeepalive.probes << "}}"
       << ",\"durableObjects\":{\"processes\":" << c.processPool.durableProcesses
@@ -11392,7 +11401,7 @@ int runSelfCheck(const std::vector<std::string>& args) {
     applyProcessPoolEnvironment(launch->config);
     applyNodeDescriptorLimit(launch->config);
     report("configuration", true, ",\"configFile\":\"" + jsonEscape(launch->configFile.string()) + "\",\"nodeId\":\"" +
-        jsonEscape(launch->config.serverId) + "\",\"webSocketsPerNode\":" + std::to_string(launch->config.webSocketsPerNode));
+        jsonEscape(launch->config.serverId) + "\",\"webSocketsPerNode\":" + std::to_string(launch->config.webSocketAdmissionLimit));
   } catch (const kj::Exception& error) {
     report("configuration", false, ",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
     std::cout << "[check] {\"event\":\"result\",\"ok\":false}" << std::endl;

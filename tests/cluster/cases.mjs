@@ -150,7 +150,6 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     const limitedState = await cluster.state(node);
     assert.equal(limitedState.webSockets.limitPerNode, 2);
     const otherState = await cluster.state(otherNode);
-    assert.equal(otherState.webSockets.limitPerNode, 2048);
     const descriptorLimits = async (member, state) => {
       const output = await cluster.compose(['exec', '-T', member, 'cat', `/proc/${state.server.pid}/limits`]);
       const limits = output.match(/^Max open files\s+(\d+)\s+(\d+)\s/m);
@@ -160,8 +159,9 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     const [soft, hard] = await descriptorLimits(otherNode, otherState);
     const { count, quarantineProcesses, durableProcesses } = otherState.processes.configuration;
     const fixed = 512 + 128 * (count + quarantineProcesses + 1 + durableProcesses);
+    assert.equal(otherState.webSockets.limitPerNode, Math.floor((hard - fixed - count - quarantineProcesses) / 2));
     const defaultSoft = Math.max(1024, fixed + count + quarantineProcesses + 2 * otherState.webSockets.limitPerNode);
-    assert.equal(soft, defaultSoft, 'the default reserves descriptors for the default WebSocket ceiling');
+    assert.equal(soft, defaultSoft, 'the default raises the soft limit for the descriptor-backed ceiling');
     assert.equal(hard, 524288);
     assert.equal(otherState.processes.invocationDescriptors.limit, soft - fixed);
     if (handshakesOnly) {
@@ -230,9 +230,10 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     assert.equal(denied.statusCode, 503);
     let body = '';
     for await (const chunk of denied) body += chunk;
-    const { code, limit, inFlight, dispatched, retryable } = JSON.parse(body);
-    assert.deepEqual({ code, limit, inFlight, dispatched, retryable },
-      { code: 'WEBSOCKET_NODE_CAPACITY', limit: 2, inFlight: 2, dispatched: false, retryable: true });
+    const { code, reason, limit, inFlight, dispatched, retryable } = JSON.parse(body);
+    assert.deepEqual({ code, reason, limit, inFlight, dispatched, retryable },
+      { code: 'WEBSOCKET_NODE_CAPACITY', reason: "the node's ingress WebSocket capacity is full",
+        limit: 2, inFlight: 2, dispatched: false, retryable: true });
     assert.deepEqual(await workerCall(cluster, node, second, 'socket'), { status: 200, text: 'ready' });
     await open(otherNode, second);
 
