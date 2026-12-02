@@ -371,6 +371,101 @@ using Drop = PeerJournalControl::Drop;
 using DropGroup = PeerJournalControl::DropGroup;
 using JournalEnd = PeerJournalFile::Scan::End;
 
+void scansJournalDirectory(const std::filesystem::path& directory) {
+  using Recovery = PeerJournalRecovery;
+  using End = Recovery::End;
+  using Kind = Recovery::Kind;
+  KJ_REQUIRE(std::filesystem::create_directory(directory));
+  std::vector<std::pair<Kind, uint64_t>> visited;
+  const auto scan = [&](Recovery::Limits limits) {
+    visited.clear();
+    return Recovery::scan(directory, limits,
+        [&](uint64_t generation, PeerJournalControl&& control) {
+      KJ_REQUIRE(control.source.receiverEpoch == SOURCE.receiverEpoch);
+      KJ_REQUIRE(std::get<Trim>(control.operation).through == generation);
+      visited.emplace_back(Kind::CONTROL, generation);
+    }, [&](uint64_t generation, PeerJournalFile::Entry&& entry) {
+      KJ_REQUIRE(entry.source.receiverEpoch == SOURCE.receiverEpoch + 1);
+      KJ_REQUIRE(entry.encoded == encodedRecord(SOURCE.nodeEpoch, generation));
+      visited.emplace_back(Kind::DATA, generation);
+    });
+  };
+  const Recovery::Limits limits{RECORD_LIMIT, RECORD_LIMIT, 5};
+  const auto empty = scan(limits);
+  KJ_REQUIRE(empty.end == End::CLEAN && empty.extents.empty() && empty.diskBytes == 0 && visited.empty());
+
+  // The filesystem enumeration and lexical filename order need not match the
+  // replay order. A failed empty file can have left a gap in generations.
+  for (const uint64_t generation : {10, 2}) {
+    PeerJournalControlFile file(directory / (std::to_string(generation) + ".control"), RECORD_LIMIT, RECORD_LIMIT);
+    file.appendAndSync({SOURCE, Trim{generation}});
+  }
+  auto source = SOURCE;
+  ++source.receiverEpoch;
+  const auto latePath = directory / "10.data";
+  uint64_t lastValidBytes;
+  {
+    PeerJournalFile file(latePath, RECORD_LIMIT);
+    lastValidBytes = file.append(source, encodedRecord(source.nodeEpoch, 10)).end;
+    file.append(source, encodedRecord(source.nodeEpoch, 11));
+  }
+  {
+    PeerJournalFile file(directory / "2.data", RECORD_LIMIT);
+    file.append(source, encodedRecord(source.nodeEpoch, 2));
+  }
+  const auto preparedPath = directory / "11.data";
+  { PeerJournalFile prepared(preparedPath, RECORD_LIMIT); }
+  std::filesystem::resize_file(latePath, lastValidBytes + 1);
+  const auto repairable = scan(limits);
+  const std::vector<std::pair<Kind, uint64_t>> inOrder{
+    {Kind::CONTROL, 2}, {Kind::CONTROL, 10}, {Kind::DATA, 2}, {Kind::DATA, 10}};
+  KJ_REQUIRE(repairable.end == End::REPAIRABLE_TAIL && visited == inOrder);
+  KJ_REQUIRE(repairable.extents.size() == 5);
+  const auto& torn = repairable.extents[3];
+  KJ_REQUIRE(torn.kind == Kind::DATA && torn.generation == 10 && torn.bytes == lastValidBytes + 1);
+  KJ_REQUIRE(torn.checked && torn.checked->end == JournalEnd::TORN && torn.checked->through == lastValidBytes);
+  KJ_REQUIRE(repairable.extents[4].checked && repairable.extents[4].checked->end == JournalEnd::COMPLETE);
+  KJ_REQUIRE(std::filesystem::file_size(latePath) == lastValidBytes + 1, "startup scan must not modify files");
+
+  for (const Recovery::Limits bound : {
+         Recovery::Limits{RECORD_LIMIT, repairable.diskBytes - 1, limits.files},
+         Recovery::Limits{RECORD_LIMIT, limits.diskBytes, limits.files - 1}}) {
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { scan(bound); }) != nullptr && visited.empty());
+  }
+  const auto alias = directory / "03.data";
+  std::filesystem::copy_file(latePath, alias);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { scan({RECORD_LIMIT, RECORD_LIMIT, 6}); }) != nullptr && visited.empty());
+  KJ_REQUIRE(std::filesystem::remove(alias));
+  std::filesystem::create_symlink(latePath, directory / "3.data");
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { scan({RECORD_LIMIT, RECORD_LIMIT, 6}); }) != nullptr && visited.empty());
+  KJ_REQUIRE(std::filesystem::remove(directory / "3.data"));
+
+  KJ_REQUIRE(std::filesystem::remove(preparedPath));
+  {
+    PeerJournalFile file(preparedPath, RECORD_LIMIT);
+    file.append(source, encodedRecord(source.nodeEpoch, 11));
+  }
+  const auto incomplete = scan(limits);
+  KJ_REQUIRE(incomplete.end == End::INCOMPLETE && visited == inOrder && !incomplete.extents[4].checked);
+
+  std::filesystem::resize_file(latePath, lastValidBytes);
+  auto allEntries = inOrder;
+  allEntries.emplace_back(Kind::DATA, 11);
+  KJ_REQUIRE(scan(limits).end == End::CLEAN && visited == allEntries);
+
+  // A torn control before a newer control prevents data replay even when all
+  // data files are readable. A too-small reader also leaves coverage unknown.
+  const auto earlyControl = directory / "2.control";
+  std::filesystem::resize_file(earlyControl, std::filesystem::file_size(earlyControl) - 1);
+  const auto invalidControl = scan(limits);
+  KJ_REQUIRE(invalidControl.end == End::INCOMPLETE && visited.empty() &&
+      invalidControl.extents.front().checked && invalidControl.extents.front().checked->end == JournalEnd::TORN);
+  KJ_REQUIRE(std::filesystem::remove(earlyControl));
+  const auto overflow = scan({32, RECORD_LIMIT, 5});
+  KJ_REQUIRE(overflow.end == End::INCOMPLETE && visited.empty() &&
+      overflow.extents.front().checked && overflow.extents.front().checked->end == JournalEnd::RECORD_LIMIT);
+}
+
 void controlsSurviveProcessKill(const std::filesystem::path& path) {
   const PeerJournalSource newerReceiver{SOURCE.nodeId, SOURCE.nodeEpoch, SOURCE.instance, SOURCE.receiverEpoch + 1};
   const PeerJournalSource otherInstance{SOURCE.nodeId, SOURCE.nodeEpoch, "other-process", SOURCE.receiverEpoch};
@@ -661,6 +756,7 @@ void runPeerJournalTests() {
   survivesProcessKill(directory / "crash");
   checksIncompleteAndCorruptFiles(directory);
   shortWritePreservesCreditedPrefix(directory / "short-write");
+  scansJournalDirectory(directory / "startup");
 #ifdef __linux__
   failedSyncIsPermanent(directory / "sync-error");
   closeFailurePreservesSync(directory / "close-error");
