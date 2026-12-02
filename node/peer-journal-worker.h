@@ -10,6 +10,7 @@ namespace coworkerd {
 // durable exclusions must be installed before a node exposes this worker.
 class PeerJournalWorker {
   class Impl;
+  struct ReadLease {};
 
 public:
   using Clock = std::chrono::steady_clock;
@@ -60,6 +61,19 @@ public:
     std::string refusal;
     std::shared_ptr<const PeerJournalControl> control = {};
   };
+  class StagedRead {
+  public:
+    StagedRead(StagedRead&&) noexcept = default;
+    const PeerJournalFile::Entry& entry() const { return frame; }
+
+  private:
+    friend class Impl;
+    StagedRead(std::shared_ptr<ReadLease> lease, PeerJournalFile::Entry frame)
+        : lease(std::move(lease)), frame(std::move(frame)) {}
+    // Destroy the frame before releasing its staging slot.
+    std::shared_ptr<ReadLease> lease;
+    PeerJournalFile::Entry frame;
+  };
   struct Snapshot {
     uint64_t reservedBytes, appendedBytes, syncedBytes;
     std::chrono::milliseconds oldestUnsynced;
@@ -78,11 +92,12 @@ public:
   kj::Promise<Validation> validate(
       PeerJournalSource source, std::shared_ptr<const std::string> encoded, bool multipart = false);
   kj::Promise<Receipt> append(Validated record, Clock::time_point admittedAt);
-  // Blocking read of one frame from a generation covered by a successful
-  // sync. Call on a read worker with staging reserved. The caller rechecks
-  // live fence, control and eligibility state after the read.
-  PeerJournalFile::Entry readSynced(const PeerJournalDataLocation& location,
-      const PeerJournalSource& expected, uint64_t ownerSequence) const;
+  // One off-loop read from a generation covered by a completed sync. Refuse
+  // while an earlier read or its result holds the one-frame staging slot.
+  // The caller rechecks live fences, controls and eligibility after the read
+  // and reserves its own staging for any copies retained after this result.
+  kj::Promise<StagedRead> readSynced(
+      PeerJournalDataLocation location, PeerJournalSource expected, uint64_t ownerSequence);
   // Charge one framed position for TRIM or the full DROP position count.
   // The materializer runs synchronously after disk and queue admission.
   ControlAdmission appendControl(PeerJournalSource source, size_t positions,

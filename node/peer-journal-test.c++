@@ -1,5 +1,4 @@
 #include "peer-journal.h"
-#include "background-value.h"
 #include "durable-log.h"
 #include "durable-transaction.h"
 #include "peer-journal-worker.h"
@@ -34,6 +33,7 @@ struct IoGate {
 };
 std::atomic<IoGate*> nextWriteGate = nullptr;
 std::atomic<IoGate*> nextSyncGate = nullptr;
+std::atomic<IoGate*> nextReadGate = nullptr;
 std::atomic<unsigned> shortWriteSteps = 0;
 
 void enterGate(std::atomic<IoGate*>& next) {
@@ -68,6 +68,11 @@ struct PausedIo {
   IoGate gate{*entered.fulfiller, permission.get_future().share(), std::this_thread::get_id()};
   bool released = false;
 };
+}
+extern "C" ssize_t __real_pread(int fd, void* buffer, size_t count, off_t offset);
+extern "C" ssize_t __wrap_pread(int fd, void* buffer, size_t count, off_t offset) {
+  enterGate(nextReadGate);
+  return __real_pread(fd, buffer, count, offset);
 }
 extern "C" int __real_fdatasync(int fd);
 extern "C" int __wrap_fdatasync(int fd) {
@@ -1094,15 +1099,10 @@ void runPeerJournalWorkerTests() {
     KJ_REQUIRE(result.record.has_value() && result.refusal.empty());
     return std::move(*result.record);
   };
-  const auto eventLoop = std::this_thread::get_id();
   auto read = [&](PeerJournalWorker& target, const PeerJournalWorker::Receipt& receipt,
                   PeerJournalSource expected, uint64_t sequence) {
     KJ_REQUIRE(receipt.position.has_value());
-    const PeerJournalDataLocation location{receipt.dataGeneration, *receipt.position};
-    return backgroundValue([&target, location, expected = std::move(expected), sequence, eventLoop] {
-      KJ_REQUIRE(std::this_thread::get_id() != eventLoop, "journal read must run off the node loop");
-      return target.readSynced(location, expected, sequence);
-    });
+    return target.readSynced({receipt.dataGeneration, *receipt.position}, std::move(expected), sequence);
   };
   auto refusedRead = [&](PeerJournalWorker& target, const PeerJournalWorker::Receipt& receipt,
                          const PeerJournalSource& expected, uint64_t sequence, std::string_view reason) {
@@ -1154,14 +1154,45 @@ void runPeerJournalWorkerTests() {
   releaseSync.set_value();
   until([&] { return worker.snapshot().syncedBytes == 3 * entrySize; });
   KJ_REQUIRE(worker.creditRefusal().empty());
-  const auto recovered = read(worker, firstReceipt, SOURCE, 1).wait(io.waitScope);
-  KJ_REQUIRE(recovered.nodeSequence == 1 && recovered.encoded == *data(1));
+  constexpr auto BUSY_READ = "peer journal read staging is in use";
+  PeerJournalWorker::Receipt fourth;
+  {
+    PausedIo diskRead(nextReadGate);
+    auto pending = read(worker, firstReceipt, SOURCE, 1);
+    diskRead.wait(timer, io.waitScope);
+    KJ_REQUIRE(!pending.poll(io.waitScope));
+    refusedRead(worker, firstReceipt, SOURCE, 1, BUSY_READ);
+    fourth = worker.append(validate(worker, 4), worker.now()).wait(io.waitScope);
+    KJ_REQUIRE(fourth.position.has_value() && fourth.dataGeneration == 4);
+    diskRead.resume();
+    const auto recovered = pending.wait(io.waitScope);
+    KJ_REQUIRE(recovered.entry().nodeSequence == 1 && recovered.entry().encoded == *data(1));
+    refusedRead(worker, firstReceipt, SOURCE, 1, BUSY_READ);
+  }
+  {
+    PausedIo diskRead(nextReadGate);
+    {
+      auto cancelled = read(worker, firstReceipt, SOURCE, 1);
+      diskRead.wait(timer, io.waitScope);
+    }
+    refusedRead(worker, firstReceipt, SOURCE, 1, BUSY_READ);
+    diskRead.resume();
+    until([&] {
+      auto fault = kj::runCatchingExceptions([&] {
+        const auto recovered = read(worker, firstReceipt, SOURCE, 1).wait(io.waitScope);
+        KJ_REQUIRE(recovered.entry().nodeSequence == 1 && recovered.entry().encoded == *data(1));
+      });
+      KJ_IF_SOME(error, fault) {
+        KJ_REQUIRE(std::string_view(error.getDescription().cStr()).find(BUSY_READ) != std::string::npos);
+        return false;
+      }
+      return true;
+    });
+  }
   auto otherReceiver = SOURCE;
   ++otherReceiver.receiverEpoch;
   refusedRead(worker, firstReceipt, otherReceiver, 1, "identity differs from its receipt");
   refusedRead(worker, firstReceipt, SOURCE, 2, "identity differs from its receipt");
-  const auto fourth = worker.append(validate(worker, 4), worker.now()).wait(io.waitScope);
-  KJ_REQUIRE(fourth.position.has_value() && fourth.dataGeneration == 4);
   const auto diskFull = worker.append(validate(worker, 5), worker.now()).wait(io.waitScope);
   KJ_REQUIRE(!diskFull.position && !diskFull.dataGeneration && diskFull.refusal == "full: peer journal disk budget");
 
