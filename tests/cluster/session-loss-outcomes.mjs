@@ -5,7 +5,7 @@ const tenantName = 'session-loss-outcomes';
 
 export const sessionLossOptions = {
   singleNode: true,
-  nodeComposeResources: { cpus: 6, mem_limit: '5g', memswap_limit: '5g' },
+  nodeComposeResources: { cpus: 4, mem_limit: '5g', memswap_limit: '5g' },
   budgetLifetime: {
     tenant: tenantName,
     leaseMs: 30000,
