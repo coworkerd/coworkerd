@@ -1,0 +1,9 @@
+{
+  "buildPassed": true,
+  "rpcTestPassed": true,
+  "twoPartyPassed": false,
+  "failingTest": "Streaming over RPC then unwrap with CapabilitySet",
+  "sourceBase": "a191065a2ea566437010612732a1acac3e59219b",
+  "childSha256": "4ad5f5a33f30214cd4908a19c3422b8cfb0baa5fa5ee586b0e880093de62f471",
+  "abbaRun": false
+}

@@ -1,0 +1,5 @@
+{
+  "build/deps/deps.jsonc": "862047dcdd020006b2c1b3cba9b68c2617aa3957e97c79d130c8f5398f1d732b",
+  "build/deps/gen/deps.MODULE.bazel": "7b3df6b93048c34cee3b1784944df170cd6504b38cd84ba285b8369e579b797f",
+  "patches/capnp/0001-flush-queued-rpc-messages-with-evalLater.patch": "2232564b8856b4c6756c1bb6714a67f734ba2f025c1322e7e7ccf8dfdb5599b9"
+}

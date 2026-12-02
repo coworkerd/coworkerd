@@ -1,0 +1,4 @@
+{"at": "2026-12-03T04:30:31.261484+08:00", "kind": "start", "command": ["bash", "/evidence/build-flush-now-kernel.sh"]}
+{"at": "2026-12-03T04:30:31.262670+08:00", "kind": "child", "pid": 64040}
+{"at": "2026-12-03T04:30:48.969161+08:00", "kind": "exit", "exit": 3}
+{"at": "2026-12-03T04:30:48.970769+08:00", "kind": "released"}

@@ -2,6 +2,8 @@
 
 Team cow-b. Investigation of the landed session switch; no production source or binary was modified. All figures below are from Linux ARM64 on the same runner used by [the accepted #208 report](https://github.com/coworkerd/coworkerd/blob/024f4285ad23890d2f5f5debabec3a52de774ff5/docs/measurements/208-session-switch-2026-12-02/README.md). This directory contains raw measurements, including failures, and the diagnostic source needed to recompute the findings.
 
+Latest qualification: [child flush scheduling tests](FLUSH-TESTS.md) preserves two original-test failures and a separate ordered-completion audit; no flush ABBA has run.
+
 Latest follow-up: [initiating wakes and response batches](WAKING.md) joins every measured call to scheduler, syscall and wire evidence. The original uninstrumented overlap result is in [SCHEDULER.md](SCHEDULER.md); behavioral controls remain separately documented in [PIPELINE.md](PIPELINE.md) and [CONTROLS.md](CONTROLS.md).
 
 ## Findings and limits

@@ -1,0 +1,30 @@
+diff --git a/src/capnp/rpc-twoparty.c++ b/src/capnp/rpc-twoparty.c++
+--- a/src/capnp/rpc-twoparty.c++
++++ b/src/capnp/rpc-twoparty.c++
+@@ -173,7 +173,7 @@ public:
+     }
+ 
+     // Instead of sending each new message as soon as possible, we attempt to batch together small
+-    // messages by delaying when we send them using evalLast. This allows us to group together
++    // messages by delaying when we send them using evalLater. This allows us to group together
+     // related small messages, reducing the number of syscalls we make.
+     auto& previousWrite = KJ_ASSERT_NONNULL(network.previousWrite, "already shut down");
+     bool alreadyPendingSend = !network.queuedMessages.empty();
+@@ -181,7 +181,7 @@ public:
+     network.currentQueueSize += message.sizeInWords() * sizeof(word);
+     network.queuedMessages.add(addRefToThis());
+     if (alreadyPendingSend) {
+-      // The first send sets up an evalLast that will clear out pendingMessages when it's sent.
++      // The first send sets up an evalLater that will clear out pendingMessages when it's sent.
+       // If pendingMessages is non-empty, then there must already be a callback waiting to send
+       // them.
+       return;
+@@ -189,7 +189,7 @@ public:
+ 
+     // On the other hand, if pendingMessages was empty, then we should set up the delayed write.
+     network.previousWrite = previousWrite.then([&network = network, sendTime]() {
+-      return kj::evalLast([&network, sendTime]() -> kj::Promise<void> {
++      return kj::evalLater([&network, sendTime]() -> kj::Promise<void> {
+         network.currentOutgoingMessageSendTime = sendTime;
+         // Swap out the connection's pending messages and write all of them together.
+         auto ownMessages = kj::mv(network.queuedMessages);

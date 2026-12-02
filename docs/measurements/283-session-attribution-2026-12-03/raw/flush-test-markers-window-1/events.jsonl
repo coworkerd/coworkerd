@@ -1,0 +1,4 @@
+{"at": "2026-12-03T04:28:00.456610+08:00", "kind": "start", "command": ["bash", "/evidence/run-flush-test-markers.sh"]}
+{"at": "2026-12-03T04:28:00.457775+08:00", "kind": "child", "pid": 63116}
+{"at": "2026-12-03T04:28:09.482707+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T04:28:09.483945+08:00", "kind": "released"}

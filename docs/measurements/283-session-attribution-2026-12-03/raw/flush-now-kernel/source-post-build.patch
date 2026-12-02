@@ -1,0 +1,58 @@
+diff --git a/MODULE.bazel.lock b/MODULE.bazel.lock
+index 772e7aeb7..34c815784 100644
+--- a/MODULE.bazel.lock
++++ b/MODULE.bazel.lock
+@@ -403,7 +403,7 @@
+     "//:build/exts/http.bzl%http": {
+       "general": {
+         "bzlTransitiveDigest": "lksDakQ95oEFORvJNz9h3HIeEU0Yq5LQHwzwcBqToDg=",
+-        "usagesDigest": "siht1UE/oFJOeWedSzE3AAUW3B8fmNy3eVRScib2JXg=",
++        "usagesDigest": "wFURAzRdxPqcrwF54LkZmwhLxJguE8z1Nsfoy9zHgGc=",
+         "recordedInputs": [
+           "REPO_MAPPING:,bazel_tools bazel_tools",
+           "REPO_MAPPING:,workerd "
+@@ -422,9 +422,11 @@
+               "patch_args": [],
+               "patch_cmds": [],
+               "patch_cmds_win": [],
+-              "patch_strip": 0,
++              "patch_strip": 1,
+               "patch_tool": "",
+-              "patches": [],
++              "patches": [
++                "@@//:patches/capnp/0001-flush-queued-rpc-messages-with-evalNow.patch"
++              ],
+               "remote_file_integrity": {},
+               "remote_file_urls": {},
+               "remote_module_file_integrity": "",
+diff --git a/build/deps/deps.jsonc b/build/deps/deps.jsonc
+index e475670a0..029f402d4 100644
+--- a/build/deps/deps.jsonc
++++ b/build/deps/deps.jsonc
+@@ -34,6 +34,11 @@
+       "owner": "capnproto",
+       "repo": "capnproto",
+       "branch": "v2",
++      "freeze_commit": "4eefccbcf5ea704981a509005ce4f991cf93054f",
++      "freeze_sha256": "d7074a849975b8828b8d5811903fe44ca06182e87659ede6bd73c7ca30521a95",
++      "patches": [
++        "//:patches/capnp/0001-flush-queued-rpc-messages-with-evalNow.patch"
++      ],
+       "extra_strip_prefix": "/c++"
+     },
+     // We want to avoid version skew with v8, so we use identical versions. Keep this
+diff --git a/build/deps/gen/deps.MODULE.bazel b/build/deps/gen/deps.MODULE.bazel
+index 7ab5b69a4..4c7591ce0 100644
+--- a/build/deps/gen/deps.MODULE.bazel
++++ b/build/deps/gen/deps.MODULE.bazel
+@@ -27,6 +27,10 @@ bazel_dep(name = "brotli", version = "1.2.1")
+ # capnp-cpp
+ http.archive(
+     name = "capnp-cpp",
++    patch_strip = 1,
++    patches = [
++        "//:patches/capnp/0001-flush-queued-rpc-messages-with-evalNow.patch",
++    ],
+     sha256 = "d7074a849975b8828b8d5811903fe44ca06182e87659ede6bd73c7ca30521a95",
+     strip_prefix = "capnproto-capnproto-4eefccb/c++",
+     type = "tgz",

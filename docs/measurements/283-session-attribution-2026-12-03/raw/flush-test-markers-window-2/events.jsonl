@@ -1,0 +1,4 @@
+{"at": "2026-12-03T04:29:00.274284+08:00", "kind": "start", "command": ["bash", "/evidence/run-flush-test-markers-verbose.sh"]}
+{"at": "2026-12-03T04:29:00.275410+08:00", "kind": "child", "pid": 63377}
+{"at": "2026-12-03T04:29:06.822039+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T04:29:07.551877+08:00", "kind": "released"}

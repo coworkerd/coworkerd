@@ -1,0 +1,40 @@
+--- a/src/capnp/rpc-twoparty-test.c++
++++ b/src/capnp/rpc-twoparty-test.c++
+@@ -1020,6 +1020,8 @@
+   // We should have sent... several.
+   KJ_EXPECT(count > 10);
+ 
++  KJ_LOG(INFO, "cow283 streaming window filled", count);
++
+   // Now try to unwrap.
+   auto unwrapPromise = capSet.getLocalServer(clientCap);
+ 
+@@ -1028,7 +1030,9 @@
+ 
+   // So do that.
+   paf.fulfiller->fulfill(tpServer.bootstrap().castAs<test::TestStreaming>());
++  KJ_LOG(INFO, "cow283 before client whenResolved wait");
+   clientCap.whenResolved().wait(waitScope);
++  KJ_LOG(INFO, "cow283 after client whenResolved wait");
+ 
+   // But the unwrap still doesn't resolve because streaming requests are queued up.
+   KJ_EXPECT(!unwrapPromise.poll(waitScope));
+@@ -1037,7 +1041,9 @@
+   KJ_ASSERT_NONNULL(server.fulfiller)->fulfill();
+ 
+   // All of our call promises have now completed from the client's perspective.
++  KJ_LOG(INFO, "cow283 before credit wait after one fulfillment");
+   promise.wait(waitScope);
++  KJ_LOG(INFO, "cow283 after credit wait after one fulfillment");
+ 
+   // But we still can't unwrap, because calls are queued server-side.
+   KJ_EXPECT(!unwrapPromise.poll(waitScope));
+@@ -1075,6 +1081,8 @@
+   // But our last stream call still isn't done.
+   KJ_EXPECT(!promise.poll(waitScope));
+ 
++  KJ_LOG(INFO, "cow283 before final local completion");
++
+   // Finish it.
+   KJ_ASSERT_NONNULL(server.fulfiller)->fulfill();
+   promise.wait(waitScope);

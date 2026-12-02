@@ -1,0 +1,10 @@
+{
+  "control": {
+    "src/capnp/rpc-twoparty.c++": "fb8bcabff934b7452d7c04a0ffccf9209c98589cc120f71235b80d21db836788",
+    "src/capnp/rpc-twoparty-test.c++": "34132215f73d13fbe06bc3046c9a013faaf5d60eba668b393d52d7bca6a01db1"
+  },
+  "candidate": {
+    "src/capnp/rpc-twoparty.c++": "35039abff6ad58e96ad4eb0e62678a685526dacee022539c20781996fa75ebaf",
+    "src/capnp/rpc-twoparty-test.c++": "34132215f73d13fbe06bc3046c9a013faaf5d60eba668b393d52d7bca6a01db1"
+  }
+}

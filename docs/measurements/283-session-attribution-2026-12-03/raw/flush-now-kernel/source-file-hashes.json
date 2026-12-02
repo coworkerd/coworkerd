@@ -1,0 +1,5 @@
+{
+  "build/deps/deps.jsonc": "645354af50b25e6437e4849b95270ab4ea3eafac790fd4a7a7ae0dd3fc4366e8",
+  "build/deps/gen/deps.MODULE.bazel": "7e1ea31da1081452d0fea99e604da2bfe96efd1e11073f6cd3144c6afa3eaa4f",
+  "patches/capnp/0001-flush-queued-rpc-messages-with-evalNow.patch": "e99db30f6cc044e7d864ac132911a2527b6ff448a0fe912977e631e5c7c77d3a"
+}
