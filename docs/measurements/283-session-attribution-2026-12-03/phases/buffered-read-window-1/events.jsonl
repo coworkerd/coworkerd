@@ -1,0 +1,4 @@
+{"at": "2026-12-03T02:41:24.483377+08:00", "kind": "start", "command": ["bash", "/evidence/run-node-experiment.sh", "/evidence/buffered-abba-1"]}
+{"at": "2026-12-03T02:41:24.485251+08:00", "kind": "child", "pid": 28500}
+{"at": "2026-12-03T02:45:13.966455+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T02:45:13.967684+08:00", "kind": "released"}

@@ -1,0 +1,20 @@
+{
+  "after-buffered": {
+    "commit": "9b51e19c9ef949d551edc2255d8264dc1b474277",
+    "tree": "ad72c68d783dc8643b7e4aea060b88ce25c2ed5d",
+    "base": "453a78e3419a1fe53798dc4be6251e869383a1b3",
+    "matchesBuiltPatch": true
+  },
+  "parent-one-copy": {
+    "commit": "1e6d54852fa177079acdb7c9ad6a3bb9979130d6",
+    "tree": "93cfab7124daf0f535fea35cbfa1319cd2d002d3",
+    "base": "683f1a2007d47c863fd041b76d45251f39ad267d",
+    "matchesBuiltPatch": true
+  },
+  "after-one-copy": {
+    "commit": "c19c83a9860e43da71956b0e8b04a7bc51accf4b",
+    "tree": "aa42facb98f21657a50f057aab4fbb7ee900cca1",
+    "base": "453a78e3419a1fe53798dc4be6251e869383a1b3",
+    "matchesBuiltPatch": true
+  }
+}

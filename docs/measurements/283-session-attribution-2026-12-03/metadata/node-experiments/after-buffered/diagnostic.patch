@@ -1,0 +1,22 @@
+diff --git a/common/rpc-clock.h b/common/rpc-clock.h
+index 0f662ac..2b27845 100644
+--- a/common/rpc-clock.h
++++ b/common/rpc-clock.h
+@@ -32,7 +32,7 @@ struct RpcWriteObservation {
+ class CountedRpcStream final: public capnp::MessageStream {
+ public:
+   CountedRpcStream(kj::AsyncIoStream& connection, RpcMessageCounts* counts, RpcWriteObservation* writes = nullptr)
+-      : stream(connection), counts(counts), writes(writes) {}
++      : stream(connection, capnp::IncomingRpcMessage::getShortLivedCallback()), counts(counts), writes(writes) {}
+   kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>> tryReadMessage(
+       kj::ArrayPtr<kj::OwnFd> fdSpace, capnp::ReaderOptions options, kj::ArrayPtr<capnp::word> scratch) override {
+     return stream.tryReadMessage(fdSpace, options, scratch).then([this](auto message) {
+@@ -84,7 +84,7 @@ private:
+       complete->fulfill();
+     }));
+   }
+-  capnp::AsyncIoMessageStream stream;
++  capnp::BufferedMessageStream stream;
+   RpcMessageCounts* counts;
+   RpcWriteObservation* writes;
+ };

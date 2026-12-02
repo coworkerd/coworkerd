@@ -1,0 +1,4 @@
+{"at": "2026-12-03T02:38:06.235636+08:00", "kind": "start", "command": ["bash", "-c", "set -e; R=/evidence; bash \"$R/build-node-variant.sh\" /runner/codes/coworkerd-283-buffered after-buffered; bash \"$R/build-node-variant.sh\" /runner/codes/coworkerd-283-stage-parent parent-one-copy; bash \"$R/build-node-variant.sh\" /runner/codes/coworkerd-283-stage-after after-one-copy"]}
+{"at": "2026-12-03T02:38:06.237348+08:00", "kind": "child", "pid": 27437}
+{"at": "2026-12-03T02:41:11.531752+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T02:41:11.532838+08:00", "kind": "released"}

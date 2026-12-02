@@ -1,0 +1,8 @@
+{
+  "artifactMappings": 973,
+  "checks": [
+    "buffered-abba-1: eight raw windows, complete quantiles and independent default-log probe join verified",
+    "one-copy-abba-1: eight raw windows, complete quantiles and independent default-log probe join verified"
+  ],
+  "allPassed": true
+}
