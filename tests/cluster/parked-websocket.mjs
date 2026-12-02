@@ -498,10 +498,12 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
         assert.equal(exec.webSockets.execution.open, forwarded ? 1 : 0);
         assert.equal(durable.webSockets.execution.open, 1);
         const current = readyOrdinary(exec);
-        assert.equal(current.openContexts, warmed.open);
-        assert.equal(current.contextsCompleted, warmed.completed + 1);
-        assert.ok(current.lifecycle.copyOwners.every(owner => owner.inFlight === 0));
-        assert.equal(durable.processes.nativeExecutionMemory.attemptBytes, warmed.homeBytes);
+        const details = JSON.stringify({ warmed, open: current.openContexts, completed: current.contextsCompleted,
+          copyOwners: current.lifecycle.copyOwners, homeBytes: durable.processes.nativeExecutionMemory.attemptBytes });
+        assert.equal(current.openContexts, warmed.open, details);
+        assert.equal(current.contextsCompleted, warmed.completed + 1, details);
+        assert.ok(current.lifecycle.copyOwners.every(owner => owner.inFlight === 0), details);
+        assert.equal(durable.processes.nativeExecutionMemory.attemptBytes, warmed.homeBytes, details);
         return current;
       });
       const rotation = await request(cluster.urls[execution], '/__coworkerd/rotate?process=' + ordinary.processId,

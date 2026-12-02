@@ -4670,6 +4670,7 @@ public:
         kj::mv(original.client), kj::mv(binding.worker), Hooks{.propagateAbruptClose = true});
     relay->handoffRead = std::move(original.pendingClientRead);
     relay->peerHandoffRead = std::move(binding.pendingWorkerRead);
+    relay->peerSpliced = true;
     relay->toWorker = toWorker;
     relay->toClient = toClient;
     return relay;
@@ -5029,6 +5030,7 @@ private:
           co_await ordinaryHandoffReads.wrap(pending->wait(from));
           if (handedOff) co_return;
           received = pending->take();
+          if (peerSpliced) pending.reset();
         } else {
           auto read = from.receive(MAX_MESSAGE_BYTES);
           if (handoffRead || peerHandoffRead) read = ordinaryHandoffReads.wrap(kj::mv(read));
@@ -5235,6 +5237,7 @@ private:
   kj::Promise<void> grace = nullptr;
   bool started = false, runEnded = false, closing = false, outerClosed = false, innerClosed = false, outerBroken = false,
       innerBroken = false, innerFailed = false, closeGraceExpired = false, handedOff = false;
+  bool peerSpliced = false;
   const bool tracked;
   // A parked home may adopt only during delivery. Its close reply can arrive later in the grace period.
   enum class SyntheticClose { NONE, DELIVERING, SETTLED };
@@ -5480,7 +5483,7 @@ public:
   }
   bool hasStarted() const { return started; }
   bool upgraded() const { return running != kj::none; }
-  bool nodeOwned() const { return managedInput != nullptr || forwardedManaged != kj::none; }
+  bool nodeOwned() const { return managedInput != nullptr || localHandoffCommitted; }
   kj::Maybe<kj::Promise<void>> releaseForwardedHandoff() {
     return kj::mv(forwardedManaged);
   }
@@ -5883,7 +5886,9 @@ private:
     // the invocation, including when the peer response outlives its worker.
     const bool forwardedRoot = slot->root && !slot->ingressNodeId.empty() &&
         slot->ingressNodeId != slot->server->placementConfig().serverId;
-    if (forwardedRoot || (slot->durable && slot->process && slot->process->threadedDurableRole())) inner = nullptr;
+    if (localIngressAt || forwardedRoot || (slot->durable && slot->process && slot->process->threadedDurableRole())) {
+      inner = nullptr;
+    }
     kj::Maybe<kj::Function<void()>> onResponseComplete;
     if (slot->durable && slot->process && slot->process->threadedDurableRole() && !slot->threadedSql) {
       onResponseComplete = kj::Function<void()>([slot = slot] {
@@ -10019,6 +10024,7 @@ public:
       getHttp = opened.dispatcher.getHttpServiceRequest().send();
       workerService = factory.capnpToKj(getHttp.getHttp());
     }
+    if (webSocket) opened.dispatcher = nullptr;
     if (!webSocket) server.recordHttpForward(direct);
     auto exchange = kj::heap<Exchange>(server, response, method, timing, std::move(target),
         std::move(requestLease), std::move(webSocket), localUpgrade);

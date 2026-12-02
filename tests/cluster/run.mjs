@@ -275,6 +275,7 @@ function defaultSuites() {
         configureNode: () => ({
           ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
         }),
+        nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
       },
     }] : []),
     ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
@@ -285,6 +286,7 @@ function defaultSuites() {
           ingressPlacement: node === 'node-1', placement: { homeProbability: 1 },
           processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
         }),
+        nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
       },
     }] : []),
     ...[false, true].map(forwarding => ({
