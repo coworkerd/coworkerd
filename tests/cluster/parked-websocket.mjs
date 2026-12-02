@@ -20,6 +20,7 @@ export const parkedWorker = `
     release;
     fetch(request) {
       const url = new URL(request.url);
+      if (url.pathname.endsWith('/home-health')) return new Response('home ready');
       const hold = url.pathname.endsWith('/hold');
       if (url.pathname.endsWith('/release')) {
         if (!this.release) return new Response('no hold', { status: 409 });
@@ -598,6 +599,13 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
         assert.equal(state.peerAuth.signingKey, keys[1]);
         assert.ok(state.peerAuth.keys.includes(keys[0]), 'the original session can still relay ordinary traffic');
       }, { interval: 20 });
+      const health = new URL(httpUrl);
+      health.pathname += 'home-health';
+      const response = await fetch(health, { signal: cluster.signal });
+      assert.equal(response.status, 200);
+      assert.equal(await response.text(), 'home ready');
+      assert.ok((await cluster.state(execution)).peerConnections[home].successfulConnections > before,
+        'an unrelated call has opened a new authenticated peer session');
       await rm(ackGate);
       await eventually('the original session delivers a now-fenced home receipt', async () => {
         const { handoffDispositions, handoffProofs } = (await cluster.state(execution)).webSockets;
@@ -605,9 +613,6 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
         assert.equal(handoffDispositions[disposition], 2);
         assert.equal(handoffProofs['peer-matched'], 3);
       }, { interval: 20 });
-      await setParkedHomeHold(httpUrl, false, cluster.signal);
-      assert.ok((await cluster.state(execution)).peerConnections[home].successfulConnections > before,
-        'an unrelated call has opened a new authenticated peer session');
     });
   } finally {
     await Promise.all([ackGate, duplicateGate, releaseGate].map(gate => rm(gate, { force: true })));
