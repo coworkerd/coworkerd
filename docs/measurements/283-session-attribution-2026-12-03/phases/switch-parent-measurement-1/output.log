@@ -1,0 +1,82 @@
+Preparing coworkerd:coworkerd-test-c1b320a971e7
+Starting Compose project coworkerd-test-c1b320a971e7
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 2.5 s, deployed in 2.6 s
+  trial load: node-1 (its quarantine process), 18 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61026/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 0.6 s
+baseline 1 local 1 20171 0.2867079999996349 0.46520799999962037
+baseline 1 local 8 37150 1.2312919999994847 2.5715000000000146
+baseline 1 local 32 AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+
+  assert.ok(measured.n > 0 && deltas[owner] === expectedCount)
+
+    at measureWindow (file:///evidence/http.mjs:139:12)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async trial (file:///evidence/http.mjs:195:47)
+    at async file:///evidence/http.mjs:204:21 {
+  generatedMessage: true,
+  code: 'ERR_ASSERTION',
+  actual: false,
+  expected: true,
+  operator: '==',
+  diff: 'simple'
+}
+Preparing coworkerd:coworkerd-test-5e4084c77099
+Starting Compose project coworkerd-test-5e4084c77099
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 2.7 s, deployed in 2.7 s
+  trial load: node-1 (its quarantine process), 19 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61029/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 0.6 s
+candidate 2 local 1 18244 0.31762500000058935 0.443000000000211
+candidate 2 local 8 26232 1.7705839999998716 2.4523750000007567
+candidate 2 local 32 AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+
+  assert.ok(measured.n > 0 && deltas[owner] === expectedCount)
+
+    at measureWindow (file:///evidence/http.mjs:139:12)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async trial (file:///evidence/http.mjs:195:47)
+    at async file:///evidence/http.mjs:204:21 {
+  generatedMessage: true,
+  code: 'ERR_ASSERTION',
+  actual: false,
+  expected: true,
+  operator: '==',
+  diff: 'simple'
+}
+Preparing coworkerd:coworkerd-test-ef8556a6a7b5
+Starting Compose project coworkerd-test-ef8556a6a7b5
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 4.2 s, deployed in 4.3 s
+  trial load: node-1 (its quarantine process), 13 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61035/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 4.0 s
+candidate 3 local 1 18052 0.31974999999965803 0.4672080000000278
+candidate 3 local 8 25278 1.7931250000001455 4.095917000000554
+candidate 3 local 32 24404 7.522334000000228 20.42216600000029
+Preparing coworkerd:coworkerd-test-4ac96e5da155
+Starting Compose project coworkerd-test-4ac96e5da155
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 2.7 s, deployed in 2.8 s
+  trial load: node-1 (its quarantine process), 18 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61040/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 0.3 s
+baseline 4 local 1 20502 0.28533299999980954 0.38162499999998545
+baseline 4 local 8 38073 1.2220829999996567 2.020249999999578
+baseline 4 local 32 AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+
+  assert.ok(measured.n > 0 && deltas[owner] === expectedCount)
+
+    at measureWindow (file:///evidence/http.mjs:139:12)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async trial (file:///evidence/http.mjs:195:47)
+    at async file:///evidence/http.mjs:204:21 {
+  generatedMessage: true,
+  code: 'ERR_ASSERTION',
+  actual: false,
+  expected: true,
+  operator: '==',
+  diff: 'simple'
+}

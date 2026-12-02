@@ -1,0 +1,32 @@
+{
+  "node-1": {
+    "identity": {
+      "nodePid": 7,
+      "binarySha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44",
+      "processId": "p0",
+      "generation": 1,
+      "pid": 38
+    },
+    "dispatchedCount": 4
+  },
+  "node-2": {
+    "identity": {
+      "nodePid": 7,
+      "binarySha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44",
+      "processId": "p0",
+      "generation": 1,
+      "pid": 40
+    },
+    "dispatchedCount": 0
+  },
+  "node-3": {
+    "identity": {
+      "nodePid": 7,
+      "binarySha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44",
+      "processId": "p0",
+      "generation": 1,
+      "pid": 39
+    },
+    "dispatchedCount": 0
+  }
+}

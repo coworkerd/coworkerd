@@ -1,0 +1,136 @@
+{
+  "manifestFilesVerified": 351,
+  "pathScan": "no runner home paths in public text",
+  "recomputedResultsEqual": true,
+  "nodeHelperParseChecks": "passed",
+  "checks": [
+    {
+      "script": "summarize.py",
+      "arguments": [
+        "SCRATCH/raw/switch-parent-local-targeted"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    },
+    {
+      "script": "summarize.py",
+      "arguments": [
+        "SCRATCH/raw/switch-parent-local-1"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    },
+    {
+      "script": "parse-modern.py",
+      "arguments": [
+        "SCRATCH/raw/modern-baseline-slow-1"
+      ],
+      "exit": 1,
+      "expectedFailure": true
+    },
+    {
+      "script": "parse-modern.py",
+      "arguments": [
+        "SCRATCH/raw/modern-baseline-slow-2"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    },
+    {
+      "script": "parse-modern.py",
+      "arguments": [
+        "SCRATCH/raw/modern-baseline-sse-1"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    },
+    {
+      "script": "parse-modern.py",
+      "arguments": [
+        "SCRATCH/raw/modern-candidate-slow-1"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    },
+    {
+      "script": "parse-modern.py",
+      "arguments": [
+        "SCRATCH/raw/modern-candidate-sse-1"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    },
+    {
+      "script": "parse-node-heaps.py",
+      "arguments": [
+        "SCRATCH/raw"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    },
+    {
+      "script": "parse-resident.py",
+      "arguments": [
+        "SCRATCH/raw/resident-baseline-slow-3"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    },
+    {
+      "script": "parse-resident.py",
+      "arguments": [
+        "SCRATCH/raw/resident-baseline-sse-3"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    },
+    {
+      "script": "parse-resident.py",
+      "arguments": [
+        "SCRATCH/raw/resident-candidate-slow-3"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    },
+    {
+      "script": "parse-resident.py",
+      "arguments": [
+        "SCRATCH/raw/resident-candidate-sse-3"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    },
+    {
+      "script": "summarize-cpu.py",
+      "arguments": [
+        "SCRATCH/raw/after-cpu-fp/cpu-1"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    },
+    {
+      "script": "summarize-scheduling.py",
+      "arguments": [
+        "SCRATCH/raw/after-cpu-fp/cpu-1"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    },
+    {
+      "script": "explain-allocations.py",
+      "arguments": [
+        "SCRATCH/raw"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    },
+    {
+      "script": "measurement-tables.py",
+      "arguments": [
+        "SCRATCH/raw"
+      ],
+      "exit": 0,
+      "expectedFailure": false
+    }
+  ]
+}

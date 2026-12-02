@@ -1,0 +1,15 @@
+[coworkerd-sandbox] {"process":true,"mode":"off","groupPerIsolate":false}
+[threaded-start] {"event":"steady-start"}
+[native-write-trace] {"side":"child","generation":1,"owner":1,"session":1,"window":212992,"credit":0,"senders":0,"queued":0,"active":328,"largest":232,"framing":16}
+workerd/api/per-isolate-bootstrap.c++:828: warning: NOSENTRY per-isolate bootstrap compile cache failed its compatibility check; scripts will be compiled from source; normalized = primordials; static_cast<int>(check) = 5
+[threaded-worker] {"workerId":"plain-http-bench/probe-1","definitionHash":"6d1542dae04d8c43de6204df92beddb15b369263df718aff4eac3879dc9f30a3","tid":107,"isolate":20309820309504,"compilations":1}
+[native-write-trace] {"side":"child","generation":1,"owner":1,"session":1,"window":212992,"credit":4289,"senders":1,"queued":0,"active":664,"largest":352,"framing":24}
+[native-write-trace] {"side":"child","generation":1,"owner":1,"session":2,"window":212992,"credit":0,"senders":0,"queued":0,"active":328,"largest":232,"framing":16}
+[native-write-trace] {"side":"child","generation":1,"owner":1,"session":2,"window":212992,"credit":4109,"senders":1,"queued":0,"active":744,"largest":216,"framing":40}
+[native-write-trace] {"side":"child","generation":1,"owner":1,"session":2,"window":212992,"credit":4109,"senders":1,"queued":0,"active":7936,"largest":232,"framing":288}
+[native-write-trace] {"side":"child","generation":1,"owner":1,"session":2,"window":212992,"credit":127379,"senders":31,"queued":0,"active":23488,"largest":232,"framing":1272}
+[native-write-trace] {"side":"child","generation":1,"owner":1,"session":2,"window":212992,"credit":73962,"senders":18,"queued":0,"active":24784,"largest":232,"framing":2144}
+[native-write-trace] {"side":"child","generation":1,"owner":1,"session":2,"window":212992,"credit":73962,"senders":18,"queued":0,"active":24872,"largest":240,"framing":2144}
+[native-write-trace] {"side":"child","generation":1,"owner":1,"session":2,"window":212992,"credit":73962,"senders":18,"queued":0,"active":24896,"largest":240,"framing":2144}
+[native-write-trace] {"side":"child","generation":1,"owner":1,"session":2,"window":212992,"credit":131488,"senders":32,"queued":0,"active":23808,"largest":216,"framing":1280}
+[native-write-trace] {"side":"child","generation":1,"owner":1,"session":2,"window":212992,"credit":131488,"senders":32,"queued":0,"active":32512,"largest":216,"framing":2816}

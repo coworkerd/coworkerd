@@ -1,0 +1,278 @@
+{
+  "samples": 2212,
+  "groups": {
+    "coworkerd": {
+      "samples": 1176,
+      "resolvedApplicationStackSamples": 1176,
+      "inclusiveOverlappingCategories": {
+        "JSON parsing/encoding": {
+          "samples": 153,
+          "percent": 13.010204081632653
+        },
+        "native HTTP bridge": {
+          "samples": 72,
+          "percent": 6.122448979591836
+        },
+        "native execution open": {
+          "samples": 143,
+          "percent": 12.15986394557823
+        },
+        "CapnProto RPC dispatch": {
+          "samples": 202,
+          "percent": 17.17687074829932
+        },
+        "allocation/free": {
+          "samples": 13,
+          "percent": 1.1054421768707483
+        },
+        "RPC stream reads": {
+          "samples": 54,
+          "percent": 4.591836734693878
+        },
+        "RPC stream writes": {
+          "samples": 14,
+          "percent": 1.1904761904761905
+        },
+        "logging": {
+          "samples": 11,
+          "percent": 0.935374149659864
+        },
+        "mutex/futex call paths": {
+          "samples": 0,
+          "percent": 0.0
+        }
+      },
+      "topLeaf": [
+        [
+          "[unknown] (/usr/lib/aarch64-linux-gnu/libc.so.6)",
+          324
+        ],
+        [
+          "[unknown] ([unknown])",
+          169
+        ],
+        [
+          "[unknown] (/usr/lib/aarch64-linux-gnu/libstdc++.so.6.0.33)",
+          45
+        ],
+        [
+          "[unknown] (/usr/lib/aarch64-linux-gnu/libcrypto.so.3)",
+          30
+        ],
+        [
+          "[unknown] ([vdso])",
+          20
+        ],
+        [
+          "capnp::(anonymous namespace)::Parser::consumeQuotedString()+0x58 (/opt/coworkerd/bin/coworkerd)",
+          6
+        ],
+        [
+          "kj::_::PromiseAwaiter<void> kj::_::Coroutine<void, kj::_::DefaultCoroutineAllocator>::await_transform<void>(kj::Promise<void>&&)+0x30 (/opt/coworkerd/bin/coworkerd)",
+          6
+        ],
+        [
+          "capnp::_::PointerReader::getStruct(capnp::word const*) const+0x4cc (/opt/coworkerd/bin/coworkerd)",
+          5
+        ],
+        [
+          "operator new(unsigned long)@plt+0x8 (/opt/coworkerd/bin/coworkerd)",
+          5
+        ],
+        [
+          "coworkerd::appendJsonEscaped(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >&, std::basic_string_view<char, std::char_traits<char> >)+0x8c (/opt/coworkerd/bin/coworkerd)",
+          4
+        ],
+        [
+          "kj::_::AdapterPromiseNode<kj::_::Void, kj::_::PromiseAndFulfillerAdapter<void> >::destroy()+0x3c (/opt/coworkerd/bin/coworkerd)",
+          4
+        ],
+        [
+          "kj::_::TransformPromiseNodeBase::onReady(kj::_::Event*)+0x0 (/opt/coworkerd/bin/coworkerd)",
+          4
+        ],
+        [
+          "kj::Refcounted::disposeImpl(void*) const+0x14 (/opt/coworkerd/bin/coworkerd)",
+          4
+        ],
+        [
+          "kj::_::AdapterPromiseNode<kj::_::Void, kj::TimerImpl::TimerPromiseAdapter>::AdapterPromiseNode<kj::TimerImpl&, kj::Absolute<kj::Quantity<long, kj::_::NanosecondLabel>, kj::_::TimeLabel> >(kj::TimerImpl&, kj::Absolute<kj::Quantity<long, kj::_::NanosecondLabel>, kj::_::TimeLabel>&&)+0xa4 (/opt/coworkerd/bin/coworkerd)",
+          3
+        ],
+        [
+          "coworkerd::AsyncLog::Impl::LineBuffer::xsputn(char const*, long)+0x0 (/opt/coworkerd/bin/coworkerd)",
+          3
+        ]
+      ]
+    },
+    "cwkd-copy": {
+      "samples": 1027,
+      "resolvedApplicationStackSamples": 1027,
+      "inclusiveOverlappingCategories": {
+        "JSON parsing/encoding": {
+          "samples": 320,
+          "percent": 31.1587147030185
+        },
+        "native HTTP bridge": {
+          "samples": 68,
+          "percent": 6.621226874391431
+        },
+        "native execution open": {
+          "samples": 117,
+          "percent": 11.39240506329114
+        },
+        "CapnProto RPC dispatch": {
+          "samples": 354,
+          "percent": 34.469328140214216
+        },
+        "allocation/free": {
+          "samples": 185,
+          "percent": 18.01363193768257
+        },
+        "RPC stream reads": {
+          "samples": 14,
+          "percent": 1.3631937682570594
+        },
+        "RPC stream writes": {
+          "samples": 8,
+          "percent": 0.7789678675754625
+        },
+        "logging": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "mutex/futex call paths": {
+          "samples": 1,
+          "percent": 0.09737098344693282
+        }
+      },
+      "topLeaf": [
+        [
+          "[unknown] ([unknown])",
+          97
+        ],
+        [
+          "[unknown] (/usr/lib/aarch64-linux-gnu/libc.so.6)",
+          32
+        ],
+        [
+          "capnp::(anonymous namespace)::Input::advance(unsigned long)+0x48 (/opt/coworkerd/bin/coworkerd-threaded)",
+          17
+        ],
+        [
+          "kj::_::ForkBranchBase::~ForkBranchBase()+0xa8 (/opt/coworkerd/bin/coworkerd-threaded)",
+          16
+        ],
+        [
+          "capnp::(anonymous namespace)::Parser::consumeQuotedString()+0x64 (/opt/coworkerd/bin/coworkerd-threaded)",
+          16
+        ],
+        [
+          "capnp::(anonymous namespace)::Input::advance(unsigned long)+0x6c (/opt/coworkerd/bin/coworkerd-threaded)",
+          15
+        ],
+        [
+          "capnp::(anonymous namespace)::Parser::consumeQuotedString()+0xc0 (/opt/coworkerd/bin/coworkerd-threaded)",
+          14
+        ],
+        [
+          "capnp::(anonymous namespace)::Input::advance(unsigned long)+0x7c (/opt/coworkerd/bin/coworkerd-threaded)",
+          13
+        ],
+        [
+          "operator new[](unsigned long)+0x0 (/opt/coworkerd/bin/coworkerd-threaded)",
+          11
+        ],
+        [
+          "capnp::(anonymous namespace)::Input::advance(unsigned long)+0x30 (/opt/coworkerd/bin/coworkerd-threaded)",
+          9
+        ],
+        [
+          "tcmalloc::tcmalloc_internal::FreeWithHooksOrPerThread(void*, std::__1::optional<unsigned long>, unsigned long)+0x5c (/opt/coworkerd/bin/coworkerd-threaded)",
+          9
+        ],
+        [
+          "[unknown] ([vdso])",
+          8
+        ],
+        [
+          "capnp::(anonymous namespace)::Parser::consumeQuotedString()+0x58 (/opt/coworkerd/bin/coworkerd-threaded)",
+          7
+        ],
+        [
+          "tcmalloc::tcmalloc_internal::TCMallocPolicy<tcmalloc::tcmalloc_internal::CppOomPolicy, tcmalloc::tcmalloc_internal::DefaultAlignPolicy, tcmalloc::tcmalloc_internal::AllocationAccessHotPolicy, tcmalloc::tcmalloc_internal::InvokeHooksPolicy, tcmalloc::tcmalloc_internal::NonSizeReturningPolicy, tcmalloc::tcmalloc_internal::LocalNumaPartitionPolicy, tcmalloc::tcmalloc_internal::DefaultPartitionPolicy>::pointer_type tcmalloc::tcmalloc_internal::slow_alloc_small<tcmalloc::tcmalloc_internal::TCMallocPolicy<tcmalloc::tcmalloc_internal::CppOomPolicy, tcmalloc::tcmalloc_internal::DefaultAlignPolicy, tcmalloc::tcmalloc_internal::AllocationAccessHotPolicy, tcmalloc::tcmalloc_internal::InvokeHooksPolicy, tcmalloc::tcmalloc_internal::NonSizeReturningPolicy, tcmalloc::tcmalloc_internal::LocalNumaPartitionPolicy, tcmalloc::tcmalloc_internal::DefaultPartitionPolicy> >(unsigned long, unsigned int, tcmalloc::tcmalloc_internal::TCMallocPolicy<tcmalloc::tcmalloc_internal::CppOomPolicy, tcmalloc::tcmalloc_internal::DefaultAlignPolicy, tcmalloc::tcmalloc_internal::AllocationAccessHotPolicy, tcmalloc::tcmalloc_internal::InvokeHooksPolicy, tcmalloc::tcmalloc_internal::NonSizeReturningPolicy, tcmalloc::tcmalloc_internal::LocalNumaPartitionPolicy, tcmalloc::tcmalloc_internal::DefaultPartitionPolicy>)+0x5c (/opt/coworkerd/bin/coworkerd-threaded)",
+          7
+        ],
+        [
+          "capnp::(anonymous namespace)::Input::advance(unsigned long)+0x2c (/opt/coworkerd/bin/coworkerd-threaded)",
+          6
+        ]
+      ]
+    },
+    "cwkd-limits": {
+      "samples": 9,
+      "resolvedApplicationStackSamples": 9,
+      "inclusiveOverlappingCategories": {
+        "JSON parsing/encoding": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "native HTTP bridge": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "native execution open": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "CapnProto RPC dispatch": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "allocation/free": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "RPC stream reads": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "RPC stream writes": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "logging": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "mutex/futex call paths": {
+          "samples": 0,
+          "percent": 0.0
+        }
+      },
+      "topLeaf": [
+        [
+          "[unknown] ([unknown])",
+          5
+        ],
+        [
+          "[unknown] (/usr/lib/aarch64-linux-gnu/libc.so.6)",
+          1
+        ],
+        [
+          "void* std::__1::__thread_proxy<std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct> >, workerd::(anonymous namespace)::CpuWatchdog::CpuWatchdog()::{lambda()#1}> >(void*)+0xf8 (/opt/coworkerd/bin/coworkerd-threaded)",
+          1
+        ],
+        [
+          "clock_gettime@plt+0x0 (/opt/coworkerd/bin/coworkerd-threaded)",
+          1
+        ],
+        [
+          "void* std::__1::__thread_proxy<std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct> >, workerd::(anonymous namespace)::CpuWatchdog::CpuWatchdog()::{lambda()#1}> >(void*)+0x98 (/opt/coworkerd/bin/coworkerd-threaded)",
+          1
+        ]
+      ]
+    }
+  },
+  "note": "Categories overlap; percentages are within each comm, not additive; kernel symbols unresolved."
+}

@@ -1,0 +1,4 @@
+{"at": "2026-12-03T01:14:46.305425+08:00", "kind": "start", "command": ["bash", "/evidence/resident-run.sh", "baseline", "sse"]}
+{"at": "2026-12-03T01:14:46.307300+08:00", "kind": "child", "pid": 2982}
+{"at": "2026-12-03T01:15:08.102883+08:00", "kind": "exit", "exit": 1}
+{"at": "2026-12-03T01:15:08.813563+08:00", "kind": "released"}

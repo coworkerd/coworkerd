@@ -1,0 +1,34 @@
+{
+  "child": {
+    "records": 11,
+    "sessions": [
+      1,
+      2
+    ],
+    "maxima": {
+      "window": 212992,
+      "credit": 131488,
+      "senders": 32,
+      "queued": 0,
+      "active": 32512,
+      "largest": 352,
+      "framing": 2816
+    }
+  },
+  "node": {
+    "records": 8,
+    "sessions": [
+      1,
+      2
+    ],
+    "maxima": {
+      "window": 212992,
+      "credit": 0,
+      "senders": 0,
+      "queued": 0,
+      "active": 83456,
+      "largest": 2160,
+      "framing": 2048
+    }
+  }
+}

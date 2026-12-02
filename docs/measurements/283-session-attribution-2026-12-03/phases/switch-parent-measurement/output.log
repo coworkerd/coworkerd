@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "/evidence/verify.py", line 14, in <module>
+    h=hashlib.file_digest(p.open('rb'),'sha256').hexdigest();assert h==want,(p,h,want);files[name]=h
+AttributeError: module 'hashlib' has no attribute 'file_digest'

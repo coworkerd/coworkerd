@@ -1,0 +1,82 @@
+[
+  {
+    "mode": "sse",
+    "role": "node",
+    "baseline": {
+      "requestedKiB": 168.91875203450522,
+      "buffer64KiBResidentKiB": 8.708333333333334,
+      "rssKiB": 113.79166666666667
+    },
+    "candidate": {
+      "requestedKiB": 130.3336385091146,
+      "buffer64KiBResidentKiB": 0.0,
+      "rssKiB": 134.16666666666666
+    },
+    "delta": {
+      "requestedKiB": -38.585113525390625,
+      "buffer64KiBResidentKiB": -8.708333333333334,
+      "rssKiB": 20.374999999999986
+    },
+    "otherRequestedDeltaKiB": 25.414886474609375
+  },
+  {
+    "mode": "sse",
+    "role": "child",
+    "baseline": {
+      "requestedKiB": 156.95293172200522,
+      "buffer64KiBResidentKiB": 4.083333333333333,
+      "rssKiB": 108.91666666666667
+    },
+    "candidate": {
+      "requestedKiB": 128.47493489583334,
+      "buffer64KiBResidentKiB": 0.0,
+      "rssKiB": 138.83333333333334
+    },
+    "delta": {
+      "requestedKiB": -28.477996826171875,
+      "buffer64KiBResidentKiB": -4.083333333333333,
+      "rssKiB": 29.91666666666667
+    },
+    "otherRequestedDeltaKiB": 35.522003173828125
+  },
+  {
+    "mode": "slow",
+    "role": "node",
+    "baseline": {
+      "requestedKiB": 196.59493001302084,
+      "buffer64KiBResidentKiB": 8.333333333333334,
+      "rssKiB": 142.20833333333334
+    },
+    "candidate": {
+      "requestedKiB": 146.85101318359375,
+      "buffer64KiBResidentKiB": 0.0,
+      "rssKiB": 150.5
+    },
+    "delta": {
+      "requestedKiB": -49.74391682942709,
+      "buffer64KiBResidentKiB": -8.333333333333334,
+      "rssKiB": 8.291666666666657
+    },
+    "otherRequestedDeltaKiB": 14.256083170572907
+  },
+  {
+    "mode": "slow",
+    "role": "child",
+    "baseline": {
+      "requestedKiB": 167.81233723958334,
+      "buffer64KiBResidentKiB": 4.041666666666667,
+      "rssKiB": 117.83333333333333
+    },
+    "candidate": {
+      "requestedKiB": 122.01431274414062,
+      "buffer64KiBResidentKiB": 0.0,
+      "rssKiB": 126.375
+    },
+    "delta": {
+      "requestedKiB": -45.79802449544272,
+      "buffer64KiBResidentKiB": -4.041666666666667,
+      "rssKiB": 8.541666666666671
+    },
+    "otherRequestedDeltaKiB": 18.201975504557282
+  }
+]

@@ -1,0 +1,82 @@
+[
+  {
+    "pid": 7,
+    "tid": 7,
+    "samples": 466,
+    "observedSeconds": 24.948545427,
+    "cpuTicks": 1233,
+    "wchan": {
+      "do_epoll_wait": 221,
+      "0": 245
+    },
+    "schedstatDelta": [
+      12331692805,
+      62118546,
+      93445
+    ],
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 93222,
+      "nonvoluntary_ctxt_switches": 223
+    }
+  },
+  {
+    "pid": 7,
+    "tid": 41,
+    "samples": 466,
+    "observedSeconds": 24.948545427,
+    "cpuTicks": 14,
+    "wchan": {
+      "futex_wait_queue": 463,
+      "0": 3
+    },
+    "schedstatDelta": [
+      142015742,
+      1151459,
+      250
+    ],
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 247,
+      "nonvoluntary_ctxt_switches": 3
+    }
+  },
+  {
+    "pid": 40,
+    "tid": 101,
+    "samples": 466,
+    "observedSeconds": 24.948545427,
+    "cpuTicks": 58,
+    "wchan": {
+      "futex_wait_queue": 443,
+      "0": 23
+    },
+    "schedstatDelta": [
+      588023303,
+      27286873,
+      90541
+    ],
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 90534,
+      "nonvoluntary_ctxt_switches": 7
+    }
+  },
+  {
+    "pid": 40,
+    "tid": 131,
+    "samples": 442,
+    "observedSeconds": 23.02376151,
+    "cpuTicks": 1055,
+    "wchan": {
+      "do_epoll_wait": 258,
+      "0": 184
+    },
+    "schedstatDelta": [
+      10556328115,
+      23339079,
+      9938
+    ],
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 9774,
+      "nonvoluntary_ctxt_switches": 164
+    }
+  }
+]

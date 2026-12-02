@@ -1,0 +1,59 @@
+Preparing coworkerd:coworkerd-test-0b27ee85586e
+Starting Compose project coworkerd-test-0b27ee85586e
+file:///source/after/tests/cluster/cluster.mjs:123
+      throw new Error(`${program} ${args.join(' ')} failed (${error.signal ?? error.code})\n${error.stderr ?? ''}${error.stdout ?? ''}`);
+            ^
+
+Error: docker compose --env-file /dev/null --project-name coworkerd-test-0b27ee85586e -f /source/before/docker/docker-compose.yml -f /tmp/runner/coworkerd-http-wait-AbQjoL/compose.json up -d --wait --wait-timeout 120 failed (1)
+ Network coworkerd-test-0b27ee85586e_backend Creating 
+ Network coworkerd-test-0b27ee85586e_backend Created 
+ Network coworkerd-test-0b27ee85586e_frontend Creating 
+ Network coworkerd-test-0b27ee85586e_frontend Created 
+ Volume coworkerd-test-0b27ee85586e_node-1-data Creating 
+ Volume coworkerd-test-0b27ee85586e_node-1-data Created 
+ Volume coworkerd-test-0b27ee85586e_secrets Creating 
+ Volume coworkerd-test-0b27ee85586e_secrets Created 
+ Volume coworkerd-test-0b27ee85586e_storage-data Creating 
+ Volume coworkerd-test-0b27ee85586e_storage-data Created 
+ Container coworkerd-test-0b27ee85586e-secrets-1 Creating 
+ Container coworkerd-test-0b27ee85586e-secrets-1 Created 
+ Container coworkerd-test-0b27ee85586e-storage-1 Creating 
+ Container coworkerd-test-0b27ee85586e-storage-1 Created 
+ Container coworkerd-test-0b27ee85586e-init-1 Creating 
+ Container coworkerd-test-0b27ee85586e-init-1 Created 
+ Container coworkerd-test-0b27ee85586e-node-1-1 Creating 
+ Container coworkerd-test-0b27ee85586e-apiserver-1 Creating 
+ Container coworkerd-test-0b27ee85586e-apiserver-1 Created 
+ Container coworkerd-test-0b27ee85586e-node-1-1 Created 
+ Container coworkerd-test-0b27ee85586e-secrets-1 Starting 
+ Container coworkerd-test-0b27ee85586e-secrets-1 Started 
+ Container coworkerd-test-0b27ee85586e-secrets-1 Waiting 
+ Container coworkerd-test-0b27ee85586e-secrets-1 Exited 
+ Container coworkerd-test-0b27ee85586e-storage-1 Starting 
+ Container coworkerd-test-0b27ee85586e-storage-1 Started 
+ Container coworkerd-test-0b27ee85586e-init-1 Starting 
+ Container coworkerd-test-0b27ee85586e-init-1 Started 
+ Container coworkerd-test-0b27ee85586e-init-1 Waiting 
+ Container coworkerd-test-0b27ee85586e-init-1 Waiting 
+ Container coworkerd-test-0b27ee85586e-init-1 Exited 
+ Container coworkerd-test-0b27ee85586e-init-1 Exited 
+ Container coworkerd-test-0b27ee85586e-node-1-1 Starting 
+ Container coworkerd-test-0b27ee85586e-apiserver-1 Starting 
+ Container coworkerd-test-0b27ee85586e-apiserver-1 Started 
+ Container coworkerd-test-0b27ee85586e-node-1-1 Started 
+ Container coworkerd-test-0b27ee85586e-init-1 Waiting 
+ Container coworkerd-test-0b27ee85586e-node-1-1 Waiting 
+ Container coworkerd-test-0b27ee85586e-storage-1 Waiting 
+ Container coworkerd-test-0b27ee85586e-secrets-1 Waiting 
+ Container coworkerd-test-0b27ee85586e-apiserver-1 Waiting 
+ Container coworkerd-test-0b27ee85586e-secrets-1 Exited 
+ Container coworkerd-test-0b27ee85586e-storage-1 Healthy 
+ Container coworkerd-test-0b27ee85586e-init-1 Exited 
+container coworkerd-test-0b27ee85586e-node-1-1 exited (1)
+
+    at Cluster.command (file:///source/after/tests/cluster/cluster.mjs:123:13)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async Cluster.start (file:///source/after/tests/cluster/cluster.mjs:331:5)
+    at async file:///evidence/resident.mjs:170:3
+
+Node.js v26.2.0

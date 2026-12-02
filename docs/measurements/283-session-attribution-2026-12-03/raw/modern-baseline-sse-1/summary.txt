@@ -1,0 +1,15 @@
+{
+  "eventCounts": {
+    "4": 1,
+    "1": 144695,
+    "5": 1,
+    "2": 134192,
+    "3": 4
+  },
+  "selftests": 1,
+  "overwrites": 0,
+  "requestedKiBPerWait": 156.95293172200522,
+  "allocatedKiBPerWait": 160.34309895833334
+}
+snapshots [(1, 2370, 995920), (2, 9333, 6146165), (3, 29878, 21575266), (4, 10503, 2538026)]
+top differences [{'stack': 1057, 'requested': 65536, 'allocated': 65536, 'countDelta': 96, 'bytesDelta': 6291456}, {'stack': 3412, 'requested': 8192, 'allocated': 8192, 'countDelta': 96, 'bytesDelta': 786432}, {'stack': 1152, 'requested': 8192, 'allocated': 8192, 'countDelta': 95, 'bytesDelta': 778240}, {'stack': 1149, 'requested': 3288, 'allocated': 3456, 'countDelta': 96, 'bytesDelta': 315648}, {'stack': 1071, 'requested': 2536, 'allocated': 2688, 'countDelta': 96, 'bytesDelta': 243456}, {'stack': 3479, 'requested': 2232, 'allocated': 2304, 'countDelta': 96, 'bytesDelta': 214272}, {'stack': 3702, 'requested': 1368, 'allocated': 1408, 'countDelta': 96, 'bytesDelta': 131328}, {'stack': 3381, 'requested': 1842, 'allocated': 2048, 'countDelta': 66, 'bytesDelta': 121572}, {'stack': 1150, 'requested': 1842, 'allocated': 2048, 'countDelta': 66, 'bytesDelta': 121572}, {'stack': 3410, 'requested': 1842, 'allocated': 2048, 'countDelta': 66, 'bytesDelta': 121572}, {'stack': 1148, 'requested': 1136, 'allocated': 1152, 'countDelta': 96, 'bytesDelta': 109056}, {'stack': 1143, 'requested': 1064, 'allocated': 1152, 'countDelta': 96, 'bytesDelta': 102144}, {'stack': 1060, 'requested': 1024, 'allocated': 1024, 'countDelta': 96, 'bytesDelta': 98304}, {'stack': 1067, 'requested': 1024, 'allocated': 1024, 'countDelta': 96, 'bytesDelta': 98304}, {'stack': 1068, 'requested': 1024, 'allocated': 1024, 'countDelta': 96, 'bytesDelta': 98304}]

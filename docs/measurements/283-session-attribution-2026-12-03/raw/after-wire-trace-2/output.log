@@ -1,0 +1,8 @@
+Preparing coworkerd:coworkerd-test-a8a13cb85ffe
+Starting Compose project coworkerd-test-a8a13cb85ffe
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 3.2 s, deployed in 3.3 s
+  trial load: node-1 (its quarantine process), 19 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61068/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 4.8 s
+candidate 1 local 32 7944 7.615040999999792 16.555249999999887

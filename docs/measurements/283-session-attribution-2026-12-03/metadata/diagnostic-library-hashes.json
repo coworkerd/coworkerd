@@ -1,0 +1,207 @@
+[
+  {
+    "measurement": "modern-baseline-slow-1",
+    "file": "lib283modern.so",
+    "sha256": "f9ceb94eb9f857d78067d708511e95dd009082fee099f47e976977773dc5e9c4"
+  },
+  {
+    "measurement": "modern-baseline-slow-2",
+    "file": "lib283modern.so",
+    "sha256": "bd80d423b711eee76bbba19d520d53a26a0a3385da4e4fd3d13d3803ce4f993a"
+  },
+  {
+    "measurement": "modern-baseline-sse-1",
+    "file": "lib283modern.so",
+    "sha256": "f9ceb94eb9f857d78067d708511e95dd009082fee099f47e976977773dc5e9c4"
+  },
+  {
+    "measurement": "modern-candidate-slow-1",
+    "file": "lib283modern.so",
+    "sha256": "f9ceb94eb9f857d78067d708511e95dd009082fee099f47e976977773dc5e9c4"
+  },
+  {
+    "measurement": "modern-candidate-sse-1",
+    "file": "lib283modern.so",
+    "sha256": "f9ceb94eb9f857d78067d708511e95dd009082fee099f47e976977773dc5e9c4"
+  },
+  {
+    "measurement": "node-heap-baseline-slow-1",
+    "file": "lib283heap.so",
+    "sha256": "8155e459b295f52915b7f85b8ac63d0b271c0c5cef23b2b4f554d0196025a930"
+  },
+  {
+    "measurement": "node-heap-baseline-slow-1",
+    "file": "lib283modern.so",
+    "sha256": "f9ceb94eb9f857d78067d708511e95dd009082fee099f47e976977773dc5e9c4"
+  },
+  {
+    "measurement": "node-heap-baseline-slow-1",
+    "file": "libgcc_s.so.1",
+    "sha256": "9a146967dc38c3820c5dc21c3209812655f66b6551264072b187bd0e787947e0"
+  },
+  {
+    "measurement": "node-heap-baseline-slow-1",
+    "file": "libstdc++.so.6",
+    "sha256": "fff1f0050a33ddf29c44634c7639ac16e2573a61e3daab4fcc4c007b432ccf19"
+  },
+  {
+    "measurement": "node-heap-baseline-slow-1",
+    "file": "libtcmalloc.so.4",
+    "sha256": "29f475ff61e8d2beca302ff4925c6b0648a9d50e9285af145cf2928ab68ff378"
+  },
+  {
+    "measurement": "node-heap-baseline-slow-1",
+    "file": "libunwind.so.8",
+    "sha256": "16ff2b150f6b51123f5e781f84899b5c58d221bcbbe6835d603d3c914e8d0a69"
+  },
+  {
+    "measurement": "node-heap-baseline-sse-1",
+    "file": "lib283heap.so",
+    "sha256": "8155e459b295f52915b7f85b8ac63d0b271c0c5cef23b2b4f554d0196025a930"
+  },
+  {
+    "measurement": "node-heap-baseline-sse-1",
+    "file": "lib283modern.so",
+    "sha256": "f9ceb94eb9f857d78067d708511e95dd009082fee099f47e976977773dc5e9c4"
+  },
+  {
+    "measurement": "node-heap-baseline-sse-1",
+    "file": "libgcc_s.so.1",
+    "sha256": "9a146967dc38c3820c5dc21c3209812655f66b6551264072b187bd0e787947e0"
+  },
+  {
+    "measurement": "node-heap-baseline-sse-1",
+    "file": "libstdc++.so.6",
+    "sha256": "fff1f0050a33ddf29c44634c7639ac16e2573a61e3daab4fcc4c007b432ccf19"
+  },
+  {
+    "measurement": "node-heap-baseline-sse-1",
+    "file": "libtcmalloc.so.4",
+    "sha256": "29f475ff61e8d2beca302ff4925c6b0648a9d50e9285af145cf2928ab68ff378"
+  },
+  {
+    "measurement": "node-heap-baseline-sse-1",
+    "file": "libunwind.so.8",
+    "sha256": "16ff2b150f6b51123f5e781f84899b5c58d221bcbbe6835d603d3c914e8d0a69"
+  },
+  {
+    "measurement": "node-heap-candidate-slow-1",
+    "file": "lib283heap.so",
+    "sha256": "8155e459b295f52915b7f85b8ac63d0b271c0c5cef23b2b4f554d0196025a930"
+  },
+  {
+    "measurement": "node-heap-candidate-slow-1",
+    "file": "lib283modern.so",
+    "sha256": "f9ceb94eb9f857d78067d708511e95dd009082fee099f47e976977773dc5e9c4"
+  },
+  {
+    "measurement": "node-heap-candidate-slow-1",
+    "file": "libgcc_s.so.1",
+    "sha256": "9a146967dc38c3820c5dc21c3209812655f66b6551264072b187bd0e787947e0"
+  },
+  {
+    "measurement": "node-heap-candidate-slow-1",
+    "file": "libstdc++.so.6",
+    "sha256": "fff1f0050a33ddf29c44634c7639ac16e2573a61e3daab4fcc4c007b432ccf19"
+  },
+  {
+    "measurement": "node-heap-candidate-slow-1",
+    "file": "libtcmalloc.so.4",
+    "sha256": "29f475ff61e8d2beca302ff4925c6b0648a9d50e9285af145cf2928ab68ff378"
+  },
+  {
+    "measurement": "node-heap-candidate-slow-1",
+    "file": "libunwind.so.8",
+    "sha256": "16ff2b150f6b51123f5e781f84899b5c58d221bcbbe6835d603d3c914e8d0a69"
+  },
+  {
+    "measurement": "node-heap-candidate-sse-1",
+    "file": "lib283heap.so",
+    "sha256": "8155e459b295f52915b7f85b8ac63d0b271c0c5cef23b2b4f554d0196025a930"
+  },
+  {
+    "measurement": "node-heap-candidate-sse-1",
+    "file": "lib283modern.so",
+    "sha256": "f9ceb94eb9f857d78067d708511e95dd009082fee099f47e976977773dc5e9c4"
+  },
+  {
+    "measurement": "node-heap-candidate-sse-1",
+    "file": "libgcc_s.so.1",
+    "sha256": "9a146967dc38c3820c5dc21c3209812655f66b6551264072b187bd0e787947e0"
+  },
+  {
+    "measurement": "node-heap-candidate-sse-1",
+    "file": "libstdc++.so.6",
+    "sha256": "fff1f0050a33ddf29c44634c7639ac16e2573a61e3daab4fcc4c007b432ccf19"
+  },
+  {
+    "measurement": "node-heap-candidate-sse-1",
+    "file": "libtcmalloc.so.4",
+    "sha256": "29f475ff61e8d2beca302ff4925c6b0648a9d50e9285af145cf2928ab68ff378"
+  },
+  {
+    "measurement": "node-heap-candidate-sse-1",
+    "file": "libunwind.so.8",
+    "sha256": "16ff2b150f6b51123f5e781f84899b5c58d221bcbbe6835d603d3c914e8d0a69"
+  },
+  {
+    "measurement": "resident-baseline-slow-3",
+    "file": "lib283resident-child.so",
+    "sha256": "975750b96080eeba15d56b856328c82fb8ba9f2a6642861f5049371d9a4c67ef"
+  },
+  {
+    "measurement": "resident-baseline-slow-3",
+    "file": "lib283resident-node.so",
+    "sha256": "b473d811930a87bfd2dcb8cb755df0876fa22fbdfb212d663c86d4b7988ea372"
+  },
+  {
+    "measurement": "resident-baseline-sse-1",
+    "file": "lib283resident-child.so",
+    "sha256": "672361c26e2f20e2dfee671fecd50470a5bf0bfcb6a28d09a82445e717be47ce"
+  },
+  {
+    "measurement": "resident-baseline-sse-1",
+    "file": "lib283resident-node.so",
+    "sha256": "9a64c8ff455c091e945b2c9d3212c03595b53724c26c2062da9ae70680c376da"
+  },
+  {
+    "measurement": "resident-baseline-sse-2",
+    "file": "lib283resident-child.so",
+    "sha256": "672361c26e2f20e2dfee671fecd50470a5bf0bfcb6a28d09a82445e717be47ce"
+  },
+  {
+    "measurement": "resident-baseline-sse-2",
+    "file": "lib283resident-node.so",
+    "sha256": "9a64c8ff455c091e945b2c9d3212c03595b53724c26c2062da9ae70680c376da"
+  },
+  {
+    "measurement": "resident-baseline-sse-3",
+    "file": "lib283resident-child.so",
+    "sha256": "975750b96080eeba15d56b856328c82fb8ba9f2a6642861f5049371d9a4c67ef"
+  },
+  {
+    "measurement": "resident-baseline-sse-3",
+    "file": "lib283resident-node.so",
+    "sha256": "b473d811930a87bfd2dcb8cb755df0876fa22fbdfb212d663c86d4b7988ea372"
+  },
+  {
+    "measurement": "resident-candidate-slow-3",
+    "file": "lib283resident-child.so",
+    "sha256": "975750b96080eeba15d56b856328c82fb8ba9f2a6642861f5049371d9a4c67ef"
+  },
+  {
+    "measurement": "resident-candidate-slow-3",
+    "file": "lib283resident-node.so",
+    "sha256": "b473d811930a87bfd2dcb8cb755df0876fa22fbdfb212d663c86d4b7988ea372"
+  },
+  {
+    "measurement": "resident-candidate-sse-3",
+    "file": "lib283resident-child.so",
+    "sha256": "975750b96080eeba15d56b856328c82fb8ba9f2a6642861f5049371d9a4c67ef"
+  },
+  {
+    "measurement": "resident-candidate-sse-3",
+    "file": "lib283resident-node.so",
+    "sha256": "b473d811930a87bfd2dcb8cb755df0876fa22fbdfb212d663c86d4b7988ea372"
+  }
+]

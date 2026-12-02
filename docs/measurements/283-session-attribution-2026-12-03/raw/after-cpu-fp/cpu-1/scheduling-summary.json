@@ -1,0 +1,464 @@
+[
+  {
+    "pid": 7,
+    "tid": 7,
+    "start": "67982849",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      12342018531,
+      63821890,
+      96801
+    ],
+    "wchan": {
+      "do_epoll_wait": 228,
+      "0": 241,
+      "futex_wait_queue": 1
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 96665,
+      "nonvoluntary_ctxt_switches": 136
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 134,
+    "start": "67983968",
+    "samples": 442,
+    "observedSeconds": 23.040327803,
+    "schedstatDelta": [
+      10572357217,
+      22300207,
+      9774
+    ],
+    "wchan": {
+      "do_epoll_wait": 210,
+      "0": 232
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 9608,
+      "nonvoluntary_ctxt_switches": 166
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 99,
+    "start": "67983414",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      550354107,
+      23353374,
+      93883
+    ],
+    "wchan": {
+      "futex_wait_queue": 427,
+      "0": 43
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 93880,
+      "nonvoluntary_ctxt_switches": 3
+    }
+  },
+  {
+    "pid": 7,
+    "tid": 39,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      127453668,
+      962251,
+      248
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 248,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 38,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      14759544,
+      2594162,
+      492
+    ],
+    "wchan": {
+      "do_epoll_wait": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 492,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 56,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      9453750,
+      145333,
+      12
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 11,
+      "nonvoluntary_ctxt_switches": 1
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 61,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      7378665,
+      94041,
+      27
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 26,
+      "nonvoluntary_ctxt_switches": 1
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 65,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      6560716,
+      844496,
+      248
+    ],
+    "wchan": {
+      "do_sys_poll": 469,
+      "0": 1
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 248,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 59,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      5285290,
+      85791,
+      51
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 51,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 64,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      5157040,
+      1192585,
+      247
+    ],
+    "wchan": {
+      "hrtimer_nanosleep": 468,
+      "0": 2
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 247,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 53,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      3967163,
+      90042,
+      52
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 52,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 50,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      3832414,
+      528666,
+      42
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 42,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 62,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      2731751,
+      377250,
+      22
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 21,
+      "nonvoluntary_ctxt_switches": 1
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 52,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      2691746,
+      521500,
+      26
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 26,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 46,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      2256834,
+      173041,
+      23
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 23,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 60,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      1211462,
+      119374,
+      15
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 14,
+      "nonvoluntary_ctxt_switches": 1
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 54,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      1164874,
+      193582,
+      9
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 9,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 48,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      1124083,
+      49708,
+      8
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 8,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 57,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      993709,
+      55666,
+      7
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 7,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 51,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      920498,
+      567125,
+      10
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 10,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 49,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      497710,
+      1622708,
+      10
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 10,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 55,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      300500,
+      99375,
+      6
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 6,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 7,
+    "tid": 37,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      0,
+      0,
+      0
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 0,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  },
+  {
+    "pid": 38,
+    "tid": 47,
+    "start": "67982955",
+    "samples": 470,
+    "observedSeconds": 24.949614971,
+    "schedstatDelta": [
+      0,
+      0,
+      0
+    ],
+    "wchan": {
+      "futex_wait_queue": 470
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 0,
+      "nonvoluntary_ctxt_switches": 0
+    }
+  }
+]

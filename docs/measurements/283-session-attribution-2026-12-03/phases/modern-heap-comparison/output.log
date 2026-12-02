@@ -1,0 +1,25 @@
+Preparing coworkerd:coworkerd-test-23ff07f24c70
+Starting Compose project coworkerd-test-23ff07f24c70
+deployed http-wait-profile/probe v1 (active)
+  package: 3 files, 5120 bytes; built in 5.5 s, deployed in 5.8 s
+  trial load: node-1 (its quarantine process), 309 ms
+  route */http-wait-profile/probe  ->  http://127.0.0.1:61072/http-wait-profile/probe
+  served by 1 node (tenant index revision 3) in 2.6 s
+Preparing coworkerd:coworkerd-test-fbc87e42ede4
+Starting Compose project coworkerd-test-fbc87e42ede4
+deployed http-wait-profile/probe v1 (active)
+  package: 3 files, 5120 bytes; built in 2.7 s, deployed in 3.0 s
+  trial load: node-1 (its quarantine process), 336 ms
+  route */http-wait-profile/probe  ->  http://127.0.0.1:61073/http-wait-profile/probe
+  served by 1 node (tenant index revision 3) in 0.3 s
+Preparing coworkerd:coworkerd-test-6e6b33979daa
+Starting Compose project coworkerd-test-6e6b33979daa
+deployed http-wait-profile/probe v1 (active)
+  package: 3 files, 5120 bytes; built in 3.5 s, deployed in 3.8 s
+  trial load: node-1 (its quarantine process), 310 ms
+  route */http-wait-profile/probe  ->  http://127.0.0.1:61076/http-wait-profile/probe
+  served by 1 node (tenant index revision 3) in 4.5 s
+Traceback (most recent call last):
+  File "/evidence/parse-modern.py", line 26, in <module>
+    assert [s['marker'] for s in snapshots]==[1,2,3,4]
+AssertionError

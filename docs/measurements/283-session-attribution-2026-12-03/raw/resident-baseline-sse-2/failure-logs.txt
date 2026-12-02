@@ -1,0 +1,1 @@
+node-1-1   | coworkerd failed: workerd output drainer failed to initialize

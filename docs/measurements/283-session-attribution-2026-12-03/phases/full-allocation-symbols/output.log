@@ -1,0 +1,8 @@
+modern-baseline-slow-2 221 510
+modern-baseline-sse-1 266 718
+modern-candidate-slow-1 282 594
+modern-candidate-sse-1 337 783
+node-heap-baseline-slow-1 281 533
+node-heap-baseline-sse-1 282 569
+node-heap-candidate-slow-1 288 527
+node-heap-candidate-sse-1 296 548

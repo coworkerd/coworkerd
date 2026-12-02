@@ -1,0 +1,71 @@
+heap profile:      0:        0 [     9:     1222] @ heapprofile
+     0:        0 [     1:       19] @ 0xaaaaac54fc3c 0xffffae7123b8 0xaaaaac5500b0
+     0:        0 [     1:       24] @ 0xaaaaac54fac4 0xffffae7123b8 0xaaaaac5500b0
+     0:        0 [     1:       30] @ 0xaaaaac54fdbc 0xffffae7123b8 0xaaaaac5500b0
+     0:        0 [     1:       17] @ 0xaaaaac54fb84 0xffffae7123b8 0xaaaaac5500b0
+     0:        0 [     1:     1040] @ 0xffffae728ac0 0xffffae728b68 0xffffae7123b8 0xaaaaac5500b0
+     0:        0 [     1:       28] @ 0xaaaaac54fcfc 0xffffae7123b8 0xaaaaac5500b0
+     0:        0 [     1:       24] @ 0xaaaaac54ffe8 0xffffae7123b8 0xaaaaac5500b0
+     0:        0 [     1:       19] @ 0xaaaaac54fa04 0xffffae7123b8 0xaaaaac5500b0
+     0:        0 [     1:       21] @ 0xaaaaac54ff84 0xffffae7123b8 0xaaaaac5500b0
+
+MAPPED_LIBRARIES:
+aaaaac4c0000-aaaaad204000 r-xp 00000000 00:00 68182292   /opt/coworkerd/bin/coworkerd
+aaaaad216000-aaaaad250000 r--p 00d46000 00:00 68182292   /opt/coworkerd/bin/coworkerd
+aaaaad250000-aaaaad252000 rw-p 00d80000 00:00 68182292   /opt/coworkerd/bin/coworkerd
+aaaaad252000-aaaaad256000 rw-p 00000000 00:00 0          
+aaaae982c000-aaaaea12c000 rw-p 00000000 00:00 0          [heap]
+ffffae330000-ffffae5e0000 rw-p 00000000 00:00 0          
+ffffae5e0000-ffffae68a000 r-xp 00000000 00:00 67527885   /usr/lib/aarch64-linux-gnu/libzstd.so.1.5.7
+ffffae68a000-ffffae69f000 ---p 000aa000 00:00 67527885   /usr/lib/aarch64-linux-gnu/libzstd.so.1.5.7
+ffffae69f000-ffffae6a0000 r--p 000af000 00:00 67527885   /usr/lib/aarch64-linux-gnu/libzstd.so.1.5.7
+ffffae6a0000-ffffae6a1000 rw-p 000b0000 00:00 67527885   /usr/lib/aarch64-linux-gnu/libzstd.so.1.5.7
+ffffae6b0000-ffffae6cc000 r-xp 00000000 00:00 67527881   /usr/lib/aarch64-linux-gnu/libz.so.1.3.1
+ffffae6cc000-ffffae6df000 ---p 0001c000 00:00 67527881   /usr/lib/aarch64-linux-gnu/libz.so.1.3.1
+ffffae6df000-ffffae6e0000 r--p 0001f000 00:00 67527881   /usr/lib/aarch64-linux-gnu/libz.so.1.3.1
+ffffae6e0000-ffffae6e1000 rw-p 00020000 00:00 67527881   /usr/lib/aarch64-linux-gnu/libz.so.1.3.1
+ffffae6f0000-ffffae88c000 r-xp 00000000 00:00 67526892   /usr/lib/aarch64-linux-gnu/libc.so.6
+ffffae88c000-ffffae89d000 ---p 0019c000 00:00 67526892   /usr/lib/aarch64-linux-gnu/libc.so.6
+ffffae89d000-ffffae8a0000 r--p 0019d000 00:00 67526892   /usr/lib/aarch64-linux-gnu/libc.so.6
+ffffae8a0000-ffffae8a2000 rw-p 001a0000 00:00 67526892   /usr/lib/aarch64-linux-gnu/libc.so.6
+ffffae8a2000-ffffae8af000 rw-p 00000000 00:00 0          
+ffffae8b0000-ffffae8cf000 r-xp 00000000 00:00 347495     /profiles/libgcc_s.so.1
+ffffae8cf000-ffffae8df000 ---p 0001f000 00:00 347495     /profiles/libgcc_s.so.1
+ffffae8df000-ffffae8e0000 r--p 0001f000 00:00 347495     /profiles/libgcc_s.so.1
+ffffae8e0000-ffffae8e1000 rw-p 00020000 00:00 347495     /profiles/libgcc_s.so.1
+ffffae8f0000-ffffae97e000 r-xp 00000000 00:00 67526951   /usr/lib/aarch64-linux-gnu/libm.so.6
+ffffae97e000-ffffae98f000 ---p 0008e000 00:00 67526951   /usr/lib/aarch64-linux-gnu/libm.so.6
+ffffae98f000-ffffae990000 r--p 0008f000 00:00 67526951   /usr/lib/aarch64-linux-gnu/libm.so.6
+ffffae990000-ffffae991000 rw-p 00090000 00:00 67526951   /usr/lib/aarch64-linux-gnu/libm.so.6
+ffffae9a0000-ffffaebec000 r-xp 00000000 00:00 347494     /profiles/libstdc++.so.6
+ffffaebec000-ffffaebf5000 ---p 0024c000 00:00 347494     /profiles/libstdc++.so.6
+ffffaebf5000-ffffaec00000 r--p 00255000 00:00 347494     /profiles/libstdc++.so.6
+ffffaec00000-ffffaec03000 rw-p 00260000 00:00 347494     /profiles/libstdc++.so.6
+ffffaec03000-ffffaec07000 rw-p 00000000 00:00 0          
+ffffaec10000-ffffaf193000 r-xp 00000000 00:00 67632756   /usr/lib/aarch64-linux-gnu/libcrypto.so.3
+ffffaf193000-ffffaf1a5000 ---p 00583000 00:00 67632756   /usr/lib/aarch64-linux-gnu/libcrypto.so.3
+ffffaf1a5000-ffffaf220000 r--p 00585000 00:00 67632756   /usr/lib/aarch64-linux-gnu/libcrypto.so.3
+ffffaf220000-ffffaf223000 rw-p 00600000 00:00 67632756   /usr/lib/aarch64-linux-gnu/libcrypto.so.3
+ffffaf223000-ffffaf226000 rw-p 00000000 00:00 0          
+ffffaf230000-ffffaf33a000 r-xp 00000000 00:00 67632757   /usr/lib/aarch64-linux-gnu/libssl.so.3
+ffffaf33a000-ffffaf346000 ---p 0010a000 00:00 67632757   /usr/lib/aarch64-linux-gnu/libssl.so.3
+ffffaf346000-ffffaf350000 r--p 00116000 00:00 67632757   /usr/lib/aarch64-linux-gnu/libssl.so.3
+ffffaf350000-ffffaf354000 rw-p 00120000 00:00 67632757   /usr/lib/aarch64-linux-gnu/libssl.so.3
+ffffaf360000-ffffaf361000 r-xp 00000000 00:00 347493     /profiles/lib283heap.so
+ffffaf361000-ffffaf37f000 ---p 00001000 00:00 347493     /profiles/lib283heap.so
+ffffaf37f000-ffffaf380000 r--p 0000f000 00:00 347493     /profiles/lib283heap.so
+ffffaf380000-ffffaf381000 rw-p 00010000 00:00 347493     /profiles/lib283heap.so
+ffffaf390000-ffffaf3d7000 r-xp 00000000 00:00 347492     /profiles/libtcmalloc.so.4
+ffffaf3d7000-ffffaf3ef000 ---p 00047000 00:00 347492     /profiles/libtcmalloc.so.4
+ffffaf3ef000-ffffaf3f0000 r--p 0004f000 00:00 347492     /profiles/libtcmalloc.so.4
+ffffaf3f0000-ffffaf3f1000 rw-p 00050000 00:00 347492     /profiles/libtcmalloc.so.4
+ffffaf3f1000-ffffaf5a4000 rw-p 00000000 00:00 0          
+ffffaf5aa000-ffffaf5d2000 r-xp 00000000 00:00 67526856   /usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+ffffaf5d4000-ffffaf5e0000 rw-p 00000000 00:00 0          
+ffffaf5e2000-ffffaf5e4000 rw-p 00000000 00:00 0          
+ffffaf5e4000-ffffaf5e6000 r--p 00000000 00:00 0          [vvar]
+ffffaf5e6000-ffffaf5e8000 r-xp 00000000 00:00 0          [vdso]
+ffffaf5e8000-ffffaf5ea000 r--p 0002e000 00:00 67526856   /usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+ffffaf5ea000-ffffaf5eb000 rw-p 00030000 00:00 67526856   /usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+ffffaf5eb000-ffffaf5ec000 rw-p 00000000 00:00 0          
+ffffd124a000-ffffd126b000 rw-p 00000000 00:00 0          [stack]

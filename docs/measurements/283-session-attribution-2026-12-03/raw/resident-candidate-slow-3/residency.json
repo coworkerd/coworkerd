@@ -1,0 +1,135 @@
+{
+  "node": {
+    "events": {
+      "4": 1,
+      "1": 257,
+      "5": 1,
+      "2": 257,
+      "3": 4,
+      "7": 4
+    },
+    "selftests": 1,
+    "snapshots": [
+      {
+        "marker": 1,
+        "blocks": {},
+        "count": 0,
+        "residentUniquePages": 0,
+        "residentKiB": 0.0
+      },
+      {
+        "marker": 2,
+        "blocks": {},
+        "count": 0,
+        "residentUniquePages": 0,
+        "residentKiB": 0.0
+      },
+      {
+        "marker": 3,
+        "blocks": {},
+        "count": 0,
+        "residentUniquePages": 0,
+        "residentKiB": 0.0
+      },
+      {
+        "marker": 4,
+        "blocks": {},
+        "count": 0,
+        "residentUniquePages": 0,
+        "residentKiB": 0.0
+      }
+    ],
+    "blocksPerWait": 0.0,
+    "residentKiBPerWait": 0.0
+  },
+  "child": {
+    "events": {
+      "4": 1,
+      "1": 3,
+      "5": 1,
+      "2": 3,
+      "3": 4,
+      "7": 4,
+      "6": 2
+    },
+    "selftests": 1,
+    "snapshots": [
+      {
+        "marker": 1,
+        "blocks": {},
+        "count": 0,
+        "residentUniquePages": 0,
+        "residentKiB": 0.0
+      },
+      {
+        "marker": 2,
+        "blocks": {
+          "91628830212096": {
+            "base": 91628830212096,
+            "mask": 511,
+            "pageSize": 4096,
+            "pages": 16
+          }
+        },
+        "count": 1,
+        "residentUniquePages": 9,
+        "residentKiB": 36.0
+      },
+      {
+        "marker": 3,
+        "blocks": {
+          "91628830212096": {
+            "base": 91628830212096,
+            "mask": 511,
+            "pageSize": 4096,
+            "pages": 16
+          }
+        },
+        "count": 1,
+        "residentUniquePages": 9,
+        "residentKiB": 36.0
+      },
+      {
+        "marker": 4,
+        "blocks": {},
+        "count": 0,
+        "residentUniquePages": 0,
+        "residentKiB": 0.0
+      }
+    ],
+    "blocksPerWait": 0.0,
+    "residentKiBPerWait": 0.0
+  },
+  "measurementSummary": {
+    "stage": "summary",
+    "side": "candidate",
+    "at": "2026-12-02T17:18:14.651Z",
+    "added": 96,
+    "rssKiBPerWait": {
+      "daemon": 150.5,
+      "ordinary": 126.375
+    },
+    "slopes": {
+      "daemon": {
+        "Rss": 150.5,
+        "Pss": 149.86458333333334,
+        "Pss_Anon": 150.53125,
+        "Private_Dirty": 149.20833333333334,
+        "Threads": 0,
+        "Fds": 3.03125
+      },
+      "ordinary": {
+        "Rss": 126.375,
+        "Pss": 126.375,
+        "Pss_Anon": 126.375,
+        "Private_Dirty": 126.375,
+        "Threads": 0,
+        "Fds": 1
+      }
+    },
+    "heap": {
+      "kind": "64KiB-buffer-residency-original-allocators",
+      "markers": 4
+    }
+  }
+}

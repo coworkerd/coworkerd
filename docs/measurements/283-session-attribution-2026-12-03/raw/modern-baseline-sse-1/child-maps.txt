@@ -1,0 +1,146 @@
+1c00000000-1c00010000 r--p 00000000 00:00 0 
+1c00010000-1c00020000 ---p 00000000 00:00 0 
+1c00020000-1c00030000 r--p 00000000 00:00 0 
+1c00030000-1c00040000 ---p 00000000 00:00 0 
+1c00040000-1c00050000 r--p 00000000 00:00 0 
+1c00050000-1c00060000 ---p 00000000 00:00 0 
+1c00060000-1c00070000 r--p 00000000 00:00 0 
+1c00070000-1c00080000 ---p 00000000 00:00 0 
+1c00080000-1c00090000 r--p 00000000 00:00 0 
+1c00090000-1c000a0000 ---p 00000000 00:00 0 
+1c000a0000-1c000b0000 r--p 00000000 00:00 0 
+1c000b0000-1c000c0000 ---p 00000000 00:00 0 
+1c000c0000-1c000d0000 r--p 00000000 00:00 0 
+1c000d0000-1c000e0000 ---p 00000000 00:00 0 
+1c000e0000-1c000f0000 r--p 00000000 00:00 0 
+1c000f0000-1c00100000 ---p 00000000 00:00 0 
+1c00100000-1c00110000 r--p 00000000 00:00 0 
+1c00110000-1c00120000 ---p 00000000 00:00 0 
+1c00120000-1c00130000 r--p 00000000 00:00 0 
+1c00130000-1c00140000 ---p 00000000 00:00 0 
+1c00140000-1c00150000 r--p 00000000 00:00 0 
+1c00150000-1c00160000 ---p 00000000 00:00 0 
+1c00160000-1c00170000 r--p 00000000 00:00 0 
+1c00170000-1c00180000 ---p 00000000 00:00 0 
+1c00180000-1c00190000 r--p 00000000 00:00 0 
+1c00190000-1c001b0000 ---p 00000000 00:00 0 
+1c001b0000-1c001ef000 r--p 00000000 00:00 0 
+1c001ef000-1c00200000 ---p 00000000 00:00 0 
+1c00200000-1c00800000 ---p 00000000 00:00 0 
+1c00800000-1c009c0000 rw-p 00000000 00:00 0 
+1c009c0000-1d00000000 ---p 00000000 00:00 0 
+211322400000-211322602000 ---p 00000000 00:00 0 
+4db780000000-4db7bfe00000 ---p 00000000 00:00 0 
+4db7bfe00000-4db7c0000000 rw-p 00000000 00:00 0 
+61d1c0000000-61d1ffe00000 ---p 00000000 00:00 0 
+61d1ffe00000-61d200000000 rw-p 00000000 00:00 0 
+714240000000-71427fa00000 ---p 00000000 00:00 0 
+71427fa00000-714280000000 rw-p 00000000 00:00 0 
+aaaad50d0000-aaaad7475000 r--p 00000000 00:77 67966224                   /opt/coworkerd/bin/coworkerd-threaded
+aaaad7490000-aaaadaf0a000 r-xp 023b0000 00:77 67966224                   /opt/coworkerd/bin/coworkerd-threaded
+aaaadaf19000-aaaadb0a1000 r--p 05e29000 00:77 67966224                   /opt/coworkerd/bin/coworkerd-threaded
+aaaadb0c0000-aaaadb0d0000 rw-p 05fc0000 00:77 67966224                   /opt/coworkerd/bin/coworkerd-threaded
+aaaadb0d0000-aaaadb0e0000 r--p 05fd0000 00:77 67966224                   /opt/coworkerd/bin/coworkerd-threaded
+aaaadb0e0000-aaaadb0f8000 rw-p 05fe0000 00:77 67966224                   /opt/coworkerd/bin/coworkerd-threaded
+aaaadb0f8000-aaaadb3ac000 rw-p 00000000 00:00 0 
+aaaaf0000000-aaab00000000 rwxp 00000000 00:00 0                          [heap]
+ffff11490000-ffff114a0000 ---p 00000000 00:00 0 
+ffff114a0000-ffff11ca0000 rw-p 00000000 00:00 0 
+ffff11ca0000-ffff11ce0000 rw-p 00000000 00:00 0 
+ffff11ce0000-ffff11cf0000 r--p 00000000 00:00 0 
+ffff11cf0000-ffff31ce0000 ---p 00000000 00:00 0 
+ffff31ce0000-ffff31cf0000 r--p 00000000 00:00 0 
+ffff31cf0000-ffff31d00000 rw-p 00000000 00:00 0 
+ffff31d00000-ffff41ce0000 ---p 00000000 00:00 0 
+ffff41ce0000-ffff41cf0000 r--p 00000000 00:00 0 
+ffff41cf0000-ffff41d00000 rw-p 00000000 00:00 0 
+ffff41d00000-ffff61ce0000 ---p 00000000 00:00 0 
+ffff61ce0000-ffff61cf0000 r--p 00000000 00:00 0 
+ffff61cf0000-ffff61d00000 rw-p 00000000 00:00 0 
+ffff61d00000-ffff81ce0000 ---p 00000000 00:00 0 
+ffff81ce0000-ffff81d00000 rw-p 00000000 00:00 0 
+ffff81d0f000-ffff81d1f000 ---p 00000000 00:00 0 
+ffff81d1f000-ffff8251f000 rw-p 00000000 00:00 0 
+ffff8251f000-ffff8252f000 ---p 00000000 00:00 0 
+ffff8252f000-ffff82d2f000 rw-p 00000000 00:00 0 
+ffff82d2f000-ffff82d3f000 ---p 00000000 00:00 0 
+ffff82d3f000-ffff8353f000 rw-p 00000000 00:00 0 
+ffff8353f000-ffff84540000 rw-s 00000000 00:01 43147                      /memfd:coworkerd-lifecycle (deleted)
+ffff84540000-ffff8c540000 ---p 00000000 00:00 0 
+ffff8c540000-ffff8c544000 rw-p 00000000 00:00 0 
+ffff8c544000-ffff8c5c0000 ---p 00000000 00:00 0 
+ffff8c5c0000-ffff8c5d0000 ---p 00000000 00:00 0 
+ffff8c5d0000-ffff8cdd0000 rw-p 00000000 00:00 0 
+ffff8cdd0000-ffff8cde0000 ---p 00000000 00:00 0 
+ffff8cde0000-ffff8d5e0000 rw-p 00000000 00:00 0 
+ffff8d5e0000-ffff8d5f0000 ---p 00000000 00:00 0 
+ffff8d5f0000-ffff8ddf0000 rw-p 00000000 00:00 0 
+ffff8ddf0000-ffff8de00000 ---p 00000000 00:00 0 
+ffff8de00000-ffff8e600000 rw-p 00000000 00:00 0 
+ffff8e600000-ffff8e610000 ---p 00000000 00:00 0 
+ffff8e610000-ffff8ee10000 rw-p 00000000 00:00 0 
+ffff8ee10000-ffff8ee20000 ---p 00000000 00:00 0 
+ffff8ee20000-ffff8f620000 rw-p 00000000 00:00 0 
+ffff8f620000-ffff8f630000 ---p 00000000 00:00 0 
+ffff8f630000-ffff8fe30000 rw-p 00000000 00:00 0 
+ffff8fe30000-ffff8fe40000 ---p 00000000 00:00 0 
+ffff8fe40000-ffff90640000 rw-p 00000000 00:00 0 
+ffff90640000-ffff90650000 ---p 00000000 00:00 0 
+ffff90650000-ffff90e50000 rw-p 00000000 00:00 0 
+ffff90e50000-ffff90e60000 ---p 00000000 00:00 0 
+ffff90e60000-ffff91660000 rw-p 00000000 00:00 0 
+ffff91660000-ffff91670000 ---p 00000000 00:00 0 
+ffff91670000-ffff91e70000 rw-p 00000000 00:00 0 
+ffff91e70000-ffff91e80000 ---p 00000000 00:00 0 
+ffff91e80000-ffff92680000 rw-p 00000000 00:00 0 
+ffff92680000-ffff92690000 ---p 00000000 00:00 0 
+ffff92690000-ffff92e90000 rw-p 00000000 00:00 0 
+ffff92e90000-ffff92ea0000 ---p 00000000 00:00 0 
+ffff92ea0000-ffff936a0000 rw-p 00000000 00:00 0 
+ffff936a0000-ffff936b0000 ---p 00000000 00:00 0 
+ffff936b0000-ffff93eb0000 rw-p 00000000 00:00 0 
+ffff93eb0000-ffff93ec0000 rw-p 00000000 00:00 0 
+ffff93ec0000-ffff93ed0000 ---p 00000000 00:00 0 
+ffff93ed0000-ffff946d0000 rw-p 00000000 00:00 0 
+ffff946d0000-ffff946ef000 r-xp 00000000 00:77 67526922                   /usr/lib/aarch64-linux-gnu/libgcc_s.so.1
+ffff946ef000-ffff946ff000 ---p 0001f000 00:77 67526922                   /usr/lib/aarch64-linux-gnu/libgcc_s.so.1
+ffff946ff000-ffff94700000 r--p 0001f000 00:77 67526922                   /usr/lib/aarch64-linux-gnu/libgcc_s.so.1
+ffff94700000-ffff94701000 rw-p 00020000 00:77 67526922                   /usr/lib/aarch64-linux-gnu/libgcc_s.so.1
+ffff94710000-ffff94720000 rw-p 00000000 00:00 0 
+ffff94720000-ffff948bc000 r-xp 00000000 00:77 67526892                   /usr/lib/aarch64-linux-gnu/libc.so.6
+ffff948bc000-ffff948cd000 ---p 0019c000 00:77 67526892                   /usr/lib/aarch64-linux-gnu/libc.so.6
+ffff948cd000-ffff948d0000 r--p 0019d000 00:77 67526892                   /usr/lib/aarch64-linux-gnu/libc.so.6
+ffff948d0000-ffff948d2000 rw-p 001a0000 00:77 67526892                   /usr/lib/aarch64-linux-gnu/libc.so.6
+ffff948d2000-ffff948df000 rw-p 00000000 00:00 0 
+ffff948e0000-ffff948e1000 r-xp 00000000 00:77 67527285                   /usr/lib/aarch64-linux-gnu/libpthread.so.0
+ffff948e1000-ffff948ff000 ---p 00001000 00:77 67527285                   /usr/lib/aarch64-linux-gnu/libpthread.so.0
+ffff948ff000-ffff94900000 r--p 0000f000 00:77 67527285                   /usr/lib/aarch64-linux-gnu/libpthread.so.0
+ffff94900000-ffff94901000 rw-p 00010000 00:77 67527285                   /usr/lib/aarch64-linux-gnu/libpthread.so.0
+ffff94910000-ffff94911000 r-xp 00000000 00:77 67527324                   /usr/lib/aarch64-linux-gnu/librt.so.1
+ffff94911000-ffff9492f000 ---p 00001000 00:77 67527324                   /usr/lib/aarch64-linux-gnu/librt.so.1
+ffff9492f000-ffff94930000 r--p 0000f000 00:77 67527324                   /usr/lib/aarch64-linux-gnu/librt.so.1
+ffff94930000-ffff94931000 rw-p 00010000 00:77 67527324                   /usr/lib/aarch64-linux-gnu/librt.so.1
+ffff94940000-ffff94941000 r-xp 00000000 00:77 67526917                   /usr/lib/aarch64-linux-gnu/libdl.so.2
+ffff94941000-ffff9495f000 ---p 00001000 00:77 67526917                   /usr/lib/aarch64-linux-gnu/libdl.so.2
+ffff9495f000-ffff94960000 r--p 0000f000 00:77 67526917                   /usr/lib/aarch64-linux-gnu/libdl.so.2
+ffff94960000-ffff94961000 rw-p 00010000 00:77 67526917                   /usr/lib/aarch64-linux-gnu/libdl.so.2
+ffff94970000-ffff949fe000 r-xp 00000000 00:77 67526951                   /usr/lib/aarch64-linux-gnu/libm.so.6
+ffff949fe000-ffff94a0f000 ---p 0008e000 00:77 67526951                   /usr/lib/aarch64-linux-gnu/libm.so.6
+ffff94a0f000-ffff94a10000 r--p 0008f000 00:77 67526951                   /usr/lib/aarch64-linux-gnu/libm.so.6
+ffff94a10000-ffff94a11000 rw-p 00090000 00:77 67526951                   /usr/lib/aarch64-linux-gnu/libm.so.6
+ffff94a20000-ffff94a22000 r-xp 00000000 00:2e 347420                     /profiles/lib283modern.so
+ffff94a22000-ffff94a3f000 ---p 00002000 00:2e 347420                     /profiles/lib283modern.so
+ffff94a3f000-ffff94a40000 r--p 0000f000 00:2e 347420                     /profiles/lib283modern.so
+ffff94a40000-ffff94a41000 rw-p 00010000 00:2e 347420                     /profiles/lib283modern.so
+ffff94a41000-ffff94a51000 rw-p 00000000 00:00 0 
+ffff94a51000-ffff94a79000 r-xp 00000000 00:77 67526856                   /usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+ffff94a7f000-ffff94a80000 rw-p 00000000 00:00 0 
+ffff94a80000-ffff94a88000 rw-p 00000000 00:00 0 
+ffff94a88000-ffff94a89000 rw-p 00000000 00:00 0 
+ffff94a89000-ffff94a8b000 rw-p 00000000 00:00 0 
+ffff94a8b000-ffff94a8d000 r--p 00000000 00:00 0                          [vvar]
+ffff94a8d000-ffff94a8f000 r-xp 00000000 00:00 0                          [vdso]
+ffff94a8f000-ffff94a91000 r--p 0002e000 00:77 67526856                   /usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+ffff94a91000-ffff94a92000 rw-p 00030000 00:77 67526856                   /usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+ffff94a92000-ffff94a93000 rw-p 00000000 00:00 0 
+ffffd9095000-ffffd90b6000 rw-p 00000000 00:00 0                          [stack]

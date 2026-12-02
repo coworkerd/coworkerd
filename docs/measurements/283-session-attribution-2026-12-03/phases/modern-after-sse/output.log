@@ -1,0 +1,7 @@
+Preparing coworkerd:coworkerd-test-f302d18c9acf
+Starting Compose project coworkerd-test-f302d18c9acf
+deployed http-wait-profile/probe v1 (active)
+  package: 3 files, 5120 bytes; built in 3.7 s, deployed in 4.1 s
+  trial load: node-1 (its quarantine process), 336 ms
+  route */http-wait-profile/probe  ->  http://127.0.0.1:61070/http-wait-profile/probe
+  served by 1 node (tenant index revision 3) in 4.5 s

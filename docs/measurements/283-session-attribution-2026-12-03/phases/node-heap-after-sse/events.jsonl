@@ -1,0 +1,4 @@
+{"at": "2026-12-03T01:04:06.325809+08:00", "kind": "start", "command": ["bash", "/evidence/node-heap-run.sh", "candidate", "sse"]}
+{"at": "2026-12-03T01:04:06.326994+08:00", "kind": "child", "pid": 99333}
+{"at": "2026-12-03T01:04:46.079596+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T01:04:46.080787+08:00", "kind": "released"}

@@ -1,0 +1,685 @@
+{
+  "invalid": [
+    {
+      "side": "baseline",
+      "round": 1,
+      "clients": 32,
+      "exit": 1,
+      "error": "AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:\n\n  assert.ok(measured.n > 0 && deltas[owner] === expectedCount)\n\n    at measureWindow (file:///evidence/http.mjs:139:12)\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n    at async trial (file:///evidence/http.mjs:195:47)\n    at async file:///evidence/http.mjs:204:21",
+      "reason": null
+    },
+    {
+      "side": "candidate",
+      "round": 2,
+      "clients": 32,
+      "exit": 1,
+      "error": "AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:\n\n  assert.ok(measured.n > 0 && deltas[owner] === expectedCount)\n\n    at measureWindow (file:///evidence/http.mjs:139:12)\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n    at async trial (file:///evidence/http.mjs:195:47)\n    at async file:///evidence/http.mjs:204:21",
+      "reason": null
+    },
+    {
+      "side": "baseline",
+      "round": 4,
+      "clients": 32,
+      "exit": 1,
+      "error": "AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:\n\n  assert.ok(measured.n > 0 && deltas[owner] === expectedCount)\n\n    at measureWindow (file:///evidence/http.mjs:139:12)\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n    at async trial (file:///evidence/http.mjs:195:47)\n    at async file:///evidence/http.mjs:204:21",
+      "reason": null
+    }
+  ],
+  "cells": [
+    {
+      "side": "baseline",
+      "clients": 1,
+      "windows": 2,
+      "n": 40673,
+      "elapsedMs": 12000.598548,
+      "rps": 3389.247614384909,
+      "p50Ms": 0.28604100000029575,
+      "p99Ms": 0.4187090000000353,
+      "perWindowRps": [
+        3361.632380552345,
+        3416.8633949404248
+      ],
+      "cpu": [
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "67806900",
+              "ticks": 304,
+              "percentOfCore": 50.66363807882171,
+              "main": {
+                "tid": 7,
+                "ticks": 301,
+                "percentOfCore": 50.163667966201764
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 301,
+                "percentOfCore": 50.163667966201764
+              }
+            },
+            "worker": {
+              "pid": 39,
+              "start": "67807007",
+              "ticks": 381,
+              "percentOfCore": 63.496204302733794,
+              "main": {
+                "tid": 39,
+                "ticks": 28,
+                "percentOfCore": 4.66638771778621
+              },
+              "busiest": {
+                "tid": 137,
+                "ticks": 345,
+                "percentOfCore": 57.49656295129438
+              }
+            },
+            "client": {
+              "pid": 146,
+              "start": "67808029",
+              "ticks": 100,
+              "percentOfCore": 16.665670420665037,
+              "main": {
+                "tid": 146,
+                "ticks": 100,
+                "percentOfCore": 16.665670420665037
+              },
+              "busiest": {
+                "tid": 146,
+                "ticks": 100,
+                "percentOfCore": 16.665670420665037
+              }
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 959,
+              "idle": 5038,
+              "iowait": 2,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 1.598237793341777,
+            "busyPercent": 15.985997666277713
+          }
+        },
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "67824326",
+              "ticks": 307,
+              "percentOfCore": 51.16462112216907,
+              "main": {
+                "tid": 7,
+                "ticks": 306,
+                "percentOfCore": 50.9979611185138
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 306,
+                "percentOfCore": 50.9979611185138
+              }
+            },
+            "worker": {
+              "pid": 40,
+              "start": "67824432",
+              "ticks": 376,
+              "percentOfCore": 62.66416137438297,
+              "main": {
+                "tid": 40,
+                "ticks": 27,
+                "percentOfCore": 4.499820098692394
+              },
+              "busiest": {
+                "tid": 136,
+                "ticks": 338,
+                "percentOfCore": 56.331081235482564
+              }
+            },
+            "client": {
+              "pid": 145,
+              "start": "67825472",
+              "ticks": 101,
+              "percentOfCore": 16.83266036918266,
+              "main": {
+                "tid": 145,
+                "ticks": 100,
+                "percentOfCore": 16.666000365527385
+              },
+              "busiest": {
+                "tid": 145,
+                "ticks": 100,
+                "percentOfCore": 16.666000365527385
+              }
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 949,
+              "idle": 5059,
+              "iowait": 0,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 1.5816034346885488,
+            "busyPercent": 15.79560585885486
+          }
+        }
+      ]
+    },
+    {
+      "side": "baseline",
+      "clients": 8,
+      "windows": 2,
+      "n": 75223,
+      "elapsedMs": 12001.725465,
+      "rps": 6267.682111157173,
+      "p50Ms": 1.22649999999976,
+      "p99Ms": 2.258915999999772,
+      "perWindowRps": [
+        6190.874059378967,
+        6344.487742267794
+      ],
+      "cpu": [
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "67806900",
+              "ticks": 436,
+              "percentOfCore": 72.65736446538976,
+              "main": {
+                "tid": 7,
+                "ticks": 434,
+                "percentOfCore": 72.32407380270449
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 434,
+                "percentOfCore": 72.32407380270449
+              }
+            },
+            "worker": {
+              "pid": 39,
+              "start": "67807007",
+              "ticks": 609,
+              "percentOfCore": 101.48700678766598,
+              "main": {
+                "tid": 39,
+                "ticks": 56,
+                "percentOfCore": 9.332138555187676
+              },
+              "busiest": {
+                "tid": 137,
+                "ticks": 267,
+                "percentOfCore": 44.4943034684841
+              }
+            },
+            "client": {
+              "pid": 196,
+              "start": "67808867",
+              "ticks": 123,
+              "percentOfCore": 20.49737575514436,
+              "main": {
+                "tid": 196,
+                "ticks": 116,
+                "percentOfCore": 19.330858435745903
+              },
+              "busiest": {
+                "tid": 196,
+                "ticks": 116,
+                "percentOfCore": 19.330858435745903
+              }
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 1359,
+              "idle": 4603,
+              "iowait": 1,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 2.264710052946438,
+            "busyPercent": 22.7905416736542
+          }
+        },
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "67824326",
+              "ticks": 436,
+              "percentOfCore": 72.65507461005852,
+              "main": {
+                "tid": 7,
+                "ticks": 434,
+                "percentOfCore": 72.3217944512968
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 434,
+                "percentOfCore": 72.3217944512968
+              }
+            },
+            "worker": {
+              "pid": 40,
+              "start": "67824432",
+              "ticks": 602,
+              "percentOfCore": 100.31732778728264,
+              "main": {
+                "tid": 40,
+                "ticks": 59,
+                "percentOfCore": 9.831764683471222
+              },
+              "busiest": {
+                "tid": 136,
+                "ticks": 263,
+                "percentOfCore": 43.82634087716833
+              }
+            },
+            "client": {
+              "pid": 197,
+              "start": "67826303",
+              "ticks": 119,
+              "percentOfCore": 19.830169446323314,
+              "main": {
+                "tid": 197,
+                "ticks": 115,
+                "percentOfCore": 19.16360912879984
+              },
+              "busiest": {
+                "tid": 197,
+                "ticks": 115,
+                "percentOfCore": 19.16360912879984
+              }
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 1333,
+              "idle": 4639,
+              "iowait": 0,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 2.221312258146973,
+            "busyPercent": 22.320830542531816
+          }
+        }
+      ]
+    },
+    {
+      "side": "candidate",
+      "clients": 1,
+      "windows": 2,
+      "n": 36296,
+      "elapsedMs": 12000.206964,
+      "rps": 3024.614501140365,
+      "p50Ms": 0.31850000000031287,
+      "p99Ms": 0.45454199999949196,
+      "perWindowRps": [
+        3040.6069932341206,
+        3008.621932971456
+      ],
+      "cpu": [
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "67813011",
+              "ticks": 310,
+              "percentOfCore": 51.665652702399555,
+              "main": {
+                "tid": 7,
+                "ticks": 309,
+                "percentOfCore": 51.49898930658536
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 309,
+                "percentOfCore": 51.49898930658536
+              }
+            },
+            "worker": {
+              "pid": 39,
+              "start": "67813118",
+              "ticks": 291,
+              "percentOfCore": 48.4990481819299,
+              "main": {
+                "tid": 39,
+                "ticks": 0,
+                "percentOfCore": 0
+              },
+              "busiest": {
+                "tid": 137,
+                "ticks": 282,
+                "percentOfCore": 46.999077619602176
+              }
+            },
+            "client": {
+              "pid": 146,
+              "start": "67814153",
+              "ticks": 93,
+              "percentOfCore": 15.499695810719865,
+              "main": {
+                "tid": 146,
+                "ticks": 90,
+                "percentOfCore": 14.99970562327729
+              },
+              "busiest": {
+                "tid": 146,
+                "ticks": 90,
+                "percentOfCore": 14.99970562327729
+              }
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 882,
+              "idle": 5165,
+              "iowait": 0,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 1.4699711510811744,
+            "busyPercent": 14.58574499751943
+          }
+        },
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "67818811",
+              "ticks": 311,
+              "percentOfCore": 51.8325626608754,
+              "main": {
+                "tid": 7,
+                "ticks": 310,
+                "percentOfCore": 51.66589847225523
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 310,
+                "percentOfCore": 51.66589847225523
+              }
+            },
+            "worker": {
+              "pid": 39,
+              "start": "67818918",
+              "ticks": 292,
+              "percentOfCore": 48.665943077092024,
+              "main": {
+                "tid": 39,
+                "ticks": 0,
+                "percentOfCore": 0
+              },
+              "busiest": {
+                "tid": 160,
+                "ticks": 282,
+                "percentOfCore": 46.99930119089024
+              }
+            },
+            "client": {
+              "pid": 169,
+              "start": "67819970",
+              "ticks": 90,
+              "percentOfCore": 14.999776975816035,
+              "main": {
+                "tid": 169,
+                "ticks": 88,
+                "percentOfCore": 14.666448598575677
+              },
+              "busiest": {
+                "tid": 169,
+                "ticks": 88,
+                "percentOfCore": 14.666448598575677
+              }
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 868,
+              "idle": 5149,
+              "iowait": 3,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 1.4466451572231462,
+            "busyPercent": 14.418604651162791
+          }
+        }
+      ]
+    },
+    {
+      "side": "candidate",
+      "clients": 8,
+      "windows": 2,
+      "n": 51510,
+      "elapsedMs": 12002.068297,
+      "rps": 4291.7602804239405,
+      "p50Ms": 1.781166000000212,
+      "p99Ms": 3.073207999999795,
+      "perWindowRps": [
+        4371.163527590615,
+        4212.354015854017
+      ],
+      "cpu": [
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "67813011",
+              "ticks": 340,
+              "percentOfCore": 56.65582492302566,
+              "main": {
+                "tid": 7,
+                "ticks": 339,
+                "percentOfCore": 56.48919014384029
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 339,
+                "percentOfCore": 56.48919014384029
+              }
+            },
+            "worker": {
+              "pid": 39,
+              "start": "67813118",
+              "ticks": 314,
+              "percentOfCore": 52.32332066420605,
+              "main": {
+                "tid": 39,
+                "ticks": 0,
+                "percentOfCore": 0
+              },
+              "busiest": {
+                "tid": 137,
+                "ticks": 299,
+                "percentOfCore": 49.82379897642551
+              }
+            },
+            "client": {
+              "pid": 197,
+              "start": "67814987",
+              "ticks": 108,
+              "percentOfCore": 17.996556152019917,
+              "main": {
+                "tid": 197,
+                "ticks": 105,
+                "percentOfCore": 17.496651814463807
+              },
+              "busiest": {
+                "tid": 197,
+                "ticks": 105,
+                "percentOfCore": 17.496651814463807
+              }
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 970,
+              "idle": 5091,
+              "iowait": 0,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 1.616357358098085,
+            "busyPercent": 16.00395974261673
+          }
+        },
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "67818811",
+              "ticks": 341,
+              "percentOfCore": 56.82461901282616,
+              "main": {
+                "tid": 7,
+                "ticks": 338,
+                "percentOfCore": 56.32469567840247
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 338,
+                "percentOfCore": 56.32469567840247
+              }
+            },
+            "worker": {
+              "pid": 39,
+              "start": "67818918",
+              "ticks": 312,
+              "percentOfCore": 51.992026780063824,
+              "main": {
+                "tid": 39,
+                "ticks": 1,
+                "percentOfCore": 0.16664111147456354
+              },
+              "busiest": {
+                "tid": 160,
+                "ticks": 297,
+                "percentOfCore": 49.49241010794537
+              }
+            },
+            "client": {
+              "pid": 220,
+              "start": "67820804",
+              "ticks": 107,
+              "percentOfCore": 17.830598927778297,
+              "main": {
+                "tid": 220,
+                "ticks": 104,
+                "percentOfCore": 17.330675593354606
+              },
+              "busiest": {
+                "tid": 220,
+                "ticks": 104,
+                "percentOfCore": 17.330675593354606
+              }
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 980,
+              "idle": 5089,
+              "iowait": 0,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 1.6330828924507224,
+            "busyPercent": 16.147635524798154
+          }
+        }
+      ]
+    },
+    {
+      "side": "candidate",
+      "clients": 32,
+      "windows": 1,
+      "n": 24404,
+      "elapsedMs": 6007.769794,
+      "rps": 4062.07308814869,
+      "p50Ms": 7.522334000000228,
+      "p99Ms": 20.42216600000029,
+      "perWindowRps": [
+        4062.07308814869
+      ],
+      "cpu": [
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "67818811",
+              "ticks": 340,
+              "percentOfCore": 56.593380182369884,
+              "main": {
+                "tid": 7,
+                "ticks": 336,
+                "percentOfCore": 55.92757570963612
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 336,
+                "percentOfCore": 55.92757570963612
+              }
+            },
+            "worker": {
+              "pid": 39,
+              "start": "67818918",
+              "ticks": 295,
+              "percentOfCore": 49.103079864115045,
+              "main": {
+                "tid": 39,
+                "ticks": 0,
+                "percentOfCore": 0
+              },
+              "busiest": {
+                "tid": 160,
+                "ticks": 282,
+                "percentOfCore": 46.93921532773032
+              }
+            },
+            "client": {
+              "pid": 281,
+              "start": "67821641",
+              "ticks": 104,
+              "percentOfCore": 17.31091629107785,
+              "main": {
+                "tid": 281,
+                "ticks": 100,
+                "percentOfCore": 16.645111818344084
+              },
+              "busiest": {
+                "tid": 281,
+                "ticks": 100,
+                "percentOfCore": 16.645111818344084
+              }
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 943,
+              "idle": 5130,
+              "iowait": 0,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 1.5696340444698473,
+            "busyPercent": 15.527745759920961
+          }
+        }
+      ]
+    }
+  ]
+}

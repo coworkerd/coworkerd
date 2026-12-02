@@ -1,0 +1,77 @@
+heap profile:      0:        0 [     0:        0] @ heapprofile
+
+MAPPED_LIBRARIES:
+100a40000000-100a7fc00000 ---p 00000000 00:00 0          
+100a7fc00000-100a80000000 rw-p 00000000 00:00 0          
+41dbbfc00000-41dbbfe02000 ---p 00000000 00:00 0          
+6ce440000000-6ce47fe00000 ---p 00000000 00:00 0          
+6ce47fe00000-6ce480000000 rw-p 00000000 00:00 0          
+aaaad68c0000-aaaad8c8a000 r--p 00000000 00:00 68182287   /opt/coworkerd/bin/coworkerd-threaded
+aaaad8ca0000-aaaadc75a000 r-xp 023d0000 00:00 68182287   /opt/coworkerd/bin/coworkerd-threaded
+aaaadc769000-aaaadc8f5000 r--p 05e89000 00:00 68182287   /opt/coworkerd/bin/coworkerd-threaded
+aaaadc910000-aaaadc920000 rw-p 06020000 00:00 68182287   /opt/coworkerd/bin/coworkerd-threaded
+aaaadc920000-aaaadc930000 r--p 06030000 00:00 68182287   /opt/coworkerd/bin/coworkerd-threaded
+aaaadc930000-aaaadc948000 rw-p 06040000 00:00 68182287   /opt/coworkerd/bin/coworkerd-threaded
+aaaadc948000-aaaadcbfc000 rw-p 00000000 00:00 0          
+aaaaef83e000-aaaaf013e000 rw-p 00000000 00:00 0          [heap]
+ffff901c0000-ffff901c4000 rw-p 00000000 00:00 0          
+ffff901c4000-ffff90240000 ---p 00000000 00:00 0          
+ffff92280000-ffff92290000 rw-p 00000000 00:00 0          
+ffff92990000-ffff92aa0000 rw-p 00000000 00:00 0          
+ffff92aa0000-ffff92ab0000 ---p 00000000 00:00 0          
+ffff92ab0000-ffff932b0000 rw-p 00000000 00:00 0          
+ffff932b0000-ffff932c0000 ---p 00000000 00:00 0          
+ffff932c0000-ffff93ac0000 rw-p 00000000 00:00 0          
+ffff93ac0000-ffff93ad0000 ---p 00000000 00:00 0          
+ffff93ad0000-ffff942d0000 rw-p 00000000 00:00 0          
+ffff942d0000-ffff942e0000 ---p 00000000 00:00 0          
+ffff942e0000-ffff94ae0000 rw-p 00000000 00:00 0          
+ffff94ae0000-ffff94c80000 rw-p 00000000 00:00 0          
+ffff94c80000-ffff94c9f000 r-xp 00000000 00:00 347469     /profiles/libgcc_s.so.1
+ffff94c9f000-ffff94caf000 ---p 0001f000 00:00 347469     /profiles/libgcc_s.so.1
+ffff94caf000-ffff94cb0000 r--p 0001f000 00:00 347469     /profiles/libgcc_s.so.1
+ffff94cb0000-ffff94cb1000 rw-p 00020000 00:00 347469     /profiles/libgcc_s.so.1
+ffff94cc0000-ffff94f0c000 r-xp 00000000 00:00 347468     /profiles/libstdc++.so.6
+ffff94f0c000-ffff94f15000 ---p 0024c000 00:00 347468     /profiles/libstdc++.so.6
+ffff94f15000-ffff94f20000 r--p 00255000 00:00 347468     /profiles/libstdc++.so.6
+ffff94f20000-ffff94f23000 rw-p 00260000 00:00 347468     /profiles/libstdc++.so.6
+ffff94f23000-ffff94f27000 rw-p 00000000 00:00 0          
+ffff94f30000-ffff950cc000 r-xp 00000000 00:00 67526892   /usr/lib/aarch64-linux-gnu/libc.so.6
+ffff950cc000-ffff950dd000 ---p 0019c000 00:00 67526892   /usr/lib/aarch64-linux-gnu/libc.so.6
+ffff950dd000-ffff950e0000 r--p 0019d000 00:00 67526892   /usr/lib/aarch64-linux-gnu/libc.so.6
+ffff950e0000-ffff950e2000 rw-p 001a0000 00:00 67526892   /usr/lib/aarch64-linux-gnu/libc.so.6
+ffff950e2000-ffff950ef000 rw-p 00000000 00:00 0          
+ffff950f0000-ffff950f1000 r-xp 00000000 00:00 67527285   /usr/lib/aarch64-linux-gnu/libpthread.so.0
+ffff950f1000-ffff9510f000 ---p 00001000 00:00 67527285   /usr/lib/aarch64-linux-gnu/libpthread.so.0
+ffff9510f000-ffff95110000 r--p 0000f000 00:00 67527285   /usr/lib/aarch64-linux-gnu/libpthread.so.0
+ffff95110000-ffff95111000 rw-p 00010000 00:00 67527285   /usr/lib/aarch64-linux-gnu/libpthread.so.0
+ffff95120000-ffff95121000 r-xp 00000000 00:00 67527324   /usr/lib/aarch64-linux-gnu/librt.so.1
+ffff95121000-ffff9513f000 ---p 00001000 00:00 67527324   /usr/lib/aarch64-linux-gnu/librt.so.1
+ffff9513f000-ffff95140000 r--p 0000f000 00:00 67527324   /usr/lib/aarch64-linux-gnu/librt.so.1
+ffff95140000-ffff95141000 rw-p 00010000 00:00 67527324   /usr/lib/aarch64-linux-gnu/librt.so.1
+ffff95150000-ffff95151000 r-xp 00000000 00:00 67526917   /usr/lib/aarch64-linux-gnu/libdl.so.2
+ffff95151000-ffff9516f000 ---p 00001000 00:00 67526917   /usr/lib/aarch64-linux-gnu/libdl.so.2
+ffff9516f000-ffff95170000 r--p 0000f000 00:00 67526917   /usr/lib/aarch64-linux-gnu/libdl.so.2
+ffff95170000-ffff95171000 rw-p 00010000 00:00 67526917   /usr/lib/aarch64-linux-gnu/libdl.so.2
+ffff95180000-ffff9520e000 r-xp 00000000 00:00 67526951   /usr/lib/aarch64-linux-gnu/libm.so.6
+ffff9520e000-ffff9521f000 ---p 0008e000 00:00 67526951   /usr/lib/aarch64-linux-gnu/libm.so.6
+ffff9521f000-ffff95220000 r--p 0008f000 00:00 67526951   /usr/lib/aarch64-linux-gnu/libm.so.6
+ffff95220000-ffff95221000 rw-p 00090000 00:00 67526951   /usr/lib/aarch64-linux-gnu/libm.so.6
+ffff95230000-ffff95231000 r-xp 00000000 00:00 347467     /profiles/lib283heap.so
+ffff95231000-ffff9524f000 ---p 00001000 00:00 347467     /profiles/lib283heap.so
+ffff9524f000-ffff95250000 r--p 0000f000 00:00 347467     /profiles/lib283heap.so
+ffff95250000-ffff95251000 rw-p 00010000 00:00 347467     /profiles/lib283heap.so
+ffff95260000-ffff952a7000 r-xp 00000000 00:00 347466     /profiles/libtcmalloc.so.4
+ffff952a7000-ffff952bf000 ---p 00047000 00:00 347466     /profiles/libtcmalloc.so.4
+ffff952bf000-ffff952c0000 r--p 0004f000 00:00 347466     /profiles/libtcmalloc.so.4
+ffff952c0000-ffff952c1000 rw-p 00050000 00:00 347466     /profiles/libtcmalloc.so.4
+ffff952c1000-ffff95474000 rw-p 00000000 00:00 0          
+ffff9547c000-ffff954a4000 r-xp 00000000 00:00 67526856   /usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+ffff954a7000-ffff954b2000 rw-p 00000000 00:00 0          
+ffff954b4000-ffff954b6000 rw-p 00000000 00:00 0          
+ffff954b6000-ffff954b8000 r--p 00000000 00:00 0          [vvar]
+ffff954b8000-ffff954ba000 r-xp 00000000 00:00 0          [vdso]
+ffff954ba000-ffff954bc000 r--p 0002e000 00:00 67526856   /usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+ffff954bc000-ffff954bd000 rw-p 00030000 00:00 67526856   /usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+ffff954bd000-ffff954be000 rw-p 00000000 00:00 0          
+ffffc3754000-ffffc3775000 rw-p 00000000 00:00 0          [stack]

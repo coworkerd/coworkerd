@@ -1,0 +1,4 @@
+{"at": "2026-12-03T00:56:24.288471+08:00", "kind": "start", "command": ["bash", "/evidence/modern-run.sh", "candidate", "sse"]}
+{"at": "2026-12-03T00:56:24.289828+08:00", "kind": "child", "pid": 96476}
+{"at": "2026-12-03T00:57:09.063697+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T00:57:09.064901+08:00", "kind": "released"}

@@ -1,0 +1,5 @@
+/profiles/libgcc_s.so.1
+/profiles/libstdc++.so.6
+/profiles/libunwind.so.8
+/profiles/libtcmalloc.so.4
+/profiles/lib283heap.so

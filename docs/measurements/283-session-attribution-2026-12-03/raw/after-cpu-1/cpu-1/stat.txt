@@ -1,0 +1,12 @@
+# started on Wed Dec  2 16:47:51 2026
+
+
+ Performance counter stats for process id '7,40':
+
+            195562      context-switches                 #    8.449 K/sec                     
+              3811      cpu-migrations                   #  164.648 /sec                      
+             85750      page-faults                      #    3.705 K/sec                     
+          23146.30 msec task-clock                       #    0.926 CPUs utilized             
+
+      25.001346761 seconds time elapsed
+

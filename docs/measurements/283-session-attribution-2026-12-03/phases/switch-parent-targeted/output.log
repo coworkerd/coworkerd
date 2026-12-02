@@ -1,0 +1,36 @@
+Preparing coworkerd:coworkerd-test-bd75b36ed629
+Starting Compose project coworkerd-test-bd75b36ed629
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 3.7 s, deployed in 3.7 s
+  trial load: node-1 (its quarantine process), 19 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61042/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 4.3 s
+baseline 1 local 8 40457 1.1470829999998386 1.8556250000001455
+baseline 1 local 32 41944 4.7141249999995125 9.446749999999156
+Preparing coworkerd:coworkerd-test-1621207d5395
+Starting Compose project coworkerd-test-1621207d5395
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 7.0 s, deployed in 7.0 s
+  trial load: node-1 (its quarantine process), 18 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61048/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 1.1 s
+candidate 2 local 8 26736 1.7431659999997464 2.2063329999996313
+candidate 2 local 32 24615 7.425583000000188 19.247041999999965
+Preparing coworkerd:coworkerd-test-17e39b6dc467
+Starting Compose project coworkerd-test-17e39b6dc467
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 3.2 s, deployed in 3.3 s
+  trial load: node-1 (its quarantine process), 11 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61051/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 4.8 s
+candidate 3 local 8 26589 1.747541000000183 2.3107910000003358
+candidate 3 local 32 24775 7.4355410000000575 18.288250000000517
+Preparing coworkerd:coworkerd-test-41a7bdd22f67
+Starting Compose project coworkerd-test-41a7bdd22f67
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 2.7 s, deployed in 2.7 s
+  trial load: node-1 (its quarantine process), 19 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61055/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 0.6 s
+baseline 4 local 8 41642 1.1064580000002024 1.8560830000005808
+baseline 4 local 32 42119 4.603750000000218 15.358165999999983
