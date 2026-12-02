@@ -29,6 +29,7 @@ import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from
 import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
+import { sessionLossOptions, sessionLossOutcomes } from './session-loss-outcomes.mjs';
 
 const leaseCases = {
   'live-request-lease': connectedRequestLease,
@@ -107,6 +108,7 @@ function defaultSuites() {
     'ingress-placement-live-saturation': { test: ingressPlacementLiveSaturation },
   };
   return [
+    { selected: [['native-session-loss-outcomes', sessionLossOutcomes]], options: sessionLossOptions },
     // Keep the shared projects together, including the owner kill at the end of the regular group.
     { selected: Object.entries(regularCases) },
     { selected: Object.entries(webSocketCases), options: webSocketAdmissionOptions },
