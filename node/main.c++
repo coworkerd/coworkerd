@@ -4402,6 +4402,7 @@ public:
     }
     struct LocalHandoff {
       kj::Own<kj::PromiseFulfiller<void>> retiredFulfiller, closedFulfiller;
+      kj::Own<kj::PromiseFulfiller<void>> bindingCanRetire;
       kj::ForkedPromise<void> retired = fulfilledBy(retiredFulfiller);
       kj::ForkedPromise<void> closed = fulfilledBy(closedFulfiller);
       bool committed = false, forwarded = false;
@@ -4564,6 +4565,9 @@ public:
     KJ_ASSERT(readyForLocalHandoff(previous) && !alsoIngress);
     local.committed = true;
     local.forwarded = !ingressAt.has_value();
+    // Current managed delivery events report their own limits. The opening
+    // attempt has no further authority over this socket.
+    hooks.limitCode = {};
     // The public response just sent 101. It has never started its first read.
     // Withdraw the read from the old binding before changing the managed leg.
     managedInput->read.cancel(KJ_EXCEPTION(DISCONNECTED, "the local WebSocket was handed off"));
@@ -4578,7 +4582,16 @@ public:
         log("open", WebSocketRegistry::Role::INGRESS);
       }
     }
-    registry.keepManagedTransport(retireWebSocketLeg(timer, kj::mv(old)).then([input = managedInput]() {
+    auto release = kj::newPromiseAndFulfiller<void>();
+    local.bindingCanRetire = kj::mv(release.fulfiller);
+    // Keep the old Binding leg alive until the ordinary side delivers the
+    // commit signal. Aborting it first can cancel the Worker's upstream pump.
+    auto retire = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(release.promise))
+        .catch_([](kj::Exception&&) {})
+        .then([&clock = timer, old = kj::mv(old)]() mutable {
+      return retireWebSocketLeg(clock, kj::mv(old));
+    });
+    registry.keepManagedTransport(kj::mv(retire).then([input = managedInput]() {
       input->local->retiredFulfiller->fulfill();
     }));
     return managedInput;
@@ -5356,6 +5369,7 @@ private:
     state.lifetime.cancel(KJ_EXCEPTION(DISCONNECTED, "the forwarded WebSocket request ended"));
   }
   void rememberHandoff(std::shared_ptr<WebSocketRelay::ManagedInput> state) {
+    handoffHomeForRetirement = state;
     if (localIngressAt) {
       kj::downcast<LocalWebSocketResponse>(inner).keepLocalManagedSocket(std::move(state));
     } else {
@@ -5369,7 +5383,10 @@ private:
         localIngressAt ? "local-committed" : "forwarded-committed");
   }
   kj::Promise<void> retireOrdinaryLeg(kj::Own<kj::WebSocket> socket) {
-    return retireWebSocketLeg(slot->server->clock(), kj::mv(socket), std::move(ordinaryHandoffProof)).then([this]() {
+    return retireWebSocketLeg(slot->server->clock(), kj::mv(socket), std::move(ordinaryHandoffProof))
+        .then([this, state = std::move(handoffHomeForRetirement)]() {
+      auto& binding = state->local->bindingCanRetire;
+      if (binding->isWaiting()) binding->fulfill();
       auto& closed = KJ_ASSERT_NONNULL(localRelayClosed);
       if (closed.fulfiller->isWaiting()) closed.fulfiller->fulfill(false);
     }).eagerlyEvaluate(nullptr);
@@ -5425,6 +5442,7 @@ private:
   std::string ordinaryHandoffProof;
   kj::Maybe<kj::PromiseFulfillerPair<bool>> localRelayClosed;
   std::shared_ptr<WebSocketRelay::ManagedInput> managedInput, forwardedManaged;
+  std::shared_ptr<WebSocketRelay::ManagedInput> handoffHomeForRetirement;
   kj::Own<kj::WebSocket> settlingSocket;
   kj::Own<WebSocketRelay> relay;
   kj::Maybe<kj::ForkedPromise<void>> running;  // destroyed before the relayed response
