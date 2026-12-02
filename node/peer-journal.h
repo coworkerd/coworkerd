@@ -168,6 +168,24 @@ private:
   bool failed = false;
 };
 
+// The holder's disk identity outlives process instances and membership epochs.
+// The caller owns the stack and supplies its verified, stable 64-hex-digit ID.
+// Journal files live in directory / "files". Use these blocking methods off
+// the node loop while the journal is stopped.
+class PeerJournalIdentity {
+public:
+  // Create a journal in a new directory. Never initialize an existing one,
+  // even if its marker is missing. Return a synced 32-hex-digit journal ID.
+  static std::string create(const std::filesystem::path& directory, const std::string& nodeId,
+      std::string_view stackId);
+
+  // Return null only when the journal directory is absent. An incomplete,
+  // unreadable, damaged or mismatched identity throws and remains unknown.
+  // The identity identifies the disk journal, not its record coverage.
+  static std::optional<std::string> load(const std::filesystem::path& directory, const std::string& nodeId,
+      std::string_view stackId);
+};
+
 // Startup scan for the data and control files in a quiescent journal directory.
 // The caller owns the directory and must validate its holder identity. Results
 // describe the files present on disk, without proving that no file is missing

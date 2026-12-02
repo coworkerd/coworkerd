@@ -371,6 +371,60 @@ using Drop = PeerJournalControl::Drop;
 using DropGroup = PeerJournalControl::DropGroup;
 using JournalEnd = PeerJournalFile::Scan::End;
 
+void checksJournalIdentity(const std::filesystem::path& directory) {
+  using Identity = PeerJournalIdentity;
+  const std::string stackId(64, 'a');
+  const auto bind = [&](const std::filesystem::path& path) { return Identity::load(path, SOURCE.nodeId, stackId); };
+  const auto create = [&](const std::filesystem::path& path) { return Identity::create(path, SOURCE.nodeId, stackId); };
+  const auto live = directory / "bound-journal";
+  KJ_REQUIRE(!bind(live).has_value());
+  const auto id = create(live);
+  KJ_REQUIRE(id.size() == 32 && std::filesystem::is_empty(live / "files"));
+  {
+    PeerJournalFile file(live / "files/1.data", RECORD_LIMIT);
+    file.append(SOURCE, encodedRecord(SOURCE.nodeEpoch, 1));
+  }
+  KJ_REQUIRE(bind(live) == id);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { create(live); }) != nullptr);
+  KJ_REQUIRE(bind(live) == id && std::filesystem::file_size(live / "files/1.data") > 0);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { Identity::load(live, "source-b", stackId); }) != nullptr);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { Identity::load(live, SOURCE.nodeId, std::string(64, 'b')); }) != nullptr);
+
+  const auto replacement = directory / "new-journal";
+  const auto replacementId = create(replacement);
+  KJ_REQUIRE(replacementId != id && bind(replacement) == replacementId);
+  const auto swapped = directory / "journal-symlink";
+  std::filesystem::create_directory_symlink(live, swapped);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { bind(swapped); }) != nullptr);
+
+  const auto marker = replacement / "identity";
+  {
+    int raw;
+    KJ_SYSCALL(raw = ::open(marker.c_str(), O_RDWR | O_CLOEXEC));
+    const kj::AutoCloseFd fd(raw);
+    // Replace one valid hex digit immediately before the checksum.
+    const auto offset = std::filesystem::file_size(marker) - 5;
+    char digit;
+    KJ_REQUIRE(::pread(fd.get(), &digit, 1, offset) == 1);
+    digit = digit == 'a' ? 'b' : 'a';
+    KJ_REQUIRE(::pwrite(fd.get(), &digit, 1, offset) == 1);
+  }
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { bind(replacement); }) != nullptr);
+  KJ_REQUIRE(std::filesystem::remove(marker));
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { bind(replacement); }) != nullptr);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { create(replacement); }) != nullptr);
+  std::filesystem::create_symlink(live / "identity", marker);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { bind(replacement); }) != nullptr);
+
+#ifdef __linux__
+  const auto interrupted = directory / "sync-failed-journal";
+  failNextDataSync = true;
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { create(interrupted); }) != nullptr);
+  KJ_REQUIRE(!failNextDataSync.load() && !std::filesystem::exists(interrupted / "identity"));
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { bind(interrupted); }) != nullptr);
+#endif
+}
+
 void scansJournalDirectory(const std::filesystem::path& directory) {
   using Recovery = PeerJournalRecovery;
   using End = Recovery::End;
@@ -761,6 +815,7 @@ void runPeerJournalTests() {
   survivesProcessKill(directory / "crash");
   checksIncompleteAndCorruptFiles(directory);
   shortWritePreservesCreditedPrefix(directory / "short-write");
+  checksJournalIdentity(directory);
   scansJournalDirectory(directory / "startup");
 #ifdef __linux__
   failedSyncIsPermanent(directory / "sync-error");
