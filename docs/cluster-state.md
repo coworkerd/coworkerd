@@ -795,10 +795,11 @@ to copies whose disks keep up. [Maintainer ruling](https://github.com/coworkerd/
   each record's clock when the copy takes it into its append queue, on that copy's local monotonic
   clock, including local log admission on the owner. Stop when a completed sync covers the record.
   Track append and sync watermarks separately and expose the age of the oldest taken record still
-  without a completed sync. When a copy reaches its deadline with outstanding work or its writer fails,
-  it refuses new records and withholds fresh replication credit until it catches up. A lag refusal
-  counts as a refusal from a reachable peer. Already credited records remain exposed to power loss
-  while the copy is behind. Recovery after shared power loss covers every write with a complete copy
+  without a completed sync. When a copy reaches its deadline with outstanding work, it refuses new
+  records and withholds fresh replication credit until it catches up. A failed writer also closes
+  admission and credit. A lag refusal counts as a refusal from a reachable peer. Already credited
+  records remain exposed to power loss while the copy is behind. Recovery after shared power loss
+  covers every write with a complete copy
   included in a successful sync on a surviving disk. While disks keep up, only writes confirmed in the
   last configured interval can be at risk. Segment upload can be stalled throughout.
 
@@ -806,10 +807,11 @@ to copies whose disks keep up. [Maintainer ruling](https://github.com/coworkerd/
   control state before enabling peer streams or restored tail answers. Retain valid records from the
   active file left by a process crash, including records appended before the last sync. Keep the valid
   prefix after a torn final entry. Missing or unreadable material gives a refusal where it prevents a
-  complete page. If sync coverage is unknown after restart, sync the retained range before resuming
-  protected admission. The validated range is available for tail recovery during that catch-up. Bind
-  the journal to the local node and stack identity across machine boots. A restarted holder answers on
-  its current authenticated membership epoch with indexed pages for the requested original owner and
+  complete page. If sync coverage is unknown after restart, establish fresh coverage as described under
+  retention and limits before resuming protected admission. The validated range is available for tail
+  recovery during that catch-up. Bind the journal to the local node and stack identity across machine
+  boots. A restarted holder answers on its current authenticated membership epoch with indexed pages
+  for the requested original owner and
   source epoch. Discovery must probe the current holder even when its old destination epoch is gone.
   An original owner's proof still requires its original destination epoch and the existing owner checks.
   A holder's last page only completes that holder's reply. Use the existing holder discovery, final
@@ -879,14 +881,21 @@ to copies whose disks keep up. [Maintainer ruling](https://github.com/coworkerd/
 
   **Holder payload residency.** On protected streams, keep the encoded bytes through the append and
   until a completed sync covers their file extent and directory entry. This keeps unsynced records
-  available to a running holder during rotation and lets an immediate retry use resident bytes.
+  available during rotation and immediate retries. They also remain the holder's source for a rewrite
+  if the filesystem reports a failed sync.
   After sync, release the holder's payload copy even if the record is still unuploaded. Keep a bounded
   index of the journal identity, file generation, offset, length, source and receiver provenance,
   sequence, checksum, transaction part and credit state. Start with zero retained payload cache for
   synced records. A stopped upload then increases disk residency without growing the holder's
   long-lived payload memory. Legacy RAM-ACK streams retain their payload until ordinary retirement.
   Eviction never earns credit. The filesystem append is still the protected ACK boundary, with sync
-  running in the background. A sync failure leaves the live admission and credit gates closed.
+  running in the background. On a sync error, seal and preserve the affected file and keep its payload
+  resident and charged. Admission and fresh credit stay closed until restart. A later sync success on
+  the same failed file cannot establish coverage or release its payload. After restart, surviving checked
+  frames can supply positive recovery evidence. Any generation whose prior sync coverage is unknown
+  must be verified and its retained frames written and synced in a fresh generation before protected
+  credit resumes. Keep the originals until the replacement is durable and charge the rewrite scratch
+  to the disk budget.
 
   A running or restarted holder selects recovery pages from the index and reads evicted frames off the
   event loop using bounded staging. Pin a file generation for each read so rotation and compaction
@@ -902,15 +911,30 @@ to copies whose disks keep up. [Maintainer ruling](https://github.com/coworkerd/
 
   `durableObjects.peerBufferBytes` remains the aggregate holder RAM budget for incoming fragments,
   queued and unsynced payload, any optional payload cache, and exact-retry buffers (256 MiB by default).
-  Charge transient copies to that budget. Bound index metadata separately in memory, including indexes
-  built during startup. Recovery uses its own bounded read and page staging with capacity for one
-  maximum record so append pressure cannot consume all recovery workspace. In a lag or full-buffer
-  refusal, unsynced bytes remain charged. `durableObjects.peerTailBytes` (proposed default 2 GiB per
-  node) separately caps retained journal files and their indexes and controls, including rotation and
-  compaction space. Charge queued framed bytes at admission and reserve room for controls. The default
-  leaves space for the 1 GiB default transaction spill limit and for concurrent writes and maintenance.
+  Charge transient copies to that budget. `durableObjects.peerTailBytes` (proposed default 2 GiB per
+  node) caps disk usage for retained journal files, on-disk indexes and controls, rotation and rewrite
+  space. Charge queued framed bytes at admission and reserve room for controls. The default leaves
+  space for the 1 GiB default transaction spill limit and concurrent writes and maintenance.
+
+  For the in-memory index, the disk budget divided by the smallest data frame bounds the number of
+  record entries on disk. The current minimum is 154 bytes, from the 116-byte fixed record, 36 bytes of
+  journal framing and at least two source identity bytes. Charge each record index entry at least 256
+  bytes for the fixed metadata and lookup slots, plus the allocated space for retained variable
+  identifiers. Account for any higher allocation cost, and count file, source and control metadata and
+  unused index capacity in the same budget. Cap total index memory at the smaller of one quarter of
+  `peerBufferBytes` and `peerTailBytes` (64 MiB at defaults). Reserve space for controls that can free
+  entries. Reserve the index charge before append, and refuse new records through the normal full
+  journal path when the index fills first. Apply the same budget at startup. If retained records will
+  not fit, keep the journal and report incomplete coverage.
+
+  Plan holder working memory as the sum of the payload budget, the index budget and recovery staging.
+  Share one recovery staging reservation per node. Size it at twice the larger of the normal 32 MiB
+  page and the current RPC-safe single-record bound, plus 4 MiB for framing and validation scratch.
+  This covers a page and its read or RPC copy and leaves room for a historical maximum-size record
+  even when the current admission budget is smaller. Serialize or limit concurrent recovery work
+  within that reservation, including startup reads. The three budgets total about 452 MiB at defaults.
   A full or failed journal uses the existing retry and confirmation timeout path. Upload failure,
-  node departure and age leave unretired data in its disk budget.
+  node departure and age leave unretired data in the disk budget.
 
   Keep the existing encoded admission limit for one record. The minimum of the peer memory budget,
   the RPC and record ceilings, and the local length field still applies, with the current framing
@@ -984,10 +1008,13 @@ power loss, verify every confirmed write covered by a completed sync and measure
 sync coverage and admission times under healthy I/O.
 
 Hold upload while repeatedly syncing a busy holder. Verify that synced payload is released, unsynced
-payload stays charged, and retained journal bytes grow independently of resident payload. Recover and
-retry an evicted record from disk, including fragmented retry, conflict, and a multipart group spanning
-pages and file generations. Pause a read while a floor, trim or exclusion advances. Inject a torn
-suffix, an unreadable frame and a CRC failure and verify that affected coverage stays unknown.
+payload stays charged, and retained journal bytes grow independently of resident payload. Fill the
+index with small records before the disk budget fills and verify refusal, retained recovery evidence
+and room for retirement controls. Configure a sync to fail once and report success if retried. Verify
+the later result cannot release the affected payload or grant credit. Recover and retry an evicted
+record from disk, including fragmented retry, conflict, and a multipart group spanning pages and file
+generations. Pause a read while a floor, trim or exclusion advances. Inject a torn suffix, an
+unreadable frame and a CRC failure and verify that affected coverage stays unknown.
 Use a hosted fixture that drops unflushed pages and identify it in the implementation PR. Keep the
 process-only fixture for restart coverage. Stall sync beyond the budget to verify lag reporting,
 refusal and admission after catch-up. Exercise rotation, disk-full refusal, reclamation after
@@ -1000,6 +1027,10 @@ at the same load, including inserts overlapping active background sync and rotat
 I/O and record the overlap and file identity, plus sample counts, refusals, timeouts and bytes written
 per node. Both percentiles must be at or below the baseline. Bring regressions and measurements back to
 the maintainer for a decision before relaxing the confirmation rule.
+
+Report the time to serve the same full held tail from the journal and from the current RAM path.
+Measure resident holder payload with upload paused for several segment intervals at the same load.
+Report these as measurements without a pass threshold.
 
 For #71, confirm and recover a multi-record write exceeding the memory window, kill the owner between
 records and read the preceding complete commit, and build a native-home index larger than one record.
