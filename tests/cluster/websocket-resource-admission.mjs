@@ -235,7 +235,7 @@ export async function forwardedWebSocketAdmission(cluster) {
     const held = await open();
     assert.equal(held.owner, execution);
     const pressure = await sampleDaemon(cluster, execution,
-      baseline.daemonBudgetBytes - baseline.daemonWebSocketClaimHeadroomBytes);
+      baseline.daemonBudgetBytes - baseline.daemonWebSocketClaimHeadroomBytes + 1);
     assert.equal(pressure.daemonWebSocketRefusal, 'node memory');
     assert.equal(pressure.daemonOrdinaryRefusal, null);
     assert.deepEqual(await plain(), { status: 200, text: execution });
@@ -294,7 +294,8 @@ export async function durableWebSocketAdmission(cluster) {
     await once(socket, 'open', { signal: connectionSignal(cluster) });
     const { memory } = await cluster.state(node);
     const pressure = await sampleDaemon(cluster, node,
-      memory.daemonBudgetBytes - memory.daemonWebSocketClaimHeadroomBytes);
+      memory.daemonBudgetBytes - memory.daemonWebSocketClaimHeadroomBytes + 1);
+    assert.equal(pressure.daemonWebSocketRefusal, 'node memory');
     assert.equal(pressure.daemonOrdinaryRefusal, null);
     const refusal = await request(cluster.urls[node], path + '/probe');
     assert.equal(refusal.status, 503);
