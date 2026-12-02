@@ -339,7 +339,13 @@ async function main(args) {
     if (selection === 'stateless-placement-receipt' || selection === 'stateless-owner-handoff') {
       const transitionOnly = selection === 'stateless-owner-handoff';
       suites = [{ selected: [[selection, cluster => statelessPlacementReceipt(cluster, { transitionOnly })]],
-        options: { ...statelessPlacementOptions, ordinaryTestBinary } }];
+        options: { ...statelessPlacementOptions, ordinaryTestBinary,
+          // The local Open now waits to the caller's deadline. Leave the
+          // ingress lease longer than its independent peer timeout.
+          ...(!transitionOnly && {
+            nodeEnvironment: node => node === 'node-1' ? { COWORKERD_LEASE_TTL_MS: '3000' } : {},
+          }),
+        } }];
     } else if (selection === 'stateless-cold-wait' || selection === 'stateless-cold-cancel') {
       const test = selection === 'stateless-cold-wait' ? statelessColdWait : statelessColdCancel;
       suites = [{ selected: [[selection, test]], options: {
