@@ -4284,8 +4284,7 @@ public:
   WebSocketRelay(WebSocketRegistry& registry, kj::Timer& timer, WebSocketRegistry::Role role, Identity identity,
       kj::Own<kj::WebSocket> outerSocket, kj::Own<kj::WebSocket> innerSocket, Hooks hooks)
       : registry(registry), timer(timer), identity(std::move(identity)), hooks(std::move(hooks)),
-        outer(std::move(outerSocket)), inner(std::move(innerSocket)), outerWriter(*outer),
-        innerWriter(std::in_place, *inner) {
+        outer(std::move(outerSocket)), inner(std::move(innerSocket)), innerWriter(std::in_place) {
     this->role = role;
     alsoIngress = this->identity.ingressHandshakeMs.has_value();
     this->tenant = coworkerd::tenantOf(this->identity.workerId);
@@ -4463,13 +4462,13 @@ public:
   kj::Own<kj::WebSocket> releaseWorkerSocket() { return kj::mv(inner); }
 
 private:
-  // Sends on one socket in order, one at a time (a pump and goAway() both send), nothing after its close.
+  // Serialize writes on each side, including writes initiated by goAway().
+  // The relay owns the transport through completion of each queued write.
   class Writer {
   public:
-    explicit Writer(kj::WebSocket& socket): socket(socket) {}
-    kj::Promise<void> send(kj::WebSocket::Message message) {
+    kj::Promise<void> send(kj::WebSocket& socket, kj::WebSocket::Message message) {
       if (closed) return kj::READY_NOW;
-      return enqueue([this, message = kj::mv(message)]() mutable -> kj::Promise<void> {
+      return enqueue([&socket, message = kj::mv(message)]() mutable -> kj::Promise<void> {
         KJ_SWITCH_ONEOF(message) {
           KJ_CASE_ONEOF(text, kj::String) { return socket.send(text).attach(kj::mv(text)); }
           KJ_CASE_ONEOF(bytes, kj::Array<kj::byte>) { return socket.send(bytes).attach(kj::mv(bytes)); }
@@ -4478,12 +4477,12 @@ private:
         KJ_UNREACHABLE;
       });
     }
-    kj::Promise<void> close(uint16_t code, std::string reason) {
+    kj::Promise<void> close(kj::WebSocket& socket, uint16_t code, std::string reason) {
       if (closed) return kj::READY_NOW;
       closed = true;
       closeCode = code;
       closeReason = reason;
-      return enqueue([this, code, reason = kj::str(kj::arrayPtr(reason.data(), reason.size()))]() mutable {
+      return enqueue([&socket, code, reason = kj::str(kj::arrayPtr(reason.data(), reason.size()))]() mutable {
         return socket.close(code, reason).attach(kj::mv(reason));
       });
     }
@@ -4497,7 +4496,6 @@ private:
       last = kj::mv(next);
       return last.addBranch();
     }
-    kj::WebSocket& socket;
     kj::ForkedPromise<void> last = kj::Promise<void>(kj::READY_NOW).fork();
     bool closed = false;
     uint16_t closeCode = 0;
@@ -4513,7 +4511,7 @@ private:
         co_await waitForSocketTestGate(timer, gate);
       }
     }
-    co_await outerWriter.send(kj::mv(message));
+    co_await outerWriter.send(*outer, kj::mv(message));
   }
 
   // One direction: toward the Worker reads `outer` and writes `inner`, toward the client the other way round.
@@ -4539,7 +4537,7 @@ private:
       if (action.action == Action::REFUSE) co_return;
       if (action.action == Action::ANSWER) {
         message = kj::String();
-        co_await outerWriter.send(kj::str(kj::arrayPtr(action.answer.data(), action.answer.size())));
+        co_await outerWriter.send(*outer, kj::str(kj::arrayPtr(action.answer.data(), action.answer.size())));
         managed->answered(managedOwner, action.position, wallTimeMsForTest());
         ++toClient;
         continue;
@@ -4586,7 +4584,7 @@ private:
           cause = "ingress-lost";
         } else {
           co_await closeFrom(true, closeCode, closeReason);
-          co_await outerWriter.close(closeCode, closeReason);
+          co_await outerWriter.close(*outer, closeCode, closeReason);
         }
         co_return;
       }
@@ -4596,6 +4594,7 @@ private:
   kj::Promise<void> pump(bool towardWorker) {
     auto& from = towardWorker ? *outer : *inner;
     auto& to = towardWorker ? *innerWriter : outerWriter;
+    auto& destination = towardWorker ? *inner : *outer;
     while (true) {
       kj::Maybe<kj::WebSocket::Message> received;
       bool failed = false;
@@ -4615,7 +4614,7 @@ private:
       if (towardWorker && hooks.message) hooks.message();
       bool sent = true;
       try {
-        co_await to.send(kj::mv(message));
+        co_await to.send(destination, kj::mv(message));
       } catch (const kj::Exception&) {
         sent = false;
       }
@@ -4635,7 +4634,8 @@ private:
     beginClosing();
     if (towardWorker && !innerWriter) co_return;
     try {
-      co_await (towardWorker ? *innerWriter : outerWriter).close(code, reason);
+      auto& destination = towardWorker ? *inner : *outer;
+      co_await (towardWorker ? *innerWriter : outerWriter).close(destination, code, reason);
     } catch (const kj::Exception&) {}
   }
 
@@ -4649,14 +4649,14 @@ private:
       if (code == "RESULT_UNCERTAIN" && outerClosed && firstCode != 1006) {
         // The client already started a normal close. A peer can drop its
         // receive side after seeing that frame, before relaying its reply.
-        try { co_await outerWriter.close(firstCode, firstReason); } catch (const kj::Exception&) {}
+        try { co_await outerWriter.close(*outer, firstCode, firstReason); } catch (const kj::Exception&) {}
         co_return;
       }
       if (direction.empty()) direction = "node";
       if (cause.empty()) cause = code == "RESULT_UNCERTAIN" ? "worker-lost" : "limit";
       failure = code;
       beginClosing();
-      try { co_await outerWriter.close(1011, code); } catch (const kj::Exception&) {}
+      try { co_await outerWriter.close(*outer, 1011, code); } catch (const kj::Exception&) {}
       co_return;
     }
     // A threaded Durable Object can sit behind an ordinary Worker or a
@@ -4689,8 +4689,8 @@ private:
     if (direction.empty()) { direction = "node"; firstCode = code; firstReason = reason; }
     if (cause.empty()) cause = why;
     beginClosing();
-    if (!outerBroken) tasks.add(outerWriter.close(code, reason).catch_([](kj::Exception&&) {}));
-    if (!innerBroken) tasks.add(innerWriter->close(code, reason).catch_([](kj::Exception&&) {}));
+    if (!outerBroken) tasks.add(outerWriter.close(*outer, code, reason).catch_([](kj::Exception&&) {}));
+    if (!innerBroken) tasks.add(innerWriter->close(*inner, code, reason).catch_([](kj::Exception&&) {}));
   }
 
   // After the first close frame the other side has the grace to answer; then the relay answers what is still open with the
@@ -4700,12 +4700,12 @@ private:
     closing = true;
     grace = timer.afterDelay(CLOSE_GRACE_MS * kj::MILLISECONDS).then([this]() -> kj::Promise<void> {
       if (cause.empty()) cause = "grace";
-      auto answer = [this](Writer& writer, bool broken) -> kj::Promise<void> {
+      auto answer = [this](Writer& writer, kj::WebSocket& socket, bool broken) -> kj::Promise<void> {
         if (broken || writer.hasClosed()) return kj::READY_NOW;
-        return writer.close(firstCode ? firstCode : 1000, firstReason).catch_([](kj::Exception&&) {});
+        return writer.close(socket, firstCode ? firstCode : 1000, firstReason).catch_([](kj::Exception&&) {});
       };
-      auto innerAnswer = innerWriter ? answer(*innerWriter, innerBroken) : kj::Promise<void>(kj::READY_NOW);
-      return kj::joinPromises(kj::arr(answer(outerWriter, outerBroken), kj::mv(innerAnswer)))
+      auto innerAnswer = innerWriter ? answer(*innerWriter, *inner, innerBroken) : kj::Promise<void>(kj::READY_NOW);
+      return kj::joinPromises(kj::arr(answer(outerWriter, *outer, outerBroken), kj::mv(innerAnswer)))
           .exclusiveJoin(timer.afterDelay(200 * kj::MILLISECONDS));
     }).then([this]() {
       closeGraceExpired = true;
