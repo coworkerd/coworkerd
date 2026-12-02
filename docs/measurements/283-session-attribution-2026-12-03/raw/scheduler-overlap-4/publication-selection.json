@@ -1,0 +1,20 @@
+[
+  {
+    "side": "baseline",
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/sched.txt",
+    "sourceSha256": "6b6a703ac3fb60d0a0a48332797ad50d57018545f13fee17cb5eb28c114c7063",
+    "selected": "scheduler-overlap-4/trial-1-baseline/scheduler/selected-target-switches.jsonl",
+    "selectedEvents": 15792,
+    "independentIntervalsMatch": true,
+    "selection": "All switch events involving node main or measured copy, entire capture, original line numbers; no deduplication"
+  },
+  {
+    "side": "candidate",
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/sched.txt",
+    "sourceSha256": "0c30cf8d5d7f5678a2fe3b408401d8193093b87ada6bbf2aeaca5fa6efecc167",
+    "selected": "scheduler-overlap-4/trial-2-candidate/scheduler/selected-target-switches.jsonl",
+    "selectedEvents": 40812,
+    "independentIntervalsMatch": true,
+    "selection": "All switch events involving node main or measured copy, entire capture, original line numbers; no deduplication"
+  }
+]

@@ -1,5 +1,5 @@
 {
-  "artifactMappings": 1661,
+  "artifactMappings": 1827,
   "checks": [
     "buffered-abba-1: eight raw windows, complete quantiles and independent default-log probe join verified",
     "one-copy-abba-1: eight raw windows, complete quantiles and independent default-log probe join verified"

@@ -1,0 +1,19 @@
+{
+  "sampleType": 1479,
+  "file": "/evidence/scheduler-overlap-4/trial-1-baseline/scheduler/syscalls.data",
+  "kinds": {
+    "23": 1498023,
+    "24": 1498055
+  },
+  "duplicateSamples": [
+    {
+      "first": 323415712,
+      "duplicate": 323415808,
+      "ns": 688909409160804,
+      "cpu": 3,
+      "kind": 23
+    }
+  ],
+  "lostRecords": [],
+  "schedulerDiscontinuities": []
+}

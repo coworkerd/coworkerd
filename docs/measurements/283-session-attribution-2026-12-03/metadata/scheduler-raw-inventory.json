@@ -1,0 +1,98 @@
+[
+  {
+    "source": "scheduler-overlap-1/trial-1-baseline/scheduler/sched.data",
+    "bytes": 116750217,
+    "sha256": "c41220a893cbd79bdcca2fa053fdcaf56a5838b23afd4a1d910256b3e2c59a38",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-1/trial-1-baseline/scheduler/syscalls.data",
+    "bytes": 283689233,
+    "sha256": "100405ad9abfa2a39a585c4f17877c9416e5558316af9483b1a899d8354b0f3f",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-1/trial-2-candidate/scheduler/sched.data",
+    "bytes": 119265081,
+    "sha256": "d55ec054d0e3710bdb824b0dfbd53baab854a092049be358b86523c1d1f0cd54",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-1/trial-2-candidate/scheduler/syscalls.data",
+    "bytes": 177005937,
+    "sha256": "d36551d0cce9b01c8357346d2e35e40e5fc7747bc5b2545e51b97cb79abbc2e5",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-2/trial-1-baseline/scheduler/sched.data",
+    "bytes": 284870441,
+    "sha256": "9e6a022ae58aff20ddf93cc4fcb0d517e60df9b56763ef44e474414edb5f2c90",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-2/trial-1-baseline/scheduler/syscalls.data",
+    "bytes": 268769049,
+    "sha256": "9e952e9ecfdbba1e41cb19e6525b8ef93da42f50d514f1950e53b4706bcb480e",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-2/trial-2-candidate/scheduler/sched.data",
+    "bytes": 207432777,
+    "sha256": "5721f0cc0050ac2686e450c47000a9261a2c9dca9f84e32412701dd4a7420ffe",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-2/trial-2-candidate/scheduler/syscalls.data",
+    "bytes": 182667249,
+    "sha256": "78090f066fe9e67ec3ade1a2dfda0629d479aca710d7911ea329761ce109a149",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-3/trial-1-baseline/scheduler/sched.data",
+    "bytes": 200192417,
+    "sha256": "bb8b164108c2eb4ccdba53a046a3f52ccf8b71332b96d927ce9d3b82240fabb3",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-3/trial-1-baseline/scheduler/syscalls.data",
+    "bytes": 290372561,
+    "sha256": "3a1f94f042948081ebed3502afc4db4dea12d10594a676c33780d5b49fbec9af",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-3/trial-2-candidate/scheduler/sched.data",
+    "bytes": 282435969,
+    "sha256": "a31a1a976e61db5560a25a8a5e9ef54ae7c8d663628e77ad885b7f04a06f450f",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-3/trial-2-candidate/scheduler/syscalls.data",
+    "bytes": 177222201,
+    "sha256": "cdb82a4fb7b6b1f35709430f282ac8e0ac14c88086d096e53300d5821fced987",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/sched.data",
+    "bytes": 54482769,
+    "sha256": "a90d39e51db407b1489b5ad4f6ae560b054a34bb7ba64f9ffce08a68a8636524",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/syscalls.data",
+    "bytes": 323674473,
+    "sha256": "b14f4dce3b2b1fd39a7f2a9173541efb05fda4e243d7a1d8c432fbbf9af3be27",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/sched.data",
+    "bytes": 46208169,
+    "sha256": "fc6421ef2d69bbbca7b6af027a2c7bf7d8081c7678fb2633ab2941a715f6c828",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/syscalls.data",
+    "bytes": 208123185,
+    "sha256": "e4aaf6d3e63365eefb70266ac1491a0fe185eab44741cf4264a8d6051b51aa19",
+    "publication": "Retained original; full VM perf files not published. Target switch events with source line numbers are published for accepted scheduler component."
+  }
+]

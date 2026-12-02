@@ -1,0 +1,16 @@
+[
+  {
+    "side": "baseline",
+    "selectedTransitionsReproduceEveryInterval": true,
+    "intersectionReproducesPercentage": true,
+    "runningNodeAndKernelHashesMatch": true,
+    "schedulerIntegrityPassed": true
+  },
+  {
+    "side": "candidate",
+    "selectedTransitionsReproduceEveryInterval": true,
+    "intersectionReproducesPercentage": true,
+    "runningNodeAndKernelHashesMatch": true,
+    "schedulerIntegrityPassed": true
+  }
+]

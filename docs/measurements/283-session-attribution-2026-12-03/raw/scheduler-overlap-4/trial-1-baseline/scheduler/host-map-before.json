@@ -1,0 +1,419 @@
+[
+  {
+    "pid": 34108,
+    "tid": 34108,
+    "nspid": [
+      34108,
+      1
+    ],
+    "name": "docker-init",
+    "fds": {
+      "0": "/dev/null",
+      "1": "pipe:[72036165]",
+      "2": "pipe:[72036166]"
+    }
+  },
+  {
+    "pid": 34278,
+    "tid": 34278,
+    "nspid": [
+      34278,
+      7
+    ],
+    "name": "coworkerd",
+    "fds": {
+      "0": "/dev/null",
+      "1": "pipe:[72036165]",
+      "2": "pipe:[72036166]",
+      "3": "socket:[72045670]",
+      "4": "pipe:[72045669]",
+      "5": "anon_inode:[signalfd]",
+      "6": "anon_inode:[eventpoll]",
+      "7": "anon_inode:[eventfd]",
+      "8": "/memfd:coworkerd-memory-band (deleted)",
+      "9": "/sys/fs/cgroup/memory.events",
+      "10": "socket:[72046270]",
+      "11": "socket:[72046275]",
+      "12": "/memfd:coworkerd-memory-band (deleted)",
+      "13": "socket:[72046295]",
+      "14": "socket:[72046276]",
+      "15": "socket:[72045715]",
+      "16": "socket:[72045716]",
+      "17": "socket:[72045717]",
+      "18": "socket:[72045718]",
+      "19": "socket:[72045719]",
+      "20": "socket:[72046057]",
+      "21": "socket:[72046277]",
+      "22": "socket:[72046298]",
+      "23": "pipe:[72046671]",
+      "25": "socket:[72046300]",
+      "34": "socket:[72046676]",
+      "43": "socket:[72045770]",
+      "44": "socket:[72047635]",
+      "45": "socket:[72047636]",
+      "46": "socket:[72047637]",
+      "47": "socket:[72047638]",
+      "48": "socket:[72047639]",
+      "49": "socket:[72047640]",
+      "50": "socket:[72047641]",
+      "51": "socket:[72047642]",
+      "52": "socket:[72047643]",
+      "53": "socket:[72047644]",
+      "54": "socket:[72047645]",
+      "55": "socket:[72047646]",
+      "56": "socket:[72047647]",
+      "57": "socket:[72047648]",
+      "58": "socket:[72047649]",
+      "59": "socket:[72047650]",
+      "60": "socket:[72047651]",
+      "61": "socket:[72047652]",
+      "62": "socket:[72047653]",
+      "63": "socket:[72047654]",
+      "64": "socket:[72047655]",
+      "65": "socket:[72047656]",
+      "66": "socket:[72047657]",
+      "67": "socket:[72047658]",
+      "68": "socket:[72047659]",
+      "69": "socket:[72047660]",
+      "70": "socket:[72047661]",
+      "71": "socket:[72047662]",
+      "72": "socket:[72047663]",
+      "73": "socket:[72047664]"
+    }
+  },
+  {
+    "pid": 34278,
+    "tid": 34468,
+    "nspid": [
+      34468,
+      39
+    ],
+    "name": "coworkerd",
+    "fds": {}
+  },
+  {
+    "pid": 34278,
+    "tid": 34484,
+    "nspid": [
+      34484,
+      41
+    ],
+    "name": "coworkerd",
+    "fds": {}
+  },
+  {
+    "pid": 34292,
+    "tid": 34292,
+    "nspid": [
+      34292,
+      9
+    ],
+    "name": "coworkerd-log",
+    "fds": {
+      "0": "/dev/null",
+      "1": "pipe:[72036165]",
+      "2": "pipe:[72036166]",
+      "3": "pipe:[72045669]"
+    }
+  },
+  {
+    "pid": 34293,
+    "tid": 34293,
+    "nspid": [
+      34293,
+      10
+    ],
+    "name": "coworkerd-wlog",
+    "fds": {
+      "0": "/dev/null",
+      "1": "/dev/null",
+      "2": "/dev/null",
+      "3": "pipe:[72046673]",
+      "4": "pipe:[72046674]",
+      "5": "socket:[72045671]",
+      "6": "/var/lib/coworkerd/logs/workerd.log"
+    }
+  },
+  {
+    "pid": 34293,
+    "tid": 34294,
+    "nspid": [
+      34294,
+      11
+    ],
+    "name": "coworkerd-wlog",
+    "fds": {}
+  },
+  {
+    "pid": 34293,
+    "tid": 34295,
+    "nspid": [
+      34295,
+      12
+    ],
+    "name": "coworkerd-wlog",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34470,
+    "nspid": [
+      34470,
+      40
+    ],
+    "name": "coworkerd-threa",
+    "fds": {
+      "0": "/dev/null",
+      "1": "pipe:[72046673]",
+      "2": "pipe:[72046674]",
+      "3": "pipe:[72046671]",
+      "4": "socket:[72046672]",
+      "5": "anon_inode:[eventfd]",
+      "6": "/memfd:coworkerd-memory-band (deleted)",
+      "7": "anon_inode:[eventfd]",
+      "8": "anon_inode:[eventpoll]",
+      "9": "anon_inode:[eventpoll]",
+      "10": "socket:[72046675]",
+      "11": "/proc/40/statm",
+      "12": "anon_inode:[eventfd]",
+      "13": "/dev/null",
+      "14": "socket:[72045771]",
+      "15": "socket:[72039311]",
+      "16": "socket:[72039312]",
+      "17": "socket:[72039313]",
+      "18": "socket:[72039314]",
+      "19": "socket:[72039316]",
+      "20": "socket:[72039318]",
+      "21": "socket:[72039319]",
+      "22": "socket:[72039321]",
+      "23": "socket:[72039322]",
+      "24": "socket:[72039323]",
+      "25": "socket:[72039325]",
+      "26": "socket:[72039326]",
+      "27": "socket:[72039328]",
+      "28": "socket:[72039330]",
+      "29": "socket:[72039331]",
+      "30": "socket:[72039332]",
+      "31": "socket:[72039334]",
+      "32": "socket:[72039335]",
+      "33": "socket:[72039336]",
+      "34": "socket:[72039337]",
+      "35": "socket:[72039338]",
+      "36": "socket:[72039339]",
+      "37": "socket:[72039340]",
+      "38": "socket:[72039341]",
+      "39": "socket:[72047666]",
+      "40": "socket:[72047667]",
+      "41": "socket:[72047668]",
+      "42": "socket:[72047669]",
+      "43": "socket:[72047670]",
+      "44": "socket:[72047671]",
+      "45": "socket:[72047161]",
+      "47": "socket:[72047156]",
+      "48": "socket:[72047157]",
+      "49": "anon_inode:[eventpoll]",
+      "50": "anon_inode:[eventfd]",
+      "51": "/dev/null"
+    }
+  },
+  {
+    "pid": 34470,
+    "tid": 34496,
+    "nspid": [
+      34496,
+      45
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34497,
+    "nspid": [
+      34497,
+      46
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34498,
+    "nspid": [
+      34498,
+      47
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34499,
+    "nspid": [
+      34499,
+      48
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34500,
+    "nspid": [
+      34500,
+      49
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34501,
+    "nspid": [
+      34501,
+      50
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34502,
+    "nspid": [
+      34502,
+      51
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34503,
+    "nspid": [
+      34503,
+      52
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34504,
+    "nspid": [
+      34504,
+      53
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34505,
+    "nspid": [
+      34505,
+      54
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34506,
+    "nspid": [
+      34506,
+      55
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34507,
+    "nspid": [
+      34507,
+      56
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34508,
+    "nspid": [
+      34508,
+      57
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34509,
+    "nspid": [
+      34509,
+      58
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34510,
+    "nspid": [
+      34510,
+      59
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34511,
+    "nspid": [
+      34511,
+      60
+    ],
+    "name": "V8 DefaultWorke",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34512,
+    "nspid": [
+      34512,
+      61
+    ],
+    "name": "cwkd-metrics",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34513,
+    "nspid": [
+      34513,
+      62
+    ],
+    "name": "cwkd-pool",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34718,
+    "nspid": [
+      34718,
+      101
+    ],
+    "name": "cwkd-limits",
+    "fds": {}
+  },
+  {
+    "pid": 34470,
+    "tid": 34928,
+    "nspid": [
+      34928,
+      136
+    ],
+    "name": "cwkd-copy",
+    "fds": {}
+  }
+]

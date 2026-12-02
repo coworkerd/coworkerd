@@ -1,0 +1,10 @@
+{
+  "file": "/evidence/sched-storage-local.data",
+  "kinds": {
+    "203": 1062,
+    "201": 2100
+  },
+  "duplicateSamples": [],
+  "lostRecords": [],
+  "schedulerDiscontinuities": []
+}

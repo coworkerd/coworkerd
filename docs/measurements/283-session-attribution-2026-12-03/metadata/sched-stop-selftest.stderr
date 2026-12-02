@@ -1,0 +1,2 @@
+[ perf record: Woken up 0 times to write data ]
+[ perf record: Captured and wrote 3.300 MB /evidence/sched-stop-selftest.data (26212 samples) ]

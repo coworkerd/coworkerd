@@ -1,0 +1,4 @@
+{"at": "2026-12-03T03:30:01.453849+08:00", "kind": "start", "command": ["docker", "run", "--rm", "--privileged", "--pid=host", "--cpuset-cpus=6-9", "--cpus=1", "-v", "/evidence:/evidence", "cow-b/283-profiler", "python3", "/evidence/sched-stop-selftest.py"]}
+{"at": "2026-12-03T03:30:01.455622+08:00", "kind": "child", "pid": 44737}
+{"at": "2026-12-03T03:30:02.825857+08:00", "kind": "exit", "exit": 1}
+{"at": "2026-12-03T03:30:03.531292+08:00", "kind": "released"}

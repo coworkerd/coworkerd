@@ -13245,5 +13245,1333 @@
     "decodedSha256": "bc0d385bd5e78e62af5dfb90b012e4548c0bb7826cb716dbcb1ec7b458e5e771",
     "publishedSha256": "bc0d385bd5e78e62af5dfb90b012e4548c0bb7826cb716dbcb1ec7b458e5e771",
     "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/PROTOCOL.md",
+    "originalSha256": "5b6e3ebfbbfe419bf65f23668828936b3f16088c18056aa716fc6a4c2814a2b9",
+    "published": "raw/scheduler-overlap-4/PROTOCOL.md",
+    "decodedSha256": "5b6e3ebfbbfe419bf65f23668828936b3f16088c18056aa716fc6a4c2814a2b9",
+    "publishedSha256": "5b6e3ebfbbfe419bf65f23668828936b3f16088c18056aa716fc6a4c2814a2b9",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/client.mjs",
+    "originalSha256": "dcc87c20243e9e027cc94a56666f44ab392575a6baf7166fabca58af31cf827e",
+    "published": "raw/scheduler-overlap-4/client.mjs",
+    "decodedSha256": "dcc87c20243e9e027cc94a56666f44ab392575a6baf7166fabca58af31cf827e",
+    "publishedSha256": "dcc87c20243e9e027cc94a56666f44ab392575a6baf7166fabca58af31cf827e",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/helper-used.mjs",
+    "originalSha256": "0f4b6692be204e4425ef40e156ed5c1e1a79edf0aee65d4b0e0453c79c9aa3b5",
+    "published": "raw/scheduler-overlap-4/helper-used.mjs",
+    "decodedSha256": "d03c2679cc0a1ad2d7d8dc4104ee75b3381e95962ff97b9697f1050aaeeec0e7",
+    "publishedSha256": "d03c2679cc0a1ad2d7d8dc4104ee75b3381e95962ff97b9697f1050aaeeec0e7",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/inputs.json",
+    "originalSha256": "69c4416b479b9c5c937e2d91f6fbeee502f5f2f5107bc40cb941ee340b10fb16",
+    "published": "raw/scheduler-overlap-4/inputs.json",
+    "decodedSha256": "509468796570079c90af30ce02d0cd81f2772413384de453089aa7680574eb11",
+    "publishedSha256": "509468796570079c90af30ce02d0cd81f2772413384de453089aa7680574eb11",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/on-cpu-timeline.png",
+    "originalSha256": "d2e09181c3c03037e5f59eae9b2776dd995a89bcae979d53533d37452375f004",
+    "published": "raw/scheduler-overlap-4/on-cpu-timeline.png",
+    "decodedSha256": "d2e09181c3c03037e5f59eae9b2776dd995a89bcae979d53533d37452375f004",
+    "publishedSha256": "d2e09181c3c03037e5f59eae9b2776dd995a89bcae979d53533d37452375f004",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/on-cpu-timeline.svg",
+    "originalSha256": "3cbecf1bf50a88d38e5779c5c2d66ee5ac76b630ef778b381fb1216354d80eb6",
+    "published": "raw/scheduler-overlap-4/on-cpu-timeline.svg.gz",
+    "decodedSha256": "3cbecf1bf50a88d38e5779c5c2d66ee5ac76b630ef778b381fb1216354d80eb6",
+    "publishedSha256": "09197713eae29247cc7947b0178c5602c02a73f862c6891d21f004a5b8376aed",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/preflight-stats.jsonl",
+    "originalSha256": "b2486f246eae7a07cdfec1d6885981a645baec4850677118e9a47fa2c681fc19",
+    "published": "raw/scheduler-overlap-4/preflight-stats.jsonl",
+    "decodedSha256": "b2486f246eae7a07cdfec1d6885981a645baec4850677118e9a47fa2c681fc19",
+    "publishedSha256": "b2486f246eae7a07cdfec1d6885981a645baec4850677118e9a47fa2c681fc19",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/probe-accounting.mjs",
+    "originalSha256": "fa24dde1ca687ef4cd16f8a1ffa19c3cea2cd68dc6c37b341ee8409c175838bf",
+    "published": "raw/scheduler-overlap-4/probe-accounting.mjs",
+    "decodedSha256": "fa24dde1ca687ef4cd16f8a1ffa19c3cea2cd68dc6c37b341ee8409c175838bf",
+    "publishedSha256": "fa24dde1ca687ef4cd16f8a1ffa19c3cea2cd68dc6c37b341ee8409c175838bf",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/publication-selection.json",
+    "originalSha256": "69c85b4fe9a3f5ce3ffa1809d82a49b948da47a560b1898cff441518ae29d03d",
+    "published": "raw/scheduler-overlap-4/publication-selection.json",
+    "decodedSha256": "69c85b4fe9a3f5ce3ffa1809d82a49b948da47a560b1898cff441518ae29d03d",
+    "publishedSha256": "69c85b4fe9a3f5ce3ffa1809d82a49b948da47a560b1898cff441518ae29d03d",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/scheduler-summary.json",
+    "originalSha256": "a3147b8348106a4439d44b0c0575e9778113d39496e48bf8c9d09c905417d11b",
+    "published": "raw/scheduler-overlap-4/scheduler-summary.json",
+    "decodedSha256": "a3147b8348106a4439d44b0c0575e9778113d39496e48bf8c9d09c905417d11b",
+    "publishedSha256": "a3147b8348106a4439d44b0c0575e9778113d39496e48bf8c9d09c905417d11b",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/status/1/local/route.exit",
+    "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "published": "raw/scheduler-overlap-4/status/1/local/route.exit",
+    "decodedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "publishedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/status/1/local/window-32.exit",
+    "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "published": "raw/scheduler-overlap-4/status/1/local/window-32.exit",
+    "decodedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "publishedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/status/2/local/route.exit",
+    "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "published": "raw/scheduler-overlap-4/status/2/local/route.exit",
+    "decodedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "publishedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/status/2/local/window-32.exit",
+    "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "published": "raw/scheduler-overlap-4/status/2/local/window-32.exit",
+    "decodedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "publishedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/child-logs/p0.pid",
+    "originalSha256": "673650f936cb3b0a2f93ce09d81be10748b1b203c19e8176b4eefc1964a0cf3a",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/child-logs/p0.pid",
+    "decodedSha256": "673650f936cb3b0a2f93ce09d81be10748b1b203c19e8176b4eefc1964a0cf3a",
+    "publishedSha256": "673650f936cb3b0a2f93ce09d81be10748b1b203c19e8176b4eefc1964a0cf3a",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/child-logs/workerd.log",
+    "originalSha256": "7bf574c69aa8db82b0c2b39fc2b4cad1acc162906c3c2dc29c42c8c16e4383b5",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/child-logs/workerd.log",
+    "decodedSha256": "7bf574c69aa8db82b0c2b39fc2b4cad1acc162906c3c2dc29c42c8c16e4383b5",
+    "publishedSha256": "7bf574c69aa8db82b0c2b39fc2b4cad1acc162906c3c2dc29c42c8c16e4383b5",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/child-logs/workerd.pid",
+    "originalSha256": "673650f936cb3b0a2f93ce09d81be10748b1b203c19e8176b4eefc1964a0cf3a",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/child-logs/workerd.pid",
+    "decodedSha256": "673650f936cb3b0a2f93ce09d81be10748b1b203c19e8176b4eefc1964a0cf3a",
+    "publishedSha256": "673650f936cb3b0a2f93ce09d81be10748b1b203c19e8176b4eefc1964a0cf3a",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/cluster.log",
+    "originalSha256": "9170af74e3da86659665e93796bc46b153d8ea91fb3c76c94e5b243ef77f2ab5",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/cluster.log.gz",
+    "decodedSha256": "9170af74e3da86659665e93796bc46b153d8ea91fb3c76c94e5b243ef77f2ab5",
+    "publishedSha256": "db8622eabb86171185f2650aba26f85bbc3aae801f9c11b50158f150fbb51c5e",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/node-1-states.jsonl",
+    "originalSha256": "d8d07dbcaed03505d511cfd53f7364ac3ff923ee0cef03450d29d98dd0a200de",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/node-1-states.jsonl.gz",
+    "decodedSha256": "d8d07dbcaed03505d511cfd53f7364ac3ff923ee0cef03450d29d98dd0a200de",
+    "publishedSha256": "c15d6adf34ad9abea51a7201ba07c4d1cf3629b541b71c1f0a35e48710eca7d3",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/node-2-states.jsonl",
+    "originalSha256": "42610bb37059c625cc01ed7ac2aa6afe224e182dd037dcd746187e49f6229cdf",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/node-2-states.jsonl.gz",
+    "decodedSha256": "42610bb37059c625cc01ed7ac2aa6afe224e182dd037dcd746187e49f6229cdf",
+    "publishedSha256": "6fc55c79016e469d36574243221f55fccc9236ddfa36c9153eb0e419c6b5b606",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/node-3-states.jsonl",
+    "originalSha256": "54ebb76d13e1915c2641f440cbdeaa997b0c15a201326023b9ef0218e382c91b",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/node-3-states.jsonl.gz",
+    "decodedSha256": "54ebb76d13e1915c2641f440cbdeaa997b0c15a201326023b9ef0218e382c91b",
+    "publishedSha256": "bbc17dcab50a62a9c2739f1dcb0a23dc37452a080c8ee441c7234204de260ed3",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/commands.json",
+    "originalSha256": "a164fff3563ec552e39d3e9dcbfcae336e911f5e761f591e2be40e797dfd8019",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/commands.json",
+    "decodedSha256": "a164fff3563ec552e39d3e9dcbfcae336e911f5e761f591e2be40e797dfd8019",
+    "publishedSha256": "a164fff3563ec552e39d3e9dcbfcae336e911f5e761f591e2be40e797dfd8019",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/complete",
+    "originalSha256": "780a164d59abb48ef4f80b529f17f5491bcc632209bec8a1750166d0b22e9526",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/complete",
+    "decodedSha256": "780a164d59abb48ef4f80b529f17f5491bcc632209bec8a1750166d0b22e9526",
+    "publishedSha256": "780a164d59abb48ef4f80b529f17f5491bcc632209bec8a1750166d0b22e9526",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/exits.json",
+    "originalSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/exits.json",
+    "decodedSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "publishedSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/host-map-after.json",
+    "originalSha256": "36bea1fba0d9b4d0040c11cbb5511c14a8d65baef163f972ce8dcfe9f54eb7a8",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/host-map-after.json",
+    "decodedSha256": "36bea1fba0d9b4d0040c11cbb5511c14a8d65baef163f972ce8dcfe9f54eb7a8",
+    "publishedSha256": "36bea1fba0d9b4d0040c11cbb5511c14a8d65baef163f972ce8dcfe9f54eb7a8",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/host-map-before.json",
+    "originalSha256": "27978715d21a1fdedc38a8f685459e8c539b233b2ec814079ce3d7c243e5ce6e",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/host-map-before.json",
+    "decodedSha256": "27978715d21a1fdedc38a8f685459e8c539b233b2ec814079ce3d7c243e5ce6e",
+    "publishedSha256": "27978715d21a1fdedc38a8f685459e8c539b233b2ec814079ce3d7c243e5ce6e",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/on-cpu-intervals.json",
+    "originalSha256": "6502d0f263cffa234eb132dd6b5dc5f59d166ecb8ff0a68d5b2c79a6fc2b41e0",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/on-cpu-intervals.json.gz",
+    "decodedSha256": "6502d0f263cffa234eb132dd6b5dc5f59d166ecb8ff0a68d5b2c79a6fc2b41e0",
+    "publishedSha256": "c13aed095f00b4cf7dc59ce48902c5d63d01eb540e4c0342aab62470fcf2387a",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/on-cpu-with-cpu.json",
+    "originalSha256": "1925ab172c2048956f9d7c9055f941a050da791fb123e77418107e3343ef28e2",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/on-cpu-with-cpu.json.gz",
+    "decodedSha256": "1925ab172c2048956f9d7c9055f941a050da791fb123e77418107e3343ef28e2",
+    "publishedSha256": "59d99dbaa88021f0b9b0d15737d1364cf09314ebf999ed8414bacf165f17aa52",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/outside-window-scheduler-anomalies.json",
+    "originalSha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/outside-window-scheduler-anomalies.json",
+    "decodedSha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "publishedSha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/perf-0.stderr",
+    "originalSha256": "97494048a7b0a91a0db1ecc0dfb96a46aa726e9daab29390843f09c888274829",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/perf-0.stderr",
+    "decodedSha256": "97494048a7b0a91a0db1ecc0dfb96a46aa726e9daab29390843f09c888274829",
+    "publishedSha256": "97494048a7b0a91a0db1ecc0dfb96a46aa726e9daab29390843f09c888274829",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/perf-1.stderr",
+    "originalSha256": "1209faee68cb926b9c75cc424b241ef4756dc463ed1af539d41e0ec39e9b3518",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/perf-1.stderr",
+    "decodedSha256": "1209faee68cb926b9c75cc424b241ef4756dc463ed1af539d41e0ec39e9b3518",
+    "publishedSha256": "1209faee68cb926b9c75cc424b241ef4756dc463ed1af539d41e0ec39e9b3518",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/ready",
+    "originalSha256": "36d18cb496a5a1ebbd548acb7153a366434f817fb55485925db05550157e6b7d",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/ready",
+    "decodedSha256": "36d18cb496a5a1ebbd548acb7153a366434f817fb55485925db05550157e6b7d",
+    "publishedSha256": "36d18cb496a5a1ebbd548acb7153a366434f817fb55485925db05550157e6b7d",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/recorder.py",
+    "originalSha256": "628c720a21ffabfb024d762de16b514ff0b606635e3c1f9143538ec85c7bb906",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/recorder.py",
+    "decodedSha256": "628c720a21ffabfb024d762de16b514ff0b606635e3c1f9143538ec85c7bb906",
+    "publishedSha256": "628c720a21ffabfb024d762de16b514ff0b606635e3c1f9143538ec85c7bb906",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/sched-script.stderr",
+    "originalSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/sched-script.stderr",
+    "decodedSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "publishedSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/sched.integrity.json",
+    "originalSha256": "0d9cc747e2a134c850ef238492d5986289141d96e07c13537f98c5604c37a1a4",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/sched.integrity.json",
+    "decodedSha256": "dec0f80d2600852ee0c539352d57a9d320e404729ede820de6d862996b1238eb",
+    "publishedSha256": "dec0f80d2600852ee0c539352d57a9d320e404729ede820de6d862996b1238eb",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/selected-target-switches.jsonl",
+    "originalSha256": "bdedd03d4f058368a14cd88aaa7aa298685d174618dd00ffbf1756b32d737698",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/selected-target-switches.jsonl.gz",
+    "decodedSha256": "bdedd03d4f058368a14cd88aaa7aa298685d174618dd00ffbf1756b32d737698",
+    "publishedSha256": "19adb4f6339f1508df86e48c43f2d136cdb407cb8c2737380fbb5eb2243c3822",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/stop",
+    "originalSha256": "6c45cb72a36e63d522aa54ed8adbd7a29a989474f2f77e0458af8800564ef3cb",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/stop",
+    "decodedSha256": "6c45cb72a36e63d522aa54ed8adbd7a29a989474f2f77e0458af8800564ef3cb",
+    "publishedSha256": "6c45cb72a36e63d522aa54ed8adbd7a29a989474f2f77e0458af8800564ef3cb",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/syscalls-script.stderr",
+    "originalSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/syscalls-script.stderr",
+    "decodedSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "publishedSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/syscalls.integrity.json",
+    "originalSha256": "08f839f707a206918f11b8e015797e46f2f68ec05e06336ea850589690464ca0",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/syscalls.integrity.json",
+    "decodedSha256": "5d42adc16812f31000f31c07f619fa0d97cd487e2549525af0c15070da7f5255",
+    "publishedSha256": "5d42adc16812f31000f31c07f619fa0d97cd487e2549525af0c15070da7f5255",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/scheduler/targets.json",
+    "originalSha256": "5cbca1650433b66c903c7022bf6a08983ebd548e943f3d20451bcd3a54dfb5a9",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/scheduler/targets.json",
+    "decodedSha256": "5cbca1650433b66c903c7022bf6a08983ebd548e943f3d20451bcd3a54dfb5a9",
+    "publishedSha256": "5cbca1650433b66c903c7022bf6a08983ebd548e943f3d20451bcd3a54dfb5a9",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-1-baseline/window-32.log",
+    "originalSha256": "0900145705d3f8abd04cae6a978c700082167dffaca09ab13996bc06ddfdf78f",
+    "published": "raw/scheduler-overlap-4/trial-1-baseline/window-32.log.gz",
+    "decodedSha256": "0900145705d3f8abd04cae6a978c700082167dffaca09ab13996bc06ddfdf78f",
+    "publishedSha256": "32648873c55e7a38ca0e2988dbd1a0bba3ec1b81278a0b31b34bd734baf5c3e8",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/child-logs/p0.pid",
+    "originalSha256": "eedb85ab90d324a555a45560d75c88cecf23721990c3b6353697d707e6465c74",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/child-logs/p0.pid",
+    "decodedSha256": "eedb85ab90d324a555a45560d75c88cecf23721990c3b6353697d707e6465c74",
+    "publishedSha256": "eedb85ab90d324a555a45560d75c88cecf23721990c3b6353697d707e6465c74",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/child-logs/workerd.log",
+    "originalSha256": "cf530ca26945a6d4ea61bfd1169a21731644c665c57532c4e4c4126f9197f0e1",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/child-logs/workerd.log",
+    "decodedSha256": "cf530ca26945a6d4ea61bfd1169a21731644c665c57532c4e4c4126f9197f0e1",
+    "publishedSha256": "cf530ca26945a6d4ea61bfd1169a21731644c665c57532c4e4c4126f9197f0e1",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/child-logs/workerd.pid",
+    "originalSha256": "eedb85ab90d324a555a45560d75c88cecf23721990c3b6353697d707e6465c74",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/child-logs/workerd.pid",
+    "decodedSha256": "eedb85ab90d324a555a45560d75c88cecf23721990c3b6353697d707e6465c74",
+    "publishedSha256": "eedb85ab90d324a555a45560d75c88cecf23721990c3b6353697d707e6465c74",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/cluster.log",
+    "originalSha256": "bdaf6235c8a247870137d231e0f968b561fa3479da62a98ba0e83bfbb2860ef9",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/cluster.log.gz",
+    "decodedSha256": "bdaf6235c8a247870137d231e0f968b561fa3479da62a98ba0e83bfbb2860ef9",
+    "publishedSha256": "cfefd31b06ee218d06e5e232821326e9965deab77952cf17b2e0978a485a38bb",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/node-1-states.jsonl",
+    "originalSha256": "1c26e7137ab246f81514a5a8fb2bd0e107000e4642ebf5217953f4917c7c0766",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/node-1-states.jsonl.gz",
+    "decodedSha256": "1c26e7137ab246f81514a5a8fb2bd0e107000e4642ebf5217953f4917c7c0766",
+    "publishedSha256": "45d1aa3caf195ef7a9a060be16d71ef37e77d2c633ff592ea732282005c92bf3",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/node-2-states.jsonl",
+    "originalSha256": "56b12155717561478528d9394d6f5f90ba1a5cfa7cfbe76e0b79d13939b33dbe",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/node-2-states.jsonl.gz",
+    "decodedSha256": "56b12155717561478528d9394d6f5f90ba1a5cfa7cfbe76e0b79d13939b33dbe",
+    "publishedSha256": "de8c6bf8293a58ca021a91b26ebb94d34a060abbe30148c3940c98bee1f32ba5",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/node-3-states.jsonl",
+    "originalSha256": "257571be09ea4fb111b7f100c6c7a401286e9373d27495bf517ae1202fc5205f",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/node-3-states.jsonl.gz",
+    "decodedSha256": "257571be09ea4fb111b7f100c6c7a401286e9373d27495bf517ae1202fc5205f",
+    "publishedSha256": "b55b610a09fb3ef7f294f13b3cf2035234c0e2f678a696eb3233e35c33b0660e",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/commands.json",
+    "originalSha256": "52afb618f689738abc258c8904ea98dc787e09e23cb0efb524cb095cdb25149e",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/commands.json",
+    "decodedSha256": "52afb618f689738abc258c8904ea98dc787e09e23cb0efb524cb095cdb25149e",
+    "publishedSha256": "52afb618f689738abc258c8904ea98dc787e09e23cb0efb524cb095cdb25149e",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/complete",
+    "originalSha256": "91845ba98697911701b17235ac17f4259b5f144522f1eeaf0a063caf171e016d",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/complete",
+    "decodedSha256": "91845ba98697911701b17235ac17f4259b5f144522f1eeaf0a063caf171e016d",
+    "publishedSha256": "91845ba98697911701b17235ac17f4259b5f144522f1eeaf0a063caf171e016d",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/exits.json",
+    "originalSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/exits.json",
+    "decodedSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "publishedSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/host-map-after.json",
+    "originalSha256": "ea09a3cd648851996bf4d66b68a0afe65e19a5c287fc2e335a4c74401d9e8aaa",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/host-map-after.json",
+    "decodedSha256": "ea09a3cd648851996bf4d66b68a0afe65e19a5c287fc2e335a4c74401d9e8aaa",
+    "publishedSha256": "ea09a3cd648851996bf4d66b68a0afe65e19a5c287fc2e335a4c74401d9e8aaa",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/host-map-before.json",
+    "originalSha256": "8e0f685f9c746fe6589e61c798d0d418a48cd0decb7f444333b2bb680c9b7262",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/host-map-before.json",
+    "decodedSha256": "8e0f685f9c746fe6589e61c798d0d418a48cd0decb7f444333b2bb680c9b7262",
+    "publishedSha256": "8e0f685f9c746fe6589e61c798d0d418a48cd0decb7f444333b2bb680c9b7262",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/on-cpu-intervals.json",
+    "originalSha256": "35584fc04c3185d13cba9e7950da96832e5b36002f9f912980d7c9a2dbe3f491",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/on-cpu-intervals.json.gz",
+    "decodedSha256": "35584fc04c3185d13cba9e7950da96832e5b36002f9f912980d7c9a2dbe3f491",
+    "publishedSha256": "5e69a8d688cc720cd48bd707dfc3e8487a62842a1ef26249696f6427e2978e41",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/on-cpu-with-cpu.json",
+    "originalSha256": "3f837ea319e214b3c753638af518e7195b98574fb957be30c780a958901be9eb",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/on-cpu-with-cpu.json.gz",
+    "decodedSha256": "3f837ea319e214b3c753638af518e7195b98574fb957be30c780a958901be9eb",
+    "publishedSha256": "2773169fb519448c72f4cd55c80a997b035064ff1cbbbb9188924741c57b7a81",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/outside-window-scheduler-anomalies.json",
+    "originalSha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/outside-window-scheduler-anomalies.json",
+    "decodedSha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "publishedSha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/perf-0.stderr",
+    "originalSha256": "e34af844da7cbe571e3ca806e8488299d1f2d2efd75773fc49711e2d644fd6e1",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/perf-0.stderr",
+    "decodedSha256": "e34af844da7cbe571e3ca806e8488299d1f2d2efd75773fc49711e2d644fd6e1",
+    "publishedSha256": "e34af844da7cbe571e3ca806e8488299d1f2d2efd75773fc49711e2d644fd6e1",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/perf-1.stderr",
+    "originalSha256": "1247bc6d30c1e1302457d388f587a06fc57554971760f0052c0d4becee8d07fc",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/perf-1.stderr",
+    "decodedSha256": "1247bc6d30c1e1302457d388f587a06fc57554971760f0052c0d4becee8d07fc",
+    "publishedSha256": "1247bc6d30c1e1302457d388f587a06fc57554971760f0052c0d4becee8d07fc",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/ready",
+    "originalSha256": "1692306e4d31bd4215962f66bfcd38e54131635b91b78f53b54f285939418615",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/ready",
+    "decodedSha256": "1692306e4d31bd4215962f66bfcd38e54131635b91b78f53b54f285939418615",
+    "publishedSha256": "1692306e4d31bd4215962f66bfcd38e54131635b91b78f53b54f285939418615",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/recorder.py",
+    "originalSha256": "628c720a21ffabfb024d762de16b514ff0b606635e3c1f9143538ec85c7bb906",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/recorder.py",
+    "decodedSha256": "628c720a21ffabfb024d762de16b514ff0b606635e3c1f9143538ec85c7bb906",
+    "publishedSha256": "628c720a21ffabfb024d762de16b514ff0b606635e3c1f9143538ec85c7bb906",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/sched-script.stderr",
+    "originalSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/sched-script.stderr",
+    "decodedSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "publishedSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/sched.integrity.json",
+    "originalSha256": "a3ab3d976ae8c6550480ea6ff9549120a0bd0e5a017900505af699379241a48f",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/sched.integrity.json",
+    "decodedSha256": "6414259ce502c1f51bf833a9a3e463a30ef78f84de927cd396886ed4c4689a82",
+    "publishedSha256": "6414259ce502c1f51bf833a9a3e463a30ef78f84de927cd396886ed4c4689a82",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/selected-target-switches.jsonl",
+    "originalSha256": "3d8cab1e380c291b44ae4f1656d36a07db8ea267757bbc8552ee53a57119e8a2",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/selected-target-switches.jsonl.gz",
+    "decodedSha256": "3d8cab1e380c291b44ae4f1656d36a07db8ea267757bbc8552ee53a57119e8a2",
+    "publishedSha256": "203e94c294c1c0480b8c0148f5f9060c5b42dc3256aade7f70dba0c184343f4a",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/stop",
+    "originalSha256": "6c45cb72a36e63d522aa54ed8adbd7a29a989474f2f77e0458af8800564ef3cb",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/stop",
+    "decodedSha256": "6c45cb72a36e63d522aa54ed8adbd7a29a989474f2f77e0458af8800564ef3cb",
+    "publishedSha256": "6c45cb72a36e63d522aa54ed8adbd7a29a989474f2f77e0458af8800564ef3cb",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/syscalls-script.stderr",
+    "originalSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/syscalls-script.stderr",
+    "decodedSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "publishedSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/syscalls.integrity.json",
+    "originalSha256": "e0b19be57a6171b6c5d5bf1141be26a55974e6bbd954210d46385576b55736a0",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/syscalls.integrity.json",
+    "decodedSha256": "0305b0b45b45315d18b3bc7e06e33d07b25343a8898e68843b55c044d0cc903f",
+    "publishedSha256": "0305b0b45b45315d18b3bc7e06e33d07b25343a8898e68843b55c044d0cc903f",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/scheduler/targets.json",
+    "originalSha256": "dfcb3abc806975879229c6cde276fdbc7c76dde33e4002bb50d2c8d15f8dbbb2",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/scheduler/targets.json",
+    "decodedSha256": "dfcb3abc806975879229c6cde276fdbc7c76dde33e4002bb50d2c8d15f8dbbb2",
+    "publishedSha256": "dfcb3abc806975879229c6cde276fdbc7c76dde33e4002bb50d2c8d15f8dbbb2",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/trial-2-candidate/window-32.log",
+    "originalSha256": "c528bd6a86b87e22dcba02310b750d745b3667022554bea376d05d70ebe18ae8",
+    "published": "raw/scheduler-overlap-4/trial-2-candidate/window-32.log.gz",
+    "decodedSha256": "c528bd6a86b87e22dcba02310b750d745b3667022554bea376d05d70ebe18ae8",
+    "publishedSha256": "ce4c778e5b9c90c5dba62c9eb55b4b98e509eadf48476b5ebf14c10985b125d3",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-4/windows.jsonl",
+    "originalSha256": "b7d1ead577108f961d22cba91d99ea742473f94e05eb8dd980b1b74c3321941b",
+    "published": "raw/scheduler-overlap-4/windows.jsonl.gz",
+    "decodedSha256": "25e68b36a700d71ba95453fef0674771d22922364070706a2f26149a7ae6269f",
+    "publishedSha256": "6f71c762ac14d2968f899b6151a24302b6d276436b3af061148366bd62e2a4bb",
+    "selection": false
+  },
+  {
+    "source": "scheduler-raw-inventory.json",
+    "originalSha256": "96fb44104ae2eda6278348cbd1e0bdede7f77eb9ae7e9e6082914efc5810895b",
+    "published": "metadata/scheduler-raw-inventory.json",
+    "decodedSha256": "96fb44104ae2eda6278348cbd1e0bdede7f77eb9ae7e9e6082914efc5810895b",
+    "publishedSha256": "96fb44104ae2eda6278348cbd1e0bdede7f77eb9ae7e9e6082914efc5810895b",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/PROTOCOL.md",
+    "originalSha256": "8850b35d064c6bd0be6db9f1b431837c40e54740c27afe324353b5eebf4672a9",
+    "published": "raw/scheduler-overlap-1/PROTOCOL.md",
+    "decodedSha256": "8850b35d064c6bd0be6db9f1b431837c40e54740c27afe324353b5eebf4672a9",
+    "publishedSha256": "8850b35d064c6bd0be6db9f1b431837c40e54740c27afe324353b5eebf4672a9",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/client.mjs",
+    "originalSha256": "dcc87c20243e9e027cc94a56666f44ab392575a6baf7166fabca58af31cf827e",
+    "published": "raw/scheduler-overlap-1/client.mjs",
+    "decodedSha256": "dcc87c20243e9e027cc94a56666f44ab392575a6baf7166fabca58af31cf827e",
+    "publishedSha256": "dcc87c20243e9e027cc94a56666f44ab392575a6baf7166fabca58af31cf827e",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/helper-used.mjs",
+    "originalSha256": "78047c852a6c4a4926f59d013e84b82340847e7d801c1f75fed34974bf563dd6",
+    "published": "raw/scheduler-overlap-1/helper-used.mjs",
+    "decodedSha256": "3ad411cb0f2aee4615aab404d22496f93d9b96331d19aae1cf6f05585d16640f",
+    "publishedSha256": "3ad411cb0f2aee4615aab404d22496f93d9b96331d19aae1cf6f05585d16640f",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/inputs.json",
+    "originalSha256": "69c4416b479b9c5c937e2d91f6fbeee502f5f2f5107bc40cb941ee340b10fb16",
+    "published": "raw/scheduler-overlap-1/inputs.json",
+    "decodedSha256": "509468796570079c90af30ce02d0cd81f2772413384de453089aa7680574eb11",
+    "publishedSha256": "509468796570079c90af30ce02d0cd81f2772413384de453089aa7680574eb11",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/preflight-stats.jsonl",
+    "originalSha256": "2d992d8e0b65aee40a17e68b5d550d24e42122010df10648a7b748d3a2d54d62",
+    "published": "raw/scheduler-overlap-1/preflight-stats.jsonl",
+    "decodedSha256": "2d992d8e0b65aee40a17e68b5d550d24e42122010df10648a7b748d3a2d54d62",
+    "publishedSha256": "2d992d8e0b65aee40a17e68b5d550d24e42122010df10648a7b748d3a2d54d62",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/probe-accounting.mjs",
+    "originalSha256": "fa24dde1ca687ef4cd16f8a1ffa19c3cea2cd68dc6c37b341ee8409c175838bf",
+    "published": "raw/scheduler-overlap-1/probe-accounting.mjs",
+    "decodedSha256": "fa24dde1ca687ef4cd16f8a1ffa19c3cea2cd68dc6c37b341ee8409c175838bf",
+    "publishedSha256": "fa24dde1ca687ef4cd16f8a1ffa19c3cea2cd68dc6c37b341ee8409c175838bf",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/windows.jsonl",
+    "originalSha256": "a69069437dc3031535444f32c60f06f832b8ccd0b5dd8b9a4d82f9a42cfbc548",
+    "published": "raw/scheduler-overlap-1/windows.jsonl.gz",
+    "decodedSha256": "cfd8548c0f95d47997527e7889a01cdd7f544fe96c6955774aca97dfd0319f86",
+    "publishedSha256": "07c6b0ee604440c8675c66b5fab3f4989c5ed7e6a3514e0be07214681bbf1b4b",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/trial-1-baseline/scheduler/commands.json",
+    "originalSha256": "2621c0d2d3eceac839c5e0cb333b4f29ead90fe8399342f5195d2fa0995f0ce7",
+    "published": "raw/scheduler-overlap-1/trial-1-baseline/scheduler/commands.json",
+    "decodedSha256": "2621c0d2d3eceac839c5e0cb333b4f29ead90fe8399342f5195d2fa0995f0ce7",
+    "publishedSha256": "2621c0d2d3eceac839c5e0cb333b4f29ead90fe8399342f5195d2fa0995f0ce7",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/trial-1-baseline/scheduler/exits.json",
+    "originalSha256": "c5ab0f5463179641f5bf6495fa630881875c8978bb7a549882c7321ae213d698",
+    "published": "raw/scheduler-overlap-1/trial-1-baseline/scheduler/exits.json",
+    "decodedSha256": "c5ab0f5463179641f5bf6495fa630881875c8978bb7a549882c7321ae213d698",
+    "publishedSha256": "c5ab0f5463179641f5bf6495fa630881875c8978bb7a549882c7321ae213d698",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/trial-1-baseline/scheduler/perf-0.stderr",
+    "originalSha256": "3c3160816ecd56d10880b63a9234c7a5b2ec825908d87c6a473105b8da09a92a",
+    "published": "raw/scheduler-overlap-1/trial-1-baseline/scheduler/perf-0.stderr",
+    "decodedSha256": "3c3160816ecd56d10880b63a9234c7a5b2ec825908d87c6a473105b8da09a92a",
+    "publishedSha256": "3c3160816ecd56d10880b63a9234c7a5b2ec825908d87c6a473105b8da09a92a",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/trial-1-baseline/scheduler/perf-1.stderr",
+    "originalSha256": "e807005f29ba664a2325696fea2d5c69e744e6fda33711ffb41af71e0ce9e3e2",
+    "published": "raw/scheduler-overlap-1/trial-1-baseline/scheduler/perf-1.stderr",
+    "decodedSha256": "e807005f29ba664a2325696fea2d5c69e744e6fda33711ffb41af71e0ce9e3e2",
+    "publishedSha256": "e807005f29ba664a2325696fea2d5c69e744e6fda33711ffb41af71e0ce9e3e2",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/trial-1-baseline/scheduler/recorder.py",
+    "originalSha256": "57edf6f8a7fa41865ab1925c2d449367f6a71e50284f0b3f52110fbf36fc4727",
+    "published": "raw/scheduler-overlap-1/trial-1-baseline/scheduler/recorder.py",
+    "decodedSha256": "57edf6f8a7fa41865ab1925c2d449367f6a71e50284f0b3f52110fbf36fc4727",
+    "publishedSha256": "57edf6f8a7fa41865ab1925c2d449367f6a71e50284f0b3f52110fbf36fc4727",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/trial-2-candidate/scheduler/commands.json",
+    "originalSha256": "8d639e38de80210d23918728a64dbb2e2847998aa753f38c070e0ba606f7a5f0",
+    "published": "raw/scheduler-overlap-1/trial-2-candidate/scheduler/commands.json",
+    "decodedSha256": "8d639e38de80210d23918728a64dbb2e2847998aa753f38c070e0ba606f7a5f0",
+    "publishedSha256": "8d639e38de80210d23918728a64dbb2e2847998aa753f38c070e0ba606f7a5f0",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/trial-2-candidate/scheduler/exits.json",
+    "originalSha256": "c5ab0f5463179641f5bf6495fa630881875c8978bb7a549882c7321ae213d698",
+    "published": "raw/scheduler-overlap-1/trial-2-candidate/scheduler/exits.json",
+    "decodedSha256": "c5ab0f5463179641f5bf6495fa630881875c8978bb7a549882c7321ae213d698",
+    "publishedSha256": "c5ab0f5463179641f5bf6495fa630881875c8978bb7a549882c7321ae213d698",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/trial-2-candidate/scheduler/perf-0.stderr",
+    "originalSha256": "8ceac86b4b5ca9b992401a12a0886bcd3904a47287ee8fbb16782693f8356063",
+    "published": "raw/scheduler-overlap-1/trial-2-candidate/scheduler/perf-0.stderr",
+    "decodedSha256": "8ceac86b4b5ca9b992401a12a0886bcd3904a47287ee8fbb16782693f8356063",
+    "publishedSha256": "8ceac86b4b5ca9b992401a12a0886bcd3904a47287ee8fbb16782693f8356063",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/trial-2-candidate/scheduler/perf-1.stderr",
+    "originalSha256": "447de9a5059355af5a6f8b86748f559b33b3524e8280c1e3d7635c7f8d597ad1",
+    "published": "raw/scheduler-overlap-1/trial-2-candidate/scheduler/perf-1.stderr",
+    "decodedSha256": "447de9a5059355af5a6f8b86748f559b33b3524e8280c1e3d7635c7f8d597ad1",
+    "publishedSha256": "447de9a5059355af5a6f8b86748f559b33b3524e8280c1e3d7635c7f8d597ad1",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-1/trial-2-candidate/scheduler/recorder.py",
+    "originalSha256": "57edf6f8a7fa41865ab1925c2d449367f6a71e50284f0b3f52110fbf36fc4727",
+    "published": "raw/scheduler-overlap-1/trial-2-candidate/scheduler/recorder.py",
+    "decodedSha256": "57edf6f8a7fa41865ab1925c2d449367f6a71e50284f0b3f52110fbf36fc4727",
+    "publishedSha256": "57edf6f8a7fa41865ab1925c2d449367f6a71e50284f0b3f52110fbf36fc4727",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/PROTOCOL.md",
+    "originalSha256": "ce1767974672b7e45646d566d38d70fb494257ddebca2c7e24edf6116fe6ae1b",
+    "published": "raw/scheduler-overlap-2/PROTOCOL.md",
+    "decodedSha256": "ce1767974672b7e45646d566d38d70fb494257ddebca2c7e24edf6116fe6ae1b",
+    "publishedSha256": "ce1767974672b7e45646d566d38d70fb494257ddebca2c7e24edf6116fe6ae1b",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/client.mjs",
+    "originalSha256": "dcc87c20243e9e027cc94a56666f44ab392575a6baf7166fabca58af31cf827e",
+    "published": "raw/scheduler-overlap-2/client.mjs",
+    "decodedSha256": "dcc87c20243e9e027cc94a56666f44ab392575a6baf7166fabca58af31cf827e",
+    "publishedSha256": "dcc87c20243e9e027cc94a56666f44ab392575a6baf7166fabca58af31cf827e",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/helper-used.mjs",
+    "originalSha256": "31b0d5946d47dce8e6ed1c2dc927bd9acf248584d625489f953515d74fb2c76e",
+    "published": "raw/scheduler-overlap-2/helper-used.mjs",
+    "decodedSha256": "b94413e237c63d0710f1402fc6203b4b0a2b5981bde68d8233ae0acc8c6af2bf",
+    "publishedSha256": "b94413e237c63d0710f1402fc6203b4b0a2b5981bde68d8233ae0acc8c6af2bf",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/inputs.json",
+    "originalSha256": "69c4416b479b9c5c937e2d91f6fbeee502f5f2f5107bc40cb941ee340b10fb16",
+    "published": "raw/scheduler-overlap-2/inputs.json",
+    "decodedSha256": "509468796570079c90af30ce02d0cd81f2772413384de453089aa7680574eb11",
+    "publishedSha256": "509468796570079c90af30ce02d0cd81f2772413384de453089aa7680574eb11",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/preflight-stats.jsonl",
+    "originalSha256": "7ecd58f2750a6487bafc1607221d9f94d92b2dee3efa9446aab385b5ba18d501",
+    "published": "raw/scheduler-overlap-2/preflight-stats.jsonl",
+    "decodedSha256": "7ecd58f2750a6487bafc1607221d9f94d92b2dee3efa9446aab385b5ba18d501",
+    "publishedSha256": "7ecd58f2750a6487bafc1607221d9f94d92b2dee3efa9446aab385b5ba18d501",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/probe-accounting.mjs",
+    "originalSha256": "fa24dde1ca687ef4cd16f8a1ffa19c3cea2cd68dc6c37b341ee8409c175838bf",
+    "published": "raw/scheduler-overlap-2/probe-accounting.mjs",
+    "decodedSha256": "fa24dde1ca687ef4cd16f8a1ffa19c3cea2cd68dc6c37b341ee8409c175838bf",
+    "publishedSha256": "fa24dde1ca687ef4cd16f8a1ffa19c3cea2cd68dc6c37b341ee8409c175838bf",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/windows.jsonl",
+    "originalSha256": "cf4d0a660683a06efa3bdc548e0c80b23b15ddfbcf7d4537ecc6d4ddb898d2ec",
+    "published": "raw/scheduler-overlap-2/windows.jsonl.gz",
+    "decodedSha256": "4f63fc2911c86366eebcac6f9928f2317f20dac9924cbffa058194eb30be217f",
+    "publishedSha256": "709885ee2d8445575c65b453367bb2ac9ab5de9516eaf19b03d36277f4f41bcf",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/trial-1-baseline/scheduler/commands.json",
+    "originalSha256": "a3505223ed0a869446b32bbb1485deb41804ede07388c81fc464e91dac346001",
+    "published": "raw/scheduler-overlap-2/trial-1-baseline/scheduler/commands.json",
+    "decodedSha256": "a3505223ed0a869446b32bbb1485deb41804ede07388c81fc464e91dac346001",
+    "publishedSha256": "a3505223ed0a869446b32bbb1485deb41804ede07388c81fc464e91dac346001",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/trial-1-baseline/scheduler/exits.json",
+    "originalSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "published": "raw/scheduler-overlap-2/trial-1-baseline/scheduler/exits.json",
+    "decodedSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "publishedSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/trial-1-baseline/scheduler/perf-0.stderr",
+    "originalSha256": "012b8e042cc6c23ecfca6b5ab8216314d2eb3a4fd3860a91380ff9121ffae578",
+    "published": "raw/scheduler-overlap-2/trial-1-baseline/scheduler/perf-0.stderr",
+    "decodedSha256": "012b8e042cc6c23ecfca6b5ab8216314d2eb3a4fd3860a91380ff9121ffae578",
+    "publishedSha256": "012b8e042cc6c23ecfca6b5ab8216314d2eb3a4fd3860a91380ff9121ffae578",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/trial-1-baseline/scheduler/perf-1.stderr",
+    "originalSha256": "03a48f25a2b7162dbd4095daf81614834c58ed4db516fb445d54a7446ba286ae",
+    "published": "raw/scheduler-overlap-2/trial-1-baseline/scheduler/perf-1.stderr",
+    "decodedSha256": "03a48f25a2b7162dbd4095daf81614834c58ed4db516fb445d54a7446ba286ae",
+    "publishedSha256": "03a48f25a2b7162dbd4095daf81614834c58ed4db516fb445d54a7446ba286ae",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/trial-1-baseline/scheduler/recorder.py",
+    "originalSha256": "ed8291deaf320064c7168f0075001f0bc4b72257f44d9046a2070a1e664e77a0",
+    "published": "raw/scheduler-overlap-2/trial-1-baseline/scheduler/recorder.py",
+    "decodedSha256": "ed8291deaf320064c7168f0075001f0bc4b72257f44d9046a2070a1e664e77a0",
+    "publishedSha256": "ed8291deaf320064c7168f0075001f0bc4b72257f44d9046a2070a1e664e77a0",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/trial-2-candidate/scheduler/commands.json",
+    "originalSha256": "f9ab49072722a2c00869ca64f89f2301e329f3c4d24b44bc216e3d29909593fe",
+    "published": "raw/scheduler-overlap-2/trial-2-candidate/scheduler/commands.json",
+    "decodedSha256": "f9ab49072722a2c00869ca64f89f2301e329f3c4d24b44bc216e3d29909593fe",
+    "publishedSha256": "f9ab49072722a2c00869ca64f89f2301e329f3c4d24b44bc216e3d29909593fe",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/trial-2-candidate/scheduler/exits.json",
+    "originalSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "published": "raw/scheduler-overlap-2/trial-2-candidate/scheduler/exits.json",
+    "decodedSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "publishedSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/trial-2-candidate/scheduler/perf-0.stderr",
+    "originalSha256": "c184a05d7f93d1c170c8a837b2d610be053c1e51a7edc1055e0042d141b2ab73",
+    "published": "raw/scheduler-overlap-2/trial-2-candidate/scheduler/perf-0.stderr",
+    "decodedSha256": "c184a05d7f93d1c170c8a837b2d610be053c1e51a7edc1055e0042d141b2ab73",
+    "publishedSha256": "c184a05d7f93d1c170c8a837b2d610be053c1e51a7edc1055e0042d141b2ab73",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/trial-2-candidate/scheduler/perf-1.stderr",
+    "originalSha256": "ecff03cc3f1b345f99f5969f521ee60f20cf16519b5a387ef2b300096904c406",
+    "published": "raw/scheduler-overlap-2/trial-2-candidate/scheduler/perf-1.stderr",
+    "decodedSha256": "ecff03cc3f1b345f99f5969f521ee60f20cf16519b5a387ef2b300096904c406",
+    "publishedSha256": "ecff03cc3f1b345f99f5969f521ee60f20cf16519b5a387ef2b300096904c406",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-2/trial-2-candidate/scheduler/recorder.py",
+    "originalSha256": "ed8291deaf320064c7168f0075001f0bc4b72257f44d9046a2070a1e664e77a0",
+    "published": "raw/scheduler-overlap-2/trial-2-candidate/scheduler/recorder.py",
+    "decodedSha256": "ed8291deaf320064c7168f0075001f0bc4b72257f44d9046a2070a1e664e77a0",
+    "publishedSha256": "ed8291deaf320064c7168f0075001f0bc4b72257f44d9046a2070a1e664e77a0",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/PROTOCOL.md",
+    "originalSha256": "5899603093fcdc82eff1d981dc57b99fcf9489d0d69360f23b40ed492be9d345",
+    "published": "raw/scheduler-overlap-3/PROTOCOL.md",
+    "decodedSha256": "5899603093fcdc82eff1d981dc57b99fcf9489d0d69360f23b40ed492be9d345",
+    "publishedSha256": "5899603093fcdc82eff1d981dc57b99fcf9489d0d69360f23b40ed492be9d345",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/client.mjs",
+    "originalSha256": "dcc87c20243e9e027cc94a56666f44ab392575a6baf7166fabca58af31cf827e",
+    "published": "raw/scheduler-overlap-3/client.mjs",
+    "decodedSha256": "dcc87c20243e9e027cc94a56666f44ab392575a6baf7166fabca58af31cf827e",
+    "publishedSha256": "dcc87c20243e9e027cc94a56666f44ab392575a6baf7166fabca58af31cf827e",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/helper-used.mjs",
+    "originalSha256": "f7adc8eb6837fa6b492e83fd11a46696b6aba2f373a4c59ac5025ce55573d621",
+    "published": "raw/scheduler-overlap-3/helper-used.mjs",
+    "decodedSha256": "57eacbfb214f485270b729646c8edf34b9a3a185076a6e143651e6a7640b205d",
+    "publishedSha256": "57eacbfb214f485270b729646c8edf34b9a3a185076a6e143651e6a7640b205d",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/inputs.json",
+    "originalSha256": "69c4416b479b9c5c937e2d91f6fbeee502f5f2f5107bc40cb941ee340b10fb16",
+    "published": "raw/scheduler-overlap-3/inputs.json",
+    "decodedSha256": "509468796570079c90af30ce02d0cd81f2772413384de453089aa7680574eb11",
+    "publishedSha256": "509468796570079c90af30ce02d0cd81f2772413384de453089aa7680574eb11",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/offline-analysis.log",
+    "originalSha256": "6cd601e0f523d2b6f0c5cf8320dc5197d14cdff852c1703dd23a329a46447e45",
+    "published": "raw/scheduler-overlap-3/offline-analysis.log",
+    "decodedSha256": "286e4e4d1cb868eb8b9a2414e84b9fb7e84971053495f0fbddcea6afd3491c03",
+    "publishedSha256": "286e4e4d1cb868eb8b9a2414e84b9fb7e84971053495f0fbddcea6afd3491c03",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/overlap-analysis.log",
+    "originalSha256": "0e697a583498a17b68f34311445b9e46a84a5cf369d31c877c591ea512e933e5",
+    "published": "raw/scheduler-overlap-3/overlap-analysis.log",
+    "decodedSha256": "3e49d1ddc2f72baba232686e33b8821a5fea00e969bbb4b0a3d4b08b3f9b05e1",
+    "publishedSha256": "3e49d1ddc2f72baba232686e33b8821a5fea00e969bbb4b0a3d4b08b3f9b05e1",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/preflight-stats.jsonl",
+    "originalSha256": "ff3131b29ecb550b14031ad82f9bb067bc9d07e4b26d9b141f6855dbf248c566",
+    "published": "raw/scheduler-overlap-3/preflight-stats.jsonl",
+    "decodedSha256": "ff3131b29ecb550b14031ad82f9bb067bc9d07e4b26d9b141f6855dbf248c566",
+    "publishedSha256": "ff3131b29ecb550b14031ad82f9bb067bc9d07e4b26d9b141f6855dbf248c566",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/probe-accounting.mjs",
+    "originalSha256": "fa24dde1ca687ef4cd16f8a1ffa19c3cea2cd68dc6c37b341ee8409c175838bf",
+    "published": "raw/scheduler-overlap-3/probe-accounting.mjs",
+    "decodedSha256": "fa24dde1ca687ef4cd16f8a1ffa19c3cea2cd68dc6c37b341ee8409c175838bf",
+    "publishedSha256": "fa24dde1ca687ef4cd16f8a1ffa19c3cea2cd68dc6c37b341ee8409c175838bf",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/windows.jsonl",
+    "originalSha256": "e849b7352c720264c991edf305c83d46bd48f73ab82e65b557d560a9614189da",
+    "published": "raw/scheduler-overlap-3/windows.jsonl.gz",
+    "decodedSha256": "7924ac205d57fb66c9ed7afc2e2f2791dd16bfa2af69858a21602213d89be817",
+    "publishedSha256": "ee0d4a806340f8dbd1f8d6ac3b45b499673df3599a23f5ad53d1f64029903f56",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/trial-1-baseline/scheduler/commands.json",
+    "originalSha256": "dd750d58ea1817bcd2b6423b5ec316f0019c7edabc7c181a1c8ec69604b4e550",
+    "published": "raw/scheduler-overlap-3/trial-1-baseline/scheduler/commands.json",
+    "decodedSha256": "dd750d58ea1817bcd2b6423b5ec316f0019c7edabc7c181a1c8ec69604b4e550",
+    "publishedSha256": "dd750d58ea1817bcd2b6423b5ec316f0019c7edabc7c181a1c8ec69604b4e550",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/trial-1-baseline/scheduler/exits.json",
+    "originalSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "published": "raw/scheduler-overlap-3/trial-1-baseline/scheduler/exits.json",
+    "decodedSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "publishedSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/trial-1-baseline/scheduler/perf-0.stderr",
+    "originalSha256": "034b1b2cef2d07abbe565478912f7b80d4858e0fe88e1c80dcfd6487669de3fa",
+    "published": "raw/scheduler-overlap-3/trial-1-baseline/scheduler/perf-0.stderr",
+    "decodedSha256": "034b1b2cef2d07abbe565478912f7b80d4858e0fe88e1c80dcfd6487669de3fa",
+    "publishedSha256": "034b1b2cef2d07abbe565478912f7b80d4858e0fe88e1c80dcfd6487669de3fa",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/trial-1-baseline/scheduler/perf-1.stderr",
+    "originalSha256": "4019bbc46bdfa15cd88ea05041b719a45da84e9c1e2e62fceb566ad2cbedef37",
+    "published": "raw/scheduler-overlap-3/trial-1-baseline/scheduler/perf-1.stderr",
+    "decodedSha256": "4019bbc46bdfa15cd88ea05041b719a45da84e9c1e2e62fceb566ad2cbedef37",
+    "publishedSha256": "4019bbc46bdfa15cd88ea05041b719a45da84e9c1e2e62fceb566ad2cbedef37",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/trial-1-baseline/scheduler/recorder.py",
+    "originalSha256": "4c33c4be6258f6df4d235a6bdf8d5c2412f76fa3a17a14a30b8f28b9eeccf382",
+    "published": "raw/scheduler-overlap-3/trial-1-baseline/scheduler/recorder.py",
+    "decodedSha256": "4c33c4be6258f6df4d235a6bdf8d5c2412f76fa3a17a14a30b8f28b9eeccf382",
+    "publishedSha256": "4c33c4be6258f6df4d235a6bdf8d5c2412f76fa3a17a14a30b8f28b9eeccf382",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/trial-1-baseline/scheduler/sched.integrity.json",
+    "originalSha256": "3213cc72a8aae2221540de6527e467f1369556899a401e06353db49eb19605f0",
+    "published": "raw/scheduler-overlap-3/trial-1-baseline/scheduler/sched.integrity.json",
+    "decodedSha256": "12ffebf321f29d65bef0ed3534f614a4b189307f44f8e8d383e813262bf056fc",
+    "publishedSha256": "12ffebf321f29d65bef0ed3534f614a4b189307f44f8e8d383e813262bf056fc",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/trial-2-candidate/scheduler/commands.json",
+    "originalSha256": "df6eb0da05b68f188b1c81529f196c38c3fb54bc67d90d31539b434ea5b2512a",
+    "published": "raw/scheduler-overlap-3/trial-2-candidate/scheduler/commands.json",
+    "decodedSha256": "df6eb0da05b68f188b1c81529f196c38c3fb54bc67d90d31539b434ea5b2512a",
+    "publishedSha256": "df6eb0da05b68f188b1c81529f196c38c3fb54bc67d90d31539b434ea5b2512a",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/trial-2-candidate/scheduler/exits.json",
+    "originalSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "published": "raw/scheduler-overlap-3/trial-2-candidate/scheduler/exits.json",
+    "decodedSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "publishedSha256": "ab395cb4c41927dc03d8d0b9e1de32ba2761d97d7d85b9c89fc54ae3591dc0e1",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/trial-2-candidate/scheduler/perf-0.stderr",
+    "originalSha256": "f8bf380d5f6eedf917d523076d5784b191fdbe6d7efc4e36f719a9f23b85eb82",
+    "published": "raw/scheduler-overlap-3/trial-2-candidate/scheduler/perf-0.stderr",
+    "decodedSha256": "f8bf380d5f6eedf917d523076d5784b191fdbe6d7efc4e36f719a9f23b85eb82",
+    "publishedSha256": "f8bf380d5f6eedf917d523076d5784b191fdbe6d7efc4e36f719a9f23b85eb82",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/trial-2-candidate/scheduler/perf-1.stderr",
+    "originalSha256": "a5991db5e98bdf09dcb8b1b1971da232aa9c97e04058f9d50c06cd0e1ff0c8dd",
+    "published": "raw/scheduler-overlap-3/trial-2-candidate/scheduler/perf-1.stderr",
+    "decodedSha256": "a5991db5e98bdf09dcb8b1b1971da232aa9c97e04058f9d50c06cd0e1ff0c8dd",
+    "publishedSha256": "a5991db5e98bdf09dcb8b1b1971da232aa9c97e04058f9d50c06cd0e1ff0c8dd",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-3/trial-2-candidate/scheduler/recorder.py",
+    "originalSha256": "4c33c4be6258f6df4d235a6bdf8d5c2412f76fa3a17a14a30b8f28b9eeccf382",
+    "published": "raw/scheduler-overlap-3/trial-2-candidate/scheduler/recorder.py",
+    "decodedSha256": "4c33c4be6258f6df4d235a6bdf8d5c2412f76fa3a17a14a30b8f28b9eeccf382",
+    "publishedSha256": "4c33c4be6258f6df4d235a6bdf8d5c2412f76fa3a17a14a30b8f28b9eeccf382",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-3/containers.jsonl",
+    "originalSha256": "08cbd75a37e165379f8c27adfe90b84bbfcddb7383d191c318dbc4cc773462ca",
+    "published": "phases/scheduler-overlap-window-3/containers.jsonl.gz",
+    "decodedSha256": "08cbd75a37e165379f8c27adfe90b84bbfcddb7383d191c318dbc4cc773462ca",
+    "publishedSha256": "b829403158e5eb027c2b4a280fda1146029514c7938c5bff679c1c388bd6d327",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-3/events.jsonl",
+    "originalSha256": "5481e3a9ea6484df70187f2119fd3085bf70decc3845e0b931bc7ab4796c1551",
+    "published": "phases/scheduler-overlap-window-3/events.jsonl",
+    "decodedSha256": "0aa3b2c237c20e1dee3d79b1cebaa1ec1248c21ff8800a2ae62c6f664bd421b0",
+    "publishedSha256": "0aa3b2c237c20e1dee3d79b1cebaa1ec1248c21ff8800a2ae62c6f664bd421b0",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-3/exit",
+    "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "published": "phases/scheduler-overlap-window-3/exit",
+    "decodedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "publishedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-3/output.log",
+    "originalSha256": "ecfd5bf60649cd91ac119622f0cd3b9621e95f90d3862bdc70331d6ab820d169",
+    "published": "phases/scheduler-overlap-window-3/output.log",
+    "decodedSha256": "ecfd5bf60649cd91ac119622f0cd3b9621e95f90d3862bdc70331d6ab820d169",
+    "publishedSha256": "ecfd5bf60649cd91ac119622f0cd3b9621e95f90d3862bdc70331d6ab820d169",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-4/containers.jsonl",
+    "originalSha256": "17fcbbca2c64539bf51d8341a7bff0ce38313b5976021da9a3e4067a37c2b0c8",
+    "published": "phases/scheduler-overlap-window-4/containers.jsonl.gz",
+    "decodedSha256": "17fcbbca2c64539bf51d8341a7bff0ce38313b5976021da9a3e4067a37c2b0c8",
+    "publishedSha256": "84cdf901d172112d7bada1e74a8f636aa1549f95cfbeda714bb4592346018b3d",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-4/events.jsonl",
+    "originalSha256": "593761b12eda2c7534e3a1cb71bdad1de96258acada6a835fef962d921fd6a87",
+    "published": "phases/scheduler-overlap-window-4/events.jsonl",
+    "decodedSha256": "c644789e8daabc9bfc7879c8f060c8844ef52f440132633b22e686ad26a32c11",
+    "publishedSha256": "c644789e8daabc9bfc7879c8f060c8844ef52f440132633b22e686ad26a32c11",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-4/exit",
+    "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "published": "phases/scheduler-overlap-window-4/exit",
+    "decodedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "publishedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-4/output.log",
+    "originalSha256": "2360f6ab438d4e83297dfeb9541d5c75620cfff1c668282270249599cc16f6db",
+    "published": "phases/scheduler-overlap-window-4/output.log",
+    "decodedSha256": "2360f6ab438d4e83297dfeb9541d5c75620cfff1c668282270249599cc16f6db",
+    "publishedSha256": "2360f6ab438d4e83297dfeb9541d5c75620cfff1c668282270249599cc16f6db",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-2/containers.jsonl",
+    "originalSha256": "b74d1e914a8d578c7562f1ffbf818ed43619de0e7251ea315d1dea6595f3a5c7",
+    "published": "phases/scheduler-overlap-window-2/containers.jsonl.gz",
+    "decodedSha256": "b74d1e914a8d578c7562f1ffbf818ed43619de0e7251ea315d1dea6595f3a5c7",
+    "publishedSha256": "eff27b6d48a8147c201c5c212632823d8b76f31d8bceb89ae000e219a9de4ecf",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-2/events.jsonl",
+    "originalSha256": "63ae0c71ba0cdcb6571a8101143b2f635e5869c9fb7a59f249869d49db630a6e",
+    "published": "phases/scheduler-overlap-window-2/events.jsonl",
+    "decodedSha256": "c29174ca018b5ebf112b538c8b47690d3b908f9cd4a20a5d4db7f655c4129a10",
+    "publishedSha256": "c29174ca018b5ebf112b538c8b47690d3b908f9cd4a20a5d4db7f655c4129a10",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-2/exit",
+    "originalSha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "published": "phases/scheduler-overlap-window-2/exit",
+    "decodedSha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "publishedSha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-2/output.log",
+    "originalSha256": "17f8ab5605784ff7e208e198959e3a58446c6388f95632fc1f1025cab0d9c25c",
+    "published": "phases/scheduler-overlap-window-2/output.log",
+    "decodedSha256": "4d7b2ed870fc3ec56e6f34cf946f3f8d814b7239e60d968b0535ac416b6e7b30",
+    "publishedSha256": "4d7b2ed870fc3ec56e6f34cf946f3f8d814b7239e60d968b0535ac416b6e7b30",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-1/containers.jsonl",
+    "originalSha256": "a9c52d9cf0e056f3e20e9158ad997317b13d01b9e6d125740e88f8e5f80a96bb",
+    "published": "phases/scheduler-overlap-window-1/containers.jsonl",
+    "decodedSha256": "a9c52d9cf0e056f3e20e9158ad997317b13d01b9e6d125740e88f8e5f80a96bb",
+    "publishedSha256": "a9c52d9cf0e056f3e20e9158ad997317b13d01b9e6d125740e88f8e5f80a96bb",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-1/events.jsonl",
+    "originalSha256": "336554a8eabced8643042a4cc57c515f6aae8fdbb04c8beabe6aca0416a19ec3",
+    "published": "phases/scheduler-overlap-window-1/events.jsonl",
+    "decodedSha256": "ec234dccfe0a7d99334894560e65ca0bb23725ebb1c32bee6236f00b0752a3c1",
+    "publishedSha256": "ec234dccfe0a7d99334894560e65ca0bb23725ebb1c32bee6236f00b0752a3c1",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-1/exit",
+    "originalSha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "published": "phases/scheduler-overlap-window-1/exit",
+    "decodedSha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "publishedSha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "selection": false
+  },
+  {
+    "source": "scheduler-overlap-window-1/output.log",
+    "originalSha256": "2c13180b8faee5ca7956047d8f2fff9c488a0aec34e1aa1de15806b4880ccbe5",
+    "published": "phases/scheduler-overlap-window-1/output.log",
+    "decodedSha256": "523f2b2d5823949f47b883e650ddaf7a1a78d351324760f04b564514ecc49b8c",
+    "publishedSha256": "523f2b2d5823949f47b883e650ddaf7a1a78d351324760f04b564514ecc49b8c",
+    "selection": false
+  },
+  {
+    "source": "sched-stop-preflight-1/containers.jsonl",
+    "originalSha256": "f4f757f34bb8c828e446810a87a7926739422f36df2ab4df709228c32a7e0f45",
+    "published": "phases/sched-stop-preflight-1/containers.jsonl",
+    "decodedSha256": "f4f757f34bb8c828e446810a87a7926739422f36df2ab4df709228c32a7e0f45",
+    "publishedSha256": "f4f757f34bb8c828e446810a87a7926739422f36df2ab4df709228c32a7e0f45",
+    "selection": false
+  },
+  {
+    "source": "sched-stop-preflight-1/events.jsonl",
+    "originalSha256": "2d04f99c833cbdeb9b1c61786c3d2bff6b9f4165be33c3fb2e184bce3b80f2bb",
+    "published": "phases/sched-stop-preflight-1/events.jsonl",
+    "decodedSha256": "1c40b08cb423088d6579ddf41d4a0ff91e391930e7cc33205340a9efbbaacf7c",
+    "publishedSha256": "1c40b08cb423088d6579ddf41d4a0ff91e391930e7cc33205340a9efbbaacf7c",
+    "selection": false
+  },
+  {
+    "source": "sched-stop-preflight-1/exit",
+    "originalSha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "published": "phases/sched-stop-preflight-1/exit",
+    "decodedSha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "publishedSha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "selection": false
+  },
+  {
+    "source": "sched-stop-preflight-1/output.log",
+    "originalSha256": "a4b245ebbaf3e6d419050e9768045f2ae69347668f1198a8891a5b7f743dfa34",
+    "published": "phases/sched-stop-preflight-1/output.log",
+    "decodedSha256": "a4b245ebbaf3e6d419050e9768045f2ae69347668f1198a8891a5b7f743dfa34",
+    "publishedSha256": "a4b245ebbaf3e6d419050e9768045f2ae69347668f1198a8891a5b7f743dfa34",
+    "selection": false
+  },
+  {
+    "source": "sched-storage-preflight-1/containers.jsonl",
+    "originalSha256": "d1f49151d5e7ebf2292123432cb99e67cdaf42bc2960b0ce3652d11192e3c376",
+    "published": "phases/sched-storage-preflight-1/containers.jsonl",
+    "decodedSha256": "d1f49151d5e7ebf2292123432cb99e67cdaf42bc2960b0ce3652d11192e3c376",
+    "publishedSha256": "d1f49151d5e7ebf2292123432cb99e67cdaf42bc2960b0ce3652d11192e3c376",
+    "selection": false
+  },
+  {
+    "source": "sched-storage-preflight-1/events.jsonl",
+    "originalSha256": "31d30ede3b40a5938e94f2086f1a746ef6dbebe33dcabddbd264027765ad4cbc",
+    "published": "phases/sched-storage-preflight-1/events.jsonl",
+    "decodedSha256": "22dc526924bbb726043e3688e8524c5c3b18081d066dd017a9ba1a8fed5291df",
+    "publishedSha256": "22dc526924bbb726043e3688e8524c5c3b18081d066dd017a9ba1a8fed5291df",
+    "selection": false
+  },
+  {
+    "source": "sched-storage-preflight-1/exit",
+    "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "published": "phases/sched-storage-preflight-1/exit",
+    "decodedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "publishedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "selection": false
+  },
+  {
+    "source": "sched-storage-preflight-1/output.log",
+    "originalSha256": "aa073d05d0accf5623841de9e3fb15d7ecf1f422977a6061e3630d158891d048",
+    "published": "phases/sched-storage-preflight-1/output.log",
+    "decodedSha256": "15adc0adb9420b84899fb87ccf9ae27be3dafb53aa592d2d6c4c8d230ec4ab02",
+    "publishedSha256": "15adc0adb9420b84899fb87ccf9ae27be3dafb53aa592d2d6c4c8d230ec4ab02",
+    "selection": false
+  },
+  {
+    "source": "sched-preflight-1/containers.jsonl",
+    "originalSha256": "374c18570a0e353db918265023e0529562278b0188ba8ab800c3dd630cd29329",
+    "published": "phases/sched-preflight-1/containers.jsonl",
+    "decodedSha256": "374c18570a0e353db918265023e0529562278b0188ba8ab800c3dd630cd29329",
+    "publishedSha256": "374c18570a0e353db918265023e0529562278b0188ba8ab800c3dd630cd29329",
+    "selection": false
+  },
+  {
+    "source": "sched-preflight-1/events.jsonl",
+    "originalSha256": "d99e5a67428a677556255412aecdd7a2df26f278dae3a2c874b9b0863e095f66",
+    "published": "phases/sched-preflight-1/events.jsonl",
+    "decodedSha256": "874060d523f26b288c51e78319faa19bbe418b0ce5370339ad47828194546f86",
+    "publishedSha256": "874060d523f26b288c51e78319faa19bbe418b0ce5370339ad47828194546f86",
+    "selection": false
+  },
+  {
+    "source": "sched-preflight-1/exit",
+    "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "published": "phases/sched-preflight-1/exit",
+    "decodedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "publishedSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "selection": false
+  },
+  {
+    "source": "sched-preflight-1/output.log",
+    "originalSha256": "09f93d7d7a3cd2236d916cf76a5cde76c163123935c137602a747660176ff400",
+    "published": "phases/sched-preflight-1/output.log",
+    "decodedSha256": "09f93d7d7a3cd2236d916cf76a5cde76c163123935c137602a747660176ff400",
+    "publishedSha256": "09f93d7d7a3cd2236d916cf76a5cde76c163123935c137602a747660176ff400",
+    "selection": false
+  },
+  {
+    "source": "sched-storage-local.integrity.json",
+    "originalSha256": "9ce3c4f3b80b525292e1dd94a78dfaab45119bc97799812a1a9a00dd65d09356",
+    "published": "metadata/sched-storage-local.integrity.json",
+    "decodedSha256": "a61bd0626eb3c36c0d44c39a8bdf80bce435cb8128971a08b58ea7d458dfe05e",
+    "publishedSha256": "a61bd0626eb3c36c0d44c39a8bdf80bce435cb8128971a08b58ea7d458dfe05e",
+    "selection": false
+  },
+  {
+    "source": "sched-storage-bind.integrity.json",
+    "originalSha256": "dfcdc8623ce8c40d08c48825773b59a22379853d3a5a58e1eeea643e49c14d35",
+    "published": "metadata/sched-storage-bind.integrity.json",
+    "decodedSha256": "b21095226a518413fbb303975201fa60f8b723d12622045c5a4e86a3ac349ef8",
+    "publishedSha256": "b21095226a518413fbb303975201fa60f8b723d12622045c5a4e86a3ac349ef8",
+    "selection": false
+  },
+  {
+    "source": "sched-stop-selftest.json",
+    "originalSha256": "ddf9fe8053dab5b8ba5f213a3fdbf6028d722b8fb672bafc2faf61d514259c7b",
+    "published": "metadata/sched-stop-selftest.json",
+    "decodedSha256": "ddf9fe8053dab5b8ba5f213a3fdbf6028d722b8fb672bafc2faf61d514259c7b",
+    "publishedSha256": "ddf9fe8053dab5b8ba5f213a3fdbf6028d722b8fb672bafc2faf61d514259c7b",
+    "selection": false
+  },
+  {
+    "source": "sched-stop-selftest.stderr",
+    "originalSha256": "28ae99c0b76d8925dd7164f4ba63a75c4d2b5e5f3d486ea75e7f99ff9b803dc3",
+    "published": "metadata/sched-stop-selftest.stderr",
+    "decodedSha256": "28ae99c0b76d8925dd7164f4ba63a75c4d2b5e5f3d486ea75e7f99ff9b803dc3",
+    "publishedSha256": "28ae99c0b76d8925dd7164f4ba63a75c4d2b5e5f3d486ea75e7f99ff9b803dc3",
+    "selection": false
+  },
+  {
+    "source": "check-perf-records.py",
+    "originalSha256": "a7235c1bd87af4f96bbe61dc88c5beae32b433fdcaa665c7b254279115b7b360",
+    "published": "tools/scheduler/check-perf-records.py",
+    "decodedSha256": "a7235c1bd87af4f96bbe61dc88c5beae32b433fdcaa665c7b254279115b7b360",
+    "publishedSha256": "a7235c1bd87af4f96bbe61dc88c5beae32b433fdcaa665c7b254279115b7b360",
+    "selection": false
+  },
+  {
+    "source": "analyze-scheduler.py",
+    "originalSha256": "a847977a8351568d68c0475b9dfa9478b144e4965c99022485899e64f5347820",
+    "published": "tools/scheduler/analyze-scheduler.py",
+    "decodedSha256": "a847977a8351568d68c0475b9dfa9478b144e4965c99022485899e64f5347820",
+    "publishedSha256": "a847977a8351568d68c0475b9dfa9478b144e4965c99022485899e64f5347820",
+    "selection": false
+  },
+  {
+    "source": "select-scheduler-evidence.py",
+    "originalSha256": "35d63e760ea2f32c44731831ceff2e99556f9fcfa3aa5563335934a59f24fb1d",
+    "published": "tools/scheduler/select-scheduler-evidence.py",
+    "decodedSha256": "35d63e760ea2f32c44731831ceff2e99556f9fcfa3aa5563335934a59f24fb1d",
+    "publishedSha256": "35d63e760ea2f32c44731831ceff2e99556f9fcfa3aa5563335934a59f24fb1d",
+    "selection": false
+  },
+  {
+    "source": "plot-scheduler.py",
+    "originalSha256": "3cfca6960cb2afaf8c9558acc073ff861fa43e074badb8950e1176e826b253a7",
+    "published": "tools/scheduler/plot-scheduler.py",
+    "decodedSha256": "3cfca6960cb2afaf8c9558acc073ff861fa43e074badb8950e1176e826b253a7",
+    "publishedSha256": "3cfca6960cb2afaf8c9558acc073ff861fa43e074badb8950e1176e826b253a7",
+    "selection": false
+  },
+  {
+    "source": "decode-scheduler.py",
+    "originalSha256": "3fd0163d6f73e8d82dd8052e728fecf6ad7dfdf824a78d332c86c681e47f3319",
+    "published": "tools/scheduler/decode-scheduler.py",
+    "decodedSha256": "3fd0163d6f73e8d82dd8052e728fecf6ad7dfdf824a78d332c86c681e47f3319",
+    "publishedSha256": "3fd0163d6f73e8d82dd8052e728fecf6ad7dfdf824a78d332c86c681e47f3319",
+    "selection": false
+  },
+  {
+    "source": "decode-scheduler.sh",
+    "originalSha256": "34cdb17e1fe6509cd7ae491ebf6a3f27c79ff11a8b93c8a14ca4ae6c9a9daed3",
+    "published": "tools/scheduler/decode-scheduler.sh",
+    "decodedSha256": "53d612ea6d55a3ad1413ccbdeb61dd93ea88a1d368689513135390eb2000156d",
+    "publishedSha256": "53d612ea6d55a3ad1413ccbdeb61dd93ea88a1d368689513135390eb2000156d",
+    "selection": false
+  },
+  {
+    "source": "sched-record-v5.py",
+    "originalSha256": "628c720a21ffabfb024d762de16b514ff0b606635e3c1f9143538ec85c7bb906",
+    "published": "tools/scheduler/sched-record-v5.py",
+    "decodedSha256": "628c720a21ffabfb024d762de16b514ff0b606635e3c1f9143538ec85c7bb906",
+    "publishedSha256": "628c720a21ffabfb024d762de16b514ff0b606635e3c1f9143538ec85c7bb906",
+    "selection": false
+  },
+  {
+    "source": "run-scheduler-overlap-v4.sh",
+    "originalSha256": "7c753d7ce30aa97a21a1c0c4a31c624ba9258ccabc308a76e4017a472ee15ef0",
+    "published": "tools/scheduler/run-scheduler-overlap-v4.sh",
+    "decodedSha256": "16d4aa55f912c2a9d03dacc27784dc0bf64a29a36cf93e3ae4b2d56a4e8d4e68",
+    "publishedSha256": "16d4aa55f912c2a9d03dacc27784dc0bf64a29a36cf93e3ae4b2d56a4e8d4e68",
+    "selection": false
+  },
+  {
+    "source": "sched-storage-preflight.sh",
+    "originalSha256": "e81121af593b27c42256d7282f1e9b9fb7a90579ad7743f52792f9f8d6924f55",
+    "published": "tools/scheduler/sched-storage-preflight.sh",
+    "decodedSha256": "0ffebfa891556d4732b32da387c923ac2e02a3f1db24fc1db9c71c0806f97726",
+    "publishedSha256": "0ffebfa891556d4732b32da387c923ac2e02a3f1db24fc1db9c71c0806f97726",
+    "selection": false
+  },
+  {
+    "source": "validate-scheduler-publication.py",
+    "originalSha256": "08285e9f9678a5362da43ba742f2ba4c961e684d5fea43c3f48658126cd9e8b7",
+    "published": "tools/scheduler/validate-scheduler-publication.py",
+    "decodedSha256": "e67aa9785c5b21de4f03c98cedbc88e05009b58e68315d19446a711f8e6b767d",
+    "publishedSha256": "e67aa9785c5b21de4f03c98cedbc88e05009b58e68315d19446a711f8e6b767d",
+    "selection": false
   }
 ]

@@ -1,0 +1,2 @@
+[ perf record: Woken up 1 times to write data ]
+[ perf record: Captured and wrote 44.030 MB /dev/shm/sched.data (391039 samples) ]

@@ -1,0 +1,4 @@
+{"at": "2026-12-03T03:38:50.146132+08:00", "kind": "start", "command": ["bash", "/evidence/sched-storage-preflight.sh"]}
+{"at": "2026-12-03T03:38:50.147811+08:00", "kind": "child", "pid": 47840}
+{"at": "2026-12-03T03:38:57.414908+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T03:38:57.415572+08:00", "kind": "released"}

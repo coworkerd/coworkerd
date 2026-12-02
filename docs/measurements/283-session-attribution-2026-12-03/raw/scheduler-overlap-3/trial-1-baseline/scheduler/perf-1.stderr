@@ -1,0 +1,2 @@
+[ perf record: Woken up 362400 times to write data ]
+[ perf record: Captured and wrote 276.883 MB /profiles/syscalls.data (2687792 samples) ]

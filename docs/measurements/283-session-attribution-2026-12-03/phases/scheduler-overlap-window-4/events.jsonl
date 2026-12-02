@@ -1,0 +1,4 @@
+{"at": "2026-12-03T03:39:57.914546+08:00", "kind": "start", "command": ["bash", "/evidence/run-scheduler-overlap-v4.sh"]}
+{"at": "2026-12-03T03:39:57.916297+08:00", "kind": "child", "pid": 48117}
+{"at": "2026-12-03T03:41:29.678830+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T03:41:29.680040+08:00", "kind": "released"}

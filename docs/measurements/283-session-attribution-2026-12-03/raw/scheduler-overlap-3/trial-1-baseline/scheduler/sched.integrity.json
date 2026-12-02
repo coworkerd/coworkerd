@@ -1,0 +1,57 @@
+{
+  "file": "/evidence/scheduler-overlap-3/trial-1-baseline/scheduler/sched.data",
+  "kinds": {
+    "203": 574671,
+    "201": 1127579,
+    "195": 446
+  },
+  "duplicateSamples": [
+    {
+      "first": 101252016,
+      "duplicate": 101263032,
+      "ns": 688561295023104,
+      "cpu": 0,
+      "kind": 201
+    },
+    {
+      "first": 127284632,
+      "duplicate": 127290752,
+      "ns": 688562629700646,
+      "cpu": 7,
+      "kind": 201
+    }
+  ],
+  "lostRecords": [],
+  "schedulerDiscontinuities": [
+    {
+      "cpu": 0,
+      "before": [
+        688561295023104,
+        27797,
+        0,
+        101252016
+      ],
+      "after": [
+        688561295023104,
+        27797,
+        0,
+        101263032
+      ]
+    },
+    {
+      "cpu": 7,
+      "before": [
+        688562629700646,
+        28806,
+        0,
+        127284632
+      ],
+      "after": [
+        688562629700646,
+        28806,
+        0,
+        127290752
+      ]
+    }
+  ]
+}

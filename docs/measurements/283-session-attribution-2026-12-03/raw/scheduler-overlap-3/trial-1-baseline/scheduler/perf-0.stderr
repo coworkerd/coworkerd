@@ -1,0 +1,2 @@
+[ perf record: Woken up 0 times to write data ]
+[ perf record: Captured and wrote 190.881 MB /profiles/sched.data (1702696 samples) ]

@@ -1,0 +1,12 @@
+{
+  "sampleType": 66951,
+  "file": "/evidence/scheduler-overlap-4/trial-2-candidate/scheduler/sched.data",
+  "kinds": {
+    "203": 131273,
+    "201": 259320,
+    "195": 446
+  },
+  "duplicateSamples": [],
+  "lostRecords": [],
+  "schedulerDiscontinuities": []
+}

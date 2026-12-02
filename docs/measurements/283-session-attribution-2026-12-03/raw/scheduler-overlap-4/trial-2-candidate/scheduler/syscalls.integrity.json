@@ -1,0 +1,11 @@
+{
+  "sampleType": 1479,
+  "file": "/evidence/scheduler-overlap-4/trial-2-candidate/scheduler/syscalls.data",
+  "kinds": {
+    "23": 963064,
+    "24": 963097
+  },
+  "duplicateSamples": [],
+  "lostRecords": [],
+  "schedulerDiscontinuities": []
+}
