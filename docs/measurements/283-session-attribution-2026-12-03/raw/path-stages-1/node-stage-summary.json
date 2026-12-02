@@ -1,0 +1,94 @@
+{
+  "baseline": {
+    "completed": 37118,
+    "responseEndContinuationAfterClientBoundary": {
+      "n": 1,
+      "maxLagMicros": 9.375
+    },
+    "stages": {
+      "received -> open-runtime-send": {
+        "n": 37118,
+        "medianMicros": 405.8750867843628,
+        "p99Micros": 1349.208950996399,
+        "meanMicros": 481.6276282931178
+      },
+      "open-runtime-send -> open-runtime-response": {
+        "n": 37118,
+        "medianMicros": 299.41701889038086,
+        "p99Micros": 1103.624939918518,
+        "meanMicros": 371.7580517340762
+      },
+      "open-runtime-response -> http-dispatch": {
+        "n": 37118,
+        "medianMicros": 5.082964897155762,
+        "p99Micros": 12.208938598632812,
+        "meanMicros": 5.414540596554021
+      },
+      "http-dispatch -> workerd-headers": {
+        "n": 37118,
+        "medianMicros": 2961.8749618530273,
+        "p99Micros": 9558.833956718445,
+        "meanMicros": 3420.3543038908806
+      },
+      "workerd-headers -> response-end": {
+        "n": 37118,
+        "medianMicros": 442.45803356170654,
+        "p99Micros": 1489.6670579910278,
+        "meanMicros": 494.8371002736922
+      },
+      "received -> response-end": {
+        "n": 37118,
+        "medianMicros": 4624.957919120789,
+        "p99Micros": 11744.583010673523,
+        "meanMicros": 4773.991624788321
+      }
+    },
+    "note": "Node path timing only; old ready is route ACK, after ready is prepared. No child or syscall timestamps yet."
+  },
+  "candidate": {
+    "completed": 25224,
+    "responseEndContinuationAfterClientBoundary": {
+      "n": 0,
+      "maxLagMicros": 0
+    },
+    "stages": {
+      "received -> open-runtime-send": {
+        "n": 25224,
+        "medianMicros": 39.54195976257324,
+        "p99Micros": 327.37505435943604,
+        "meanMicros": 49.97529990704068
+      },
+      "open-runtime-send -> open-runtime-response": {
+        "n": 25224,
+        "medianMicros": 2870.2080249786377,
+        "p99Micros": 5543.166995048523,
+        "meanMicros": 2962.497775049161
+      },
+      "open-runtime-response -> http-dispatch": {
+        "n": 25224,
+        "medianMicros": 4.499912261962891,
+        "p99Micros": 10.165929794311523,
+        "meanMicros": 4.837638583026006
+      },
+      "http-dispatch -> workerd-headers": {
+        "n": 25224,
+        "medianMicros": 4365.750074386597,
+        "p99Micros": 10371.66702747345,
+        "meanMicros": 4463.641793202151
+      },
+      "workerd-headers -> response-end": {
+        "n": 25224,
+        "medianMicros": 44.7920560836792,
+        "p99Micros": 110.49997806549072,
+        "meanMicros": 50.84402011361834
+      },
+      "received -> response-end": {
+        "n": 25224,
+        "medianMicros": 7281.834006309509,
+        "p99Micros": 17494.91596221924,
+        "meanMicros": 7531.796526854998
+      }
+    },
+    "note": "Node path timing only; old ready is route ACK, after ready is prepared. No child or syscall timestamps yet."
+  }
+}

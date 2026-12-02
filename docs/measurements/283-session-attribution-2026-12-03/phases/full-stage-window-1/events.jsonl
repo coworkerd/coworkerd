@@ -1,0 +1,4 @@
+{"at": "2026-12-03T02:13:49.815416+08:00", "kind": "start", "command": ["/bin/bash", "/evidence/run-stage-diagnostic.sh", "stages", "full-stages-1"]}
+{"at": "2026-12-03T02:13:49.816961+08:00", "kind": "child", "pid": 20526}
+{"at": "2026-12-03T02:15:26.461210+08:00", "kind": "exit", "exit": 1}
+{"at": "2026-12-03T02:15:26.462547+08:00", "kind": "released"}

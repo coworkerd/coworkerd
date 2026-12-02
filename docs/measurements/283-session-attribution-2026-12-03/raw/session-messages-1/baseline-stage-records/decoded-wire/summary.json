@@ -1,0 +1,58 @@
+[
+  {
+    "source": "cow283-wire-39-136-2.bin",
+    "direction": "child-read",
+    "frames": 11,
+    "bytes": 3232,
+    "chunks": 3
+  },
+  {
+    "source": "cow283-wire-39-136-2.bin",
+    "direction": "child-write",
+    "frames": 15,
+    "bytes": 1360,
+    "chunks": 30
+  },
+  {
+    "source": "cow283-wire-39-136-3.bin",
+    "direction": "child-read",
+    "frames": 11,
+    "bytes": 3232,
+    "chunks": 3
+  },
+  {
+    "source": "cow283-wire-39-136-3.bin",
+    "direction": "child-write",
+    "frames": 15,
+    "bytes": 1360,
+    "chunks": 30
+  },
+  {
+    "source": "cow283-wire-39-136-4.bin",
+    "direction": "child-read",
+    "frames": 11,
+    "bytes": 3216,
+    "chunks": 8
+  },
+  {
+    "source": "cow283-wire-39-136-4.bin",
+    "direction": "child-write",
+    "frames": 15,
+    "bytes": 1360,
+    "chunks": 30
+  },
+  {
+    "source": "cow283-wire-39-99-1.bin",
+    "direction": "child-read",
+    "frames": 12,
+    "bytes": 2832,
+    "chunks": 4
+  },
+  {
+    "source": "cow283-wire-39-99-1.bin",
+    "direction": "child-write",
+    "frames": 11,
+    "bytes": 1264,
+    "chunks": 22
+  }
+]

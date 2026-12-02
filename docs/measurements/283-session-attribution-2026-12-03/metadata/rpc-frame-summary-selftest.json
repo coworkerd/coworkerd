@@ -1,0 +1,1 @@
+{"call":{"questionId":2,"target":{"importedCap":3},"interfaceId":"123","methodId":1,"params":{"capTable":[{"senderHosted":8,"attachedFd":255}]},"sendResultsTo":{"caller":null},"allowThirdPartyTailCall":false,"noPromisePipelining":false,"onlyPromisePipeline":false}}

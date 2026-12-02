@@ -163,3 +163,7 @@ The complete exclusive category totals and all original stack PCs are available 
 The published copy passed 351 artifact hash/path checks, 16 offline recomputations (including the expected rejection of the invalid marker trace), exact equality of regenerated allocation/residency/throughput tables, and syntax checks for all JavaScript helpers; see [validation.json](validation.json).
 
 The requested measurements and allocation investigation are supplied for review. The remaining causal limitation is the share of throughput loss attributable to the observed copy-count change, read-ahead, extra HTTP/RPC work, and asynchronous serialization. A production optimization or cross-version unsupported pairing has not been attempted.
+
+## Per-call stages and message dependencies
+
+[STAGES.md](STAGES.md) adds matched c32 invocation traces, sampled copy-growth history, and a separately captured warmed-call message graph. The additional measured waiting is between dispatcher preparation and HTTP entry, and between response-header offer and the node callback; JS fetch remains about 5 µs. Parent warm-up reaches a sampled 745‰ as a second owner appears, while after samples peak at 474‰ on one owner. Fixed-copy and one-variable throughput experiments remain outstanding; no production gate or buffering change is included.

@@ -1,0 +1,392 @@
+[
+  {
+    "index": 0,
+    "offset": 0,
+    "length": 48,
+    "firstChunkNs": 684007069590360,
+    "lastChunkNs": 684007069590360,
+    "ioSequences": [
+      1
+    ]
+  },
+  {
+    "index": 1,
+    "offset": 48,
+    "length": 168,
+    "firstChunkNs": 684007069590360,
+    "lastChunkNs": 684007069590360,
+    "ioSequences": [
+      1
+    ]
+  },
+  {
+    "index": 2,
+    "offset": 216,
+    "length": 2160,
+    "firstChunkNs": 684007069590360,
+    "lastChunkNs": 684007069590360,
+    "ioSequences": [
+      1
+    ]
+  },
+  {
+    "index": 3,
+    "offset": 2376,
+    "length": 40,
+    "firstChunkNs": 684007070135693,
+    "lastChunkNs": 684007070135693,
+    "ioSequences": [
+      3
+    ]
+  },
+  {
+    "index": 4,
+    "offset": 2416,
+    "length": 40,
+    "firstChunkNs": 684007070135693,
+    "lastChunkNs": 684007070135693,
+    "ioSequences": [
+      3
+    ]
+  },
+  {
+    "index": 5,
+    "offset": 2456,
+    "length": 112,
+    "firstChunkNs": 684007070135693,
+    "lastChunkNs": 684007070135693,
+    "ioSequences": [
+      3
+    ]
+  },
+  {
+    "index": 6,
+    "offset": 2568,
+    "length": 592,
+    "firstChunkNs": 684007070135693,
+    "lastChunkNs": 684007070135693,
+    "ioSequences": [
+      3
+    ]
+  },
+  {
+    "index": 7,
+    "offset": 3160,
+    "length": 40,
+    "firstChunkNs": 684007071764110,
+    "lastChunkNs": 684007071764110,
+    "ioSequences": [
+      5
+    ]
+  },
+  {
+    "index": 8,
+    "offset": 3200,
+    "length": 104,
+    "firstChunkNs": 684007071764110,
+    "lastChunkNs": 684007071764110,
+    "ioSequences": [
+      5
+    ]
+  },
+  {
+    "index": 9,
+    "offset": 3304,
+    "length": 104,
+    "firstChunkNs": 684007071764110,
+    "lastChunkNs": 684007071764110,
+    "ioSequences": [
+      5
+    ]
+  },
+  {
+    "index": 10,
+    "offset": 3408,
+    "length": 40,
+    "firstChunkNs": 684007071764110,
+    "lastChunkNs": 684007071764110,
+    "ioSequences": [
+      5
+    ]
+  },
+  {
+    "index": 11,
+    "offset": 3448,
+    "length": 72,
+    "firstChunkNs": 684007071764110,
+    "lastChunkNs": 684007071764110,
+    "ioSequences": [
+      5
+    ]
+  },
+  {
+    "index": 12,
+    "offset": 3520,
+    "length": 72,
+    "firstChunkNs": 684007071950693,
+    "lastChunkNs": 684007071950693,
+    "ioSequences": [
+      7
+    ]
+  },
+  {
+    "index": 13,
+    "offset": 3592,
+    "length": 56,
+    "firstChunkNs": 684007072289027,
+    "lastChunkNs": 684007072289027,
+    "ioSequences": [
+      9
+    ]
+  },
+  {
+    "index": 14,
+    "offset": 3648,
+    "length": 40,
+    "firstChunkNs": 684007072289027,
+    "lastChunkNs": 684007072289027,
+    "ioSequences": [
+      9
+    ]
+  },
+  {
+    "index": 15,
+    "offset": 3688,
+    "length": 2136,
+    "firstChunkNs": 684007080654235,
+    "lastChunkNs": 684007080654235,
+    "ioSequences": [
+      11
+    ]
+  },
+  {
+    "index": 16,
+    "offset": 5824,
+    "length": 40,
+    "firstChunkNs": 684007080921943,
+    "lastChunkNs": 684007080921943,
+    "ioSequences": [
+      13
+    ]
+  },
+  {
+    "index": 17,
+    "offset": 5864,
+    "length": 112,
+    "firstChunkNs": 684007080921943,
+    "lastChunkNs": 684007080921943,
+    "ioSequences": [
+      13
+    ]
+  },
+  {
+    "index": 18,
+    "offset": 5976,
+    "length": 592,
+    "firstChunkNs": 684007080921943,
+    "lastChunkNs": 684007080921943,
+    "ioSequences": [
+      13
+    ]
+  },
+  {
+    "index": 19,
+    "offset": 6568,
+    "length": 40,
+    "firstChunkNs": 684007081654485,
+    "lastChunkNs": 684007081654485,
+    "ioSequences": [
+      15
+    ]
+  },
+  {
+    "index": 20,
+    "offset": 6608,
+    "length": 104,
+    "firstChunkNs": 684007081654485,
+    "lastChunkNs": 684007081654485,
+    "ioSequences": [
+      15
+    ]
+  },
+  {
+    "index": 21,
+    "offset": 6712,
+    "length": 104,
+    "firstChunkNs": 684007081654485,
+    "lastChunkNs": 684007081654485,
+    "ioSequences": [
+      15
+    ]
+  },
+  {
+    "index": 22,
+    "offset": 6816,
+    "length": 40,
+    "firstChunkNs": 684007081654485,
+    "lastChunkNs": 684007081654485,
+    "ioSequences": [
+      15
+    ]
+  },
+  {
+    "index": 23,
+    "offset": 6856,
+    "length": 72,
+    "firstChunkNs": 684007081654485,
+    "lastChunkNs": 684007081654485,
+    "ioSequences": [
+      15
+    ]
+  },
+  {
+    "index": 24,
+    "offset": 6928,
+    "length": 72,
+    "firstChunkNs": 684007081791943,
+    "lastChunkNs": 684007081791943,
+    "ioSequences": [
+      17
+    ]
+  },
+  {
+    "index": 25,
+    "offset": 7000,
+    "length": 56,
+    "firstChunkNs": 684007081968027,
+    "lastChunkNs": 684007081968027,
+    "ioSequences": [
+      19
+    ]
+  },
+  {
+    "index": 26,
+    "offset": 7056,
+    "length": 40,
+    "firstChunkNs": 684007081968027,
+    "lastChunkNs": 684007081968027,
+    "ioSequences": [
+      19
+    ]
+  },
+  {
+    "index": 27,
+    "offset": 7096,
+    "length": 2136,
+    "firstChunkNs": 684007090289527,
+    "lastChunkNs": 684007090289527,
+    "ioSequences": [
+      21
+    ]
+  },
+  {
+    "index": 28,
+    "offset": 9232,
+    "length": 40,
+    "firstChunkNs": 684007090484568,
+    "lastChunkNs": 684007090484568,
+    "ioSequences": [
+      23
+    ]
+  },
+  {
+    "index": 29,
+    "offset": 9272,
+    "length": 112,
+    "firstChunkNs": 684007090683193,
+    "lastChunkNs": 684007090683193,
+    "ioSequences": [
+      24
+    ]
+  },
+  {
+    "index": 30,
+    "offset": 9384,
+    "length": 592,
+    "firstChunkNs": 684007090683193,
+    "lastChunkNs": 684007090683193,
+    "ioSequences": [
+      24
+    ]
+  },
+  {
+    "index": 31,
+    "offset": 9976,
+    "length": 40,
+    "firstChunkNs": 684007091379610,
+    "lastChunkNs": 684007091379610,
+    "ioSequences": [
+      26
+    ]
+  },
+  {
+    "index": 32,
+    "offset": 10016,
+    "length": 104,
+    "firstChunkNs": 684007091379610,
+    "lastChunkNs": 684007091379610,
+    "ioSequences": [
+      26
+    ]
+  },
+  {
+    "index": 33,
+    "offset": 10120,
+    "length": 104,
+    "firstChunkNs": 684007091379610,
+    "lastChunkNs": 684007091379610,
+    "ioSequences": [
+      26
+    ]
+  },
+  {
+    "index": 34,
+    "offset": 10224,
+    "length": 72,
+    "firstChunkNs": 684007091379610,
+    "lastChunkNs": 684007091379610,
+    "ioSequences": [
+      26
+    ]
+  },
+  {
+    "index": 35,
+    "offset": 10296,
+    "length": 72,
+    "firstChunkNs": 684007091916277,
+    "lastChunkNs": 684007091916277,
+    "ioSequences": [
+      28
+    ]
+  },
+  {
+    "index": 36,
+    "offset": 10368,
+    "length": 56,
+    "firstChunkNs": 684007092143277,
+    "lastChunkNs": 684007092143277,
+    "ioSequences": [
+      30
+    ]
+  },
+  {
+    "index": 37,
+    "offset": 10424,
+    "length": 40,
+    "firstChunkNs": 684007092479360,
+    "lastChunkNs": 684007092479360,
+    "ioSequences": [
+      31
+    ]
+  },
+  {
+    "index": 38,
+    "offset": 10464,
+    "length": 40,
+    "firstChunkNs": 684007092479360,
+    "lastChunkNs": 684007092479360,
+    "ioSequences": [
+      31
+    ]
+  }
+]

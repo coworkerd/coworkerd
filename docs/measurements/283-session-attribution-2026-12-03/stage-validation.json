@@ -1,0 +1,51 @@
+{
+  "artifactMappingsVerified": 803,
+  "publishedStageRecordsAndQuantilesRecomputed": true,
+  "allSessionFramesReconstructed": true,
+  "allEnvelopesRecomputed": true,
+  "selectedCallDependenciesRecomputed": true,
+  "lifecycleAndOpenCpuRecomputed": true,
+  "helperSyntaxChecks": 5,
+  "commands": [
+    [
+      "python3",
+      "parse-full-stages.py"
+    ],
+    [
+      "python3",
+      "parse-session-wire.py"
+    ],
+    [
+      "python3",
+      "parse-session-wire.py"
+    ],
+    [
+      "docker",
+      "run"
+    ],
+    [
+      "python3",
+      "summarize-stages-and-wire.py"
+    ],
+    [
+      "node",
+      "--check"
+    ],
+    [
+      "node",
+      "--check"
+    ],
+    [
+      "node",
+      "--check"
+    ],
+    [
+      "bash",
+      "-n"
+    ],
+    [
+      "bash",
+      "-n"
+    ]
+  ]
+}

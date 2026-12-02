@@ -1,0 +1,122 @@
+[
+  {
+    "index": 0,
+    "offset": 0,
+    "length": 48,
+    "firstChunkNs": 683969800168468,
+    "lastChunkNs": 683969800168468,
+    "ioSequences": [
+      1
+    ]
+  },
+  {
+    "index": 1,
+    "offset": 48,
+    "length": 1944,
+    "firstChunkNs": 683969800168468,
+    "lastChunkNs": 683969800168468,
+    "ioSequences": [
+      1
+    ]
+  },
+  {
+    "index": 2,
+    "offset": 1992,
+    "length": 144,
+    "firstChunkNs": 683969800168468,
+    "lastChunkNs": 683969800168468,
+    "ioSequences": [
+      1
+    ]
+  },
+  {
+    "index": 3,
+    "offset": 2136,
+    "length": 248,
+    "firstChunkNs": 683969800168468,
+    "lastChunkNs": 683969800168468,
+    "ioSequences": [
+      1
+    ]
+  },
+  {
+    "index": 4,
+    "offset": 2384,
+    "length": 40,
+    "firstChunkNs": 683969814236968,
+    "lastChunkNs": 683969814236968,
+    "ioSequences": [
+      4
+    ]
+  },
+  {
+    "index": 5,
+    "offset": 2424,
+    "length": 40,
+    "firstChunkNs": 683969814236968,
+    "lastChunkNs": 683969814236968,
+    "ioSequences": [
+      4
+    ]
+  },
+  {
+    "index": 6,
+    "offset": 2464,
+    "length": 104,
+    "firstChunkNs": 683969814480968,
+    "lastChunkNs": 683969814480968,
+    "ioSequences": [
+      5
+    ]
+  },
+  {
+    "index": 7,
+    "offset": 2568,
+    "length": 72,
+    "firstChunkNs": 683969814480968,
+    "lastChunkNs": 683969814480968,
+    "ioSequences": [
+      5
+    ]
+  },
+  {
+    "index": 8,
+    "offset": 2640,
+    "length": 72,
+    "firstChunkNs": 683969814480968,
+    "lastChunkNs": 683969814480968,
+    "ioSequences": [
+      5
+    ]
+  },
+  {
+    "index": 9,
+    "offset": 2712,
+    "length": 40,
+    "firstChunkNs": 683969814480968,
+    "lastChunkNs": 683969814480968,
+    "ioSequences": [
+      5
+    ]
+  },
+  {
+    "index": 10,
+    "offset": 2752,
+    "length": 40,
+    "firstChunkNs": 683969814480968,
+    "lastChunkNs": 683969814480968,
+    "ioSequences": [
+      5
+    ]
+  },
+  {
+    "index": 11,
+    "offset": 2792,
+    "length": 40,
+    "firstChunkNs": 683969814480968,
+    "lastChunkNs": 683969814480968,
+    "ioSequences": [
+      5
+    ]
+  }
+]

@@ -1,0 +1,30 @@
+[
+  {
+    "source": "cow283-wire-39-111-1.bin",
+    "direction": "child-read",
+    "frames": 15,
+    "bytes": 3256,
+    "chunks": 6
+  },
+  {
+    "source": "cow283-wire-39-111-1.bin",
+    "direction": "child-write",
+    "frames": 17,
+    "bytes": 1888,
+    "chunks": 34
+  },
+  {
+    "source": "cow283-wire-39-158-2.bin",
+    "direction": "child-read",
+    "frames": 39,
+    "bytes": 10504,
+    "chunks": 17
+  },
+  {
+    "source": "cow283-wire-39-158-2.bin",
+    "direction": "child-write",
+    "frames": 49,
+    "bytes": 4536,
+    "chunks": 98
+  }
+]

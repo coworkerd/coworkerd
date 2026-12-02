@@ -1,0 +1,563 @@
+{
+  "baseline": {
+    "lifecycleSamples": 72,
+    "peakSampledCpuPermille": {
+      "1": 745,
+      "2": 500
+    },
+    "history": [
+      {
+        "hostUnixMs": 1796235401909,
+        "dispatched": 4,
+        "owners": [
+          [
+            1,
+            0
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235402377,
+        "dispatched": 1194,
+        "owners": [
+          [
+            1,
+            280
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235402842,
+        "dispatched": 3359,
+        "owners": [
+          [
+            1,
+            745
+          ],
+          [
+            2,
+            0
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235403428,
+        "dispatched": 6743,
+        "owners": [
+          [
+            1,
+            539
+          ],
+          [
+            2,
+            0
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235403545,
+        "dispatched": 7292,
+        "owners": [
+          [
+            1,
+            539
+          ],
+          [
+            2,
+            451
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235403943,
+        "dispatched": 9236,
+        "owners": [
+          [
+            1,
+            451
+          ],
+          [
+            2,
+            451
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235404060,
+        "dispatched": 10099,
+        "owners": [
+          [
+            1,
+            451
+          ],
+          [
+            2,
+            470
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235404411,
+        "dispatched": 12187,
+        "owners": [
+          [
+            1,
+            482
+          ],
+          [
+            2,
+            470
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235404527,
+        "dispatched": 12863,
+        "owners": [
+          [
+            1,
+            482
+          ],
+          [
+            2,
+            459
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235404877,
+        "dispatched": 15107,
+        "owners": [
+          [
+            1,
+            491
+          ],
+          [
+            2,
+            459
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235404993,
+        "dispatched": 15725,
+        "owners": [
+          [
+            1,
+            491
+          ],
+          [
+            2,
+            495
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235405465,
+        "dispatched": 18746,
+        "owners": [
+          [
+            1,
+            499
+          ],
+          [
+            2,
+            500
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235405930,
+        "dispatched": 21572,
+        "owners": [
+          [
+            1,
+            480
+          ],
+          [
+            2,
+            500
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235406047,
+        "dispatched": 22223,
+        "owners": [
+          [
+            1,
+            480
+          ],
+          [
+            2,
+            474
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235406518,
+        "dispatched": 25053,
+        "owners": [
+          [
+            1,
+            480
+          ],
+          [
+            2,
+            490
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235406987,
+        "dispatched": 27647,
+        "owners": [
+          [
+            1,
+            472
+          ],
+          [
+            2,
+            443
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235407456,
+        "dispatched": 30559,
+        "owners": [
+          [
+            1,
+            482
+          ],
+          [
+            2,
+            443
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235407571,
+        "dispatched": 31187,
+        "owners": [
+          [
+            1,
+            482
+          ],
+          [
+            2,
+            477
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235407922,
+        "dispatched": 33264,
+        "owners": [
+          [
+            1,
+            467
+          ],
+          [
+            2,
+            477
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235408040,
+        "dispatched": 33921,
+        "owners": [
+          [
+            1,
+            467
+          ],
+          [
+            2,
+            493
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235408394,
+        "dispatched": 36104,
+        "owners": [
+          [
+            1,
+            491
+          ],
+          [
+            2,
+            493
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235408510,
+        "dispatched": 36720,
+        "owners": [
+          [
+            1,
+            491
+          ],
+          [
+            2,
+            467
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235408982,
+        "dispatched": 39593,
+        "owners": [
+          [
+            1,
+            467
+          ],
+          [
+            2,
+            467
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235409104,
+        "dispatched": 40213,
+        "owners": [
+          [
+            1,
+            467
+          ],
+          [
+            2,
+            470
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235409457,
+        "dispatched": 41746,
+        "owners": [
+          [
+            1,
+            419
+          ],
+          [
+            2,
+            470
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235409575,
+        "dispatched": 42324,
+        "owners": [
+          [
+            1,
+            419
+          ],
+          [
+            2,
+            445
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235409923,
+        "dispatched": 44404,
+        "owners": [
+          [
+            1,
+            487
+          ],
+          [
+            2,
+            445
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235410040,
+        "dispatched": 45028,
+        "owners": [
+          [
+            1,
+            487
+          ],
+          [
+            2,
+            473
+          ]
+        ]
+      }
+    ],
+    "openThreadCpu": {
+      "medianMicros": 1.0,
+      "p99Micros": 5.541,
+      "meanMicros": 1.1682622389592605
+    }
+  },
+  "candidate": {
+    "lifecycleSamples": 73,
+    "peakSampledCpuPermille": {
+      "1": 474
+    },
+    "history": [
+      {
+        "hostUnixMs": 1796235443669,
+        "dispatched": 4,
+        "owners": [
+          [
+            1,
+            0
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235444339,
+        "dispatched": 1824,
+        "owners": [
+          [
+            1,
+            243
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235444799,
+        "dispatched": 3416,
+        "owners": [
+          [
+            1,
+            463
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235445258,
+        "dispatched": 5024,
+        "owners": [
+          [
+            1,
+            445
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235445852,
+        "dispatched": 7128,
+        "owners": [
+          [
+            1,
+            455
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235446782,
+        "dispatched": 10629,
+        "owners": [
+          [
+            1,
+            464
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235447358,
+        "dispatched": 12950,
+        "owners": [
+          [
+            1,
+            458
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235448291,
+        "dispatched": 16571,
+        "owners": [
+          [
+            1,
+            470
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235448875,
+        "dispatched": 18703,
+        "owners": [
+          [
+            1,
+            459
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235449341,
+        "dispatched": 20507,
+        "owners": [
+          [
+            1,
+            474
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235449806,
+        "dispatched": 22235,
+        "owners": [
+          [
+            1,
+            437
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235450383,
+        "dispatched": 24405,
+        "owners": [
+          [
+            1,
+            473
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235450850,
+        "dispatched": 26172,
+        "owners": [
+          [
+            1,
+            467
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235451313,
+        "dispatched": 27973,
+        "owners": [
+          [
+            1,
+            455
+          ]
+        ]
+      },
+      {
+        "hostUnixMs": 1796235451892,
+        "dispatched": 30051,
+        "owners": [
+          [
+            1,
+            453
+          ]
+        ]
+      }
+    ],
+    "openThreadCpu": {
+      "medianMicros": 14.375,
+      "p99Micros": 25.917,
+      "meanMicros": 15.020328947941625
+    }
+  }
+}

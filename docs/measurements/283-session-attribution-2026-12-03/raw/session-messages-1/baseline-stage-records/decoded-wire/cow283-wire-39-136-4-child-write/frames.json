@@ -1,0 +1,182 @@
+[
+  {
+    "index": 0,
+    "offset": 0,
+    "length": 96,
+    "firstChunkNs": 683975548325429,
+    "lastChunkNs": 683975548326637,
+    "ioSequences": [
+      2
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 683975548340471
+  },
+  {
+    "index": 1,
+    "offset": 96,
+    "length": 112,
+    "firstChunkNs": 683975548327429,
+    "lastChunkNs": 683975548328179,
+    "ioSequences": [
+      2
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 683975548340471
+  },
+  {
+    "index": 2,
+    "offset": 208,
+    "length": 104,
+    "firstChunkNs": 683975549182096,
+    "lastChunkNs": 683975549184387,
+    "ioSequences": [
+      5
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 683975549212387
+  },
+  {
+    "index": 3,
+    "offset": 312,
+    "length": 112,
+    "firstChunkNs": 683975549185054,
+    "lastChunkNs": 683975549185679,
+    "ioSequences": [
+      5
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 683975549212387
+  },
+  {
+    "index": 4,
+    "offset": 424,
+    "length": 216,
+    "firstChunkNs": 683975549186346,
+    "lastChunkNs": 683975549186971,
+    "ioSequences": [
+      5
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 683975549212387
+  },
+  {
+    "index": 5,
+    "offset": 640,
+    "length": 168,
+    "firstChunkNs": 683975549187637,
+    "lastChunkNs": 683975549188262,
+    "ioSequences": [
+      5
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 683975549212387
+  },
+  {
+    "index": 6,
+    "offset": 808,
+    "length": 144,
+    "firstChunkNs": 683975549195262,
+    "lastChunkNs": 683975549196054,
+    "ioSequences": [
+      5
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 683975549212387
+  },
+  {
+    "index": 7,
+    "offset": 952,
+    "length": 40,
+    "firstChunkNs": 683975549420054,
+    "lastChunkNs": 683975549421262,
+    "ioSequences": [
+      7
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 683975549430804
+  },
+  {
+    "index": 8,
+    "offset": 992,
+    "length": 40,
+    "firstChunkNs": 683975550184721,
+    "lastChunkNs": 683975550187012,
+    "ioSequences": [
+      10
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 683975550205554
+  },
+  {
+    "index": 9,
+    "offset": 1032,
+    "length": 40,
+    "firstChunkNs": 683975550187721,
+    "lastChunkNs": 683975550188346,
+    "ioSequences": [
+      10
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 683975550205554
+  },
+  {
+    "index": 10,
+    "offset": 1072,
+    "length": 40,
+    "firstChunkNs": 683975550189096,
+    "lastChunkNs": 683975550189721,
+    "ioSequences": [
+      10
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 683975550205554
+  },
+  {
+    "index": 11,
+    "offset": 1112,
+    "length": 40,
+    "firstChunkNs": 683975550190387,
+    "lastChunkNs": 683975550191012,
+    "ioSequences": [
+      10
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 683975550205554
+  },
+  {
+    "index": 12,
+    "offset": 1152,
+    "length": 80,
+    "firstChunkNs": 683975550191679,
+    "lastChunkNs": 683975550192304,
+    "ioSequences": [
+      10
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 683975550205554
+  },
+  {
+    "index": 13,
+    "offset": 1232,
+    "length": 40,
+    "firstChunkNs": 683975550192929,
+    "lastChunkNs": 683975550193596,
+    "ioSequences": [
+      10
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 683975550205554
+  },
+  {
+    "index": 14,
+    "offset": 1272,
+    "length": 88,
+    "firstChunkNs": 683975550672262,
+    "lastChunkNs": 683975550673221,
+    "ioSequences": [
+      13
+    ],
+    "writeCompletedInCapture": false,
+    "writeCompletionNs": null
+  }
+]

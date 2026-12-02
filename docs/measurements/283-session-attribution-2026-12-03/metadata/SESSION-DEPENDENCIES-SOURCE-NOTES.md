@@ -1,0 +1,11 @@
+# Static dependencies to check against the separate wire capture
+
+These are source observations, not measured message counts or an end-to-end causal conclusion.
+
+Before (product683f1a2 / kernelabdcb258): the node awaits the ordinary route ACK before starting the per-call RPC connection. It sends startNativeEvent, gets its promised dispatcher, and pipelines getHttpService and HTTP request through the promised capabilities. The ordinary startNativeEvent path constructs the dispatcher synchronously. It does not await the startNativeEvent reply before obtaining that promised dispatcher.
+
+After (product453a78e3 / kernela191065a): a warm ordinary call reuses a cached session. The node must await NativeExecutionSession.open's discriminated result and validate Prepared/refusal before obtaining the dispatcher. It can then pipeline getHttpService and the HTTP request. The child's ordinary open performs identity/fencing/resource/owner checks and constructs the dispatcher before returning Prepared. Its ordinary production branch contains no explicit await between the recorded method-entry and prepared-result boundaries; locks can still block synchronously.
+
+Response path: for the nonempty 13-byte response, HttpBridge/SocketContext sends startResponse and exposes a pipelined body capability. It does not await the startResponse response before exposing that body. Native BodyOutput.sendChunk awaits shared body credit, lazily sends getReceipt and immediately extracts the promised receipt, then sends writeChunk. getReceipt is pipelined: its response is not awaited before this chunk. The writeChunk response is awaited before advancing to another chunk or finishing this write. The receiving BodyReceiver acknowledges only after its downstream ByteStream write has completed. Whether this matters for cross-call scheduling is still unmeasured; different calls have distinct BodyOutput instances and the source alone does not establish a global single-call gate.
+
+Byte-stream traffic, return/finish/release messages, capability targeting and any promise-shortening calls must be counted from a valid captured warmed call. The capture must distinguish a required response dependency from incidental packet order. The full response-completion chain should include receipt cleanup and EOF where present, not stop at startResponse.

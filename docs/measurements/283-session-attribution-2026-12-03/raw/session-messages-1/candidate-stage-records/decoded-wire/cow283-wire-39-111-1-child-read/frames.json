@@ -1,0 +1,152 @@
+[
+  {
+    "index": 0,
+    "offset": 0,
+    "length": 48,
+    "firstChunkNs": 684003245072775,
+    "lastChunkNs": 684003245072775,
+    "ioSequences": [
+      1
+    ]
+  },
+  {
+    "index": 1,
+    "offset": 48,
+    "length": 168,
+    "firstChunkNs": 684003245072775,
+    "lastChunkNs": 684003245072775,
+    "ioSequences": [
+      1
+    ]
+  },
+  {
+    "index": 2,
+    "offset": 216,
+    "length": 2056,
+    "firstChunkNs": 684003245072775,
+    "lastChunkNs": 684003245072775,
+    "ioSequences": [
+      1
+    ]
+  },
+  {
+    "index": 3,
+    "offset": 2272,
+    "length": 40,
+    "firstChunkNs": 684003245651400,
+    "lastChunkNs": 684003245651400,
+    "ioSequences": [
+      3
+    ]
+  },
+  {
+    "index": 4,
+    "offset": 2312,
+    "length": 40,
+    "firstChunkNs": 684003245651400,
+    "lastChunkNs": 684003245651400,
+    "ioSequences": [
+      3
+    ]
+  },
+  {
+    "index": 5,
+    "offset": 2352,
+    "length": 112,
+    "firstChunkNs": 684003245651400,
+    "lastChunkNs": 684003245651400,
+    "ioSequences": [
+      3
+    ]
+  },
+  {
+    "index": 6,
+    "offset": 2464,
+    "length": 248,
+    "firstChunkNs": 684003245651400,
+    "lastChunkNs": 684003245651400,
+    "ioSequences": [
+      3
+    ]
+  },
+  {
+    "index": 7,
+    "offset": 2712,
+    "length": 40,
+    "firstChunkNs": 684003257297608,
+    "lastChunkNs": 684003257297608,
+    "ioSequences": [
+      6
+    ]
+  },
+  {
+    "index": 8,
+    "offset": 2752,
+    "length": 104,
+    "firstChunkNs": 684003257429316,
+    "lastChunkNs": 684003257429316,
+    "ioSequences": [
+      7
+    ]
+  },
+  {
+    "index": 9,
+    "offset": 2856,
+    "length": 104,
+    "firstChunkNs": 684003257429316,
+    "lastChunkNs": 684003257429316,
+    "ioSequences": [
+      7
+    ]
+  },
+  {
+    "index": 10,
+    "offset": 2960,
+    "length": 72,
+    "firstChunkNs": 684003257429316,
+    "lastChunkNs": 684003257429316,
+    "ioSequences": [
+      7
+    ]
+  },
+  {
+    "index": 11,
+    "offset": 3032,
+    "length": 72,
+    "firstChunkNs": 684003257738066,
+    "lastChunkNs": 684003257738066,
+    "ioSequences": [
+      9
+    ]
+  },
+  {
+    "index": 12,
+    "offset": 3104,
+    "length": 40,
+    "firstChunkNs": 684003257738066,
+    "lastChunkNs": 684003257738066,
+    "ioSequences": [
+      9
+    ]
+  },
+  {
+    "index": 13,
+    "offset": 3144,
+    "length": 40,
+    "firstChunkNs": 684003257738066,
+    "lastChunkNs": 684003257738066,
+    "ioSequences": [
+      9
+    ]
+  },
+  {
+    "index": 14,
+    "offset": 3184,
+    "length": 72,
+    "firstChunkNs": 684004259203734,
+    "lastChunkNs": 684004259203734,
+    "ioSequences": [
+      12
+    ]
+  }
+]

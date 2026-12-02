@@ -1,0 +1,4 @@
+{"at": "2026-12-03T01:50:04.602151+08:00", "kind": "start", "command": ["/bin/bash", "/evidence/build-stage-kernels.sh"]}
+{"at": "2026-12-03T01:50:04.603703+08:00", "kind": "child", "pid": 14270}
+{"at": "2026-12-03T02:05:58.016460+08:00", "kind": "exit", "exit": 1}
+{"at": "2026-12-03T02:05:58.916765+08:00", "kind": "released"}

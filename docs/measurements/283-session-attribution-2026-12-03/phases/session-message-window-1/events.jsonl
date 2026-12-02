@@ -1,0 +1,4 @@
+{"at": "2026-12-03T02:17:54.916251+08:00", "kind": "start", "command": ["/bin/bash", "/evidence/run-stage-diagnostic.sh", "wire", "session-messages-1"]}
+{"at": "2026-12-03T02:17:54.917856+08:00", "kind": "child", "pid": 22060}
+{"at": "2026-12-03T02:19:00.907065+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T02:19:00.908515+08:00", "kind": "released"}

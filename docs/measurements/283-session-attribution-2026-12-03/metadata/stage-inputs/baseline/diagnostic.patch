@@ -1,0 +1,316 @@
+diff --git a/src/workerd/api/global-scope.c++ b/src/workerd/api/global-scope.c++
+index 59da009f0..2cdb85a11 100644
+--- a/src/workerd/api/global-scope.c++
++++ b/src/workerd/api/global-scope.c++
+@@ -3,6 +3,7 @@
+ //     https://opensource.org/licenses/Apache-2.0
+ 
+ #include "global-scope.h"
++#include <workerd/util/cow283-stage.h>
+ 
+ #include "simdutf.h"
+ 
+@@ -445,6 +446,8 @@ kj::Promise<DeferredProxy<void>> ServiceWorkerGlobalScope::request(kj::HttpMetho
+ 
+   auto event = js.alloc<FetchEvent>(kj::mv(jsRequest));
+ 
++  cow283::Id stageId{};
++  KJ_IF_SOME(blob, cfBlobJson) { stageId = cow283::identity({blob.begin(), blob.size()}); }
+   uint tasksBefore = ioContext.taskCount();
+ 
+   // We'll drop our span once the promise (fetch handler result) resolves.
+@@ -452,7 +455,9 @@ kj::Promise<DeferredProxy<void>> ServiceWorkerGlobalScope::request(kj::HttpMetho
+   bool useDefaultHandling;
+   KJ_IF_SOME(h, exportedHandler) {
+     KJ_IF_SOME(f, h.fetch) {
++      cow283::mark(5, stageId);
+       auto promise = f(lock, event->getRequest(), h.env.addRef(js), h.getCtx());
++      cow283::mark(6, stageId);
+       event->respondWith(lock, kj::mv(promise));
+       useDefaultHandling = false;
+     } else {
+@@ -508,12 +513,13 @@ kj::Promise<DeferredProxy<void>> ServiceWorkerGlobalScope::request(kj::HttpMetho
+     // disconnected, in which case `response` would be a dangling reference.
+     return ioContext
+         .awaitJs(lock, kj::mv(promise),
+-            [&response, allowWebSocket = headers.isWebSocket(), &headers, span = kj::mv(span)](
++            [&response, allowWebSocket = headers.isWebSocket(), &headers, span = kj::mv(span), stageId](
+                 jsg::Lock& js,
+                 jsg::Ref<Response> innerResponse) mutable -> kj::Promise<DeferredProxy<void>> {
+       JSG_REQUIRE(innerResponse->getType() != "error"_kj, TypeError,
+           "Return value from serve handler must not be an error response (like Response.error())");
+ 
++      cow283::mark(7, stageId);
+       // Drop our fetch_handler span now that the promise has resolved.
+       span = kj::none;
+       return innerResponse->send(js, response, {.allowWebSocket = allowWebSocket}, headers);
+diff --git a/src/workerd/io/BUILD.bazel b/src/workerd/io/BUILD.bazel
+index aa5e285c5..61ca143f9 100644
+--- a/src/workerd/io/BUILD.bazel
++++ b/src/workerd/io/BUILD.bazel
+@@ -70,6 +70,7 @@ wd_cc_library(
+         "worker-fs.h",
+     ] + ["//src/workerd/api:hdrs"],
+     implementation_deps = [
++        "//src/workerd/util:cow283-stage",
+         ":async-trace-perfetto",
+         "//src/per_isolate",
+         "//src/rust/histogram",
+diff --git a/src/workerd/threaded/BUILD.bazel b/src/workerd/threaded/BUILD.bazel
+index 6f4c8963c..4e690a89c 100644
+--- a/src/workerd/threaded/BUILD.bazel
++++ b/src/workerd/threaded/BUILD.bazel
+@@ -4,6 +4,8 @@ load("//:build/wd_cc_binary.bzl", "wd_cc_binary")
+ load("//:build/wd_cc_library.bzl", "wd_cc_library")
+ 
+ THREADED_DEPS = [
++    "//src/workerd/util:cow283-wire",
++    "//src/workerd/util:cow283-stage",
+     ":durable-reply",
+     ":fatal-attribution",
+     ":isolate-busy",
+diff --git a/src/workerd/threaded/threaded-server.c++ b/src/workerd/threaded/threaded-server.c++
+index f676c8f9b..e5210b066 100644
+--- a/src/workerd/threaded/threaded-server.c++
++++ b/src/workerd/threaded/threaded-server.c++
+@@ -1,3 +1,5 @@
++#include <workerd/util/cow283-wire.h>
++#include <workerd/util/cow283-stage.h>
+ // Copyright (c) 2026 Cloudflare, Inc.
+ // Licensed under the Apache 2.0 license found in the LICENSE file or at:
+ //     https://opensource.org/licenses/Apache-2.0
+@@ -2668,11 +2670,13 @@ class Bootstrap final: public threaded::rpc::Bootstrap::Server {
+     KJ_REQUIRE(!used, "one startEvent per connection");
+     used = true;
+     auto params = context.getParams();
++    cow283::markJson(1, {params.getCfBlobJson().begin(), params.getCfBlobJson().size()});
+     kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease;
+     if (params.hasLease()) lease = params.getLease();
+     context.getResults().setDispatcher(kj::heap<Dispatcher>(server, state, background,
+         kj::str(params.getCfBlobJson()), readNativeProps(state, params.getCoworkerdProps()),
+         std::make_shared<capnp::Capability::Client>(params.getBudgetLifetime()), kj::mv(lease)));
++    cow283::markJson(2, {params.getCfBlobJson().begin(), params.getCfBlobJson().size()});
+     return kj::READY_NOW;
+   }
+ 
+@@ -5427,6 +5431,7 @@ struct ThreadedServer {
+       auto stream = state.io.lowLevelProvider->wrapSocketFd(kj::mv(fd));
+       capnp::ReaderOptions options;
+       options.traversalLimitInWords = ORDINARY_RPC_WORDS;
++      stream = cow283::wire(kj::mv(stream));
+       capnp::TwoPartyVatNetwork network(*stream, capnp::rpc::twoparty::Side::SERVER, options);
+       auto rpc = capnp::makeRpcServer(network,
+           capnp::Capability::Client(kj::heap<Bootstrap>(*this, state, background)));
+@@ -9117,14 +9122,15 @@ kj::Promise<void> Dispatcher::jsRpcSession(JsRpcSessionContext context) {
+ // object, before the turn's final limit check. Check before committing headers.
+ class LimitedResponse final: public kj::HttpService::Response {
+  public:
+-  LimitedResponse(kj::HttpService::Response &inner, InvocationState &invocation)
++  LimitedResponse(kj::HttpService::Response &inner, InvocationState &invocation, cow283::Id stageId)
+       : inner(inner),
+-        invocation(invocation) {}
++        invocation(invocation), stageId(stageId) {}
+   kj::Own<kj::AsyncOutputStream> send(uint status,
+       kj::StringPtr text,
+       const kj::HttpHeaders &headers,
+       kj::Maybe<uint64_t> length) override {
+     check();
++    cow283::mark(8, stageId);
+     return inner.send(status, text, headers, length);
+   }
+   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders &headers) override {
+@@ -9143,6 +9149,7 @@ class LimitedResponse final: public kj::HttpService::Response {
+   }
+   kj::HttpService::Response &inner;
+   InvocationState &invocation;
++  cow283::Id stageId;
+ };
+ 
+ kj::Promise<void> Invocation::request(kj::HttpMethod method,
+@@ -9152,6 +9159,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
+     Response &response) {
+   KJ_REQUIRE(!used, "NOT_SUPPORTED: one request per invocation");
+   used = true;
++  cow283::markJson(3, {descriptor.begin(), descriptor.size()});
+   const auto decodeAt = traceForTest() ? nowNs() : 0;
+   JsonDoc document(descriptor);
+   const auto decodedAt = decodeAt == 0 ? 0 : nowNs();
+@@ -9258,7 +9266,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
+   auto &entry = prepared.entry;
+   watchRequestLease(invocation->measurement, kj::mv(lease));
+   kj::Maybe<kj::Exception> failure;
+-  LimitedResponse checkedResponse(response, *invocation);
++  LimitedResponse checkedResponse(response, *invocation, cow283::identity({descriptor.begin(), descriptor.size()}));
+   // workerd's request() returns once the response body is sent; a client that
+   // goes away cancels this coroutine. Either ends the response for the drain
+   // limit (RequestLimits::limitDrain).
+@@ -9266,7 +9274,9 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
+   invocation->measurement.responseEnded = responseEnd.promise.fork();
+   KJ_DEFER(if (responseEnd.fulfiller->isWaiting()) responseEnd.fulfiller->fulfill());
+   try {
++    cow283::markJson(4, {descriptor.begin(), descriptor.size()});
+     co_await entry->request(method, url, headers, body, checkedResponse);
++    cow283::markJson(9, {descriptor.begin(), descriptor.size()});
+   } catch (const kj::Exception &error) {
+     failure = error.clone();
+   }
+diff --git a/src/workerd/util/BUILD.bazel b/src/workerd/util/BUILD.bazel
+index 4ee5b6d21..76f648211 100644
+--- a/src/workerd/util/BUILD.bazel
++++ b/src/workerd/util/BUILD.bazel
+@@ -561,3 +561,16 @@ kj_test(
+     src = "setup-async-io-test.c++",
+     deps = ["//src/rust/cxx/kj-rs-io"],
+ )
++
++wd_cc_library(
++    name = "cow283-stage",
++    hdrs = ["cow283-stage.h"],
++    visibility = ["//visibility:public"],
++)
++
++wd_cc_library(
++    name = "cow283-wire",
++    hdrs = ["cow283-wire.h"],
++    visibility = ["//visibility:public"],
++    deps = [":cow283-stage", "@capnp-cpp//src/kj:kj-async-io"],
++)
+diff --git a/src/workerd/util/cow283-stage.h b/src/workerd/util/cow283-stage.h
+new file mode 100644
+index 000000000..55969f8f2
+--- /dev/null
++++ b/src/workerd/util/cow283-stage.h
+@@ -0,0 +1,68 @@
++// Diagnostic-only #283 stage recorder. Never wraps; overflow invalidates the capture.
++#pragma once
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <string_view>
++#include <cstdio>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <unistd.h>
++namespace cow283 {
++using Id = std::array<char, 96>;
++struct Record { uint64_t ns, cpuNs, sequence; uint32_t kind, length; Id id; };
++static_assert(sizeof(Record) == 128);
++struct Header { uint64_t magic, count, overflow, pid, tid, capacity; };
++inline bool enabled() { static const bool value = access("/diagnostics/enable", F_OK) == 0; return value; }
++inline Id identity(std::string_view descriptor) {
++  Id id{};
++  if (!enabled()) return id;
++  auto p = descriptor.find("\"invocationId\"");
++  if (p == descriptor.npos) return id;
++  p = descriptor.find(':', p + 14);
++  if (p == descriptor.npos) return id;
++  p = descriptor.find('"', p + 1);
++  if (p == descriptor.npos) return id;
++  auto end = descriptor.find('"', ++p);
++  if (end == descriptor.npos || end - p >= id.size()) _exit(183);
++  auto value = descriptor.substr(p, end - p);
++  if (value.find('\\') != value.npos) _exit(184);
++  memcpy(id.data(), value.data(), value.size());
++  return id;
++}
++inline uint64_t clockNs(clockid_t clock) {
++  timespec ts{}; if (clock_gettime(clock, &ts) != 0) _exit(185);
++  return uint64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
++}
++struct Ring {
++  Header* header = nullptr; Record* records = nullptr;
++  Ring() {
++    constexpr uint64_t capacity = 524288;
++    char path[128];
++    const auto pid = getpid(), tid = pid_t(syscall(SYS_gettid));
++    snprintf(path, sizeof(path), "/dev/shm/cow283-stage-%d-%d.bin", pid, tid);
++    int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++    if (fd < 0) _exit(186);
++    const size_t bytes = 4096 + capacity * sizeof(Record);
++    if (ftruncate(fd, bytes) != 0) _exit(187);
++    void* base = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (base == MAP_FAILED) _exit(188);
++    header = static_cast<Header*>(base);
++    *header = {0x28357001, 0, 0, uint64_t(pid), uint64_t(tid), capacity};
++    records = reinterpret_cast<Record*>(static_cast<char*>(base) + 4096);
++  }
++};
++inline void mark(uint32_t kind, const Id& id) {
++  if (!enabled() || id[0] == 0) return;
++  thread_local Ring ring;
++  auto index = ring.header->count;
++  if (index == ring.header->capacity) { ring.header->overflow = 1; return; }
++  ring.records[index] = {clockNs(CLOCK_MONOTONIC), clockNs(CLOCK_THREAD_CPUTIME_ID), index,
++      kind, uint32_t(strnlen(id.data(), id.size())), id};
++  __atomic_store_n(&ring.header->count, index + 1, __ATOMIC_RELEASE);
++}
++inline void markJson(uint32_t kind, std::string_view json) { mark(kind, identity(json)); }
++}  // namespace cow283
+diff --git a/src/workerd/util/cow283-wire.h b/src/workerd/util/cow283-wire.h
+new file mode 100644
+index 000000000..8aa1a9019
+--- /dev/null
++++ b/src/workerd/util/cow283-wire.h
+@@ -0,0 +1,59 @@
++// Diagnostic-only raw stream capture. Enabled separately from timing captures.
++#pragma once
++#include "cow283-stage.h"
++#include <kj/async-io.h>
++#include <atomic>
++#include <cerrno>
++namespace cow283 {
++class Wire final: public kj::AsyncIoStream {
++public:
++  explicit Wire(kj::Own<kj::AsyncIoStream> inner): inner(kj::mv(inner)) {
++    static std::atomic<uint64_t> next{0};
++    char path[160];
++    snprintf(path, sizeof(path), "/dev/shm/cow283-wire-%d-%ld-%lu.bin", getpid(), syscall(SYS_gettid), ++next);
++    fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++    if (fd < 0) _exit(189);
++  }
++  ~Wire() noexcept { close(fd); }
++  kj::Promise<size_t> tryRead(void* data, size_t min, size_t max) override {
++    return inner->tryRead(data, min, max).then([this, data](size_t n) {
++      record(1, ++sequence, data, n); return n;
++    });
++  }
++  kj::Promise<void> write(kj::ArrayPtr<const kj::byte> bytes) override {
++    auto seq = ++sequence;
++    record(2, seq, bytes.begin(), bytes.size());
++    return inner->write(bytes).then([this, seq] { record(3, seq, nullptr, 0); });
++  }
++  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
++    auto seq = ++sequence;
++    for (auto piece: pieces) record(2, seq, piece.begin(), piece.size());
++    return inner->write(pieces).then([this, seq] { record(3, seq, nullptr, 0); });
++  }
++  kj::Promise<void> whenWriteDisconnected() override { return inner->whenWriteDisconnected(); }
++  void shutdownWrite() override { inner->shutdownWrite(); }
++  void abortRead() override { inner->abortRead(); }
++  void abortWrite(kj::Exception&& e) override { inner->abortWrite(kj::mv(e)); }
++  kj::Maybe<int> getFd() const override { return inner->getFd(); }
++  void getsockopt(int level, int option, void* value, unsigned int* length) override { inner->getsockopt(level, option, value, length); }
++  void setsockopt(int level, int option, const void* value, unsigned int length) override { inner->setsockopt(level, option, value, length); }
++  void getsockname(sockaddr* addr, unsigned int* length) override { inner->getsockname(addr, length); }
++  void getpeername(sockaddr* addr, unsigned int* length) override { inner->getpeername(addr, length); }
++private:
++  void put(const void* data, size_t n) {
++    auto p = static_cast<const char*>(data);
++    while (n) { auto done = ::write(fd, p, n); if (done < 0 && errno == EINTR) continue;
++      if (done <= 0) _exit(190); p += done; n -= done; }
++  }
++  void record(uint64_t kind, uint64_t seq, const void* data, size_t n) {
++    uint64_t header[4] = {clockNs(CLOCK_MONOTONIC), kind, seq, n};
++    put(header, sizeof(header)); put(data, n);
++  }
++  kj::Own<kj::AsyncIoStream> inner;
++  int fd; uint64_t sequence = 0;
++};
++inline kj::Own<kj::AsyncIoStream> wire(kj::Own<kj::AsyncIoStream> stream) {
++  if (access("/diagnostics/wire", F_OK) != 0) return stream;
++  return kj::heap<Wire>(kj::mv(stream));
++}
++}
