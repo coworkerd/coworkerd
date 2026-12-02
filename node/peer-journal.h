@@ -113,11 +113,13 @@ public:
 
 private:
   friend class PeerJournalWorker;
+  friend class PeerJournalRecovery;
+  using CheckedVisitor = kj::FunctionParam<void(Entry&&, TransactionRecord&&)>;
   static bool validateRecord(const PeerJournalSource& source, std::string_view encoded,
       uint32_t recordLimit, bool multipart, TransactionRecord& metadata);
   static uint64_t entryBytes(const PeerJournalSource& source, size_t encodedBytes);
-  static Scan scanFrame(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit,
-      kj::FunctionParam<void(Entry&&)>& visit);
+  static Scan scanChecked(const std::filesystem::path& path, uint32_t recordLimit, CheckedVisitor visit);
+  static Scan scanFrame(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit, CheckedVisitor& visit);
   Position appendValidated(const PeerJournalSource& source, std::string_view encoded);
 
   std::filesystem::path path;
@@ -353,21 +355,25 @@ public:
       kj::FunctionParam<void(uint64_t generation, PeerJournalControl&&)> visitControl,
       kj::FunctionParam<void(uint64_t generation, PeerJournalFile::Entry&&)> visitData);
 
-  // Replay checked controls before staging data. A visitor can use the replay
-  // for this record's source during the call, or receives null if that source
-  // has no controls. The caller discards staged data unless the scan succeeds.
+  // Replay checked controls before staging records that survive trim and
+  // exclusions. Pass the location, source and validated metadata without the
+  // WAL payload. A data/control identity conflict refuses the scan. The caller
+  // discards staged data unless the scan succeeds.
   // A successful scan carries the checked prefixes, including repairable tails.
-  // Startup must establish sync coverage separately.
+  // Startup establishes sync coverage separately. Recovery still verifies
+  // each complete transaction before replaying it.
   // The bounded index allocator must outlive the result and its control state.
   static StartupReplay replayStartup(const std::filesystem::path& directory, const std::string& nodeId,
       std::string_view stackId, Limits limits, std::pmr::memory_resource& indexMemory,
-      kj::FunctionParam<void(uint64_t generation, PeerJournalFile::Entry&&,
-          const PeerJournalControlReplay*)> stageData);
+      kj::FunctionParam<void(PeerJournalDataLocation, PeerJournalSource&&, TransactionRecord&&)> stageData);
 
 private:
+  using ControlVisitor = kj::FunctionParam<void(uint64_t, PeerJournalControl&&)>;
+  using CheckedDataVisitor = kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&, TransactionRecord&&)>;
+  static StartupScan scanStartupChecked(const std::filesystem::path& directory, const std::string& nodeId,
+      std::string_view stackId, Limits limits, ControlVisitor visitControl, CheckedDataVisitor visitData);
   static Scan scanFiles(const std::filesystem::path& directory, Limits limits, bool requireContiguousGenerations,
-      kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
-      kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData);
+      ControlVisitor visitControl, CheckedDataVisitor visitData);
 };
 
 }  // namespace coworkerd
