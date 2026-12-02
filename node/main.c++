@@ -417,6 +417,7 @@ struct ChildAllocation {
   std::string entrypoint;
   NativeProps nativeProps;
   std::shared_ptr<coworkerd::RequestLease> requestLease;
+  bool webSocketUpgrade = false;
 };
 
 // A request to a Durable Object (docs/compatibility.md, section 7): the object's namespace, id and class, and how many
@@ -539,6 +540,8 @@ struct AdmissionSlot {
   ServerCore* server = nullptr;
   bool root = false;
   std::string ingressNodeId;
+  // Presence means a peer ingress root. Older ingress nodes leave the hint false.
+  std::optional<bool> peerIngressUpgrade;
   // A request to a Durable Object (DurableDispatch): its response may become a WebSocket connection too, and its outcome
   // -- the response's status, or the code of a failure before it -- goes to `outcome` once.
   bool durable = false;
@@ -1881,11 +1884,12 @@ public:
         std::min(serverConfig.rejectionAvoidMs, serverConfig.avoidMaxMs)};
   }
 
-  std::optional<InvocationRejection> ordinaryNodeMemoryRefusal(bool root, bool upgrade = false) {
+  std::optional<InvocationRejection> nodeDaemonMemoryRefusal(bool root, bool upgrade = false) {
     const auto* reason = upgrade ? memory.webSocketDaemonRefusal() : memory.ordinaryDaemonRefusal();
     if (reason == nullptr) return std::nullopt;
     auto value = refusal("OVERLOADED", reason, 503, root);
     value.notExecuted = value.retryable = true;
+    if (upgrade) value.avoidMs = 0;
     return value;
   }
 
@@ -1942,7 +1946,7 @@ public:
       if (record) rejectExpiredLease("lease expired before admission");
       return rejected("LEASE_EXPIRED", "lease expired before admission", 410);
     }
-    if (!durable) if (auto value = ordinaryNodeMemoryRefusal(root)) {
+    if (!durable) if (auto value = nodeDaemonMemoryRefusal(root)) {
       if (record) observeRefusal(*value, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
       return value;
     }
@@ -5489,8 +5493,23 @@ public:
       }
       slot->finish();
     });
+    const bool upgrade = method == kj::HttpMethod::GET && requestHeaders.isWebSocket();
+    if (slot->peerIngressUpgrade.value_or(false) && !upgrade) {
+      auto refused = slot->server->refusal("WEBSOCKET_UPGRADE_MISMATCH",
+          "the forwarded HTTP request did not match its WebSocket upgrade intent", 400, true);
+      refused.notExecuted = true;
+      co_return co_await refuseBeforeDispatch(response, refused, "peerIngress");
+    }
+    // The executing peer and the Durable Object home can keep a relay after
+    // this HTTP call. Check the current socket headroom before entering workerd.
+    if (upgrade && slot->server != nullptr && (slot->durable || slot->peerIngressUpgrade.has_value())) {
+      if (auto refused = slot->server->nodeDaemonMemoryRefusal(slot->root, true)) {
+        co_return co_await refuseBeforeDispatch(response, *refused,
+            slot->durable ? "durableWebSocket" : "peerIngress");
+      }
+    }
     // An ingress root's upgrade, or one to a Durable Object, may become a WebSocket connection relayed here.
-    if ((slot->root || slot->durable) && slot->server != nullptr && method == kj::HttpMethod::GET && requestHeaders.isWebSocket())
+    if (upgrade && (slot->root || slot->durable) && slot->server != nullptr)
       co_return co_await webSocketRequest(method, url, requestHeaders, body, response);
     auto tracked = kj::heap<TrackingHttpResponse>(response, slot->timing, slot);
     auto started = monotonicTimeMs();
@@ -5530,6 +5549,16 @@ public:
     co_await refuse(*tracked, failure, platformCode);
   }
 private:
+  kj::Promise<void> refuseBeforeDispatch(Response& response, const InvocationRejection& refused,
+      const char* source) {
+    slot->decide(false);
+    slot->report(refused.status, refused.code);
+    slot->server->observeRefusal(refused, source);
+    LeaseRejectionHttpService service(headers, refused.status, statusText(refused.status),
+        refusalBody(refused, slot->deadline));
+    co_await service.respond(response);
+  }
+
   // An ingress root that asks for a WebSocket. Once the Worker answered 101 the connection is the response: when the request
   // toward workerd ends, its relay finishes the closing (1011 and a code for a request a limit ended), and the request here
   // ends normally after it, so that every node on the way keeps the connection until its close frames have passed.
@@ -5699,6 +5728,7 @@ struct RemoteInvocationData {
   NativeProps nativeProps;
   bool preferIdle = false;
   std::shared_ptr<coworkerd::RequestLease> requestLease;
+  bool webSocketUpgrade = false;
 };
 
 class CallerLeaseServer final: public rpc::CallerLease::Server {
@@ -6210,6 +6240,7 @@ public:
     remote.setAlreadyPlaced(invocation.alreadyPlaced); remote.setOriginServerId(invocation.originServerId.c_str());
     remote.setIngressRoot(invocation.ingressRoot); remote.setIngressServerId(invocation.ingressServerId.c_str());
     remote.setPreferIdle(invocation.preferIdle);
+    remote.setWebSocketUpgrade(invocation.webSocketUpgrade);
     remote.setEntrypoint(invocation.entrypoint.c_str());
     if (invocation.requestLease) remote.setCallerLease(kj::heap<CallerLeaseServer>(invocation.requestLease));
     if (invocation.nativeProps) remote.getCoworkerdProps().set(invocation.nativeProps->getRoot<capnp::AnyPointer>());
@@ -6506,7 +6537,7 @@ public:
           allocation.treeId, allocation.parentInvocationId, allocation.expiresAtMonotonicMs,
           allocation.depth, remainingHops, true, config.serverId, allocation.callSequence, allocation.orderSequence,
           allocation.pins, pin.definitionHash, allocation.ingressRoot, allocation.ingressServerId, allocation.entrypoint,
-          allocation.nativeProps, preferIdle, allocation.requestLease};
+          allocation.nativeProps, preferIdle, allocation.requestLease, allocation.webSocketUpgrade};
     };
     bool allNotExecuted = true;
     size_t finalRefusals = 0;
@@ -6999,6 +7030,8 @@ public:
       remote.getEntrypoint().cStr(),
       copyNativeProps(remote.getCoworkerdProps()),
       remote.getPreferIdle(),
+      {},
+      remote.getWebSocketUpgrade(),
     };
     if (remote.hasCallerLease()) invocation.requestLease = watchCallerLease(server.clock(), remote.getCallerLease());
     KJ_REQUIRE(coworkerd::workerFullName(invocation.workerId), "invalid remote workerId");
@@ -7009,6 +7042,8 @@ public:
         "invalid remote parentInvocationId");
     KJ_REQUIRE(!invocation.ingressRoot || (invocation.depth == 0 && invocation.alreadyPlaced &&
         safeName(invocation.ingressServerId)), "invalid forwarded root identity");
+    KJ_REQUIRE(!invocation.webSocketUpgrade || invocation.ingressRoot,
+        "WebSocket upgrade intent is only valid on a peer ingress root");
     KJ_REQUIRE(safeName(invocation.originServerId), "invalid remote originServerId");
     KJ_REQUIRE(invocation.expiresAtMonotonicMs > 0, "missing remote lease deadline");
     server.observePeerOrigin(invocation.originServerId);
@@ -7077,6 +7112,9 @@ public:
       else context.initResults().initResult().setAccepted(result.dispatcher);
       co_return;
     }
+    if (invocation.webSocketUpgrade) {
+      if (auto refusal = server.nodeDaemonMemoryRefusal(true, true)) { reject(*refusal); co_return; }
+    }
     if (auto refusal = server.admission(version->workerId, version->definitionHash, invocation.ingressRoot,
         invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, false,
         true, true, invocation.preferIdle)) {
@@ -7089,6 +7127,7 @@ public:
     }
     auto slot = std::move(reserved.slot);
     slot->entrypoint = invocation.entrypoint;
+    if (invocation.ingressRoot) slot->peerIngressUpgrade = invocation.webSocketUpgrade;
     unavailable = co_await server.ensureCode(*version, invocation.expiresAtMonotonicMs);
     if (!unavailable.empty()) {
       server.rejectVersionUnavailable(unavailable);
@@ -9155,7 +9194,7 @@ public:
                 expiresAtMonotonicMs))));
         co_return;
       }
-      if (auto refused = server.ordinaryNodeMemoryRefusal(false)) {
+      if (auto refused = server.nodeDaemonMemoryRefusal(false)) {
         server.observeLocalRefusal(*refused, "localBinding");
         context.initResults().setDispatcher(rejectedDispatcher(factory, headerTable, *refused, expiresAtMonotonicMs));
         co_return;
@@ -10421,7 +10460,7 @@ private:
     if (timing) timing->target = selected.version->key();
     pathMark(timing, "route");
     const bool upgrade = method == kj::HttpMethod::GET && headers.isWebSocket();
-    if (auto refused = server.ordinaryNodeMemoryRefusal(true, upgrade)) {
+    if (auto refused = server.nodeDaemonMemoryRefusal(true, upgrade)) {
       if (upgrade) server.webSockets().noteRefusal(coworkerd::tenantOf(selected.version->workerId));
       server.observeLocalRefusal(*refused, "localIngress");
       co_return co_await sendText(response, 503, "Service Unavailable", refusalBody(*refused, deadline), "application/json");
@@ -10447,6 +10486,7 @@ private:
     auto drainRequest = kj::defer([&requestLease]() { requestLease->abandon(); });
     if (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selected.version->workerId)) {
       auto allocation = server.allocateRoot(selected.pins, deadline);
+      allocation.webSocketUpgrade = upgrade;
       allocation.requestLease = requestLease;
       allocation.timing = timing;
       pathMark(timing, "allocate-root");

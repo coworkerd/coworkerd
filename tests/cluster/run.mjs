@@ -24,7 +24,8 @@ import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connec
 import { liveRequestCapacity } from './live-request-load.mjs';
 import { localWebSocketClose } from './local-websocket-close.mjs';
 import { forwardedWebSocket } from './forwarded-websocket.mjs';
-import { webSocketResourceAdmission } from './websocket-resource-admission.mjs';
+import { durableWebSocketAdmission, forwardedWebSocketAdmission, webSocketResourceAdmission }
+  from './websocket-resource-admission.mjs';
 import { forwardedParkedWebSocketHandoff, parkedWebSocketLifecycle } from './parked-websocket.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
@@ -293,6 +294,17 @@ function defaultSuites() {
         processPool: { count: 1 },
         quarantineProcesses: 0, durableObjects: { processes: 0 },
       }),
+    } },
+    { selected: [['websocket-admission-execution', forwardedWebSocketAdmission]], options: {
+      platformFixture: () => [], daemonSampleFixture: 'node-2',
+      configureNode: node => ({
+        processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+        ...(node === 'node-1' && { ingressPlacement: true, placement: { homeProbability: 1 } }),
+      }),
+    } },
+    { selected: [['websocket-admission-home', durableWebSocketAdmission]], options: {
+      singleNode: true, platformFixture: () => [], daemonSampleFixture: true,
+      configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
     } },
     ...['memory', 'descriptors'].map(resource => ({
       selected: [[`websocket-admission-${resource}`, cluster => webSocketResourceAdmission(cluster, resource)]],

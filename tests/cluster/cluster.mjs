@@ -90,6 +90,7 @@ export class Cluster {
     this.ordinaryJoinGate = ordinaryJoinGateNode ? join(directory, 'ordinary-join') : null;
     this.ordinaryTestBinary = ordinaryTestBinary;
     this.daemonSampleDirectory = daemonSampleFixture ? join(directory, 'daemon-sample') : null;
+    this.daemonSampleNode = typeof daemonSampleFixture === 'string' ? daemonSampleFixture : undefined;
     this.recoveryRelayGate = delayRecoveryPeers ? join(directory, 'recovery-relay') : null;
     this.durableFixtureNodes = new Set(durableFixtureNodes);
     this.membership = membership;
@@ -309,7 +310,7 @@ export class Cluster {
         overrides[node].environment.COWORKERD_TEST_ORDINARY_JOIN_GATE = `${gate}/hold`;
         overrides[node].volumes.push({ type: 'bind', source: this.ordinaryJoinGate, target: gate, read_only: true });
       }
-      if (this.daemonSampleDirectory) {
+      if (this.daemonSampleDirectory && (!this.daemonSampleNode || node === this.daemonSampleNode)) {
         const target = '/tmp/cluster-test-daemon-sample';
         overrides[node].environment.COWORKERD_TEST_DAEMON_MEMORY_SAMPLE = `${target}/sample`;
         overrides[node].volumes.push({ type: 'bind', source: this.daemonSampleDirectory, target, read_only: true });
