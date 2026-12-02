@@ -1,0 +1,354 @@
+{
+  "samples": 4085,
+  "groups": {
+    "coworkerd": {
+      "samples": 1914,
+      "resolvedApplicationStackSamples": 1914,
+      "inclusiveOverlappingCategories": {
+        "JSON parsing/encoding": {
+          "samples": 240,
+          "percent": 12.539184952978056
+        },
+        "native HTTP bridge": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "native execution open": {
+          "samples": 339,
+          "percent": 17.711598746081506
+        },
+        "CapnProto RPC dispatch": {
+          "samples": 127,
+          "percent": 6.635318704284222
+        },
+        "allocation/free": {
+          "samples": 21,
+          "percent": 1.09717868338558
+        },
+        "RPC stream reads": {
+          "samples": 51,
+          "percent": 2.664576802507837
+        },
+        "RPC stream writes": {
+          "samples": 17,
+          "percent": 0.8881922675026124
+        },
+        "logging": {
+          "samples": 27,
+          "percent": 1.4106583072100314
+        },
+        "mutex/futex call paths": {
+          "samples": 1,
+          "percent": 0.0522466039707419
+        }
+      },
+      "topLeaf": [
+        [
+          "[unknown] (/usr/lib/aarch64-linux-gnu/libc.so.6)",
+          592
+        ],
+        [
+          "[unknown] ([unknown])",
+          303
+        ],
+        [
+          "[unknown] (/usr/lib/aarch64-linux-gnu/libstdc++.so.6.0.33)",
+          78
+        ],
+        [
+          "[unknown] (/usr/lib/aarch64-linux-gnu/libcrypto.so.3)",
+          47
+        ],
+        [
+          "[unknown] ([vdso])",
+          37
+        ],
+        [
+          "capnp::(anonymous namespace)::Parser::consumeQuotedString()+0x58 (/opt/coworkerd/bin/coworkerd)",
+          8
+        ],
+        [
+          "kj::_::waitImpl(kj::Own<kj::_::PromiseNode, kj::_::PromiseDisposer>&&, kj::_::ExceptionOrValue&, kj::WaitScope&, kj::SourceLocation)::$_2::operator()() const+0x68 (/opt/coworkerd/bin/coworkerd)",
+          7
+        ],
+        [
+          "kj::Refcounted::disposeImpl(void*) const+0xc (/opt/coworkerd/bin/coworkerd)",
+          6
+        ],
+        [
+          "operator new(unsigned long)@plt+0x8 (/opt/coworkerd/bin/coworkerd)",
+          6
+        ],
+        [
+          "kj::TaskSet::TaskSet(kj::TaskSet::ErrorHandler&, kj::SourceLocation)+0x8 (/opt/coworkerd/bin/coworkerd)",
+          5
+        ],
+        [
+          "capnp::Text::Reader capnp::_::PointerReader::getBlob<capnp::Text>(void const*, unsigned int) const+0x3c (/opt/coworkerd/bin/coworkerd)",
+          5
+        ],
+        [
+          "capnp::_::PointerReader::getStruct(capnp::word const*) const+0x18 (/opt/coworkerd/bin/coworkerd)",
+          5
+        ],
+        [
+          "kj::AsyncObject::~AsyncObject()+0x10 (/opt/coworkerd/bin/coworkerd)",
+          5
+        ],
+        [
+          "kj::_::waitImpl(kj::Own<kj::_::PromiseNode, kj::_::PromiseDisposer>&&, kj::_::ExceptionOrValue&, kj::WaitScope&, kj::SourceLocation)::$_2::operator()() const+0xc8 (/opt/coworkerd/bin/coworkerd)",
+          5
+        ],
+        [
+          "operator delete(void*)@plt+0x8 (/opt/coworkerd/bin/coworkerd)",
+          5
+        ]
+      ]
+    },
+    "coworkerd-threa": {
+      "samples": 95,
+      "resolvedApplicationStackSamples": 95,
+      "inclusiveOverlappingCategories": {
+        "JSON parsing/encoding": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "native HTTP bridge": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "native execution open": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "CapnProto RPC dispatch": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "allocation/free": {
+          "samples": 1,
+          "percent": 1.0526315789473684
+        },
+        "RPC stream reads": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "RPC stream writes": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "logging": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "mutex/futex call paths": {
+          "samples": 0,
+          "percent": 0.0
+        }
+      },
+      "topLeaf": [
+        [
+          "[unknown] ([unknown])",
+          75
+        ],
+        [
+          "[unknown] (/usr/lib/aarch64-linux-gnu/libc.so.6)",
+          10
+        ],
+        [
+          "[unknown] ([vdso])",
+          2
+        ],
+        [
+          "std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >::__grow_by_and_replace(unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, char const*)+0x140 (/opt/coworkerd/bin/coworkerd-threaded)",
+          1
+        ],
+        [
+          "tcmalloc::tcmalloc_internal::FreeWithHooksOrPerThread(void*, std::__1::optional<unsigned long>, unsigned long)+0x50 (/opt/coworkerd/bin/coworkerd-threaded)",
+          1
+        ],
+        [
+          "workerd::(anonymous namespace)::acceptLoop(workerd::(anonymous namespace)::ThreadedServer&, int, int)+0x1c90 (/opt/coworkerd/bin/coworkerd-threaded)",
+          1
+        ],
+        [
+          "workerd::(anonymous namespace)::acceptLoop(workerd::(anonymous namespace)::ThreadedServer&, int, int)+0x1294 (/opt/coworkerd/bin/coworkerd-threaded)",
+          1
+        ],
+        [
+          "workerd::(anonymous namespace)::acceptLoop(workerd::(anonymous namespace)::ThreadedServer&, int, int)+0x10dc (/opt/coworkerd/bin/coworkerd-threaded)",
+          1
+        ],
+        [
+          "workerd::(anonymous namespace)::acceptLoop(workerd::(anonymous namespace)::ThreadedServer&, int, int)+0x1dec (/opt/coworkerd/bin/coworkerd-threaded)",
+          1
+        ],
+        [
+          "std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >::__grow_by_and_replace(unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, char const*)+0x0 (/opt/coworkerd/bin/coworkerd-threaded)",
+          1
+        ],
+        [
+          "workerd::(anonymous namespace)::acceptLoop(workerd::(anonymous namespace)::ThreadedServer&, int, int)+0x620 (/opt/coworkerd/bin/coworkerd-threaded)",
+          1
+        ]
+      ]
+    },
+    "cwkd-copy": {
+      "samples": 2067,
+      "resolvedApplicationStackSamples": 2067,
+      "inclusiveOverlappingCategories": {
+        "JSON parsing/encoding": {
+          "samples": 379,
+          "percent": 18.33575229801645
+        },
+        "native HTTP bridge": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "native execution open": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "CapnProto RPC dispatch": {
+          "samples": 270,
+          "percent": 13.062409288824384
+        },
+        "allocation/free": {
+          "samples": 272,
+          "percent": 13.159167876149008
+        },
+        "RPC stream reads": {
+          "samples": 50,
+          "percent": 2.4189646831156266
+        },
+        "RPC stream writes": {
+          "samples": 273,
+          "percent": 13.20754716981132
+        },
+        "logging": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "mutex/futex call paths": {
+          "samples": 3,
+          "percent": 0.14513788098693758
+        }
+      },
+      "topLeaf": [
+        [
+          "[unknown] ([unknown])",
+          207
+        ],
+        [
+          "[unknown] (/usr/lib/aarch64-linux-gnu/libgcc_s.so.1)",
+          113
+        ],
+        [
+          "[unknown] (/usr/lib/aarch64-linux-gnu/libc.so.6)",
+          111
+        ],
+        [
+          "[unknown] ([vdso])",
+          20
+        ],
+        [
+          "libunwind::LocalAddressSpace::getEncodedP(unsigned long&, unsigned long, unsigned char, unsigned long, unsigned long*)+0x18 (/opt/coworkerd/bin/coworkerd-threaded)",
+          18
+        ],
+        [
+          "libunwind::DwarfInstructions<libunwind::LocalAddressSpace, libunwind::Registers_arm64>::stepWithDwarf(libunwind::LocalAddressSpace&, unsigned long const&, unsigned long, libunwind::Registers_arm64&, bool&, bool)+0x120 (/opt/coworkerd/bin/coworkerd-threaded)",
+          15
+        ],
+        [
+          "libunwind::CFI_Parser<libunwind::LocalAddressSpace>::parseCIE(libunwind::LocalAddressSpace&, unsigned long, libunwind::CFI_Parser<libunwind::LocalAddressSpace>::CIE_Info*)+0xc8 (/opt/coworkerd/bin/coworkerd-threaded)",
+          14
+        ],
+        [
+          "tcmalloc::tcmalloc_internal::FreeSmallSlow(void*, std::__1::optional<unsigned long>, unsigned long)+0x4c (/opt/coworkerd/bin/coworkerd-threaded)",
+          12
+        ],
+        [
+          "capnp::(anonymous namespace)::Input::advance(unsigned long)+0x48 (/opt/coworkerd/bin/coworkerd-threaded)",
+          12
+        ],
+        [
+          "capnp::(anonymous namespace)::Parser::consumeQuotedString()+0x64 (/opt/coworkerd/bin/coworkerd-threaded)",
+          12
+        ],
+        [
+          "tcmalloc::tcmalloc_internal::FreeWithHooksOrPerThread(void*, std::__1::optional<unsigned long>, unsigned long)+0x1b8 (/opt/coworkerd/bin/coworkerd-threaded)",
+          12
+        ],
+        [
+          "capnp::(anonymous namespace)::Input::advance(unsigned long)+0x7c (/opt/coworkerd/bin/coworkerd-threaded)",
+          12
+        ],
+        [
+          "bool libunwind::CFI_Parser<libunwind::LocalAddressSpace>::parseFDEInstructions<libunwind::Registers_arm64>(libunwind::LocalAddressSpace&, libunwind::CFI_Parser<libunwind::LocalAddressSpace>::FDE_Info const&, libunwind::CFI_Parser<libunwind::LocalAddressSpace>::CIE_Info const&, libunwind::Registers_arm64::link_hardened_reg_arg_t, int, libunwind::CFI_Parser<libunwind::LocalAddressSpace>::PrologInfo*)+0xf8 (/opt/coworkerd/bin/coworkerd-threaded)",
+          11
+        ],
+        [
+          "libunwind::DwarfInstructions<libunwind::LocalAddressSpace, libunwind::Registers_arm64>::stepWithDwarf(libunwind::LocalAddressSpace&, unsigned long const&, unsigned long, libunwind::Registers_arm64&, bool&, bool)+0x16c (/opt/coworkerd/bin/coworkerd-threaded)",
+          11
+        ],
+        [
+          "[unknown] (/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1)",
+          10
+        ]
+      ]
+    },
+    "cwkd-limits": {
+      "samples": 9,
+      "resolvedApplicationStackSamples": 9,
+      "inclusiveOverlappingCategories": {
+        "JSON parsing/encoding": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "native HTTP bridge": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "native execution open": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "CapnProto RPC dispatch": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "allocation/free": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "RPC stream reads": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "RPC stream writes": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "logging": {
+          "samples": 0,
+          "percent": 0.0
+        },
+        "mutex/futex call paths": {
+          "samples": 0,
+          "percent": 0.0
+        }
+      },
+      "topLeaf": [
+        [
+          "[unknown] ([unknown])",
+          5
+        ],
+        [
+          "[unknown] ([vdso])",
+          4
+        ]
+      ]
+    }
+  },
+  "note": "Categories overlap; percentages are within each comm, not additive; kernel symbols unresolved."
+}

@@ -1,0 +1,398 @@
+{
+  "parent-cpu-fp": {
+    "side": "baseline",
+    "n": 139869,
+    "elapsedMs": 20003.239593,
+    "cpu": {
+      "hz": 100,
+      "processes": {
+        "node": {
+          "pid": 7,
+          "start": "68097277",
+          "ticks": 1777,
+          "percentOfCore": 88.83561043891358,
+          "main": {
+            "tid": 7,
+            "ticks": 1760,
+            "percentOfCore": 87.98574809931789
+          },
+          "busiest": {
+            "tid": 7,
+            "ticks": 1760,
+            "percentOfCore": 87.98574809931789
+          }
+        },
+        "worker": {
+          "pid": 39,
+          "start": "68097384",
+          "ticks": 2298,
+          "percentOfCore": 114.88139155240484,
+          "main": {
+            "tid": 39,
+            "ticks": 233,
+            "percentOfCore": 11.648113242693789
+          },
+          "busiest": {
+            "tid": 208,
+            "ticks": 998,
+            "percentOfCore": 49.89191852449958
+          }
+        },
+        "client": {
+          "pid": 168,
+          "start": "68098416",
+          "ticks": 412,
+          "percentOfCore": 20.59666375961305,
+          "main": {
+            "tid": 168,
+            "ticks": 407,
+            "percentOfCore": 20.346704247967264
+          },
+          "busiest": {
+            "tid": 168,
+            "ticks": 407,
+            "percentOfCore": 20.346704247967264
+          }
+        }
+      },
+      "host": {
+        "ticks": {
+          "busy": 5124,
+          "idle": 14730,
+          "iowait": 3,
+          "steal": 0
+        },
+        "logicalCpus": 10,
+        "busyCores": 2.5615850753460507,
+        "busyPercent": 25.804502190663243
+      }
+    },
+    "samplesByThread": [
+      {
+        "comm": "coworkerd",
+        "tid": 7,
+        "samples": 1892
+      },
+      {
+        "comm": "coworkerd",
+        "tid": 40,
+        "samples": 22
+      },
+      {
+        "comm": "coworkerd-threa",
+        "tid": 39,
+        "samples": 95
+      },
+      {
+        "comm": "cwkd-copy",
+        "tid": 158,
+        "samples": 1068
+      },
+      {
+        "comm": "cwkd-copy",
+        "tid": 208,
+        "samples": 999
+      },
+      {
+        "comm": "cwkd-limits",
+        "tid": 112,
+        "samples": 9
+      }
+    ],
+    "scheduling": [
+      {
+        "pid": 7,
+        "tid": 7,
+        "start": "68097277",
+        "samples": 467,
+        "observedSeconds": 24.964416179,
+        "schedstatDelta": [
+          19306359949,
+          79926729,
+          13135
+        ],
+        "wchan": {
+          "do_epoll_wait": 85,
+          "0": 374,
+          "futex_wait_queue": 8
+        },
+        "contextSwitchDelta": {
+          "voluntary_ctxt_switches": 12595,
+          "nonvoluntary_ctxt_switches": 540
+        }
+      },
+      {
+        "pid": 39,
+        "tid": 158,
+        "start": "68098396",
+        "samples": 442,
+        "observedSeconds": 23.014156803,
+        "schedstatDelta": [
+          11275429145,
+          47199462,
+          49785
+        ],
+        "wchan": {
+          "do_epoll_wait": 210,
+          "0": 232
+        },
+        "contextSwitchDelta": {
+          "voluntary_ctxt_switches": 49604,
+          "nonvoluntary_ctxt_switches": 181
+        }
+      },
+      {
+        "pid": 39,
+        "tid": 208,
+        "start": "68098505",
+        "samples": 429,
+        "observedSeconds": 22.376703386,
+        "schedstatDelta": [
+          10613407423,
+          29196802,
+          48166
+        ],
+        "wchan": {
+          "0": 221,
+          "do_epoll_wait": 208
+        },
+        "contextSwitchDelta": {
+          "voluntary_ctxt_switches": 48032,
+          "nonvoluntary_ctxt_switches": 135
+        }
+      },
+      {
+        "pid": 39,
+        "tid": 39,
+        "start": "68097384",
+        "samples": 467,
+        "observedSeconds": 24.964416179,
+        "schedstatDelta": [
+          2595659045,
+          399200764,
+          208244
+        ],
+        "wchan": {
+          "do_epoll_wait": 351,
+          "0": 116
+        },
+        "contextSwitchDelta": {
+          "voluntary_ctxt_switches": 208176,
+          "nonvoluntary_ctxt_switches": 68
+        }
+      },
+      {
+        "pid": 39,
+        "tid": 112,
+        "start": "68098015",
+        "samples": 467,
+        "observedSeconds": 24.964416179,
+        "schedstatDelta": [
+          728605894,
+          79899913,
+          108192
+        ],
+        "wchan": {
+          "futex_wait_queue": 432,
+          "0": 35
+        },
+        "contextSwitchDelta": {
+          "voluntary_ctxt_switches": 108182,
+          "nonvoluntary_ctxt_switches": 10
+        }
+      }
+    ]
+  },
+  "after-cpu-fp": {
+    "side": "candidate",
+    "n": 86366,
+    "elapsedMs": 20004.731468,
+    "cpu": {
+      "hz": 100,
+      "processes": {
+        "node": {
+          "pid": 7,
+          "start": "67982849",
+          "ticks": 1127,
+          "percentOfCore": 56.336672241903045,
+          "main": {
+            "tid": 7,
+            "ticks": 1119,
+            "percentOfCore": 55.93676684888155
+          },
+          "busiest": {
+            "tid": 7,
+            "ticks": 1119,
+            "percentOfCore": 55.93676684888155
+          }
+        },
+        "worker": {
+          "pid": 38,
+          "start": "67982955",
+          "ticks": 1017,
+          "percentOfCore": 50.83797308785749,
+          "main": {
+            "tid": 38,
+            "ticks": 1,
+            "percentOfCore": 0.049988174127686816
+          },
+          "busiest": {
+            "tid": 134,
+            "ticks": 960,
+            "percentOfCore": 47.98864716257934
+          }
+        },
+        "client": {
+          "pid": 143,
+          "start": "67983991",
+          "ticks": 343,
+          "percentOfCore": 17.145943725796577,
+          "main": {
+            "tid": 143,
+            "ticks": 337,
+            "percentOfCore": 16.846014681030457
+          },
+          "busiest": {
+            "tid": 143,
+            "ticks": 337,
+            "percentOfCore": 16.846014681030457
+          }
+        }
+      },
+      "host": {
+        "ticks": {
+          "busy": 3307,
+          "idle": 16977,
+          "iowait": 0,
+          "steal": 0
+        },
+        "logicalCpus": 10,
+        "busyCores": 1.6531089184026029,
+        "busyPercent": 16.303490435811476
+      }
+    },
+    "samplesByThread": [
+      {
+        "comm": "coworkerd",
+        "tid": 7,
+        "samples": 1168
+      },
+      {
+        "comm": "coworkerd",
+        "tid": 39,
+        "samples": 8
+      },
+      {
+        "comm": "cwkd-copy",
+        "tid": 134,
+        "samples": 1027
+      },
+      {
+        "comm": "cwkd-limits",
+        "tid": 99,
+        "samples": 9
+      }
+    ],
+    "scheduling": [
+      {
+        "pid": 7,
+        "tid": 7,
+        "start": "67982849",
+        "samples": 470,
+        "observedSeconds": 24.949614971,
+        "schedstatDelta": [
+          12342018531,
+          63821890,
+          96801
+        ],
+        "wchan": {
+          "do_epoll_wait": 228,
+          "0": 241,
+          "futex_wait_queue": 1
+        },
+        "contextSwitchDelta": {
+          "voluntary_ctxt_switches": 96665,
+          "nonvoluntary_ctxt_switches": 136
+        }
+      },
+      {
+        "pid": 38,
+        "tid": 134,
+        "start": "67983968",
+        "samples": 442,
+        "observedSeconds": 23.040327803,
+        "schedstatDelta": [
+          10572357217,
+          22300207,
+          9774
+        ],
+        "wchan": {
+          "do_epoll_wait": 210,
+          "0": 232
+        },
+        "contextSwitchDelta": {
+          "voluntary_ctxt_switches": 9608,
+          "nonvoluntary_ctxt_switches": 166
+        }
+      },
+      {
+        "pid": 38,
+        "tid": 99,
+        "start": "67983414",
+        "samples": 470,
+        "observedSeconds": 24.949614971,
+        "schedstatDelta": [
+          550354107,
+          23353374,
+          93883
+        ],
+        "wchan": {
+          "futex_wait_queue": 427,
+          "0": 43
+        },
+        "contextSwitchDelta": {
+          "voluntary_ctxt_switches": 93880,
+          "nonvoluntary_ctxt_switches": 3
+        }
+      },
+      {
+        "pid": 7,
+        "tid": 39,
+        "start": "67982955",
+        "samples": 470,
+        "observedSeconds": 24.949614971,
+        "schedstatDelta": [
+          127453668,
+          962251,
+          248
+        ],
+        "wchan": {
+          "futex_wait_queue": 470
+        },
+        "contextSwitchDelta": {
+          "voluntary_ctxt_switches": 248,
+          "nonvoluntary_ctxt_switches": 0
+        }
+      },
+      {
+        "pid": 38,
+        "tid": 38,
+        "start": "67982955",
+        "samples": 470,
+        "observedSeconds": 24.949614971,
+        "schedstatDelta": [
+          14759544,
+          2594162,
+          492
+        ],
+        "wchan": {
+          "do_epoll_wait": 470
+        },
+        "contextSwitchDelta": {
+          "voluntary_ctxt_switches": 492,
+          "nonvoluntary_ctxt_switches": 0
+        }
+      }
+    ]
+  }
+}

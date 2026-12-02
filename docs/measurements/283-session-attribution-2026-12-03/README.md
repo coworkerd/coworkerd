@@ -5,7 +5,7 @@ Team cow-b. Investigation of the landed session switch; no production source or 
 ## Findings and limits
 
 1. The local c8/c32 throughput regression exists at the **immediate #255 product/kernel pair boundary**. A valid full ABBA measures −35.1% / −41.3%. The earlier 17-product-commit span is not being assigned wholesale to session reuse. This does not separate the product and kernel contributions within #255.
-2. After c32 is dominated by asynchronous work and handoffs, with substantial JSON/RPC CPU activity. The node main and active child copy thread each use roughly half of one core and frequently sleep in epoll. The observed queue/credit peaks are well below the configured credit ceiling; 32 concurrent senders are observed. These observations do **not** establish a saturated writer/credit limit or a contended application mutex as the cause. They also do not rule out brief stalls that sampling misses.
+2. A same-protocol parent profile adds a concrete parallelism difference: **two simultaneously active child copy threads before, one after**. After c32 is dominated by asynchronous work and handoffs, with substantial JSON/RPC CPU activity. The node main and active child copy thread each use roughly half of one core and frequently sleep in epoll. The observed queue/credit peaks are well below the configured credit ceiling; 32 concurrent senders are observed. These observations do **not** establish a saturated writer/credit limit or a contended application mutex as the cause. They also do not rule out brief stalls that sampling misses.
 3. The read path changed from buffered read-ahead to `AsyncIoMessageStream` through the counted/observed wrappers. A component probe confirms increased underlying reads. Together with the added HTTP bridge, receipt/ack, RPC and promise work, this identifies concrete mechanisms to investigate. No controlled end-to-end ablation has assigned a share of the throughput loss to any one mechanism.
 4. The waiting-call RSS increase is reproduced using the original allocators. It is **not an increase in total requested live bytes**. The old per-call 64 KiB `BufferedMessageStream` allocation disappears, but only about 4–9 KiB of its pages were resident. Additional HTTP request arenas, bridge/capability/promise and body-lifetime objects replace that lightly resident storage. Allocation stacks and resident-page measurements explain why lower requested heap can coexist with higher RSS. Exact physical-page ownership among all new small objects and allocator slack is not claimed.
 
@@ -68,6 +68,30 @@ Intervals include warm/idle boundaries and differ for threads created during obs
 A separate trace-on c32 diagnostic passed the same response/dispatch guards. [Writer summary](raw/after-wire-2/writer-summary.json) reports child peak charged credit **131,488 B**, **32 senders**, peak queued bytes **0**, active write **32,512 B**; node active write **83,456 B**, queued **0**. Socket send window was 212,992 B; the transport credit ceiling is 8 MiB. These are instrumented write-boundary/monotonic observations, not continuous off-CPU tracing. They show multiplexed senders and no observed credit-ceiling pressure, not proof that the writer never delays a call.
 
 The first DWARF run also passed workload guards (82,800 replies), with a complete 2,200-sample leaf report. Full unwinding failed/hung in this tooling: the unbounded conversion was stopped (137), and the bounded export timed out (124). Partial stacks are retained but **not** used as complete evidence. The frame-pointer run resolves this collection limitation without altering production code.
+
+### Follow-up: parent c32 has two active copies; after has one
+
+After reviewing the initial CPU counters, a separate immediate-parent profile was collected with the same original fixture, 2 s warm-up, 20 s measured window, 25 s frame-pointer sampling and unchanged assertions. It passed all guards with **139,869 complete replies**; sources and binaries passed verification before and after. This diagnostic is not pooled into ABBA. [Parent raw profile](raw/parent-cpu-fp/cpu-1/cpu.data.gz), [complete stacks](raw/parent-cpu-fp/cpu-1/stacks.txt.gz), [scheduling](raw/parent-cpu-fp/cpu-1/scheduling-summary.json), [comparison](metadata/parent-cpu-comparison.json).
+
+| Measurement | Immediate parent | After |
+|---|---:|---:|
+| Active `cwkd-copy` TIDs with sampled CPU | 158 and 208 | 134 |
+| CPU samples in those TIDs | 1,068 and 999 | 1,027 |
+| Scheduled CPU / observed seconds per copy | 11.275 / 23.014; 10.613 / 22.377 | 10.572 / 23.040 |
+| Child total CPU during the measured 20 s, % of one core | 114.88% | 50.84% |
+| Node total CPU during the measured 20 s, % of one core | 88.84% | 56.34% |
+| Node voluntary context switches during the 25 s observer interval | 12,595 | 96,665 |
+| Node sampled epoll waits / observer samples | 85 / 467 | 228 / 470 |
+
+The two parent copy threads overlap for more than 22 seconds; this is not one thread retiring and being replaced. The benchmark serves one Worker in one ordinary child. The after child has only one active copy in its complete thread/scheduling observations. Thus aggregate parallel execution actually differs, even though each observed copy averages roughly half a core. It would be incorrect to describe the total-throughput comparison as a fixed-one-copy before/after experiment. The parent main/accept thread also consumes about 11.65% of a core in the measured interval; after main/accept is about 0.05%.
+
+The exact after source connects this to a specific policy boundary:
+
+- [Product `RuntimeConnection::findSharedSession`](https://github.com/coworkerd/coworkerd/blob/453a78e3419a1fe53798dc4be6251e869383a1b3/node/process-pool.c++#L619) returns the non-draining route-cached session, whose endpoint identifies an execution owner. A warm call therefore does not independently choose another copy.
+- [Kernel `rebalanceOrdinarySession`](https://github.com/coworkerd/workerd/blob/a191065a2ea566437010612732a1acac3e59219b/src/workerd/threaded/threaded-server.c++#L6030) returns false while that owner is below `ORDINARY_GROW_PERMILLE = 700`. `RegisteredExecutionBootstrap::open` checks this and returns `FENCED` to refresh the route only when rebalancing is requested. The metric is CPU time over a 500 ms window, not wall time awaiting I/O/RPC.
+- The parent routes each ordinary connection through `routeOrdinary` and can distribute calls among accepting copies. It also uses a 700-permille growth threshold; the finding is not a changed numeric threshold. The shared warm path and its opportunities for reassignment changed.
+
+**Inference, with limits:** the observed single after copy is consistent with a feedback loop in which more asynchronous handoffs keep its measured CPU below the growth gate, so warm session reuse retains one owner instead of spreading calls over two copies as in the parent. Averages do not reconstruct every 500 ms policy decision, and a controlled experiment holding copy count fixed has not run. Therefore this identifies the lost parallelism and the relevant cache/rebalance rule, not a proven percentage of the regression due solely to that rule. It materially narrows the earlier writer/lock hypothesis: there is a measured cross-copy parallelism change to explain before attributing the whole loss to one copy's writer or mutex.
 
 ### Concrete source mechanisms
 
@@ -138,4 +162,4 @@ The complete exclusive category totals and all original stack PCs are available 
 
 The published copy passed 351 artifact hash/path checks, 16 offline recomputations (including the expected rejection of the invalid marker trace), exact equality of regenerated allocation/residency/throughput tables, and syntax checks for all JavaScript helpers; see [validation.json](validation.json).
 
-The requested measurements and allocation investigation are supplied for review. The remaining causal limitation is the share of throughput loss attributable to read-ahead, extra HTTP/RPC work, and asynchronous serialization. A production optimization or cross-version unsupported pairing has not been attempted.
+The requested measurements and allocation investigation are supplied for review. The remaining causal limitation is the share of throughput loss attributable to the observed copy-count change, read-ahead, extra HTTP/RPC work, and asynchronous serialization. A production optimization or cross-version unsupported pairing has not been attempted.

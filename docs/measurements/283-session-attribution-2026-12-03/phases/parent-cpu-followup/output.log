@@ -1,0 +1,261 @@
+Preparing coworkerd:coworkerd-test-67ff2643e3d7
+Starting Compose project coworkerd-test-67ff2643e3d7
+deployed plain-http-bench/probe-1 v1 (active)
+  package: 3 files, 4608 bytes; built in 4.3 s, deployed in 4.4 s
+  trial load: node-1 (its quarantine process), 14 ms
+  route */plain-http-bench/probe-1  ->  http://127.0.0.1:61105/plain-http-bench/probe-1
+  served by 3 nodes (tenant index revision 3) in 3.8 s
+baseline 1 local 32 139869 4.375082999998995 9.090457999998762
+{
+  "coworkerd": {
+    "samples": 1914,
+    "resolvedApplicationStackSamples": 1914,
+    "inclusiveOverlappingCategories": {
+      "JSON parsing/encoding": {
+        "samples": 240,
+        "percent": 12.539184952978056
+      },
+      "native HTTP bridge": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "native execution open": {
+        "samples": 339,
+        "percent": 17.711598746081506
+      },
+      "CapnProto RPC dispatch": {
+        "samples": 127,
+        "percent": 6.635318704284222
+      },
+      "allocation/free": {
+        "samples": 21,
+        "percent": 1.09717868338558
+      },
+      "RPC stream reads": {
+        "samples": 51,
+        "percent": 2.664576802507837
+      },
+      "RPC stream writes": {
+        "samples": 17,
+        "percent": 0.8881922675026124
+      },
+      "logging": {
+        "samples": 27,
+        "percent": 1.4106583072100314
+      },
+      "mutex/futex call paths": {
+        "samples": 1,
+        "percent": 0.0522466039707419
+      }
+    }
+  },
+  "coworkerd-threa": {
+    "samples": 95,
+    "resolvedApplicationStackSamples": 95,
+    "inclusiveOverlappingCategories": {
+      "JSON parsing/encoding": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "native HTTP bridge": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "native execution open": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "CapnProto RPC dispatch": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "allocation/free": {
+        "samples": 1,
+        "percent": 1.0526315789473684
+      },
+      "RPC stream reads": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "RPC stream writes": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "logging": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "mutex/futex call paths": {
+        "samples": 0,
+        "percent": 0.0
+      }
+    }
+  },
+  "cwkd-copy": {
+    "samples": 2067,
+    "resolvedApplicationStackSamples": 2067,
+    "inclusiveOverlappingCategories": {
+      "JSON parsing/encoding": {
+        "samples": 379,
+        "percent": 18.33575229801645
+      },
+      "native HTTP bridge": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "native execution open": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "CapnProto RPC dispatch": {
+        "samples": 270,
+        "percent": 13.062409288824384
+      },
+      "allocation/free": {
+        "samples": 272,
+        "percent": 13.159167876149008
+      },
+      "RPC stream reads": {
+        "samples": 50,
+        "percent": 2.4189646831156266
+      },
+      "RPC stream writes": {
+        "samples": 273,
+        "percent": 13.20754716981132
+      },
+      "logging": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "mutex/futex call paths": {
+        "samples": 3,
+        "percent": 0.14513788098693758
+      }
+    }
+  },
+  "cwkd-limits": {
+    "samples": 9,
+    "resolvedApplicationStackSamples": 9,
+    "inclusiveOverlappingCategories": {
+      "JSON parsing/encoding": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "native HTTP bridge": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "native execution open": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "CapnProto RPC dispatch": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "allocation/free": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "RPC stream reads": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "RPC stream writes": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "logging": {
+        "samples": 0,
+        "percent": 0.0
+      },
+      "mutex/futex call paths": {
+        "samples": 0,
+        "percent": 0.0
+      }
+    }
+  }
+}
+[
+  {
+    "pid": 7,
+    "tid": 7,
+    "start": "68097277",
+    "samples": 467,
+    "observedSeconds": 24.964416179,
+    "schedstatDelta": [
+      19306359949,
+      79926729,
+      13135
+    ],
+    "wchan": {
+      "do_epoll_wait": 85,
+      "0": 374,
+      "futex_wait_queue": 8
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 12595,
+      "nonvoluntary_ctxt_switches": 540
+    }
+  },
+  {
+    "pid": 39,
+    "tid": 158,
+    "start": "68098396",
+    "samples": 442,
+    "observedSeconds": 23.014156803,
+    "schedstatDelta": [
+      11275429145,
+      47199462,
+      49785
+    ],
+    "wchan": {
+      "do_epoll_wait": 210,
+      "0": 232
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 49604,
+      "nonvoluntary_ctxt_switches": 181
+    }
+  },
+  {
+    "pid": 39,
+    "tid": 208,
+    "start": "68098505",
+    "samples": 429,
+    "observedSeconds": 22.376703386,
+    "schedstatDelta": [
+      10613407423,
+      29196802,
+      48166
+    ],
+    "wchan": {
+      "0": 221,
+      "do_epoll_wait": 208
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 48032,
+      "nonvoluntary_ctxt_switches": 135
+    }
+  },
+  {
+    "pid": 39,
+    "tid": 39,
+    "start": "68097384",
+    "samples": 467,
+    "observedSeconds": 24.964416179,
+    "schedstatDelta": [
+      2595659045,
+      399200764,
+      208244
+    ],
+    "wchan": {
+      "do_epoll_wait": 351,
+      "0": 116
+    },
+    "contextSwitchDelta": {
+      "voluntary_ctxt_switches": 208176,
+      "nonvoluntary_ctxt_switches": 68
+    }
+  }
+]
