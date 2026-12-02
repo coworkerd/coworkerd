@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -346,6 +347,15 @@ function defaultSuites() {
 }
 
 async function main(args) {
+  if (process.env.FULL_CLUSTER === 'true' && process.env.KERNEL_ARCH &&
+      existsSync(new URL('../../workerd/src/workerd/api/web-socket-handoff-test.c++', import.meta.url))) {
+    // The archive workflow runs this product source against its checked-out Workerd candidate.
+    process.env.COWORKERD_TEST_SOCKET_HANDOFF_COMMIT ??= '1';
+    process.env.COWORKERD_TEST_SOCKET_HANDOFF_LATE ??= '1';
+    process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER ??= '1';
+    process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER_LATE ??= '1';
+    process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER ??= '1';
+  }
   let suites = defaultSuites();
   const names = suites.flatMap(({ selected }) => selected.map(([name]) => name));
   const help = [
