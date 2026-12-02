@@ -485,6 +485,15 @@ struct SocketHandoffParent {
   std::string invocationId;
   InvocationLeaseGeneration generation;
 };
+struct PeerSocketHandoffOffer {
+  std::string nonce;
+  rpc::PeerSocketHandoff::Client receipt;
+};
+bool validSocketHandoffNonce(std::string_view nonce) {
+  return nonce.size() == 32 && std::all_of(nonce.begin(), nonce.end(), [](char digit) {
+    return (digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f');
+  });
+}
 // More Durable Object calls than this in a row are refused (DO_HOP_LIMIT).
 constexpr uint16_t MAX_DURABLE_HOPS = 8;
 constexpr uint16_t MAX_BINDING_DEPTH = 8;
@@ -552,6 +561,7 @@ struct AdmissionSlot {
   std::optional<ObjectActivity> objectActivity;
   std::string durableDefinition;
   std::optional<SocketHandoffParent> socketHandoffParent;
+  std::optional<PeerSocketHandoffOffer> peerSocketHandoff;
   std::function<void(uint status, const std::string& code)> outcome;
   // Only the platform runtime receives this receipt. A tenant response cannot
   // turn an uncertain execution into a refusal that placement may retry.
@@ -730,7 +740,7 @@ public:
     const auto found = managed.find(id);
     return found == managed.end() ? nullptr : found->second;
   }
-  std::string offerHandoff(const SocketHandoffParent& parent) {
+  std::string offerHandoff(const SocketHandoffParent& parent, bool remote = false) {
     std::array<unsigned char, 16> random;
     if (RAND_bytes(random.data(), random.size()) != 1) return {};
     static constexpr char HEX[] = "0123456789abcdef";
@@ -740,7 +750,7 @@ public:
       nonce += HEX[byte & 15];
     }
     const auto expiresAt = monotonicTimeMs() + double(SOCKET_HANDOFF_OFFER_LIFETIME / kj::MILLISECONDS);
-    if (!handoffOffers.emplace(nonce, HandoffOffer{parent, expiresAt}).second) return {};
+    if (!handoffOffers.emplace(nonce, HandoffOffer{parent, expiresAt, remote}).second) return {};
     return nonce;
   }
   void expireHandoff(std::string_view nonce) {
@@ -754,11 +764,17 @@ public:
   }
   void acknowledgeHandoffHome(std::string_view nonce, Relay& home) {
     auto offer = currentHandoff(nonce);
-    if (offer == handoffOffers.end()) return;
+    if (offer == handoffOffers.end() || offer->second.remote) return;
     offer->second.home = &home;
     if (offer->second.awaitingHome && offer->second.awaitingHome->isWaiting()) {
       offer->second.awaitingHome->fulfill(std::string(home.managedId()));
     }
+    recordHandoffProofs(offer);
+  }
+  void acknowledgePeerHandoffHome(std::string_view nonce) {
+    auto offer = currentHandoff(nonce);
+    if (offer == handoffOffers.end() || !offer->second.remote || offer->second.peerHome) return;
+    offer->second.peerHome = true;
     recordHandoffProofs(offer);
   }
   HandoffProof proveOrdinaryHandoff(
@@ -772,6 +788,10 @@ public:
     }
     if (offer->second.ordinary) return {};
     offer->second.ordinary = true;
+    if (offer->second.remote) {
+      recordHandoffProofs(offer);
+      return {};
+    }
     auto* home = offer->second.home;
     const auto expiresAt = offer->second.expiresAt;
     if (home == nullptr) {
@@ -881,7 +901,9 @@ private:
   struct HandoffOffer {
     SocketHandoffParent parent;
     double expiresAt;
+    bool remote;
     bool ordinary = false;
+    bool peerHome = false;
     Relay* home = nullptr;
     kj::Own<kj::PromiseFulfiller<std::string>> awaitingHome;
   };
@@ -895,8 +917,14 @@ private:
     return offer;
   }
   void recordHandoffProofs(HandoffOffers::iterator offer) {
-    if (!offer->second.ordinary || !offer->second.home) return;
-    ++handoffOutcomes["matched"];
+    if (!offer->second.ordinary) return;
+    if (offer->second.remote) {
+      if (!offer->second.peerHome) return;
+      ++handoffOutcomes["peer-matched"];
+    } else {
+      if (!offer->second.home) return;
+      ++handoffOutcomes["matched"];
+    }
     handoffOffers.erase(offer);
   }
   HandoffOffers handoffOffers;
@@ -1530,9 +1558,17 @@ public:
 
   std::optional<SocketHandoffParent> socketHandoffParent(const ChildAllocation& allocation) {
     auto* parent = leases.find(allocation.parentInvocationId);
-    if (parent == nullptr || parent->treeId != allocation.treeId || parent->depth != 0 ||
+    if (parent == nullptr || parent->treeId != allocation.treeId || parent->depth != 0 || !parent->webSocketUpgrade ||
         !parent->live(monotonicTimeMs())) return std::nullopt;
     return SocketHandoffParent{allocation.parentInvocationId, parent->generation};
+  }
+  void markSocketHandoffParent(const std::string& invocation, InvocationLeaseGeneration generation) {
+    auto* lease = leases.find(invocation);
+    if (lease != nullptr && lease->generation == generation) lease->webSocketUpgrade = true;
+  }
+  bool liveSocketHandoffParent(const SocketHandoffParent& parent) {
+    auto* lease = leases.find(parent.invocationId);
+    return lease != nullptr && lease->generation == parent.generation && lease->live(monotonicTimeMs());
   }
 
   const ServerConfig& placementConfig() const {
@@ -4540,6 +4576,9 @@ public:
       std::string().swap(managedInput->handoffOffer);
     }));
   }
+  void watchPeerHandoffOffer(std::optional<PeerSocketHandoffOffer> offer) {
+    peerHandoffOffer = std::move(offer);
+  }
   bool canAcceptLocalHandoff() {
     return managed && !closing && !outerBroken && managedInput->local && !managedInput->local->committed &&
         !managedInput->aborted && !attached.fulfiller->isWaiting() && managed->alive(managedOwner) && !parked();
@@ -4719,21 +4758,42 @@ public:
 
 private:
   void acknowledgeHandoffHome() {
-    if (managedInput->handoffOffer.empty()) return;
+    if (managedInput->handoffOffer.empty() && !peerHandoffOffer) return;
     if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
       const auto gate = fs::path(test) / "hold-socket-handoff-ack";
       std::error_code error;
       if (fs::exists(gate, error)) {
         tasks.add(timer.timeoutAfter(SOCKET_HANDOFF_OFFER_LIFETIME, waitForSocketTestGate(timer, gate))
-            .then([this]() {
-          if (!closing && !managedInput->handoffOffer.empty()) {
-            registry.acknowledgeHandoffHome(managedInput->handoffOffer, *this);
-          }
+            .then([this]() { sendHandoffHomeAcknowledgement(); }).catch_([this](kj::Exception&&) {
+          peerHandoffOffer.reset();
         }));
         return;
       }
     }
-    registry.acknowledgeHandoffHome(managedInput->handoffOffer, *this);
+    sendHandoffHomeAcknowledgement();
+  }
+  void sendHandoffHomeAcknowledgement() {
+    auto peer = std::exchange(peerHandoffOffer, std::nullopt);
+    if (closing || !managed->authorized(managedOwner, {identity.invocationId, durableGeneration})) return;
+    if (!managedInput->handoffOffer.empty()) registry.acknowledgeHandoffHome(managedInput->handoffOffer, *this);
+    if (!peer) return;
+    auto receipt = peer->receipt.acknowledgeRequest();
+    receipt.setNonce(peer->nonce.c_str());
+    auto home = receipt.initHome();
+    home.setNodeId(identity.nodeId.c_str());
+    home.setNodeEpoch(managedOwner.nodeEpoch);
+    home.setNamespaceId(durableObject.namespaceId.c_str());
+    home.setObjectId(durableObject.objectId.c_str());
+    home.setDefinition(managedDefinition.c_str());
+    home.setFacet(managedFacet);
+    auto authority = home.initAuthority();
+    authority.setSocketId(identity.invocationId.c_str());
+    authority.setInvocationId(identity.invocationId.c_str());
+    authority.setDataEpoch(durableObject.dataEpoch);
+    authority.setShardEpoch(durableObject.shardEpoch);
+    authority.setGeneration(durableGeneration);
+    tasks.add(timer.timeoutAfter(SOCKET_HANDOFF_OFFER_LIFETIME, receipt.send().ignoreResult())
+        .catch_([](kj::Exception&&) {}));
   }
 
   // Serialize writes on each side, including writes initiated by goAway().
@@ -5074,6 +5134,7 @@ private:
   ManagedSocket::Owner managedOwner{};
   DurableSocketDispatch dispatchManaged;
   std::shared_ptr<ManagedInput> managedInput;
+  std::optional<PeerSocketHandoffOffer> peerHandoffOffer;
   kj::PromiseFulfillerPair<void> attached = kj::newPromiseAndFulfiller<void>();
   std::string managedDefinition;
   uint64_t managedWrites = 0;
@@ -5220,8 +5281,13 @@ public:
       handoffOffer = server.webSockets().offerHandoff(*slot->socketHandoffParent);
     }
     KJ_DEFER(if (!handoffOffer.empty()) server.webSockets().expireHandoff(handoffOffer));
-    auto handoffHeader = kj::str(SOCKET_HANDOFF_PREFIX.data(), handoffOffer.c_str());
-    if (!handoffOffer.empty()) publicHeaders.addPtrPtr(MANAGED_SOCKET_HEADER, handoffHeader);
+    kj::String handoffHeader;
+    if (nodeTransport && slot->peerSocketHandoff) {
+      handoffHeader = kj::str(SOCKET_HANDOFF_PREFIX.data(), slot->peerSocketHandoff->nonce.c_str());
+    } else if (!handoffOffer.empty()) {
+      handoffHeader = kj::str(SOCKET_HANDOFF_PREFIX.data(), handoffOffer.c_str());
+    }
+    if (handoffHeader.size() != 0) publicHeaders.addPtrPtr(MANAGED_SOCKET_HEADER, handoffHeader);
     auto ingress = inner.acceptWebSocket(publicHeaders);
     process->upgradedToWebSocket = true;
     started = true;
@@ -5280,6 +5346,7 @@ public:
       managedInput = relay->useNodeTransport(std::strtoull(server.epoch().c_str(), nullptr, 10),
           server.socketDispatch(), slot->durableDefinition, facet);
       relay->watchHandoffOffer(std::exchange(handoffOffer, {}));
+      relay->watchPeerHandoffOffer(std::exchange(slot->peerSocketHandoff, std::nullopt));
     }
     if (!nodeTransport) server.holdLease(invocation, leaseGeneration);
     // Between two messages the connection is not executing: the node's admission count and the process's calls in flight
@@ -5507,6 +5574,9 @@ public:
         co_return co_await refuseBeforeDispatch(response, *refused,
             slot->durable ? "durableWebSocket" : "peerIngress");
       }
+    }
+    if (upgrade && slot->root && !slot->durable && slot->server != nullptr && slot->process) {
+      slot->server->markSocketHandoffParent(slot->process->invocationId, slot->leaseGeneration);
     }
     // An ingress root's upgrade, or one to a Durable Object, may become a WebSocket connection relayed here.
     if (upgrade && (slot->root || slot->durable) && slot->server != nullptr)
@@ -5777,6 +5847,43 @@ struct ObjectInvocationData {
   // A stateless Worker's call: its child allocation in the caller's tree. None: an object's call (callerObjectId).
   std::optional<ChildAllocation> allocation;
   std::string callerNamespaceId, callerObjectId;
+};
+
+class PeerSocketHandoffReceipt final: public rpc::PeerSocketHandoff::Server {
+public:
+  PeerSocketHandoffReceipt(ServerCore& server, std::string nonce, SocketHandoffParent parent,
+      std::string node, uint64_t nodeEpoch, const DurableTarget& target)
+      : server(server), nonce(std::move(nonce)), parent(std::move(parent)), node(std::move(node)),
+        nodeEpoch(nodeEpoch), namespaceId(target.namespaceId), objectId(target.objectId),
+        shardEpoch(target.shardEpoch), dataEpoch(target.dataEpoch) {}
+
+  kj::Promise<void> acknowledge(AcknowledgeContext context) override {
+    auto params = context.getParams();
+    auto home = params.getHome();
+    auto authority = home.getAuthority();
+    const auto* member = server.member(node);
+    if (member == nullptr || member->epoch != std::to_string(nodeEpoch) || member->state != "active" ||
+        params.getNonce() != nonce.c_str() || home.getNodeId() != node.c_str() || home.getNodeEpoch() != nodeEpoch ||
+        home.getNamespaceId() != namespaceId.c_str() || home.getObjectId() != objectId.c_str() ||
+        home.getDefinition().size() == 0 || home.getFacet() > UINT16_MAX || authority.getGeneration() == 0 ||
+        authority.getSocketId() != authority.getInvocationId() || !safeName(authority.getInvocationId().cStr()) ||
+        authority.getShardEpoch() == 0 || authority.getDataEpoch() == 0 ||
+        (shardEpoch != 0 && authority.getShardEpoch() != shardEpoch) ||
+        (dataEpoch != 0 && authority.getDataEpoch() != dataEpoch) || !server.liveSocketHandoffParent(parent)) {
+      return kj::READY_NOW;
+    }
+    server.webSockets().acknowledgePeerHandoffHome(nonce);
+    return kj::READY_NOW;
+  }
+
+private:
+  ServerCore& server;
+  const std::string nonce;
+  const SocketHandoffParent parent;
+  const std::string node;
+  const uint64_t nodeEpoch;
+  const std::string namespaceId, objectId;
+  const uint64_t shardEpoch, dataEpoch;
 };
 
 class PeerConnection final {
@@ -6347,6 +6454,20 @@ public:
       remote.setOrderSequence(allocation.orderSequence);
       remote.setIngressServerId(allocation.ingressServerId.c_str());
       if (allocation.requestLease) remote.setCallerLease(kj::heap<CallerLeaseServer>(allocation.requestLease));
+      if (!target.isDatabase() && !target.alarmAtUnixMs && invocation.destinationEpoch != 0 &&
+          (connection->negotiatedPeerCapabilities() & coworkerd::PEER_SOCKET_HANDOFF)) {
+        if (auto parent = server.socketHandoffParent(allocation)) {
+          auto& sockets = server.webSockets();
+          auto nonce = sockets.offerHandoff(*parent, true);
+          if (!nonce.empty()) {
+            remote.setSocketHandoffNonce(nonce.c_str());
+            remote.setSocketHandoff(kj::heap<PeerSocketHandoffReceipt>(server, nonce, std::move(*parent),
+                targetServerId, invocation.destinationEpoch, target));
+            sockets.keepManagedTransport(timer.afterDelay(SOCKET_HANDOFF_OFFER_LIFETIME)
+                .then([&sockets, nonce = std::move(nonce)]() { sockets.expireHandoff(nonce); }));
+          }
+        }
+      }
     } else {
       remote.setCallerNamespaceId(invocation.callerNamespaceId.c_str());
       remote.setCallerObjectId(invocation.callerObjectId.c_str());
@@ -7959,6 +8080,7 @@ public:
     SharedPathTiming timing;
     // An object's call: the calling object. Both empty for a node's SQL or alarm request.
     std::string callerNamespaceId, callerObjectId;
+    std::optional<PeerSocketHandoffOffer> peerSocketHandoff;
   };
 
   // A request from a caller on this node -- a stateless Worker's Binding call, or an object's call. The object's shard
@@ -8013,6 +8135,7 @@ public:
       line.route = "forwarded";
       line.node = route.nodeId;
       request.target.shardEpoch = route.epoch;
+      request.target.dataEpoch = route.dataEpoch;
       auto result = co_await peerForwarder.tryOpenObject(route.nodeId, {workerId, request.target, route.epoch, route.nodeEpoch,
           request.allocation, request.callerNamespaceId, request.callerObjectId}, route.address);
       if (!result.failure) {
@@ -8260,7 +8383,9 @@ private:
     if (admitted.refused) co_return refused(*admitted.refused);
     auto slot = std::move(admitted.slot);
     slot->durable = true;
-    if (request.allocation && request.callerObjectId.empty()) {
+    if (request.peerSocketHandoff) {
+      slot->peerSocketHandoff = std::move(request.peerSocketHandoff);
+    } else if (request.allocation && request.callerObjectId.empty()) {
       slot->socketHandoffParent = server.socketHandoffParent(*request.allocation);
     }
     slot->durableObject = {target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
@@ -8690,6 +8815,12 @@ kj::Promise<void> PeerBootstrap::openObjectInvocation(OpenObjectInvocationContex
         remote.getDepth(), receivedAtMonotonicMs + remainingMs, nullptr, false, ingress};
     if (remote.hasCallerLease()) allocation.requestLease = watchCallerLease(server.clock(), remote.getCallerLease());
     request.allocation = std::move(allocation);
+    const auto nonce = remote.getSocketHandoffNonce();
+    if (authenticated && (peerCapabilities & coworkerd::PEER_SOCKET_HANDOFF) && remote.getDepth() == 1 &&
+        !request.target.isDatabase() && !request.target.alarmAtUnixMs && remote.hasSocketHandoff() &&
+        validSocketHandoffNonce(std::string_view(nonce.begin(), nonce.size()))) {
+      request.peerSocketHandoff.emplace(PeerSocketHandoffOffer{nonce.cStr(), remote.getSocketHandoff()});
+    }
   } else {
     request.callerNamespaceId = remote.getCallerNamespaceId().cStr();
     request.callerObjectId = remote.getCallerObjectId().cStr();
@@ -11513,9 +11644,9 @@ int run(Launch launch) {
   if (egressOn) runtime.enableEgress("unix:" + egressSocket);
   // The heartbeats announce the durable processes: a node without one is no Durable Object shard's default owner.
   membership->setDurableProcesses(runtime.durableProcesses());
-  // Protected startup recovery and grouped control application supply this
-  // mask when the journal is ready. Record emission has a separate gate.
-  const coworkerd::PeerCapabilities peerCapabilities = 0;
+  // Protected startup recovery and grouped control application add their
+  // capabilities when the journal is ready. Socket receipts use the peer RPC.
+  const auto peerCapabilities = coworkerd::PEER_SOCKET_HANDOFF;
   membership->setPeerCapabilities(peerCapabilities);
   // What the egress policy denies as the cluster's own, besides the members it learns from the membership (egress.h).
   const auto egressConfig = serverConfig.egress;

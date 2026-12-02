@@ -43,6 +43,7 @@ struct InvocationLeaseState {
   std::optional<PlatformSource> platformSource;
   std::shared_ptr<RequestLease> requestLease;
   InvocationLeaseGeneration generation{};
+  bool webSocketUpgrade = false;
 
   bool presents(double value) const {
     return presentsLease(value, expiresAtMonotonicMs, presentedExpiresAtMonotonicMs);

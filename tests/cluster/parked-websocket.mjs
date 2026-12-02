@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { waitForDurableMembership } from './cases.mjs';
 import { eventually, json, request } from './cluster.mjs';
 
 export const parkedWorkerOptions = { wrangler: {
@@ -404,5 +405,90 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
   } finally {
     if (ackGate) await rm(ackGate, { force: true });
     socket.terminate();
+  }
+}
+
+export async function parkedWebSocketHomePeerProof(cluster) {
+  const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
+  const [front, home] = cluster.nodes;
+  const tenant = await cluster.tenant('parked-home-peer');
+  await cluster.deploy(tenant, 'socket', parkedWorker.replace("getByName('same-object')",
+    "getByName(new URL(request.url).searchParams.get('name'))"), parkedWorkerOptions);
+  await waitForDurableMembership(cluster);
+  const { namespaceId, shards } = await cluster.api(`${tenant.path}/workers/socket/namespaces/Receiver`,
+    { token: tenant.token });
+  const rank = (key, node) => createHash('sha256').update(`${key}\0${node}`).digest().readBigUInt64BE();
+  const object = Array.from({ length: 64 }, (_, index) => 'object-' + index).find(candidate => {
+    const id = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('name').update(candidate).digest();
+    const key = `${namespaceId}/${id.readBigUInt64BE() % BigInt(shards)}`;
+    return rank(key, home) > rank(key, front);
+  });
+  assert.ok(object);
+  const httpUrl = new URL(`/${tenant.name}/socket/`, cluster.urls[front]);
+  httpUrl.searchParams.set('name', object);
+  await setParkedHomeHold(httpUrl, true, cluster.signal);
+  await setParkedHomeHold(httpUrl, false, cluster.signal);
+  const ackGate = join(cluster.durableLifecycleGate, 'hold-socket-handoff-ack');
+  const proofs = async () => (await cluster.state(front)).webSockets.handoffProofs;
+
+  async function runUpgrade(path, duringUpgrade) {
+    const url = new URL(httpUrl);
+    url.protocol = 'ws:';
+    if (path === 'listened') url.searchParams.set('listen', '1');
+    const socket = new WebSocket(url, { handshakeTimeout: 10000, perMessageDeflate: false });
+    socket.on('error', () => {});
+    const next = event => once(socket, event,
+      { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]) });
+    try {
+      const [response] = await next('upgrade');
+      assert.equal(response.statusCode, 101);
+      assert.equal(response.headers['x-coworkerd-managed-socket'], undefined);
+      assert.equal(response.headers['x-upgrade-source'], 'ordinary-response');
+      async function echo(text) {
+        const message = next('message');
+        socket.send(text);
+        assert.equal(JSON.parse((await message)[0].toString()).data, text);
+      }
+      await echo(path + ' before receipt');
+      await duringUpgrade();
+      await echo(path + ' after receipt decision');
+      const closed = next('close');
+      socket.close(1000, 'peer proof test');
+      const [code, reason] = await closed;
+      assert.deepEqual([code, reason.toString()], [1000, 'peer proof test']);
+      await eventually('both nodes release the completed WebSocket', async () => {
+        const [execution, durable] = await Promise.all([cluster.state(front), cluster.state(home)]);
+        assert.equal(execution.webSockets.inUse, 0);
+        assert.equal(execution.webSockets.execution.open, 0);
+        assert.equal(durable.webSockets.execution.open, 0);
+      });
+    } finally {
+      socket.terminate();
+    }
+  }
+
+  try {
+    await writeFile(ackGate, '');
+    await runUpgrade('delayed', async () => {
+      assert.equal((await proofs())['peer-matched'] ?? 0, 0);
+      await rm(ackGate);
+      await eventually('both proofs match after the public upgrade', async () =>
+        assert.equal((await proofs())['peer-matched'], 1));
+    });
+    await runUpgrade('listened', async () => {
+      await eventually('the offer expires without an untouched Worker result', async () =>
+        assert.equal((await proofs()).expired, 1));
+      assert.equal((await proofs())['peer-matched'], 1);
+    });
+    await writeFile(ackGate, '');
+    await runUpgrade('expired', async () => {
+      await eventually('the offer expires while the home receipt is held', async () =>
+        assert.equal((await proofs()).expired, 2));
+      await rm(ackGate);
+      assert.equal((await proofs())['peer-matched'], 1);
+    });
+    assert.equal((await proofs())['peer-matched'], 1);
+  } finally {
+    await rm(ackGate, { force: true });
   }
 }
