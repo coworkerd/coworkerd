@@ -66,7 +66,8 @@ export const parkedWorker = `
 
 export async function setParkedHomeHold(endpoint, enabled, signal) {
   const action = enabled ? 'hold' : 'release';
-  const url = new URL(endpoint.pathname.replace(/\/$/, '') + '/' + action, endpoint);
+  const url = new URL(endpoint);
+  url.pathname = url.pathname.replace(/\/$/, '') + '/' + action;
   url.protocol = 'http:';
   const response = await fetch(url, { headers: { connection: 'close' }, signal });
   assert.equal(response.status, 204, action + ' the home');
@@ -421,7 +422,7 @@ export async function parkedWebSocketHomePeerProof(cluster) {
   const object = Array.from({ length: 64 }, (_, index) => 'object-' + index).find(candidate => {
     const id = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('name').update(candidate).digest();
     const key = `${namespaceId}/${id.readBigUInt64BE() % BigInt(shards)}`;
-    return rank(key, home) > rank(key, front);
+    return cluster.nodes.every(node => node === home || rank(key, home) > rank(key, node));
   });
   assert.ok(object);
   const httpUrl = new URL(`/${tenant.name}/socket/`, cluster.urls[front]);
@@ -440,7 +441,7 @@ export async function parkedWebSocketHomePeerProof(cluster) {
     const next = event => once(socket, event,
       { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]) });
     try {
-      const [response] = await next('upgrade');
+      const [[response]] = await Promise.all([next('upgrade'), next('open')]);
       assert.equal(response.statusCode, 101);
       assert.equal(response.headers['x-coworkerd-managed-socket'], undefined);
       assert.equal(response.headers['x-upgrade-source'], 'ordinary-response');
