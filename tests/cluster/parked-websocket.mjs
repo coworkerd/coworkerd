@@ -165,15 +165,18 @@ export async function parkedWebSocketLifecycle(cluster) {
     assert.equal(activeRoute.parked, false);
     assert.match(activeRoute.processId, /^d\d/);
     if (expectHandoff) {
-      await eventually('the ordinary native request completes while the socket and its home stay open', async () => {
-        const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node]);
-        const completions = logs.split('\n').filter(line => line.startsWith('[phase-time] '))
-          .map(line => JSON.parse(line.slice('[phase-time] '.length)));
-        const ordinary = completions.filter(event => event.treeId === managedOpen.treeId && /^p\d/.test(event.processId));
-        assert.ok(ordinary.some(event => event.stage === 'websocket-workerd-complete' ||
-          event.stage === 'websocket-workerd-handoff-disconnected'),
-        `no native settlement in ${JSON.stringify(ordinary)}`);
-      }, { timeout: 6000 });
+      const settlement = await eventually(
+        'the ordinary native request completes while the socket and its home stay open', async () => {
+          const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node]);
+          const completions = logs.split('\n').filter(line => line.startsWith('[phase-time] '))
+            .map(line => JSON.parse(line.slice('[phase-time] '.length)));
+          const ordinary = completions.filter(event => event.treeId === managedOpen.treeId && /^p\d/.test(event.processId));
+          const settled = ordinary.find(event => event.stage === 'websocket-workerd-complete' ||
+            event.stage === 'websocket-workerd-handoff-disconnected');
+          assert.ok(settled, `no native settlement in ${JSON.stringify(ordinary)}`);
+          return settled;
+        }, { timeout: 6000 });
+      console.log('Ordinary socket bridge settlement:', JSON.stringify(settlement));
     }
     await setParkedHomeHold(url, false, AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]));
     const parked = await roles(1, 1, 0);
@@ -262,6 +265,28 @@ export async function parkedWebSocketLifecycle(cluster) {
       if (expectHandoff) assert.equal(released.webSockets.handoffDispositions['local-committed'], 1);
     } finally {
       fallback.terminate();
+    }
+  }
+
+  if (ackGate) {
+    await writeFile(ackGate, '');
+    const closeUrl = new URL(url);
+    closeUrl.search = '';
+    const closing = new WebSocket(closeUrl, { handshakeTimeout: 10000, perMessageDeflate: false });
+    const options = { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]) };
+    closing.on('error', () => {});
+    try {
+      await once(closing, 'open', options);
+      const closed = once(closing, 'close', options);
+      closing.close(1000, 'before-ack');
+      const [code, reason] = await closed;
+      assert.deepEqual([code, reason.toString()], [1000, 'before-ack']);
+      await rm(ackGate);
+      const released = await roles(0, 0, 0);
+      assert.equal(released.webSockets.handoffDispositions['local-committed-after-101'], 1);
+    } finally {
+      await rm(ackGate, { force: true });
+      closing.terminate();
     }
   }
 }

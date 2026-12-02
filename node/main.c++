@@ -5219,7 +5219,11 @@ public:
         }).eagerlyEvaluate(nullptr).fork();
         return kj::mv(pipe.ends[0]);
       }
-      if (home.canAcceptLocalHandoff()) handoff.awaitingHome = kj::Promise<std::string>(std::string(home.managedId()));
+      if (home.canAcceptLocalHandoff()) {
+        handoff.awaitingHome = kj::Promise<std::string>(std::string(home.managedId()));
+      } else {
+        server.webSockets().recordHandoffDisposition("local-leg-unavailable");
+      }
     }
     WebSocketRelay::Identity identity;
     identity.nodeId = server.placementConfig().serverId;
