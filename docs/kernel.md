@@ -13,12 +13,21 @@ pre-release tag and the SHA-256 of each published Linux archive.
    kernel, the whole cluster suite, and the profile, observe and enforce steps of
    `scripts/test-hosted-kernel.sh`. A run of selected cases does not stand in for it. A machine with a
    warm build tree does all of this faster than the hosted runners, which compile on four cores.
+   The pass covers what this repository's own check runs, because a case that only fails there costs
+   a round of forty minutes each time. So when the change comes with product code or tests, it also
+   includes the macOS build with its unit tests, and the cluster suite once with the node containers
+   held to four CPUs, which is what a hosted runner has. The cases that need the kernel's ordinary
+   test binary are selected by name and are not part of the default suite: run them and name them in
+   the result. A new or changed wait in a test names the state it waits for, and that state cannot
+   already hold before the event it stands for.
 2. After review, dispatch **Build Linux kernel archives** from product `main` with the workerd PR
    number and its full reviewed head SHA. The build checks the head, builds and tests both Linux
    architectures, profiles the threaded executable and packages the same binaries. Use the optional
    product source SHA to test a companion product change. The build is run once for a change, to
    make its archives: it is not where defects are looked for, and a failed build goes back to a
-   reproduction on the author's side. `full_cluster` also runs the product suite on both
+   reproduction on the author's side. Re-running only the failed job of a build does not give
+   archives, because the assembling job does not see the other architecture's archive from the first
+   attempt: dispatch the build again. `full_cluster` also runs the product suite on both
    architectures and belongs to release verification; between releases the product PR's own checks
    run the suite with the new pin. [Build workflow](https://github.com/coworkerd/coworkerd/actions/workflows/kernel-build.yml)
 3. Merge the workerd PR with a merge commit. The reviewed head stays in the default branch's history,
