@@ -726,6 +726,24 @@ public:
     from.alsoIngress = false;
     to.alsoIngress = true;
   }
+  void splicePeerRelay(Relay& original, Relay& replacement) {
+    KJ_ASSERT(original.tenant == replacement.tenant && original.managedId().empty() && replacement.managedId().empty());
+    auto entry = relays.extract(&original);
+    KJ_ASSERT(!entry.empty());
+    entry.value() = &replacement;
+    KJ_ASSERT(relays.insert(std::move(entry)).inserted);
+    for (auto role : {Role::INGRESS, Role::EXECUTION}) {
+      if (original.serves(role) && !replacement.serves(role)) {
+        auto& tenants = open[index(role)];
+        auto found = tenants.find(original.tenant);
+        KJ_ASSERT(found != tenants.end());
+        if (--found->second == 0) tenants.erase(found);
+      } else if (replacement.serves(role) && !original.serves(role)) {
+        ++open[index(role)][replacement.tenant];
+        ++openedTotal[index(role)];
+      }
+    }
+  }
   void closed(Relay& relay, const Ended& ended, const std::optional<Ended>& localIngress = {},
       bool handedOff = false) {
     relays.erase(&relay);
@@ -4544,18 +4562,20 @@ public:
     }
     if (durableLog != nullptr && !durableProcessId.empty())
       durableLog->objectConnectionClosed(durableObject, durableProcessId, durableGeneration);
-    if (!started || !tracked) return;
+    if (!started) return;
     // Ended from outside before its own end: the request it runs in was canceled -- at the executing node, because the
     // ingress side went away (its peer session broke).
     if (!runEnded && cause.empty()) {
       cause = role == WebSocketRegistry::Role::EXECUTION ? "ingress-lost" : "cancelled";
       if (direction.empty()) direction = "client";
     }
-    registry.closed(*this, ended(),
-        alsoIngress ? std::optional(ended(WebSocketRegistry::Role::INGRESS)) : std::nullopt, handedOff);
-    if (!handedOff) {
-      log("close", role);
-      if (alsoIngress) log("close", WebSocketRegistry::Role::INGRESS);
+    if (registered) {
+      registry.closed(*this, ended(),
+          alsoIngress ? std::optional(ended(WebSocketRegistry::Role::INGRESS)) : std::nullopt, handedOff);
+      if (!handedOff) {
+        log("close", role);
+        if (alsoIngress) log("close", WebSocketRegistry::Role::INGRESS);
+      }
     }
     if (hooks.ended) hooks.ended();
     if (managedInput && managedInput->local && managedInput->local->committed) {
@@ -4673,6 +4693,9 @@ public:
     relay->peerSpliced = true;
     relay->toWorker = toWorker;
     relay->toClient = toClient;
+    registry.splicePeerRelay(*this, *relay);
+    registered = false;
+    relay->registered = true;
     return relay;
   }
   OriginalLegs releaseOriginalLegs() {
@@ -4799,8 +4822,9 @@ public:
   kj::Promise<void> run() {
     started = true;
     startedAt = monotonicTimeMs();
-    if (tracked) {
+    if (tracked && !registered) {
       registry.opened(*this);
+      registered = true;
       if (alsoIngress) log("open", WebSocketRegistry::Role::INGRESS);
       log("open", role);
     }
@@ -5238,6 +5262,7 @@ private:
   bool started = false, runEnded = false, closing = false, outerClosed = false, innerClosed = false, outerBroken = false,
       innerBroken = false, innerFailed = false, closeGraceExpired = false, handedOff = false;
   bool peerSpliced = false;
+  bool registered = false;
   const bool tracked;
   // A parked home may adopt only during delivery. Its close reply can arrive later in the grace period.
   enum class SyntheticClose { NONE, DELIVERING, SETTLED };
@@ -5998,7 +6023,6 @@ struct ObjectInvocationData {
   // A stateless Worker's call: its child allocation in the caller's tree. None: an object's call (callerObjectId).
   std::optional<ChildAllocation> allocation;
   std::string callerNamespaceId, callerObjectId;
-  std::string definitionIdentity;
 };
 
 class PeerSocketHandoffReceipt final: public rpc::PeerSocketHandoff::Server {
@@ -6015,11 +6039,14 @@ public:
     auto authority = home.getAuthority();
     const auto definition = home.getDefinition();
     const auto identity = std::string_view(definition.begin(), definition.size());
+    const bool matchesDefinition = definitionIdentity.ends_with(':')
+        ? identity.size() == definitionIdentity.size() + SHA256_DIGEST_LENGTH * 2 && identity.starts_with(definitionIdentity)
+        : identity == definitionIdentity;
     const auto* member = server.member(node);
     if (member == nullptr || member->epoch != std::to_string(nodeEpoch) || member->state != "active" ||
         params.getNonce() != nonce.c_str() || home.getNodeId() != node.c_str() || home.getNodeEpoch() != nodeEpoch ||
         home.getNamespaceId() != namespaceId.c_str() || home.getObjectId() != objectId.c_str() ||
-        !identity.starts_with(definitionIdentity) || home.getFacet() > UINT16_MAX || authority.getGeneration() == 0 ||
+        !matchesDefinition || home.getFacet() > UINT16_MAX || authority.getGeneration() == 0 ||
         authority.getSocketId() != authority.getInvocationId() || !safeName(authority.getInvocationId().cStr()) ||
         authority.getShardEpoch() == 0 || authority.getDataEpoch() == 0 ||
         (shardEpoch != 0 && authority.getShardEpoch() != shardEpoch) ||
@@ -6640,7 +6667,7 @@ public:
   // A request to a Durable Object, to the node that owns its shard: refused or not connected -- nothing ran, the caller
   // may look for the owner again --, accepted, or uncertain once sent.
   kj::Promise<InvocationAttempt> tryOpenObject(std::string targetServerId, ObjectInvocationData invocation,
-      std::string address = {}) {
+      const VersionDefinition& version, std::string address = {}) {
     const auto& config = server.placementConfig();
     if (address.empty()) {
       auto peer = server.member(targetServerId);
@@ -6689,8 +6716,7 @@ public:
       remote.setOrderSequence(allocation.orderSequence);
       remote.setIngressServerId(allocation.ingressServerId.c_str());
       if (allocation.requestLease) remote.setCallerLease(kj::heap<CallerLeaseServer>(allocation.requestLease));
-      if (!invocation.definitionIdentity.empty() && !target.isDatabase() && !target.alarmAtUnixMs &&
-          invocation.destinationEpoch != 0 &&
+      if (!target.isDatabase() && !target.alarmAtUnixMs && invocation.destinationEpoch != 0 &&
           (connection->negotiatedPeerCapabilities() & coworkerd::PEER_SOCKET_HANDOFF)) {
         if (auto parent = server.socketHandoffParent(allocation)) {
           auto& sockets = server.webSockets();
@@ -6699,9 +6725,15 @@ public:
           candidate->nodeEpoch = invocation.destinationEpoch;
           auto nonce = sockets.offerHandoff(*parent, candidate);
           if (!nonce.empty()) {
+            auto definitionIdentity = version.definitionHash + ":";
+            if (target.platformClass) {
+              const auto limits = server.namedLimits(version.workerId);
+              definitionIdentity = coworkerd::platformCopyKey(coworkerd::tenantOf(version.workerId),
+                  target.platformClass->definition, version, std::min(limits.cpuMs, 30000u), limits.memoryMiB);
+            }
             remote.setSocketHandoffNonce(nonce.c_str());
             remote.setSocketHandoff(kj::heap<PeerSocketHandoffReceipt>(server, nonce, std::move(*parent),
-                targetServerId, invocation.destinationEpoch, target, std::move(invocation.definitionIdentity)));
+                targetServerId, invocation.destinationEpoch, target, std::move(definitionIdentity)));
             handoff = std::move(candidate);
             sockets.keepManagedTransport(timer.afterDelay(SOCKET_HANDOFF_OFFER_LIFETIME)
                 .then([&sockets, nonce = std::move(nonce)]() { sockets.expireHandoff(nonce); }));
@@ -8377,18 +8409,8 @@ public:
       line.node = route.nodeId;
       request.target.shardEpoch = route.epoch;
       request.target.dataEpoch = route.dataEpoch;
-      std::string definitionIdentity;
-      if (request.allocation && !request.target.isDatabase() && !request.target.alarmAtUnixMs) {
-        if (const auto& platform = request.target.platformClass) {
-          const auto limits = server.namedLimits(version->workerId);
-          definitionIdentity = coworkerd::platformCopyKey(coworkerd::tenantOf(version->workerId), platform->definition,
-              *version, std::min(limits.cpuMs, 30000u), limits.memoryMiB);
-        } else {
-          definitionIdentity = version->definitionHash + ":";
-        }
-      }
       auto result = co_await peerForwarder.tryOpenObject(route.nodeId, {workerId, request.target, route.epoch, route.nodeEpoch,
-          request.allocation, request.callerNamespaceId, request.callerObjectId, std::move(definitionIdentity)}, route.address);
+          request.allocation, request.callerNamespaceId, request.callerObjectId}, *version, route.address);
       if (!result.failure) {
         if (!designated) shards.confirmed(request.target.namespaceId, request.target.shard, route.epoch);
         shards.forwarded(designated, "accepted");
