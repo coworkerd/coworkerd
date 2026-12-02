@@ -4,7 +4,10 @@
 #include <kj/timer.h>
 #include <sys/socket.h>
 
+#include <algorithm>
 #include <future>
+#include <string>
+#include <vector>
 
 namespace {
 namespace rpc = coworkerd::v1::rpc;
@@ -137,8 +140,714 @@ void exerciseSession() {
   KJ_REQUIRE(budget->snapshot().owned(kind) == 0, "socket close returns the descriptor credit");
   KJ_REQUIRE(child.get() == 2);
 }
+
+class ExecutionBootstrap final: public rpc::NativeExecutionSession::Server {
+public:
+  using Opens = std::vector<std::pair<std::string, uint64_t>>;
+
+  ExecutionBootstrap(coworkerd::NativeExecutionEndpoint endpoint, uint& dispatches, Opens& opens)
+      : endpoint(endpoint), dispatches(dispatches), opens(opens) {}
+
+  kj::Promise<void> open(OpenContext context) override {
+    const auto params = context.getParams();
+    const auto attempt = params.getAttempt();
+    KJ_REQUIRE(coworkerd::NativeExecutionEndpoint::read(attempt.getEndpoint()) == endpoint);
+    KJ_REQUIRE(attempt.getSequence() > lastSequence);
+    lastSequence = attempt.getSequence();
+    opens.emplace_back(attempt.getInvocationId().cStr(), lastSequence);
+    auto result = context.getResults().initResult();
+    result.setAttempt(attempt);
+    const auto descriptor = params.getCfBlobJson();
+    if (descriptor == "capacity" || descriptor == "stale" || descriptor == "unknown-owner" ||
+        descriptor == "unknown-refusal") {
+      if (descriptor == "stale") {
+        result.getAttempt().getEndpoint().setExecutionIncarnation(endpoint.executionIncarnation + 1);
+      }
+      auto refused = result.initRefused();
+      refused.setReason(descriptor == "unknown-refusal" ? static_cast<rpc::NativeExecutionRefusal>(65535)
+          : rpc::NativeExecutionRefusal::CAPACITY);
+      refused.setOwner(descriptor == "unknown-owner" ? static_cast<rpc::NativeResourceOwner>(65535)
+          : rpc::NativeResourceOwner::MAILBOX);
+      refused.setResource(rpc::NativeResource::MEMORY);
+      return kj::READY_NOW;
+    }
+    if (descriptor == "unset") return kj::READY_NOW;
+    if (params.hasLease()) {
+      return params.getLease().whenEndedRequest().send().ignoreResult().then(
+          [this, context = kj::mv(context)]() mutable {
+        context.getResults().getResult().initPrepared().setDispatcher(kj::heap<Dispatcher>(dispatches));
+      });
+    }
+    auto prepared = result.initPrepared();
+    prepared.setDispatcher(kj::heap<Dispatcher>(dispatches));
+    prepared.setBudgetAccepted(params.getBudgetTicket() != 0);
+    return kj::READY_NOW;
+  }
+
+private:
+  coworkerd::NativeExecutionEndpoint endpoint;
+  uint& dispatches;
+  Opens& opens;
+  uint64_t lastSequence = 0;
+};
+
+kj::Promise<void> acknowledgeRegistration(kj::AsyncIoStream& stream, coworkerd::NativeExecutionEndpoint endpoint,
+    bool stale = false, bool durable = false, kj::byte accepted = 'A') {
+  kj::byte byte;
+  co_await stream.read(kj::arrayPtr(&byte, 1));
+  KJ_REQUIRE(byte == 'S');
+  std::string body;
+  do {
+    co_await stream.read(kj::arrayPtr(&byte, 1));
+    KJ_REQUIRE(body.size() < 4096);
+    if (byte != '\n') body.push_back(byte);
+  } while (byte != '\n');
+  capnp::MallocMessageBuilder request;
+  auto offer = request.initRoot<rpc::NativeExecutionRegistration>();
+  capnp::JsonCodec().decode(kj::arrayPtr(body.data(), body.size()), offer);
+  KJ_REQUIRE(offer.getProcessIdentity() == "fixture:42" &&
+      offer.getProtocol() == rpc::NATIVE_EXECUTION_SESSION_PROTOCOL);
+  if (durable) {
+    KJ_REQUIRE(offer.getDurableRouteJson() == "route" && offer.getReuseRegisteredSession());
+  } else {
+    KJ_REQUIRE(offer.getOrdinaryRoute() == "route" && offer.getReuseRegisteredSession());
+  }
+  auto requested = endpoint;
+  requested.executionOwner = requested.executionIncarnation = 0;
+  requested.sessionIncarnation = 0;
+  KJ_REQUIRE(coworkerd::NativeExecutionEndpoint::read(offer.getEndpoint()) == requested);
+  if (stale) ++endpoint.processGeneration;
+  co_await stream.write(kj::arrayPtr(&accepted, 1));
+  capnp::MallocMessageBuilder reply;
+  endpoint.write(reply.initRoot<rpc::NativeExecutionEndpoint>());
+  co_await capnp::writeMessage(stream, reply);
+}
+
+void exerciseExecutionReceipts() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  TaskErrors errors;
+  kj::TaskSet deferredDeletes(errors);
+  uint dispatches = 0;
+  ExecutionBootstrap::Opens opens;
+  int fds[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+  auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
+  session->setStream(io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[0])));
+  auto peer = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[1]));
+  const coworkerd::NativeExecutionEndpoint endpoint{0, "fixture-epoch", 42, 3, 2, 1};
+  coworkerd::CoarseTwoPartyServer server(
+      rpc::NativeExecutionSession::Client(kj::heap<ExecutionBootstrap>(endpoint, dispatches, opens)));
+  auto listening = acknowledgeRegistration(*peer, endpoint).then([&] { return server.accept(*peer); })
+      .eagerlyEvaluate(nullptr);
+  auto requested = endpoint;
+  requested.executionOwner = requested.executionIncarnation = 0;
+  requested.sessionIncarnation = 0;
+  auto registration = timer.timeoutAfter(5 * kj::SECONDS,
+      session->registerExecution({}, "fixture:42", requested, "route", false)).wait(io.waitScope);
+  const auto& result = KJ_REQUIRE_NONNULL(registration);
+  KJ_REQUIRE(result.endpoint == endpoint && !result.reuseRegisteredSession);
+
+  auto submitted = session->whenFirstOpenSubmitted();
+  ExecutionBootstrap::Opens registered;
+  auto registerAttempt = [&](const coworkerd::NativeExecutionAttempt& attempt) {
+    KJ_REQUIRE(attempt.endpoint == endpoint);
+    registered.emplace_back(attempt.invocationId.cStr(), attempt.sequence);
+  };
+  {
+    auto a = session->prepareOpen("A", "accepted");
+    {
+      auto abandoned = session->prepareOpen("abandoned", "accepted");
+      timer.afterDelay(1 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+    KJ_REQUIRE(!submitted.poll(io.waitScope));
+    auto b = session->prepareOpen("B", "accepted");
+    auto sentB = b.send([&](const coworkerd::NativeExecutionAttempt& attempt) {
+      KJ_REQUIRE(opens.empty(), "the attempt must be registered before the peer can see it");
+      registerAttempt(attempt);
+      try {
+        (void)a.send(registerAttempt);
+        KJ_FAIL_REQUIRE("attempt registration submitted another request reentrantly");
+      } catch (const kj::Exception& error) {
+        KJ_REQUIRE(error.getDescription().contains("during attempt registration"), error);
+      }
+    });
+    auto sentA = a.send(registerAttempt);
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(submitted)).wait(io.waitScope);
+    KJ_REQUIRE(!session->abandonUnopened());
+    auto firstReady = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(sentB)).wait(io.waitScope);
+    auto secondReady = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(sentA)).wait(io.waitScope);
+    KJ_REQUIRE(firstReady.is<coworkerd::NativeExecutionPrepared>() &&
+        secondReady.is<coworkerd::NativeExecutionPrepared>());
+    const ExecutionBootstrap::Opens expected{{"B", 1}, {"A", 2}};
+    KJ_REQUIRE(opens == expected && registered == expected,
+        "every submitted open arrives in submission order, and an abandoned open consumes no sequence");
+  }
+
+  auto open = [&](kj::StringPtr id, kj::StringPtr descriptor, uint64_t ticket = 0) {
+    return timer.timeoutAfter(5 * kj::SECONDS,
+        session->prepareOpen(id, descriptor, kj::none, nullptr, ticket).send(registerAttempt)).wait(io.waitScope);
+  };
+  auto expectFailure = [&](kj::Promise<coworkerd::NativeExecutionOpenResult> response, kj::StringPtr expected) {
+    try {
+      (void)timer.timeoutAfter(5 * kj::SECONDS, kj::mv(response)).wait(io.waitScope);
+    } catch (const kj::Exception& error) {
+      KJ_REQUIRE(error.getDescription().contains(expected), error);
+      return;
+    }
+    KJ_FAIL_REQUIRE("native open unexpectedly returned a receipt");
+  };
+
+  auto started = kj::newPromiseAndFulfiller<void>();
+  auto canceled = kj::newPromiseAndFulfiller<void>();
+  using coworkerd::NativeExecutionBytes;
+  auto nodeOpenMemory = std::make_shared<coworkerd::NativeExecutionByteBudget>(4ull << 20);
+  const auto openKind = static_cast<size_t>(NativeExecutionBytes::OPEN);
+  constexpr uint64_t heldOpenBytes = 4096 + 4;
+  {
+    auto heldOpenCredit = session->reserveOpenWrite(nodeOpenMemory, heldOpenBytes);
+    auto waiting = session->prepareOpen("first", "held", kj::none, nullptr, 0,
+        rpc::NativeLeaseControl::Client(kj::heap<WaitingLease>(*started.fulfiller, *canceled.fulfiller)))
+        .send(registerAttempt).fork();
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(started.promise)).wait(io.waitScope);
+    auto busyRemainder = session->reserveOpenWrite(nodeOpenMemory,
+        coworkerd::NativeRpcSession::OPEN_WRITE_LIMIT - heldOpenBytes);
+    KJ_REQUIRE(nodeOpenMemory->snapshot()[openKind] == coworkerd::NativeRpcSession::OPEN_WRITE_LIMIT);
+    const auto sentBefore = registered.size();
+    try {
+      (void)session->reserveOpenWrite(nodeOpenMemory, heldOpenBytes);
+      KJ_FAIL_REQUIRE("a busy session admitted another open after using its entire memory budget");
+    } catch (const kj::Exception& error) {
+      KJ_REQUIRE(error.getType() == kj::Exception::Type::OVERLOADED &&
+          error.getDescription().contains("node native open memory"), error);
+    }
+    KJ_REQUIRE(registered.size() == sentBefore && opens.size() == sentBefore);
+    KJ_REQUIRE(nodeOpenMemory->snapshot()[openKind] == coworkerd::NativeRpcSession::OPEN_WRITE_LIMIT,
+        "refusal must return the node side of the failed reservation");
+    busyRemainder.reset();
+    KJ_REQUIRE(nodeOpenMemory->snapshot()[openKind] == heldOpenBytes);
+    expectFailure(timer.timeoutAfter(1 * kj::MILLISECONDS, waiting.addBranch()), "timed out");
+    auto receiptObserver = waiting.addBranch();
+    auto prepared = open("second", "accepted", 7);
+    auto& ready = prepared.get<coworkerd::NativeExecutionPrepared>();
+    KJ_REQUIRE(ready.budgetAccepted);
+    timer.timeoutAfter(5 * kj::SECONDS, ready.dispatcher.getHttpServiceRequest().send()).wait(io.waitScope);
+    KJ_REQUIRE(!receiptObserver.poll(io.waitScope) && dispatches == 1);
+    KJ_REQUIRE(std::count_if(opens.begin(), opens.end(),
+        [](const auto& open) { return open.first == "first"; }) == 1);
+  }
+  KJ_REQUIRE(nodeOpenMemory->snapshot()[openKind] == 0);
+  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(canceled.promise)).wait(io.waitScope);
+
+  auto capacityAttempt = session->prepareOpen("third", "capacity");
+  auto capacity = timer.timeoutAfter(5 * kj::SECONDS,
+      capacityAttempt.send(registerAttempt)).wait(io.waitScope);
+  auto& refusal = capacity.get<coworkerd::NativeExecutionRefused>();
+  KJ_REQUIRE(refusal.reason == rpc::NativeExecutionRefusal::CAPACITY &&
+      refusal.owner == rpc::NativeResourceOwner::MAILBOX && refusal.resource == rpc::NativeResource::MEMORY);
+  try {
+    (void)capacityAttempt.send(registerAttempt);
+    KJ_FAIL_REQUIRE("the node submitted the same native attempt twice");
+  } catch (const kj::Exception& error) {
+    KJ_REQUIRE(error.getDescription().contains("already submitted"), error);
+  }
+  expectFailure(session->prepareOpen("fourth", "stale").send(registerAttempt), "different attempt");
+  expectFailure(session->prepareOpen("fifth", "unset").send(registerAttempt), "no disposition");
+  expectFailure(session->prepareOpen("future-refusal", "unknown-refusal").send(registerAttempt), "unknown refusal");
+  expectFailure(session->prepareOpen("future-owner", "unknown-owner").send(registerAttempt), "known owner and resource");
+
+  auto received = kj::newPromiseAndFulfiller<void>();
+  auto dropped = kj::newPromiseAndFulfiller<void>();
+  auto unanswered = session->prepareOpen("sixth", "held", kj::none, nullptr, 0,
+      rpc::NativeLeaseControl::Client(kj::heap<WaitingLease>(*received.fulfiller, *dropped.fulfiller)))
+      .send(registerAttempt);
+  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(received.promise)).wait(io.waitScope);
+  listening = nullptr;
+  peer = nullptr;
+  try {
+    (void)timer.timeoutAfter(5 * kj::SECONDS, kj::mv(unanswered)).wait(io.waitScope);
+    KJ_FAIL_REQUIRE("an unanswered open had a receipt after disconnect");
+  } catch (const kj::Exception& error) {
+    KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED, error);
+  }
+  KJ_REQUIRE(opens.size() == 10 && opens == registered && dispatches == 1);
+  session.reset();
+  timer.timeoutAfter(5 * kj::SECONDS, deferredDeletes.onEmpty()).wait(io.waitScope);
+}
+
+void exerciseExistingExecutionHint() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  TaskErrors errors;
+  kj::TaskSet deferredDeletes(errors);
+  const coworkerd::NativeExecutionEndpoint endpoint{0, "fixture-epoch", 42, 3, 2, 1};
+  const coworkerd::NativeExecutionEndpoint requested{0, "fixture-epoch", 42, 0, 0, 0};
+  for (auto [durable, stale]: {std::pair{false, false}, std::pair{false, true},
+                                  std::pair{true, false}, std::pair{true, true}}) {
+    int fds[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
+    session->setStream(io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[0])));
+    auto peer = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[1]));
+    auto listening = acknowledgeRegistration(*peer, endpoint, stale, durable, 'H').eagerlyEvaluate(nullptr);
+    try {
+      auto reply = timer.timeoutAfter(5 * kj::SECONDS,
+          session->registerExecution({}, "fixture:42", requested, "route", durable)).wait(io.waitScope);
+      KJ_REQUIRE(!stale && KJ_REQUIRE_NONNULL(reply).endpoint == endpoint &&
+          KJ_REQUIRE_NONNULL(reply).reuseRegisteredSession);
+    } catch (const kj::Exception& error) {
+      KJ_REQUIRE(stale && error.getDescription().contains("different generation or session"), error);
+    }
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(listening)).wait(io.waitScope);
+    KJ_REQUIRE(session->getFd() == kj::none, "a route confirmation does not retain its lookup socket");
+  }
+}
+
+kj::Promise<void> refuseRegistration(kj::AsyncIoStream& stream, kj::ArrayPtr<const kj::byte> receipt) {
+  char byte;
+  do {
+    co_await stream.read(kj::arrayPtr(&byte, 1).asBytes());
+  } while (byte != '\n');
+  co_await stream.write(receipt);
+  stream.shutdownWrite();
+}
+
+void reportRegistrationResource() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  TaskErrors errors;
+  kj::TaskSet deferredDeletes(errors);
+  using Resource = coworkerd::v1::rpc::NativeResource;
+  for (auto resource: {Resource::DESCRIPTORS, Resource::MEMORY, Resource::UNSPECIFIED}) {
+    int fds[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
+    session->setStream(io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[0])));
+    auto peer = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[1]));
+    const kj::byte reply[] = {'L', static_cast<kj::byte>(resource)};
+    auto listening = refuseRegistration(*peer, kj::arrayPtr(reply, 2)).eagerlyEvaluate(nullptr);
+    const coworkerd::NativeExecutionEndpoint requested{0, "fixture-epoch", 42, 0, 0, 0};
+    try {
+      (void)timer.timeoutAfter(5 * kj::SECONDS,
+          session->registerExecution({}, "fixture:42", requested, "route", false)).wait(io.waitScope);
+      KJ_FAIL_REQUIRE("resource refusal became a registered session");
+    } catch (const kj::Exception& error) {
+      const auto code = coworkerd::rpcFailureCode(error);
+      if (resource == Resource::UNSPECIFIED) {
+        KJ_REQUIRE(code == coworkerd::NATIVE_REGISTRATION_UNCERTAIN);
+        KJ_REQUIRE(error.getDescription().contains("invalid native execution registration resource"));
+      } else {
+        KJ_REQUIRE(code == coworkerd::NATIVE_REGISTRATION_CAPACITY);
+        KJ_REQUIRE(error.getType() == kj::Exception::Type::OVERLOADED);
+        KJ_REQUIRE(error.getDescription().contains(
+            resource == Resource::MEMORY ? "memory" : "descriptors"));
+      }
+    }
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(listening)).wait(io.waitScope);
+    KJ_REQUIRE(session->getFd() == kj::none);
+  }
+}
+
+void reportRegistrationUnavailable() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  TaskErrors errors;
+  kj::TaskSet deferredDeletes(errors);
+  using Cause = coworkerd::v1::rpc::NativeRegistrationUnavailableCause;
+  const kj::byte timeout[] = {'U', static_cast<kj::byte>(Cause::COPY_HANDOFF_TIMEOUT)};
+  const kj::byte loadTimeout[] = {'U', static_cast<kj::byte>(Cause::COPY_LOAD_TIMEOUT)};
+  const kj::byte startup[] = {'U', static_cast<kj::byte>(Cause::STARTUP)};
+  const kj::byte unknownCause[] = {'U', 255};
+  const kj::byte unknownKind[] = {'?', static_cast<kj::byte>(Cause::COPY_HANDOFF_TIMEOUT)};
+  const kj::byte truncatedUnavailable[] = {'U'};
+  const kj::byte truncatedCapacity[] = {'L'};
+  struct TestCase {
+    kj::ArrayPtr<const kj::byte> reply;
+    const char* code;
+    const char* reason;
+  };
+  const TestCase cases[] = {
+    {kj::arrayPtr(timeout, 2), coworkerd::NATIVE_REGISTRATION_UNAVAILABLE, "copy-handoff-timeout"},
+    {kj::arrayPtr(loadTimeout, 2), coworkerd::NATIVE_REGISTRATION_UNAVAILABLE, "copy-load-timeout"},
+    {kj::arrayPtr(startup, 2), coworkerd::NATIVE_REGISTRATION_UNAVAILABLE, "startup"},
+    {kj::arrayPtr(unknownCause, 2), coworkerd::NATIVE_REGISTRATION_UNAVAILABLE,
+        "native execution owner unavailable before submission"},
+    {kj::arrayPtr(unknownKind, 2), coworkerd::NATIVE_REGISTRATION_UNCERTAIN,
+        "invalid native execution registration receipt"},
+    {kj::arrayPtr(truncatedUnavailable, 1), coworkerd::NATIVE_REGISTRATION_UNCERTAIN, nullptr},
+    {kj::arrayPtr(truncatedCapacity, 1), coworkerd::NATIVE_REGISTRATION_UNCERTAIN, nullptr},
+  };
+  for (const auto& test: cases) {
+    int fds[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
+    session->setStream(io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[0])));
+    auto peer = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[1]));
+    auto listening = refuseRegistration(*peer, test.reply).eagerlyEvaluate(nullptr);
+    const coworkerd::NativeExecutionEndpoint requested{0, "fixture-epoch", 42, 0, 0, 0};
+    try {
+      (void)timer.timeoutAfter(5 * kj::SECONDS,
+          session->registerExecution({}, "fixture:42", requested, "route", false)).wait(io.waitScope);
+      KJ_FAIL_REQUIRE("refused registration became a session");
+    } catch (const kj::Exception& error) {
+      KJ_REQUIRE(coworkerd::rpcFailureCode(error) == test.code, error);
+      if (test.reason != nullptr) KJ_REQUIRE(error.getDescription() == test.reason, error);
+    }
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(listening)).wait(io.waitScope);
+    KJ_REQUIRE(session->getFd() == kj::none);
+  }
+}
+
+void rejectStaleRegistration() {
+  auto io = kj::setupAsyncIo();
+  TaskErrors errors;
+  kj::TaskSet deferredDeletes(errors);
+  int fds[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+  auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
+  session->setStream(io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[0])));
+  auto peer = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[1]));
+  const coworkerd::NativeExecutionEndpoint endpoint{0, "fixture-epoch", 42, 3, 2, 1};
+  const coworkerd::NativeExecutionEndpoint requested{0, "fixture-epoch", 42, 0, 0, 0};
+  auto stale = acknowledgeRegistration(*peer, endpoint, true).eagerlyEvaluate(nullptr);
+  auto& timer = io.provider->getTimer();
+  try {
+    (void)timer.timeoutAfter(5 * kj::SECONDS,
+        session->registerExecution({}, "fixture:42", requested, "route", false)).wait(io.waitScope);
+    KJ_FAIL_REQUIRE("node accepted the wrong process generation");
+  } catch (const kj::Exception& error) {
+    KJ_REQUIRE(error.getDescription().contains("different generation or session"), error);
+  }
+  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(stale)).wait(io.waitScope);
+  KJ_REQUIRE(session->getFd() == kj::none, "the failed registration owns no transport");
+}
+class WholeSocket final: public capnp::WebSocket::Server {
+public:
+  WholeSocket(size_t& messages, bool& stalled, kj::Promise<void> blocked)
+      : messages(messages), stalled(stalled), blocked(kj::mv(blocked)) {}
+
+  kj::Promise<void> sendText(SendTextContext context) override {
+    auto text = context.getParams().getText();
+    const size_t expected = messages == 0 ? 137 : 79'001;
+    KJ_REQUIRE(text.size() == expected && text[expected - 1] == 'z');
+    ++messages;
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> sendData(SendDataContext context) override {
+    auto data = context.getParams().getData();
+    KJ_REQUIRE(data.size() == 95'731 && data[95'730] == 73);
+    stalled = true;
+    ++messages;
+    return kj::mv(blocked).attach(kj::defer([&pending = stalled] { pending = false; }));
+  }
+
+private:
+  size_t& messages;
+  bool& stalled;
+  kj::Promise<void> blocked;
+};
+
+void exerciseNativeWebSocket() {
+  namespace native = coworkerd::native;
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+  auto io = kj::setupAsyncIo();
+  auto left = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[0]));
+  auto right = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[1]));
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  std::array<size_t, 2> used = {};
+  auto createTransfer = [&](kj::Maybe<int> fd) {
+    return std::make_shared<native::BulkTransport>(fd, [&used](size_t bytes, bool outgoing) -> kj::Own<void> {
+      used[outgoing] += bytes;
+      return kj::heap<size_t>(bytes).attach(kj::defer([&used, bytes, outgoing] { used[outgoing] -= bytes; }));
+    });
+  };
+  auto sending = createTransfer(left->getFd());
+  auto receiving = createTransfer(right->getFd());
+  size_t messages = 0;
+  bool stalled = false;
+  auto hold = kj::newPromiseAndFulfiller<void>();
+  capnp::WebSocket::Client deliver = kj::heap<WholeSocket>(messages, stalled, kj::mv(hold.promise));
+  coworkerd::CoarseTwoPartyServer server(capnp::Capability::Client(
+      kj::heap<native::SocketReceiver>(kj::mv(deliver), receiving)));
+  TaskErrors errors;
+  kj::TaskSet tasks(errors);
+  tasks.add(server.accept(*right));
+  coworkerd::CoarseTwoPartyClient client(*left);
+  auto receiver = client.bootstrap().castAs<native::WireSocket>();
+  capnp::WebSocket::Client source = kj::heap<native::SocketSender>(kj::cp(receiver), sending);
+  for (const size_t textBytes: {137, 79'001}) {
+    auto message = source.sendTextRequest();
+    auto chars = message.initText(textBytes).asArray();
+    std::memset(chars.begin(), 'z', chars.size());
+    timer.timeoutAfter(2 * kj::SECONDS, message.send()).wait(wait);
+    KJ_REQUIRE(used[0] == 0 && used[1] == 0, "complete text releases both directions");
+  }
+  KJ_REQUIRE(messages == 2);
+  {
+    auto request = source.sendDataRequest();
+    constexpr size_t binaryBytes = 95'731;
+    auto data = request.initData(binaryBytes);
+    std::memset(data.begin(), 73, data.size());
+    auto completed = request.send();
+    const auto limit = timer.now() + 2 * kj::SECONDS;
+    while (!stalled && timer.now() < limit) timer.afterDelay(kj::MILLISECONDS).wait(wait);
+    KJ_REQUIRE(stalled, "the complete binary message reached the slow consumer");
+    const auto socketWindow = sending->writeCredits().window;
+    const auto window = socketWindow + socketWindow / 128 + 2 * (native::BulkTransport::FRAGMENT_BYTES + 512);
+    KJ_REQUIRE(messages == 3 && !completed.poll(wait));
+    KJ_REQUIRE(used[0] == 2 * binaryBytes + (16 << 10) && used[1] == binaryBytes + (16 << 10) + window);
+    hold.fulfiller->fulfill();
+    timer.timeoutAfter(2 * kj::SECONDS, kj::mv(completed)).wait(wait);
+  }
+  KJ_REQUIRE(used[0] == 0 && used[1] == 0);
+
+  auto start = receiver.startMessageRequest();
+  start.setSequence(4);
+  start.setBytes(20'000);
+  auto assembling = timer.timeoutAfter(2 * kj::SECONDS, start.send()).wait(wait);
+  auto part = assembling.getBody().writeRequest();
+  part.initBytes(8192);
+  part.send().wait(wait);
+  KJ_REQUIRE(used[0] > 20'000 && messages == 3);
+  assembling.getReceipt().abortRequest().send().wait(wait);
+  KJ_REQUIRE(used[0] == 0 && used[1] == 0 && messages == 3, "partial message cancelled without delivery");
+}
+
+class HeldBody final: public capnp::ByteStream::Server {
+public:
+  HeldBody(size_t& received, kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>>& acknowledge)
+      : received(received), acknowledge(acknowledge) {}
+
+  kj::Promise<void> write(WriteContext context) override {
+    KJ_REQUIRE(acknowledge == kj::none);
+    received = context.getParams().getBytes().size();
+    auto write = kj::newPromiseAndFulfiller<void>();
+    acknowledge = kj::mv(write.fulfiller);
+    return write.promise.attach(kj::defer([&pending = acknowledge] { pending = kj::none; }));
+  }
+
+private:
+  size_t& received;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>>& acknowledge;
+};
+
+void exerciseNativeBodyWindow() {
+  namespace native = coworkerd::native;
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+  auto io = kj::setupAsyncIo();
+  auto left = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[0]));
+  auto right = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[1]));
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  std::array<size_t, 2> used = {};
+  auto capacity = [&used](size_t bytes, bool outgoing) -> kj::Own<void> {
+    used[outgoing] += bytes;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&used, bytes, outgoing] { used[outgoing] -= bytes; }));
+  };
+  auto sender = std::make_shared<native::BulkTransport>(left->getFd(), capacity);
+  auto receiver = std::make_shared<native::BulkTransport>(right->getFd(), capacity);
+  size_t received = 0;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> acknowledge;
+  capnp::ByteStream::Client downstream = kj::heap<HeldBody>(received, acknowledge);
+  coworkerd::CoarseTwoPartyServer server(capnp::Capability::Client(
+      kj::heap<native::BodyReceiver>(kj::mv(downstream), receiver)));
+  TaskErrors errors;
+  kj::TaskSet tasks(errors);
+  tasks.add(server.accept(*right));
+  coworkerd::CoarseTwoPartyClient client(*left);
+  auto source = native::crossBody(client.bootstrap().castAs<capnp::ByteStream>(), sender, true);
+  auto borrow = source.getSubstreamRequest();
+  borrow.setCallback(kj::heap<capnp::ByteStream::SubstreamCallback::Server>());
+  auto substream = timer.timeoutAfter(2 * kj::SECONDS, borrow.send()).wait(wait).getSubstream();
+
+  // Acknowledging a small write returns both byte charges while the stream stays open.
+  constexpr size_t smallBytes = 137;
+  {
+    KJ_REQUIRE(used[0] == 0 && used[1] == 0);
+    auto write = substream.writeRequest();
+    write.initBytes(smallBytes);
+    auto written = write.send().eagerlyEvaluate(nullptr);
+    const auto deadline = timer.now() + 2 * kj::SECONDS;
+    while (acknowledge == kj::none && timer.now() < deadline) timer.afterDelay(kj::MILLISECONDS).wait(wait);
+    KJ_REQUIRE(acknowledge != kj::none && received == smallBytes && !written.poll(wait));
+    KJ_REQUIRE(used[0] == 2 * smallBytes + 4096 && used[1] == 2 * smallBytes + 4096);
+    KJ_REQUIRE(sender->writeCredits().bytes == smallBytes + 4096 && sender->writeCredits().senders == 1);
+    KJ_ASSERT_NONNULL(acknowledge)->fulfill();
+    timer.timeoutAfter(2 * kj::SECONDS, kj::mv(written)).wait(wait);
+    KJ_REQUIRE(acknowledge == kj::none && used[0] == 0 && used[1] == 0);
+    KJ_REQUIRE(sender->writeCredits().bytes == 0 && sender->writeCredits().senders == 0);
+  }
+
+  auto streamWrite = substream.writeRequest();
+  streamWrite.initBytes(native::BulkTransport::BODY_WRITE_BYTES);
+  auto pendingWrite = streamWrite.send().eagerlyEvaluate(nullptr);
+  const auto deadline = timer.now() + 2 * kj::SECONDS;
+  while (acknowledge == kj::none && timer.now() < deadline) timer.afterDelay(kj::MILLISECONDS).wait(wait);
+  KJ_REQUIRE(acknowledge != kj::none && received == native::BulkTransport::BODY_WRITE_BYTES);
+  constexpr auto singleWindow = 2 * native::BulkTransport::BODY_WRITE_BYTES + 4096;
+  KJ_REQUIRE(used[0] == singleWindow && used[1] == singleWindow);
+
+  std::vector<kj::Own<void>> others;
+  kj::Maybe<kj::Promise<kj::Own<void>>> waiting;
+  for (size_t i = 0; i < 128; ++i) {
+    auto next = sender->reserveBodyChunk(native::BulkTransport::BODY_WRITE_BYTES);
+    if (!next.poll(wait)) {
+      waiting = kj::mv(next);
+      break;
+    }
+    others.push_back(next.wait(wait));
+  }
+  KJ_REQUIRE(waiting != kj::none && !others.empty());
+  KJ_REQUIRE(used[1] == singleWindow * (others.size() + 1));
+  KJ_REQUIRE(sender->writeCredits().bytes < (8 << 20));
+  // Synthetic credit owners leave the protected space for both kinds of small writes.
+  const auto bulkWire = sender->writeCredits().bytes;
+  const auto bulkMemory = used[1];
+  constexpr size_t smallBodyBytes = 32;
+  constexpr size_t smallBodyWire = smallBodyBytes + 4096;
+  constexpr size_t smallValueWire = smallBytes + 4096;
+  constexpr size_t smallValueSource = smallBytes + (16 << 10);
+  auto neighbor = timer.timeoutAfter(2 * kj::SECONDS, sender->reserveBodyChunk(smallBodyBytes)).wait(wait);
+  auto message = timer.timeoutAfter(2 * kj::SECONDS, sender->reserveOutgoingMessage(smallBytes)).wait(wait);
+  KJ_REQUIRE(sender->writeCredits().bytes == bulkWire + smallBodyWire + smallValueWire);
+  KJ_REQUIRE(sender->writeCredits().bytes <= (8 << 20));
+  KJ_REQUIRE(used[1] == bulkMemory + 2 * smallBodyBytes + 4096 + smallValueSource + smallValueWire);
+  KJ_REQUIRE(!KJ_ASSERT_NONNULL(waiting).poll(wait));
+  message = nullptr;
+  neighbor = nullptr;
+  KJ_REQUIRE(sender->writeCredits().bytes == bulkWire && used[1] == bulkMemory);
+
+  // One release admits the waiting chunk without dropping the original write.
+  others.pop_back();
+  others.push_back(timer.timeoutAfter(2 * kj::SECONDS, kj::mv(KJ_ASSERT_NONNULL(waiting))).wait(wait));
+  constexpr size_t bulkValueBytes = native::BulkTransport::FRAGMENT_BYTES + 1;
+  constexpr size_t bulkValueSource = bulkValueBytes + (16 << 10);
+  {
+    auto canceled = sender->reserveOutgoingMessage(bulkValueBytes);
+    KJ_REQUIRE(!canceled.poll(wait));
+    KJ_REQUIRE(used[1] == bulkMemory + bulkValueSource);
+    canceled = nullptr;
+    KJ_REQUIRE(used[1] == bulkMemory && sender->writeCredits().bytes == bulkWire);
+  }
+  auto whole = sender->reserveOutgoingMessage(bulkValueBytes);
+  KJ_REQUIRE(!whole.poll(wait));
+  KJ_REQUIRE(used[1] == bulkMemory + bulkValueSource);
+  others.clear();
+  auto wholeCredit = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(whole)).wait(wait);
+  const auto socketWindow = sender->writeCredits().window;
+  const auto wholeWire = socketWindow + socketWindow / 128 + 2 * (native::BulkTransport::FRAGMENT_BYTES + 512);
+  KJ_REQUIRE(sender->writeCredits().bytes == native::BulkTransport::BODY_WRITE_BYTES + 4096 + wholeWire);
+  KJ_REQUIRE(used[0] == singleWindow && used[1] == singleWindow + bulkValueSource + wholeWire);
+  wholeCredit = nullptr;
+  KJ_REQUIRE(used[1] == singleWindow);
+
+  pendingWrite = nullptr;
+  substream = nullptr;
+  source = nullptr;
+  const auto refunded = timer.now() + 2 * kj::SECONDS;
+  while ((used[0] != 0 || used[1] != 0 || acknowledge != kj::none) && timer.now() < refunded)
+    timer.afterDelay(kj::MILLISECONDS).wait(wait);
+  KJ_REQUIRE(acknowledge == kj::none && used[0] == 0 && used[1] == 0,
+      "body cancellation acknowledges and refunds both endpoints");
+  KJ_REQUIRE(sender->writeCredits().bytes == 0 && sender->writeCredits().senders == 0);
+}
+
+class SmallJsCall final: public rpc::JsRpcTarget::Server {
+public:
+  explicit SmallJsCall(size_t& calls): calls(calls) {}
+
+  kj::Promise<void> call(CallContext context) override {
+    ++calls;
+    context.getResults().getResult().setAs<capnp::Text>("callback");
+    return kj::READY_NOW;
+  }
+
+private:
+  size_t& calls;
+};
+
+class LargeJsCall final: public rpc::JsRpcTarget::Server {
+public:
+  explicit LargeJsCall(rpc::JsRpcTarget::Client next): next(kj::mv(next)) {}
+
+  kj::Promise<void> call(CallContext context) override {
+    auto params = context.getParams();
+    auto bytes = params.getOperation().getCallWithArgs().getAs<capnp::Data>();
+    KJ_REQUIRE(bytes.size() == 1'048'593 && bytes[1'048'592] == 71);
+    auto external = params.getResultsStreamHandler().getExternalPusher().castAs<rpc::JsRpcTarget>();
+    auto back = co_await external.callRequest().send();
+    KJ_REQUIRE(back.getResult().getAs<capnp::Text>() == "callback");
+    auto value = context.getResults().getResult().initAs<rpc::JsRpcTarget::CallParams>();
+    value.getOperation().initCallWithArgs().setAs<capnp::Data>(bytes);
+    value.getResultsStreamHandler().setExternalPusher(kj::cp(next));
+    context.getResults().setCallPipeline(kj::cp(next));
+  }
+
+private:
+  rpc::JsRpcTarget::Client next;
+};
+
+void exerciseLargeNativeJsValue() {
+  namespace native = coworkerd::native;
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+  auto io = kj::setupAsyncIo();
+  auto left = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[0]));
+  auto right = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[1]));
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  std::array<size_t, 2> used = {};
+  auto charge = [&used](size_t bytes, bool outgoing) -> kj::Own<void> {
+    used[outgoing] += bytes;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&used, bytes, outgoing] { used[outgoing] -= bytes; }));
+  };
+  auto dialer = std::make_shared<native::BulkTransport>(left->getFd(), charge);
+  auto executor = std::make_shared<native::BulkTransport>(right->getFd(), charge);
+  size_t callbacks = 0;
+  size_t targets = 0;
+  auto receiving = kj::refcounted<native::ValueMembrane>(executor);
+  rpc::JsRpcTarget::Client target = kj::heap<LargeJsCall>(
+      rpc::JsRpcTarget::Client(kj::heap<SmallJsCall>(targets)));
+  coworkerd::CoarseTwoPartyServer server(
+      capnp::membrane(kj::mv(target), kj::mv(receiving)));
+  TaskErrors errors;
+  kj::TaskSet tasks(errors);
+  tasks.add(server.accept(*right));
+  coworkerd::CoarseTwoPartyClient client(*left);
+  auto sending = kj::refcounted<native::ValueMembrane>(dialer);
+  auto entry = capnp::reverseMembrane(client.bootstrap().castAs<rpc::JsRpcTarget>(), kj::mv(sending));
+  auto req = entry.callRequest();
+  auto bytes = req.getOperation().initCallWithArgs().initAs<capnp::Data>(1'048'593);
+  std::memset(bytes.begin(), 71, bytes.size());
+  req.getResultsStreamHandler().setExternalPusher(kj::heap<SmallJsCall>(callbacks));
+  auto sent = req.send();
+  auto pipelined = sent.getCallPipeline().callRequest().send();
+  KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, kj::mv(pipelined)).wait(wait)
+      .getResult().getAs<capnp::Text>() == "callback");
+  auto answer = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(sent)).wait(wait);
+  const auto output = answer.getResult().getAs<rpc::JsRpcTarget::CallParams>();
+  const auto returned = output.getOperation().getCallWithArgs().getAs<capnp::Data>();
+  KJ_REQUIRE(returned.size() == 1'048'593);
+  for (auto c: returned) KJ_REQUIRE(c == 71);
+  auto returnedCap = output.getResultsStreamHandler().getExternalPusher().castAs<rpc::JsRpcTarget>();
+  KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, returnedCap.callRequest().send()).wait(wait)
+      .getResult().getAs<capnp::Text>() == "callback");
+  KJ_REQUIRE(callbacks == 1 && targets == 2 && used[0] == 0 && used[1] == 0);
+}
 }  // namespace
 
 int main() {
   exerciseSession();
+  exerciseExecutionReceipts();
+  exerciseExistingExecutionHint();
+  rejectStaleRegistration();
+  reportRegistrationResource();
+  reportRegistrationUnavailable();
+  exerciseNativeWebSocket();
+  exerciseNativeBodyWindow();
+  exerciseLargeNativeJsValue();
 }

@@ -66,8 +66,6 @@ void DurableLogConfig::validate() const {
 void ProcessPoolConfig::validate() const {
   KJ_REQUIRE((count > 0 || threadedDurableTestStorage) && count <= 256 && inFlightLimit > 0,
       "invalid process pool capacity");
-  KJ_REQUIRE(durableInFlightLimit() <= 16384,
-      "processPool.inFlightLimit for durable processes must not exceed 16384");
   KJ_REQUIRE(ordinaryServer == "threaded",
       "processPool.ordinaryServer must be threaded; the ordinary upstream backend has been removed");
   KJ_REQUIRE(threadedResidentLimit > 0 && threadedResidentLimit <= 1840,
@@ -216,7 +214,6 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.processPool = {pool.getCount(), pool.getInFlightLimit(), pool.getBasePort(),
     pool.getProbeIntervalMs(), pool.getStuckTimeoutMs(),
     pool.getRestartBackoffMs(), pool.getRestartMaxMs(), pool.getWatchdog()};
-  result.processPool.inFlightLimitGiven = given({"processPool", "inFlightLimit"}).has_value();
   result.processPool.ordinaryServer = pool.getOrdinaryServer().cStr();
   result.processPool.threadedExecutable = pool.getThreadedExecutable().cStr();
   result.processPool.threadedMemoryBytes = pool.getThreadedMemoryBytes();

@@ -12,7 +12,6 @@
 #include "request-lease.h"
 #include "native-resource-plan.h"
 #include "memory-watermark.h"
-#include "durable-admission-budget.h"
 #include "event-loop.h"
 #include "memory-events.h"
 #include "tenant-line.h"
@@ -540,82 +539,29 @@ void durableHomePlan() {
 }
 
 void durableAdmissionBudget() {
-  constexpr uint32_t slots = 2;
-  KJ_REQUIRE(durableRawCallLimit(0) == 0);
-  KJ_REQUIRE(durableRawCallLimit(slots) == 3);
-  KJ_REQUIRE(durableRawCallLimit(512) == 544);
-  KJ_REQUIRE(durableRawCallLimit(16384) == 16416);
-  KJ_REQUIRE(poolDescriptors(0, 1, slots) == 256 + 128 + 4 * 3);
-  KJ_REQUIRE(durableProcessDescriptors(512) == 2304);
-  const auto descriptors = poolDescriptors(0, 1, 512);
+  const auto descriptors = poolDescriptors(0, 1);
+  KJ_REQUIRE(descriptors == 256 + 128);
   const auto hardLimit = descriptors + OTHER_INGRESS_DESCRIPTORS + DESCRIPTORS_PER_WEBSOCKET;
-  KJ_REQUIRE(planIngressDescriptors(0, hardLimit - 1, descriptors, 0).webSockets == 0);
-  const auto minimal = planIngressDescriptors(0, hardLimit, descriptors, 0);
+  KJ_REQUIRE(planIngressDescriptors(0, hardLimit - 1, descriptors, 1).webSockets == 0);
+  const auto minimal = planIngressDescriptors(0, hardLimit, descriptors, 1);
   KJ_REQUIRE(minimal.webSockets == 1 && minimal.softLimit == hardLimit);
 
-  uint32_t raw = slots;
-  uint32_t admitted = slots;
-  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots) == slots);
-  --admitted;
-  KJ_REQUIRE(!processCallCapacityLimit(raw, admitted, slots));
-  // The replacement uses the returned credit while the completed transport
-  // stays open. Returning every logical credit still leaves the raw fuse full.
-  ++raw;
-  ++admitted;
-  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots) == slots);
-  admitted = 0;
-  KJ_REQUIRE(processCallCapacityLimit(raw, admitted, slots) == 3);
-  --raw;
-  KJ_REQUIRE(!processCallCapacityLimit(raw, admitted, slots));
-  KJ_REQUIRE(durableRawCallLimit(UINT32_MAX) == UINT32_MAX);
-
-  constexpr auto settling = "home-response-settling";
-  constexpr auto retirement = "home-ceiling";
   using Refusal = PreExecutionRefusal;
-  KJ_REQUIRE(settlingPlacementLimit(1) == 1);
-  KJ_REQUIRE(settlingPlacementLimit(32) == 2);
-  KJ_REQUIRE(settlingPlacementLimit(512) == 32);
-  uint32_t waiting = 0;
-  {
-    SettlingPlacementWait first(waiting, 1), second(waiting, 1);
-    KJ_REQUIRE(first.retry(retirement) == Refusal::NONE && waiting == 0);
-    KJ_REQUIRE(first.retry(settling) == Refusal::NONE && waiting == 1);
-    KJ_REQUIRE(first.retry(settling) == Refusal::NONE && waiting == 1);
-    auto refused = second.retry(settling);
-    KJ_REQUIRE(refused == Refusal::CAPACITY && waiting == 1);
-    const auto contract = durableStartRefusalContract(refused);
-    KJ_REQUIRE(contract.status == 503 && std::string_view(contract.code) == "OVERLOADED" &&
-        contract.notExecuted && contract.retryable);
-    KJ_REQUIRE(first.retry(retirement) == Refusal::NONE && waiting == 0);
-    KJ_REQUIRE(second.retry(settling) == Refusal::NONE && waiting == 1);
-  }
-  KJ_REQUIRE(waiting == 0);
-
-  kj::EventLoop loop;
-  kj::WaitScope waitScope(loop);
-  auto place = [&](kj::Promise<void> result) -> kj::Promise<void> {
-    SettlingPlacementWait pending(waiting, 1);
-    KJ_REQUIRE(pending.retry(settling) == Refusal::NONE);
-    co_await result;
-  };
-  place(kj::READY_NOW).wait(waitScope);
-  KJ_REQUIRE(waiting == 0);
-  for (const auto type : {kj::Exception::Type::OVERLOADED, kj::Exception::Type::DISCONNECTED,
-           kj::Exception::Type::FAILED}) {
-    bool rejected = false;
-    try {
-      place(kj::Exception(type, __FILE__, __LINE__, kj::str("simulated placement exit"))).wait(waitScope);
-    } catch (const kj::Exception& error) {
-      KJ_REQUIRE(error.getType() == type);
-      rejected = true;
-    }
-    KJ_REQUIRE(rejected && waiting == 0);
-  }
-  {
-    auto canceled = place(kj::NEVER_DONE);
-    KJ_REQUIRE(!canceled.poll(waitScope) && waiting == 1);
-  }
-  KJ_REQUIRE(waiting == 0);
+  const auto retired = durableStartRefusalContract(Refusal::RETIRING);
+  KJ_REQUIRE(retired.status == 503 && std::string_view(retired.code) == "DO_UNAVAILABLE" &&
+      retired.notExecuted && retired.retryable);
+  const auto capacity = durableStartRefusalContract(Refusal::CAPACITY);
+  KJ_REQUIRE(capacity.status == 503 && std::string_view(capacity.code) == "OVERLOADED" &&
+      capacity.notExecuted && capacity.retryable);
+  const auto unavailable = durableStartRefusalContract(Refusal::UNAVAILABLE);
+  KJ_REQUIRE(unavailable.status == 503 && std::string_view(unavailable.code) == "DO_UNAVAILABLE" &&
+      unavailable.notExecuted && unavailable.retryable);
+  const auto canceled = durableStartRefusalContract(Refusal::LEASE_EXPIRED);
+  KJ_REQUIRE(canceled.status == 503 && std::string_view(canceled.code) == "LEASE_EXPIRED" &&
+      canceled.notExecuted && !canceled.retryable);
+  const auto unanswered = durableStartRefusalContract(Refusal::NONE);
+  KJ_REQUIRE(unanswered.status == 503 && std::string_view(unanswered.code) == "RESULT_UNCERTAIN" &&
+      !unanswered.notExecuted && !unanswered.retryable);
 }
 
 void peerHalfClose() {
@@ -749,17 +695,28 @@ void liveRequestLease() {
   RequestLease root(clock);
   auto closing = root.whenClosing();
   auto closed = root.whenClosed();
+  auto interrupted = root.whenPendingCallInterrupted();
   clock.advanceTo(start + 120 * kj::SECONDS);
   KJ_REQUIRE(!closing.poll(waitScope) && !closed.poll(waitScope) && std::isinf(root.remainingMs()));
   root.beginDrain();
   KJ_REQUIRE(closing.poll(waitScope) && root.remainingMs() == 30'000);
+  root.abandon();
+  KJ_REQUIRE(!root.wasAbandoned() && !interrupted.poll(waitScope));
   clock.advanceTo(start + 140 * kj::SECONDS);
   root.beginDrain();
   KJ_REQUIRE(root.remainingMs() == 10'000, "a duplicate drain must keep the original deadline");
   clock.advanceTo(start + 149999 * kj::MILLISECONDS);
   KJ_REQUIRE(!closed.poll(waitScope));
   clock.advanceTo(start + 150 * kj::SECONDS);
-  KJ_REQUIRE(closed.poll(waitScope) && root.isClosed() && root.remainingMs() == 0);
+  KJ_REQUIRE(closed.poll(waitScope) && interrupted.poll(waitScope) && root.isClosed() && root.remainingMs() == 0);
+
+  RequestLease dropped(clock);
+  auto waiting = dropped.whenPendingCallInterrupted();
+  dropped.abandon();
+  KJ_REQUIRE(waiting.poll(waitScope) && dropped.wasAbandoned() && dropped.remainingMs() == 30'000);
+  KJ_REQUIRE(!dropped.whenPendingCallInterrupted().poll(waitScope));
+  dropped.close();
+  KJ_REQUIRE(dropped.whenPendingCallInterrupted().poll(waitScope));
 
   RequestLease alarm(clock);
   alarm.startFixed(15 * kj::MINUTES);
@@ -1354,32 +1311,61 @@ void nativeConfig() {
 }
 
 void ordinaryResourceAdmission() {
+  auto execution = std::make_shared<NativeExecutionByteBudget>(500);
+  {
+    NativeExecutionByteCredit registration(execution, NativeExecutionBytes::REGISTRATION, 100);
+    NativeExecutionByteCredit session(execution, NativeExecutionBytes::SESSION, 250);
+    KJ_REQUIRE(registration.isAcquired() && session.isAcquired());
+    {
+      NativeExecutionByteCredit waiter(execution, NativeExecutionBytes::WAITER, 150);
+      NativeExecutionByteCredit refused(execution, NativeExecutionBytes::OPEN, 1);
+      KJ_REQUIRE(waiter.isAcquired() && !refused.isAcquired());
+      KJ_REQUIRE((execution->snapshot() == NativeExecutionByteBudget::Totals{100, 150, 250, 0}));
+    }
+    NativeExecutionByteCredit open(execution, NativeExecutionBytes::OPEN, 150);
+    KJ_REQUIRE(open.isAcquired());
+    KJ_REQUIRE((execution->snapshot() == NativeExecutionByteBudget::Totals{100, 0, 250, 150}));
+  }
+  KJ_REQUIRE((execution->snapshot() == NativeExecutionByteBudget::Totals{}));
+
+  // A cancellation frame's lifetime uses the same real memory budget as
+  // other retained execution data.
+  auto sql = std::make_shared<NativeExecutionByteBudget>(96 * 1024);
+  {
+    NativeExecutionByteCredit first(sql, NativeExecutionBytes::SQL_CANCEL, 48 * 1024);
+    NativeExecutionByteCredit second(sql, NativeExecutionBytes::SQL_CANCEL, 40 * 1024);
+    NativeExecutionByteCredit excess(sql, NativeExecutionBytes::SQL_CANCEL, 9 * 1024);
+    KJ_REQUIRE(first.isAcquired() && second.isAcquired() && !excess.isAcquired());
+    KJ_REQUIRE(sql->snapshot()[static_cast<size_t>(NativeExecutionBytes::SQL_CANCEL)] == 88 * 1024);
+  }
+  KJ_REQUIRE((sql->snapshot() == NativeExecutionByteBudget::Totals{}));
+
   constexpr uint64_t MiB = 1ull << 20;
   constexpr uint64_t budget = 200 * MiB;
-  KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 8) * MiB, budget) == nullptr);
-  KJ_REQUIRE(kj::StringPtr(MemoryWatermark::ordinaryDaemonRefusal((200 - 8) * MiB + 1, budget)) == "node memory");
-  // A subsequent allocator snapshot after closure admits immediately even if the allocator still has the pages.
-  KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 9) * MiB, budget) == nullptr);
-  KJ_REQUIRE(kj::StringPtr(MemoryWatermark::ordinaryDaemonRefusal(0, budget)) == "node memory sample unavailable");
-  KJ_REQUIRE(kj::StringPtr(MemoryWatermark::ordinaryDaemonRefusal((200 - 8) * MiB, budget, true)) == "node memory");
-  KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 12) * MiB, budget, true) == nullptr);
-
-  for (const auto& [size, claim, resume] : {std::array{200 * MiB, 180 * MiB, 170 * MiB},
-      std::array{8192 * MiB, (8192 - 512) * MiB, (8192 - 512 - 256) * MiB}}) {
-    KJ_REQUIRE(MemoryWatermark::webSocketDaemonRefusal(claim, size) == nullptr);
-    KJ_REQUIRE(kj::StringPtr(MemoryWatermark::webSocketDaemonRefusal(claim + 1, size)) == "node memory");
-    KJ_REQUIRE(kj::StringPtr(MemoryWatermark::webSocketDaemonRefusal(resume + 1, size, true)) == "node memory");
-    KJ_REQUIRE(MemoryWatermark::webSocketDaemonRefusal(resume, size, true) == nullptr);
+  using DaemonRefusal = const char* (*)(uint64_t, uint64_t, bool);
+  for (const auto& [size, ordinaryHeadroom, socketHeadroom, margin] : {
+      std::array{budget, 20 * MiB, 40 * MiB, 10 * MiB},
+      std::array{8192 * MiB, 512 * MiB, 1024 * MiB, 256 * MiB}}) {
+    for (const auto& [refusal, headroom] : {
+        std::pair<DaemonRefusal, uint64_t>{MemoryWatermark::ordinaryDaemonRefusal, ordinaryHeadroom},
+        std::pair<DaemonRefusal, uint64_t>{MemoryWatermark::webSocketDaemonRefusal, socketHeadroom}}) {
+      const auto claim = size - headroom;
+      const auto resume = claim - margin;
+      KJ_REQUIRE(refusal(claim, size, false) == nullptr);
+      KJ_REQUIRE(kj::StringPtr(refusal(claim + 1, size, false)) == "node memory");
+      KJ_REQUIRE(kj::StringPtr(refusal(resume + 1, size, true)) == "node memory");
+      KJ_REQUIRE(refusal(resume, size, true) == nullptr);
+      KJ_REQUIRE(kj::StringPtr(refusal(0, size, false)) == "node memory sample unavailable");
+    }
   }
-  KJ_REQUIRE(kj::StringPtr(MemoryWatermark::webSocketDaemonRefusal(0, budget)) == "node memory sample unavailable");
 
   KJ_REQUIRE(descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "socket()", strerror(EMFILE))));
   KJ_REQUIRE(descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "accept()", strerror(ENFILE))));
   KJ_REQUIRE(!descriptorLimitError(KJ_EXCEPTION(FAILED, "accept()", strerror(EMFILE))));
   KJ_REQUIRE(!descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "socket()", strerror(EAGAIN))));
 
-  constexpr auto fixed = poolDescriptors(4, 1, 512) + OTHER_INGRESS_DESCRIPTORS;
-  KJ_REQUIRE(invocationSocketLimit(65536, fixed) == 62208);
+  constexpr auto fixed = poolDescriptors(4, 1) + OTHER_INGRESS_DESCRIPTORS;
+  KJ_REQUIRE(invocationSocketLimit(65536, fixed) == 64384);
   InvocationSocketBudget sockets(3);
   KJ_REQUIRE(sockets.open(InvocationSocket::INGRESS));
   KJ_REQUIRE(sockets.open(InvocationSocket::BINDING));
@@ -1397,34 +1383,16 @@ void ordinaryResourceAdmission() {
   sockets.close(InvocationSocket::NATIVE);
   KJ_REQUIRE(sockets.snapshot().remaining == 3);
 
-  // A node planned for three generations and two upgrades has seven demand
-  // descriptors. Its speculative work must leave all seven available.
-  InvocationSocketBudget justEnough(7, 7);
-  KJ_REQUIRE(!justEnough.open(InvocationSocket::NATIVE, true) && justEnough.snapshot().remaining == 7);
-  InvocationSocketBudget withSpare(9, 7);
-  KJ_REQUIRE(withSpare.open(InvocationSocket::NATIVE, true));
-  KJ_REQUIRE(withSpare.open(InvocationSocket::NATIVE, true));
-  KJ_REQUIRE(!withSpare.open(InvocationSocket::NATIVE, true) && withSpare.snapshot().remaining == 7);
-  KJ_REQUIRE(withSpare.open(InvocationSocket::INGRESS));
-  KJ_REQUIRE(withSpare.open(InvocationSocket::NATIVE));
-  KJ_REQUIRE(withSpare.snapshot().remaining == 5);
-  withSpare.close(InvocationSocket::INGRESS);
-  withSpare.close(InvocationSocket::NATIVE);
-  withSpare.close(InvocationSocket::NATIVE);
-  KJ_REQUIRE(withSpare.snapshot().remaining == 8 && withSpare.open(InvocationSocket::NATIVE, true));
-  withSpare.close(InvocationSocket::NATIVE);
-  withSpare.close(InvocationSocket::NATIVE);
-
   // One open relay, a declined response streaming as HTTP, and one native
   // connection still closing. The accepted streams also include observers
   // and the new upgrade. Returning a WebSocket place does not close them.
-  InvocationSocketBudget serving(7, 7, OTHER_ACCEPTED_STREAM_DESCRIPTORS);
+  InvocationSocketBudget serving(7, OTHER_ACCEPTED_STREAM_DESCRIPTORS);
   for (int i = 0; i < 3; ++i) KJ_REQUIRE(serving.open(InvocationSocket::NATIVE));
   for (int i = 0; i < 4; ++i) KJ_REQUIRE(serving.open(InvocationSocket::INGRESS));
   KJ_REQUIRE(serving.open(InvocationSocket::BINDING));
   const auto overlap = serving.snapshot();
   KJ_REQUIRE(overlap.owned(InvocationSocket::NATIVE) == 3 && overlap.acceptedFromReserve == 5);
-  KJ_REQUIRE(overlap.remaining == 4 && !serving.open(InvocationSocket::NATIVE, true));
+  KJ_REQUIRE(overlap.remaining == 4);
   KJ_REQUIRE(serving.open(InvocationSocket::NATIVE));
   KJ_REQUIRE(serving.snapshot().remaining == 3);
   serving.close(InvocationSocket::INGRESS);
@@ -1433,7 +1401,7 @@ void ordinaryResourceAdmission() {
 
   // Accepted sockets past their reserved share still compete with demand.
   // Unused accepted-stream credits do not become additional native credits.
-  InvocationSocketBudget shared(2, 2, 1);
+  InvocationSocketBudget shared(2, 1);
   KJ_REQUIRE(shared.open(InvocationSocket::INGRESS));
   KJ_REQUIRE(shared.open(InvocationSocket::BINDING));
   KJ_REQUIRE(shared.open(InvocationSocket::NATIVE));
@@ -1443,31 +1411,43 @@ void ordinaryResourceAdmission() {
   KJ_REQUIRE(shared.open(InvocationSocket::NATIVE));
   shared.close(InvocationSocket::INGRESS);
   KJ_REQUIRE(shared.snapshot().acceptedFromReserve == 0 && !shared.open(InvocationSocket::NATIVE));
+
+  InvocationSocketBudget upstream(1, 1);
+  KJ_REQUIRE(upstream.open(InvocationSocket::EGRESS_CLIENT));
+  KJ_REQUIRE(upstream.open(InvocationSocket::EGRESS_UPSTREAM));
+  KJ_REQUIRE(!upstream.open(InvocationSocket::EGRESS_UPSTREAM));
+  KJ_REQUIRE(!upstream.acceptedOverBudget());
+  // The accepted descriptor is already owned, even if its next request must
+  // be refused. Release it before creating another native or upstream socket.
+  KJ_REQUIRE(upstream.open(InvocationSocket::BINDING));
+  KJ_REQUIRE(upstream.acceptedOverBudget());
+  upstream.close(InvocationSocket::EGRESS_UPSTREAM);
+  KJ_REQUIRE(!upstream.acceptedOverBudget() && !upstream.open(InvocationSocket::NATIVE));
+  upstream.close(InvocationSocket::BINDING);
+  KJ_REQUIRE(upstream.open(InvocationSocket::NATIVE));
 }
 
 void ingressDescriptorPlan() {
   // Default pool budget for one ordinary, two quarantine and one durable process plus a replacement.
-  constexpr uint64_t pool = 11136;
+  constexpr uint64_t pool = poolDescriptors(4, 1) + 3;
   struct Case {
     const char* name;
     uint64_t soft, hard;
     uint32_t configured, descriptorSockets, sockets;
     uint64_t effectiveSoft;
-    uint64_t preconnect = 0;
   };
   for (const auto& row : {
-      Case{"low inherited soft", 1024, 524288, 0, 256448, 256448, 524288},
-      Case{"default with preconnects", 1024, 524288, 0, 256400, 256400, 524288, 96},
-      Case{"service soft limit", 65536, 65536, 0, 27072, 27072, 65536},
+      Case{"low inherited soft", 1024, 524288, 0, 261566, 261566, 524287},
+      Case{"service soft limit", 65536, 65536, 0, 32190, 32190, 65536},
       Case{"unlimited", UINT64_MAX, UINT64_MAX, 0, UINT32_MAX, UINT32_MAX, UINT64_MAX},
-      Case{"one slot", 1024, 11395, 0, 1, 1, 11394},
-      Case{"one slot with a spare descriptor", 1024, 11395, 0, 1, 1, 11395, 96},
-      Case{"zero slots", 1024, 11393, 0, 0, 0, 1024, 96},
-      Case{"above hard limit", 1024, 65536, 30000, 27072, 27072, 65536},
-      Case{"large override", 1024, 65536, 20000, 27072, 20000, 51392},
-      Case{"small override", 1024, 524288, 2, 256448, 2, 11396, 96},
+      Case{"default clamped by hard limit", 1024, 1158, 0, 1, 1, 1157},
+      Case{"one configured slot", 1024, 1158, 5, 1, 1, 1157},
+      Case{"zero configured slots", 1024, 1156, 5, 0, 0, 1024},
+      Case{"above hard limit", 1024, 65536, 40000, 32190, 32190, 65535},
+      Case{"large override", 1024, 65536, 20000, 32190, 20000, 41155},
+      Case{"small override", 1024, 524288, 2, 261566, 2, 1159},
   }) {
-    const auto plan = planIngressDescriptors(row.soft, row.hard, pool, row.configured, row.preconnect);
+    const auto plan = planIngressDescriptors(row.soft, row.hard, pool, row.configured);
     KJ_REQUIRE(plan.descriptorWebSockets == row.descriptorSockets && plan.webSockets == row.sockets &&
         plan.softLimit == row.effectiveSoft, row.name, plan.descriptorWebSockets, plan.webSockets, plan.softLimit);
   }

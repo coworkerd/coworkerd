@@ -22,6 +22,7 @@ export async function webSocketResourceAdmission(cluster, resource) {
   const url = new URL(path, cluster.urls[node]);
   url.protocol = 'ws:';
   const sockets = new Set();
+  let warmed;
 
   function upgrade() {
     return new Promise((resolve, reject) => {
@@ -50,11 +51,17 @@ export async function webSocketResourceAdmission(cluster, resource) {
       assert.equal(state.webSockets.inUse, count);
       assert.equal(state.webSockets.ingress.open, count);
       const descriptors = state.processes.invocationDescriptors;
-      assert.equal(descriptors.native, count);
-      const accepted = descriptors.ingress + descriptors.binding;
+      assert.equal(descriptors.native, warmed.processes.invocationDescriptors.native, 'the warm native session is shared');
+      assert.ok(descriptors.ingress >= count);
+      const ingressBytes = state.processes.nativeExecutionMemory.ingressBytes;
+      const initialBytes = warmed.processes.nativeExecutionMemory.ingressBytes;
+      if (count > 0) assert.ok(ingressBytes > initialBytes);
+      else assert.equal(ingressBytes, initialBytes);
+      const accepted = descriptors.ingress + descriptors.binding + descriptors.egressClient;
       const fromReserve = Math.min(accepted, descriptors.acceptedStreamReserve);
       assert.equal(descriptors.acceptedFromReserve, fromReserve);
-      assert.equal(descriptors.remaining, Math.max(0, descriptors.limit - count - accepted + fromReserve));
+      assert.equal(descriptors.remaining,
+        Math.max(0, descriptors.limit - descriptors.native - accepted + fromReserve - descriptors.egressUpstream));
       return state;
     }, { timeout: 5000 });
   }
@@ -66,6 +73,13 @@ export async function webSocketResourceAdmission(cluster, resource) {
   }
 
   const plain = async () => assert.deepEqual(await request(cluster.urls[node], path), { status: 200, text: 'ready' });
+  function checkMemoryRefusal(refusal, reason) {
+    assert.equal(refusal.status, 503);
+    assert.equal(refusal.code, 'OVERLOADED');
+    assert.equal(refusal.reason, reason);
+    assert.equal(refusal.dispatched, false);
+    assert.equal(refusal.retryable, true);
+  }
   const samplePath = join(cluster.daemonSampleDirectory ?? cluster.directory, 'sample');
   async function publishSample(bytes) {
     await writeFile(samplePath + '.next', String(bytes));
@@ -83,6 +97,7 @@ export async function webSocketResourceAdmission(cluster, resource) {
 
   try {
     await plain();
+    warmed = await cluster.state(node);
     const { socket } = await upgrade();
     assert.ok(socket);
     const full = await checkPlaces(1);
@@ -90,20 +105,34 @@ export async function webSocketResourceAdmission(cluster, resource) {
       assert.ok(full.webSockets.inUse < full.webSockets.limitPerNode);
       const memory = full.memory;
       const claim = memory.daemonBudgetBytes - memory.daemonWebSocketClaimHeadroomBytes;
-      assert.ok(memory.daemonBudgetBytes - memory.daemonClaimHeadroomBytes > claim + 1);
+      const ordinaryClaim = memory.daemonBudgetBytes - memory.daemonClaimHeadroomBytes;
+      const MiB = 1024 ** 2;
+      const margin = Math.min(Math.floor(memory.daemonBudgetBytes / 20), 256 * MiB);
+      assert.equal(memory.daemonClaimHeadroomBytes, Math.min(Math.floor(memory.daemonBudgetBytes / 10), 512 * MiB));
+      assert.equal(memory.daemonWebSocketClaimHeadroomBytes,
+        Math.min(Math.floor(memory.daemonBudgetBytes / 5), 1024 * MiB));
+      assert.equal(memory.daemonResumeBytes, ordinaryClaim - margin);
+      assert.equal(memory.daemonWebSocketResumeBytes, claim - margin);
+      assert.ok(ordinaryClaim > claim + 1);
       assert.equal(memory.daemonSampleIntervalMs, 500);
       assert.equal(memory.daemonSampleMaxAgeMs, 1500);
       for (const reading of [claim + 1, claim]) {
-        await sample(reading);
-        const refusal = await upgrade();
-        assert.equal(refusal.status, 503);
-        assert.equal(refusal.code, 'OVERLOADED');
-        assert.equal(refusal.reason, 'node memory');
-        assert.equal(refusal.dispatched, false);
-        assert.equal(refusal.retryable, true);
+        const onlyUpgradeRefused = await sample(reading);
+        assert.equal(onlyUpgradeRefused.daemonWebSocketRefusal, 'node memory');
+        assert.equal(onlyUpgradeRefused.daemonOrdinaryRefusal, null);
+        checkMemoryRefusal(await upgrade(), 'node memory');
         await plain();
         await checkPlaces(1);
       }
+      const bothRefused = await sample(ordinaryClaim + 1);
+      assert.equal(bothRefused.daemonWebSocketRefusal, 'node memory');
+      assert.equal(bothRefused.daemonOrdinaryRefusal, 'node memory');
+      const ordinaryRefusal = await request(cluster.urls[node], path);
+      checkMemoryRefusal({ ...JSON.parse(ordinaryRefusal.text), status: ordinaryRefusal.status }, 'node memory');
+      const ordinaryResumed = await sample(memory.daemonResumeBytes);
+      assert.equal(ordinaryResumed.daemonWebSocketRefusal, 'node memory');
+      assert.equal(ordinaryResumed.daemonOrdinaryRefusal, null);
+      await plain();
       const beforeLoss = await sample(memory.daemonWebSocketResumeBytes);
       await publishSample(0);
       const stale = await eventually('the last good daemon sample expires', async () => {
@@ -115,20 +144,19 @@ export async function webSocketResourceAdmission(cluster, resource) {
       }, { timeout: 3000, interval: 25 });
       const refusedUpgrade = await upgrade();
       const refusedHttp = await request(cluster.urls[node], path);
-      for (const refusal of [refusedUpgrade, { ...JSON.parse(refusedHttp.text), status: refusedHttp.status }]) {
-        assert.equal(refusal.status, 503);
-        assert.equal(refusal.code, 'OVERLOADED');
-        assert.equal(refusal.reason, 'node memory sample unavailable');
-        assert.equal(refusal.dispatched, false);
-        assert.equal(refusal.retryable, true);
-      }
+      assert.equal(stale.daemonOrdinaryRefusal, 'node memory sample unavailable');
+      assert.equal(stale.daemonWebSocketRefusal, 'node memory sample unavailable');
+      checkMemoryRefusal(refusedUpgrade, 'node memory sample unavailable');
+      checkMemoryRefusal({ ...JSON.parse(refusedHttp.text), status: refusedHttp.status }, 'node memory sample unavailable');
       await checkPlaces(1);
       const echo = once(socket, 'message', { signal: AbortSignal.timeout(5000) });
       socket.send('open during sample loss');
       assert.equal((await echo)[0].toString(), 'open during sample loss');
       const fresh = await sample(memory.daemonWebSocketResumeBytes - 1);
+      assert.equal(fresh.daemonOrdinaryRefusal, null);
+      assert.equal(fresh.daemonWebSocketRefusal, null);
       await plain();
-      console.log('Daemon sample expiry:', JSON.stringify({ beforeLoss, stale, fresh,
+      console.log('Daemon admission samples:', JSON.stringify({ bothRefused, ordinaryResumed, beforeLoss, stale, fresh,
         upgradeStatus: refusedUpgrade.status, httpStatus: refusedHttp.status,
         refusal: refusedUpgrade.reason, heldWebSockets: 1 }));
     } else {

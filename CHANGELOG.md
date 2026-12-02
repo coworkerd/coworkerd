@@ -21,12 +21,13 @@
   `placement.tenantBorrowBelowPercent`, `processPool.tenantInFlightLimit`,
   `processPool.tenantAdmissionWaitMs` and `processPool.threadedThreadIdleMs`. Startup also
   refuses the retired environment overrides. Use `processPool.ordinaryCopyLingerMs` for
-  owner linger and keep `processPool.inFlightLimit` for durable admission.
+  owner linger. Existing configurations can still include `processPool.inFlightLimit`.
   [Configuration reference](docs/guide/install.md#5-configuration-reference)
 
-- Pair the node with the matching ordinary kernel protocol. Its cold-load advisory lets the node wait
-  within the request lease, up to 30 seconds. Durable `processPool.inFlightLimit` accepts at most
-  16,384. Reduce values above that limit before starting a node.
+- Pair the node with the matching execution-session kernel. Ordinary copies and durable homes share
+  an authenticated transport for multiple calls. Each call retains its own execution receipt and
+  cancellation. Ordinary startup waits within the request deadline, up to 30 seconds. A quiet
+  ordinary owner closes sessions that remain open 750 ms after it fences the copy.
 
 - Kernel provenance now identifies the pinned workerd fork commit in both daemons' `--version` output
   and in the product release record alongside the kernel archive digest. The node state endpoint and
@@ -35,12 +36,12 @@
   them and return `null` from current daemons. The control plane forwards values reported by older nodes.
   The published 0.6.0 kernel archives are reused. [Kernel contribution and release workflow](docs/kernel.md)
 
-- Completed Durable Object fetches return admission credit after their replies are relayed. Nodes
-  budget up to 128 extra descriptors per durable process for completed transports awaiting cleanup.
-  At the default 512 logical calls per process, this adds 128 descriptors and sets a separate
-  hard ceiling of 544 raw calls. Tight hosts can have fewer descriptors available for ordinary
-  connections or a lower ingress WebSocket limit. The node refuses startup if its inherited hard
-  descriptor limit cannot fit the plan and one ingress WebSocket. [Unreleased operator notes](docs/releases/unreleased.md)
+- Durable admission now accounts for retained memory and actual descriptors. The compatibility field
+  `processPool.inFlightLimit` no longer sets a durable call ceiling, and startup configuration no longer
+  emits `processPool.durableInFlightLimit`. In authenticated node state, `processes.nativeExecutionMemory`
+  shows retained bytes by use, including `sqlCancelBytes`, and `processes.invocationDescriptors` includes `egressClient` and
+  `egressUpstream`. The default WebSocket ceiling is 2,048, subject to the host descriptor limit.
+  [Cluster state reference](docs/cluster-state.md)
 
 - A running node rechecks the Durable Object format marker of its bucket on the membership
   heartbeat interval, before it takes ownership of a shard and before it publishes recovery

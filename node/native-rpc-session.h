@@ -1,17 +1,119 @@
 #pragma once
 
 #include "coworkerd.capnp.h"
+#include "native-resource-plan.h"
+#include "native-js-value.h"
 #include "rpc-clock.h"
+#include "rpc-error.h"
 
+#include <capnp/compat/json.h>
 #include <capnp/membrane.h>
+#include <kj/function.h>
+#include <cstdlib>
+#include <limits>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace coworkerd {
+
+struct NativeExecutionEndpoint {
+  uint64_t nodeOwner;
+  std::string nodeIncarnation;
+  uint64_t processGeneration;
+  uint64_t executionOwner;
+  uint64_t executionIncarnation;
+  uint64_t sessionIncarnation;
+
+  bool operator==(const NativeExecutionEndpoint&) const = default;
+
+  static NativeExecutionEndpoint read(v1::rpc::NativeExecutionEndpoint::Reader endpoint) {
+    return {endpoint.getNodeOwner(), endpoint.getNodeIncarnation().cStr(), endpoint.getProcessGeneration(),
+      endpoint.getExecutionOwner(), endpoint.getExecutionIncarnation(), endpoint.getSessionIncarnation()};
+  }
+
+  void write(v1::rpc::NativeExecutionEndpoint::Builder endpoint) const {
+    endpoint.setNodeOwner(nodeOwner);
+    endpoint.setNodeIncarnation(nodeIncarnation.c_str());
+    endpoint.setProcessGeneration(processGeneration);
+    endpoint.setExecutionOwner(executionOwner);
+    endpoint.setExecutionIncarnation(executionIncarnation);
+    endpoint.setSessionIncarnation(sessionIncarnation);
+  }
+};
+
+struct NativeExecutionAttempt {
+  NativeExecutionEndpoint endpoint;
+  kj::String invocationId;
+  uint64_t sequence;
+
+  void write(v1::rpc::NativeExecutionAttempt::Builder attempt) const {
+    endpoint.write(attempt.initEndpoint());
+    attempt.setInvocationId(invocationId);
+    attempt.setSequence(sequence);
+  }
+
+  bool matches(v1::rpc::NativeExecutionAttempt::Reader receipt) const {
+    return NativeExecutionEndpoint::read(receipt.getEndpoint()) == endpoint &&
+        receipt.getSequence() == sequence && receipt.getInvocationId() == invocationId;
+  }
+};
+
+inline constexpr char NATIVE_REGISTRATION_CAPACITY[] = "NATIVE_REGISTRATION_CAPACITY";
+inline constexpr char NATIVE_REGISTRATION_UNAVAILABLE[] = "NATIVE_REGISTRATION_UNAVAILABLE";
+inline constexpr char NATIVE_REGISTRATION_UNCERTAIN[] = "NATIVE_REGISTRATION_UNCERTAIN";
+
+struct NativeExecutionRegistrationResult {
+  NativeExecutionEndpoint endpoint;
+  bool reuseRegisteredSession;
+};
+
+struct NativeExecutionPrepared {
+  v1::rpc::EventDispatcher::Client dispatcher;
+  bool budgetAccepted;
+};
+
+struct NativeExecutionRefused {
+  v1::rpc::NativeExecutionRefusal reason;
+  v1::rpc::NativeResourceOwner owner;
+  v1::rpc::NativeResource resource;
+};
+
+using NativeExecutionOpenResult = kj::OneOf<NativeExecutionPrepared, NativeExecutionRefused>;
 
 // The socket and RPC system belong to the dialing node loop. The process
 // pool owns routing and preconnected sockets separately.
 class NativeRpcSession final: public std::enable_shared_from_this<NativeRpcSession> {
+  using ExecutionOpenRequest = capnp::Request<v1::rpc::NativeExecutionSession::OpenParams,
+      v1::rpc::NativeExecutionSession::OpenResults>;
+
 public:
+  ~NativeRpcSession() { writes.sample = kj::none; }
+
+  class PreparedOpen {
+  public:
+    PreparedOpen(PreparedOpen&&) = default;
+    KJ_DISALLOW_COPY(PreparedOpen);
+
+    // Registration is synchronous and must finish before this open enters the wire queue.
+    // Destroying an unsent open drops its payload and capabilities without issuing a sequence.
+    kj::Promise<NativeExecutionOpenResult> send(
+        kj::FunctionParam<void(const NativeExecutionAttempt&)> registerAttempt) {
+      KJ_REQUIRE(session != nullptr, "native execution open already submitted");
+      return session->submitOpen(*this, registerAttempt);
+    }
+
+  private:
+    friend class NativeRpcSession;
+    PreparedOpen(std::shared_ptr<NativeRpcSession> session, ExecutionOpenRequest request,
+        kj::Own<capnp::MembranePolicy> values)
+        : session(std::move(session)), request(kj::mv(request)), values(kj::mv(values)) {}
+
+    std::shared_ptr<NativeRpcSession> session;
+    ExecutionOpenRequest request;
+    kj::Own<capnp::MembranePolicy> values;
+  };
+
   static std::shared_ptr<NativeRpcSession> create(kj::TaskSet& deferredDeletes) {
     return std::shared_ptr<NativeRpcSession>(new NativeRpcSession,
         [&deferredDeletes](NativeRpcSession* session) {
@@ -25,7 +127,7 @@ public:
   }
 
   void setStream(kj::Own<kj::AsyncIoStream> next) {
-    KJ_REQUIRE(rpc.get() == nullptr, "cannot replace an established native session stream");
+    KJ_REQUIRE(rpc.get() == nullptr && !registering, "cannot replace an active native session stream");
     socket = kj::mv(next);
   }
   kj::AsyncIoStream& stream() {
@@ -38,18 +140,349 @@ public:
   }
 
   v1::rpc::WorkerdBootstrap::Client start(capnp::ReaderOptions options) {
-    KJ_REQUIRE(rpc.get() == nullptr, "native RPC session is already established");
-    rpc = kj::heap<CoarseTwoPartyClient>(stream(), options);
-    bootstrap = rpc->bootstrap().castAs<v1::rpc::WorkerdBootstrap>();
-    return bootstrap;
+    KJ_REQUIRE(!registering, "native execution registration is in progress");
+    return startRpc(options).castAs<v1::rpc::WorkerdBootstrap>();
+  }
+
+  // A connected stream belongs to the generation address already verified by the pool.
+  // The owner acknowledges its identity before either party sends RPC traffic.
+  kj::Promise<kj::Maybe<NativeExecutionRegistrationResult>> registerExecution(capnp::ReaderOptions options,
+      kj::StringPtr processIdentity, NativeExecutionEndpoint requested, kj::StringPtr route, bool durable,
+      uint64_t excludedOrdinaryOwner = 0, uint64_t excludedOrdinaryIncarnation = 0) {
+    KJ_REQUIRE(rpc.get() == nullptr && !registering && requested.processGeneration != 0 &&
+        !requested.nodeIncarnation.empty() && requested.nodeIncarnation.size() <= 64 &&
+        requested.sessionIncarnation == 0 &&
+        requested.executionOwner == 0 && requested.executionIncarnation == 0,
+        "invalid native execution registration");
+    auto self = shared_from_this();
+    registering = true;
+    KJ_DEFER({
+      registering = false;
+      if (execution.get() == nullptr) socket = nullptr;
+    });
+    capnp::MallocMessageBuilder message;
+    auto offer = message.initRoot<v1::rpc::NativeExecutionRegistration>();
+    offer.setProcessIdentity(processIdentity);
+    offer.setProtocol(v1::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL);
+    requested.write(offer.initEndpoint());
+    if (durable) {
+      offer.setDurableRouteJson(route);
+    } else {
+      offer.setOrdinaryRoute(route);
+      offer.setExcludedOrdinaryOwner(excludedOrdinaryOwner);
+      offer.setExcludedOrdinaryIncarnation(excludedOrdinaryIncarnation);
+    }
+    offer.setReuseRegisteredSession(true);
+    auto preface = kj::str("S", capnp::JsonCodec().encode(offer.asReader()), "\n");
+    KJ_REQUIRE(preface.size() <= 4096, "native execution registration exceeds the preface limit");
+    co_await stream().write(preface.asBytes());
+    kj::byte decision;
+    co_await stream().read(kj::arrayPtr(&decision, 1));
+    if (decision == 'U' || decision == 'L') {
+      kj::byte detail;
+      try {
+        co_await stream().read(kj::arrayPtr(&detail, 1));
+      } catch (kj::Exception& error) {
+        throw tagRpcError(kj::mv(error), NATIVE_REGISTRATION_UNCERTAIN);
+      }
+      if (decision == 'U') {
+        using Cause = v1::rpc::NativeRegistrationUnavailableCause;
+        const char* reason;
+        switch (static_cast<Cause>(detail)) {
+          case Cause::COPY_HANDOFF_TIMEOUT: reason = "copy-handoff-timeout"; break;
+          case Cause::COPY_LOAD_TIMEOUT: reason = "copy-load-timeout"; break;
+          case Cause::STARTUP: reason = "startup"; break;
+          case Cause::LOOP_START: reason = "loop-start"; break;
+          case Cause::MEMORY_SAMPLE_UNAVAILABLE: reason = "memory-sample-unavailable"; break;
+          case Cause::GENERATION_DRAINING: reason = "generation-draining"; break;
+          default: reason = "native execution owner unavailable before submission"; break;
+        }
+        throw tagRpcError(kj::Exception(kj::Exception::Type::DISCONNECTED, __FILE__, __LINE__, kj::str(reason)),
+            NATIVE_REGISTRATION_UNAVAILABLE);
+      }
+      using Resource = v1::rpc::NativeResource;
+      const char* reason;
+      switch (static_cast<Resource>(detail)) {
+        case Resource::MEMORY: reason = durable ? "child registration memory"
+            : "ordinary admission resource unavailable: memory"; break;
+        case Resource::DESCRIPTORS: reason = durable ? "child registration descriptors"
+            : "ordinary admission resource unavailable: descriptors"; break;
+        case Resource::THREADS: reason = "child registration threads"; break;
+        case Resource::ADDRESS_SPACE: reason = "child registration address-space"; break;
+        default:
+          throw tagRpcError(KJ_EXCEPTION(DISCONNECTED, "invalid native execution registration resource"),
+              NATIVE_REGISTRATION_UNCERTAIN);
+      }
+      throw tagRpcError(kj::Exception(kj::Exception::Type::OVERLOADED, __FILE__, __LINE__, kj::str(reason)),
+          NATIVE_REGISTRATION_CAPACITY);
+    }
+    if (decision != 'A' && decision != 'H') {
+      throw tagRpcError(KJ_EXCEPTION(DISCONNECTED, "invalid native execution registration receipt"),
+          NATIVE_REGISTRATION_UNCERTAIN);
+    }
+
+    capnp::ReaderOptions receiptOptions;
+    receiptOptions.traversalLimitInWords = 64;
+    receiptOptions.nestingLimit = 4;
+    auto envelope = co_await capnp::readMessage(stream(), receiptOptions);
+    auto confirmed = NativeExecutionEndpoint::read(envelope->getRoot<v1::rpc::NativeExecutionEndpoint>());
+    KJ_REQUIRE(confirmed.executionOwner != 0 && confirmed.executionIncarnation != 0 &&
+        confirmed.sessionIncarnation != 0,
+        "native execution registration did not identify its owner");
+    requested.executionOwner = confirmed.executionOwner;
+    requested.executionIncarnation = confirmed.executionIncarnation;
+    requested.sessionIncarnation = confirmed.sessionIncarnation;
+    KJ_REQUIRE(confirmed == requested, "native execution registration belongs to a different generation or session");
+    if (decision == 'A') {
+      auto state = kj::heap<ExecutionState>(confirmed);
+      startRpc(options, true);
+      execution = kj::mv(state);
+    }
+    co_return NativeExecutionRegistrationResult{std::move(confirmed), decision == 'H'};
+  }
+
+  PreparedOpen prepareOpen(kj::StringPtr invocationId, kj::StringPtr descriptor,
+      kj::Maybe<capnp::AnyPointer::Reader> props = kj::none,
+      capnp::Capability::Client budgetLifetime = nullptr, uint64_t budgetTicket = 0,
+      kj::Maybe<v1::rpc::NativeLeaseControl::Client> lease = kj::none, bool ordinaryCpuHeadroom = false) {
+    KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
+    KJ_REQUIRE(invocationId.size() > 0, "native invocation needs an identity");
+    auto request = bootstrap.castAs<v1::rpc::NativeExecutionSession>().openRequest();
+    request.initAttempt().setInvocationId(invocationId);
+    request.setCfBlobJson(descriptor);
+    kj::Own<capnp::MembranePolicy> values;
+    if (bulk) values = kj::refcounted<native::ValueMembrane>(bulk);
+    KJ_IF_SOME(value, props) {
+      auto target = request.getCoworkerdProps();
+      if (values.get() == nullptr) target.set(value);
+      else target.adopt(capnp::copyOutOfMembrane(value,
+          capnp::Orphanage::getForMessageContaining(target), values->addRef()));
+    }
+    request.setBudgetLifetime(kj::mv(budgetLifetime));
+    request.setBudgetTicket(budgetTicket);
+    KJ_IF_SOME(control, lease) { request.setLease(kj::mv(control)); }
+    request.setOrdinaryCpuHeadroom(ordinaryCpuHeadroom);
+    return PreparedOpen(shared_from_this(), kj::mv(request), kj::mv(values));
   }
 
   v1::rpc::EventDispatcher::Client retainInvocation(v1::rpc::EventDispatcher::Client dispatcher) {
     return capnp::membrane(kj::mv(dispatcher), kj::refcounted<InvocationLifetime>(shared_from_this()));
   }
 
+  void enableBulkTransfer(std::shared_ptr<NativeExecutionByteBudget> memory) {
+    KJ_REQUIRE(execution.get() != nullptr && bulk == nullptr);
+    bulk = std::make_shared<native::BulkTransport>(getFd(),
+        [memory = std::move(memory)](size_t bytes, bool outgoing) -> kj::Own<void> {
+      const auto kind = outgoing ? NativeExecutionBytes::BULK_SEND : NativeExecutionBytes::BULK_RECEIVE;
+      auto charged = kj::heap<NativeExecutionByteCredit>(memory, kind, bytes);
+      if (!charged->isAcquired()) kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "node native bulk memory"));
+      return charged;
+    });
+    if (std::getenv("COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST") != nullptr) {
+      writes.sample = kj::Function<void(size_t, size_t, size_t)>(
+          [this, trace = native::WireTrace{}](size_t active, size_t largest, size_t framing) mutable {
+        const auto& id = execution->endpoint;
+        trace.record("node", id.processGeneration, id.executionOwner, id.sessionIncarnation,
+            bulk->writeCredits(), rpc->queuedWriteBytes(), active, largest, framing);
+      });
+    }
+  }
+
+  kj::Promise<void> onDisconnect() {
+    KJ_REQUIRE(execution.get() != nullptr, "cannot monitor an unregistered native execution session");
+    return rpc->onDisconnect();
+  }
+
+  kj::Promise<void> whenFirstOpenSubmitted() {
+    KJ_REQUIRE(execution.get() != nullptr && execution->firstSubmission.get() == nullptr);
+    if (execution->submittedOpen) return kj::READY_NOW;
+    auto signal = kj::newPromiseAndFulfiller<void>();
+    execution->firstSubmission = kj::mv(signal.fulfiller);
+    return kj::mv(signal.promise);
+  }
+
+  bool abandonUnopened() {
+    if (execution.get() == nullptr || execution->submittedOpen || execution->draining) return false;
+    execution->draining = true;
+    execution->firstSubmission = nullptr;
+    return true;
+  }
+
+  struct OpenWriteCredit {
+    kj::Own<NativeExecutionByteCredit> node;
+    kj::Own<NativeExecutionByteCredit> session;
+  };
+  static constexpr uint64_t OPEN_WRITE_LIMIT = 2ull << 20;
+
+  std::shared_ptr<OpenWriteCredit> reserveOpenWrite(
+      std::shared_ptr<NativeExecutionByteBudget> node, uint64_t bytes) {
+    KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
+    auto credit = std::make_shared<OpenWriteCredit>(OpenWriteCredit{
+      kj::heap<NativeExecutionByteCredit>(std::move(node), NativeExecutionBytes::OPEN, bytes),
+      kj::heap<NativeExecutionByteCredit>(execution->openBytes, NativeExecutionBytes::OPEN, bytes)
+    });
+    if (!credit->node->isAcquired() || !credit->session->isAcquired())
+      kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "node native open memory"));
+    return credit;
+  }
+
+  kj::Promise<void> whenActiveWriteFinishes() { return writes.whenActiveWriteFinishes(); }
+  size_t activeWriteBytes() const { return writes.activeBytes; }
+  size_t queuedWriteBytes() { return rpc->queuedWriteBytes(); }
+
+  void retainFailedOpen(kj::Own<NativeExecutionByteCredit> node, kj::Own<NativeExecutionByteCredit> session) {
+    // A broken writer may still own an unsent batch until the RPC system is destroyed.
+    failedOpens.emplace_back(kj::mv(node), kj::mv(session));
+  }
+
+  bool isDraining() const {
+    return execution.get() != nullptr && execution->draining;
+  }
+
+  kj::Promise<void> observeDrain(kj::Function<void()> onNotice) {
+    KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
+    auto request = bootstrap.castAs<v1::rpc::NativeExecutionSession>().observeDrainRequest();
+    request.setObserver(kj::heap<DrainObserver>(weak_from_this(), kj::mv(onNotice)));
+    return request.send().ignoreResult();
+  }
+
+  kj::Promise<v1::rpc::NativeExecutionCancelDisposition> cancelAttempt(NativeExecutionAttempt attempt) {
+    KJ_REQUIRE(execution.get() != nullptr && execution->endpoint == attempt.endpoint &&
+        attempt.sequence > 0 && attempt.sequence <= execution->lastSequence, "cannot cancel a different session");
+    auto request = bootstrap.castAs<v1::rpc::NativeExecutionSession>().cancelRequest();
+    attempt.write(request.initAttempt());
+    return request.send().then([self = shared_from_this(), attempt = kj::mv(attempt)](auto response) {
+      KJ_REQUIRE(attempt.matches(response.getAttempt()), "native cancellation reply names a different attempt");
+      using Disposition = v1::rpc::NativeExecutionCancelDisposition;
+      const auto disposition = response.getDisposition();
+      switch (disposition) {
+        case Disposition::UNKNOWN:
+        case Disposition::BEFORE_EXECUTION:
+        case Disposition::EXECUTED:
+          return disposition;
+        default:
+          KJ_FAIL_REQUIRE("native execution cancellation has an unknown disposition");
+      }
+    });
+  }
+
 private:
   NativeRpcSession() = default;
+
+  class DrainObserver final: public v1::rpc::NativeExecutionDrainObserver::Server {
+  public:
+    DrainObserver(std::weak_ptr<NativeRpcSession> session, kj::Function<void()> onNotice)
+        : session(std::move(session)), onNotice(kj::mv(onNotice)) {}
+
+    kj::Promise<void> draining(DrainingContext context) override {
+      auto active = session.lock();
+      KJ_REQUIRE(active != nullptr && active->execution.get() != nullptr && !active->isDraining() &&
+          NativeExecutionEndpoint::read(context.getParams().getEndpoint()) == active->execution->endpoint,
+          "native execution drain notice names a different or already draining session");
+      active->execution->draining = true;
+      onNotice();
+      return kj::READY_NOW;
+    }
+
+  private:
+    std::weak_ptr<NativeRpcSession> session;
+    kj::Function<void()> onNotice;
+  };
+
+  class SharedDispatcher final: public v1::rpc::EventDispatcher::Server {
+  public:
+    SharedDispatcher(v1::rpc::EventDispatcher::Client target, std::shared_ptr<native::BulkTransport> bulk)
+        : target(kj::mv(target)), bulk(std::move(bulk)) {}
+
+    kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
+      auto reply = target.getHttpServiceRequest().send();
+      capnp::HttpService::Client http = kj::heap<native::HttpBridge>(
+          reply.getHttp(), bulk, native::HttpSide::DIALER);
+      capnp::PipelineBuilder<GetHttpServiceResults> pipeline;
+      pipeline.setHttp(kj::cp(http));
+      context.setPipeline(pipeline.build());
+      context.getResults().setHttp(kj::mv(http));
+      return reply.ignoreResult();
+    }
+
+    kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override {
+      return context.tailCall(target.jsRpcSessionRequest());
+    }
+
+  private:
+    v1::rpc::EventDispatcher::Client target;
+    std::shared_ptr<native::BulkTransport> bulk;
+  };
+
+  kj::Promise<NativeExecutionOpenResult> submitOpen(PreparedOpen& open,
+      kj::FunctionParam<void(const NativeExecutionAttempt&)> registerAttempt) {
+    auto& state = *execution;
+    KJ_REQUIRE(!state.draining, "cannot open a native execution attempt on a draining session");
+    KJ_REQUIRE(!state.submitting, "cannot submit another native open during attempt registration");
+    KJ_REQUIRE(state.lastSequence != std::numeric_limits<uint64_t>::max(), "native attempt sequence exhausted");
+    auto self = std::move(open.session);
+    auto request = kj::mv(open.request);
+    auto wireAttempt = request.getAttempt();
+    auto attempt = NativeExecutionAttempt{state.endpoint, kj::str(wireAttempt.getInvocationId()), ++state.lastSequence};
+    attempt.endpoint.write(wireAttempt.initEndpoint());
+    wireAttempt.setSequence(attempt.sequence);
+    state.submitting = true;
+    KJ_DEFER(state.submitting = false);
+    registerAttempt(attempt);
+    auto sent = request.send();
+    if (!state.submittedOpen) {
+      state.submittedOpen = true;
+      if (state.firstSubmission.get() != nullptr) {
+        state.firstSubmission->fulfill();
+        state.firstSubmission = nullptr;
+      }
+    }
+    return sent.then([self = std::move(self), attempt = kj::mv(attempt), values = kj::mv(open.values)](auto response) mutable
+        -> NativeExecutionOpenResult {
+      auto result = response.getResult();
+      auto receipt = result.getAttempt();
+      KJ_REQUIRE(attempt.matches(receipt),
+          "native execution receipt belongs to a different attempt");
+      if (result.isPrepared()) {
+        auto prepared = result.getPrepared();
+        KJ_REQUIRE(prepared.hasDispatcher(), "native execution receipt is missing its dispatcher");
+        auto dispatcher = prepared.getDispatcher();
+        if (values.get() != nullptr) dispatcher = capnp::reverseMembrane(kj::mv(dispatcher), kj::mv(values));
+        dispatcher = self->retainInvocation(kj::mv(dispatcher));
+        if (self->bulk) dispatcher = kj::heap<SharedDispatcher>(kj::mv(dispatcher), self->bulk);
+        return NativeExecutionPrepared{kj::mv(dispatcher), prepared.getBudgetAccepted()};
+      }
+      KJ_REQUIRE(result.isRefused(), "native execution receipt has no disposition");
+      auto refused = result.getRefused();
+      using Reason = v1::rpc::NativeExecutionRefusal;
+      const auto owner = refused.getOwner();
+      const auto resource = refused.getResource();
+      switch (refused.getReason()) {
+        case Reason::CAPACITY:
+          KJ_REQUIRE(owner > v1::rpc::NativeResourceOwner::UNSPECIFIED && owner <= v1::rpc::NativeResourceOwner::MAILBOX &&
+              resource > v1::rpc::NativeResource::UNSPECIFIED && resource <= v1::rpc::NativeResource::RESIDENT_OBJECTS,
+              "native capacity refusal did not name a known owner and resource");
+          break;
+        case Reason::UNAVAILABLE:
+        case Reason::LEASE_EXPIRED:
+        case Reason::STORAGE_CLOSE_UNCONFIRMED:
+        case Reason::FENCED:
+        case Reason::RETIRING:
+          break;
+        default:
+          KJ_FAIL_REQUIRE("native execution receipt has an unknown refusal");
+      }
+      return NativeExecutionRefused{refused.getReason(), owner, resource};
+    });
+  }
+
+  capnp::Capability::Client startRpc(capnp::ReaderOptions options, bool observeWrites = false) {
+    KJ_REQUIRE(rpc.get() == nullptr, "native RPC session is already established");
+    rpc = observeWrites ? kj::heap<CoarseTwoPartyClient>(stream(), options, writes)
+                        : kj::heap<CoarseTwoPartyClient>(stream(), options);
+    bootstrap = rpc->bootstrap();
+    return bootstrap;
+  }
 
   class InvocationLifetime final: public capnp::MembranePolicy, public kj::Refcounted {
   public:
@@ -65,9 +498,27 @@ private:
     std::shared_ptr<NativeRpcSession> session;
   };
 
+  struct ExecutionState {
+    explicit ExecutionState(NativeExecutionEndpoint endpoint): endpoint(endpoint) {}
+    NativeExecutionEndpoint endpoint;
+    uint64_t lastSequence = 0;
+    bool submittedOpen = false;
+    kj::Own<kj::PromiseFulfiller<void>> firstSubmission;
+    bool submitting = false;
+    bool draining = false;
+    // This cap covers pending opens. ByteStream controllers retain their own windows.
+    std::shared_ptr<NativeExecutionByteBudget> openBytes =
+        std::make_shared<NativeExecutionByteBudget>(OPEN_WRITE_LIMIT);
+  };
+
   kj::Own<kj::AsyncIoStream> socket;
+  RpcWriteObservation writes;
+  std::vector<std::pair<kj::Own<NativeExecutionByteCredit>, kj::Own<NativeExecutionByteCredit>>> failedOpens;
   kj::Own<CoarseTwoPartyClient> rpc;
-  v1::rpc::WorkerdBootstrap::Client bootstrap = nullptr;
+  capnp::Capability::Client bootstrap = nullptr;
+  kj::Own<ExecutionState> execution;
+  std::shared_ptr<native::BulkTransport> bulk;
+  bool registering = false;
 };
 
 }  // namespace coworkerd

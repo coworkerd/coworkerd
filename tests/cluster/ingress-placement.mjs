@@ -97,6 +97,12 @@ export const placementHoldBudget = {
   `,
 };
 
+const placementHopNativeSessions = 1;
+const placementHopUpstreams = 2;
+const placementHopSocketAllowance = placementHopNativeSessions + placementHopUpstreams;
+// One ordinary generation and one replacement, fixed ingress, and the shared socket budget.
+export const placementHopDescriptorLimit = 256 + (1 + 1) * 128 + 256 + placementHopSocketAllowance;
+
 export async function ingressPlacementHopLimit(cluster) {
   const [home, ingress] = cluster.nodes;
   const { tenant, workerId, call, ranked } = await placementWorker(cluster, { tenantName: placementHoldTenant });
@@ -115,16 +121,17 @@ export async function ingressPlacementHopLimit(cluster) {
   try {
     const streams = (await Promise.all(expected.map(async node => {
       const { limit } = await readBudget(node);
-      assert.equal(limit, 3, `${node} has the configured native descriptor allowance`);
+      assert.equal(limit, placementHopSocketAllowance, `${node} has the configured shared descriptor allowance`);
       const responses = [];
-      for (let i = 0; i < limit; ++i) {
+      for (let i = 0; i < placementHopUpstreams; ++i) {
         const response = await fetch(`${cluster.urls[node]}/${placementHoldWorker}`, { signal });
         assert.equal(response.status, 200);
         assert.equal(response.headers.get('x-execution-node'), node);
         responses.push(response);
       }
       const budget = await readBudget(node);
-      assert.equal(budget.native, limit);
+      assert.equal(budget.native, placementHopNativeSessions);
+      assert.equal(budget.egressUpstream, placementHopUpstreams);
       assert.equal(budget.remaining, 0);
       return responses;
     }))).flat();
@@ -160,9 +167,12 @@ export async function ingressPlacementHopLimit(cluster) {
     `], { timeout: 10000 });
     assert.equal(released, String(streams.length), 'all held streams remained open until explicit release');
     await Promise.all(streams.map(async response => assert.equal(await response.text(), 'held\nreleased\n')));
-    await eventually('all held streams return their native descriptors', async () => {
+    await eventually('the shared native sessions and upstream descriptors return', async () => {
       const budgets = await Promise.all(expected.map(readBudget));
-      assert.deepEqual(budgets.map(budget => budget.native), [0, 0, 0]);
+      for (const budget of budgets) {
+        assert.equal(budget.native, 0);
+        assert.equal(budget.egressUpstream, 0);
+      }
     }, { timeout: 5000 });
     console.log(`Explicitly released ${released} streams and recovered all native descriptors`);
   } finally {

@@ -48,23 +48,21 @@ int daemonThpDisableErrno = 0;
 constexpr std::array<const char*, 3> BANDS = {"green", "yellow", "red"};
 constexpr int DAEMON_SAMPLE_INTERVAL_MS = 500;
 constexpr int DAEMON_SAMPLE_MAX_AGE_MS = 3 * DAEMON_SAMPLE_INTERVAL_MS;
-constexpr uint64_t ORDINARY_HEADROOM_CAP = 8ull << 20;
-constexpr uint64_t WEBSOCKET_HEADROOM_CAP = 512ull << 20;
-
-uint64_t daemonHeadroom(uint64_t budgetBytes, uint64_t headroomCap) {
-  return std::min(budgetBytes / 10, headroomCap);
-}
-uint64_t daemonClaimLine(uint64_t budgetBytes, uint64_t headroomCap) {
-  return budgetBytes - daemonHeadroom(budgetBytes, headroomCap);
-}
-uint64_t daemonResumeLine(uint64_t budgetBytes, uint64_t headroomCap) {
-  return daemonClaimLine(budgetBytes, headroomCap) - std::min(budgetBytes / 20, headroomCap / 2);
-}
+constexpr uint64_t DAEMON_RESUME_MARGIN_CAP = 256ull << 20;
+struct DaemonAdmissionLine {
+  uint64_t divisor, cap;
+  uint64_t headroom(uint64_t budget) const { return std::min(budget / divisor, cap); }
+  uint64_t claim(uint64_t budget) const { return budget - headroom(budget); }
+  uint64_t resume(uint64_t budget) const {
+    return claim(budget) - std::min(budget / 20, DAEMON_RESUME_MARGIN_CAP);
+  }
+};
+constexpr DaemonAdmissionLine ORDINARY_LINE{10, 512ull << 20};
+constexpr DaemonAdmissionLine WEBSOCKET_LINE{5, 1024ull << 20};
 constexpr auto SAMPLE_UNAVAILABLE = "node memory sample unavailable";
-const char* daemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing, uint64_t headroomCap) {
+const char* daemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing, DaemonAdmissionLine rule) {
   if (liveBytes == 0 || budgetBytes == 0) return SAMPLE_UNAVAILABLE;
-  const auto line = alreadyRefusing ?
-      daemonResumeLine(budgetBytes, headroomCap) : daemonClaimLine(budgetBytes, headroomCap);
+  const auto line = alreadyRefusing ? rule.resume(budgetBytes) : rule.claim(budgetBytes);
   return liveBytes > line ? "node memory" : nullptr;
 }
 uint32_t number(const std::string& value) {
@@ -184,10 +182,8 @@ public:
     std::lock_guard lock(daemonMutex);
     if (reading.live == 0) return daemonReading;
     reading.sampledAt = nowMs();
-#ifdef __GLIBC__
     reading.ordinaryRefusal = MemoryWatermark::ordinaryDaemonRefusal(
         reading.live, daemonBudget, daemonReading.ordinaryRefusal != nullptr);
-#endif
     reading.webSocketRefusal = MemoryWatermark::webSocketDaemonRefusal(
         reading.live, daemonBudget, daemonReading.webSocketRefusal != nullptr);
     daemonReading = reading;
@@ -210,7 +206,7 @@ public:
 #ifdef __GLIBC__
         const auto now = nowMs();
         const bool underPressure = daemonBudget > 0 &&
-            reading.rss > daemonClaimLine(daemonBudget, WEBSOCKET_HEADROOM_CAP);
+            reading.rss > WEBSOCKET_LINE.claim(daemonBudget);
         if (!underPressure) pressureBackoff = DAEMON_PRESSURE_TRIM_MS;
         const bool idle = now - daemonLastAppendMs.load(std::memory_order_relaxed) >= DAEMON_IDLE_TRIM_MS &&
             now - lastTrim >= DAEMON_IDLE_TRIM_MS;
@@ -295,37 +291,40 @@ void MemoryWatermark::noteDaemonAppend() {
 void MemoryWatermark::setTestBand(const std::string& value) { impl->testBand = number(value); impl->publish(); }
 std::string MemoryWatermark::effectiveBand() const { return BANDS[impl->effective()]; }
 const char* MemoryWatermark::ordinaryDaemonRefusal() {
-#ifdef __GLIBC__
   const auto reading = impl->currentDaemonReading();
   return reading.stale() ? SAMPLE_UNAVAILABLE : reading.ordinaryRefusal;
-#else
-  return nullptr;
-#endif
 }
 const char* MemoryWatermark::webSocketDaemonRefusal() {
   const auto reading = impl->currentDaemonReading();
   return reading.stale() ? SAMPLE_UNAVAILABLE : reading.webSocketRefusal;
 }
 const char* MemoryWatermark::ordinaryDaemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing) {
-  return daemonRefusal(liveBytes, budgetBytes, alreadyRefusing, ORDINARY_HEADROOM_CAP);
+  return daemonRefusal(liveBytes, budgetBytes, alreadyRefusing, ORDINARY_LINE);
 }
 const char* MemoryWatermark::webSocketDaemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing) {
-  return daemonRefusal(liveBytes, budgetBytes, alreadyRefusing, WEBSOCKET_HEADROOM_CAP);
+  return daemonRefusal(liveBytes, budgetBytes, alreadyRefusing, WEBSOCKET_LINE);
 }
 int MemoryWatermark::channelDescriptor() const { return impl->channel; }
 std::string MemoryWatermark::json() const {
   const auto& s = *impl;
   const auto daemon = s.currentDaemonReading();
   const auto daemonAge = daemon.ageMs();
+  const bool stale = !daemonAge || *daemonAge > DAEMON_SAMPLE_MAX_AGE_MS;
+  auto refusalJson = [stale](const char* reason) {
+    if (stale) reason = SAMPLE_UNAVAILABLE;
+    return reason == nullptr ? std::string("null") : "\"" + std::string(reason) + "\"";
+  };
   auto durations = s.durations; durations[s.band] += nowMs() - s.since;
   std::ostringstream out;
   out << "{\"enabled\":" << (s.enabled ? "true" : "false") << ",\"requested\":" << (s.requested ? "true" : "false")
     << ",\"daemonRssBytes\":" << daemon.rss << ",\"daemonAdmissionBytes\":" << daemon.live
     << ",\"daemonBudgetBytes\":" << s.daemonBudget
-    << ",\"daemonClaimHeadroomBytes\":" << daemonHeadroom(s.daemonBudget, ORDINARY_HEADROOM_CAP)
-    << ",\"daemonResumeBytes\":" << daemonResumeLine(s.daemonBudget, ORDINARY_HEADROOM_CAP)
-    << ",\"daemonWebSocketClaimHeadroomBytes\":" << daemonHeadroom(s.daemonBudget, WEBSOCKET_HEADROOM_CAP)
-    << ",\"daemonWebSocketResumeBytes\":" << daemonResumeLine(s.daemonBudget, WEBSOCKET_HEADROOM_CAP)
+    << ",\"daemonClaimHeadroomBytes\":" << ORDINARY_LINE.headroom(s.daemonBudget)
+    << ",\"daemonResumeBytes\":" << ORDINARY_LINE.resume(s.daemonBudget)
+    << ",\"daemonOrdinaryRefusal\":" << refusalJson(daemon.ordinaryRefusal)
+    << ",\"daemonWebSocketClaimHeadroomBytes\":" << WEBSOCKET_LINE.headroom(s.daemonBudget)
+    << ",\"daemonWebSocketResumeBytes\":" << WEBSOCKET_LINE.resume(s.daemonBudget)
+    << ",\"daemonWebSocketRefusal\":" << refusalJson(daemon.webSocketRefusal)
     << ",\"daemonSampleIntervalMs\":" << DAEMON_SAMPLE_INTERVAL_MS
     << ",\"daemonSampleMaxAgeMs\":" << DAEMON_SAMPLE_MAX_AGE_MS
     << ",\"daemonSampleAgeMs\":" << (daemonAge ? std::to_string(*daemonAge) : "null")

@@ -123,8 +123,8 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     }
     return socket;
   }
-  const decline = () => new Promise((resolve, reject) => {
-    const request = get(url(node, second, '/decline'), {
+  const decline = tenant => new Promise((resolve, reject) => {
+    const request = get(url(node, tenant, '/decline'), {
       headers: { Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
         'Sec-WebSocket-Key': randomBytes(16).toString('base64') },
     });
@@ -150,59 +150,52 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     const limitedState = await cluster.state(node);
     assert.equal(limitedState.webSockets.limitPerNode, 2);
     const otherState = await cluster.state(otherNode);
-    const descriptors = await cluster.compose(['exec', '-T', otherNode, 'cat', `/proc/${otherState.server.pid}/limits`]);
-    const descriptorLimits = descriptors.match(/^Max open files\s+(\d+)\s+(\d+)\s/m);
-    assert.ok(descriptorLimits, "the node reports its descriptor limits");
-    const [soft, hard] = descriptorLimits.slice(1).map(Number);
-    const { count, quarantineProcesses, durableProcesses, durableRawInFlightLimit } =
-      otherState.processes.configuration;
-    const ordinaryGenerations = count + quarantineProcesses + 1;
-    const processControl = 256 + 128 * ordinaryGenerations;
-    const durable = durableProcesses * (128 + 4 * durableRawInFlightLimit);
-    const fixed = processControl + durable + 256 + count + quarantineProcesses;
-    const preconnectReserve = (count + quarantineProcesses) * 32;
-    assert.equal(otherState.webSockets.limitPerNode, Math.floor((hard - fixed - preconnectReserve) / 2));
-    const ingress = 256 + 2 * otherState.webSockets.limitPerNode;
-    const demand = processControl + durable + ingress + count + quarantineProcesses;
-    const speculative = Math.min(hard - demand, (count + quarantineProcesses) * 32);
-    assert.equal(soft, Math.max(1024, demand + speculative),
-      'the node raises the configured soft limit to demand plus available preconnect headroom');
-    assert.ok(otherState.processes.invocationDescriptors.native > 0, 'the default plan preconnects ordinary sockets');
-    assert.ok(soft <= hard);
-    assert.equal(hard, 524288, 'the hard limit remains the one supplied by the host');
+    const descriptorLimits = async (member, state) => {
+      const output = await cluster.compose(['exec', '-T', member, 'cat', `/proc/${state.server.pid}/limits`]);
+      const limits = output.match(/^Max open files\s+(\d+)\s+(\d+)\s/m);
+      assert.ok(limits, 'the node reports its descriptor limits');
+      return limits.slice(1).map(Number);
+    };
+    const [soft, hard] = await descriptorLimits(otherNode, otherState);
+    const { count, quarantineProcesses, durableProcesses } = otherState.processes.configuration;
+    const fixed = 512 + 128 * (count + quarantineProcesses + 1 + durableProcesses);
+    assert.equal(otherState.webSockets.limitPerNode, Math.floor((hard - fixed - count - quarantineProcesses) / 2));
+    const defaultSoft = Math.max(1024, fixed + count + quarantineProcesses + 2 * otherState.webSockets.limitPerNode);
+    assert.equal(soft, defaultSoft, 'the default raises the soft limit for the descriptor-backed ceiling');
+    assert.equal(hard, 524288);
+    assert.equal(otherState.processes.invocationDescriptors.limit, soft - fixed);
     if (handshakesOnly) {
-      const limitedDescriptors = await cluster.compose([
-        'exec', '-T', node, 'cat', `/proc/${limitedState.server.pid}/limits`,
-      ]);
-      const limitedLimits = limitedDescriptors.match(/^Max open files\s+(\d+)\s+(\d+)/m);
-      assert.ok(limitedLimits);
-      const limitedDemand = processControl + durable + 256 +
-        2 * limitedState.webSockets.limitPerNode + count + quarantineProcesses;
-      assert.deepEqual(limitedLimits.slice(1).map(Number), [Math.max(1024, limitedDemand), hard]);
+      const limitedSoft = Math.max(1024, fixed + count + quarantineProcesses + 2 * limitedState.webSockets.limitPerNode);
+      assert.deepEqual(await descriptorLimits(node, limitedState), [limitedSoft, hard]);
+      assert.equal(limitedState.processes.invocationDescriptors.limit, limitedSoft - fixed);
     }
-    const descriptorState = (places, native) => eventually(`${places} open WebSockets and ${native} native descriptors`, async () => {
+    const descriptorState = (places, native) => eventually(`${places} open WebSockets and accounted descriptors`, async () => {
       const state = await cluster.state(node);
       const descriptors = state.processes.invocationDescriptors;
       assert.equal(state.webSockets.inUse, places);
-      assert.equal(descriptors.limit, 7);
-      assert.equal(descriptors.demandReserve, 7);
+      if (native !== undefined) assert.equal(descriptors.native, native);
       assert.equal(descriptors.acceptedStreamReserve, 32);
-      assert.equal(descriptors.native, native);
       assert.ok(descriptors.ingress >= places + 1, 'ingress includes both upgrades and this state request');
-      const accepted = descriptors.ingress + descriptors.binding;
+      const accepted = descriptors.ingress + descriptors.binding + descriptors.egressClient;
       const fromReserve = Math.min(accepted, descriptors.acceptedStreamReserve);
       assert.equal(descriptors.acceptedFromReserve, fromReserve);
-      assert.equal(descriptors.remaining, Math.max(0, descriptors.limit - descriptors.native - accepted + fromReserve));
+      assert.equal(descriptors.remaining, Math.max(0,
+        descriptors.limit - descriptors.native - accepted + fromReserve - descriptors.egressUpstream));
       return descriptors;
     });
-    if (handshakesOnly) console.log('Before upgrades', await descriptorState(0, 0));
+    if (handshakesOnly) console.log('Before upgrades', await descriptorState(0));
     const a = await open(node, first);
     if (handshakesOnly) {
-      console.log('First upgrade', await descriptorState(1, 1));
-      streamingDecline = await decline();
+      const firstUpgrade = await descriptorState(1);
+      assert.ok(firstUpgrade.native >= 1);
+      console.log('First upgrade', firstUpgrade);
+      streamingDecline = await decline(first);
       streamingDecline.on('error', () => {});
       assert.equal(streamingDecline.statusCode, 403);
-      console.log('Declined upgrade still streaming', await descriptorState(1, 2));
+      const withDecline = await descriptorState(1);
+      assert.ok(withDecline.native <= firstUpgrade.native, 'the same Worker reuses its live execution session');
+      assert.ok(withDecline.ingress >= 3, 'the declined upgrade still owns its streaming HTTP descriptor');
+      console.log('Declined upgrade still streaming', withDecline);
     }
     const b = await open(node, second);
     const full = await state();
@@ -213,17 +206,27 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     assert.deepEqual(full.places, { [first.name]: 1, [second.name]: 1 });
     if (handshakesOnly) {
       assert.equal(streamingDecline.complete, false, 'the declined HTTP response is still streaming');
-      console.log('Both upgrades beside the declined response', await descriptorState(2, 3));
+      console.log('Both upgrades beside the declined response', await descriptorState(2, 2));
       streamingDecline.destroy();
       for (const [client, remaining] of [[a, 1], [b, 0]]) {
         const closed = waitFor(client, 'close');
         client.close(1000, 'done');
         assert.equal((await closed)[0], 1000);
-        console.log('After close', await descriptorState(remaining, remaining));
+        console.log('After close', await descriptorState(remaining));
       }
+      console.log('Idle execution sessions released', await eventually('both idle execution sessions return their charges', async () => {
+        const current = await cluster.state(node);
+        assert.equal(current.webSockets.inUse, 0);
+        assert.equal(current.processes.invocationDescriptors.native, 0);
+        const memory = current.processes.nativeExecutionMemory;
+        assert.equal(memory.sessionBytes, 0);
+        assert.equal(memory.attemptBytes, 0);
+        return { descriptors: current.processes.invocationDescriptors.native,
+          sessionBytes: memory.sessionBytes, attemptBytes: memory.attemptBytes };
+      }, { timeout: 5000, interval: 25 }));
       return;
     }
-    const denied = await decline();
+    const denied = await decline(first);
     assert.equal(denied.statusCode, 503);
     let body = '';
     for await (const chunk of denied) body += chunk;
@@ -261,7 +264,7 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
       pending.destroy();
     }
 
-    const declined = await decline();
+    const declined = await decline(first);
     declined.on('error', () => {});
     try {
       assert.equal(declined.statusCode, 403);
@@ -1189,6 +1192,138 @@ async function threadedDatabaseAdmission(cluster) {
   console.log('Three busy homes refused a fourth database. Idle admission preserved the queued read and confirmed rows.');
 }
 
+async function durableDatabaseOwnerDrain(cluster) {
+  const [node] = cluster.nodes;
+  const tenant = await cluster.tenant('durable-db-owner-drain');
+  const path = `${tenant.path}/databases/ledger`;
+  await waitForDurableMembership(cluster);
+  await cluster.api(path, { method: 'POST', token: tenant.token });
+  await waitForDatabaseCatalog(cluster);
+  const query = body => cluster.api(`${path}/query`, { method: 'POST', body, token: tenant.token });
+  const traces = () => cluster.compose(['logs', '--no-color', '--no-log-prefix', node]);
+  const executions = async () => (await cluster.state(node)).executions.filter(row =>
+    row.target.startsWith(`${tenant.name}/__databases@`));
+  const prepared = async (expected, excluded = new Set()) => eventually(
+    `the database has ${expected} prepared opens`, async () => {
+      const rows = (await executions()).filter(row => !excluded.has(row.invocationId));
+      assert.equal(rows.length, expected);
+      assert.ok(rows.every(row => row.openAttempts?.length === 1 &&
+        row.openAttempts[0].outcome === 'prepared' && row.dispatched), JSON.stringify(rows));
+      return rows;
+    }, { interval: 25 });
+  const baseline = await durableGeneration(cluster, node);
+  const seed = await query([{ sql: 'CREATE TABLE ledger (id INTEGER PRIMARY KEY)' },
+    { sql: 'INSERT INTO ledger VALUES (19)' }]);
+  assert.deepEqual(seed.map(statement => statement.success), [true, true]);
+  const [original] = await prepared(1);
+  const previous = original.openAttempts[0];
+  const notice = `[native-shared-drain-test] notified durable generation=${baseline.generation} session=${previous.session}`;
+  assert.equal((await traces()).includes(notice), false);
+  const gate = join(cluster.durableLifecycleGate, 'idle-offset-next');
+  await writeFile(gate, '180000');
+  await rename(gate, join(cluster.durableLifecycleGate, 'idle-offset-ms'));
+  await eventually('the durable owner notifies its peer before returning its connection', async () => {
+    assert.ok((await traces()).includes(notice));
+    const child = await durableGeneration(cluster, node);
+    assert.equal(child.pid, baseline.pid);
+    assert.equal(child.generation, baseline.generation);
+    const admission = child.lifecycle.durableAdmission;
+    assert.equal(admission.workerThreads, 0);
+    assert.equal(admission.nativeSocketReservedDescriptors, 0);
+    assert.equal(admission.residentRoots, 0);
+  }, { interval: 50 });
+
+  assert.deepEqual((await query({ sql: 'SELECT id FROM ledger' })).results, [{ id: 19 }]);
+  const [replacement] = await prepared(1, new Set([original.invocationId]));
+  const next = replacement.openAttempts[0];
+  assert.equal(replacement.processGeneration, original.processGeneration);
+  assert.notEqual(next.owner, previous.owner);
+  assert.notEqual(next.session, previous.session);
+  assert.equal(next.sequence, 1);
+  assert.ok((await traces()).includes(notice));
+  console.log(JSON.stringify({ event: 'durable-database-owner-drain', generation: baseline.generation,
+    oldOwner: previous.owner, oldSession: previous.session, newOwner: next.owner, newSession: next.session }));
+}
+
+async function durableIdleSharedReopen(cluster) {
+  const [node] = cluster.nodes;
+  const tenant = await cluster.tenant('durable-idle-reopen');
+  const path = `/${tenant.name}/counter`;
+  await cluster.deploy(tenant, 'counter', `
+    import { DurableObject } from 'cloudflare:workers';
+    export class Counter extends DurableObject {
+      instance = crypto.randomUUID();
+      async fetch() {
+        const deliveries = (await this.ctx.storage.get('deliveries') ?? 0) + 1;
+        await this.ctx.storage.put('deliveries', deliveries);
+        return Response.json({ deliveries, instance: this.instance });
+      }
+    }
+    export default { fetch(request, env) { return env.COUNTER.getByName('stable').fetch(request); } };
+  `, { wrangler: { migrations: [{ tag: 'v1', new_sqlite_classes: ['Counter'] }],
+    durable_objects: { bindings: [{ name: 'COUNTER', class_name: 'Counter' }] } } });
+  const call = async () => json(await request(cluster.urls[node], path), 200, 'durable idle reopen');
+  const executionRows = async () => (await cluster.state(node)).executions.filter(row =>
+    row.target.startsWith(`${tenant.name}/counter@`) && row.kind === 'durable');
+  const prepared = async count => eventually(`${count} durable opens prepared exactly once`, async () => {
+    const rows = await executionRows();
+    assert.equal(rows.length, count);
+    for (const row of rows) {
+      assert.equal(row.dispatched, true, JSON.stringify(row));
+      assert.equal(row.openAttempts.length, 1, JSON.stringify(row));
+      assert.equal(row.openAttempts[0].outcome, 'prepared', JSON.stringify(row));
+    }
+    return rows;
+  }, { interval: 25 });
+  const registrations = async () => {
+    const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node]);
+    return Array.from(logs.matchAll(/^\[native-shared-transport-test\] durable (connect|register)$/gm),
+      match => match[1]);
+  };
+
+  const first = await call();
+  assert.equal(first.deliveries, 1);
+  const [initial] = await prepared(1);
+  const before = await eventually('the first durable tree is published as resident', async () => {
+    const child = await durableGeneration(cluster, node);
+    assert.equal(child.lifecycle.durableAdmission.residentRoots, 1);
+    return child;
+  }, { interval: 25 });
+  const priorRegistrations = await registrations();
+  assert.deepEqual(priorRegistrations, ['connect', 'register']);
+  const control = name => join(cluster.durableLifecycleGate, name);
+  await writeFile(control('idle-offset-next'), '180000');
+  await rename(control('idle-offset-next'), control('idle-offset-ms'));
+  let retired;
+  await eventually('idle retirement drops the tree and preserves the cached home', async () => {
+    const child = await durableGeneration(cluster, node);
+    const admission = child.lifecycle.durableAdmission;
+    assert.equal(child.pid, before.pid);
+    assert.equal(child.generation, before.generation);
+    assert.equal(admission.residentRoots, 0);
+    assert.equal(admission.idleRetirements, before.lifecycle.durableAdmission.idleRetirements + 1);
+    assert.equal(admission.workerThreads, 1);
+    assert.equal(admission.nativeSocketReservedDescriptors, 1);
+    retired = child;
+  }, { interval: 50 });
+
+  const reopened = await call();
+  assert.equal(reopened.deliveries, 2);
+  assert.notEqual(reopened.instance, first.instance);
+  const rows = await prepared(2);
+  const next = rows.find(row => row.invocationId !== initial.invocationId);
+  const from = initial.openAttempts[0];
+  const to = next.openAttempts[0];
+  assert.equal(next.processGeneration, initial.processGeneration);
+  assert.deepEqual([to.owner, to.session, to.sequence], [from.owner, from.session, from.sequence + 1]);
+  assert.deepEqual(await registrations(), priorRegistrations);
+  console.log(JSON.stringify({ event: 'durable-idle-shared-reopen', owner: to.owner, session: to.session,
+    originalSequence: from.sequence, reopenedSequence: to.sequence, deliveries: reopened.deliveries,
+    priorIdleRetirements: before.lifecycle.durableAdmission.idleRetirements,
+    idleRetirements: retired.lifecycle.durableAdmission.idleRetirements,
+    durableConnections: priorRegistrations.filter(phase => phase === 'connect').length }));
+}
+
 async function durableHomeReuse(cluster) {
   const [owner] = cluster.nodes;
   const tenants = [];
@@ -1228,6 +1363,11 @@ async function durableHomeReuse(cluster) {
     `/${tenant.name}/worker/${root}?${new URLSearchParams(params)}`, { timeout: 12000 });
   const read = async (tenant, root) => json(await call(tenant, root), 200, `${tenant.name}/${root}`);
   const snapshot = () => durableGeneration(cluster, owner);
+  const threadRefusals = async () => {
+    const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', owner]);
+    return [...logs.matchAll(/^\[durable-admission\] (\{[^\n]+\})$/gm)]
+      .filter(match => JSON.parse(match[1]).resource === 'child registration threads').length;
+  };
   const initial = await eventually('the empty child reserves no homes', async () => {
     const child = await snapshot();
     assert.equal(child.lifecycle.durableAdmission.workerThreads, 0);
@@ -1261,7 +1401,8 @@ async function durableHomeReuse(cluster) {
     const { durableAdmission: state } = child.lifecycle;
     assert.equal(state.running, 1);
     assert.equal(state.waiting, 0);
-    assert.equal(state.homeSessions, 1);
+    assert.equal(state.homeSessions, 0);
+    assert.equal(state.homeSettlingClaims, 0);
     return state;
   };
   try {
@@ -1290,7 +1431,15 @@ async function durableHomeReuse(cluster) {
         const { lifecycle: { durableAdmission: state } } = await snapshot();
         assert.equal(state.homeRetirements, before.homeRetirements);
         assert.ok(state.homeResponseSettlingRetries > before.homeResponseSettlingRetries);
+        assert.equal(state.homeSettlingClaims, 1);
       }, { timeout: 5000, interval: 25 });
+      const refusals = await threadRefusals();
+      const competing = json(await call(third, 'b'), 503, 'a second placement cannot claim the same home');
+      assertDurableCapacityRefusal(competing);
+      assert.equal(await threadRefusals(), refusals + 1);
+      const { lifecycle: { durableAdmission: held } } = await snapshot();
+      assert.equal(held.homeSettlingClaims, 1);
+      assert.equal(held.homeRetirements, before.homeRetirements);
     } finally {
       await unlink(settling);
     }
@@ -1302,6 +1451,7 @@ async function durableHomeReuse(cluster) {
       const state = await onlyProtectedSession();
       assert.equal(state.residentRoots, 3, 'the publication includes the newcomer and both protected roots');
       assert.equal(state.workerThreads, 2);
+      assert.equal(state.nativeSocketReservedDescriptors, 2);
       assert.equal(state.homeRetirements, 1);
       assert.equal(state.admissionRetirements, 2);
     }, { interval: 25 });
@@ -1322,13 +1472,13 @@ async function durableHomeReuse(cluster) {
   }
 }
 
-function assertDefaultDurableLimits({ processes }) {
-  const { durableInFlightLimit } = processes.configuration;
-  assert.equal(durableInFlightLimit, 512);
-  assert.equal(processes.configuration.durableRawInFlightLimit, 544);
+function assertDurableResourceAdmission({ processes }) {
+  assert.ok(!Object.hasOwn(processes.configuration, 'durableInFlightLimit'));
+  assert.ok(!Object.hasOwn(processes.configuration, 'durableRawInFlightLimit'));
+  assert.ok(processes.nativeExecutionMemory.limit > 0);
+  assert.ok(processes.invocationDescriptors.limit > 0);
 }
 
-// This case also runs on the pre-#183 kernel. Only the node release path is held.
 async function durableResponseCredit(cluster) {
   const [owner] = cluster.nodes;
   const tenant = await cluster.tenant('response-credit');
@@ -1360,12 +1510,13 @@ async function durableResponseCredit(cluster) {
   } });
   const address = cluster.urls[owner] + '/' + tenant.name + '/worker/';
   const gate = join(cluster.durableLifecycleGate, 'hold-durable-http-release');
-  assertDefaultDurableLimits(await cluster.state(owner));
+  assertDurableResourceAdmission(await cluster.state(owner));
   const admissions = async (inFlight, admissionInFlight) => {
     const { placement, processes } = await cluster.state(owner);
     const process = processes.entries.find(entry => entry.processClass === 'durable');
     assert.equal(process.state, 'ready');
-    assert.equal(process.inFlight, inFlight, 'process transport count');
+    assert.equal(process.inFlight, inFlight, 'attempts still retained by the node');
+    assert.equal(processes.nativeExecutionMemory.attemptBytes, inFlight * 4096, 'retained attempt records');
     assert.equal(process.admissionInFlight, admissionInFlight, 'process admission count');
     assert.equal(placement.active.nested, inFlight, 'node drain count');
     assert.equal(placement.inFlight.nested, admissionInFlight, 'node admission count');
@@ -1464,7 +1615,7 @@ async function durableProcessSelectionRefusal(cluster) {
     assert.equal(state, 'ready');
     assert.equal(admissionInFlight, 1);
     await unlink(gate);
-    const refusal = json(await write, 503, 'process became full before selection');
+    const refusal = json(await write, 503, 'the ready process has no home available for the SQL event');
     assert.equal(refusal.code, 'OVERLOADED');
     assert.equal(refusal.dispatched, false);
     assert.equal(refusal.retryable, true);
@@ -1480,18 +1631,19 @@ async function durableProcessSelectionRefusal(cluster) {
   json(await query('INSERT INTO verification VALUES (1)'), 200, 'retry the refused write');
   assert.deepEqual(json(await query('SELECT value FROM verification'), 200, 'the write ran once').results, [{ value: 1 }]);
 
-  const rawCounts = (raw, admitted) => eventually('durable call and transport counts settle', async () => {
-    const { processes } = await cluster.state(owner);
-    assert.equal(processes.configuration.durableInFlightLimit, 1);
-    assert.equal(processes.configuration.durableRawInFlightLimit, 2);
+  const attemptCounts = (retained, admitted) => eventually('durable attempt records and foreground activity settle', async () => {
+    const snapshot = await cluster.state(owner);
+    assertDurableResourceAdmission(snapshot);
+    const { processes } = snapshot;
+    assert.equal(processes.nativeExecutionMemory.attemptBytes, retained * 4096);
     const durable = processes.entries.find(entry => entry.processClass === 'durable');
     const ordinary = processes.entries.find(entry => entry.processClass === 'ordinary');
     assert.equal(durable.state, 'ready');
-    assert.equal(durable.inFlight, raw);
+    assert.equal(durable.inFlight, retained);
     assert.equal(durable.admissionInFlight, admitted);
     assert.equal(ordinary.inFlight, 0);
   }, { timeout: 3000, interval: 25 });
-  await rawCounts(0, 0);
+  await attemptCounts(0, 0);
   const holdRelease = join(cluster.durableLifecycleGate, 'hold-durable-http-release');
   const completed = () => request(cluster.urls[owner], '/' + tenant.name + '/worker/completed');
   await writeFile(holdRelease, '');
@@ -1499,34 +1651,19 @@ async function durableProcessSelectionRefusal(cluster) {
     const first = await completed();
     assertStatus(first, 200, 'the first response completed');
     assert.equal(first.text, 'complete');
-    await rawCounts(1, 0);
+    await attemptCounts(1, 0);
 
-    await writeFile(gate, '');
-    const writeAtRawCap = query('INSERT INTO verification VALUES (2)');
-    void writeAtRawCap.catch(() => {});
-    try {
-      await waitForSelection(2);
+    for (let retained = 2; retained <= 3; ++retained) {
       const replacement = await completed();
-      assertStatus(replacement, 200, 'the replacement used the returned logical credit');
+      assertStatus(replacement, 200, 'a new event can use the same home with earlier responses still retained');
       assert.equal(replacement.text, 'complete');
-      await rawCounts(2, 0);
-
-      await unlink(gate);
-      const refusal = json(await writeAtRawCap, 503, 'raw transport fuse at process selection');
-      assert.equal(refusal.code, 'OVERLOADED');
-      assert.equal(refusal.dispatched, false);
-      assert.equal(refusal.retryable, true);
-      assert.equal(refusal.inFlight, 2);
-      assert.equal(refusal.limit, 2);
-    } finally {
-      await releaseSelection();
-      await Promise.allSettled([writeAtRawCap]);
+      await attemptCounts(retained, 0);
     }
   } finally {
     await unlink(holdRelease);
   }
-  await rawCounts(0, 0);
-  assert.deepEqual(json(await query('SELECT value FROM verification'), 200, 'raw refusal did not execute').results,
+  await attemptCounts(0, 0);
+  assert.deepEqual(json(await query('SELECT value FROM verification'), 200, 'only the retried write executed').results,
     [{ value: 1 }]);
 }
 
@@ -1569,8 +1706,7 @@ async function durableRollingFirstCalls(cluster) {
     migrations: [{ tag: 'v1', new_sqlite_classes: ['Record'] }],
   } });
   const state = await cluster.state(owner);
-  assertDefaultDurableLimits(state);
-  assert.ok(callers < state.processes.configuration.durableInFlightLimit);
+  assertDurableResourceAdmission(state);
   const original = await durableGeneration(cluster, owner);
   const prefix = '/' + tenant.name + '/worker';
   let attempted = 0;
@@ -2360,6 +2496,13 @@ async function threadedDatabaseAccounting(cluster) {
   }
 }
 
+function sqlHttpWire(cluster, tenant, db, value) {
+  const url = new URL(`${db.path}/query`, cluster.urls.apiserver);
+  const body = JSON.stringify(value);
+  return `POST ${url.pathname} HTTP/1.1\r\nHost: ${url.host}\r\nAuthorization: Bearer ${tenant.token}\r\n` +
+    `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`;
+}
+
 async function threadedSqlDeadline(cluster) {
   const [owner, ingress] = cluster.nodes;
   // The client that sends the TCP reset starts between two timed steps. Fetch its image first, so that
@@ -2452,20 +2595,14 @@ async function threadedSqlDeadline(cluster) {
     assert.equal(snapshot.pid, original.pid);
     assert.equal(snapshot.generation, original.generation);
     assert.equal(snapshot.lifecycle.durableAdmission.running, running);
-    assert.equal(snapshot.lifecycle.durableAdmission.waiting, waiting);
-  };
-  const sqlWire = (db, value) => {
-    const url = new URL(`${db.path}/query`, cluster.urls.apiserver);
-    const body = JSON.stringify(value);
-    return `POST ${url.pathname} HTTP/1.1\r\nHost: ${url.host}\r\nAuthorization: Bearer ${tenant.token}\r\n` +
-      `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`;
+    if (waiting !== null) assert.equal(snapshot.lifecycle.durableAdmission.waiting, waiting);
   };
   const apiserverUrl = new URL(cluster.urls.apiserver);
   const halfClosed = createConnection({ host: apiserverUrl.hostname, port: Number(apiserverUrl.port) });
   const chunks = [];
   halfClosed.on('data', chunk => chunks.push(chunk));
   try {
-    halfClosed.end(sqlWire(databases[0], { sql: medium }));
+    halfClosed.end(sqlHttpWire(cluster, tenant, databases[0], { sql: medium }));
     await once(halfClosed, 'end', { signal: AbortSignal.timeout(5000) });
     const reply = Buffer.concat(chunks).toString();
     assert.match(reply, /^HTTP\/1\.1 200 /, 'a SQL client can half-close its write side');
@@ -2487,22 +2624,75 @@ async function threadedSqlDeadline(cluster) {
 
   await eventually('SQL homes are idle before the live write deadlines', () => activity(0));
   const opensBeforeDeadline = await openSamples();
+  const openBytes = state => state.processes.nativeExecutionMemory.openBytes;
+  const idle = await eventually('the node has returned earlier SQL open credits', async () => {
+    const state = await cluster.state(owner);
+    assert.equal(openBytes(state), 0);
+    return state;
+  });
+  const baseline = openBytes(idle);
+  const sqlExecutions = state => state.executions.filter(row =>
+    row.processId === original.processId && row.processGeneration === original.generation &&
+    row.target.startsWith(`${tenant.name}/__databases@`));
+  const earlier = new Set(sqlExecutions(idle).map(row => row.invocationId));
+  const newAttempts = state => sqlExecutions(state).filter(row => !earlier.has(row.invocationId))
+    .flatMap(row => row.openAttempts ?? []);
   const timedWrites = Promise.all([
     withTiming('HTTP write deadline', () => sql(databases[0], write), checkHttp),
     withTiming('D1 write deadline', () => binding(2, 'write'), checkBinding),
   ]);
   void timedWrites.catch(() => {});
   await eventually('both writes are running before requests queue behind them', () => activity(2));
+  const writers = await eventually('both writers were prepared on distinct sessions', async () => {
+    const opens = newAttempts(await cluster.state(owner));
+    assert.equal(opens.length, 2);
+    assert.ok(opens.every(open => open.outcome === 'prepared'));
+    assert.notEqual(opens[0].session, opens[1].session);
+    return opens;
+  });
   const queued = Promise.all([sql(databases[0], read), binding(2, 'read')]);
   void queued.catch(() => {});
-  await eventually('an HTTP and a D1 query are queued behind the writes', () => activity(2, 2));
+  const pendingOpenBytes = await eventually('both writing sessions retain their next read Open', async () => {
+    const state = await cluster.state(owner);
+    const pending = newAttempts(state).filter(open => open.outcome === 'pendingReceipt');
+    assert.equal(pending.length, 2);
+    for (const writer of writers) {
+      const reader = pending.find(open => open.session === writer.session);
+      assert.ok(reader);
+      assert.equal(reader.owner, writer.owner);
+      assert.equal(reader.sequence, writer.sequence + 1);
+      assert.ok(reader.reservedOpenBytes > 4096);
+    }
+    // The synchronous queries occupy both owner loops, ahead of the read RPCs.
+    await activity(2, null);
+    const retained = pending.reduce((bytes, open) => bytes + open.reservedOpenBytes, 0);
+    assert.equal(openBytes(state), baseline + retained);
+    return pending.map(open => open.reservedOpenBytes);
+  });
   await timedWrites;
   const [queuedHttp, queuedBinding] = await queued;
   checkQueuedHttp(queuedHttp);
   checkQueuedBinding(queuedBinding);
   assert.equal(await openSamples(), opensBeforeDeadline, 'the HTTP and D1 queries reused their open databases');
-  await eventually('the deadline test leaves the same process idle', () => activity(0));
+  await eventually('the same process returns both retained SQL open credits', async () => {
+    await activity(0);
+    assert.equal(openBytes(await cluster.state(owner)), baseline);
+  });
+  console.log(JSON.stringify({event: 'sql-waiting-open-credit', pendingOpenBytes, baseline, returned: true}));
 
+  await interruptSqlWriter(cluster, {
+    owner, tenant, db: databases[0], write, read, sql, activity, shared: true,
+  });
+}
+
+async function interruptSqlWriter(cluster, {owner, tenant, db, write, read, sql, activity, shared = false}) {
+  const openSamples = async () => (await cluster.state(owner)).durableLog.threadedHomeIo.openSamples;
+  const trace = () => cluster.compose(['logs', '--no-color', owner]);
+  const sqlOpens = (value, phase) =>
+    Array.from(value.matchAll(/\[native-shared-test\] (\{[^\n]*\})/g), match => JSON.parse(match[1]))
+      .filter(record => record.kind === 'sql' && record.role === 'durable' && record.phase === phase);
+  const previous = new Set(shared ? sqlOpens(await trace(), 'submitted').map(record => record.invocationId) : []);
+  const newOpens = (logs, phase) => sqlOpens(logs, phase).filter(record => !previous.has(record.invocationId));
   // Send the reset directly to the listener. A Docker port proxy can turn it into a FIN.
   const apiserver = await cluster.compose(['ps', '-q', 'apiserver']);
   const writer = spawn('docker', ['run', '--rm', '-i', '--network', `container:${apiserver}`,
@@ -2519,21 +2709,84 @@ async function threadedSqlDeadline(cluster) {
   writer.stdin.on('error', () => {});
   try {
     const opensBeforeDisconnect = await openSamples();
-    writer.stdin.write(`${JSON.stringify(sqlWire(databases[0], write))}\n`);
+    writer.stdin.write(`${JSON.stringify(sqlHttpWire(cluster, tenant, db, write))}\n`);
     await eventually('the HTTP write is running before disconnect', () => activity(1));
-    const behindDisconnect = sql(databases[0], read, 5000);
+    const behindDisconnect = sql(db, read, 5000);
     void behindDisconnect.catch(() => {});
-    await eventually('the read is queued behind the HTTP write', () => activity(1, 1));
+    if (shared) {
+      await eventually('the read was submitted while the shared owner is running the write', async () => {
+        const logs = await trace();
+        const submitted = newOpens(logs, 'submitted');
+        assert.equal(submitted.length, 2);
+        assert.equal(submitted[0].session, submitted[1].session);
+        assert.deepEqual(newOpens(logs, 'prepared').map(record => record.invocationId), [submitted[0].invocationId]);
+        // The synchronous query can keep the owner from reading the next
+        // RPC message. Node submission precedes any home queue reservation.
+        await activity(1, null);
+      });
+    } else {
+      await eventually('the read is queued behind the HTTP write', () => activity(1, 1));
+    }
     const disconnectedAt = performance.now();
     writer.stdin.end();
     assert.deepEqual(await writerClosed, [0, null], 'the TCP client sent its reset');
-    checkQueuedHttp(await behindDisconnect);
+    assert.deepEqual(json(await behindDisconnect, 200, 'read behind the interrupted write').results, [{id: 1}]);
     assert.equal(await openSamples(), opensBeforeDisconnect, 'the read after TCP reset reused the open database');
     await eventually('the disconnect test leaves the same process idle', () => activity(0));
-    console.log(`HTTP disconnect and recovery: ${(performance.now() - disconnectedAt).toFixed(1)} ms`);
+    if (shared) {
+      const evidence = await eventually('the isolated cancellation and both SQL opens are recorded', async () => {
+        const logs = await trace();
+        const prepared = newOpens(logs, 'prepared');
+        assert.equal(prepared.length, 2);
+        const [interrupted, survived] = prepared;
+        assert.equal(survived.session, interrupted.session);
+        assert.equal(survived.owner, interrupted.owner);
+        assert.equal(survived.generation, interrupted.generation);
+        assert.equal(survived.sequence, interrupted.sequence + 1);
+        const signals = Array.from(logs.matchAll(/\[native-shared-sql-test\] sent generation=(\d+) ticket=(\d+)$/gm),
+          ([, generation, ticket]) => [Number(generation), Number(ticket)]);
+        assert.deepEqual(signals, [[interrupted.generation, interrupted.budgetTicket]],
+          'only the writer gets an independent cancellation');
+        return {interrupted, survived};
+      });
+      console.log(JSON.stringify({scenario: 'threaded-shared-sql-cancel', ...evidence,
+        rolledBack: true, transportRetained: true, elapsedMs: performance.now() - disconnectedAt}));
+    } else {
+      console.log(`HTTP disconnect and recovery: ${(performance.now() - disconnectedAt).toFixed(1)} ms`);
+    }
   } finally {
     writer.stdin.end();
   }
+}
+
+async function threadedSharedSqlCancel(cluster) {
+  const [owner] = cluster.nodes;
+  await cluster.command('docker', ['image', 'inspect', '--format', '{{.Id}}', 'node:22-trixie'])
+    .catch(() => cluster.command('docker', ['pull', 'node:22-trixie'], {timeout: 240000}));
+  const tenant = await cluster.tenant('shared-sql', {durableObjectNamespaces: 8});
+  const {databases} = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
+  const [db] = databases.get(owner);
+  const sql = (db, body, timeout = 5000) => request(cluster.urls.apiserver, `${db.path}/query`,
+    {method: 'POST', token: tenant.token, body, timeout});
+  await eventually('the database reaches its shared home', async () => {
+    assert.equal(json(await sql(db, {sql: 'SELECT 1'}), 200, db.name).success, true);
+  });
+  assert.equal(json(await sql(db, {sql: 'CREATE TABLE ledger(id INTEGER PRIMARY KEY)'}), 200, db.name).success, true);
+  assert.equal(json(await sql(db, {sql: 'INSERT INTO ledger VALUES (1)'}), 200, db.name).success, true);
+  const original = await durableGeneration(cluster, owner);
+  const activity = async (running, waiting = 0) => {
+    const snapshot = await durableGeneration(cluster, owner);
+    assert.equal(snapshot.pid, original.pid);
+    assert.equal(snapshot.generation, original.generation);
+    assert.equal(snapshot.lifecycle.durableAdmission.running, running);
+    if (waiting !== null) assert.equal(snapshot.lifecycle.durableAdmission.waiting, waiting);
+  };
+  const write = [{sql: 'INSERT INTO ledger VALUES (2)'}, {
+    sql: 'WITH RECURSIVE r(n) AS (VALUES(3) UNION ALL SELECT n+1 FROM r WHERE n < 1000000000) ' +
+      'INSERT INTO ledger SELECT sum(n) FROM r',
+  }];
+  await interruptSqlWriter(cluster, {owner, tenant, db, write, read: {sql: 'SELECT id FROM ledger ORDER BY id'},
+    sql, activity, shared: true});
 }
 
 async function invocationBudgets(cluster, { timeout } = {}) {
@@ -3502,6 +3755,8 @@ function assertDurableCapacityRefusal(result) {
   assert.equal(result.reason, 'The durable process refused the call before it started. The operation did not execute and can be retried.');
 }
 
+const refusalTestMailboxBytes = 8 * 1024;
+
 async function durableAdmissionRefusal(cluster) {
   await waitForDurableMembership(cluster);
   const [objectOwner, databaseOwner] = cluster.nodes;
@@ -3759,7 +4014,19 @@ async function durableAdmissionRefusal(cluster) {
   const savedWal = await call(objectOwner, { target, op: 'background-result?kind=wal' });
   assert.deepEqual(json(savedWal, 200, 'confirmed background write after reopening'),
     { value: 'confirmed after release' });
-  await objectAdmission();
+  const reopened = await eventually('the confirmed reopen publishes its retirement on the same generation', async () => {
+    const admission = await objectAdmission();
+    assert.equal(admission.residentRoots, 1);
+    assert.equal(admission.idleRetirements, beforeWal.idleRetirements);
+    assert.equal(admission.admissionRetirements, beforeWal.admissionRetirements + 2);
+    return admission;
+  }, { timeout: 3000, interval: 25 });
+  console.log(JSON.stringify({
+    event: 'durable-resident-wal-reopened',
+    retirements: reopened.admissionRetirements - beforeWal.admissionRetirements,
+    pendingCommits: reopened.pendingCommits,
+    walTimeouts: reopened.admissionWalTimeouts,
+  }));
 
   const sql = (sql, timeout = 10000) => request(cluster.urls.apiserver, `${db.path}/query`, {
     method: 'POST', token: tenant.token, body: { sql }, timeout,
@@ -3775,20 +4042,34 @@ async function durableAdmissionRefusal(cluster) {
   await writeFile(gate, '');
   const held = sql('INSERT INTO ledger VALUES (0)');
   void held.catch(() => {});
-  let queued;
+  const queued = [];
+  const queueRead = async () => {
+    const read = sql(rows);
+    void read.catch(() => {});
+    queued.push(read);
+    return eventually('the database home accounts for each queued read', async () => {
+      const snapshot = await durableGeneration(cluster, databaseOwner);
+      assert.equal(snapshot.lifecycle.durableAdmission.running, 1);
+      assert.equal(snapshot.lifecycle.durableAdmission.waiting, queued.length);
+      assert.ok(snapshot.lifecycle.durableAdmission.waitingBytes <= refusalTestMailboxBytes);
+      return snapshot;
+    });
+  };
   try {
     await eventually('the first SQL write is held by the output gate', async () => {
       const states = await Promise.all(peers.map(node => cluster.state(node)));
       assert.ok(states.every(state => state.durableLog.peers.heldAcksForTest > 0));
     });
-    queued = sql(rows);
-    void queued.catch(() => {});
-    const before = await eventually('one read fills the database mailbox', async () => {
-      const snapshot = await durableGeneration(cluster, databaseOwner);
-      assert.equal(snapshot.lifecycle.durableAdmission.running, 1);
-      assert.equal(snapshot.lifecycle.durableAdmission.waiting, 1);
-      return snapshot;
-    });
+    let before = await queueRead();
+    const oneReadBytes = before.lifecycle.durableAdmission.waitingBytes;
+    assert.ok(oneReadBytes > 0);
+    let occupied = oneReadBytes;
+    while (refusalTestMailboxBytes - occupied >= oneReadBytes) {
+      before = await queueRead();
+      const next = before.lifecycle.durableAdmission.waitingBytes;
+      assert.ok(next > occupied);
+      occupied = next;
+    }
     const http = json(await sql(insert), 503, 'public HTTP SQL refused before dispatch');
     assertDurableCapacityRefusal(http);
     const binding = json(await d1(), 503, 'D1 refused before dispatch');
@@ -3805,10 +4086,11 @@ async function durableAdmissionRefusal(cluster) {
     });
   } finally {
     await unlink(gate);
-    await Promise.allSettled([held, queued]);
+    await Promise.allSettled([held, ...queued]);
   }
   assert.equal(json(await held, 200, 'held insert after release').success, true);
-  assert.deepEqual(json(await queued, 200, 'queued read after refusals').results, [{ value: 0 }]);
+  for (const read of queued)
+    assert.deepEqual(json(await read, 200, 'queued read after refusals').results, [{ value: 0 }]);
   assert.equal(json(await sql(insert), 200, 'HTTP SQL retry').success, true);
   assert.equal(json(await d1(), 200, 'D1 retry').success, true);
   assert.equal(json(await d1('exec'), 200, 'D1 exec retry').count, 1);
@@ -5500,8 +5782,9 @@ async function threadedSocketRetirement(cluster) {
     const before = json(await call('/status'), 200, 'read before retirement');
     const onlyOrdinarySession = () => eventually('only the ordinary transport still holds an event ticket', async () => {
       const state = await activity();
-      assert.equal(state.homeSessions, 1);
-      assert.equal(state.running, 1);
+      assert.equal(state.homeSessions, 0, JSON.stringify(state));
+      assert.equal(state.running, 1, JSON.stringify(state));
+      assert.ok(state.nativeSocketReservedDescriptors > 0, JSON.stringify(state));
     });
     await onlyOrdinarySession();
     await advance(65000);
@@ -5511,6 +5794,44 @@ async function threadedSocketRetirement(cluster) {
     assert.equal(ordinary.readyState, Socket.OPEN, 'the ordinary socket remains open until the managed socket is parked');
     assert.deepEqual(JSON.parse(await send(ordinary, 'mutate')), Array(4).fill('InvalidStateError'),
       'an ordinary handler cannot change the managed transport after the snapshot');
+    const baseline = await activity();
+    const canceledOpen = new AbortController();
+    const canceledRequest = fetch(cluster.urls[ingress] + path + '/status', { signal: canceledOpen.signal });
+    void canceledRequest.catch(() => {});
+    const currentOpens = async () => (await cluster.state(owner.nodeId)).executions.filter(row =>
+      row.target.startsWith(`${tenant.name}/sleeper@`) &&
+      row.kind === 'durable' && row.processGeneration === generation);
+    let waiting;
+    try {
+      waiting = await eventually('the open waits at the home and holds only its close-wait bytes', async () => {
+        const pending = (await currentOpens()).filter(row =>
+          row.openAttempts?.some(open => open.outcome === 'pendingReceipt'));
+        assert.equal(pending.length, 1);
+        const state = await activity();
+        assert.equal(state.running, baseline.running);
+        assert.equal(state.waiting, baseline.waiting);
+        assert.equal(state.reservedDescriptors, baseline.reservedDescriptors);
+        assert.ok(state.reservedBytes > baseline.reservedBytes);
+        return pending[0];
+      }, { timeout: 2000, interval: 25 });
+    } finally {
+      canceledOpen.abort();
+    }
+    await assert.rejects(canceledRequest, { name: 'AbortError' });
+    await eventually('cancel returns the close-wait bytes before parking can finish', async () => {
+      const row = (await currentOpens()).find(row => row.invocationId === waiting.invocationId);
+      assert.equal(row.dispatched, false);
+      assert.deepEqual(row.openAttempts, [{
+        ...waiting.openAttempts[0], outcome: 'refused', refusal: 'leaseExpired',
+      }]);
+      const state = await activity();
+      assert.equal(state.reservedBytes, baseline.reservedBytes);
+      assert.equal(state.reservedDescriptors, baseline.reservedDescriptors);
+      assert.equal(state.running, baseline.running);
+      assert.equal(state.waiting, baseline.waiting);
+    }, { timeout: 2000, interval: 25 });
+    console.log(JSON.stringify({event: 'durable-close-wait-canceled', invocationId: waiting.invocationId,
+      generation, ...waiting.openAttempts[0], baselineBytes: baseline.reservedBytes, resourcesReturned: true}));
     let settled = false;
     const racingRequest = call('/status', { timeout: 7000 })
       .then(response => { settled = true; return response; });
@@ -5686,9 +6007,27 @@ export const durableGatedCases = {
     controlDurableLifecycle: true, confirmTimeoutMs: 15000,
     configureNode: () => ({ durableObjects: { confirmTimeoutMs: 15000, maxHomes: 3 } }),
   },
+  'durable-threaded-database-owner-drain': {
+    test: durableDatabaseOwnerDrain, nodes: ['node-1'], singleNode: true, controlDurableLifecycle: true,
+    holdPeerAcks: false,
+    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
+    configureNode: () => ({ durableObjects: { peers: 0, processes: 1 } }),
+  },
+  'durable-threaded-idle-shared-reopen': {
+    test: durableIdleSharedReopen, nodes: ['node-1'], singleNode: true, controlDurableLifecycle: true,
+    holdPeerAcks: false,
+    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
+    configureNode: () => ({ durableObjects: { peers: 0, processes: 1 } }),
+  },
   'durable-threaded-home-reuse': {
     test: durableHomeReuse, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     controlDurableLifecycle: true,
+    configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 2 } }),
+  },
+  'durable-threaded-shared-home-reuse': {
+    test: durableHomeReuse, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
+    controlDurableLifecycle: true,
+    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
     configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 2 } }),
   },
   'durable-threaded-response-credit': {
@@ -5700,8 +6039,7 @@ export const durableGatedCases = {
     test: durableProcessSelectionRefusal, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     controlDurableLifecycle: true,
     configureNode: () => ({
-      processPool: { count: 1, inFlightLimit: 1 },
-      durableObjects: { peers: 0 },
+      durableObjects: { peers: 0, maxHomes: 1 },
     }),
   },
   'durable-threaded-rolling-first-calls': {
@@ -5723,7 +6061,7 @@ export const durableGatedCases = {
     configureNode: node => node === 'node-1' ? ({
       durableObjects: { residentObjects: 1, confirmTimeoutMs: 25000 },
     }) : ({}),
-    nodeEnvironment: node => node === 'node-2' ? { COWORKERD_DO_TEST_MAILBOX_EVENTS: '1' } : {},
+    nodeEnvironment: node => node === 'node-2' ? { COWORKERD_DO_TEST_MAILBOX_BYTES: String(refusalTestMailboxBytes) } : {},
   },
   'durable-threaded-copy-reservation-refusal': {
     test: durableCopyReservationRefusal, nodes: ['node-1'],
@@ -5731,6 +6069,12 @@ export const durableGatedCases = {
   },
   'threaded-sql-deadline': {
     test: threadedSqlDeadline, nodes: ['node-1'],
+    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
+  },
+  'threaded-shared-sql-cancel': {
+    test: threadedSharedSqlCancel, nodes: ['node-1'], holdPeerAcks: false,
+    nodeEnvironment: () => ({COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1'}),
+    configureNode: () => ({sandbox: {mode: 'off', syscalls: {mode: 'off'}}}),
   },
   'threaded-sql-default-mailbox': {
     test: threadedSqlDefaultMailbox, nodes: ['node-1'], holdPeerAcks: false,

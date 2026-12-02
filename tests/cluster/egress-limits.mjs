@@ -20,7 +20,7 @@ export function configureEgressLimits(node) {
   };
 }
 
-export async function egressLimits(cluster) {
+export async function egressLimits(cluster, checkResources = false) {
   const peer = `${cluster.project}-egress-origin`;
   await cluster.command('docker', ['run', '--detach', '--rm', '--name', peer, '--network', `${cluster.project}_backend`,
     '--network-alias', 'egress-origin', 'node:22-trixie', 'node', '-e', `
@@ -60,7 +60,17 @@ export async function egressLimits(cluster) {
       ['node-3', ['EGRESS_DENIED: rate-limit', 'EGRESS_DENIED: rate-limit', 'origin'], { 'rate-limit': 2 }],
     ];
     for (const [node, expected, denied] of scenarios) {
-      const response = await call(node);
+      const active = call(node);
+      if (checkResources && node === 'node-1') {
+        await eventually('three slow egress calls own their upstream sockets and relay bytes', async () => {
+          const { processes } = await cluster.state(node);
+          assert.equal(processes.invocationDescriptors.egressUpstream, 3);
+          assert.ok(processes.invocationDescriptors.egressClient >= 3);
+          assert.ok(processes.nativeExecutionMemory.egressBytes > 0);
+          assert.ok(processes.nativeExecutionMemory.ingressBytes > 0);
+        }, { interval: 25, timeout: 1500 });
+      }
+      const response = await active;
       assert.equal(response.nodeId, node);
       assert.deepEqual(response.result.sort(), expected);
       const { egress } = await cluster.state(node);
@@ -69,6 +79,11 @@ export async function egressLimits(cluster) {
       const counts = egress.tenants[tenantName];
       assert.equal(counts.maxInFlight, node === 'node-1' ? 3 : 1);
       assert.deepEqual(counts.denied, denied);
+      if (checkResources) await eventually('egress returned its upstream sockets and relay bytes', async () => {
+        const { processes } = await cluster.state(node);
+        assert.equal(processes.invocationDescriptors.egressUpstream, 0);
+        assert.equal(processes.nativeExecutionMemory.egressBytes, 0);
+      }, { interval: 25 });
     }
     assert.deepEqual(await call('node-1', '?blocked'), { nodeId: 'node-1', result: 'EGRESS_DENIED: loopback' });
   } finally {

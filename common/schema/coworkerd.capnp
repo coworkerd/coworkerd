@@ -162,6 +162,178 @@ interface NativeLeaseControl @0xbbb54ed58665162a $Cxx.allowCancellation {
   whenEnded @0 () -> ();
 }
 
+# Private RPC between a node loop and a registered execution owner. An
+# endpoint identifies an already authenticated handoff. An echo is a fence and
+# cannot authenticate an endpoint by itself.
+struct NativeExecutionEndpoint @0xea59bc24874e1293 {
+  nodeOwner @0 :UInt64;
+  nodeIncarnation @1 :Text;
+  processGeneration @2 :UInt64;
+  executionOwner @3 :UInt64;
+  executionIncarnation @4 :UInt64;
+  sessionIncarnation @5 :UInt64;
+}
+
+# One bounded JSON line follows the private generation socket's 'S' preface.
+# The node supplies its owner and incarnation and states the expected process
+# generation. The process confirms that generation and assigns the selected
+# execution owner, owner incarnation and session incarnation.
+# Registration accepts with A (or H for reuse), refuses with U followed by
+# one NativeRegistrationUnavailableCause ordinal, or refuses with L followed
+# by one NativeResource ordinal. U proves that no execution was claimed,
+# regardless of whether the node recognizes the cause.
+const nativeExecutionSessionProtocol :UInt16 = 9;
+# A zero length prefix on the inherited parent socket starts generation drain.
+const nativeExecutionDrainControl :UInt64 = 0;
+
+struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
+  processIdentity @0 :Text;
+  endpoint @1 :NativeExecutionEndpoint;
+  union {
+    ordinaryRoute @2 :Text;
+    durableRouteJson @3 :Text;
+  }
+  protocol @4 :UInt16;
+  reuseRegisteredSession @5 :Bool;
+  excludedOrdinaryOwner @6 :UInt64;
+  excludedOrdinaryIncarnation @7 :UInt64;
+}
+
+enum NativeRegistrationUnavailableCause @0xcad9e210a517fd41 {
+  unspecified @0;
+  copyHandoffTimeout @1;
+  copyLoadTimeout @2;
+  startup @3;
+  loopStart @4;
+  memorySampleUnavailable @5;
+  generationDraining @6;
+}
+
+struct NativeExecutionAttempt @0xc86eefa95bc791bd {
+  endpoint @0 :NativeExecutionEndpoint;
+  invocationId @1 :Text;
+  # Assigned in wire submission order. A sequence need only exceed the previous one.
+  sequence @2 :UInt64;
+}
+
+# A flat message prefixed by its byte length on the durable parent socket.
+# The generation ledger owns the budget ticket until the attempt settles.
+struct NativeSqlCancel @0xe8d89d3b707a700f {
+  attempt @0 :NativeExecutionAttempt;
+  budgetTicket @1 :UInt64;
+}
+
+enum NativeExecutionRefusal @0xb92212efddbf25e7 {
+  unspecified @0;
+  unavailable @1;
+  capacity @2;
+  leaseExpired @3;
+  storageCloseUnconfirmed @4;
+  fenced @5;
+  retiring @6;
+}
+
+enum NativeResourceOwner @0xf317e35d1873ab17 {
+  unspecified @0;
+  node @1;
+  process @2;
+  copy @3;
+  home @4;
+  mailbox @5;
+}
+
+enum NativeResource @0xb0015c042e8fab25 {
+  unspecified @0;
+  memory @1;
+  descriptors @2;
+  threads @3;
+  addressSpace @4;
+  envelope @5;
+  walEntries @6;
+  residentObjects @7;
+}
+
+struct NativeExecutionOpenResult @0x869a06fd588662bc {
+  attempt @0 :NativeExecutionAttempt;
+  union {
+    unset @1 :Void;
+    prepared :group {
+      dispatcher @2 :EventDispatcher;
+      budgetAccepted @3 :Bool;
+    }
+    refused :group {
+      reason @4 :NativeExecutionRefusal;
+      resource @5 :NativeResource;
+      owner @6 :NativeResourceOwner;
+    }
+  }
+}
+
+enum NativeExecutionCancelDisposition @0xc8296a02fbbbe34e {
+  unknown @0;
+  beforeExecution @1;
+  executed @2;
+}
+
+interface NativeExecutionSession @0xab2cb2ee744535f9 {
+  # Prepared grants a dispatcher. It is neither proof of execution nor proof
+  # that the attempt can be replayed. A refusal is legal only after the owner
+  # fences this attempt before execution. A dropped reply supplies no proof.
+  open @0 (attempt :NativeExecutionAttempt, cfBlobJson :Text, coworkerdProps :AnyPointer,
+           budgetLifetime :Capability, budgetTicket :UInt64, lease :NativeLeaseControl,
+           ordinaryCpuHeadroom :Bool)
+      -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
+  # An absent or expired attempt record supplies no proof of non-execution.
+  cancel @1 (attempt :NativeExecutionAttempt)
+      -> (attempt :NativeExecutionAttempt, disposition :NativeExecutionCancelDisposition);
+  # Installed once per session. The child calls the observer after fencing opens.
+  # The response confirms that the observer acknowledged the notification.
+  observeDrain @2 (observer :NativeExecutionDrainObserver) -> () $Cxx.allowCancellation;
+}
+
+interface NativeExecutionDrainObserver @0xdbb3f96b35a336ee {
+  draining @0 (endpoint :NativeExecutionEndpoint) -> ();
+}
+
+# These capabilities are exchanged only on the authenticated native execution hop.
+interface NativeWebSocket @0xcb9b494aff84a76f extends (import "/capnp/compat/http-over-capnp.capnp".WebSocket) {
+  startMessage @0 (sequence :UInt64, text :Bool, bytes :UInt32)
+      -> (body :import "/capnp/compat/byte-stream.capnp".ByteStream, receipt :NativeMessageReceipt);
+}
+
+interface NativeMessageReceipt @0xb368f1a846b7cbd9 {
+  abort @0 ();
+}
+
+interface NativeBodyStream @0xc7a29de2a4807355 extends (import "/capnp/compat/byte-stream.capnp".ByteStream) {
+  # Cancellation must use a separate capability so it can reach an awaiting writer.
+  getReceipt @0 () -> (receipt :NativeMessageReceipt);
+  # Acknowledge after the receiving body consumes this fragment. The sender
+  # can then release the charge while the rest of the body remains open.
+  writeChunk @1 (bytes :Data) -> ();
+}
+
+struct NativePackedValue @0xe6bc08ecaeca0037 {
+  bytes @0 :UInt32;
+  capabilities @1 :UInt32;
+  source @2 :NativeValueSource;
+}
+
+interface NativeValueSource @0xeff3d748065a3fc0 {
+  send @0 (output :import "/capnp/compat/byte-stream.capnp".ByteStream,
+           capabilities :NativeCapabilitySink, receipt :NativeMessageReceipt) -> () $Cxx.allowCancellation;
+}
+
+interface NativeCapabilitySink @0x92c76d1e7c5c3f17 {
+  # At most one of these small, acknowledged messages is outstanding per value.
+  put @0 (index :UInt32, present :Bool, value :Capability) -> () $Cxx.allowCancellation;
+}
+
+interface NativeJsTarget @0x9d28f77ac49ac690 {
+  call @0 (params :NativePackedValue) -> (result :NativePackedValue, pipeline :Capability)
+      $Cxx.allowCancellation;
+}
+
 interface PeerServer @0xab4d6df924ec776f {
   openInvocation @0 (invocation :RemoteInvocation)
       -> (result :InvocationOpenResult);
@@ -247,7 +419,7 @@ struct InvocationOpenResult {
 # The direct caller's side of one open invocation. State is pushed once;
 # session keepalive detects silent partitions independently of invocation count.
 interface CallerLease $Cxx.allowCancellation {
-  waitForDrain @0 () -> (remainingMs :Float64);
+  waitForDrain @0 () -> (remainingMs :Float64, abandoned :Bool);
   waitForEnd @1 () -> ();
 }
 
