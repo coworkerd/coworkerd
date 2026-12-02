@@ -1031,7 +1031,8 @@ void runPeerJournalWorkerTests() {
   KJ_REQUIRE(write.offLoop.load() && !first.poll(io.waitScope) && refusal.refusal == "full: peer journal work queue");
   KJ_REQUIRE(worker.snapshot().appendedBytes == 0 && worker.snapshot().reservedBytes == entrySize);
   releaseWrite.set_value();
-  KJ_REQUIRE(first.wait(io.waitScope).position.has_value());
+  const auto firstReceipt = first.wait(io.waitScope);
+  KJ_REQUIRE(firstReceipt.position.has_value() && firstReceipt.dataGeneration == 1);
 
   auto syncEntered = kj::newPromiseAndCrossThreadFulfiller<void>();
   std::promise<void> releaseSync;
@@ -1040,11 +1041,12 @@ void runPeerJournalWorkerTests() {
   nextSyncGate = &sync;
   auto second = worker.append(validate(worker, 2), worker.now());
   timer.timeoutAfter(30 * kj::SECONDS, kj::mv(syncEntered.promise)).wait(io.waitScope);
-  KJ_REQUIRE(sync.offLoop.load() && second.wait(io.waitScope).position.has_value());
+  const auto secondReceipt = second.wait(io.waitScope);
+  KJ_REQUIRE(sync.offLoop.load() && secondReceipt.position.has_value() && secondReceipt.dataGeneration == 2);
   auto third = worker.append(validate(worker, 3), worker.now()).wait(io.waitScope);
-  KJ_REQUIRE(third.position.has_value(), third.refusal.c_str());
+  KJ_REQUIRE(third.position.has_value() && third.dataGeneration == 3, third.refusal.c_str());
   auto blocked = worker.append(validate(worker, 4), worker.now()).wait(io.waitScope);
-  KJ_REQUIRE(!blocked.position && blocked.refusal == "full: peer journal has no prepared file");
+  KJ_REQUIRE(!blocked.position && !blocked.dataGeneration && blocked.refusal == "full: peer journal has no prepared file");
   KJ_REQUIRE(worker.snapshot().appendedBytes == 3 * entrySize && worker.snapshot().syncedBytes == 0);
   KJ_REQUIRE(worker.snapshot().reservedBytes == 3 * entrySize);
 
@@ -1055,16 +1057,22 @@ void runPeerJournalWorkerTests() {
   releaseSync.set_value();
   until([&] { return worker.snapshot().syncedBytes == 3 * entrySize; });
   KJ_REQUIRE(worker.creditRefusal().empty());
-  KJ_REQUIRE(worker.append(validate(worker, 4), worker.now()).wait(io.waitScope).position.has_value());
+  const auto fourth = worker.append(validate(worker, 4), worker.now()).wait(io.waitScope);
+  KJ_REQUIRE(fourth.position.has_value() && fourth.dataGeneration == 4);
   const auto diskFull = worker.append(validate(worker, 5), worker.now()).wait(io.waitScope);
-  KJ_REQUIRE(!diskFull.position && diskFull.refusal == "full: peer journal disk budget");
+  KJ_REQUIRE(!diskFull.position && !diskFull.dataGeneration && diskFull.refusal == "full: peer journal disk budget");
 
   worker.advanceClockForTest(std::chrono::milliseconds(200));
   until([&] { return worker.snapshot().syncedBytes == 4 * entrySize; });
-  for (unsigned sequence = 1; sequence <= 4; ++sequence) {
+  const std::array receipts{firstReceipt, secondReceipt, third, fourth};
+  for (size_t i = 0; i < receipts.size(); ++i) {
+    const auto& receipt = receipts[i];
     unsigned records = 0;
-    const auto scanned = PeerJournalFile::scan(live / (std::to_string(sequence) + ".data"), RECORD_LIMIT,
-        [&](PeerJournalFile::Entry&& entry) { KJ_REQUIRE(++records == 1 && entry.encoded == *data(sequence)); });
+    const auto scanned = PeerJournalFile::scan(live / (std::to_string(receipt.dataGeneration) + ".data"), RECORD_LIMIT,
+        [&](PeerJournalFile::Entry&& entry) {
+      KJ_REQUIRE(++records == 1 && entry.encoded == *data(i + 1));
+      KJ_REQUIRE(entry.position.offset == receipt.position->offset && entry.position.end == receipt.position->end);
+    });
     KJ_REQUIRE(scanned.end == PeerJournalFile::Scan::End::COMPLETE && records == 1);
   }
 
@@ -1086,7 +1094,8 @@ void runPeerJournalWorkerTests() {
   shortWriteSteps = 2;
   const auto failedWrite = repaired.append(validate(repaired, 2), repaired.now()).wait(io.waitScope);
   timer.timeoutAfter(30 * kj::SECONDS, kj::mv(repairEntered.promise)).wait(io.waitScope);
-  KJ_REQUIRE(!failedWrite.position && failedWrite.refusal == "full: peer journal append failed" && shortWriteSteps == 0);
+  KJ_REQUIRE(!failedWrite.position && !failedWrite.dataGeneration &&
+      failedWrite.refusal == "full: peer journal append failed" && shortWriteSteps == 0);
   KJ_REQUIRE(repaired.creditRefusal() == "full: peer journal repair required");
   KJ_REQUIRE(repaired.snapshot().syncedBytes == 0 && std::filesystem::file_size(repair / "1.data") == entrySize);
   releaseRepair.set_value();

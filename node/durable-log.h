@@ -761,6 +761,7 @@ private:
       LogRecord record;  // validated metadata without frame/header bytes
       uint64_t receiverEpoch;  // epoch in the append receipt, zero for legacy RAM admission
       std::optional<TransactionPart> part;
+      std::optional<PeerJournalDataLocation> journalLocation;
     };
     std::map<uint64_t, HeldPosition> positions;
     // Appended records awaiting a successful credit check. Keep their bytes
@@ -788,7 +789,8 @@ private:
   void clearIncomingFragment(PeerBuffer& buffer);
   AppendResult prepareIncoming(PeerBuffer& buffer, std::string_view& bytes, bool partial, std::string& reassembled);
   void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded,
-      uint64_t receiptEpoch = 0, std::optional<TransactionPart> part = std::nullopt);
+      uint64_t receiptEpoch = 0, std::optional<TransactionPart> part = std::nullopt,
+      std::optional<PeerJournalDataLocation> journalLocation = std::nullopt);
   PeerBuffer* currentPersistentIncoming(uint64_t streamId);
   bool persistentControlOwner(const PeerBuffer& buffer) const;
   kj::Promise<void> controlPersistentIncoming(uint64_t streamId, size_t positions,
