@@ -540,7 +540,7 @@ struct PeerSocketHandoffHome {
 
 interface PeerSocketHandoffTransport {
   # Release the home HTTP exchange while keeping the same managed WebSocket.
-  releaseHttp @0 () -> (accepted :Bool);
+  releaseHttp @0 () -> (accepted :Bool) $Cxx.allowCancellation;
 }
 
 struct ServerConfig {

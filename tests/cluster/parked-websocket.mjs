@@ -435,10 +435,22 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
   await setParkedHomeHold(httpUrl, true, cluster.signal);
   await setParkedHomeHold(httpUrl, false, cluster.signal);
   const ackGate = join(cluster.durableLifecycleGate, 'hold-socket-handoff-ack');
+  const duplicateGate = join(cluster.durableLifecycleGate, 'duplicate-socket-handoff-ack');
+  const releaseGate = join(cluster.durableLifecycleGate, 'hold-socket-handoff-release');
   const proofs = async () => (await cluster.state(execution)).webSockets.handoffProofs;
   const disposition = forwarded ? 'two-peers-committed' : 'home-peer-committed';
   const readyOrdinary = state => state.processes.entries.find(
     row => row.processClass === 'ordinary' && row.state === 'ready');
+  const readyHome = state => state.processes.entries.find(
+    row => row.processClass === 'durable' && row.state === 'ready');
+  const rotateHome = async () => {
+    const owner = readyHome(await cluster.state(home));
+    assert.ok(owner);
+    const rotation = await request(cluster.urls[home], '/__coworkerd/rotate?process=' + owner.processId,
+      { method: 'POST', token: cluster.management });
+    assert.equal(rotation.status, 200);
+    return owner;
+  };
   const warmed = await eventually('the opening calls have settled on both nodes', async () => {
     const [exec, durable] = await Promise.all([cluster.state(execution), cluster.state(home)]);
     const ordinary = readyOrdinary(exec);
@@ -490,6 +502,7 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
 
   try {
     await writeFile(ackGate, '');
+    await writeFile(duplicateGate, '');
     await runUpgrade('delayed', async echo => {
       assert.equal((await proofs())['peer-matched'] ?? 0, 0);
       await rm(ackGate);
@@ -524,6 +537,7 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
       assert.deepEqual(woken.attachment, { attached: true });
       assert.deepEqual(woken.tags, ['retained']);
     });
+    await rm(duplicateGate);
     await runUpgrade('listened', async () => {
       await eventually('the offer expires without an untouched Worker result', async () =>
         assert.equal((await proofs()).expired, 1));
@@ -545,19 +559,28 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
       await rm(ackGate);
       assert.equal((await proofs())['peer-matched'], 1);
     });
+    await writeFile(releaseGate, '');
+    let fencedOwner;
+    await runUpgrade('home-fenced-before-commit', async () => {
+      await eventually('the home holds the release request on the original generation', async () => {
+        const log = await cluster.compose(['logs', '--no-color', '--no-log-prefix', home]);
+        assert.match(log, /\[websocket-test\] peer HTTP release held/);
+        assert.equal((await proofs())['peer-matched'], 2);
+      });
+    }, async () => { fencedOwner = await rotateHome(); });
+    await rm(releaseGate);
+    await eventually('the fenced generation cannot hand off its socket to the replacement', async () => {
+      const owner = readyHome(await cluster.state(home));
+      assert.ok(owner);
+      assert.notEqual(owner.generation, fencedOwner.generation);
+      assert.equal((await cluster.state(execution)).webSockets.handoffDispositions[disposition], 1);
+    });
     await runUpgrade('home-rotation', async () => {
       await eventually('the second handoff leaves the socket on the home', async () =>
         assert.equal((await cluster.state(execution)).webSockets.handoffDispositions[disposition], 2));
-    }, async () => {
-      const owner = (await cluster.state(home)).processes.entries.find(
-        row => row.processClass === 'durable' && row.state === 'ready');
-      assert.ok(owner);
-      const rotation = await request(cluster.urls[home], '/__coworkerd/rotate?process=' + owner.processId,
-        { method: 'POST', token: cluster.management });
-      assert.equal(rotation.status, 200);
-    });
-    assert.equal((await proofs())['peer-matched'], 2);
+    }, rotateHome);
+    assert.equal((await proofs())['peer-matched'], 3);
   } finally {
-    await rm(ackGate, { force: true });
+    await Promise.all([ackGate, duplicateGate, releaseGate].map(gate => rm(gate, { force: true })));
   }
 }

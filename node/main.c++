@@ -4455,13 +4455,15 @@ kj::Promise<void> retireWebSocketLeg(kj::Timer& timer, kj::Own<kj::WebSocket> so
 // One [websocket] line per role when the relay starts and one when it ends.
 class PeerSocketHandoffTransport final: public rpc::PeerSocketHandoffTransport::Server {
 public:
-  PeerSocketHandoffTransport(WebSocketRegistry& registry, std::string socket, uint64_t nodeEpoch, uint64_t generation)
-      : registry(registry), socket(std::move(socket)), nodeEpoch(nodeEpoch), generation(generation) {}
+  PeerSocketHandoffTransport(WebSocketRegistry& registry, kj::Timer& timer, std::string socket,
+      uint64_t nodeEpoch, uint64_t generation)
+      : registry(registry), timer(timer), socket(std::move(socket)), nodeEpoch(nodeEpoch), generation(generation) {}
 
   kj::Promise<void> releaseHttp(ReleaseHttpContext context) override;
 
 private:
   WebSocketRegistry& registry;
+  kj::Timer& timer;
   const std::string socket;
   const uint64_t nodeEpoch, generation;
 };
@@ -4881,25 +4883,32 @@ private:
     if (closing || !managed->authorized(managedOwner, {identity.invocationId, durableGeneration})) return;
     if (!managedInput->handoffOffer.empty()) registry.acknowledgeHandoffHome(managedInput->handoffOffer, *this);
     if (!peer) return;
-    auto receipt = peer->receipt.acknowledgeRequest();
-    receipt.setNonce(peer->nonce.c_str());
-    auto home = receipt.initHome();
-    home.setNodeId(identity.nodeId.c_str());
-    home.setNodeEpoch(managedOwner.nodeEpoch);
-    home.setNamespaceId(durableObject.namespaceId.c_str());
-    home.setObjectId(durableObject.objectId.c_str());
-    home.setDefinition(managedDefinition.c_str());
-    home.setFacet(managedFacet);
-    auto authority = home.initAuthority();
-    authority.setSocketId(identity.invocationId.c_str());
-    authority.setInvocationId(identity.invocationId.c_str());
-    authority.setDataEpoch(durableObject.dataEpoch);
-    authority.setShardEpoch(durableObject.shardEpoch);
-    authority.setGeneration(durableGeneration);
-    home.setTransport(kj::heap<PeerSocketHandoffTransport>(registry, identity.invocationId,
-        managedOwner.nodeEpoch, durableGeneration));
-    tasks.add(timer.timeoutAfter(SOCKET_HANDOFF_OFFER_LIFETIME, receipt.send().ignoreResult())
-        .catch_([](kj::Exception&&) {}));
+    auto send = [&]() {
+      auto receipt = peer->receipt.acknowledgeRequest();
+      receipt.setNonce(peer->nonce.c_str());
+      auto home = receipt.initHome();
+      home.setNodeId(identity.nodeId.c_str());
+      home.setNodeEpoch(managedOwner.nodeEpoch);
+      home.setNamespaceId(durableObject.namespaceId.c_str());
+      home.setObjectId(durableObject.objectId.c_str());
+      home.setDefinition(managedDefinition.c_str());
+      home.setFacet(managedFacet);
+      auto authority = home.initAuthority();
+      authority.setSocketId(identity.invocationId.c_str());
+      authority.setInvocationId(identity.invocationId.c_str());
+      authority.setDataEpoch(durableObject.dataEpoch);
+      authority.setShardEpoch(durableObject.shardEpoch);
+      authority.setGeneration(durableGeneration);
+      home.setTransport(kj::heap<PeerSocketHandoffTransport>(registry, timer, identity.invocationId,
+          managedOwner.nodeEpoch, durableGeneration));
+      tasks.add(timer.timeoutAfter(SOCKET_HANDOFF_OFFER_LIFETIME, receipt.send().ignoreResult())
+          .catch_([](kj::Exception&&) {}));
+    };
+    send();
+    if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
+      std::error_code error;
+      if (fs::exists(fs::path(test) / "duplicate-socket-handoff-ack", error)) send();
+    }
   }
 
   // Serialize writes on each side, including writes initiated by goAway().
@@ -5276,9 +5285,16 @@ private:
 };
 
 kj::Promise<void> PeerSocketHandoffTransport::releaseHttp(ReleaseHttpContext context) {
+  if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
+    const auto gate = fs::path(test) / "hold-socket-handoff-release";
+    std::error_code error;
+    if (fs::exists(gate, error)) {
+      std::cout << "[websocket-test] peer HTTP release held" << std::endl;
+      co_await timer.timeoutAfter(SOCKET_HANDOFF_OFFER_LIFETIME, waitForSocketTestGate(timer, gate));
+    }
+  }
   auto* relay = static_cast<WebSocketRelay*>(registry.managedSocket(socket));
   context.getResults().setAccepted(relay != nullptr && relay->releasePeerHandoffHttp(nodeEpoch, generation));
-  return kj::READY_NOW;
 }
 
 class TrackingHttpResponse final: public kj::HttpService::Response {
