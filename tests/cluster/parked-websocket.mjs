@@ -126,23 +126,32 @@ export async function parkedWebSocketLifecycle(cluster) {
     assert.ok(originalActor);
     assert.equal(upgradeSource, 'ordinary-response');
     await roles(1, 0, 1);
-    const managedId = await eventually('find the durable relay in the upgrade log', async () => {
+    const managedOpen = await eventually('find the durable relay in the upgrade log', async () => {
       const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node]);
       const open = logs.split('\n').filter(line => line.startsWith('[websocket] '))
         .map(line => JSON.parse(line.slice('[websocket] '.length)))
         .find(event => event.event === 'open' && event.workerId === tenant.name + '/socket' &&
             event.role === 'execution' && /^d\d/.test(event.processId));
       assert.ok(open?.invocationId);
-      return open.invocationId;
+      return open;
     });
-    const route = () => request(cluster.urls[node], '/__coworkerd/state?managedSocket=' + managedId,
+    const route = () => request(cluster.urls[node], '/__coworkerd/state?managedSocket=' + managedOpen.invocationId,
       { token: cluster.management });
     const activeRoute = json(await route(), 200, 'active WebSocket route');
-    assert.equal(activeRoute.id, managedId);
+    assert.equal(activeRoute.id, managedOpen.invocationId);
     if (expectHandoff) assert.equal(activeRoute.route, 'local-handoff');
     else if (!expectProof) assert.equal(activeRoute.route, 'managed');
     assert.equal(activeRoute.parked, false);
     assert.match(activeRoute.processId, /^d\d/);
+    if (expectHandoff) {
+      await eventually('the ordinary native request completes while the socket and its home stay open', async () => {
+        const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node]);
+        const completions = logs.split('\n').filter(line => line.startsWith('[phase-time] '))
+          .map(line => JSON.parse(line.slice('[phase-time] '.length)));
+        assert.ok(completions.some(event => event.stage === 'websocket-workerd-complete' &&
+          event.treeId === managedOpen.treeId && /^p\d/.test(event.processId)));
+      }, { timeout: 6000 });
+    }
     await setParkedHomeHold(url, false, AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]));
     const parked = await roles(1, 1, 0);
     if (expectProof) {

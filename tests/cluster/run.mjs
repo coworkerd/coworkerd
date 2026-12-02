@@ -244,7 +244,10 @@ function defaultSuites() {
       parkedWebSocketLifecycle)]], options: {
       singleNode: true,
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
-      nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
+      nodeEnvironment: () => ({
+        COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1',
+        ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_COMMIT === '1' && { COWORKERD_TIMING: '1' }),
+      }),
     } },
     ...[false, true].map(forwarding => ({
       selected: [[`http-drain-default-quarantine-${forwarding ? 'on' : 'off'}`,
