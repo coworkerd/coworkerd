@@ -5634,10 +5634,11 @@ private:
     const auto started = monotonicTimeMs();
     pathMark(slot->timing, "http-service");
     auto call = inner.getHttpServiceRequest().send();
-    // The threaded durable dispatcher permits one event. Its HTTP capability
-    // now owns the invocation, so retaining the dispatcher here would keep
-    // the old home alive if an outer relay still holds this membrane.
-    if (slot->durable && slot->process && slot->process->threadedDurableRole()) inner = nullptr;
+    // These opens each dispatch one HTTP event. The HTTP capability now owns
+    // the invocation, including when the peer response outlives its worker.
+    const bool forwardedRoot = slot->root && !slot->ingressNodeId.empty() &&
+        slot->ingressNodeId != slot->server->placementConfig().serverId;
+    if (forwardedRoot || (slot->durable && slot->process && slot->process->threadedDurableRole())) inner = nullptr;
     kj::Maybe<kj::Function<void()>> onResponseComplete;
     if (slot->durable && slot->process && slot->process->threadedDurableRole() && !slot->threadedSql) {
       onResponseComplete = kj::Function<void()>([slot = slot] {
