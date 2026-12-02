@@ -840,7 +840,10 @@ public:
       ++handoffOutcomes["ordinary-attempt-mismatch"];
       return {};
     }
-    if (offer->second.ordinary) return {};
+    if (offer->second.ordinary) {
+      ++handoffOutcomes["ordinary-replayed"];
+      return {};
+    }
     offer->second.ordinary = true;
     if (auto peer = offer->second.peer) {
       recordHandoffProofs(offer);
@@ -857,6 +860,21 @@ public:
     }
     recordHandoffProofs(offer);
     return {home, kj::none, expiresAt};
+  }
+  void checkReplayedHandoffForTest(std::string_view nonce, const std::string& invocation,
+      InvocationLeaseGeneration generation) {
+    if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
+      std::error_code error;
+      if (fs::exists(fs::path(test) / "check-replayed-socket-proof", error)) {
+        auto noHandoff = [](const HandoffProof& proof) {
+          KJ_REQUIRE(proof.ready == nullptr && proof.awaitingHome == kj::none && !proof.peer,
+              "a test replay created a second handoff");
+        };
+        auto previous = std::exchange(ordinaryHandoffProofForTest, std::string(nonce));
+        if (!previous.empty() && previous != nonce) noHandoff(proveOrdinaryHandoff(previous, invocation, generation));
+        noHandoff(proveOrdinaryHandoff(nonce, invocation, generation));
+      }
+    }
   }
   void recordHandoffDisposition(std::string_view disposition) { ++handoffDispositions[std::string(disposition)]; }
   std::optional<std::string> managedSocketState(std::string_view id) const {
@@ -963,6 +981,7 @@ private:
     Relay* home = nullptr;
     kj::Own<kj::PromiseFulfiller<std::string>> awaitingHome;
   };
+  std::string ordinaryHandoffProofForTest;
   using HandoffOffers = std::map<std::string, HandoffOffer, std::less<>>;
   HandoffOffers::iterator currentHandoff(std::string_view nonce) {
     auto offer = handoffOffers.find(nonce);
@@ -4938,8 +4957,12 @@ private:
   void acknowledgeHandoffHome() {
     if (managedInput->handoffOffer.empty() && !peerHandoffOffer) return;
     if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
-      const auto gate = fs::path(test) / "hold-socket-handoff-ack";
       std::error_code error;
+      if (fs::exists(fs::path(test) / "drop-socket-handoff-ack", error)) {
+        peerHandoffOffer.reset();
+        return;
+      }
+      const auto gate = fs::path(test) / "hold-socket-handoff-ack";
       if (fs::exists(gate, error)) {
         tasks.add(timer.timeoutAfter(SOCKET_HANDOFF_OFFER_LIFETIME, waitForSocketTestGate(timer, gate))
             .then([this]() { sendHandoffHomeAcknowledgement(); }).catch_([this](kj::Exception&&) {
@@ -5480,8 +5503,9 @@ public:
     WebSocketRegistry::HandoffProof handoff;
     if (slot->root && !slot->durable && !requestLeaseEnded(slot->requestLease) &&
         marker.starts_with(SOCKET_HANDOFF_PREFIX)) {
-      handoff = server.webSockets().proveOrdinaryHandoff(
-          std::string_view(marker).substr(SOCKET_HANDOFF_PREFIX.size()), process->invocationId, slot->leaseGeneration);
+      const auto nonce = std::string_view(marker).substr(SOCKET_HANDOFF_PREFIX.size());
+      handoff = server.webSockets().proveOrdinaryHandoff(nonce, process->invocationId, slot->leaseGeneration);
+      server.webSockets().checkReplayedHandoffForTest(nonce, process->invocationId, slot->leaseGeneration);
       if (handoff.ready != nullptr || handoff.awaitingHome != kj::none || handoff.peer) ordinaryHandoffProof = marker;
     }
     kj::HttpHeaders publicHeaders(server.responseHeaders());
@@ -5709,20 +5733,34 @@ private:
 
   kj::Promise<void> completePeerHandoff(std::shared_ptr<PeerSocketHandoffAttempt> attempt) {
     auto& server = *slot->server;
+    auto& sockets = server.webSockets();
     bool homeReleased = false;
-    while (monotonicTimeMs() < attempt->expiresAt && relay.get() != nullptr && relay->handoffLegsOpen() &&
-        !requestLeaseEnded(slot->requestLease)) {
+    while (monotonicTimeMs() < attempt->expiresAt) {
+      if (relay.get() == nullptr || !relay->handoffLegsOpen() || requestLeaseEnded(slot->requestLease)) {
+        sockets.recordHandoffDisposition("peer-client-ended");
+        co_return;
+      }
+      const auto* member = server.member(attempt->node);
+      if (member == nullptr || member->epoch != std::to_string(attempt->nodeEpoch) ||
+          member->state != "active" || !attempt->sessionIsCurrent()) {
+        sockets.recordHandoffDisposition("peer-session-ended");
+        co_return;
+      }
       if (attempt->homeReady && attempt->binding != nullptr && relay->readyForPeerHandoff(*attempt->binding)) {
-        const auto* member = server.member(attempt->node);
-        if (member == nullptr || member->epoch != std::to_string(attempt->nodeEpoch) ||
-            member->state != "active" || !attempt->sessionIsCurrent()) co_return;
         if (!homeReleased) {
           const auto remaining = remainingLeaseMs(attempt->expiresAt);
-          if (remaining == 0) co_return;
-          auto release = attempt->home.releaseHttpRequest().send();
+          if (remaining == 0) break;
           const auto duration = static_cast<int64_t>(remaining * 1000000) * kj::NANOSECONDS;
-          if (!(co_await server.clock().timeoutAfter(duration, kj::mv(release))).getAccepted())
+          try {
+            auto release = attempt->home.releaseHttpRequest().send();
+            if (!(co_await server.clock().timeoutAfter(duration, kj::mv(release))).getAccepted()) {
+              sockets.recordHandoffDisposition("peer-home-refused");
+              co_return;
+            }
+          } catch (const kj::Exception&) {
+            sockets.recordHandoffDisposition("peer-release-unavailable");
             co_return;
+          }
           homeReleased = true;
           continue;
         }
@@ -5735,7 +5773,7 @@ private:
         auto transport = lifetime->wrap(direct->run());
         auto running = kj::mv(transport).attach(kj::mv(direct), kj::mv(attempt->session),
             std::shared_ptr(lifetime)).fork();
-        server.webSockets().keepManagedTransport(running.addBranch());
+        sockets.keepManagedTransport(running.addBranch());
         keepManagedSocket(running.addBranch().catch_([](kj::Exception&&) {}), [lifetime = std::move(lifetime)] {
           lifetime->cancel(KJ_EXCEPTION(DISCONNECTED, "the upgraded peer WebSocket request ended"));
         });
@@ -5751,6 +5789,7 @@ private:
       }
       co_await server.clock().afterDelay(10 * kj::MILLISECONDS);
     }
+    sockets.recordHandoffDisposition(attempt->homeReady ? "peer-leg-busy" : "peer-home-unready");
   }
 
   void localTransportEnded() {
@@ -12059,7 +12098,9 @@ int run(Launch launch) {
   membership->setDurableProcesses(runtime.durableProcesses());
   // Protected startup recovery and grouped control application add their
   // capabilities when the journal is ready. Socket receipts use the peer RPC.
-  const auto peerCapabilities = coworkerd::PEER_SOCKET_HANDOFF;
+  const auto peerCapabilities = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR") != nullptr &&
+          std::getenv("COWORKERD_TEST_DISABLE_PEER_SOCKET_HANDOFF") != nullptr
+      ? coworkerd::PeerCapabilities(0) : coworkerd::PEER_SOCKET_HANDOFF;
   membership->setPeerCapabilities(peerCapabilities);
   // What the egress policy denies as the cluster's own, besides the members it learns from the membership (egress.h).
   const auto egressConfig = serverConfig.egress;

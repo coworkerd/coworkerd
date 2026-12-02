@@ -272,7 +272,7 @@ function defaultSuites() {
     ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
       selected: [['websocket-parked-home-peer-proof', parkedWebSocketHomePeerProof]],
       options: {
-        controlDurableLifecycle: true, durableFixtureNodes: ['node-2'],
+        controlDurableLifecycle: true, durableFixtureNodes: ['node-1', 'node-2'],
         configureNode: () => ({
           ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
         }),
@@ -282,12 +282,22 @@ function defaultSuites() {
     ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
       selected: [['websocket-parked-two-peer-handoff', cluster => parkedWebSocketHomePeerProof(cluster, true)]],
       options: {
-        controlDurableLifecycle: true, durableFixtureNodes: ['node-2'],
+        controlDurableLifecycle: true, durableFixtureNodes: ['node-2', 'node-3'],
         configureNode: node => ({
           ingressPlacement: node === 'node-1', placement: { homeProbability: 1 },
           processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
         }),
         nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
+      },
+    }] : []),
+    ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
+      selected: [['websocket-parked-peer-without-handoff', cluster => parkedWebSocketHomePeerProof(cluster, false, false)]],
+      options: {
+        controlDurableLifecycle: true, durableFixtureNodes: ['node-2'],
+        configureNode: () => ({
+          ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
+        }),
+        nodeEnvironment: node => node === 'node-2' ? { COWORKERD_TEST_DISABLE_PEER_SOCKET_HANDOFF: '1' } : {},
       },
     }] : []),
     ...[false, true].map(forwarding => ({

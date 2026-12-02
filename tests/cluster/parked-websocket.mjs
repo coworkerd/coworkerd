@@ -525,7 +525,7 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
   }
 }
 
-export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
+export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, peerCapable = true) {
   const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
   const [ingress, home, peer] = cluster.nodes;
   const execution = forwarded ? peer : ingress;
@@ -552,6 +552,8 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
   await setParkedHomeHold(httpUrl, false, cluster.signal);
   const ackGate = join(cluster.durableLifecycleGate, 'hold-socket-handoff-ack');
   const duplicateGate = join(cluster.durableLifecycleGate, 'duplicate-socket-handoff-ack');
+  const dropGate = join(cluster.durableLifecycleGate, 'drop-socket-handoff-ack');
+  const replayGate = join(cluster.durableLifecycleGate, 'check-replayed-socket-proof');
   const releaseGate = join(cluster.durableLifecycleGate, 'hold-socket-handoff-release');
   const proofs = async () => (await cluster.state(execution)).webSockets.handoffProofs;
   const disposition = forwarded ? 'two-peers-committed' : 'home-peer-committed';
@@ -576,7 +578,7 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
       homeBytes: durable.processes.nativeExecutionMemory.attemptBytes };
   });
 
-  async function runUpgrade(path, duringUpgrade, closeFromHome) {
+  async function runUpgrade(path, duringUpgrade, closeFromHome, abortClient = false) {
     const url = new URL(httpUrl);
     url.protocol = 'ws:';
     if (path === 'listened') url.searchParams.set('listen', '1');
@@ -597,14 +599,15 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
         return reply;
       }
       await echo(path + ' before receipt');
-      await duringUpgrade(echo);
+      await duringUpgrade(echo, socket);
       await echo(path + ' after receipt decision');
       const closed = next('close');
       if (closeFromHome) await closeFromHome();
+      else if (abortClient) socket.terminate();
       else socket.close(1000, 'peer proof test');
       const [code, reason] = await closed;
-      assert.deepEqual([code, reason.toString()], closeFromHome
-        ? [1001, 'the process is being replaced'] : [1000, 'peer proof test']);
+      const expected = abortClient ? [1006, ''] : [1000, 'peer proof test'];
+      assert.deepEqual([code, reason.toString()], closeFromHome ? [1001, 'the process is being replaced'] : expected);
       await eventually('both nodes release the completed WebSocket', async () => {
         const [front, exec, durable] = await Promise.all([cluster.state(ingress), cluster.state(execution), cluster.state(home)]);
         assert.equal(front.webSockets.inUse, 0);
@@ -616,13 +619,40 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
     }
   }
 
+  if (!peerCapable) {
+    await runUpgrade('peer-without-handoff', async () => {
+      const [front, back] = await Promise.all([cluster.state(execution), cluster.state(home)]);
+      assert.equal(front.webSockets.execution.open, 1);
+      assert.equal(back.webSockets.execution.open, 1);
+      assert.equal(front.webSockets.handoffProofs['peer-matched'] ?? 0, 0);
+      assert.equal(front.webSockets.handoffDispositions[disposition] ?? 0, 0);
+    });
+    return;
+  }
+
   try {
     await writeFile(ackGate, '');
     await writeFile(duplicateGate, '');
-    await runUpgrade('delayed', async echo => {
+    await runUpgrade('delayed', async (echo, socket) => {
       assert.equal((await proofs())['peer-matched'] ?? 0, 0);
-      await rm(ackGate);
-      for (let n = 0; n < 4; n++) await echo(`during handoff ${n}`);
+      const frames = Array.from({ length: 24 }, (_, index) => `handoff ${index} ${'x'.repeat(16384)}`);
+      const replies = [];
+      const receive = data => replies.push(JSON.parse(data.toString()).data);
+      socket.on('message', receive);
+      try {
+        for (const frame of frames.slice(0, 12)) socket.send(frame);
+        await rm(ackGate);
+        for (const frame of frames.slice(12, 20)) socket.send(frame);
+        await eventually('the requested socket commits during or after the first numbered burst', async () => {
+          assert.equal((await cluster.state(execution)).webSockets.handoffDispositions[disposition], 1);
+        }, { interval: 20 });
+        for (const frame of frames.slice(20)) socket.send(frame);
+        await eventually('both sides preserve every numbered frame through the switch', () => {
+          assert.deepEqual(replies, frames);
+        }, { interval: 20 });
+      } finally {
+        socket.off('message', receive);
+      }
       const ordinary = await eventually('the ordinary attempt retires while the peer sockets stay open', async () => {
         const [front, exec, durable] = await Promise.all([cluster.state(ingress), cluster.state(execution), cluster.state(home)]);
         assert.equal(exec.webSockets.handoffProofs['peer-matched'], 1);
@@ -675,6 +705,17 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
       await rm(ackGate);
       assert.equal((await proofs())['peer-matched'], 1);
     });
+    const unready = (await cluster.state(execution)).webSockets.handoffDispositions['peer-home-unready'] ?? 0;
+    await writeFile(dropGate, '');
+    await runUpgrade('dropped-receipt', async () => {
+      await eventually('the lost receipt leaves the original socket in service', async () => {
+        const state = await cluster.state(execution);
+        assert.equal(state.webSockets.handoffProofs.expired, 4);
+        assert.equal(state.webSockets.handoffProofs['peer-matched'], 1);
+        assert.equal(state.webSockets.handoffDispositions['peer-home-unready'], unready + 1);
+      });
+    });
+    await rm(dropGate);
     await writeFile(releaseGate, '');
     let fencedOwner;
     await runUpgrade('home-fenced-before-commit', async () => {
@@ -696,6 +737,19 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
         assert.equal((await cluster.state(execution)).webSockets.handoffDispositions[disposition], 2));
     }, rotateHome);
     assert.equal((await proofs())['peer-matched'], 3);
+
+    const holdCount = async () => (await cluster.compose(['logs', '--no-color', '--no-log-prefix', home]))
+      .split('\n').filter(line => line.includes('[websocket-test] peer HTTP release held')).length;
+    const priorHolds = await holdCount();
+    await writeFile(releaseGate, '');
+    await runUpgrade('disconnect-during-release', async () => {
+      await eventually('the home handles release while the original client is connected', async () => {
+        assert.equal(await holdCount(), priorHolds + 1);
+        assert.equal((await proofs())['peer-matched'], 4);
+      });
+    }, undefined, true);
+    await rm(releaseGate);
+    assert.equal((await cluster.state(execution)).webSockets.handoffDispositions[disposition], 2);
 
     const rotateKey = step => cluster.compose(['run', '--rm', '--no-deps', '-T', 'secrets', 'rotate-cluster-key', step]);
     await rotateKey('add');
@@ -726,10 +780,39 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
         const { handoffDispositions, handoffProofs } = (await cluster.state(execution)).webSockets;
         assert.equal(handoffDispositions['peer-session-fenced'], 1);
         assert.equal(handoffDispositions[disposition], 2);
-        assert.equal(handoffProofs['peer-matched'], 3);
+        assert.equal(handoffProofs['peer-matched'], 4);
       }, { interval: 20 });
     });
+
+    await writeFile(ackGate, '');
+    await writeFile(replayGate, '');
+    const replayUrl = new URL(httpUrl);
+    replayUrl.protocol = 'ws:';
+    const replayed = Array.from({ length: 2 }, () => new WebSocket(replayUrl,
+      { handshakeTimeout: 10000, perMessageDeflate: false }));
+    const replayDeadline = AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]);
+    replayed.forEach(socket => socket.on('error', () => {}));
+    try {
+      await Promise.all(replayed.map(socket => once(socket, 'open', { signal: replayDeadline })));
+      const outcome = await proofs();
+      assert.equal(outcome['ordinary-replayed'], 2);
+      assert.equal(outcome['ordinary-attempt-mismatch'], 1);
+      assert.equal(outcome['peer-matched'], 4);
+      const closing = replayed.map(socket => once(socket, 'close', { signal: replayDeadline }));
+      for (const socket of replayed) socket.close(1000, 'replay test completed');
+      for (const [code, reason] of await Promise.all(closing)) {
+        assert.deepEqual([code, reason.toString()], [1000, 'replay test completed']);
+      }
+      await eventually('both original relay paths release after the proof checks', async () => {
+        const [front, exec, durable] = await Promise.all([cluster.state(ingress), cluster.state(execution), cluster.state(home)]);
+        assert.equal(front.webSockets.inUse, 0);
+        assert.equal(exec.webSockets.execution.open, 0);
+        assert.equal(durable.webSockets.execution.open, 0);
+      });
+    } finally {
+      for (const socket of replayed) socket.terminate();
+    }
   } finally {
-    await Promise.all([ackGate, duplicateGate, releaseGate].map(gate => rm(gate, { force: true })));
+    await Promise.all([ackGate, duplicateGate, dropGate, releaseGate, replayGate].map(gate => rm(gate, { force: true })));
   }
 }
