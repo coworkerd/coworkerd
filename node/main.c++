@@ -4466,6 +4466,7 @@ private:
   // The relay owns the transport through completion of each queued write.
   class Writer {
   public:
+    Writer(): last(kj::Promise<void>(kj::READY_NOW).fork()), closed(false), closeCode(0) {}
     kj::Promise<void> send(kj::WebSocket& socket, kj::WebSocket::Message message) {
       if (closed) return kj::READY_NOW;
       return enqueue([&socket, message = kj::mv(message)]() mutable -> kj::Promise<void> {
@@ -4496,9 +4497,9 @@ private:
       last = kj::mv(next);
       return last.addBranch();
     }
-    kj::ForkedPromise<void> last = kj::Promise<void>(kj::READY_NOW).fork();
-    bool closed = false;
-    uint16_t closeCode = 0;
+    kj::ForkedPromise<void> last;
+    bool closed;
+    uint16_t closeCode;
     std::string closeReason;
   };
 
