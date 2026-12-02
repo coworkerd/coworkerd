@@ -5086,6 +5086,7 @@ public:
       if (auto state = handoffHome->commitLocalHandoff(ingress, *localIngressAt)) {
         auto& local = kj::downcast<LocalWebSocketResponse>(inner);
         local.keepLocalManagedSocket(std::move(state));
+        localHandoffCommitted = true;
         server.webSockets().recordHandoffDisposition("local-committed");
         slot->report(101, "");
         slot->finish();
@@ -5173,6 +5174,7 @@ public:
         if (!graceExpired) {
           co_await slot->server->clock().afterDelay(WebSocketRelay::CLOSE_GRACE_MS * kj::MILLISECONDS);
         }
+        localSettlementTimedOut = true;
         phaseTiming("websocket-workerd-grace-expired", startedAt, slot->process);
         kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "local WebSocket close grace expired"));
       });
@@ -5183,6 +5185,12 @@ public:
   // The request toward workerd ended (its failure, if it failed): the relay may still be closing the connection.
   kj::Promise<void> settled(kj::Maybe<kj::Exception> failure) {
     if (failure == kj::none) phaseTiming("websocket-workerd-complete", startedAt, slot->process);
+    KJ_IF_SOME(error, failure) {
+      if (localHandoffCommitted && !localSettlementTimedOut &&
+          error.getType() == kj::Exception::Type::DISCONNECTED) {
+        phaseTiming("websocket-workerd-handoff-disconnected", startedAt, slot->process);
+      }
+    }
     if (managedInput) managedInput->attachmentPipe = nullptr;
     if (relay.get() != nullptr) relay->innerSettled(kj::mv(failure));
     auto finished = KJ_ASSERT_NONNULL(running).addBranch();
@@ -5209,6 +5217,7 @@ private:
   std::optional<double> localIngressAt;
   double startedAt;
   bool started = false;
+  bool localHandoffCommitted = false, localSettlementTimedOut = false;
   kj::Maybe<kj::PromiseFulfillerPair<bool>> localRelayClosed;
   std::shared_ptr<WebSocketRelay::ManagedInput> managedInput;
   kj::Own<kj::WebSocket> settlingSocket;

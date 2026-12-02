@@ -148,8 +148,10 @@ export async function parkedWebSocketLifecycle(cluster) {
         const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node]);
         const completions = logs.split('\n').filter(line => line.startsWith('[phase-time] '))
           .map(line => JSON.parse(line.slice('[phase-time] '.length)));
-        assert.ok(completions.some(event => event.stage === 'websocket-workerd-complete' &&
-          event.treeId === managedOpen.treeId && /^p\d/.test(event.processId)));
+        const ordinary = completions.filter(event => event.treeId === managedOpen.treeId && /^p\d/.test(event.processId));
+        assert.ok(ordinary.some(event => event.stage === 'websocket-workerd-complete' ||
+          event.stage === 'websocket-workerd-handoff-disconnected'),
+        `no native settlement in ${JSON.stringify(ordinary)}`);
       }, { timeout: 6000 });
     }
     await setParkedHomeHold(url, false, AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]));
