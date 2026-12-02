@@ -551,7 +551,7 @@ private:
 void exerciseNativeWebSocket() {
   namespace native = coworkerd::native;
   int pair[2];
-  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
   auto io = kj::setupAsyncIo();
   auto left = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[0]));
   auto right = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[1]));
@@ -637,7 +637,7 @@ private:
 void exerciseNativeBodyWindow() {
   namespace native = coworkerd::native;
   int pair[2];
-  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
   auto io = kj::setupAsyncIo();
   auto left = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[0]));
   auto right = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[1]));
@@ -794,7 +794,7 @@ private:
 void exerciseLargeNativeJsValue() {
   namespace native = coworkerd::native;
   int pair[2];
-  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
   auto io = kj::setupAsyncIo();
   auto left = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[0]));
   auto right = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[1]));
