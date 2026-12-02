@@ -1496,6 +1496,7 @@ void runProtectedPeerControlTests() {
       rejected([&] { return requestDrop(log, stream, {2}); }, "control failure");
       KJ_REQUIRE(shortWriteSteps == 0 && !failNextDataSync.load());
       KJ_REQUIRE(!log.tailFor(ask).refusal.empty() && worker.creditRefusal() == "full: peer journal control failure");
+      KJ_REQUIRE(log.json().find("\"restartRequired\":true,\"failedSyncFile\":null") != std::string::npos);
       log.closeIncoming(stream);
       stream = open(log, SOURCE);
       const auto refused = append(log, stream, 3).wait(io.waitScope);
