@@ -78,6 +78,11 @@ public:
   kj::Promise<Validation> validate(
       PeerJournalSource source, std::shared_ptr<const std::string> encoded, bool multipart = false);
   kj::Promise<Receipt> append(Validated record, Clock::time_point admittedAt);
+  // Blocking read of one frame from a generation covered by a successful
+  // sync. Call on a read worker with staging reserved. The caller rechecks
+  // live fence, control and eligibility state after the read.
+  PeerJournalFile::Entry readSynced(const PeerJournalDataLocation& location,
+      const PeerJournalSource& expected, uint64_t ownerSequence) const;
   // Charge one framed position for TRIM or the full DROP position count.
   // The materializer runs synchronously after disk and queue admission.
   ControlAdmission appendControl(PeerJournalSource source, size_t positions,

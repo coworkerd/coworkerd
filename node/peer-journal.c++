@@ -376,7 +376,7 @@ PeerJournalFile::Scan PeerJournalFile::scanFrame(int fd, uint64_t offset, uint64
   TransactionRecord metadata;
   if (!validateRecord(source, encoded, recordLimit, true, metadata)) return {offset, Scan::End::CORRUPT};
   const auto through = offset + entryBytes;
-  visit({std::move(source), {offset, through}, std::move(encoded)});
+  visit({std::move(source), {offset, through}, std::move(encoded), metadata.record.nodeSeq});
   return {through, Scan::End::COMPLETE};
 }
 
