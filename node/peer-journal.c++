@@ -66,6 +66,13 @@ bool validSource(const PeerJournalSource& source) {
       source.nodeId.size() <= UINT16_MAX && !source.instance.empty() && source.instance.size() <= UINT16_MAX;
 }
 
+std::optional<uint64_t> controlEntryBytes(const PeerJournalSource& source, uint64_t payloadBytes, uint32_t recordLimit) {
+  if (!validSource(source)) return std::nullopt;
+  const uint64_t bodyBytes = CONTROL_IDENTITY_FIELDS_BYTES + source.nodeId.size() + source.instance.size() + payloadBytes;
+  if (bodyBytes > recordLimit) return std::nullopt;
+  return CONTROL_HEADER_BYTES + bodyBytes + CRC_BYTES;
+}
+
 void closeJournalFd(kj::AutoCloseFd& fd, const std::filesystem::path& path) noexcept {
   if (fd.get() >= 0 && ::close(fd.release()) < 0) {
     const int error = errno;
@@ -324,22 +331,39 @@ PeerJournalControlFile::PeerJournalControlFile(std::filesystem::path path, uint3
 
 PeerJournalControlFile::~PeerJournalControlFile() noexcept { closeJournalFd(fd, path); }
 
+uint64_t PeerJournalControlFile::minimumEntryBytes() {
+  return CONTROL_HEADER_BYTES + MIN_CONTROL_BODY_BYTES + CRC_BYTES;
+}
+
+std::optional<uint64_t> PeerJournalControlFile::entryBytes(
+    const PeerJournalSource& source, size_t positions, uint32_t recordLimit) {
+  if (!positions || positions > recordLimit / SEQUENCE_BYTES) return std::nullopt;
+  return controlEntryBytes(source, uint64_t(positions) * SEQUENCE_BYTES, recordLimit);
+}
+
+std::optional<uint64_t> PeerJournalControlFile::entryBytes(const PeerJournalControl& control, uint32_t recordLimit) {
+  if (const auto* group = std::get_if<PeerJournalControl::DropGroup>(&control.operation)) {
+    const auto payload = group->payloadBytes(group->objectName.size(), group->ranges.size());
+    if (!payload) return std::nullopt;
+    const auto bytes = controlEntryBytes(control.source, *payload, recordLimit);
+    return bytes && validControl(control) ? bytes : std::nullopt;
+  }
+  const auto* drop = std::get_if<PeerJournalControl::Drop>(&control.operation);
+  const auto bytes = entryBytes(control.source, drop ? drop->sequences.size() : 1, recordLimit);
+  return bytes && validControl(control) ? bytes : std::nullopt;
+}
+
 PeerJournalFile::Position PeerJournalControlFile::appendAndSync(const PeerJournalControl& control) {
+  const auto entryBytes = PeerJournalControlFile::entryBytes(control, recordLimit);
+  KJ_REQUIRE(entryBytes.has_value(), "invalid or oversized peer journal control");
+  const auto bodyBytes = *entryBytes - CONTROL_HEADER_BYTES - CRC_BYTES;
   const auto* trim = std::get_if<PeerJournalControl::Trim>(&control.operation);
   const auto* drop = std::get_if<PeerJournalControl::Drop>(&control.operation);
   const auto* group = std::get_if<PeerJournalControl::DropGroup>(&control.operation);
-  const auto count = drop ? drop->sequences.size() : 1;
-  KJ_REQUIRE(count <= recordLimit / SEQUENCE_BYTES && validControl(control), "invalid peer journal control");
   const auto& source = control.source;
-  const uint64_t operationBytes = group ? *group->payloadBytes(group->objectName.size(), group->ranges.size())
-                                       : uint64_t(count) * SEQUENCE_BYTES;
-  const uint64_t bodyBytes = CONTROL_IDENTITY_FIELDS_BYTES + source.nodeId.size() + source.instance.size() + operationBytes;
-  KJ_REQUIRE(bodyBytes <= recordLimit, "peer journal control exceeds the record limit");
-  const auto entryBytes = CONTROL_HEADER_BYTES + bodyBytes + CRC_BYTES;
-
   std::lock_guard lock(appendMutex);
   KJ_REQUIRE(!failed, "the peer journal control file is sealed after an I/O failure", path.c_str());
-  KJ_REQUIRE(entryBytes <= fileLimit - through, "peer journal control file is full", path.c_str());
+  KJ_REQUIRE(*entryBytes <= fileLimit - through, "peer journal control file is full", path.c_str());
   auto trimEntry = trimWatermarks.end();
   // Reserve the entry before I/O, and discard a new entry if the append fails.
   KJ_DEFER(if (trimEntry != trimWatermarks.end() && trimEntry->second == 0) trimWatermarks.erase(trimEntry));
@@ -385,7 +409,7 @@ PeerJournalFile::Position PeerJournalControlFile::appendAndSync(const PeerJourna
   writeEntry(fd.get(), path, header, body);
   syncFile(fd.get(), path);
   KJ_SYSCALL(::fsync(directory.get()), parent.c_str());
-  const PeerJournalFile::Position position{through, through + entryBytes};
+  const PeerJournalFile::Position position{through, through + *entryBytes};
   if (trim) trimEntry->second = trim->through;
   through = position.end;
   failed = false;
