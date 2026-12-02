@@ -1767,6 +1767,7 @@ public:
     if (reason == nullptr) return std::nullopt;
     auto value = refusal("OVERLOADED", reason, 503, root);
     value.notExecuted = value.retryable = true;
+    if (upgrade) value.avoidMs = 0;
     return value;
   }
 

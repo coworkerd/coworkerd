@@ -245,7 +245,8 @@ export async function forwardedWebSocketAdmission(cluster) {
     const refusals = logs.split('\n').filter(line => line.startsWith('[refusal] '))
       .map(line => JSON.parse(line.slice('[refusal] '.length)));
     assert.ok(refusals.some(row => row.source === 'peerIngress' && row.failure.code === 'OVERLOADED' &&
-      row.failure.reason === 'node memory' && row.failure.dispatched === false));
+      row.failure.reason === 'node memory' && row.failure.dispatched === false && row.failure.avoidMs === 0));
+    assert.deepEqual(await plain(), { status: 200, text: execution });
     const echo = once(held.socket, 'message', { signal: connectionSignal(cluster) });
     held.socket.send('held on the execution peer');
     assert.equal((await echo)[0].toString(), 'held on the execution peer');
@@ -303,6 +304,7 @@ export async function durableWebSocketAdmission(cluster) {
     assert.equal(failure.code, 'OVERLOADED');
     assert.equal(failure.reason, 'node memory');
     assert.equal(failure.dispatched, false);
+    assert.equal(failure.avoidMs, 0);
     const echo = once(socket, 'message', { signal: connectionSignal(cluster) });
     socket.send('held at the home');
     assert.equal((await echo)[0].toString(), 'held at the home');
