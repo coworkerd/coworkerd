@@ -25,7 +25,7 @@ import { liveRequestCapacity } from './live-request-load.mjs';
 import { localWebSocketClose } from './local-websocket-close.mjs';
 import { forwardedWebSocket } from './forwarded-websocket.mjs';
 import { webSocketResourceAdmission } from './websocket-resource-admission.mjs';
-import { parkedWebSocketLifecycle } from './parked-websocket.mjs';
+import { forwardedParkedWebSocketHandoff, parkedWebSocketLifecycle } from './parked-websocket.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
@@ -253,6 +253,16 @@ function defaultSuites() {
           process.env.COWORKERD_TEST_SOCKET_HANDOFF_LATE === '1') && { COWORKERD_TIMING: '1' }),
       }),
     } },
+    ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER === '1' ? [{
+      selected: [['websocket-parked-forwarded-handoff', forwardedParkedWebSocketHandoff]],
+      options: {
+        configureNode: node => ({
+          processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
+          ...(node === 'node-1' && { ingressPlacement: true, placement: { homeProbability: 1 } }),
+        }),
+        nodeEnvironment: node => node === 'node-2' ? { COWORKERD_TIMING: '1' } : {},
+      },
+    }] : []),
     ...[false, true].map(forwarding => ({
       selected: [[`http-drain-default-quarantine-${forwarding ? 'on' : 'off'}`,
         cluster => forwardingLoopHttpDrain(cluster, forwarding ? '0' : null)]],

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -288,5 +289,86 @@ export async function parkedWebSocketLifecycle(cluster) {
       await rm(ackGate, { force: true });
       closing.terminate();
     }
+  }
+}
+
+export async function forwardedParkedWebSocketHandoff(cluster) {
+  const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
+  const [ingress, home] = cluster.nodes;
+  const tenant = await cluster.tenant('parked-forwarded');
+  const scores = (key, node) => createHash('sha256').update(`${key}\0${node}`).digest().readBigUInt64BE();
+  const placedOnHome = key => cluster.nodes.every(node => node === home || scores(key, home) > scores(key, node));
+  const name = Array.from({ length: 64 }, (_, index) => 'worker-' + index)
+    .find(candidate => placedOnHome(`${tenant.name}/${candidate}`));
+  assert.ok(name);
+  await cluster.deploy(tenant, name, parkedWorker.replace("getByName('same-object')",
+    "getByName(new URL(request.url).searchParams.get('name'))"), parkedWorkerOptions);
+  const path = `/${tenant.name}/${name}`;
+  const { namespaceId, shards } = await cluster.api(`${tenant.path}/workers/${name}/namespaces/Receiver`,
+    { token: tenant.token });
+  const object = Array.from({ length: 64 }, (_, index) => 'object-' + index).find(candidate => {
+    const id = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('name').update(candidate).digest();
+    return placedOnHome(`${namespaceId}/${id.readBigUInt64BE() % BigInt(shards)}`);
+  });
+  assert.ok(object);
+  await eventually('the ordinary Worker has an execution peer', async () => {
+    const [placement] = json(await request(cluster.urls[ingress],
+      '/__coworkerd/placement?workers=' + tenant.name + '/' + name, { token: cluster.management }), 200, 'placement');
+    assert.equal(placement.home, home);
+  });
+  const url = new URL(path, cluster.urls[ingress]);
+  url.searchParams.set('name', object);
+  url.protocol = 'ws:';
+  const socket = new WebSocket(url, { handshakeTimeout: 10000, perMessageDeflate: false });
+  const next = event => once(socket, event,
+    { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]) });
+  socket.on('error', () => {});
+  try {
+    await next('open');
+    const managed = await eventually('the execution peer owns the parked socket', async () => {
+      const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', home]);
+      const open = logs.split('\n').filter(line => line.startsWith('[websocket] '))
+        .map(line => JSON.parse(line.slice('[websocket] '.length)))
+        .find(row => row.event === 'open' && row.role === 'execution' &&
+          row.workerId === tenant.name + '/' + name && /^d\d/.test(row.processId));
+      assert.ok(open?.invocationId);
+      const route = json(await request(cluster.urls[home], '/__coworkerd/state?managedSocket=' + open.invocationId,
+        { token: cluster.management }), 200, 'forwarded route');
+      assert.equal(route.route, 'forwarded-handoff');
+      return open;
+    });
+    const states = await eventually('the ordinary peer bridge settles while the ingress relay stays open', async () => {
+      const [front, back] = await Promise.all([cluster.state(ingress), cluster.state(home)]);
+      assert.equal(front.webSockets.inUse, 1);
+      assert.equal(front.webSockets.ingress.open, 1);
+      assert.equal(back.webSockets.inUse, 0);
+      assert.equal(back.webSockets.execution.open, 1);
+      assert.equal(back.webSockets.handoffDispositions['forwarded-committed'], 1);
+      const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', home]);
+      assert.ok(logs.split('\n').filter(line => line.startsWith('[phase-time] '))
+        .map(line => JSON.parse(line.slice('[phase-time] '.length)))
+        .some(row => row.treeId === managed.treeId && /^p\d/.test(row.processId) &&
+          ['websocket-workerd-handoff-disconnected', 'websocket-workerd-complete'].includes(row.stage)));
+      return back;
+    });
+    const ordinary = states.processes.entries.find(row => row.processClass === 'ordinary' && row.state === 'ready');
+    const rotation = await request(cluster.urls[home], '/__coworkerd/rotate?process=' + ordinary.processId,
+      { method: 'POST', token: cluster.management });
+    assert.equal(rotation.status, 200);
+    const message = next('message');
+    socket.send('through the existing peer leg');
+    assert.equal(JSON.parse((await message)[0].toString()).data, 'through the existing peer leg');
+    const closed = next('close');
+    socket.close(1000, 'forwarded-close');
+    const [code, reason] = await closed;
+    assert.deepEqual([code, reason.toString()], [1000, 'forwarded-close']);
+    await eventually('the ingress place and both relays are released', async () => {
+      const [front, back] = await Promise.all([cluster.state(ingress), cluster.state(home)]);
+      assert.equal(front.webSockets.inUse, 0);
+      assert.equal(front.webSockets.ingress.open, 0);
+      assert.equal(back.webSockets.execution.open, 0);
+    });
+  } finally {
+    socket.terminate();
   }
 }
