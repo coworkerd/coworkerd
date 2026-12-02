@@ -1,0 +1,110 @@
+[
+  {
+    "file": "raw/http-local/windows.jsonl.gz",
+    "originalSha256": "9f4f98f534bb6cfe428f0c22fd1a14bd95819189375d8b72a04013c6b5d1ebbc",
+    "publishedSha256": "36a0e62ab4cc9984ce76d3526446e2a1e99077dbc2d86efa3ae708f8b812e8f3",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/http-forwarded/windows.jsonl.gz",
+    "originalSha256": "bb3cdffd66d09b05407be04e5c3efc8d590625de6a0d7cdff1ac21ee6256ebbf",
+    "publishedSha256": "a990c06103ee2aa313b6771511352a410dd5ad97164e67738f6fad125d345fcb",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/waiting/waiting-sse-1-baseline.jsonl",
+    "originalSha256": "4a488b84ec2defdc4a20ec1386101824df033769f586bf3ada971bcf12f17880",
+    "publishedSha256": "d74bee913fa4dfc75bcb11be12b29a293cd083011a9893b341c9cc2045867a3d",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/waiting/waiting-slow-1-baseline.jsonl",
+    "originalSha256": "d9c3df8bf239c721dcc1dfd790dd55bb484568c77db0fc82c00155d1fe321b73",
+    "publishedSha256": "9787b14c6497dcb5ee3938b996c50abcb4ed3a0937466c6f6d0b227bd11b2ea6",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/waiting/waiting-sse-4-baseline.jsonl",
+    "originalSha256": "86966d374ccd909ce72a0df1a8de06c39f8b1fbaf1238f637afecdf17ff4aa86",
+    "publishedSha256": "0af691331cd6f6a5c304c1768fee6ec5c78018349eda3ff1a4f51cf5b88ce48a",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/waiting/waiting-slow-4-baseline.jsonl",
+    "originalSha256": "a3863f3e4db9023ec234f759ea8b96913fef0e488f6eca9cadc36ce3a66672dc",
+    "publishedSha256": "9bb6f530f7cf364562f5b5abc0fdf9fed9145319275bb041ab36eae5f1641cac",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/waiting/waiting-slow-2-candidate.jsonl",
+    "originalSha256": "68e7bdb0bbf007dd850e4282d8ebfea6e292a78ed05088705e2aa8fbfcc98d62",
+    "publishedSha256": "7baa6b970d36c5819ce738d547e8339f6374957515c65c360e5d4b0231b71bae",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/waiting/waiting-sse-3-candidate.jsonl",
+    "originalSha256": "53850e85c6b99a866848e4b1d5500be672811e6d52b102bfe759780e08e72730",
+    "publishedSha256": "e5cd1f7136c285c219c1370f846d41d42d786c681be48fb57d627aab25d4cdff",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/waiting/waiting-sse-2-candidate.jsonl",
+    "originalSha256": "e50af27692f9d15341a235184ae4e3031a778d601c480a6b76b394ef7943f778",
+    "publishedSha256": "458d6e0c8299fbb7db84daba7c24f0b8b4059ee4af1c82b9b22c61aba91fe885",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/waiting/waiting-slow-3-candidate.jsonl",
+    "originalSha256": "62d66f19e8364694bd0067e0396f5b4b457e078dd0f17791c4abae26211138a2",
+    "publishedSha256": "39fbd11a41717b25cab9e48f63a6bd2d18cc0484e1ec91e8e6d62449ed6d92a8",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/settled-occupancy/waiting/waiting-sse-1-baseline.jsonl",
+    "originalSha256": "4212de03d6c4d5eb0526aab56903a34d20ac5f28e314cc95b31a2261898e61b7",
+    "publishedSha256": "8d8b2f216ec1c3cf3ac4fe84ce41ba3a478ed67a8cf602651cc2ba396fa88f75",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/settled-occupancy/waiting/waiting-slow-1-baseline.jsonl",
+    "originalSha256": "c2a7bfc6aada56dd1347dbb09dcd530a199f633acec9c6fbb8f5fd7da22080cc",
+    "publishedSha256": "b10c82c697e1ecde0ca8a8da18b09cd0f25d5f88d9630804ba1bec1f85aa6c93",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/settled-occupancy/waiting/waiting-sse-4-baseline.jsonl",
+    "originalSha256": "0bd35d3e3afc9df9e774187cba9d60b10a1fdca3d0fb7e8a9c8a7c6ff74e0e00",
+    "publishedSha256": "bb2efca5944cd1a941326a6090a921236ab203701a32714197ef7708e40d8cf9",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/settled-occupancy/waiting/waiting-slow-4-baseline.jsonl",
+    "originalSha256": "b4e2defc5f6a8dbb784d566063e84acc1ba25303f2de188682bf3740628a04a3",
+    "publishedSha256": "27e660557bfaa60e519fe3f96a5baf65b36e826e9c59b1f1390e4fe81bb39e93",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/settled-occupancy/waiting/waiting-slow-2-candidate.jsonl",
+    "originalSha256": "3aaaa739d5f4609e050cb9443247fbb730c359dd7392c7e5012276e584c66482",
+    "publishedSha256": "3ced672988d312accf5166cafb7795e23c8edbc28c3395dd6d3d3a66956ba1d1",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/settled-occupancy/waiting/waiting-sse-3-candidate.jsonl",
+    "originalSha256": "555c0c204ae28607ef4a2588bd04bbab9b2fc300dd8b3b33e9ee3faf0512a209",
+    "publishedSha256": "0b98efc59137a88780a1cf1c5e96d8aacb73dcc6795464fb390117dbb432cd6c",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/settled-occupancy/waiting/waiting-sse-2-candidate.jsonl",
+    "originalSha256": "7e97497384bc6a3010cb49ca5c95120844e22e9a3191f6506341ceee7b47d577",
+    "publishedSha256": "83b05063027758779996fdd920c953f42e5db172b8e53c7c50b0bbb4e3ee0bc8",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  },
+  {
+    "file": "raw/settled-occupancy/waiting/waiting-slow-3-candidate.jsonl",
+    "originalSha256": "06286cc999b15283f656253e5aa97d3e2b82fc178b34250e72e42312103edc04",
+    "publishedSha256": "62611e0a1eebb22ef58fd07533f1d69c4600ac7d2023c0639843a9803f89e831",
+    "normalization": "Runner-specific absolute roots replaced with named placeholders; numeric samples unchanged. HTTP JSONL gzip mtime=0."
+  }
+]

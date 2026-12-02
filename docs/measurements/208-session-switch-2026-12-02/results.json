@@ -1,0 +1,3889 @@
+{
+  "http": [
+    {
+      "route": "local",
+      "concurrency": 1,
+      "side": "baseline",
+      "validWindows": 2,
+      "trials": [
+        1,
+        4
+      ],
+      "n": 41381,
+      "elapsedMs": 12000.470297,
+      "rps": 3448.28152362869,
+      "p50Ms": 0.28216599999996106,
+      "p99Ms": 0.37908299999980954,
+      "cpuUsPerReply": {
+        "node": 147.1689905995505,
+        "worker": 184.38413764771272,
+        "client": 48.57301660182209
+      },
+      "perWindow": [
+        {
+          "trial": 1,
+          "n": 20565,
+          "elapsedMs": 6000.1827109999995,
+          "perSecond": 3427.3956295195226,
+          "p50Ms": 0.28387500000008004,
+          "p99Ms": 0.38029199999982666
+        },
+        {
+          "trial": 4,
+          "n": 20816,
+          "elapsedMs": 6000.287586,
+          "perSecond": 3469.167052687331,
+          "p50Ms": 0.2804999999998472,
+          "p99Ms": 0.37700000000040745
+        }
+      ]
+    },
+    {
+      "route": "local",
+      "concurrency": 1,
+      "side": "candidate",
+      "validWindows": 2,
+      "trials": [
+        2,
+        3
+      ],
+      "n": 37153,
+      "elapsedMs": 12000.271588,
+      "rps": 3096.0132633291532,
+      "p50Ms": 0.31216700000004494,
+      "p99Ms": 0.4312079999999696,
+      "cpuUsPerReply": {
+        "node": 167.1466637956558,
+        "worker": 156.11121578338225,
+        "client": 49.79409468952709
+      },
+      "perWindow": [
+        {
+          "trial": 2,
+          "n": 18615,
+          "elapsedMs": 6000.147419,
+          "perSecond": 3102.4237739649443,
+          "p50Ms": 0.3116250000002765,
+          "p99Ms": 0.4277910000000702
+        },
+        {
+          "trial": 3,
+          "n": 18538,
+          "elapsedMs": 6000.124169000001,
+          "perSecond": 3089.6027278531474,
+          "p50Ms": 0.3126250000004802,
+          "p99Ms": 0.43545799999992596
+        }
+      ]
+    },
+    {
+      "route": "local",
+      "concurrency": 8,
+      "side": "baseline",
+      "validWindows": 2,
+      "trials": [
+        1,
+        4
+      ],
+      "n": 75584,
+      "elapsedMs": 12001.484588,
+      "rps": 6297.887519313624,
+      "p50Ms": 1.2251670000000559,
+      "p99Ms": 2.046875,
+      "cpuUsPerReply": {
+        "node": 116.02984758679085,
+        "worker": 159.95448772226925,
+        "client": 31.62044877222692
+      },
+      "perWindow": [
+        {
+          "trial": 1,
+          "n": 38166,
+          "elapsedMs": 6000.676211,
+          "perSecond": 6360.283184424597,
+          "p50Ms": 1.2153749999997672,
+          "p99Ms": 1.993916999999783
+        },
+        {
+          "trial": 4,
+          "n": 37418,
+          "elapsedMs": 6000.808376999999,
+          "perSecond": 6235.493228448412,
+          "p50Ms": 1.236207999999806,
+          "p99Ms": 2.0706249999998363
+        }
+      ]
+    },
+    {
+      "route": "local",
+      "concurrency": 8,
+      "side": "candidate",
+      "validWindows": 2,
+      "trials": [
+        2,
+        3
+      ],
+      "n": 54165,
+      "elapsedMs": 12002.358380999998,
+      "rps": 4512.863079121551,
+      "p50Ms": 1.695542000000387,
+      "p99Ms": 2.5915839999997843,
+      "cpuUsPerReply": {
+        "node": 126.8346718360565,
+        "worker": 114.64968152866243,
+        "client": 40.062771162189605
+      },
+      "perWindow": [
+        {
+          "trial": 2,
+          "n": 27010,
+          "elapsedMs": 6001.252753,
+          "perSecond": 4500.726950135173,
+          "p50Ms": 1.6938749999999345,
+          "p99Ms": 2.703125
+        },
+        {
+          "trial": 3,
+          "n": 27155,
+          "elapsedMs": 6001.105627999999,
+          "perSecond": 4524.999505641096,
+          "p50Ms": 1.6970830000000205,
+          "p99Ms": 2.459125000000313
+        }
+      ]
+    },
+    {
+      "route": "local",
+      "concurrency": 32,
+      "side": "baseline",
+      "validWindows": 2,
+      "trials": [
+        1,
+        4
+      ],
+      "n": 82657,
+      "elapsedMs": 12007.151964,
+      "rps": 6883.980501606317,
+      "p50Ms": 4.578042000000096,
+      "p99Ms": 9.079541999999947,
+      "cpuUsPerReply": {
+        "node": 128.1198204628767,
+        "worker": 162.11573127502814,
+        "client": 29.64056280774768
+      },
+      "perWindow": [
+        {
+          "trial": 1,
+          "n": 41404,
+          "elapsedMs": 6003.860336,
+          "perSecond": 6896.229706033589,
+          "p50Ms": 4.587625000000116,
+          "p99Ms": 9.56133299999965
+        },
+        {
+          "trial": 4,
+          "n": 41253,
+          "elapsedMs": 6003.291628,
+          "perSecond": 6871.73013677889,
+          "p50Ms": 4.566499999999905,
+          "p99Ms": 8.654749999999694
+        }
+      ]
+    },
+    {
+      "route": "local",
+      "concurrency": 32,
+      "side": "candidate",
+      "validWindows": 2,
+      "trials": [
+        2,
+        3
+      ],
+      "n": 50186,
+      "elapsedMs": 12008.863714,
+      "rps": 4179.079819308207,
+      "p50Ms": 7.3466669999997976,
+      "p99Ms": 16.17241699999977,
+      "cpuUsPerReply": {
+        "node": 135.49595504722433,
+        "worker": 118.95747818116608,
+        "client": 41.645080301279236
+      },
+      "perWindow": [
+        {
+          "trial": 2,
+          "n": 25270,
+          "elapsedMs": 6004.798836,
+          "perSecond": 4208.300842403108,
+          "p50Ms": 7.302000000000135,
+          "p99Ms": 17.79583399999956
+        },
+        {
+          "trial": 3,
+          "n": 24916,
+          "elapsedMs": 6004.064878,
+          "perSecond": 4149.855224132706,
+          "p50Ms": 7.406417000000147,
+          "p99Ms": 11.498083999999835
+        }
+      ]
+    },
+    {
+      "route": "forwarded",
+      "concurrency": 1,
+      "side": "baseline",
+      "validWindows": 2,
+      "trials": [
+        1,
+        4
+      ],
+      "n": 24369,
+      "elapsedMs": 12000.764382,
+      "rps": 2030.6206525103662,
+      "p50Ms": 0.48074999999971624,
+      "p99Ms": 0.6308749999998327,
+      "cpuUsPerReply": {
+        "node": 279.0430464934958,
+        "worker": 238.4176617834134,
+        "client": 69.76076162337395
+      },
+      "perWindow": [
+        {
+          "trial": 1,
+          "n": 12159,
+          "elapsedMs": 6000.402212,
+          "perSecond": 2026.3641620029455,
+          "p50Ms": 0.4821250000004511,
+          "p99Ms": 0.6240420000003724
+        },
+        {
+          "trial": 4,
+          "n": 12210,
+          "elapsedMs": 6000.362169999999,
+          "perSecond": 2034.8771714224713,
+          "p50Ms": 0.47929199999998673,
+          "p99Ms": 0.634541999999783
+        }
+      ]
+    },
+    {
+      "route": "forwarded",
+      "concurrency": 1,
+      "side": "candidate",
+      "validWindows": 2,
+      "trials": [
+        2,
+        3
+      ],
+      "n": 20131,
+      "elapsedMs": 12000.859213999998,
+      "rps": 1677.4632250093825,
+      "p50Ms": 0.5871670000005906,
+      "p99Ms": 0.7735830000001442,
+      "cpuUsPerReply": {
+        "node": 280.6616660871293,
+        "worker": 200.68550991008888,
+        "client": 72.02821519050221
+      },
+      "perWindow": [
+        {
+          "trial": 2,
+          "n": 10134,
+          "elapsedMs": 6000.264085999999,
+          "perSecond": 1688.9256630628909,
+          "p50Ms": 0.5836669999998776,
+          "p99Ms": 0.7231249999995271
+        },
+        {
+          "trial": 3,
+          "n": 9997,
+          "elapsedMs": 6000.595127999999,
+          "perSecond": 1666.0014193178877,
+          "p50Ms": 0.590708000000177,
+          "p99Ms": 0.8685830000003989
+        }
+      ]
+    },
+    {
+      "route": "forwarded",
+      "concurrency": 8,
+      "side": "baseline",
+      "validWindows": 2,
+      "trials": [
+        1,
+        4
+      ],
+      "n": 43241,
+      "elapsedMs": 12000.943006000001,
+      "rps": 3603.133518622761,
+      "p50Ms": 2.1688340000000608,
+      "p99Ms": 2.9853750000002037,
+      "cpuUsPerReply": {
+        "node": 143.61369996068547,
+        "worker": 159.10825374066283,
+        "client": 37.69570546472098
+      },
+      "perWindow": [
+        {
+          "trial": 1,
+          "n": 21636,
+          "elapsedMs": 6000.118336,
+          "perSecond": 3605.928881466647,
+          "p50Ms": 2.167040999999699,
+          "p99Ms": 2.9709169999996448
+        },
+        {
+          "trial": 4,
+          "n": 21605,
+          "elapsedMs": 6000.82467,
+          "perSecond": 3600.3384848102887,
+          "p50Ms": 2.1708749999997963,
+          "p99Ms": 3.005750000000262
+        }
+      ]
+    },
+    {
+      "route": "forwarded",
+      "concurrency": 8,
+      "side": "candidate",
+      "validWindows": 2,
+      "trials": [
+        2,
+        3
+      ],
+      "n": 38491,
+      "elapsedMs": 12003.155756,
+      "rps": 3206.740025910233,
+      "p50Ms": 2.4349170000000413,
+      "p99Ms": 3.6115829999998823,
+      "cpuUsPerReply": {
+        "node": 150.68457561507887,
+        "worker": 126.78288431061809,
+        "client": 36.11233794913097
+      },
+      "perWindow": [
+        {
+          "trial": 2,
+          "n": 19257,
+          "elapsedMs": 6001.691128,
+          "perSecond": 3208.5956423447587,
+          "p50Ms": 2.4250420000003032,
+          "p99Ms": 3.7076250000000073
+        },
+        {
+          "trial": 3,
+          "n": 19234,
+          "elapsedMs": 6001.464628,
+          "perSecond": 3204.884339443282,
+          "p50Ms": 2.445125000000189,
+          "p99Ms": 3.457916999999725
+        }
+      ]
+    },
+    {
+      "route": "forwarded",
+      "concurrency": 32,
+      "side": "baseline",
+      "validWindows": 2,
+      "trials": [
+        1,
+        4
+      ],
+      "n": 49593,
+      "elapsedMs": 12008.662506,
+      "rps": 4129.768821067408,
+      "p50Ms": 7.434124999999767,
+      "p99Ms": 12.57591599999978,
+      "cpuUsPerReply": {
+        "node": 150.6260964248987,
+        "worker": 166.1524811969431,
+        "client": 39.92498941382856
+      },
+      "perWindow": [
+        {
+          "trial": 1,
+          "n": 24827,
+          "elapsedMs": 6005.144211,
+          "perSecond": 4134.288724411118,
+          "p50Ms": 7.4166660000000775,
+          "p99Ms": 13.62079199999971
+        },
+        {
+          "trial": 4,
+          "n": 24766,
+          "elapsedMs": 6003.518295,
+          "perSecond": 4125.247693610968,
+          "p50Ms": 7.450084000000061,
+          "p99Ms": 12.18441699999994
+        }
+      ]
+    },
+    {
+      "route": "forwarded",
+      "concurrency": 32,
+      "side": "candidate",
+      "validWindows": 1,
+      "trials": [
+        3
+      ],
+      "n": 18529,
+      "elapsedMs": 6004.850503,
+      "rps": 3085.6721563247884,
+      "p50Ms": 10.136167000000114,
+      "p99Ms": 17.632666999999856,
+      "cpuUsPerReply": {
+        "node": 145.1778293485887,
+        "worker": 126.82821523017972,
+        "client": 37.238922769712346
+      },
+      "perWindow": [
+        {
+          "trial": 3,
+          "n": 18529,
+          "elapsedMs": 6004.850503,
+          "perSecond": 3085.6721563247884,
+          "p50Ms": 10.136167000000114,
+          "p99Ms": 17.632666999999856
+        }
+      ]
+    }
+  ],
+  "httpInvalid": [
+    {
+      "route": "forwarded",
+      "side": "candidate",
+      "trial": 2,
+      "concurrency": 32,
+      "exit": 1,
+      "n": 18976,
+      "warmCompleted": 5735,
+      "measuredFailures": 0,
+      "warmFailures": 0,
+      "timedNewConnections": 0,
+      "observedDispatch": {
+        "node-1": 24712,
+        "node-2": 0,
+        "node-3": 0
+      },
+      "error": "AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:\n\n  assert.ok(measured.n > 0 && deltas[owner] === expectedCount)\n\n    at measureWindow (file://${MEASUREMENT_ROOT}/http-forwarded/measure.mjs:139:12)\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n    at async trial (file://${MEASUREMENT_ROOT}/http-forwarded/measure.mjs:195:47)\n    at async file://${MEASUREMENT_ROOT}/http-forwarded/measure.mjs:204:21"
+    }
+  ],
+  "waiting": [
+    {
+      "batch": "waiting",
+      "file": "waiting-slow-1-baseline.jsonl",
+      "side": "baseline",
+      "mode": "slow",
+      "complete": {
+        "stage": "complete",
+        "side": "baseline",
+        "at": "2026-12-02T08:58:46.772Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 0,
+        "replies": 128
+      },
+      "error": {
+        "stage": "error",
+        "side": "baseline",
+        "at": "2026-12-02T08:58:56.805Z",
+        "message": "all client roots and native transports are returned within 10000 ms: Expected values to be strictly equal:\n\n32 !== 0\n",
+        "detail": "Expected values to be strictly equal:\n\n32 !== 0\n",
+        "firstEvents": 0,
+        "replies": 128,
+        "errors": []
+      },
+      "hasReleased": false,
+      "plateaus": {
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 30340,
+              "Pss": 24626,
+              "Pss_Anon": 7123,
+              "Private_Dirty": 11064,
+              "Threads": 3,
+              "Fds": 181
+            },
+            "ordinary": {
+              "Rss": 53012,
+              "Pss": 51540,
+              "Pss_Anon": 12500,
+              "Private_Dirty": 12500,
+              "Threads": 21,
+              "Fds": 115
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 64,
+            "ingress": 33,
+            "binding": 0,
+            "remaining": 1047743
+          },
+          "nativeExecutionMemory": null
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 44292,
+              "Pss": 38514,
+              "Pss_Anon": 21075,
+              "Private_Dirty": 24888,
+              "Threads": 3,
+              "Fds": 563
+            },
+            "ordinary": {
+              "Rss": 64224,
+              "Pss": 62752,
+              "Pss_Anon": 23712,
+              "Private_Dirty": 23712,
+              "Threads": 21,
+              "Fds": 307
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 160,
+            "ingress": 129,
+            "binding": 0,
+            "remaining": 1047551
+          },
+          "nativeExecutionMemory": null
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 145.33333333333334,
+          "Pss": 144.66666666666666,
+          "Pss_Anon": 145.33333333333334,
+          "Private_Dirty": 144.0,
+          "Threads": 0.0,
+          "Fds": 3.9791666666666665
+        },
+        "ordinary": {
+          "Rss": 116.79166666666667,
+          "Pss": 116.79166666666667,
+          "Pss_Anon": 116.79166666666667,
+          "Private_Dirty": 116.79166666666667,
+          "Threads": 0.0,
+          "Fds": 2.0
+        }
+      }
+    },
+    {
+      "batch": "waiting",
+      "file": "waiting-slow-2-candidate.jsonl",
+      "side": "candidate",
+      "mode": "slow",
+      "complete": {
+        "stage": "complete",
+        "side": "candidate",
+        "at": "2026-12-02T08:59:32.529Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 0,
+        "replies": 128
+      },
+      "error": null,
+      "hasReleased": true,
+      "plateaus": {
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 31620,
+              "Pss": 25929,
+              "Pss_Anon": 7749,
+              "Private_Dirty": 11680,
+              "Threads": 3,
+              "Fds": 120
+            },
+            "ordinary": {
+              "Rss": 53932,
+              "Pss": 52417,
+              "Pss_Anon": 13228,
+              "Private_Dirty": 13228,
+              "Threads": 21,
+              "Fds": 52
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 33,
+            "binding": 0,
+            "egressClient": 32,
+            "egressUpstream": 32,
+            "remaining": 1047742
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 270060,
+            "bindingBytes": 0,
+            "egressBytes": 4341724,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 45848,
+              "Pss": 40093,
+              "Pss_Anon": 21977,
+              "Private_Dirty": 25780,
+              "Threads": 3,
+              "Fds": 404
+            },
+            "ordinary": {
+              "Rss": 65904,
+              "Pss": 64389,
+              "Pss_Anon": 25200,
+              "Private_Dirty": 25200,
+              "Threads": 21,
+              "Fds": 148
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 129,
+            "binding": 0,
+            "egressClient": 128,
+            "egressUpstream": 128,
+            "remaining": 1047454
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 1080356,
+            "bindingBytes": 0,
+            "egressBytes": 17367120,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "released": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 45980,
+              "Pss": 40193,
+              "Pss_Anon": 22109,
+              "Private_Dirty": 25848,
+              "Threads": 3,
+              "Fds": 22
+            },
+            "ordinary": {
+              "Rss": 72572,
+              "Pss": 71057,
+              "Pss_Anon": 31740,
+              "Private_Dirty": 31740,
+              "Threads": 20,
+              "Fds": 14
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 1,
+            "native": 0,
+            "ingress": 1,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047808
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 0,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 0,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 148.20833333333334,
+          "Pss": 147.54166666666666,
+          "Pss_Anon": 148.20833333333334,
+          "Private_Dirty": 146.875,
+          "Threads": 0.0,
+          "Fds": 2.9583333333333335
+        },
+        "ordinary": {
+          "Rss": 124.70833333333333,
+          "Pss": 124.70833333333333,
+          "Pss_Anon": 124.70833333333333,
+          "Private_Dirty": 124.70833333333333,
+          "Threads": 0.0,
+          "Fds": 1.0
+        }
+      }
+    },
+    {
+      "batch": "waiting",
+      "file": "waiting-slow-3-candidate.jsonl",
+      "side": "candidate",
+      "mode": "slow",
+      "complete": {
+        "stage": "complete",
+        "side": "candidate",
+        "at": "2026-12-02T09:00:11.163Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 0,
+        "replies": 128
+      },
+      "error": null,
+      "hasReleased": true,
+      "plateaus": {
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 31572,
+              "Pss": 25884,
+              "Pss_Anon": 7703,
+              "Private_Dirty": 11636,
+              "Threads": 3,
+              "Fds": 120
+            },
+            "ordinary": {
+              "Rss": 53916,
+              "Pss": 52410,
+              "Pss_Anon": 13224,
+              "Private_Dirty": 13224,
+              "Threads": 21,
+              "Fds": 52
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 33,
+            "binding": 0,
+            "egressClient": 32,
+            "egressUpstream": 32,
+            "remaining": 1047742
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 270060,
+            "bindingBytes": 0,
+            "egressBytes": 4341724,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 45912,
+              "Pss": 40160,
+              "Pss_Anon": 22043,
+              "Private_Dirty": 25848,
+              "Threads": 3,
+              "Fds": 404
+            },
+            "ordinary": {
+              "Rss": 65956,
+              "Pss": 64450,
+              "Pss_Anon": 25264,
+              "Private_Dirty": 25264,
+              "Threads": 21,
+              "Fds": 148
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 129,
+            "binding": 0,
+            "egressClient": 128,
+            "egressUpstream": 128,
+            "remaining": 1047454
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 1080356,
+            "bindingBytes": 0,
+            "egressBytes": 17367120,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "released": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 46012,
+              "Pss": 40228,
+              "Pss_Anon": 22143,
+              "Private_Dirty": 25884,
+              "Threads": 3,
+              "Fds": 22
+            },
+            "ordinary": {
+              "Rss": 72588,
+              "Pss": 71082,
+              "Pss_Anon": 31768,
+              "Private_Dirty": 31768,
+              "Threads": 20,
+              "Fds": 14
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 1,
+            "native": 0,
+            "ingress": 1,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047808
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 0,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 0,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 149.375,
+          "Pss": 148.70833333333334,
+          "Pss_Anon": 149.375,
+          "Private_Dirty": 148.04166666666666,
+          "Threads": 0.0,
+          "Fds": 2.9583333333333335
+        },
+        "ordinary": {
+          "Rss": 125.41666666666667,
+          "Pss": 125.41666666666667,
+          "Pss_Anon": 125.41666666666667,
+          "Private_Dirty": 125.41666666666667,
+          "Threads": 0.0,
+          "Fds": 1.0
+        }
+      }
+    },
+    {
+      "batch": "waiting",
+      "file": "waiting-slow-4-baseline.jsonl",
+      "side": "baseline",
+      "mode": "slow",
+      "complete": {
+        "stage": "complete",
+        "side": "baseline",
+        "at": "2026-12-02T09:00:51.613Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 0,
+        "replies": 128
+      },
+      "error": {
+        "stage": "error",
+        "side": "baseline",
+        "at": "2026-12-02T09:01:01.652Z",
+        "message": "all client roots and native transports are returned within 10000 ms: Expected values to be strictly equal:\n\n32 !== 0\n",
+        "detail": "Expected values to be strictly equal:\n\n32 !== 0\n",
+        "firstEvents": 0,
+        "replies": 128,
+        "errors": []
+      },
+      "hasReleased": false,
+      "plateaus": {
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 30684,
+              "Pss": 24958,
+              "Pss_Anon": 7467,
+              "Private_Dirty": 11408,
+              "Threads": 3,
+              "Fds": 182
+            },
+            "ordinary": {
+              "Rss": 53484,
+              "Pss": 51972,
+              "Pss_Anon": 12912,
+              "Private_Dirty": 12912,
+              "Threads": 21,
+              "Fds": 115
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 64,
+            "ingress": 33,
+            "binding": 0,
+            "remaining": 1047743
+          },
+          "nativeExecutionMemory": null
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 44440,
+              "Pss": 38650,
+              "Pss_Anon": 21223,
+              "Private_Dirty": 25036,
+              "Threads": 3,
+              "Fds": 563
+            },
+            "ordinary": {
+              "Rss": 64280,
+              "Pss": 62768,
+              "Pss_Anon": 23708,
+              "Private_Dirty": 23708,
+              "Threads": 21,
+              "Fds": 307
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 160,
+            "ingress": 129,
+            "binding": 0,
+            "remaining": 1047551
+          },
+          "nativeExecutionMemory": null
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 143.29166666666666,
+          "Pss": 142.625,
+          "Pss_Anon": 143.29166666666666,
+          "Private_Dirty": 141.95833333333334,
+          "Threads": 0.0,
+          "Fds": 3.96875
+        },
+        "ordinary": {
+          "Rss": 112.45833333333333,
+          "Pss": 112.45833333333333,
+          "Pss_Anon": 112.45833333333333,
+          "Private_Dirty": 112.45833333333333,
+          "Threads": 0.0,
+          "Fds": 2.0
+        }
+      }
+    },
+    {
+      "batch": "waiting",
+      "file": "waiting-sse-1-baseline.jsonl",
+      "side": "baseline",
+      "mode": "sse",
+      "complete": {
+        "stage": "complete",
+        "side": "baseline",
+        "at": "2026-12-02T08:56:12.145Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 128,
+        "replies": 0
+      },
+      "error": {
+        "stage": "error",
+        "side": "baseline",
+        "at": "2026-12-02T08:56:22.190Z",
+        "message": "all client roots and native transports are returned within 10000 ms: Expected values to be strictly equal:\n\n32 !== 0\n",
+        "detail": "Expected values to be strictly equal:\n\n32 !== 0\n",
+        "firstEvents": 128,
+        "replies": 0,
+        "errors": []
+      },
+      "hasReleased": false,
+      "plateaus": {
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 29508,
+              "Pss": 23782,
+              "Pss_Anon": 6291,
+              "Private_Dirty": 10232,
+              "Threads": 3,
+              "Fds": 118
+            },
+            "ordinary": {
+              "Rss": 53728,
+              "Pss": 52226,
+              "Pss_Anon": 12848,
+              "Private_Dirty": 12848,
+              "Threads": 21,
+              "Fds": 83
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 64,
+            "ingress": 33,
+            "binding": 0,
+            "remaining": 1047743
+          },
+          "nativeExecutionMemory": null
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 40672,
+              "Pss": 34883,
+              "Pss_Anon": 17455,
+              "Private_Dirty": 21268,
+              "Threads": 3,
+              "Fds": 307
+            },
+            "ordinary": {
+              "Rss": 64300,
+              "Pss": 62798,
+              "Pss_Anon": 23420,
+              "Private_Dirty": 23420,
+              "Threads": 21,
+              "Fds": 179
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 160,
+            "ingress": 129,
+            "binding": 0,
+            "remaining": 1047551
+          },
+          "nativeExecutionMemory": null
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 116.29166666666667,
+          "Pss": 115.63541666666667,
+          "Pss_Anon": 116.29166666666667,
+          "Private_Dirty": 114.95833333333333,
+          "Threads": 0.0,
+          "Fds": 1.96875
+        },
+        "ordinary": {
+          "Rss": 110.125,
+          "Pss": 110.125,
+          "Pss_Anon": 110.125,
+          "Private_Dirty": 110.125,
+          "Threads": 0.0,
+          "Fds": 1.0
+        }
+      }
+    },
+    {
+      "batch": "waiting",
+      "file": "waiting-sse-2-candidate.jsonl",
+      "side": "candidate",
+      "mode": "sse",
+      "complete": {
+        "stage": "complete",
+        "side": "candidate",
+        "at": "2026-12-02T08:56:57.345Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 128,
+        "replies": 0
+      },
+      "error": null,
+      "hasReleased": true,
+      "plateaus": {
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 31132,
+              "Pss": 25458,
+              "Pss_Anon": 7279,
+              "Private_Dirty": 11212,
+              "Threads": 3,
+              "Fds": 56
+            },
+            "ordinary": {
+              "Rss": 55648,
+              "Pss": 54135,
+              "Pss_Anon": 14432,
+              "Private_Dirty": 14432,
+              "Threads": 21,
+              "Fds": 20
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 33,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047806
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 270060,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 44016,
+              "Pss": 38278,
+              "Pss_Anon": 20163,
+              "Private_Dirty": 23968,
+              "Threads": 3,
+              "Fds": 148
+            },
+            "ordinary": {
+              "Rss": 69068,
+              "Pss": 67555,
+              "Pss_Anon": 27852,
+              "Private_Dirty": 27852,
+              "Threads": 21,
+              "Fds": 20
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 129,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047710
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 1080356,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "released": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 44016,
+              "Pss": 38278,
+              "Pss_Anon": 20163,
+              "Private_Dirty": 23968,
+              "Threads": 3,
+              "Fds": 20
+            },
+            "ordinary": {
+              "Rss": 69560,
+              "Pss": 68048,
+              "Pss_Anon": 28280,
+              "Private_Dirty": 28280,
+              "Threads": 20,
+              "Fds": 14
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 2,
+            "native": 0,
+            "ingress": 2,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047808
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 0,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 0,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 134.20833333333334,
+          "Pss": 133.54166666666666,
+          "Pss_Anon": 134.20833333333334,
+          "Private_Dirty": 132.875,
+          "Threads": 0.0,
+          "Fds": 0.9583333333333334
+        },
+        "ordinary": {
+          "Rss": 139.79166666666666,
+          "Pss": 139.79166666666666,
+          "Pss_Anon": 139.79166666666666,
+          "Private_Dirty": 139.79166666666666,
+          "Threads": 0.0,
+          "Fds": 0.0
+        }
+      }
+    },
+    {
+      "batch": "waiting",
+      "file": "waiting-sse-3-candidate.jsonl",
+      "side": "candidate",
+      "mode": "sse",
+      "complete": {
+        "stage": "complete",
+        "side": "candidate",
+        "at": "2026-12-02T08:57:30.379Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 128,
+        "replies": 0
+      },
+      "error": null,
+      "hasReleased": true,
+      "plateaus": {
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 31116,
+              "Pss": 25482,
+              "Pss_Anon": 7247,
+              "Private_Dirty": 11180,
+              "Threads": 3,
+              "Fds": 55
+            },
+            "ordinary": {
+              "Rss": 53704,
+              "Pss": 52452,
+              "Pss_Anon": 14340,
+              "Private_Dirty": 14340,
+              "Threads": 21,
+              "Fds": 20
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 33,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047806
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 270060,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 44024,
+              "Pss": 38326,
+              "Pss_Anon": 20155,
+              "Private_Dirty": 23960,
+              "Threads": 3,
+              "Fds": 148
+            },
+            "ordinary": {
+              "Rss": 67092,
+              "Pss": 65840,
+              "Pss_Anon": 27728,
+              "Private_Dirty": 27728,
+              "Threads": 21,
+              "Fds": 20
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 129,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047710
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 1080356,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "released": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 44024,
+              "Pss": 38272,
+              "Pss_Anon": 20155,
+              "Private_Dirty": 23960,
+              "Threads": 3,
+              "Fds": 24
+            },
+            "ordinary": {
+              "Rss": 69464,
+              "Pss": 67948,
+              "Pss_Anon": 28184,
+              "Private_Dirty": 28184,
+              "Threads": 20,
+              "Fds": 14
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 2,
+            "native": 0,
+            "ingress": 2,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047808
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 0,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 0,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 134.45833333333334,
+          "Pss": 133.79166666666666,
+          "Pss_Anon": 134.45833333333334,
+          "Private_Dirty": 133.125,
+          "Threads": 0.0,
+          "Fds": 0.96875
+        },
+        "ordinary": {
+          "Rss": 139.45833333333334,
+          "Pss": 139.45833333333334,
+          "Pss_Anon": 139.45833333333334,
+          "Private_Dirty": 139.45833333333334,
+          "Threads": 0.0,
+          "Fds": 0.0
+        }
+      }
+    },
+    {
+      "batch": "waiting",
+      "file": "waiting-sse-4-baseline.jsonl",
+      "side": "baseline",
+      "mode": "sse",
+      "complete": {
+        "stage": "complete",
+        "side": "baseline",
+        "at": "2026-12-02T08:58:05.974Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 128,
+        "replies": 0
+      },
+      "error": {
+        "stage": "error",
+        "side": "baseline",
+        "at": "2026-12-02T08:58:16.038Z",
+        "message": "all client roots and native transports are returned within 10000 ms: Expected values to be strictly equal:\n\n32 !== 0\n",
+        "detail": "Expected values to be strictly equal:\n\n32 !== 0\n",
+        "firstEvents": 128,
+        "replies": 0,
+        "errors": []
+      },
+      "hasReleased": false,
+      "plateaus": {
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 6,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 39,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 29956,
+              "Pss": 24239,
+              "Pss_Anon": 6737,
+              "Private_Dirty": 10676,
+              "Threads": 3,
+              "Fds": 117
+            },
+            "ordinary": {
+              "Rss": 53720,
+              "Pss": 52264,
+              "Pss_Anon": 12908,
+              "Private_Dirty": 12908,
+              "Threads": 21,
+              "Fds": 83
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 64,
+            "ingress": 33,
+            "binding": 0,
+            "remaining": 1047743
+          },
+          "nativeExecutionMemory": null
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 6,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 39,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 40468,
+              "Pss": 34686,
+              "Pss_Anon": 17249,
+              "Private_Dirty": 21060,
+              "Threads": 3,
+              "Fds": 307
+            },
+            "ordinary": {
+              "Rss": 64252,
+              "Pss": 62796,
+              "Pss_Anon": 23440,
+              "Private_Dirty": 23440,
+              "Threads": 21,
+              "Fds": 179
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 160,
+            "ingress": 129,
+            "binding": 0,
+            "remaining": 1047551
+          },
+          "nativeExecutionMemory": null
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 109.5,
+          "Pss": 108.82291666666667,
+          "Pss_Anon": 109.5,
+          "Private_Dirty": 108.16666666666667,
+          "Threads": 0.0,
+          "Fds": 1.9791666666666667
+        },
+        "ordinary": {
+          "Rss": 109.70833333333333,
+          "Pss": 109.70833333333333,
+          "Pss_Anon": 109.70833333333333,
+          "Private_Dirty": 109.70833333333333,
+          "Threads": 0.0,
+          "Fds": 1.0
+        }
+      }
+    },
+    {
+      "batch": "settled-occupancy/waiting",
+      "file": "waiting-slow-1-baseline.jsonl",
+      "side": "baseline",
+      "mode": "slow",
+      "complete": {
+        "stage": "complete",
+        "side": "baseline",
+        "at": "2026-12-02T09:09:33.658Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 0,
+        "replies": 128
+      },
+      "error": null,
+      "hasReleased": true,
+      "plateaus": {
+        "idle": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 26232,
+              "Pss": 20540,
+              "Pss_Anon": 3013,
+              "Private_Dirty": 7024,
+              "Threads": 3,
+              "Fds": 55
+            },
+            "ordinary": {
+              "Rss": 49072,
+              "Pss": 47557,
+              "Pss_Anon": 8944,
+              "Private_Dirty": 8944,
+              "Threads": 21,
+              "Fds": 51
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 2,
+            "native": 32,
+            "ingress": 2,
+            "binding": 0,
+            "remaining": 1047776
+          },
+          "nativeExecutionMemory": null
+        },
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 30404,
+              "Pss": 24676,
+              "Pss_Anon": 7185,
+              "Private_Dirty": 11124,
+              "Threads": 3,
+              "Fds": 180
+            },
+            "ordinary": {
+              "Rss": 53416,
+              "Pss": 51900,
+              "Pss_Anon": 12840,
+              "Private_Dirty": 12840,
+              "Threads": 21,
+              "Fds": 115
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 64,
+            "ingress": 34,
+            "binding": 0,
+            "remaining": 1047742
+          },
+          "nativeExecutionMemory": null
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 44124,
+              "Pss": 38332,
+              "Pss_Anon": 20905,
+              "Private_Dirty": 24716,
+              "Threads": 3,
+              "Fds": 563
+            },
+            "ordinary": {
+              "Rss": 64244,
+              "Pss": 62729,
+              "Pss_Anon": 23668,
+              "Private_Dirty": 23668,
+              "Threads": 21,
+              "Fds": 307
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 160,
+            "ingress": 130,
+            "binding": 0,
+            "remaining": 1047550
+          },
+          "nativeExecutionMemory": null
+        },
+        "released": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 44372,
+              "Pss": 38548,
+              "Pss_Anon": 21153,
+              "Private_Dirty": 24900,
+              "Threads": 3,
+              "Fds": 53
+            },
+            "ordinary": {
+              "Rss": 65412,
+              "Pss": 63897,
+              "Pss_Anon": 24772,
+              "Private_Dirty": 24772,
+              "Threads": 21,
+              "Fds": 51
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 1,
+            "native": 32,
+            "ingress": 1,
+            "binding": 0,
+            "remaining": 1047776
+          },
+          "nativeExecutionMemory": null
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 142.91666666666666,
+          "Pss": 142.25,
+          "Pss_Anon": 142.91666666666666,
+          "Private_Dirty": 141.58333333333334,
+          "Threads": 0.0,
+          "Fds": 3.9895833333333335
+        },
+        "ordinary": {
+          "Rss": 112.79166666666667,
+          "Pss": 112.80208333333333,
+          "Pss_Anon": 112.79166666666667,
+          "Private_Dirty": 112.79166666666667,
+          "Threads": 0.0,
+          "Fds": 2.0
+        }
+      }
+    },
+    {
+      "batch": "settled-occupancy/waiting",
+      "file": "waiting-slow-2-candidate.jsonl",
+      "side": "candidate",
+      "mode": "slow",
+      "complete": {
+        "stage": "complete",
+        "side": "candidate",
+        "at": "2026-12-02T09:10:15.572Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 0,
+        "replies": 128
+      },
+      "error": null,
+      "hasReleased": true,
+      "plateaus": {
+        "idle": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 26888,
+              "Pss": 21236,
+              "Pss_Anon": 3019,
+              "Private_Dirty": 7024,
+              "Threads": 3,
+              "Fds": 24
+            },
+            "ordinary": {
+              "Rss": 49236,
+              "Pss": 47721,
+              "Pss_Anon": 9044,
+              "Private_Dirty": 9044,
+              "Threads": 20,
+              "Fds": 14
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 2,
+            "native": 0,
+            "ingress": 2,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047808
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 0,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 0,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 31628,
+              "Pss": 25940,
+              "Pss_Anon": 7759,
+              "Private_Dirty": 11692,
+              "Threads": 3,
+              "Fds": 117
+            },
+            "ordinary": {
+              "Rss": 53896,
+              "Pss": 52381,
+              "Pss_Anon": 13192,
+              "Private_Dirty": 13192,
+              "Threads": 21,
+              "Fds": 52
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 34,
+            "binding": 0,
+            "egressClient": 32,
+            "egressUpstream": 32,
+            "remaining": 1047741
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 270060,
+            "bindingBytes": 0,
+            "egressBytes": 4341724,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 46136,
+              "Pss": 40384,
+              "Pss_Anon": 22267,
+              "Private_Dirty": 26072,
+              "Threads": 3,
+              "Fds": 407
+            },
+            "ordinary": {
+              "Rss": 66044,
+              "Pss": 64529,
+              "Pss_Anon": 25340,
+              "Private_Dirty": 25340,
+              "Threads": 21,
+              "Fds": 148
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 129,
+            "binding": 0,
+            "egressClient": 128,
+            "egressUpstream": 128,
+            "remaining": 1047454
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 1080356,
+            "bindingBytes": 0,
+            "egressBytes": 17367120,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "released": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 46248,
+              "Pss": 40464,
+              "Pss_Anon": 22379,
+              "Private_Dirty": 26120,
+              "Threads": 3,
+              "Fds": 19
+            },
+            "ordinary": {
+              "Rss": 72604,
+              "Pss": 71089,
+              "Pss_Anon": 31772,
+              "Private_Dirty": 31772,
+              "Threads": 20,
+              "Fds": 14
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 1,
+            "native": 0,
+            "ingress": 1,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047808
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 0,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 0,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 151.125,
+          "Pss": 150.45833333333334,
+          "Pss_Anon": 151.125,
+          "Private_Dirty": 149.79166666666666,
+          "Threads": 0.0,
+          "Fds": 3.0208333333333335
+        },
+        "ordinary": {
+          "Rss": 126.54166666666667,
+          "Pss": 126.54166666666667,
+          "Pss_Anon": 126.54166666666667,
+          "Private_Dirty": 126.54166666666667,
+          "Threads": 0.0,
+          "Fds": 1.0
+        }
+      }
+    },
+    {
+      "batch": "settled-occupancy/waiting",
+      "file": "waiting-slow-3-candidate.jsonl",
+      "side": "candidate",
+      "mode": "slow",
+      "complete": {
+        "stage": "complete",
+        "side": "candidate",
+        "at": "2026-12-02T09:10:55.969Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 0,
+        "replies": 128
+      },
+      "error": null,
+      "hasReleased": true,
+      "plateaus": {
+        "idle": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 26832,
+              "Pss": 21185,
+              "Pss_Anon": 2969,
+              "Private_Dirty": 6972,
+              "Threads": 3,
+              "Fds": 24
+            },
+            "ordinary": {
+              "Rss": 49272,
+              "Pss": 47758,
+              "Pss_Anon": 9080,
+              "Private_Dirty": 9080,
+              "Threads": 20,
+              "Fds": 14
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 2,
+            "native": 0,
+            "ingress": 2,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047808
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 0,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 0,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 31700,
+              "Pss": 26016,
+              "Pss_Anon": 7837,
+              "Private_Dirty": 11768,
+              "Threads": 3,
+              "Fds": 117
+            },
+            "ordinary": {
+              "Rss": 53956,
+              "Pss": 52443,
+              "Pss_Anon": 13252,
+              "Private_Dirty": 13252,
+              "Threads": 21,
+              "Fds": 52
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 34,
+            "binding": 0,
+            "egressClient": 32,
+            "egressUpstream": 32,
+            "remaining": 1047741
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 270060,
+            "bindingBytes": 0,
+            "egressBytes": 4341724,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 46048,
+              "Pss": 40300,
+              "Pss_Anon": 22185,
+              "Private_Dirty": 25988,
+              "Threads": 3,
+              "Fds": 407
+            },
+            "ordinary": {
+              "Rss": 66040,
+              "Pss": 64527,
+              "Pss_Anon": 25336,
+              "Private_Dirty": 25336,
+              "Threads": 21,
+              "Fds": 148
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 129,
+            "binding": 0,
+            "egressClient": 128,
+            "egressUpstream": 128,
+            "remaining": 1047454
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 1080356,
+            "bindingBytes": 0,
+            "egressBytes": 17367120,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "released": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 46340,
+              "Pss": 40560,
+              "Pss_Anon": 22221,
+              "Private_Dirty": 25960,
+              "Threads": 3,
+              "Fds": 19
+            },
+            "ordinary": {
+              "Rss": 72576,
+              "Pss": 71063,
+              "Pss_Anon": 31744,
+              "Private_Dirty": 31744,
+              "Threads": 20,
+              "Fds": 14
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 1,
+            "native": 0,
+            "ingress": 1,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047808
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 0,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 0,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 149.45833333333334,
+          "Pss": 148.79166666666666,
+          "Pss_Anon": 149.45833333333334,
+          "Private_Dirty": 148.125,
+          "Threads": 0.0,
+          "Fds": 3.0208333333333335
+        },
+        "ordinary": {
+          "Rss": 125.875,
+          "Pss": 125.875,
+          "Pss_Anon": 125.875,
+          "Private_Dirty": 125.875,
+          "Threads": 0.0,
+          "Fds": 1.0
+        }
+      }
+    },
+    {
+      "batch": "settled-occupancy/waiting",
+      "file": "waiting-slow-4-baseline.jsonl",
+      "side": "baseline",
+      "mode": "slow",
+      "complete": {
+        "stage": "complete",
+        "side": "baseline",
+        "at": "2026-12-02T09:11:35.836Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 0,
+        "replies": 128
+      },
+      "error": null,
+      "hasReleased": true,
+      "plateaus": {
+        "idle": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 26112,
+              "Pss": 20430,
+              "Pss_Anon": 2903,
+              "Private_Dirty": 6916,
+              "Threads": 3,
+              "Fds": 55
+            },
+            "ordinary": {
+              "Rss": 49044,
+              "Pss": 47543,
+              "Pss_Anon": 8932,
+              "Private_Dirty": 8932,
+              "Threads": 21,
+              "Fds": 51
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 2,
+            "native": 32,
+            "ingress": 2,
+            "binding": 0,
+            "remaining": 1047776
+          },
+          "nativeExecutionMemory": null
+        },
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 30764,
+              "Pss": 25046,
+              "Pss_Anon": 7235,
+              "Private_Dirty": 11176,
+              "Threads": 3,
+              "Fds": 180
+            },
+            "ordinary": {
+              "Rss": 53200,
+              "Pss": 51699,
+              "Pss_Anon": 12640,
+              "Private_Dirty": 12640,
+              "Threads": 21,
+              "Fds": 115
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 64,
+            "ingress": 34,
+            "binding": 0,
+            "remaining": 1047742
+          },
+          "nativeExecutionMemory": null
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 44364,
+              "Pss": 38582,
+              "Pss_Anon": 20835,
+              "Private_Dirty": 24648,
+              "Threads": 3,
+              "Fds": 563
+            },
+            "ordinary": {
+              "Rss": 64256,
+              "Pss": 62755,
+              "Pss_Anon": 23696,
+              "Private_Dirty": 23696,
+              "Threads": 21,
+              "Fds": 307
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 160,
+            "ingress": 130,
+            "binding": 0,
+            "remaining": 1047550
+          },
+          "nativeExecutionMemory": null
+        },
+        "released": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 44644,
+              "Pss": 38830,
+              "Pss_Anon": 21115,
+              "Private_Dirty": 24864,
+              "Threads": 3,
+              "Fds": 53
+            },
+            "ordinary": {
+              "Rss": 65328,
+              "Pss": 63827,
+              "Pss_Anon": 24704,
+              "Private_Dirty": 24704,
+              "Threads": 21,
+              "Fds": 51
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 1,
+            "native": 32,
+            "ingress": 1,
+            "binding": 0,
+            "remaining": 1047776
+          },
+          "nativeExecutionMemory": null
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 141.66666666666666,
+          "Pss": 141.0,
+          "Pss_Anon": 141.66666666666666,
+          "Private_Dirty": 140.33333333333334,
+          "Threads": 0.0,
+          "Fds": 3.9895833333333335
+        },
+        "ordinary": {
+          "Rss": 115.16666666666667,
+          "Pss": 115.16666666666667,
+          "Pss_Anon": 115.16666666666667,
+          "Private_Dirty": 115.16666666666667,
+          "Threads": 0.0,
+          "Fds": 2.0
+        }
+      }
+    },
+    {
+      "batch": "settled-occupancy/waiting",
+      "file": "waiting-sse-1-baseline.jsonl",
+      "side": "baseline",
+      "mode": "sse",
+      "complete": {
+        "stage": "complete",
+        "side": "baseline",
+        "at": "2026-12-02T09:07:02.724Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 128,
+        "replies": 0
+      },
+      "error": null,
+      "hasReleased": true,
+      "plateaus": {
+        "idle": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 26148,
+              "Pss": 20457,
+              "Pss_Anon": 2929,
+              "Private_Dirty": 6940,
+              "Threads": 3,
+              "Fds": 55
+            },
+            "ordinary": {
+              "Rss": 49064,
+              "Pss": 47553,
+              "Pss_Anon": 8940,
+              "Private_Dirty": 8940,
+              "Threads": 21,
+              "Fds": 51
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 2,
+            "native": 32,
+            "ingress": 2,
+            "binding": 0,
+            "remaining": 1047776
+          },
+          "nativeExecutionMemory": null
+        },
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 29732,
+              "Pss": 24005,
+              "Pss_Anon": 6513,
+              "Private_Dirty": 10452,
+              "Threads": 3,
+              "Fds": 116
+            },
+            "ordinary": {
+              "Rss": 53536,
+              "Pss": 52025,
+              "Pss_Anon": 12644,
+              "Private_Dirty": 12644,
+              "Threads": 21,
+              "Fds": 83
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 64,
+            "ingress": 34,
+            "binding": 0,
+            "remaining": 1047742
+          },
+          "nativeExecutionMemory": null
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 40536,
+              "Pss": 34746,
+              "Pss_Anon": 17317,
+              "Private_Dirty": 21128,
+              "Threads": 3,
+              "Fds": 308
+            },
+            "ordinary": {
+              "Rss": 64172,
+              "Pss": 62661,
+              "Pss_Anon": 23280,
+              "Private_Dirty": 23280,
+              "Threads": 21,
+              "Fds": 179
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 160,
+            "ingress": 130,
+            "binding": 0,
+            "remaining": 1047550
+          },
+          "nativeExecutionMemory": null
+        },
+        "released": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 40896,
+              "Pss": 35105,
+              "Pss_Anon": 17677,
+              "Private_Dirty": 21488,
+              "Threads": 3,
+              "Fds": 54
+            },
+            "ordinary": {
+              "Rss": 64628,
+              "Pss": 63117,
+              "Pss_Anon": 23544,
+              "Private_Dirty": 23544,
+              "Threads": 21,
+              "Fds": 51
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 2,
+            "native": 32,
+            "ingress": 2,
+            "binding": 0,
+            "remaining": 1047776
+          },
+          "nativeExecutionMemory": null
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 112.54166666666667,
+          "Pss": 111.88541666666667,
+          "Pss_Anon": 112.54166666666667,
+          "Private_Dirty": 111.20833333333333,
+          "Threads": 0.0,
+          "Fds": 2.0
+        },
+        "ordinary": {
+          "Rss": 110.79166666666667,
+          "Pss": 110.79166666666667,
+          "Pss_Anon": 110.79166666666667,
+          "Private_Dirty": 110.79166666666667,
+          "Threads": 0.0,
+          "Fds": 1.0
+        }
+      }
+    },
+    {
+      "batch": "settled-occupancy/waiting",
+      "file": "waiting-sse-2-candidate.jsonl",
+      "side": "candidate",
+      "mode": "sse",
+      "complete": {
+        "stage": "complete",
+        "side": "candidate",
+        "at": "2026-12-02T09:07:39.739Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 128,
+        "replies": 0
+      },
+      "error": null,
+      "hasReleased": true,
+      "plateaus": {
+        "idle": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 6,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 39,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 26868,
+              "Pss": 21216,
+              "Pss_Anon": 2999,
+              "Private_Dirty": 7004,
+              "Threads": 3,
+              "Fds": 20
+            },
+            "ordinary": {
+              "Rss": 49224,
+              "Pss": 47709,
+              "Pss_Anon": 9032,
+              "Private_Dirty": 9032,
+              "Threads": 20,
+              "Fds": 14
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 2,
+            "native": 0,
+            "ingress": 2,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047808
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 0,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 0,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 6,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 39,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 31192,
+              "Pss": 25503,
+              "Pss_Anon": 7323,
+              "Private_Dirty": 11256,
+              "Threads": 3,
+              "Fds": 53
+            },
+            "ordinary": {
+              "Rss": 55748,
+              "Pss": 54232,
+              "Pss_Anon": 14532,
+              "Private_Dirty": 14532,
+              "Threads": 21,
+              "Fds": 20
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 34,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047805
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 270060,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 6,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 39,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 44064,
+              "Pss": 38312,
+              "Pss_Anon": 20195,
+              "Private_Dirty": 24000,
+              "Threads": 3,
+              "Fds": 150
+            },
+            "ordinary": {
+              "Rss": 69176,
+              "Pss": 67660,
+              "Pss_Anon": 27960,
+              "Private_Dirty": 27960,
+              "Threads": 21,
+              "Fds": 20
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 130,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047709
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 1080356,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "released": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 6,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 39,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 44324,
+              "Pss": 38571,
+              "Pss_Anon": 20199,
+              "Private_Dirty": 24004,
+              "Threads": 3,
+              "Fds": 20
+            },
+            "ordinary": {
+              "Rss": 69696,
+              "Pss": 68181,
+              "Pss_Anon": 28416,
+              "Private_Dirty": 28416,
+              "Threads": 20,
+              "Fds": 14
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 2,
+            "native": 0,
+            "ingress": 2,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047808
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 0,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 0,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 134.08333333333334,
+          "Pss": 133.42708333333334,
+          "Pss_Anon": 134.08333333333334,
+          "Private_Dirty": 132.75,
+          "Threads": 0.0,
+          "Fds": 1.0104166666666667
+        },
+        "ordinary": {
+          "Rss": 139.875,
+          "Pss": 139.875,
+          "Pss_Anon": 139.875,
+          "Private_Dirty": 139.875,
+          "Threads": 0.0,
+          "Fds": 0.0
+        }
+      }
+    },
+    {
+      "batch": "settled-occupancy/waiting",
+      "file": "waiting-sse-3-candidate.jsonl",
+      "side": "candidate",
+      "mode": "sse",
+      "complete": {
+        "stage": "complete",
+        "side": "candidate",
+        "at": "2026-12-02T09:08:17.971Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 128,
+        "replies": 0
+      },
+      "error": null,
+      "hasReleased": true,
+      "plateaus": {
+        "idle": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 26864,
+              "Pss": 21219,
+              "Pss_Anon": 3003,
+              "Private_Dirty": 7008,
+              "Threads": 3,
+              "Fds": 24
+            },
+            "ordinary": {
+              "Rss": 49228,
+              "Pss": 47724,
+              "Pss_Anon": 9048,
+              "Private_Dirty": 9048,
+              "Threads": 20,
+              "Fds": 14
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 2,
+            "native": 0,
+            "ingress": 2,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047808
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 0,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 0,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 31144,
+              "Pss": 25463,
+              "Pss_Anon": 7283,
+              "Private_Dirty": 11216,
+              "Threads": 3,
+              "Fds": 53
+            },
+            "ordinary": {
+              "Rss": 55664,
+              "Pss": 54160,
+              "Pss_Anon": 14460,
+              "Private_Dirty": 14460,
+              "Threads": 21,
+              "Fds": 20
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 34,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047805
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 270060,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 43972,
+              "Pss": 38228,
+              "Pss_Anon": 20111,
+              "Private_Dirty": 23916,
+              "Threads": 3,
+              "Fds": 149
+            },
+            "ordinary": {
+              "Rss": 68900,
+              "Pss": 67396,
+              "Pss_Anon": 27696,
+              "Private_Dirty": 27696,
+              "Threads": 21,
+              "Fds": 20
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 1,
+            "ingress": 130,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047709
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 557056,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 1080356,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        },
+        "released": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "26d9967ba9faaaeb42057a5e155dbcac38b3d6a5accd72e9eeb9b121ec8fcef6"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 44252,
+              "Pss": 38507,
+              "Pss_Anon": 20135,
+              "Private_Dirty": 23940,
+              "Threads": 3,
+              "Fds": 20
+            },
+            "ordinary": {
+              "Rss": 69404,
+              "Pss": 67900,
+              "Pss_Anon": 28136,
+              "Private_Dirty": 28136,
+              "Threads": 20,
+              "Fds": 14
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 2,
+            "native": 0,
+            "ingress": 2,
+            "binding": 0,
+            "egressClient": 0,
+            "egressUpstream": 0,
+            "remaining": 1047808
+          },
+          "nativeExecutionMemory": {
+            "limit": 429496729,
+            "registrationBytes": 0,
+            "waiterBytes": 0,
+            "sessionBytes": 0,
+            "openBytes": 0,
+            "attemptBytes": 0,
+            "bulkSendBytes": 0,
+            "bulkReceiveBytes": 0,
+            "ingressBytes": 0,
+            "bindingBytes": 0,
+            "egressBytes": 0,
+            "sqlCancelBytes": 0,
+            "bulkSendPeakBytes": 0,
+            "bulkReceivePeakBytes": 4482,
+            "queuedWriteBytes": 0,
+            "activeWriteBytes": 0
+          }
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 133.625,
+          "Pss": 132.96875,
+          "Pss_Anon": 133.625,
+          "Private_Dirty": 132.29166666666666,
+          "Threads": 0.0,
+          "Fds": 1.0
+        },
+        "ordinary": {
+          "Rss": 137.875,
+          "Pss": 137.875,
+          "Pss_Anon": 137.875,
+          "Private_Dirty": 137.875,
+          "Threads": 0.0,
+          "Fds": 0.0
+        }
+      }
+    },
+    {
+      "batch": "settled-occupancy/waiting",
+      "file": "waiting-sse-4-baseline.jsonl",
+      "side": "baseline",
+      "mode": "sse",
+      "complete": {
+        "stage": "complete",
+        "side": "baseline",
+        "at": "2026-12-02T09:08:54.976Z",
+        "ok": true,
+        "probe": {
+          "status": 200,
+          "text": "node-1"
+        },
+        "firstEvents": 128,
+        "replies": 0
+      },
+      "error": null,
+      "hasReleased": true,
+      "plateaus": {
+        "idle": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 26444,
+              "Pss": 20751,
+              "Pss_Anon": 2905,
+              "Private_Dirty": 6916,
+              "Threads": 3,
+              "Fds": 55
+            },
+            "ordinary": {
+              "Rss": 49068,
+              "Pss": 47552,
+              "Pss_Anon": 8940,
+              "Private_Dirty": 8940,
+              "Threads": 21,
+              "Fds": 51
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 2,
+            "native": 32,
+            "ingress": 2,
+            "binding": 0,
+            "remaining": 1047776
+          },
+          "nativeExecutionMemory": null
+        },
+        "warm": {
+          "total": 32,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 30056,
+              "Pss": 24327,
+              "Pss_Anon": 6517,
+              "Private_Dirty": 10456,
+              "Threads": 3,
+              "Fds": 116
+            },
+            "ordinary": {
+              "Rss": 53812,
+              "Pss": 52296,
+              "Pss_Anon": 12916,
+              "Private_Dirty": 12916,
+              "Threads": 21,
+              "Fds": 83
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 64,
+            "ingress": 34,
+            "binding": 0,
+            "remaining": 1047742
+          },
+          "nativeExecutionMemory": null
+        },
+        "loaded": {
+          "total": 128,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 41092,
+              "Pss": 35299,
+              "Pss_Anon": 17553,
+              "Private_Dirty": 21364,
+              "Threads": 3,
+              "Fds": 308
+            },
+            "ordinary": {
+              "Rss": 64300,
+              "Pss": 62784,
+              "Pss_Anon": 23404,
+              "Private_Dirty": 23404,
+              "Threads": 21,
+              "Fds": 179
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 32,
+            "native": 160,
+            "ingress": 130,
+            "binding": 0,
+            "remaining": 1047550
+          },
+          "nativeExecutionMemory": null
+        },
+        "released": {
+          "total": 0,
+          "processes": {
+            "daemon": {
+              "pid": 7,
+              "sha256": "2c535ece03308a164d3536b582457e2aa17cf64f89f3092f9eac98f66aa8eac8"
+            },
+            "ordinary": {
+              "pid": 40,
+              "generation": 1,
+              "sha256": "a5c50a0668485781c1657fdadfcf27e561375d53ae86c436cf7d8615ca8604d8"
+            }
+          },
+          "procMedians": {
+            "daemon": {
+              "Rss": 41596,
+              "Pss": 35803,
+              "Pss_Anon": 18057,
+              "Private_Dirty": 21868,
+              "Threads": 3,
+              "Fds": 54
+            },
+            "ordinary": {
+              "Rss": 64744,
+              "Pss": 63228,
+              "Pss_Anon": 23656,
+              "Private_Dirty": 23656,
+              "Threads": 21,
+              "Fds": 51
+            }
+          },
+          "invocationDescriptors": {
+            "limit": 1047808,
+            "demandReserve": 4097,
+            "acceptedStreamReserve": 32,
+            "acceptedFromReserve": 2,
+            "native": 32,
+            "ingress": 2,
+            "binding": 0,
+            "remaining": 1047776
+          },
+          "nativeExecutionMemory": null
+        }
+      },
+      "slopes": {
+        "daemon": {
+          "Rss": 114.95833333333333,
+          "Pss": 114.29166666666667,
+          "Pss_Anon": 114.95833333333333,
+          "Private_Dirty": 113.625,
+          "Threads": 0.0,
+          "Fds": 2.0
+        },
+        "ordinary": {
+          "Rss": 109.25,
+          "Pss": 109.25,
+          "Pss_Anon": 109.25,
+          "Private_Dirty": 109.25,
+          "Threads": 0.0,
+          "Fds": 1.0
+        }
+      }
+    }
+  ]
+}

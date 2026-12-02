@@ -1,0 +1,42 @@
+[
+  {
+    "label": "waiting-sse-1-baseline",
+    "exit": 0,
+    "finished": "2026-12-02T17:07:10.421440+08:00"
+  },
+  {
+    "label": "waiting-sse-2-candidate",
+    "exit": 0,
+    "finished": "2026-12-02T17:07:48.480688+08:00"
+  },
+  {
+    "label": "waiting-sse-3-candidate",
+    "exit": 0,
+    "finished": "2026-12-02T17:08:26.639591+08:00"
+  },
+  {
+    "label": "waiting-sse-4-baseline",
+    "exit": 0,
+    "finished": "2026-12-02T17:09:02.706857+08:00"
+  },
+  {
+    "label": "waiting-slow-1-baseline",
+    "exit": 0,
+    "finished": "2026-12-02T17:09:43.589281+08:00"
+  },
+  {
+    "label": "waiting-slow-2-candidate",
+    "exit": 0,
+    "finished": "2026-12-02T17:10:26.586336+08:00"
+  },
+  {
+    "label": "waiting-slow-3-candidate",
+    "exit": 0,
+    "finished": "2026-12-02T17:11:06.795256+08:00"
+  },
+  {
+    "label": "waiting-slow-4-baseline",
+    "exit": 0,
+    "finished": "2026-12-02T17:11:45.883063+08:00"
+  }
+]

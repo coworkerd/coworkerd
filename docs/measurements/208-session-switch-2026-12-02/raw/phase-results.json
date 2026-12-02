@@ -1,0 +1,52 @@
+[
+  {
+    "label": "http-local",
+    "exit": 0,
+    "finished": "2026-12-02T16:52:03.756199+08:00"
+  },
+  {
+    "label": "http-forwarded",
+    "exit": 1,
+    "finished": "2026-12-02T16:55:45.245320+08:00"
+  },
+  {
+    "label": "waiting-sse-1-baseline",
+    "exit": 1,
+    "finished": "2026-12-02T16:56:28.424774+08:00"
+  },
+  {
+    "label": "waiting-sse-2-candidate",
+    "exit": 0,
+    "finished": "2026-12-02T16:57:06.039329+08:00"
+  },
+  {
+    "label": "waiting-sse-3-candidate",
+    "exit": 0,
+    "finished": "2026-12-02T16:57:39.035559+08:00"
+  },
+  {
+    "label": "waiting-sse-4-baseline",
+    "exit": 1,
+    "finished": "2026-12-02T16:58:22.307636+08:00"
+  },
+  {
+    "label": "waiting-slow-1-baseline",
+    "exit": 1,
+    "finished": "2026-12-02T16:59:05.165217+08:00"
+  },
+  {
+    "label": "waiting-slow-2-candidate",
+    "exit": 0,
+    "finished": "2026-12-02T16:59:43.508960+08:00"
+  },
+  {
+    "label": "waiting-slow-3-candidate",
+    "exit": 0,
+    "finished": "2026-12-02T17:00:22.000430+08:00"
+  },
+  {
+    "label": "waiting-slow-4-baseline",
+    "exit": 1,
+    "finished": "2026-12-02T17:01:10.060534+08:00"
+  }
+]
