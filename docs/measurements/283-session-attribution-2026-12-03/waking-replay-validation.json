@@ -1,0 +1,14 @@
+[
+  {
+    "side": "baseline",
+    "allSleepWakingActivationRunRowsReproduced": true,
+    "allBlockedAndWakerSyscallFieldsReproduced": true,
+    "rows": 2075
+  },
+  {
+    "side": "candidate",
+    "allSleepWakingActivationRunRowsReproduced": true,
+    "allBlockedAndWakerSyscallFieldsReproduced": true,
+    "rows": 7468
+  }
+]

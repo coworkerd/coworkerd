@@ -1,0 +1,14 @@
+{
+  "calls": 6498,
+  "writeBatches": 363,
+  "allBatchesExactlyOnePositiveWritev": true,
+  "allWriteBytesEqualCapturedRpcFrameBytes": true,
+  "headersOfferedNs -> socketWriteEnterNs": {
+    "medianUs": 1979.125,
+    "p99Us": 3750.0
+  },
+  "socketWriteEnterNs -> nodeHeadersNs": {
+    "medianUs": 1697.583875,
+    "p99Us": 5443.708
+  }
+}

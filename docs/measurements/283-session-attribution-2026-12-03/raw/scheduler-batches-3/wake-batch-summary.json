@@ -1,0 +1,86 @@
+{
+  "baseline": {
+    "completeEpisodes": 315,
+    "boundaryEpisodes": 2,
+    "callsPerWake": {
+      "n": 315,
+      "median": 0,
+      "p99": 232,
+      "min": 0,
+      "max": 460
+    },
+    "repliesPerWake": {
+      "n": 315,
+      "median": 0,
+      "p99": 229,
+      "min": 0,
+      "max": 460
+    },
+    "episodesWithCallsAndReplies": 136,
+    "allRepliesAfterLastDecode": 5,
+    "outsideEpisodeAssignments": {
+      "http": 3,
+      "headers": 3,
+      "writes": 3
+    },
+    "ingressLedgerCalls": 19950,
+    "outstandingAtSleep": {
+      "node": {
+        "n": 1759,
+        "median": 32,
+        "p99": 32,
+        "min": 3,
+        "max": 32
+      },
+      "copy": {
+        "n": 316,
+        "median": 32,
+        "p99": 32,
+        "min": 18,
+        "max": 32
+      }
+    }
+  },
+  "candidate": {
+    "completeEpisodes": 416,
+    "boundaryEpisodes": 2,
+    "callsPerWake": {
+      "n": 416,
+      "median": 5,
+      "p99": 32,
+      "min": 0,
+      "max": 32
+    },
+    "repliesPerWake": {
+      "n": 416,
+      "median": 1,
+      "p99": 32,
+      "min": 0,
+      "max": 32
+    },
+    "episodesWithCallsAndReplies": 363,
+    "allRepliesAfterLastDecode": 363,
+    "outsideEpisodeAssignments": {
+      "http": 3,
+      "headers": 3,
+      "writes": 3
+    },
+    "ingressLedgerCalls": 12555,
+    "outstandingAtSleep": {
+      "node": {
+        "n": 7051,
+        "median": 32,
+        "p99": 32,
+        "min": 0,
+        "max": 32
+      },
+      "copy": {
+        "n": 417,
+        "median": 32,
+        "p99": 32,
+        "min": 0,
+        "max": 32
+      }
+    }
+  }
+}

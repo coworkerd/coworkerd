@@ -1,0 +1,262 @@
+{
+  "baseline": {
+    "node": {
+      "n": 1759,
+      "blockedIn": {
+        "epoll_pwait": 1740,
+        "futex": 19
+      },
+      "wakingMultiplicity": {
+        "1": 1759
+      },
+      "activationMultiplicity": {
+        "1": 1759
+      },
+      "initiators": {
+        "52862:cwkd-copy": 1664,
+        "53045:node": 23,
+        "52339:coworkerd-threa": 46,
+        "52340:coworkerd": 16,
+        "0:swapper": 7,
+        "53111::53111": 1,
+        "53113::53113": 1,
+        "53114::53114": 1
+      },
+      "peerInitiations": 1664,
+      "sleepNs": {
+        "n": 1759,
+        "medianUs": 57.584,
+        "p99Us": 1786.5,
+        "minUs": 2.708,
+        "maxUs": 8568.334
+      },
+      "wakingToActivationNs": {
+        "n": 1759,
+        "medianUs": 11.083,
+        "p99Us": 33.084,
+        "minUs": 0.458,
+        "maxUs": 89.041
+      },
+      "activationToRunNs": {
+        "n": 1759,
+        "medianUs": 2.042,
+        "p99Us": 9.792,
+        "minUs": 0.5,
+        "maxUs": 416.792
+      },
+      "wakingToRunNs": {
+        "n": 1759,
+        "medianUs": 13.25,
+        "p99Us": 39.208,
+        "minUs": 1.333,
+        "maxUs": 417.25
+      },
+      "peerWriteEnterToRunNs": {
+        "n": 1247,
+        "medianUs": 14.042,
+        "p99Us": 44.416,
+        "minUs": 2.375,
+        "maxUs": 417.875
+      },
+      "peerWriteExitToRunNs": {
+        "n": 1247,
+        "medianUs": 10.417,
+        "p99Us": 36.917,
+        "minUs": -18.958,
+        "maxUs": 416.667
+      }
+    },
+    "copy": {
+      "n": 316,
+      "blockedIn": {
+        "futex": 137,
+        "epoll_pwait": 178,
+        "226": 1
+      },
+      "wakingMultiplicity": {
+        "1": 316
+      },
+      "activationMultiplicity": {
+        "1": 316
+      },
+      "initiators": {
+        "52339:coworkerd-threa": 223,
+        "52167:coworkerd": 58,
+        "52662:cwkd-limits": 32,
+        "52364:V8 DefaultWorke": 1,
+        "52361:V8 DefaultWorke": 2
+      },
+      "peerInitiations": 58,
+      "sleepNs": {
+        "n": 316,
+        "medianUs": 20.75,
+        "p99Us": 772.667,
+        "minUs": 4.041,
+        "maxUs": 13529.292
+      },
+      "wakingToActivationNs": {
+        "n": 316,
+        "medianUs": 10.042,
+        "p99Us": 32.959,
+        "minUs": 3.75,
+        "maxUs": 46.25
+      },
+      "activationToRunNs": {
+        "n": 316,
+        "medianUs": 1.875,
+        "p99Us": 5.5,
+        "minUs": 1.375,
+        "maxUs": 15.75
+      },
+      "wakingToRunNs": {
+        "n": 316,
+        "medianUs": 11.959,
+        "p99Us": 38.458,
+        "minUs": 5.292,
+        "maxUs": 49.583
+      },
+      "peerWriteEnterToRunNs": {
+        "n": 6,
+        "medianUs": 14.458,
+        "p99Us": 23.209,
+        "minUs": 11.583,
+        "maxUs": 23.209
+      },
+      "peerWriteExitToRunNs": {
+        "n": 6,
+        "medianUs": 10.041,
+        "p99Us": 12.208,
+        "minUs": 8.0,
+        "maxUs": 12.208
+      }
+    }
+  },
+  "candidate": {
+    "node": {
+      "n": 7051,
+      "blockedIn": {
+        "epoll_pwait": 7042,
+        "futex": 9
+      },
+      "wakingMultiplicity": {
+        "1": 7051
+      },
+      "activationMultiplicity": {
+        "1": 7051
+      },
+      "initiators": {
+        "55514:cwkd-copy": 6992,
+        "55747:coworkerd": 1,
+        "55659:node": 32,
+        "55017:coworkerd": 9,
+        "0:swapper": 3,
+        "55016:coworkerd-threa": 13,
+        "506:initd": 1
+      },
+      "peerInitiations": 6992,
+      "sleepNs": {
+        "n": 7051,
+        "medianUs": 82.292,
+        "p99Us": 820.917,
+        "minUs": 3.375,
+        "maxUs": 4546.041
+      },
+      "wakingToActivationNs": {
+        "n": 7051,
+        "medianUs": 10.416,
+        "p99Us": 22.25,
+        "minUs": 0.541,
+        "maxUs": 73.875
+      },
+      "activationToRunNs": {
+        "n": 7051,
+        "medianUs": 1.959,
+        "p99Us": 9.25,
+        "minUs": 0.792,
+        "maxUs": 1120.084
+      },
+      "wakingToRunNs": {
+        "n": 7051,
+        "medianUs": 12.5,
+        "p99Us": 27.917,
+        "minUs": 1.833,
+        "maxUs": 1120.625
+      },
+      "peerWriteEnterToRunNs": {
+        "n": 6500,
+        "medianUs": 12.917,
+        "p99Us": 30.042,
+        "minUs": 2.375,
+        "maxUs": 79.583
+      },
+      "peerWriteExitToRunNs": {
+        "n": 6500,
+        "medianUs": 9.792,
+        "p99Us": 22.5,
+        "minUs": -12.583,
+        "maxUs": 73.375
+      }
+    },
+    "copy": {
+      "n": 417,
+      "blockedIn": {
+        "epoll_pwait": 410,
+        "futex": 7
+      },
+      "wakingMultiplicity": {
+        "1": 417
+      },
+      "activationMultiplicity": {
+        "1": 417
+      },
+      "initiators": {
+        "54895:coworkerd": 410,
+        "55042:V8 DefaultWorke": 2,
+        "55317:cwkd-limits": 5
+      },
+      "peerInitiations": 410,
+      "sleepNs": {
+        "n": 417,
+        "medianUs": 1340.416,
+        "p99Us": 6491.667,
+        "minUs": 3.792,
+        "maxUs": 12887.042
+      },
+      "wakingToActivationNs": {
+        "n": 417,
+        "medianUs": 11.625,
+        "p99Us": 39.459,
+        "minUs": 2.209,
+        "maxUs": 85.209
+      },
+      "activationToRunNs": {
+        "n": 417,
+        "medianUs": 2.208,
+        "p99Us": 15.0,
+        "minUs": 1.416,
+        "maxUs": 27.083
+      },
+      "wakingToRunNs": {
+        "n": 417,
+        "medianUs": 13.875,
+        "p99Us": 42.125,
+        "minUs": 5.375,
+        "maxUs": 89.375
+      },
+      "peerWriteEnterToRunNs": {
+        "n": 410,
+        "medianUs": 19.291,
+        "p99Us": 48.333,
+        "minUs": 13.75,
+        "maxUs": 95.25
+      },
+      "peerWriteExitToRunNs": {
+        "n": 410,
+        "medianUs": 7.917,
+        "p99Us": 34.667,
+        "minUs": -4.125,
+        "maxUs": 42.083
+      }
+    }
+  }
+}

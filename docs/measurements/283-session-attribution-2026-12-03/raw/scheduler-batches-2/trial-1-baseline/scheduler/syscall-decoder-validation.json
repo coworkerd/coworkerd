@@ -1,0 +1,7 @@
+{
+  "directSamples": 2419326,
+  "perfDecodedSamples": 2074907,
+  "everyPerfDecodedSampleMatches": true,
+  "unresolvedByPerf": 344419,
+  "note": "perf stopped at original type17 metadata error. Every sample it did decode matches direct binary fields exactly; remaining payloads decoded directly without symbol metadata."
+}

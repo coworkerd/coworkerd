@@ -1,0 +1,77 @@
+{
+  "paired": 1682715,
+  "boundaryExits": {
+    "54895": 1,
+    "55017": 1,
+    "55056": 1,
+    "55057": 1,
+    "55016": 1,
+    "55514": 1,
+    "55317": 1,
+    "55052": 1,
+    "55046": 1,
+    "55042": 1
+  },
+  "captureEndOpenSyscalls": {
+    "55046": {
+      "enterNs": 690375806907972,
+      "nr": 98,
+      "name": "futex",
+      "args": "ffff8f5c2780, 189, 0, 0, 0, ffffffff"
+    },
+    "55042": {
+      "enterNs": 690375807044430,
+      "nr": 98,
+      "name": "futex",
+      "args": "ffff8f5c2480, 189, 0, 0, 0, ffffffff"
+    },
+    "55052": {
+      "enterNs": 690375807045847,
+      "nr": 98,
+      "name": "futex",
+      "args": "ffff8f5c2a80, 189, 0, 0, 0, ffffffff"
+    },
+    "55317": {
+      "enterNs": 690377762333556,
+      "nr": 98,
+      "name": "futex",
+      "args": "1181bfe287d4, 189, 30dc, 0, 0, ffffffff"
+    },
+    "55514": {
+      "enterNs": 690377770722931,
+      "nr": 93,
+      "name": "93",
+      "args": "0, 0, 0, ffff7d41f000, fffffffeffffffff, ffff90132b60"
+    },
+    "55057": {
+      "enterNs": 690384137824393,
+      "nr": 73,
+      "name": "ppoll",
+      "args": "ffff7e43a948, 1, ffff7e43a900, 0, 0, 0"
+    },
+    "55056": {
+      "enterNs": 690384143542184,
+      "nr": 115,
+      "name": "115",
+      "args": "0, 0, ffff7ec4af90, ffff7ec4af90, 0, 0"
+    },
+    "55016": {
+      "enterNs": 690384190121476,
+      "nr": 22,
+      "name": "epoll_pwait",
+      "args": "8, ffffc2aab328, 100, ffffffffffffffff, 0, 8"
+    },
+    "55017": {
+      "enterNs": 690384215077101,
+      "nr": 98,
+      "name": "futex",
+      "args": "aaaae4ac6d80, 89, 0, ffffafada3e0, 0, ffffffff"
+    },
+    "54895": {
+      "enterNs": 690384225819684,
+      "nr": 22,
+      "name": "epoll_pwait",
+      "args": "6, ffffe5025580, 10, a, 0, 8"
+    }
+  }
+}

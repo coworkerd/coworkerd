@@ -1,0 +1,212 @@
+[
+  {
+    "source": "scheduler-batches-1/baseline-trace.tar",
+    "bytes": 259256320,
+    "sha256": "c3add46d92805072b7b22b96a2ca7c1ba5473637efb455dd28cebd3bf7e89987",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-1/baseline-wire-frames.bin",
+    "bytes": 89519720,
+    "sha256": "346a96f6b8ee27fddb5effad1697e70d485ee19c7ff7305d5f42e6e78ca8d888",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-1/candidate-trace.tar",
+    "bytes": 212049920,
+    "sha256": "44d768df812c87524c361eac4d5eaded6fd4982b886d4fa58d2b2d6d6ff52b87",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-1/candidate-wire-frames.bin",
+    "bytes": 63858496,
+    "sha256": "224306b4d1b99d391fab13ae36e6ef415f9776968be0a002df37f4677f5aca2e",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-1/trial-1-baseline/scheduler/sched.data",
+    "bytes": 65229839,
+    "sha256": "445d0636fa7949740ecd2187ad20c420e3febd52e7bc4e1880ff31e10070ec71",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-1/trial-1-baseline/scheduler/sched.txt",
+    "bytes": 95140905,
+    "sha256": "61e69e47abeaaa8bef6672f9adba221c791646a802ca7d26a8e9b94e72bad7e7",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-1/trial-1-baseline/scheduler/syscalls.data",
+    "bytes": 616629457,
+    "sha256": "c1ffd7b78cdec8a129415dd41bc80b847a22b5c5cc051b3ef03bea2d15a8edee",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-1/trial-1-baseline/scheduler/syscalls.txt",
+    "bytes": 613863759,
+    "sha256": "4e702619f53e5de55b15981566e111983a8404938067423d562077399a8219b2",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-1/trial-2-candidate/scheduler/sched.data",
+    "bytes": 55540055,
+    "sha256": "845dd04b987d8e8f89a21f0b099e5bce13f8753af747bb0b086fa365513197a3",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-1/trial-2-candidate/scheduler/sched.txt",
+    "bytes": 80231210,
+    "sha256": "821102c214acdb8dad6ddc8d92144209f408be58f277cd4579d9ec64fe7abff7",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-1/trial-2-candidate/scheduler/syscalls.data",
+    "bytes": 392770545,
+    "sha256": "509ec1cdde17b61dfbe078cceeb16959fb384985075904bcf24fe1e4a0a1ec67",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-1/trial-2-candidate/scheduler/syscalls.txt",
+    "bytes": 388225426,
+    "sha256": "713d2bbbc27df7d2068eff6f8adf5ce1d5383e6050707c96bb565b767780e575",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-2/baseline-trace.tar",
+    "bytes": 10240,
+    "sha256": "84ff92691f909a05b224e1c56abb4864f01b4f8e3c854e4bb4c7baf1d3f6d652",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-2/candidate-trace.tar",
+    "bytes": 10240,
+    "sha256": "84ff92691f909a05b224e1c56abb4864f01b4f8e3c854e4bb4c7baf1d3f6d652",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-2/trial-1-baseline/scheduler/sched.data",
+    "bytes": 82469895,
+    "sha256": "c5f2f2f8930d7b555eae41bb338f8f08c3aa830d1fc140062bfe0c0773928e46",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-2/trial-1-baseline/scheduler/sched.txt",
+    "bytes": 120424494,
+    "sha256": "faa9697b205d8a852e06c7a21dac156456591ab13777f4392c70a5a24c0a1b18",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-2/trial-1-baseline/scheduler/syscalls-direct.txt",
+    "bytes": 227846787,
+    "sha256": "1f45bfae7a7917dd1402605a616da491711bc06312e4f6b279e85e026141f4a5",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-2/trial-1-baseline/scheduler/syscalls.data",
+    "bytes": 261649269,
+    "sha256": "b9cdc1830874e636082369aaf44e4d85874e3e44096e741fbac3e2515b6b06f1",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-2/trial-1-baseline/scheduler/syscalls.txt",
+    "bytes": 225513445,
+    "sha256": "3e9015877481d7f8b84ea0056acaff0e30b14a425513540c0a39fa2b488ddf28",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-2/trial-2-candidate/scheduler/sched.data",
+    "bytes": 59950863,
+    "sha256": "9be518cde8fc84d4443adcec1dd5860bc10e070d7e6a46e14ebb50ca36b755c0",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-2/trial-2-candidate/scheduler/sched.txt",
+    "bytes": 86572779,
+    "sha256": "a2e5860cca75b0939b55c10674d49c894a774ffecfec8e31fc2282d3f35a251c",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-2/trial-2-candidate/scheduler/syscalls-direct.txt",
+    "bytes": 167676309,
+    "sha256": "cd2fa2bd2b3c8cc7c70c87cf57b033220a28d42692bdcdcc2dfc9920f0e56c9b",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-2/trial-2-candidate/scheduler/syscalls.data",
+    "bytes": 195605669,
+    "sha256": "1a092e7de86913dfc0fb4c5238fb6855b4df7e898552f2f184e2de686f3965b7",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-3/baseline-trace.tar",
+    "bytes": 256819200,
+    "sha256": "d97a3812364610426ca7d148b64e631c7d4290edb44959065ca0111ad52b42e1",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-3/baseline-wire-frames.bin",
+    "bytes": 87781088,
+    "sha256": "084f610f2043178382692f1016cd2d81097295579e9ea3ed35cec8f1f79b4668",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-3/candidate-trace.tar",
+    "bytes": 206305280,
+    "sha256": "4af9a1da20b5e3ae40e326f5ab37ba03e5fb6563da8ebea1f32684ff009efa6c",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-3/candidate-wire-frames.bin",
+    "bytes": 59146496,
+    "sha256": "b4894b7a74f29a90dde5889e1b1ad336c90a1ca1d064ad1437f97635fc6a527a",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-3/trial-1-baseline/scheduler/sched.data",
+    "bytes": 66842167,
+    "sha256": "f19e1671501d47607103d82c795cd320070835b70a938deca4692b9c0b67ea6c",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-3/trial-1-baseline/scheduler/sched.txt",
+    "bytes": 97380196,
+    "sha256": "b4e391d2340fce7483bfbc1dc63c343f4847270b852f6847d5ae3ab227880a87",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-3/trial-1-baseline/scheduler/syscalls-direct.txt",
+    "bytes": 521452080,
+    "sha256": "aa92627aabcc8a8102787f9ba58d641a3294afc8594dc107535ebc78dd2a9c71",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-3/trial-1-baseline/scheduler/syscalls.data",
+    "bytes": 605665749,
+    "sha256": "824b5f2bc590171617c750739ac348114fa1a66779bf05a7ad082aacfc2dd288",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-3/trial-2-candidate/scheduler/sched.data",
+    "bytes": 56416903,
+    "sha256": "3a62bb99812ec7d67f18fc076683a36ebb0b715f097af042c4698beace39c4b0",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-3/trial-2-candidate/scheduler/sched.txt",
+    "bytes": 81486645,
+    "sha256": "b3b6049646965daa121cbc5f2921fba7048370ba886ae50fae1c37398df1ae1d",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-3/trial-2-candidate/scheduler/syscalls-direct.txt",
+    "bytes": 310543907,
+    "sha256": "aa78de37554f41663a11880ed243c151ea284a884741ced9bff0b6cc26c26eac",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  },
+  {
+    "source": "scheduler-batches-3/trial-2-candidate/scheduler/syscalls.data",
+    "bytes": 363825237,
+    "sha256": "be15f2bd78c4c46750338ea45edd711263c3bf4c0eae10df7c91bfdc7985a2b5",
+    "publication": "Retained original/derived full stream; selected target events, decoded wire records and all call joins are published."
+  }
+]

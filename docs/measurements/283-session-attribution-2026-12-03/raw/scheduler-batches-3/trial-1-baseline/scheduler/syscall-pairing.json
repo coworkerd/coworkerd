@@ -1,0 +1,91 @@
+{
+  "paired": 2802297,
+  "boundaryExits": {
+    "52167": 1,
+    "52339": 1,
+    "52370": 1,
+    "52340": 1,
+    "52369": 1,
+    "52862": 1,
+    "52662": 1,
+    "52361": 1,
+    "52356": 1,
+    "52360": 1,
+    "52344": 1,
+    "52364": 1
+  },
+  "captureEndOpenSyscalls": {
+    "52364": {
+      "enterNs": 690326221047449,
+      "nr": 98,
+      "name": "futex",
+      "args": "ffff9bd32280, 189, 0, 0, 0, ffffffff"
+    },
+    "52356": {
+      "enterNs": 690326221049908,
+      "nr": 98,
+      "name": "futex",
+      "args": "ffff9bd32780, 189, 0, 0, 0, ffffffff"
+    },
+    "52344": {
+      "enterNs": 690326221051783,
+      "nr": 98,
+      "name": "futex",
+      "args": "ffff9bd30180, 189, 0, 0, 0, ffffffff"
+    },
+    "52361": {
+      "enterNs": 690326221360074,
+      "nr": 98,
+      "name": "futex",
+      "args": "ffff9bd32a80, 189, 0, 0, 0, ffffffff"
+    },
+    "52360": {
+      "enterNs": 690326221360949,
+      "nr": 98,
+      "name": "futex",
+      "args": "ffff9bd32480, 189, 0, 0, 0, ffffffff"
+    },
+    "52662": {
+      "enterNs": 690327504148492,
+      "nr": 98,
+      "name": "futex",
+      "args": "70e27fe2a850, 189, 454f, 0, 0, ffffffff"
+    },
+    "52862": {
+      "enterNs": 690327510451492,
+      "nr": 93,
+      "name": "93",
+      "args": "0, 0, 0, ffff89b8f000, fffffffeffffffff, ffff9c8acb60"
+    },
+    "52340": {
+      "enterNs": 690333905206536,
+      "nr": 98,
+      "name": "futex",
+      "args": "aaaae026fd80, 89, 0, ffffb785a3e0, 0, ffffffff"
+    },
+    "52339": {
+      "enterNs": 690333939519995,
+      "nr": 22,
+      "name": "epoll_pwait",
+      "args": "8, fffff349e1e0, 100, ffffffffffffffff, 0, 8"
+    },
+    "52370": {
+      "enterNs": 690333971431578,
+      "nr": 73,
+      "name": "ppoll",
+      "args": "ffff8abaa9c0, 1, ffff8abaa980, 0, 0, 0"
+    },
+    "52369": {
+      "enterNs": 690333975428953,
+      "nr": 115,
+      "name": "115",
+      "args": "0, 0, ffff8b3baf90, ffff8b3baf90, 0, 0"
+    },
+    "52167": {
+      "enterNs": 690333975433245,
+      "nr": 22,
+      "name": "epoll_pwait",
+      "args": "6, ffffeee8d0d0, 10, a, 0, 8"
+    }
+  }
+}

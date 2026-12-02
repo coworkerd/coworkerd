@@ -1,0 +1,7 @@
+{
+  "headerWriteBatches": 363,
+  "latestReadReturnedEagain": 363,
+  "latestReadEndedAfterLastHttpDecode": 363,
+  "readToWriteMedianUs": 609.292,
+  "readToWriteP99Us": 799.167
+}

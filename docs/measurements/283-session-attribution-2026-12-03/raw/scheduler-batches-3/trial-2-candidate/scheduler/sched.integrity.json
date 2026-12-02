@@ -1,0 +1,13 @@
+{
+  "sampleType": 66951,
+  "file": "/evidence/scheduler-batches-3/trial-2-candidate/scheduler/sched.data",
+  "kinds": {
+    "204": 125695,
+    "203": 126166,
+    "201": 248687,
+    "195": 428
+  },
+  "duplicateSamples": [],
+  "lostRecords": [],
+  "schedulerDiscontinuities": []
+}

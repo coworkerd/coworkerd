@@ -1,0 +1,131 @@
+{
+  "baseline": {
+    "node": {
+      "event-pipe-write": {
+        "n": 705,
+        "writeEnterToRun": {
+          "n": 705,
+          "medianUs": 13.75,
+          "p99Us": 38.125,
+          "minUs": 4.333,
+          "maxUs": 167.292
+        },
+        "writeExitToRun": {
+          "n": 705,
+          "medianUs": 10.334,
+          "p99Us": 34.5,
+          "minUs": -18.958,
+          "maxUs": 154.417
+        }
+      },
+      "read": {
+        "n": 417,
+        "writeEnterToRun": null,
+        "writeExitToRun": null
+      },
+      "writev-transient-fd": {
+        "n": 542,
+        "writeEnterToRun": {
+          "n": 542,
+          "medianUs": 14.334,
+          "p99Us": 46.5,
+          "minUs": 2.375,
+          "maxUs": 417.875
+        },
+        "writeExitToRun": {
+          "n": 542,
+          "medianUs": 10.542,
+          "p99Us": 39.834,
+          "minUs": 0.333,
+          "maxUs": 416.667
+        }
+      }
+    },
+    "copy": {
+      "close": {
+        "n": 52,
+        "writeEnterToRun": null,
+        "writeExitToRun": null
+      },
+      "writev-transient-fd": {
+        "n": 6,
+        "writeEnterToRun": {
+          "n": 6,
+          "medianUs": 14.458,
+          "p99Us": 23.209,
+          "minUs": 11.583,
+          "maxUs": 23.209
+        },
+        "writeExitToRun": {
+          "n": 6,
+          "medianUs": 10.041,
+          "p99Us": 12.208,
+          "minUs": 8.0,
+          "maxUs": 12.208
+        }
+      }
+    }
+  },
+  "candidate": {
+    "node": {
+      "event-pipe-write": {
+        "n": 6095,
+        "writeEnterToRun": {
+          "n": 6095,
+          "medianUs": 12.792,
+          "p99Us": 26.625,
+          "minUs": 2.375,
+          "maxUs": 79.583
+        },
+        "writeExitToRun": {
+          "n": 6095,
+          "medianUs": 9.75,
+          "p99Us": 21.916,
+          "minUs": -12.583,
+          "maxUs": 73.375
+        }
+      },
+      "stable-socket-read": {
+        "n": 491,
+        "writeEnterToRun": null,
+        "writeExitToRun": null
+      },
+      "stable-socket-writev": {
+        "n": 405,
+        "writeEnterToRun": {
+          "n": 405,
+          "medianUs": 20.084,
+          "p99Us": 33.417,
+          "minUs": 12.625,
+          "maxUs": 59.042
+        },
+        "writeExitToRun": {
+          "n": 405,
+          "medianUs": 10.333,
+          "p99Us": 23.959,
+          "minUs": 4.208,
+          "maxUs": 46.667
+        }
+      }
+    },
+    "copy": {
+      "stable-socket-writev": {
+        "n": 409,
+        "writeEnterToRun": {
+          "n": 409,
+          "medianUs": 19.291,
+          "p99Us": 48.333,
+          "minUs": 13.75,
+          "maxUs": 95.25
+        },
+        "writeExitToRun": {
+          "n": 409,
+          "medianUs": 7.917,
+          "p99Us": 34.667,
+          "minUs": -4.125,
+          "maxUs": 42.083
+        }
+      }
+    }
+  }
+}

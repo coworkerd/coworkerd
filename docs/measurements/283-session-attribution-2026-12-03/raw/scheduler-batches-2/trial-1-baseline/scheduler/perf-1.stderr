@@ -1,0 +1,3 @@
+[ perf record: Woken up 13 times to write data ]
+0xe7a9908 [0x78]: failed to process type: 17 [Bad address]
+[ perf record: Captured and wrote 249.491 MB /dev/shm/syscalls.data (2074907 samples) ]

@@ -1,0 +1,11 @@
+{
+  "sampleType": 66951,
+  "file": "/evidence/scheduler-batches-2/trial-2-candidate/scheduler/syscalls.data",
+  "kinds": {
+    "23": 903903,
+    "24": 903902
+  },
+  "duplicateSamples": [],
+  "lostRecords": [],
+  "schedulerDiscontinuities": []
+}

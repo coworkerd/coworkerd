@@ -1,0 +1,24 @@
+{
+  "sampleType": 66951,
+  "samples": 1807805,
+  "kinds": {
+    "23": 903903,
+    "24": 903902
+  },
+  "metadataKinds": {
+    "79": 1,
+    "69": 1,
+    "1": 6,
+    "73": 1,
+    "74": 1,
+    "17": 29,
+    "18": 27,
+    "7": 1032,
+    "3": 764,
+    "10": 1257,
+    "82": 1,
+    "4": 453,
+    "68": 28
+  },
+  "semantics": "Tracepoint payloads only. Event IDs verified by perf evlist: sys_enter config0x18; sys_exit config0x17. No IP symbol resolution. Every original sample retained and timestamp sorted; no deduplication. Original metadata records retained untouched in perf.data."
+}

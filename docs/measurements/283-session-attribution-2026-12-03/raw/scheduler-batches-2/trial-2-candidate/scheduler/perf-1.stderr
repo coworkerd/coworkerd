@@ -1,0 +1,2 @@
+[ perf record: Woken up 10 times to write data ]
+[ perf record: Captured and wrote 186.507 MB /dev/shm/syscalls.data (1807805 samples) ]

@@ -1,0 +1,4 @@
+{"at": "2026-12-03T04:03:39.741914+08:00", "kind": "start", "command": ["bash", "/evidence/run-scheduler-batches-v3.sh"]}
+{"at": "2026-12-03T04:03:39.743657+08:00", "kind": "child", "pid": 55507}
+{"at": "2026-12-03T04:05:21.891160+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T04:05:22.662998+08:00", "kind": "released"}
