@@ -1,0 +1,2 @@
+cpuIterations=200000; responseText='[{"value":1}]'
+const fixture = `let sink = 1; export default { fetch() { let x = sink; for(let i=0;i<${inputs.cpuIterations};++i) x = (Math.imul(x ^ i, 1664525) + 1013904223) | 0; sink = x; return new Response('${responseText}', {headers:{'content-type':'application/json','x-cpu-sink':String(sink)}}); } };`;
