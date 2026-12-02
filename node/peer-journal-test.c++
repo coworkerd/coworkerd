@@ -423,8 +423,10 @@ void scansJournalDirectory(const std::filesystem::path& directory) {
   KJ_REQUIRE(repairable.extents.size() == 5);
   const auto& torn = repairable.extents[3];
   KJ_REQUIRE(torn.kind == Kind::DATA && torn.generation == 10 && torn.bytes == lastValidBytes + 1);
-  KJ_REQUIRE(torn.checked && torn.checked->end == JournalEnd::TORN && torn.checked->through == lastValidBytes);
-  KJ_REQUIRE(repairable.extents[4].checked && repairable.extents[4].checked->end == JournalEnd::COMPLETE);
+  KJ_REQUIRE(torn.checked.has_value() && torn.checked->end == JournalEnd::TORN &&
+      torn.checked->through == lastValidBytes);
+  KJ_REQUIRE(repairable.extents[4].checked.has_value() &&
+      repairable.extents[4].checked->end == JournalEnd::COMPLETE);
   KJ_REQUIRE(std::filesystem::file_size(latePath) == lastValidBytes + 1, "startup scan must not modify files");
 
   for (const Recovery::Limits bound : {
@@ -446,7 +448,8 @@ void scansJournalDirectory(const std::filesystem::path& directory) {
     file.append(source, encodedRecord(source.nodeEpoch, 11));
   }
   const auto incomplete = scan(limits);
-  KJ_REQUIRE(incomplete.end == End::INCOMPLETE && visited == inOrder && !incomplete.extents[4].checked);
+  KJ_REQUIRE(incomplete.end == End::INCOMPLETE && visited == inOrder &&
+      !incomplete.extents[4].checked.has_value());
 
   std::filesystem::resize_file(latePath, lastValidBytes);
   auto allEntries = inOrder;
@@ -459,11 +462,13 @@ void scansJournalDirectory(const std::filesystem::path& directory) {
   std::filesystem::resize_file(earlyControl, std::filesystem::file_size(earlyControl) - 1);
   const auto invalidControl = scan(limits);
   KJ_REQUIRE(invalidControl.end == End::INCOMPLETE && visited.empty() &&
-      invalidControl.extents.front().checked && invalidControl.extents.front().checked->end == JournalEnd::TORN);
+      invalidControl.extents.front().checked.has_value() &&
+      invalidControl.extents.front().checked->end == JournalEnd::TORN);
   KJ_REQUIRE(std::filesystem::remove(earlyControl));
   const auto overflow = scan({32, RECORD_LIMIT, 5});
   KJ_REQUIRE(overflow.end == End::INCOMPLETE && visited.empty() &&
-      overflow.extents.front().checked && overflow.extents.front().checked->end == JournalEnd::RECORD_LIMIT);
+      overflow.extents.front().checked.has_value() &&
+      overflow.extents.front().checked->end == JournalEnd::RECORD_LIMIT);
 }
 
 void controlsSurviveProcessKill(const std::filesystem::path& path) {
