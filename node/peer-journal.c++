@@ -406,8 +406,90 @@ bool PeerJournalControl::DropGroup::namesPosition(uint64_t sequence) const {
 }
 
 bool PeerJournalControl::DropGroup::matches(const LogRecord& record, const TransactionPart& part) const {
-  return record.objectName == objectName && record.dataEpoch == dataEpoch && record.shardEpoch == shardEpoch &&
-      record.facetId == facet && record.txn == txn && part.firstSequence == firstSequence;
+  return identity() == identityOf(record, part);
+}
+
+PeerJournalControl::DropGroup::Identity PeerJournalControl::DropGroup::identity() const {
+  return {objectName, dataEpoch, shardEpoch, txn, firstSequence, facet};
+}
+
+PeerJournalControl::DropGroup::Identity PeerJournalControl::DropGroup::identityOf(
+    const LogRecord& record, const TransactionPart& part) {
+  return {record.objectName, record.dataEpoch, record.shardEpoch, record.txn, part.firstSequence, record.facetId};
+}
+
+PeerJournalControlReplay::PeerJournalControlReplay(const PeerJournalSource& source,
+    std::pmr::memory_resource& indexMemory)
+    : indexMemory(indexMemory), nodeId(source.nodeId, &indexMemory), instance(source.instance, &indexMemory),
+      nodeEpoch(source.nodeEpoch), dropped(&indexMemory), groups(&indexMemory), ranges(&indexMemory) {
+  KJ_REQUIRE(validSource(source), "invalid peer journal replay source");
+}
+
+bool PeerJournalControlReplay::matches(const PeerJournalSource& source) const {
+  return std::string_view(nodeId) == source.nodeId && nodeEpoch == source.nodeEpoch &&
+      std::string_view(instance) == source.instance && source.receiverEpoch != 0;
+}
+
+uint64_t PeerJournalControlReplay::trimmedThrough() const {
+  KJ_REQUIRE(!failed, "peer journal control replay already failed");
+  return trimmed;
+}
+
+void PeerJournalControlReplay::apply(const PeerJournalControl& checked) {
+  KJ_REQUIRE(!failed, "peer journal control replay already failed");
+  failed = true;
+  KJ_REQUIRE(matches(checked.source), "peer journal control belongs to a different source");
+  if (const auto* trim = std::get_if<PeerJournalControl::Trim>(&checked.operation)) {
+    trimmed = std::max(trimmed, trim->through);
+    dropped.erase(dropped.begin(), dropped.upper_bound(trimmed));
+  } else if (const auto* drop = std::get_if<PeerJournalControl::Drop>(&checked.operation)) {
+    dropped.insert(std::upper_bound(drop->sequences.begin(), drop->sequences.end(), trimmed), drop->sequences.end());
+  } else {
+    applyGroup(std::get<PeerJournalControl::DropGroup>(checked.operation));
+  }
+  failed = false;
+}
+
+void PeerJournalControlReplay::applyGroup(const PeerJournalControl::DropGroup& operation) {
+  auto group = groups.find(operation.identity());
+  if (group == groups.end()) {
+    group = groups.emplace(Group{std::pmr::string(operation.objectName, &indexMemory), operation.dataEpoch,
+        operation.shardEpoch, operation.txn, operation.firstSequence, operation.facet}).first;
+  }
+  for (auto [first, last] : operation.ranges) {
+    auto next = ranges.lower_bound(first);
+    if (next != ranges.begin() && std::prev(next)->second.end >= first) --next;
+    if (next != ranges.end() && next->first <= first && next->second.end >= last) {
+      KJ_REQUIRE(next->second.group == &*group, "peer journal group exclusions claim the same position");
+      continue;
+    }
+    while (next != ranges.end() && next->first <= last) {
+      KJ_REQUIRE(next->second.group == &*group, "peer journal group exclusions claim the same position");
+      first = std::min(first, next->first);
+      last = std::max(last, next->second.end);
+      next = ranges.erase(next);
+    }
+    ranges.emplace_hint(next, first, Range{last, &*group});
+  }
+}
+
+PeerJournalControlReplay::Disposition PeerJournalControlReplay::classify(
+    const PeerJournalSource& source, const LogRecord& record, const TransactionPart* part) const {
+  using DropGroup = PeerJournalControl::DropGroup;
+  if (failed || !matches(source) || record.nodeEpoch != nodeEpoch || !record.nodeSeq) return Disposition::CONFLICT;
+  if (record.nodeSeq <= trimmed) return Disposition::RETIRED;
+  const auto position = ranges.upper_bound(record.nodeSeq);
+  if (position != ranges.begin()) {
+    const auto& range = std::prev(position)->second;
+    if (record.nodeSeq <= range.end) {
+      return part && range.group->view() == DropGroup::identityOf(record, *part) ?
+          Disposition::EXCLUDED : Disposition::CONFLICT;
+    }
+  }
+  if (dropped.contains(record.nodeSeq) || (part && groups.contains(DropGroup::identityOf(record, *part)))) {
+    return Disposition::EXCLUDED;
+  }
+  return Disposition::KEEP;
 }
 
 PeerJournalControlFile::PeerJournalControlFile(std::filesystem::path path, uint32_t recordLimit, uint64_t fileLimit)

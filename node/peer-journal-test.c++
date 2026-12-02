@@ -950,6 +950,80 @@ void controlWriteAndSyncFailuresSeal(const std::filesystem::path& directory) {
 }
 #endif
 
+void replaysCheckedSourceControls(const std::filesystem::path& directory) {
+  using Replay = PeerJournalControlReplay;
+  using Disposition = Replay::Disposition;
+  auto later = SOURCE;
+  ++later.receiverEpoch;
+  const DropGroup group{"objects/example", 12, 16, 17, 15, 3, {{15, 16}, {18, 18}}};
+  const auto oldFile = directory / "replay-old.control";
+  const auto newFile = directory / "replay-new.control";
+  {
+    PeerJournalControlFile writer(oldFile, RECORD_LIMIT, RECORD_LIMIT);
+    writer.appendAndSync({SOURCE, Trim{10}});
+    writer.appendAndSync({SOURCE, Drop{{9, 12, 14}}});
+    writer.appendAndSync({SOURCE, group});
+  }
+  {
+    PeerJournalControlFile writer(newFile, RECORD_LIMIT, RECORD_LIMIT);
+    writer.appendAndSync({later, Trim{7}});
+    writer.appendAndSync({later, group});
+  }
+  std::array<std::byte, 4096> storage;
+  std::pmr::monotonic_buffer_resource memory(storage.data(), storage.size(), std::pmr::null_memory_resource());
+  Replay replay(later, memory);
+  for (const auto& path : {oldFile, newFile}) {
+    const auto scanned = PeerJournalControlFile::scan(path, RECORD_LIMIT,
+        [&](PeerJournalControl&& checked) { replay.apply(checked); });
+    KJ_REQUIRE(scanned.end == JournalEnd::COMPLETE);
+  }
+  KJ_REQUIRE(replay.trimmedThrough() == 10);
+  LogRecord record;
+  record.nodeEpoch = SOURCE.nodeEpoch;
+  record.nodeSeq = 9;
+  KJ_REQUIRE(replay.classify(SOURCE, record, nullptr) == Disposition::RETIRED);
+  record.nodeSeq = 12;
+  KJ_REQUIRE(replay.classify(later, record, nullptr) == Disposition::EXCLUDED);
+  record.nodeSeq = 17;
+  KJ_REQUIRE(replay.classify(later, record, nullptr) == Disposition::KEEP);
+  auto differentSource = later;
+  differentSource.instance = "other-owner-instance";
+  KJ_REQUIRE(replay.classify(differentSource, record, nullptr) == Disposition::CONFLICT);
+
+  record.objectName = group.objectName;
+  record.dataEpoch = group.dataEpoch;
+  record.shardEpoch = group.shardEpoch;
+  record.txn = group.txn;
+  record.facetId = group.facet;
+  const TransactionPart part{group.firstSequence, 2, true};
+  record.nodeSeq = 18;
+  KJ_REQUIRE(replay.classify(SOURCE, record, &part) == Disposition::EXCLUDED);
+  record.nodeSeq = 19;
+  KJ_REQUIRE(replay.classify(later, record, &part) == Disposition::EXCLUDED);
+  ++record.txn;
+  KJ_REQUIRE(replay.classify(later, record, &part) == Disposition::KEEP);
+  record.nodeSeq = 18;
+  KJ_REQUIRE(replay.classify(later, record, &part) == Disposition::CONFLICT);
+  KJ_REQUIRE(replay.classify(later, record, nullptr) == Disposition::CONFLICT);
+
+  // Two checked frames may repeat the same exclusion. A position claimed by
+  // different groups is incomplete evidence for the source.
+  auto conflict = group;
+  ++conflict.txn;
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { replay.apply({later, conflict}); }) != nullptr);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { replay.trimmedThrough(); }) != nullptr);
+  record.nodeSeq = 12;
+  KJ_REQUIRE(replay.classify(later, record, nullptr) == Disposition::CONFLICT);
+
+  std::array<std::byte, 256> tightStorage;
+  std::pmr::monotonic_buffer_resource tight(tightStorage.data(), tightStorage.size(), std::pmr::null_memory_resource());
+  Replay bounded(SOURCE, tight);
+  Drop many;
+  for (uint64_t sequence = 1; sequence <= 128; ++sequence) many.sequences.push_back(sequence);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { bounded.apply({SOURCE, std::move(many)}); }) != nullptr);
+  KJ_REQUIRE(bounded.classify(SOURCE, record, nullptr) == Disposition::CONFLICT);
+}
+
 }  // namespace
 
 void runPeerJournalTests() {
@@ -982,6 +1056,7 @@ void runPeerJournalControlTests() {
   rejectsBackwardTrim(directory / "backward-trim");
   checksControlSuffixes(directory);
   groupsAreSingleControlFrames(directory);
+  replaysCheckedSourceControls(directory);
 #ifdef __linux__
   controlWriteAndSyncFailuresSeal(directory);
 #endif
