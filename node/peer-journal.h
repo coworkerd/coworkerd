@@ -305,6 +305,31 @@ public:
     std::string refusal;
   };
 
+  class StartupControls {
+  public:
+    explicit StartupControls(std::pmr::memory_resource& indexMemory): sources(&indexMemory) {}
+    StartupControls(StartupControls&&) noexcept = default;
+    StartupControls(const StartupControls&) = delete;
+    const PeerJournalControlReplay* find(const PeerJournalSource& source) const;
+
+  private:
+    friend class PeerJournalRecovery;
+    using Source = std::tuple<std::pmr::string, uint64_t, std::pmr::string>;
+    using SourceView = std::tuple<std::string_view, uint64_t, std::string_view>;
+    struct SourceLess {
+      using is_transparent = void;
+      bool operator()(const SourceView& a, const SourceView& b) const { return a < b; }
+    };
+
+    void apply(const PeerJournalControl& control);
+    std::pmr::map<Source, PeerJournalControlReplay, SourceLess> sources;
+  };
+
+  struct StartupReplay {
+    StartupScan scan;
+    std::optional<StartupControls> controls;  // Present only for SCANNED.
+  };
+
   // Preflight the directory bounds and names before calling either visitor.
   // Visit checked controls before data, in increasing generation within each
   // lane. A torn suffix can be repaired only in that lane's last nonempty file.
@@ -324,6 +349,17 @@ public:
       std::string_view stackId, Limits limits,
       kj::FunctionParam<void(uint64_t generation, PeerJournalControl&&)> visitControl,
       kj::FunctionParam<void(uint64_t generation, PeerJournalFile::Entry&&)> visitData);
+
+  // Replay checked controls before staging data. A visitor can use the replay
+  // for this record's source during the call, or receives null if that source
+  // has no controls. The caller discards staged data unless the scan succeeds.
+  // A successful scan carries the checked prefixes, including repairable tails.
+  // Startup must establish sync coverage separately.
+  // The bounded index allocator must outlive the result and its control state.
+  static StartupReplay replayStartup(const std::filesystem::path& directory, const std::string& nodeId,
+      std::string_view stackId, Limits limits, std::pmr::memory_resource& indexMemory,
+      kj::FunctionParam<void(uint64_t generation, PeerJournalFile::Entry&&,
+          const PeerJournalControlReplay*)> stageData);
 
 private:
   static Scan scanFiles(const std::filesystem::path& directory, Limits limits, bool requireContiguousGenerations,

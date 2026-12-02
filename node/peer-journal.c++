@@ -438,6 +438,7 @@ uint64_t PeerJournalControlReplay::trimmedThrough() const {
 void PeerJournalControlReplay::apply(const PeerJournalControl& checked) {
   KJ_REQUIRE(!failed, "peer journal control replay already failed");
   failed = true;
+  KJ_REQUIRE(validControl(checked), "invalid peer journal replay control");
   KJ_REQUIRE(matches(checked.source), "peer journal control belongs to a different source");
   if (const auto* trim = std::get_if<PeerJournalControl::Trim>(&checked.operation)) {
     trimmed = std::max(trimmed, trim->through);
@@ -735,7 +736,43 @@ PeerJournalRecovery::StartupScan PeerJournalRecovery::scanStartup(const std::fil
     result.refusal = error.getDescription().cStr();
   } catch (const std::filesystem::filesystem_error& error) {
     result.refusal = error.what();
+  } catch (const std::bad_alloc&) {
+    result.refusal = "peer journal startup memory allocation failed";
   }
+  return result;
+}
+
+const PeerJournalControlReplay* PeerJournalRecovery::StartupControls::find(const PeerJournalSource& source) const {
+  const auto found = sources.find(SourceView{source.nodeId, source.nodeEpoch, source.instance});
+  return found == sources.end() ? nullptr : &found->second;
+}
+
+void PeerJournalRecovery::StartupControls::apply(const PeerJournalControl& control) {
+  const auto& source = control.source;
+  const SourceView key{source.nodeId, source.nodeEpoch, source.instance};
+  auto found = sources.lower_bound(key);
+  if (found == sources.end() || sources.key_comp()(key, found->first)) {
+    auto& indexMemory = *sources.get_allocator().resource();
+    found = sources.try_emplace(found,
+        Source{std::pmr::string(source.nodeId, &indexMemory), source.nodeEpoch,
+            std::pmr::string(source.instance, &indexMemory)},
+        source, indexMemory);
+  }
+  found->second.apply(control);
+}
+
+PeerJournalRecovery::StartupReplay PeerJournalRecovery::replayStartup(const std::filesystem::path& directory,
+    const std::string& nodeId, std::string_view stackId, Limits limits, std::pmr::memory_resource& indexMemory,
+    kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&, const PeerJournalControlReplay*)> stageData) {
+  StartupReplay result;
+  auto& controls = result.controls.emplace(indexMemory);
+  result.scan = scanStartup(directory, nodeId, stackId, limits,
+      [&](uint64_t, PeerJournalControl&& control) { controls.apply(control); },
+      [&](uint64_t generation, PeerJournalFile::Entry&& entry) {
+    const auto* replay = controls.find(entry.source);
+    stageData(generation, std::move(entry), replay);
+  });
+  if (result.scan.status != StartupScan::Status::SCANNED) result.controls.reset();
   return result;
 }
 

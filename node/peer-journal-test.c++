@@ -1024,6 +1024,105 @@ void replaysCheckedSourceControls(const std::filesystem::path& directory) {
   KJ_REQUIRE(bounded.classify(SOURCE, record, nullptr) == Disposition::CONFLICT);
 }
 
+void rejectsMalformedReplayControls() {
+  const std::array<PeerJournalControl::Operation, 3> malformed{
+    Drop{{12, 7}},
+    Drop{{12, 12}},
+    DropGroup{"objects/example", 12, 16, 17, 15, 3, {{15, 16}, {16, 18}}},
+  };
+  std::array<std::byte, 4096> storage;
+  std::pmr::monotonic_buffer_resource memory(storage.data(), storage.size(), std::pmr::null_memory_resource());
+  LogRecord record;
+  record.nodeEpoch = SOURCE.nodeEpoch;
+  record.nodeSeq = 12;
+  for (const auto& operation : malformed) {
+    PeerJournalControlReplay replay(SOURCE, memory);
+    replay.apply({SOURCE, Trim{10}});
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { replay.apply({SOURCE, operation}); }) != nullptr);
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { replay.trimmedThrough(); }) != nullptr);
+    KJ_REQUIRE(replay.classify(SOURCE, record, nullptr) == PeerJournalControlReplay::Disposition::CONFLICT);
+  }
+}
+
+void replaysStartupControls(const std::filesystem::path& directory) {
+  using Recovery = PeerJournalRecovery;
+  using Status = Recovery::StartupScan::Status;
+  using Disposition = PeerJournalControlReplay::Disposition;
+  const std::string stackId(64, 'a');
+  const auto identity = PeerJournalIdentity::create(directory, "holder", stackId);
+  const auto files = directory / "files";
+  PeerJournalSource later = SOURCE;
+  ++later.receiverEpoch;
+  const PeerJournalSource otherNode{"source-b", SOURCE.nodeEpoch, SOURCE.instance, SOURCE.receiverEpoch};
+  const PeerJournalSource otherInstance{SOURCE.nodeId, SOURCE.nodeEpoch, "new-process", SOURCE.receiverEpoch};
+  {
+    PeerJournalControlFile writer(files / "1.control", RECORD_LIMIT, RECORD_LIMIT);
+    writer.appendAndSync({SOURCE, Trim{5}});
+    writer.appendAndSync({otherNode, Drop{{5}}});
+  }
+  {
+    PeerJournalControlFile writer(files / "2.control", RECORD_LIMIT, RECORD_LIMIT);
+    writer.appendAndSync({later, Trim{3}});
+    writer.appendAndSync({later, Drop{{6}}});
+  }
+  {
+    PeerJournalFile writer(files / "1.data", RECORD_LIMIT);
+    for (const auto& source : {SOURCE, later, otherNode, otherInstance}) {
+      for (uint64_t sequence : {5, 6}) writer.append(source, encodedRecord(source.nodeEpoch, sequence));
+    }
+    writer.append(later, encodedRecord(later.nodeEpoch, 7));
+  }
+  std::vector<Disposition> staged;
+  const auto replay = [&](std::pmr::memory_resource& memory) {
+    staged.clear();
+    return Recovery::replayStartup(directory, "holder", stackId, {RECORD_LIMIT, RECORD_LIMIT, 4}, memory,
+        [&](uint64_t generation, PeerJournalFile::Entry&& entry, const PeerJournalControlReplay* controls) {
+      KJ_REQUIRE(generation == 1);
+      const auto record = decodeLogRecordMetadata(entry.encoded);
+      KJ_REQUIRE(record.has_value());
+      staged.push_back(controls ? controls->classify(entry.source, *record, nullptr) : Disposition::KEEP);
+    });
+  };
+  const std::vector<Disposition> expected{
+    Disposition::RETIRED, Disposition::EXCLUDED, Disposition::RETIRED, Disposition::EXCLUDED,
+    Disposition::EXCLUDED, Disposition::KEEP, Disposition::KEEP, Disposition::KEEP, Disposition::KEEP,
+  };
+  std::array<std::byte, 4096> storage;
+  std::pmr::monotonic_buffer_resource memory(storage.data(), storage.size(), std::pmr::null_memory_resource());
+  {
+    const auto restored = replay(memory);
+    KJ_REQUIRE(restored.scan.status == Status::SCANNED && restored.scan.journalId == identity);
+    KJ_REQUIRE(staged == expected && restored.controls.has_value());
+    const auto* controls = restored.controls->find(later);
+    KJ_REQUIRE(controls != nullptr && controls == restored.controls->find(SOURCE) && controls->trimmedThrough() == 5);
+    KJ_REQUIRE(restored.controls->find(otherInstance) == nullptr);
+  }
+  const auto exhausted = replay(*std::pmr::null_memory_resource());
+  KJ_REQUIRE(exhausted.scan.status == Status::INCOMPLETE && exhausted.scan.journalId == identity);
+  KJ_REQUIRE(!exhausted.controls.has_value() && staged.empty());
+  KJ_REQUIRE(exhausted.scan.refusal == "peer journal startup memory allocation failed");
+
+  // A later corrupt data file invalidates the staged controls even after
+  // the earlier file reached the provisional visitor.
+  const auto corrupt = files / "2.data";
+  {
+    PeerJournalFile writer(corrupt, RECORD_LIMIT);
+    writer.append(later, encodedRecord(later.nodeEpoch, 8));
+  }
+  int rawFd;
+  KJ_SYSCALL(rawFd = ::open(corrupt.c_str(), O_RDWR | O_CLOEXEC));
+  const kj::AutoCloseFd fd(rawFd);
+  const auto offset = std::filesystem::file_size(corrupt) - 1;
+  char byte;
+  KJ_REQUIRE(::pread(fd.get(), &byte, 1, offset) == 1);
+  byte ^= 1;
+  KJ_REQUIRE(::pwrite(fd.get(), &byte, 1, offset) == 1);
+  memory.release();
+  const auto incomplete = replay(memory);
+  KJ_REQUIRE(incomplete.scan.status == Status::INCOMPLETE && incomplete.scan.journalId == identity);
+  KJ_REQUIRE(!incomplete.controls.has_value() && staged == expected);
+}
+
 }  // namespace
 
 void runPeerJournalTests() {
@@ -1057,6 +1156,8 @@ void runPeerJournalControlTests() {
   checksControlSuffixes(directory);
   groupsAreSingleControlFrames(directory);
   replaysCheckedSourceControls(directory);
+  rejectsMalformedReplayControls();
+  replaysStartupControls(directory / "startup-controls");
 #ifdef __linux__
   controlWriteAndSyncFailuresSeal(directory);
 #endif
