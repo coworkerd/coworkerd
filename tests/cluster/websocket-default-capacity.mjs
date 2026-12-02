@@ -11,17 +11,19 @@ import { Cluster, eventually } from './cluster.mjs';
 const [kernelArg, sizeArg, output, mode, ...extra] = process.argv.slice(2);
 const releaseSmoke = mode === '--release-smoke';
 const releaseCounts = mode === '--release-counts';
+const daemonMemoryOnly = mode === '--daemon-memory';
 const bounded = releaseSmoke || releaseCounts;
 assert.ok(kernelArg && ['2', '16'].includes(sizeArg) && output &&
-  (mode === undefined || bounded) && extra.length === 0,
-  'Usage: node tests/cluster/websocket-default-capacity.mjs <verified-kernel> <2|16> <new-jsonl> [--release-smoke|--release-counts]');
+  (mode === undefined || bounded || daemonMemoryOnly) && extra.length === 0,
+  'Usage: node tests/cluster/websocket-default-capacity.mjs <verified-kernel> <2|16> <new-jsonl> [--release-smoke|--release-counts|--daemon-memory]');
 
 const bytes = Number(sizeArg) * 1024 ** 3;
 const timeoutMs = 3000;
 const descriptorLimit = Number(process.env.COWORKERD_FILL_NOFILE ?? 0);
 assert.ok(Number.isSafeInteger(descriptorLimit) && descriptorLimit >= 0, 'COWORKERD_FILL_NOFILE must be an integer');
 assert.ok(!bounded || descriptorLimit === 0, 'The bounded release checks use default descriptor limits');
-const expectedResource = descriptorLimit > 0 ? 'descriptors' : undefined;
+assert.ok(!daemonMemoryOnly || descriptorLimit === 0, 'The daemon memory check uses default descriptor limits');
+const expectedResource = daemonMemoryOnly ? 'memory' : descriptorLimit > 0 ? 'descriptors' : undefined;
 const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
 const controller = new AbortController();
 for (const name of ['SIGINT', 'SIGTERM']) {
@@ -42,7 +44,12 @@ const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-default-ws-'
   // that the shared cluster fixture normally supplies.
   nodeComposeResources: { mem_limit: bytes, memswap_limit: bytes, cpus: bounded ? 2 : 6,
     ...(descriptorLimit > 0 && { ulimits: { nofile: { soft: descriptorLimit, hard: descriptorLimit } } }) },
-  configureNode: () => ({ ingressPlacement: undefined, processPool: undefined }),
+  configureNode: () => ({
+    ingressPlacement: undefined, processPool: undefined,
+    // Give the ordinary child its share without quarantine or durable slots
+    // so the daemon reaches its own memory line first.
+    ...(daemonMemoryOnly && { quarantineProcesses: 0, durableObjects: { processes: 0 } }),
+  }),
 });
 const [node] = cluster.nodes;
 const sockets = [];
@@ -269,6 +276,7 @@ try {
   const config = JSON.parse(await readFile(join(cluster.directory, node + '.json'), 'utf8'));
   for (const field of ['ingress', 'ingressPlacement', 'processPool', 'placement', 'quarantineProcesses',
     'durableObjects', 'memoryBudgetBytes']) {
+    if (daemonMemoryOnly && ['quarantineProcesses', 'durableObjects'].includes(field)) continue;
     assert.ok(!Object.hasOwn(config, field), 'Expected the product default for ' + field);
   }
   const tenant = await cluster.tenant(tenantName);
@@ -352,6 +360,11 @@ try {
     assert.ok(ceiling > 0 && sockets.every(socket => socket.readyState === WebSocket.OPEN));
     full = await readState('resource-boundary', ceiling);
     const atCeiling = await plain(url);
+    if (daemonMemoryOnly) {
+      assert.ok(refusals.every(refusal => refusal.resource === 'node memory'), JSON.stringify(refusals));
+      assert.equal(full.daemonMemory.daemonWebSocketRefusal, 'node memory');
+      assert.equal(full.daemonMemory.daemonOrdinaryRefusal, null);
+    }
     if (full.daemonMemory.daemonWebSocketRefusal === 'node memory' || expectedResource === 'descriptors') {
       assert.ok(available(atCeiling), 'plain HTTP serves beside the WebSocket refusal');
     } else if (!available(atCeiling)) {
