@@ -580,6 +580,35 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
         assert.equal((await cluster.state(execution)).webSockets.handoffDispositions[disposition], 2));
     }, rotateHome);
     assert.equal((await proofs())['peer-matched'], 3);
+
+    const rotateKey = step => cluster.compose(['run', '--rm', '--no-deps', '-T', 'secrets', 'rotate-cluster-key', step]);
+    await rotateKey('add');
+    const keys = await eventually('both peers accept the additional key', async () => {
+      const states = await Promise.all([cluster.state(execution), cluster.state(home)]);
+      assert.equal(states[0].peerAuth.keys.length, 2);
+      assert.deepEqual(states[1].peerAuth.keys, states[0].peerAuth.keys);
+      return states[0].peerAuth.keys;
+    });
+    await writeFile(ackGate, '');
+    await runUpgrade('superseded-peer-session', async () => {
+      const before = (await cluster.state(execution)).peerConnections[home].successfulConnections;
+      await rotateKey('promote');
+      await eventually('execution signs new peer sessions with the second key', async () => {
+        const state = await cluster.state(execution);
+        assert.equal(state.peerAuth.signingKey, keys[1]);
+        assert.ok(state.peerAuth.keys.includes(keys[0]), 'the original session can still relay ordinary traffic');
+      }, { interval: 20 });
+      await rm(ackGate);
+      await eventually('the original session delivers a now-fenced home receipt', async () => {
+        const { handoffDispositions, handoffProofs } = (await cluster.state(execution)).webSockets;
+        assert.equal(handoffDispositions['peer-session-fenced'], 1);
+        assert.equal(handoffDispositions[disposition], 2);
+        assert.equal(handoffProofs['peer-matched'], 3);
+      }, { interval: 20 });
+      await setParkedHomeHold(httpUrl, false, cluster.signal);
+      assert.ok((await cluster.state(execution)).peerConnections[home].successfulConnections > before,
+        'an unrelated call has opened a new authenticated peer session');
+    });
   } finally {
     await Promise.all([ackGate, duplicateGate, releaseGate].map(gate => rm(gate, { force: true })));
   }

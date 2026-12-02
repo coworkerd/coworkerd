@@ -489,14 +489,29 @@ struct PeerSocketHandoffOffer {
   std::string nonce;
   rpc::PeerSocketHandoff::Client receipt;
 };
+class PeerSocketHandoffSession {
+public:
+  explicit PeerSocketHandoffSession(const coworkerd::PeerAuth& auth)
+      : auth(auth), signingGeneration(auth.signingGeneration()) {}
+  bool isCurrent() const { return signingGeneration == auth.signingGeneration(); }
+
+private:
+  const coworkerd::PeerAuth& auth;
+  const uint64_t signingGeneration;
+};
 class WebSocketRelay;
 struct PeerSocketHandoffAttempt {
+  bool sessionIsCurrent() const {
+    const auto current = peerSession.lock();
+    return current && current->isCurrent();
+  }
+
   std::string nonce, node;
   uint64_t nodeEpoch = 0;
   double expiresAt = 0;
   WebSocketRelay* binding = nullptr;
   kj::Own<void> session;
-  std::function<bool()> connected;
+  std::weak_ptr<const PeerSocketHandoffSession> peerSession;
   rpc::PeerSocketHandoffTransport::Client home = nullptr;
   bool homeReady = false, committed = false;
   kj::PromiseFulfillerPair<void> retired = kj::newPromiseAndFulfiller<void>();
@@ -5639,7 +5654,7 @@ private:
       if (attempt->homeReady && attempt->binding != nullptr && relay->readyForPeerHandoff(*attempt->binding)) {
         const auto* member = server.member(attempt->node);
         if (member == nullptr || member->epoch != std::to_string(attempt->nodeEpoch) ||
-            member->state != "active" || !attempt->connected()) co_return;
+            member->state != "active" || !attempt->sessionIsCurrent()) co_return;
         if (!homeReleased) {
           const auto remaining = remainingLeaseMs(attempt->expiresAt);
           if (remaining == 0) co_return;
@@ -6044,10 +6059,12 @@ struct ObjectInvocationData {
 class PeerSocketHandoffReceipt final: public rpc::PeerSocketHandoff::Server {
 public:
   PeerSocketHandoffReceipt(ServerCore& server, std::string nonce, SocketHandoffParent parent,
-      std::string node, uint64_t nodeEpoch, const DurableTarget& target, std::string definitionIdentity)
+      std::string node, uint64_t nodeEpoch, const DurableTarget& target, std::string definitionIdentity,
+      const std::shared_ptr<PeerSocketHandoffAttempt>& attempt)
       : server(server), nonce(std::move(nonce)), parent(std::move(parent)), node(std::move(node)),
         nodeEpoch(nodeEpoch), namespaceId(target.namespaceId), objectId(target.objectId),
-        shardEpoch(target.shardEpoch), dataEpoch(target.dataEpoch), definitionIdentity(std::move(definitionIdentity)) {}
+        shardEpoch(target.shardEpoch), dataEpoch(target.dataEpoch), definitionIdentity(std::move(definitionIdentity)),
+        attempt(attempt) {}
 
   kj::Promise<void> acknowledge(AcknowledgeContext context) override {
     auto params = context.getParams();
@@ -6069,6 +6086,11 @@ public:
         (dataEpoch != 0 && authority.getDataEpoch() != dataEpoch) || !server.liveSocketHandoffParent(parent)) {
       return kj::READY_NOW;
     }
+    const auto current = attempt.lock();
+    if (!current || !current->sessionIsCurrent()) {
+      server.webSockets().recordHandoffDisposition("peer-session-fenced");
+      return kj::READY_NOW;
+    }
     kj::Maybe<rpc::PeerSocketHandoffTransport::Client> transport;
     if (home.hasTransport()) transport = home.getTransport();
     server.webSockets().acknowledgePeerHandoffHome(nonce, kj::mv(transport));
@@ -6084,6 +6106,7 @@ private:
   const std::string namespaceId, objectId;
   const uint64_t shardEpoch, dataEpoch;
   const std::string definitionIdentity;
+  const std::weak_ptr<PeerSocketHandoffAttempt> attempt;
 };
 
 class PeerConnection final {
@@ -6094,13 +6117,15 @@ public:
       kj::Own<kj::HttpClient> connector,
       kj::Own<kj::AsyncIoStream> stream,
       kj::Own<coworkerd::CoarseTwoPartyClient> rpcSystem,
-      rpc::PeerServer::Client peer)
+      rpc::PeerServer::Client peer,
+      const coworkerd::PeerAuth& auth)
       : generation(generation),
         address(std::move(address)),
         connector(std::move(connector)),
         stream(std::move(stream)),
         rpcSystem(std::move(rpcSystem)),
-        peer(std::move(peer)) {}
+        peer(std::move(peer)),
+        handoffSession(std::make_shared<const PeerSocketHandoffSession>(auth)) {}
 
   rpc::PeerServer::Client& client() {
     return peer;
@@ -6131,6 +6156,7 @@ public:
   bool markDisconnected() {
     if (disconnected) return false;
     disconnected = true;
+    fenceSocketHandoffs();
     return true;
   }
   bool markTailFailed() { return !std::exchange(tailFailed, true); }
@@ -6139,6 +6165,10 @@ public:
   uint64_t getGeneration() const {
     return generation;
   }
+  std::weak_ptr<const PeerSocketHandoffSession> socketHandoffSession() const { return handoffSession; }
+  // An older peer session can finish its existing HTTP and WebSocket work.
+  // It can no longer authorize a new handoff on that transport.
+  void fenceSocketHandoffs() { handoffSession.reset(); }
 
 private:
   uint64_t generation;
@@ -6147,6 +6177,7 @@ private:
   kj::Own<kj::AsyncIoStream> stream;
   kj::Own<coworkerd::CoarseTwoPartyClient> rpcSystem;
   rpc::PeerServer::Client peer;
+  std::shared_ptr<const PeerSocketHandoffSession> handoffSession;
   bool disconnected = false;
   bool tailFailed = false;
   bool ownerTailSupport = false;
@@ -6170,7 +6201,8 @@ public:
     return tracked.acceptWebSocket(headers);
   }
   bool retainsWebSocket(const kj::HttpHeaders& headers) override {
-    if (!attempt || attempt->binding != nullptr || monotonicTimeMs() >= attempt->expiresAt) return false;
+    if (!attempt || attempt->binding != nullptr || monotonicTimeMs() >= attempt->expiresAt ||
+        !attempt->sessionIsCurrent()) return false;
     const auto marker = headerValue(headers, MANAGED_SOCKET_HEADER);
     return marker.starts_with(SOCKET_HANDOFF_PREFIX) &&
         std::string_view(marker).substr(SOCKET_HANDOFF_PREFIX.size()) == attempt->nonce;
@@ -6182,7 +6214,6 @@ public:
         WebSocketRelay::Hooks{.propagateAbruptClose = true}, false);
     relay->awaitPeerBindingHandoff();
     attempt->session = kj::heap(connection.addRef());
-    attempt->connected = [peer = &*connection] { return !peer->isDisconnected(); };
     attempt->binding = relay.get();
     running = relay->run().eagerlyEvaluate(nullptr);
   }
@@ -6739,6 +6770,7 @@ public:
           auto candidate = std::make_shared<PeerSocketHandoffAttempt>();
           candidate->node = targetServerId;
           candidate->nodeEpoch = invocation.destinationEpoch;
+          candidate->peerSession = connection->socketHandoffSession();
           auto nonce = sockets.offerHandoff(*parent, candidate);
           if (!nonce.empty()) {
             auto definitionIdentity = version.definitionHash + ":";
@@ -6749,7 +6781,7 @@ public:
             }
             remote.setSocketHandoffNonce(nonce.c_str());
             remote.setSocketHandoff(kj::heap<PeerSocketHandoffReceipt>(server, nonce, std::move(*parent),
-                targetServerId, invocation.destinationEpoch, target, std::move(definitionIdentity)));
+                targetServerId, invocation.destinationEpoch, target, std::move(definitionIdentity), candidate));
             handoff = std::move(candidate);
             sockets.keepManagedTransport(timer.afterDelay(SOCKET_HANDOFF_OFFER_LIFETIME)
                 .then([&sockets, nonce = std::move(nonce)]() { sockets.expireHandoff(nonce); }));
@@ -7098,6 +7130,7 @@ private:
     // A connection signed with an earlier signing key is not reused (key rotation); its calls in flight finish
     // on it, and it closes once they have.
     if (state.memberIdentity != memberIdentity || state.signingGeneration != peerAuth.signingGeneration()) {
+      KJ_IF_SOME(previous, state.connection) previous->fenceSocketHandoffs();
       state.connection = kj::none;
       state.connecting = kj::none;
       state.connectingSettled = false;
@@ -7108,6 +7141,7 @@ private:
     }
     KJ_IF_SOME(connection, state.connection) {
       if (!state.stale && !connection->isDisconnected()) return connection.addRef();
+      connection->fenceSocketHandoffs();
       state.connection = kj::none;
     }
     state.stale = false;
@@ -7129,6 +7163,8 @@ private:
         found->second.connection = connection.addRef();
         found->second.connectingSettled = true;
         ++found->second.successfulConnections;
+      } else {
+        connection->fenceSocketHandoffs();
       }
       connection->watchDisconnect(peerClock, [this, targetServerId]() {
         if (auto found = peerStates.find(targetServerId); found != peerStates.end()) ++found->second.disconnects;
@@ -7174,7 +7210,7 @@ private:
           std::move(connector),
           std::move(stream),
           std::move(rpcSystem),
-          std::move(peerClient));
+          std::move(peerClient), peerAuth);
       return timer.timeoutAfter(
           timeoutMs * kj::MILLISECONDS, std::move(tunnel.status))
           .then([this, connection = connection.addRef(), challenge = std::move(challenge)](
