@@ -409,28 +409,43 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
   }
 }
 
-export async function parkedWebSocketHomePeerProof(cluster) {
+export async function parkedWebSocketHomePeerProof(cluster, forwarded = false) {
   const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
-  const [front, home] = cluster.nodes;
-  const tenant = await cluster.tenant('parked-home-peer');
-  await cluster.deploy(tenant, 'socket', parkedWorker.replace("getByName('same-object')",
-    "getByName(new URL(request.url).searchParams.get('name'))"), parkedWorkerOptions);
+  const [ingress, home, peer] = cluster.nodes;
+  const execution = forwarded ? peer : ingress;
+  const tenant = await cluster.tenant(forwarded ? 'parked-two-peers' : 'parked-home-peer');
   await waitForDurableMembership(cluster);
-  const { namespaceId, shards } = await cluster.api(`${tenant.path}/workers/socket/namespaces/Receiver`,
-    { token: tenant.token });
   const rank = (key, node) => createHash('sha256').update(`${key}\0${node}`).digest().readBigUInt64BE();
+  const placedOn = (key, owner) => cluster.nodes.every(node => node === owner || rank(key, owner) > rank(key, node));
+  const worker = forwarded ? Array.from({ length: 64 }, (_, n) => 'socket-' + n)
+    .find(candidate => placedOn(`${tenant.name}/${candidate}`, execution)) : 'socket';
+  assert.ok(worker);
+  await cluster.deploy(tenant, worker, parkedWorker.replace("getByName('same-object')",
+    "getByName(new URL(request.url).searchParams.get('name'))"), parkedWorkerOptions);
+  const { namespaceId, shards } = await cluster.api(`${tenant.path}/workers/${worker}/namespaces/Receiver`,
+    { token: tenant.token });
   const object = Array.from({ length: 64 }, (_, index) => 'object-' + index).find(candidate => {
     const id = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('name').update(candidate).digest();
     const key = `${namespaceId}/${id.readBigUInt64BE() % BigInt(shards)}`;
-    return cluster.nodes.every(node => node === home || rank(key, home) > rank(key, node));
+    return placedOn(key, home);
   });
   assert.ok(object);
-  const httpUrl = new URL(`/${tenant.name}/socket/`, cluster.urls[front]);
+  const httpUrl = new URL(`/${tenant.name}/${worker}/`, cluster.urls[ingress]);
   httpUrl.searchParams.set('name', object);
   await setParkedHomeHold(httpUrl, true, cluster.signal);
   await setParkedHomeHold(httpUrl, false, cluster.signal);
   const ackGate = join(cluster.durableLifecycleGate, 'hold-socket-handoff-ack');
-  const proofs = async () => (await cluster.state(front)).webSockets.handoffProofs;
+  const proofs = async () => (await cluster.state(execution)).webSockets.handoffProofs;
+  const readyOrdinary = state => state.processes.entries.find(
+    row => row.processClass === 'ordinary' && row.state === 'ready');
+  const warmed = await eventually('the opening calls have settled on both nodes', async () => {
+    const [exec, durable] = await Promise.all([cluster.state(execution), cluster.state(home)]);
+    const ordinary = readyOrdinary(exec);
+    assert.ok(ordinary?.contextsCompleted > 0);
+    assert.ok(ordinary.lifecycle.copyOwners.every(owner => owner.inFlight === 0));
+    return { open: ordinary.openContexts, completed: ordinary.contextsCompleted,
+      homeBytes: durable.processes.nativeExecutionMemory.attemptBytes };
+  });
 
   async function runUpgrade(path, duringUpgrade) {
     const url = new URL(httpUrl);
@@ -451,16 +466,16 @@ export async function parkedWebSocketHomePeerProof(cluster) {
         assert.equal(JSON.parse((await message)[0].toString()).data, text);
       }
       await echo(path + ' before receipt');
-      await duringUpgrade();
+      await duringUpgrade(echo);
       await echo(path + ' after receipt decision');
       const closed = next('close');
       socket.close(1000, 'peer proof test');
       const [code, reason] = await closed;
       assert.deepEqual([code, reason.toString()], [1000, 'peer proof test']);
       await eventually('both nodes release the completed WebSocket', async () => {
-        const [execution, durable] = await Promise.all([cluster.state(front), cluster.state(home)]);
-        assert.equal(execution.webSockets.inUse, 0);
-        assert.equal(execution.webSockets.execution.open, 0);
+        const [front, exec, durable] = await Promise.all([cluster.state(ingress), cluster.state(execution), cluster.state(home)]);
+        assert.equal(front.webSockets.inUse, 0);
+        assert.equal(exec.webSockets.execution.open, 0);
         assert.equal(durable.webSockets.execution.open, 0);
       });
     } finally {
@@ -470,11 +485,29 @@ export async function parkedWebSocketHomePeerProof(cluster) {
 
   try {
     await writeFile(ackGate, '');
-    await runUpgrade('delayed', async () => {
+    await runUpgrade('delayed', async echo => {
       assert.equal((await proofs())['peer-matched'] ?? 0, 0);
       await rm(ackGate);
-      await eventually('both proofs match after the public upgrade', async () =>
-        assert.equal((await proofs())['peer-matched'], 1));
+      for (let n = 0; n < 4; n++) await echo(`during handoff ${n}`);
+      const ordinary = await eventually('the ordinary attempt retires while the peer sockets stay open', async () => {
+        const [front, exec, durable] = await Promise.all([cluster.state(ingress), cluster.state(execution), cluster.state(home)]);
+        assert.equal(exec.webSockets.handoffProofs['peer-matched'], 1);
+        assert.equal(exec.webSockets.handoffDispositions[forwarded ? 'two-peers-committed' : 'home-peer-committed'], 1);
+        assert.equal(front.webSockets.inUse, 1);
+        assert.equal(front.webSockets.ingress.open, 1);
+        assert.equal(exec.webSockets.execution.open, forwarded ? 1 : 0);
+        assert.equal(durable.webSockets.execution.open, 1);
+        const current = readyOrdinary(exec);
+        assert.equal(current.openContexts, warmed.open);
+        assert.equal(current.contextsCompleted, warmed.completed + 1);
+        assert.ok(current.lifecycle.copyOwners.every(owner => owner.inFlight === 0));
+        assert.equal(durable.processes.nativeExecutionMemory.attemptBytes, warmed.homeBytes);
+        return current;
+      });
+      const rotation = await request(cluster.urls[execution], '/__coworkerd/rotate?process=' + ordinary.processId,
+        { method: 'POST', token: cluster.management });
+      assert.equal(rotation.status, 200);
+      await echo('after ordinary rotation');
     });
     await runUpgrade('listened', async () => {
       await eventually('the offer expires without an untouched Worker result', async () =>

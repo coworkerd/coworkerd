@@ -277,6 +277,16 @@ function defaultSuites() {
         }),
       },
     }] : []),
+    ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
+      selected: [['websocket-parked-two-peer-handoff', cluster => parkedWebSocketHomePeerProof(cluster, true)]],
+      options: {
+        controlDurableLifecycle: true, durableFixtureNodes: ['node-2'],
+        configureNode: node => ({
+          ingressPlacement: node === 'node-1', placement: { homeProbability: 1 },
+          processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
+        }),
+      },
+    }] : []),
     ...[false, true].map(forwarding => ({
       selected: [[`http-drain-default-quarantine-${forwarding ? 'on' : 'off'}`,
         cluster => forwardingLoopHttpDrain(cluster, forwarding ? '0' : null)]],

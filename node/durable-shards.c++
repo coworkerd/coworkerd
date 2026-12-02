@@ -286,6 +286,7 @@ ShardRoute DurableShards::forwardTo(const ShardEpoch& record, const std::string&
   route.nodeId = record.nodeId;
   route.nodeEpoch = record.nodeEpoch;
   route.epoch = record.epoch;
+  route.dataEpoch = record.dataEpoch;
   route.source = source;
   const Member* replacement = nullptr;
   if (auto member = membership.members.find(record.nodeId); member != membership.members.end() &&
@@ -300,6 +301,7 @@ ShardRoute DurableShards::forwardTo(const ShardEpoch& record, const std::string&
     route.nodeEpoch = decimal(replacement->epoch);
     route.address = replacement->address;
     route.epoch = 0;
+    route.dataEpoch = 0;
     route.source = "restart-forward";
     const auto transition = std::make_pair(record.nodeEpoch, route.nodeEpoch);
     auto [entry, added] = restartForwards.try_emplace({record.namespaceId, record.shard}, transition);

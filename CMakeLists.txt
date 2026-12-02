@@ -31,7 +31,8 @@ execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
 if(capnp_response_patch EQUAL 0)
   set(capnp_http_patches)
 endif()
-foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff ${capnp_http_patches})
+foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff
+    ${capnp_http_patches} capnp-http-retain-websocket.diff)
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"
     WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE patch_check

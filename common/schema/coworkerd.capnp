@@ -535,6 +535,12 @@ struct PeerSocketHandoffHome {
   objectId @4 :Text;
   definition @5 :Text;
   facet @6 :UInt32;
+  transport @7 :PeerSocketHandoffTransport;
+}
+
+interface PeerSocketHandoffTransport {
+  # Release the home HTTP exchange while keeping the same managed WebSocket.
+  releaseHttp @0 () -> (accepted :Bool);
 }
 
 struct ServerConfig {
