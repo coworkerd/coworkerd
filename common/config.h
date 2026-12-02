@@ -282,8 +282,10 @@ struct ServerConfig {
   uint32_t drainAnnounceDelayMsForTest = 0;
   // The load check before a version's first dispatch to a process; COWORKERD_LOAD_CHECK overrides it.
   bool loadCheck = true;
-  // A ceiling for all ingress WebSockets on this node. 0 uses the default, capped by the hard descriptor limit.
+  // An optional ceiling for ingress WebSockets. 0 uses the node's resource limits.
   uint32_t webSocketsPerNode = 0;
+  // Effective count limit and its descriptor component, set when the node plans its descriptors.
+  uint32_t webSocketAdmissionLimit = 0, webSocketDescriptorLimit = 0;
   struct TcpKeepalive {
     int idleSeconds = 30;
     int intervalSeconds = 10;

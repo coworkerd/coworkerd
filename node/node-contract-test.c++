@@ -1364,6 +1364,15 @@ void ordinaryResourceAdmission() {
   KJ_REQUIRE(kj::StringPtr(MemoryWatermark::ordinaryDaemonRefusal((200 - 8) * MiB, budget, true)) == "node memory");
   KJ_REQUIRE(MemoryWatermark::ordinaryDaemonRefusal((200 - 12) * MiB, budget, true) == nullptr);
 
+  for (const auto& [size, claim, resume] : {std::array{200 * MiB, 180 * MiB, 170 * MiB},
+      std::array{8192 * MiB, (8192 - 512) * MiB, (8192 - 512 - 256) * MiB}}) {
+    KJ_REQUIRE(MemoryWatermark::webSocketDaemonRefusal(claim, size) == nullptr);
+    KJ_REQUIRE(kj::StringPtr(MemoryWatermark::webSocketDaemonRefusal(claim + 1, size)) == "node memory");
+    KJ_REQUIRE(kj::StringPtr(MemoryWatermark::webSocketDaemonRefusal(resume + 1, size, true)) == "node memory");
+    KJ_REQUIRE(MemoryWatermark::webSocketDaemonRefusal(resume, size, true) == nullptr);
+  }
+  KJ_REQUIRE(kj::StringPtr(MemoryWatermark::webSocketDaemonRefusal(0, budget)) == "node memory sample unavailable");
+
   KJ_REQUIRE(descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "socket()", strerror(EMFILE))));
   KJ_REQUIRE(descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "accept()", strerror(ENFILE))));
   KJ_REQUIRE(!descriptorLimitError(KJ_EXCEPTION(FAILED, "accept()", strerror(EMFILE))));
@@ -1442,22 +1451,25 @@ void ingressDescriptorPlan() {
   struct Case {
     const char* name;
     uint64_t soft, hard;
-    uint32_t configured, requested, sockets;
+    uint32_t configured, descriptorSockets, sockets;
     uint64_t effectiveSoft;
+    uint64_t preconnect = 0;
   };
   for (const auto& row : {
-      Case{"low inherited soft", 1024, 524288, 0, 2048, 2048, 15488},
-      Case{"service soft limit", 65536, 65536, 0, 2048, 2048, 65536},
-      Case{"unlimited", UINT64_MAX, UINT64_MAX, 0, 2048, 2048, UINT64_MAX},
-      Case{"one slot", 1024, 11395, 0, 2048, 1, 11394},
-      Case{"zero slots", 1024, 11393, 0, 2048, 0, 1024},
-      Case{"above hard limit", 1024, 65536, 30000, 30000, 27072, 65536},
-      Case{"above default", 1024, 65536, 20000, 20000, 20000, 51392},
-      Case{"small override", 1024, 524288, 2, 2, 2, 11396},
+      Case{"low inherited soft", 1024, 524288, 0, 256448, 256448, 524288},
+      Case{"default with preconnects", 1024, 524288, 0, 256400, 256400, 524288, 96},
+      Case{"service soft limit", 65536, 65536, 0, 27072, 27072, 65536},
+      Case{"unlimited", UINT64_MAX, UINT64_MAX, 0, UINT32_MAX, UINT32_MAX, UINT64_MAX},
+      Case{"one slot", 1024, 11395, 0, 1, 1, 11394},
+      Case{"one slot with a spare descriptor", 1024, 11395, 0, 1, 1, 11395, 96},
+      Case{"zero slots", 1024, 11393, 0, 0, 0, 1024, 96},
+      Case{"above hard limit", 1024, 65536, 30000, 27072, 27072, 65536},
+      Case{"large override", 1024, 65536, 20000, 27072, 20000, 51392},
+      Case{"small override", 1024, 524288, 2, 256448, 2, 11396, 96},
   }) {
-    const auto plan = planIngressDescriptors(row.soft, row.hard, pool, row.configured);
-    KJ_REQUIRE(plan.requested == row.requested && plan.webSockets == row.sockets &&
-        plan.softLimit == row.effectiveSoft, row.name, plan.requested, plan.webSockets, plan.softLimit);
+    const auto plan = planIngressDescriptors(row.soft, row.hard, pool, row.configured, row.preconnect);
+    KJ_REQUIRE(plan.descriptorWebSockets == row.descriptorSockets && plan.webSockets == row.sockets &&
+        plan.softLimit == row.effectiveSoft, row.name, plan.descriptorWebSockets, plan.webSockets, plan.softLimit);
   }
 }
 

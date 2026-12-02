@@ -1,0 +1,124 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { rename, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { eventually, request } from './cluster.mjs';
+
+const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
+
+export async function webSocketResourceAdmission(cluster, resource) {
+  const [node] = cluster.nodes;
+  const tenant = await cluster.tenant('socket-resource');
+  const path = `/${tenant.name}/worker`;
+  await cluster.deploy(tenant, 'worker', `export default { fetch(request) {
+    if (request.headers.get('upgrade') !== 'websocket') return new Response('ready');
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    server.addEventListener('close', event => server.close(event.code, event.reason));
+    return new Response(null, { status: 101, webSocket: client });
+  } };`);
+  const url = new URL(path, cluster.urls[node]);
+  url.protocol = 'ws:';
+  const sockets = new Set();
+
+  function upgrade() {
+    return new Promise((resolve, reject) => {
+      const socket = new WebSocket(url, { handshakeTimeout: 5000, perMessageDeflate: false });
+      sockets.add(socket);
+      socket.on('error', reject);
+      socket.once('close', () => sockets.delete(socket));
+      socket.once('open', () => resolve({ socket }));
+      socket.once('unexpected-response', async (_request, response) => {
+        try {
+          let body = '';
+          for await (const chunk of response) body += chunk;
+          resolve({ status: response.statusCode, ...JSON.parse(body) });
+        } catch (error) {
+          reject(error);
+        } finally {
+          socket.terminate();
+        }
+      });
+    });
+  }
+
+  async function checkPlaces(count) {
+    return eventually(`${count} ingress WebSockets and native invocation descriptors`, async () => {
+      const state = await cluster.state(node);
+      assert.equal(state.webSockets.inUse, count);
+      assert.equal(state.webSockets.ingress.open, count);
+      const descriptors = state.processes.invocationDescriptors;
+      assert.equal(descriptors.native, count);
+      const accepted = descriptors.ingress + descriptors.binding;
+      const fromReserve = Math.min(accepted, descriptors.acceptedStreamReserve);
+      assert.equal(descriptors.acceptedFromReserve, fromReserve);
+      assert.equal(descriptors.remaining, Math.max(0, descriptors.limit - count - accepted + fromReserve));
+      return state;
+    }, { timeout: 5000 });
+  }
+
+  async function close(socket) {
+    const closed = once(socket, 'close', { signal: AbortSignal.timeout(5000) });
+    socket.close(1000, 'done');
+    assert.equal((await closed)[0], 1000);
+  }
+
+  const plain = async () => assert.deepEqual(await request(cluster.urls[node], path), { status: 200, text: 'ready' });
+  const samplePath = join(cluster.daemonSampleDirectory ?? cluster.directory, 'sample');
+  async function sample(bytes) {
+    await writeFile(samplePath + '.next', String(bytes));
+    await rename(samplePath + '.next', samplePath);
+    await eventually('the daemon sampled the fixture bytes', async () => {
+      assert.equal((await cluster.state(node)).memory.daemonAdmissionBytes, bytes);
+    }, { timeout: 3000, interval: 25 });
+  }
+
+  try {
+    await plain();
+    const { socket } = await upgrade();
+    assert.ok(socket);
+    const full = await checkPlaces(1);
+    if (resource === 'memory') {
+      assert.ok(full.webSockets.inUse < full.webSockets.limitPerNode);
+      const memory = full.memory;
+      const claim = memory.daemonBudgetBytes - memory.daemonWebSocketClaimHeadroomBytes;
+      assert.ok(memory.daemonBudgetBytes - memory.daemonClaimHeadroomBytes > claim + 1);
+      assert.equal(memory.daemonSampleIntervalMs, 500);
+      assert.equal(memory.daemonSampleMaxAgeMs, 1500);
+      for (const reading of [claim + 1, claim]) {
+        await sample(reading);
+        const refusal = await upgrade();
+        assert.equal(refusal.status, 503);
+        assert.equal(refusal.code, 'OVERLOADED');
+        assert.equal(refusal.reason, 'node memory');
+        assert.equal(refusal.dispatched, false);
+        assert.equal(refusal.retryable, true);
+        await plain();
+        await checkPlaces(1);
+      }
+      await sample(memory.daemonWebSocketResumeBytes);
+    } else {
+      assert.equal(full.webSockets.limitPerNode, 1);
+      const refusal = await upgrade();
+      assert.equal(refusal.status, 503);
+      assert.equal(refusal.code, 'WEBSOCKET_NODE_CAPACITY');
+      assert.equal(refusal.reason, 'node descriptors');
+      assert.equal(refusal.inFlight, 1);
+      assert.equal(refusal.limit, 1);
+      assert.equal(refusal.dispatched, false);
+      assert.equal(refusal.retryable, true);
+      await plain();
+      await checkPlaces(1);
+    }
+    await close(socket);
+    await checkPlaces(0);
+    const resumed = await upgrade();
+    assert.ok(resumed.socket);
+    await checkPlaces(1);
+    await close(resumed.socket);
+    await checkPlaces(0);
+  } finally {
+    for (const socket of sockets) socket.terminate();
+  }
+}
