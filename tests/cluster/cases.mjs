@@ -1283,20 +1283,27 @@ async function durableIdleSharedReopen(cluster) {
   const first = await call();
   assert.equal(first.deliveries, 1);
   const [initial] = await prepared(1);
-  const before = await durableGeneration(cluster, node);
+  const before = await eventually('the first durable tree is published as resident', async () => {
+    const child = await durableGeneration(cluster, node);
+    assert.equal(child.lifecycle.durableAdmission.residentRoots, 1);
+    return child;
+  }, { interval: 25 });
   const priorRegistrations = await registrations();
   assert.deepEqual(priorRegistrations, ['connect', 'register']);
   const control = name => join(cluster.durableLifecycleGate, name);
   await writeFile(control('idle-offset-next'), '180000');
   await rename(control('idle-offset-next'), control('idle-offset-ms'));
+  let retired;
   await eventually('idle retirement drops the tree and preserves the cached home', async () => {
     const child = await durableGeneration(cluster, node);
     const admission = child.lifecycle.durableAdmission;
     assert.equal(child.pid, before.pid);
     assert.equal(child.generation, before.generation);
     assert.equal(admission.residentRoots, 0);
+    assert.equal(admission.idleRetirements, before.lifecycle.durableAdmission.idleRetirements + 1);
     assert.equal(admission.workerThreads, 1);
     assert.equal(admission.nativeSocketReservedDescriptors, 1);
+    retired = child;
   }, { interval: 50 });
 
   const reopened = await call();
@@ -1311,6 +1318,8 @@ async function durableIdleSharedReopen(cluster) {
   assert.deepEqual(await registrations(), priorRegistrations);
   console.log(JSON.stringify({ event: 'durable-idle-shared-reopen', owner: to.owner, session: to.session,
     originalSequence: from.sequence, reopenedSequence: to.sequence, deliveries: reopened.deliveries,
+    priorIdleRetirements: before.lifecycle.durableAdmission.idleRetirements,
+    idleRetirements: retired.lifecycle.durableAdmission.idleRetirements,
     durableConnections: priorRegistrations.filter(phase => phase === 'connect').length }));
 }
 
