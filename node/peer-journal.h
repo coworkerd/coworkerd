@@ -49,6 +49,25 @@ public:
     End end;
   };
 
+  // Pin a selected data file for indexed reads. Run opening and reading off
+  // the node loop. The caller owns generation selection and live eligibility.
+  class Reader {
+  public:
+    Reader(std::filesystem::path path, uint32_t recordLimit);
+    Reader(Reader&&) noexcept = default;
+    ~Reader() noexcept;
+
+    // Read one complete checked frame at exactly the supplied extent.
+    // Throw on an extent mismatch, invalid frame, read limit or I/O failure.
+    Entry read(Position position) const;
+
+  private:
+    std::filesystem::path path;
+    kj::AutoCloseFd fd;
+    const uint32_t recordLimit;
+    const uint64_t bytes;
+  };
+
   class Closed {
   public:
     Closed(Closed&&) noexcept = default;
@@ -92,6 +111,8 @@ private:
   static bool validateRecord(const PeerJournalSource& source, std::string_view encoded,
       uint32_t recordLimit, bool multipart, TransactionRecord& metadata);
   static uint64_t entryBytes(const PeerJournalSource& source, size_t encodedBytes);
+  static Scan scanFrame(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit,
+      kj::FunctionParam<void(Entry&&)>& visit);
   Position appendValidated(const PeerJournalSource& source, std::string_view encoded);
 
   std::filesystem::path path;
