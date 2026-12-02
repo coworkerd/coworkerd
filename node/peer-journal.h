@@ -169,4 +169,42 @@ private:
   bool failed = false;
 };
 
+// Startup scan for the data and control files in a quiescent journal directory.
+// The caller owns the directory and must validate its holder identity. Results
+// describe the files present on disk, without proving that no file is missing
+// or that a checked extent has completed sync.
+class PeerJournalRecovery {
+public:
+  enum class Kind { CONTROL, DATA };
+  enum class End { CLEAN, REPAIRABLE_TAIL, INCOMPLETE };
+
+  struct Limits {
+    uint32_t recordBytes;
+    uint64_t diskBytes;
+    size_t files;
+  };
+
+  struct Extent {
+    Kind kind;
+    uint64_t generation;
+    uint64_t bytes;
+    std::optional<PeerJournalFile::Scan> checked;
+  };
+
+  struct Scan {
+    End end = End::CLEAN;
+    uint64_t diskBytes = 0;
+    std::vector<Extent> extents;
+  };
+
+  // Preflight the directory bounds and names before calling either visitor.
+  // Visit checked controls before data, in increasing generation within each
+  // lane. A torn suffix can be repaired only in that lane's last nonempty file.
+  // Results and visits are provisional until startup has accepted the scan.
+  // I/O errors and invalid or over-budget layouts throw.
+  static Scan scan(const std::filesystem::path& directory, Limits limits,
+      kj::FunctionParam<void(uint64_t generation, PeerJournalControl&&)> visitControl,
+      kj::FunctionParam<void(uint64_t generation, PeerJournalFile::Entry&&)> visitData);
+};
+
 }  // namespace coworkerd

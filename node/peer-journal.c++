@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <functional>
 #include <utility>
 
@@ -449,6 +450,63 @@ PeerJournalFile::Scan PeerJournalControlFile::scan(const std::filesystem::path& 
   KJ_REQUIRE(status.st_size >= 0 && uint64_t(status.st_size) == size,
       "peer journal control file changed during scan", path.c_str());
   return {offset, End::COMPLETE};
+}
+
+PeerJournalRecovery::Scan PeerJournalRecovery::scan(const std::filesystem::path& directory, Limits limits,
+    kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
+    kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData) {
+  KJ_REQUIRE(std::filesystem::is_directory(std::filesystem::symlink_status(directory)),
+      "invalid peer journal directory", directory.c_str());
+  Scan result;
+  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+    const auto& path = entry.path();
+    KJ_REQUIRE(result.extents.size() < limits.files, "peer journal exceeds startup file budget", path.c_str());
+    KJ_REQUIRE(std::filesystem::is_regular_file(entry.symlink_status()),
+        "invalid peer journal directory entry", path.c_str());
+    const auto suffix = path.extension();
+    KJ_REQUIRE(suffix == ".control" || suffix == ".data", "unknown peer journal file type", path.c_str());
+    const auto number = path.stem().string();
+    uint64_t generation = 0;
+    const auto parsed = std::from_chars(number.data(), number.data() + number.size(), generation);
+    KJ_REQUIRE(parsed.ec == std::errc() && parsed.ptr == number.data() + number.size() &&
+        generation != 0 && generation != UINT64_MAX && number.front() != '0',
+        "invalid peer journal file generation", path.c_str());
+    const auto bytes = entry.file_size();
+    KJ_REQUIRE(bytes <= limits.diskBytes - result.diskBytes,
+        "peer journal exceeds startup disk budget", path.c_str());
+    result.diskBytes += bytes;
+    result.extents.push_back({suffix == ".control" ? Kind::CONTROL : Kind::DATA, generation, bytes, std::nullopt});
+  }
+  std::sort(result.extents.begin(), result.extents.end(), [](const Extent& a, const Extent& b) {
+    return std::tie(a.kind, a.generation) < std::tie(b.kind, b.generation);
+  });
+  using FileEnd = PeerJournalFile::Scan::End;
+  for (auto current = result.extents.begin(); current != result.extents.end(); ++current) {
+    auto& extent = *current;
+    if (extent.kind == Kind::CONTROL) {
+      const auto path = directory / (std::to_string(extent.generation) + ".control");
+      extent.checked = PeerJournalControlFile::scan(path, limits.recordBytes, [&](PeerJournalControl&& control) {
+        visitControl(extent.generation, std::move(control));
+      });
+    } else {
+      const auto path = directory / (std::to_string(extent.generation) + ".data");
+      extent.checked = PeerJournalFile::scan(path, limits.recordBytes, [&](PeerJournalFile::Entry&& entry) {
+        visitData(extent.generation, std::move(entry));
+      });
+    }
+    const bool complete = extent.checked->end == FileEnd::COMPLETE;
+    KJ_REQUIRE(complete ? extent.checked->through == extent.bytes : extent.checked->through < extent.bytes,
+        "peer journal file changed since discovery", directory.c_str(), extent.generation);
+    if (complete) continue;
+    const auto hasLaterBytes = [&](const Extent& later) { return later.kind == extent.kind && later.bytes != 0; };
+    if (extent.checked->end != FileEnd::TORN ||
+        std::any_of(current + 1, result.extents.end(), hasLaterBytes)) {
+      result.end = End::INCOMPLETE;
+      break;
+    }
+    result.end = End::REPAIRABLE_TAIL;
+  }
+  return result;
 }
 
 }  // namespace coworkerd
