@@ -4550,7 +4550,7 @@ public:
     handoffRead = std::make_unique<HandoffRead>();
   }
   bool canReleaseOriginalLegs(const WebSocketRelay& home) const {
-    return started && handoffRead && alsoIngress && !closing && !innerBroken && !outerBroken && tenant == home.tenant;
+    return started && handoffRead && !closing && !innerBroken && !outerBroken && tenant == home.tenant;
   }
   OriginalLegs releaseOriginalLegs() {
     handedOff = true;
@@ -5210,20 +5210,14 @@ public:
       auto& home = kj::downcast<WebSocketRelay>(*handoff.ready);
       if (home.readyForLocalHandoff()) {
         auto state = home.commitLocalHandoff(kj::mv(ingress), localIngressAt);
-        if (localIngressAt) {
-          kj::downcast<LocalWebSocketResponse>(inner).keepLocalManagedSocket(std::move(state));
-        } else {
-          forwardedManaged = std::move(state);
-        }
-        localHandoffCommitted = true;
-        server.webSockets().recordHandoffDisposition(localIngressAt ? "local-committed" : "forwarded-committed");
+        rememberHandoff(std::move(state));
         slot->report(101, "");
         slot->finish();
         auto pipe = kj::newWebSocketPipe();
         running = retireOrdinaryLeg(kj::mv(pipe.ends[1])).fork();
         return kj::mv(pipe.ends[0]);
       }
-      if (localIngressAt && home.canAcceptLocalHandoff()) {
+      if (home.canAcceptLocalHandoff()) {
         handoff.awaitingHome = kj::Promise<std::string>(std::string(home.managedId()));
       } else {
         server.webSockets().recordHandoffDisposition("local-leg-unavailable");
@@ -5260,7 +5254,7 @@ public:
     relay = kj::heap<WebSocketRelay>(server.webSockets(), server.clock(), WebSocketRegistry::Role::EXECUTION, std::move(identity),
         kj::mv(ingress), kj::mv(pipe.ends[1]), std::move(hooks));
     relay->setPlace(process->processId, process->generation);
-    if (localIngressAt && handoff.awaitingHome != kj::none) relay->awaitLocalHandoff();
+    if ((localIngressAt || forwardedRoot()) && handoff.awaitingHome != kj::none) relay->awaitLocalHandoff();
     if (slot->durable && slot->durableLog != nullptr)
       relay->holdObject(*slot->durableLog, slot->durableObject, process->processId, process->generation);
     if (nodeTransport) {
@@ -5284,7 +5278,7 @@ public:
       running = kj::mv(runningTransport);
     } else {
       auto transport = relay->run();
-      if (localIngressAt) {
+      if (localIngressAt || forwardedRoot()) {
         transport = kj::mv(transport).then([this] {
           localTransportEnded();
         }, [this](kj::Exception&& failure) {
@@ -5293,7 +5287,7 @@ public:
         });
       }
       running = kj::mv(transport).fork();
-      if (localIngressAt) {
+      if (localIngressAt || forwardedRoot()) {
         KJ_IF_SOME(wait, handoff.awaitingHome) {
           lateHandoff = kj::mv(wait).then([this, expiresAt = handoff.expiresAt](std::string homeId)
               -> kj::Promise<void> {
@@ -5359,6 +5353,16 @@ private:
   static void cancelForwardedHandoff(WebSocketRelay::ManagedInput& state) {
     state.lifetime.cancel(KJ_EXCEPTION(DISCONNECTED, "the forwarded WebSocket request ended"));
   }
+  void rememberHandoff(std::shared_ptr<WebSocketRelay::ManagedInput> state) {
+    if (localIngressAt) {
+      kj::downcast<LocalWebSocketResponse>(inner).keepLocalManagedSocket(std::move(state));
+    } else {
+      forwardedManaged = std::move(state);
+    }
+    localHandoffCommitted = true;
+    slot->server->webSockets().recordHandoffDisposition(
+        localIngressAt ? "local-committed" : "forwarded-committed");
+  }
   kj::Promise<void> retireOrdinaryLeg(kj::Own<kj::WebSocket> socket) {
     return retireWebSocketLeg(slot->server->clock(), kj::mv(socket)).then([this]() {
       auto& closed = KJ_ASSERT_NONNULL(localRelayClosed);
@@ -5378,12 +5382,11 @@ private:
       }
       if (home.readyForLocalHandoff(relay.get())) {
         auto original = relay->releaseOriginalLegs();
-        auto state = home.commitLocalHandoff(kj::mv(original.client), *localIngressAt,
+        auto state = home.commitLocalHandoff(kj::mv(original.client), localIngressAt,
             std::move(original.pendingClientRead), relay.get());
-        kj::downcast<LocalWebSocketResponse>(inner).keepLocalManagedSocket(std::move(state));
-        localHandoffCommitted = true;
-        server.webSockets().recordHandoffDisposition("local-committed");
-        server.webSockets().recordHandoffDisposition("local-committed-after-101");
+        rememberHandoff(std::move(state));
+        server.webSockets().recordHandoffDisposition(
+            localIngressAt ? "local-committed-after-101" : "forwarded-committed-after-101");
         lateRetirement = retireOrdinaryLeg(kj::mv(original.worker));
         co_return;
       }
@@ -5397,6 +5400,7 @@ private:
       relay = nullptr;
       return;
     }
+    if (!localIngressAt) return;
     bool graceExpired = relay->expiredCloseGrace();
     // The relay drops the borrowed client socket here. Keep the native pipe
     // until its HTTP request settles so it can return after a normal close.

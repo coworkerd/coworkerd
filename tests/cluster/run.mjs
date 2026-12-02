@@ -256,6 +256,9 @@ function defaultSuites() {
     ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER === '1' ? [{
       selected: [['websocket-parked-forwarded-handoff', forwardedParkedWebSocketHandoff]],
       options: {
+        ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER_LATE === '1' && {
+          controlDurableLifecycle: true, durableFixtureNodes: ['node-2'],
+        }),
         configureNode: node => ({
           processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
           ...(node === 'node-1' && { ingressPlacement: true, placement: { homeProbability: 1 } }),

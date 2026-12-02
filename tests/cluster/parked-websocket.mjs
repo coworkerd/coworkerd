@@ -319,24 +319,35 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
   const url = new URL(path, cluster.urls[ingress]);
   url.searchParams.set('name', object);
   url.protocol = 'ws:';
+  const ackGate = cluster.durableLifecycleGate && join(cluster.durableLifecycleGate, 'hold-socket-handoff-ack');
+  if (ackGate) await writeFile(ackGate, '');
   const socket = new WebSocket(url, { handshakeTimeout: 10000, perMessageDeflate: false });
   const next = event => once(socket, event,
     { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]) });
   socket.on('error', () => {});
   try {
     await next('open');
-    const managed = await eventually('the execution peer owns the parked socket', async () => {
+    const managed = await eventually('the durable socket opens on the execution peer', async () => {
       const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', home]);
       const open = logs.split('\n').filter(line => line.startsWith('[websocket] '))
         .map(line => JSON.parse(line.slice('[websocket] '.length)))
         .find(row => row.event === 'open' && row.role === 'execution' &&
           row.workerId === tenant.name + '/' + name && /^d\d/.test(row.processId));
       assert.ok(open?.invocationId);
-      const route = json(await request(cluster.urls[home], '/__coworkerd/state?managedSocket=' + open.invocationId,
-        { token: cluster.management }), 200, 'forwarded route');
-      assert.equal(route.route, 'forwarded-handoff');
       return open;
     });
+    const socketRoute = async () => json(await request(cluster.urls[home],
+      '/__coworkerd/state?managedSocket=' + managed.invocationId,
+      { token: cluster.management }), 200, 'forwarded route').route;
+    if (ackGate) {
+      assert.equal(await socketRoute(), 'managed');
+      const original = next('message');
+      socket.send('before the peer boundary');
+      assert.equal(JSON.parse((await original)[0].toString()).data, 'before the peer boundary');
+      await rm(ackGate);
+    }
+    await eventually('the execution peer owns the handed-off socket', async () =>
+      assert.equal(await socketRoute(), 'forwarded-handoff'));
     const states = await eventually('the ordinary peer bridge settles while the ingress relay stays open', async () => {
       const [front, back] = await Promise.all([cluster.state(ingress), cluster.state(home)]);
       assert.equal(front.webSockets.inUse, 1);
@@ -344,6 +355,9 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
       assert.equal(back.webSockets.inUse, 0);
       assert.equal(back.webSockets.execution.open, 1);
       assert.equal(back.webSockets.handoffDispositions['forwarded-committed'], 1);
+      if (ackGate) assert.equal(back.webSockets.handoffDispositions['forwarded-committed-after-101'], 1);
+      const ordinary = back.processes.entries.find(row => row.processClass === 'ordinary' && row.state === 'ready');
+      assert.equal(ordinary?.openContexts, 0, 'the former ordinary native context is released');
       const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', home]);
       assert.ok(logs.split('\n').filter(line => line.startsWith('[phase-time] '))
         .map(line => JSON.parse(line.slice('[phase-time] '.length)))
@@ -369,6 +383,7 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
       assert.equal(back.webSockets.execution.open, 0);
     });
   } finally {
+    if (ackGate) await rm(ackGate, { force: true });
     socket.terminate();
   }
 }
