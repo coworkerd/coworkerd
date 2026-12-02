@@ -2759,7 +2759,7 @@ public:
       childEnvironment.push_back(
           "COWORKERD_ORDINARY_COPY_LINGER_MS=" + std::to_string(config.ordinaryCopyLingerMs));
       childEnvironment.push_back("COWORKERD_ORDINARY_CPU_PERMILLE=" +
-          std::to_string(std::max<uint64_t>(1, availableProcessCpuCapacity() * 1000)));
+          std::to_string(uint64_t{700}));
     }
     childEnvironment.push_back("COWORKERD_THREADED_WASM_MAX_MIB=" + std::to_string(p->wasmMemoryCapMiB));
     childEnvironment.push_back("COWORKERD_THREADED_IDLE_EVICT_MS=" + std::to_string(config.idleEvictMs));
