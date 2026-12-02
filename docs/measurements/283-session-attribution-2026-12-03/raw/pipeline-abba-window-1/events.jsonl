@@ -1,0 +1,4 @@
+{"at": "2026-12-03T03:07:06.502398+08:00", "kind": "start", "command": ["bash", "/evidence/run-pipeline-abba.sh", "/evidence/pipeline-abba-1"]}
+{"at": "2026-12-03T03:07:06.504272+08:00", "kind": "child", "pid": 37117}
+{"at": "2026-12-03T03:10:44.336542+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T03:10:44.337355+08:00", "kind": "released"}

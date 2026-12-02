@@ -1,0 +1,287 @@
+{
+  "windows": [
+    {
+      "side": "baseline",
+      "round": 1,
+      "clients": 8,
+      "exit": 0,
+      "n": 27891,
+      "rps": 4647.644831027269,
+      "medianMs": 1.6631250000000364,
+      "p99Ms": 2.3832500000007713,
+      "internalProbes": 0,
+      "warmAndMeasurementNs": [
+        686928633566609,
+        686936636379613
+      ],
+      "lifecycleSamples": 79,
+      "trialObserver": {
+        "samples": 280,
+        "missedPublications": 0
+      },
+      "windowPublicationGaps": [],
+      "firstOwner": 1,
+      "firstOwnerObservedPeakPermille": 507,
+      "allOwnerObservedPeaksPermille": {
+        "1": 507
+      },
+      "maxCopyThreads": 1,
+      "maxReportedOwners": 1,
+      "copyStartsBefore": 2,
+      "copyStartsAfter": 2,
+      "nodeCpu": 56.656241889830824,
+      "childCpu": 51.657161723081046,
+      "childBusiestCpu": 49.32425764526448
+    },
+    {
+      "side": "baseline",
+      "round": 1,
+      "clients": 32,
+      "exit": 0,
+      "n": 25180,
+      "rps": 4193.293160920942,
+      "medianMs": 7.332042000000001,
+      "p99Ms": 19.150666000000456,
+      "internalProbes": 0,
+      "warmAndMeasurementNs": [
+        686937930295155,
+        686945941411367
+      ],
+      "lifecycleSamples": 80,
+      "trialObserver": {
+        "samples": 280,
+        "missedPublications": 0
+      },
+      "windowPublicationGaps": [],
+      "firstOwner": 1,
+      "firstOwnerObservedPeakPermille": 550,
+      "allOwnerObservedPeaksPermille": {
+        "1": 550
+      },
+      "maxCopyThreads": 1,
+      "maxReportedOwners": 1,
+      "copyStartsBefore": 2,
+      "copyStartsAfter": 3,
+      "nodeCpu": 55.12232074125622,
+      "childCpu": 50.792470773665094,
+      "childBusiestCpu": 48.29448040774714
+    },
+    {
+      "side": "candidate",
+      "round": 2,
+      "clients": 8,
+      "exit": 0,
+      "n": 27521,
+      "rps": 4586.1268764126835,
+      "medianMs": 1.6836249999996653,
+      "p99Ms": 2.300999999999931,
+      "internalProbes": 0,
+      "warmAndMeasurementNs": [
+        686986111095676,
+        686994113806013
+      ],
+      "lifecycleSamples": 79,
+      "trialObserver": {
+        "samples": 280,
+        "missedPublications": 0
+      },
+      "windowPublicationGaps": [],
+      "firstOwner": 1,
+      "firstOwnerObservedPeakPermille": 527,
+      "allOwnerObservedPeaksPermille": {
+        "1": 527
+      },
+      "maxCopyThreads": 1,
+      "maxReportedOwners": 1,
+      "copyStartsBefore": 2,
+      "copyStartsAfter": 2,
+      "nodeCpu": 57.491143939623406,
+      "childCpu": 52.32527303490362,
+      "childBusiestCpu": 49.82565808100695
+    },
+    {
+      "side": "candidate",
+      "round": 2,
+      "clients": 32,
+      "exit": 0,
+      "n": 22912,
+      "rps": 3815.48751534858,
+      "medianMs": 8.063708000000588,
+      "p99Ms": 16.974833999999646,
+      "internalProbes": 0,
+      "warmAndMeasurementNs": [
+        686995501088806,
+        687003512871393
+      ],
+      "lifecycleSamples": 79,
+      "trialObserver": {
+        "samples": 280,
+        "missedPublications": 0
+      },
+      "windowPublicationGaps": [],
+      "firstOwner": 1,
+      "firstOwnerObservedPeakPermille": 540,
+      "allOwnerObservedPeaksPermille": {
+        "1": 540
+      },
+      "maxCopyThreads": 1,
+      "maxReportedOwners": 1,
+      "copyStartsBefore": 2,
+      "copyStartsAfter": 3,
+      "nodeCpu": 55.45379463211754,
+      "childCpu": 50.457957277872715,
+      "childBusiestCpu": 48.29309442436663
+    },
+    {
+      "side": "candidate",
+      "round": 3,
+      "clients": 8,
+      "exit": 0,
+      "n": 27301,
+      "rps": 4549.194622054994,
+      "medianMs": 1.701708000000508,
+      "p99Ms": 2.309832999999344,
+      "internalProbes": 0,
+      "warmAndMeasurementNs": [
+        687038044612367,
+        687046048032162
+      ],
+      "lifecycleSamples": 79,
+      "trialObserver": {
+        "samples": 276,
+        "missedPublications": 0
+      },
+      "windowPublicationGaps": [],
+      "firstOwner": 1,
+      "firstOwnerObservedPeakPermille": 511,
+      "allOwnerObservedPeaksPermille": {
+        "1": 511
+      },
+      "maxCopyThreads": 1,
+      "maxReportedOwners": 1,
+      "copyStartsBefore": 2,
+      "copyStartsAfter": 2,
+      "nodeCpu": 57.48771636969243,
+      "childCpu": 52.32215344951717,
+      "childBusiestCpu": 49.8226875204001
+    },
+    {
+      "side": "candidate",
+      "round": 3,
+      "clients": 32,
+      "exit": 0,
+      "n": 22816,
+      "rps": 3799.840639053681,
+      "medianMs": 8.086667000000034,
+      "p99Ms": 17.157207999999628,
+      "internalProbes": 0,
+      "warmAndMeasurementNs": [
+        687047333685954,
+        687055344997583
+      ],
+      "lifecycleSamples": 80,
+      "trialObserver": {
+        "samples": 276,
+        "missedPublications": 0
+      },
+      "windowPublicationGaps": [],
+      "firstOwner": 1,
+      "firstOwnerObservedPeakPermille": 537,
+      "allOwnerObservedPeaksPermille": {
+        "1": 537
+      },
+      "maxCopyThreads": 1,
+      "maxReportedOwners": 1,
+      "copyStartsBefore": 2,
+      "copyStartsAfter": 3,
+      "nodeCpu": 55.29221126252727,
+      "childCpu": 50.46246991730651,
+      "childBusiestCpu": 48.29741345220755
+    },
+    {
+      "side": "baseline",
+      "round": 4,
+      "clients": 8,
+      "exit": 0,
+      "n": 26115,
+      "rps": 4351.810175711204,
+      "medianMs": 1.779167000000598,
+      "p99Ms": 2.338875000000371,
+      "internalProbes": 0,
+      "warmAndMeasurementNs": [
+        687090121931015,
+        687098125202811
+      ],
+      "lifecycleSamples": 79,
+      "trialObserver": {
+        "samples": 278,
+        "missedPublications": 1
+      },
+      "windowPublicationGaps": [],
+      "firstOwner": 1,
+      "firstOwnerObservedPeakPermille": 511,
+      "allOwnerObservedPeaksPermille": {
+        "1": 511
+      },
+      "maxCopyThreads": 1,
+      "maxReportedOwners": 1,
+      "copyStartsBefore": 2,
+      "copyStartsAfter": 2,
+      "nodeCpu": 56.157764856009024,
+      "childCpu": 52.49167931644761,
+      "childBusiestCpu": 49.99207553947391
+    },
+    {
+      "side": "baseline",
+      "round": 4,
+      "clients": 32,
+      "exit": 0,
+      "n": 24441,
+      "rps": 4070.156675622883,
+      "medianMs": 7.5457500000002256,
+      "p99Ms": 19.35287500000004,
+      "internalProbes": 0,
+      "warmAndMeasurementNs": [
+        687099377554811,
+        687107388036523
+      ],
+      "lifecycleSamples": 79,
+      "trialObserver": {
+        "samples": 278,
+        "missedPublications": 1
+      },
+      "windowPublicationGaps": [],
+      "firstOwner": 1,
+      "firstOwnerObservedPeakPermille": 516,
+      "allOwnerObservedPeaksPermille": {
+        "1": 516
+      },
+      "maxCopyThreads": 1,
+      "maxReportedOwners": 1,
+      "copyStartsBefore": 2,
+      "copyStartsAfter": 3,
+      "nodeCpu": 55.78750813525084,
+      "childCpu": 50.29202225924106,
+      "childBusiestCpu": 47.96060400881266
+    }
+  ],
+  "comparisons": [
+    {
+      "clients": 8,
+      "baselineRps": 4499.729387969317,
+      "candidateRps": 4567.66019875054,
+      "changePercent": 1.509664358102203,
+      "baselineWindows": 2,
+      "candidateWindows": 2
+    },
+    {
+      "clients": 32,
+      "baselineRps": 4131.724397714897,
+      "candidateRps": 3807.6644270248125,
+      "changePercent": -7.843213619701017,
+      "baselineWindows": 2,
+      "candidateWindows": 2
+    }
+  ],
+  "invalid": []
+}

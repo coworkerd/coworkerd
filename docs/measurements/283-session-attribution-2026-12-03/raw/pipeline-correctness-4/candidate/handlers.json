@@ -1,0 +1,37 @@
+[
+  {
+    "marker": "pipeline-handler",
+    "id": "warm",
+    "instance": "cd20b2bd-cb76-4ca7-a10d-14290202da1c",
+    "calls": 1,
+    "body": ""
+  },
+  {
+    "marker": "pipeline-handler",
+    "id": "fenced-reselected",
+    "instance": "95e6cb61-8892-48c9-a8d1-5660aa810d48",
+    "calls": 1,
+    "body": ""
+  },
+  {
+    "marker": "pipeline-handler",
+    "id": "after-descriptors",
+    "instance": "95e6cb61-8892-48c9-a8d1-5660aa810d48",
+    "calls": 2,
+    "body": ""
+  },
+  {
+    "marker": "pipeline-handler",
+    "id": "after-memory",
+    "instance": "95e6cb61-8892-48c9-a8d1-5660aa810d48",
+    "calls": 3,
+    "body": ""
+  },
+  {
+    "marker": "pipeline-handler",
+    "id": "body-preserved",
+    "instance": "95e6cb61-8892-48c9-a8d1-5660aa810d48",
+    "calls": 4,
+    "body": "not-empty"
+  }
+]

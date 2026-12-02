@@ -1,0 +1,55 @@
+{
+  "clientImage": "node:22-trixie@sha256:f92a4668ece057eff6b83ed531b5f6277892b5c8fa8c1df4ea4ef470bf92b91e",
+  "baseline": {
+    "checkout": "/runner/codes/coworkerd-283-after",
+    "product": "453a78e3419a1fe53798dc4be6251e869383a1b3",
+    "productTree": "0588fbd476eb1cdbccd79adfd533b4797bcfcf0b",
+    "workerd": "a191065a2ea566437010612732a1acac3e59219b",
+    "workerdTree": "992b139b0bd4eb310b76b4860fbd5e22c7b88eda",
+    "archiveSha256": "d3acf033ad134fdc78b4f12d6bd38491f6c4075126e8a8df66280ddbd1efffb0",
+    "bin": "/evidence/node-experiments/after-control/bin",
+    "kernel": "/evidence/inputs/candidate/kernel",
+    "binarySha256": {
+      "coworkerd": "933532704e1446ea418299bea293adc38f15d3169e389795b5b45dc29de59126",
+      "coworkerd-apiserver": "8bb6efbf58d6edee2e4e9e2ed445d61591b456c15a4ae313ad1541e5e2455c1d",
+      "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+      "workerd": "73a75f185b7190c2a724ce494c935f7f9ff17a9eec3b1c446cb632e5b029c824",
+      "coworkerd-threaded": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+    },
+    "diagnostic": {
+      "label": "after-control",
+      "source": [
+        "453a78e3419a1fe53798dc4be6251e869383a1b3",
+        "0588fbd476eb1cdbccd79adfd533b4797bcfcf0b"
+      ],
+      "patchSha256": null,
+      "compilerCacheSha256": "def65ba92151b534463aaae93890b03381def4312a3980d17e2c118f5726472e"
+    }
+  },
+  "candidate": {
+    "checkout": "/runner/codes/coworkerd-283-pipeline",
+    "product": "453a78e3419a1fe53798dc4be6251e869383a1b3",
+    "productTree": "0588fbd476eb1cdbccd79adfd533b4797bcfcf0b",
+    "workerd": "a191065a2ea566437010612732a1acac3e59219b",
+    "workerdTree": "992b139b0bd4eb310b76b4860fbd5e22c7b88eda",
+    "archiveSha256": "d3acf033ad134fdc78b4f12d6bd38491f6c4075126e8a8df66280ddbd1efffb0",
+    "bin": "/evidence/node-experiments/after-pipeline/bin",
+    "kernel": "/evidence/inputs/candidate/kernel",
+    "binarySha256": {
+      "coworkerd": "f5e1c7c7d476fe861aab200c1731369f6a42660f2105cb1f1745f8a53c0efb33",
+      "coworkerd-apiserver": "8bb6efbf58d6edee2e4e9e2ed445d61591b456c15a4ae313ad1541e5e2455c1d",
+      "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+      "workerd": "73a75f185b7190c2a724ce494c935f7f9ff17a9eec3b1c446cb632e5b029c824",
+      "coworkerd-threaded": "4a6c59374cae622464d35bf52de2e12c75a669bf8d898eb23be04b8fe02adb44"
+    },
+    "diagnostic": {
+      "source": [
+        "453a78e3419a1fe53798dc4be6251e869383a1b3",
+        "0588fbd476eb1cdbccd79adfd533b4797bcfcf0b"
+      ],
+      "patchSha256": "f26639470f298983c1d5bd5e5a1540ab9d201b26d739172ea9d42bf69d95a42b"
+    }
+  },
+  "testKernel": "/evidence/diagnostic-kernels/ordinary-test/coworkerd-threaded-ordinary-test",
+  "testKernelSha256": "a36372e27c8d5cadbc04a32b808fb3877e6d7b88fa31abe3e82cdaaee002125b"
+}

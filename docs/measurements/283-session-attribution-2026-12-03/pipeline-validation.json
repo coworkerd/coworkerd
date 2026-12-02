@@ -1,0 +1,7 @@
+{
+  "checks": [
+    "Eight published ABBA windows: exact counts, rates, raw-latency p99 and full-log probe joins recomputed",
+    "Published raw child rings and full node stage logs independently rejoined; all stage quantiles exactly reproduced"
+  ],
+  "allPassed": true
+}

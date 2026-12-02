@@ -1,0 +1,4 @@
+{"at": "2026-12-03T02:55:36.656924+08:00", "kind": "start", "command": ["bash", "-c", "set -e; R=/evidence; bash \"$R/build-pipeline.sh\"; bash \"$R/build-ordinary-test.sh\""]}
+{"at": "2026-12-03T02:55:36.658748+08:00", "kind": "child", "pid": 33086}
+{"at": "2026-12-03T02:56:38.151954+08:00", "kind": "exit", "exit": 1}
+{"at": "2026-12-03T02:56:39.832429+08:00", "kind": "released"}

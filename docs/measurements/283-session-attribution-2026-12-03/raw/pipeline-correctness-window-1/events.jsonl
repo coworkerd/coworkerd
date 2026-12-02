@@ -1,0 +1,4 @@
+{"at": "2026-12-03T02:59:00.687357+08:00", "kind": "start", "command": ["bash", "/evidence/run-pipeline-correctness.sh"]}
+{"at": "2026-12-03T02:59:00.689450+08:00", "kind": "child", "pid": 34233}
+{"at": "2026-12-03T02:59:42.787260+08:00", "kind": "exit", "exit": 1}
+{"at": "2026-12-03T02:59:43.603297+08:00", "kind": "released"}

@@ -1,0 +1,4 @@
+{"at": "2026-12-03T03:04:09.281152+08:00", "kind": "start", "command": ["/runner/.nvm/versions/node/v26.2.0/bin/node", "/evidence/pipeline-correctness-3/helper.mjs", "/evidence/pipeline-correctness-3"]}
+{"at": "2026-12-03T03:04:09.282152+08:00", "kind": "child", "pid": 35880}
+{"at": "2026-12-03T03:04:43.280960+08:00", "kind": "exit", "exit": 1}
+{"at": "2026-12-03T03:04:43.282113+08:00", "kind": "released"}

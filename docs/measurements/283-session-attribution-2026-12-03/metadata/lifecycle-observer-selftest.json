@@ -1,0 +1,1 @@
+{"passed": true, "record": {"monotonicNs": 686632741494682, "unixNs": 1796238159167856338, "publication": 1, "lifecycle": {"ordinaryServer": "threaded", "copyThreads": 1, "copyOwners": [{"instance": 1, "cpuPermille": 745}]}}, "summary": {"samples": 1, "missedPublications": 0}}

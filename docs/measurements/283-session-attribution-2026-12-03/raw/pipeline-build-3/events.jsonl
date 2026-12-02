@@ -1,0 +1,4 @@
+{"at": "2026-12-03T03:01:30.881418+08:00", "kind": "start", "command": ["bash", "/evidence/build-pipeline.sh", "after-pipeline-v3"]}
+{"at": "2026-12-03T03:01:30.883515+08:00", "kind": "child", "pid": 34996}
+{"at": "2026-12-03T03:01:57.268569+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T03:01:58.339899+08:00", "kind": "released"}

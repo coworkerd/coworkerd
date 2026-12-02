@@ -1,0 +1,912 @@
+[
+  {
+    "index": 0,
+    "offset": 0,
+    "length": 96,
+    "firstChunkNs": 686808292912930,
+    "lastChunkNs": 686808292915096,
+    "ioSequences": [
+      2
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808292928596,
+    "envelope": {
+      "return": {
+        "answerId": 0,
+        "releaseParamCaps": true,
+        "results": {
+          "capTable": [
+            {
+              "senderHosted": 0,
+              "attachedFd": 255
+            }
+          ]
+        },
+        "noFinishNeeded": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 1,
+    "offset": 96,
+    "length": 232,
+    "firstChunkNs": 686808292916180,
+    "lastChunkNs": 686808292917221,
+    "ioSequences": [
+      2
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808292928596,
+    "envelope": {
+      "return": {
+        "answerId": 2,
+        "releaseParamCaps": false,
+        "results": {
+          "capTable": [
+            {
+              "senderHosted": 1,
+              "attachedFd": 255
+            }
+          ]
+        },
+        "noFinishNeeded": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 2,
+    "offset": 328,
+    "length": 104,
+    "firstChunkNs": 686808293684388,
+    "lastChunkNs": 686808293685930,
+    "ioSequences": [
+      4
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808293689471,
+    "envelope": {
+      "return": {
+        "answerId": 0,
+        "releaseParamCaps": false,
+        "results": {
+          "capTable": [
+            {
+              "senderHosted": 2,
+              "attachedFd": 255
+            }
+          ]
+        },
+        "noFinishNeeded": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 3,
+    "offset": 432,
+    "length": 168,
+    "firstChunkNs": 686808303205513,
+    "lastChunkNs": 686808303207888,
+    "ioSequences": [
+      5
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808303220263,
+    "envelope": {
+      "call": {
+        "questionId": 0,
+        "target": {
+          "importedCap": 1
+        },
+        "interfaceId": "16875645794291246010",
+        "methodId": 0,
+        "params": {
+          "capTable": []
+        },
+        "sendResultsTo": {
+          "caller": null
+        },
+        "allowThirdPartyTailCall": false,
+        "noPromisePipelining": false,
+        "onlyPromisePipeline": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 4,
+    "offset": 600,
+    "length": 144,
+    "firstChunkNs": 686808303208471,
+    "lastChunkNs": 686808303208971,
+    "ioSequences": [
+      5
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808303220263,
+    "envelope": {
+      "call": {
+        "questionId": 1,
+        "target": {
+          "promisedAnswer": {
+            "questionId": 0,
+            "transform": [
+              {
+                "getPointerField": 0
+              }
+            ]
+          }
+        },
+        "interfaceId": "14385233756522836821",
+        "methodId": 0,
+        "params": {
+          "capTable": []
+        },
+        "sendResultsTo": {
+          "caller": null
+        },
+        "allowThirdPartyTailCall": false,
+        "noPromisePipelining": false,
+        "onlyPromisePipeline": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 5,
+    "offset": 744,
+    "length": 352,
+    "firstChunkNs": 686808303209471,
+    "lastChunkNs": 686808303209930,
+    "ioSequences": [
+      5
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808303220263,
+    "envelope": {
+      "call": {
+        "questionId": 2,
+        "target": {
+          "promisedAnswer": {
+            "questionId": 0,
+            "transform": [
+              {
+                "getPointerField": 0
+              }
+            ]
+          }
+        },
+        "interfaceId": "14385233756522836821",
+        "methodId": 1,
+        "params": {
+          "capTable": []
+        },
+        "sendResultsTo": {
+          "caller": null
+        },
+        "allowThirdPartyTailCall": false,
+        "noPromisePipelining": true,
+        "onlyPromisePipeline": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 6,
+    "offset": 1096,
+    "length": 40,
+    "firstChunkNs": 686808303391221,
+    "lastChunkNs": 686808303392013,
+    "ioSequences": [
+      8
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808303401346,
+    "envelope": {
+      "finish": {
+        "questionId": 0,
+        "releaseResultCaps": false,
+        "requireEarlyCancellationWorkaround": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 7,
+    "offset": 1136,
+    "length": 40,
+    "firstChunkNs": 686808303392513,
+    "lastChunkNs": 686808303393013,
+    "ioSequences": [
+      8
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808303401346,
+    "envelope": {
+      "finish": {
+        "questionId": 1,
+        "releaseResultCaps": false,
+        "requireEarlyCancellationWorkaround": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 8,
+    "offset": 1176,
+    "length": 72,
+    "firstChunkNs": 686808303393471,
+    "lastChunkNs": 686808303393971,
+    "ioSequences": [
+      8
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808303401346,
+    "envelope": {
+      "return": {
+        "answerId": 2,
+        "releaseParamCaps": false,
+        "results": {
+          "capTable": []
+        },
+        "noFinishNeeded": true
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 9,
+    "offset": 1248,
+    "length": 40,
+    "firstChunkNs": 686808303394471,
+    "lastChunkNs": 686808303394971,
+    "ioSequences": [
+      8
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808303401346,
+    "envelope": {
+      "release": {
+        "id": 1,
+        "referenceCount": 1
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 10,
+    "offset": 1288,
+    "length": 112,
+    "firstChunkNs": 686808303395430,
+    "lastChunkNs": 686808303395930,
+    "ioSequences": [
+      8
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808303401346,
+    "envelope": {
+      "call": {
+        "questionId": 0,
+        "target": {
+          "importedCap": 2
+        },
+        "interfaceId": "15197353652983076710",
+        "methodId": 1,
+        "params": {
+          "capTable": []
+        },
+        "sendResultsTo": {
+          "caller": null
+        },
+        "allowThirdPartyTailCall": false,
+        "noPromisePipelining": true,
+        "onlyPromisePipeline": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 11,
+    "offset": 1400,
+    "length": 40,
+    "firstChunkNs": 686808303674305,
+    "lastChunkNs": 686808303675013,
+    "ioSequences": [
+      10
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808303677805,
+    "envelope": {
+      "release": {
+        "id": 3,
+        "referenceCount": 1
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 12,
+    "offset": 1440,
+    "length": 40,
+    "firstChunkNs": 686808303675555,
+    "lastChunkNs": 686808303676013,
+    "ioSequences": [
+      10
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808303677805,
+    "envelope": {
+      "release": {
+        "id": 2,
+        "referenceCount": 1
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 13,
+    "offset": 1480,
+    "length": 232,
+    "firstChunkNs": 686808897756097,
+    "lastChunkNs": 686808897759680,
+    "ioSequences": [
+      12
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808897780055,
+    "envelope": {
+      "return": {
+        "answerId": 0,
+        "releaseParamCaps": false,
+        "results": {
+          "capTable": [
+            {
+              "senderHosted": 1,
+              "attachedFd": 255
+            }
+          ]
+        },
+        "noFinishNeeded": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 14,
+    "offset": 1712,
+    "length": 104,
+    "firstChunkNs": 686808899723097,
+    "lastChunkNs": 686808899725472,
+    "ioSequences": [
+      14
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808899740930,
+    "envelope": {
+      "return": {
+        "answerId": 0,
+        "releaseParamCaps": false,
+        "results": {
+          "capTable": [
+            {
+              "senderHosted": 2,
+              "attachedFd": 255
+            }
+          ]
+        },
+        "noFinishNeeded": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 15,
+    "offset": 1816,
+    "length": 112,
+    "firstChunkNs": 686808899726347,
+    "lastChunkNs": 686808899727138,
+    "ioSequences": [
+      14
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808899740930,
+    "envelope": {
+      "call": {
+        "questionId": 0,
+        "target": {
+          "importedCap": 2
+        },
+        "interfaceId": "13525803734866925098",
+        "methodId": 0,
+        "params": {
+          "capTable": []
+        },
+        "sendResultsTo": {
+          "caller": null
+        },
+        "allowThirdPartyTailCall": false,
+        "noPromisePipelining": true,
+        "onlyPromisePipeline": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 16,
+    "offset": 1928,
+    "length": 216,
+    "firstChunkNs": 686808899727930,
+    "lastChunkNs": 686808899728680,
+    "ioSequences": [
+      14
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808899740930,
+    "envelope": {
+      "call": {
+        "questionId": 1,
+        "target": {
+          "importedCap": 3
+        },
+        "interfaceId": "16875645794291246010",
+        "methodId": 0,
+        "params": {
+          "capTable": []
+        },
+        "sendResultsTo": {
+          "caller": null
+        },
+        "allowThirdPartyTailCall": false,
+        "noPromisePipelining": false,
+        "onlyPromisePipeline": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 17,
+    "offset": 2144,
+    "length": 144,
+    "firstChunkNs": 686808899729472,
+    "lastChunkNs": 686808899732013,
+    "ioSequences": [
+      14
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808899740930,
+    "envelope": {
+      "call": {
+        "questionId": 2,
+        "target": {
+          "promisedAnswer": {
+            "questionId": 1,
+            "transform": [
+              {
+                "getPointerField": 0
+              }
+            ]
+          }
+        },
+        "interfaceId": "14385233756522836821",
+        "methodId": 0,
+        "params": {
+          "capTable": []
+        },
+        "sendResultsTo": {
+          "caller": null
+        },
+        "allowThirdPartyTailCall": false,
+        "noPromisePipelining": false,
+        "onlyPromisePipeline": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 18,
+    "offset": 2288,
+    "length": 240,
+    "firstChunkNs": 686808899732847,
+    "lastChunkNs": 686808899733638,
+    "ioSequences": [
+      14
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808899740930,
+    "envelope": {
+      "call": {
+        "questionId": 3,
+        "target": {
+          "promisedAnswer": {
+            "questionId": 1,
+            "transform": [
+              {
+                "getPointerField": 0
+              }
+            ]
+          }
+        },
+        "interfaceId": "14385233756522836821",
+        "methodId": 1,
+        "params": {
+          "capTable": []
+        },
+        "sendResultsTo": {
+          "caller": null
+        },
+        "allowThirdPartyTailCall": false,
+        "noPromisePipelining": true,
+        "onlyPromisePipeline": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 19,
+    "offset": 2528,
+    "length": 40,
+    "firstChunkNs": 686808900338263,
+    "lastChunkNs": 686808900339763,
+    "ioSequences": [
+      16
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808900353555,
+    "envelope": {
+      "finish": {
+        "questionId": 1,
+        "releaseResultCaps": false,
+        "requireEarlyCancellationWorkaround": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 20,
+    "offset": 2568,
+    "length": 40,
+    "firstChunkNs": 686808900340597,
+    "lastChunkNs": 686808900341347,
+    "ioSequences": [
+      16
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808900353555,
+    "envelope": {
+      "finish": {
+        "questionId": 2,
+        "releaseResultCaps": false,
+        "requireEarlyCancellationWorkaround": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 21,
+    "offset": 2608,
+    "length": 112,
+    "firstChunkNs": 686808900342138,
+    "lastChunkNs": 686808900342930,
+    "ioSequences": [
+      16
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808900353555,
+    "envelope": {
+      "call": {
+        "questionId": 1,
+        "target": {
+          "importedCap": 4
+        },
+        "interfaceId": "15197353652983076710",
+        "methodId": 1,
+        "params": {
+          "capTable": []
+        },
+        "sendResultsTo": {
+          "caller": null
+        },
+        "allowThirdPartyTailCall": false,
+        "noPromisePipelining": true,
+        "onlyPromisePipeline": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 22,
+    "offset": 2720,
+    "length": 40,
+    "firstChunkNs": 686808900582597,
+    "lastChunkNs": 686808900583972,
+    "ioSequences": [
+      18
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808900599055,
+    "envelope": {
+      "release": {
+        "id": 5,
+        "referenceCount": 1
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 23,
+    "offset": 2760,
+    "length": 40,
+    "firstChunkNs": 686808900584638,
+    "lastChunkNs": 686808900585263,
+    "ioSequences": [
+      18
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808900599055,
+    "envelope": {
+      "release": {
+        "id": 4,
+        "referenceCount": 1
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 24,
+    "offset": 2800,
+    "length": 40,
+    "firstChunkNs": 686808900585888,
+    "lastChunkNs": 686808900586472,
+    "ioSequences": [
+      18
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808900599055,
+    "envelope": {
+      "release": {
+        "id": 1,
+        "referenceCount": 1
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 25,
+    "offset": 2840,
+    "length": 40,
+    "firstChunkNs": 686808900587097,
+    "lastChunkNs": 686808900587680,
+    "ioSequences": [
+      18
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808900599055,
+    "envelope": {
+      "finish": {
+        "questionId": 0,
+        "releaseResultCaps": true,
+        "requireEarlyCancellationWorkaround": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 26,
+    "offset": 2880,
+    "length": 72,
+    "firstChunkNs": 686808900588305,
+    "lastChunkNs": 686808900588888,
+    "ioSequences": [
+      18
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808900599055,
+    "envelope": {
+      "return": {
+        "answerId": 2,
+        "releaseParamCaps": false,
+        "results": {
+          "capTable": []
+        },
+        "noFinishNeeded": true
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 27,
+    "offset": 2952,
+    "length": 40,
+    "firstChunkNs": 686808900589513,
+    "lastChunkNs": 686808900590138,
+    "ioSequences": [
+      18
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808900599055,
+    "envelope": {
+      "release": {
+        "id": 3,
+        "referenceCount": 1
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 28,
+    "offset": 2992,
+    "length": 40,
+    "firstChunkNs": 686808900766930,
+    "lastChunkNs": 686808900767888,
+    "ioSequences": [
+      20
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808900775013,
+    "envelope": {
+      "release": {
+        "id": 2,
+        "referenceCount": 1
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 29,
+    "offset": 3032,
+    "length": 208,
+    "firstChunkNs": 686808914582930,
+    "lastChunkNs": 686808914585305,
+    "ioSequences": [
+      22
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808914600763,
+    "envelope": {
+      "return": {
+        "answerId": 0,
+        "releaseParamCaps": false,
+        "results": {
+          "capTable": []
+        },
+        "noFinishNeeded": true
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 30,
+    "offset": 3240,
+    "length": 40,
+    "firstChunkNs": 686808914586222,
+    "lastChunkNs": 686808914587055,
+    "ioSequences": [
+      22
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808914600763,
+    "envelope": {
+      "release": {
+        "id": 2,
+        "referenceCount": 1
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 31,
+    "offset": 3280,
+    "length": 40,
+    "firstChunkNs": 686808914587888,
+    "lastChunkNs": 686808914588680,
+    "ioSequences": [
+      22
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686808914600763,
+    "envelope": {
+      "release": {
+        "id": 1,
+        "referenceCount": 1
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 32,
+    "offset": 3320,
+    "length": 176,
+    "firstChunkNs": 686810054282347,
+    "lastChunkNs": 686810054284472,
+    "ioSequences": [
+      23
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686810054292180,
+    "envelope": {
+      "call": {
+        "questionId": 0,
+        "target": {
+          "importedCap": 0
+        },
+        "interfaceId": "15831271353994131182",
+        "methodId": 0,
+        "params": {
+          "capTable": []
+        },
+        "sendResultsTo": {
+          "caller": null
+        },
+        "allowThirdPartyTailCall": false,
+        "noPromisePipelining": true,
+        "onlyPromisePipeline": false
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 33,
+    "offset": 3496,
+    "length": 72,
+    "firstChunkNs": 686810054401889,
+    "lastChunkNs": 686810054402680,
+    "ioSequences": [
+      25
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686810054406180,
+    "envelope": {
+      "return": {
+        "answerId": 1,
+        "releaseParamCaps": false,
+        "results": {
+          "capTable": []
+        },
+        "noFinishNeeded": true
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 34,
+    "offset": 3568,
+    "length": 40,
+    "firstChunkNs": 686810054403389,
+    "lastChunkNs": 686810054404097,
+    "ioSequences": [
+      25
+    ],
+    "writeCompletedInCapture": true,
+    "writeCompletionNs": 686810054406180,
+    "envelope": {
+      "release": {
+        "id": 0,
+        "referenceCount": 1
+      }
+    },
+    "descriptorInvocationIds": []
+  },
+  {
+    "index": 35,
+    "offset": 3608,
+    "length": 120,
+    "firstChunkNs": 686810054734722,
+    "lastChunkNs": 686810054736805,
+    "ioSequences": [
+      26
+    ],
+    "writeCompletedInCapture": false,
+    "writeCompletionNs": null,
+    "envelope": {
+      "abort": {
+        "reason": "::read(fd, buffer, maxBytes): Connection reset by peer",
+        "obsoleteIsCallersFault": false,
+        "obsoleteDurability": 0,
+        "type": "disconnected"
+      }
+    },
+    "descriptorInvocationIds": []
+  }
+]

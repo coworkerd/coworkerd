@@ -1,0 +1,301 @@
+{
+  "baseline": {
+    "calls": [
+      {
+        "clientId": "warm",
+        "invocationId": "node-1.1-invocation-1",
+        "status": 200,
+        "handlerEntries": 1,
+        "jsStageEntries": 1,
+        "nativeAttempts": [
+          {
+            "outcome": "prepared",
+            "owner": 1,
+            "ownerIncarnation": 1,
+            "session": 1,
+            "sequence": 2,
+            "reservedOpenBytes": 5891
+          }
+        ]
+      },
+      {
+        "clientId": "fenced-reselected",
+        "invocationId": "node-1.1-invocation-2",
+        "status": 200,
+        "handlerEntries": 1,
+        "jsStageEntries": 1,
+        "nativeAttempts": [
+          {
+            "outcome": "refused",
+            "owner": 1,
+            "ownerIncarnation": 1,
+            "session": 1,
+            "sequence": 3,
+            "reservedOpenBytes": 5891,
+            "refusal": "fenced"
+          },
+          {
+            "outcome": "prepared",
+            "owner": 2,
+            "ownerIncarnation": 2,
+            "session": 2,
+            "sequence": 1,
+            "reservedOpenBytes": 5891
+          }
+        ]
+      },
+      {
+        "clientId": "refused-descriptors",
+        "invocationId": "node-1.1-invocation-3",
+        "status": 503,
+        "handlerEntries": 0,
+        "jsStageEntries": 0,
+        "nativeAttempts": [
+          {
+            "outcome": "refused",
+            "owner": 2,
+            "ownerIncarnation": 2,
+            "session": 2,
+            "sequence": 2,
+            "reservedOpenBytes": 5891,
+            "refusal": "capacity"
+          }
+        ]
+      },
+      {
+        "clientId": "after-descriptors",
+        "invocationId": "node-1.1-invocation-4",
+        "status": 200,
+        "handlerEntries": 1,
+        "jsStageEntries": 1,
+        "nativeAttempts": [
+          {
+            "outcome": "prepared",
+            "owner": 2,
+            "ownerIncarnation": 2,
+            "session": 2,
+            "sequence": 3,
+            "reservedOpenBytes": 5891
+          }
+        ]
+      },
+      {
+        "clientId": "refused-memory",
+        "invocationId": "node-1.1-invocation-5",
+        "status": 503,
+        "handlerEntries": 0,
+        "jsStageEntries": 0,
+        "nativeAttempts": [
+          {
+            "outcome": "refused",
+            "owner": 2,
+            "ownerIncarnation": 2,
+            "session": 2,
+            "sequence": 4,
+            "reservedOpenBytes": 5891,
+            "refusal": "capacity"
+          }
+        ]
+      },
+      {
+        "clientId": "after-memory",
+        "invocationId": "node-1.1-invocation-6",
+        "status": 200,
+        "handlerEntries": 1,
+        "jsStageEntries": 1,
+        "nativeAttempts": [
+          {
+            "outcome": "prepared",
+            "owner": 1,
+            "ownerIncarnation": 3,
+            "session": 3,
+            "sequence": 1,
+            "reservedOpenBytes": 5891
+          }
+        ]
+      },
+      {
+        "clientId": "body-preserved",
+        "invocationId": "node-1.1-invocation-7",
+        "status": 200,
+        "handlerEntries": 1,
+        "jsStageEntries": 1,
+        "nativeAttempts": [
+          {
+            "outcome": "prepared",
+            "owner": 1,
+            "ownerIncarnation": 3,
+            "session": 3,
+            "sequence": 2,
+            "reservedOpenBytes": 5891
+          }
+        ]
+      }
+    ],
+    "rings": [
+      {
+        "file": "cow283-stage-38-111.bin",
+        "n": 20,
+        "overflow": 0
+      },
+      {
+        "file": "cow283-stage-38-148.bin",
+        "n": 18,
+        "overflow": 0
+      },
+      {
+        "file": "cow283-stage-38-91.bin",
+        "n": 13,
+        "overflow": 0
+      }
+    ],
+    "allPassed": true
+  },
+  "candidate": {
+    "calls": [
+      {
+        "clientId": "warm",
+        "invocationId": "node-1.1-invocation-1",
+        "status": 200,
+        "handlerEntries": 1,
+        "jsStageEntries": 1,
+        "nativeAttempts": [
+          {
+            "outcome": "prepared",
+            "owner": 1,
+            "ownerIncarnation": 1,
+            "session": 1,
+            "sequence": 2,
+            "reservedOpenBytes": 5891
+          }
+        ]
+      },
+      {
+        "clientId": "fenced-reselected",
+        "invocationId": "node-1.1-invocation-2",
+        "status": 200,
+        "handlerEntries": 1,
+        "jsStageEntries": 1,
+        "nativeAttempts": [
+          {
+            "outcome": "refused",
+            "owner": 1,
+            "ownerIncarnation": 1,
+            "session": 1,
+            "sequence": 3,
+            "reservedOpenBytes": 5891,
+            "refusal": "fenced"
+          },
+          {
+            "outcome": "prepared",
+            "owner": 2,
+            "ownerIncarnation": 2,
+            "session": 2,
+            "sequence": 1,
+            "reservedOpenBytes": 5891
+          }
+        ]
+      },
+      {
+        "clientId": "refused-descriptors",
+        "invocationId": "node-1.1-invocation-3",
+        "status": 503,
+        "handlerEntries": 0,
+        "jsStageEntries": 0,
+        "nativeAttempts": [
+          {
+            "outcome": "refused",
+            "owner": 2,
+            "ownerIncarnation": 2,
+            "session": 2,
+            "sequence": 2,
+            "reservedOpenBytes": 5891,
+            "refusal": "capacity"
+          }
+        ]
+      },
+      {
+        "clientId": "after-descriptors",
+        "invocationId": "node-1.1-invocation-4",
+        "status": 200,
+        "handlerEntries": 1,
+        "jsStageEntries": 1,
+        "nativeAttempts": [
+          {
+            "outcome": "prepared",
+            "owner": 2,
+            "ownerIncarnation": 2,
+            "session": 2,
+            "sequence": 3,
+            "reservedOpenBytes": 5891
+          }
+        ]
+      },
+      {
+        "clientId": "refused-memory",
+        "invocationId": "node-1.1-invocation-5",
+        "status": 503,
+        "handlerEntries": 0,
+        "jsStageEntries": 0,
+        "nativeAttempts": [
+          {
+            "outcome": "refused",
+            "owner": 2,
+            "ownerIncarnation": 2,
+            "session": 2,
+            "sequence": 4,
+            "reservedOpenBytes": 5891,
+            "refusal": "capacity"
+          }
+        ]
+      },
+      {
+        "clientId": "after-memory",
+        "invocationId": "node-1.1-invocation-6",
+        "status": 200,
+        "handlerEntries": 1,
+        "jsStageEntries": 1,
+        "nativeAttempts": [
+          {
+            "outcome": "prepared",
+            "owner": 2,
+            "ownerIncarnation": 2,
+            "session": 2,
+            "sequence": 5,
+            "reservedOpenBytes": 5891
+          }
+        ]
+      },
+      {
+        "clientId": "body-preserved",
+        "invocationId": "node-1.1-invocation-7",
+        "status": 200,
+        "handlerEntries": 1,
+        "jsStageEntries": 1,
+        "nativeAttempts": [
+          {
+            "outcome": "prepared",
+            "owner": 2,
+            "ownerIncarnation": 2,
+            "session": 2,
+            "sequence": 6,
+            "reservedOpenBytes": 5891
+          }
+        ]
+      }
+    ],
+    "rings": [
+      {
+        "file": "cow283-stage-38-92.bin",
+        "n": 13,
+        "overflow": 0
+      },
+      {
+        "file": "cow283-stage-38-109.bin",
+        "n": 38,
+        "overflow": 0
+      }
+    ],
+    "allPassed": true
+  }
+}
