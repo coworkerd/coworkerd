@@ -243,10 +243,14 @@ function defaultSuites() {
     { selected: [['websocket-parked-lifecycle', cluster => checkNativeDurableEvents(cluster, 'socket', 4,
       parkedWebSocketLifecycle)]], options: {
       singleNode: true,
+      ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_LATE === '1' && {
+        controlDurableLifecycle: true, durableFixtureNodes: ['node-1'],
+      }),
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
       nodeEnvironment: () => ({
         COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1',
-        ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_COMMIT === '1' && { COWORKERD_TIMING: '1' }),
+        ...((process.env.COWORKERD_TEST_SOCKET_HANDOFF_COMMIT === '1' ||
+          process.env.COWORKERD_TEST_SOCKET_HANDOFF_LATE === '1') && { COWORKERD_TIMING: '1' }),
       }),
     } },
     ...[false, true].map(forwarding => ({

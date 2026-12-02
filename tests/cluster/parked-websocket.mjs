@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { eventually, json, request } from './cluster.mjs';
 
 export const parkedWorkerOptions = { wrangler: {
@@ -71,7 +73,8 @@ export async function setParkedHomeHold(endpoint, enabled, signal) {
 export async function parkedWebSocketLifecycle(cluster) {
   const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
   const [node] = cluster.nodes;
-  const expectHandoff = process.env.COWORKERD_TEST_SOCKET_HANDOFF_COMMIT === '1';
+  const expectLateHandoff = process.env.COWORKERD_TEST_SOCKET_HANDOFF_LATE === '1';
+  const expectHandoff = expectLateHandoff || process.env.COWORKERD_TEST_SOCKET_HANDOFF_COMMIT === '1';
   const expectProof = expectHandoff || process.env.COWORKERD_TEST_SOCKET_HANDOFF_PROOF === '1';
   const tenant = await cluster.tenant('parked-lifecycle');
   await cluster.deploy(tenant, 'socket', parkedWorker, parkedWorkerOptions);
@@ -82,6 +85,8 @@ export async function parkedWebSocketLifecycle(cluster) {
 
   const url = new URL(path + '/?hold', cluster.urls[node]);
   url.protocol = 'ws:';
+  const ackGate = expectLateHandoff ? join(cluster.durableLifecycleGate, 'hold-socket-handoff-ack') : null;
+  if (ackGate) await writeFile(ackGate, '');
   const ws = new WebSocket(url, { handshakeTimeout: 10000, perMessageDeflate: false });
   ws.on('error', () => {});
   const next = event => once(ws, event, { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]) });
@@ -137,7 +142,20 @@ export async function parkedWebSocketLifecycle(cluster) {
     });
     const route = () => request(cluster.urls[node], '/__coworkerd/state?managedSocket=' + managedOpen.invocationId,
       { token: cluster.management });
-    const activeRoute = json(await route(), 200, 'active WebSocket route');
+    let activeRoute = json(await route(), 200, 'active WebSocket route');
+    if (ackGate) {
+      assert.equal(activeRoute.route, 'managed');
+      ws.send('partially received ', { fin: false });
+      await rm(ackGate);
+      activeRoute = await eventually('the local route commits after 101', async () => {
+        const current = json(await route(), 200, 'late WebSocket route');
+        assert.equal(current.route, 'local-handoff');
+        return current;
+      }, { timeout: 2500, interval: 25 });
+      const reply = next('message');
+      ws.send('frame', { fin: true });
+      assert.equal(JSON.parse((await reply)[0].toString()).data, 'partially received frame');
+    }
     assert.equal(activeRoute.id, managedOpen.invocationId);
     if (expectHandoff) assert.equal(activeRoute.route, 'local-handoff');
     else if (!expectProof) assert.equal(activeRoute.route, 'managed');
@@ -161,6 +179,7 @@ export async function parkedWebSocketLifecycle(cluster) {
     }
     if (expectHandoff) {
       assert.equal(parked.webSockets.handoffDispositions['local-committed'], 1);
+      if (expectLateHandoff) assert.equal(parked.webSockets.handoffDispositions['local-committed-after-101'], 1);
       assert.equal(parked.webSockets.execution.open, 1, 'the ordinary relay retired while the socket stayed open');
       const ordinary = parked.processes.entries.find(
         row => row.processClass === 'ordinary' && row.state === 'ready');
@@ -215,6 +234,7 @@ export async function parkedWebSocketLifecycle(cluster) {
     assert.equal(json(await route(), 404, 'closed WebSocket route').code, 'WEBSOCKET_NOT_FOUND');
     await health();
   } finally {
+    if (ackGate) await rm(ackGate, { force: true });
     ws.terminate();
   }
 

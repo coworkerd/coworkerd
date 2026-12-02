@@ -613,8 +613,6 @@ using coworkerd::callPathPlatformFailure;
 
 void phaseTiming(const char* stage, double started, const std::shared_ptr<coworkerd::ProcessCall>& call = {});
 
-class WebSocketRelay;
-
 // ---- Inbound WebSocket connections (docs/compatibility.md, section 7) ----
 // A connection is a request whose Worker answered 101. It has a relay on the node whose ingress holds the client's
 // connection and one on the node that executes the Worker. When both roles are local, a single relay can serve both.
@@ -640,6 +638,10 @@ public:
     uint64_t generation = 0;
   protected:
     ~Relay() = default;
+  };
+  struct HandoffProof {
+    Relay* ready = nullptr;
+    kj::Maybe<kj::Promise<std::string>> awaitingHome;
   };
   // What a relay counted when it ended: the close code its outer side ended with (1006: no close frame), who closed
   // first, why the node ended it, its messages.
@@ -692,7 +694,13 @@ public:
     ++open[index(Role::INGRESS)][relay.tenant];
     ++openedTotal[index(Role::INGRESS)];
   }
-  void closed(Relay& relay, const Ended& ended, const std::optional<Ended>& localIngress = {}) {
+  void transferLocalIngress(Relay& from, Relay& to) {
+    KJ_ASSERT(from.alsoIngress && !to.serves(Role::INGRESS) && from.tenant == to.tenant);
+    from.alsoIngress = false;
+    to.alsoIngress = true;
+  }
+  void closed(Relay& relay, const Ended& ended, const std::optional<Ended>& localIngress = {},
+      bool handedOff = false) {
     relays.erase(&relay);
     if (const auto id = relay.managedId(); !id.empty()) {
       managed.erase(std::string(id));
@@ -705,6 +713,7 @@ public:
       if (!relay.serves(role)) continue;
       auto& tenants = open[index(role)];
       if (auto found = tenants.find(relay.tenant); found != tenants.end() && --found->second == 0) tenants.erase(found);
+      if (handedOff) continue;
       auto& totals = closedTotals[index(role)];
       const auto& result = role == Role::INGRESS && localIngress ? *localIngress : ended;
       ++totals.codes[std::to_string(result.code)];
@@ -733,29 +742,40 @@ public:
   void expireHandoff(std::string_view nonce) {
     if (auto found = handoffOffers.find(nonce); found != handoffOffers.end()) {
       ++handoffOutcomes["expired"];
+      if (found->second.awaitingHome && found->second.awaitingHome->isWaiting()) {
+        found->second.awaitingHome->fulfill(std::string());
+      }
       handoffOffers.erase(found);
     }
   }
-  void acknowledgeHandoffHome(std::string_view nonce, WebSocketRelay& home) {
+  void acknowledgeHandoffHome(std::string_view nonce, Relay& home) {
     auto offer = currentHandoff(nonce);
     if (offer == handoffOffers.end()) return;
     offer->second.home = &home;
-    if (offer->second.ordinary) recordHandoffDisposition("local-ack-after-101");
+    if (offer->second.awaitingHome && offer->second.awaitingHome->isWaiting()) {
+      offer->second.awaitingHome->fulfill(std::string(home.managedId()));
+    }
     recordHandoffProofs(offer);
   }
-  WebSocketRelay* proveOrdinaryHandoff(
+  HandoffProof proveOrdinaryHandoff(
       std::string_view nonce, const std::string& invocation, InvocationLeaseGeneration generation) {
     auto offer = currentHandoff(nonce);
-    if (offer == handoffOffers.end()) return nullptr;
+    if (offer == handoffOffers.end()) return {};
     const auto& parent = offer->second.parent;
     if (parent.invocationId != invocation || parent.generation != generation) {
       ++handoffOutcomes["ordinary-attempt-mismatch"];
-      return nullptr;
+      return {};
     }
+    if (offer->second.ordinary) return {};
     offer->second.ordinary = true;
     auto* home = offer->second.home;
+    if (home == nullptr) {
+      auto ready = kj::newPromiseAndFulfiller<std::string>();
+      offer->second.awaitingHome = kj::mv(ready.fulfiller);
+      return {nullptr, kj::mv(ready.promise)};
+    }
     recordHandoffProofs(offer);
-    return home;
+    return {home, kj::none};
   }
   void recordHandoffDisposition(std::string_view disposition) { ++handoffDispositions[std::string(disposition)]; }
   std::optional<std::string> managedSocketState(std::string_view id) const {
@@ -857,7 +877,8 @@ private:
     SocketHandoffParent parent;
     double expiresAt;
     bool ordinary = false;
-    WebSocketRelay* home = nullptr;
+    Relay* home = nullptr;
+    kj::Own<kj::PromiseFulfiller<std::string>> awaitingHome;
   };
   using HandoffOffers = std::map<std::string, HandoffOffer, std::less<>>;
   HandoffOffers::iterator currentHandoff(std::string_view nonce) {
@@ -4390,6 +4411,37 @@ public:
     // Destroying this end aborts both directions. Keep it through native response settlement.
     kj::Own<kj::WebSocket> attachmentPipe;
   };
+  // Keep the socket's next receive alive when its original consumer pauses.
+  // The new consumer takes the same complete frame, including a pending close.
+  struct HandoffRead {
+    kj::Promise<void> wait(kj::WebSocket& socket) {
+      if (reading == kj::none) {
+        reading = socket.receive(MAX_MESSAGE_BYTES).then(
+            [this](kj::WebSocket::Message value) { message = kj::mv(value); },
+            [this](kj::Exception&& error) { failure = kj::mv(error); }).fork();
+      }
+      return KJ_ASSERT_NONNULL(reading).addBranch();
+    }
+    kj::WebSocket::Message take() {
+      reading = kj::none;
+      KJ_IF_SOME(error, failure) {
+        auto rejected = kj::mv(error);
+        failure = kj::none;
+        kj::throwRecoverableException(kj::mv(rejected));
+      }
+      auto value = kj::mv(KJ_ASSERT_NONNULL(message));
+      message = kj::none;
+      return value;
+    }
+  private:
+    kj::Maybe<kj::WebSocket::Message> message;
+    kj::Maybe<kj::Exception> failure;
+    kj::Maybe<kj::ForkedPromise<void>> reading;
+  };
+  struct OriginalLegs {
+    kj::Own<kj::WebSocket> client, worker;
+    std::unique_ptr<HandoffRead> pendingClientRead;
+  };
   struct Hooks {
     std::function<void()> message;           // each message toward the Worker
     std::function<std::string()> limitCode;  // the code a limit ended the request with, "" when none did
@@ -4419,9 +4471,11 @@ public:
       if (direction.empty()) direction = "client";
     }
     registry.closed(*this, ended(),
-        alsoIngress ? std::optional(ended(WebSocketRegistry::Role::INGRESS)) : std::nullopt);
-    log("close", role);
-    if (alsoIngress) log("close", WebSocketRegistry::Role::INGRESS);
+        alsoIngress ? std::optional(ended(WebSocketRegistry::Role::INGRESS)) : std::nullopt, handedOff);
+    if (!handedOff) {
+      log("close", role);
+      if (alsoIngress) log("close", WebSocketRegistry::Role::INGRESS);
+    }
     if (hooks.ended) hooks.ended();
     if (managedInput && managedInput->local && managedInput->local->committed) {
       managedInput->local->closedFulfiller->fulfill();
@@ -4478,20 +4532,40 @@ public:
       std::string().swap(managedInput->handoffOffer);
     }));
   }
-  std::shared_ptr<ManagedInput> commitLocalHandoff(kj::Own<kj::WebSocket>& client, double ingressAt) {
+  bool readyForLocalHandoff() const {
     if (closing || outerBroken || managedWrites != 0 || managedInput->aborted ||
-        !managed->canParkOpen(managedOwner, durableGeneration, 0)) return {};
+        toClient != 0 || !managed->canParkOpen(managedOwner, durableGeneration, 0)) return false;
+    return managedInput->local && !managedInput->local->committed && !attached.fulfiller->isWaiting();
+  }
+  void awaitLocalHandoff() {
+    handoffRead = std::make_unique<HandoffRead>();
+  }
+  bool canReleaseOriginalLegs(const WebSocketRelay& home) const {
+    return started && handoffRead && alsoIngress && !closing && !innerBroken && !outerBroken &&
+        toWorker == 0 && toClient == 0 && tenant == home.tenant;
+  }
+  OriginalLegs releaseOriginalLegs() {
+    handedOff = true;
+    ordinaryHandoffReads.cancel(KJ_EXCEPTION(DISCONNECTED, "the ordinary WebSocket was handed off"));
+    return {kj::mv(outer), kj::mv(inner), std::move(handoffRead)};
+  }
+  std::shared_ptr<ManagedInput> commitLocalHandoff(kj::Own<kj::WebSocket> client, double ingressAt,
+      std::unique_ptr<HandoffRead> nextClientRead = {}, WebSocketRelay* previous = nullptr) {
     auto& local = *managedInput->local;
-    KJ_ASSERT(!local.committed && !alsoIngress && !attached.fulfiller->isWaiting());
+    KJ_ASSERT(readyForLocalHandoff() && !alsoIngress);
     local.committed = true;
     // The public response just sent 101. It has never started its first read.
     // Withdraw the read from the old binding before changing the managed leg.
     managedInput->read.cancel(KJ_EXCEPTION(DISCONNECTED, "the local WebSocket was handed off"));
     auto old = kj::mv(outer);
     outer = kj::mv(client);
+    handoffRead = std::move(nextClientRead);
     identity.ingressHandshakeMs = monotonicTimeMs() - ingressAt;
-    registry.openLocalIngress(*this);
-    log("open", WebSocketRegistry::Role::INGRESS);
+    if (previous) registry.transferLocalIngress(*previous, *this);
+    else {
+      registry.openLocalIngress(*this);
+      log("open", WebSocketRegistry::Role::INGRESS);
+    }
     registry.keepManagedTransport(retireWebSocketLeg(timer, kj::mv(old)).then([input = managedInput]() {
       input->local->retiredFulfiller->fulfill();
     }));
@@ -4565,12 +4639,12 @@ public:
     const auto configured = managed->configure({nodeEpoch, authority.getShardEpoch()},
         {authority.getInvocationId().cStr(), authority.getGeneration()}, std::move(response));
     if (configured && attached.fulfiller->isWaiting()) {
-      if (!managedInput->handoffOffer.empty()) registry.acknowledgeHandoffHome(managedInput->handoffOffer, *this);
       // The HTTP-over-Cap'n-Proto response still owns one end of the unused
       // upgrade pipe. Finish its response pump so this invocation releases the
       // home, while the node's relay continues on the real transport.
       if (managedInput->attachmentPipe.get() != nullptr) managedInput->attachmentPipe->disconnect();
       attached.fulfiller->fulfill();
+      acknowledgeHandoffHome();
     }
     return configured;
   }
@@ -4615,6 +4689,24 @@ public:
   kj::Own<kj::WebSocket> releaseWorkerSocket() { return kj::mv(inner); }
 
 private:
+  void acknowledgeHandoffHome() {
+    if (managedInput->handoffOffer.empty()) return;
+    if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
+      const auto gate = fs::path(test) / "hold-socket-handoff-ack";
+      std::error_code error;
+      if (fs::exists(gate, error)) {
+        tasks.add(timer.timeoutAfter(SOCKET_HANDOFF_OFFER_LIFETIME, waitForSocketTestGate(timer, gate))
+            .then([this]() {
+          if (!closing && !managedInput->handoffOffer.empty()) {
+            registry.acknowledgeHandoffHome(managedInput->handoffOffer, *this);
+          }
+        }));
+        return;
+      }
+    }
+    registry.acknowledgeHandoffHome(managedInput->handoffOffer, *this);
+  }
+
   // Serialize writes on each side, including writes initiated by goAway().
   // The relay owns the transport through completion of each queued write.
   class Writer {
@@ -4679,7 +4771,12 @@ private:
       try {
         if (managedInput->aborted)
           kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "the ingress request was canceled"));
-        message = co_await managedInput->read.wrap(outer->receive(MAX_MESSAGE_BYTES));
+        if (handoffRead) {
+          co_await managedInput->read.wrap(handoffRead->wait(*outer));
+          message = handoffRead->take();
+        } else {
+          message = co_await managedInput->read.wrap(outer->receive(MAX_MESSAGE_BYTES));
+        }
       } catch (const kj::Exception& error) {
         if (onOriginalLeg && managedInput->local && managedInput->local->committed) continue;
         transportError = error.getType() != kj::Exception::Type::DISCONNECTED;
@@ -4756,10 +4853,19 @@ private:
       kj::Maybe<kj::WebSocket::Message> received;
       bool failed = false;
       try {
-        received = co_await from.receive(MAX_MESSAGE_BYTES);
+        if (towardWorker && handoffRead) {
+          co_await ordinaryHandoffReads.wrap(handoffRead->wait(from));
+          if (handedOff) co_return;
+          received = handoffRead->take();
+        } else {
+          auto read = from.receive(MAX_MESSAGE_BYTES);
+          if (handoffRead) read = ordinaryHandoffReads.wrap(kj::mv(read));
+          received = co_await kj::mv(read);
+        }
       } catch (const kj::Exception&) {
         failed = true;
       }
+      if (handedOff) co_return;
       if (failed) { co_await sideFailed(!towardWorker); co_return; }
       auto message = kj::mv(KJ_ASSERT_NONNULL(received));
       if (message.is<kj::WebSocket::Close>()) {
@@ -4926,6 +5032,8 @@ private:
   std::string durableProcessId;
   uint64_t durableGeneration = 0;
   kj::Own<kj::WebSocket> outer, inner;
+  std::unique_ptr<HandoffRead> handoffRead;
+  kj::Canceler ordinaryHandoffReads;
   Writer outerWriter;
   std::optional<Writer> innerWriter;
   std::optional<ManagedSocket> managed;
@@ -4950,7 +5058,7 @@ private:
   kj::ForkedPromise<void> end = fulfilledBy(endFulfiller), innerDone = fulfilledBy(innerDoneFulfiller);
   kj::Promise<void> grace = nullptr;
   bool started = false, runEnded = false, closing = false, outerClosed = false, innerClosed = false, outerBroken = false,
-      innerBroken = false, innerFailed = false, closeGraceExpired = false;
+      innerBroken = false, innerFailed = false, closeGraceExpired = false, handedOff = false;
   // A parked home may adopt only during delivery. Its close reply can arrive later in the grace period.
   enum class SyntheticClose { NONE, DELIVERING, SETTLED };
   SyntheticClose syntheticClose = SyntheticClose::NONE;
@@ -5062,10 +5170,10 @@ public:
     }
     const bool nodeTransport = slot->durableLog && process->threadedDurableRole() &&
         server.socketDispatch() && validMarker;
-    WebSocketRelay* handoffHome = nullptr;
+    WebSocketRegistry::HandoffProof handoff;
     if (slot->root && !slot->durable && !requestLeaseEnded(slot->requestLease) &&
         marker.starts_with(SOCKET_HANDOFF_PREFIX)) {
-      handoffHome = server.webSockets().proveOrdinaryHandoff(
+      handoff = server.webSockets().proveOrdinaryHandoff(
           std::string_view(marker).substr(SOCKET_HANDOFF_PREFIX.size()), process->invocationId, slot->leaseGeneration);
     }
     kj::HttpHeaders publicHeaders(server.responseHeaders());
@@ -5082,8 +5190,10 @@ public:
     auto ingress = inner.acceptWebSocket(publicHeaders);
     process->upgradedToWebSocket = true;
     started = true;
-    if (handoffHome != nullptr && localIngressAt) {
-      if (auto state = handoffHome->commitLocalHandoff(ingress, *localIngressAt)) {
+    if (handoff.ready != nullptr && localIngressAt) {
+      auto& home = kj::downcast<WebSocketRelay>(*handoff.ready);
+      if (home.readyForLocalHandoff()) {
+        auto state = home.commitLocalHandoff(kj::mv(ingress), *localIngressAt);
         auto& local = kj::downcast<LocalWebSocketResponse>(inner);
         local.keepLocalManagedSocket(std::move(state));
         localHandoffCommitted = true;
@@ -5130,6 +5240,7 @@ public:
     relay = kj::heap<WebSocketRelay>(server.webSockets(), server.clock(), WebSocketRegistry::Role::EXECUTION, std::move(identity),
         kj::mv(ingress), kj::mv(pipe.ends[1]), std::move(hooks));
     relay->setPlace(process->processId, process->generation);
+    if (localIngressAt && handoff.awaitingHome != kj::none) relay->awaitLocalHandoff();
     if (slot->durable && slot->durableLog != nullptr)
       relay->holdObject(*slot->durableLog, slot->durableObject, process->processId, process->generation);
     if (nodeTransport) {
@@ -5162,6 +5273,13 @@ public:
         });
       }
       running = kj::mv(transport).fork();
+      if (localIngressAt) {
+        KJ_IF_SOME(wait, handoff.awaitingHome) {
+          lateHandoff = kj::mv(wait).then([this](std::string homeId) {
+            if (!homeId.empty()) completeLateLocalHandoff(homeId);
+          }).eagerlyEvaluate(nullptr);
+        }
+      }
     }
     return kj::mv(pipe.ends[0]);
   }
@@ -5194,6 +5312,9 @@ public:
     if (managedInput) managedInput->attachmentPipe = nullptr;
     if (relay.get() != nullptr) relay->innerSettled(kj::mv(failure));
     auto finished = KJ_ASSERT_NONNULL(running).addBranch();
+    KJ_IF_SOME(retiring, lateRetirement) {
+      return kj::joinPromisesFailFast(kj::arr(kj::mv(finished), kj::mv(retiring)));
+    }
     if (managedInput && managedInput->local) {
       return kj::mv(finished).exclusiveJoin(managedInput->local->retired.addBranch());
     }
@@ -5201,7 +5322,34 @@ public:
   }
 
 private:
+  void completeLateLocalHandoff(const std::string& homeId) {
+    if (relay.get() == nullptr || requestLeaseEnded(slot->requestLease)) return;
+    auto& server = *slot->server;
+    auto* found = server.webSockets().managedSocket(homeId);
+    if (found == nullptr) return;
+    auto& home = kj::downcast<WebSocketRelay>(*found);
+    if (!relay->canReleaseOriginalLegs(home) || !home.readyForLocalHandoff()) {
+      server.webSockets().recordHandoffDisposition("local-leg-busy");
+      return;
+    }
+    auto original = relay->releaseOriginalLegs();
+    auto state = home.commitLocalHandoff(kj::mv(original.client), *localIngressAt,
+        std::move(original.pendingClientRead), relay.get());
+    kj::downcast<LocalWebSocketResponse>(inner).keepLocalManagedSocket(std::move(state));
+    localHandoffCommitted = true;
+    server.webSockets().recordHandoffDisposition("local-committed");
+    server.webSockets().recordHandoffDisposition("local-committed-after-101");
+    lateRetirement = retireWebSocketLeg(server.clock(), kj::mv(original.worker)).then([this]() {
+      auto& closed = KJ_ASSERT_NONNULL(localRelayClosed);
+      if (closed.fulfiller->isWaiting()) closed.fulfiller->fulfill(false);
+    }).eagerlyEvaluate(nullptr);
+  }
+
   void localTransportEnded() {
+    if (localHandoffCommitted) {
+      relay = nullptr;
+      return;
+    }
     bool graceExpired = relay->expiredCloseGrace();
     // The relay drops the borrowed client socket here. Keep the native pipe
     // until its HTTP request settles so it can return after a normal close.
@@ -5223,6 +5371,7 @@ private:
   kj::Own<kj::WebSocket> settlingSocket;
   kj::Own<WebSocketRelay> relay;
   kj::Maybe<kj::ForkedPromise<void>> running;  // destroyed before the relayed response
+  kj::Maybe<kj::Promise<void>> lateRetirement, lateHandoff;
 };
 
 // Keep the caller's upload promise on this side of the admission wrapper.
