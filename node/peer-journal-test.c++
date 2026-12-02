@@ -327,6 +327,63 @@ void shortWritePreservesCreditedPrefix(const std::filesystem::path& path) {
   KJ_REQUIRE(std::filesystem::file_size(path) == scan.through);
 }
 
+void readsPinnedJournalFrame(const std::filesystem::path& directory) {
+  const auto path = directory / "indexed.data";
+  const auto firstRecord = encodedRecord(SOURCE.nodeEpoch, 1);
+  const auto secondRecord = encodedRecord(SOURCE.nodeEpoch, 2);
+  PeerJournalFile::Position first, second;
+  auto laterSource = SOURCE;
+  ++laterSource.receiverEpoch;
+  {
+    PeerJournalFile writer(path, RECORD_LIMIT);
+    first = writer.append(SOURCE, firstRecord);
+    second = writer.append(laterSource, secondRecord);
+  }
+  const PeerJournalFile::Reader pinned(path, RECORD_LIMIT);
+  const auto read = pinned.read(second);
+  KJ_REQUIRE(second.offset != 0 && read.position.offset == second.offset && read.position.end == second.end);
+  KJ_REQUIRE(read.source.nodeId == SOURCE.nodeId && read.source.nodeEpoch == SOURCE.nodeEpoch &&
+      read.source.instance == SOURCE.instance && read.source.receiverEpoch == laterSource.receiverEpoch);
+  KJ_REQUIRE(read.encoded == secondRecord && pinned.read(first).encoded == firstRecord);
+  for (const PeerJournalFile::Position invalid : {
+         PeerJournalFile::Position{first.offset + 1, first.end},
+         PeerJournalFile::Position{first.offset, first.end - 1},
+         PeerJournalFile::Position{first.offset, first.end + 1},
+         PeerJournalFile::Position{second.offset, second.end + 1}}) {
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { pinned.read(invalid); }) != nullptr);
+  }
+  const PeerJournalFile::Reader small(path, firstRecord.size() - 1);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { small.read(first); }) != nullptr);
+
+  const auto retired = directory / "indexed-retired.data";
+  std::filesystem::rename(path, retired);
+  const auto replacementRecord = encodedRecord(SOURCE.nodeEpoch, 3);
+  {
+    PeerJournalFile writer(path, RECORD_LIMIT);
+    writer.append(SOURCE, replacementRecord);
+  }
+  KJ_REQUIRE(PeerJournalFile::Reader(path, RECORD_LIMIT).read(first).encoded == replacementRecord);
+  KJ_REQUIRE(pinned.read(first).encoded == firstRecord && pinned.read(second).encoded == secondRecord);
+  const auto flipByte = [&](uint64_t offset) {
+    int raw;
+    KJ_SYSCALL(raw = ::open(retired.c_str(), O_RDWR | O_CLOEXEC));
+    const kj::AutoCloseFd fd(raw);
+    char byte;
+    KJ_REQUIRE(::pread(fd.get(), &byte, 1, offset) == 1);
+    byte ^= 1;
+    KJ_REQUIRE(::pwrite(fd.get(), &byte, 1, offset) == 1);
+  };
+  flipByte(first.end - 1);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { pinned.read(first); }) != nullptr);
+  KJ_REQUIRE(pinned.read(second).encoded == secondRecord);
+  flipByte(first.end - 1);
+  flipByte(second.end - 1);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { pinned.read(second); }) != nullptr);
+  KJ_REQUIRE(pinned.read(first).encoded == firstRecord);
+  std::filesystem::resize_file(retired, first.end - 1);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { pinned.read(first); }) != nullptr);
+}
+
 #ifdef __linux__
 void failedSyncIsPermanent(const std::filesystem::path& path) {
   PeerJournalFile writer(path, RECORD_LIMIT);
@@ -815,6 +872,7 @@ void runPeerJournalTests() {
   survivesProcessKill(directory / "crash");
   checksIncompleteAndCorruptFiles(directory);
   shortWritePreservesCreditedPrefix(directory / "short-write");
+  readsPinnedJournalFrame(directory);
   checksJournalIdentity(directory);
   scansJournalDirectory(directory / "startup");
 #ifdef __linux__
