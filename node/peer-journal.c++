@@ -563,6 +563,45 @@ std::optional<std::string> PeerJournalIdentity::load(const std::filesystem::path
 PeerJournalRecovery::Scan PeerJournalRecovery::scan(const std::filesystem::path& directory, Limits limits,
     kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
     kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData) {
+  return scanFiles(directory, limits, false, kj::mv(visitControl), kj::mv(visitData));
+}
+
+PeerJournalRecovery::StartupScan PeerJournalRecovery::scanStartup(const std::filesystem::path& directory,
+    const std::string& nodeId, std::string_view stackId, Limits limits,
+    kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
+    kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData) {
+  StartupScan result;
+  try {
+    result.journalId = PeerJournalIdentity::load(directory, nodeId, stackId);
+    if (!result.journalId) {
+      result.status = StartupScan::Status::ABSENT;
+      return result;
+    }
+    if (std::filesystem::exists(std::filesystem::symlink_status(directory / "rewrite"))) {
+      result.refusal = "peer journal rewrite publication is incomplete";
+      return result;
+    }
+    result.files = scanFiles(directory / JOURNAL_FILES, limits, true, kj::mv(visitControl), kj::mv(visitData));
+    if (const auto& missing = result.files->firstMissing) {
+      const auto suffix = missing->kind == Kind::CONTROL ? ".control" : ".data";
+      result.refusal = "peer journal generation is missing without retirement evidence: " +
+          std::to_string(missing->generation) + suffix;
+    } else if (result.files->end == End::INCOMPLETE) {
+      result.refusal = "peer journal scan has incomplete coverage";
+    } else {
+      result.status = StartupScan::Status::SCANNED;
+    }
+  } catch (const kj::Exception& error) {
+    result.refusal = error.getDescription().cStr();
+  } catch (const std::filesystem::filesystem_error& error) {
+    result.refusal = error.what();
+  }
+  return result;
+}
+
+PeerJournalRecovery::Scan PeerJournalRecovery::scanFiles(const std::filesystem::path& directory, Limits limits,
+    bool requireContiguousGenerations, kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
+    kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData) {
   KJ_REQUIRE(std::filesystem::is_directory(std::filesystem::symlink_status(directory)),
       "invalid peer journal directory", directory.c_str());
   Scan result;
@@ -588,6 +627,22 @@ PeerJournalRecovery::Scan PeerJournalRecovery::scan(const std::filesystem::path&
   std::sort(result.extents.begin(), result.extents.end(), [](const Extent& a, const Extent& b) {
     return std::tie(a.kind, a.generation) < std::tie(b.kind, b.generation);
   });
+  if (requireContiguousGenerations) {
+    Kind lane = Kind::CONTROL;
+    uint64_t expected = 1;
+    for (const auto& extent : result.extents) {
+      if (extent.kind != lane) {
+        lane = extent.kind;
+        expected = 1;
+      }
+      if (extent.generation != expected) {
+        result.end = End::INCOMPLETE;
+        result.firstMissing = MissingGeneration{lane, expected};
+        return result;
+      }
+      ++expected;
+    }
+  }
   using FileEnd = PeerJournalFile::Scan::End;
   for (auto current = result.extents.begin(); current != result.extents.end(); ++current) {
     auto& extent = *current;

@@ -208,10 +208,24 @@ public:
     std::optional<PeerJournalFile::Scan> checked;
   };
 
+  struct MissingGeneration {
+    Kind kind;
+    uint64_t generation;
+  };
+
   struct Scan {
     End end = End::CLEAN;
     uint64_t diskBytes = 0;
     std::vector<Extent> extents;
+    std::optional<MissingGeneration> firstMissing;
+  };
+
+  struct StartupScan {
+    enum class Status { ABSENT, SCANNED, INCOMPLETE };
+    Status status = Status::INCOMPLETE;
+    std::optional<std::string> journalId;
+    std::optional<Scan> files;
+    std::string refusal;
   };
 
   // Preflight the directory bounds and names before calling either visitor.
@@ -222,6 +236,21 @@ public:
   static Scan scan(const std::filesystem::path& directory, Limits limits,
       kj::FunctionParam<void(uint64_t generation, PeerJournalControl&&)> visitControl,
       kj::FunctionParam<void(uint64_t generation, PeerJournalFile::Entry&&)> visitData);
+
+  // Inspect a stopped journal off the node loop under its verified binding. Report local
+  // failures to the caller so membership can continue while it waits for
+  // coverage. A reserved "rewrite" directory marks interrupted publication.
+  // Refuse gaps until startup can verify durable retirement evidence. A
+  // successful scan alone cannot detect a missing last generation or prove sync.
+  static StartupScan scanStartup(const std::filesystem::path& directory, const std::string& nodeId,
+      std::string_view stackId, Limits limits,
+      kj::FunctionParam<void(uint64_t generation, PeerJournalControl&&)> visitControl,
+      kj::FunctionParam<void(uint64_t generation, PeerJournalFile::Entry&&)> visitData);
+
+private:
+  static Scan scanFiles(const std::filesystem::path& directory, Limits limits, bool requireContiguousGenerations,
+      kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
+      kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData);
 };
 
 }  // namespace coworkerd
