@@ -1700,8 +1700,10 @@ fixtureRun: try {
           })));
         assert.equal(threads.filter(name => name.trim() === 'cwkd-home').length, 1);
         const timeout = new AbortController();
+        const eofWaitStarted = process.hrtime.bigint();
+        let closedAt;
         try {
-          const closedAt = await Promise.race([ended, delay(2000, undefined, {signal: timeout.signal}).then(() => {
+          closedAt = await Promise.race([ended, delay(2000, undefined, {signal: timeout.signal}).then(() => {
             assert.fail('an empty cold registration must expire');
           })]);
           assert.ok(closedAt >= registrationExpiry, 'an acknowledged cold registration keeps its original lease');
@@ -1713,6 +1715,9 @@ fixtureRun: try {
         for (const resource of ['reservedDescriptors', 'homeReservedDescriptors', 'reservedBytes', 'homeReservedBytes'])
           assert.equal(drained[resource], empty[resource], resource);
         console.log(JSON.stringify({scenario, assignedHomes: pending.homes, liveHomeThreads: pending.workerThreads,
+          leaseToEofMs: Number(closedAt - registrationExpiry) / 1e6,
+          eofWaitMs: Number(closedAt - eofWaitStarted) / 1e6, eofWaitLimitMs: 2000,
+          eofWaitMarginMs: 2000 - Number(closedAt - eofWaitStarted) / 1e6,
           transportDescriptors: pending.reservedDescriptors - empty.reservedDescriptors,
           transportBytes: pending.reservedBytes - empty.reservedBytes,
           homeDescriptors: pending.homeReservedDescriptors - empty.homeReservedDescriptors,
