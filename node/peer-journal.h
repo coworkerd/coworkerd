@@ -237,9 +237,10 @@ public:
       kj::FunctionParam<void(uint64_t generation, PeerJournalControl&&)> visitControl,
       kj::FunctionParam<void(uint64_t generation, PeerJournalFile::Entry&&)> visitData);
 
-  // Inspect a stopped journal off the node loop under its verified binding. Report local
-  // failures to the caller so membership can continue while it waits for
-  // coverage. A reserved "rewrite" directory marks interrupted publication.
+  // Inspect a stopped journal off the node loop under its verified binding.
+  // Report local failures so membership can continue while it waits for
+  // coverage. Identify an empty unpublished journal for operator cleanup.
+  // A reserved "rewrite" directory marks interrupted publication.
   // Refuse gaps until startup can verify durable retirement evidence. A
   // successful scan alone cannot detect a missing last generation or prove sync.
   static StartupScan scanStartup(const std::filesystem::path& directory, const std::string& nodeId,
