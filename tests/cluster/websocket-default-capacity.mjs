@@ -50,7 +50,8 @@ const clientCloseCodes = {};
 const tenantName = 'websocket-defaults';
 const workerName = 'idle';
 const workerId = tenantName + '/' + workerName;
-const boundedCount = 600;
+const boundedCount = Number(process.env.COWORKERD_FILL_COUNT ?? 600);
+assert.ok(Number.isSafeInteger(boundedCount) && boundedCount >= 2, 'COWORKERD_FILL_COUNT must be at least two');
 const worker = `
   export default { fetch(request) {
     if (request.headers.get('upgrade') !== 'websocket') return new Response('available');
@@ -363,13 +364,15 @@ try {
   assert.ok(ceiling >= 2, 'the release check needs a connection to keep serving');
   let closeCodes = await closeNormally(sockets.splice(-(releaseSmoke ? 1 : Math.min(16, ceiling - 1))));
   if (!bounded && full.daemonMemory.daemonWebSocketRefusal === 'node memory') {
+    let previousBytes = full.daemonMemory.daemonAdmissionBytes;
     for (;;) {
       const memory = await eventually('sample after socket release', async () => {
         const memory = (await cluster.state(node)).memory;
-        assert.ok(memory.daemonAdmissionBytes < full.daemonMemory.daemonAdmissionBytes);
+        assert.ok(memory.daemonAdmissionBytes < previousBytes);
         return memory;
       }, { timeout: 3000, interval: 100 });
       if (memory.daemonWebSocketRefusal === null) break;
+      previousBytes = memory.daemonAdmissionBytes;
       assert.ok(sockets.length > 1, 'admission resumes while an existing socket still serves');
       const count = Math.min(Math.max(16, Math.ceil(ceiling / 16)), sockets.length - 1);
       closeCodes = closeCodes.concat(await closeNormally(sockets.splice(-count)));
