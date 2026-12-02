@@ -169,6 +169,133 @@ Within the parked 1 KiB class, the largest named stack groups touch the HTTP-ove
 
 The profile uses a configured ingress allowance to reach both populations. The existing descriptor planner reserves two daemon descriptors per ingress place against the process pool reserve and hard `RLIMIT_NOFILE`, with a default of 2,048 places. The three daemon FDs and two ordinary-child FDs per parked socket include existing transport ownership. After authenticated pass-through handoff and resource-based admission are in place, run the parked fill with production defaults and independent memory and descriptor constraints. Record the first named refusal, the successful HTTP and socket traffic before it, and progress after returning resources on the same generation. Account for queued durable messages through the separate frame byte budget. [Ingress descriptor planner](../node/ingress-descriptors.h) · [Admission and session contracts](execution-model.md#nodeprocess-sessions-208) · [Maintainer’s acceptance order](https://github.com/coworkerd/coworkerd/issues/209#issuecomment-7270182344)
 
+## Parked socket handoff by route
+
+Linux ARM64 Release baseline `cafc0074b73f2e861c27df22b9b3ab7be1555cf2` and candidate
+`2e972f97ea590580693df85fcdc0375020bb9e76` used the same Workerd `bdebde7dbece225ca3ce81f4e282bc200f48b34c`.
+Each route adds sockets to one threaded DO with one measured ordinary child and one
+measured durable child. All sockets use the ordinary Worker upgrade and reverse DO
+binding, and the fixture verifies the handoff disposition on the candidate. I, E and H
+are ingress, ordinary execution and durable home, respectively. These are paired
+0 / 512 / 512 / 512 / 0 connection plateaus. The last plateau follows disconnect
+and registry drain. The fixture checks an unrelated HTTP response while parked,
+then wakes a replacement actor that echoes the three original binary bytes and
+the saved attachment. Process generations stay stable within each run.
+
+Each daemon cell is **RSS MiB / FDs / live requested MiB**. Child cells are **RSS
+MiB / FDs**. RSS and descriptors use medians of five samples with the production
+allocator. Requested bytes come from separate, identically configured gperftools
+2.16 daemon runs. The child processes run with the production allocator in both
+sets. These are local Linux 6.10.14 ARM64 readings on an eight-vCPU Docker guest.
+
+### I = E = H
+
+| Build and process | Before upgrade | After upgrade and handoff | Parked | After wake | After close |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| baseline node-1 daemon | 27.8 / 27 / 1.6 | 245.1 / 1052 / 150.3 | 245.2 / 1048 / 150.0 | 245.2 / 1049 / 150.1 | 245.5 / 23 / 3.4 |
+| baseline node-1 ordinary | 58.8 / 19 | 175.4 / 531 | 175.4 / 531 | 175.4 / 531 | 175.9 / 13 |
+| baseline node-1 durable | 25.0 / 16 | 170.9 / 25 | 62.4 / 21 | 62.5 / 25 | 65.2 / 21 |
+| candidate node-1 daemon | 27.9 / 27 / 1.6 | 137.3 / 539 / 37.8 | 137.4 / 535 / 37.6 | 137.4 / 540 / 37.7 | 147.4 / 23 / 3.4 |
+| candidate node-1 ordinary | 58.9 / 19 | 71.6 / 13 | 71.7 / 13 | 71.7 / 13 | 71.7 / 13 |
+| candidate node-1 durable | 25.0 / 16 | 172.5 / 25 | 63.9 / 21 | 64.3 / 25 | 67.1 / 21 |
+
+### I ≠ E = H
+
+| Build and process | Before upgrade | After upgrade and handoff | Parked | After wake | After close |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| baseline node-1 daemon | 27.6 / 27 / 1.6 | 73.4 / 538 / 46.3 | 73.4 / 535 / 46.2 | 73.4 / 535 / 46.2 | 34.1 / 25 / 2.1 |
+| baseline node-2 daemon | 28.0 / 27 / 1.6 | 237.2 / 541 / 142.1 | 237.2 / 537 / 141.7 | 237.2 / 538 / 141.8 | 72.6 / 25 / 3.8 |
+| baseline node-2 ordinary | 59.0 / 19 | 175.5 / 531 | 175.5 / 531 | 175.6 / 531 | 176.1 / 13 |
+| baseline node-2 durable | 25.4 / 16 | 171.4 / 25 | 63.0 / 21 | 63.2 / 25 | 65.7 / 21 |
+| candidate node-1 daemon | 27.7 / 27 / 1.6 | 72.3 / 538 / 45.1 | 72.4 / 535 / 45.1 | 72.4 / 539 / 45.1 | 34.1 / 23 / 2.0 |
+| candidate node-2 daemon | 28.2 / 26 / 1.6 | 123.3 / 28 / 26.5 | 123.3 / 24 / 26.4 | 123.3 / 29 / 26.5 | 52.8 / 24 / 3.7 |
+| candidate node-2 ordinary | 59.0 / 13 | 71.7 / 13 | 71.7 / 13 | 71.7 / 13 | 71.7 / 13 |
+| candidate node-2 durable | 25.5 / 16 | 169.1 / 25 | 62.7 / 21 | 63.2 / 25 | 65.7 / 21 |
+
+### I = E ≠ H
+
+| Build and process | Before upgrade | After upgrade and handoff | Parked | After wake | After close |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| baseline node-1 daemon | 27.8 / 27 / 1.6 | 149.4 / 1051 / 148.6 | 149.5 / 1048 / 148.4 | 149.5 / 1048 / 148.4 | 44.6 / 24 / 2.4 |
+| baseline node-1 ordinary | 59.0 / 19 | 175.5 / 531 | 175.5 / 531 | 175.5 / 531 | 176.1 / 13 |
+| baseline node-2 daemon | 26.9 / 25 / 1.5 | 113.0 / 28 / 31.4 | 113.0 / 24 / 31.2 | 113.0 / 25 / 31.3 | 50.7 / 25 / 3.6 |
+| baseline node-2 durable | 25.5 / 16 | 171.1 / 25 | 62.0 / 21 | 62.4 / 25 | 65.2 / 21 |
+| candidate node-1 daemon | 27.9 / 27 / 1.6 | 77.1 / 538 / 44.5 | 77.1 / 535 / 44.5 | 77.3 / 536 / 44.5 | 43.6 / 28 / 2.2 |
+| candidate node-1 ordinary | 59.0 / 19 | 71.1 / 13 | 71.1 / 13 | 71.1 / 13 | 71.1 / 13 |
+| candidate node-2 daemon | 27.2 / 25 / 1.5 | 94.1 / 28 / 16.5 | 94.1 / 24 / 16.4 | 94.1 / 25 / 16.5 | 47.0 / 29 / 3.4 |
+| candidate node-2 durable | 25.4 / 16 | 171.2 / 25 | 62.5 / 21 | 62.8 / 25 | 65.7 / 21 |
+
+### I ≠ E ≠ H
+
+| Build and process | Before upgrade | After upgrade and handoff | Parked | After wake | After close |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| baseline node-1 daemon | 27.7 / 27 / 1.6 | 73.5 / 538 / 46.3 | 73.5 / 535 / 46.2 | 73.6 / 536 / 46.2 | 34.1 / 23 / 2.1 |
+| baseline node-2 daemon | 28.0 / 26 / 1.6 | 141.2 / 540 / 140.5 | 141.3 / 537 / 140.2 | 141.3 / 538 / 140.2 | 51.5 / 24 / 2.8 |
+| baseline node-2 ordinary | 59.0 / 13 | 175.4 / 531 | 175.4 / 531 | 175.4 / 531 | 176.0 / 13 |
+| baseline node-3 daemon | 27.1 / 25 / 1.5 | 110.4 / 28 / 31.4 | 110.4 / 24 / 31.2 | 110.4 / 26 / 31.3 | 50.6 / 24 / 3.6 |
+| baseline node-3 durable | 25.5 / 16 | 171.1 / 25 | 62.8 / 21 | 62.8 / 25 | 65.2 / 21 |
+| candidate node-1 daemon | 27.7 / 27 / 1.6 | 72.3 / 538 / 45.1 | 72.3 / 535 / 45.1 | 72.3 / 539 / 45.1 | 33.8 / 23 / 2.0 |
+| candidate node-2 daemon | 28.0 / 27 / 1.6 | 65.9 / 27 / 33.4 | 65.9 / 24 / 33.4 | 65.9 / 28 / 33.4 | 46.3 / 24 / 2.5 |
+| candidate node-2 ordinary | 59.0 / 19 | 71.1 / 13 | 71.1 / 13 | 71.1 / 13 | 71.1 / 13 |
+| candidate node-3 daemon | 27.1 / 25 / 1.5 | 106.9 / 28 / 16.4 | 106.9 / 24 / 16.3 | 106.9 / 29 / 16.4 | 45.4 / 24 / 3.4 |
+| candidate node-3 durable | 25.5 / 16 | 171.2 / 25 | 62.4 / 21 | 62.5 / 25 | 65.3 / 21 |
+
+### Cost of an added parked socket
+
+Each row sums the measured nodes and children for that route. Subtract the 32-socket
+parked plateau from the 512-socket parked plateau and divide by 480. RSS includes
+each measured process's resident pages, including shared pages counted in that
+process. Requested heap sums the daemons.
+
+| Route | RSS KiB, baseline → candidate | FDs, baseline → candidate | Requested KiB, baseline → candidate |
+| --- | ---: | ---: | ---: |
+| I = E = H | 689.1 → 250.1 | 2.99 → 0.99 | 296.7 → 71.9 |
+| I ≠ E = H | 768.9 → 307.6 | 2.98 → 0.98 | 369.2 → 136.4 |
+| I = E ≠ H | 664.0 → 249.2 | 2.98 → 0.98 | 352.6 → 115.1 |
+| I ≠ E ≠ H | 736.0 → 353.4 | 2.98 → 0.97 | 425.2 → 179.7 |
+
+The ordinary child held 13 FDs at both parked plateaus on all four candidate
+routes. The baseline ordinary child added about one FD per open socket.
+The candidate ordinary child also returned its copy-owner and node-side
+in-flight counters to zero while the full socket population remained open.
+
+The execution daemon's 64 KiB Cap’n Proto `BufferedMessageStream` read-ahead
+stack and 8 KiB `MallocMessageBuilder` segment stack disappear from the parked
+per-socket samples on all four routes. The largest named live ingress stacks
+on the candidate are `GatewayService::routeRequest` (10.70 KiB/socket), the
+KJ HTTP server connection input buffer (4.00), and the relay created by
+`ExecutionResponse::acceptWebSocket`, `ExecutionResponse::completePeerHandoff`
+or `HttpForwarder::Exchange::acceptWebSocket` (1.63). The durable-home daemon
+retains the managed relay (1.63) and `WebSocketRelay::pumpManaged` (1.42).
+The three-node execution daemon retains a 1.63 KiB relay on the existing peer
+leg, plus `AdmissionHttpService::request` (1.10),
+`CapnpToKjHttpServiceAdapter::request` (1.02), and
+`CapnpToKjWebSocketAdapter::shortenPath` (1.00).
+
+### First resource refusals and recovery
+
+Two fresh single-node clusters used the candidate binaries, default admission
+and process-pool policies, four container CPUs, and a 2 GiB cgroup with swap
+disabled. The descriptor run set soft and hard `RLIMIT_NOFILE=4096`. The
+memory run kept the host defaults and sampled between batches.
+
+| Limit | Parked at first refused upgrade | HTTP 503 receipt | After 16 normal closes | After next successful upgrade | After drain |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Descriptors | 1,470 | `WEBSOCKET_NODE_CAPACITY` / `node descriptors` | 1,454 | 1,455 | 0 |
+| Memory | 4,225 | `OVERLOADED` / `node memory` | 4,209 | 4,210 | 0 |
+
+Both refusals reported `dispatched: false` and `retryable: true`. HTTP and
+an existing socket's request/reply succeeded below the boundary, at refusal,
+and after the closes. New upgrades resumed on the same daemon and child
+generations. After paced disconnect of the remaining sockets, ingress,
+execution and parked registries returned to zero. Daemon FDs fell from
+1,503 to 34 in the descriptor run and from 4,254 to 34 in the memory run.
+The memory refusal was the daemon's WebSocket budget with the cgroup still in
+the green band. The post-refusal sample was taken once all sockets had parked.
+Both cgroups recorded zero OOM events and zero kills.
+
+[Per-process readings, signed allocation stacks, binary digests and fill receipts](idle-websocket-profile/parked-handoff-arm64.json.gz)
+
 ## Where the daemon heap goes
 
 We took signal-triggered gperftools 2.16 profiles at 32 and 1,024 idle connections in separate runs and subtracted live allocation requests by stack. The table uses KiB per added connection. This profiler substitutes tcmalloc for the node's allocator, so these are requested bytes. The RSS table uses the uninstrumented shipping allocator, whose committed pages, rounding and retained free memory differ. [Allocation deltas and snapshot checksums](idle-websocket-profile/heap-attribution.jsonl) · [Heap snapshots](idle-websocket-profile/heap-profiles.tar.gz).

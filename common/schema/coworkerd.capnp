@@ -517,6 +517,30 @@ struct ObjectInvocation {
   # SQL wall time left at the sender. Older nodes omit the field.
   sqlRemainingMs @25 :Float64 = -1;
   callerLease @26 :CallerLease;
+  socketHandoffNonce @27 :Text;
+  socketHandoff @28 :PeerSocketHandoff;
+}
+
+# A receipt from the home over the authenticated Binding's own peer session.
+# Issued only after the native durable owner has attached the managed socket.
+interface PeerSocketHandoff {
+  acknowledge @0 (nonce :Text, home :PeerSocketHandoffHome) -> ();
+}
+
+struct PeerSocketHandoffHome {
+  authority @0 :ThreadedSocketAuthority;
+  nodeId @1 :Text;
+  nodeEpoch @2 :UInt64;
+  namespaceId @3 :Text;
+  objectId @4 :Text;
+  definition @5 :Text;
+  facet @6 :UInt32;
+  transport @7 :PeerSocketHandoffTransport;
+}
+
+interface PeerSocketHandoffTransport {
+  # Release the home HTTP exchange while keeping the same managed WebSocket.
+  releaseHttp @0 () -> (accepted :Bool) $Cxx.allowCancellation;
 }
 
 struct ServerConfig {

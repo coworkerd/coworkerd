@@ -21,15 +21,23 @@ FetchContent_MakeAvailable(capnproto)
 # Patch HTTP disconnect handling, ownership through upload acknowledgment,
 # and the Cap'n Proto response completion hook used by durable admission.
 find_package(Git REQUIRED)
-# The response patch extends the upload patch's adapter signatures. Once the
-# response patch is installed, the upload patch cannot be reversed on its own.
-set(capnp_http_patches capnp-http-upload.diff capnp-http-response-end.diff)
+# The patches extend one another, including their context lines. Detect the
+# latest patch first when reusing an already configured dependency tree.
+set(capnp_http_patches capnp-http-upload.diff capnp-http-response-end.diff capnp-http-retain-websocket.diff)
 execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
-  "${CMAKE_CURRENT_SOURCE_DIR}/patches/capnp-http-response-end.diff"
-  WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE capnp_response_patch
+  "${CMAKE_CURRENT_SOURCE_DIR}/patches/capnp-http-retain-websocket.diff"
+  WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE capnp_websocket_patch
   OUTPUT_QUIET ERROR_QUIET)
-if(capnp_response_patch EQUAL 0)
+if(capnp_websocket_patch EQUAL 0)
   set(capnp_http_patches)
+else()
+  execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/capnp-http-response-end.diff"
+    WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE capnp_response_patch
+    OUTPUT_QUIET ERROR_QUIET)
+  if(capnp_response_patch EQUAL 0)
+    set(capnp_http_patches capnp-http-retain-websocket.diff)
+  endif()
 endif()
 foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff ${capnp_http_patches})
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")

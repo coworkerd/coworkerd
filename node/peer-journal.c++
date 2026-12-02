@@ -336,8 +336,8 @@ PeerJournalFile::Entry PeerJournalFile::Reader::read(Position position) const {
   KJ_REQUIRE(position.offset < position.end && position.end <= bytes, "invalid peer journal read extent",
       path.c_str(), position.offset, position.end);
   std::optional<Entry> entry;
-  auto keep = [&](Entry&& frame) { entry.emplace(std::move(frame)); };
-  kj::FunctionParam<void(Entry&&)> visit(keep);
+  auto keep = [&](Entry&& frame, TransactionRecord&&) { entry.emplace(std::move(frame)); };
+  CheckedVisitor visit(keep);
   const auto result = scanFrame(fd.get(), position.offset, position.end, recordLimit, visit);
   KJ_REQUIRE(result.end == Scan::End::COMPLETE && result.through == position.end,
       "peer journal frame differs from its recorded extent or failed verification",
@@ -346,7 +346,7 @@ PeerJournalFile::Entry PeerJournalFile::Reader::read(Position position) const {
 }
 
 PeerJournalFile::Scan PeerJournalFile::scanFrame(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit,
-    kj::FunctionParam<void(Entry&&)>& visit) {
+    CheckedVisitor& visit) {
   if (bound - offset < FIXED_HEADER_BYTES) return {offset, Scan::End::TORN};
   std::string header(FIXED_HEADER_BYTES, '\0');
   readExactlyAt(fd, header, offset);
@@ -376,12 +376,17 @@ PeerJournalFile::Scan PeerJournalFile::scanFrame(int fd, uint64_t offset, uint64
   TransactionRecord metadata;
   if (!validateRecord(source, encoded, recordLimit, true, metadata)) return {offset, Scan::End::CORRUPT};
   const auto through = offset + entryBytes;
-  visit({std::move(source), {offset, through}, std::move(encoded), metadata.record.nodeSeq});
+  visit({std::move(source), {offset, through}, std::move(encoded), metadata.record.nodeSeq}, std::move(metadata));
   return {through, Scan::End::COMPLETE};
 }
 
 PeerJournalFile::Scan PeerJournalFile::scan(const std::filesystem::path& path, uint32_t recordLimit,
     kj::FunctionParam<void(Entry&&)> visit) {
+  return scanChecked(path, recordLimit, [&](Entry&& entry, TransactionRecord&&) { visit(std::move(entry)); });
+}
+
+PeerJournalFile::Scan PeerJournalFile::scanChecked(const std::filesystem::path& path, uint32_t recordLimit,
+    CheckedVisitor visit) {
   const auto fd = openFile(path, O_RDONLY | O_NONBLOCK);
   const auto size = dataFileSize(fd.get(), path);
   uint64_t offset = 0;
@@ -699,13 +704,25 @@ std::optional<std::string> PeerJournalIdentity::load(const std::filesystem::path
 PeerJournalRecovery::Scan PeerJournalRecovery::scan(const std::filesystem::path& directory, Limits limits,
     kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
     kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData) {
-  return scanFiles(directory, limits, false, kj::mv(visitControl), kj::mv(visitData));
+  return scanFiles(directory, limits, false, kj::mv(visitControl),
+      [&](uint64_t generation, PeerJournalFile::Entry&& entry, TransactionRecord&&) {
+    visitData(generation, std::move(entry));
+  });
 }
 
 PeerJournalRecovery::StartupScan PeerJournalRecovery::scanStartup(const std::filesystem::path& directory,
     const std::string& nodeId, std::string_view stackId, Limits limits,
     kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
     kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData) {
+  return scanStartupChecked(directory, nodeId, stackId, limits, kj::mv(visitControl),
+      [&](uint64_t generation, PeerJournalFile::Entry&& entry, TransactionRecord&&) {
+    visitData(generation, std::move(entry));
+  });
+}
+
+PeerJournalRecovery::StartupScan PeerJournalRecovery::scanStartupChecked(const std::filesystem::path& directory,
+    const std::string& nodeId, std::string_view stackId, Limits limits, ControlVisitor visitControl,
+    CheckedDataVisitor visitData) {
   StartupScan result;
   try {
     if (isUnpublishedEmptyJournal(directory)) {
@@ -763,22 +780,29 @@ void PeerJournalRecovery::StartupControls::apply(const PeerJournalControl& contr
 
 PeerJournalRecovery::StartupReplay PeerJournalRecovery::replayStartup(const std::filesystem::path& directory,
     const std::string& nodeId, std::string_view stackId, Limits limits, std::pmr::memory_resource& indexMemory,
-    kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&, const PeerJournalControlReplay*)> stageData) {
+    kj::FunctionParam<void(PeerJournalDataLocation, PeerJournalSource&&, TransactionRecord&&)> stageData) {
+  using Disposition = PeerJournalControlReplay::Disposition;
   StartupReplay result;
   auto& controls = result.controls.emplace(indexMemory);
-  result.scan = scanStartup(directory, nodeId, stackId, limits,
+  result.scan = scanStartupChecked(directory, nodeId, stackId, limits,
       [&](uint64_t, PeerJournalControl&& control) { controls.apply(control); },
-      [&](uint64_t generation, PeerJournalFile::Entry&& entry) {
-    const auto* replay = controls.find(entry.source);
-    stageData(generation, std::move(entry), replay);
+      [&](uint64_t generation, PeerJournalFile::Entry&& entry, TransactionRecord&& metadata) {
+    const auto& record = metadata.record;
+    KJ_REQUIRE(record.nodeSeq != 0, "peer journal startup data has no owner sequence", generation, entry.position.offset);
+    if (const auto* replay = controls.find(entry.source)) {
+      const auto disposition = replay->classify(entry.source, record, metadata.part ? &*metadata.part : nullptr);
+      KJ_REQUIRE(disposition != Disposition::CONFLICT, "peer journal startup data conflicts with replayed controls",
+          generation, entry.position.offset, entry.source.nodeId.c_str(), record.nodeSeq);
+      if (disposition != Disposition::KEEP) return;
+    }
+    stageData({generation, entry.position}, std::move(entry.source), std::move(metadata));
   });
   if (result.scan.status != StartupScan::Status::SCANNED) result.controls.reset();
   return result;
 }
 
 PeerJournalRecovery::Scan PeerJournalRecovery::scanFiles(const std::filesystem::path& directory, Limits limits,
-    bool requireContiguousGenerations, kj::FunctionParam<void(uint64_t, PeerJournalControl&&)> visitControl,
-    kj::FunctionParam<void(uint64_t, PeerJournalFile::Entry&&)> visitData) {
+    bool requireContiguousGenerations, ControlVisitor visitControl, CheckedDataVisitor visitData) {
   KJ_REQUIRE(std::filesystem::is_directory(std::filesystem::symlink_status(directory)),
       "invalid peer journal directory", directory.c_str());
   Scan result;
@@ -830,8 +854,9 @@ PeerJournalRecovery::Scan PeerJournalRecovery::scanFiles(const std::filesystem::
       });
     } else {
       const auto path = directory / (std::to_string(extent.generation) + ".data");
-      extent.checked = PeerJournalFile::scan(path, limits.recordBytes, [&](PeerJournalFile::Entry&& entry) {
-        visitData(extent.generation, std::move(entry));
+      extent.checked = PeerJournalFile::scanChecked(path, limits.recordBytes,
+          [&](PeerJournalFile::Entry&& entry, TransactionRecord&& metadata) {
+        visitData(extent.generation, std::move(entry), std::move(metadata));
       });
     }
     const bool complete = extent.checked->end == FileEnd::COMPLETE;

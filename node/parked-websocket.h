@@ -112,6 +112,13 @@ public:
     return home && home->generation == generation && canPark(expected, *home, position);
   }
 
+  std::optional<uint64_t> handoffPosition(Owner expected, uint64_t generation) const {
+    if (!home || home->generation != generation || !alive(expected) || pendingApplication || pendingAnswer) {
+      return std::nullopt;
+    }
+    return lastFrame;
+  }
+
   bool park(Owner expected, const Home& from, uint64_t position, Snapshot snapshot) {
     if (!canPark(expected, from, position)) return false;
     snapshot.lastFrame = position;

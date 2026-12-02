@@ -667,6 +667,8 @@ Ordinary and Durable Object calls use shared sessions on the execution owner. A 
 
 The ingress node counts pending upgrades and open WebSockets together across all tenants. The default admission limits follow memory and descriptors. A positive `ingress.webSocketsPerNode` adds an operator ceiling. Before dispatch, a descriptor or configured ceiling returns `503 WEBSOCKET_NODE_CAPACITY`. Descriptor exhaustion reports `node descriptors`. The daemon reports `503 OVERLOADED` with reason `node memory` when the WebSocket memory line has been reached.
 
+A forwarded upgrade also meets the WebSocket memory line at its execution node and at a separate Durable Object home. Each node reserves room for short requests where it will keep socket state.
+
 The node reserves fixed descriptors for active and replacement processes, listeners, storage and other files. The rest form the shared descriptor budget for ingress, Binding, egress and native execution sessions. Part of the fixed reserve covers accepted ingress, Binding and egress streams. The node raises its soft `RLIMIT_NOFILE` as needed for the effective WebSocket ceiling and fixed infrastructure, subject to the hard limit. If a listener hits the OS descriptor limit, it retries while established connections continue.
 
 The startup configuration and `webSockets.limitPerNode` on `/__coworkerd/state` show the effective ceiling. The same state section reports `inUse` for pending upgrades and open connections, plus `places` and `refused` by tenant. `processes.invocationDescriptors` reports descriptors by owner, including the accepted-stream reserve and remaining common budget. `processes.nativeExecutionMemory` reports retained bytes by use.
