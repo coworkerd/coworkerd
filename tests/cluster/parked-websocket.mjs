@@ -21,6 +21,10 @@ export const parkedWorker = `
     fetch(request) {
       const url = new URL(request.url);
       if (url.pathname.endsWith('/home-health')) return new Response('home ready');
+      if (url.pathname.endsWith('/home-close')) {
+        return this.ctx.storage.get('observed-close').then(record =>
+          Response.json({ record, sockets: this.ctx.getWebSockets().length }));
+      }
       const hold = url.pathname.endsWith('/hold');
       if (url.pathname.endsWith('/release')) {
         if (!this.release) return new Response('no hold', { status: 409 });
@@ -36,7 +40,8 @@ export const parkedWorker = `
       if (hold) return new Response(null, { status: 204 });
       const [client, socket] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(socket, ['retained']);
-      socket.serializeAttachment({ attached: true });
+      socket.serializeAttachment(url.searchParams.has('observe-close')
+        ? { attached: true, observeClose: true } : { attached: true });
       this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('tick', 'tock'));
       return new Response(null, { status: 101, webSocket: client, headers: { 'x-actor': this.actor } });
     }
@@ -47,6 +52,10 @@ export const parkedWorker = `
     }
     webSocketClose(socket, code, reason, wasClean) {
       if (wasClean) socket.close(code, reason);
+      if (socket.deserializeAttachment()?.observeClose) {
+        return this.ctx.storage.get('observed-close').then(previous => this.ctx.storage.put('observed-close',
+          { code, wasClean, events: (previous?.events ?? 0) + 1 }));
+      }
     }
   }
   export default { async fetch(request, env) {
@@ -72,6 +81,16 @@ export async function setParkedHomeHold(endpoint, enabled, signal) {
   url.protocol = 'http:';
   const response = await fetch(url, { headers: { connection: 'close' }, signal });
   assert.equal(response.status, 204, action + ' the home');
+}
+
+async function observedDisconnect(cluster, home, endpoint) {
+  const url = new URL(endpoint.pathname.replace(/\/$/, '') + '/home-close' + endpoint.search, cluster.urls[home]);
+  await eventually('the Durable Object records one abnormal close and removes its socket', async () => {
+    const response = await fetch(url, { signal: cluster.signal });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { record: { code: 1006, wasClean: false, events: 1 }, sockets: 0 });
+    assert.equal((await cluster.state(home)).webSockets.parked, 0);
+  });
 }
 
 export async function parkedWebSocketLifecycle(cluster) {
@@ -292,6 +311,77 @@ export async function parkedWebSocketLifecycle(cluster) {
       await rm(ackGate, { force: true });
       closing.terminate();
     }
+
+    const cancelGate = join(cluster.durableLifecycleGate, 'cancel-committed-local-exchange');
+    const canceledUrl = new URL(url);
+    canceledUrl.search = '?observe-close';
+    await writeFile(cancelGate, '');
+    const committedBefore = (await cluster.state(node)).webSockets.handoffDispositions['local-committed'];
+    const canceled = new WebSocket(canceledUrl, { handshakeTimeout: 10000, perMessageDeflate: false });
+    canceled.on('error', () => {});
+    const nextCanceled = event => once(canceled, event,
+      { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(15000)]) });
+    try {
+      await nextCanceled('open');
+      await eventually('the cancelable local exchange commits and parks', async () => {
+        const { webSockets } = await cluster.state(node);
+        assert.equal(webSockets.handoffDispositions['local-committed'], committedBefore + 1);
+        assert.equal(webSockets.parked, 1);
+      });
+      const canceledClose = nextCanceled('close');
+      await rm(cancelGate);
+      assert.equal((await canceledClose)[0], 1006);
+      await observedDisconnect(cluster, node, canceledUrl);
+      await health();
+    } finally {
+      await rm(cancelGate, { force: true });
+      canceled.terminate();
+    }
+
+    const retiredGate = join(cluster.durableLifecycleGate, 'hold-retired-socket-relay');
+    const raceUrl = new URL(url);
+    raceUrl.search = '';
+    for (const action of ['rotate', 'drain']) {
+      await writeFile(ackGate, '');
+      await writeFile(retiredGate, '');
+      const before = (await cluster.state(node)).webSockets.handoffDispositions['local-committed-after-101'];
+      const racing = new WebSocket(raceUrl, { handshakeTimeout: 10000, perMessageDeflate: false });
+      racing.on('error', () => {});
+      const nextRacing = event => once(racing, event,
+        { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(15000)]) });
+      try {
+        await nextRacing('open');
+        await rm(ackGate);
+        const retired = await eventually('the late commit retains the retired relay during the lifecycle action', async () => {
+          const state = await cluster.state(node);
+          assert.equal(state.webSockets.handoffDispositions['local-committed-after-101'], before + 1);
+          assert.equal(state.webSockets.execution.open, 2);
+          const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node]);
+          assert.match(logs, /\[websocket-test\] retired ordinary relay held/);
+          return state.processes.entries.find(row => row.processClass === 'ordinary' && row.state === 'ready');
+        });
+        const closed = nextRacing('close');
+        const command = action === 'rotate' ? '/__coworkerd/rotate?process=' + retired.processId : '/__coworkerd/drain';
+        const response = await request(cluster.urls[node], command, { method: 'POST', token: cluster.management });
+        assert.equal(response.status, 200);
+        if (action === 'rotate') {
+          const message = nextRacing('message');
+          racing.send('the former process is rotating');
+          assert.equal(JSON.parse((await message)[0].toString()).data, 'the former process is rotating');
+          racing.close(1000, 'rotation preserved the socket');
+          assert.deepEqual((await closed).map((value, i) => i ? value.toString() : value),
+            [1000, 'rotation preserved the socket']);
+          await rm(retiredGate);
+          await eventually('both local socket relays retire', async () =>
+            assert.equal((await cluster.state(node)).webSockets.execution.open, 0));
+        } else {
+          assert.deepEqual((await closed).map((value, i) => i ? value.toString() : value), [1001, 'the node is draining']);
+        }
+      } finally {
+        await Promise.all([ackGate, retiredGate].map(gate => rm(gate, { force: true })));
+        racing.terminate();
+      }
+    }
   }
 }
 
@@ -407,6 +497,31 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
   } finally {
     if (ackGate) await rm(ackGate, { force: true });
     socket.terminate();
+  }
+
+  if (ackGate) {
+    const disconnectedUrl = new URL(url);
+    disconnectedUrl.searchParams.set('observe-close', '');
+    const dropped = new WebSocket(disconnectedUrl, { handshakeTimeout: 10000, perMessageDeflate: false });
+    dropped.on('error', () => {});
+    const nextDropped = event => once(dropped, event,
+      { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(20000)]) });
+    try {
+      await nextDropped('open');
+      await eventually('the forwarded socket commits and parks on its surviving execution peer', async () => {
+        const state = await cluster.state(home);
+        assert.equal(state.webSockets.handoffDispositions['forwarded-committed'], 2);
+        assert.equal(state.webSockets.parked, 1);
+        assert.equal(state.webSockets.execution.open, 1);
+      });
+      const closed = nextDropped('close');
+      await cluster.compose(['kill', '-s', 'SIGKILL', ingress]);
+      assert.equal((await closed)[0], 1006);
+      await observedDisconnect(cluster, home, disconnectedUrl);
+      assert.equal((await cluster.state(home)).webSockets.execution.open, 0);
+    } finally {
+      dropped.terminate();
+    }
   }
 }
 
