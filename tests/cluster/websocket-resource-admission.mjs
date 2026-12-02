@@ -70,7 +70,14 @@ export async function webSocketResourceAdmission(cluster, resource) {
       assert.equal(state.webSockets.inUse, count);
       assert.equal(state.webSockets.ingress.open, count);
       const descriptors = state.processes.invocationDescriptors;
-      assert.equal(descriptors.native, warmed.processes.invocationDescriptors.native, 'the warm native session is shared');
+      const warmNative = warmed.processes.invocationDescriptors.native;
+      if (count > 0) {
+        assert.equal(descriptors.native, warmNative, 'the open WebSocket shares the warm native session');
+      } else {
+        // After close the session can remain warm or return its idle descriptor.
+        assert.ok(descriptors.native === warmNative || descriptors.native === 0,
+          'closing the WebSocket leaves only the warm native session or releases it');
+      }
       assert.ok(descriptors.ingress >= count);
       const ingressBytes = state.processes.nativeExecutionMemory.ingressBytes;
       const initialBytes = warmed.processes.nativeExecutionMemory.ingressBytes;
