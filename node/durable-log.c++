@@ -10792,9 +10792,12 @@ std::string DurableLog::json() const {
   out << "]";
   if (hooks.peerJournal) {
     const auto journal = hooks.peerJournal->snapshot();
+    const bool restartRequired = !journal.failedSyncFile.empty();
     out << ",\"journal\":{\"reservedBytes\":\"" << journal.reservedBytes << "\",\"appendedBytes\":\""
         << journal.appendedBytes << "\",\"syncedBytes\":\"" << journal.syncedBytes << "\",\"oldestUnsyncedMs\":"
-        << journal.oldestUnsynced.count() << ",\"refusal\":" << quote(journal.refusal) << "}";
+        << journal.oldestUnsynced.count() << ",\"refusal\":" << quote(journal.refusal)
+        << ",\"restartRequired\":" << (restartRequired ? "true" : "false")
+        << ",\"failedSyncFile\":" << (restartRequired ? quote(journal.failedSyncFile) : "null") << "}";
   }
   out << "},\"channels\":[";
   first = true;

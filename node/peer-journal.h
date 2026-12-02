@@ -60,6 +60,7 @@ public:
     // The caller persists any newly created ancestor directories.
     void sync();
     bool hasSyncFailure() const { return syncFailed; }
+    std::string filename() const { return path.filename().string(); }
 
   private:
     friend class PeerJournalFile;

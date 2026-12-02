@@ -829,6 +829,7 @@ void runPeerJournalWorkerTests() {
   until([&] { return emptyBadDisk.creditRefusal() == "full: peer journal disk failure"; });
   const auto failedCleanup = emptyBadDisk.snapshot();
   KJ_REQUIRE(failedCleanup.reservedBytes == entrySize && failedCleanup.syncedBytes == 0 && !failNextDataSync.load());
+  KJ_REQUIRE(failedCleanup.failedSyncFile == "1.data");
   KJ_REQUIRE(std::filesystem::is_regular_file(emptySyncFailure / "1.data"));
 
   const auto changedEntry = directory / "changed-entry";
@@ -967,6 +968,8 @@ void runPeerJournalCreditTests() {
   KJ_REQUIRE(behindAfterWrite.accepted == 0 && behindAfterWrite.refusal == lag);
   const auto appended = worker->snapshot();
   KJ_REQUIRE(appended.appendedBytes > 0 && appended.syncedBytes == 0 && appended.reservedBytes == appended.appendedBytes);
+  KJ_REQUIRE(appended.failedSyncFile.empty());
+  KJ_REQUIRE(log.json().find("\"restartRequired\":false,\"failedSyncFile\":null") != std::string::npos);
   KJ_REQUIRE(std::filesystem::file_size(journalFile) == appended.appendedBytes);
   DurableTailAsk ask;
   ask.ownerNodeId = SOURCE.nodeId;
@@ -1007,9 +1010,12 @@ void runPeerJournalCreditTests() {
   const auto newAfterFailure = submit(3).wait(io.waitScope);
   KJ_REQUIRE(duplicateAfterFailure.accepted == 0 && duplicateAfterFailure.refusal == failed);
   KJ_REQUIRE(newAfterFailure.accepted == 0 && newAfterFailure.refusal == failed);
-  KJ_REQUIRE(worker->snapshot().syncedBytes == beforeFailedSync.syncedBytes &&
-      worker->snapshot().reservedBytes == beforeFailedSync.reservedBytes &&
-      worker->snapshot().appendedBytes == beforeFailedSync.appendedBytes && !failNextDataSync.load());
+  const auto afterFailedSync = worker->snapshot();
+  KJ_REQUIRE(afterFailedSync.syncedBytes == beforeFailedSync.syncedBytes &&
+      afterFailedSync.reservedBytes == beforeFailedSync.reservedBytes &&
+      afterFailedSync.appendedBytes == beforeFailedSync.appendedBytes && !failNextDataSync.load());
+  KJ_REQUIRE(afterFailedSync.failedSyncFile == "2.data");
+  KJ_REQUIRE(log.json().find("\"restartRequired\":true,\"failedSyncFile\":\"2.data\"") != std::string::npos);
 }
 
 void runPeerJournalReceiverEpochTests() {

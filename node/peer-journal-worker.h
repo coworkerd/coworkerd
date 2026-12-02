@@ -63,6 +63,9 @@ public:
     uint64_t reservedBytes, appendedBytes, syncedBytes;
     std::chrono::milliseconds oldestUnsynced;
     std::string refusal;
+    // Set only for a permanent data-file sync failure. This file cannot earn
+    // coverage again and the holder remains closed until restart.
+    std::string failedSyncFile;
   };
 
   explicit PeerJournalWorker(Settings settings);

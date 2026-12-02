@@ -137,7 +137,7 @@ public:
     return {reservedBytes + controlReservedBytes + materializingControlBytes,
         appendedBytes + controlSyncedBytes, syncedBytes + controlSyncedBytes,
         oldest ? std::chrono::duration_cast<std::chrono::milliseconds>(now - *oldest) : std::chrono::milliseconds(0),
-        checkCredit(now)};
+        checkCredit(now), failedSyncFile};
   }
 
   std::string creditRefusal() const {
@@ -391,7 +391,7 @@ private:
         batch.file.sync();
       } catch (const kj::Exception& error) {
         if (batch.file.hasSyncFailure()) {
-          failDisk(error.getDescription().cStr());
+          failDisk(error.getDescription().cStr(), batch.file.filename());
           return false;
         }
         KJ_LOG(ERROR, "peer journal pre-sync repair failed", error.getDescription());
@@ -450,11 +450,19 @@ private:
     }
   }
 
-  void failDisk(const char* reason) {
-    KJ_LOG(ERROR, "peer journal worker disk failure", settings.directory.c_str(), reason);
-    std::lock_guard lock(mutex);
-    diskFailed = true;
-    changed.notify_all();
+  void failDisk(const char* reason, const std::string& failedFile = {}) {
+    {
+      std::lock_guard lock(mutex);
+      failedSyncFile = failedFile;
+      diskFailed = true;
+      changed.notify_all();
+    }
+    if (failedFile.empty()) {
+      KJ_LOG(ERROR, "peer journal worker disk failure", settings.directory.c_str(), reason);
+    } else {
+      KJ_LOG(ERROR, "peer journal restart required after sealing a failed sync file",
+          settings.directory.c_str(), failedFile.c_str(), reason);
+    }
   }
 
   const Settings settings;
@@ -474,6 +482,7 @@ private:
   bool initialized = false, stopping = false, appendDone = false;
   bool diskFailed = false, prepareFailed = false, appendFault = false, repairPending = false;
   bool controlFailed = false;
+  std::string failedSyncFile;
   std::thread syncThread, appendThread, controlThread;
 };
 
