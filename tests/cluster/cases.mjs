@@ -2763,8 +2763,9 @@ async function threadedSharedSqlCancel(cluster) {
   const [owner] = cluster.nodes;
   await cluster.command('docker', ['image', 'inspect', '--format', '{{.Id}}', 'node:22-trixie'])
     .catch(() => cluster.command('docker', ['pull', 'node:22-trixie'], {timeout: 240000}));
-  const tenant = await cluster.tenant('shared-sql', {durableObjectNamespaces: 8});
-  const {databases} = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
+  const namespaceLimit = 36;
+  const tenant = await cluster.tenant('shared-sql', { durableObjectNamespaces: namespaceLimit });
+  const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]), { limit: namespaceLimit });
   const [db] = databases.get(owner);
   const sql = (db, body, timeout = 5000) => request(cluster.urls.apiserver, `${db.path}/query`,
     {method: 'POST', token: tenant.token, body, timeout});

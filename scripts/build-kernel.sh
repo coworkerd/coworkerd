@@ -60,6 +60,9 @@ test_targets=(//src/workerd/server/factory/... //src/workerd/threaded/... \
   //src/workerd/io:actor-sqlite-test@ //src/workerd/io:actor-sqlite-test@all-autogates \
   //src/workerd/util:sqlite-test@ \
   //src/workerd/server:channel-token-test@ //src/workerd/server:channel-token-test@all-autogates)
+if [[ -f src/workerd/api/web-socket-handoff-test.c++ ]]; then
+  test_targets+=(//src/workerd/api:web-socket-handoff-test@ //src/workerd/api:web-socket-handoff-test@all-autogates)
+fi
 test_status=0
 if [[ ${KERNEL_COMPILE_TESTS_ONLY:-false} == true ]]; then
   time bazel "${bazel_startup[@]}" build "${build_options[@]}" --build_tests_only "${test_targets[@]}"

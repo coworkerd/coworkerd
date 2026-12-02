@@ -1,0 +1,40 @@
+diff --git a/c++/src/capnp/compat/http-over-capnp.h b/c++/src/capnp/compat/http-over-capnp.h
+--- a/c++/src/capnp/compat/http-over-capnp.h
++++ b/c++/src/capnp/compat/http-over-capnp.h
+@@ -86,4 +86,13 @@
+   capnp::HttpService::Client kjToCapnp(kj::Own<kj::HttpService> service);
+
++  // An opt-in Response extension for peers that can retain the negotiated
++  // WebSocket independently of the HTTP request. The receiver owns both ends
++  // of its relay and must settle them on a canceled or refused upgrade.
++  class WebSocketReceiver: public kj::HttpService::Response {
++  public:
++    virtual bool retainsWebSocket(const kj::HttpHeaders& headers) = 0;
++    virtual void takeWebSocket(const kj::HttpHeaders& headers, kj::Own<kj::WebSocket> socket) = 0;
++  };
++
+   kj::HttpHeaders capnpToKj(capnp::List<capnp::HttpHeader>::Reader capnpHeaders) const;
+   // Returned headers may alias into `capnpHeaders`.
+diff --git a/c++/src/capnp/compat/http-over-capnp.c++ b/c++/src/capnp/compat/http-over-capnp.c++
+--- a/c++/src/capnp/compat/http-over-capnp.c++
++++ b/c++/src/capnp/compat/http-over-capnp.c++
+@@ -389,5 +389,18 @@
+     auto shorteningPaf = kj::newPromiseAndFulfiller<kj::Promise<Capability::Client>>();
+
+-    auto webSocket = kjResponse.acceptWebSocket(factory.capnpToKj(params.getHeaders()));
++    auto headers = factory.capnpToKj(params.getHeaders());
++    KJ_IF_SOME(receiver, kj::dynamicDowncastIfAvailable<WebSocketReceiver>(kjResponse)) {
++      if (receiver.retainsWebSocket(headers)) {
++        auto pipe = kj::newWebSocketPipe();
++        auto socket = kj::heap<KjToCapnpWebSocketAdapter>(
++            kj::mv(pipe.ends[0]), params.getUpSocket(), kj::mv(shorteningPaf.fulfiller));
++        auto results = context.getResults(MessageSize { 16, 1 });
++        results.setDownSocket(kj::heap<CapnpToKjWebSocketAdapter>(
++            kj::mv(pipe.ends[1]), kj::mv(shorteningPaf.promise)));
++        receiver.takeWebSocket(headers, kj::mv(socket));
++        return kj::READY_NOW;
++      }
++    }
++    auto webSocket = kjResponse.acceptWebSocket(headers);
+
+     auto upWrapper = kj::heap<KjToCapnpWebSocketAdapter>(

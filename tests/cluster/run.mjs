@@ -26,7 +26,8 @@ import { localWebSocketClose } from './local-websocket-close.mjs';
 import { forwardedWebSocket } from './forwarded-websocket.mjs';
 import { durableWebSocketAdmission, forwardedWebSocketAdmission, webSocketResourceAdmission }
   from './websocket-resource-admission.mjs';
-import { parkedWebSocketLifecycle } from './parked-websocket.mjs';
+import { forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle }
+  from './parked-websocket.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
@@ -244,9 +245,60 @@ function defaultSuites() {
     { selected: [['websocket-parked-lifecycle', cluster => checkNativeDurableEvents(cluster, 'socket', 4,
       parkedWebSocketLifecycle)]], options: {
       singleNode: true,
+      ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_LATE === '1' && {
+        controlDurableLifecycle: true, durableFixtureNodes: ['node-1'],
+      }),
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
-      nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
+      nodeEnvironment: () => ({
+        COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1',
+        ...((process.env.COWORKERD_TEST_SOCKET_HANDOFF_COMMIT === '1' ||
+          process.env.COWORKERD_TEST_SOCKET_HANDOFF_LATE === '1') && { COWORKERD_TIMING: '1' }),
+      }),
     } },
+    ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER === '1' ? [{
+      selected: [['websocket-parked-forwarded-handoff', forwardedParkedWebSocketHandoff]],
+      options: {
+        ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER_LATE === '1' && {
+          controlDurableLifecycle: true, durableFixtureNodes: ['node-2'],
+        }),
+        configureNode: node => ({
+          processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
+          ...(node === 'node-1' && { ingressPlacement: true, placement: { homeProbability: 1 } }),
+        }),
+        nodeEnvironment: node => node === 'node-2' ? { COWORKERD_TIMING: '1' } : {},
+      },
+    }] : []),
+    ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
+      selected: [['websocket-parked-home-peer-proof', parkedWebSocketHomePeerProof]],
+      options: {
+        controlDurableLifecycle: true, durableFixtureNodes: ['node-1', 'node-2'],
+        configureNode: () => ({
+          ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
+        }),
+        nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
+      },
+    }] : []),
+    ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
+      selected: [['websocket-parked-two-peer-handoff', cluster => parkedWebSocketHomePeerProof(cluster, true)]],
+      options: {
+        controlDurableLifecycle: true, durableFixtureNodes: ['node-2', 'node-3'],
+        configureNode: node => ({
+          ingressPlacement: node === 'node-1', placement: { homeProbability: 1 },
+          processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
+        }),
+        nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
+      },
+    }] : []),
+    ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
+      selected: [['websocket-parked-peer-without-handoff', cluster => parkedWebSocketHomePeerProof(cluster, false, false)]],
+      options: {
+        controlDurableLifecycle: true, durableFixtureNodes: ['node-2'],
+        configureNode: () => ({
+          ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
+        }),
+        nodeEnvironment: node => node === 'node-2' ? { COWORKERD_TEST_DISABLE_PEER_SOCKET_HANDOFF: '1' } : {},
+      },
+    }] : []),
     ...[false, true].map(forwarding => ({
       selected: [[`http-drain-default-quarantine-${forwarding ? 'on' : 'off'}`,
         cluster => forwardingLoopHttpDrain(cluster, forwarding ? '0' : null)]],
@@ -304,6 +356,11 @@ function defaultSuites() {
 }
 
 async function main(args) {
+  process.env.COWORKERD_TEST_SOCKET_HANDOFF_COMMIT ??= '1';
+  process.env.COWORKERD_TEST_SOCKET_HANDOFF_LATE ??= '1';
+  process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER ??= '1';
+  process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER_LATE ??= '1';
+  process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER ??= '1';
   let suites = defaultSuites();
   const names = suites.flatMap(({ selected }) => selected.map(([name]) => name));
   const help = [
