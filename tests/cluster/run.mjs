@@ -17,6 +17,7 @@ import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner,
   statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers, statelessTenantWaitingIsolation }
   from './stateless-copy-lifecycle.mjs';
 import { statelessPlacementOptions, statelessPlacementReceipt } from './stateless-placement-receipt.mjs';
+import { frozenPeerReceiptOptions, statelessFrozenPeerReceipt } from './stateless-frozen-peer-receipt.mjs';
 import { statelessDaemonAdmission } from './stateless-daemon-admission.mjs';
 import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connectedRequestLease,
   disconnectedRequestLease, gracefulCloseRequestLease, peerPartitionRequestLease, responseDrainRequestLease,
@@ -200,6 +201,8 @@ function defaultSuites() {
       singleNode: true,
       configureNode: () => ({ quarantineProcesses: 0 }),
     } },
+    { selected: [['stateless-frozen-peer-receipt', statelessFrozenPeerReceipt]],
+      options: frozenPeerReceiptOptions },
     { selected: [['stateless-daemon-admission', statelessDaemonAdmission]], options: {
       singleNode: true, platformFixture: () => [], daemonSampleFixture: true,
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 0 } }),
