@@ -1,0 +1,13 @@
+diff --git a/tests/cluster/cases.mjs b/tests/cluster/cases.mjs
+index 2fea0c3..7df0494 100644
+--- a/tests/cluster/cases.mjs
++++ b/tests/cluster/cases.mjs
+@@ -2650,6 +2650,8 @@ async function threadedSqlDeadline(cluster) {
+     assert.notEqual(opens[0].session, opens[1].session);
+     return opens;
+   });
++  // Diagnostic: arrive after both writes have started, without changing any deadline.
++  await delay(1000);
+   const queued = Promise.all([sql(databases[0], read), binding(2, 'read')]);
+   void queued.catch(() => {});
+   const pendingOpenBytes = await eventually('both writing sessions retain their next read Open', async () => {

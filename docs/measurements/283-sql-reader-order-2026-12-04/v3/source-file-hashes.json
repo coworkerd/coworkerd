@@ -1,0 +1,9 @@
+{
+  "src/workerd/util/sqlite.c++": "6f8392ced18e3fbf6ed61c8b8e33396cfc6823c11dfd3aceae09696ed1ddcfcf",
+  "build/deps/deps.jsonc": "5479f66d26fc2fe57f6a68d058d12c5e15be59af276e1e1a91318b718e20abfb",
+  "build/deps/gen/deps.MODULE.bazel": "ed6e813bdbb27dd713ace55027e2f431b051f5545f66a16b2acf51bc3d6c9a98",
+  "src/workerd/threaded/threaded-server.c++": "311072bd59a34a801075a9fe9588b143320ec1fc4e5723eb5077a8447f6dbec8",
+  "src/workerd/threaded/BUILD.bazel": "8c0b40093cbd93120ac8f70a0a79f9eeb5e9ccbfb4934dbe20caa18e24c2fc9b",
+  "src/workerd/threaded/session-read-boundary.h": "2ecfcc041d343f8f4dc2cedafbd9fd8b57ca0d111d59d85a0c16b4469d868404",
+  "src/workerd/threaded/session-read-boundary-test.c++": "64abcb7adbb17e13b7917713bb7b427f401544219731839469814280095c870a"
+}

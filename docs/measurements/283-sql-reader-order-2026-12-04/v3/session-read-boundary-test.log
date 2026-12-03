@@ -1,0 +1,26 @@
+exec ${PAGER:-/usr/bin/less} "$0" || exit 1
+Executing tests from //src/workerd/threaded:session-read-boundary-test@
+-----------------------------------------------------------------------------
+[ TEST ] session-read-boundary-test.c++:46: session read yields to an idle-queue write and waits for socket completion
+[ PASS ] session-read-boundary-test.c++:46: session read yields to an idle-queue write and waits for socket completion (18.041μs)
+[ TEST ] session-read-boundary-test.c++:66: continuous queued output holds each read for only one slow write
+[ PASS ] session-read-boundary-test.c++:66: continuous queued output holds each read for only one slow write (4.458μs)
+[ TEST ] session-read-boundary-test.c++:87: session write failure rejects blocked and future reads
+[ PASS ] session-read-boundary-test.c++:87: session write failure rejects blocked and future reads (94μs)
+[ TEST ] session-read-boundary-test.c++:103: canceling a blocked session read does not consume the next message
+[ PASS ] session-read-boundary-test.c++:103: canceling a blocked session read does not consume the next message (1.209μs)
+[ TEST ] session-read-boundary-test.c++:120: dropping an unsettled write rejects a surviving held read
+[ PASS ] session-read-boundary-test.c++:120: dropping an unsettled write rejects a surviving held read (27μs)
+[ TEST ] session-read-boundary-test.c++:135: two sessions start both idle-queue flushes before either slow write settles
+[ PASS ] session-read-boundary-test.c++:135: two sessions start both idle-queue flushes before either slow write settles (2.041μs)
+[ TEST ] session-read-boundary-test.c++:157: independent peer reads drain a four MiB reply while its four MiB call is blocked
+[ PASS ] session-read-boundary-test.c++:157: independent peer reads drain a four MiB reply while its four MiB call is blocked (3.119916ms)
+[ TEST ] session-read-boundary-test.c++:205: peer close in the middle of a large reply ends the held read with an error
+[ PASS ] session-read-boundary-test.c++:205: peer close in the middle of a large reply ends the held read with an error (64.959μs)
+[ TEST ] session-read-boundary-test.c++:226: two actual RPC networks flush both sessions at the idle boundary
+[ PASS ] session-read-boundary-test.c++:226: two actual RPC networks flush both sessions at the idle boundary (13.292μs)
+[ TEST ] session-read-boundary-test.c++:264: RPC network teardown cancels its write and rejects a surviving adapter read
+[ PASS ] session-read-boundary-test.c++:264: RPC network teardown cancels its write and rejects a surviving adapter read (14.958μs)
+[ TEST ] session-read-boundary-test.c++:410: real RPC returns the first batched call on the wire before dispatching the second
+[ PASS ] session-read-boundary-test.c++:410: real RPC returns the first batched call on the wire before dispatching the second (110.708μs)
+11 test(s) passed 
