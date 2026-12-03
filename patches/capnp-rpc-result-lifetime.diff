@@ -1,0 +1,102 @@
+diff --git a/c++/src/capnp/capability.h b/c++/src/capnp/capability.h
+index 686da3c..3a76701 100644
+--- a/c++/src/capnp/capability.h
++++ b/c++/src/capnp/capability.h
+@@ -371,6 +371,11 @@ public:
+   // should not be included in the size.  So, if you are simply going to copy some existing message
+   // directly into the results, just call `.totalSize()` and pass that in.
+
++  bool tryAttachResultLifetime(kj::Own<void> attachment);
++  // Keep an attachment until this call's outgoing result message has been
++  // discarded or sent. Initialize the result before calling this. Returns
++  // false when there is no outgoing message to own the attachment.
++
+   void setPipeline(typename Results::Pipeline&& pipeline);
+   void setPipeline(typename Results::Pipeline& pipeline);
+   // Tells the system where the capabilities in the response will eventually resolve to. This
+@@ -900,6 +905,8 @@ public:
+   virtual AnyPointer::Builder getResults(kj::Maybe<MessageSize> sizeHint) = 0;
+   virtual kj::Promise<void> tailCall(kj::Own<RequestHook>&& request) = 0;
+
++  virtual bool tryAttachResultLifetime(kj::Own<void> attachment) { return false; }
++
+   virtual void setPipeline(kj::Own<PipelineHook>&& pipeline) = 0;
+
+   virtual kj::Promise<AnyPointer::Pipeline> onTailCall() = 0;
+@@ -1216,6 +1223,10 @@ inline Orphanage CallContext<Params, Results>::getResultsOrphanage(
+   return Orphanage::getForMessageContaining(hook->getResults(sizeHint));
+ }
+ template <typename Params, typename Results>
++bool CallContext<Params, Results>::tryAttachResultLifetime(kj::Own<void> attachment) {
++  return hook->tryAttachResultLifetime(kj::mv(attachment));
++}
++template <typename Params, typename Results>
+ void CallContext<Params, Results>::setPipeline(typename Results::Pipeline&& pipeline) {
+   hook->setPipeline(PipelineHook::from(kj::mv(pipeline)));
+ }
+diff --git a/c++/src/capnp/rpc.c++ b/c++/src/capnp/rpc.c++
+index b50bca6..993c543 100644
+--- a/c++/src/capnp/rpc.c++
++++ b/c++/src/capnp/rpc.c++
+@@ -34,6 +34,12 @@
+ #include <kj/map.h>
+
+ namespace capnp {
++
++void OutgoingRpcMessage::attachLifetime(kj::Own<void> attachment) {
++  KJ_REQUIRE(lifetime.get() == nullptr, "an outgoing message already has a lifetime attachment");
++  lifetime = kj::mv(attachment);
++}
++
+ namespace _ {  // private
+
+ [[noreturn]] void throwNo3ph() {
+@@ -2989,6 +2995,7 @@ private:
+   class RpcServerResponse {
+   public:
+     virtual AnyPointer::Builder getResultsBuilder() = 0;
++    virtual bool tryAttachResultLifetime(kj::Own<void> attachment) { return false; }
+   };
+
+   class RpcServerResponseImpl final: public RpcServerResponse {
+@@ -3004,6 +3011,11 @@ private:
+       return capTable.imbue(payload.getContent());
+     }
+
++    bool tryAttachResultLifetime(kj::Own<void> attachment) override {
++      message->attachLifetime(kj::mv(attachment));
++      return true;
++    }
++
+     inline bool hasCapabilities() {
+       return capTable.getTable().size() > 0;
+     }
+@@ -3393,6 +3405,12 @@ private:
+         return results;
+       }
+     }
++    bool tryAttachResultLifetime(kj::Own<void> attachment) override {
++      KJ_IF_SOME(result, response) {
++        return result->tryAttachResultLifetime(kj::mv(attachment));
++      }
++      return false;
++    }
+     void setPipeline(kj::Own<PipelineHook>&& pipeline) override {
+       KJ_IF_SOME(f, tailCallPipelineFulfiller) {
+         f->fulfill(AnyPointer::Pipeline(kj::mv(pipeline)));
+diff --git a/c++/src/capnp/rpc.h b/c++/src/capnp/rpc.h
+index d9c4412..cdadf82 100644
+--- a/c++/src/capnp/rpc.h
++++ b/c++/src/capnp/rpc.h
+@@ -213,6 +213,11 @@ public:
+   // Get the total size of the message, for flow control purposes. Although the caller could
+   // also call getBody().targetSize(), doing that would walk the message tree, whereas typical
+   // implementations can compute the size more cheaply by summing segment sizes.
++
++  void attachLifetime(kj::Own<void> attachment);
++
++private:
++  kj::Own<void> lifetime;
+ };
+
+ class IncomingRpcMessage {

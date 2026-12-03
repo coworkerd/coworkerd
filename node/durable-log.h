@@ -552,6 +552,9 @@ public:
   // Serve buffered tail data without disk I/O. The remote RPC can also page the owner WAL.
   DurableTailAnswer tailFor(const DurableTailAsk& ask, bool remote = true);
   kj::Promise<DurableTailAnswer> readRemoteTail(DurableTailAsk ask);
+  // A node may serialize one disk-backed holder reply into the transport at
+  // a time. The returned reservation is independent of disk read staging.
+  kj::Own<void> tryReservePeerTailReply();
   // Before a tail is answered, a newer epoch of the shard than this node knows raises the node's floor for the
   // shard -- only once the object store shows that epoch (an epoch object is created by its owner alone, and only if
   // absent). Nothing this node holds is dropped; appends of older epochs are refused from then on. A number the store
@@ -746,6 +749,7 @@ private:
   // One reservation per holder for peer journal recovery staging. A pipelined
   // retry may share it across pieces of the same record, within the send window.
   struct PeerRecoveryStaging { uint64_t retryBytes = 0; };
+  struct PeerTailReplyReservation {};
   struct JournalRetry {
     uint64_t sequence, receiverEpoch;
     PeerJournalDataLocation location;
@@ -1498,6 +1502,7 @@ private:
   std::map<uint64_t, InFlight> inFlight;         // nodeSeq -> what waits for its peers
   uint64_t nextStreamId = 0, incomingBytes = 0, pendingPeerAppendBytes = 0;
   std::weak_ptr<PeerRecoveryStaging> peerRecoveryStaging;
+  std::weak_ptr<PeerTailReplyReservation> peerTailReply;
   static constexpr size_t MAX_PENDING_PEER_APPEND_CALLS = 4096;
   static constexpr size_t MAX_PENDING_PEER_APPEND_CALLS_PER_OWNER = MAX_PENDING_PEER_APPEND_CALLS / 4;
   size_t pendingPeerAppendCalls = 0;

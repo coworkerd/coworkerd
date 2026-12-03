@@ -40,6 +40,17 @@ kj::Promise<void> serveDurableTail(DurableLog& log, DurableTailRpcContext contex
     result.setRefused(refusal.empty() ? "this node does not hold the epoch the request is for" : refusal.c_str());
     co_return;
   }
+  if (answer.holderStaging != nullptr) {
+    auto outbound = log.tryReservePeerTailReply();
+    if (outbound.get() == nullptr) {
+      result.setRefused("full: a disk-backed peer tail reply is still in the transport");
+      co_return;
+    }
+    if (!context.tryAttachResultLifetime(kj::mv(outbound))) {
+      result.setRefused("the transport cannot retain the disk-backed tail reply");
+      co_return;
+    }
+  }
   const auto bytes = [&] {
     std::vector<std::string> encoded;
     encoded.reserve(answer.records.size());

@@ -10472,6 +10472,13 @@ kj::Promise<DurableTailAnswer> DurableLog::readRemoteTail(DurableTailAsk ask) {
   return readRemoteTailPage(std::move(ask), TAIL_ANSWER_BYTES);
 }
 
+kj::Own<void> DurableLog::tryReservePeerTailReply() {
+  if (!peerTailReply.expired()) return {};
+  auto lease = std::make_shared<PeerTailReplyReservation>();
+  peerTailReply = lease;
+  return kj::heap(std::move(lease));
+}
+
 kj::Promise<DurableTailAnswer> DurableLog::readRemoteTailPage(DurableTailAsk ask, size_t pageBytes) {
   return readTailPage(std::move(ask), true, pageBytes);
 }
