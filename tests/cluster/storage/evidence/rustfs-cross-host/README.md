@@ -90,6 +90,11 @@ the state after healing. They do not cover a deliberately induced Coworkerd owne
 storage is degraded. Deployment failures were retained as failures without attributing them to a
 particular RustFS operation. [Raw product repeat and revision read-back records](product-all-faults.jsonl)
 
+The repository runner reproduced the deployment outcomes and the post-healing shard snapshots.
+In this run one Durable Object write returned 503 during the partition phase and two returned
+503 during the whole-store restart phase. All 48 acknowledged keys remained readable through
+all three product ingresses. [Raw repository-runner records](product-runner-repeat.jsonl)
+
 ## Deliberate product ownership handoff with one storage member paused
 
 The fixture drained the Coworkerd owner while one RustFS member remained paused. Node 2 took over
