@@ -1,0 +1,280 @@
+{
+  "run": "2",
+  "events": 2616,
+  "invocations": 882,
+  "doubleFenced": 270,
+  "preparedAfterDoubleFence": 0,
+  "examples": [
+    {
+      "invocationId": "node-1.1-invocation-236",
+      "events": [
+        {
+          "phase": "submitted",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-236",
+          "generation": 1,
+          "owner": 1,
+          "session": 2,
+          "sequence": 171,
+          "budgetTicket": 0,
+          "sourceLine": 2322
+        },
+        {
+          "phase": "fenced",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-236",
+          "generation": 1,
+          "owner": 1,
+          "session": 2,
+          "sequence": 171,
+          "budgetTicket": 0,
+          "sourceLine": 2466
+        },
+        {
+          "phase": "submitted",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-236",
+          "generation": 1,
+          "owner": 2,
+          "session": 3,
+          "sequence": 128,
+          "budgetTicket": 0,
+          "sourceLine": 2480
+        },
+        {
+          "phase": "fenced",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-236",
+          "generation": 1,
+          "owner": 2,
+          "session": 3,
+          "sequence": 128,
+          "budgetTicket": 0,
+          "sourceLine": 2589
+        }
+      ]
+    },
+    {
+      "invocationId": "node-1.1-invocation-237",
+      "events": [
+        {
+          "phase": "submitted",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-237",
+          "generation": 1,
+          "owner": 1,
+          "session": 2,
+          "sequence": 172,
+          "budgetTicket": 0,
+          "sourceLine": 2323
+        },
+        {
+          "phase": "fenced",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-237",
+          "generation": 1,
+          "owner": 1,
+          "session": 2,
+          "sequence": 172,
+          "budgetTicket": 0,
+          "sourceLine": 2471
+        },
+        {
+          "phase": "submitted",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-237",
+          "generation": 1,
+          "owner": 2,
+          "session": 3,
+          "sequence": 129,
+          "budgetTicket": 0,
+          "sourceLine": 2481
+        },
+        {
+          "phase": "fenced",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-237",
+          "generation": 1,
+          "owner": 2,
+          "session": 3,
+          "sequence": 129,
+          "budgetTicket": 0,
+          "sourceLine": 2590
+        }
+      ]
+    },
+    {
+      "invocationId": "node-1.1-invocation-238",
+      "events": [
+        {
+          "phase": "submitted",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-238",
+          "generation": 1,
+          "owner": 1,
+          "session": 2,
+          "sequence": 173,
+          "budgetTicket": 0,
+          "sourceLine": 2324
+        },
+        {
+          "phase": "fenced",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-238",
+          "generation": 1,
+          "owner": 1,
+          "session": 2,
+          "sequence": 173,
+          "budgetTicket": 0,
+          "sourceLine": 2474
+        },
+        {
+          "phase": "submitted",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-238",
+          "generation": 1,
+          "owner": 2,
+          "session": 3,
+          "sequence": 130,
+          "budgetTicket": 0,
+          "sourceLine": 2513
+        },
+        {
+          "phase": "fenced",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-238",
+          "generation": 1,
+          "owner": 2,
+          "session": 3,
+          "sequence": 130,
+          "budgetTicket": 0,
+          "sourceLine": 2591
+        }
+      ]
+    },
+    {
+      "invocationId": "node-1.1-invocation-239",
+      "events": [
+        {
+          "phase": "submitted",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-239",
+          "generation": 1,
+          "owner": 1,
+          "session": 2,
+          "sequence": 174,
+          "budgetTicket": 0,
+          "sourceLine": 2325
+        },
+        {
+          "phase": "fenced",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-239",
+          "generation": 1,
+          "owner": 1,
+          "session": 2,
+          "sequence": 174,
+          "budgetTicket": 0,
+          "sourceLine": 2476
+        },
+        {
+          "phase": "submitted",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-239",
+          "generation": 1,
+          "owner": 2,
+          "session": 3,
+          "sequence": 131,
+          "budgetTicket": 0,
+          "sourceLine": 2514
+        },
+        {
+          "phase": "fenced",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-239",
+          "generation": 1,
+          "owner": 2,
+          "session": 3,
+          "sequence": 131,
+          "budgetTicket": 0,
+          "sourceLine": 2592
+        }
+      ]
+    },
+    {
+      "invocationId": "node-1.1-invocation-240",
+      "events": [
+        {
+          "phase": "submitted",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-240",
+          "generation": 1,
+          "owner": 1,
+          "session": 2,
+          "sequence": 175,
+          "budgetTicket": 0,
+          "sourceLine": 2350
+        },
+        {
+          "phase": "fenced",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-240",
+          "generation": 1,
+          "owner": 1,
+          "session": 2,
+          "sequence": 175,
+          "budgetTicket": 0,
+          "sourceLine": 2478
+        },
+        {
+          "phase": "submitted",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-240",
+          "generation": 1,
+          "owner": 2,
+          "session": 3,
+          "sequence": 132,
+          "budgetTicket": 0,
+          "sourceLine": 2515
+        },
+        {
+          "phase": "fenced",
+          "kind": "application",
+          "role": "ordinary",
+          "invocationId": "node-1.1-invocation-240",
+          "generation": 1,
+          "owner": 2,
+          "session": 3,
+          "sequence": 132,
+          "budgetTicket": 0,
+          "sourceLine": 2593
+        }
+      ]
+    }
+  ],
+  "runtimeProduct": "82e076abfba03b84a6876114f8f29b3c8cd72b0c",
+  "testSource": "4668d463cdb9346e4a0b4758319ca7589e972d5f",
+  "kernel": "9f10c0dec8d63fd4fa8ca2f9b4b78dc1b2cfe3f6",
+  "nativeLogSha256": "ff23def28e99650716a029a235f2d60b5245f3d42fd5b394b09988aceb9b0730",
+  "clusterLogSha256": "02e59c0b9de5ec954a40474b3a3313769e1872c9c580c88cf9332a8e69f85a09",
+  "eventsSha256": "12ce9c53b1a3cbccea9b8c144a6ce86074292c5c7ef4bdef4a495724316fbdca"
+}
