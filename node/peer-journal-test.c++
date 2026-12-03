@@ -3,6 +3,7 @@
 #include "durable-transaction.h"
 #include "peer-journal-worker.h"
 #include "durable-shards.h"
+#include "support.h"
 
 #include <kj/timer.h>
 
@@ -1653,7 +1654,9 @@ void runPeerJournalCreditTests() {
     DurableLog::Hooks tailHooks;
     tailHooks.peerJournal = tailWorker;
     kj::TimerImpl clock(timer.now());
-    DurableLog holder({"receiver", "instance", stack, {}, true, 0, 1000}, store, io.provider->getNetwork(), clock,
+    DurableLog::Settings tailSettings{"receiver", "instance", stack, {}, true, 0, 1000};
+    tailSettings.config.recoverParallelism = 1;
+    DurableLog holder(std::move(tailSettings), store, io.provider->getNetwork(), clock,
         *io.lowLevelProvider, member, std::move(tailHooks));
     holder.setNodeEpoch(SOURCE.receiverEpoch).wait(io.waitScope);
     uint64_t id = 0;
@@ -1754,7 +1757,7 @@ void runPeerJournalCreditTests() {
       const std::optional<ObjectManifest> noManifest;
       auto collect = [&](DurableLog::RebuildRun& run) {
         object.recoveryTails.clear();
-        return holder.fetchTails(identity, noManifest, 0, run).eagerlyEvaluate(nullptr);
+        return holder.fetchTails(identity, noManifest, monotonicTimeMs(), run).eagerlyEvaluate(nullptr);
       };
       auto drive = [&](auto ready) {
         until([&] {
@@ -1791,7 +1794,7 @@ void runPeerJournalCreditTests() {
         budgetTick(DurableLog::RECOVERY_WAKE_INTERVAL);
         drive([&] { return holder.tailAnswers >= before + 3; });
         KJ_REQUIRE(!pending.poll(io.waitScope));
-        budgetTick(30 * kj::SECONDS);
+        budgetTick(10 * kj::SECONDS);
         drive([&] { return pending.poll(io.waitScope); });
         const auto result = pending.wait(io.waitScope);
         KJ_REQUIRE(result.cut && !result.ownerSilent && object.recoveryTails.empty() &&
@@ -1805,8 +1808,9 @@ void runPeerJournalCreditTests() {
         auto pending = collect(run);
         drive([&] { return reading.entered.promise.poll(io.waitScope); });
         reading.wait(timer, io.waitScope);
+        budgetTick(1 * kj::SECONDS);
         KJ_REQUIRE(!pending.poll(io.waitScope));
-        budgetTick(30 * kj::SECONDS);
+        budgetTick(10 * kj::SECONDS);
         drive([&] { return pending.poll(io.waitScope); });
         const auto result = pending.wait(io.waitScope);
         KJ_REQUIRE(result.cut && !result.ownerSilent && object.recoveryTails.empty() &&
