@@ -159,6 +159,20 @@ public:
     });
   }
 
+  kj::Promise<StagedTailRecord> readSyncedTailRecord(PeerJournalDataLocation location, PeerJournalSource expected,
+      uint64_t ownerSequence, std::shared_ptr<void> page) {
+    KJ_REQUIRE(page != nullptr, "a peer journal tail read needs a page reservation");
+    return enqueueRead<StagedTailRecord>(location, std::move(expected), ownerSequence,
+        [location, page = std::move(page)](const PeerJournalFile::Reader& reader, const PeerJournalSource& source,
+            uint64_t sequence, const std::shared_ptr<ReadLease>& lease) {
+      TransactionRecord decoded;
+      const auto entry = reader.readRecord(location.frame, decoded);
+      KJ_REQUIRE(entry.source == source && entry.nodeSequence == sequence,
+          "peer journal frame identity differs from its receipt", location.generation, location.frame.offset, sequence);
+      return StagedTailRecord(lease, page, std::move(decoded), entry.encoded.size());
+    });
+  }
+
   kj::Promise<bool> compareSyncedRetryChunk(PeerJournalDataLocation location, PeerJournalSource expected,
       uint64_t ownerSequence, uint32_t wireOffset, uint32_t expectedChecksum, std::string encodedChunk) {
     KJ_REQUIRE(!encodedChunk.empty() && encodedChunk.size() <= APPEND_CHUNK_BYTES,
@@ -191,7 +205,7 @@ private:
     KJ_REQUIRE(!stopping, "the peer journal is stopping");
     KJ_REQUIRE(location.generation != 0 && location.generation <= syncedDataGeneration,
         "peer journal generation is not covered by a completed sync", location.generation);
-    KJ_REQUIRE(leasedRead.expired(), "full: peer journal read staging is in use");
+    if (!leasedRead.expired()) KJ_FAIL_REQUIRE("full: peer journal read staging is in use");
     auto pair = kj::newPromiseAndCrossThreadFulfiller<Result>();
     auto lease = std::make_shared<ReadLease>();
     if (!readThread.joinable()) {
@@ -612,6 +626,11 @@ kj::Promise<PeerJournalWorker::Receipt> PeerJournalWorker::append(Validated reco
 kj::Promise<PeerJournalWorker::StagedRead> PeerJournalWorker::readSynced(
     PeerJournalDataLocation location, PeerJournalSource expected, uint64_t ownerSequence) {
   return impl->readSynced(location, std::move(expected), ownerSequence);
+}
+
+kj::Promise<PeerJournalWorker::StagedTailRecord> PeerJournalWorker::readSyncedTailRecord(
+    PeerJournalDataLocation location, PeerJournalSource expected, uint64_t ownerSequence, std::shared_ptr<void> page) {
+  return impl->readSyncedTailRecord(location, std::move(expected), ownerSequence, std::move(page));
 }
 
 kj::Promise<bool> PeerJournalWorker::compareSyncedRetryChunk(PeerJournalDataLocation location, PeerJournalSource expected,

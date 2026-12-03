@@ -1015,6 +1015,11 @@ the later result cannot release the affected payload or grant credit. Recover an
 record from disk, including fragmented retry, conflict, and a multipart group spanning pages and file
 generations. Pause a read while a floor, trim or exclusion advances. Inject a torn suffix, an
 unreadable frame and a CRC failure and verify that affected coverage stays unknown.
+Before enabling the protected capability, have a second reader review the complete disk-backed
+retry path from append receipt through exact comparison and credit. In the cluster suite, lose a
+protected append reply, let the holder sync and release the payload, then resend the identical
+record under owner load. Verify that the holder reuses the receipt without writing or charging a
+second frame and grants credit only after the current eligibility checks.
 Use a hosted fixture that drops unflushed pages and identify it in the implementation PR. Keep the
 process-only fixture for restart coverage. Stall sync beyond the budget to verify lag reporting,
 refusal and admission after catch-up. Exercise rotation, disk-full refusal, reclamation after

@@ -7528,12 +7528,18 @@ public:
       result.setRefused(refusal.empty() ? "this node does not hold the epoch the request is for" : refusal.c_str());
       co_return;
     }
-    std::vector<std::string> encoded;
-    for (const auto& entry : answer.records) {
-      encoded.push_back(entry.part ? coworkerd::encodeTransactionPart(entry.record, *entry.part)
-                                   : coworkerd::encodeLogRecord(entry.record));
-    }
-    const auto bytes = coworkerd::frameRecords(encoded);
+    const auto bytes = [&] {
+      std::vector<std::string> encoded;
+      encoded.reserve(answer.records.size());
+      for (const auto& entry : answer.records) {
+        encoded.push_back(entry.part ? coworkerd::encodeTransactionPart(entry.record, *entry.part)
+                                     : coworkerd::encodeLogRecord(entry.record));
+      }
+      // Release each representation before constructing the next copy of
+      // the page. The holder reservation survives through RPC serialization.
+      answer.records.clear();
+      return coworkerd::frameRecords(encoded);
+    }();
     result.setRecords(kj::arrayPtr(reinterpret_cast<const kj::byte*>(bytes.data()), bytes.size()));
     result.setFirstSeq(answer.firstSeq);
     result.setLastSeq(answer.lastSeq);

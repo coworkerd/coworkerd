@@ -2,6 +2,10 @@
 #include "durable-log.h"
 #include "durable-transaction.h"
 #include "peer-journal-worker.h"
+#include "durable-shards.h"
+#include "support.h"
+
+#include <kj/timer.h>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -1629,6 +1633,232 @@ void runPeerJournalCreditTests() {
   auto validate = [&](PeerJournalWorker& worker, uint64_t sequence) {
     return worker.validate(SOURCE, std::make_shared<const std::string>(encoded(sequence))).wait(io.waitScope);
   };
+
+  {
+    const auto journal = directory / "held-tail-journal";
+    const auto stack = directory / "held-tail-holder";
+    std::filesystem::create_directory(journal);
+    std::filesystem::create_directory(stack);
+    const auto frameBytes = PeerJournalFile(directory / "tail-entry-probe", RECORD_LIMIT)
+        .append(SOURCE, encoded(1)).end;
+    auto tailWorker = std::make_shared<PeerJournalWorker>(PeerJournalWorker::Settings{
+        journal, RECORD_LIMIT, 2 * frameBytes, RECORD_LIMIT, RECORD_LIMIT, 4, interval,
+        PeerJournalWorker::Clock::time_point{}});
+    until([&] { return tailWorker->creditRefusal().empty(); });
+    MembershipView member;
+    member.heldEpochs.insert(std::to_string(SOURCE.receiverEpoch));
+    ObjectStoreConfig store;
+    store.backend = "directory";
+    store.directory = temp;
+    store.endpoint = "unused";
+    DurableLog::Hooks tailHooks;
+    tailHooks.peerJournal = tailWorker;
+    kj::TimerImpl clock(timer.now());
+    DurableLog::Settings tailSettings{"receiver", "instance", stack, {}, true, 0, 1000};
+    tailSettings.config.recoverParallelism = 1;
+    DurableLog holder(std::move(tailSettings), store, io.provider->getNetwork(), clock,
+        *io.lowLevelProvider, member, std::move(tailHooks));
+    holder.setNodeEpoch(SOURCE.receiverEpoch).wait(io.waitScope);
+    uint64_t id = 0;
+    KJ_REQUIRE(holder.openIncoming(SOURCE.nodeId, SOURCE.nodeEpoch, SOURCE.instance,
+        std::to_string(SOURCE.receiverEpoch), 1, id, true).empty());
+    for (uint64_t seq = 1; seq <= 4; ++seq) {
+      const auto reply = holder.appendPersistentIncoming(id, frame(seq), false, 0).wait(io.waitScope);
+      KJ_REQUIRE(reply.accepted == seq && reply.refusal.empty());
+    }
+    tailWorker->advanceClockForTest(interval / 2);
+    until([&] { return tailWorker->snapshot().syncedBytes == 4 * frameBytes; });
+    auto& held = holder.incoming.at(id);
+    KJ_REQUIRE(held.positions.at(1).journalLocation->generation != held.positions.at(3).journalLocation->generation);
+    for (const auto seq : {1, 3, 4}) {
+      auto& bytes = held.held.at(seq);
+      held.bytes -= bytes.size();
+      holder.incomingBytes -= bytes.size();
+      std::string().swap(bytes);
+    }
+    DurableTailAsk ask{std::string(64, 'a'), SOURCE.nodeId, 0, 1, SOURCE.nodeEpoch, 0, std::string(64, 'b')};
+    const auto pageBytes = encoded(1).size();
+    const auto refused = [](const DurableTailAnswer& page, std::string_view reason) {
+      KJ_REQUIRE(page.refusal == reason && page.records.empty() && !page.count && !page.more && !page.lastSeq);
+    };
+    {
+      const auto first = holder.readRemoteTailPage(ask, pageBytes).wait(io.waitScope);
+      KJ_REQUIRE(first.count == 1 && first.firstSeq == 1 && first.lastSeq == 1 && first.more && first.refusal.empty());
+      KJ_REQUIRE(encodeLogRecord(first.records.front().record) == encoded(1));
+      KJ_REQUIRE(!holder.peerRecoveryStaging.expired());
+      constexpr auto busy = "full: peer journal recovery staging is in use";
+      refused(holder.readRemoteTailPage(ask, pageBytes).wait(io.waitScope), busy);
+      const auto retry = holder.appendPersistentIncoming(id, frame(1), false, 0).wait(io.waitScope);
+      KJ_REQUIRE(retry.accepted == 0 && retry.refusal == busy);
+    }
+    KJ_REQUIRE(holder.peerRecoveryStaging.expired());
+    {
+      const auto lease = tailWorker->readSynced(*held.positions.at(1).journalLocation, SOURCE, 1).wait(io.waitScope);
+      refused(holder.readRemoteTailPage(ask, pageBytes).wait(io.waitScope), "full: peer journal read staging is in use");
+    }
+    KJ_REQUIRE(holder.peerRecoveryStaging.expired());
+    {
+      const auto start = PeerJournalWorker::Clock::now();
+      auto next = ask;
+      uint64_t records = 0, pages = 0, bytes = 0;
+      do {
+        const auto page = holder.readTailPage(next, false, pageBytes).wait(io.waitScope);
+        KJ_REQUIRE(page.refusal.empty() && page.count == 1 && page.firstSeq == records + 1 && page.lastSeq == page.firstSeq);
+        const auto wire = encodeLogRecord(page.records.front().record);
+        KJ_REQUIRE(wire == encoded(page.firstSeq));
+        bytes += wire.size();
+        ++pages;
+        records += page.count;
+        next.afterSeq = page.lastSeq;
+        if (!page.more) break;
+      } while (true);
+      KJ_REQUIRE(records == 4 && pages == 4 && bytes == 4 * pageBytes && holder.peerRecoveryStaging.expired());
+      const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+          PeerJournalWorker::Clock::now() - start).count();
+      KJ_LOG(INFO, "held tail drained through the page service", records, pages, bytes, elapsed);
+    }
+    {
+      PausedIo reading(nextReadGate);
+      {
+        auto cancelled = holder.readRemoteTailPage(ask, pageBytes);
+        reading.wait(timer, io.waitScope);
+      }
+      KJ_REQUIRE(!holder.peerRecoveryStaging.expired());
+      refused(holder.readRemoteTailPage(ask, pageBytes).wait(io.waitScope),
+          "full: peer journal recovery staging is in use");
+      reading.resume();
+      until([&] { return holder.peerRecoveryStaging.expired(); });
+    }
+    {
+      const auto ns = ask.namespaceId;
+      const auto name = durableHostName(ns, ask.objectId, 2);
+      const DurableLog::ObjectIdentity identity{ns, ask.objectId, "", 2, 2, ask.shard};
+      auto& object = holder.objects[name];
+      object.namespaceId = ns;
+      object.objectId = ask.objectId;
+      object.objectName = name;
+      object.dataEpoch = 2;
+      object.shardEpoch = 2;
+      object.shard = ask.shard;
+      object.state = DurableLog::ObjectState::REBUILDING;
+      KJ_REQUIRE(holder.store->put(shardEpochKey(ns, ask.shard, 1),
+          shardEpochJson({ns, SOURCE.nodeId, "first", SOURCE.instance, "nonce", "", ask.shard, 1,
+                          SOURCE.nodeEpoch, 1, 1})).wait(io.waitScope).status == 200);
+      KJ_REQUIRE(holder.store->put(shardEpochKey(ns, ask.shard, 2),
+          shardEpochJson({ns, "receiver", "takeover", "instance", "nonce", SOURCE.nodeId, ask.shard, 2,
+                          SOURCE.receiverEpoch, 2, 1, 1, SOURCE.nodeEpoch})).wait(io.waitScope).status == 200);
+      // Supply the result of a completed membership listing. The directory
+      // store supplies epoch objects, while fetchTails selects the local holder.
+      auto discovery = std::make_shared<DurableLog::TailDiscovery>();
+      discovery->complete = true;
+      holder.recoveryDiscovery.emplace(
+          kj::Promise<std::shared_ptr<const DurableLog::TailDiscovery>>(std::move(discovery)).fork());
+      holder.recoveryDiscovering = true;
+      const std::optional<ObjectManifest> noManifest;
+      auto collect = [&](DurableLog::RebuildRun& run) {
+        object.recoveryTails.clear();
+        return holder.fetchTails(identity, noManifest, monotonicTimeMs(), run).eagerlyEvaluate(nullptr);
+      };
+      auto drive = [&](auto ready) {
+        until([&] {
+          clock.advanceTo(clock.now() + kj::MILLISECONDS);
+          io.waitScope.poll();
+          return ready();
+        });
+      };
+      const auto budgetTick = [&](auto duration) {
+        clock.advanceTo(clock.now() + duration);
+        io.waitScope.poll();
+      };
+      {
+        DurableLog::RebuildRun run;
+        auto busy = std::optional(tailWorker->readSynced(*held.positions.at(1).journalLocation, SOURCE, 1).wait(io.waitScope));
+        const auto before = holder.tailAnswers;
+        auto pending = collect(run);
+        drive([&] { return holder.tailAnswers >= before + 2; });
+        KJ_REQUIRE(!pending.poll(io.waitScope));
+        busy.reset();
+        budgetTick(DurableLog::RECOVERY_WAKE_INTERVAL);
+        drive([&] { return pending.poll(io.waitScope); });
+        const auto result = pending.wait(io.waitScope);
+        KJ_REQUIRE(result.cut && result.ownerSilent && object.recoveryTails.size() == 4);
+        holder.rebuildMetadataBytes -= run.metadataBytes;
+      }
+      {
+        DurableLog::RebuildRun run;
+        const auto busy = tailWorker->readSynced(*held.positions.at(1).journalLocation, SOURCE, 1).wait(io.waitScope);
+        const auto before = holder.tailAnswers;
+        const auto bounded = holder.tailRecoveryBounded;
+        auto pending = collect(run);
+        drive([&] { return holder.tailAnswers >= before + 2; });
+        budgetTick(DurableLog::RECOVERY_WAKE_INTERVAL);
+        drive([&] { return holder.tailAnswers >= before + 3; });
+        KJ_REQUIRE(!pending.poll(io.waitScope));
+        budgetTick(10 * kj::SECONDS);
+        drive([&] { return pending.poll(io.waitScope); });
+        const auto result = pending.wait(io.waitScope);
+        KJ_REQUIRE(result.cut && !result.ownerSilent && object.recoveryTails.empty() &&
+            holder.tailRecoveryBounded == bounded + 1);
+        holder.rebuildMetadataBytes -= run.metadataBytes;
+      }
+      {
+        DurableLog::RebuildRun run;
+        PausedIo reading(nextReadGate);
+        const auto bounded = holder.tailRecoveryBounded;
+        auto pending = collect(run);
+        drive([&] { return reading.entered.promise.poll(io.waitScope); });
+        reading.wait(timer, io.waitScope);
+        budgetTick(1 * kj::SECONDS);
+        KJ_REQUIRE(!pending.poll(io.waitScope));
+        budgetTick(10 * kj::SECONDS);
+        drive([&] { return pending.poll(io.waitScope); });
+        const auto result = pending.wait(io.waitScope);
+        KJ_REQUIRE(result.cut && !result.ownerSilent && object.recoveryTails.empty() &&
+            holder.tailRecoveryBounded == bounded + 1 && !holder.peerRecoveryStaging.expired());
+        reading.resume();
+        until([&] { return holder.peerRecoveryStaging.expired(); });
+        holder.rebuildMetadataBytes -= run.metadataBytes;
+      }
+    }
+    {
+      const auto at = *held.positions.at(3).journalLocation;
+      int raw;
+      KJ_SYSCALL(raw = ::open((journal / (std::to_string(at.generation) + ".data")).c_str(), O_RDWR | O_CLOEXEC));
+      const kj::AutoCloseFd file(raw);
+      const char original = encoded(3).back();
+      const char bad = original ^ 1;
+      KJ_REQUIRE(::pwrite(file.get(), &bad, 1, at.frame.end - 1) == 1);
+      // A later bad record invalidates the whole selected page.
+      refused(holder.readRemoteTail(ask).wait(io.waitScope), "the peer journal could not read the held tail");
+      KJ_REQUIRE(::pwrite(file.get(), &original, 1, at.frame.end - 1) == 1);
+    }
+    {
+      PausedIo reading(nextReadGate);
+      auto pending = holder.readRemoteTail(ask);
+      reading.wait(timer, io.waitScope);
+      holder.trimIncoming(id, 1);
+      reading.resume();
+      refused(pending.wait(io.waitScope), "the peer tail changed while reading the journal");
+    }
+    KJ_REQUIRE(holder.peerRecoveryStaging.expired());
+    {
+      const auto trimmed = holder.readRemoteTail(ask).wait(io.waitScope);
+      KJ_REQUIRE(trimmed.refusal.empty() && trimmed.count == 3 && trimmed.firstSeq == 2 && trimmed.droppedTo == 1);
+    }
+    const auto staleRead = [&](auto change) {
+      PausedIo reading(nextReadGate);
+      auto pending = holder.readRemoteTail(ask);
+      reading.wait(timer, io.waitScope);
+      change();
+      reading.resume();
+      refused(pending.wait(io.waitScope), "the peer tail changed while reading the journal");
+      KJ_REQUIRE(holder.peerRecoveryStaging.expired());
+    };
+    staleRead([&] { holder.closeIncoming(id); });
+    staleRead([&] { holder.setNodeEpoch(SOURCE.receiverEpoch + 1).wait(io.waitScope); });
+    staleRead([&] { holder.fenceOwner(ask.namespaceId, ask.shard, ask.shardEpoch, "fixture raised the floor", false); });
+    refused(holder.readRemoteTail(ask).wait(io.waitScope), "the requesting shard epoch has been fenced");
+  }
 
   {
     auto worker = makeWorker("queued");

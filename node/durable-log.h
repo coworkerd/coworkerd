@@ -49,6 +49,7 @@ struct TransactionPart {
   uint64_t firstSequence;  // owner sequence of part zero in this source epoch, object and facet
   uint32_t number;         // zero-based within the transaction
   bool final;
+  bool operator==(const TransactionPart&) const = default;
 };
 
 // ---- The objects of the store ----
@@ -288,6 +289,8 @@ struct DurableTailAsk {
   bool acceptMultipart = false;
 };
 struct DurableTailAnswer {
+  // A holder page keeps its staging reservation through consumption.
+  std::shared_ptr<void> holderStaging;
   std::vector<TransactionRecord> records;
   uint64_t firstSeq = 0, lastSeq = 0, droppedTo = 0;
   uint32_t count = 0;
@@ -764,7 +767,7 @@ private:
     // An uncompleted retry is compared at admission so pipelined calls can
     // release their payloads before the ordered completion runs.
     struct HeldRetry { uint64_t sequence; size_t nextOffset; };
-    struct HeldMatch { uint64_t sequence; bool diskOnly; uint32_t framedLength = 0; };
+    struct HeldMatch { uint64_t sequence; bool diskOnly; uint32_t declaredRecordBytes = 0; };
     std::optional<HeldRetry> heldRetry;
     std::shared_ptr<FragmentedJournalRetry> fragmentedJournalRetry;
     bool needsAppendStart = false;
@@ -931,14 +934,33 @@ private:
     size_t slot;
     OwnerWalPart part;
   };
-  struct OwnerTailPage {
+  struct PeerTailRead {
+    std::tuple<uint64_t, uint64_t, uint64_t> position;
+    PeerJournalSource source;
+    PeerJournalDataLocation location;
+    uint64_t stream, liveReceiverEpoch;
+    uint32_t size, shard, facet;
+    uint64_t dataEpoch, txn;
+    LogRecordKind kind;
+    std::string objectName;
+    std::optional<TransactionPart> part;
+    size_t slot;
+    bool operator==(const PeerTailRead&) const = default;
+  };
+  struct TailDiskPage {
+    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+    std::shared_ptr<PeerRecoveryStaging> holderPermit;
     std::vector<OwnerTailRead> reads;
     std::vector<TransactionRecord> loaded;
+    std::vector<PeerTailRead> peerReads;
+    std::vector<TransactionRecord> peerLoaded;
     bool revalidated = false;
   };
   DurableTailAnswer tailForPage(const DurableTailAsk& ask, bool remote, size_t pageBytes,
-      OwnerTailPage* disk = nullptr);
+      TailDiskPage* disk = nullptr);
   kj::Promise<DurableTailAnswer> readRemoteTailPage(DurableTailAsk ask, size_t pageBytes);
+  kj::Promise<DurableTailAnswer> readTailPage(DurableTailAsk ask, bool remote, size_t pageBytes);
+  kj::Promise<DurableTailAnswer> readSelectedTailPage(DurableTailAsk ask, bool remote, size_t pageBytes, TailDiskPage disk);
   kj::Promise<TransactionRecord> pageOwnerTailRecord(OwnerTailRead read);
   void noteOwnerWalRead(size_t bytes);
   static OwnerWalPart locateOwnerWalPart(TransactionPart part, uint64_t offset, uint64_t device, uint64_t inode,
