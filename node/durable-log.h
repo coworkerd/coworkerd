@@ -948,6 +948,8 @@ private:
     bool operator==(const PeerTailRead&) const = default;
   };
   struct TailDiskPage {
+    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+    std::shared_ptr<PeerRecoveryStaging> holderPermit;
     std::vector<OwnerTailRead> reads;
     std::vector<TransactionRecord> loaded;
     std::vector<PeerTailRead> peerReads;
@@ -958,6 +960,7 @@ private:
       TailDiskPage* disk = nullptr);
   kj::Promise<DurableTailAnswer> readRemoteTailPage(DurableTailAsk ask, size_t pageBytes);
   kj::Promise<DurableTailAnswer> readTailPage(DurableTailAsk ask, bool remote, size_t pageBytes);
+  kj::Promise<DurableTailAnswer> readSelectedTailPage(DurableTailAsk ask, bool remote, size_t pageBytes, TailDiskPage disk);
   kj::Promise<TransactionRecord> pageOwnerTailRecord(OwnerTailRead read);
   void noteOwnerWalRead(size_t bytes);
   static OwnerWalPart locateOwnerWalPart(TransactionPart part, uint64_t offset, uint64_t device, uint64_t inode,

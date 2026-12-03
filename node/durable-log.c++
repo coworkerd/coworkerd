@@ -7675,7 +7675,13 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
               co_return;
             }
           }
-          answer = co_await readTailPage(ask, false, TAIL_ANSWER_BYTES);
+          TailDiskPage disk;
+          answer = tailForPage(ask, false, TAIL_ANSWER_BYTES, &disk);
+          // Let a complete local owner proof update the source before the
+          // scheduler decides whether it needs to start peer probes.
+          if (answer.refusal.empty() && !disk.peerReads.empty()) {
+            answer = co_await readSelectedTailPage(ask, false, TAIL_ANSWER_BYTES, std::move(disk));
+          }
         } else {
           if (!connection && hooks.connectTail) {
             connection = co_await hooks.connectTail(probe.target, round);
@@ -10435,18 +10441,21 @@ kj::Promise<DurableTailAnswer> DurableLog::readRemoteTailPage(DurableTailAsk ask
 }
 
 kj::Promise<DurableTailAnswer> DurableLog::readTailPage(DurableTailAsk ask, bool remote, size_t pageBytes) {
-  const auto started = std::chrono::steady_clock::now();
-  std::shared_ptr<PeerRecoveryStaging> holderPermit;
   TailDiskPage disk;
   auto answer = tailForPage(ask, remote, pageBytes, &disk);
-  if (!answer.refusal.empty()) co_return refuseTail(std::move(answer.refusal));
-  if (disk.reads.empty() && disk.peerReads.empty()) co_return std::move(answer);
+  if (!answer.refusal.empty()) return refuseTail(std::move(answer.refusal));
+  if (disk.reads.empty() && disk.peerReads.empty()) return std::move(answer);
+  return readSelectedTailPage(std::move(ask), remote, pageBytes, std::move(disk));
+}
+
+kj::Promise<DurableTailAnswer> DurableLog::readSelectedTailPage(
+    DurableTailAsk ask, bool remote, size_t pageBytes, TailDiskPage disk) {
   const auto journal = hooks.peerJournal;
   if (!disk.peerReads.empty()) {
     if (!journal) co_return refuseTail("the peer tail requires a journal reader");
     if (!peerRecoveryStaging.expired()) co_return refuseTail("full: peer journal recovery staging is in use");
-    holderPermit = std::make_shared<PeerRecoveryStaging>();
-    peerRecoveryStaging = holderPermit;
+    disk.holderPermit = std::make_shared<PeerRecoveryStaging>();
+    peerRecoveryStaging = disk.holderPermit;
   }
   const auto epoch = nodeEpoch;
   const auto memberEpoch = membership.epoch;
@@ -10480,7 +10489,7 @@ kj::Promise<DurableTailAnswer> DurableLog::readTailPage(DurableTailAsk ask, bool
       // Admission can throw before it returns a promise. Keep the page
       // reservation through the worker read and release each frame lease
       // before asking for another frame.
-      auto staged = co_await journal->readSyncedTailRecord(read.location, read.source, sequence, holderPermit);
+      auto staged = co_await journal->readSyncedTailRecord(read.location, read.source, sequence, disk.holderPermit);
       if (!current()) co_return refuseTail("the peer tail changed while reading the journal");
       auto record = std::move(staged).take();
       const auto& metadata = record.record;
@@ -10503,19 +10512,19 @@ kj::Promise<DurableTailAnswer> DurableLog::readTailPage(DurableTailAsk ask, bool
   // Re-select from live state. It checks exclusions, conflict, ownership
   // and page boundaries in one turn, without keeping borrowed pointers
   // into the owner log or holder buffers across a disk read.
-  answer = tailForPage(ask, remote, pageBytes, &disk);
+  auto answer = tailForPage(ask, remote, pageBytes, &disk);
   if (!answer.refusal.empty()) co_return refuseTail(std::move(answer.refusal));
-  if (!disk.revalidated) co_return refuseTail(holderPermit ? "the peer tail changed while reading the journal" :
+  if (!disk.revalidated) co_return refuseTail(disk.holderPermit ? "the peer tail changed while reading the journal" :
       "the owner tail changed while reading local WAL");
-  if (holderPermit) {
+  if (disk.holderPermit) {
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now() - started).count();
+        std::chrono::steady_clock::now() - disk.started).count();
     log("peer-journal-tail-page", "\"owner\":" + quote(ask.ownerNodeId) +
         ",\"ownerEpoch\":" + std::to_string(ask.ownerNodeEpoch) + ",\"afterSeq\":" + std::to_string(ask.afterSeq) +
         ",\"lastSeq\":" + std::to_string(answer.lastSeq) + ",\"journalRecords\":" +
         std::to_string(disk.peerReads.size()) + ",\"journalBytes\":" + std::to_string(journalBytes) +
         ",\"elapsedUs\":" + std::to_string(elapsed) + ",\"more\":" + (answer.more ? "true" : "false"));
-    answer.holderStaging = std::move(holderPermit);
+    answer.holderStaging = std::move(disk.holderPermit);
   }
   co_return std::move(answer);
 }

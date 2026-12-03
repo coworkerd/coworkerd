@@ -4862,6 +4862,8 @@ struct DurableLogChannelTest {
           first->usable = [&] { return !failed; };
           first->failed = [&] { failed = true; };
           first->page = [&](DurableTailAsk ask) -> kj::Promise<DurableTailAnswer> {
+            KJ_REQUIRE(ask.ownerNodeId == "old" && ask.ownerNodeEpoch == 7,
+                "the local owner proof must settle before peers are queued");
             KJ_REQUIRE(ask.objectId == slow && started.fulfiller->isWaiting());
             started.fulfiller->fulfill();
             co_await kj::Promise<void>(kj::NEVER_DONE);
@@ -4876,6 +4878,8 @@ struct DurableLogChannelTest {
       replacement->target = target;
       replacement->generation = 2;
       replacement->page = [&](DurableTailAsk ask) -> kj::Promise<DurableTailAnswer> {
+        KJ_REQUIRE(ask.ownerNodeId == "old" && ask.ownerNodeEpoch == 7,
+            "the replacement only serves the remote source");
         KJ_REQUIRE(ask.objectId == healthy);
         ++healthyPages;
         co_return DurableTailAnswer{.records = {{recoveryPage(ns + "/" + healthy, page), std::nullopt}},
