@@ -1,0 +1,262 @@
+import argparse
+import concurrent.futures
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import signal
+import subprocess
+import tempfile
+import time
+
+parser = argparse.ArgumentParser(description="Run a storage-only conformance trial on three test hosts.")
+parser.add_argument("hosts", nargs=3, help="SSH destinations for dedicated Linux test hosts")
+args = parser.parse_args()
+hosts = args.hosts
+if len(set(hosts)) != 3 or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@-]*", host) for host in hosts):
+    parser.error("provide three distinct SSH destinations")
+sources = Path(__file__).resolve().parent
+image = "sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"
+ssh_opts = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=7"]
+stamp = secrets.token_hex(4)
+network = "rustfs-qualify-" + stamp
+network_bridge = "rfq-" + stamp
+subnet = "10.217.163.0/24"
+
+
+def ip(member):
+    return f"10.217.163.{10+member}"
+
+
+members = {0: [1, 2], 1: [3], 2: [4]}
+root = []
+processes = []
+base_local = 45380
+base_remote = 45480
+
+def remote(h, cmd, data=None, check=True, timeout=80):
+    p = subprocess.run(ssh_opts + [h, cmd], input=data, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    if check and p.returncode:
+        raise RuntimeError(f"remote setup stage failed ({p.returncode}): {p.stderr.strip()[-600:]}")
+    return p
+
+def bash(tokens):
+    return shlex.join(tokens)
+
+def parallel(jobs):
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        fs = [pool.submit(f) for f in jobs]
+        for f in fs: f.result()
+
+def session(h, options):
+    p = subprocess.Popen(ssh_opts + options + ["-N", h], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    processes.append(p)
+    return p
+
+with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
+    access = secrets.token_hex(12)
+    secret = secrets.token_hex(24)
+    def preflight(i):
+        h = hosts[i]
+        if remote(h, f"docker network inspect {network}",check=False).returncode == 0:
+            raise RuntimeError("a test network by this name already exists")
+        dirs = remote(h, "umask 077; mktemp -d /tmp/cow-a-rustfs318.XXXXXXXX").stdout.strip()
+        root.append((h,dirs))
+        remote(h, f"umask 077; cat > {dirs}/rustfs.env", f"RUSTFS_ACCESS_KEY={access}\nRUSTFS_SECRET_KEY={secret}\n")
+        remote(h,bash(["docker","network","create","--label","org.coworkerd.rustfs-conformance="+stamp,"--internal","--subnet",subnet,"-o",f"com.docker.network.bridge.name={network_bridge}",network]))
+    def start_proxy(i):
+        h=hosts[i]
+        dest=[n for n in range(1,5) if n not in members[i]]
+        for n in dest:
+            remote(h,bash(["sudo","-n","ip","addr","add",ip(n)+"/32","dev",network_bridge]))
+        d=next(d for source,d in root if source==h)
+        remote(h,f"umask 077; cat > {d}/relay.py",(sources/"cross-host-relay.py").read_text())
+        p=subprocess.Popen(ssh_opts+[h,bash(["python3","-u",d+"/relay.py",*[f"{ip(n)}:{base_remote+n}" for n in dest]])],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        processes.append(p)
+        if p.stdout.readline().strip()!="relay ready":
+            raise RuntimeError("test proxy could not bind")
+    def start_store(i):
+        h=hosts[i]
+        d=next(d for a,d in root if a==h)
+        if remote(h,bash(["docker","image","inspect",image]),check=False).returncode != 0:
+            raise RuntimeError("the pinned RustFS image is absent")
+        for n in members[i]:
+            vol=f"{network}-{stamp}-{n}"
+            remote(h,bash(["docker","volume","create",vol]))
+            tokens=["docker","run","-d","--name",vol,"--network",network,"--ip",ip(n),"--hostname",f"rustfs-{n}",
+                    "--env-file",d+"/rustfs.env","-e","RUSTFS_ADDRESS=:8333","-e","RUSTFS_CONSOLE_ENABLE=false",
+                    "-e","RUSTFS_OBS_LOGGER_LEVEL=error","--init","-m","768m",
+                    "--mount",f"type=volume,source={vol},target=/data","-e",
+                    "RUSTFS_VOLUMES="+" ".join(f"http://rustfs-{j}:8333/data/store" for j in range(1,5))]
+            for j in range(1,5):
+                tokens.extend(["--add-host",f"rustfs-{j}:{ip(j)}"])
+            remote(h,bash(tokens+[image]))
+    def cleanup():
+        for p in processes:
+            if p.stdin is not None:
+                p.stdin.close()
+                try: p.wait(timeout=6)
+                except subprocess.TimeoutExpired: p.terminate()
+            elif p.poll() is None: p.terminate()
+        for h,d in root:
+            for i,nodes in members.items():
+                if hosts[i]!=h: continue
+                for n in nodes:
+                    vol=f"{network}-{stamp}-{n}"
+                    remote(h,bash(["docker","rm","-f",vol]),check=False,timeout=15)
+                    remote(h,bash(["docker","volume","rm",vol]),check=False,timeout=15)
+            inspected = remote(h, bash(["docker","network","inspect",network,"--format",
+                '{{index .Labels "org.coworkerd.rustfs-conformance"}}']),check=False,timeout=15)
+            if inspected.stdout.strip() == stamp:
+                remote(h,bash(["docker","network","rm",network]),check=False,timeout=15)
+            remote(h,bash(["rm","-f",d+"/rustfs.env",d+"/relay.py"])+" && "+bash(["rmdir",d]),check=False,timeout=15)
+    def stopped(_signal_number, _frame):
+        raise KeyboardInterrupt()
+    signal.signal(signal.SIGTERM, stopped)
+    signal.signal(signal.SIGINT, stopped)
+    try:
+        boot_ids = []
+        for host in hosts:
+            boot_ids.append(remote(host, "cat /proc/sys/kernel/random/boot_id").stdout.strip())
+        if len(set(boot_ids)) != 3 or any(not value for value in boot_ids):
+            raise RuntimeError("the trial needs three separate Linux kernels")
+        print(json.dumps({"stage": "topology", "hosts": 3, "membersPerHost": list(map(len,members.values())),
+            "storeImage": image}), flush=True)
+        parallel([lambda i=i: preflight(i) for i in range(3)])
+        print("three test bridges created", flush=True)
+        for i,h in enumerate(hosts):
+            options=[]
+            for n in range(1,5):
+                if n in members[i]:
+                    options.extend(["-L",f"127.0.0.1:{base_local+n}:{ip(n)}:8333"])
+                else:
+                    options.extend(["-R",f"127.0.0.1:{base_remote+n}:127.0.0.1:{base_local+n}"])
+            session(h,options)
+        time.sleep(1)
+        if any(p.poll() is not None for p in processes): raise RuntimeError("test SSH forwarding failed to bind")
+        parallel([lambda i=i: start_proxy(i) for i in range(3)])
+        parallel([lambda i=i: start_store(i) for i in range(3)])
+        print("four storage members started", flush=True)
+        deadline=time.monotonic()+180
+        while True:
+            statuses=[]
+            for n in range(1,5):
+                try:
+                    conn=http.client.HTTPConnection("127.0.0.1",base_local+n,timeout=2)
+                    conn.request("GET","/health/ready")
+                    with conn.getresponse() as x: statuses.append(x.status)
+                except OSError: statuses.append(0)
+                finally: conn.close()
+            if statuses==[200]*4: break
+            if time.monotonic()>deadline:
+                print(f"health never ready: {statuses}",flush=True)
+                for i,h in enumerate(hosts):
+                    for n in members[i]:
+                        v=f"{network}-{stamp}-{n}"
+                        p=remote(h,bash(["docker","logs","--tail","10",v]),check=False)
+                        for line in (p.stderr+p.stdout).splitlines():
+                            line=line.replace(access,"<redacted>").replace(secret,"<redacted>")
+                            print(line,flush=True)
+                raise SystemExit(2)
+            time.sleep(3)
+        for name,data in {"config.json":json.dumps({
+            "credential":{"accessKey":access,"secretKey":secret},"ports":[base_local+n for n in range(1,5)]})}.items():
+            fd=os.open(f"{local}/{name}",os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            with os.fdopen(fd,"w") as f: f.write(data)
+        def invoke(phase, previous=None):
+            args=["node",str(sources/"cross-host-probe.mjs"),f"{local}/config.json",phase]
+            if previous is not None:
+                evidence=f"{local}/acknowledged.json"
+                with open(evidence,"w") as f: json.dump(previous,f)
+                args.append(evidence)
+            return subprocess.Popen(args,stdout=subprocess.PIPE,text=True)
+        failures = []
+        def observations(p, fault=None):
+            results=[]
+            phase = None
+            rounds = 0
+            for line in p.stdout:
+                event=json.loads(line)
+                print(line,end="",flush=True)
+                phase = event.get("phase")
+                if "wins" in event:
+                    rounds += 1
+                    if len(event["wins"]) > 1:
+                        failures.append((phase, event["key"], "multiple-winners"))
+                if event.get("same") is False:
+                    failures.append((phase, event["key"], "acknowledged-body-mismatch"))
+                if event.get("stage") == "seed":
+                    failures.append((phase, event["kind"], "pre-fault-seed-failed"))
+                if event.get("stage")=="traffic-start" and fault:
+                    fault()
+                for win in event.get("wins",[]):
+                    results.append({"key":event["key"],"hash":win["hash"]})
+            if p.wait(timeout=10):
+                raise RuntimeError("test client failed")
+            if phase == "baseline" and (rounds != 8 or len(results) != 8):
+                failures.append((phase, "unhealthy-baseline"))
+            elif fault and rounds != 10:
+                failures.append((phase, "incomplete-fault-workload"))
+            return results
+        def ready():
+            deadline=time.monotonic()+150
+            while time.monotonic()<deadline:
+                statuses=[]
+                for n in range(1,5):
+                    try:
+                        conn=http.client.HTTPConnection("127.0.0.1",base_local+n,timeout=3)
+                        conn.request("GET","/health/ready")
+                        with conn.getresponse() as x: statuses.append(x.status)
+                    except OSError: statuses.append(0)
+                    finally: conn.close()
+                if statuses==[200]*4: return True
+                time.sleep(3)
+            print(json.dumps({"stage":"heal-timeout","statuses":statuses}),flush=True)
+            return False
+        def operate(member, action):
+            i=next(i for i, nodes in members.items() if member in nodes)
+            c=f"{network}-{stamp}-{member}"
+            remote(hosts[i],bash(["docker",*action,c]))
+        def partition(enabled):
+            single=2
+            for h,i in enumerate(hosts):
+                for n in ([1,2,3] if h==single else [4]):
+                    rule=["sudo","-n","iptables","-I" if enabled else "-D","INPUT","-i",network_bridge,
+                        "-d",ip(n),"-p","tcp","--dport","8333","-m","comment","--comment",stamp,"-j","REJECT"]
+                    remote(i,bash(rule),check=enabled)
+        def note(phase,stage):
+            print(json.dumps({"phase":phase,"stage":stage,"atMs":int(time.time()*1000)}),flush=True)
+        print("all storage endpoints ready",flush=True)
+        previous=observations(invoke("baseline"))
+        observations(invoke("baseline-verify",previous))
+        phases={
+            "member-restart":(lambda: operate(4,["kill"]),lambda: operate(4,["start"])),
+            "member-pause-resume":(lambda: operate(3,["pause"]),lambda: operate(3,["unpause"])),
+            "link-partition-heal":(lambda: partition(True),lambda: partition(False)),
+            "whole-store-restart":(lambda: parallel([lambda n=n:operate(n,["stop","-t","2"]) for n in range(1,5)]),
+                lambda: parallel([lambda n=n:operate(n,["start"]) for n in range(1,5)])),
+        }
+        for phase,(down,up) in phases.items():
+            def fault():
+                note(phase,"fault-start")
+                try:
+                    down()
+                    note(phase,"fault-active")
+                    time.sleep(8)
+                finally:
+                    up()
+                    note(phase,"healing-started")
+            new=observations(invoke(phase),fault)
+            previous.extend(new)
+            if not ready(): raise RuntimeError("storage readiness was not restored")
+            note(phase,"all-gateways-ready")
+            observations(invoke(phase+"-verify",previous))
+        if failures:
+            print(json.dumps({"stage":"conformance-failures","failures":failures}),flush=True)
+            raise SystemExit(1)
+    finally:
+        cleanup()
