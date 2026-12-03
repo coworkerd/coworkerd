@@ -23,6 +23,9 @@ struct LogRecord;
 struct TransactionPart;
 struct TransactionRecord;
 
+// A peer sends larger framed records in pieces of at most this size.
+inline constexpr size_t APPEND_CHUNK_BYTES = 4u << 20;
+
 struct PeerJournalSource {
   std::string nodeId;
   uint64_t nodeEpoch;
@@ -67,7 +70,17 @@ public:
     // Throw on an extent mismatch, invalid frame, read limit or I/O failure.
     Entry read(Position position) const;
 
+    // Compare one canonical append piece using the checksum stored for
+    // this piece when the receipt was indexed. wireOffset includes the
+    // four-byte record length, but the compared bytes exclude it. Throw on
+    // invalid provenance, extent, checksum or I/O. The caller checks the
+    // incoming length prefix and verifies every piece in order, then
+    // rechecks live eligibility before granting credit.
+    bool matchesRetryChunk(Position position, const PeerJournalSource& expected, uint64_t ownerSequence,
+        uint32_t wireOffset, uint32_t expectedChecksum, std::string_view encodedChunk) const;
+
   private:
+    void checkPosition(Position position) const;
     std::filesystem::path path;
     kj::AutoCloseFd fd;
     const uint32_t recordLimit;
@@ -116,10 +129,17 @@ private:
   friend class PeerJournalWorker;
   friend class PeerJournalRecovery;
   using CheckedVisitor = kj::FunctionParam<void(Entry&&, TransactionRecord&&)>;
+  struct CheckedHeader {
+    PeerJournalSource source;
+    uint64_t payloadOffset;
+    uint32_t recordBytes;
+  };
   static bool validateRecord(const PeerJournalSource& source, std::string_view encoded,
       uint32_t recordLimit, bool multipart, TransactionRecord& metadata);
   static uint64_t entryBytes(const PeerJournalSource& source, size_t encodedBytes);
   static Scan scanChecked(const std::filesystem::path& path, uint32_t recordLimit, CheckedVisitor visit);
+  static Scan scanHeader(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit,
+      std::optional<CheckedHeader>& checked);
   static Scan scanFrame(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit, CheckedVisitor& visit);
   Position appendValidated(const PeerJournalSource& source, std::string_view encoded);
 
