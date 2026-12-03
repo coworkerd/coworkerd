@@ -33,7 +33,13 @@ python3 tests/cluster/storage/cross-host-storage.py --product-image IMAGE HOST_A
 The product run uses the three node policies and distinct identities from the installation guide.
 It deploys a Durable Object that writes one key per successful request, checks those keys from
 each ingress after faults, starts a deployment during each fault, and samples shard holders and
-tenant-index revisions from all three nodes after recovery.
+tenant-index revisions from all three nodes after recovery. The byte-level revision probe lists
+manifest, tenant-index and shard epoch keys through all four storage gateways, then compares
+the bodies of those revisions.
+
+Add `--product-takeover-only` to start with a healthy product and then drain the current
+Coworkerd owner while one storage member is paused. The check looks for a higher ownership
+epoch on another node and tries a write before resuming the storage member.
 
 The controller records UTC epoch milliseconds when the fault starts, becomes active, and begins
 healing. Each round includes the time the client dispatched the writes and received their results.

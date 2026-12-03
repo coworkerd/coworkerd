@@ -13,7 +13,8 @@ import time
 
 
 def run_product(product_image, hosts, sources, local, temporary_dirs, network, stamp, store_image,
-                base_local, ip, nodeip, remote, bash, ssh_opts, parallel, partition, operate):
+                base_local, ip, nodeip, remote, bash, ssh_opts, parallel, partition, operate,
+                take_over_only=False):
     root = temporary_dirs
     image = store_image
     trial = sources.parents[2]
@@ -216,6 +217,59 @@ export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host
             revision_failures.append(label)
     assert not snapshot("healthy")
     check_revisions("healthy")
+    if take_over_only:
+        claims = [(index, row) for index, port in enumerate(ingress) for row in inspect(port).get("held", [])]
+        if len(claims) != 1:
+            raise RuntimeError("the test object did not have exactly one holder")
+        old_owner, (namespace, shard, old_epoch) = claims[0]
+        survivors = [index for index in range(3) if index != old_owner]
+        old_host = hosts[old_owner]
+        stopped_owner = False
+        new_claim = None
+        operate(3, ["pause"])
+        try:
+            remote(old_host, bash(["docker", "stop", "-t", "35", nodevolume]), timeout=65)
+            stopped_owner = True
+            deadline = time.monotonic() + 160
+            while time.monotonic() < deadline:
+                for index in survivors:
+                    try:
+                        if not valid(ingress[index], ledger[0]):
+                            continue
+                        entries = inspect(ingress[index]).get("held", [])
+                    except (OSError, http.client.HTTPException):
+                        continue
+                    for ns, sh, epoch in entries:
+                        if (ns, sh) == (namespace, shard) and int(epoch) > int(old_epoch):
+                            new_claim = (index, epoch)
+                            break
+                    if new_claim:
+                        break
+                if new_claim:
+                    break
+                time.sleep(2)
+            if new_claim is None:
+                raise RuntimeError("no new shard owner took over while the storage member was paused")
+            result = write(ingress[new_claim[0]], "handoff-while-paused")
+            if not result["acknowledged"]:
+                raise RuntimeError("the new owner did not acknowledge a write while storage was degraded")
+            ledger.append(result["id"])
+            print(json.dumps({"stage":"product-owner-handoff","oldNode":old_owner+1,"oldEpoch":old_epoch,
+                "newNode":new_claim[0]+1,"newEpoch":new_claim[1],"write":result}),flush=True)
+        finally:
+            operate(3, ["unpause"])
+            if stopped_owner:
+                remote(old_host, bash(["docker", "start", nodevolume]))
+        deadline = time.monotonic() + 95
+        while time.monotonic() < deadline and not check_matches(ledger):
+            time.sleep(2)
+        if not check_matches(ledger):
+            raise RuntimeError("the post-handoff read-back did not match all acknowledged writes")
+        assert not snapshot("owner-handoff-healed")
+        check_revisions("owner-handoff-healed")
+        if revision_failures:
+            raise RuntimeError("gateway revision read-back failed for " + ", ".join(revision_failures))
+        return
     def experiment(name, down, up):
         began=time.time()
         started=[]

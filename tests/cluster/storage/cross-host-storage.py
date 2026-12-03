@@ -14,12 +14,16 @@ import time
 
 parser = argparse.ArgumentParser(description="Run RustFS conformance on three test hosts.")
 parser.add_argument("--product-image", help="run product qualification with this preloaded amd64 Docker image")
+parser.add_argument("--product-takeover-only", action="store_true",
+                    help="run the healthy product baseline and the ownership handoff case")
 parser.add_argument("--partition-sides", action="store_true",
                     help="run the partition twice with writers confined to each side")
 parser.add_argument("hosts", nargs=3, help="SSH destinations for dedicated Linux test hosts")
 args = parser.parse_args()
 if args.partition_sides and args.product_image:
     parser.error("choose either the partition-side run or the product run")
+if args.product_takeover_only and not args.product_image:
+    parser.error("--product-takeover-only needs --product-image")
 hosts = args.hosts
 if len(set(hosts)) != 3 or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@-]*", host) for host in hosts):
     parser.error("provide three distinct SSH destinations")
@@ -30,22 +34,23 @@ ssh_opts = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 stamp = secrets.token_hex(4)
 network = "rustfs-qualify-" + stamp
 network_bridge = "rfq-" + stamp
-subnet = "10.217.163.0/24"
+test_prefix = "10.217.165" if args.product_takeover_only else "10.217.163"
+subnet = test_prefix + ".0/24"
 
 
 def ip(member):
-    return f"10.217.163.{10+member}"
+    return f"{test_prefix}.{10+member}"
 
 
 def nodeip(node):
-    return f"10.217.163.{20+node}"
+    return f"{test_prefix}.{20+node}"
 
 
 members = {0: [1, 2], 1: [3], 2: [4]}
 root = []
 processes = []
-base_local = 45380
-base_remote = 45480
+base_local = 45980 if args.product_takeover_only else 45380
+base_remote = 46080 if args.product_takeover_only else 45480
 product_peers = [(n, nodeip(n), 8934) for n in range(1, 4)] if args.product_image else []
 
 def remote(h, cmd, data=None, check=True, timeout=80):
@@ -207,7 +212,8 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
         if args.product_image:
             from cross_host_product import run_product
             run_product(args.product_image, hosts, sources, local, root, network, stamp, image,
-                        base_local, ip, nodeip, remote, bash, ssh_opts, parallel, partition, operate)
+                        base_local, ip, nodeip, remote, bash, ssh_opts, parallel, partition, operate,
+                        take_over_only=args.product_takeover_only)
             raise SystemExit(0)
         def invoke(phase, previous=None):
             args=["node",str(sources/"cross-host-probe.mjs"),f"{local}/config.json",phase]

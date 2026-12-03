@@ -90,7 +90,17 @@ the state after healing. They do not cover a deliberately induced Coworkerd owne
 storage is degraded. Deployment failures were retained as failures without attributing them to a
 particular RustFS operation. [Raw product repeat and revision read-back records](product-all-faults.jsonl)
 
-These properties are measured for the observed operations. Disk pressure and a deliberately
-induced product ownership handoff while storage is degraded require further evidence.
-The upstream failure modes remain documented in the
-[lock assessment](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7386857782).
+## Deliberate product ownership handoff with one storage member paused
+
+The fixture drained the Coworkerd owner while one RustFS member remained paused. Node 2 took over
+the shard from node 1, moving ownership from epoch 1 to epoch 2, and acknowledged a new Durable
+Object write before the storage member resumed. After both members returned, all three product
+ingresses read the new acknowledged key and the three earlier acknowledged keys. All three
+node snapshots were readable and showed one holder for the observed shard. All four RustFS
+gateways agreed on the listing and bytes of the 12 observed revision keys.
+[Raw ownership handoff records](product-owner-handoff.jsonl)
+
+The first-read 503 after readiness and the failed deployment attempts leave distributed
+qualification open. Disk pressure was outside these runs. The fault pass used the product's
+general storage contract rather than reproducing individual upstream reports.
+[Upstream lock assessment](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7386857782)
