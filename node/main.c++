@@ -23,6 +23,7 @@
 #include "support.h"
 #include "membership.h"
 #include "durable-log.h"
+#include "durable-tail-rpc.h"
 #include "durable-transaction.h"
 #include "database-seed.h"
 #include "durable-shards.h"
@@ -7495,57 +7496,8 @@ public:
   }
 
   kj::Promise<void> fetchDurableTail(FetchDurableTailContext context) override {
-    auto parameters = context.getParams().getRequest();
-    const auto destination = std::string(parameters.getDestinationEpoch().cStr());
-    coworkerd::DurableTailAsk ask;
-    ask.namespaceId = parameters.getNamespaceId().cStr();
-    ask.shard = parameters.getShard();
-    ask.shardEpoch = parameters.getShardEpoch();
-    ask.ownerNodeId = parameters.getOwnerNodeId().cStr();
-    ask.ownerNodeEpoch = parameters.getOwnerNodeEpoch();
-    ask.afterSeq = parameters.getAfterSeq();
-    ask.objectId = parameters.getObjectId().cStr();
-    std::string refusal;
-    const auto holdsDestination = [&] {
-      return destination.empty() || server.holdsEpoch(destination) ||
-          durableLog.canAnswerRestoredTail(ask, destination, &refusal);
-    };
-    if (!holdsDestination()) {
-      context.getResults().initResult().setRefused(
-          refusal.empty() ? "this node does not hold the epoch the request is for" : refusal.c_str());
-      co_return;
-    }
-    // A request of a newer epoch of the shard than this node knows raises its peer floor first (checked against
-    // the object store); the answer is computed after the raise, so it has every append taken before it.
-    co_await durableLog.raisePeerFence(ask);
-    auto answer = co_await durableLog.readRemoteTail(ask);
-    auto result = context.getResults().initResult();
-    if (!answer.refusal.empty()) {
-      result.setRefused(answer.refusal.c_str());
-      co_return;
-    }
-    if (!holdsDestination()) {
-      result.setRefused(refusal.empty() ? "this node does not hold the epoch the request is for" : refusal.c_str());
-      co_return;
-    }
-    const auto bytes = [&] {
-      std::vector<std::string> encoded;
-      encoded.reserve(answer.records.size());
-      for (const auto& entry : answer.records) {
-        encoded.push_back(entry.part ? coworkerd::encodeTransactionPart(entry.record, *entry.part)
-                                     : coworkerd::encodeLogRecord(entry.record));
-      }
-      // Release each representation before constructing the next copy of
-      // the page. The holder reservation survives through RPC serialization.
-      answer.records.clear();
-      return coworkerd::frameRecords(encoded);
-    }();
-    result.setRecords(kj::arrayPtr(reinterpret_cast<const kj::byte*>(bytes.data()), bytes.size()));
-    result.setFirstSeq(answer.firstSeq);
-    result.setLastSeq(answer.lastSeq);
-    result.setDroppedTo(answer.droppedTo);
-    result.setCount(answer.count);
-    result.setMore(answer.more);
+    return coworkerd::serveDurableTail(durableLog, kj::mv(context),
+        [this](const std::string& destination) { return server.holdsEpoch(destination); });
   }
 
   // A request to a Durable Object whose shard this node is expected to own (DurableDispatch::receive).
