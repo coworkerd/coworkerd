@@ -6,7 +6,9 @@ export async function statelessCpuGrowth(cluster) {
   const [node] = cluster.nodes;
   const tenant = await cluster.tenant('stateless-cpu-growth');
   const workerId = tenant.name + '/busy';
-  const iterations = 200_000;
+  // Keep enough CPU work in each call that client throughput does not have to
+  // saturate an owner with thousands of short requests on a faster runner.
+  const iterations = 10_000_000;
   let checksum = 7;
   for (let i = 0; i < iterations; ++i) checksum = Math.imul(checksum ^ i, 1664525) + 1013904223 | 0;
   await cluster.deploy(tenant, 'busy', `export default { async fetch(request) {
@@ -73,10 +75,11 @@ export async function statelessCpuGrowth(cluster) {
     const record = {event: 'stateless-cpu-growth', round, statuses, peaks, bothActive,
       samples: samples.map(sample => sample.lifecycle)};
     rounds.push(record);
+    console.log(JSON.stringify({event: 'stateless-cpu-growth-summary', round, statuses, peaks, bothActive}));
     console.log(JSON.stringify(record));
     if (firstError) throw firstError;
     assert.ok(Object.values(peaks).filter(cpu => cpu >= 700).length >= 2,
-      'both copies must cross the CPU growth gate under the real workload');
+      'both copies must cross the CPU growth gate under the real workload: ' + JSON.stringify(peaks));
     assert.ok(bothActive, 'two copies must serve overlapping calls');
     if (retainedCopies) assert.ok(retainedCopies.filter(id => activeInstances.has(id)).length >= 2,
       'both retained copies return to serve requests');
