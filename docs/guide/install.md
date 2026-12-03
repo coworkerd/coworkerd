@@ -440,6 +440,10 @@ check recorded zero create exceptions. The same run's separate RustFS relay fixt
 check reported 11 unattributed create exceptions out of 160.
 [Compatibility and latency results](../object-storage-acceptance.md)
 
+A later healthy-store run on the merged retry change in #224 passed direct init and two deployments on
+both RustFS and SeaweedFS. It observed no complete 503 replies in either separate relay fixture.
+[Post-#224 comparison](../object-storage-acceptance.md#healthy-comparison-after-the-client-retry-change)
+
 RustFS is currently unsupported because healthy-store qualification has recorded failures and cross-host
 operation and storage faults during writes remain unverified. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
 
