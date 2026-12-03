@@ -1,0 +1,124 @@
+diff --git a/src/workerd/threaded/session-read-boundary.h b/src/workerd/threaded/session-read-boundary.h
+index c1060c999..011b7614a 100644
+--- a/src/workerd/threaded/session-read-boundary.h
++++ b/src/workerd/threaded/session-read-boundary.h
+@@ -5,6 +5,11 @@
+ 
+ #include <capnp/serialize-async.h>
+ #include <kj/debug.h>
++#include <capnp/rpc.capnp.h>
++#include <capnp/message.h>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ 
+ namespace workerd::threaded {
+ 
+@@ -25,7 +30,10 @@ class SessionReadBoundary final: public capnp::MessageStream {
+     KJ_IF_SOME(error, failed) {
+       return error.clone();
+     }
+-    if (!writing && !queued()) return inner.tryReadMessage(fds, options, scratch);
++    const bool pending = queued();
++    trace("read-request", pending);
++    if (!writing && !pending) return readInner(fds, options, scratch);
++    trace("read-held", pending);
+     KJ_IF_SOME(waiter, waitingRead) {
+       KJ_REQUIRE(!waiter->isWaiting(), "concurrent session message reads");
+     }
+@@ -37,17 +45,20 @@ class SessionReadBoundary final: public capnp::MessageStream {
+       KJ_IF_SOME(error, failed) {
+         return kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>>(error.clone());
+       }
+-      return inner.tryReadMessage(fds, options, scratch);
++      trace("read-released");
++      return readInner(fds, options, scratch);
+     });
+   }
+ 
+   kj::Promise<void> writeMessage(kj::ArrayPtr<const int> fds,
+       kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>> segments) override {
++    traceOutgoing(segments);
+     return track(inner.writeMessage(fds, segments));
+   }
+ 
+   kj::Promise<void> writeMessages(
+       kj::ArrayPtr<kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>>> messages) override {
++    for (auto segments: messages) traceOutgoing(segments);
+     return track(inner.writeMessages(messages));
+   }
+ 
+@@ -65,6 +76,43 @@ class SessionReadBoundary final: public capnp::MessageStream {
+   kj::Maybe<kj::Exception> failed;
+   bool writing = false;
+ 
++  bool tracing = std::getenv("COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST") != nullptr;
++  void trace(const char* phase, unsigned long long value = 0, unsigned long long detail = 0) {
++    if (!tracing) return;
++    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++    std::fprintf(stderr, "[reader-order] ns=%lld boundary=%p phase=%s writing=%d value=%llu detail=%llu\n",
++        static_cast<long long>(ns), static_cast<void*>(this), phase, writing, value, detail);
++  }
++  void traceOutgoing(kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>> segments) {
++    if (!tracing) return;
++    capnp::SegmentArrayMessageReader reader(segments);
++    auto message = reader.getRoot<capnp::rpc::Message>();
++    unsigned long long id = 0;
++    if (message.isCall()) id = message.getCall().getQuestionId();
++    else if (message.isReturn()) id = message.getReturn().getAnswerId();
++    else if (message.isFinish()) id = message.getFinish().getQuestionId();
++    trace("write-message", static_cast<unsigned>(message.which()), id);
++  }
++  kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>> readInner(kj::ArrayPtr<kj::OwnFd> fds,
++      capnp::ReaderOptions options, kj::ArrayPtr<capnp::word> scratch) {
++    if (!tracing) return inner.tryReadMessage(fds, options, scratch);
++    trace("read-start");
++    return inner.tryReadMessage(fds, options, scratch).then([this](kj::Maybe<capnp::MessageReaderAndFds>&& result) {
++      if (tracing) {
++        KJ_IF_SOME(value, result) {
++          auto message = value.reader->getRoot<capnp::rpc::Message>();
++          unsigned long long id = 0;
++          if (message.isCall()) id = message.getCall().getQuestionId();
++          else if (message.isReturn()) id = message.getReturn().getAnswerId();
++          else if (message.isFinish()) id = message.getFinish().getQuestionId();
++          trace("read-message", static_cast<unsigned>(message.which()), id);
++        }
++      }
++      return kj::mv(result);
++    });
++  }
++
+   void failWrite(const kj::Exception& error) {
+     writing = false;
+     failed = error.clone();
+@@ -86,11 +134,13 @@ class SessionReadBoundary final: public capnp::MessageStream {
+   kj::Promise<void> track(kj::Promise<void> write) {
+     KJ_REQUIRE(!writing, "concurrent session message writes");
+     writing = true;
++    trace("write-start");
+     auto lifetime = kj::heap<WriteLifetime>(*this);
+     auto* state = lifetime.get();
+     return write
+         .then([this, state]() {
+       state->settled = true;
++      trace("write-complete");
+       writing = false;
+       KJ_IF_SOME(waiter, waitingRead) {
+         if (waiter->isWaiting()) waiter->fulfill();
+diff --git a/src/workerd/threaded/threaded-server.c++ b/src/workerd/threaded/threaded-server.c++
+index 6fd1d29d4..9ca1b95c6 100644
+--- a/src/workerd/threaded/threaded-server.c++
++++ b/src/workerd/threaded/threaded-server.c++
+@@ -11041,6 +11041,11 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
+       boundary.emplace(plain, [&network] { return network->getCurrentQueueCount() != 0; });
+       network.emplace(*boundary, capnp::rpc::twoparty::Side::SERVER, options);
+     }
++    if (getenv("COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST") != nullptr) {
++      fprintf(stderr, "[reader-order-session] boundary=%p owner=%llu session=%llu\n",
++          static_cast<void*>(&*boundary), static_cast<unsigned long long>(endpoint.owner),
++          static_cast<unsigned long long>(endpoint.sessionIncarnation));
++    }
+     auto rpc = capnp::makeRpcServer(*network, capnp::Capability::Client(
+         kj::heap<RegisteredExecutionBootstrap>(
+             *this, state, ordinary, endpoint, closed, std::move(bulk),

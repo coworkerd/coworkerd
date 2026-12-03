@@ -1,0 +1,8 @@
+{
+  "build/deps/deps.jsonc": "5479f66d26fc2fe57f6a68d058d12c5e15be59af276e1e1a91318b718e20abfb",
+  "build/deps/gen/deps.MODULE.bazel": "ed6e813bdbb27dd713ace55027e2f431b051f5545f66a16b2acf51bc3d6c9a98",
+  "src/workerd/threaded/threaded-server.c++": "7364d69a79a43e880dbe90aacd86d9596a90cb22fe3bdebfd797ef9313a1d020",
+  "src/workerd/threaded/BUILD.bazel": "8c0b40093cbd93120ac8f70a0a79f9eeb5e9ccbfb4934dbe20caa18e24c2fc9b",
+  "src/workerd/threaded/session-read-boundary.h": "c17724428e81a6a7f22c9e9b90561f75a4c08c86a72e2401ae6c22b0e6802b7e",
+  "src/workerd/threaded/session-read-boundary-test.c++": "64abcb7adbb17e13b7917713bb7b427f401544219731839469814280095c870a"
+}
