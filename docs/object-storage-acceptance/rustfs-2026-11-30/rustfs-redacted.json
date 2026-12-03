@@ -1,0 +1,1577 @@
+[
+  {
+    "busyMs": 0.538,
+    "elapsedMs": 6.3180000000000005,
+    "idleMs": 5.78,
+    "kind": "spanClose",
+    "requestIdSha256": "70474964dc5cf1d60d246a82f89fb5a9ae1b5206047b7afefb1f4ec26801c66c",
+    "serverLogTime": "2026-11-30T15:09:29.884488296Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 1.17,
+    "elapsedMs": 9.82,
+    "idleMs": 8.65,
+    "kind": "spanClose",
+    "requestIdSha256": "70474964dc5cf1d60d246a82f89fb5a9ae1b5206047b7afefb1f4ec26801c66c",
+    "serverLogTime": "2026-11-30T15:09:29.887469338Z",
+    "span": "execute_put_object"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 10,
+    "requestIdSha256": "70474964dc5cf1d60d246a82f89fb5a9ae1b5206047b7afefb1f4ec26801c66c",
+    "serverLogTime": "2026-11-30T15:09:29.887513088Z",
+    "status": 200
+  },
+  {
+    "busyMs": 0.5730000000000001,
+    "elapsedMs": 10.673,
+    "idleMs": 10.1,
+    "kind": "spanClose",
+    "requestIdSha256": "70474964dc5cf1d60d246a82f89fb5a9ae1b5206047b7afefb1f4ec26801c66c",
+    "serverLogTime": "2026-11-30T15:09:29.887598213Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.519,
+    "elapsedMs": 8.169,
+    "idleMs": 7.65,
+    "kind": "spanClose",
+    "requestIdSha256": "3130f49501a30f4d0951c6492d6001c37194d147a565b3119799221302592893",
+    "serverLogTime": "2026-11-30T15:09:30.159493713Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 10,
+    "requestIdSha256": "3130f49501a30f4d0951c6492d6001c37194d147a565b3119799221302592893",
+    "serverLogTime": "2026-11-30T15:09:30.160914713Z",
+    "status": 200
+  },
+  {
+    "busyMs": 0.866,
+    "elapsedMs": 9.846,
+    "idleMs": 8.98,
+    "kind": "spanClose",
+    "requestIdSha256": "3130f49501a30f4d0951c6492d6001c37194d147a565b3119799221302592893",
+    "serverLogTime": "2026-11-30T15:09:30.161050713Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.379,
+    "elapsedMs": 10.679,
+    "idleMs": 10.3,
+    "kind": "spanClose",
+    "requestIdSha256": "3130f49501a30f4d0951c6492d6001c37194d147a565b3119799221302592893",
+    "serverLogTime": "2026-11-30T15:09:30.161068463Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.375,
+    "elapsedMs": 5.965,
+    "idleMs": 5.59,
+    "kind": "spanClose",
+    "requestIdSha256": "06e58af5c316908a405b29c3d3ca1174abe22df1bdccced00d404f6427e055b7",
+    "serverLogTime": "2026-11-30T15:09:30.427584505Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 8,
+    "requestIdSha256": "06e58af5c316908a405b29c3d3ca1174abe22df1bdccced00d404f6427e055b7",
+    "serverLogTime": "2026-11-30T15:09:30.429004546Z",
+    "status": 200
+  },
+  {
+    "busyMs": 0.722,
+    "elapsedMs": 7.712,
+    "idleMs": 6.99,
+    "kind": "spanClose",
+    "requestIdSha256": "06e58af5c316908a405b29c3d3ca1174abe22df1bdccced00d404f6427e055b7",
+    "serverLogTime": "2026-11-30T15:09:30.42917438Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.387,
+    "elapsedMs": 8.477,
+    "idleMs": 8.09,
+    "kind": "spanClose",
+    "requestIdSha256": "06e58af5c316908a405b29c3d3ca1174abe22df1bdccced00d404f6427e055b7",
+    "serverLogTime": "2026-11-30T15:09:30.429194296Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.382,
+    "elapsedMs": 6.702,
+    "idleMs": 6.32,
+    "kind": "spanClose",
+    "requestIdSha256": "9538608951c23289712bc1bb86c6c0728350ca8c1bbc5f5b4e331a0d3b2a5300",
+    "serverLogTime": "2026-11-30T15:09:30.694578005Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 8,
+    "requestIdSha256": "9538608951c23289712bc1bb86c6c0728350ca8c1bbc5f5b4e331a0d3b2a5300",
+    "serverLogTime": "2026-11-30T15:09:30.695684463Z",
+    "status": 200
+  },
+  {
+    "busyMs": 0.665,
+    "elapsedMs": 8.045,
+    "idleMs": 7.38,
+    "kind": "spanClose",
+    "requestIdSha256": "9538608951c23289712bc1bb86c6c0728350ca8c1bbc5f5b4e331a0d3b2a5300",
+    "serverLogTime": "2026-11-30T15:09:30.695775505Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.343,
+    "elapsedMs": 8.753,
+    "idleMs": 8.41,
+    "kind": "spanClose",
+    "requestIdSha256": "9538608951c23289712bc1bb86c6c0728350ca8c1bbc5f5b4e331a0d3b2a5300",
+    "serverLogTime": "2026-11-30T15:09:30.695788921Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.81,
+    "elapsedMs": 9.47,
+    "idleMs": 8.66,
+    "kind": "spanClose",
+    "requestIdSha256": "d6cd0bc5736f839ee719e59f17826fe8dae1a5f63cdf5d3855fe2004a12113cb",
+    "serverLogTime": "2026-11-30T15:09:30.965030088Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 12,
+    "requestIdSha256": "d6cd0bc5736f839ee719e59f17826fe8dae1a5f63cdf5d3855fe2004a12113cb",
+    "serverLogTime": "2026-11-30T15:09:30.966787838Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.4,
+    "elapsedMs": 11.8,
+    "idleMs": 10.4,
+    "kind": "spanClose",
+    "requestIdSha256": "d6cd0bc5736f839ee719e59f17826fe8dae1a5f63cdf5d3855fe2004a12113cb",
+    "serverLogTime": "2026-11-30T15:09:30.966938171Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.745,
+    "elapsedMs": 12.844999999999999,
+    "idleMs": 12.1,
+    "kind": "spanClose",
+    "requestIdSha256": "d6cd0bc5736f839ee719e59f17826fe8dae1a5f63cdf5d3855fe2004a12113cb",
+    "serverLogTime": "2026-11-30T15:09:30.966961713Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.84,
+    "elapsedMs": 9.59,
+    "idleMs": 8.75,
+    "kind": "spanClose",
+    "requestIdSha256": "7570b2068ea241eb20f3e39a9d9496d0c4dd82a696f2f66526f1e87b4ac90eb3",
+    "serverLogTime": "2026-11-30T15:09:31.239811963Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 13,
+    "requestIdSha256": "7570b2068ea241eb20f3e39a9d9496d0c4dd82a696f2f66526f1e87b4ac90eb3",
+    "serverLogTime": "2026-11-30T15:09:31.241991422Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.51,
+    "elapsedMs": 12.31,
+    "idleMs": 10.8,
+    "kind": "spanClose",
+    "requestIdSha256": "7570b2068ea241eb20f3e39a9d9496d0c4dd82a696f2f66526f1e87b4ac90eb3",
+    "serverLogTime": "2026-11-30T15:09:31.242184963Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.833,
+    "elapsedMs": 13.633000000000001,
+    "idleMs": 12.8,
+    "kind": "spanClose",
+    "requestIdSha256": "7570b2068ea241eb20f3e39a9d9496d0c4dd82a696f2f66526f1e87b4ac90eb3",
+    "serverLogTime": "2026-11-30T15:09:31.242215713Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.916,
+    "elapsedMs": 9.896,
+    "idleMs": 8.98,
+    "kind": "spanClose",
+    "requestIdSha256": "7ab4f6b15b7dcb10496a1b42c4d444787e77f6f9ea25cadf0e6692175da6a022",
+    "serverLogTime": "2026-11-30T15:09:31.510318463Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 13,
+    "requestIdSha256": "7ab4f6b15b7dcb10496a1b42c4d444787e77f6f9ea25cadf0e6692175da6a022",
+    "serverLogTime": "2026-11-30T15:09:31.51240188Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.66,
+    "elapsedMs": 12.46,
+    "idleMs": 10.8,
+    "kind": "spanClose",
+    "requestIdSha256": "7ab4f6b15b7dcb10496a1b42c4d444787e77f6f9ea25cadf0e6692175da6a022",
+    "serverLogTime": "2026-11-30T15:09:31.512573963Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.934,
+    "elapsedMs": 13.734,
+    "idleMs": 12.8,
+    "kind": "spanClose",
+    "requestIdSha256": "7ab4f6b15b7dcb10496a1b42c4d444787e77f6f9ea25cadf0e6692175da6a022",
+    "serverLogTime": "2026-11-30T15:09:31.512600463Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 1.17,
+    "elapsedMs": 14.47,
+    "idleMs": 13.3,
+    "kind": "spanClose",
+    "requestIdSha256": "2662b871cc93d422a954ed46f7a280f0308f288119346e62ad50ae16886f680d",
+    "serverLogTime": "2026-11-30T15:09:31.791660214Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 19,
+    "requestIdSha256": "2662b871cc93d422a954ed46f7a280f0308f288119346e62ad50ae16886f680d",
+    "serverLogTime": "2026-11-30T15:09:31.793805714Z",
+    "status": 200
+  },
+  {
+    "busyMs": 2.0,
+    "elapsedMs": 17.4,
+    "idleMs": 15.4,
+    "kind": "spanClose",
+    "requestIdSha256": "2662b871cc93d422a954ed46f7a280f0308f288119346e62ad50ae16886f680d",
+    "serverLogTime": "2026-11-30T15:09:31.794021214Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 1.42,
+    "elapsedMs": 19.92,
+    "idleMs": 18.5,
+    "kind": "spanClose",
+    "requestIdSha256": "2662b871cc93d422a954ed46f7a280f0308f288119346e62ad50ae16886f680d",
+    "serverLogTime": "2026-11-30T15:09:31.79404913Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 1.07,
+    "elapsedMs": 13.57,
+    "idleMs": 12.5,
+    "kind": "spanClose",
+    "requestIdSha256": "be02cbd46f8f51fa5902ff8e39795c429288c11b231214b5f3a2d0a321d98278",
+    "serverLogTime": "2026-11-30T15:09:32.072551505Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 19,
+    "requestIdSha256": "be02cbd46f8f51fa5902ff8e39795c429288c11b231214b5f3a2d0a321d98278",
+    "serverLogTime": "2026-11-30T15:09:32.075104089Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.86,
+    "elapsedMs": 16.86,
+    "idleMs": 15.0,
+    "kind": "spanClose",
+    "requestIdSha256": "be02cbd46f8f51fa5902ff8e39795c429288c11b231214b5f3a2d0a321d98278",
+    "serverLogTime": "2026-11-30T15:09:32.075317005Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 1.51,
+    "elapsedMs": 19.21,
+    "idleMs": 17.7,
+    "kind": "spanClose",
+    "requestIdSha256": "be02cbd46f8f51fa5902ff8e39795c429288c11b231214b5f3a2d0a321d98278",
+    "serverLogTime": "2026-11-30T15:09:32.075356255Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.98,
+    "elapsedMs": 33.48,
+    "idleMs": 32.5,
+    "kind": "spanClose",
+    "requestIdSha256": "3f620cd21de25bc0ff46f17d01ddf527e98ff22f0ebc7f18ebb69d21c6d80117",
+    "serverLogTime": "2026-11-30T15:09:32.375453089Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.489,
+    "elapsedMs": 32.989,
+    "idleMs": 32.5,
+    "kind": "spanClose",
+    "requestIdSha256": "3f3c69d018e2a383f0b362cbf7c312a1431ce6ba162e65f97812fffd8a96aaec",
+    "serverLogTime": "2026-11-30T15:09:32.375936755Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 38,
+    "requestIdSha256": "3f3c69d018e2a383f0b362cbf7c312a1431ce6ba162e65f97812fffd8a96aaec",
+    "serverLogTime": "2026-11-30T15:09:32.379289297Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.05,
+    "elapsedMs": 36.849999999999994,
+    "idleMs": 35.8,
+    "kind": "spanClose",
+    "requestIdSha256": "3f3c69d018e2a383f0b362cbf7c312a1431ce6ba162e65f97812fffd8a96aaec",
+    "serverLogTime": "2026-11-30T15:09:32.379554672Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.581,
+    "elapsedMs": 39.081,
+    "idleMs": 38.5,
+    "kind": "spanClose",
+    "requestIdSha256": "3f3c69d018e2a383f0b362cbf7c312a1431ce6ba162e65f97812fffd8a96aaec",
+    "serverLogTime": "2026-11-30T15:09:32.379580339Z",
+    "span": "http-request"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 41,
+    "requestIdSha256": "3f620cd21de25bc0ff46f17d01ddf527e98ff22f0ebc7f18ebb69d21c6d80117",
+    "serverLogTime": "2026-11-30T15:09:32.379776089Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.65,
+    "elapsedMs": 38.35,
+    "idleMs": 36.7,
+    "kind": "spanClose",
+    "requestIdSha256": "3f620cd21de25bc0ff46f17d01ddf527e98ff22f0ebc7f18ebb69d21c6d80117",
+    "serverLogTime": "2026-11-30T15:09:32.37993713Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 1.26,
+    "elapsedMs": 41.36,
+    "idleMs": 40.1,
+    "kind": "spanClose",
+    "requestIdSha256": "3f620cd21de25bc0ff46f17d01ddf527e98ff22f0ebc7f18ebb69d21c6d80117",
+    "serverLogTime": "2026-11-30T15:09:32.379958464Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.536,
+    "elapsedMs": 14.735999999999999,
+    "idleMs": 14.2,
+    "kind": "spanClose",
+    "requestIdSha256": "cb8bad8e31b0b1b78f6231cf5bfc16f9afffa67ab0321d7fb66d60c69e7c7c35",
+    "serverLogTime": "2026-11-30T15:09:32.663200047Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.881,
+    "elapsedMs": 15.681000000000001,
+    "idleMs": 14.8,
+    "kind": "spanClose",
+    "requestIdSha256": "cf91a1772d056709dfd8ed1c9f5469d466d6299c79d2fbccbadf6c0480e0e77f",
+    "serverLogTime": "2026-11-30T15:09:32.663368631Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 20,
+    "requestIdSha256": "cf91a1772d056709dfd8ed1c9f5469d466d6299c79d2fbccbadf6c0480e0e77f",
+    "serverLogTime": "2026-11-30T15:09:32.666101089Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.57,
+    "elapsedMs": 19.27,
+    "idleMs": 17.7,
+    "kind": "spanClose",
+    "requestIdSha256": "cf91a1772d056709dfd8ed1c9f5469d466d6299c79d2fbccbadf6c0480e0e77f",
+    "serverLogTime": "2026-11-30T15:09:32.666374756Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.93,
+    "elapsedMs": 20.53,
+    "idleMs": 19.6,
+    "kind": "spanClose",
+    "requestIdSha256": "cf91a1772d056709dfd8ed1c9f5469d466d6299c79d2fbccbadf6c0480e0e77f",
+    "serverLogTime": "2026-11-30T15:09:32.666393672Z",
+    "span": "http-request"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 20,
+    "requestIdSha256": "cb8bad8e31b0b1b78f6231cf5bfc16f9afffa67ab0321d7fb66d60c69e7c7c35",
+    "serverLogTime": "2026-11-30T15:09:32.667193631Z",
+    "status": 200
+  },
+  {
+    "busyMs": 0.926,
+    "elapsedMs": 19.125999999999998,
+    "idleMs": 18.2,
+    "kind": "spanClose",
+    "requestIdSha256": "cb8bad8e31b0b1b78f6231cf5bfc16f9afffa67ab0321d7fb66d60c69e7c7c35",
+    "serverLogTime": "2026-11-30T15:09:32.667376922Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.361,
+    "elapsedMs": 20.661,
+    "idleMs": 20.3,
+    "kind": "spanClose",
+    "requestIdSha256": "cb8bad8e31b0b1b78f6231cf5bfc16f9afffa67ab0321d7fb66d60c69e7c7c35",
+    "serverLogTime": "2026-11-30T15:09:32.667403047Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.986,
+    "elapsedMs": 16.786,
+    "idleMs": 15.8,
+    "kind": "spanClose",
+    "requestIdSha256": "fad3592decac50c5d51635caf47eb1b927a83edddf24cd71eb1f0a764585d79d",
+    "serverLogTime": "2026-11-30T15:09:32.951977797Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.529,
+    "elapsedMs": 16.229,
+    "idleMs": 15.7,
+    "kind": "spanClose",
+    "requestIdSha256": "ded2ad110d55c3afac5bfee7e836b3fdddbca704ca15603ed2a425741b0e35ac",
+    "serverLogTime": "2026-11-30T15:09:32.952384797Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 21,
+    "requestIdSha256": "ded2ad110d55c3afac5bfee7e836b3fdddbca704ca15603ed2a425741b0e35ac",
+    "serverLogTime": "2026-11-30T15:09:32.955330256Z",
+    "status": 200
+  },
+  {
+    "busyMs": 0.98,
+    "elapsedMs": 19.78,
+    "idleMs": 18.8,
+    "kind": "spanClose",
+    "requestIdSha256": "ded2ad110d55c3afac5bfee7e836b3fdddbca704ca15603ed2a425741b0e35ac",
+    "serverLogTime": "2026-11-30T15:09:32.955559672Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.611,
+    "elapsedMs": 21.911,
+    "idleMs": 21.3,
+    "kind": "spanClose",
+    "requestIdSha256": "ded2ad110d55c3afac5bfee7e836b3fdddbca704ca15603ed2a425741b0e35ac",
+    "serverLogTime": "2026-11-30T15:09:32.955590047Z",
+    "span": "http-request"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 23,
+    "requestIdSha256": "fad3592decac50c5d51635caf47eb1b927a83edddf24cd71eb1f0a764585d79d",
+    "serverLogTime": "2026-11-30T15:09:32.955727422Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.66,
+    "elapsedMs": 21.06,
+    "idleMs": 19.4,
+    "kind": "spanClose",
+    "requestIdSha256": "fad3592decac50c5d51635caf47eb1b927a83edddf24cd71eb1f0a764585d79d",
+    "serverLogTime": "2026-11-30T15:09:32.955860964Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 1.04,
+    "elapsedMs": 23.64,
+    "idleMs": 22.6,
+    "kind": "spanClose",
+    "requestIdSha256": "fad3592decac50c5d51635caf47eb1b927a83edddf24cd71eb1f0a764585d79d",
+    "serverLogTime": "2026-11-30T15:09:32.955880464Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.986,
+    "elapsedMs": 16.186,
+    "idleMs": 15.2,
+    "kind": "spanClose",
+    "requestIdSha256": "3a434dfda89b7132dccbbb8cc07db96377232fcd1479fdc13db47111bf8e560d",
+    "serverLogTime": "2026-11-30T15:09:33.241897006Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.658,
+    "elapsedMs": 16.958000000000002,
+    "idleMs": 16.3,
+    "kind": "spanClose",
+    "requestIdSha256": "f8b721885424e5f83353ff854ca97584411ed96ac689d13db580346241be7f5e",
+    "serverLogTime": "2026-11-30T15:09:33.242378798Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 24,
+    "requestIdSha256": "f8b721885424e5f83353ff854ca97584411ed96ac689d13db580346241be7f5e",
+    "serverLogTime": "2026-11-30T15:09:33.245778256Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.46,
+    "elapsedMs": 21.16,
+    "idleMs": 19.7,
+    "kind": "spanClose",
+    "requestIdSha256": "f8b721885424e5f83353ff854ca97584411ed96ac689d13db580346241be7f5e",
+    "serverLogTime": "2026-11-30T15:09:33.246021839Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 1.52,
+    "elapsedMs": 24.62,
+    "idleMs": 23.1,
+    "kind": "spanClose",
+    "requestIdSha256": "f8b721885424e5f83353ff854ca97584411ed96ac689d13db580346241be7f5e",
+    "serverLogTime": "2026-11-30T15:09:33.246059673Z",
+    "span": "http-request"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 22,
+    "requestIdSha256": "3a434dfda89b7132dccbbb8cc07db96377232fcd1479fdc13db47111bf8e560d",
+    "serverLogTime": "2026-11-30T15:09:33.246804006Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.5,
+    "elapsedMs": 21.8,
+    "idleMs": 20.3,
+    "kind": "spanClose",
+    "requestIdSha256": "3a434dfda89b7132dccbbb8cc07db96377232fcd1479fdc13db47111bf8e560d",
+    "serverLogTime": "2026-11-30T15:09:33.247085756Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.5630000000000001,
+    "elapsedMs": 22.962999999999997,
+    "idleMs": 22.4,
+    "kind": "spanClose",
+    "requestIdSha256": "3a434dfda89b7132dccbbb8cc07db96377232fcd1479fdc13db47111bf8e560d",
+    "serverLogTime": "2026-11-30T15:09:33.247122089Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.638,
+    "elapsedMs": 16.438000000000002,
+    "idleMs": 15.8,
+    "kind": "spanClose",
+    "requestIdSha256": "14f14b1f7ecd32e07cfb564e91bdfac5f773f1e6a16dc21ded145f0e46afa479",
+    "serverLogTime": "2026-11-30T15:09:33.534315006Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.853,
+    "elapsedMs": 16.853,
+    "idleMs": 16.0,
+    "kind": "spanClose",
+    "requestIdSha256": "3edfd980847ac898583c272afb6e487e54c398396d94f3e0d2026bff93ae1ec2",
+    "serverLogTime": "2026-11-30T15:09:33.534487714Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 22,
+    "requestIdSha256": "3edfd980847ac898583c272afb6e487e54c398396d94f3e0d2026bff93ae1ec2",
+    "serverLogTime": "2026-11-30T15:09:33.538053006Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.38,
+    "elapsedMs": 20.68,
+    "idleMs": 19.3,
+    "kind": "spanClose",
+    "requestIdSha256": "3edfd980847ac898583c272afb6e487e54c398396d94f3e0d2026bff93ae1ec2",
+    "serverLogTime": "2026-11-30T15:09:33.538246464Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.47800000000000004,
+    "elapsedMs": 22.978,
+    "idleMs": 22.5,
+    "kind": "spanClose",
+    "requestIdSha256": "3edfd980847ac898583c272afb6e487e54c398396d94f3e0d2026bff93ae1ec2",
+    "serverLogTime": "2026-11-30T15:09:33.538270006Z",
+    "span": "http-request"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 23,
+    "requestIdSha256": "14f14b1f7ecd32e07cfb564e91bdfac5f773f1e6a16dc21ded145f0e46afa479",
+    "serverLogTime": "2026-11-30T15:09:33.538586548Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.18,
+    "elapsedMs": 21.88,
+    "idleMs": 20.7,
+    "kind": "spanClose",
+    "requestIdSha256": "14f14b1f7ecd32e07cfb564e91bdfac5f773f1e6a16dc21ded145f0e46afa479",
+    "serverLogTime": "2026-11-30T15:09:33.538697006Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.782,
+    "elapsedMs": 24.082,
+    "idleMs": 23.3,
+    "kind": "spanClose",
+    "requestIdSha256": "14f14b1f7ecd32e07cfb564e91bdfac5f773f1e6a16dc21ded145f0e46afa479",
+    "serverLogTime": "2026-11-30T15:09:33.538736339Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.658,
+    "elapsedMs": 12.857999999999999,
+    "idleMs": 12.2,
+    "kind": "spanClose",
+    "requestIdSha256": "68eec51af54520025d71b2e872b9f5497bd968917673592124d78ffe5c32e675",
+    "serverLogTime": "2026-11-30T15:09:33.818325506Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.674,
+    "elapsedMs": 12.774,
+    "idleMs": 12.1,
+    "kind": "spanClose",
+    "requestIdSha256": "0eba6cea1e572bea0724f6c526ad6adeb4880b8f8bd77fffedbfc66304f77922",
+    "serverLogTime": "2026-11-30T15:09:33.818455756Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 18,
+    "requestIdSha256": "68eec51af54520025d71b2e872b9f5497bd968917673592124d78ffe5c32e675",
+    "serverLogTime": "2026-11-30T15:09:33.82093009Z",
+    "status": 200
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 16,
+    "requestIdSha256": "0eba6cea1e572bea0724f6c526ad6adeb4880b8f8bd77fffedbfc66304f77922",
+    "serverLogTime": "2026-11-30T15:09:33.821094006Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.2,
+    "elapsedMs": 16.2,
+    "idleMs": 15.0,
+    "kind": "spanClose",
+    "requestIdSha256": "68eec51af54520025d71b2e872b9f5497bd968917673592124d78ffe5c32e675",
+    "serverLogTime": "2026-11-30T15:09:33.821197215Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.9520000000000001,
+    "elapsedMs": 18.252000000000002,
+    "idleMs": 17.3,
+    "kind": "spanClose",
+    "requestIdSha256": "68eec51af54520025d71b2e872b9f5497bd968917673592124d78ffe5c32e675",
+    "serverLogTime": "2026-11-30T15:09:33.821216215Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.9400000000000001,
+    "elapsedMs": 15.94,
+    "idleMs": 15.0,
+    "kind": "spanClose",
+    "requestIdSha256": "0eba6cea1e572bea0724f6c526ad6adeb4880b8f8bd77fffedbfc66304f77922",
+    "serverLogTime": "2026-11-30T15:09:33.821281215Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.308,
+    "elapsedMs": 17.008,
+    "idleMs": 16.7,
+    "kind": "spanClose",
+    "requestIdSha256": "0eba6cea1e572bea0724f6c526ad6adeb4880b8f8bd77fffedbfc66304f77922",
+    "serverLogTime": "2026-11-30T15:09:33.821300881Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.871,
+    "elapsedMs": 16.271,
+    "idleMs": 15.4,
+    "kind": "spanClose",
+    "requestIdSha256": "f13d2380285036be892b038f29da07cf8c2de9b24f4ccc8b43f356edfdfe7b4c",
+    "serverLogTime": "2026-11-30T15:09:34.102170006Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.651,
+    "elapsedMs": 16.251,
+    "idleMs": 15.6,
+    "kind": "spanClose",
+    "requestIdSha256": "3737cbfde56b11ae829b54610e9d7743766b877802278cce683cd6eb9f2d41b5",
+    "serverLogTime": "2026-11-30T15:09:34.102509215Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 21,
+    "requestIdSha256": "3737cbfde56b11ae829b54610e9d7743766b877802278cce683cd6eb9f2d41b5",
+    "serverLogTime": "2026-11-30T15:09:34.10586084Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.81,
+    "elapsedMs": 21.11,
+    "idleMs": 19.3,
+    "kind": "spanClose",
+    "requestIdSha256": "f13d2380285036be892b038f29da07cf8c2de9b24f4ccc8b43f356edfdfe7b4c",
+    "serverLogTime": "2026-11-30T15:09:34.106072215Z",
+    "span": "execute_put_object"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 23,
+    "requestIdSha256": "f13d2380285036be892b038f29da07cf8c2de9b24f4ccc8b43f356edfdfe7b4c",
+    "serverLogTime": "2026-11-30T15:09:34.10612034Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.38,
+    "elapsedMs": 23.779999999999998,
+    "idleMs": 22.4,
+    "kind": "spanClose",
+    "requestIdSha256": "f13d2380285036be892b038f29da07cf8c2de9b24f4ccc8b43f356edfdfe7b4c",
+    "serverLogTime": "2026-11-30T15:09:34.106188673Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.984,
+    "elapsedMs": 20.683999999999997,
+    "idleMs": 19.7,
+    "kind": "spanClose",
+    "requestIdSha256": "3737cbfde56b11ae829b54610e9d7743766b877802278cce683cd6eb9f2d41b5",
+    "serverLogTime": "2026-11-30T15:09:34.106262881Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.541,
+    "elapsedMs": 22.141000000000002,
+    "idleMs": 21.6,
+    "kind": "spanClose",
+    "requestIdSha256": "3737cbfde56b11ae829b54610e9d7743766b877802278cce683cd6eb9f2d41b5",
+    "serverLogTime": "2026-11-30T15:09:34.106288798Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.68,
+    "elapsedMs": 15.379999999999999,
+    "idleMs": 14.7,
+    "kind": "spanClose",
+    "requestIdSha256": "0698160e0288886f3d91429c6246bf9a92d9e8690d28b8c7c6b032430a8a4b10",
+    "serverLogTime": "2026-11-30T15:09:34.39025109Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.801,
+    "elapsedMs": 15.901,
+    "idleMs": 15.1,
+    "kind": "spanClose",
+    "requestIdSha256": "f82f2bb5610cbc799b619b4a48662a34251c8fe4e86e2ea81fb087db58981ca8",
+    "serverLogTime": "2026-11-30T15:09:34.390436298Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 21,
+    "requestIdSha256": "f82f2bb5610cbc799b619b4a48662a34251c8fe4e86e2ea81fb087db58981ca8",
+    "serverLogTime": "2026-11-30T15:09:34.393728923Z",
+    "status": 200
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 23,
+    "requestIdSha256": "0698160e0288886f3d91429c6246bf9a92d9e8690d28b8c7c6b032430a8a4b10",
+    "serverLogTime": "2026-11-30T15:09:34.393937798Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.54,
+    "elapsedMs": 20.14,
+    "idleMs": 18.6,
+    "kind": "spanClose",
+    "requestIdSha256": "f82f2bb5610cbc799b619b4a48662a34251c8fe4e86e2ea81fb087db58981ca8",
+    "serverLogTime": "2026-11-30T15:09:34.394106215Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.81,
+    "elapsedMs": 22.009999999999998,
+    "idleMs": 21.2,
+    "kind": "spanClose",
+    "requestIdSha256": "f82f2bb5610cbc799b619b4a48662a34251c8fe4e86e2ea81fb087db58981ca8",
+    "serverLogTime": "2026-11-30T15:09:34.394132506Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 1.09,
+    "elapsedMs": 19.89,
+    "idleMs": 18.8,
+    "kind": "spanClose",
+    "requestIdSha256": "0698160e0288886f3d91429c6246bf9a92d9e8690d28b8c7c6b032430a8a4b10",
+    "serverLogTime": "2026-11-30T15:09:34.39421609Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.857,
+    "elapsedMs": 23.357,
+    "idleMs": 22.5,
+    "kind": "spanClose",
+    "requestIdSha256": "0698160e0288886f3d91429c6246bf9a92d9e8690d28b8c7c6b032430a8a4b10",
+    "serverLogTime": "2026-11-30T15:09:34.39423934Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.892,
+    "elapsedMs": 15.892,
+    "idleMs": 15.0,
+    "kind": "spanClose",
+    "requestIdSha256": "1c53c603bb5e34514811db3dafd214ec38573757088b34e9bc449911178cb78d",
+    "serverLogTime": "2026-11-30T15:09:34.678293298Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.58,
+    "elapsedMs": 15.98,
+    "idleMs": 15.4,
+    "kind": "spanClose",
+    "requestIdSha256": "fe7cb95fa9cb58996917595e1c5268c09f9b088f0dbac61ecfbf97551d61a0a0",
+    "serverLogTime": "2026-11-30T15:09:34.678688798Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 21,
+    "requestIdSha256": "1c53c603bb5e34514811db3dafd214ec38573757088b34e9bc449911178cb78d",
+    "serverLogTime": "2026-11-30T15:09:34.681424548Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.67,
+    "elapsedMs": 19.67,
+    "idleMs": 18.0,
+    "kind": "spanClose",
+    "requestIdSha256": "1c53c603bb5e34514811db3dafd214ec38573757088b34e9bc449911178cb78d",
+    "serverLogTime": "2026-11-30T15:09:34.681596798Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.936,
+    "elapsedMs": 21.236,
+    "idleMs": 20.3,
+    "kind": "spanClose",
+    "requestIdSha256": "1c53c603bb5e34514811db3dafd214ec38573757088b34e9bc449911178cb78d",
+    "serverLogTime": "2026-11-30T15:09:34.68162659Z",
+    "span": "http-request"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 20,
+    "requestIdSha256": "fe7cb95fa9cb58996917595e1c5268c09f9b088f0dbac61ecfbf97551d61a0a0",
+    "serverLogTime": "2026-11-30T15:09:34.681935382Z",
+    "status": 200
+  },
+  {
+    "busyMs": 0.855,
+    "elapsedMs": 19.755,
+    "idleMs": 18.9,
+    "kind": "spanClose",
+    "requestIdSha256": "fe7cb95fa9cb58996917595e1c5268c09f9b088f0dbac61ecfbf97551d61a0a0",
+    "serverLogTime": "2026-11-30T15:09:34.682052382Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.304,
+    "elapsedMs": 20.804,
+    "idleMs": 20.5,
+    "kind": "spanClose",
+    "requestIdSha256": "fe7cb95fa9cb58996917595e1c5268c09f9b088f0dbac61ecfbf97551d61a0a0",
+    "serverLogTime": "2026-11-30T15:09:34.682075757Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.967,
+    "elapsedMs": 15.367,
+    "idleMs": 14.4,
+    "kind": "spanClose",
+    "requestIdSha256": "44bc3e510324227bbc1b5f0a4a493ee1a9c3b70916944384f49d9968e3683122",
+    "serverLogTime": "2026-11-30T15:09:34.969992798Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.725,
+    "elapsedMs": 18.325000000000003,
+    "idleMs": 17.6,
+    "kind": "spanClose",
+    "requestIdSha256": "f94ca35bbb8370bcf176af7e544d3aaa178e03c4eb9e9a7e4c32cbc9933f5706",
+    "serverLogTime": "2026-11-30T15:09:34.972562923Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 22,
+    "requestIdSha256": "f94ca35bbb8370bcf176af7e544d3aaa178e03c4eb9e9a7e4c32cbc9933f5706",
+    "serverLogTime": "2026-11-30T15:09:34.97279109Z",
+    "status": 412
+  },
+  {
+    "busyMs": 1.66,
+    "elapsedMs": 20.66,
+    "idleMs": 19.0,
+    "kind": "spanClose",
+    "requestIdSha256": "f94ca35bbb8370bcf176af7e544d3aaa178e03c4eb9e9a7e4c32cbc9933f5706",
+    "serverLogTime": "2026-11-30T15:09:34.972958507Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 1.13,
+    "elapsedMs": 22.73,
+    "idleMs": 21.6,
+    "kind": "spanClose",
+    "requestIdSha256": "f94ca35bbb8370bcf176af7e544d3aaa178e03c4eb9e9a7e4c32cbc9933f5706",
+    "serverLogTime": "2026-11-30T15:09:34.973007215Z",
+    "span": "http-request"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 25,
+    "requestIdSha256": "44bc3e510324227bbc1b5f0a4a493ee1a9c3b70916944384f49d9968e3683122",
+    "serverLogTime": "2026-11-30T15:09:34.973470173Z",
+    "status": 200
+  },
+  {
+    "busyMs": 2.2,
+    "elapsedMs": 22.4,
+    "idleMs": 20.2,
+    "kind": "spanClose",
+    "requestIdSha256": "44bc3e510324227bbc1b5f0a4a493ee1a9c3b70916944384f49d9968e3683122",
+    "serverLogTime": "2026-11-30T15:09:34.97360709Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 1.58,
+    "elapsedMs": 25.18,
+    "idleMs": 23.6,
+    "kind": "spanClose",
+    "requestIdSha256": "44bc3e510324227bbc1b5f0a4a493ee1a9c3b70916944384f49d9968e3683122",
+    "serverLogTime": "2026-11-30T15:09:34.973629007Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 1.48,
+    "elapsedMs": 1271.48,
+    "idleMs": 1270.0,
+    "kind": "spanClose",
+    "requestIdSha256": "13b0aaf988404a3fc60f2088ea827caa2a8807684593b541988a5265efa573a4",
+    "serverLogTime": "2026-11-30T15:09:36.509447924Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 1279,
+    "requestIdSha256": "13b0aaf988404a3fc60f2088ea827caa2a8807684593b541988a5265efa573a4",
+    "serverLogTime": "2026-11-30T15:09:36.512487466Z",
+    "status": 200
+  },
+  {
+    "busyMs": 2.67,
+    "elapsedMs": 1272.67,
+    "idleMs": 1270.0,
+    "kind": "spanClose",
+    "requestIdSha256": "13b0aaf988404a3fc60f2088ea827caa2a8807684593b541988a5265efa573a4",
+    "serverLogTime": "2026-11-30T15:09:36.512736632Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 1.46,
+    "elapsedMs": 1281.46,
+    "idleMs": 1280.0,
+    "kind": "spanClose",
+    "requestIdSha256": "13b0aaf988404a3fc60f2088ea827caa2a8807684593b541988a5265efa573a4",
+    "serverLogTime": "2026-11-30T15:09:36.512765174Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.967,
+    "elapsedMs": 1300.967,
+    "idleMs": 1300.0,
+    "kind": "spanClose",
+    "requestIdSha256": "80fb82a30e06dabb775222dfe54f9406dae7f2b87e7083689bc1d4383285107f",
+    "serverLogTime": "2026-11-30T15:09:36.535136674Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 1300,
+    "requestIdSha256": "80fb82a30e06dabb775222dfe54f9406dae7f2b87e7083689bc1d4383285107f",
+    "serverLogTime": "2026-11-30T15:09:36.535306674Z",
+    "status": 412
+  },
+  {
+    "busyMs": 1.48,
+    "elapsedMs": 1301.48,
+    "idleMs": 1300.0,
+    "kind": "spanClose",
+    "requestIdSha256": "80fb82a30e06dabb775222dfe54f9406dae7f2b87e7083689bc1d4383285107f",
+    "serverLogTime": "2026-11-30T15:09:36.535505091Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.723,
+    "elapsedMs": 1300.723,
+    "idleMs": 1300.0,
+    "kind": "spanClose",
+    "requestIdSha256": "80fb82a30e06dabb775222dfe54f9406dae7f2b87e7083689bc1d4383285107f",
+    "serverLogTime": "2026-11-30T15:09:36.535602174Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.41500000000000004,
+    "elapsedMs": 9.485,
+    "idleMs": 9.07,
+    "kind": "spanClose",
+    "requestIdSha256": "d1ca19eb5a514797f5e47fd8077b7288ae6e03712878bde06b5e0f359f71c4f8",
+    "serverLogTime": "2026-11-30T15:09:36.803407966Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.529,
+    "elapsedMs": 11.129,
+    "idleMs": 10.6,
+    "kind": "spanClose",
+    "requestIdSha256": "9453cbf6bbd3e2607e83f62f093fbbef6c5faf3593bf2ac519d995df90b3cfda",
+    "serverLogTime": "2026-11-30T15:09:36.805144008Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 11,
+    "requestIdSha256": "9453cbf6bbd3e2607e83f62f093fbbef6c5faf3593bf2ac519d995df90b3cfda",
+    "serverLogTime": "2026-11-30T15:09:36.805222091Z",
+    "status": 412
+  },
+  {
+    "busyMs": 0.653,
+    "elapsedMs": 11.453000000000001,
+    "idleMs": 10.8,
+    "kind": "spanClose",
+    "requestIdSha256": "9453cbf6bbd3e2607e83f62f093fbbef6c5faf3593bf2ac519d995df90b3cfda",
+    "serverLogTime": "2026-11-30T15:09:36.805329924Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.227,
+    "elapsedMs": 12.027000000000001,
+    "idleMs": 11.8,
+    "kind": "spanClose",
+    "requestIdSha256": "9453cbf6bbd3e2607e83f62f093fbbef6c5faf3593bf2ac519d995df90b3cfda",
+    "serverLogTime": "2026-11-30T15:09:36.805353633Z",
+    "span": "http-request"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 12,
+    "requestIdSha256": "d1ca19eb5a514797f5e47fd8077b7288ae6e03712878bde06b5e0f359f71c4f8",
+    "serverLogTime": "2026-11-30T15:09:36.805643049Z",
+    "status": 200
+  },
+  {
+    "busyMs": 0.791,
+    "elapsedMs": 12.091000000000001,
+    "idleMs": 11.3,
+    "kind": "spanClose",
+    "requestIdSha256": "d1ca19eb5a514797f5e47fd8077b7288ae6e03712878bde06b5e0f359f71c4f8",
+    "serverLogTime": "2026-11-30T15:09:36.805745049Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.423,
+    "elapsedMs": 13.023,
+    "idleMs": 12.6,
+    "kind": "spanClose",
+    "requestIdSha256": "d1ca19eb5a514797f5e47fd8077b7288ae6e03712878bde06b5e0f359f71c4f8",
+    "serverLogTime": "2026-11-30T15:09:36.805762466Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 1.03,
+    "elapsedMs": 17.330000000000002,
+    "idleMs": 16.3,
+    "kind": "spanClose",
+    "requestIdSha256": "0a50dc2aca827fc67785b889ef2779aa4b0a849fe12a65ba9204fea763cb1ac9",
+    "serverLogTime": "2026-11-30T15:09:37.088920633Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.978,
+    "elapsedMs": 20.178,
+    "idleMs": 19.2,
+    "kind": "spanClose",
+    "requestIdSha256": "7cb639c6bd74ee8230ff40e5fcfd86a436fba2492aa69a2fd34ef2a67c76dfa6",
+    "serverLogTime": "2026-11-30T15:09:37.091331008Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 24,
+    "requestIdSha256": "7cb639c6bd74ee8230ff40e5fcfd86a436fba2492aa69a2fd34ef2a67c76dfa6",
+    "serverLogTime": "2026-11-30T15:09:37.091504966Z",
+    "status": 412
+  },
+  {
+    "busyMs": 1.76,
+    "elapsedMs": 21.46,
+    "idleMs": 19.7,
+    "kind": "spanClose",
+    "requestIdSha256": "7cb639c6bd74ee8230ff40e5fcfd86a436fba2492aa69a2fd34ef2a67c76dfa6",
+    "serverLogTime": "2026-11-30T15:09:37.091681591Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 1.13,
+    "elapsedMs": 24.63,
+    "idleMs": 23.5,
+    "kind": "spanClose",
+    "requestIdSha256": "7cb639c6bd74ee8230ff40e5fcfd86a436fba2492aa69a2fd34ef2a67c76dfa6",
+    "serverLogTime": "2026-11-30T15:09:37.091735758Z",
+    "span": "http-request"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 26,
+    "requestIdSha256": "0a50dc2aca827fc67785b889ef2779aa4b0a849fe12a65ba9204fea763cb1ac9",
+    "serverLogTime": "2026-11-30T15:09:37.092150258Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.54,
+    "elapsedMs": 21.439999999999998,
+    "idleMs": 19.9,
+    "kind": "spanClose",
+    "requestIdSha256": "0a50dc2aca827fc67785b889ef2779aa4b0a849fe12a65ba9204fea763cb1ac9",
+    "serverLogTime": "2026-11-30T15:09:37.092301716Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 1.01,
+    "elapsedMs": 26.610000000000003,
+    "idleMs": 25.6,
+    "kind": "spanClose",
+    "requestIdSha256": "0a50dc2aca827fc67785b889ef2779aa4b0a849fe12a65ba9204fea763cb1ac9",
+    "serverLogTime": "2026-11-30T15:09:37.092329508Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.853,
+    "elapsedMs": 1310.853,
+    "idleMs": 1310.0,
+    "kind": "spanClose",
+    "requestIdSha256": "30e3f9dabc727cfd65518bcd33fa2a9fef395f54de2535d4831776a412cf722b",
+    "serverLogTime": "2026-11-30T15:09:38.668684758Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.879,
+    "elapsedMs": 1310.879,
+    "idleMs": 1310.0,
+    "kind": "spanClose",
+    "requestIdSha256": "366f5fd29bd92bef661200ee998d093536920c17d4a420e0fc78f59625f949b0",
+    "serverLogTime": "2026-11-30T15:09:38.671982383Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 1314,
+    "requestIdSha256": "366f5fd29bd92bef661200ee998d093536920c17d4a420e0fc78f59625f949b0",
+    "serverLogTime": "2026-11-30T15:09:38.672125175Z",
+    "status": 412
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 1313,
+    "requestIdSha256": "30e3f9dabc727cfd65518bcd33fa2a9fef395f54de2535d4831776a412cf722b",
+    "serverLogTime": "2026-11-30T15:09:38.672309592Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.11,
+    "elapsedMs": 1311.11,
+    "idleMs": 1310.0,
+    "kind": "spanClose",
+    "requestIdSha256": "366f5fd29bd92bef661200ee998d093536920c17d4a420e0fc78f59625f949b0",
+    "serverLogTime": "2026-11-30T15:09:38.672470967Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.778,
+    "elapsedMs": 1310.778,
+    "idleMs": 1310.0,
+    "kind": "spanClose",
+    "requestIdSha256": "366f5fd29bd92bef661200ee998d093536920c17d4a420e0fc78f59625f949b0",
+    "serverLogTime": "2026-11-30T15:09:38.672491592Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 1.56,
+    "elapsedMs": 1311.56,
+    "idleMs": 1310.0,
+    "kind": "spanClose",
+    "requestIdSha256": "30e3f9dabc727cfd65518bcd33fa2a9fef395f54de2535d4831776a412cf722b",
+    "serverLogTime": "2026-11-30T15:09:38.672587383Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.64,
+    "elapsedMs": 1310.64,
+    "idleMs": 1310.0,
+    "kind": "spanClose",
+    "requestIdSha256": "30e3f9dabc727cfd65518bcd33fa2a9fef395f54de2535d4831776a412cf722b",
+    "serverLogTime": "2026-11-30T15:09:38.672607592Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.792,
+    "elapsedMs": 14.792,
+    "idleMs": 14.0,
+    "kind": "spanClose",
+    "requestIdSha256": "4e4931b41bdedc80cac6028b665aefd6eca977b2af1c3ed9f2583deff6164c69",
+    "serverLogTime": "2026-11-30T15:09:38.952016842Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.913,
+    "elapsedMs": 18.113,
+    "idleMs": 17.2,
+    "kind": "spanClose",
+    "requestIdSha256": "0668030d9877bb5a92f59aabf6a7989cb3f7f80e65f1e019888c844c117e7acf",
+    "serverLogTime": "2026-11-30T15:09:38.954947592Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 22,
+    "requestIdSha256": "0668030d9877bb5a92f59aabf6a7989cb3f7f80e65f1e019888c844c117e7acf",
+    "serverLogTime": "2026-11-30T15:09:38.955120134Z",
+    "status": 412
+  },
+  {
+    "busyMs": 1.73,
+    "elapsedMs": 19.53,
+    "idleMs": 17.8,
+    "kind": "spanClose",
+    "requestIdSha256": "0668030d9877bb5a92f59aabf6a7989cb3f7f80e65f1e019888c844c117e7acf",
+    "serverLogTime": "2026-11-30T15:09:38.955305717Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 1.66,
+    "elapsedMs": 22.76,
+    "idleMs": 21.1,
+    "kind": "spanClose",
+    "requestIdSha256": "0668030d9877bb5a92f59aabf6a7989cb3f7f80e65f1e019888c844c117e7acf",
+    "serverLogTime": "2026-11-30T15:09:38.955393592Z",
+    "span": "http-request"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 21,
+    "requestIdSha256": "4e4931b41bdedc80cac6028b665aefd6eca977b2af1c3ed9f2583deff6164c69",
+    "serverLogTime": "2026-11-30T15:09:38.955885884Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.32,
+    "elapsedMs": 19.52,
+    "idleMs": 18.2,
+    "kind": "spanClose",
+    "requestIdSha256": "4e4931b41bdedc80cac6028b665aefd6eca977b2af1c3ed9f2583deff6164c69",
+    "serverLogTime": "2026-11-30T15:09:38.956016634Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.551,
+    "elapsedMs": 21.351,
+    "idleMs": 20.8,
+    "kind": "spanClose",
+    "requestIdSha256": "4e4931b41bdedc80cac6028b665aefd6eca977b2af1c3ed9f2583deff6164c69",
+    "serverLogTime": "2026-11-30T15:09:38.956047967Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.426,
+    "elapsedMs": 7.636,
+    "idleMs": 7.21,
+    "kind": "spanClose",
+    "requestIdSha256": "1ce1d512156fb3362e7156398c994f8901759c9a0c28b48b07174e91dc013ea2",
+    "serverLogTime": "2026-11-30T15:09:39.222436342Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.324,
+    "elapsedMs": 8.914,
+    "idleMs": 8.59,
+    "kind": "spanClose",
+    "requestIdSha256": "497610764f7ad03212e0b4ed797153d78f41a73e698e8ea47201e81936841730",
+    "serverLogTime": "2026-11-30T15:09:39.224058967Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 9,
+    "requestIdSha256": "497610764f7ad03212e0b4ed797153d78f41a73e698e8ea47201e81936841730",
+    "serverLogTime": "2026-11-30T15:09:39.224145384Z",
+    "status": 412
+  },
+  {
+    "busyMs": 0.439,
+    "elapsedMs": 9.259,
+    "idleMs": 8.82,
+    "kind": "spanClose",
+    "requestIdSha256": "497610764f7ad03212e0b4ed797153d78f41a73e698e8ea47201e81936841730",
+    "serverLogTime": "2026-11-30T15:09:39.224250175Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.20600000000000002,
+    "elapsedMs": 9.856,
+    "idleMs": 9.65,
+    "kind": "spanClose",
+    "requestIdSha256": "497610764f7ad03212e0b4ed797153d78f41a73e698e8ea47201e81936841730",
+    "serverLogTime": "2026-11-30T15:09:39.224281175Z",
+    "span": "http-request"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 10,
+    "requestIdSha256": "1ce1d512156fb3362e7156398c994f8901759c9a0c28b48b07174e91dc013ea2",
+    "serverLogTime": "2026-11-30T15:09:39.224462467Z",
+    "status": 200
+  },
+  {
+    "busyMs": 0.764,
+    "elapsedMs": 9.894,
+    "idleMs": 9.13,
+    "kind": "spanClose",
+    "requestIdSha256": "1ce1d512156fb3362e7156398c994f8901759c9a0c28b48b07174e91dc013ea2",
+    "serverLogTime": "2026-11-30T15:09:39.224571259Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.34900000000000003,
+    "elapsedMs": 10.649000000000001,
+    "idleMs": 10.3,
+    "kind": "spanClose",
+    "requestIdSha256": "1ce1d512156fb3362e7156398c994f8901759c9a0c28b48b07174e91dc013ea2",
+    "serverLogTime": "2026-11-30T15:09:39.224585675Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 1.04,
+    "elapsedMs": 13.239999999999998,
+    "idleMs": 12.2,
+    "kind": "spanClose",
+    "requestIdSha256": "8aa70930355d8dfe8cd2b124523a32f2aa416895d894e3ff571441474e368d4b",
+    "serverLogTime": "2026-11-30T15:09:39.497746259Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 18,
+    "requestIdSha256": "8aa70930355d8dfe8cd2b124523a32f2aa416895d894e3ff571441474e368d4b",
+    "serverLogTime": "2026-11-30T15:09:39.500008634Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.75,
+    "elapsedMs": 16.35,
+    "idleMs": 14.6,
+    "kind": "spanClose",
+    "requestIdSha256": "8aa70930355d8dfe8cd2b124523a32f2aa416895d894e3ff571441474e368d4b",
+    "serverLogTime": "2026-11-30T15:09:39.500188509Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 1.11,
+    "elapsedMs": 18.71,
+    "idleMs": 17.6,
+    "kind": "spanClose",
+    "requestIdSha256": "8aa70930355d8dfe8cd2b124523a32f2aa416895d894e3ff571441474e368d4b",
+    "serverLogTime": "2026-11-30T15:09:39.500214926Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.643,
+    "elapsedMs": 15.643,
+    "idleMs": 15.0,
+    "kind": "spanClose",
+    "requestIdSha256": "ea4a15a97f22bd09f6ee648f1acabc100c4e382d1e7dc61c10e20731822e7ba9",
+    "serverLogTime": "2026-11-30T15:09:39.500448426Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 17,
+    "requestIdSha256": "ea4a15a97f22bd09f6ee648f1acabc100c4e382d1e7dc61c10e20731822e7ba9",
+    "serverLogTime": "2026-11-30T15:09:39.500522967Z",
+    "status": 412
+  },
+  {
+    "busyMs": 0.809,
+    "elapsedMs": 16.209,
+    "idleMs": 15.4,
+    "kind": "spanClose",
+    "requestIdSha256": "ea4a15a97f22bd09f6ee648f1acabc100c4e382d1e7dc61c10e20731822e7ba9",
+    "serverLogTime": "2026-11-30T15:09:39.500631051Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.367,
+    "elapsedMs": 17.767,
+    "idleMs": 17.4,
+    "kind": "spanClose",
+    "requestIdSha256": "ea4a15a97f22bd09f6ee648f1acabc100c4e382d1e7dc61c10e20731822e7ba9",
+    "serverLogTime": "2026-11-30T15:09:39.500677467Z",
+    "span": "http-request"
+  },
+  {
+    "busyMs": 0.908,
+    "elapsedMs": 15.308,
+    "idleMs": 14.4,
+    "kind": "spanClose",
+    "requestIdSha256": "a535a4a640e5bf8b9cadd31e157079b9a9160049faf9be7195e35571c5a161cf",
+    "serverLogTime": "2026-11-30T15:09:39.777432884Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "busyMs": 0.863,
+    "elapsedMs": 18.063,
+    "idleMs": 17.2,
+    "kind": "spanClose",
+    "requestIdSha256": "9cf428ecbb1643cc0fda44e5540973389be879be93cf4d971125cb3691de9cd7",
+    "serverLogTime": "2026-11-30T15:09:39.779928759Z",
+    "span": "put_object_with_old_current_size"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 20,
+    "requestIdSha256": "9cf428ecbb1643cc0fda44e5540973389be879be93cf4d971125cb3691de9cd7",
+    "serverLogTime": "2026-11-30T15:09:39.780077301Z",
+    "status": 412
+  },
+  {
+    "busyMs": 1.38,
+    "elapsedMs": 19.08,
+    "idleMs": 17.7,
+    "kind": "spanClose",
+    "requestIdSha256": "9cf428ecbb1643cc0fda44e5540973389be879be93cf4d971125cb3691de9cd7",
+    "serverLogTime": "2026-11-30T15:09:39.780308967Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 1.25,
+    "elapsedMs": 21.05,
+    "idleMs": 19.8,
+    "kind": "spanClose",
+    "requestIdSha256": "9cf428ecbb1643cc0fda44e5540973389be879be93cf4d971125cb3691de9cd7",
+    "serverLogTime": "2026-11-30T15:09:39.780333259Z",
+    "span": "http-request"
+  },
+  {
+    "kind": "httpCompletion",
+    "method": "PUT",
+    "requestContextToResponseMs": 20,
+    "requestIdSha256": "a535a4a640e5bf8b9cadd31e157079b9a9160049faf9be7195e35571c5a161cf",
+    "serverLogTime": "2026-11-30T15:09:39.780763342Z",
+    "status": 200
+  },
+  {
+    "busyMs": 1.36,
+    "elapsedMs": 19.16,
+    "idleMs": 17.8,
+    "kind": "spanClose",
+    "requestIdSha256": "a535a4a640e5bf8b9cadd31e157079b9a9160049faf9be7195e35571c5a161cf",
+    "serverLogTime": "2026-11-30T15:09:39.780890259Z",
+    "span": "execute_put_object"
+  },
+  {
+    "busyMs": 0.402,
+    "elapsedMs": 20.302,
+    "idleMs": 19.9,
+    "kind": "spanClose",
+    "requestIdSha256": "a535a4a640e5bf8b9cadd31e157079b9a9160049faf9be7195e35571c5a161cf",
+    "serverLogTime": "2026-11-30T15:09:39.780910884Z",
+    "span": "http-request"
+  }
+]
