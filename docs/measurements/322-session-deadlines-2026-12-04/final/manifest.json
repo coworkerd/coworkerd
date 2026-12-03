@@ -1,0 +1,10 @@
+{
+  "build-and-test.sh": "3c25598584395245c4bd913cebba7c12dc63fe44ecc6716eef424c36b78bc93e",
+  "kernel-source.txt": "30e64d547c4c8795f0f02b9c7ac274c1149d862bb7963b432a95eaac32ea20a8",
+  "controlled-tests.log": "28468afc103f70abb8133cfac26da99317b5e9d664a1b0036bdf670996a4a3a9",
+  "formatter-pretest-failure.log": "366ce28140a940fc8ba2f56f7f13b0e2263d1cb8abd657446821e973b81bc65c",
+  "README.md": "c060893a3b67c25b365cc5b84374628aba7b810615bf2efbfbb31f2121028667",
+  "prior-35-of-37.log": "75b83ed0f659c4ed61ea7e58c27a0c07d3be58f2939562df487c821ac74eeb3c",
+  "kernel-tests.log": "3e41cfb49248910e4a6dd92b0902dd9e373e89ca9b554af822dfec7a8fd7c20b",
+  "kernel-binaries.sha256": "df2e71eeb8b33b329ecf81774a4f7a000e54c96207f514e4a1c460ac6874909c"
+}

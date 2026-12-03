@@ -1,0 +1,60 @@
+INFO: Invocation ID: 93b4521d-a9bf-45ca-a36b-f6b7a873bda1
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //src/workerd/threaded:execution-deadline-test@ (1 packages loaded, 0 targets configured)
+Analyzing: target //src/workerd/threaded:execution-deadline-test@ (1 packages loaded, 0 targets configured)
+
+Analyzing: target //src/workerd/threaded:execution-deadline-test@ (163 packages loaded, 2571 targets configured)
+
+INFO: Analyzed target //src/workerd/threaded:execution-deadline-test@ (271 packages loaded, 9686 targets configured).
+[334 / 706] checking cached actions
+[702 / 706] Compiling src/workerd/threaded/execution-deadline-test.c++; 0s disk-cache, processwrapper-sandbox
+ERROR: /src/src/workerd/threaded/BUILD.bazel:193:8: Compiling src/workerd/threaded/execution-deadline-test.c++ failed: (Exit 1): cc_wrapper.sh failed: error executing CppCompile command (from cc_binary rule target //src/workerd/threaded:execution-deadline-test_binary) 
+  (cd /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/1/execroot/_main && \
+  exec env - \
+    PATH=/bin:/usr/bin:/usr/local/bin \
+    PWD=/proc/self/cwd \
+  external/toolchains_llvm++llvm+llvm_linux_aarch64/bin/cc_wrapper.sh -U_FORTIFY_SOURCE '--target=aarch64-unknown-linux-gnu' -U_FORTIFY_SOURCE -fstack-protector-strong -fno-omit-frame-pointer -fcolor-diagnostics -Wall -Wthread-safety -Wself-assign -Bexternal/toolchains_llvm++llvm+llvm_linux_aarch64_llvm/bin/ -resource-dir external/toolchains_llvm++llvm+llvm_linux_aarch64_llvm/lib/clang/22 -g0 -O2 '-D_FORTIFY_SOURCE=1' -DNDEBUG -ffunction-sections -fdata-sections '-std=c++17' -MD -MF bazel-out/aarch64-opt/bin/src/workerd/threaded/_objs/execution-deadline-test_binary/execution-deadline-test.pic.d '-frandom-seed=bazel-out/aarch64-opt/bin/src/workerd/threaded/_objs/execution-deadline-test_binary/execution-deadline-test.pic.o' -fPIC -DKJ_HAS_OPENSSL -DKJ_HAS_ZLIB -DKJ_HAS_BROTLI -DKJ_HAS_LIBDL '-DKJ_DEPRECATE_KJ_IF_MAYBE=1' '-DKJ_DEPRECATE_EMPTY_MAYBE_FROM_NULLPTR=1' '-DKJ_ENABLE_IREQUIRE=1' -DSIMDUTF_ATOMIC_REF -iquote . -iquote bazel-out/aarch64-opt/bin -Ibazel-out/aarch64-opt/bin/src/rust/cxx/_virtual_includes/core -Ibazel-out/aarch64-opt/bin/src/rust/cxx/kj-rs/_virtual_includes/bridge/include -Ibazel-out/aarch64-opt/bin/src/rust/cxx/kj-rs/_virtual_includes/kj-rs-lib -Ibazel-out/aarch64-opt/bin/src/rust/cxx/kj-rs-tokio/_virtual_includes/bridge/include -Ibazel-out/aarch64-opt/bin/src/rust/cxx/kj-rs-tokio/_virtual_includes/kj-rs-tokio-lib -Ibazel-out/aarch64-opt/bin/src/rust/cxx/kj-rs-io/_virtual_includes/bridge/include -Ibazel-out/aarch64-opt/bin/src/rust/cxx/kj-rs-io/_virtual_includes/kj-rs-io-lib -Ibazel-out/aarch64-opt/bin/src/rust/cxx/kj-rs-io/_virtual_includes/peer-filter-lib -Isrc -isystem external/+http+capnp-cpp -isystem bazel-out/aarch64-opt/bin/external/+http+capnp-cpp -isystem bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj-test -isystem bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj -isystem bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/compat/_virtual_includes/gtest -isystem external/+http+simdutf -isystem bazel-out/aarch64-opt/bin/external/+http+simdutf -isystem bazel-out/aarch64-opt/bin/external/+http+simdutf/_virtual_includes/simdutf -isystem bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj-async-core -isystem bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj-async-io -isystem bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj-async-os-hdrs -isystem external/rules_cc+ -isystem bazel-out/aarch64-opt/bin/external/rules_cc+ -isystem external/bazel_tools -isystem bazel-out/aarch64-opt/bin/external/bazel_tools -ffunction-sections -fdata-sections -Wno-nontrivial-memaccess -D_LIBCPP_REMOVE_TRANSITIVE_INCLUDES -D_LIBCPP_NO_ABI_TAG -D_LIBCPP_HAS_NO_INCOMPLETE_PSTL -gsimple-template-names -fvisibility-inlines-hidden '-std=c++23' -Wall -Wextra -Wunused-function -Wunused-lambda-capture -Wunused-variable -Wno-sign-compare -Wno-unused-parameter -Wno-missing-field-initializers -Wsuggest-override '-DKJ_WARN_REFCOUNTED_ATTACH=1' '-fbracket-depth=1024' '--sysroot=external/+sysroot+sysroot_linux_aarch64/sysroot/' -c src/workerd/threaded/execution-deadline-test.c++ -o bazel-out/aarch64-opt/bin/src/workerd/threaded/_objs/execution-deadline-test_binary/execution-deadline-test.pic.o -no-canonical-prefixes -Wno-builtin-macro-redefined '-D__DATE__="redacted"' '-D__TIMESTAMP__="redacted"' '-D__TIME__="redacted"' -idirafter external/toolchains_llvm++llvm+llvm_linux_aarch64_llvm/lib/clang/22/include -nostdinc++ -cxx-isystem external/toolchains_llvm++llvm+llvm_linux_aarch64_llvm/include/c++/v1 -cxx-isystem external/toolchains_llvm++llvm+llvm_linux_aarch64_llvm/include/aarch64-unknown-linux-gnu/c++/v1 -Xclang -fno-cxx-modules -Wno-module-import-in-extern-c)
+# Configuration: 24999cb98d13abca38f457cd7ebe43bba5073f0c25f0aa7257cfb93aef839d93
+# Execution platform: @@platforms//host:host
+
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+In file included from src/workerd/threaded/execution-deadline-test.c++:4:
+src/workerd/threaded/execution-deadline.h:20:10: error: no type named 'c' in namespace 'std'
+   20 |     std::c
+      |     ~~~~~^
+In file included from src/workerd/threaded/execution-deadline-test.c++:6:
+In file included from bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj-async-core/kj/async.h:24:
+In file included from bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj-async-core/kj/async-prelude.h:27:
+In file included from bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/exception.h:28:
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/vector.h:28:1: error: expected ')'
+   28 | namespace kj {
+      | ^
+src/workerd/threaded/execution-deadline.h:19:39: note: to match this '('
+   19 | inline kj::TimePoint executionDeadline(std::chrono::steady_clock::time_point deadline,
+      |                                       ^
+src/workerd/threaded/execution-deadline-test.c++:35:9: warning: missing terminating '"' character [-Winvalid-pp-token]
+   35 | KJ_TEST("fixed operation timeout receives its full
+      |         ^
+src/workerd/threaded/execution-deadline-test.c++:35:1: error: unterminated function-like macro invocation
+   35 | KJ_TEST("fixed operation timeout receives its full
+      | ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj-test/kj/test.h:73:9: note: macro 'KJ_TEST' defined here
+   73 | #define KJ_TEST(description) \
+      |         ^
+src/workerd/threaded/execution-deadline-test.c++:35:51: error: expected function body after function declarator
+   35 | KJ_TEST("fixed operation timeout receives its full
+      |                                                   ^
+src/workerd/threaded/execution-deadline-test.c++:35:51: error: expected '}'
+src/workerd/threaded/execution-deadline.h:9:29: note: to match this '{'
+    9 | namespace workerd::threaded {
+      |                             ^
+1 warning and 5 errors generated.
+Target //src/workerd/threaded:execution-deadline-test@ failed to build
+INFO: Elapsed time: 4.168s, Critical Path: 0.41s
+INFO: 2 processes: 701 action cache hit, 2 internal.
+ERROR: Build did NOT complete successfully
+//src/workerd/threaded:execution-deadline-test@                 FAILED TO BUILD
+
+Executed 0 out of 1 test: 1 fails to build.

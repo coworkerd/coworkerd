@@ -1,0 +1,1272 @@
+INFO: Invocation ID: d114b641-21f4-4409-bc8d-6918545da114
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: 37 targets (0 packages loaded, 0 targets configured)
+Analyzing: 37 targets (0 packages loaded, 0 targets configured)
+
+INFO: Analyzed 37 targets (6 packages loaded, 160 targets configured).
+[9,829 / 10,122] [Prepa] Testing //src/workerd/io:actor-sqlite-test@all-autogates
+[10,119 / 10,149] 11 / 37 tests; Testing //src/workerd/threaded:fatal-attribution-test@all-autogates; 0s disk-cache, processwrapper-sandbox ... (3 actions running)
+[10,142 / 10,149] 34 / 37 tests; Compiling src/workerd/threaded/threaded-server-test.c++; 0s disk-cache, processwrapper-sandbox ... (2 actions running)
+[10,143 / 10,149] 35 / 37 tests; Compiling src/workerd/threaded/threaded-server-test.c++; 1s disk-cache, processwrapper-sandbox
+[10,143 / 10,149] 35 / 37 tests; Compiling src/workerd/threaded/threaded-server-test.c++; 11s disk-cache, processwrapper-sandbox
+INFO: From Compiling src/workerd/threaded/threaded-server-test.c++:
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:40:30: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   40 |     co_return kj::mv(source).attach(kj::mv(window));
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:40:30: warning: 'attach<kj::Own<void>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   40 |     co_return kj::mv(source).attach(kj::mv(window));
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::Own<void>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:114:30: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  114 |     co_return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:114:30: warning: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:114:47)>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  114 |     co_return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:114:47)>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:125:34: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  125 |     return kj::mv(processCredit).attach(kj::defer([total = reserved, outgoing, charge] {
+      |                                  ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:125:34: warning: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:125:51)>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  125 |     return kj::mv(processCredit).attach(kj::defer([total = reserved, outgoing, charge] {
+      |                                  ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:125:51)>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+src/workerd/threaded/native-js-value.h:61:29: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   61 |     credit = kj::mv(credit).attach(kj::mv(window));
+      |                             ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+src/workerd/threaded/native-js-value.h:61:29: warning: 'attach<kj::Own<void>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   61 |     credit = kj::mv(credit).attach(kj::mv(window));
+      |                             ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::Own<void>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+src/workerd/threaded/threaded-server.c++:8172:14: warning: 'set' is deprecated: Use setPtr() [-Wdeprecated-declarations]
+ 8172 |     outgoing.set(state.egressSource, identity);
+      |              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/compat/_virtual_includes/kj-http/kj/compat/http.h:338:3: note: 'set' has been explicitly marked deprecated here
+  338 |   KJ_DEPRECATED("Use setPtr()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+src/workerd/threaded/threaded-server.c++:8685:15: warning: 'set' is deprecated: Use setPtr() [-Wdeprecated-declarations]
+ 8685 |       headers.set(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
+      |               ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/compat/_virtual_includes/kj-http/kj/compat/http.h:338:3: note: 'set' has been explicitly marked deprecated here
+  338 |   KJ_DEPRECATED("Use setPtr()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+src/workerd/threaded/threaded-server.c++:10297:7: warning: add explicit braces to avoid dangling else [-Wdangling-else]
+ 10297 |       KJ_IF_SOME(finish, settle) { finish(); }
+       |       ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:1863:60: note: expanded from macro 'KJ_IF_SOME'
+ 1863 |       if (auto& name = *KJ_UNIQUE_NAME(_##name); false) {} else \
+      |                                                            ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+src/workerd/threaded/threaded-server.c++:11406:5: warning: add explicit braces to avoid dangling else [-Wdangling-else]
+ 11406 |     KJ_REQUIRE(add(settlingWake), "could not monitor durable placement changes");
+       |     ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/debug.h:327:61: note: expanded from macro 'KJ_REQUIRE'
+  327 |   if (auto _kjCondition = ::kj::_::MAGIC_ASSERT << cond) {} else \
+      |                                                             ^
+src/workerd/threaded/threaded-server-test.c++:4247:8: warning: unused variable 'result' [-Wunused-variable]
+ 4247 |   auto result = script->Run(context);
+      |        ^~~~~~
+13 warnings generated.
+[10,144 / 10,149] 35 / 37 tests; [Prepa] Linking src/workerd/threaded/threaded-server-test_binary
+[10,149 / 10,151] 35 / 37 tests; Testing //src/workerd/threaded:threaded-server-test@; 0s processwrapper-sandbox ... (2 actions, 1 running)
+[10,149 / 10,151] 35 / 37 tests; Testing //src/workerd/threaded:threaded-server-test@; 11s processwrapper-sandbox ... (2 actions, 1 running)
+[10,149 / 10,151] 35 / 37 tests; Testing //src/workerd/threaded:threaded-server-test@; 27s processwrapper-sandbox ... (2 actions running)
+FAIL: //src/workerd/threaded:threaded-server-test@ (Exit 1) (see /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/testlogs/src/workerd/threaded/threaded-server-test@/test.log)
+INFO: From Testing //src/workerd/threaded:threaded-server-test@:
+==================== Test output for //src/workerd/threaded:threaded-server-test@:
+[ TEST ] threaded-server-test.c++:53: a stateless isolate starts idle after loading and counts its next HTTP request
+[threaded-worker] {"workerId":"test/busy","definitionHash":"definition","tid":18382,"isolate":62836438990848,"compilations":1}
+[ PASS ] threaded-server-test.c++:53: a stateless isolate starts idle after loading and counts its next HTTP request (33.35025ms)
+[ TEST ] threaded-server-test.c++:195: stateless turn settlement leaves the next call's CPU cause clear
+[ PASS ] threaded-server-test.c++:195: stateless turn settlement leaves the next call's CPU cause clear (479.459μs)
+[ TEST ] threaded-server-test.c++:249: ordinary routing moves the socket to an accepting owner and reaps it after drain
+[ PASS ] threaded-server-test.c++:249: ordinary routing moves the socket to an accepting owner and reaps it after drain (759.310084ms)
+[ TEST ] threaded-server-test.c++:478: a native reuse hint waits for the registering node to publish its session
+[ PASS ] threaded-server-test.c++:478: a native reuse hint waits for the registering node to publish its session (725.209μs)
+[ TEST ] threaded-server-test.c++:523: a reselected ordinary open keeps a live owner when CPU samples reverse
+[ PASS ] threaded-server-test.c++:523: a reselected ordinary open keeps a live owner when CPU samples reverse (391.417μs)
+[ TEST ] threaded-server-test.c++:616: native cancellation fences a prepared attempt before HTTP entry
+[ PASS ] threaded-server-test.c++:616: native cancellation fences a prepared attempt before HTTP entry (306.041μs)
+[ TEST ] threaded-server-test.c++:703: an established durable open waits for copy reset without claiming an event
+[ PASS ] threaded-server-test.c++:703: an established durable open waits for copy reset without claiming an event (457.958μs)
+[ TEST ] threaded-server-test.c++:813: a durable session prepares its pending open on the same home after copy reset
+[threaded-worker] {"workerId":"test/reopen","definitionHash":null,"tid":18382,"isolate":62836438990848,"compilations":1}
+[ PASS ] threaded-server-test.c++:813: a durable session prepares its pending open on the same home after copy reset (13.257875ms)
+[ TEST ] threaded-server-test.c++:921: parent control interrupts only its matching synchronous SQL transaction
+[ PASS ] threaded-server-test.c++:921: parent control interrupts only its matching synchronous SQL transaction (1.286834ms)
+[ TEST ] threaded-server-test.c++:1001: ordinary reclaim waits for the fenced generations in its original snapshot
+[ PASS ] threaded-server-test.c++:1001: ordinary reclaim waits for the fenced generations in its original snapshot (13.5μs)
+[ TEST ] threaded-server-test.c++:1032: loaded ordinary copies spread claims and drain only after the shrink dwell
+[ PASS ] threaded-server-test.c++:1032: loaded ordinary copies spread claims and drain only after the shrink dwell (281.041μs)
+[ TEST ] threaded-server-test.c++:1109: a just published ordinary copy gets one full CPU sample window
+[ PASS ] threaded-server-test.c++:1109: a just published ordinary copy gets one full CPU sample window (26.792μs)
+[ TEST ] threaded-server-test.c++:1121: ordinary owners return the cached permanent initialization error
+[ PASS ] threaded-server-test.c++:1121: ordinary owners return the cached permanent initialization error (338.792μs)
+[ TEST ] threaded-server-test.c++:1324: ordinary config arena refusal releases its slot and retries
+[threaded-worker] {"workerId":"test/compiler","definitionHash":"d9a8e37905d14d2e2ab4b3cc88f0446ae08fba0c77fd829454f76f5ff48b8449","tid":18382,"isolate":62836436893696,"compilations":1}
+[ PASS ] threaded-server-test.c++:1324: ordinary config arena refusal releases its slot and retries (8.37775ms)
+[ TEST ] threaded-server-test.c++:1329: ordinary bindings arena refusal keeps its origin across startup reporting
+workerd/threaded/threaded-server-test.c++:1159: context: ordinary compiler fixture; version = bindings-v1
+[threaded-worker] {"workerId":"test/compiler","definitionHash":"1bc66750adbbb4bac50c46fb8c5ec3bd267e50634aa4a622c6acc12fbef1fd3a","tid":18382,"isolate":62836436893696,"compilations":1}
+[ PASS ] threaded-server-test.c++:1329: ordinary bindings arena refusal keeps its origin across startup reporting (11.36025ms)
+[ TEST ] threaded-server-test.c++:1337: ordinary compiler preserves a Worker application error in the cache
+[ PASS ] threaded-server-test.c++:1337: ordinary compiler preserves a Worker application error in the cache (3.699334ms)
+[ TEST ] threaded-server-test.c++:1342: a failed ordinary grow reselects a live owner before acknowledging
+[ PASS ] threaded-server-test.c++:1342: a failed ordinary grow reselects a live owner before acknowledging (90.875μs)
+[ TEST ] threaded-server-test.c++:1414: abandoned ordinary bootstrap releases its claim and fences the cold owner
+[ PASS ] threaded-server-test.c++:1414: abandoned ordinary bootstrap releases its claim and fences the cold owner (16.417μs)
+[ TEST ] threaded-server-test.c++:1466: ordinary wait uses independent join, load and caller deadlines
+[ PASS ] threaded-server-test.c++:1466: ordinary wait uses independent join, load and caller deadlines (292ns)
+[ TEST ] threaded-server-test.c++:1482: ordinary route changes coalesce and only name affected routes
+[ PASS ] threaded-server-test.c++:1482: ordinary route changes coalesce and only name affected routes (5.584μs)
+[ TEST ] threaded-server-test.c++:1494: native ordinary registration can park its one socket behind an owner join
+[ PASS ] threaded-server-test.c++:1494: native ordinary registration can park its one socket behind an owner join (149.417μs)
+[ TEST ] threaded-server-test.c++:1604: a parked ordinary call stops waiting when its peer becomes readable
+[ PASS ] threaded-server-test.c++:1604: a parked ordinary call stops waiting when its peer becomes readable (5.333μs)
+[ TEST ] threaded-server-test.c++:1619: ordinary mailbox failure leaves the socket unacknowledged
+[ PASS ] threaded-server-test.c++:1619: ordinary mailbox failure leaves the socket unacknowledged (41.334μs)
+[ TEST ] threaded-server-test.c++:1641: platform durable plans pin the class and copy to the tenant
+[ PASS ] threaded-server-test.c++:1641: platform durable plans pin the class and copy to the tenant (32.458μs)
+[ TEST ] threaded-server-test.c++:1669: platform databases use the database Worker and a copy pinned to the specific object
+[ PASS ] threaded-server-test.c++:1669: platform databases use the database Worker and a copy pinned to the specific object (29.167μs)
+[ TEST ] threaded-server-test.c++:1699: unplaced copies return their home while used tenant copies can stay warm
+[ PASS ] threaded-server-test.c++:1699: unplaced copies return their home while used tenant copies can stay warm (875ns)
+[ TEST ] threaded-server-test.c++:1711: above the admission ceiling a database replaces only a sufficient charge within the hard budget
+[ PASS ] threaded-server-test.c++:1711: above the admission ceiling a database replaces only a sufficient charge within the hard budget (2.709μs)
+[ TEST ] threaded-server-test.c++:1742: database retirement waits for the final reservation holder only until its deadline
+[ PASS ] threaded-server-test.c++:1742: database retirement waits for the final reservation holder only until its deadline (1.791μs)
+[ TEST ] threaded-server-test.c++:1767: a database preparation retires only one copy when competing work claims its budget
+[ PASS ] threaded-server-test.c++:1767: a database preparation retires only one copy when competing work claims its budget (4.458μs)
+[ TEST ] threaded-server-test.c++:1795: one returned copy admits at most one replacement above the admission ceiling
+[ PASS ] threaded-server-test.c++:1795: one returned copy admits at most one replacement above the admission ceiling (1μs)
+[ TEST ] threaded-server-test.c++:1818: a returned preparation credit is available to the waiting database first
+[ PASS ] threaded-server-test.c++:1818: a returned preparation credit is available to the waiting database first (1.375μs)
+[ TEST ] threaded-server-test.c++:1840: a database replacement counts heap headroom lent after the victim was selected
+[ PASS ] threaded-server-test.c++:1840: a database replacement counts heap headroom lent after the victim was selected (1.041μs)
+[ TEST ] threaded-server-test.c++:1868: lent heap leaves the ordinary admission ceiling available to a database replacement
+[ PASS ] threaded-server-test.c++:1868: lent heap leaves the ordinary admission ceiling available to a database replacement (1.125μs)
+[ TEST ] threaded-server-test.c++:1954: a registered first open keeps its home while later registrations see the reserved slots
+[ PASS ] threaded-server-test.c++:1954: a registered first open keeps its home while later registrations see the reserved slots (45.292μs)
+[ TEST ] threaded-server-test.c++:2007: the final expired registration wakes its empty home without an idle tick
+[ PASS ] threaded-server-test.c++:2007: the final expired registration wakes its empty home without an idle tick (9.875μs)
+[ TEST ] threaded-server-test.c++:2049: durable registration credit follows the lookup socket, session and lease
+[ PASS ] threaded-server-test.c++:2049: durable registration credit follows the lookup socket, session and lease (8.625μs)
+[ TEST ] threaded-server-test.c++:2098: a cold database claims the home reserved for its first open
+[ PASS ] threaded-server-test.c++:2098: a cold database claims the home reserved for its first open (7.75μs)
+[ TEST ] threaded-server-test.c++:2162: a home that cannot place releases a registration binding exactly once
+[ PASS ] threaded-server-test.c++:2162: a home that cannot place releases a registration binding exactly once (5.708μs)
+[ TEST ] threaded-server-test.c++:2196: an unbound open can place on its authenticated home after copy reset
+[ PASS ] threaded-server-test.c++:2196: an unbound open can place on its authenticated home after copy reset (5.666μs)
+[ TEST ] threaded-server-test.c++:2219: a late cold database open gets a matching fenced receipt on its peer
+[ PASS ] threaded-server-test.c++:2219: a late cold database open gets a matching fenced receipt on its peer (246.042μs)
+[ TEST ] threaded-server-test.c++:2294: durable compiler arena refusal gives process-memory proof and permits reload
+[threaded-worker] {"workerId":"test/durable-compiler","definitionHash":"24ad4eecbe698d3f6176492a6b057ab0a3e539aacfba3e66d9c610fc4f79c68e","tid":18382,"isolate":62836436893696,"compilations":1}
+[ PASS ] threaded-server-test.c++:2294: durable compiler arena refusal gives process-memory proof and permits reload (11.91625ms)
+[ TEST ] threaded-server-test.c++:2444: a cached durable open holds its empty home during object retirement
+[threaded-worker] {"workerId":"test/retirement","definitionHash":null,"tid":18382,"isolate":62836436893696,"compilations":1}
+[ PASS ] threaded-server-test.c++:2444: a cached durable open holds its empty home during object retirement (2.789334ms)
+[ TEST ] threaded-server-test.c++:2583: database reuse hints transfer before they can be read and settle only their own binding
+[ PASS ] threaded-server-test.c++:2583: database reuse hints transfer before they can be read and settle only their own binding (249.833μs)
+[ TEST ] threaded-server-test.c++:2721: home admission takes the home with the oldest most recent use
+[ PASS ] threaded-server-test.c++:2721: home admission takes the home with the oldest most recent use (10.791μs)
+[ TEST ] threaded-server-test.c++:2752: home admission refuses a new Worker if every home has a queued event
+[ PASS ] threaded-server-test.c++:2752: home admission refuses a new Worker if every home has a queued event (8.166μs)
+[ TEST ] threaded-server-test.c++:2770: an event on any selected home tree cancels the whole home retirement
+[ PASS ] threaded-server-test.c++:2770: an event on any selected home tree cancels the whole home retirement (5.833μs)
+[ TEST ] threaded-server-test.c++:2790: a fenced home yields the selection at the deadline without resuming its trees
+[ PASS ] threaded-server-test.c++:2790: a fenced home yields the selection at the deadline without resuming its trees (6.333μs)
+[ TEST ] threaded-server-test.c++:2818: a mismatched warm spare is released before retiring another Worker's home
+[ PASS ] threaded-server-test.c++:2818: a mismatched warm spare is released before retiring another Worker's home (5.042μs)
+[ TEST ] threaded-server-test.c++:2835: ordinary admission selects the least recently used eligible tree across homes
+[ PASS ] threaded-server-test.c++:2835: ordinary admission selects the least recently used eligible tree across homes (5.125μs)
+[ TEST ] threaded-server-test.c++:2852: ordinary admission refuses before dispatch while full of busy trees and admits a retry
+[ PASS ] threaded-server-test.c++:2852: ordinary admission refuses before dispatch while full of busy trees and admits a retry (5.375μs)
+[ TEST ] threaded-server-test.c++:2895: ordinary admission chooses a victim whose full copy can place the new root
+[ PASS ] threaded-server-test.c++:2895: ordinary admission chooses a victim whose full copy can place the new root (16.375μs)
+[ TEST ] threaded-server-test.c++:2925: ordinary admission refuses event pressure without selecting an idle root
+[ PASS ] threaded-server-test.c++:2925: ordinary admission refuses event pressure without selecting an idle root (4μs)
+[ TEST ] threaded-server-test.c++:2942: ordinary admission rejects an idle observation superseded before the home can fence
+[ PASS ] threaded-server-test.c++:2942: ordinary admission rejects an idle observation superseded before the home can fence (3.834μs)
+[ TEST ] threaded-server-test.c++:2957: ordinary retirement avoids a running home and looks elsewhere after it times out
+[ PASS ] threaded-server-test.c++:2957: ordinary retirement avoids a running home and looks elsewhere after it times out (4.666μs)
+[ TEST ] threaded-server-test.c++:2983: ordinary admission reclaims one WAL-full tree after its last registration returns
+[ PASS ] threaded-server-test.c++:2983: ordinary admission reclaims one WAL-full tree after its last registration returns (27.916μs)
+[ TEST ] threaded-server-test.c++:3045: ordinary admission moves on when a retired root keeps its WAL registration
+[ PASS ] threaded-server-test.c++:3045: ordinary admission moves on when a retired root keeps its WAL registration (32.167μs)
+[ TEST ] threaded-server-test.c++:3218: an exited database home leaves its brief placement preference with the router
+[ PASS ] threaded-server-test.c++:3218: an exited database home leaves its brief placement preference with the router (76.459μs)
+[ TEST ] threaded-server-test.c++:3248: durable placement skips a full WAL Home for fresh trees and keeps existing routes
+[ PASS ] threaded-server-test.c++:3248: durable placement skips a full WAL Home for fresh trees and keeps existing routes (12.542μs)
+[ TEST ] threaded-server-test.c++:3267: accept expiry releases every waiter and limits replacement to the actual pre-release total
+[ PASS ] threaded-server-test.c++:3267: accept expiry releases every waiter and limits replacement to the actual pre-release total (11.25μs)
+[ TEST ] threaded-server-test.c++:3309: accept expiry refuses every budget waiter while the charge is still held
+[ PASS ] threaded-server-test.c++:3309: accept expiry refuses every budget waiter while the charge is still held (8.333μs)
+[ TEST ] threaded-server-test.c++:3338: the server rechecks the deadline and activity before stopping the selected tree
+[ PASS ] threaded-server-test.c++:3338: the server rechecks the deadline and activity before stopping the selected tree (5.083μs)
+[ TEST ] threaded-server-test.c++:3364: queueDurable holds the returned tree and preparation credits until a database claims them
+[ PASS ] threaded-server-test.c++:3364: queueDurable holds the returned tree and preparation credits until a database claims them (6.125μs)
+[ TEST ] threaded-server-test.c++:3412: SQLite allocations share the copy reservation with V8 and return only their net change
+[ PASS ] threaded-server-test.c++:3412: SQLite allocations share the copy reservation with V8 and return only their net change (9.167μs)
+[ TEST ] threaded-server-test.c++:3463: SQLite heap held by multiple databases meets the process ceiling and returns on close
+[ PASS ] threaded-server-test.c++:3463: SQLite heap held by multiple databases meets the process ceiling and returns on close (5.366625ms)
+[ TEST ] threaded-server-test.c++:3608: ordinary object SQLite heap refusal rolls back and leaves the implicit commit gate usable
+[ PASS ] threaded-server-test.c++:3608: ordinary object SQLite heap refusal rolls back and leaves the implicit commit gate usable (179.417μs)
+[ TEST ] threaded-server-test.c++:3631: ordinary object SQLite refusal of the first write keeps the connection open
+[ PASS ] threaded-server-test.c++:3631: ordinary object SQLite refusal of the first write keeps the connection open (99.583μs)
+[ TEST ] threaded-server-test.c++:3645: ordinary object SQLite refusal fails a response already waiting on the output gate
+[ PASS ] threaded-server-test.c++:3645: ordinary object SQLite refusal fails a response already waiting on the output gate (197.208μs)
+[ TEST ] threaded-server-test.c++:3660: ordinary object SQLite process refusal rolls back and retries on the same connection
+[ PASS ] threaded-server-test.c++:3660: ordinary object SQLite process refusal rolls back and retries on the same connection (3.310834ms)
+[ TEST ] threaded-server-test.c++:3707: a copy logs SQLite charge drift and returns its recorded memory once
+[ PASS ] threaded-server-test.c++:3707: a copy logs SQLite charge drift and returns its recorded memory once (2.375μs)
+[ TEST ] threaded-server-test.c++:3725: fatal record identifies only the invocation on the current V8 thread
+[ PASS ] threaded-server-test.c++:3725: fatal record identifies only the invocation on the current V8 thread (916μs)
+[ TEST ] threaded-server-test.c++:3783: an entry outside any scope or live call takes the Worker's load identity
+[ PASS ] threaded-server-test.c++:3783: an entry outside any scope or live call takes the Worker's load identity (553.666μs)
+[ TEST ] threaded-server-test.c++:3810: another Worker's call never lends its identity to this Worker's entry
+[ PASS ] threaded-server-test.c++:3810: another Worker's call never lends its identity to this Worker's entry (875ns)
+[ TEST ] threaded-server-test.c++:3836: a startup entry opens the fatal scope of its Worker and closes it
+[ PASS ] threaded-server-test.c++:3836: a startup entry opens the fatal scope of its Worker and closes it (401.625μs)
+[ TEST ] threaded-server-test.c++:3862: resident durable event preparation uses its existing charge above the admission ceiling
+[ PASS ] threaded-server-test.c++:3862: resident durable event preparation uses its existing charge above the admission ceiling (875ns)
+[ TEST ] threaded-server-test.c++:3881: actual reservation arithmetic, both watermarks and RAII release
+[ PASS ] threaded-server-test.c++:3881: actual reservation arithmetic, both watermarks and RAII release (917ns)
+[ TEST ] threaded-server-test.c++:3917: eviction excludes loading, referenced and open-context Workers
+[ PASS ] threaded-server-test.c++:3917: eviction excludes loading, referenced and open-context Workers (1.375μs)
+[ TEST ] threaded-server-test.c++:3932: tenant admission releases counts on errors and cancellation
+[ PASS ] threaded-server-test.c++:3932: tenant admission releases counts on errors and cancellation (40.375μs)
+[ TEST ] threaded-server-test.c++:3970: a console line past 4,096 bytes carries its size to the node
+[ PASS ] threaded-server-test.c++:3970: a console line past 4,096 bytes carries its size to the node (9.75μs)
+[ TEST ] threaded-server-test.c++:3983: the maintenance pass's snapshot leaves an idle resident evictable
+[ PASS ] threaded-server-test.c++:3983: the maintenance pass's snapshot leaves an idle resident evictable (1.167μs)
+[ TEST ] threaded-server-test.c++:3997: the thirty-third subrequest waits for its own invocation
+[ PASS ] threaded-server-test.c++:3997: the thirty-third subrequest waits for its own invocation (48.458μs)
+[ TEST ] threaded-server-test.c++:4025: child subrequest memory and descriptors admit recursive calls and return credit
+[ PASS ] threaded-server-test.c++:4025: child subrequest memory and descriptors admit recursive calls and return credit (305.75μs)
+[ TEST ] threaded-server-test.c++:4095: log quotas and a failed flush reset pending and in-flight buffers
+[ PASS ] threaded-server-test.c++:4095: log quotas and a failed flush reset pending and in-flight buffers (458ns)
+[ TEST ] threaded-server-test.c++:4117: JavaScript entries reuse the call's OOM report and identity
+[ PASS ] threaded-server-test.c++:4117: JavaScript entries reuse the call's OOM report and identity (336.125μs)
+[ TEST ] threaded-server-test.c++:4141: CPU remaining budget, previous CPU, nested attribution and late termination
+[ PASS ] threaded-server-test.c++:4141: CPU remaining budget, previous CPU, nested attribution and late termination (1.00375ms)
+[ TEST ] threaded-server-test.c++:4259: a Worker's ArrayBuffers lie in its own isolate group's sandbox
+[ PASS ] threaded-server-test.c++:4259: a Worker's ArrayBuffers lie in its own isolate group's sandbox (333.959μs)
+[ TEST ] threaded-server-test.c++:4285: one ArrayBuffer above the memory limit ends the execution as MEMORY_LIMIT_EXCEEDED
+[ PASS ] threaded-server-test.c++:4285: one ArrayBuffer above the memory limit ends the execution as MEMORY_LIMIT_EXCEEDED (1.646084ms)
+[ TEST ] threaded-server-test.c++:4292: a refused isolate group is retried, not kept as the Worker's failure
+[ PASS ] threaded-server-test.c++:4292: a refused isolate group is retried, not kept as the Worker's failure (3μs)
+[ TEST ] threaded-server-test.c++:4315: a refused isolate group lowers the process's resident limit to its residents
+[coworkerd-sandbox] {"event":"group-refused","refusals":1,"residents":3,"residentMaximum":3,"configuredResidentMaximum":1840}
+[coworkerd-sandbox] {"event":"group-refused","refusals":2,"residents":1,"residentMaximum":1,"configuredResidentMaximum":1840}
+[coworkerd-sandbox] {"event":"group-refused","refusals":3,"residents":1,"residentMaximum":1,"configuredResidentMaximum":1840}
+[ PASS ] threaded-server-test.c++:4315: a refused isolate group lowers the process's resident limit to its residents (3.75μs)
+[ TEST ] threaded-server-test.c++:4342: single large heap allocation preserves the process
+[ PASS ] threaded-server-test.c++:4342: single large heap allocation preserves the process (30.307834ms)
+[ TEST ] threaded-server-test.c++:4345: continuous heap growth preserves the process
+[ PASS ] threaded-server-test.c++:4345: continuous heap growth preserves the process (15.997ms)
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (709ns)
+[ TEST ] threaded-server-test.c++:4831: child body: V8 fatal callbacks, selected by a parent test
+[ PASS ] threaded-server-test.c++:4831: child body: V8 fatal callbacks, selected by a parent test (21.667μs)
+[ TEST ] threaded-server-test.c++:4879: the isolate's registered V8 fatal callback records the invocation and V8's reason
+[ TEST ] threaded-server-test.c++:4831: child body: V8 fatal callbacks, selected by a parent test
+FATAL_CHILD kind=isolate exited=1 code=75 signal=0
+{"event":"v8-fatal","pid":18396,"workerId":"a/fatal-fixture","versionId":"v1","invocationId":"native-check"}
+{"event":"v8-fatal-diagnostic","pid":18396,"fatalLocationHex":"76383a3a546f4c6f63616c436865636b6564","fatalLine":0,"fatalMessageHex":"456d707479204d617962654c6f63616c"}
+[ PASS ] threaded-server-test.c++:4879: the isolate's registered V8 fatal callback records the invocation and V8's reason (213.008084ms)
+[ TEST ] threaded-server-test.c++:4888: the ordinary role registers the process-wide V8 fatal callback, durable roles do not
+[ TEST ] threaded-server-test.c++:4831: child body: V8 fatal callbacks, selected by a parent test
+FATAL_CHILD kind=process exited=1 code=75 signal=0
+{"event":"v8-fatal","pid":18399,"workerId":"a/fatal-fixture","versionId":"v1","invocationId":"native-check"}
+{"event":"v8-fatal-diagnostic","pid":18399,"fatalLocationHex":"6472697665722e6363","fatalLine":42,"fatalMessageHex":"70726f636573732d7769646520636865636b"}
+[ PASS ] threaded-server-test.c++:4888: the ordinary role registers the process-wide V8 fatal callback, durable roles do not (219.992667ms)
+[ TEST ] threaded-server-test.c++:4901: 126 MiB live then one near-GiB object preserves the process and a neighboring Worker
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=1 terminated=0 cpu=0 seconds=0.263 cpuSeconds=0.261 thrown=""
+CONCURRENT_HEAP worker=0 peak=1206441724 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=live126
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (306.657084ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:live126 exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:4901: 126 MiB live then one near-GiB object preserves the process and a neighboring Worker (507.935292ms)
+[ TEST ] threaded-server-test.c++:4909: 126 MiB live in 86 KiB objects then one near-GiB object preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=1 terminated=0 cpu=0 seconds=0.202 cpuSeconds=0.202 thrown=""
+CONCURRENT_HEAP worker=0 peak=1206234288 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=live86k
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (249.187458ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:live86k exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:4909: 126 MiB live in 86 KiB objects then one near-GiB object preserves the process (421.49325ms)
+[ TEST ] threaded-server-test.c++:4917: 126 MiB live in objects near 128 KiB then one near-GiB object preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=1 terminated=0 cpu=0 seconds=0.188 cpuSeconds=0.188 thrown=""
+CONCURRENT_HEAP worker=0 peak=1206119584 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=live128k
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (218.7085ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:live128k exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:4917: 126 MiB live in objects near 128 KiB then one near-GiB object preserves the process (410.553626ms)
+[ TEST ] threaded-server-test.c++:4923: a 500 MB young object then one near-GiB object preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=1 terminated=0 cpu=0 seconds=0.282 cpuSeconds=0.281 thrown=""
+CONCURRENT_HEAP worker=0 peak=1573875316 separateCages=0 ceilingRaised=1
+ALLOCATION_CHILD survived count=1 kind=young500
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (327.263792ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:young500 exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:4923: a 500 MB young object then one near-GiB object preserves the process (520.412792ms)
+[ TEST ] threaded-server-test.c++:4935: the raised heap ceiling counts from the heap in use and later stays within the process budget
+[ PASS ] threaded-server-test.c++:4935: the raised heap ceiling counts from the heap in use and later stays within the process budget (27.860334ms)
+[ TEST ] threaded-server-test.c++:5000: with a sandbox per isolate, a raised ceiling stays within the isolate's own cage
+[ PASS ] threaded-server-test.c++:5000: with a sandbox per isolate, a raised ceiling stays within the isolate's own cage (667ns)
+[ TEST ] threaded-server-test.c++:5029: JSON.parse of 120 million objects ends at the memory limit and preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=0.050 cpuSeconds=0.050 thrown=""
+CONCURRENT_HEAP worker=0 peak=361168080 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=json
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (70.282375ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:json exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5029: JSON.parse of 120 million objects ends at the memory limit and preserves the process (211.680375ms)
+[ TEST ] threaded-server-test.c++:5032: JSON.parse of an array past the largest one ends with a RangeError or the limit
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=0.824 cpuSeconds=0.824 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=268542176 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=json-numbers
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (841.450833ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:json-numbers exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5032: JSON.parse of an array past the largest one ends with a RangeError or the limit (982.993334ms)
+[ TEST ] threaded-server-test.c++:5035: straight-line code making 500 MB strings one after another preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=0.136 cpuSeconds=0.136 thrown=""
+CONCURRENT_HEAP worker=0 peak=1000132752 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=straight
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (165.80175ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:straight exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5035: straight-line code making 500 MB strings one after another preserves the process (307.529834ms)
+[ TEST ] threaded-server-test.c++:5038: a structured clone of four maximum strings preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=1.267 cpuSeconds=1.206 thrown=""
+CONCURRENT_HEAP worker=0 peak=2147584224 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=clone
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (1.34533225s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:clone exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 136 bytes
+{"event":"culprit","workerId":"a/large-0","cpuUsedNs":1101124373,"cpuLimitMs":10000,"memoryLimitMiB":128,"peakUsedBytes":0,"pid":18444}
+[ PASS ] threaded-server-test.c++:5038: a structured clone of four maximum strings preserves the process (1.515879417s)
+[ TEST ] threaded-server-test.c++:5041: replaceAll of 250 million matches ends at the memory limit and preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=0.050 cpuSeconds=0.049 thrown=""
+CONCURRENT_HEAP worker=0 peak=251170188 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=replace-all
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (74.741083ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:replace-all exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5041: replaceAll of 250 million matches ends at the memory limit and preserves the process (417.21ms)
+[ TEST ] threaded-server-test.c++:5044: splitting into 120 million strings ends at the memory limit and preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=0.960 cpuSeconds=0.958 thrown=""
+CONCURRENT_HEAP worker=0 peak=960148844 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=split
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (992.6655ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:split exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5044: splitting into 120 million strings ends at the memory limit and preserves the process (1.116404626s)
+[ TEST ] threaded-server-test.c++:5047: splits past the largest array end with a RangeError or the limit
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=1.010 cpuSeconds=1.010 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=268542076 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=split-many
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (1.030291209s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:split-many exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=0.022 cpuSeconds=0.022 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=134324444 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=split-chars
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (38.492667ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:split-chars exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5047: splits past the largest array end with a RangeError or the limit (1.443945001s)
+[ TEST ] threaded-server-test.c++:5051: JSON.parse one element past the largest array, with a reviver, or past the largest object
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=1.879 cpuSeconds=1.878 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=268542180 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=json-mixed
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (1.908957001s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:json-mixed exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=1.056 cpuSeconds=1.056 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=134324576 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=json-reviver
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (1.080421375s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:json-reviver exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=0.355 cpuSeconds=0.355 thrown="RangeError: Too many properties to enumerate"
+CONCURRENT_HEAP worker=0 peak=100770044 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=json-properties
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (373.155709ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:json-properties exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=0.458 cpuSeconds=0.458 thrown="RangeError: Too many properties to enumerate"
+CONCURRENT_HEAP worker=0 peak=100770200 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=json-properties-reviver
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (478.218709ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:json-properties-reviver exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5051: JSON.parse one element past the largest array, with a reviver, or past the largest object (4.445996836s)
+[ TEST ] threaded-server-test.c++:5057: a short CPU limit ends JSON.parse loops that allocate nothing
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=1 seconds=0.028 cpuSeconds=0.028 thrown=""
+CONCURRENT_HEAP worker=0 peak=268542708 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=cpu-json-numbers
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (89.66275ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:cpu-json-numbers exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=1 seconds=0.053 cpuSeconds=0.053 thrown=""
+CONCURRENT_HEAP worker=0 peak=67215564 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=cpu-json-slow
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (79.232375ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:cpu-json-slow exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=1 seconds=0.061 cpuSeconds=0.061 thrown=""
+CONCURRENT_HEAP worker=0 peak=89518172 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=cpu-json-reviver
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (88.588292ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:cpu-json-reviver exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5057: a short CPU limit ends JSON.parse loops that allocate nothing (615.010417ms)
+[ TEST ] threaded-server-test.c++:5062: sort of an array-like object or a string, global replace with a function and global match
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=0.042 cpuSeconds=0.041 thrown=""
+CONCURRENT_HEAP worker=0 peak=268872740 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=sort-string
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (60.923875ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:sort-string exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=0.023 cpuSeconds=0.022 thrown=""
+CONCURRENT_HEAP worker=0 peak=134613392 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=replace-function
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (40.895958ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:replace-function exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=2.214 cpuSeconds=2.214 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=1208064920 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=replace-function-high
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (2.254279834s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:replace-function-high exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=0.026 cpuSeconds=0.026 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=134327572 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=match-atom
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (43.944666ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:match-atom exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=2.469 cpuSeconds=2.469 thrown=""
+CONCURRENT_HEAP worker=0 peak=1704932280 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=sort-string-90m
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (2.513790877s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:sort-string-90m exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=2.415 cpuSeconds=2.414 thrown=""
+CONCURRENT_HEAP worker=0 peak=1704932368 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=to-sorted-string-90m
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (2.460472043s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:to-sorted-string-90m exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=3.430 cpuSeconds=3.429 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=1749150580 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=sort-string-past-largest
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (3.47669121s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:sort-string-past-largest exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=1 seconds=0.051 cpuSeconds=0.051 thrown=""
+CONCURRENT_HEAP worker=0 peak=109788 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=cpu-sort-length
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (66.124083ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:cpu-sort-length exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=1 seconds=0.055 cpuSeconds=0.055 thrown=""
+CONCURRENT_HEAP worker=0 peak=109748 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=cpu-to-sorted-length
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (69.418667ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:cpu-to-sorted-length exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5062: sort of an array-like object or a string, global replace with a function and global match (12.412875505s)
+[ TEST ] threaded-server-test.c++:5074: one near-GiB heap object preserves the process and a neighboring Worker
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=1 terminated=0 cpu=0 seconds=0.156 cpuSeconds=0.156 thrown=""
+CONCURRENT_HEAP worker=0 peak=1073848324 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=string
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (189.739208ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:string exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5074: one near-GiB heap object preserves the process and a neighboring Worker (307.88425ms)
+[ TEST ] threaded-server-test.c++:5085: four simultaneous near-GiB heap objects preserve the process and a neighboring Worker
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+
+<--- Last few GCs --->
+
+[18580:0x1b0dbf600000]        7 ms: Mark-Compact (reduce) 0.1 (0.5) -> 0.1 (0.5) MB, pooled: 0.0 MB, 0.22 / 0.00 ms (average mu = 0.861, current mu = 0.628) last resort; GC in old space requested
+[18580:0x1b0dbf600000]        7 ms: Mark-Compact (reduce) 0.1 (0.5) -> 0.1 (0.5) MB, pooled: 0.0 MB, 0.24 / 0.00 ms (average mu = 0.764, current mu = 0.089) last resort; GC in old space requested
+
+ALLOCATION_CHILD spec=4:string exited=1 code=74 signal=0
+ALLOCATION_CHILD_EVENTS 213 bytes
+{"event":"memory-oom-undetermined","pid":18580}
+{"event":"memory-culprit","pid":18580,"workerId":"a/large-2","memoryLimitMiB":128,"oomIsolateHeapReported":true,"oomIsolateHeapBytes":96624,"oomIsolateLocal":false}
+KNOWN_FAILURE four-simultaneous-near-GiB reproduced=1
+[ PASS ] threaded-server-test.c++:5085: four simultaneous near-GiB heap objects preserve the process and a neighboring Worker (212.244542ms)
+[ TEST ] threaded-server-test.c++:5112: facet WebSocket startup props round-trip nested binding channels and object identity
+[ PASS ] threaded-server-test.c++:5112: facet WebSocket startup props round-trip nested binding channels and object identity (2.422458ms)
+[ TEST ] threaded-server-test.c++:5165: deadline decimal spelling and native refusal mappings
+NATIVE_ERROR_CODE CPU_LIMIT_EXCEEDED
+NATIVE_ERROR_CODE MEMORY_LIMIT_EXCEEDED
+NATIVE_ERROR_CODE PROCESS_MEMORY_PRESSURE
+NATIVE_ERROR_STATUS 501 NOT_SUPPORTED
+NATIVE_ERROR_STATUS 503 CPU_LIMIT_EXCEEDED
+NATIVE_ERROR_STATUS 503 MEMORY_LIMIT_EXCEEDED
+NATIVE_ERROR_STATUS 503 OVERLOADED
+NATIVE_ERROR_STATUS 503 PROCESS_DRAINING
+[ PASS ] threaded-server-test.c++:5165: deadline decimal spelling and native refusal mappings (57.917μs)
+[ TEST ] threaded-server-test.c++:5207: legacy named HTTP entrypoints select the global handler
+[ PASS ] threaded-server-test.c++:5207: legacy named HTTP entrypoints select the global handler (292ns)
+[ TEST ] threaded-server-test.c++:5214: bridge and decode failures retain their distinct trial stages
+[ PASS ] threaded-server-test.c++:5214: bridge and decode failures retain their distinct trial stages (6.25μs)
+[ TEST ] threaded-server-test.c++:5226: the naive ordering counterexample inherits the parent order
+[ PASS ] threaded-server-test.c++:5226: the naive ordering counterexample inherits the parent order (4.166μs)
+[ TEST ] threaded-server-test.c++:5234: descriptor preflight raises a low soft limit and rejects a low hard limit
+[threaded-start] {"event":"startup-rejected","resource":"descriptors","required":4352}
+[ PASS ] threaded-server-test.c++:5234: descriptor preflight raises a low soft limit and rejects a low hard limit (3.492209ms)
+[ TEST ] threaded-server-test.c++:5254: validation reports retain the original JavaScript exception
+[ PASS ] threaded-server-test.c++:5254: validation reports retain the original JavaScript exception (181.417μs)
+[ TEST ] threaded-server-test.c++:5269: source JSON failures preserve the actual Worker decoder exception
+[ PASS ] threaded-server-test.c++:5269: source JSON failures preserve the actual Worker decoder exception (3.355209ms)
+[ TEST ] threaded-server-test.c++:5282: compatibility refusals are tenant validation before package decoding
+[ PASS ] threaded-server-test.c++:5282: compatibility refusals are tenant validation before package decoding (1.198916ms)
+[ TEST ] threaded-server-test.c++:5300: waitUntil drain outlives child-call authority and ends 30 seconds after the response
+[ PASS ] threaded-server-test.c++:5300: waitUntil drain outlives child-call authority and ends 30 seconds after the response (85.75μs)
+[ TEST ] threaded-server-test.c++:5336: waitUntil's 30 seconds start when the response ends, not when the handler returns
+[ PASS ] threaded-server-test.c++:5336: waitUntil's 30 seconds start when the response ends, not when the handler returns (15.125μs)
+[ TEST ] threaded-server-test.c++:5364: a nested Worker drain ends when the ingress lease ends
+[ PASS ] threaded-server-test.c++:5364: a nested Worker drain ends when the ingress lease ends (5.25μs)
+[ TEST ] threaded-server-test.c++:5385: an invocation drain cancels its own background work and leaves its neighbor
+workerd/threaded/threaded-server-test.c++:5416: failed: expected returned; the call thread must return at the backstop
+stack: /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/79/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/threaded-server-test@.runfiles/_main/src/workerd/threaded/threaded-server-test@@576f67 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/79/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/threaded-server-test@.runfiles/_main/src/workerd/threaded/threaded-server-test@@57614f /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@32683 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@31f53 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@9b39b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@a1047 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@9885b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@9849b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@3131f /lib/aarch64-linux-gnu/libc.so.6@2225b /lib/aarch64-linux-gnu/libc.so.6@2233b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/79/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/threaded-server-test@.runfiles/_main/src/workerd/threaded/threaded-server-test@@3ae793
+Test failed due to logging an unexpected ERROR (above). Expected error logs must be captured via KJ_EXPECT_LOG() or an ExceptionCallback.
+workerd/threaded/threaded-server-test.c++:5418: failed: expected canceled && tasks.isEmpty()
+stack: /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/79/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/threaded-server-test@.runfiles/_main/src/workerd/threaded/threaded-server-test@@577227 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/79/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/threaded-server-test@.runfiles/_main/src/workerd/threaded/threaded-server-test@@5761c3 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@32683 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@31f53 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@9b39b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@a1047 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@9885b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@9849b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@3131f /lib/aarch64-linux-gnu/libc.so.6@2225b /lib/aarch64-linux-gnu/libc.so.6@2233b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/79/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/threaded-server-test@.runfiles/_main/src/workerd/threaded/threaded-server-test@@3ae793
+[ FAIL ] threaded-server-test.c++:5385: an invocation drain cancels its own background work and leaves its neighbor (989.208μs)
+[ TEST ] threaded-server-test.c++:5478: a thread home cancels actor tasks and closes SQLite before releasing the WAL Home
+[threaded-worker] {"workerId":"test/teardown","definitionHash":null,"tid":18382,"isolate":62836430602240,"compilations":1}
+[ PASS ] threaded-server-test.c++:5478: a thread home cancels actor tasks and closes SQLite before releasing the WAL Home (42.418334ms)
+[ TEST ] threaded-server-test.c++:5560: durable copy recovery waits for attempts, actors and WAL registrations
+[threaded-worker] {"workerId":"test/retirement","definitionHash":null,"tid":18382,"isolate":62836430602240,"compilations":1}
+[ PASS ] threaded-server-test.c++:5560: durable copy recovery waits for attempts, actors and WAL registrations (5.016625ms)
+[ TEST ] threaded-server-test.c++:5759: a reclaim requested during maintenance never waits for that pass
+[ PASS ] threaded-server-test.c++:5759: a reclaim requested during maintenance never waits for that pass (163.667μs)
+[ TEST ] threaded-server-test.c++:5801: HTTP entry evidence comes from delivered requests, not canceled probes
+[ PASS ] threaded-server-test.c++:5801: HTTP entry evidence comes from delivered requests, not canceled probes (37.167μs)
+128 test(s) passed 
+1 test(s) failed 
+================================================================================
+[10,150 / 10,151] 36 / 37 tests, 1 failed; Testing //src/workerd/threaded:threaded-server-test@all-autogates; 1s processwrapper-sandbox
+[10,150 / 10,151] 36 / 37 tests, 1 failed; Testing //src/workerd/threaded:threaded-server-test@all-autogates; 11s processwrapper-sandbox
+[10,150 / 10,151] 36 / 37 tests, 1 failed; Testing //src/workerd/threaded:threaded-server-test@all-autogates; 26s disk-cache, processwrapper-sandbox
+FAIL: //src/workerd/threaded:threaded-server-test@all-autogates (Exit 1) (see /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/testlogs/src/workerd/threaded/threaded-server-test@all-autogates/test.log)
+INFO: From Testing //src/workerd/threaded:threaded-server-test@all-autogates:
+==================== Test output for //src/workerd/threaded:threaded-server-test@all-autogates:
+[ TEST ] threaded-server-test.c++:53: a stateless isolate starts idle after loading and counts its next HTTP request
+[threaded-worker] {"workerId":"test/busy","definitionHash":"definition","tid":18622,"isolate":88023200956416,"compilations":1}
+[ PASS ] threaded-server-test.c++:53: a stateless isolate starts idle after loading and counts its next HTTP request (106.57675ms)
+[ TEST ] threaded-server-test.c++:195: stateless turn settlement leaves the next call's CPU cause clear
+[ PASS ] threaded-server-test.c++:195: stateless turn settlement leaves the next call's CPU cause clear (563.5μs)
+[ TEST ] threaded-server-test.c++:249: ordinary routing moves the socket to an accepting owner and reaps it after drain
+[ PASS ] threaded-server-test.c++:249: ordinary routing moves the socket to an accepting owner and reaps it after drain (768.218084ms)
+[ TEST ] threaded-server-test.c++:478: a native reuse hint waits for the registering node to publish its session
+[ PASS ] threaded-server-test.c++:478: a native reuse hint waits for the registering node to publish its session (704.667μs)
+[ TEST ] threaded-server-test.c++:523: a reselected ordinary open keeps a live owner when CPU samples reverse
+[ PASS ] threaded-server-test.c++:523: a reselected ordinary open keeps a live owner when CPU samples reverse (470.083μs)
+[ TEST ] threaded-server-test.c++:616: native cancellation fences a prepared attempt before HTTP entry
+[ PASS ] threaded-server-test.c++:616: native cancellation fences a prepared attempt before HTTP entry (327.75μs)
+[ TEST ] threaded-server-test.c++:703: an established durable open waits for copy reset without claiming an event
+[ PASS ] threaded-server-test.c++:703: an established durable open waits for copy reset without claiming an event (337.834μs)
+[ TEST ] threaded-server-test.c++:813: a durable session prepares its pending open on the same home after copy reset
+[threaded-worker] {"workerId":"test/reopen","definitionHash":null,"tid":18622,"isolate":88023200956416,"compilations":1}
+[ PASS ] threaded-server-test.c++:813: a durable session prepares its pending open on the same home after copy reset (14.382ms)
+[ TEST ] threaded-server-test.c++:921: parent control interrupts only its matching synchronous SQL transaction
+[ PASS ] threaded-server-test.c++:921: parent control interrupts only its matching synchronous SQL transaction (1.280541ms)
+[ TEST ] threaded-server-test.c++:1001: ordinary reclaim waits for the fenced generations in its original snapshot
+[ PASS ] threaded-server-test.c++:1001: ordinary reclaim waits for the fenced generations in its original snapshot (17.667μs)
+[ TEST ] threaded-server-test.c++:1032: loaded ordinary copies spread claims and drain only after the shrink dwell
+[ PASS ] threaded-server-test.c++:1032: loaded ordinary copies spread claims and drain only after the shrink dwell (280.958μs)
+[ TEST ] threaded-server-test.c++:1109: a just published ordinary copy gets one full CPU sample window
+[ PASS ] threaded-server-test.c++:1109: a just published ordinary copy gets one full CPU sample window (8.125μs)
+[ TEST ] threaded-server-test.c++:1121: ordinary owners return the cached permanent initialization error
+[ PASS ] threaded-server-test.c++:1121: ordinary owners return the cached permanent initialization error (387.417μs)
+[ TEST ] threaded-server-test.c++:1324: ordinary config arena refusal releases its slot and retries
+[threaded-worker] {"workerId":"test/compiler","definitionHash":"d9a8e37905d14d2e2ab4b3cc88f0446ae08fba0c77fd829454f76f5ff48b8449","tid":18622,"isolate":88023198859264,"compilations":1}
+[ PASS ] threaded-server-test.c++:1324: ordinary config arena refusal releases its slot and retries (8.944709ms)
+[ TEST ] threaded-server-test.c++:1329: ordinary bindings arena refusal keeps its origin across startup reporting
+workerd/threaded/threaded-server-test.c++:1159: context: ordinary compiler fixture; version = bindings-v1
+[threaded-worker] {"workerId":"test/compiler","definitionHash":"1bc66750adbbb4bac50c46fb8c5ec3bd267e50634aa4a622c6acc12fbef1fd3a","tid":18622,"isolate":88023198859264,"compilations":1}
+[ PASS ] threaded-server-test.c++:1329: ordinary bindings arena refusal keeps its origin across startup reporting (13.949542ms)
+[ TEST ] threaded-server-test.c++:1337: ordinary compiler preserves a Worker application error in the cache
+[ PASS ] threaded-server-test.c++:1337: ordinary compiler preserves a Worker application error in the cache (4.233084ms)
+[ TEST ] threaded-server-test.c++:1342: a failed ordinary grow reselects a live owner before acknowledging
+[ PASS ] threaded-server-test.c++:1342: a failed ordinary grow reselects a live owner before acknowledging (46.125μs)
+[ TEST ] threaded-server-test.c++:1414: abandoned ordinary bootstrap releases its claim and fences the cold owner
+[ PASS ] threaded-server-test.c++:1414: abandoned ordinary bootstrap releases its claim and fences the cold owner (36.833μs)
+[ TEST ] threaded-server-test.c++:1466: ordinary wait uses independent join, load and caller deadlines
+[ PASS ] threaded-server-test.c++:1466: ordinary wait uses independent join, load and caller deadlines (167ns)
+[ TEST ] threaded-server-test.c++:1482: ordinary route changes coalesce and only name affected routes
+[ PASS ] threaded-server-test.c++:1482: ordinary route changes coalesce and only name affected routes (5.833μs)
+[ TEST ] threaded-server-test.c++:1494: native ordinary registration can park its one socket behind an owner join
+[ PASS ] threaded-server-test.c++:1494: native ordinary registration can park its one socket behind an owner join (72.5μs)
+[ TEST ] threaded-server-test.c++:1604: a parked ordinary call stops waiting when its peer becomes readable
+[ PASS ] threaded-server-test.c++:1604: a parked ordinary call stops waiting when its peer becomes readable (12.875μs)
+[ TEST ] threaded-server-test.c++:1619: ordinary mailbox failure leaves the socket unacknowledged
+[ PASS ] threaded-server-test.c++:1619: ordinary mailbox failure leaves the socket unacknowledged (48.958μs)
+[ TEST ] threaded-server-test.c++:1641: platform durable plans pin the class and copy to the tenant
+[ PASS ] threaded-server-test.c++:1641: platform durable plans pin the class and copy to the tenant (29.166μs)
+[ TEST ] threaded-server-test.c++:1669: platform databases use the database Worker and a copy pinned to the specific object
+[ PASS ] threaded-server-test.c++:1669: platform databases use the database Worker and a copy pinned to the specific object (30.417μs)
+[ TEST ] threaded-server-test.c++:1699: unplaced copies return their home while used tenant copies can stay warm
+[ PASS ] threaded-server-test.c++:1699: unplaced copies return their home while used tenant copies can stay warm (1.25μs)
+[ TEST ] threaded-server-test.c++:1711: above the admission ceiling a database replaces only a sufficient charge within the hard budget
+[ PASS ] threaded-server-test.c++:1711: above the admission ceiling a database replaces only a sufficient charge within the hard budget (2.541μs)
+[ TEST ] threaded-server-test.c++:1742: database retirement waits for the final reservation holder only until its deadline
+[ PASS ] threaded-server-test.c++:1742: database retirement waits for the final reservation holder only until its deadline (7.75μs)
+[ TEST ] threaded-server-test.c++:1767: a database preparation retires only one copy when competing work claims its budget
+[ PASS ] threaded-server-test.c++:1767: a database preparation retires only one copy when competing work claims its budget (6.583μs)
+[ TEST ] threaded-server-test.c++:1795: one returned copy admits at most one replacement above the admission ceiling
+[ PASS ] threaded-server-test.c++:1795: one returned copy admits at most one replacement above the admission ceiling (1.458μs)
+[ TEST ] threaded-server-test.c++:1818: a returned preparation credit is available to the waiting database first
+[ PASS ] threaded-server-test.c++:1818: a returned preparation credit is available to the waiting database first (750ns)
+[ TEST ] threaded-server-test.c++:1840: a database replacement counts heap headroom lent after the victim was selected
+[ PASS ] threaded-server-test.c++:1840: a database replacement counts heap headroom lent after the victim was selected (6.875μs)
+[ TEST ] threaded-server-test.c++:1868: lent heap leaves the ordinary admission ceiling available to a database replacement
+[ PASS ] threaded-server-test.c++:1868: lent heap leaves the ordinary admission ceiling available to a database replacement (1.459μs)
+[ TEST ] threaded-server-test.c++:1954: a registered first open keeps its home while later registrations see the reserved slots
+[ PASS ] threaded-server-test.c++:1954: a registered first open keeps its home while later registrations see the reserved slots (17.959μs)
+[ TEST ] threaded-server-test.c++:2007: the final expired registration wakes its empty home without an idle tick
+[ PASS ] threaded-server-test.c++:2007: the final expired registration wakes its empty home without an idle tick (14.167μs)
+[ TEST ] threaded-server-test.c++:2049: durable registration credit follows the lookup socket, session and lease
+[ PASS ] threaded-server-test.c++:2049: durable registration credit follows the lookup socket, session and lease (7.834μs)
+[ TEST ] threaded-server-test.c++:2098: a cold database claims the home reserved for its first open
+[ PASS ] threaded-server-test.c++:2098: a cold database claims the home reserved for its first open (7.5μs)
+[ TEST ] threaded-server-test.c++:2162: a home that cannot place releases a registration binding exactly once
+[ PASS ] threaded-server-test.c++:2162: a home that cannot place releases a registration binding exactly once (12.583μs)
+[ TEST ] threaded-server-test.c++:2196: an unbound open can place on its authenticated home after copy reset
+[ PASS ] threaded-server-test.c++:2196: an unbound open can place on its authenticated home after copy reset (4.625μs)
+[ TEST ] threaded-server-test.c++:2219: a late cold database open gets a matching fenced receipt on its peer
+[ PASS ] threaded-server-test.c++:2219: a late cold database open gets a matching fenced receipt on its peer (192.333μs)
+[ TEST ] threaded-server-test.c++:2294: durable compiler arena refusal gives process-memory proof and permits reload
+[threaded-worker] {"workerId":"test/durable-compiler","definitionHash":"24ad4eecbe698d3f6176492a6b057ab0a3e539aacfba3e66d9c610fc4f79c68e","tid":18622,"isolate":88023198859264,"compilations":1}
+[ PASS ] threaded-server-test.c++:2294: durable compiler arena refusal gives process-memory proof and permits reload (13.60225ms)
+[ TEST ] threaded-server-test.c++:2444: a cached durable open holds its empty home during object retirement
+[threaded-worker] {"workerId":"test/retirement","definitionHash":null,"tid":18622,"isolate":88023198859264,"compilations":1}
+[ PASS ] threaded-server-test.c++:2444: a cached durable open holds its empty home during object retirement (3.242958ms)
+[ TEST ] threaded-server-test.c++:2583: database reuse hints transfer before they can be read and settle only their own binding
+[ PASS ] threaded-server-test.c++:2583: database reuse hints transfer before they can be read and settle only their own binding (277.375μs)
+[ TEST ] threaded-server-test.c++:2721: home admission takes the home with the oldest most recent use
+[ PASS ] threaded-server-test.c++:2721: home admission takes the home with the oldest most recent use (11.208μs)
+[ TEST ] threaded-server-test.c++:2752: home admission refuses a new Worker if every home has a queued event
+[ PASS ] threaded-server-test.c++:2752: home admission refuses a new Worker if every home has a queued event (18.333μs)
+[ TEST ] threaded-server-test.c++:2770: an event on any selected home tree cancels the whole home retirement
+[ PASS ] threaded-server-test.c++:2770: an event on any selected home tree cancels the whole home retirement (6.416μs)
+[ TEST ] threaded-server-test.c++:2790: a fenced home yields the selection at the deadline without resuming its trees
+[ PASS ] threaded-server-test.c++:2790: a fenced home yields the selection at the deadline without resuming its trees (6.708μs)
+[ TEST ] threaded-server-test.c++:2818: a mismatched warm spare is released before retiring another Worker's home
+[ PASS ] threaded-server-test.c++:2818: a mismatched warm spare is released before retiring another Worker's home (5.333μs)
+[ TEST ] threaded-server-test.c++:2835: ordinary admission selects the least recently used eligible tree across homes
+[ PASS ] threaded-server-test.c++:2835: ordinary admission selects the least recently used eligible tree across homes (4.834μs)
+[ TEST ] threaded-server-test.c++:2852: ordinary admission refuses before dispatch while full of busy trees and admits a retry
+[ PASS ] threaded-server-test.c++:2852: ordinary admission refuses before dispatch while full of busy trees and admits a retry (11.041μs)
+[ TEST ] threaded-server-test.c++:2895: ordinary admission chooses a victim whose full copy can place the new root
+[ PASS ] threaded-server-test.c++:2895: ordinary admission chooses a victim whose full copy can place the new root (8.75μs)
+[ TEST ] threaded-server-test.c++:2925: ordinary admission refuses event pressure without selecting an idle root
+[ PASS ] threaded-server-test.c++:2925: ordinary admission refuses event pressure without selecting an idle root (5.084μs)
+[ TEST ] threaded-server-test.c++:2942: ordinary admission rejects an idle observation superseded before the home can fence
+[ PASS ] threaded-server-test.c++:2942: ordinary admission rejects an idle observation superseded before the home can fence (4.125μs)
+[ TEST ] threaded-server-test.c++:2957: ordinary retirement avoids a running home and looks elsewhere after it times out
+[ PASS ] threaded-server-test.c++:2957: ordinary retirement avoids a running home and looks elsewhere after it times out (4.416μs)
+[ TEST ] threaded-server-test.c++:2983: ordinary admission reclaims one WAL-full tree after its last registration returns
+[ PASS ] threaded-server-test.c++:2983: ordinary admission reclaims one WAL-full tree after its last registration returns (29.083μs)
+[ TEST ] threaded-server-test.c++:3045: ordinary admission moves on when a retired root keeps its WAL registration
+[ PASS ] threaded-server-test.c++:3045: ordinary admission moves on when a retired root keeps its WAL registration (43.792μs)
+[ TEST ] threaded-server-test.c++:3218: an exited database home leaves its brief placement preference with the router
+[ PASS ] threaded-server-test.c++:3218: an exited database home leaves its brief placement preference with the router (76.875μs)
+[ TEST ] threaded-server-test.c++:3248: durable placement skips a full WAL Home for fresh trees and keeps existing routes
+[ PASS ] threaded-server-test.c++:3248: durable placement skips a full WAL Home for fresh trees and keeps existing routes (10.958μs)
+[ TEST ] threaded-server-test.c++:3267: accept expiry releases every waiter and limits replacement to the actual pre-release total
+[ PASS ] threaded-server-test.c++:3267: accept expiry releases every waiter and limits replacement to the actual pre-release total (11.125μs)
+[ TEST ] threaded-server-test.c++:3309: accept expiry refuses every budget waiter while the charge is still held
+[ PASS ] threaded-server-test.c++:3309: accept expiry refuses every budget waiter while the charge is still held (14.75μs)
+[ TEST ] threaded-server-test.c++:3338: the server rechecks the deadline and activity before stopping the selected tree
+[ PASS ] threaded-server-test.c++:3338: the server rechecks the deadline and activity before stopping the selected tree (5.583μs)
+[ TEST ] threaded-server-test.c++:3364: queueDurable holds the returned tree and preparation credits until a database claims them
+[ PASS ] threaded-server-test.c++:3364: queueDurable holds the returned tree and preparation credits until a database claims them (6.584μs)
+[ TEST ] threaded-server-test.c++:3412: SQLite allocations share the copy reservation with V8 and return only their net change
+[ PASS ] threaded-server-test.c++:3412: SQLite allocations share the copy reservation with V8 and return only their net change (8.875μs)
+[ TEST ] threaded-server-test.c++:3463: SQLite heap held by multiple databases meets the process ceiling and returns on close
+[ PASS ] threaded-server-test.c++:3463: SQLite heap held by multiple databases meets the process ceiling and returns on close (4.509542ms)
+[ TEST ] threaded-server-test.c++:3608: ordinary object SQLite heap refusal rolls back and leaves the implicit commit gate usable
+[ PASS ] threaded-server-test.c++:3608: ordinary object SQLite heap refusal rolls back and leaves the implicit commit gate usable (237.084μs)
+[ TEST ] threaded-server-test.c++:3631: ordinary object SQLite refusal of the first write keeps the connection open
+[ PASS ] threaded-server-test.c++:3631: ordinary object SQLite refusal of the first write keeps the connection open (98.667μs)
+[ TEST ] threaded-server-test.c++:3645: ordinary object SQLite refusal fails a response already waiting on the output gate
+[ PASS ] threaded-server-test.c++:3645: ordinary object SQLite refusal fails a response already waiting on the output gate (200.375μs)
+[ TEST ] threaded-server-test.c++:3660: ordinary object SQLite process refusal rolls back and retries on the same connection
+[ PASS ] threaded-server-test.c++:3660: ordinary object SQLite process refusal rolls back and retries on the same connection (2.968458ms)
+[ TEST ] threaded-server-test.c++:3707: a copy logs SQLite charge drift and returns its recorded memory once
+[ PASS ] threaded-server-test.c++:3707: a copy logs SQLite charge drift and returns its recorded memory once (2.916μs)
+[ TEST ] threaded-server-test.c++:3725: fatal record identifies only the invocation on the current V8 thread
+[ PASS ] threaded-server-test.c++:3725: fatal record identifies only the invocation on the current V8 thread (778.541μs)
+[ TEST ] threaded-server-test.c++:3783: an entry outside any scope or live call takes the Worker's load identity
+[ PASS ] threaded-server-test.c++:3783: an entry outside any scope or live call takes the Worker's load identity (568μs)
+[ TEST ] threaded-server-test.c++:3810: another Worker's call never lends its identity to this Worker's entry
+[ PASS ] threaded-server-test.c++:3810: another Worker's call never lends its identity to this Worker's entry (9.417μs)
+[ TEST ] threaded-server-test.c++:3836: a startup entry opens the fatal scope of its Worker and closes it
+[ PASS ] threaded-server-test.c++:3836: a startup entry opens the fatal scope of its Worker and closes it (388μs)
+[ TEST ] threaded-server-test.c++:3862: resident durable event preparation uses its existing charge above the admission ceiling
+[ PASS ] threaded-server-test.c++:3862: resident durable event preparation uses its existing charge above the admission ceiling (1.125μs)
+[ TEST ] threaded-server-test.c++:3881: actual reservation arithmetic, both watermarks and RAII release
+[ PASS ] threaded-server-test.c++:3881: actual reservation arithmetic, both watermarks and RAII release (7μs)
+[ TEST ] threaded-server-test.c++:3917: eviction excludes loading, referenced and open-context Workers
+[ PASS ] threaded-server-test.c++:3917: eviction excludes loading, referenced and open-context Workers (1.958μs)
+[ TEST ] threaded-server-test.c++:3932: tenant admission releases counts on errors and cancellation
+[ PASS ] threaded-server-test.c++:3932: tenant admission releases counts on errors and cancellation (45.584μs)
+[ TEST ] threaded-server-test.c++:3970: a console line past 4,096 bytes carries its size to the node
+[ PASS ] threaded-server-test.c++:3970: a console line past 4,096 bytes carries its size to the node (21.125μs)
+[ TEST ] threaded-server-test.c++:3983: the maintenance pass's snapshot leaves an idle resident evictable
+[ PASS ] threaded-server-test.c++:3983: the maintenance pass's snapshot leaves an idle resident evictable (3.541μs)
+[ TEST ] threaded-server-test.c++:3997: the thirty-third subrequest waits for its own invocation
+[ PASS ] threaded-server-test.c++:3997: the thirty-third subrequest waits for its own invocation (42.125μs)
+[ TEST ] threaded-server-test.c++:4025: child subrequest memory and descriptors admit recursive calls and return credit
+[ PASS ] threaded-server-test.c++:4025: child subrequest memory and descriptors admit recursive calls and return credit (218.25μs)
+[ TEST ] threaded-server-test.c++:4095: log quotas and a failed flush reset pending and in-flight buffers
+[ PASS ] threaded-server-test.c++:4095: log quotas and a failed flush reset pending and in-flight buffers (2.125μs)
+[ TEST ] threaded-server-test.c++:4117: JavaScript entries reuse the call's OOM report and identity
+[ PASS ] threaded-server-test.c++:4117: JavaScript entries reuse the call's OOM report and identity (336.209μs)
+[ TEST ] threaded-server-test.c++:4141: CPU remaining budget, previous CPU, nested attribution and late termination
+[ PASS ] threaded-server-test.c++:4141: CPU remaining budget, previous CPU, nested attribution and late termination (904.75μs)
+[ TEST ] threaded-server-test.c++:4259: a Worker's ArrayBuffers lie in its own isolate group's sandbox
+[ PASS ] threaded-server-test.c++:4259: a Worker's ArrayBuffers lie in its own isolate group's sandbox (339.667μs)
+[ TEST ] threaded-server-test.c++:4285: one ArrayBuffer above the memory limit ends the execution as MEMORY_LIMIT_EXCEEDED
+[ PASS ] threaded-server-test.c++:4285: one ArrayBuffer above the memory limit ends the execution as MEMORY_LIMIT_EXCEEDED (1.678417ms)
+[ TEST ] threaded-server-test.c++:4292: a refused isolate group is retried, not kept as the Worker's failure
+[ PASS ] threaded-server-test.c++:4292: a refused isolate group is retried, not kept as the Worker's failure (6.25μs)
+[ TEST ] threaded-server-test.c++:4315: a refused isolate group lowers the process's resident limit to its residents
+[coworkerd-sandbox] {"event":"group-refused","refusals":1,"residents":3,"residentMaximum":3,"configuredResidentMaximum":1840}
+[coworkerd-sandbox] {"event":"group-refused","refusals":2,"residents":1,"residentMaximum":1,"configuredResidentMaximum":1840}
+[coworkerd-sandbox] {"event":"group-refused","refusals":3,"residents":1,"residentMaximum":1,"configuredResidentMaximum":1840}
+[ PASS ] threaded-server-test.c++:4315: a refused isolate group lowers the process's resident limit to its residents (4.875μs)
+[ TEST ] threaded-server-test.c++:4342: single large heap allocation preserves the process
+[ PASS ] threaded-server-test.c++:4342: single large heap allocation preserves the process (30.555ms)
+[ TEST ] threaded-server-test.c++:4345: continuous heap growth preserves the process
+[ PASS ] threaded-server-test.c++:4345: continuous heap growth preserves the process (16.778667ms)
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (1.042μs)
+[ TEST ] threaded-server-test.c++:4831: child body: V8 fatal callbacks, selected by a parent test
+[ PASS ] threaded-server-test.c++:4831: child body: V8 fatal callbacks, selected by a parent test (3.666μs)
+[ TEST ] threaded-server-test.c++:4879: the isolate's registered V8 fatal callback records the invocation and V8's reason
+[ TEST ] threaded-server-test.c++:4831: child body: V8 fatal callbacks, selected by a parent test
+FATAL_CHILD kind=isolate exited=1 code=75 signal=0
+{"event":"v8-fatal","pid":18636,"workerId":"a/fatal-fixture","versionId":"v1","invocationId":"native-check"}
+{"event":"v8-fatal-diagnostic","pid":18636,"fatalLocationHex":"76383a3a546f4c6f63616c436865636b6564","fatalLine":0,"fatalMessageHex":"456d707479204d617962654c6f63616c"}
+[ PASS ] threaded-server-test.c++:4879: the isolate's registered V8 fatal callback records the invocation and V8's reason (213.1235ms)
+[ TEST ] threaded-server-test.c++:4888: the ordinary role registers the process-wide V8 fatal callback, durable roles do not
+[ TEST ] threaded-server-test.c++:4831: child body: V8 fatal callbacks, selected by a parent test
+FATAL_CHILD kind=process exited=1 code=75 signal=0
+{"event":"v8-fatal","pid":18639,"workerId":"a/fatal-fixture","versionId":"v1","invocationId":"native-check"}
+{"event":"v8-fatal-diagnostic","pid":18639,"fatalLocationHex":"6472697665722e6363","fatalLine":42,"fatalMessageHex":"70726f636573732d7769646520636865636b"}
+[ PASS ] threaded-server-test.c++:4888: the ordinary role registers the process-wide V8 fatal callback, durable roles do not (201.284584ms)
+[ TEST ] threaded-server-test.c++:4901: 126 MiB live then one near-GiB object preserves the process and a neighboring Worker
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=1 terminated=0 cpu=0 seconds=0.194 cpuSeconds=0.188 thrown=""
+CONCURRENT_HEAP worker=0 peak=1206541888 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=live126
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (230.268958ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:live126 exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:4901: 126 MiB live then one near-GiB object preserves the process and a neighboring Worker (407.789292ms)
+[ TEST ] threaded-server-test.c++:4909: 126 MiB live in 86 KiB objects then one near-GiB object preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=1 terminated=0 cpu=0 seconds=0.190 cpuSeconds=0.190 thrown=""
+CONCURRENT_HEAP worker=0 peak=1206148208 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=live86k
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (229.821459ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:live86k exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:4909: 126 MiB live in 86 KiB objects then one near-GiB object preserves the process (406.991ms)
+[ TEST ] threaded-server-test.c++:4917: 126 MiB live in objects near 128 KiB then one near-GiB object preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=1 terminated=0 cpu=0 seconds=0.190 cpuSeconds=0.190 thrown=""
+CONCURRENT_HEAP worker=0 peak=1206119584 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=live128k
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (225.953875ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:live128k exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:4917: 126 MiB live in objects near 128 KiB then one near-GiB object preserves the process (412.222667ms)
+[ TEST ] threaded-server-test.c++:4923: a 500 MB young object then one near-GiB object preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=1 terminated=0 cpu=0 seconds=0.230 cpuSeconds=0.230 thrown=""
+CONCURRENT_HEAP worker=0 peak=1573904144 separateCages=0 ceilingRaised=1
+ALLOCATION_CHILD survived count=1 kind=young500
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (273.352208ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:young500 exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:4923: a 500 MB young object then one near-GiB object preserves the process (406.699501ms)
+[ TEST ] threaded-server-test.c++:4935: the raised heap ceiling counts from the heap in use and later stays within the process budget
+[ PASS ] threaded-server-test.c++:4935: the raised heap ceiling counts from the heap in use and later stays within the process budget (21.043792ms)
+[ TEST ] threaded-server-test.c++:5000: with a sandbox per isolate, a raised ceiling stays within the isolate's own cage
+[ PASS ] threaded-server-test.c++:5000: with a sandbox per isolate, a raised ceiling stays within the isolate's own cage (2.042μs)
+[ TEST ] threaded-server-test.c++:5029: JSON.parse of 120 million objects ends at the memory limit and preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=0.051 cpuSeconds=0.051 thrown=""
+CONCURRENT_HEAP worker=0 peak=361168080 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=json
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (69.737875ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:json exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5029: JSON.parse of 120 million objects ends at the memory limit and preserves the process (206.251959ms)
+[ TEST ] threaded-server-test.c++:5032: JSON.parse of an array past the largest one ends with a RangeError or the limit
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=0.854 cpuSeconds=0.854 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=268542176 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=json-numbers
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (872.938084ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:json-numbers exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5032: JSON.parse of an array past the largest one ends with a RangeError or the limit (1.021503709s)
+[ TEST ] threaded-server-test.c++:5035: straight-line code making 500 MB strings one after another preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=0.144 cpuSeconds=0.144 thrown=""
+CONCURRENT_HEAP worker=0 peak=1000132752 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=straight
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (175.801958ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:straight exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5035: straight-line code making 500 MB strings one after another preserves the process (307.418833ms)
+[ TEST ] threaded-server-test.c++:5038: a structured clone of four maximum strings preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=0.981 cpuSeconds=0.975 thrown=""
+CONCURRENT_HEAP worker=0 peak=2147584224 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=clone
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (1.034904292s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:clone exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5038: a structured clone of four maximum strings preserves the process (1.152260209s)
+[ TEST ] threaded-server-test.c++:5041: replaceAll of 250 million matches ends at the memory limit and preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=0.069 cpuSeconds=0.069 thrown=""
+CONCURRENT_HEAP worker=0 peak=251170188 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=replace-all
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (89.394416ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:replace-all exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5041: replaceAll of 250 million matches ends at the memory limit and preserves the process (311.3245ms)
+[ TEST ] threaded-server-test.c++:5044: splitting into 120 million strings ends at the memory limit and preserves the process
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=0.931 cpuSeconds=0.931 thrown=""
+CONCURRENT_HEAP worker=0 peak=960177672 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=split
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (961.915792ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:split exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5044: splitting into 120 million strings ends at the memory limit and preserves the process (1.174160001s)
+[ TEST ] threaded-server-test.c++:5047: splits past the largest array end with a RangeError or the limit
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=1.017 cpuSeconds=1.017 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=268542076 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=split-many
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (1.036558375s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:split-many exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=0.022 cpuSeconds=0.022 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=134324444 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=split-chars
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (39.047375ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:split-chars exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5047: splits past the largest array end with a RangeError or the limit (1.423330209s)
+[ TEST ] threaded-server-test.c++:5051: JSON.parse one element past the largest array, with a reviver, or past the largest object
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=1.461 cpuSeconds=1.461 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=268542180 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=json-mixed
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (1.492168334s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:json-mixed exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=1.080 cpuSeconds=1.080 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=134324576 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=json-reviver
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (1.106087667s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:json-reviver exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=0.364 cpuSeconds=0.364 thrown="RangeError: Too many properties to enumerate"
+CONCURRENT_HEAP worker=0 peak=100770044 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=json-properties
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (382.272042ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:json-properties exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=0.467 cpuSeconds=0.467 thrown="RangeError: Too many properties to enumerate"
+CONCURRENT_HEAP worker=0 peak=100770200 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=json-properties-reviver
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (487.474876ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:json-properties-reviver exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5051: JSON.parse one element past the largest array, with a reviver, or past the largest object (4.040760877s)
+[ TEST ] threaded-server-test.c++:5057: a short CPU limit ends JSON.parse loops that allocate nothing
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=1 seconds=0.024 cpuSeconds=0.024 thrown=""
+CONCURRENT_HEAP worker=0 peak=268542708 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=cpu-json-numbers
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (90.609792ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:cpu-json-numbers exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=1 seconds=0.058 cpuSeconds=0.058 thrown=""
+CONCURRENT_HEAP worker=0 peak=67215564 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=cpu-json-slow
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (85.464292ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:cpu-json-slow exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=1 seconds=0.061 cpuSeconds=0.061 thrown=""
+CONCURRENT_HEAP worker=0 peak=90067532 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=cpu-json-reviver
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (87.18125ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:cpu-json-reviver exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5057: a short CPU limit ends JSON.parse loops that allocate nothing (731.902959ms)
+[ TEST ] threaded-server-test.c++:5062: sort of an array-like object or a string, global replace with a function and global match
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=0.051 cpuSeconds=0.051 thrown=""
+CONCURRENT_HEAP worker=0 peak=268867136 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=sort-string
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (73.999166ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:sort-string exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=0.021 cpuSeconds=0.021 thrown=""
+CONCURRENT_HEAP worker=0 peak=134584580 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=replace-function
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (37.18925ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:replace-function exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=2.158 cpuSeconds=2.158 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=1208064920 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=replace-function-high
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (2.199689668s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:replace-function-high exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=0.025 cpuSeconds=0.025 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=134327572 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=match-atom
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (41.83725ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:match-atom exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=2.342 cpuSeconds=2.342 thrown=""
+CONCURRENT_HEAP worker=0 peak=1704932280 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=sort-string-90m
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (2.390127584s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:sort-string-90m exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=0 seconds=2.216 cpuSeconds=2.216 thrown=""
+CONCURRENT_HEAP worker=0 peak=1704932368 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=to-sorted-string-90m
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (2.265022042s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:to-sorted-string-90m exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=0 cpu=0 seconds=3.218 cpuSeconds=3.218 thrown="RangeError: Invalid array length"
+CONCURRENT_HEAP worker=0 peak=1749150580 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=sort-string-past-largest
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (3.271548834s)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:sort-string-past-largest exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=1 seconds=0.052 cpuSeconds=0.052 thrown=""
+CONCURRENT_HEAP worker=0 peak=109788 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=cpu-sort-length
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (66.737167ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:cpu-sort-length exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=0 terminated=1 cpu=1 seconds=0.051 cpuSeconds=0.051 thrown=""
+CONCURRENT_HEAP worker=0 peak=109748 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=cpu-to-sorted-length
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (64.734375ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:cpu-to-sorted-length exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5062: sort of an array-like object or a string, global replace with a function and global match (11.967222839s)
+[ TEST ] threaded-server-test.c++:5074: one near-GiB heap object preserves the process and a neighboring Worker
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+ALLOCATION_RESULT worker=0 completed=1 terminated=0 cpu=0 seconds=0.158 cpuSeconds=0.158 thrown=""
+CONCURRENT_HEAP worker=0 peak=1073848324 separateCages=0 ceilingRaised=0
+ALLOCATION_CHILD survived count=1 kind=string
+[ PASS ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test (191.626459ms)
+1 test(s) passed 
+ALLOCATION_CHILD spec=1:string exited=1 code=0 signal=0
+ALLOCATION_CHILD_EVENTS 0 bytes
+[ PASS ] threaded-server-test.c++:5074: one near-GiB heap object preserves the process and a neighboring Worker (306.091334ms)
+[ TEST ] threaded-server-test.c++:5085: four simultaneous near-GiB heap objects preserve the process and a neighboring Worker
+[ TEST ] threaded-server-test.c++:4672: child body: simultaneous near-GiB heap allocations, selected by a parent test
+
+<--- Last few GCs --->
+
+[18820:0x30a6ff400000]        4 ms: Mark-Compact (reduce) 0.1 (0.5) -> 0.1 (0.5) MB, pooled: 0.0 MB, 0.20 / 0.00 ms (average mu = 0.739, current mu = 0.587) last resort; GC in old space requested
+[18820:0x30a6ff400000]        4 ms: Mark-Compact (reduce) 0.1 (0.5) -> 0.1 (0.5) MB, pooled: 0.0 MB, 0.27 / 0.00 ms (average mu = 0.582, current mu = 0.035) last resort; GC in old space requested
+
+ALLOCATION_CHILD spec=4:string exited=1 code=74 signal=0
+ALLOCATION_CHILD_EVENTS 213 bytes
+{"event":"memory-oom-undetermined","pid":18820}
+{"event":"memory-culprit","pid":18820,"workerId":"a/large-3","memoryLimitMiB":128,"oomIsolateHeapReported":true,"oomIsolateHeapBytes":96624,"oomIsolateLocal":false}
+KNOWN_FAILURE four-simultaneous-near-GiB reproduced=1
+[ PASS ] threaded-server-test.c++:5085: four simultaneous near-GiB heap objects preserve the process and a neighboring Worker (201.748251ms)
+[ TEST ] threaded-server-test.c++:5112: facet WebSocket startup props round-trip nested binding channels and object identity
+[ PASS ] threaded-server-test.c++:5112: facet WebSocket startup props round-trip nested binding channels and object identity (761.5μs)
+[ TEST ] threaded-server-test.c++:5165: deadline decimal spelling and native refusal mappings
+NATIVE_ERROR_CODE CPU_LIMIT_EXCEEDED
+NATIVE_ERROR_CODE MEMORY_LIMIT_EXCEEDED
+NATIVE_ERROR_CODE PROCESS_MEMORY_PRESSURE
+NATIVE_ERROR_STATUS 501 NOT_SUPPORTED
+NATIVE_ERROR_STATUS 503 CPU_LIMIT_EXCEEDED
+NATIVE_ERROR_STATUS 503 MEMORY_LIMIT_EXCEEDED
+NATIVE_ERROR_STATUS 503 OVERLOADED
+NATIVE_ERROR_STATUS 503 PROCESS_DRAINING
+[ PASS ] threaded-server-test.c++:5165: deadline decimal spelling and native refusal mappings (18.959μs)
+[ TEST ] threaded-server-test.c++:5207: legacy named HTTP entrypoints select the global handler
+[ PASS ] threaded-server-test.c++:5207: legacy named HTTP entrypoints select the global handler (291ns)
+[ TEST ] threaded-server-test.c++:5214: bridge and decode failures retain their distinct trial stages
+[ PASS ] threaded-server-test.c++:5214: bridge and decode failures retain their distinct trial stages (2.792μs)
+[ TEST ] threaded-server-test.c++:5226: the naive ordering counterexample inherits the parent order
+[ PASS ] threaded-server-test.c++:5226: the naive ordering counterexample inherits the parent order (584ns)
+[ TEST ] threaded-server-test.c++:5234: descriptor preflight raises a low soft limit and rejects a low hard limit
+[threaded-start] {"event":"startup-rejected","resource":"descriptors","required":4352}
+[ PASS ] threaded-server-test.c++:5234: descriptor preflight raises a low soft limit and rejects a low hard limit (2.729709ms)
+[ TEST ] threaded-server-test.c++:5254: validation reports retain the original JavaScript exception
+[ PASS ] threaded-server-test.c++:5254: validation reports retain the original JavaScript exception (870.125μs)
+[ TEST ] threaded-server-test.c++:5269: source JSON failures preserve the actual Worker decoder exception
+[ PASS ] threaded-server-test.c++:5269: source JSON failures preserve the actual Worker decoder exception (2.2875ms)
+[ TEST ] threaded-server-test.c++:5282: compatibility refusals are tenant validation before package decoding
+[ PASS ] threaded-server-test.c++:5282: compatibility refusals are tenant validation before package decoding (269.167μs)
+[ TEST ] threaded-server-test.c++:5300: waitUntil drain outlives child-call authority and ends 30 seconds after the response
+[ PASS ] threaded-server-test.c++:5300: waitUntil drain outlives child-call authority and ends 30 seconds after the response (35.083μs)
+[ TEST ] threaded-server-test.c++:5336: waitUntil's 30 seconds start when the response ends, not when the handler returns
+[ PASS ] threaded-server-test.c++:5336: waitUntil's 30 seconds start when the response ends, not when the handler returns (10.875μs)
+[ TEST ] threaded-server-test.c++:5364: a nested Worker drain ends when the ingress lease ends
+[ PASS ] threaded-server-test.c++:5364: a nested Worker drain ends when the ingress lease ends (2.584μs)
+[ TEST ] threaded-server-test.c++:5385: an invocation drain cancels its own background work and leaves its neighbor
+workerd/threaded/threaded-server-test.c++:5416: failed: expected returned; the call thread must return at the backstop
+stack: /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/80/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/threaded-server-test@all-autogates.runfiles/_main/src/workerd/threaded/threaded-server-test@all-autogates@576f67 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/80/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/threaded-server-test@all-autogates.runfiles/_main/src/workerd/threaded/threaded-server-test@all-autogates@57614f /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@32683 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@31f53 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@9b39b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@a1047 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@9885b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@9849b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@3131f /lib/aarch64-linux-gnu/libc.so.6@2225b /lib/aarch64-linux-gnu/libc.so.6@2233b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/80/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/threaded-server-test@all-autogates.runfiles/_main/src/workerd/threaded/threaded-server-test@all-autogates@3ae793
+Test failed due to logging an unexpected ERROR (above). Expected error logs must be captured via KJ_EXPECT_LOG() or an ExceptionCallback.
+workerd/threaded/threaded-server-test.c++:5418: failed: expected canceled && tasks.isEmpty()
+stack: /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/80/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/threaded-server-test@all-autogates.runfiles/_main/src/workerd/threaded/threaded-server-test@all-autogates@577227 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/80/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/threaded-server-test@all-autogates.runfiles/_main/src/workerd/threaded/threaded-server-test@all-autogates@5761c3 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@32683 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@31f53 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@9b39b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@a1047 /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@9885b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj.so@9849b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@3131f /lib/aarch64-linux-gnu/libc.so.6@2225b /lib/aarch64-linux-gnu/libc.so.6@2233b /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/sandbox/processwrapper-sandbox/80/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/threaded-server-test@all-autogates.runfiles/_main/src/workerd/threaded/threaded-server-test@all-autogates@3ae793
+[ FAIL ] threaded-server-test.c++:5385: an invocation drain cancels its own background work and leaves its neighbor (489.125μs)
+[ TEST ] threaded-server-test.c++:5478: a thread home cancels actor tasks and closes SQLite before releasing the WAL Home
+[threaded-worker] {"workerId":"test/teardown","definitionHash":null,"tid":18622,"isolate":88023192567808,"compilations":1}
+[ PASS ] threaded-server-test.c++:5478: a thread home cancels actor tasks and closes SQLite before releasing the WAL Home (6.44275ms)
+[ TEST ] threaded-server-test.c++:5560: durable copy recovery waits for attempts, actors and WAL registrations
+[threaded-worker] {"workerId":"test/retirement","definitionHash":null,"tid":18622,"isolate":88023192567808,"compilations":1}
+[ PASS ] threaded-server-test.c++:5560: durable copy recovery waits for attempts, actors and WAL registrations (5.328917ms)
+[ TEST ] threaded-server-test.c++:5759: a reclaim requested during maintenance never waits for that pass
+[ PASS ] threaded-server-test.c++:5759: a reclaim requested during maintenance never waits for that pass (183.542μs)
+[ TEST ] threaded-server-test.c++:5801: HTTP entry evidence comes from delivered requests, not canceled probes
+[ PASS ] threaded-server-test.c++:5801: HTTP entry evidence comes from delivered requests, not canceled probes (34.416μs)
+128 test(s) passed 
+1 test(s) failed 
+================================================================================
+INFO: Found 37 test targets...
+INFO: Elapsed time: 79.210s, Critical Path: 75.56s
+INFO: 46 processes: 1033 action cache hit, 7 internal, 76 processwrapper-sandbox.
+INFO: Build completed, 2 tests FAILED, 46 total actions
+//src/workerd/api:web-socket-handoff-test@                               PASSED in 0.1s
+//src/workerd/api:web-socket-handoff-test@all-autogates                  PASSED in 0.1s
+//src/workerd/io:actor-sqlite-test@                                      PASSED in 0.0s
+//src/workerd/io:actor-sqlite-test@all-autogates                         PASSED in 0.0s
+//src/workerd/server:channel-token-test@                                 PASSED in 0.1s
+//src/workerd/server:channel-token-test@all-autogates                    PASSED in 0.1s
+//src/workerd/server/factory:coworkerd-durable-admission-test@           PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-durable-admission-test@all-autogates PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-durable-cpu-test@                 PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-durable-cpu-test@all-autogates    PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-durable-placement-test@           PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-durable-placement-test@all-autogates PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-durable-test-storage-test@        PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-durable-test-storage-test@all-autogates PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-sandbox-test@                     PASSED in 0.1s
+//src/workerd/server/factory:coworkerd-sandbox-test@all-autogates        PASSED in 0.1s
+//src/workerd/server/factory:coworkerd-threaded-wal-test@                PASSED in 0.1s
+//src/workerd/server/factory:coworkerd-threaded-wal-test@all-autogates   PASSED in 0.1s
+//src/workerd/server/factory:coworkerd-wal-shipper-test@                 PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-wal-shipper-test@all-autogates    PASSED in 0.0s
+//src/workerd/threaded:durable-reply-test@                               PASSED in 0.0s
+//src/workerd/threaded:durable-reply-test@all-autogates                  PASSED in 0.0s
+//src/workerd/threaded:execution-deadline-test@                          PASSED in 0.0s
+//src/workerd/threaded:execution-deadline-test@all-autogates             PASSED in 0.0s
+//src/workerd/threaded:fatal-attribution-scope-test@                     PASSED in 0.0s
+//src/workerd/threaded:fatal-attribution-scope-test@all-autogates        PASSED in 0.0s
+//src/workerd/threaded:fatal-attribution-test@                           PASSED in 0.0s
+//src/workerd/threaded:fatal-attribution-test@all-autogates              PASSED in 0.0s
+//src/workerd/threaded:isolate-busy-test@                                PASSED in 0.0s
+//src/workerd/threaded:isolate-busy-test@all-autogates                   PASSED in 0.0s
+//src/workerd/threaded:isolate-thread-exit-test@                         PASSED in 0.0s
+//src/workerd/threaded:isolate-thread-exit-test@all-autogates            PASSED in 0.0s
+//src/workerd/util:sqlite-test@                                          PASSED in 0.5s
+@capnp-cpp//src/capnp:rpc-test                                           PASSED in 0.0s
+@capnp-cpp//src/capnp:rpc-twoparty-test                                  PASSED in 0.1s
+//src/workerd/threaded:threaded-server-test@                             FAILED in 27.4s
+  /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/testlogs/src/workerd/threaded/threaded-server-test@/test.log
+//src/workerd/threaded:threaded-server-test@all-autogates                FAILED in 26.0s
+  /cache/bazel-after/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-opt/testlogs/src/workerd/threaded/threaded-server-test@all-autogates/test.log
+
+Executed 37 out of 37 tests: 35 tests pass and 2 fail locally.
+There were tests whose specified size is too big. Use the --test_verbose_timeout_warnings command line option to see which ones these are.
