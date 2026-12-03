@@ -9,6 +9,17 @@ for run in summary['runs']:
     assert hashlib.sha256((root / (label + '.mjs')).read_bytes()).hexdigest() == run['fixtureSha256']
     data = json.loads((root / (label + '.json')).read_text())
     assert data['exit'] == run['exit']
+    for row in data['rounds']:
+        peaks = {}
+        both_active = False
+        for sample in row['samples']:
+            copies = [copy for copy in sample['residentWorkers']
+                      if copy['workerId'] == 'stateless-cpu-growth/busy']
+            both_active |= sum(copy['active'] > 0 for copy in copies) >= 2
+            for owner in sample['copyOwners']:
+                key = str(owner['instance'])
+                peaks[key] = max(peaks.get(key, 0), owner['cpuPermille'])
+        assert peaks == row['peaks'] and both_active == row['bothActive']
     assert [{k: v for k, v in row.items() if k != 'samples'} for row in data['rounds']] == run['rounds']
 original, fixed = summary['runs'][-2:]
 assert original['fixtureSha256'] == fixed['fixtureSha256']
