@@ -1421,6 +1421,7 @@ void runPeerJournalWorkerTests() {
   releaseWrite.set_value();
   const auto firstReceipt = first.wait(io.waitScope);
   KJ_REQUIRE(firstReceipt.position.has_value() && firstReceipt.dataGeneration == 1);
+  KJ_REQUIRE(worker.snapshot().syncedDataGeneration == 0);
   refusedRead(worker, firstReceipt, SOURCE, 1, "not covered by a completed sync");
   refusesCompareNow(firstReceipt, "not covered by a completed sync");
 
@@ -1439,7 +1440,7 @@ void runPeerJournalWorkerTests() {
   auto blocked = worker.append(validate(worker, 4), worker.now()).wait(io.waitScope);
   KJ_REQUIRE(!blocked.position && !blocked.dataGeneration && blocked.refusal == "full: peer journal has no prepared file");
   KJ_REQUIRE(worker.snapshot().appendedBytes == 3 * entrySize && worker.snapshot().syncedBytes == 0);
-  KJ_REQUIRE(worker.snapshot().reservedBytes == 3 * entrySize);
+  KJ_REQUIRE(worker.snapshot().reservedBytes == 3 * entrySize && worker.snapshot().syncedDataGeneration == 0);
 
   worker.advanceClockForTest(std::chrono::milliseconds(400));
   KJ_REQUIRE(worker.creditRefusal() == "full: peer journal sync lag");
@@ -1447,6 +1448,7 @@ void runPeerJournalWorkerTests() {
   KJ_REQUIRE(behind.refusal == "full: peer journal sync lag" && worker.snapshot().syncedBytes == 0);
   releaseSync.set_value();
   until([&] { return worker.snapshot().syncedBytes == 3 * entrySize; });
+  KJ_REQUIRE(worker.snapshot().syncedDataGeneration == third.dataGeneration);
   KJ_REQUIRE(worker.creditRefusal().empty());
   constexpr auto BUSY_READ = "peer journal read staging is in use";
   PeerJournalWorker::Receipt fourth;
@@ -1458,6 +1460,7 @@ void runPeerJournalWorkerTests() {
     refusedRead(worker, firstReceipt, SOURCE, 1, BUSY_READ);
     fourth = worker.append(validate(worker, 4), worker.now()).wait(io.waitScope);
     KJ_REQUIRE(fourth.position.has_value() && fourth.dataGeneration == 4);
+    KJ_REQUIRE(worker.snapshot().syncedDataGeneration == third.dataGeneration);
     diskRead.resume();
     const auto recovered = pending.wait(io.waitScope);
     KJ_REQUIRE(recovered.entry().nodeSequence == 1 && recovered.entry().encoded == *data(1));
@@ -1535,6 +1538,7 @@ void runPeerJournalWorkerTests() {
 
   worker.advanceClockForTest(std::chrono::milliseconds(200));
   until([&] { return worker.snapshot().syncedBytes == 4 * entrySize; });
+  KJ_REQUIRE(worker.snapshot().syncedDataGeneration == fourth.dataGeneration);
   const std::array receipts{firstReceipt, secondReceipt, third, fourth};
   for (size_t i = 0; i < receipts.size(); ++i) {
     const auto& receipt = receipts[i];
@@ -1552,7 +1556,8 @@ void runPeerJournalWorkerTests() {
   PeerJournalWorker repaired({repair, RECORD_LIMIT, 4 * entrySize, 4 * entrySize, RECORD_LIMIT, 1,
       std::chrono::milliseconds(1000), Clock::time_point{}});
   until([&] { return repaired.creditRefusal().empty(); });
-  KJ_REQUIRE(repaired.append(validate(repaired, 1), repaired.now()).wait(io.waitScope).position.has_value());
+  const auto prefix = repaired.append(validate(repaired, 1), repaired.now()).wait(io.waitScope);
+  KJ_REQUIRE(prefix.position.has_value());
   auto repairEntered = kj::newPromiseAndCrossThreadFulfiller<void>();
   std::promise<void> releaseRepair;
   IoGate repairGate{*repairEntered.fulfiller, releaseRepair.get_future().share(), std::this_thread::get_id()};
@@ -1571,7 +1576,7 @@ void runPeerJournalWorkerTests() {
   KJ_REQUIRE(repaired.snapshot().syncedBytes == 0 && std::filesystem::file_size(repair / "1.data") == entrySize);
   releaseRepair.set_value();
   until([&] { return repaired.snapshot().syncedBytes == entrySize && repaired.creditRefusal().empty(); });
-  KJ_REQUIRE(repaired.snapshot().reservedBytes == entrySize);
+  KJ_REQUIRE(repaired.snapshot().reservedBytes == entrySize && repaired.snapshot().syncedDataGeneration == prefix.dataGeneration);
   const auto successor = repaired.append(validate(repaired, 3), repaired.now()).wait(io.waitScope);
   KJ_REQUIRE(successor.position.has_value() && successor.position->offset == 0);
   repaired.advanceClockForTest(std::chrono::milliseconds(500));
@@ -1650,16 +1655,23 @@ void runPeerJournalWorkerTests() {
   PeerJournalWorker badDisk({failing, RECORD_LIMIT, entrySize, 4 * entrySize, RECORD_LIMIT, 1,
       std::chrono::milliseconds(50), Clock::time_point{}});
   until([&] { return badDisk.creditRefusal().empty(); });
+  const auto covered = badDisk.append(validate(badDisk, 1), badDisk.now()).wait(io.waitScope);
+  KJ_REQUIRE(covered.position.has_value() && covered.dataGeneration == 1);
+  badDisk.advanceClockForTest(std::chrono::milliseconds(25));
+  until([&] { return badDisk.snapshot().syncedDataGeneration == covered.dataGeneration; });
   failNextDataSync = true;
-  const auto failedSyncReceipt = badDisk.append(validate(badDisk, 1), badDisk.now()).wait(io.waitScope);
-  KJ_REQUIRE(failedSyncReceipt.position.has_value());
+  const auto failedSyncReceipt = badDisk.append(validate(badDisk, 2), badDisk.now()).wait(io.waitScope);
+  KJ_REQUIRE(failedSyncReceipt.position.has_value() && failedSyncReceipt.dataGeneration == 2);
   badDisk.advanceClockForTest(std::chrono::milliseconds(25));
   until([&] { return badDisk.creditRefusal() == "full: peer journal disk failure"; });
-  KJ_REQUIRE(badDisk.snapshot().syncedBytes == 0 && !failNextDataSync.load());
-  refusedRead(badDisk, failedSyncReceipt, SOURCE, 1, "not covered by a completed sync");
+  const auto failedState = badDisk.snapshot();
+  KJ_REQUIRE(failedState.syncedDataGeneration == covered.dataGeneration && failedState.syncedBytes == entrySize);
+  KJ_REQUIRE(failedState.restartRequired && failedState.failedSyncFile == "2.data" && !failNextDataSync.load());
+  KJ_REQUIRE(read(badDisk, covered, SOURCE, 1).wait(io.waitScope).entry().encoded == *data(1));
+  refusedRead(badDisk, failedSyncReceipt, SOURCE, 2, "not covered by a completed sync");
   unsigned retained = 0;
-  const auto scanned = PeerJournalFile::scan(failing / "1.data", RECORD_LIMIT,
-      [&](PeerJournalFile::Entry&& entry) { KJ_REQUIRE(++retained == 1 && entry.encoded == *data(1)); });
+  const auto scanned = PeerJournalFile::scan(failing / "2.data", RECORD_LIMIT,
+      [&](PeerJournalFile::Entry&& entry) { KJ_REQUIRE(++retained == 1 && entry.encoded == *data(2)); });
   KJ_REQUIRE(retained == 1 && scanned.end == PeerJournalFile::Scan::End::COMPLETE);
 }
 
@@ -2665,6 +2677,9 @@ void runProtectedPeerControlTests() {
     syncing.resume();
     first.wait(io.waitScope);
     second.wait(io.waitScope);
+    const auto controls = worker.snapshot();
+    KJ_REQUIRE(controls.syncedBytes > 0 && controls.syncedDataGeneration == 0);
+    KJ_REQUIRE(log.json().find("\"syncedDataGeneration\":\"0\"") != std::string::npos);
   });
 
   withReceiver("trim-race", [&](DurableLog& log, PeerJournalWorker&, MembershipView& membership) {

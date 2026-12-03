@@ -102,6 +102,9 @@ public:
     // Set only for a permanent data-file sync failure. This file cannot earn
     // coverage again and the holder remains closed until restart.
     std::string failedSyncFile;
+    // High-water mark for successful data receipts from this worker. It
+    // advances after file and directory sync. Control bytes are separate.
+    uint64_t syncedDataGeneration;
   };
 
   explicit PeerJournalWorker(Settings settings);
