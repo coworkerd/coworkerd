@@ -33,6 +33,18 @@ test('startup diagnostics keep only known categories and numeric HTTP statuses',
   assert.deepEqual(diagnosis, { lines: 2, httpErrors: { 503: 1 }, categories: { 'request-timeout': 1 } });
 });
 
+test('a timed-out direct init retains redacted native terminal diagnostics', () => {
+  const contract = { ok: false, conditionalPutAtomic: false, policy: { ok: true },
+    concurrency: { writers: 2, rounds: 1, statuses: { 200: 1, error: 1 }, errors: [
+      { round: 0, writer: 1, phase: 'read-back', status: 503, code: 'SlowDown', message: 'private detail' },
+    ] } };
+  const parsed = readNativeProbeOutput('init | ' + JSON.stringify({ contract }));
+  const diagnosis = summarizeDirectProbe(parsed.concurrency);
+  assert.deepEqual(diagnosis, { reportedErrors: 1, unattributedErrors: 0 });
+  assert.deepEqual(parsed.concurrency.errors, [{ round: 0, writer: 1, phase: 'read-back', status: 503, code: 'SlowDown' }]);
+  assert.throws(() => checkNativeProbe({ ...parsed, mode: 'direct', endpointMatches: true, diagnosis }), /terminal create failures/);
+});
+
 for (const backend of ['rustfs', 'seaweedfs']) {
   test(`the direct ${backend} fixture has the gateway endpoint and no relay service`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'coworkerd-storage-overlay-'));

@@ -75,20 +75,19 @@ export function summarizeProbeLogs(logs) {
 }
 
 export function readNativeProbeOutput(logs) {
-  const contractMarker = '[init] {"contract":';
-  const startupMarker = '[init] {"event":"storage"';
   const lines = logs.split('\n');
   function read(marker) {
-    const line = lines.find(line => line.includes(marker));
+    const line = lines.findLast(line => line.includes(marker));
     if (!line) return null;
     try {
-      return JSON.parse(line.slice(line.indexOf(marker) + '[init] '.length));
+      return JSON.parse(line.slice(line.indexOf(marker)));
     } catch {
       return null;
     }
   }
-  const contract = read(contractMarker)?.contract;
-  const startup = read(startupMarker);
+  // On a self-check timeout, the entrypoint prints the native JSON without an [init] prefix.
+  const contract = read('{"contract":')?.contract;
+  const startup = read('{"event":"storage"');
   const init = { attempts: integer(startup?.attempts), seconds: integer(startup?.seconds) };
   if (!contract) return { init };
   const { writers, rounds, elapsedMs, statuses, createdPerRound, roundsWithExactlyOneCreated,
@@ -136,8 +135,8 @@ export function checkNativeProbe(probe) {
 }
 
 export function summarizeDirectProbe(concurrency) {
-  // The released binary only retains the aggregate "error" count on this path.
-  const reportedErrors = concurrency?.statuses.error;
-  return { reportedErrors: concurrency ? reportedErrors ?? 0 : null,
-    unattributedErrors: concurrency ? reportedErrors ?? 0 : null };
+  if (!concurrency) return { reportedErrors: null, unattributedErrors: null };
+  const reportedErrors = concurrency.statuses.error ?? 0;
+  const namedErrors = concurrency.errors ?? [];
+  return { reportedErrors, unattributedErrors: Math.max(0, reportedErrors - namedErrors.length) };
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,18 +11,22 @@ import { checkNativeProbe, classifyNativeProbe, readNativeProbeOutput, summarize
   from './storage/native-probe.mjs';
 import { nativeProbeEndpoint, productGateways, rustfsImage, seaweedImage, storeHosts, writeOverlay } from './storage/topology.mjs';
 
-const [packagePath, backend, outputPath, mode] = process.argv.slice(2);
-if (!packagePath || !['seaweedfs', 'rustfs'].includes(backend) || !outputPath || (mode && mode !== '--measure')) {
-  throw new Error('usage: node tests/cluster/storage-acceptance.mjs PACKAGE rustfs|seaweedfs OUTPUT.json [--measure]');
+const [productPath, backend, outputPath, mode, ...extra] = process.argv.slice(2);
+if (!productPath || !['seaweedfs', 'rustfs'].includes(backend) || !outputPath || extra.length ||
+    (mode && !['--measure', '--from-build'].includes(mode))) {
+  throw new Error('usage: node tests/cluster/storage-acceptance.mjs PRODUCT rustfs|seaweedfs OUTPUT.json [--measure|--from-build]');
 }
 
 const measure = mode === '--measure';
+const fromBuild = mode === '--from-build';
 if (measure && !(process.platform === 'linux' && process.env.GITHUB_ACTIONS === 'true')) {
   throw new Error('Run the paired measurement workflow on a dedicated hosted Linux runner.');
 }
-const productRoot = resolve(packagePath);
+const productRoot = resolve(productPath);
+const binaries = fromBuild && process.env.COWORKERD_CLUSTER_BIN_DIR ? resolve(process.env.COWORKERD_CLUSTER_BIN_DIR) : null;
 const evidence = {
   backend, mode: measure ? 'hosted-measurement' : 'acceptance', source: null, image: null,
+  productInput: fromBuild ? 'ci-build' : 'release-package',
   storeImage: backend === 'rustfs' ? rustfsImage : seaweedImage,
   cases: {}, deployments: [], takeovers: [], s3: null, complete: false,
 };
@@ -34,8 +39,8 @@ async function fixture(test, { holdPeerAcks = false, probeMode = 'relay', probeK
   let cluster;
   try {
     const composeOverlay = await writeOverlay(directory, backend, measure, probeMode);
-    cluster = new Cluster(directory, null, signal.signal, {
-      productRoot, holdPeerAcks, composeOverlay, useComposeNodeConfig: true,
+    cluster = new Cluster(directory, binaries, signal.signal, {
+      productRoot, binariesDirectory: binaries, holdPeerAcks, composeOverlay, useComposeNodeConfig: true,
     });
     try {
       await cluster.start();
@@ -332,9 +337,16 @@ function s3SamplingValidity() {
 }
 
 try {
-  process.env.COWORKERD_CLUSTER_RELEASE_IMAGE = process.env.COWORKERD_CLUSTER_RELEASE_IMAGE || 'coworkerd:0.6.0';
-  process.env.COWORKERD_CLUSTER_COWCTL = join(productRoot, 'bin', 'cowctl');
-  evidence.source = (await readFile(join(productRoot, 'VERSION'), 'utf8')).match(/^source ([0-9a-f]+)$/m)?.[1];
+  if (fromBuild) {
+    assert.ok(binaries, 'set COWORKERD_CLUSTER_BIN_DIR to the verified Linux build inputs');
+    assert.ok(!process.env.COWORKERD_CLUSTER_RELEASE_IMAGE, 'a CI build must use its own product image');
+    process.env.COWORKERD_CLUSTER_COWCTL = join(productRoot, 'cli', 'bin', 'cowctl.mjs');
+    evidence.source = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: productRoot, encoding: 'utf8' }).trim();
+  } else {
+    process.env.COWORKERD_CLUSTER_RELEASE_IMAGE ||= 'coworkerd:0.6.0';
+    process.env.COWORKERD_CLUSTER_COWCTL = join(productRoot, 'bin', 'cowctl');
+    evidence.source = (await readFile(join(productRoot, 'VERSION'), 'utf8')).match(/^source ([0-9a-f]+)$/m)?.[1];
+  }
   assert.ok(evidence.source);
   await fixture(async (cluster, probe) => {
     evidence.image = await cluster.command('docker', ['image', 'inspect', '--format', '{{.Id}}', cluster.image]);
@@ -344,7 +356,7 @@ try {
     await check('s3-consistency-and-identities', () => s3(cluster));
     if (measure && evidence.s3) await check('s3-sampling-validity', s3SamplingValidity);
     // The official 0.6.0 create response predates the revision fields tested on main.
-    await check('sql-atomicity', () => cases['sql-atomicity'](cluster, { checkCreateRevision: false }));
+    await check('sql-atomicity', () => cases['sql-atomicity'](cluster, { checkCreateRevision: fromBuild }));
     if (!measure) await check('durable-takeover', () => cases['durable-takeover'](cluster));
   }, measure ? {} : { probeMode: 'direct', probeKey: 'directStorageCheck' });
   if (!measure) await fixture((cluster, probe) => check('durable-peer-ack', async () => {

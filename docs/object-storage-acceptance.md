@@ -22,6 +22,19 @@ eight windows in the 16-writer shared-key create pattern and met the other 56 wi
 identify the tested checkout as `d0c94df6574a380613b1f5343264b38cadb035a9`.
 [Hosted run 46255571533](https://github.com/coworkerd/coworkerd/actions/runs/46255571533)
 
+## Re-run compatibility on a main build
+
+Dispatch the [object storage acceptance workflow](../.github/workflows/storage-acceptance.yml) with
+`scope=compatibility`. Leave `product_head`, `ci_run` and `ci_job` empty to use the official release.
+Set all three to use a main commit and its successful Linux CI build while the `cluster-inputs` artifact
+is available. The workflow verifies the recorded checkout, source tree, archive digest and runtime members
+before constructing the product image. The full comparison runs on one hosted runner, one backend at a time.
+
+The main-build comparison exercises the direct native check, the same three-node quickstart and deployment,
+the SQL and Durable Object cases, and the separate peer-ack relay fixture. Coworkerd owner recovery runs
+with the storage nodes healthy. The artifact records the native terminal outcomes and available retry counters,
+the separate relay observations, each case's result, and the exact product and harness sources.
+
 ## What the revised suite checks
 
 - In each backend's main compatibility fixture, the unmodified packaged `coworkerd check storage` runs

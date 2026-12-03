@@ -13,9 +13,19 @@ on:
         type: choice
         options: [rustfs, seaweedfs]
         default: rustfs
+      product_head:
+        description: Optional exact main commit for compatibility-only verification
+        type: string
+      ci_run:
+        description: CI run that built product_head on main
+        type: string
+      ci_job:
+        description: Linux build job in ci_run
+        type: string
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: storage-acceptance-${{ github.ref }}
@@ -44,14 +54,65 @@ jobs:
           package-manager-cache: false
       - name: Check window handling
         run: node --test tests/cluster/storage/*.test.mjs
+      - name: Validate product selection and record the runner
+        env:
+          SCOPE: ${{ inputs.scope }}
+          PRODUCT_HEAD: ${{ inputs.product_head }}
+          CI_RUN: ${{ inputs.ci_run }}
+          CI_JOB: ${{ inputs.ci_job }}
+        run: |
+          mkdir -p build/storage-evidence
+          git rev-parse HEAD >build/storage-evidence/candidate.sha
+          if [ -n "$PRODUCT_HEAD$CI_RUN$CI_JOB" ]; then
+            [[ "$SCOPE" = compatibility && "$PRODUCT_HEAD" =~ ^[a-f0-9]{40}$ &&
+              "$CI_RUN" =~ ^[0-9]+$ && "$CI_JOB" =~ ^[0-9]+$ ]]
+          fi
+          {
+            printf 'Runner image: %s\n' "${ImageVersion:-unknown}"
+            uname -srmo
+            lscpu
+            free -m
+            docker info --format 'Docker {{.ServerVersion}}, {{.NCPU}} CPUs, {{.MemTotal}} memory bytes'
+            docker compose version
+            printf 'Filesystem: '
+            df -T "$RUNNER_TEMP" | tail -1
+          } >build/storage-evidence/runner.txt
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.product_head != ''
+        with:
+          ref: ${{ inputs.product_head }}
+          path: tested-product
+          persist-credentials: false
+      - name: Verify and reuse the main CI build
+        if: inputs.product_head != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT_HEAD: ${{ inputs.product_head }}
+          CI_RUN: ${{ inputs.ci_run }}
+          CI_JOB: ${{ inputs.ci_job }}
+        run: |
+          set -euo pipefail
+          inputs_dir="$RUNNER_TEMP/cluster-inputs"
+          mkdir "$inputs_dir"
+          test "$(git -C tested-product rev-parse HEAD)" = "$PRODUCT_HEAD"
+          receipt=build/storage-evidence/ci-input-receipt.json
+          python3 tests/cluster/storage/ci-build-artifact.py "$GITHUB_REPOSITORY" "$PRODUCT_HEAD" \
+            "$CI_RUN" "$CI_JOB" "$receipt" "$RUNNER_TEMP/cluster-inputs.zip" --unpack "$inputs_dir"
+          test "$(jq -er '.productTree' "$receipt")" = "$(git -C tested-product rev-parse HEAD^{tree})"
+          sha256sum tested-product/cli/package-lock.json >build/storage-evidence/cli-lockfile.sha256
+          npm ci --prefix tested-product/cli --registry=https://registry.npmjs.org
+          {
+            printf 'COWORKERD_TEST_PRODUCT=%s/tested-product\n' "$PWD"
+            printf 'COWORKERD_CLUSTER_BIN_DIR=%s\n' "$inputs_dir"
+          } >>"$GITHUB_ENV"
       - name: Load and verify the official release
+        if: inputs.product_head == ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/release"
-          mkdir -p "$out" build/storage-evidence
-          git rev-parse HEAD >build/storage-evidence/candidate.sha
+          mkdir -p "$out"
           name="coworkerd-$PRODUCT_VERSION-linux-amd64"
           tag="v$PRODUCT_VERSION"
           test "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)" = "$PRODUCT_COMMIT"
@@ -68,17 +129,8 @@ jobs:
             test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
             grep -Fx "source ${PRODUCT_COMMIT:0:12}" "$name/VERSION"
           )
-          docker compose version
-          {
-            printf 'Source: %s\nRunner image: %s\n' "$PRODUCT_COMMIT" "${ImageVersion:-unknown}"
-            uname -srmo
-            lscpu
-            free -m
-            docker info --format 'Docker {{.ServerVersion}}, {{.NCPU}} CPUs, {{.MemTotal}} memory bytes'
-            printf 'Filesystem: '
-            df -T "$RUNNER_TEMP" | tail -1
-          } >build/storage-evidence/runner.txt
-          printf 'COWORKERD_PACKAGE=%s/%s\n' "$out" "$name" >>"$GITHUB_ENV"
+          printf 'Source: %s\n' "$PRODUCT_COMMIT" >>build/storage-evidence/runner.txt
+          printf 'COWORKERD_TEST_PRODUCT=%s/%s\n' "$out" "$name" >>"$GITHUB_ENV"
       - name: Run both stores sequentially
         env:
           MODE: ${{ matrix.mode }}
@@ -90,7 +142,9 @@ jobs:
             stores=(rustfs seaweedfs)
           fi
           args=()
-          if test "$MODE" = paired-baseline; then
+          if test -n "${COWORKERD_CLUSTER_BIN_DIR:-}"; then
+            args=(--from-build)
+          elif test "$MODE" = paired-baseline; then
             args=(--measure)
           fi
           printf '%s\n' "${stores[@]}" >build/storage-evidence/order.txt
@@ -98,7 +152,7 @@ jobs:
           for backend in "${stores[@]}"; do
             # Each backend gets the runner to itself and the preceding project is torn down first.
             test -z "$(docker ps -q)"
-            node tests/cluster/storage-acceptance.mjs "$COWORKERD_PACKAGE" "$backend" \
+            node tests/cluster/storage-acceptance.mjs "$COWORKERD_TEST_PRODUCT" "$backend" \
               "build/storage-evidence/$backend.json" "${args[@]}" || status=1
           done
           test -z "$(docker ps -q)"
@@ -115,11 +169,11 @@ jobs:
             fi
             jq -r '
               (.benchmark // {}) as $report |
-              "| Native probe | Path | 200 | 409 | 412 | Exceptions | Unattributed |",
-              "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+              "| Native probe | Path | 200 | 409 | 412 | Exceptions | Unattributed | Retried creates | Retry attempts | Confirmed after 503 |",
+              "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
               (to_entries[] | select(.key == "directStorageCheck" or .key == "packagedStorageCheck" or .key == "peerAckStorageCheck") |
                 .value.concurrency.statuses as $statuses |
-                "| \(.key) | \(.value.mode) | \(if $statuses then ($statuses["200"] // 0) else "unknown" end) | \(if $statuses then ($statuses["409"] // 0) else "unknown" end) | \(if $statuses then ($statuses["412"] // 0) else "unknown" end) | \(.value.diagnosis.reportedErrors // "unknown") | \(.value.diagnosis.unattributedErrors // "unknown") |"),
+                "| \(.key) | \(.value.mode) | \(if $statuses then ($statuses["200"] // 0) else "unknown" end) | \(if $statuses then ($statuses["409"] // 0) else "unknown" end) | \(if $statuses then ($statuses["412"] // 0) else "unknown" end) | \(.value.diagnosis.reportedErrors // "unknown") | \(.value.diagnosis.unattributedErrors // "unknown") | \(.value.concurrency.retriedCreates // "unknown") | \(.value.concurrency.retryAttempts // "unknown") | \(.value.concurrency.confirmedAfter503 // "unknown") |"),
               "",
               (if .mode == "hosted-measurement" then (
               "| Sampling validity | Direct S3 correctness | Completion target |",
