@@ -377,7 +377,10 @@ private:
     try {
       if (PeerJournalFile::validateRecord(job.source, *job.encoded, settings.recordBytes, job.multipart, metadata) &&
           metadata.record.nodeSeq) {
-        result = {Validated(std::move(job.source), job.encoded, std::move(metadata.record), metadata.part), {}};
+        std::vector<uint32_t> checksums;
+        if (job.encoded->size() > APPEND_CHUNK_BYTES - 4) checksums = peerAppendChunkChecksums(*job.encoded);
+        result = {Validated(std::move(job.source), job.encoded, std::move(metadata.record), metadata.part,
+            std::move(checksums)), {}};
       }
     } catch (...) {
       result.refusal = "full: peer journal validation failed";
@@ -407,6 +410,7 @@ private:
       try {
         receipt.position = active->file.appendValidated(job.record.source, *job.record.bytes);
         receipt.dataGeneration = active->generation;
+        receipt.retryChunkChecksums = std::move(job.record.retryChunkChecksums);
       } catch (...) {
         receipt.refusal = "full: peer journal append failed";
       }

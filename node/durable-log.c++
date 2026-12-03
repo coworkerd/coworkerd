@@ -3000,14 +3000,8 @@ std::filesystem::path DurableLog::ownerWalPath(uint64_t epoch) const {
 
 DurableLog::OwnerWalPart DurableLog::locateOwnerWalPart(TransactionPart part, uint64_t offset,
     uint64_t device, uint64_t inode, std::string_view bytes) {
-  OwnerWalPart location{part, offset, device, inode, uint32_t(bytes.size()), sha256Hex(bytes), {}};
-  const auto framedSize = bytes.size() + 4;
-  for (size_t at = 0; at < framedSize; at += APPEND_CHUNK_BYTES) {
-    const auto begin = std::max<size_t>(at, 4) - 4;
-    const auto end = std::min(at + APPEND_CHUNK_BYTES, framedSize) - 4;
-    location.chunks.push_back(crc32c(bytes.substr(begin, end - begin)));
-  }
-  return location;
+  return OwnerWalPart{part, offset, device, inode, uint32_t(bytes.size()), sha256Hex(bytes),
+      peerAppendChunkChecksums(bytes)};
 }
 
 std::string DurableLog::readOwnerWalPart(const std::filesystem::path& path, const OwnerWalPart& part,
@@ -9735,7 +9729,7 @@ DurableLog::AppendResult DurableLog::prepareIncoming(PeerBuffer& buffer, std::st
 
 void DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded,
     uint64_t receiptEpoch, std::optional<TransactionPart> part,
-    std::optional<PeerJournalDataLocation> journalLocation) {
+    std::optional<PeerJournalDataLocation> journalLocation, std::vector<uint32_t> retryChunkChecksums) {
   const auto sequence = record.nodeSeq;
   if (buffer.held.emplace(sequence, encoded).second) {
     buffer.bytes += encoded.size();
@@ -9744,7 +9738,8 @@ void DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std:
     std::string().swap(record.frameBytes);
     std::string().swap(record.header);
     buffer.byObject[record.objectName].insert(sequence);
-    buffer.positions.emplace(sequence, PeerBuffer::HeldPosition{std::move(record), receiptEpoch, part, journalLocation});
+    buffer.positions.emplace(sequence, PeerBuffer::HeldPosition{std::move(record), receiptEpoch, part, journalLocation,
+        std::move(retryChunkChecksums)});
     if (receiptEpoch) buffer.uncredited.insert(sequence);
   }
   if (!receiptEpoch) buffer.acceptedSeq = std::max(buffer.acceptedSeq, sequence);
@@ -10069,12 +10064,14 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
 
   PeerJournalFile::Position receipt;
   std::optional<PeerJournalDataLocation> journalLocation;
+  std::vector<uint32_t> retryChunkChecksums;
   if (worker) {
     auto appended = co_await worker->append(std::move(*validated), admittedAt);
     if (!appended.position) co_return AppendResult{0, std::move(appended.refusal)};
     KJ_REQUIRE(appended.dataGeneration != 0, "the peer journal returned a receipt without a file generation");
     receipt = *appended.position;
     journalLocation = PeerJournalDataLocation{appended.dataGeneration, receipt};
+    retryChunkChecksums = std::move(appended.retryChunkChecksums);
   } else {
     receipt = co_await hooks.appendPeerJournal(source, encoded);
   }
@@ -10095,7 +10092,8 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
     }
   }
   if (retained && sequence > retained->droppedTo && !retained->isolated.contains(sequence)) {
-    holdIncoming(*retained, std::move(record->record), *encoded, source.receiverEpoch, record->part, journalLocation);
+    holdIncoming(*retained, std::move(record->record), *encoded, source.receiverEpoch, record->part, journalLocation,
+        std::move(retryChunkChecksums));
   }
   if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
   co_return creditPersistentRecord(*buffer, sequence, false);

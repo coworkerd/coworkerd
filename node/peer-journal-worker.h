@@ -40,12 +40,14 @@ public:
   private:
     friend class Impl;
     Validated(PeerJournalSource source, std::shared_ptr<const std::string> bytes, LogRecord record,
-        std::optional<TransactionPart> part)
-        : source(std::move(source)), bytes(std::move(bytes)), record(std::move(record)), part(part) {}
+        std::optional<TransactionPart> part, std::vector<uint32_t> retryChunkChecksums)
+        : source(std::move(source)), bytes(std::move(bytes)), record(std::move(record)), part(part),
+          retryChunkChecksums(std::move(retryChunkChecksums)) {}
     PeerJournalSource source;
     std::shared_ptr<const std::string> bytes;
     LogRecord record;
     std::optional<TransactionPart> part;
+    std::vector<uint32_t> retryChunkChecksums;
   };
   struct Validation {
     std::optional<Validated> record;
@@ -55,6 +57,8 @@ public:
     std::optional<PeerJournalFile::Position> position;
     std::string refusal;
     uint64_t dataGeneration = 0;  // Set only on successful data append.
+    // Set only on successful data appends that span more than one chunk.
+    std::vector<uint32_t> retryChunkChecksums = {};
   };
   struct ControlAdmission {
     std::optional<kj::Promise<Receipt>> completion;
