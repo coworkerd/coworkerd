@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <future>
 #include <initializer_list>
 #include <iterator>
@@ -1629,6 +1630,97 @@ void runPeerJournalCreditTests() {
   auto validate = [&](PeerJournalWorker& worker, uint64_t sequence) {
     return worker.validate(SOURCE, std::make_shared<const std::string>(encoded(sequence))).wait(io.waitScope);
   };
+
+  if (const auto* requested = std::getenv("COWORKERD_PEER_TAIL_TIMING")) {
+    const std::string profile(requested);
+    KJ_REQUIRE(profile == "small" || profile == "medium" || profile == "large");
+    const uint64_t count = profile == "small" ? 4096 : profile == "medium" ? 1024 : 12;
+    const auto journal = directory / "timed-journal";
+    const auto stack = directory / "timed-holder";
+    std::filesystem::create_directory(journal);
+    std::filesystem::create_directory(stack);
+    constexpr uint32_t recordLimit = 16u << 20;
+    constexpr uint64_t fileLimit = 128u << 20;
+    auto measured = std::make_shared<PeerJournalWorker>(PeerJournalWorker::Settings{
+        journal, recordLimit, fileLimit, fileLimit, recordLimit, 4, interval, PeerJournalWorker::Clock::time_point{}});
+    until([&] { return measured->creditRefusal().empty(); });
+    MembershipView member;
+    member.heldEpochs.insert(std::to_string(SOURCE.receiverEpoch));
+    ObjectStoreConfig store;
+    store.backend = "directory";
+    store.directory = temp;
+    store.endpoint = "unused";
+    DurableLog::Hooks timingHooks;
+    timingHooks.peerJournal = measured;
+    DurableLog holder({"receiver", "instance", stack, {}}, store, io.provider->getNetwork(), timer,
+        *io.lowLevelProvider, member, std::move(timingHooks));
+    holder.setNodeEpoch(SOURCE.receiverEpoch).wait(io.waitScope);
+    uint64_t stream = 0;
+    KJ_REQUIRE(holder.openIncoming(SOURCE.nodeId, SOURCE.nodeEpoch, SOURCE.instance,
+        std::to_string(SOURCE.receiverEpoch), 1, stream, true).empty());
+    std::vector<size_t> sizes;
+    sizes.reserve(count);
+    for (uint64_t sequence = 1; sequence <= count; ++sequence) {
+      auto bytes = encoded(sequence);
+      if (profile != "small") {
+        auto record = decodeLogRecord(bytes);
+        KJ_REQUIRE(record.has_value());
+        record->kind = LogRecordKind::FRAMES;
+        record->firstFrame = 1;
+        record->frames = profile == "medium" ? 16 : 1024;
+        record->pageSize = profile == "medium" ? 4096 : 8192;
+        record->frameBytes.resize(record->frames * (24 + record->pageSize), char(sequence % 251));
+        bytes = encodeLogRecord(*record);
+      }
+      sizes.push_back(bytes.size());
+      const auto framed = frameRecords({std::move(bytes)});
+      for (size_t offset = 0; offset < framed.size(); offset += APPEND_CHUNK_BYTES) {
+        const auto chunk = std::string_view(framed).substr(offset, APPEND_CHUNK_BYTES);
+        const bool partial = offset + chunk.size() < framed.size();
+        const auto result = holder.appendPersistentIncoming(stream, chunk, partial, uint32_t(offset)).wait(io.waitScope);
+        KJ_REQUIRE(result.refusal.empty() && result.accepted == (partial ? sequence - 1 : sequence));
+      }
+    }
+    const auto appended = measured->snapshot().appendedBytes;
+    KJ_REQUIRE(appended > 0);
+    measured->advanceClockForTest(interval / 2);
+    until([&] { return measured->snapshot().syncedBytes == appended; });
+    auto& held = holder.incoming.at(stream);
+    uint64_t expectedBytes = 0;
+    for (auto& [sequence, bytes] : held.held) {
+      KJ_REQUIRE(bytes.size() == sizes.at(sequence - 1));
+      expectedBytes += bytes.size();
+      held.bytes -= bytes.size();
+      holder.incomingBytes -= bytes.size();
+      std::string().swap(bytes);
+    }
+    KJ_REQUIRE(!held.bytes && !holder.incomingBytes && held.held.size() == count);
+    const DurableTailAsk selected{std::string(64, 'a'), SOURCE.nodeId, 0, 1, SOURCE.nodeEpoch, 0, std::string(64, 'b')};
+    for (unsigned sample = 1; sample <= 5; ++sample) {
+      auto ask = selected;
+      uint64_t records = 0, pages = 0, bytes = 0;
+      const auto start = PeerJournalWorker::Clock::now();
+      do {
+        const auto page = holder.readRemoteTail(ask).wait(io.waitScope);
+        KJ_REQUIRE(page.refusal.empty() && page.count && page.count == page.records.size());
+        KJ_REQUIRE(page.firstSeq == records + 1 && page.lastSeq == records + page.count);
+        for (const auto& record : page.records) {
+          KJ_REQUIRE(record.record.nodeSeq == ++records);
+          bytes += sizes.at(records - 1);
+        }
+        ++pages;
+        ask.afterSeq = page.lastSeq;
+        if (!page.more) break;
+      } while (true);
+      const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+          PeerJournalWorker::Clock::now() - start).count();
+      KJ_REQUIRE(records == count && bytes == expectedBytes && holder.peerRecoveryStaging.expired());
+      holder.log("peer-journal-tail-timing", "\"profile\":\"" + profile + "\",\"sample\":" + std::to_string(sample) +
+          ",\"records\":" + std::to_string(records) + ",\"pages\":" + std::to_string(pages) +
+          ",\"bytes\":" + std::to_string(bytes) + ",\"elapsedUs\":" + std::to_string(elapsed));
+    }
+    return;
+  }
 
   {
     const auto journal = directory / "held-tail-journal";
