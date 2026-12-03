@@ -332,6 +332,19 @@ PeerJournalFile::Reader::Reader(std::filesystem::path path, uint32_t recordLimit
 
 PeerJournalFile::Reader::~Reader() noexcept { closeJournalFd(fd, path); }
 
+std::vector<uint32_t> peerAppendChunkChecksums(std::string_view encoded) {
+  constexpr size_t LENGTH_BYTES = 4;
+  const auto framedBytes = uint64_t(encoded.size()) + LENGTH_BYTES;
+  std::vector<uint32_t> checksums;
+  checksums.reserve((framedBytes - 1) / APPEND_CHUNK_BYTES + 1);
+  for (uint64_t offset = 0; offset < framedBytes; offset += APPEND_CHUNK_BYTES) {
+    const auto begin = std::max<uint64_t>(offset, LENGTH_BYTES) - LENGTH_BYTES;
+    const auto end = std::min(offset + APPEND_CHUNK_BYTES, framedBytes) - LENGTH_BYTES;
+    checksums.push_back(crc32c(encoded.substr(begin, end - begin)));
+  }
+  return checksums;
+}
+
 void PeerJournalFile::Reader::checkPosition(Position position) const {
   KJ_REQUIRE(position.offset < position.end && position.end <= bytes, "invalid peer journal read extent",
       path.c_str(), position.offset, position.end);
