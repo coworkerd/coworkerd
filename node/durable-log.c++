@@ -383,8 +383,11 @@ namespace {
 constexpr uint8_t TRANSACTION_PART_KIND = 5;
 constexpr uint64_t TRANSACTION_PART_BYTES = 13;  // UInt64 first sequence, UInt32 part number, UInt8 final flag
 
-std::string encodeRecord(const LogRecord& record, std::optional<TransactionPart> part) {
+std::string encodeRecord(const LogRecord& record, std::optional<TransactionPart> part, bool includeFrames = true) {
+  const auto frames = includeFrames ? std::string_view(record.frameBytes) : std::string_view();
   std::string out;
+  out.reserve(encodedLogRecordSize(record) - record.frameBytes.size() + frames.size() +
+      (part ? TRANSACTION_PART_BYTES : 0));
   putU8(out, part ? TRANSACTION_PART_KIND : uint8_t(record.kind));
   putU64(out, record.nodeSeq);
   putU64(out, record.nodeEpoch);
@@ -416,9 +419,15 @@ std::string encodeRecord(const LogRecord& record, std::optional<TransactionPart>
     KJ_REQUIRE(record.header.size() == 32, "a WAL header is 32 bytes");
     out += record.header;
   }
-  putBytes(out, record.frameBytes);
+  putBytes(out, frames);
   putU32(out, crc32c(out));
   return out;
+}
+
+bool sameTailRecord(const LogRecord& first, const LogRecord& second) {
+  // Compare frames in place, then compare the rest of the legacy wire record.
+  return first.frameBytes == second.frameBytes &&
+      encodeRecord(first, std::nullopt, false) == encodeRecord(second, std::nullopt, false);
 }
 
 // SQLite numbers frames from one. The position after the last uint32 frame is a 64-bit cursor.
@@ -7629,8 +7638,9 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
   const auto slots = std::max<uint32_t>(1, settings.config.recoverParallelism);
   const auto pageBudget = uint32_t(std::max<double>(settings.config.confirmTimeoutMs,
       settings.peerTimeoutMs + std::ceil(double(tailRecordBytes() + TAIL_RPC_HEADROOM_BYTES) * slots * 1000 / (8u << 20))));
-  const auto drainMs = std::ceil(double(std::max<uint64_t>(settings.config.peerBufferBytes,
-      tailRecordBytes())) * slots * 1000 / (8u << 20));
+  const auto pageWait = pageBudget * kj::MILLISECONDS;
+  const auto drainWait = int64_t(std::ceil(double(std::max<uint64_t>(settings.config.peerBufferBytes,
+      tailRecordBytes())) * slots * 1000 / (8u << 20))) * kj::MILLISECONDS;
   // Connect before taking a transfer slot. Requeue each page so one busy source
   // cannot delay other healthy targets or monopolize its own target queue.
   auto query = [&](size_t index, std::string key, bool owner, DurableTailRound round) -> kj::Promise<void> {
@@ -7641,9 +7651,22 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
       std::shared_ptr<DurableTailConnection> connection;
       // Queueing and reconnecting use their own budgets. A probe may drain a
       // full configured peer buffer, and its last page gets a full page budget.
-      double transferringMs = 0;
+      auto transferring = 0 * kj::MILLISECONDS;
+      std::optional<kj::TimePoint> retryBy;
+      const auto withinRetry = [&](auto request) {
+        return retryBy ? timer.timeoutAt(*retryBy, kj::mv(request)) : kj::mv(request);
+      };
+      const auto boundedPage = [&](kj::Promise<DurableTailAnswer> request,
+                                   std::shared_ptr<DurableTailConnection> active = {}) {
+        const auto wait = retryBy ? std::max(0 * kj::MILLISECONDS, *retryBy - timer.now()) : pageWait;
+        auto timeout = timer.afterDelay(wait).then([active]() -> DurableTailAnswer {
+          if (active && active->failed) active->failed();
+          KJ_FAIL_REQUIRE("a tail page did not arrive within its transfer budget");
+        });
+        return kj::mv(request).exclusiveJoin(kj::mv(timeout));
+      };
       for (;;) {
-        if (transferringMs >= drainMs) co_return;
+        if (transferring >= drainWait || (retryBy && timer.now() >= *retryBy)) co_return;
         checkIdentity();
         DurableTailAsk ask;
         ask.namespaceId = identity.namespaceId;
@@ -7654,9 +7677,10 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
         ask.afterSeq = probe.after;
         ask.objectId = identity.objectId;
         DurableTailAnswer answer;
+        auto transferAt = timer.now();
         if (probe.target.nodeId == settings.nodeId) {
           if (!owner) {
-            co_await waitForLocalTailSlice();
+            co_await withinRetry(waitForLocalTailSlice());
             checkIdentity();
           }
           std::string localRefusal;
@@ -7680,14 +7704,16 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
           // Let a complete local owner proof update the source before the
           // scheduler decides whether it needs to start peer probes.
           if (answer.refusal.empty() && !disk.peerReads.empty()) {
-            answer = co_await readSelectedTailPage(ask, false, TAIL_ANSWER_BYTES, std::move(disk));
+            transferAt = timer.now();
+            answer = co_await boundedPage(readSelectedTailPage(ask, false, TAIL_ANSWER_BYTES, std::move(disk)));
+            transferring += timer.now() - transferAt;
           }
         } else {
           if (!connection && hooks.connectTail) {
-            connection = co_await hooks.connectTail(probe.target, round);
+            connection = co_await withinRetry(hooks.connectTail(probe.target, round));
             KJ_REQUIRE(bool(connection) && connection->target.key() == probe.target.key(), "a tail connection changed identity");
           }
-          auto permit = co_await tailPages.acquire(probe.target.key());
+          auto permit = co_await withinRetry(tailPages.acquire(probe.target.key()));
           checkIdentity();
           if (connection && connection->usable && !connection->usable()) {
             if (!round.final) KJ_FAIL_REQUIRE("the tail connection failed earlier in this round");
@@ -7697,38 +7723,48 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
             continue;
           }
           KJ_REQUIRE(bool(connection) || bool(hooks.fetchTail), "tail transport is not installed");
-          const auto transferAt = monotonicTimeMs();
-          if (owner && run.owner == probe.target.nodeId) run.probeAtMs = transferAt;
+          transferAt = timer.now();
+          if (owner && run.owner == probe.target.nodeId) run.probeAtMs = monotonicTimeMs();
           ++tailFetches;
           auto request = connection ? connection->page(ask) : hooks.fetchTail(probe.target.nodeId, ask);
-          auto timeout = timer.afterDelay(pageBudget * kj::MILLISECONDS).then([connection]() -> DurableTailAnswer {
-            if (connection && connection->failed) connection->failed();
-            KJ_FAIL_REQUIRE("a tail page did not arrive within its transfer budget");
-          });
           try {
-            answer = co_await kj::mv(request).exclusiveJoin(kj::mv(timeout));
+            answer = co_await boundedPage(kj::mv(request), connection);
           } catch (const kj::Exception& error) {
             if (connection && connection->failed && error.getType() == kj::Exception::Type::DISCONNECTED)
               connection->failed();
             throw;
           }
-          transferringMs += monotonicTimeMs() - transferAt;
+          transferring += timer.now() - transferAt;
         }
         checkIdentity();
         if (!answer.refusal.empty()) {
+          if (!retryBy || probe.error != answer.refusal)
+            log("tail-refused", "\"object\":" + quote(name) + ",\"peer\":" +
+                quote(probe.target.nodeId) + ",\"source\":" + quote(source.epoch.nodeId) +
+                ",\"sourceEpoch\":\"" + std::to_string(source.epoch.epoch) +
+                "\",\"reason\":" + quote(answer.refusal));
           probe.error = answer.refusal;
-          if (answer.refusal.find("does not hold the epoch") != std::string::npos) probe.gone = true;
-          log("tail-refused", "\"object\":" + quote(name) + ",\"peer\":" +
-              quote(probe.target.nodeId) + ",\"source\":" + quote(source.epoch.nodeId) +
-              ",\"sourceEpoch\":\"" + std::to_string(source.epoch.epoch) +
-              "\",\"reason\":" + quote(answer.refusal));
+          const bool full = probe.error.starts_with("full:");
+          if (!full && probe.error.find("does not hold the epoch") != std::string::npos) probe.gone = true;
+          if (round.final && full) {
+            // Keep the cursor and the first attempt's page deadline. Backoff
+            // also counts against the probe's remaining drain allowance.
+            const auto retryAt = timer.now();
+            if (!retryBy) retryBy = std::min(transferAt + pageWait, retryAt + drainWait - transferring);
+            if (retryAt < *retryBy) {
+              co_await timer.afterDelay(std::min(RECOVERY_WAKE_INTERVAL, *retryBy - retryAt));
+              transferring += timer.now() - retryAt;
+              continue;
+            }
+          }
           co_return;
         }
+        retryBy.reset();
         KJ_REQUIRE(answer.count == answer.records.size(), "a tail page's count is inconsistent");
         const bool ownerProof = owner && answer.ownerConfirmed;
         uint64_t last = probe.after;
         uint32_t mine = 0;
-        std::map<Position, std::string> pageBytes;
+        std::map<Position, const LogRecord*> pageRecords;
         for (const auto& entry : answer.records) {
           KJ_REQUIRE(!entry.part, "multipart tail collection has not been activated");
           const auto& record = entry.record;
@@ -7739,12 +7775,12 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
           if (record.objectName != wanted || record.shardEpoch != source.epoch.epoch) continue;
           ++mine;
           const Position position{record.shardEpoch, record.nodeSeq};
-          const auto encoded = encodeLogRecord(record);
-          auto [page, added] = pageBytes.emplace(position, encoded);
-          KJ_REQUIRE(added || page->second == encoded, "one tail page repeats an identity with different bytes");
+          auto [page, added] = pageRecords.emplace(position, &record);
+          KJ_REQUIRE(added || sameTailRecord(*page->second, record),
+              "one tail page repeats an identity with different bytes");
           const auto& retained = objectOf(name)->recoveryTails;
           auto held = retained.find(position);
-          KJ_REQUIRE(held == retained.end() || encodeLogRecord(held->second.record) == encoded,
+          KJ_REQUIRE(held == retained.end() || sameTailRecord(held->second.record, record),
               "different bytes claim one tail record identity");
         }
         KJ_REQUIRE(!answer.more || last > probe.after, "a tail page makes no cursor progress");
@@ -10501,6 +10537,8 @@ kj::Promise<DurableTailAnswer> DurableLog::readSelectedTailPage(
       journalBytes += read.size;
       disk.peerLoaded.push_back(std::move(record));
     } catch (const kj::Exception& error) {
+      const std::string_view reason(error.getDescription().cStr());
+      if (reason.starts_with("full:")) co_return refuseTail(std::string(reason));
       log("peer-journal-tail-read-failed", "\"owner\":" + quote(read.source.nodeId) +
           ",\"ownerEpoch\":" + std::to_string(read.source.nodeEpoch) + ",\"sequence\":" + std::to_string(sequence) +
           ",\"generation\":" + std::to_string(read.location.generation) +

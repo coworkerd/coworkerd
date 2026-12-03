@@ -205,7 +205,7 @@ private:
     KJ_REQUIRE(!stopping, "the peer journal is stopping");
     KJ_REQUIRE(location.generation != 0 && location.generation <= syncedDataGeneration,
         "peer journal generation is not covered by a completed sync", location.generation);
-    KJ_REQUIRE(leasedRead.expired(), "full: peer journal read staging is in use");
+    if (!leasedRead.expired()) KJ_FAIL_REQUIRE("full: peer journal read staging is in use");
     auto pair = kj::newPromiseAndCrossThreadFulfiller<Result>();
     auto lease = std::make_shared<ReadLease>();
     if (!readThread.joinable()) {
