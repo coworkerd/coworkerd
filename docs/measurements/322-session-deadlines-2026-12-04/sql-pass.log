@@ -1,0 +1,27 @@
+87759afd1fcf1bc69a0798ac868a6c244396c7695a5edd155257f6dc6cf44dba  LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/clock-322/kernel/coworkerd-threaded
+Preparing coworkerd:coworkerd-test-b586748c9c9e
+Starting Compose project coworkerd-test-b586748c9c9e
+Docker memory before cases:
+coworkerd-test-b586748c9c9e-apiserver-1 6.805MiB / 7.75GiB
+coworkerd-test-b586748c9c9e-node-1-1 34.97MiB / 7.75GiB
+coworkerd-test-b586748c9c9e-node-2-1 35.75MiB / 7.75GiB
+coworkerd-test-b586748c9c9e-node-3-1 34.17MiB / 7.75GiB
+coworkerd-test-b586748c9c9e-storage-1 193.8MiB / 7.75GiB
+RUN threaded-sql-deadline
+deployed sql-deadline/probe v1 (active)
+  package: 3 files, 61952 bytes; built in 2.5 s, deployed in 2.5 s
+  trial load: node-3 (its quarantine process), 18 ms
+  route */sql-deadline/probe  ->  http://127.0.0.1:62786/sql-deadline/probe
+  served by 3 nodes (tenant index revision 16) in 1.9 s
+HTTP single deadline: 30005.1 ms
+D1 single deadline: 30004.8 ms
+HTTP batch deadline: 30005.3 ms
+D1 batch deadline: 30005.5 ms
+HTTP deadline includes time queued behind another query: 30003.6 ms
+HTTP write deadline: 30003.8 ms
+D1 write deadline: 30005.1 ms
+{"event":"sql-waiting-open-credit","pendingOpenBytes":[6429,6438],"baseline":0,"returned":true}
+{"scenario":"threaded-shared-sql-cancel","interrupted":{"phase":"prepared","kind":"sql","role":"durable","invocationId":"node-1.1-invocation-36","generation":1,"owner":1,"session":1,"sequence":13,"budgetTicket":36},"survived":{"phase":"prepared","kind":"sql","role":"durable","invocationId":"node-1.1-invocation-37","generation":1,"owner":1,"session":1,"sequence":14,"budgetTicket":37},"rolledBack":true,"transportRetained":true,"elapsedMs":217.85508399999526}
+PASS threaded-sql-deadline (71.0 s)
+1 executed, 0 failed
+Cluster run including setup and cleanup: 101.7 s

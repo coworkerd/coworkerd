@@ -1,0 +1,18 @@
+diff --git a/src/workerd/threaded/threaded-server.c++ b/src/workerd/threaded/threaded-server.c++
+index 6fd1d29d4..654fa40f0 100644
+--- a/src/workerd/threaded/threaded-server.c++
++++ b/src/workerd/threaded/threaded-server.c++
+@@ -10770,6 +10770,13 @@ public:
+       const auto prepareBy = waitingThroughReset ? recoveryBy : deadline;
+       const auto remaining = prepareBy - Admission::Clock::now();
+       auto& timer = state.io.provider->getTimer();
++      if (sql && getenv("COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST") != nullptr) {
++        fprintf(stderr, "[sql-prepare-clock] invocation=%s nowNs=%llu deadlineNs=%llu remainingNs=%lld timerLagNs=%lld\n",
++            attempt.getInvocationId().cStr(), static_cast<unsigned long long>(nowNs()),
++            static_cast<unsigned long long>(deadlineNs),
++            static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count()),
++            static_cast<long long>((kj::systemPreciseMonotonicClock().now() - timer.now()) / kj::NANOSECONDS));
++      }
+       preparation = timer.timeoutAfter(
+           std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() * kj::NANOSECONDS,
+           kj::mv(preparation));

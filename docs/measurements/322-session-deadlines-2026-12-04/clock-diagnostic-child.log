@@ -1,0 +1,35 @@
+[coworkerd-sandbox] {"process":true,"mode":"off","groupPerIsolate":false}
+[threaded-start] {"event":"steady-start"}
+[coworkerd-sandbox] {"process":true,"mode":"off","groupPerIsolate":false}
+[threaded-start] {"event":"steady-start"}
+[coworkerd-sandbox] {"process":true,"mode":"off","groupPerIsolate":false}
+[threaded-start] {"event":"steady-start"}
+[coworkerd-sandbox] {"process":true,"mode":"off","groupPerIsolate":false}
+[threaded-start] {"event":"steady-start"}
+[sql-prepare-clock] invocation=node-1.1-invocation-1 nowNs=768531130198812 deadlineNs=768561128312520 remainingNs=29998114833 timerLagNs=1044458
+workerd/api/per-isolate-bootstrap.c++:828: warning: NOSENTRY per-isolate bootstrap compile cache failed its compatibility check; scripts will be compiled from source; normalized = primordials; static_cast<int>(check) = 5
+[threaded-worker] {"workerId":"sql-deadline/__databases","definitionHash":"d31552036ed5835c331da2d5ce998275da240e350049185fff93f65deef52f3c","tid":238,"isolate":126236598730752,"compilations":1}
+[sql-prepare-clock] invocation=node-1.1-invocation-2 nowNs=768531154355812 deadlineNs=768561154154062 remainingNs=29999798625 timerLagNs=86000
+[sql-prepare-clock] invocation=node-1.1-invocation-3 nowNs=768531159361229 deadlineNs=768561159193395 remainingNs=29999832625 timerLagNs=79792
+[sql-prepare-clock] invocation=node-1.1-invocation-4 nowNs=768531167300062 deadlineNs=768561166798312 remainingNs=29999498583 timerLagNs=102959
+[threaded-worker] {"workerId":"sql-deadline/__databases","definitionHash":"d31552036ed5835c331da2d5ce998275da240e350049185fff93f65deef52f3c","tid":241,"isolate":126236596633600,"compilations":1}
+[sql-prepare-clock] invocation=node-1.1-invocation-5 nowNs=768531178337187 deadlineNs=768561178178229 remainingNs=29999841417 timerLagNs=69875
+[sql-prepare-clock] invocation=node-1.1-invocation-6 nowNs=768531182203770 deadlineNs=768561182041437 remainingNs=29999837958 timerLagNs=78583
+[sql-prepare-clock] invocation=node-1.1-invocation-7 nowNs=768531188840687 deadlineNs=768561188446979 remainingNs=29999606542 timerLagNs=78584
+[threaded-worker] {"workerId":"sql-deadline/__databases","definitionHash":"d31552036ed5835c331da2d5ce998275da240e350049185fff93f65deef52f3c","tid":242,"isolate":126236594536448,"compilations":1}
+[sql-prepare-clock] invocation=node-1.1-invocation-8 nowNs=768531199449729 deadlineNs=768561199311187 remainingNs=29999861792 timerLagNs=58709
+[sql-prepare-clock] invocation=node-1.1-invocation-9 nowNs=768531202468562 deadlineNs=768561202348020 remainingNs=29999879750 timerLagNs=58125
+[sql-prepare-clock] invocation=node-1.1-invocation-10 nowNs=768531209378479 deadlineNs=768561208977895 remainingNs=29999599791 timerLagNs=89708
+[threaded-worker] {"workerId":"sql-deadline/__databases","definitionHash":"d31552036ed5835c331da2d5ce998275da240e350049185fff93f65deef52f3c","tid":243,"isolate":126236592439296,"compilations":1}
+[sql-prepare-clock] invocation=node-1.1-invocation-11 nowNs=768531218826520 deadlineNs=768561218704729 remainingNs=29999878500 timerLagNs=57750
+[sql-prepare-clock] invocation=node-1.1-invocation-12 nowNs=768531221975020 deadlineNs=768561221856395 remainingNs=29999881583 timerLagNs=61291
+[sql-prepare-clock] invocation=node-1.1-invocation-13 nowNs=768531448677354 deadlineNs=768561448162271 remainingNs=29999486250 timerLagNs=226084
+[sql-prepare-clock] invocation=node-1.1-invocation-14 nowNs=768536192795315 deadlineNs=768566188616940 remainingNs=29995822125 timerLagNs=218625
+[sql-prepare-clock] invocation=node-1.1-invocation-15 nowNs=768536202397981 deadlineNs=768566200480522 remainingNs=29998083457 timerLagNs=152750
+[sql-prepare-clock] invocation=node-1.1-invocation-16 nowNs=768536207567190 deadlineNs=768566206101065 remainingNs=29998534542 timerLagNs=104792
+[sql-prepare-clock] invocation=node-1.1-invocation-17 nowNs=768536212091981 deadlineNs=768566210760982 remainingNs=29998669251 timerLagNs=94667
+[sql-prepare-clock] invocation=node-1.1-invocation-18 nowNs=768536216255440 deadlineNs=768566215758440 remainingNs=29999503417 timerLagNs=87792
+[sql-prepare-clock] invocation=node-1.1-invocation-19 nowNs=768536218774565 deadlineNs=768566218273690 remainingNs=29999499500 timerLagNs=76750
+[sql-prepare-clock] invocation=node-1.1-invocation-20 nowNs=768536219477648 deadlineNs=768566219318398 remainingNs=29999841000 timerLagNs=72042
+[sql-prepare-clock] invocation=node-1.1-invocation-21 nowNs=768536219649856 deadlineNs=768566219458981 remainingNs=29999809458 timerLagNs=74875
+[sql-prepare-clock] invocation=node-1.1-invocation-22 nowNs=768566217319079 deadlineNs=768568724961107 remainingNs=2507642903 timerLagNs=29997487180

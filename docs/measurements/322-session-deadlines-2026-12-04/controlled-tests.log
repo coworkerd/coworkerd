@@ -1,0 +1,20 @@
+INFO: Invocation ID: 907d4681-be19-4586-9fa8-33d4c4b7fc7a
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //src/workerd/threaded:execution-deadline-test@ (1 packages loaded, 0 targets configured)
+Analyzing: target //src/workerd/threaded:execution-deadline-test@ (1 packages loaded, 0 targets configured)
+
+Analyzing: target //src/workerd/threaded:execution-deadline-test@ (168 packages loaded, 5117 targets configured)
+
+INFO: Analyzed target //src/workerd/threaded:execution-deadline-test@ (271 packages loaded, 9686 targets configured).
+[392 / 706] checking cached actions
+INFO: Found 1 test target...
+Target //src/workerd/threaded:execution-deadline-test@ up-to-date:
+  bazel-bin/src/workerd/threaded/execution-deadline-test@
+INFO: Elapsed time: 3.328s, Critical Path: 0.23s
+INFO: 2 processes: 705 action cache hit, 1 internal, 2 processwrapper-sandbox.
+INFO: Build completed successfully, 2 total actions
+//src/workerd/threaded:execution-deadline-test@                          PASSED in 0.0s
+
+Executed 1 out of 1 test: 1 test passes.

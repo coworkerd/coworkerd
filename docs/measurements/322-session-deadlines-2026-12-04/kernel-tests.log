@@ -1,0 +1,184 @@
+INFO: Invocation ID: 796b8e0f-8a52-4485-8096-e9db1fc7dc96
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: 37 targets (0 packages loaded, 0 targets configured)
+Analyzing: 37 targets (0 packages loaded, 0 targets configured)
+
+INFO: Analyzed 37 targets (6 packages loaded, 160 targets configured).
+[9,751 / 10,044] [Prepa] Testing //src/workerd/server/factory:coworkerd-threaded-wal-test@
+[10,118 / 10,147] 18 / 37 tests; Compiling src/workerd/threaded/threaded-server-test.c++; 0s disk-cache, processwrapper-sandbox ... (3 actions running)
+[10,143 / 10,149] 35 / 37 tests; Compiling src/workerd/threaded/threaded-server-test.c++; 2s disk-cache, processwrapper-sandbox
+[10,143 / 10,149] 35 / 37 tests; Compiling src/workerd/threaded/threaded-server-test.c++; 12s disk-cache, processwrapper-sandbox
+INFO: From Compiling src/workerd/threaded/threaded-server-test.c++:
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:40:30: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   40 |     co_return kj::mv(source).attach(kj::mv(window));
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:40:30: warning: 'attach<kj::Own<void>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   40 |     co_return kj::mv(source).attach(kj::mv(window));
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::Own<void>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:114:30: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  114 |     co_return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:114:30: warning: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:114:47)>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  114 |     co_return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
+      |                              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:114:47)>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:125:34: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  125 |     return kj::mv(processCredit).attach(kj::defer([total = reserved, outgoing, charge] {
+      |                                  ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+In file included from src/workerd/threaded/native-js-value.h:3:
+src/workerd/threaded/native-web-socket.h:125:34: warning: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:125:51)>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+  125 |     return kj::mv(processCredit).attach(kj::defer([total = reserved, outgoing, charge] {
+      |                                  ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::_::Deferred<(lambda at src/workerd/threaded/native-web-socket.h:125:51)>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+src/workerd/threaded/native-js-value.h:61:29: warning: 'attach' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   61 |     credit = kj::mv(credit).attach(kj::mv(window));
+      |                             ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:456:10: note: 'attach' has been explicitly marked deprecated here
+  456 |   Own<T> attach(Attachments&&... attachments) KJ_WARN_UNUSED_RESULT;
+      |          ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+In file included from src/workerd/threaded/threaded-server.c++:42:
+src/workerd/threaded/native-js-value.h:61:29: warning: 'attach<kj::Own<void>>' is deprecated: using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference() [-Wdeprecated-declarations]
+   61 |     credit = kj::mv(credit).attach(kj::mv(window));
+      |                             ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/memory.h:454:3: note: 'attach<kj::Own<void>>' has been explicitly marked deprecated here
+  454 |   KJ_DEPRECATED("using attach() with refcounted objects can be a bug; if intentional, use attachToThisReference()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+src/workerd/threaded/threaded-server.c++:8159:14: warning: 'set' is deprecated: Use setPtr() [-Wdeprecated-declarations]
+ 8159 |     outgoing.set(state.egressSource, identity);
+      |              ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/compat/_virtual_includes/kj-http/kj/compat/http.h:338:3: note: 'set' has been explicitly marked deprecated here
+  338 |   KJ_DEPRECATED("Use setPtr()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+src/workerd/threaded/threaded-server.c++:8672:15: warning: 'set' is deprecated: Use setPtr() [-Wdeprecated-declarations]
+ 8672 |       headers.set(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
+      |               ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/compat/_virtual_includes/kj-http/kj/compat/http.h:338:3: note: 'set' has been explicitly marked deprecated here
+  338 |   KJ_DEPRECATED("Use setPtr()")
+      |   ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:327:20: note: expanded from macro 'KJ_DEPRECATED'
+  327 |     __attribute__((deprecated(reason)))
+      |                    ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+src/workerd/threaded/threaded-server.c++:10285:7: warning: add explicit braces to avoid dangling else [-Wdangling-else]
+ 10285 |       KJ_IF_SOME(finish, settle) { finish(); }
+       |       ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/common.h:1863:60: note: expanded from macro 'KJ_IF_SOME'
+ 1863 |       if (auto& name = *KJ_UNIQUE_NAME(_##name); false) {} else \
+      |                                                            ^
+In file included from src/workerd/threaded/threaded-server-test.c++:5:
+src/workerd/threaded/threaded-server.c++:11390:5: warning: add explicit braces to avoid dangling else [-Wdangling-else]
+ 11390 |     KJ_REQUIRE(add(settlingWake), "could not monitor durable placement changes");
+       |     ^
+bazel-out/aarch64-opt/bin/external/+http+capnp-cpp/src/kj/_virtual_includes/kj/kj/debug.h:327:61: note: expanded from macro 'KJ_REQUIRE'
+  327 |   if (auto _kjCondition = ::kj::_::MAGIC_ASSERT << cond) {} else \
+      |                                                             ^
+src/workerd/threaded/threaded-server-test.c++:4097:8: warning: unused variable 'result' [-Wunused-variable]
+ 4097 |   auto result = script->Run(context);
+      |        ^~~~~~
+13 warnings generated.
+[10,144 / 10,149] 35 / 37 tests; [Prepa] Linking src/workerd/threaded/threaded-server-test_binary
+[10,149 / 10,151] 35 / 37 tests; Testing //src/workerd/threaded:threaded-server-test@all-autogates; 0s processwrapper-sandbox ... (2 actions, 1 running)
+[10,149 / 10,151] 35 / 37 tests; Testing //src/workerd/threaded:threaded-server-test@all-autogates; 11s processwrapper-sandbox ... (2 actions, 1 running)
+[10,149 / 10,151] 35 / 37 tests; Testing //src/workerd/threaded:threaded-server-test@all-autogates; 28s processwrapper-sandbox ... (2 actions running)
+[10,150 / 10,151] 36 / 37 tests; Testing //src/workerd/threaded:threaded-server-test@; 1s processwrapper-sandbox
+[10,150 / 10,151] 36 / 37 tests; Testing //src/workerd/threaded:threaded-server-test@; 11s processwrapper-sandbox
+[10,150 / 10,151] 36 / 37 tests; Testing //src/workerd/threaded:threaded-server-test@; 26s disk-cache, processwrapper-sandbox
+INFO: Found 37 test targets...
+INFO: Elapsed time: 81.423s, Critical Path: 79.07s
+INFO: 52 processes: 1027 action cache hit, 1 disk cache hit, 13 internal, 75 processwrapper-sandbox.
+INFO: Build completed successfully, 52 total actions
+//src/workerd/api:web-socket-handoff-test@                               PASSED in 0.1s
+//src/workerd/api:web-socket-handoff-test@all-autogates                  PASSED in 0.1s
+//src/workerd/io:actor-sqlite-test@                                      PASSED in 0.0s
+//src/workerd/io:actor-sqlite-test@all-autogates                         PASSED in 0.0s
+//src/workerd/server:channel-token-test@                                 PASSED in 0.1s
+//src/workerd/server:channel-token-test@all-autogates                    PASSED in 0.1s
+//src/workerd/server/factory:coworkerd-durable-admission-test@           PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-durable-admission-test@all-autogates PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-durable-cpu-test@                 PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-durable-cpu-test@all-autogates    PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-durable-placement-test@           PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-durable-placement-test@all-autogates PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-durable-test-storage-test@        PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-durable-test-storage-test@all-autogates PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-sandbox-test@                     PASSED in 0.1s
+//src/workerd/server/factory:coworkerd-sandbox-test@all-autogates        PASSED in 0.1s
+//src/workerd/server/factory:coworkerd-threaded-wal-test@                PASSED in 0.2s
+//src/workerd/server/factory:coworkerd-threaded-wal-test@all-autogates   PASSED in 0.1s
+//src/workerd/server/factory:coworkerd-wal-shipper-test@                 PASSED in 0.0s
+//src/workerd/server/factory:coworkerd-wal-shipper-test@all-autogates    PASSED in 0.0s
+//src/workerd/threaded:durable-reply-test@                               PASSED in 0.0s
+//src/workerd/threaded:durable-reply-test@all-autogates                  PASSED in 0.0s
+//src/workerd/threaded:execution-deadline-test@                          PASSED in 0.0s
+//src/workerd/threaded:execution-deadline-test@all-autogates             PASSED in 0.0s
+//src/workerd/threaded:fatal-attribution-scope-test@                     PASSED in 0.0s
+//src/workerd/threaded:fatal-attribution-scope-test@all-autogates        PASSED in 0.0s
+//src/workerd/threaded:fatal-attribution-test@                           PASSED in 0.0s
+//src/workerd/threaded:fatal-attribution-test@all-autogates              PASSED in 0.0s
+//src/workerd/threaded:isolate-busy-test@                                PASSED in 0.0s
+//src/workerd/threaded:isolate-busy-test@all-autogates                   PASSED in 0.0s
+//src/workerd/threaded:isolate-thread-exit-test@                         PASSED in 0.0s
+//src/workerd/threaded:isolate-thread-exit-test@all-autogates            PASSED in 0.0s
+//src/workerd/threaded:threaded-server-test@                             PASSED in 26.5s
+//src/workerd/threaded:threaded-server-test@all-autogates                PASSED in 28.9s
+//src/workerd/util:sqlite-test@                                          PASSED in 0.5s
+@capnp-cpp//src/capnp:rpc-test                                           PASSED in 0.0s
+@capnp-cpp//src/capnp:rpc-twoparty-test                                  PASSED in 0.1s
+
+Executed 37 out of 37 tests: 37 tests pass.
+There were tests whose specified size is too big. Use the --test_verbose_timeout_warnings command line option to see which ones these are.

@@ -1,0 +1,12 @@
+87759afd1fcf1bc69a0798ac868a6c244396c7695a5edd155257f6dc6cf44dba  LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/clock-322/kernel/coworkerd-threaded
+Preparing coworkerd:coworkerd-test-05cb8111c9e4
+Cluster failure diagnostics: LOCAL_ROOT/codes/coworkerd-283-fixed-main/build/cluster-diagnostics/coworkerd-test-05cb8111c9e4/suite
+Cluster run including setup and cleanup: 0.0 s
+Error: ENOENT: no such file or directory, copyfile 'LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/clock-322/kernel/allowlist/coworkerd-syscalls-startup.txt' -> '/var/folders/rx/fnq_qmjn3nqfvlr434sf6b240000gn/T/coworkerd-cluster-HGvkM3/image/bin/coworkerd-syscalls-startup.txt'
+    at async copyFile (node:internal/fs/promises:1263:10)
+    at async Promise.all (index 5)
+    at async Cluster.prepareImage (file://LOCAL_ROOT/codes/coworkerd-283-fixed-main/tests/cluster/cluster.mjs:175:5)
+    at async Cluster.start (file://LOCAL_ROOT/codes/coworkerd-283-fixed-main/tests/cluster/cluster.mjs:328:5)
+    at async Cluster.start (file://LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/four-cpu-production.mjs:9:3)
+    at async runSuite (file://LOCAL_ROOT/codes/coworkerd-283-fixed-main/tests/cluster/run.mjs:70:5)
+    at async main (file://LOCAL_ROOT/codes/coworkerd-283-fixed-main/tests/cluster/run.mjs:479:17)
