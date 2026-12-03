@@ -73,6 +73,8 @@ public:
     // Read one complete checked frame at exactly the supplied extent.
     // Throw on an extent mismatch, invalid frame, read limit or I/O failure.
     Entry read(Position position) const;
+    // Use the same checked extent scan and retain the decoded payload too.
+    Entry readRecord(Position position, TransactionRecord& decoded) const;
 
     // Compare one canonical append piece using the checksum stored for
     // this piece when the receipt was indexed. wireOffset includes the
@@ -84,6 +86,7 @@ public:
         uint32_t wireOffset, uint32_t expectedChecksum, std::string_view encodedChunk) const;
 
   private:
+    Entry readFrame(Position position, TransactionRecord* decoded) const;
     void checkPosition(Position position) const;
     std::filesystem::path path;
     kj::AutoCloseFd fd;
@@ -139,12 +142,13 @@ private:
     uint32_t recordBytes;
   };
   static bool validateRecord(const PeerJournalSource& source, std::string_view encoded,
-      uint32_t recordLimit, bool multipart, TransactionRecord& metadata);
+      uint32_t recordLimit, bool multipart, TransactionRecord& metadata, bool includePayload = false);
   static uint64_t entryBytes(const PeerJournalSource& source, size_t encodedBytes);
   static Scan scanChecked(const std::filesystem::path& path, uint32_t recordLimit, CheckedVisitor visit);
   static Scan scanHeader(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit,
       std::optional<CheckedHeader>& checked);
-  static Scan scanFrame(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit, CheckedVisitor& visit);
+  static Scan scanFrame(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit, CheckedVisitor& visit,
+      bool includePayload = false);
   Position appendValidated(const PeerJournalSource& source, std::string_view encoded);
 
   std::filesystem::path path;

@@ -234,9 +234,9 @@ PeerJournalFile::PeerJournalFile(std::filesystem::path path, uint32_t recordLimi
 PeerJournalFile::~PeerJournalFile() noexcept { closeJournalFd(fd, path); }
 
 bool PeerJournalFile::validateRecord(const PeerJournalSource& source, std::string_view encoded,
-    uint32_t recordLimit, bool multipart, TransactionRecord& metadata) {
+    uint32_t recordLimit, bool multipart, TransactionRecord& metadata, bool includePayload) {
   if (!validSource(source) || encoded.size() > recordLimit || (!multipart && isTransactionPart(encoded))) return false;
-  auto record = decodeTransactionMetadata(encoded);
+  auto record = includePayload ? decodeTransactionRecord(encoded) : decodeTransactionMetadata(encoded);
   if (!record || record->record.kind == LogRecordKind::SEAL || record->record.nodeEpoch != source.nodeEpoch) {
     return false;
   }
@@ -351,14 +351,27 @@ void PeerJournalFile::Reader::checkPosition(Position position) const {
 }
 
 PeerJournalFile::Entry PeerJournalFile::Reader::read(Position position) const {
+  return readFrame(position, nullptr);
+}
+
+PeerJournalFile::Entry PeerJournalFile::Reader::readRecord(Position position, TransactionRecord& decoded) const {
+  return readFrame(position, &decoded);
+}
+
+PeerJournalFile::Entry PeerJournalFile::Reader::readFrame(Position position, TransactionRecord* decoded) const {
   checkPosition(position);
   std::optional<Entry> entry;
-  auto keep = [&](Entry&& frame, TransactionRecord&&) { entry.emplace(std::move(frame)); };
+  std::optional<TransactionRecord> record;
+  auto keep = [&](Entry&& frame, TransactionRecord&& checked) {
+    entry.emplace(std::move(frame));
+    if (decoded) record.emplace(std::move(checked));
+  };
   CheckedVisitor visit(keep);
-  const auto result = scanFrame(fd.get(), position.offset, position.end, recordLimit, visit);
+  const auto result = scanFrame(fd.get(), position.offset, position.end, recordLimit, visit, decoded != nullptr);
   KJ_REQUIRE(result.end == Scan::End::COMPLETE && result.through == position.end,
       "peer journal frame differs from its recorded extent or failed verification",
       path.c_str(), position.offset, position.end, static_cast<unsigned>(result.end));
+  if (decoded) *decoded = std::move(*record);
   return std::move(*entry);
 }
 
@@ -430,14 +443,15 @@ PeerJournalFile::Scan PeerJournalFile::scanHeader(int fd, uint64_t offset, uint6
 }
 
 PeerJournalFile::Scan PeerJournalFile::scanFrame(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit,
-    CheckedVisitor& visit) {
+    CheckedVisitor& visit, bool includePayload) {
   std::optional<CheckedHeader> header;
   const auto scan = scanHeader(fd, offset, bound, recordLimit, header);
   if (!header) return scan;
   std::string encoded(header->recordBytes, '\0');
   readExactlyAt(fd, encoded, header->payloadOffset);
   TransactionRecord metadata;
-  if (!validateRecord(header->source, encoded, recordLimit, true, metadata)) return {offset, Scan::End::CORRUPT};
+  if (!validateRecord(header->source, encoded, recordLimit, true, metadata, includePayload))
+    return {offset, Scan::End::CORRUPT};
   visit({std::move(header->source), {offset, scan.through}, std::move(encoded), metadata.record.nodeSeq},
       std::move(metadata));
   return scan;

@@ -1631,6 +1631,118 @@ void runPeerJournalCreditTests() {
   };
 
   {
+    const auto journal = directory / "held-tail-journal";
+    const auto stack = directory / "held-tail-holder";
+    std::filesystem::create_directory(journal);
+    std::filesystem::create_directory(stack);
+    const auto frameBytes = PeerJournalFile(directory / "tail-entry-probe", RECORD_LIMIT)
+        .append(SOURCE, encoded(1)).end;
+    auto tailWorker = std::make_shared<PeerJournalWorker>(PeerJournalWorker::Settings{
+        journal, RECORD_LIMIT, 2 * frameBytes, RECORD_LIMIT, RECORD_LIMIT, 4, interval,
+        PeerJournalWorker::Clock::time_point{}});
+    until([&] { return tailWorker->creditRefusal().empty(); });
+    MembershipView member;
+    member.heldEpochs.insert(std::to_string(SOURCE.receiverEpoch));
+    ObjectStoreConfig store;
+    store.backend = "directory";
+    store.directory = temp;
+    store.endpoint = "unused";
+    DurableLog::Hooks tailHooks;
+    tailHooks.peerJournal = tailWorker;
+    DurableLog holder({"receiver", "instance", stack, {}}, store, io.provider->getNetwork(), timer,
+        *io.lowLevelProvider, member, std::move(tailHooks));
+    holder.setNodeEpoch(SOURCE.receiverEpoch).wait(io.waitScope);
+    uint64_t id = 0;
+    KJ_REQUIRE(holder.openIncoming(SOURCE.nodeId, SOURCE.nodeEpoch, SOURCE.instance,
+        std::to_string(SOURCE.receiverEpoch), 1, id, true).empty());
+    for (uint64_t seq = 1; seq <= 4; ++seq) {
+      const auto reply = holder.appendPersistentIncoming(id, frame(seq), false, 0).wait(io.waitScope);
+      KJ_REQUIRE(reply.accepted == seq && reply.refusal.empty());
+    }
+    tailWorker->advanceClockForTest(interval / 2);
+    until([&] { return tailWorker->snapshot().syncedBytes == 4 * frameBytes; });
+    auto& held = holder.incoming.at(id);
+    KJ_REQUIRE(held.positions.at(1).journalLocation->generation != held.positions.at(3).journalLocation->generation);
+    for (const auto seq : {1, 3, 4}) {
+      auto& bytes = held.held.at(seq);
+      held.bytes -= bytes.size();
+      holder.incomingBytes -= bytes.size();
+      std::string().swap(bytes);
+    }
+    DurableTailAsk ask{std::string(64, 'a'), SOURCE.nodeId, 0, 1, SOURCE.nodeEpoch, 0, std::string(64, 'b')};
+    const auto pageBytes = encoded(1).size();
+    const auto refused = [](const DurableTailAnswer& page, std::string_view reason) {
+      KJ_REQUIRE(page.refusal == reason && page.records.empty() && !page.count && !page.more && !page.lastSeq);
+    };
+    {
+      const auto first = holder.readRemoteTailPage(ask, pageBytes).wait(io.waitScope);
+      KJ_REQUIRE(first.count == 1 && first.firstSeq == 1 && first.lastSeq == 1 && first.more && first.refusal.empty());
+      KJ_REQUIRE(encodeLogRecord(first.records.front().record) == encoded(1));
+      KJ_REQUIRE(!holder.peerRecoveryStaging.expired());
+      constexpr auto busy = "full: peer journal recovery staging is in use";
+      refused(holder.readRemoteTailPage(ask, pageBytes).wait(io.waitScope), busy);
+      const auto retry = holder.appendPersistentIncoming(id, frame(1), false, 0).wait(io.waitScope);
+      KJ_REQUIRE(retry.accepted == 0 && retry.refusal == busy);
+    }
+    KJ_REQUIRE(holder.peerRecoveryStaging.expired());
+    {
+      const auto start = PeerJournalWorker::Clock::now();
+      auto next = ask;
+      uint64_t records = 0, pages = 0, bytes = 0;
+      do {
+        const auto page = holder.readTailPage(next, false, pageBytes).wait(io.waitScope);
+        KJ_REQUIRE(page.refusal.empty() && page.count == 1 && page.firstSeq == records + 1 && page.lastSeq == page.firstSeq);
+        const auto wire = encodeLogRecord(page.records.front().record);
+        KJ_REQUIRE(wire == encoded(page.firstSeq));
+        bytes += wire.size();
+        ++pages;
+        records += page.count;
+        next.afterSeq = page.lastSeq;
+        if (!page.more) break;
+      } while (true);
+      KJ_REQUIRE(records == 4 && pages == 4 && bytes == 4 * pageBytes && holder.peerRecoveryStaging.expired());
+      const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+          PeerJournalWorker::Clock::now() - start).count();
+      KJ_LOG(INFO, "held tail drained through the page service", records, pages, bytes, elapsed);
+    }
+    {
+      PausedIo reading(nextReadGate);
+      {
+        auto cancelled = holder.readRemoteTailPage(ask, pageBytes);
+        reading.wait(timer, io.waitScope);
+      }
+      KJ_REQUIRE(!holder.peerRecoveryStaging.expired());
+      refused(holder.readRemoteTailPage(ask, pageBytes).wait(io.waitScope),
+          "full: peer journal recovery staging is in use");
+      reading.resume();
+      until([&] { return holder.peerRecoveryStaging.expired(); });
+    }
+    {
+      const auto at = *held.positions.at(3).journalLocation;
+      int raw;
+      KJ_SYSCALL(raw = ::open((journal / (std::to_string(at.generation) + ".data")).c_str(), O_RDWR | O_CLOEXEC));
+      const kj::AutoCloseFd file(raw);
+      const char original = encoded(3).back();
+      const char bad = original ^ 1;
+      KJ_REQUIRE(::pwrite(file.get(), &bad, 1, at.frame.end - 1) == 1);
+      // A later bad record invalidates the whole selected page.
+      refused(holder.readRemoteTail(ask).wait(io.waitScope), "the peer journal could not read the held tail");
+      KJ_REQUIRE(::pwrite(file.get(), &original, 1, at.frame.end - 1) == 1);
+    }
+    {
+      PausedIo reading(nextReadGate);
+      auto pending = holder.readRemoteTail(ask);
+      reading.wait(timer, io.waitScope);
+      holder.trimIncoming(id, 1);
+      reading.resume();
+      refused(pending.wait(io.waitScope), "the peer tail changed while reading the journal");
+    }
+    KJ_REQUIRE(holder.peerRecoveryStaging.expired());
+    const auto trimmed = holder.readRemoteTail(ask).wait(io.waitScope);
+    KJ_REQUIRE(trimmed.refusal.empty() && trimmed.count == 3 && trimmed.firstSeq == 2 && trimmed.droppedTo == 1);
+  }
+
+  {
     auto worker = makeWorker("queued");
     auto first = validate(*worker, 1);
     auto second = validate(*worker, 2);

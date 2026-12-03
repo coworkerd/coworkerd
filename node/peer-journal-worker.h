@@ -78,6 +78,22 @@ public:
     std::shared_ptr<ReadLease> lease;
     PeerJournalFile::Entry frame;
   };
+  class StagedTailRecord {
+  public:
+    StagedTailRecord(StagedTailRecord&&) noexcept = default;
+    TransactionRecord take() && { return std::move(record); }
+    size_t encodedBytes() const { return bytes; }
+
+  private:
+    friend class Impl;
+    StagedTailRecord(std::shared_ptr<ReadLease> lease, std::shared_ptr<void> page, TransactionRecord record, size_t bytes)
+        : lease(std::move(lease)), page(std::move(page)), record(std::move(record)), bytes(bytes) {}
+    // Keep both reservations until the result is consumed or discarded.
+    std::shared_ptr<ReadLease> lease;
+    std::shared_ptr<void> page;
+    TransactionRecord record;
+    size_t bytes;
+  };
   struct Snapshot {
     uint64_t reservedBytes, appendedBytes, syncedBytes;
     std::chrono::milliseconds oldestUnsynced;
@@ -104,6 +120,12 @@ public:
   // and reserves its own staging for any copies retained after this result.
   kj::Promise<StagedRead> readSynced(
       PeerJournalDataLocation location, PeerJournalSource expected, uint64_t ownerSequence);
+  // Read and decode one synced frame on the read worker. Admission refusals
+  // throw synchronously. Keep the caller's page reservation through active
+  // I/O even on cancellation. Move the result into that same page before
+  // releasing this one-record lease and requesting the next frame.
+  kj::Promise<StagedTailRecord> readSyncedTailRecord(PeerJournalDataLocation location, PeerJournalSource expected,
+      uint64_t ownerSequence, std::shared_ptr<void> page);
   // Compare one append piece on the same read worker and staging slot as
   // readSynced. Admission refusals throw synchronously. The promise returns
   // false on a request mismatch and rejects on invalid disk evidence or I/O.

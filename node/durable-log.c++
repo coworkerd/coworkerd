@@ -7675,7 +7675,7 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
               co_return;
             }
           }
-          answer = tailFor(ask, false);
+          answer = co_await readTailPage(ask, false, TAIL_ANSWER_BYTES);
         } else {
           if (!connection && hooks.connectTail) {
             connection = co_await hooks.connectTail(probe.target, round);
@@ -9851,7 +9851,7 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
     const auto position = buffer.positions.find(heldMatch->sequence);
     if (partial && position != buffer.positions.end() && !position->second.retryChunkChecksums.empty() &&
         position->second.journalLocation) {
-      if (heldMatch->framedLength != position->second.encodedLength) {
+      if (heldMatch->declaredRecordBytes != position->second.encodedLength) {
         buffer.needsAppendStart = true;
         journalRefusal = "conflicting bytes or length for a persistent record";
       } else {
@@ -9862,7 +9862,7 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
     } else if (partial || bytes.size() > APPEND_CHUNK_BYTES) {
       buffer.needsAppendStart = true;
       journalRefusal = "full: a disk-only retry requires a complete append chunk";
-    } else if (heldMatch->framedLength != bytes.size() - 4) {
+    } else if (heldMatch->declaredRecordBytes != bytes.size() - 4) {
       journalRefusal = "conflicting bytes or length for a persistent record";
     } else if (!hooks.peerJournal || position == buffer.positions.end() || !position->second.journalLocation) {
       journalRefusal = "the persistent record has no readable journal receipt";
@@ -10431,21 +10431,37 @@ kj::Promise<DurableTailAnswer> DurableLog::readRemoteTail(DurableTailAsk ask) {
 }
 
 kj::Promise<DurableTailAnswer> DurableLog::readRemoteTailPage(DurableTailAsk ask, size_t pageBytes) {
-  OwnerTailPage disk;
-  auto answer = tailForPage(ask, true, pageBytes, &disk);
+  return readTailPage(std::move(ask), true, pageBytes);
+}
+
+kj::Promise<DurableTailAnswer> DurableLog::readTailPage(DurableTailAsk ask, bool remote, size_t pageBytes) {
+  const auto started = std::chrono::steady_clock::now();
+  std::shared_ptr<PeerRecoveryStaging> holderPermit;
+  TailDiskPage disk;
+  auto answer = tailForPage(ask, remote, pageBytes, &disk);
   if (!answer.refusal.empty()) co_return refuseTail(std::move(answer.refusal));
-  if (disk.reads.empty()) co_return std::move(answer);
+  if (disk.reads.empty() && disk.peerReads.empty()) co_return std::move(answer);
+  const auto journal = hooks.peerJournal;
+  if (!disk.peerReads.empty()) {
+    if (!journal) co_return refuseTail("the peer tail requires a journal reader");
+    if (!peerRecoveryStaging.expired()) co_return refuseTail("full: peer journal recovery staging is in use");
+    holderPermit = std::make_shared<PeerRecoveryStaging>();
+    peerRecoveryStaging = holderPermit;
+  }
   const auto epoch = nodeEpoch;
   const auto memberEpoch = membership.epoch;
   const auto shardEpoch = knownEpoch(ask.namespaceId, ask.shard);
   const auto source = std::to_string(ask.ownerNodeEpoch);
   const auto held = membership.heldEpochs.contains(source);
   auto current = [&] {
-    return !epochChanging && nodeEpoch == epoch && membership.epoch == memberEpoch &&
+    return !stopped && !epochChanging && nodeEpoch == epoch && membership.epoch == memberEpoch &&
         knownEpoch(ask.namespaceId, ask.shard) == shardEpoch && membership.heldEpochs.contains(source) == held;
   };
-  auto permit = co_await ownerTailPages.acquire();
-  if (!current()) co_return refuseTail("the owner tail changed while waiting for local WAL");
+  kj::Maybe<kj::Own<RecoveryGate::Permit>> permit;
+  if (!disk.reads.empty()) {
+    permit = co_await ownerTailPages.acquire();
+    if (!current()) co_return refuseTail("the owner tail changed while waiting for local WAL");
+  }
   disk.loaded.reserve(disk.reads.size());
   try {
     for (const auto& read : disk.reads) {
@@ -10456,13 +10472,51 @@ kj::Promise<DurableTailAnswer> DurableLog::readRemoteTailPage(DurableTailAsk ask
   } catch (const kj::Exception& error) {
     co_return refuseTail(error.getDescription().cStr());
   }
+  disk.peerLoaded.reserve(disk.peerReads.size());
+  uint64_t journalBytes = 0;
+  for (const auto& read : disk.peerReads) {
+    const auto sequence = std::get<1>(read.position);
+    try {
+      // Admission can throw before it returns a promise. Keep the page
+      // reservation through the worker read and release each frame lease
+      // before asking for another frame.
+      auto staged = co_await journal->readSyncedTailRecord(read.location, read.source, sequence, holderPermit);
+      if (!current()) co_return refuseTail("the peer tail changed while reading the journal");
+      auto record = std::move(staged).take();
+      const auto& metadata = record.record;
+      const bool same = staged.encodedBytes() == read.size && record.part == read.part &&
+          std::make_tuple(metadata.nodeEpoch, metadata.nodeSeq, metadata.shardEpoch) == read.position &&
+          metadata.objectName == read.objectName && metadata.shard == read.shard && metadata.facetId == read.facet &&
+          metadata.dataEpoch == read.dataEpoch && metadata.txn == read.txn && metadata.kind == read.kind;
+      KJ_REQUIRE(same, "peer journal tail record differs from its indexed metadata");
+      journalBytes += read.size;
+      disk.peerLoaded.push_back(std::move(record));
+    } catch (const kj::Exception& error) {
+      log("peer-journal-tail-read-failed", "\"owner\":" + quote(read.source.nodeId) +
+          ",\"ownerEpoch\":" + std::to_string(read.source.nodeEpoch) + ",\"sequence\":" + std::to_string(sequence) +
+          ",\"generation\":" + std::to_string(read.location.generation) +
+          ",\"reason\":" + quote(error.getDescription().cStr()));
+      co_return refuseTail("the peer journal could not read the held tail");
+    }
+  }
 
   // Re-select from live state. It checks exclusions, conflict, ownership
   // and page boundaries in one turn, without keeping borrowed pointers
   // into the owner log or holder buffers across a disk read.
-  answer = tailForPage(ask, true, pageBytes, &disk);
+  answer = tailForPage(ask, remote, pageBytes, &disk);
   if (!answer.refusal.empty()) co_return refuseTail(std::move(answer.refusal));
-  if (!disk.revalidated) co_return refuseTail("the owner tail changed while reading local WAL");
+  if (!disk.revalidated) co_return refuseTail(holderPermit ? "the peer tail changed while reading the journal" :
+      "the owner tail changed while reading local WAL");
+  if (holderPermit) {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    log("peer-journal-tail-page", "\"owner\":" + quote(ask.ownerNodeId) +
+        ",\"ownerEpoch\":" + std::to_string(ask.ownerNodeEpoch) + ",\"afterSeq\":" + std::to_string(ask.afterSeq) +
+        ",\"lastSeq\":" + std::to_string(answer.lastSeq) + ",\"journalRecords\":" +
+        std::to_string(disk.peerReads.size()) + ",\"journalBytes\":" + std::to_string(journalBytes) +
+        ",\"elapsedUs\":" + std::to_string(elapsed) + ",\"more\":" + (answer.more ? "true" : "false"));
+    answer.holderStaging = std::move(holderPermit);
+  }
   co_return std::move(answer);
 }
 
@@ -10554,9 +10608,9 @@ kj::Promise<void> DurableLog::checkPeerFence(std::string namespaceId, uint32_t s
 }
 
 DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote, size_t pageBytes,
-    OwnerTailPage* diskPage) {
+    TailDiskPage* diskPage) {
   DurableTailAnswer answer;
-  const bool revalidating = diskPage && !diskPage->loaded.empty();
+  const bool revalidating = diskPage && (!diskPage->loaded.empty() || !diskPage->peerLoaded.empty());
   if (!enabled()) {
     answer.refusal = "this node keeps no Durable Object log";
     return answer;
@@ -10618,7 +10672,13 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
     ++tailAnswers;
   }
   answer.ownerConfirmed = ask.ownerNodeId == settings.nodeId;
-  struct TailPayload { const std::string* resident; const OwnerWalPart* disk; const LogRecord* diskMetadata; };
+  struct TailPayload {
+    const std::string* resident;
+    const OwnerWalPart* disk;
+    const LogRecord* diskMetadata;
+    const PeerBuffer* holder;
+    const PeerBuffer::HeldPosition* held;
+  };
   std::map<std::tuple<uint64_t, uint64_t, uint64_t>, TailPayload> ordered;
   std::deque<std::string> temporary;
   auto matches = [&](const LogRecord& record) {
@@ -10627,7 +10687,8 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
         (!ask.shardEpoch || record.shardEpoch <= ask.shardEpoch) &&
         (ask.namespaceId.empty() || record.objectName.starts_with(ask.namespaceId + "/"));
   };
-  auto take = [&](const std::string* encoded, const LogRecord* metadata, const OwnerWalPart* disk = nullptr) {
+  auto take = [&](const std::string* encoded, const LogRecord* metadata, const OwnerWalPart* disk = nullptr,
+                  const PeerBuffer* holder = nullptr, const PeerBuffer::HeldPosition* held = nullptr) {
     std::optional<TransactionRecord> decoded;
     if (metadata == nullptr) {
       decoded = decodeTransactionMetadata(*encoded);
@@ -10635,15 +10696,18 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
       metadata = &decoded->record;
     }
     if (!matches(*metadata)) return;
-    if (!ask.acceptMultipart && (disk || isTransactionPart(*encoded))) {
+    if (!ask.acceptMultipart && (disk || (held ? held->part.has_value() : isTransactionPart(*encoded)))) {
       answer.refusal = "this tail includes multipart WAL";
       return;
     }
     const auto position = std::make_tuple(metadata->nodeEpoch, metadata->nodeSeq, metadata->shardEpoch);
-    auto [entry, added] = ordered.emplace(position, TailPayload{encoded, disk, disk ? metadata : nullptr});
+    auto [entry, added] = ordered.emplace(position, TailPayload{encoded, disk, disk ? metadata : nullptr, holder, held});
     if (!added) {
       const auto& other = entry->second;
-      const bool same = !disk && !other.disk ? *encoded == *other.resident :
+      // A distinct claim for an evicted position needs byte evidence. We
+      // cannot establish equality from its index metadata alone.
+      const bool same = held || other.held ? held && held == other.held && holder == other.holder :
+          !disk && !other.disk ? *encoded == *other.resident :
           (disk ? disk->digest : sha256Hex(*encoded)) == (other.disk ? other.disk->digest : sha256Hex(*other.resident));
       if (!same) answer.refusal = "conflicting bytes for one tail record";
     }
@@ -10660,9 +10724,21 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
   const bool own = ask.ownerNodeId.empty() || ask.ownerNodeId == settings.nodeId;
   const bool current = own && (!ask.ownerNodeEpoch || ask.ownerNodeEpoch == nodeEpoch);
   auto takePeer = [&](const PeerBuffer& buffer, uint64_t sequence, const std::string& bytes) {
-    if (buffer.isolated.contains(sequence) || buffer.uncredited.contains(sequence)) return;
+    if (sequence <= buffer.droppedTo || buffer.isolated.contains(sequence) || buffer.uncredited.contains(sequence))
+      return;
     auto metadata = buffer.positions.find(sequence);
-    take(&bytes, metadata == buffer.positions.end() ? nullptr : &metadata->second.record);
+    if (!bytes.empty()) {
+      take(&bytes, metadata == buffer.positions.end() ? nullptr : &metadata->second.record);
+      return;
+    }
+    if (metadata != buffer.positions.end() && !matches(metadata->second.record)) return;
+    if (metadata == buffer.positions.end() || !metadata->second.receiverEpoch || !metadata->second.encodedLength ||
+        !metadata->second.journalLocation) {
+      answer.refusal = "an evicted peer tail record has no journal receipt";
+      return;
+    }
+    const auto& held = metadata->second;
+    take(nullptr, &held.record, nullptr, &buffer, &held);
   };
   auto takeCurrent = [&](uint64_t sequence, const std::shared_ptr<const std::string>& bytes) {
     if (!confirmed.contains(sequence) || isolated.contains(sequence)) return;
@@ -10764,7 +10840,8 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
   auto end = ordered.begin();
   for (; end != ordered.end(); ++end) {
     const auto& payload = end->second;
-    const auto size = payload.disk ? payload.disk->size : payload.resident->size();
+    const auto size = payload.held ? payload.held->encodedLength :
+        payload.disk ? payload.disk->size : payload.resident->size();
     if (size > tailRecordBytes()) return refuseTail("a historical record exceeds the recoverable RPC limit");
     if (bytes && bytes + size > pageBytes) break;
     bytes += size;
@@ -10780,22 +10857,40 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
     return owner == objects.end() ? std::make_tuple(uint64_t(0), uint64_t(0), ObjectState::UNKNOWN) :
         std::make_tuple(owner->second.shardEpoch, owner->second.ownershipLossGeneration, owner->second.state);
   };
+  const auto peerRead = [](const auto& position, const TailPayload& payload, size_t slot) {
+    const auto& holder = *payload.holder;
+    const auto& held = *payload.held;
+    const auto& record = held.record;
+    return PeerTailRead{position, {holder.nodeId, holder.nodeEpoch, holder.instance, held.receiverEpoch},
+        *held.journalLocation, holder.streamId, holder.receiverEpoch, held.encodedLength, record.shard,
+        record.facetId, record.dataEpoch, record.txn, record.kind, record.objectName, held.part, slot};
+  };
   if (!revalidating) {
     size_t slot = 0;
     for (auto it = ordered.begin(); it != end; ++it, ++slot) {
       const auto& payload = it->second;
+      if (payload.held) {
+        if (!diskPage) return refuseTail("the peer tail requires a journal read");
+        diskPage->peerReads.push_back(peerRead(it->first, payload, slot));
+      }
       if (!payload.disk) continue;
       if (!diskPage) return refuseTail("the owner tail requires a disk read");
       diskPage->reads.push_back({it->first, ownership(payload), slot, *payload.disk});
     }
     // Stage disk locations alone until the async reader has its permit.
-    if (diskPage && !diskPage->reads.empty()) return answer;
+    if (diskPage && (!diskPage->reads.empty() || !diskPage->peerReads.empty())) return answer;
   }
-  size_t loaded = 0;
+  size_t loaded = 0, peerLoaded = 0;
   for (auto it = ordered.begin(); it != end; ++it) {
     const auto& payload = it->second;
     std::optional<TransactionRecord> record;
-    if (payload.disk) {
+    if (payload.held) {
+      KJ_DASSERT(revalidating);
+      if (peerLoaded >= diskPage->peerReads.size() ||
+          diskPage->peerReads[peerLoaded] != peerRead(it->first, payload, answer.records.size()))
+        return refuseTail("the peer tail changed while reading the journal");
+      record.emplace(std::move(diskPage->peerLoaded[peerLoaded++]));
+    } else if (payload.disk) {
       KJ_DASSERT(revalidating);
       if (loaded >= diskPage->reads.size()) return refuseTail("the owner tail changed while reading local WAL");
       const auto& read = diskPage->reads[loaded];
@@ -10816,6 +10911,7 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
   }
   if (revalidating) {
     if (loaded != diskPage->reads.size()) return refuseTail("the owner tail changed while reading local WAL");
+    if (peerLoaded != diskPage->peerReads.size()) return refuseTail("the peer tail changed while reading the journal");
     diskPage->revalidated = true;
   }
   return answer;
