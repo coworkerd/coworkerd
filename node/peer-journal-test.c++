@@ -144,8 +144,9 @@ private:
 
 class PauseTailReply final: public kj::AsyncIoStream {
 public:
-  PauseTailReply(kj::AsyncIoStream& stream, size_t minBytes): stream(stream), minBytes(minBytes) {}
+  explicit PauseTailReply(kj::AsyncIoStream& stream): stream(stream) {}
 
+  void arm(size_t minimum) { minBytes = minimum; }
   kj::Promise<void> whenPaused() { return kj::mv(entered.promise); }
   void resume() { released.fulfiller->fulfill(); }
   size_t pausedBytes() const { return bytes; }
@@ -176,7 +177,7 @@ private:
   }
 
   kj::AsyncIoStream& stream;
-  const size_t minBytes;
+  size_t minBytes = kj::maxValue;
   size_t bytes = 0;
   kj::PromiseFulfillerPair<void> entered = kj::newPromiseAndFulfiller<void>();
   kj::PromiseFulfillerPair<void> released = kj::newPromiseAndFulfiller<void>();
@@ -1781,14 +1782,7 @@ void runPeerJournalCreditTests() {
       const auto wholePage = frameRecords({encoded(1), encoded(2), encoded(3), encoded(4)});
       const auto nextPage = frameRecords({encoded(3), encoded(4)});
       const auto destination = std::to_string(SOURCE.receiverEpoch);
-      auto pipe = io.provider->newTwoWayPipe();
-      PauseTailReply outbound(*pipe.ends[0], wholePage.size());
-      CoarseTwoPartyServer server(v1::rpc::PeerServer::Client(kj::heap<HeldTailRpcFixture>(holder, member)));
-      auto session = server.accept(outbound);
-      CoarseTwoPartyClient client(*pipe.ends[1]);
-      auto peer = client.bootstrap().castAs<v1::rpc::PeerServer>();
-      timer.timeoutAfter(30 * kj::SECONDS, peer.keepAliveRequest().send().ignoreResult()).wait(io.waitScope);
-      auto request = [&](uint64_t after, const std::string& epoch) {
+      auto request = [&](v1::rpc::PeerServer::Client& peer, uint64_t after, const std::string& epoch) {
         auto call = peer.fetchDurableTailRequest();
         auto fields = call.initRequest();
         fields.setNamespaceId(ask.namespaceId.c_str());
@@ -1801,21 +1795,6 @@ void runPeerJournalCreditTests() {
         fields.setDestinationEpoch(epoch.c_str());
         return call.send().dropPipeline();
       };
-      auto first = request(0, destination);
-      timer.timeoutAfter(30 * kj::SECONDS, outbound.whenPaused()).wait(io.waitScope);
-      KJ_REQUIRE(!first.poll(io.waitScope) && holder.peerRecoveryStaging.expired());
-
-      // The transport still owns the first reply while the next disk page
-      // acquires staging. An outbound budget needs to account for both.
-      PausedIo reading(nextReadGate);
-      auto second = request(2, destination);
-      reading.wait(timer, io.waitScope);
-      KJ_REQUIRE(!first.poll(io.waitScope) && !second.poll(io.waitScope));
-      KJ_REQUIRE(!holder.peerRecoveryStaging.expired() && outbound.pausedBytes() >= wholePage.size());
-      KJ_LOG(INFO, "held-tail RPC has an outbound write while the next disk page is staged", outbound.pausedBytes());
-      reading.resume();
-      outbound.resume();
-
       auto check = [](auto& response, uint64_t firstSeq, uint32_t count, const std::string& expected) {
         auto result = response.getResult();
         const auto data = result.getRecords();
@@ -1823,16 +1802,60 @@ void runPeerJournalCreditTests() {
         KJ_REQUIRE(result.getFirstSeq() == firstSeq && result.getLastSeq() == 4 && result.getDroppedTo() == 0);
         KJ_REQUIRE(std::string_view(reinterpret_cast<const char*>(data.begin()), data.size()) == expected);
       };
-      auto firstReply = timer.timeoutAfter(30 * kj::SECONDS, kj::mv(first)).wait(io.waitScope);
-      auto secondReply = timer.timeoutAfter(30 * kj::SECONDS, kj::mv(second)).wait(io.waitScope);
-      check(firstReply, 1, 4, wholePage);
-      check(secondReply, 3, 2, nextPage);
-      KJ_REQUIRE(holder.peerRecoveryStaging.expired());
+      auto refuse = [](auto& response, kj::StringPtr why) {
+        auto result = response.getResult();
+        KJ_REQUIRE(result.getRefused() == why && result.getRecords().size() == 0);
+        KJ_REQUIRE(!result.getCount() && !result.getLastSeq() && !result.getMore());
+      };
+      for (const bool queued : {false, true}) {
+        auto slow = io.provider->newTwoWayPipe();
+        auto healthy = io.provider->newTwoWayPipe();
+        PauseTailReply outbound(*slow.ends[0]);
+        CoarseTwoPartyServer server(v1::rpc::PeerServer::Client(kj::heap<HeldTailRpcFixture>(holder, member)));
+        auto session = server.accept(outbound);
+        auto healthySession = server.accept(*healthy.ends[0]);
+        CoarseTwoPartyClient slowClient(*slow.ends[1]), healthyClient(*healthy.ends[1]);
+        auto slowPeer = slowClient.bootstrap().castAs<v1::rpc::PeerServer>();
+        auto healthyPeer = healthyClient.bootstrap().castAs<v1::rpc::PeerServer>();
+        timer.timeoutAfter(30 * kj::SECONDS, slowPeer.keepAliveRequest().send().ignoreResult()).wait(io.waitScope);
+        timer.timeoutAfter(30 * kj::SECONDS, healthyPeer.keepAliveRequest().send().ignoreResult()).wait(io.waitScope);
+        // Also exercise a tail queued behind a smaller reply that has already
+        // entered the stream write. Close that session with both still pending.
+        kj::Promise<void> ping = kj::READY_NOW;
+        if (queued) {
+          outbound.arm(1);
+          ping = slowPeer.keepAliveRequest().send().ignoreResult();
+          timer.timeoutAfter(30 * kj::SECONDS, outbound.whenPaused()).wait(io.waitScope);
+          KJ_REQUIRE(outbound.pausedBytes() < wholePage.size());
+        } else {
+          outbound.arm(wholePage.size());
+        }
+        auto first = request(slowPeer, 0, destination);
+        if (!queued) timer.timeoutAfter(30 * kj::SECONDS, outbound.whenPaused()).wait(io.waitScope);
+        until([&] { return !holder.peerTailReply.expired() && holder.peerRecoveryStaging.expired(); });
+        KJ_REQUIRE(!first.poll(io.waitScope));
 
-      auto stale = timer.timeoutAfter(30 * kj::SECONDS, request(0, "99")).wait(io.waitScope);
-      auto refusal = stale.getResult();
-      KJ_REQUIRE(refusal.getRefused() == "this node does not hold the epoch the request is for");
-      KJ_REQUIRE(refusal.getRecords().size() == 0 && refusal.getCount() == 0 && refusal.getLastSeq() == 0);
+        auto busy = timer.timeoutAfter(30 * kj::SECONDS, request(healthyPeer, 2, destination)).wait(io.waitScope);
+        refuse(busy, "full: a disk-backed peer tail reply is still in the transport");
+        KJ_REQUIRE(!first.poll(io.waitScope) && !holder.peerTailReply.expired());
+        KJ_REQUIRE(holder.peerRecoveryStaging.expired());
+
+        if (queued) {
+          session = nullptr;
+          first = nullptr;
+          ping = nullptr;
+        } else {
+          outbound.resume();
+          auto firstReply = timer.timeoutAfter(30 * kj::SECONDS, kj::mv(first)).wait(io.waitScope);
+          check(firstReply, 1, 4, wholePage);
+        }
+        until([&] { return holder.peerTailReply.expired(); });
+        auto next = timer.timeoutAfter(30 * kj::SECONDS, request(healthyPeer, 2, destination)).wait(io.waitScope);
+        check(next, 3, 2, nextPage);
+        auto stale = timer.timeoutAfter(30 * kj::SECONDS, request(healthyPeer, 0, "99")).wait(io.waitScope);
+        refuse(stale, "this node does not hold the epoch the request is for");
+        until([&] { return holder.peerTailReply.expired() && holder.peerRecoveryStaging.expired(); });
+      }
     }
     {
       PausedIo reading(nextReadGate);
