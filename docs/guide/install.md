@@ -444,6 +444,13 @@ A later healthy-store run on the merged retry change in #224 passed direct init 
 both RustFS and SeaweedFS. It observed no complete 503 replies in either separate relay fixture.
 [Post-#224 comparison](../object-storage-acceptance.md#healthy-comparison-after-the-client-retry-change)
 
+A current-main build then passed all six compatibility cases on RustFS 1.0.7 and SeaweedFS 4.48
+on the same hosted machine. The cases covered the native storage check, quickstart, deployment
+and tenant index convergence, S3 consistency and identities, SQL atomicity, Durable Object owner
+takeover and peer acknowledgement. Each direct probe reported 20 successful creates, 140 failed
+preconditions and zero terminal errors. Product recovery ran with the storage members healthy.
+[Six-case comparison and build receipt](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7387351916)
+
 These healthy, single-host results apply to RustFS 1.0.7. Later builds with changes to the distributed
 lock were outside this evaluation. The direct S3 probes observed one winner and consistent read-back
 for the completed conditional create and replacement rounds. On this topology, the observed median
