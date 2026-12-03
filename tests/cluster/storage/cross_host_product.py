@@ -203,7 +203,19 @@ export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host
         if not owners or not all("held" in sample for sample in samples):
             raise RuntimeError("the ownership snapshot is incomplete")
         return overlaps
+    revision_failures = []
+    def check_revisions(label):
+        probe = subprocess.run(["node", str(sources/"cross-host-probe.mjs"),
+            str(Path(local)/"config.json"), "product-revisions"], capture_output=True, text=True, timeout=120)
+        if not probe.stdout:
+            raise RuntimeError("the revision probe did not publish a result")
+        report = json.loads(probe.stdout)
+        report["label"] = label
+        print(json.dumps(report), flush=True)
+        if probe.returncode:
+            revision_failures.append(label)
     assert not snapshot("healthy")
+    check_revisions("healthy")
     def experiment(name, down, up):
         began=time.time()
         started=[]
@@ -243,6 +255,7 @@ export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host
             print(json.dumps({"stage":"product-missing-after-heal","fault":name}),flush=True)
             raise RuntimeError("one or more acknowledged Durable Object writes could not be read after healing")
         assert not snapshot(name+"-healed")
+        check_revisions(name+"-healed")
         print(json.dumps({"stage":"product-fault","fault":name,"faultStartedAtMs":round(began*1000),
             "faultActiveAtMs":round(active*1000),"healingAtMs":round(healing*1000),"writes":started,
             "deploymentAcknowledged":deployed["ok"],"deploymentCode":deployed.get("code"),"acknowledgedAcrossAllGateways":len(ledger)}),flush=True)
@@ -252,3 +265,5 @@ export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host
     experiment("store-restart",
         lambda:parallel([lambda n=n:operate(n,["stop","-t","2"]) for n in range(1,5)]),
         lambda:parallel([lambda n=n:operate(n,["start"]) for n in range(1,5)]))
+    if revision_failures:
+        raise RuntimeError("gateway revision read-back failed for " + ", ".join(revision_failures))

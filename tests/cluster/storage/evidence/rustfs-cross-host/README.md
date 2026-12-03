@@ -75,7 +75,22 @@ The deployment result records the client outcome of this run. The client failure
 manifest identity at each gateway were not collected on that first pass. The product cases above
 cover continuity and read-back of the acknowledged application keys. [Raw product records](product-first-pass.jsonl)
 
-These properties are measured for the observed operations. Disk pressure and the product's
-ownership and manifest guarantees during these storage faults require further evidence.
+## Coworkerd product repeat with all four storage faults
+
+| Fault | Durable Object write races overlapping the applied fault | Acknowledged in those races | Deployment started under fault | Cumulative acknowledged write keys verified through all ingresses | Shard ownership and tenant-index snapshot after healing |
+| --- | ---: | ---: | --- | ---: | --- |
+| Member killed and restarted | 8 | 8 | Client failed | 15/15 | One holder observed, revision 3 on all nodes |
+| Member paused and resumed | 8 | 8 | Client acknowledged | 27/27 | One holder observed, revision 4 on all nodes |
+| Storage links split 3/1 and healed | 8 | 8 | Client failed | 39/39 | One holder observed, revision 4 on all nodes |
+| Whole store stopped and restarted | 9 | 9 | Client failed | 51/51 | One holder observed, revision 4 on all nodes |
+
+After the last restart, direct reads through all four storage gateways returned the same listings
+and byte hashes for the 18 observed manifest, index and shard epoch keys. The shard snapshots show
+the state after healing. They do not cover a deliberately induced Coworkerd owner transfer while
+storage is degraded. Deployment failures were retained as failures without attributing them to a
+particular RustFS operation. [Raw product repeat and revision read-back records](product-all-faults.jsonl)
+
+These properties are measured for the observed operations. Disk pressure and a deliberately
+induced product ownership handoff while storage is degraded require further evidence.
 The upstream failure modes remain documented in the
 [lock assessment](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7386857782).

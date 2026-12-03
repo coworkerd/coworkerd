@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-parser = argparse.ArgumentParser(description="Run a storage-only conformance trial on three test hosts.")
+parser = argparse.ArgumentParser(description="Run RustFS conformance on three test hosts.")
 parser.add_argument("--product-image", help="run product qualification with this preloaded amd64 Docker image")
 parser.add_argument("--partition-sides", action="store_true",
                     help="run the partition twice with writers confined to each side")
@@ -200,16 +200,15 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
                     rule=["sudo","-n","iptables","-I" if enabled else "-D","INPUT","-i",network_bridge,
                         "-d",ip(n),"-p","tcp","--dport","8333","-m","comment","--comment",stamp,"-j","REJECT"]
                     remote(i,bash(rule),check=enabled)
+        for name,data in {"config.json":json.dumps({
+            "credential":{"accessKey":access,"secretKey":secret},"ports":[base_local+n for n in range(1,5)]})}.items():
+            fd=os.open(f"{local}/{name}",os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            with os.fdopen(fd,"w") as f: f.write(data)
         if args.product_image:
             from cross_host_product import run_product
             run_product(args.product_image, hosts, sources, local, root, network, stamp, image,
                         base_local, ip, nodeip, remote, bash, ssh_opts, parallel, partition, operate)
             raise SystemExit(0)
-
-        for name,data in {"config.json":json.dumps({
-            "credential":{"accessKey":access,"secretKey":secret},"ports":[base_local+n for n in range(1,5)]})}.items():
-            fd=os.open(f"{local}/{name}",os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-            with os.fdopen(fd,"w") as f: f.write(data)
         def invoke(phase, previous=None):
             args=["node",str(sources/"cross-host-probe.mjs"),f"{local}/config.json",phase]
             if previous is not None:
