@@ -1326,6 +1326,21 @@ void runPeerJournalWorkerTests() {
       KJ_FAIL_REQUIRE("unexpected successful peer journal read");
     }
   };
+  const auto firstEncoded = data(1);
+  const auto firstChecksum = crc32c(*firstEncoded);
+  const auto compare = [&](const PeerJournalWorker::Receipt& receipt, uint32_t checksum, std::string bytes) {
+    KJ_REQUIRE(receipt.position.has_value());
+    return worker.compareSyncedRetryChunk({receipt.dataGeneration, *receipt.position}, SOURCE, 1, 0, checksum,
+        std::move(bytes));
+  };
+  const auto refusesCompareNow = [&](const PeerJournalWorker::Receipt& receipt, std::string_view reason) {
+    auto fault = kj::runCatchingExceptions([&] { compare(receipt, firstChecksum, *firstEncoded); });
+    KJ_IF_SOME(error, fault) {
+      KJ_REQUIRE(std::string_view(error.getDescription().cStr()).find(reason) != std::string::npos);
+    } else {
+      KJ_FAIL_REQUIRE("peer journal comparison should refuse synchronously");
+    }
+  };
 
   auto writeEntered = kj::newPromiseAndCrossThreadFulfiller<void>();
   std::promise<void> releaseWrite;
@@ -1342,6 +1357,7 @@ void runPeerJournalWorkerTests() {
   const auto firstReceipt = first.wait(io.waitScope);
   KJ_REQUIRE(firstReceipt.position.has_value() && firstReceipt.dataGeneration == 1);
   refusedRead(worker, firstReceipt, SOURCE, 1, "not covered by a completed sync");
+  refusesCompareNow(firstReceipt, "not covered by a completed sync");
 
   auto syncEntered = kj::newPromiseAndCrossThreadFulfiller<void>();
   std::promise<void> releaseSync;
@@ -1381,6 +1397,49 @@ void runPeerJournalWorkerTests() {
     const auto recovered = pending.wait(io.waitScope);
     KJ_REQUIRE(recovered.entry().nodeSequence == 1 && recovered.entry().encoded == *data(1));
     refusedRead(worker, firstReceipt, SOURCE, 1, BUSY_READ);
+    refusesCompareNow(firstReceipt, BUSY_READ);
+  }
+  {
+    PausedIo diskRead(nextReadGate);
+    auto pending = compare(firstReceipt, firstChecksum, *firstEncoded);
+    diskRead.wait(timer, io.waitScope);
+    KJ_REQUIRE(!pending.poll(io.waitScope));
+    auto fault = kj::runCatchingExceptions([&] { read(worker, firstReceipt, SOURCE, 1); });
+    KJ_IF_SOME(error, fault) {
+      KJ_REQUIRE(std::string_view(error.getDescription().cStr()).find(BUSY_READ) != std::string::npos);
+    } else {
+      KJ_FAIL_REQUIRE("a pending comparison should hold the read slot");
+    }
+    diskRead.resume();
+    KJ_REQUIRE(pending.wait(io.waitScope));
+  }
+  {
+    PausedIo diskRead(nextReadGate);
+    {
+      auto cancelled = compare(firstReceipt, firstChecksum, *firstEncoded);
+      diskRead.wait(timer, io.waitScope);
+    }
+    refusesCompareNow(firstReceipt, BUSY_READ);
+    diskRead.resume();
+    until([&] {
+      auto fault = kj::runCatchingExceptions([&] { KJ_REQUIRE(compare(firstReceipt, firstChecksum, *firstEncoded)
+          .wait(io.waitScope)); });
+      KJ_IF_SOME(error, fault) {
+        KJ_REQUIRE(std::string_view(error.getDescription().cStr()).find(BUSY_READ) != std::string::npos);
+        return false;
+      }
+      return true;
+    });
+  }
+  auto conflicting = *firstEncoded;
+  conflicting.back() ^= 1;
+  KJ_REQUIRE(!compare(firstReceipt, firstChecksum, std::move(conflicting)).wait(io.waitScope));
+  auto mismatchedChecksum = compare(firstReceipt, firstChecksum ^ 1, *firstEncoded);
+  KJ_IF_SOME(error, kj::runCatchingExceptions([&] { mismatchedChecksum.wait(io.waitScope); })) {
+    KJ_REQUIRE(std::string_view(error.getDescription().cStr()).find("checksum differs from its receipt") !=
+        std::string::npos);
+  } else {
+    KJ_FAIL_REQUIRE("invalid disk evidence should reject the comparison promise");
   }
   {
     PausedIo diskRead(nextReadGate);
