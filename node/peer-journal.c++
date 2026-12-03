@@ -332,9 +332,13 @@ PeerJournalFile::Reader::Reader(std::filesystem::path path, uint32_t recordLimit
 
 PeerJournalFile::Reader::~Reader() noexcept { closeJournalFd(fd, path); }
 
-PeerJournalFile::Entry PeerJournalFile::Reader::read(Position position) const {
+void PeerJournalFile::Reader::checkPosition(Position position) const {
   KJ_REQUIRE(position.offset < position.end && position.end <= bytes, "invalid peer journal read extent",
       path.c_str(), position.offset, position.end);
+}
+
+PeerJournalFile::Entry PeerJournalFile::Reader::read(Position position) const {
+  checkPosition(position);
   std::optional<Entry> entry;
   auto keep = [&](Entry&& frame, TransactionRecord&&) { entry.emplace(std::move(frame)); };
   CheckedVisitor visit(keep);
@@ -345,8 +349,45 @@ PeerJournalFile::Entry PeerJournalFile::Reader::read(Position position) const {
   return std::move(*entry);
 }
 
-PeerJournalFile::Scan PeerJournalFile::scanFrame(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit,
-    CheckedVisitor& visit) {
+bool PeerJournalFile::Reader::matchesRetryChunk(Position position, const PeerJournalSource& expected,
+    uint64_t ownerSequence, uint32_t wireOffset, uint32_t expectedChecksum, std::string_view encodedChunk) const {
+  checkPosition(position);
+  std::optional<CheckedHeader> checked;
+  const auto scan = scanHeader(fd.get(), position.offset, position.end, recordLimit, checked);
+  KJ_REQUIRE(checked.has_value() && scan.through == position.end && checked->source == expected,
+      "peer journal retry extent or source differs from its receipt", position.offset, position.end);
+
+  constexpr size_t LENGTH_BYTES = 4;
+  constexpr size_t SEQUENCE_BYTES = 8;
+  constexpr size_t PREFIX_BYTES = 1 + SEQUENCE_BYTES;  // Record kind and owner sequence.
+  KJ_REQUIRE(checked->recordBytes >= PREFIX_BYTES && ownerSequence != 0, "invalid peer journal retry record");
+  const auto framedBytes = uint64_t(checked->recordBytes) + LENGTH_BYTES;
+  if (wireOffset >= framedBytes || wireOffset % APPEND_CHUNK_BYTES != 0) return false;
+  const size_t firstLength = wireOffset == 0 ? LENGTH_BYTES : 0;
+  const auto chunkBytes = std::min<uint64_t>(APPEND_CHUNK_BYTES, framedBytes - wireOffset) - firstLength;
+  if (encodedChunk.size() != chunkBytes) return false;
+  const auto payloadStart = uint64_t(wireOffset) + firstLength - LENGTH_BYTES;
+  std::string chunk(chunkBytes, '\0');
+  readExactlyAt(fd.get(), chunk, checked->payloadOffset + payloadStart);
+  KJ_REQUIRE(crc32c(chunk) == expectedChecksum, "peer journal retry chunk checksum differs from its receipt",
+      position.offset, wireOffset);
+
+  // A continuation's bytes need not include the sequence. Read only its
+  // fixed prefix to check the indexed owner sequence.
+  std::string prefix;
+  std::string_view recordPrefix = chunk;
+  if (wireOffset != 0) {
+    prefix.resize(PREFIX_BYTES);
+    readExactlyAt(fd.get(), prefix, checked->payloadOffset);
+    recordPrefix = prefix;
+  }
+  KJ_REQUIRE(get(recordPrefix, 1, SEQUENCE_BYTES) == ownerSequence,
+      "peer journal retry sequence differs from its receipt", position.offset, ownerSequence);
+  return chunk == encodedChunk;
+}
+
+PeerJournalFile::Scan PeerJournalFile::scanHeader(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit,
+    std::optional<CheckedHeader>& checked) {
   if (bound - offset < FIXED_HEADER_BYTES) return {offset, Scan::End::TORN};
   std::string header(FIXED_HEADER_BYTES, '\0');
   readExactlyAt(fd, header, offset);
@@ -371,13 +412,22 @@ PeerJournalFile::Scan PeerJournalFile::scanFrame(int fd, uint64_t offset, uint64
   const auto entryBytes = PeerJournalFile::entryBytes(source, recordBytes);
   if (bound - offset < entryBytes) return {offset, Scan::End::TORN};
   if (recordBytes > recordLimit) return {offset, Scan::End::RECORD_LIMIT};
-  std::string encoded(recordBytes, '\0');
-  readExactlyAt(fd, encoded, offset + headerBytes);
+  checked.emplace(CheckedHeader{std::move(source), offset + headerBytes, static_cast<uint32_t>(recordBytes)});
+  return {offset + entryBytes, Scan::End::COMPLETE};
+}
+
+PeerJournalFile::Scan PeerJournalFile::scanFrame(int fd, uint64_t offset, uint64_t bound, uint32_t recordLimit,
+    CheckedVisitor& visit) {
+  std::optional<CheckedHeader> header;
+  const auto scan = scanHeader(fd, offset, bound, recordLimit, header);
+  if (!header) return scan;
+  std::string encoded(header->recordBytes, '\0');
+  readExactlyAt(fd, encoded, header->payloadOffset);
   TransactionRecord metadata;
-  if (!validateRecord(source, encoded, recordLimit, true, metadata)) return {offset, Scan::End::CORRUPT};
-  const auto through = offset + entryBytes;
-  visit({std::move(source), {offset, through}, std::move(encoded), metadata.record.nodeSeq}, std::move(metadata));
-  return {through, Scan::End::COMPLETE};
+  if (!validateRecord(header->source, encoded, recordLimit, true, metadata)) return {offset, Scan::End::CORRUPT};
+  visit({std::move(header->source), {offset, scan.through}, std::move(encoded), metadata.record.nodeSeq},
+      std::move(metadata));
+  return scan;
 }
 
 PeerJournalFile::Scan PeerJournalFile::scan(const std::filesystem::path& path, uint32_t recordLimit,

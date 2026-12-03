@@ -1021,9 +1021,6 @@ uint64_t tailRecordBytes() {
   const auto rpcBytes = capnp::ReaderOptions().traversalLimitInWords * sizeof(capnp::word);
   return std::min<uint64_t>(rpcBytes, RECORD_BYTES_LIMIT) - TAIL_RPC_HEADROOM_BYTES;
 }
-// One message of a log stream carries at most this much: a larger record goes in pieces (Cap'n Proto reads at most
-// 64 MiB in one message).
-constexpr size_t APPEND_CHUNK_BYTES = 4u << 20;
 // How much of one peer's stream may be in flight: without this the RPC system writes everything queued in one call,
 // which an operating system refuses past a few tens of megabytes.
 constexpr uint64_t APPEND_WINDOW_BYTES = 8u << 20;

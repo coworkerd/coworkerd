@@ -35,6 +35,7 @@ std::atomic<IoGate*> nextWriteGate = nullptr;
 std::atomic<IoGate*> nextSyncGate = nullptr;
 std::atomic<IoGate*> nextReadGate = nullptr;
 std::atomic<unsigned> shortWriteSteps = 0;
+thread_local size_t* observedReadBytes = nullptr;
 
 void enterGate(std::atomic<IoGate*>& next) {
   if (auto* gate = next.exchange(nullptr)) {
@@ -72,7 +73,9 @@ struct PausedIo {
 extern "C" ssize_t __real_pread(int fd, void* buffer, size_t count, off_t offset);
 extern "C" ssize_t __wrap_pread(int fd, void* buffer, size_t count, off_t offset) {
   enterGate(nextReadGate);
-  return __real_pread(fd, buffer, count, offset);
+  const auto read = __real_pread(fd, buffer, count, offset);
+  if (observedReadBytes && read > 0) *observedReadBytes += size_t(read);
+  return read;
 }
 extern "C" int __real_fdatasync(int fd);
 extern "C" int __wrap_fdatasync(int fd) {
@@ -388,6 +391,75 @@ void readsPinnedJournalFrame(const std::filesystem::path& directory) {
   KJ_REQUIRE(pinned.read(first).encoded == firstRecord);
   std::filesystem::resize_file(retired, first.end - 1);
   KJ_REQUIRE(kj::runCatchingExceptions([&] { pinned.read(first); }) != nullptr);
+}
+
+void comparesBoundedRetryChunks(const std::filesystem::path& path) {
+  constexpr uint32_t limit = 3 * APPEND_CHUNK_BYTES;
+  LogRecord record;
+  record.kind = LogRecordKind::FRAMES;
+  record.nodeEpoch = SOURCE.nodeEpoch;
+  record.nodeSeq = 12;
+  record.firstFrame = 1;
+  record.frames = 1024;
+  record.pageSize = 8192;
+  record.frameBytes.resize(record.frames * (24 + record.pageSize), 'w');
+  const auto encoded = encodeLogRecord(record);
+  constexpr size_t lengthBytes = 4;
+  KJ_REQUIRE(encoded.size() + lengthBytes > 2 * APPEND_CHUNK_BYTES && encoded.size() < limit);
+  PeerJournalFile::Position position;
+  {
+    PeerJournalFile writer(path, limit);
+    writer.append(SOURCE, encodedRecord(SOURCE.nodeEpoch, 1));
+    position = writer.append(SOURCE, encoded);
+  }
+  const auto piece = [&](uint32_t wireOffset) {
+    const auto prefix = wireOffset == 0 ? lengthBytes : 0;
+    return std::string_view(encoded).substr(wireOffset + prefix - lengthBytes, APPEND_CHUNK_BYTES - prefix);
+  };
+  const PeerJournalFile::Reader reader(path, limit);
+  const auto matches = [&](uint32_t wireOffset) {
+    const auto chunk = piece(wireOffset);
+#ifdef __linux__
+    size_t bytesRead = 0;
+    observedReadBytes = &bytesRead;
+    KJ_DEFER(observedReadBytes = nullptr);
+#endif
+    const bool exact = reader.matchesRetryChunk(position, SOURCE, record.nodeSeq, wireOffset, crc32c(chunk), chunk);
+#ifdef __linux__
+    KJ_REQUIRE(bytesRead >= chunk.size() && bytesRead <= chunk.size() + 256,
+        "read one selected chunk and its small identity prefix", bytesRead, chunk.size());
+#endif
+    return exact;
+  };
+  const uint32_t middle = APPEND_CHUNK_BYTES;
+  const uint32_t final = 2 * APPEND_CHUNK_BYTES;
+  KJ_REQUIRE(matches(0) && matches(middle) && matches(final));
+  const auto tail = piece(final);
+  auto changed = std::string(tail);
+  changed.back() ^= 1;
+  auto otherReceiver = SOURCE;
+  ++otherReceiver.receiverEpoch;
+  KJ_REQUIRE(!reader.matchesRetryChunk(position, SOURCE, record.nodeSeq, final, crc32c(tail), changed));
+  KJ_REQUIRE(!reader.matchesRetryChunk(position, SOURCE, record.nodeSeq, final, crc32c(tail), tail.substr(1)));
+  KJ_REQUIRE(!reader.matchesRetryChunk(position, SOURCE, record.nodeSeq, final + 1, crc32c(tail), tail));
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    reader.matchesRetryChunk(position, otherReceiver, record.nodeSeq, final, crc32c(tail), tail);
+  }) != nullptr);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    reader.matchesRetryChunk(position, SOURCE, record.nodeSeq + 1, final, crc32c(tail), tail);
+  }) != nullptr);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    reader.matchesRetryChunk({position.offset, position.end - 1}, SOURCE, record.nodeSeq, final, crc32c(tail), tail);
+  }) != nullptr);
+  int raw;
+  KJ_SYSCALL(raw = ::open(path.c_str(), O_RDWR | O_CLOEXEC));
+  const kj::AutoCloseFd fd(raw);
+  const auto byte = changed.back();
+  KJ_REQUIRE(::pwrite(fd.get(), &byte, 1, position.end - 1) == 1);
+  KJ_REQUIRE(matches(middle));
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { matches(final); }) != nullptr);
+  std::filesystem::resize_file(path, position.end - 1);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { matches(final); }) != nullptr);
 }
 
 #ifdef __linux__
@@ -1175,6 +1247,7 @@ void runPeerJournalTests() {
   checksIncompleteAndCorruptFiles(directory);
   shortWritePreservesCreditedPrefix(directory / "short-write");
   readsPinnedJournalFrame(directory);
+  comparesBoundedRetryChunks(directory / "retry-chunks.data");
   checksJournalIdentity(directory);
   checksBoundStartupLayout(directory / "bound-startup");
   scansJournalDirectory(directory / "startup");
