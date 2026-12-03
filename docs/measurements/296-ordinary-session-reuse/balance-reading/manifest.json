@@ -1,0 +1,14 @@
+[
+  {
+    "file": "run-01.json.gz",
+    "sha256": "caf5653bfaa99b856fead7fd4f0734e53fbd8e693a88760fb517c8f90299a935"
+  },
+  {
+    "file": "run-02.json.gz",
+    "sha256": "6c38f3f8076c6e66db7eb0aee3577300f19f9b7f32b35312fa71080cad804e0c"
+  },
+  {
+    "file": "run-03.json.gz",
+    "sha256": "526d48f345540342619af989c69a752e27154228284a3d0d4fd5ffca1d054863"
+  }
+]

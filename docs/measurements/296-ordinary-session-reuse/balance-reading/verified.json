@@ -1,0 +1,41 @@
+{
+  "runs": [
+    {
+      "run": 1,
+      "calls": 1279,
+      "opens": 1523,
+      "balanceRedirects": 244,
+      "differentOwner": 244,
+      "nonApplicationBalance": 0,
+      "balanceShareOfCalls": 0.19077404222048475,
+      "balanceShareOfOpens": 0.16021011162179907
+    },
+    {
+      "run": 2,
+      "calls": 1317,
+      "opens": 1466,
+      "balanceRedirects": 149,
+      "differentOwner": 149,
+      "nonApplicationBalance": 0,
+      "balanceShareOfCalls": 0.11313591495823842,
+      "balanceShareOfOpens": 0.10163710777626193
+    },
+    {
+      "run": 3,
+      "calls": 1281,
+      "opens": 1459,
+      "balanceRedirects": 178,
+      "differentOwner": 178,
+      "nonApplicationBalance": 0,
+      "balanceShareOfCalls": 0.13895394223263074,
+      "balanceShareOfOpens": 0.12200137080191913
+    }
+  ],
+  "totals": {
+    "calls": 3877,
+    "opens": 4448,
+    "balanceRedirects": 571,
+    "balanceShareOfCalls": 0.14727882383286045,
+    "balanceShareOfOpens": 0.1283723021582734
+  }
+}

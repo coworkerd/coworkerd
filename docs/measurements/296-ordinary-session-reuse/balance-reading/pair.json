@@ -1,0 +1,19 @@
+{
+  "product": "77f0887a3acb7d1f6ee50c2ce29d3374fa00af6b",
+  "productTree": "c6fbb13f0c548fbd9b281393c297309e8993a37e",
+  "fixtureSha256": "e0d1a59d5c27d581a03a9d02f896aca43977451ea88c65b5b8b0be0fa00ad4db",
+  "binaries": {
+    "coworkerd": "c3589389c86a1b41ec3a88f144db939a45f62d7af55f8455faa831ad6931a143",
+    "coworkerd-apiserver": "132fd0d0cc7dff7584e0ca1f1ceaee0830ae3addcf6ec8c2dcfa4d57b2fa0b98",
+    "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+    "coworkerd-platform-test": "87a373b3f8a29d43cc5078174546219e51019d3a10781c04274337badc3042f6",
+    "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+    "coworkerd-threaded": "4e9ad47fd80c8df4475a31410da2835fc567fc6e8901381dd808c727ee63f5f6"
+  },
+  "productionKernel": "634a6dd5415f891a560d4ed50f83bb1ff1150fa2",
+  "productionKernelTree": "793bd12bb82b114c6c13231a56c3cf0a0ff24d1b",
+  "diagnosticKernel": "d83be6f449a55a96e0bb60bdf94c15886549259f",
+  "diagnosticKernelTree": "056a2a23a95f5bf9a47fad29c4d4920ed17280d1",
+  "instrumentation": "Existing node native trace plus optional balance-branch logging in diagnostic child; no external process capture",
+  "allowlists": "Unchanged production-pair files copied for the standard fixture image; no new syscall profile or enforcement claim for the logging diagnostic."
+}

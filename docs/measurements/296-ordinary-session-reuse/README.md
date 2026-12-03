@@ -36,3 +36,5 @@ The older `stateless-copy-growth` case holds one CPU-heavy call, sends one growt
 Version 1 used immediate responses. Its fixed-kernel run returned only 200s but failed the simultaneous-active guard. Version 2 waited five milliseconds after every CPU calculation. Its fixed run returned only 200s in both rounds but failed the second round's simultaneous-active guard. These remain failures, with their exact fixture snapshots and records. Version 3 deliberately holds one lane across lifecycle publication and strengthens the CPU guard to require both owners to cross 700. Its original and fixed runs use the same final fixture. No guard was removed to accept an earlier failure.
 
 The #283 reader-boundary experiment is separate. Its rate acceptance must run after this correctness fix is integrated and the matching kernel is pinned.
+
+The separate [balance-refusal reading](balance-reading/) records precisely joined native redirects under the stronger workload, with logging overhead and exact diagnostic pairing disclosed.
