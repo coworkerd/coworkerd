@@ -152,6 +152,7 @@ public:
     const auto params = context.getParams();
     const auto attempt = params.getAttempt();
     KJ_REQUIRE(coworkerd::NativeExecutionEndpoint::read(attempt.getEndpoint()) == endpoint);
+    KJ_REQUIRE(params.getOrdinaryReselected() == (attempt.getInvocationId() == "B"));
     KJ_REQUIRE(attempt.getSequence() > lastSequence);
     lastSequence = attempt.getSequence();
     opens.emplace_back(attempt.getInvocationId().cStr(), lastSequence);
@@ -261,7 +262,7 @@ void exerciseExecutionReceipts() {
       timer.afterDelay(1 * kj::MILLISECONDS).wait(io.waitScope);
     }
     KJ_REQUIRE(!submitted.poll(io.waitScope));
-    auto b = session->prepareOpen("B", "accepted");
+    auto b = session->prepareOpen("B", "accepted", kj::none, nullptr, 0, kj::none, false, true);
     auto sentB = b.send([&](const coworkerd::NativeExecutionAttempt& attempt) {
       KJ_REQUIRE(opens.empty(), "the attempt must be registered before the peer can see it");
       registerAttempt(attempt);
