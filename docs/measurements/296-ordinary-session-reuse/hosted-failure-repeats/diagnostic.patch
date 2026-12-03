@@ -1,0 +1,35 @@
+diff --git a/cli/adapter.mjs b/cli/adapter.mjs
+index 8471c86..8c47c78 100644
+--- a/cli/adapter.mjs
++++ b/cli/adapter.mjs
+@@ -357,8 +357,10 @@ export async function adapt({ config: userConfigPath, output, workerId, versionI
+     const buildConfig = staged ? join(staged.project, relative(projectDir, configPath)) : configPath;
+     const emptyEnv = supportsEnvFile(builder) ? join(temporary, "empty.env") : null;
+     if (emptyEnv) await writeFile(emptyEnv, "");
++    console.error(JSON.stringify({ event: 'wrangler-build-start-diagnostic', at: Date.now() }));
+     const build = await run(builder.cli, ["deploy", "--dry-run", "--config", buildConfig, "--outdir", outdir,
+       ...(emptyEnv ? ["--env-file", emptyEnv] : [])], buildRoot);
++    console.error(JSON.stringify({ event: 'wrangler-build-end-diagnostic', at: Date.now(), exitCode: build.exitCode, elapsedMs: build.elapsedMs }));
+     if (build.exitCode !== 0) throw new Error(`Wrangler build failed: ${build.stderr}\n${build.stdout}`);
+     // The asset directory as Wrangler resolves it (relative to the configuration), read after the build has run.
+     let assets = [], assetDirectory = null, configuredDirectory = null, ruleFiles = [];
+diff --git a/tests/cluster/cases.mjs b/tests/cluster/cases.mjs
+index 2fea0c3..f7a8929 100644
+--- a/tests/cluster/cases.mjs
++++ b/tests/cluster/cases.mjs
+@@ -5796,6 +5796,7 @@ async function threadedSocketRetirement(cluster) {
+     assert.deepEqual(JSON.parse(await send(ordinary, 'mutate')), Array(4).fill('InvalidStateError'),
+       'an ordinary handler cannot change the managed transport after the snapshot');
+     const baseline = await activity();
++    console.log(JSON.stringify({ event: 'retirement-baseline-diagnostic', baseline }));
+     const canceledOpen = new AbortController();
+     const canceledRequest = fetch(cluster.urls[ingress] + path + '/status', { signal: canceledOpen.signal });
+     void canceledRequest.catch(() => {});
+@@ -5809,6 +5810,7 @@ async function threadedSocketRetirement(cluster) {
+           row.openAttempts?.some(open => open.outcome === 'pendingReceipt'));
+         assert.equal(pending.length, 1);
+         const state = await activity();
++        console.log(JSON.stringify({ event: 'retirement-wait-diagnostic', pending: pending.map(row => row.invocationId), state }));
+         assert.equal(state.running, baseline.running);
+         assert.equal(state.waiting, baseline.waiting);
+         assert.equal(state.reservedDescriptors, baseline.reservedDescriptors);

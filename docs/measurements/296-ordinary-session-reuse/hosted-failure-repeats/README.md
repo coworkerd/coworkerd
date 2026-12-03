@@ -1,0 +1,15 @@
+# Published-pair repetitions after hosted failures
+
+Product PR #303 head 49ac06918bc7019c562709927c9494dfe150d56b; tested synthetic merge 3824a677e84d3bedcef729aa76a6ab8f22568e3a (tree 432926d1d2e77f989ac66b094c49477348958b80), matching the original hosted checkout. Kernel 9f375320addb8a8986d11d97540d25da45d726d7, published tag kernel-9f375320addb-run-47065558129-1. Archive verification is recorded in ../published-pin.
+
+Both `durable-threaded-retirement` and `websocket-admission-home` passed 20 fresh-cluster repetitions each. Assertions and deadlines were unchanged. `diagnostic.patch` adds only four logging statements; native binaries were built from the exact merge. Every node had Docker NanoCpus=4000000000 and cgroup cpu.max="400000 100000". This is a per-node quota, not a four-CPU host: the local Docker VM has ten CPUs and no competing scheduled builds. Local Linux ARM64 binaries/macOS Node 26.2.0 driver differ from hosted Linux x86_64/Node 22.23.5. Thus these are constrained local repetitions, not a recreation of every hosted scheduling condition.
+
+`samples.json` preserves all baseline/wait state vectors, per-case PASS and exit status, original full-log SHA256, and per-cluster quota records. Samples 2–20 additionally had identical before/after binary and fixture hashes checked by the runner. Sample 1 was the pilot before that check was added. An initial setup attempt with a mislocated node_modules link failed before either case entered; it remains retained locally and is excluded from the 20. No failing case was discarded.
+
+All baselines were 581632 reserved bytes. Each successful final waiting observation had 588424 (+6792). Six samples (2, 3, 7, 12, 16, 17) first observed equality despite one pending open; two of these had two equal observations before the increase. The existing polling guard recovered without a timeout change. Native socket reservations stayed 557056 and retained attempt bytes stayed 4096 throughout the recorded vectors. This establishes that pending-open visibility and the resource increase can be observed at different polls locally; it does not establish why equality persisted for the hosted two-second failure or what its missing baseline contained.
+
+The original hosted artifact contains neither numeric operand. The deployment artifact shows a completed worker-state GET/404, but no completed version PUT/trial-load record, and no CLI phase output. The added adapter markers were not present historically and successful CLI output is not emitted by this fixture. These repetitions therefore do not locate the original 60-second wait. #308 documents an earlier deployment timeout but does not prove this occurrence has the same cause. Neither failure is classified as excluded, fixed, or predating this change from these passes.
+
+macOS passed on its one rerun after the initial attempt failed to acquire a runner. The two original cluster failures remain retained; separate hosted reruns are still required.
+
+Run `python3 verify.py` to verify the selected evidence and recompute the resource observations.

@@ -1,0 +1,4415 @@
+[
+  {
+    "sample": 1,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (48.7 s)",
+        "originalLogSha256": "94cec21fe43b56616249d682e4683e2603e92daa7bd9ba4adec6151748c2b9a2",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-2.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.4 s)",
+        "originalLogSha256": "b95248d416e04a406803326efe7c4fba9263f612c0c7a49ac66c0bddeef948a3",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-57c322f87f88",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-73da53a325b8",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "beforeAfterHashCheck": "not instrumented in pilot"
+  },
+  {
+    "sample": 2,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (63.8 s)",
+        "originalLogSha256": "7c64838489464ac5316de6b6c327963bed9f8db53627304000bb96ac55064a84",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.6 s)",
+        "originalLogSha256": "d0897c37b9d208661f10c7005a2ea430764b8c6b94eef9b8cd0a4d4fe3344515",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-70f466785946",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-2ce1eda87287",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 3,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (49.1 s)",
+        "originalLogSha256": "48e786859e4e50ae2a517f8e4f8e3951c20d94b784ce186eb5d8a224aa08935f",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.0 s)",
+        "originalLogSha256": "6ea89b9a83871dd33f2de60c11ad4559f4eb817c6d6e08449ed72b3343679012",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-3d83f5f33b0d",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-8e144e75d3e5",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 4,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (48.6 s)",
+        "originalLogSha256": "2d2f8bb6d1526235980335724d37da4e895fc15085b0c84bcb201079fcb7e47f",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-1.1-invocation-10"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (8.0 s)",
+        "originalLogSha256": "1f1c808f9eddb33d599b43e44cd452d505f97714e02267794ec9d2514aecca23",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-1f97ab5f0879",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-603a99c70322",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 5,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (48.7 s)",
+        "originalLogSha256": "733233324da2dc6674676641dc50c456174c1f1c3fb9b9d57853f2a4b5c89eb2",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.3 s)",
+        "originalLogSha256": "d9c102be18c551553b0050645f2756a53c56566c8d367b9e420441be468a5bd6",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-adbd52674361",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-9317d233a5d7",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 6,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (49.3 s)",
+        "originalLogSha256": "939e81760f2c84cd03805833e4ee83528f6c07b146880c04b0e609feeb8a6421",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.0 s)",
+        "originalLogSha256": "d1006737c34f3b5c7ea2bcd60e5020f1cb0b26f050d0d5dff4bb835db7a5f261",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-c25fdde3cf79",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-a491d3145b28",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 7,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (54.1 s)",
+        "originalLogSha256": "61c2f21ec491d8411747c00a409790c58847348b4d973dcc574ccc2ba641e3af",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-1.1-invocation-10"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-1.1-invocation-10"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-1.1-invocation-10"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.5 s)",
+        "originalLogSha256": "adba94d4844f50463486134a54cf20c3db2cf22b8b16892616336e5a87a1384f",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-0b6819b45270",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-1b4c1861f3f8",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 8,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (50.0 s)",
+        "originalLogSha256": "c642e0994d8a4a120e9d246d2f430c4574865da43a0b392078319ecfbb4122ad",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-2.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.0 s)",
+        "originalLogSha256": "f5afcc70abd551e292ae9fa84917ac301d63c1878e68d298fddeaecfd7061569",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-1c9156f35b43",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-9476b191bb1f",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 9,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (48.6 s)",
+        "originalLogSha256": "9e3a04632088f3f2bbda455974ab92cd792b346b8dc02fba857ad1d26af76d83",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.0 s)",
+        "originalLogSha256": "b85ce92081d214e519b983abb84dbb8a402c1bba00cb8795e237b9e53051a1e5",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-82421af42a1b",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-073b0b9a5cb5",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 10,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (48.4 s)",
+        "originalLogSha256": "194e75e87cd8d622637eb3886a123d1a8e71c56c7756dd3bc7747ae21a06f686",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-2.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (6.9 s)",
+        "originalLogSha256": "17bb9eda40d1aa37bebc5b8e580caffdf3205b41b001f37a8d42e02026ad709b",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-97dff9e368ae",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-36dbbc845e52",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 11,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (49.5 s)",
+        "originalLogSha256": "943fcda3fb35c61036bab38b503f9aa400c4207096cd61c99a857ae9b33e193c",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.5 s)",
+        "originalLogSha256": "43d5b7817ad8fb9b48bb11111d851ba573e1458556990bd6a7549fbea9337b61",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-41e4fd41cd18",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-3cf319bb360f",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 12,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (48.3 s)",
+        "originalLogSha256": "ba712807b63198aee6743a82b2f791a45b51e6c2c2e01c0255f683c717b22dbe",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-2.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-2.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.0 s)",
+        "originalLogSha256": "5fff9d5b3b6639669a949c4eec426c863e223ad457cd608cc832b619c45fa3ac",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-2fb99750e2ed",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-1a85dd0b6fa1",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 13,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (48.6 s)",
+        "originalLogSha256": "868f7c14eb54418083fcb14fafe9834deddcdcc2179703853015ad782501b87e",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.0 s)",
+        "originalLogSha256": "277d24564abb147e6e7d5fa13495888fa3fc888309502ee9d32fe5eb0fabc265",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-85e0f7ab27d4",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-6d4c89aafe3e",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 14,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (49.7 s)",
+        "originalLogSha256": "39c598036ca9ec9dd3982dbc3c5d6737ff6893f9886778fd3129ddfa4ce68a77",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (3.1 s)",
+        "originalLogSha256": "74897ee58d2f867bca8f16477ecbb4e30d367fc63cc596406d0a9bde3f90b173",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-82023c1e0317",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-c52747b52f17",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 15,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (49.0 s)",
+        "originalLogSha256": "0810a5b18b853b57e178d2fb72483a745db021252a32aea9855523fbedeb5d8a",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.5 s)",
+        "originalLogSha256": "5a78af32f913e785ff777aabb8854885bd1dffa63f183e591c166a7f838acfc0",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-0ccb15cded8f",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-4c189e2e5f10",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 16,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (49.9 s)",
+        "originalLogSha256": "79c043e9a1bf7163f547c6aa5b738692d7774019e03d1d1313bd2a11f7119eac",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74113859,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74113859,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74113859,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.5 s)",
+        "originalLogSha256": "108ffdc53fffdd8985072e0dc76405777055bbe5548e011225a930dd9e13cce6",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-4f76ffe84152",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-15ee96e013ce",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 17,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (49.3 s)",
+        "originalLogSha256": "b83d624a960b5db0092e626b2c9e46c1d6e6a851e29038942b12ed84e3fad352",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.3 s)",
+        "originalLogSha256": "a50c041cdda944215ca0f2c5b70608edb903c704d7627ffac1b5ccd225b8647b",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-c57c50cbadf0",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-ae2f876ac281",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 18,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (49.4 s)",
+        "originalLogSha256": "f043869d890c105492c8e5930174c1c8e15ad8d1d9d2b2d82353d44accf3e28b",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-1.1-invocation-10"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.1 s)",
+        "originalLogSha256": "059341d7982a06f1e13a731b314774b186102859eaab83eabc10aeb0f4daab5e",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-f14d8b8b8728",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-905d5470f38e",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 19,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (49.9 s)",
+        "originalLogSha256": "74ec24e6e3e7e7d221f28f01ef1a885a6c798879f23956ae6308c6fee2f234e5",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-3.1-invocation-7"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (2.7 s)",
+        "originalLogSha256": "d44b9b90d54dfb106a8d0b3347ed386afb00dd9d6659b2214fadf0bc96f1d612",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-001b7187fb8f",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-4d7c5de39e48",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  },
+  {
+    "sample": 20,
+    "cases": {
+      "durable-threaded-retirement": {
+        "exit": 0,
+        "pass": "PASS durable-threaded-retirement (49.8 s)",
+        "originalLogSha256": "40397649df9cb1602f0d247e0de3495bc557072c7fbce529f640e3954aab1f3a",
+        "events": [
+          {
+            "event": "retirement-baseline-diagnostic",
+            "baseline": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 581632,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          },
+          {
+            "event": "retirement-wait-diagnostic",
+            "pending": [
+              "node-1.1-invocation-10"
+            ],
+            "state": {
+              "trees": 1,
+              "residentRoots": 1,
+              "homes": 1,
+              "placementClosedHomes": 0,
+              "resettingHomes": 0,
+              "maxHomeMemoryBytes": 12,
+              "copies": [
+                {
+                  "home": 1,
+                  "instance": 1,
+                  "residentRoots": 1,
+                  "heapBytes": 0,
+                  "externalBytes": 12,
+                  "resetting": false
+                }
+              ],
+              "sqlSpillBytes": 0,
+              "sqlSpillMaximum": 4294967296,
+              "workerThreads": 1,
+              "maxHomes": 1269,
+              "descriptorBudget": 1048320,
+              "homeReservedDescriptors": 5,
+              "homeReservedBytes": 262144,
+              "homeRetirements": 0,
+              "homeRefusals": 0,
+              "homeResponseSettlingRetries": 0,
+              "homeSettlingClaims": 0,
+              "lastHomeRefusal": null,
+              "lastDurableRefusal": null,
+              "waiting": 0,
+              "running": 1,
+              "waitingBytes": 0,
+              "homeSessions": 0,
+              "nativeSocketReservedBytes": 557056,
+              "nativeSocketReservedDescriptors": 1,
+              "retainedAttemptBytes": 4096,
+              "pendingCommits": 0,
+              "unconfirmedCloseIdentities": 0,
+              "groupCreationRefusals": 0,
+              "idleRetirements": 0,
+              "pressureRetirements": 0,
+              "admissionRetirements": 0,
+              "admissionWalTimeouts": 0,
+              "actorResets": 0,
+              "treeResets": 0,
+              "isolateResets": 0,
+              "reservedDescriptors": 5,
+              "reservedBytes": 588424,
+              "sqliteHeapReservedBytes": 131072,
+              "objectSqliteConnections": 1,
+              "copyMemoryReservedBytes": 74376003,
+              "copyMemoryMaximum": 1165012173,
+              "copyMemoryAdmissionMaximum": 1156623565,
+              "copyAddressReservedBytes": 2097152,
+              "copyAddressMaximum": 2951741440,
+              "copyResidentMaximum": 1840,
+              "overloaded": 0,
+              "expired": 0
+            }
+          }
+        ]
+      },
+      "websocket-admission-home": {
+        "exit": 0,
+        "pass": "PASS websocket-admission-home (7.2 s)",
+        "originalLogSha256": "9a25a27069e27286f0289e40e574fad0200c725113cdb2d5908568da224c8de6",
+        "events": []
+      }
+    },
+    "quotas": [
+      {
+        "project": "coworkerd-test-c1f5526e7746",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-2",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          },
+          {
+            "node": "node-3",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      },
+      {
+        "project": "coworkerd-test-ca14e934c05c",
+        "records": [
+          {
+            "node": "node-1",
+            "nanoCpus": 4000000000,
+            "cpuMax": "400000 100000"
+          }
+        ]
+      }
+    ],
+    "inputs": {
+      "source": "3824a677e84d3bedcef729aa76a6ab8f22568e3a",
+      "kernel": "9f375320addb8a8986d11d97540d25da45d726d7",
+      "files": {
+        "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+        "coworkerd": "75b1696548a747549323c60430de6e4d8ce188a4dea3ffb8ea2caaea9a2366ee",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+        "coworkerd-platform-test": "d4290d47c3a6215738e60a772b0887b7a88d282e07a6034f3ad276fb2a88f4f3",
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75",
+        "cases.mjs": "07a3afdb66df17f73421927f9a1834681fbdbc7a894f390fc1d82c7d2e41224f",
+        "adapter.mjs": "0877a36505d7cbda02c57b021b7028fa831b459527827d5f97a359666b46e07c",
+        "websocket-resource-admission.mjs": "71e89de190c99849e59cd202c62b225eddf0874bb4eb0dd042157b597dbf370b"
+      }
+    },
+    "beforeAfterHashCheck": "passed by runner"
+  }
+]
