@@ -1586,6 +1586,71 @@ void runPeerJournalCreditTests() {
   KJ_REQUIRE(std::filesystem::file_size(journalFile) == appended.appendedBytes);
 
   KJ_REQUIRE(submit(2).wait(io.waitScope).accepted == 2);
+  {
+    auto& buffer = log.incoming.at(stream);
+    const auto location = buffer.positions.at(1).journalLocation;
+    KJ_REQUIRE(location.has_value());
+    // Exercise the normal append entry point with a synced disk-only
+    // receipt. The node's payload eviction is wired separately.
+    const auto payload = std::exchange(buffer.held.at(1), {});
+    buffer.bytes -= payload.size();
+    log.incomingBytes -= payload.size();
+    const auto limit = log.settings.config.peerBufferBytes;
+    log.settings.config.peerBufferBytes = log.incomingBytes;  // Record 2 fills the ordinary payload budget.
+    KJ_REQUIRE(!log.incomingRoom(1));
+    const auto diskBefore = worker->snapshot();
+    constexpr auto unreadable = "full: the peer journal could not verify a persistent retry";
+    {
+      // A live worker result makes readSynced throw before returning a
+      // promise. The protocol reports a refusal and releases its reservation.
+      const auto staged = worker->readSynced(*location, SOURCE, 1).wait(io.waitScope);
+      KJ_REQUIRE(staged.entry().encoded == payload);
+      const auto refused = submit(1).wait(io.waitScope);
+      KJ_REQUIRE(refused.accepted == 0 && refused.refusal == unreadable);
+    }
+    const auto diskExact = submit(1).wait(io.waitScope);
+    KJ_REQUIRE(diskExact.accepted == 1 && diskExact.refusal.empty());
+    const auto diskConflict = log.appendPersistentIncoming(stream, frameRecords({encodeLogRecord(conflict)}), false, 0)
+        .wait(io.waitScope);
+    KJ_REQUIRE(diskConflict.accepted == 0 && diskConflict.refusal.starts_with("conflicting"));
+    const auto diskPrefix = log.appendPersistentIncoming(stream, std::string_view(retryBytes).substr(0, splitAt), true, 0)
+        .wait(io.waitScope);
+    KJ_REQUIRE(diskPrefix.accepted == 0 && diskPrefix.refusal.starts_with("full:"));
+    const auto diskContinuation =
+        log.appendPersistentIncoming(stream, std::string_view(retryBytes).substr(splitAt), false, splitAt)
+        .wait(io.waitScope);
+    KJ_REQUIRE(diskContinuation.accepted == 0 && diskContinuation.refusal.starts_with("full:"));
+    {
+      PausedIo reading(nextReadGate);
+      auto pending = submit(1);
+      reading.wait(timer, io.waitScope);
+      auto busy = submit(1);
+      KJ_REQUIRE(!pending.poll(io.waitScope) && !busy.poll(io.waitScope));
+      reading.resume();
+      KJ_REQUIRE(pending.wait(io.waitScope).accepted == 1);
+      const auto refused = busy.wait(io.waitScope);
+      KJ_REQUIRE(refused.accepted == 0 && refused.refusal == "full: peer journal recovery staging is in use");
+    }
+    {
+      PausedIo reading(nextReadGate);
+      auto pending = submit(1);
+      reading.wait(timer, io.waitScope);
+      stream = open();
+      reading.resume();
+      const auto stale = pending.wait(io.waitScope);
+      KJ_REQUIRE(stale.accepted == 0 && stale.refusal == "this persistent stream was retired");
+      const auto afterReconnect = submit(1).wait(io.waitScope);
+      KJ_REQUIRE(afterReconnect.accepted == 1 && afterReconnect.refusal.empty());
+    }
+    KJ_REQUIRE(worker->snapshot().appendedBytes == diskBefore.appendedBytes &&
+        worker->snapshot().reservedBytes == diskBefore.reservedBytes && log.pendingPeerAppendBytes == 0);
+    KJ_REQUIRE(log.peerRecoveryStaging.expired() && log.incoming.at(stream).held.at(1).empty());
+    auto& current = log.incoming.at(stream);
+    current.held.at(1) = payload;
+    current.bytes += payload.size();
+    log.incomingBytes += payload.size();
+    log.settings.config.peerBufferBytes = limit;
+  }
   const auto beforeFailedSync = worker->snapshot();
   failNextDataSync = true;
   worker->advanceClockForTest(interval / 2);

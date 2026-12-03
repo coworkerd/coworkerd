@@ -94,6 +94,8 @@ public:
   kj::Promise<Receipt> append(Validated record, Clock::time_point admittedAt);
   // One off-loop read from a generation covered by a completed sync. Refuse
   // while an earlier read or its result holds the one-frame staging slot.
+  // Admission refusals throw synchronously from this call. The returned
+  // promise reports failures that occur on the read worker.
   // The caller rechecks live fences, controls and eligibility after the read
   // and reserves its own staging for any copies retained after this result.
   kj::Promise<StagedRead> readSynced(

@@ -38,6 +38,7 @@ public:
   struct Position {
     uint64_t offset;
     uint64_t end;
+    bool operator==(const Position&) const = default;
   };
 
   struct Entry {
@@ -134,6 +135,7 @@ private:
 struct PeerJournalDataLocation {
   uint64_t generation;
   PeerJournalFile::Position frame;
+  bool operator==(const PeerJournalDataLocation&) const = default;
 };
 
 struct PeerJournalControl {

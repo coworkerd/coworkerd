@@ -750,12 +750,14 @@ private:
     // An uncompleted retry is compared at admission so pipelined calls can
     // release their payloads before the ordered completion runs.
     struct HeldRetry { uint64_t sequence; size_t nextOffset; };
+    struct HeldMatch { uint64_t sequence; bool diskOnly; uint32_t framedLength = 0; };
     std::optional<HeldRetry> heldRetry;
     bool needsAppendStart = false;
-    std::optional<uint64_t> matchHeldAppend(std::string_view chunk, bool partial, uint32_t recordOffset);
+    std::optional<HeldMatch> matchHeldAppend(std::string_view chunk, bool partial, uint32_t recordOffset);
     uint64_t acceptedSeq = 0, droppedTo = 0, bytes = 0, records = 0, refusedRecords = 0;
     double openedAtMs = 0, lastAppendMs = 0;
     std::string fragment;                  // the pieces of a record whose last call has not come yet
+    // An empty payload with a journal receipt denotes a disk-only record.
     std::map<uint64_t, std::string> held;  // nodeSeq -> the encoded record
     struct HeldPosition {
       LogRecord record;  // validated metadata without frame/header bytes
@@ -801,6 +803,11 @@ private:
   kj::Promise<AppendResult> appendPersistentRecord(
       uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset,
       std::chrono::steady_clock::time_point admittedAt);
+  struct JournalRetry {
+    uint64_t sequence, receiverEpoch;
+    PeerJournalDataLocation location;
+  };
+  kj::Promise<AppendResult> retryPersistentJournal(uint64_t streamId, JournalRetry retry, std::string encoded);
 
   void taskFailed(kj::Exception&& error) override;
   void log(const std::string& event, const std::string& fields) const;
@@ -872,6 +879,7 @@ private:
   // ---- the channel to a durable process ----
   friend struct DurableLogChannelTest;
   friend struct DurableTailTest;
+  friend void runPeerJournalCreditTests();
   kj::Promise<void> readChannel(Channel& channel);
   bool consumeChannelInbox(Channel& channel, bool sliced);
   void onMessage(Channel& channel, std::string_view message);
@@ -1448,6 +1456,10 @@ private:
   bool stopped = false;
   std::map<uint64_t, InFlight> inFlight;         // nodeSeq -> what waits for its peers
   uint64_t nextStreamId = 0, incomingBytes = 0, pendingPeerAppendBytes = 0;
+  // One reservation per holder for peer journal recovery staging. Hold it
+  // from admission until the job has used the staged bytes.
+  struct PeerRecoveryStaging {};
+  std::weak_ptr<PeerRecoveryStaging> peerRecoveryStaging;
   static constexpr size_t MAX_PENDING_PEER_APPEND_CALLS = 4096;
   static constexpr size_t MAX_PENDING_PEER_APPEND_CALLS_PER_OWNER = MAX_PENDING_PEER_APPEND_CALLS / 4;
   size_t pendingPeerAppendCalls = 0;
