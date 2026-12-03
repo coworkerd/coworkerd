@@ -444,8 +444,32 @@ A later healthy-store run on the merged retry change in #224 passed direct init 
 both RustFS and SeaweedFS. It observed no complete 503 replies in either separate relay fixture.
 [Post-#224 comparison](../object-storage-acceptance.md#healthy-comparison-after-the-client-retry-change)
 
-RustFS is currently unsupported because healthy-store qualification has recorded failures and cross-host
-operation and storage faults during writes remain unverified. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
+A build from commit `1e4192a4` then passed all six compatibility cases on RustFS 1.0.7 and SeaweedFS 4.48
+on the same hosted machine. The cases covered the native storage check, quickstart, deployment
+and tenant index convergence, S3 consistency and identities, SQL atomicity, Durable Object owner
+takeover and peer acknowledgement. Each direct probe reported 20 successful creates, 140 failed
+preconditions and zero terminal errors. Product recovery ran with the storage members healthy.
+[Six-case comparison and build receipt](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7387351916)
+
+RustFS 1.0.7 can be used within the tested single-host scope. Later builds with changes to the distributed
+lock were outside this evaluation. The direct S3 probes observed one winner and consistent read-back
+for the completed conditional create and replacement rounds. In the hosted paired baseline, the
+client-observed median for conditional creates on one key was 13 ms with two writers (two of 16
+replies took about 1.3 s) and 1.283 s with sixteen writers (128 replies).
+The four-member setup still uses RustFS's distributed lock. Under heavier concurrent writes to one
+bucket, the shared lock can time out and return HTTP 503 even when all storage members run on one
+machine. Coworkerd 0.6.1 uses bounded retries with backoff on retryable 503 responses and reads back a
+conditional create to check its outcome. If the retries run out, the request can still fail. If the
+store acknowledges two different bodies for one key or loses an acknowledged object, Coworkerd
+cannot repair the inconsistency through retries.
+[Upstream lock report](https://github.com/rustfs/rustfs/issues/9329) ·
+[Coworkerd assessment](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7386857782)
+
+Operation across hosts is unverified. The tests did not cover a RustFS member being killed, paused or
+restarted during writes, a partition between storage members and its healing, or a restart of the
+whole store. The tests provide no guarantee of one winner per conditional write, consistent winner
+read-back across gateways, or survival of acknowledged writes under those conditions.
+[Distributed qualification](https://github.com/coworkerd/coworkerd/issues/318)
 
 For evaluation, create an IAM user for the control plane and a separate IAM user for each Coworkerd node. Use the
 [deploy policy](../../tests/cluster/storage/rustfs-deploy-policy.json) for the control plane and the
