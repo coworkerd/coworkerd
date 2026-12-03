@@ -9,9 +9,10 @@ export async function statelessCpuGrowth(cluster) {
   const iterations = 200_000;
   let checksum = 7;
   for (let i = 0; i < iterations; ++i) checksum = Math.imul(checksum ^ i, 1664525) + 1013904223 | 0;
-  await cluster.deploy(tenant, 'busy', `export default { fetch(request) {
+  await cluster.deploy(tenant, 'busy', `export default { async fetch(request) {
     let checksum = 7;
     for (let i = 0; i < ${iterations}; ++i) checksum = Math.imul(checksum ^ i, 1664525) + 1013904223 | 0;
+    if (new URL(request.url).searchParams.get('hold') === 'true') await scheduler.wait(1000);
     return Response.json({id: new URL(request.url).searchParams.get('id'), checksum, node: request.cf.nodeId});
   } };`);
   const snapshot = async () => {
@@ -37,13 +38,15 @@ export async function statelessCpuGrowth(cluster) {
       }
     })();
     monitor.catch(() => {});
+    // One lane keeps a response live across lifecycle publication while the
+    // other 31 continuously exercise CPU work and owner reselection.
     const end = performance.now() + 8000;
     try {
-      await Promise.all(Array.from({length: 32}, async () => {
+      await Promise.all(Array.from({length: 32}, async (_, lane) => {
         do {
           const id = String(++sequence);
           try {
-            const reply = await request(cluster.urls[node], '/' + workerId + '?id=' + id);
+            const reply = await request(cluster.urls[node], '/' + workerId + '?id=' + id + '&hold=' + (lane === 0));
             statuses[reply.status] = (statuses[reply.status] ?? 0) + 1;
             assert.equal(reply.status, 200, id + ' ' + reply.text);
             assert.deepEqual(JSON.parse(reply.text), {id, checksum, node});
@@ -72,7 +75,8 @@ export async function statelessCpuGrowth(cluster) {
     rounds.push(record);
     console.log(JSON.stringify(record));
     if (firstError) throw firstError;
-    assert.ok(Object.values(peaks).some(cpu => cpu >= 700), 'the real CPU workload crosses the growth gate');
+    assert.ok(Object.values(peaks).filter(cpu => cpu >= 700).length >= 2,
+      'both copies must cross the CPU growth gate under the real workload');
     assert.ok(bothActive, 'two copies must serve overlapping calls');
     if (retainedCopies) assert.ok(retainedCopies.filter(id => activeInstances.has(id)).length >= 2,
       'both retained copies return to serve requests');
