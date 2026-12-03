@@ -1856,6 +1856,93 @@ void runPeerJournalCreditTests() {
       KJ_REQUIRE(reader.matchesRetryChunk(location.frame, SOURCE, sequence, uint32_t(at),
           restored.retryChunkChecksums[i], chunk));
     }
+
+    // Set up a synced, uncredited receipt with no resident payload. Eviction
+    // itself is exercised by the separate cluster acceptance case.
+    auto& buffer = holder.incoming.at(id);
+    auto& resident = buffer.held.at(sequence);
+    buffer.bytes -= resident.size();
+    holder.incomingBytes -= resident.size();
+    std::string().swap(resident);
+    buffer.acceptedSeq = 1;
+    buffer.uncredited.insert(sequence);
+    holder.settings.config.peerBufferBytes = holder.incomingBytes;
+    KJ_REQUIRE(!holder.incomingRoom(1));
+    const auto before = fragmentWorker->snapshot();
+    const auto piece = [&](size_t index) {
+      return std::string_view(framed).substr(index * APPEND_CHUNK_BYTES, APPEND_CHUNK_BYTES);
+    };
+    const auto send = [&](size_t index, std::string_view bytes) {
+      return holder.appendPersistentIncoming(id, bytes, index < 2, uint32_t(index * APPEND_CHUNK_BYTES));
+    };
+    const auto verifyPartial = [&](DurableLog::AppendResult reply) {
+      KJ_REQUIRE(reply.accepted == 1 && reply.refusal.empty() && buffer.uncredited.contains(sequence));
+    };
+
+    auto wrongLength = std::string(piece(0));
+    wrongLength.front() ^= 1;
+    const auto wrongPrefix = send(0, wrongLength).wait(io.waitScope);
+    KJ_REQUIRE(wrongPrefix.accepted == 0 && wrongPrefix.refusal.starts_with("conflicting"));
+    KJ_REQUIRE(holder.peerRecoveryStaging.expired());
+
+    verifyPartial(send(0, piece(0)).wait(io.waitScope));
+    // A partial record may sit idle without keeping the global staging slot.
+    KJ_REQUIRE(holder.peerRecoveryStaging.expired());
+    {
+      PausedIo reading(nextReadGate);
+      auto conflicting = std::string(piece(1));
+      conflicting.back() ^= 1;
+      auto middle = send(1, conflicting);
+      auto last = send(2, piece(2));
+      reading.wait(timer, io.waitScope);
+      KJ_REQUIRE(!middle.poll(io.waitScope) && !last.poll(io.waitScope));
+      reading.resume();
+      const auto mismatch = middle.wait(io.waitScope);
+      const auto skipped = last.wait(io.waitScope);
+      KJ_REQUIRE(mismatch.accepted == 0 && mismatch.refusal.starts_with("conflicting"));
+      KJ_REQUIRE(skipped.accepted == 0 && skipped.refusal.starts_with("full:"));
+      KJ_REQUIRE(buffer.uncredited.contains(sequence) && holder.peerRecoveryStaging.expired());
+    }
+    {
+      PausedIo reading(nextReadGate);
+      auto first = send(0, piece(0));
+      auto second = send(1, piece(1));
+      reading.wait(timer, io.waitScope);
+      KJ_REQUIRE(!first.poll(io.waitScope) && !second.poll(io.waitScope));
+      {
+        const auto staging = holder.peerRecoveryStaging.lock();
+        KJ_REQUIRE(staging != nullptr && staging->retryBytes == 2 * APPEND_CHUNK_BYTES);
+      }
+      reading.resume();
+      verifyPartial(first.wait(io.waitScope));
+      // This is the sender's normal window: the first reply makes room for
+      // the last piece even if the second comparison is still pending.
+      auto last = send(2, piece(2));
+      const auto secondReply = second.wait(io.waitScope);
+      KJ_REQUIRE(secondReply.accepted == 1 && secondReply.refusal.empty());
+      const auto confirmed = last.wait(io.waitScope);
+      KJ_REQUIRE(confirmed.accepted == sequence && confirmed.refusal.empty() && !buffer.uncredited.contains(sequence));
+    }
+    const auto after = fragmentWorker->snapshot();
+    KJ_REQUIRE(after.appendedBytes == before.appendedBytes && after.reservedBytes == before.reservedBytes &&
+        buffer.held.at(sequence).empty() && holder.pendingPeerAppendBytes == 0 && holder.peerRecoveryStaging.expired());
+
+    // An exclusion or retirement during the final read must win over the
+    // completed comparison. Exercise the same removal as a protected TRIM.
+    buffer.acceptedSeq = 1;
+    buffer.uncredited.insert(sequence);
+    verifyPartial(send(0, piece(0)).wait(io.waitScope));
+    verifyPartial(send(1, piece(1)).wait(io.waitScope));
+    {
+      PausedIo reading(nextReadGate);
+      auto pending = send(2, piece(2));
+      reading.wait(timer, io.waitScope);
+      holder.trimIncoming(id, sequence);
+      reading.resume();
+      const auto stale = pending.wait(io.waitScope);
+      KJ_REQUIRE(stale.accepted == 0 && stale.refusal == "the persistent record was retired");
+    }
+    KJ_REQUIRE(!buffer.held.contains(sequence) && holder.peerRecoveryStaging.expired());
   }
 }
 
