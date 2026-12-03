@@ -1,0 +1,35 @@
+{
+  "architecture": "linux-x86_64",
+  "coworkerdCommit": "77f0887a3acb7d1f6ee50c2ce29d3374fa00af6b",
+  "files": {
+    "allowlist/allowlist.json": "ff1bbb78292173394223988455e2f8777ebb292a9e0bf0fccff79e5ec816011e",
+    "allowlist/coworkerd-syscalls-startup.txt": "ebac386c7b746aa308ed7020a38ba99a2329551ce3e505e7b1d8a70e501e7e0a",
+    "allowlist/coworkerd-syscalls-steady.txt": "c3ae57424d0976f819ad1d8f4863d233102e799843740f30c4c3d56eff6b603a",
+    "coworkerd-threaded": "f854d8094e475c0e3ef8b30cebbe878c00a8ecb9430d2cc84812503061b08940",
+    "workerd": "8d929bc14c5ac86997a08bc8d71676c23e0de936ca23286d92166e9f7ff0a6b4"
+  },
+  "githubActions": {
+    "repository": "coworkerd/coworkerd",
+    "runAttempt": 1,
+    "runId": 47065558129,
+    "url": "https://github.com/coworkerd/coworkerd/actions/runs/47065558129/attempts/1",
+    "workflowCommit": "855995f5be5b8771edb938d1ffb7ab23c9b7fc8b"
+  },
+  "releaseTag": "kernel-9f375320addb",
+  "toolchain": {
+    "bazelVersion": "bazel 9.3.1",
+    "bazeliskSha256": "a248ae2b2b62b5baebb748f6fba7203bff1a27e5d01b55399a8406744cb539e8",
+    "config": "release",
+    "inputSha256": {
+      ".bazelrc": "93afb996b8e32d4622b8a56e08e6dfc29b6e0717a0e0660bc609440290d4e64f",
+      ".bazelversion": "ea5c03ac72d50565d704d4bb619237f8cdbd0f1f72f91c49762e66521e9a6126",
+      "MODULE.bazel": "7706c03c030a14e417bc7cf2900d6800c8d8ea7be989940d066a3a7e61590cef",
+      "MODULE.bazel.lock": "aa3087321aeca165e953d6976da8887c2cd881a9a8d2f83eb80b3af2d4e76904",
+      "build/deps/llvm.MODULE.bazel": "4e933a775953c7ec66f4f2eca7fca1e3abc8c9e026301deb1d9ed678d00e7cf3",
+      "build/deps/rust.MODULE.bazel": "878bd0a0e10b2f8f2d218cb7abd9aa96b4922eb32103c2179d7cac9e701d4844"
+    },
+    "stamped": false
+  },
+  "workerdCommit": "9f375320addb8a8986d11d97540d25da45d726d7",
+  "workerdTree": "0fb0b93ebab86b2ccb1055dc18526470b6666d9f"
+}
