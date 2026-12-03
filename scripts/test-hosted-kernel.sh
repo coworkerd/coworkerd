@@ -71,7 +71,7 @@ if missing or failed or skipped:
     raise SystemExit(f"Expected all unit tests to pass with zero skips. Missing tests: {sorted(missing)}")
 PY
 if [[ ${FULL_CLUSTER:-false} == true ]]; then
-  node tests/cluster/run.mjs "$kernel" 2>&1 | tee -a "$stage/cluster.log"
+  bash "$control/with-launcher-sandbox.sh" node tests/cluster/run.mjs "$kernel" 2>&1 | tee -a "$stage/cluster.log"
 fi
 COWORKERD_CLUSTER_FATAL_TEST_BINARY="$fatal_test" \
   node tests/cluster/run.mjs "$kernel" fatal-attribution 2>&1 | tee -a "$stage/cluster.log"
