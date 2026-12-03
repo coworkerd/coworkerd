@@ -1,0 +1,229 @@
+{
+  "runtimeProduct": "e3cda7d7a74879e9293cf6a069911b3827d32448",
+  "baselineKernel": "bdebde7dbece225ca3ce81f4e282bc200f48b34c",
+  "fixedKernel": "db6c38eb3",
+  "protocol": "single node; c32; 4 CPU quota; 4GiB; original 700-permille gate; two 8-second rounds with idle owner exit between; final fixture holds one lane response for1s while31 sustain CPU",
+  "runs": [
+    {
+      "label": "baseline-cluster-1",
+      "exit": 1,
+      "binariesSha256": {
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "edbc5613ef9844478f8b55adc396794362986488cbbaa4d88dd341be43b3f5c9",
+        "coworkerd": "c782bdb5ad65ce5261275c3ca6df61b38b0ea4a396b58be11747868d8401fb8c",
+        "coworkerd-apiserver": "0b258a96e8e2f901a75a9495d844adab59433e79fcdddc4806d7a0b7a4c409b8",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4"
+      },
+      "fixtureSha256": "d0c8fd113e1111c4690114483372383c8938db8d5cb0f822ed58cc839a86e807",
+      "privateFullLogSha256": "46affc94ba75340dc7d66de391e64f335dcc306049aef2f46efb01a833ac274e",
+      "outcomeLines": [
+        "FAIL stateless-cpu-growth",
+        "AssertionError [ERR_ASSERTION]: 2236 {\"code\":\"PLACEMENT_EXHAUSTED\",\"reason\":\"all candidates rejected or unavailable\",\"loadBand\":\"green\",\"inFlight\":55,\"limit\":0,\"avoidMs\":100,\"status\":503,\"dispatched\":false,\"retryable\":true,\"attempts\":[{\"nodeId\":\"node-1\",\"failure\":{\"code\":\"PROCESS_UNAVAILABLE\",\"reason\":\"native execution owner unavailable before submission\",\"loadBand\":\"green\",\"inFlight\":56,\"limit\":0,\"avoidMs\":100,\"status\":503,\"dispatched\":false,\"retryable\":true}}],\"hopsExhausted\":false,\"error\":\"execution rejected before start\"}",
+        "1 executed, 1 failed"
+      ],
+      "rounds": [
+        {
+          "event": "stateless-cpu-growth",
+          "round": 0,
+          "statuses": {
+            "200": 11736,
+            "503": 6991
+          },
+          "peaks": {
+            "0": 0,
+            "1": 712,
+            "2": 709
+          },
+          "bothActive": true
+        }
+      ]
+    },
+    {
+      "label": "fixed-cluster-1",
+      "exit": 1,
+      "binariesSha256": {
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "2de8ffeaef0ce7274847e1cf779a676706f36517a0f92b2959732beec2f61842",
+        "coworkerd": "c782bdb5ad65ce5261275c3ca6df61b38b0ea4a396b58be11747868d8401fb8c",
+        "coworkerd-apiserver": "0b258a96e8e2f901a75a9495d844adab59433e79fcdddc4806d7a0b7a4c409b8",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4"
+      },
+      "fixtureSha256": "d0c8fd113e1111c4690114483372383c8938db8d5cb0f822ed58cc839a86e807",
+      "privateFullLogSha256": "c461d75ef2e8b120478911f1efff94b6e9590c9276e37f62df7367d1e71601af",
+      "outcomeLines": [
+        "FAIL stateless-cpu-growth",
+        "AssertionError [ERR_ASSERTION]: two copies must serve overlapping calls",
+        "1 executed, 1 failed"
+      ],
+      "rounds": [
+        {
+          "event": "stateless-cpu-growth",
+          "round": 0,
+          "statuses": {
+            "200": 13630
+          },
+          "peaks": {
+            "1": 755,
+            "2": 809
+          },
+          "bothActive": false
+        }
+      ]
+    },
+    {
+      "label": "baseline-cluster-2",
+      "exit": 1,
+      "binariesSha256": {
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "edbc5613ef9844478f8b55adc396794362986488cbbaa4d88dd341be43b3f5c9",
+        "coworkerd": "c782bdb5ad65ce5261275c3ca6df61b38b0ea4a396b58be11747868d8401fb8c",
+        "coworkerd-apiserver": "0b258a96e8e2f901a75a9495d844adab59433e79fcdddc4806d7a0b7a4c409b8",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4"
+      },
+      "fixtureSha256": "6886d63190fe5402da23c079bcb2b8fd7d725f98f4f8381f18d88d18393f04c0",
+      "privateFullLogSha256": "862c6ecb2949b21d44c3c8ea24d8b490d540ea7a14baa02c45078ebba10269f5",
+      "outcomeLines": [
+        "FAIL stateless-cpu-growth",
+        "AssertionError [ERR_ASSERTION]: 2170 {\"code\":\"PLACEMENT_EXHAUSTED\",\"reason\":\"all candidates rejected or unavailable\",\"loadBand\":\"green\",\"inFlight\":49,\"limit\":0,\"avoidMs\":100,\"status\":503,\"dispatched\":false,\"retryable\":true,\"attempts\":[{\"nodeId\":\"node-1\",\"failure\":{\"code\":\"PROCESS_UNAVAILABLE\",\"reason\":\"native execution owner unavailable before submission\",\"loadBand\":\"green\",\"inFlight\":50,\"limit\":0,\"avoidMs\":100,\"status\":503,\"dispatched\":false,\"retryable\":true}}],\"hopsExhausted\":false,\"error\":\"execution rejected before start\"}",
+        "1 executed, 1 failed"
+      ],
+      "rounds": [
+        {
+          "event": "stateless-cpu-growth",
+          "round": 0,
+          "statuses": {
+            "200": 6171,
+            "503": 16745
+          },
+          "peaks": {
+            "1": 799,
+            "2": 846
+          },
+          "bothActive": false
+        }
+      ]
+    },
+    {
+      "label": "fixed-cluster-2",
+      "exit": 1,
+      "binariesSha256": {
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "2de8ffeaef0ce7274847e1cf779a676706f36517a0f92b2959732beec2f61842",
+        "coworkerd": "c782bdb5ad65ce5261275c3ca6df61b38b0ea4a396b58be11747868d8401fb8c",
+        "coworkerd-apiserver": "0b258a96e8e2f901a75a9495d844adab59433e79fcdddc4806d7a0b7a4c409b8",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4"
+      },
+      "fixtureSha256": "6886d63190fe5402da23c079bcb2b8fd7d725f98f4f8381f18d88d18393f04c0",
+      "privateFullLogSha256": "392be76aae6070d3868e8479e080eff0115b394b6f7a445515dbdf77bd0f30a2",
+      "outcomeLines": [
+        "FAIL stateless-cpu-growth",
+        "AssertionError [ERR_ASSERTION]: two copies must serve overlapping calls",
+        "1 executed, 1 failed"
+      ],
+      "rounds": [
+        {
+          "event": "stateless-cpu-growth",
+          "round": 0,
+          "statuses": {
+            "200": 12827
+          },
+          "peaks": {
+            "0": 0,
+            "1": 862,
+            "2": 867
+          },
+          "bothActive": true
+        },
+        {
+          "event": "stateless-cpu-growth",
+          "round": 1,
+          "statuses": {
+            "200": 12741
+          },
+          "peaks": {
+            "1": 868,
+            "2": 857
+          },
+          "bothActive": false
+        }
+      ]
+    },
+    {
+      "label": "baseline-cluster-3",
+      "exit": 1,
+      "binariesSha256": {
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "edbc5613ef9844478f8b55adc396794362986488cbbaa4d88dd341be43b3f5c9",
+        "coworkerd": "c782bdb5ad65ce5261275c3ca6df61b38b0ea4a396b58be11747868d8401fb8c",
+        "coworkerd-apiserver": "0b258a96e8e2f901a75a9495d844adab59433e79fcdddc4806d7a0b7a4c409b8",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4"
+      },
+      "fixtureSha256": "bb443e70df2f99633501fd7dd74dc05bb31ad0bb5cbe4426d511497979a953ee",
+      "privateFullLogSha256": "1f68d97052bc77afd331e8500920116b4e75ccb7ce1448c5b6e827ded65b4a48",
+      "outcomeLines": [
+        "FAIL stateless-cpu-growth",
+        "AssertionError [ERR_ASSERTION]: 2048 {\"code\":\"PLACEMENT_EXHAUSTED\",\"reason\":\"all candidates rejected or unavailable\",\"loadBand\":\"green\",\"inFlight\":50,\"limit\":0,\"avoidMs\":100,\"status\":503,\"dispatched\":false,\"retryable\":true,\"attempts\":[{\"nodeId\":\"node-1\",\"failure\":{\"code\":\"PROCESS_UNAVAILABLE\",\"reason\":\"native execution owner unavailable before submission\",\"loadBand\":\"green\",\"inFlight\":51,\"limit\":0,\"avoidMs\":100,\"status\":503,\"dispatched\":false,\"retryable\":true}}],\"hopsExhausted\":false,\"error\":\"execution rejected before start\"}",
+        "1 executed, 1 failed"
+      ],
+      "rounds": [
+        {
+          "event": "stateless-cpu-growth",
+          "round": 0,
+          "statuses": {
+            "200": 9893,
+            "503": 10324
+          },
+          "peaks": {
+            "1": 736,
+            "2": 755
+          },
+          "bothActive": true
+        }
+      ]
+    },
+    {
+      "label": "fixed-cluster-3",
+      "exit": 0,
+      "binariesSha256": {
+        "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+        "coworkerd-threaded": "2de8ffeaef0ce7274847e1cf779a676706f36517a0f92b2959732beec2f61842",
+        "coworkerd": "c782bdb5ad65ce5261275c3ca6df61b38b0ea4a396b58be11747868d8401fb8c",
+        "coworkerd-apiserver": "0b258a96e8e2f901a75a9495d844adab59433e79fcdddc4806d7a0b7a4c409b8",
+        "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4"
+      },
+      "fixtureSha256": "bb443e70df2f99633501fd7dd74dc05bb31ad0bb5cbe4426d511497979a953ee",
+      "privateFullLogSha256": "0ff69606dd62ff6735e47dd394e72543b971c9bfca320890f139d792dd4bc700",
+      "outcomeLines": [
+        "PASS stateless-cpu-growth (26.2 s)",
+        "1 executed, 0 failed"
+      ],
+      "rounds": [
+        {
+          "event": "stateless-cpu-growth",
+          "round": 0,
+          "statuses": {
+            "200": 13863
+          },
+          "peaks": {
+            "0": 0,
+            "1": 716,
+            "2": 780
+          },
+          "bothActive": true
+        },
+        {
+          "event": "stateless-cpu-growth",
+          "round": 1,
+          "statuses": {
+            "200": 14011
+          },
+          "peaks": {
+            "1": 725,
+            "2": 761
+          },
+          "bothActive": true
+        }
+      ]
+    }
+  ]
+}
