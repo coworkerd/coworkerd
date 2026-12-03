@@ -927,12 +927,17 @@ to copies whose disks keep up. [Maintainer ruling](https://github.com/coworkerd/
   journal path when the index fills first. Apply the same budget at startup. If retained records will
   not fit, keep the journal and report incomplete coverage.
 
-  Plan holder working memory as the sum of the payload budget, the index budget and recovery staging.
+  Plan holder working memory as the sum of the payload budget, the index budget, recovery staging
+  and one outbound disk-backed tail reply.
   Share one recovery staging reservation per node. Size it at twice the larger of the normal 32 MiB
   page and the current RPC-safe single-record bound, plus 4 MiB for framing and validation scratch.
   This covers a page and its read or RPC copy and leaves room for a historical maximum-size record
   even when the current admission budget is smaller. Serialize or limit concurrent recovery work
-  within that reservation, including startup reads. The three budgets total about 452 MiB at defaults.
+  within that reservation, including startup reads. Separately, reserve space for one serialized
+  disk-backed tail reply per node while it is queued or being written. It can overlap staging for
+  another page. Budget the larger of a normal 32 MiB page and an RPC-safe maximum-size record, with
+  RPC framing, about 64 MiB. The payload, index, staging and outbound budgets total about 516 MiB
+  at defaults.
   A full or failed journal uses the existing retry and confirmation timeout path. Upload failure,
   node departure and age leave unretired data in the disk budget.
 
