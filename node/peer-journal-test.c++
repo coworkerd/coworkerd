@@ -393,17 +393,23 @@ void readsPinnedJournalFrame(const std::filesystem::path& directory) {
   KJ_REQUIRE(kj::runCatchingExceptions([&] { pinned.read(first); }) != nullptr);
 }
 
-void comparesBoundedRetryChunks(const std::filesystem::path& path) {
-  constexpr uint32_t limit = 3 * APPEND_CHUNK_BYTES;
+std::string encodedRetryRecord(uint64_t sequence) {
   LogRecord record;
   record.kind = LogRecordKind::FRAMES;
   record.nodeEpoch = SOURCE.nodeEpoch;
-  record.nodeSeq = 12;
+  record.nodeSeq = sequence;
+  record.objectName = "objects/fragmented-record";
   record.firstFrame = 1;
   record.frames = 1024;
   record.pageSize = 8192;
   record.frameBytes.resize(record.frames * (24 + record.pageSize), 'w');
-  const auto encoded = encodeLogRecord(record);
+  return encodeLogRecord(record);
+}
+
+void comparesBoundedRetryChunks(const std::filesystem::path& path) {
+  constexpr uint32_t limit = 3 * APPEND_CHUNK_BYTES;
+  constexpr uint64_t sequence = 12;
+  const auto encoded = encodedRetryRecord(sequence);
   constexpr size_t lengthBytes = 4;
   KJ_REQUIRE(encoded.size() + lengthBytes > 2 * APPEND_CHUNK_BYTES && encoded.size() < limit);
   PeerJournalFile::Position position;
@@ -424,7 +430,7 @@ void comparesBoundedRetryChunks(const std::filesystem::path& path) {
     observedReadBytes = &bytesRead;
     KJ_DEFER(observedReadBytes = nullptr);
 #endif
-    const bool exact = reader.matchesRetryChunk(position, SOURCE, record.nodeSeq, wireOffset, crc32c(chunk), chunk);
+    const bool exact = reader.matchesRetryChunk(position, SOURCE, sequence, wireOffset, crc32c(chunk), chunk);
 #ifdef __linux__
     KJ_REQUIRE(bytesRead >= chunk.size() && bytesRead <= chunk.size() + 256,
         "read one selected chunk and its small identity prefix", bytesRead, chunk.size());
@@ -439,17 +445,17 @@ void comparesBoundedRetryChunks(const std::filesystem::path& path) {
   changed.back() ^= 1;
   auto otherReceiver = SOURCE;
   ++otherReceiver.receiverEpoch;
-  KJ_REQUIRE(!reader.matchesRetryChunk(position, SOURCE, record.nodeSeq, final, crc32c(tail), changed));
-  KJ_REQUIRE(!reader.matchesRetryChunk(position, SOURCE, record.nodeSeq, final, crc32c(tail), tail.substr(1)));
-  KJ_REQUIRE(!reader.matchesRetryChunk(position, SOURCE, record.nodeSeq, final + 1, crc32c(tail), tail));
+  KJ_REQUIRE(!reader.matchesRetryChunk(position, SOURCE, sequence, final, crc32c(tail), changed));
+  KJ_REQUIRE(!reader.matchesRetryChunk(position, SOURCE, sequence, final, crc32c(tail), tail.substr(1)));
+  KJ_REQUIRE(!reader.matchesRetryChunk(position, SOURCE, sequence, final + 1, crc32c(tail), tail));
   KJ_REQUIRE(kj::runCatchingExceptions([&] {
-    reader.matchesRetryChunk(position, otherReceiver, record.nodeSeq, final, crc32c(tail), tail);
+    reader.matchesRetryChunk(position, otherReceiver, sequence, final, crc32c(tail), tail);
   }) != nullptr);
   KJ_REQUIRE(kj::runCatchingExceptions([&] {
-    reader.matchesRetryChunk(position, SOURCE, record.nodeSeq + 1, final, crc32c(tail), tail);
+    reader.matchesRetryChunk(position, SOURCE, sequence + 1, final, crc32c(tail), tail);
   }) != nullptr);
   KJ_REQUIRE(kj::runCatchingExceptions([&] {
-    reader.matchesRetryChunk({position.offset, position.end - 1}, SOURCE, record.nodeSeq, final, crc32c(tail), tail);
+    reader.matchesRetryChunk({position.offset, position.end - 1}, SOURCE, sequence, final, crc32c(tail), tail);
   }) != nullptr);
   int raw;
   KJ_SYSCALL(raw = ::open(path.c_str(), O_RDWR | O_CLOEXEC));
@@ -1550,11 +1556,11 @@ void runPeerJournalCreditTests() {
       timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
     }
   };
-  auto makeWorker = [&](const char* name) {
+  auto makeWorker = [&](const char* name, uint32_t limit = RECORD_LIMIT) {
     auto path = directory / name;
     std::filesystem::create_directory(path);
     auto worker = std::make_shared<PeerJournalWorker>(PeerJournalWorker::Settings{
-        path, RECORD_LIMIT, RECORD_LIMIT, RECORD_LIMIT, RECORD_LIMIT, 4, interval,
+        path, limit, limit, limit, limit, 4, interval,
         PeerJournalWorker::Clock::time_point{}});
     until([&] { return worker->creditRefusal().empty(); });
     return worker;
@@ -1738,6 +1744,60 @@ void runPeerJournalCreditTests() {
       afterFailedSync.appendedBytes == beforeFailedSync.appendedBytes && !failNextDataSync.load());
   KJ_REQUIRE(afterFailedSync.failedSyncFile == "2.data");
   KJ_REQUIRE(log.json().find("\"restartRequired\":true,\"failedSyncFile\":\"2.data\"") != std::string::npos);
+
+  {
+    constexpr uint32_t limit = 3 * APPEND_CHUNK_BYTES;
+    constexpr uint64_t sequence = 12;
+    auto fragmentWorker = makeWorker("fragmented-receipts", limit);
+    const auto stack = directory / "fragmented-holder";
+    std::filesystem::create_directory(stack);
+    DurableLog::Hooks fragmentHooks;
+    fragmentHooks.peerJournal = fragmentWorker;
+    DurableLog holder({"receiver", "instance", stack, {}}, store, io.provider->getNetwork(), timer,
+        *io.lowLevelProvider, membership, std::move(fragmentHooks));
+    holder.setNodeEpoch(SOURCE.receiverEpoch).wait(io.waitScope);
+    const auto openStream = [&] {
+      uint64_t id = 0;
+      KJ_REQUIRE(holder.openIncoming(SOURCE.nodeId, SOURCE.nodeEpoch, SOURCE.instance,
+          std::to_string(SOURCE.receiverEpoch), 1, id, true).empty());
+      return id;
+    };
+    auto id = openStream();
+    const auto single = holder.appendPersistentIncoming(id, frame(1), false, 0).wait(io.waitScope);
+    KJ_REQUIRE(single.accepted == 1 && single.refusal.empty());
+    KJ_REQUIRE(holder.incoming.at(id).positions.at(1).retryChunkChecksums.empty());
+
+    const auto framed = frameRecords({encodedRetryRecord(sequence)});
+    KJ_REQUIRE(framed.size() > 2 * APPEND_CHUNK_BYTES && framed.size() < limit);
+    std::vector<uint32_t> expected;
+    for (size_t at = 0; at < framed.size(); at += APPEND_CHUNK_BYTES) {
+      const auto chunk = std::string_view(framed).substr(at, APPEND_CHUNK_BYTES);
+      const bool partial = at + chunk.size() < framed.size();
+      const auto reply = holder.appendPersistentIncoming(id, chunk, partial, uint32_t(at)).wait(io.waitScope);
+      KJ_REQUIRE(reply.accepted == (partial ? 1 : sequence) && reply.refusal.empty());
+      expected.push_back(crc32c(chunk.substr(at == 0 ? 4 : 0)));
+    }
+    const auto& held = holder.incoming.at(id).positions.at(sequence);
+    KJ_REQUIRE(held.journalLocation.has_value() && held.retryChunkChecksums == expected);
+    const auto location = *held.journalLocation;
+    fragmentWorker->advanceClockForTest(interval / 2);
+    until([&] {
+      const auto status = fragmentWorker->snapshot();
+      return status.syncedBytes == status.appendedBytes;
+    });
+    id = openStream();
+    const auto& restored = holder.incoming.at(id).positions.at(sequence);
+    KJ_REQUIRE(restored.receiverEpoch == SOURCE.receiverEpoch && restored.journalLocation == location &&
+        restored.retryChunkChecksums == expected);
+    const auto path = directory / "fragmented-receipts" / (std::to_string(location.generation) + ".data");
+    const PeerJournalFile::Reader reader(path, limit);
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const auto at = i * APPEND_CHUNK_BYTES;
+      const auto chunk = std::string_view(framed).substr(at, APPEND_CHUNK_BYTES).substr(at == 0 ? 4 : 0);
+      KJ_REQUIRE(reader.matchesRetryChunk(location.frame, SOURCE, sequence, uint32_t(at),
+          restored.retryChunkChecksums[i], chunk));
+    }
+  }
 }
 
 void runPeerJournalReceiverEpochTests() {

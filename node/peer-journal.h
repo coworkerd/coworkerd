@@ -26,6 +26,10 @@ struct TransactionRecord;
 // A peer sends larger framed records in pieces of at most this size.
 inline constexpr size_t APPEND_CHUNK_BYTES = 4u << 20;
 
+// Checksums in wire order, covering the encoded bytes of each append
+// chunk. The first checksum excludes the four-byte wire length.
+std::vector<uint32_t> peerAppendChunkChecksums(std::string_view encoded);
+
 struct PeerJournalSource {
   std::string nodeId;
   uint64_t nodeEpoch;
