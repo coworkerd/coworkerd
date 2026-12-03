@@ -1,0 +1,90 @@
+{"project":"coworkerd-test-cd81ba39c63a","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-e58154b6ba65","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-481a45919a16","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-e3ce67b53573","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-0aa927c7d06f","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-ded58880ed50","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-3ce1a44b8b79","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-7eac442c6fac","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-af906598c2c8","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-3e161883dd83","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-b4df5bb9da18","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-cbe749ca8a38","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-c29f1a209784","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-fe57a2ae9a94","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-c22f1769299b","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-fc4c93b4c474","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-b3368e6372cf","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-5ce8b30db15d","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-067ed773a86b","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-4f75e0063fef","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-5353da503e2d","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-b039489d39c3","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-1f5660c127d9","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-01ae175f5579","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-18a82d36b93d","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-13f28705cd08","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-06f7c3d8d271","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-8f7556e58531","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-abc5cafb662e","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-e938cfcac547","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-800877daf5c1","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-26292813d6ca","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-d50edf5a067f","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-728621383278","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-cca2aad2caed","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-67fc18fe3a46","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-88ad158e61bd","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-83aa86db3ff6","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-6ee3038264ef","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-a2b364e433f1","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-a4e481fa3680","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-78a032f5b953","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-1b60d2edc298","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-0f84ffaab26d","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-b8e93a83e4e5","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-021528cdb981","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-ba30a2ea402a","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-2ddc8f34e6d4","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-d8915266a5e9","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-e85abc09c286","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-4147edfc0f66","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-4","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-147f21f354e4","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-22c8d8a3a3c0","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-795b2bb48386","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-a85daa26bbb6","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-102121aab3a7","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-4c1e2d4715dd","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-61c64a2b5c3e","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-48280f728ffd","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-d5766c14b9a6","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-3c52ae4039b5","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-b7c69039a840","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-53661cc58fdd","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-6e1b8cc27475","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-7c61b9ea9fca","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-7ba209ca2e3a","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-135662f95c3f","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-048403986c43","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-a6ac0befd07e","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-44b76b0b7b3f","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-4be8fb1e46c5","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-05f6c5adfabc","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-4223a7aa2bfc","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-798501926161","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-b62299df4392","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-1e97b40860de","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-996fd28df290","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-e52efb49d0fb","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-10fbe26fce9d","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-17020d89a1d0","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-aabad294409e","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-71133334cd92","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-9afc04dbfcb4","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-f0195d7a6573","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-ae2c4b9914bf","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-10efaef9c08a","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-4","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-09d1018270b8","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-2","nanoCpus":4000000000,"cpuMax":"400000 100000"},{"node":"node-3","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-bd23b03b275a","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-a166d0c9e3d3","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}
+{"project":"coworkerd-test-83b40f021c2b","records":[{"node":"node-1","nanoCpus":4000000000,"cpuMax":"400000 100000"}]}

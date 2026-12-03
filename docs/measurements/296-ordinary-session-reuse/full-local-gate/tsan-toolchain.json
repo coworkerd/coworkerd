@@ -1,0 +1,11 @@
+{
+  "firstWindow": "reselection-routing-tsan-window-1",
+  "firstFailure": "base image missing Clang19 ARM64 TSan runtime; no project tests executed",
+  "image": "sha256:046e536c59998c6d5348894151aab031c85a6ec35c490cf6a15f4183d08029aa",
+  "localTag": "cow-b/208-arm64-tsan:a191065a",
+  "clang": "Debian19.1.7 (3+b1)",
+  "libclang-rt-19-dev:arm64": "1:19.1.7-3+b1",
+  "llvm-19": "1:19.1.7-3+b1",
+  "repositoryScript": "unchanged",
+  "hostProtectionChanges": false
+}

@@ -1,0 +1,18 @@
+{
+  "product": "77f0887a3acb7d1f6ee50c2ce29d3374fa00af6b",
+  "kernel": "634a6dd5415f891a560d4ed50f83bb1ff1150fa2",
+  "kernelTargets": 33,
+  "linuxTests": 261,
+  "macosTests": 227,
+  "fullClusterCases": 100,
+  "namedCases": 7,
+  "stabilityFreshClusters": 30,
+  "stabilityHTTP200": 40279,
+  "pythonTraceTests": 3,
+  "pythonArchiveTests": 10,
+  "profileObserveEnforce": "passed",
+  "routingTsan": "20 control pairs;8 routing cases;8 journal cases each20",
+  "initialTsanAttempt": "retained missing-runtime infrastructure failure before project tests",
+  "hostedFinalPair": "not yet run: published pin is pending",
+  "scope": "Linux arm64 local kernel/product and macOS arm64 product; per-node four-CPU quota is not a four-physical-CPU host claim"
+}

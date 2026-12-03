@@ -1,0 +1,37 @@
+[
+  {
+    "name": "websocket-admission-accounting",
+    "exit": 0,
+    "logSha256": "99d1dd2b9e0ecb7458f3a72e4a2904dfa003b0d03c3878c6f691272e4374b0ec"
+  },
+  {
+    "name": "stateless-placement-receipt",
+    "exit": 0,
+    "logSha256": "26dd6f64f098310118b0d084b96cdb53869c1069a5eee8e5eb1c33426e79b3f4"
+  },
+  {
+    "name": "stateless-owner-handoff",
+    "exit": 0,
+    "logSha256": "c47a69d70c23a57b65f00f628fcde32a16a7a893aab5b36753a6d6fc72c0a24b"
+  },
+  {
+    "name": "stateless-thread-rotation",
+    "exit": 0,
+    "logSha256": "ad5cf2ccba8a101cb9ac2c538dcfa957cee6213ff9a3f42ca25a6dbf3967a3b2"
+  },
+  {
+    "name": "stateless-cold-wait",
+    "exit": 0,
+    "logSha256": "f3d967f686555878d3d275b6aad0bbe8556f9887d9359dce277382b7cf9317c2"
+  },
+  {
+    "name": "stateless-cold-cancel",
+    "exit": 0,
+    "logSha256": "687942352d11fa98451373670d06b83da0e6ed71f65431689c4929262bb556ee"
+  },
+  {
+    "name": "fatal-attribution",
+    "exit": 0,
+    "logSha256": "aae33997c37bc1c97331ad24964e30da6e98310c339383c23c634ff22efebe88"
+  }
+]

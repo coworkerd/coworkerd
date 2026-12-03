@@ -1,0 +1,391 @@
+# coworkerd system call allowlist (startup), 62 calls
+# generated-by scripts/syscall-allowlist.py
+# workerd-sha256 7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75
+# architecture aarch64
+# profiles 3
+# profile node-1-coworkerd-threaded
+# profile node-2-coworkerd-threaded
+# profile node-3-coworkerd-threaded
+# Every line below that does not start with a digit is a comment. The `name` lines are
+# this architecture's number-to-name table, which the Server reports a call outside the
+# allowlist by; the launcher reads the numbers alone.
+# name 0 io_setup
+# name 1 io_destroy
+# name 2 io_submit
+# name 3 io_cancel
+# name 4 io_getevents
+# name 5 setxattr
+# name 6 lsetxattr
+# name 7 fsetxattr
+# name 8 getxattr
+# name 9 lgetxattr
+# name 10 fgetxattr
+# name 11 listxattr
+# name 12 llistxattr
+# name 13 flistxattr
+# name 14 removexattr
+# name 15 lremovexattr
+# name 16 fremovexattr
+# name 17 getcwd
+# name 18 lookup_dcookie
+# name 19 eventfd2
+# name 20 epoll_create1
+# name 21 epoll_ctl
+# name 22 epoll_pwait
+# name 23 dup
+# name 24 dup3
+# name 25 fcntl
+# name 26 inotify_init1
+# name 27 inotify_add_watch
+# name 28 inotify_rm_watch
+# name 29 ioctl
+# name 30 ioprio_set
+# name 31 ioprio_get
+# name 32 flock
+# name 33 mknodat
+# name 34 mkdirat
+# name 35 unlinkat
+# name 36 symlinkat
+# name 37 linkat
+# name 38 renameat
+# name 39 umount2
+# name 40 mount
+# name 41 pivot_root
+# name 42 nfsservctl
+# name 43 statfs
+# name 44 fstatfs
+# name 45 truncate
+# name 46 ftruncate
+# name 47 fallocate
+# name 48 faccessat
+# name 49 chdir
+# name 50 fchdir
+# name 51 chroot
+# name 52 fchmod
+# name 53 fchmodat
+# name 54 fchownat
+# name 55 fchown
+# name 56 openat
+# name 57 close
+# name 58 vhangup
+# name 59 pipe2
+# name 60 quotactl
+# name 61 getdents64
+# name 62 lseek
+# name 63 read
+# name 64 write
+# name 65 readv
+# name 66 writev
+# name 67 pread64
+# name 68 pwrite64
+# name 69 preadv
+# name 70 pwritev
+# name 71 sendfile
+# name 72 pselect6
+# name 73 ppoll
+# name 74 signalfd4
+# name 75 vmsplice
+# name 76 splice
+# name 77 tee
+# name 78 readlinkat
+# name 79 newfstatat
+# name 80 fstat
+# name 81 sync
+# name 82 fsync
+# name 83 fdatasync
+# name 84 sync_file_range
+# name 85 timerfd_create
+# name 86 timerfd_settime
+# name 87 timerfd_gettime
+# name 88 utimensat
+# name 89 acct
+# name 90 capget
+# name 91 capset
+# name 92 personality
+# name 93 exit
+# name 94 exit_group
+# name 95 waitid
+# name 96 set_tid_address
+# name 97 unshare
+# name 98 futex
+# name 99 set_robust_list
+# name 100 get_robust_list
+# name 101 nanosleep
+# name 102 getitimer
+# name 103 setitimer
+# name 104 kexec_load
+# name 105 init_module
+# name 106 delete_module
+# name 107 timer_create
+# name 108 timer_gettime
+# name 109 timer_getoverrun
+# name 110 timer_settime
+# name 111 timer_delete
+# name 112 clock_settime
+# name 113 clock_gettime
+# name 114 clock_getres
+# name 115 clock_nanosleep
+# name 116 syslog
+# name 117 ptrace
+# name 118 sched_setparam
+# name 119 sched_setscheduler
+# name 120 sched_getscheduler
+# name 121 sched_getparam
+# name 122 sched_setaffinity
+# name 123 sched_getaffinity
+# name 124 sched_yield
+# name 125 sched_get_priority_max
+# name 126 sched_get_priority_min
+# name 127 sched_rr_get_interval
+# name 128 restart_syscall
+# name 129 kill
+# name 130 tkill
+# name 131 tgkill
+# name 132 sigaltstack
+# name 133 rt_sigsuspend
+# name 134 rt_sigaction
+# name 135 rt_sigprocmask
+# name 136 rt_sigpending
+# name 137 rt_sigtimedwait
+# name 138 rt_sigqueueinfo
+# name 139 rt_sigreturn
+# name 140 setpriority
+# name 141 getpriority
+# name 142 reboot
+# name 143 setregid
+# name 144 setgid
+# name 145 setreuid
+# name 146 setuid
+# name 147 setresuid
+# name 148 getresuid
+# name 149 setresgid
+# name 150 getresgid
+# name 151 setfsuid
+# name 152 setfsgid
+# name 153 times
+# name 154 setpgid
+# name 155 getpgid
+# name 156 getsid
+# name 157 setsid
+# name 158 getgroups
+# name 159 setgroups
+# name 160 uname
+# name 161 sethostname
+# name 162 setdomainname
+# name 163 getrlimit
+# name 164 setrlimit
+# name 165 getrusage
+# name 166 umask
+# name 167 prctl
+# name 168 getcpu
+# name 169 gettimeofday
+# name 170 settimeofday
+# name 171 adjtimex
+# name 172 getpid
+# name 173 getppid
+# name 174 getuid
+# name 175 geteuid
+# name 176 getgid
+# name 177 getegid
+# name 178 gettid
+# name 179 sysinfo
+# name 180 mq_open
+# name 181 mq_unlink
+# name 182 mq_timedsend
+# name 183 mq_timedreceive
+# name 184 mq_notify
+# name 185 mq_getsetattr
+# name 186 msgget
+# name 187 msgctl
+# name 188 msgrcv
+# name 189 msgsnd
+# name 190 semget
+# name 191 semctl
+# name 192 semtimedop
+# name 193 semop
+# name 194 shmget
+# name 195 shmctl
+# name 196 shmat
+# name 197 shmdt
+# name 198 socket
+# name 199 socketpair
+# name 200 bind
+# name 201 listen
+# name 202 accept
+# name 203 connect
+# name 204 getsockname
+# name 205 getpeername
+# name 206 sendto
+# name 207 recvfrom
+# name 208 setsockopt
+# name 209 getsockopt
+# name 210 shutdown
+# name 211 sendmsg
+# name 212 recvmsg
+# name 213 readahead
+# name 214 brk
+# name 215 munmap
+# name 216 mremap
+# name 217 add_key
+# name 218 request_key
+# name 219 keyctl
+# name 220 clone
+# name 221 execve
+# name 222 mmap
+# name 223 fadvise64
+# name 224 swapon
+# name 225 swapoff
+# name 226 mprotect
+# name 227 msync
+# name 228 mlock
+# name 229 munlock
+# name 230 mlockall
+# name 231 munlockall
+# name 232 mincore
+# name 233 madvise
+# name 234 remap_file_pages
+# name 235 mbind
+# name 236 get_mempolicy
+# name 237 set_mempolicy
+# name 238 migrate_pages
+# name 239 move_pages
+# name 240 rt_tgsigqueueinfo
+# name 241 perf_event_open
+# name 242 accept4
+# name 243 recvmmsg
+# name 260 wait4
+# name 261 prlimit64
+# name 262 fanotify_init
+# name 263 fanotify_mark
+# name 264 name_to_handle_at
+# name 265 open_by_handle_at
+# name 266 clock_adjtime
+# name 267 syncfs
+# name 268 setns
+# name 269 sendmmsg
+# name 270 process_vm_readv
+# name 271 process_vm_writev
+# name 272 kcmp
+# name 273 finit_module
+# name 274 sched_setattr
+# name 275 sched_getattr
+# name 276 renameat2
+# name 277 seccomp
+# name 278 getrandom
+# name 279 memfd_create
+# name 280 bpf
+# name 281 execveat
+# name 282 userfaultfd
+# name 283 membarrier
+# name 284 mlock2
+# name 285 copy_file_range
+# name 286 preadv2
+# name 287 pwritev2
+# name 288 pkey_mprotect
+# name 289 pkey_alloc
+# name 290 pkey_free
+# name 291 statx
+# name 292 io_pgetevents
+# name 293 rseq
+# name 294 kexec_file_load
+# name 424 pidfd_send_signal
+# name 425 io_uring_setup
+# name 426 io_uring_enter
+# name 427 io_uring_register
+# name 428 open_tree
+# name 429 move_mount
+# name 430 fsopen
+# name 431 fsconfig
+# name 432 fsmount
+# name 433 fspick
+# name 434 pidfd_open
+# name 435 clone3
+# name 436 close_range
+# name 437 openat2
+# name 438 pidfd_getfd
+# name 439 faccessat2
+# name 440 process_madvise
+# name 441 epoll_pwait2
+# name 442 mount_setattr
+# name 443 quotactl_fd
+# name 444 landlock_create_ruleset
+# name 445 landlock_add_rule
+# name 446 landlock_restrict_self
+# name 447 memfd_secret
+# name 448 process_mrelease
+# name 449 futex_waitv
+# name 450 set_mempolicy_home_node
+# name 451 cachestat
+# name 452 fchmodat2
+# name 453 map_shadow_stack
+# name 454 futex_wake
+# name 455 futex_wait
+# name 456 futex_requeue
+# name 457 statmount
+# name 458 listmount
+# name 459 lsm_get_self_attr
+# name 460 lsm_set_self_attr
+# name 461 lsm_list_modules
+# name 462 mseal
+19	# eventfd2
+20	# epoll_create1
+21	# epoll_ctl
+22	# epoll_pwait
+25	# fcntl
+29	# ioctl
+34	# mkdirat
+35	# unlinkat
+46	# ftruncate
+48	# faccessat
+56	# openat
+57	# close
+62	# lseek
+63	# read
+64	# write
+66	# writev
+67	# pread64
+68	# pwrite64
+73	# ppoll
+79	# newfstatat
+80	# fstat
+82	# fsync
+93	# exit
+94	# exit_group
+96	# set_tid_address
+98	# futex
+99	# set_robust_list
+113	# clock_gettime
+115	# clock_nanosleep
+120	# sched_getscheduler
+121	# sched_getparam
+123	# sched_getaffinity
+124	# sched_yield
+128	# restart_syscall
+132	# sigaltstack
+134	# rt_sigaction
+135	# rt_sigprocmask
+139	# rt_sigreturn
+167	# prctl
+172	# getpid
+175	# geteuid
+178	# gettid
+198	# socket
+199	# socketpair
+203	# connect
+206	# sendto
+207	# recvfrom
+209	# getsockopt
+211	# sendmsg
+214	# brk
+215	# munmap
+220	# clone
+221	# execve
+222	# mmap
+226	# mprotect
+233	# madvise
+242	# accept4
+261	# prlimit64
+277	# seccomp
+278	# getrandom
+293	# rseq
+435	# clone3

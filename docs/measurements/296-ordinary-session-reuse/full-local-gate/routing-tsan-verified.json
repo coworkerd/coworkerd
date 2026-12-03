@@ -1,0 +1,24 @@
+{
+  "controls": 20,
+  "routing": {
+    "node-ingress-routing-view": 1,
+    "node-ingress-routing-publication": 1,
+    "node-ingress-routing-store-publication": 1,
+    "node-ingress-routing-incremental-reader": 1,
+    "node-ingress-routing-differential": 1,
+    "node-forwarding-loop-one": 1,
+    "node-forwarding-loop-two": 1,
+    "node-forwarding-loop-four": 1
+  },
+  "journal": {
+    "durable-peer-journal": 20,
+    "durable-peer-journal-controls": 20,
+    "durable-peer-journal-worker": 20,
+    "durable-peer-journal-credit": 20,
+    "durable-peer-journal-epoch": 20,
+    "durable-protected-peer-controls": 20,
+    "durable-persistent-peer-append": 20,
+    "durable-persistent-peer-append-queue-limit": 20
+  },
+  "exit": 0
+}

@@ -1,0 +1,13 @@
+{
+  "commit": "634a6dd5415f891a560d4ed50f83bb1ff1150fa2",
+  "tree": "793bd12bb82b114c6c13231a56c3cf0a0ff24d1b",
+  "inputFileHashes": {
+    "src/workerd/threaded/protocol.capnp": "b8203b9fa2a052f11063b0db2989c2518df8b6122fef9947e49fba5d80b1a650",
+    "src/workerd/threaded/threaded-server.c++": "8065e35c1e296e3e8abc8c1fba36a0a712c1f2b19d889a3a1d87b9d035667f4f",
+    "src/workerd/threaded/threaded-server-test.c++": "4f173003dedc1004c7aa75d11cc18da8b241de3852ec0ca7d2c5a8529b9016b3"
+  },
+  "testTargets": "33/33 passed",
+  "builtBeforeCommit": true,
+  "testedPatch": "kernel-tested.patch",
+  "baseCommit": "9f10c0dec8d63fd4fa8ca2f9b4b78dc1b2cfe3f6"
+}

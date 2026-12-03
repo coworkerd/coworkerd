@@ -1,0 +1,402 @@
+[
+  {
+    "name": "native-session-loss-outcomes",
+    "seconds": 7.1
+  },
+  {
+    "name": "ingress-placement-default",
+    "seconds": 7.0
+  },
+  {
+    "name": "version-provenance",
+    "seconds": 0.1
+  },
+  {
+    "name": "deployment",
+    "seconds": 9.8
+  },
+  {
+    "name": "sql-atomicity",
+    "seconds": 5.2
+  },
+  {
+    "name": "invocation-budgets",
+    "seconds": 50.1
+  },
+  {
+    "name": "d1-invocation-budgets",
+    "seconds": 19.9
+  },
+  {
+    "name": "cpu-isolation",
+    "seconds": 16.6
+  },
+  {
+    "name": "process-replacement",
+    "seconds": 3.8
+  },
+  {
+    "name": "log-quota",
+    "seconds": 16.8
+  },
+  {
+    "name": "durable-takeover",
+    "seconds": 53.8
+  },
+  {
+    "name": "websocket-admission",
+    "seconds": 11.3
+  },
+  {
+    "name": "websocket-local-placement",
+    "seconds": 13.6
+  },
+  {
+    "name": "websocket-local-close",
+    "seconds": 10.8
+  },
+  {
+    "name": "websocket-forwarded-placement",
+    "seconds": 15.0
+  },
+  {
+    "name": "local-http-relay",
+    "seconds": 16.7
+  },
+  {
+    "name": "forwarding-loop-http",
+    "seconds": 17.5
+  },
+  {
+    "name": "forwarding-loop-websocket",
+    "seconds": 4.8
+  },
+  {
+    "name": "invocation-budget-lifetime",
+    "seconds": 12.9
+  },
+  {
+    "name": "invocation-budget-threaded-background",
+    "seconds": 12.0
+  },
+  {
+    "name": "durable-peer-ack",
+    "seconds": 6.9
+  },
+  {
+    "name": "durable-slow-holder",
+    "seconds": 17.9
+  },
+  {
+    "name": "durable-threaded-rotation-recovery",
+    "seconds": 107.6
+  },
+  {
+    "name": "durable-threaded-database-release",
+    "seconds": 11.4
+  },
+  {
+    "name": "durable-threaded-database-alarm",
+    "seconds": 14.3
+  },
+  {
+    "name": "durable-threaded-database-placement",
+    "seconds": 78.3
+  },
+  {
+    "name": "durable-threaded-database-admission",
+    "seconds": 13.5
+  },
+  {
+    "name": "durable-threaded-database-owner-drain",
+    "seconds": 2.6
+  },
+  {
+    "name": "durable-threaded-idle-shared-reopen",
+    "seconds": 7.1
+  },
+  {
+    "name": "durable-threaded-home-reuse",
+    "seconds": 17.3
+  },
+  {
+    "name": "durable-threaded-shared-home-reuse",
+    "seconds": 17.1
+  },
+  {
+    "name": "durable-threaded-response-credit",
+    "seconds": 7.2
+  },
+  {
+    "name": "durable-threaded-process-selection-refusal",
+    "seconds": 7.0
+  },
+  {
+    "name": "durable-threaded-rolling-first-calls",
+    "seconds": 21.6
+  },
+  {
+    "name": "durable-threaded-database-admission-mixed",
+    "seconds": 38.0
+  },
+  {
+    "name": "durable-threaded-database-accounting",
+    "seconds": 16.8
+  },
+  {
+    "name": "durable-threaded-admission-refusal",
+    "seconds": 32.0
+  },
+  {
+    "name": "durable-threaded-copy-reservation-refusal",
+    "seconds": 21.5
+  },
+  {
+    "name": "threaded-sql-deadline",
+    "seconds": 70.0
+  },
+  {
+    "name": "threaded-shared-sql-cancel",
+    "seconds": 2.7
+  },
+  {
+    "name": "threaded-sql-default-mailbox",
+    "seconds": 6.5
+  },
+  {
+    "name": "threaded-sql-transaction-limit",
+    "seconds": 6.2
+  },
+  {
+    "name": "threaded-sql-memory-limit",
+    "seconds": 7.1
+  },
+  {
+    "name": "threaded-sql-spill-limit",
+    "seconds": 18.5
+  },
+  {
+    "name": "durable-threaded-object-sqlite-heap",
+    "seconds": 16.8
+  },
+  {
+    "name": "durable-threaded-object-sqlite-process-memory",
+    "seconds": 7.0
+  },
+  {
+    "name": "threaded-sql-process-memory",
+    "seconds": 3.6
+  },
+  {
+    "name": "threaded-sql-cli-parity",
+    "seconds": 32.1
+  },
+  {
+    "name": "durable-threaded-takeover",
+    "seconds": 56.4
+  },
+  {
+    "name": "durable-platform-definition",
+    "seconds": 34.6
+  },
+  {
+    "name": "durable-threaded-fence",
+    "seconds": 19.8
+  },
+  {
+    "name": "durable-threaded-alarm-fence",
+    "seconds": 89.0
+  },
+  {
+    "name": "durable-threaded-migration",
+    "seconds": 41.2
+  },
+  {
+    "name": "durable-threaded-hibernation",
+    "seconds": 88.1
+  },
+  {
+    "name": "durable-threaded-socket-frame-budget",
+    "seconds": 9.1
+  },
+  {
+    "name": "durable-threaded-retirement",
+    "seconds": 49.5
+  },
+  {
+    "name": "durable-threaded-unconfirmed-close",
+    "seconds": 13.0
+  },
+  {
+    "name": "ingress-placement",
+    "seconds": 6.8
+  },
+  {
+    "name": "isolate-busy",
+    "seconds": 14.3
+  },
+  {
+    "name": "ingress-placement-saturation",
+    "seconds": 13.7
+  },
+  {
+    "name": "ingress-placement-all-busy",
+    "seconds": 19.4
+  },
+  {
+    "name": "ingress-placement-unrelated-streams",
+    "seconds": 31.1
+  },
+  {
+    "name": "ingress-placement-live-saturation",
+    "seconds": 15.8
+  },
+  {
+    "name": "egress-limits",
+    "seconds": 14.8
+  },
+  {
+    "name": "egress-shared-resources",
+    "seconds": 14.8
+  },
+  {
+    "name": "dispatch-generation",
+    "seconds": 7.3
+  },
+  {
+    "name": "stateless-cpu-neighbor",
+    "seconds": 17.1
+  },
+  {
+    "name": "stateless-waits",
+    "seconds": 16.3
+  },
+  {
+    "name": "stateless-tenant-waiting-isolation",
+    "seconds": 17.7
+  },
+  {
+    "name": "stateless-warm-owner",
+    "seconds": 7.3
+  },
+  {
+    "name": "stateless-daemon-admission",
+    "seconds": 7.8
+  },
+  {
+    "name": "stateless-cpu-growth",
+    "seconds": 27.0
+  },
+  {
+    "name": "stateless-copy-growth",
+    "seconds": 15.1
+  },
+  {
+    "name": "stateless-copy-eviction",
+    "seconds": 9.1
+  },
+  {
+    "name": "stateless-streaming-buffers",
+    "seconds": 14.8
+  },
+  {
+    "name": "live-request-lease",
+    "seconds": 138.6
+  },
+  {
+    "name": "upgrade-request-lease",
+    "seconds": 48.0
+  },
+  {
+    "name": "disconnected-request-lease",
+    "seconds": 114.4
+  },
+  {
+    "name": "response-drain-request-lease",
+    "seconds": 58.2
+  },
+  {
+    "name": "silent-request-lease",
+    "seconds": 20.4
+  },
+  {
+    "name": "graceful-close-request-lease",
+    "seconds": 59.5
+  },
+  {
+    "name": "bounded-child-request-leases",
+    "seconds": 55.3
+  },
+  {
+    "name": "peer-partition-request-lease",
+    "seconds": 26.1
+  },
+  {
+    "name": "actor-request-lease",
+    "seconds": 52.1
+  },
+  {
+    "name": "threaded-actor-request-lease",
+    "seconds": 53.0
+  },
+  {
+    "name": "threaded-alarm-wall-time",
+    "seconds": 17.0
+  },
+  {
+    "name": "tenant-log-delivery",
+    "seconds": 49.4
+  },
+  {
+    "name": "forwarding-loop-http-drain",
+    "seconds": 9.3
+  },
+  {
+    "name": "websocket-parked-lifecycle",
+    "seconds": 96.2
+  },
+  {
+    "name": "websocket-parked-forwarded-handoff",
+    "seconds": 19.2
+  },
+  {
+    "name": "websocket-parked-home-peer-proof",
+    "seconds": 50.5
+  },
+  {
+    "name": "websocket-parked-two-peer-handoff",
+    "seconds": 50.8
+  },
+  {
+    "name": "websocket-parked-peer-without-handoff",
+    "seconds": 13.6
+  },
+  {
+    "name": "http-drain-default-quarantine-off",
+    "seconds": 10.0
+  },
+  {
+    "name": "http-drain-default-quarantine-on",
+    "seconds": 9.9
+  },
+  {
+    "name": "ingress-placement-hop-limit",
+    "seconds": 17.2
+  },
+  {
+    "name": "websocket-admission-execution",
+    "seconds": 11.9
+  },
+  {
+    "name": "websocket-admission-home",
+    "seconds": 7.2
+  },
+  {
+    "name": "websocket-admission-memory",
+    "seconds": 11.1
+  },
+  {
+    "name": "websocket-admission-descriptors",
+    "seconds": 6.6
+  }
+]
