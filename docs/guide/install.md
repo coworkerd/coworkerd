@@ -429,7 +429,7 @@ A create reads the key after a retryable 503 or a lost reply. Matching bytes con
 
 By default there are at most three retries after HTTP 503, with randomized waits of 50–100 ms, 100–200 ms, and 200–400 ms. The short initial wait gives a transient overload time to subside. The growing ranges spread competing writers and cap total backoff at 700 ms. The first retryable 503 starts a recovery deadline for that request or listing page, including pauses, read-backs and subsequent attempts. First attempts keep their connect, reply and per-chunk timeouts. GET, HEAD, listing pages and conditional creates still have one transport retry with their usual phase budgets when no 503 recovery is underway. A shorter deadline imposed by the caller still applies. [Amazon S3 guidance on HTTP 503](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance-design-patterns.html)
 
-#### RustFS evaluation
+#### RustFS on one machine
 
 The packaged Coworkerd 0.6.0 has been evaluated on RustFS **1.0.7**, image index
 `sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`. The tested topology had
@@ -444,8 +444,19 @@ A later healthy-store run on the merged retry change in #224 passed direct init 
 both RustFS and SeaweedFS. It observed no complete 503 replies in either separate relay fixture.
 [Post-#224 comparison](../object-storage-acceptance.md#healthy-comparison-after-the-client-retry-change)
 
-RustFS is currently unsupported because healthy-store qualification has recorded failures and cross-host
-operation and storage faults during writes remain unverified. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
+RustFS 1.0.7 can be used on the basis of these healthy, single-host tests. The direct S3 probes
+observed one winner and consistent read-back for the conditional create and replacement rounds that
+passed. On this topology, the observed median response time for a contended create was about 1.3 s.
+The four-member setup still uses RustFS's distributed lock. Under heavier concurrent writes to one
+bucket, the shared lock can time out and return HTTP 503 even when all storage members run on one
+machine. [Upstream lock report](https://github.com/rustfs/rustfs/issues/9329) ·
+[Coworkerd assessment](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7386857782)
+
+Operation across hosts is unverified. The tests did not cover a RustFS member being killed, paused or
+restarted during writes, a partition between storage members and its healing, or a restart of the
+whole store. The tests provide no guarantee of one winner per conditional write, consistent winner
+read-back across gateways, or survival of acknowledged writes under those conditions.
+[Distributed qualification](https://github.com/coworkerd/coworkerd/issues/318)
 
 For evaluation, create an IAM user for the control plane and a separate IAM user for each Coworkerd node. Use the
 [deploy policy](../../tests/cluster/storage/rustfs-deploy-policy.json) for the control plane and the
