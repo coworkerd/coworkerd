@@ -144,7 +144,7 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/cluster-results.log"
           bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-enforce \
             2>&1 | tee -a "$RUNNER_TEMP/cluster-results.log"
-          node tests/cluster/run.mjs "$kernel" | tee -a "$RUNNER_TEMP/cluster-results.log"
+          bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" | tee -a "$RUNNER_TEMP/cluster-results.log"
           awk '/^PASS syscalls-/ { print }' "$RUNNER_TEMP/cluster-results.log" >> "$GITHUB_STEP_SUMMARY"
           tail -n 2 "$RUNNER_TEMP/cluster-results.log" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload cluster failure diagnostics
