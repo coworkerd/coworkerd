@@ -81,6 +81,7 @@ export async function statelessCpuGrowth(cluster) {
     if (retainedCopies) assert.ok(retainedCopies.filter(id => activeInstances.has(id)).length >= 2,
       'both retained copies return to serve requests');
     const beforeIdle = await snapshot();
+    assert.ok(beforeIdle.lifecycle.copyThreads > 0, 'an owner is still live before waiting for idle exit');
     retainedCopies = beforeIdle.lifecycle.residentWorkers.filter(copy => copy.workerId === workerId)
       .map(copy => copy.instance);
     await eventually('all ordinary copies leave while their isolates stay cached', async () => {
