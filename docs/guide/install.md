@@ -429,7 +429,7 @@ A create reads the key after a retryable 503 or a lost reply. Matching bytes con
 
 By default there are at most three retries after HTTP 503, with randomized waits of 50–100 ms, 100–200 ms, and 200–400 ms. The short initial wait gives a transient overload time to subside. The growing ranges spread competing writers and cap total backoff at 700 ms. The first retryable 503 starts a recovery deadline for that request or listing page, including pauses, read-backs and subsequent attempts. First attempts keep their connect, reply and per-chunk timeouts. GET, HEAD, listing pages and conditional creates still have one transport retry with their usual phase budgets when no 503 recovery is underway. A shorter deadline imposed by the caller still applies. [Amazon S3 guidance on HTTP 503](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance-design-patterns.html)
 
-#### RustFS on one machine
+#### RustFS evaluation
 
 The packaged Coworkerd 0.6.0 has been evaluated on RustFS **1.0.7**, image index
 `sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`. The tested topology had
@@ -451,7 +451,7 @@ takeover and peer acknowledgement. Each direct probe reported 20 successful crea
 preconditions and zero terminal errors. Product recovery ran with the storage members healthy.
 [Six-case comparison and build receipt](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7387351916)
 
-These healthy, single-host results apply to RustFS 1.0.7. Later builds with changes to the distributed
+RustFS 1.0.7 can be used within the tested single-host scope. Later builds with changes to the distributed
 lock were outside this evaluation. The direct S3 probes observed one winner and consistent read-back
 for the completed conditional create and replacement rounds. On this topology, the observed median
 response time for a contended create was about 1.3 s.
