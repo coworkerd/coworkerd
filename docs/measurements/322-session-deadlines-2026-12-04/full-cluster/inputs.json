@@ -1,0 +1,15 @@
+{
+  "productNativeSource": "1e4192a4a6adf4faaa4d86cd3afb5f6de197c701",
+  "fixtureSource": "db5d6045f8069f35571baf2611977ed27b64d2c1",
+  "kernelSource": "0b9168328bd9c53188db47ae67a9c31ee020d718",
+  "files": {
+    "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/clock-322-full/kernel/coworkerd-threaded-ordinary-test": "e30b8c58f6a5173d1c18e88454f7d5f180ccbc0bfebd4402dc6812c221efd1a1",
+    "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/clock-322-full/kernel/workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+    "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/clock-322-full/kernel/coworkerd-threaded": "f1f2e5bb928e05d69b258b5da32ce8cfcfde9f9935d3c729ace68b4b492773c4",
+    "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/clock-322-full/kernel/coworkerd-threaded-fatal-test": "7fb25cb1ea7eccdf48991ad1039bae5b27eb6ca36e41646e93631652e1527db3",
+    "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/production/node-bin/coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+    "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/production/node-bin/coworkerd": "64c607221546654262e8952f3e8a394d0d0a96a4b290c009d47e36af65d69f9c",
+    "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/production/node-bin/coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+    "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/production/node-bin/coworkerd-platform-test": "05347d1d2517fe2c250a0c6de20ce231eb47a09bcdd0192b6993e219f70d7431"
+  }
+}

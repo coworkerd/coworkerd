@@ -1,0 +1,4 @@
+{"at": "2026-12-04T05:09:59.001984+08:00", "kind": "start", "command": ["bash", "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/run-322-full-cluster.sh"]}
+{"at": "2026-12-04T05:09:59.003174+08:00", "kind": "child", "pid": 73079}
+{"at": "2026-12-04T06:32:33.835661+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-04T06:32:34.381290+08:00", "kind": "released"}

@@ -1,0 +1,123 @@
+Preparing coworkerd:coworkerd-test-3ec9c6eab0c3
+Starting Compose project coworkerd-test-3ec9c6eab0c3
+deployed syscall-profile/probe v1 (active)
+  package: 3 files, 5120 bytes; built in 2.1 s, deployed in 2.2 s
+  trial load: node-3 (its quarantine process), 48 ms
+  route */syscall-profile/probe  ->  http://127.0.0.1:62791/syscall-profile/probe
+  served by 3 nodes (tenant index revision 3) in 1.1 s
+PASS profile workload syscall-requests
+PASS profile workload version-provenance
+deployed deploy-test/hello v1 (active)
+  package: 3 files, 4608 bytes; built in 1.4 s, deployed in 1.5 s
+  trial load: node-3 (its quarantine process), 67 ms
+  route */deploy-test/hello  ->  http://127.0.0.1:62791/deploy-test/hello
+  served by 3 nodes (tenant index revision 7) in 3.2 s
+deployed deploy-test/hello v2 (active)
+  package: 3 files, 4608 bytes; built in 1.4 s, deployed in 1.4 s
+  trial load: node-3 (its quarantine process), 45 ms
+  route */deploy-test/hello  ->  http://127.0.0.1:62791/deploy-test/hello
+  served by 3 nodes (tenant index revision 8) in 3.5 s
+PASS profile workload deployment
+PASS profile workload sql-atomicity
+deployed invocation-budget/budget-leaf v1 (active)
+  package: 3 files, 4608 bytes; built in 1.4 s, deployed in 1.4 s
+  trial load: node-3 (its quarantine process), 47 ms
+  route */invocation-budget/budget-leaf  ->  http://127.0.0.1:62791/invocation-budget/budget-leaf
+  served by 3 nodes (tenant index revision 12) in 3.2 s
+deployed invocation-budget/budget-child v1 (active)
+  package: 3 files, 5120 bytes; built in 1.4 s, deployed in 1.4 s
+  trial load: node-1 (its quarantine process), 65 ms
+  route */invocation-budget/budget-child  ->  http://127.0.0.1:62791/invocation-budget/budget-child
+  served by 3 nodes (tenant index revision 13) in 3.5 s
+deployed invocation-budget/budget-small-child v1 (active)
+  package: 3 files, 5120 bytes; built in 1.3 s, deployed in 1.4 s
+  trial load: node-3 (its quarantine process), 38 ms
+  route */invocation-budget/budget-small-child  ->  http://127.0.0.1:62791/invocation-budget/budget-small-child
+  served by 3 nodes (tenant index revision 14) in 3.5 s
+deployed invocation-budget/budget-root v1 (active)
+  package: 3 files, 5120 bytes; built in 1.3 s, deployed in 1.4 s
+  trial load: node-1 (its quarantine process), 58 ms
+  route */invocation-budget/budget-root  ->  http://127.0.0.1:62791/invocation-budget/budget-root
+  served by 3 nodes (tenant index revision 15) in 3.5 s
+deployed invocation-budget/budget-one v1 (active)
+  package: 3 files, 5120 bytes; built in 1.3 s, deployed in 1.4 s
+  trial load: node-1 (its quarantine process), 47 ms
+  route */invocation-budget/budget-one  ->  http://127.0.0.1:62791/invocation-budget/budget-one
+  served by 3 nodes (tenant index revision 16) in 3.8 s
+deployed invocation-budget/budget-object v1 (active)
+  package: 3 files, 5120 bytes; built in 1.3 s, deployed in 1.4 s
+  trial load: node-2 (its quarantine process), 85 ms
+  route */invocation-budget/budget-object  ->  http://127.0.0.1:62791/invocation-budget/budget-object
+  served by 3 nodes (tenant index revision 17) in 0.6 s
+deployed invocation-budget/budget-wide v1 (active)
+  package: 3 files, 5120 bytes; built in 1.6 s, deployed in 1.6 s
+  trial load: node-2 (its quarantine process), 68 ms
+  route */invocation-budget/budget-wide  ->  http://127.0.0.1:62791/invocation-budget/budget-wide
+  served by 3 nodes (tenant index revision 19) in 3.0 s
+deployed invocation-budget/budget-loop v1 (active)
+  package: 3 files, 4608 bytes; built in 1.4 s, deployed in 1.4 s
+  trial load: node-3 (its quarantine process), 64 ms
+  route */invocation-budget/budget-loop  ->  http://127.0.0.1:62791/invocation-budget/budget-loop
+  served by 3 nodes (tenant index revision 20) in 3.3 s
+deployed invocation-budget/budget-egress v1 (active)
+  package: 3 files, 4608 bytes; built in 1.4 s, deployed in 1.4 s
+  trial load: node-3 (its quarantine process), 52 ms
+  route */invocation-budget/budget-egress  ->  http://127.0.0.1:62791/invocation-budget/budget-egress
+  served by 3 nodes (tenant index revision 21) in 3.3 s
+PASS profile workload invocation-budgets
+deployed d1-budget/budget-child v1 (active)
+  package: 3 files, 4608 bytes; built in 1.3 s, deployed in 1.4 s
+  trial load: node-2 (its quarantine process), 45 ms
+  route */d1-budget/budget-child  ->  http://127.0.0.1:62791/d1-budget/budget-child
+  served by 3 nodes (tenant index revision 25) in 3.3 s
+deployed d1-budget/d1-edge v1 (active)
+  package: 3 files, 6144 bytes; built in 1.4 s, deployed in 1.4 s
+  trial load: node-2 (its quarantine process), 34 ms
+  route */d1-budget/d1-edge  ->  http://127.0.0.1:62791/d1-budget/d1-edge
+  served by 3 nodes (tenant index revision 26) in 3.6 s
+deployed d1-budget/d1-actor v1 (active)
+  package: 3 files, 6144 bytes; built in 1.3 s, deployed in 1.4 s
+  trial load: node-1 (its quarantine process), 48 ms
+  route */d1-budget/d1-actor  ->  http://127.0.0.1:62791/d1-budget/d1-actor
+  served by 3 nodes (tenant index revision 27) in 3.0 s
+PASS profile workload d1-invocation-budgets
+deployed cpu-test/burner v1 (active)
+  package: 3 files, 4608 bytes; built in 1.4 s, deployed in 1.5 s
+  trial load: node-1 (its quarantine process), 56 ms
+  route */cpu-test/burner  ->  http://127.0.0.1:62791/cpu-test/burner
+  served by 3 nodes (tenant index revision 29) in 3.1 s
+deployed cpu-test/neighbor v1 (active)
+  package: 3 files, 4608 bytes; built in 1.4 s, deployed in 1.4 s
+  trial load: node-3 (its quarantine process), 36 ms
+  route */cpu-test/neighbor  ->  http://127.0.0.1:62791/cpu-test/neighbor
+  served by 3 nodes (tenant index revision 30) in 3.6 s
+PASS profile workload cpu-isolation
+deployed restart-test/hello v1 (active)
+  package: 3 files, 4608 bytes; built in 1.4 s, deployed in 1.4 s
+  trial load: node-1 (its quarantine process), 47 ms
+  route */restart-test/hello  ->  http://127.0.0.1:62791/restart-test/hello
+  served by 3 nodes (tenant index revision 33) in 1.9 s
+PASS profile workload process-replacement
+deployed log-limited/logger v1 (active)
+  package: 3 files, 4608 bytes; built in 1.4 s, deployed in 1.4 s
+  trial load: node-1 (its quarantine process), 54 ms
+  route */log-limited/logger  ->  http://127.0.0.1:62791/log-limited/logger
+  served by 3 nodes (tenant index revision 36) in 3.0 s
+deployed log-limited/latest v1 (active)
+  package: 3 files, 4608 bytes; built in 1.3 s, deployed in 1.4 s
+  trial load: node-1 (its quarantine process), 46 ms
+  route */log-limited/latest  ->  http://127.0.0.1:62791/log-limited/latest
+  served by 3 nodes (tenant index revision 37) in 3.6 s
+deployed log-other/logger v1 (active)
+  package: 3 files, 4608 bytes; built in 1.4 s, deployed in 1.4 s
+  trial load: node-2 (its quarantine process), 56 ms
+  route */log-other/logger  ->  http://127.0.0.1:62791/log-other/logger
+  served by 3 nodes (tenant index revision 38) in 3.3 s
+PASS profile workload log-quota
+deployed durable-test/object v1 (active)
+  package: 3 files, 5120 bytes; built in 1.3 s, deployed in 1.4 s
+  trial load: node-3 (its quarantine process), 39 ms
+  route */durable-test/object  ->  http://127.0.0.1:62791/durable-test/object
+  served by 3 nodes (tenant index revision 40) in 1.4 s
+Durable writes through node-1 to node-2: 17/33 acknowledged, 16 pending at kill request, 16 interrupted
+PASS profile workload durable-takeover
