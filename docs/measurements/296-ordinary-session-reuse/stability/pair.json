@@ -1,0 +1,15 @@
+{
+  "product": "82e076abfba03b84a6876114f8f29b3c8cd72b0c",
+  "kernel": "9f10c0dec8d63fd4fa8ca2f9b4b78dc1b2cfe3f6",
+  "fixtureSha256": "a5609516d834b34d76a5ca64af0de3da2833d1f2381b5175c4a93a553a6f1f14",
+  "binaries": {
+    "coworkerd": "d1723584e8db10cbc6bde1166d0aa861072bf33ab89100897fabd10ed24b8628",
+    "coworkerd-apiserver": "0b258a96e8e2f901a75a9495d844adab59433e79fcdddc4806d7a0b7a4c409b8",
+    "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+    "coworkerd-platform-test": "bbac3312a3138074e4d251eabafb4f54ffcc1234a44126f33b1aa8ca177ebcd6",
+    "coworkerd-threaded-fatal-test": "15566ecc639ae446c47b6b3e204b9772d94e627554bc7aa1df3c737a9c61abe8",
+    "coworkerd-threaded-ordinary-test": "a5129585dcf5136e92ccd28dbbdba080f2300c30fb2389d8f867b3acff429b91",
+    "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+    "coworkerd-threaded": "2de8ffeaef0ce7274847e1cf779a676706f36517a0f92b2959732beec2f61842"
+  }
+}
