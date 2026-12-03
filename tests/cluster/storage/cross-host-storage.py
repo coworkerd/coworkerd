@@ -188,7 +188,11 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
                     if len(event["wins"]) > 1:
                         failures.append((phase, event["key"], "multiple-winners"))
                 if event.get("same") is False:
-                    failures.append((phase, event["key"], "acknowledged-body-mismatch"))
+                    statuses = [read["status"] for read in event["reads"]]
+                    if any(status != 200 for status in statuses):
+                        failures.append((phase, event["key"], "read-back-unavailable", statuses))
+                    else:
+                        failures.append((phase, event["key"], "acknowledged-body-mismatch"))
                 if event.get("stage") == "seed":
                     failures.append((phase, event["kind"], "pre-fault-seed-failed"))
                 if event.get("stage")=="traffic-start" and fault:

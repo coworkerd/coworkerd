@@ -28,6 +28,24 @@ had a winner. The other writes can fail or time out. The whole-store phase also 
 500. The raw rows distinguish a transport failure (status 0), a store rejection, and a successful
 operation. [Storage raw records](storage-first-pass.jsonl) · [Re-running the storage probe](../../cross-host.md)
 
+## Independent storage repeat
+
+| Fault | Races across the phase | Races overlapping the applied fault | Races with more than one winner | Acknowledged bodies read back identically through all gateways on the first pass after healing |
+| --- | ---: | ---: | ---: | ---: |
+| Healthy control | 8 | N/A | 0 | 8/8 |
+| Member killed and restarted | 10 | 5 | 0 | 17/18 |
+| Member paused and resumed | 10 | 3 | 0 | 28/28 |
+| Storage links split 3/1 and healed | 10 | 4 | 0 | 38/38 |
+| Whole store stopped and restarted | 10 | 7 | 0 | 38/38 |
+
+The repeat failed the first post-recovery read-back gate. On the restart row, all four readiness
+endpoints had reported 200. One gateway then returned 503 for an acknowledged conditional
+replacement while the other three returned the exact winning bytes. All four returned those bytes
+in later checks. No successful response returned a different body. The raw summary's original
+classification says `acknowledged-body-mismatch`. The individual HTTP responses identify this as
+read unavailability. The runner now reports these outcomes separately, with both failing the gate.
+[Raw repeat records](storage-repeat.jsonl)
+
 These properties are measured for the observed operations. Disk pressure, a separate workload run
 from each partition side, and the product's ownership and manifest guarantees during these storage
 faults require further evidence. The upstream failure modes remain documented in the
