@@ -1,0 +1,4 @@
+{"at": "2026-12-03T20:55:01.805002+08:00", "kind": "start", "command": ["bash", "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/build-fixed-reader.sh", "LOCAL_ROOT/codes/workerd-296-registration-credit-wait", "fixed-reader-control"]}
+{"at": "2026-12-03T20:55:01.807053+08:00", "kind": "child", "pid": 48453}
+{"at": "2026-12-03T20:55:44.412274+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T20:55:44.565782+08:00", "kind": "released"}

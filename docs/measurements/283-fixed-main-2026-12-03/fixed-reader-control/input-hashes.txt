@@ -1,0 +1,4 @@
+8065e35c1e296e3e8abc8c1fba36a0a712c1f2b19d889a3a1d87b9d035667f4f  src/workerd/threaded/threaded-server.c++
+b8203b9fa2a052f11063b0db2989c2518df8b6122fef9947e49fba5d80b1a650  src/workerd/threaded/protocol.capnp
+7fb8fd66d75921a149a1630457cccd588376cbcae6f8df36b8558edfe7f0e8f5  src/workerd/threaded/BUILD.bazel
+5479f66d26fc2fe57f6a68d058d12c5e15be59af276e1e1a91318b718e20abfb  build/deps/deps.jsonc

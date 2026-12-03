@@ -1,0 +1,208 @@
+{
+  "rates": {
+    "fixed-main-abba-1": [
+      {
+        "side": "baseline",
+        "clients": 8,
+        "n": 76080,
+        "elapsedMs": 12001.063129999999,
+        "rps": 6339.438362741119,
+        "p50Ms": 1.2214999999996508,
+        "p99Ms": 2.0462079999997513
+      },
+      {
+        "side": "baseline",
+        "clients": 32,
+        "n": 85080,
+        "elapsedMs": 12004.328339,
+        "rps": 7087.443595123078,
+        "p50Ms": 4.664834000000155,
+        "p99Ms": 8.712125000000015
+      },
+      {
+        "side": "candidate",
+        "clients": 8,
+        "n": 54892,
+        "elapsedMs": 12002.281006,
+        "rps": 4573.463991766167,
+        "p50Ms": 1.686666999999943,
+        "p99Ms": 2.5527920000004087
+      },
+      {
+        "side": "candidate",
+        "clients": 32,
+        "n": 50267,
+        "elapsedMs": 12011.760880999998,
+        "rps": 4184.8152404957955,
+        "p50Ms": 7.328040999999757,
+        "p99Ms": 17.994249999999738
+      }
+    ],
+    "fixed-reader-abba-1": [
+      {
+        "side": "baseline",
+        "clients": 8,
+        "n": 56333,
+        "elapsedMs": 12002.220589,
+        "rps": 4693.54812988765,
+        "p50Ms": 1.6486249999998108,
+        "p99Ms": 2.317957999999635
+      },
+      {
+        "side": "baseline",
+        "clients": 32,
+        "n": 51340,
+        "elapsedMs": 12008.286422,
+        "rps": 4275.381032379576,
+        "p50Ms": 7.204917000000023,
+        "p99Ms": 11.197499999999309
+      },
+      {
+        "side": "candidate",
+        "clients": 8,
+        "n": 81119,
+        "elapsedMs": 12001.737631,
+        "rps": 6758.937954990194,
+        "p50Ms": 1.1245829999998023,
+        "p99Ms": 1.9437079999997877
+      },
+      {
+        "side": "candidate",
+        "clients": 32,
+        "n": 81843,
+        "elapsedMs": 12006.749507,
+        "rps": 6816.416046015209,
+        "p50Ms": 4.440291999999317,
+        "p99Ms": 7.47662500000024
+      }
+    ],
+    "fixed-reader-copy-diagnostic-1": [
+      {
+        "side": "baseline",
+        "clients": 8,
+        "n": 27815,
+        "elapsedMs": 6001.180503,
+        "rps": 4634.92141022841,
+        "p50Ms": 1.6517079999998714,
+        "p99Ms": 3.4104999999999563
+      },
+      {
+        "side": "baseline",
+        "clients": 32,
+        "n": 24629,
+        "elapsedMs": 6005.667960999999,
+        "rps": 4100.959320418215,
+        "p50Ms": 7.365499999999884,
+        "p99Ms": 14.294332999999824
+      },
+      {
+        "side": "candidate",
+        "clients": 8,
+        "n": 40825,
+        "elapsedMs": 6004.496085999999,
+        "rps": 6799.071798079278,
+        "p50Ms": 1.1046249999999418,
+        "p99Ms": 2.4234580000002097
+      },
+      {
+        "side": "candidate",
+        "clients": 32,
+        "n": 40160,
+        "elapsedMs": 6005.824086,
+        "rps": 6686.842542327505,
+        "p50Ms": 4.411292000000685,
+        "p99Ms": 13.909916000000067
+      }
+    ]
+  },
+  "copyDiagnostic": [
+    {
+      "side": "baseline",
+      "clients": 8,
+      "samples": 35,
+      "maxCopies": 1,
+      "completedWarmAndMeasured": 37099,
+      "owners": [
+        {
+          "instance": 1,
+          "settledDelta": 37099,
+          "share": 1.0,
+          "sampledPeakPermille": 511
+        }
+      ],
+      "requestDurationMs": {
+        "max": 30,
+        "mean": 14.771428571428572
+      }
+    },
+    {
+      "side": "baseline",
+      "clients": 32,
+      "samples": 38,
+      "maxCopies": 1,
+      "completedWarmAndMeasured": 32971,
+      "owners": [
+        {
+          "instance": 1,
+          "settledDelta": 32971,
+          "share": 1.0,
+          "sampledPeakPermille": 549
+        }
+      ],
+      "requestDurationMs": {
+        "max": 21,
+        "mean": 16.289473684210527
+      }
+    },
+    {
+      "side": "candidate",
+      "clients": 8,
+      "samples": 36,
+      "maxCopies": 2,
+      "completedWarmAndMeasured": 54182,
+      "owners": [
+        {
+          "instance": 1,
+          "settledDelta": 33513,
+          "share": 0.6185264478978258,
+          "sampledPeakPermille": 798
+        },
+        {
+          "instance": 2,
+          "settledDelta": 20669,
+          "share": 0.38147355210217415,
+          "sampledPeakPermille": 790
+        }
+      ],
+      "requestDurationMs": {
+        "max": 21,
+        "mean": 16.52777777777778
+      }
+    },
+    {
+      "side": "candidate",
+      "clients": 32,
+      "samples": 40,
+      "maxCopies": 2,
+      "completedWarmAndMeasured": 53745,
+      "owners": [
+        {
+          "instance": 1,
+          "settledDelta": 27543,
+          "share": 0.5124755791236394,
+          "sampledPeakPermille": 822
+        },
+        {
+          "instance": 2,
+          "settledDelta": 26202,
+          "share": 0.4875244208763606,
+          "sampledPeakPermille": 817
+        }
+      ],
+      "requestDurationMs": {
+        "max": 99,
+        "mean": 20.1
+      }
+    }
+  ]
+}

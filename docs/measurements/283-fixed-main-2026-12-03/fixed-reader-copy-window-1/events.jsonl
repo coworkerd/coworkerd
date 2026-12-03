@@ -1,0 +1,4 @@
+{"at": "2026-12-03T21:08:37.847733+08:00", "kind": "start", "command": ["bash", "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/run-fixed-abba.sh", "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/fixed-reader-copy-diagnostic-1"]}
+{"at": "2026-12-03T21:08:37.849041+08:00", "kind": "child", "pid": 51842}
+{"at": "2026-12-03T21:10:27.434797+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T21:10:27.435978+08:00", "kind": "released"}

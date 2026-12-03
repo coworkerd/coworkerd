@@ -1,0 +1,39 @@
+{
+  "clientImage": "node:22-trixie@sha256:f92a4668ece057eff6b83ed531b5f6277892b5c8fa8c1df4ea4ef470bf92b91e",
+  "harnessRoot": "LOCAL_ROOT/codes/coworkerd-283-after",
+  "baseline": {
+    "checkout": "LOCAL_ROOT/codes/coworkerd-283-parent",
+    "product": "683f1a2007d47c863fd041b76d45251f39ad267d",
+    "productTree": "62ccb5d5c227d0d24589be4a363b8716cc621fd1",
+    "workerd": "abdcb25860244b46c93becee2041e96b2372af39",
+    "workerdTree": "8b558f4281878ad9ed62058809e3aef9fc9dbf16",
+    "archiveSha256": "64070a6b893e39bbdd8e23fdcea098e7d00795b7610e22e180bf659851f8857f",
+    "bin": "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/inputs/baseline/bin",
+    "kernel": "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/inputs/baseline/kernel",
+    "binarySha256": {
+      "coworkerd": "74f99fecfc56fc079b0a38c5b4bf63d47603ccbb917ecffddfacd1a83cc65577",
+      "coworkerd-apiserver": "8e5ec84e05cb50ad45caa27e173d4cdff5c3b329a51484d34f4f2698a5c0b8d0",
+      "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+      "workerd": "73a75f185b7190c2a724ce494c935f7f9ff17a9eec3b1c446cb632e5b029c824",
+      "coworkerd-threaded": "f6acf84dd03db70ab6dd82f102d1b387b6525443b9f4ecb9c9863e303488ac04"
+    }
+  },
+  "candidate": {
+    "checkout": "LOCAL_ROOT/codes/coworkerd-283-fixed-main",
+    "product": "1e4192a4a6adf4faaa4d86cd3afb5f6de197c701",
+    "productTree": "432926d1d2e77f989ac66b094c49477348958b80",
+    "workerd": "9f375320addb8a8986d11d97540d25da45d726d7",
+    "workerdTree": "0fb0b93ebab86b2ccb1055dc18526470b6666d9f",
+    "archiveSha256": "287535272f7e5a1302bd961a79c32453cda0fb5f91a07fe32bede874255c242d",
+    "bin": "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/fixed-main/node-bin",
+    "kernel": "LOCAL_ROOT/codes/coworkerd-296-portable-growth/build/kernel/kernel-9f375320addb-run-47065558129-1/linux-arm64/287535272f7e5a1302bd961a79c32453cda0fb5f91a07fe32bede874255c242d",
+    "binarySha256": {
+      "coworkerd": "639937ea3e0962e5be4762c15ff19ecbd1a5fa7adbb4fb4a9b8d926594f1d2a6",
+      "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+      "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+      "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+      "coworkerd-threaded": "7ea1e83c60664c2ccd076e9226c7ceb1925ff449c994365705bd7b68962efa75"
+    }
+  },
+  "fixedCopy": false
+}

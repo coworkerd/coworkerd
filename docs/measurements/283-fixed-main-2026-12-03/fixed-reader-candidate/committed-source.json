@@ -1,0 +1,10 @@
+{
+  "commit": "398654649112b85d7025e19c325b132ba478b85e",
+  "files": {
+    "src/workerd/threaded/threaded-server.c++": "fe58bbb78e30306d88090b2ca719a3e83cd10ca261dbf3d70cd64affecb56087",
+    "src/workerd/threaded/BUILD.bazel": "200a52de4839af8498f52f728539c72f07bef8975038ecaf57fc2c50fdce19bb",
+    "src/workerd/threaded/session-read-boundary.h": "61ccb661594996e6ba0c2a83e5fbbd565b60f38953716e9081efb21776e70944",
+    "src/workerd/threaded/session-read-boundary-test.c++": "ccdef365dceb63e7d19adbde885d72f1c85d81733f5591e64f40569cc39e40aa"
+  },
+  "note": "new files match previously qualified3758; no source changes after build; base plus tracked diff and new files committed after tests"
+}

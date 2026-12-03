@@ -1,0 +1,4 @@
+{"at": "2026-12-03T20:49:16.706911+08:00", "kind": "start", "command": ["bash", "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/build-fixed-main.sh"]}
+{"at": "2026-12-03T20:49:16.708019+08:00", "kind": "child", "pid": 46276}
+{"at": "2026-12-03T20:50:34.683553+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T20:50:35.106522+08:00", "kind": "released"}
