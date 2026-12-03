@@ -3,6 +3,7 @@
 #include "durable-tail-rpc.h"
 #include "durable-transaction.h"
 #include "peer-journal-worker.h"
+#include "peer-liveness.h"
 #include "durable-shards.h"
 #include "rpc-clock.h"
 #include "support.h"
@@ -128,18 +129,23 @@ const PeerJournalSource SOURCE{"source-a", 2, "first-process", 3};
 #ifdef __linux__
 class HeldTailRpcFixture final: public v1::rpc::PeerServer::Server {
 public:
-  HeldTailRpcFixture(DurableLog& log, MembershipView& member): log(log), member(member) {}
+  HeldTailRpcFixture(DurableLog& log, MembershipView& member, PeerReceiveLiveness* liveness = nullptr)
+      : log(log), member(member), liveness(liveness) {}
 
   kj::Promise<void> fetchDurableTail(FetchDurableTailContext context) override {
     return serveDurableTail(log, kj::mv(context),
         [this](const std::string& destination) { return member.heldEpochs.contains(destination); });
   }
 
-  kj::Promise<void> keepAlive(KeepAliveContext) override { return kj::READY_NOW; }
+  kj::Promise<void> keepAlive(KeepAliveContext) override {
+    if (liveness != nullptr) liveness->receivedPing();
+    return kj::READY_NOW;
+  }
 
 private:
   DurableLog& log;
   MembershipView& member;
+  PeerReceiveLiveness* liveness;
 };
 
 class PauseTailReply final: public kj::AsyncIoStream {
@@ -1807,24 +1813,51 @@ void runPeerJournalCreditTests() {
         KJ_REQUIRE(result.getRefused() == why && result.getRecords().size() == 0);
         KJ_REQUIRE(!result.getCount() && !result.getLastSeq() && !result.getMore());
       };
-      for (const bool queued : {false, true}) {
+      enum class Completion { WRITE, DISCONNECT, DEADLINE };
+      for (const auto completion : {Completion::WRITE, Completion::DISCONNECT, Completion::DEADLINE}) {
+        const bool queued = completion != Completion::WRITE;
         auto slow = io.provider->newTwoWayPipe();
         auto healthy = io.provider->newTwoWayPipe();
+        const auto start = kj::origin<kj::TimePoint>();
+        kj::TimerImpl watchdogTimer(start);
+        PeerLivenessClock watchdogClock(watchdogTimer);
+        PeerReceiveLiveness watchdog(watchdogClock);
+        auto advance = [&](kj::Duration elapsed) {
+          const auto until = start + elapsed;
+          while (watchdogTimer.now() < until) {
+            watchdogTimer.advanceTo(kj::min(until, watchdogTimer.now() + 250 * kj::MILLISECONDS));
+            io.waitScope.poll();
+          }
+        };
         PauseTailReply outbound(*slow.ends[0]);
-        CoarseTwoPartyServer server(v1::rpc::PeerServer::Client(kj::heap<HeldTailRpcFixture>(holder, member)));
-        auto session = server.accept(outbound);
-        auto healthySession = server.accept(*healthy.ends[0]);
+        CoarseTwoPartyServer slowServer(
+            v1::rpc::PeerServer::Client(kj::heap<HeldTailRpcFixture>(holder, member, &watchdog)));
+        CoarseTwoPartyServer healthyServer(v1::rpc::PeerServer::Client(kj::heap<HeldTailRpcFixture>(holder, member)));
+        auto session = slowServer.accept(outbound).exclusiveJoin(watchdog.whenExpired());
+        auto healthySession = healthyServer.accept(*healthy.ends[0]);
         CoarseTwoPartyClient slowClient(*slow.ends[1]), healthyClient(*healthy.ends[1]);
         auto slowPeer = slowClient.bootstrap().castAs<v1::rpc::PeerServer>();
         auto healthyPeer = healthyClient.bootstrap().castAs<v1::rpc::PeerServer>();
         timer.timeoutAfter(30 * kj::SECONDS, slowPeer.keepAliveRequest().send().ignoreResult()).wait(io.waitScope);
         timer.timeoutAfter(30 * kj::SECONDS, healthyPeer.keepAliveRequest().send().ignoreResult()).wait(io.waitScope);
-        // Also exercise a tail queued behind a smaller reply that has already
-        // entered the stream write. Close that session with both still pending.
+        // A blocked keepalive reply also keeps the tail queued behind it.
+        size_t sentPings = 0;
         kj::Promise<void> ping = kj::READY_NOW;
         if (queued) {
           outbound.arm(1);
-          ping = slowPeer.keepAliveRequest().send().ignoreResult();
+          if (completion == Completion::DEADLINE) {
+            ping = runPeerKeepalive(watchdogClock, [&] {
+              ++sentPings;
+              return slowPeer.keepAliveRequest().send().ignoreResult();
+            }).then([] {
+              KJ_FAIL_REQUIRE("the stalled peer's keepalive unexpectedly completed");
+            }, [](kj::Exception&& error) {
+              KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED);
+            }).eagerlyEvaluate(nullptr);
+            advance(PEER_KEEPALIVE_INTERVAL);
+          } else {
+            ping = slowPeer.keepAliveRequest().send().ignoreResult();
+          }
           timer.timeoutAfter(30 * kj::SECONDS, outbound.whenPaused()).wait(io.waitScope);
           KJ_REQUIRE(outbound.pausedBytes() < wholePage.size());
         } else {
@@ -1840,7 +1873,22 @@ void runPeerJournalCreditTests() {
         KJ_REQUIRE(!first.poll(io.waitScope) && !holder.peerTailReply.expired());
         KJ_REQUIRE(holder.peerRecoveryStaging.expired());
 
-        if (queued) {
+        if (completion == Completion::DEADLINE) {
+          advance(PEER_KEEPALIVE_TIMEOUT - kj::MILLISECONDS);
+          KJ_REQUIRE(sentPings == 1 && !ping.poll(io.waitScope));
+          advance(PEER_KEEPALIVE_TIMEOUT);
+          KJ_REQUIRE(ping.poll(io.waitScope) && sentPings == 1);
+          ping.wait(io.waitScope);
+
+          // Keep the stream open after the sender's timeout to exercise the
+          // receiver's independent deadline, as on an accepted CONNECT.
+          const auto receiverDeadline = PEER_KEEPALIVE_INTERVAL + PEER_KEEPALIVE_TIMEOUT;
+          advance(receiverDeadline - kj::MILLISECONDS);
+          KJ_REQUIRE(!session.poll(io.waitScope) && !holder.peerTailReply.expired());
+          advance(receiverDeadline);
+          timer.timeoutAfter(30 * kj::SECONDS, kj::mv(session)).wait(io.waitScope);
+          first = nullptr;
+        } else if (completion == Completion::DISCONNECT) {
           session = nullptr;
           first = nullptr;
           ping = nullptr;
