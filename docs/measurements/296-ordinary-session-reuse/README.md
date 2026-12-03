@@ -1,5 +1,15 @@
 # Ordinary session reuse under CPU-driven growth
 
+## Historical scope
+
+The measurements below are the initial 200,000-iteration fixture and the exact earlier product/kernel pair listed under Source and artifacts. “Final fixture” in those records means the last version of that initial experiment, not the current regression or complete #296 acceptance. The current fixture uses 10 million iterations per call. Stronger testing later exposed a second failure: optional balancing could fence both the initial and the single reselected Open. The matched node/kernel fix marks only the authenticated reselection, preserving identity, drain and resource guards.
+
+See the retained [double-FENCED evidence](https://github.com/coworkerd/coworkerd/tree/f29d2663faef0e4447bddea3a6f08256c37aded9/docs/measurements/296-ordinary-session-reuse/double-fenced), [30 fresh stronger-fixture runs](https://github.com/coworkerd/coworkerd/tree/5e1e446a35d059cba574b0528d44190c6158d19b/docs/measurements/296-ordinary-session-reuse/reselection-stability), and [complete local gate](https://github.com/coworkerd/coworkerd/tree/7e901c63c21895996d31ffcb5742c5fe91027f07/docs/measurements/296-ordinary-session-reuse/full-local-gate) for product `77f0887a3acb7d1f6ee50c2ce29d3374fa00af6b` / kernel `634a6dd5415f891a560d4ed50f83bb1ff1150fa2`.
+
+The published pin is kernel `9f375320addb8a8986d11d97540d25da45d726d7`, which adds only a bounded test wait for registration credit release after lookup EOF. The first archive failure and [test-only correction evidence](https://github.com/coworkerd/coworkerd/tree/034db2976b946495c292d81a2da97235cdb33e0b/docs/measurements/296-ordinary-session-reuse/registration-credit-wait) remain retained; the corrected [archive build](https://github.com/coworkerd/coworkerd/actions/runs/47065558129) passed both architectures. Published-pair product checks are tracked in [PR303](https://github.com/coworkerd/coworkerd/pull/303). Earlier passes do not override later failures or imply throughput acceptance.
+
+## Initial reproduction
+
 The current-product regression fails with the published kernel and passes with the ordinary registration fix. The final fixture uses 32 clients with 200,000 dependent integer iterations per call. One client holds its response for one second while the other 31 sustain CPU load; this makes overlapping calls across an owner transition observable without changing any growth gate. Every response checks HTTP 200, the request ID, computed checksum and node. Each of two rounds must observe overlapping active copies and two owner CPU peaks of at least 700 permille. Between rounds, owners must exit, release descriptors and retain their isolates; both retained copies must serve again.
 
 | Final fixture | Round | HTTP 200 | HTTP 503 | Owner CPU peaks (permille) | Both active |
