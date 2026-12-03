@@ -26,12 +26,14 @@ npm ci --prefix cli --registry=https://registry.npmjs.org
 kernel="${KERNEL_DIR:-$(python3 scripts/fetch-kernel.py)}"
 bash scripts/build.sh -DCOWORKERD_TEST_WORKERD="$kernel/workerd"
 cmake --build build --target coworkerd-platform-test
-node tests/cluster/run.mjs "$kernel"
+bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel"
 ```
 
 The commands fetch the architecture's pinned kernel by default. To use a kernel you built, set `KERNEL_DIR` to
 the directory containing `workerd`, `coworkerd-threaded` and the two `allowlist/coworkerd-syscalls-*.txt` files.
 See [building the kernel from source](../../CONTRIBUTING.md#building-the-kernel-from-source).
+The suite includes a launcher case. On a host that restricts unprivileged user namespaces, the wrapper above
+installs and removes its temporary AppArmor profile; use it for a shard or a single launcher case too.
 For a single case, pass its name after the kernel directory:
 
 ```sh
@@ -48,7 +50,7 @@ The required Linux check passes when the Linux build, unit tests and all four sh
 ```sh
 node tests/cluster/run.mjs --list
 node tests/cluster/run.mjs --list --shard 1/4
-node tests/cluster/run.mjs "$kernel" --shard 1/4
+bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" --shard 1/4
 ```
 
 Each case that holds peer acknowledgements starts a fresh Compose project. Durable slots run the threaded server in every project.
@@ -118,8 +120,8 @@ tables in `enforce` and requires zero denials and process exits. Run them explic
 launcher when checking an unpublished archive.
 
 ```sh
-node tests/cluster/run.mjs "$kernel" syscalls-observe
-node tests/cluster/run.mjs "$kernel" syscalls-enforce
+bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-observe
+bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-enforce
 ```
 
 To observe memory and threads as an evaluated ordinary copy changes owners:
