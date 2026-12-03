@@ -19,6 +19,8 @@ const ask = (gateway, method, key, body, condition) => new Promise((resolve) => 
 const phase = process.argv[3];
 const checkPrior = phase.endsWith('-verify');
 const mode = phase === 'baseline' || checkPrior ? phase : 'fault';
+const gateways = phase === 'partition-minority' ? [3, 3, 3, 3] :
+  phase === 'partition-majority' ? [0, 1, 2, 0] : [0, 1, 2, 3];
 const output = x => console.log(JSON.stringify({phase, ...x}));
 const prior = checkPrior ? JSON.parse(await readFile(process.argv[4])) : {};
 if (phase === 'baseline') {
@@ -50,9 +52,11 @@ for (const kind of ['create','replace']) {
 const race = async item => {
   const payloads=ports.map((_,g)=>'round '+item.i+' writer '+g);
   const startedAtMs=Date.now();
-  const calls=await Promise.all(payloads.map((payload,g)=>ask(g,'PUT',item.key,payload,item.condition)));
-  const wins=calls.flatMap((r,g)=>r.status===200?[{gateway:g+1, hash:hash(payloads[g])}]:[]);
-  output({kind:item.kind,key:item.key,startedAtMs,endedAtMs:Date.now(),calls:calls.map(r=>({status:r.status,code:r.s3Code})),wins});
+  const calls=await Promise.all(payloads.map((payload,writer)=>ask(gateways[writer],'PUT',item.key,payload,item.condition)));
+  const wins=calls.flatMap((r,writer)=>r.status===200 ?
+    [{gateway:gateways[writer]+1, writer, hash:hash(payloads[writer])}] : []);
+  output({kind:item.kind,key:item.key,startedAtMs,endedAtMs:Date.now(),
+    calls:calls.map((r,writer)=>({gateway:gateways[writer]+1,status:r.status,code:r.s3Code})),wins});
 };
 if (mode==='fault') {
   // Start ordinary writes before the test supervisor takes a member or link down.

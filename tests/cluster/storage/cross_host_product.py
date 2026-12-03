@@ -1,0 +1,254 @@
+"""Coworkerd probes on the test network created by cross-host-storage.py."""
+
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+
+
+def run_product(product_image, hosts, sources, local, temporary_dirs, network, stamp, store_image,
+                base_local, ip, nodeip, remote, bash, ssh_opts, parallel, partition, operate):
+    root = temporary_dirs
+    image = store_image
+    trial = sources.parents[2]
+    cli = trial / "cli" / "bin" / "cowctl.mjs"
+    images={h:remote(h,bash(["docker","image","inspect",product_image,"--format","{{.Id}}"])).stdout.strip() for h in hosts}
+    assert len(set(images.values()))==1
+    candidate=next(iter(images.values()))
+    print(json.dumps({"stage":"product-image","digest":candidate}),flush=True)
+    ownership=f"{network}-{stamp}-private"
+    nodevolume=f"{network}-{stamp}-node"
+    scratch=f"{network}-{stamp}-scratch"
+    for h in hosts:
+        remote(h,bash(["docker","volume","create",ownership]))
+        remote(h,bash(["docker","volume","create",nodevolume]))
+    remote(hosts[0],bash(["docker","volume","create",scratch]))
+    secret_mount=["-v",ownership+":/var/lib/coworkerd-secrets"]
+    remote(hosts[0],bash(["docker","run","--rm","--network","none",*secret_mount,
+        "-v",scratch+":/var/lib/coworkerd-storage",candidate,"secrets"]))
+    def copy_node_only(i):
+        src_cmd=bash(["docker","run","--rm","--network","none","--user","0",*secret_mount,
+            "--entrypoint","tar",candidate,"-C","/var/lib/coworkerd-secrets","-cf","-",f"nodes/node-{i+1}"])
+        dst_cmd=bash(["docker","run","--rm","-i","--network","none","--user","0",*secret_mount,
+            "--entrypoint","tar",candidate,"-C","/var/lib/coworkerd-secrets","-xpf","-"])
+        with subprocess.Popen(ssh_opts+[hosts[0],src_cmd],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as sender:
+            p=subprocess.run(ssh_opts+[hosts[i],dst_cmd],stdin=sender.stdout,stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,timeout=45)
+            sender.stdout.close()
+            if p.returncode or sender.wait(timeout=15): raise RuntimeError("node identity copy failed")
+    parallel([lambda i=i: copy_node_only(i) for i in [1,2]])
+    names = [f"rustfs-{n}:{ip(n)}" for n in range(1,5)] + [f"node-{n}-peer:{nodeip(n)}" for n in range(1,4)]
+    access_hosts = [arg for name in names+["storage:"+ip(1)] for arg in ["--add-host",name]]
+    h0 = hosts[0]
+    d = next(d for h,d in root if h==h0)
+    fixtures = sources
+    for src,dest in [("rustfs-setup.sh","setup.sh"),("rustfs-deploy-policy.json","rustfs-deploy-policy.json"),
+        ("rustfs-node-policy.json","rustfs-node-policy.json")]:
+        remote(h0,f"umask 022; cat > {d}/{dest}",(fixtures/src).read_text())
+    setup_files=[token for fname in ["setup.sh","rustfs-deploy-policy.json","rustfs-node-policy.json"]
+        for token in ["-v",f"{d}/{fname}:/acceptance/{fname}:ro"]]
+    remote(h0,bash(["docker","run","--rm","--network",network,*access_hosts,*setup_files,
+        "--env-file",d+"/rustfs.env","-v",ownership+":/secrets:ro","--user","10001:10001",
+        "--entrypoint","/bin/sh",image,"/acceptance/setup.sh"]),timeout=95)
+    print("product IAM policies installed",flush=True)
+    configured=["docker","run","--rm","--network",network,*access_hosts]
+    init=remote(h0,bash([*configured,*secret_mount,"-e","COWORKERD_STORAGE_ENDPOINT=http://rustfs-1:8333",
+        candidate,"init"]),timeout=240)
+    for line in init.stdout.splitlines():
+        if line.startswith('[init] {"contract"'):
+            data=json.loads(line[len('[init] '):])["contract"]
+            print(json.dumps({"stage":"product-storage-check","contract":data.get("ok"),
+                "conditionalPutAtomic":data.get("conditionalPutAtomic"),"policy":data.get("policy",{}).get("ok")}),flush=True)
+            if not (data.get("ok") and data.get("conditionalPutAtomic") and data.get("policy", {}).get("ok")):
+                raise RuntimeError("the packaged storage probe failed its contract or identity checks")
+            break
+    else:
+        raise RuntimeError("packaged init did not publish its storage probe record")
+    print("three-node product init succeeded",flush=True)
+    for i,h in enumerate(hosts):
+        n=i+1
+        named=f"node-{n}-peer:8934"
+        args=["docker","run","-d","--name",nodevolume,"--network",network,"--ip",nodeip(n),*access_hosts,
+            "--mount",f"type=volume,source={ownership},target=/var/lib/coworkerd-secrets,volume-subpath=nodes/node-{n},readonly",
+            "-v",nodevolume+":/var/lib/coworkerd","-e",f"COWORKERD_STORAGE_ENDPOINT=http://rustfs-{n}:8333",
+            "-e",f"COWORKERD_NODE_ID=node-{n}","-e",f"COWORKERD_PEER_ADDRESS={named}",
+            "-e",f"COWORKERD_PEER_LISTEN_ADDRESS={named}","--init","--cpus=2","-m","3072m",candidate,"node"]
+        remote(h,bash(args))
+    api=f"{network}-{stamp}-api"
+    args=["docker","run","-d","--name",api,"--network",network,"--ip",nodeip(4),*access_hosts,
+        "--mount",f"type=volume,source={ownership},target=/var/lib/coworkerd-secrets,volume-subpath=apiserver,readonly",
+        "-e","COWORKERD_STORAGE_ENDPOINT=http://rustfs-4:8333","--init","-m","768m",candidate,"apiserver"]
+    remote(h0,bash(args))
+    api_port=base_local+30
+    ingress=[base_local+20+n for n in range(1,4)]
+    admin=remote(h0,bash(["docker","run","--rm","--network","none","--user","0",*secret_mount,"--entrypoint","cat",candidate,
+        "/var/lib/coworkerd-secrets/apiserver/admin-credential"])).stdout.strip()
+    def product_get(port,path,token=None):
+        conn=http.client.HTTPConnection("127.0.0.1",port,timeout=9)
+        try:
+            conn.request("GET",path,headers={"Authorization":"Bearer "+token} if token else {})
+            with conn.getresponse() as r: return r.status,r.read()
+        finally: conn.close()
+    before=time.monotonic()
+    known=[]
+    while time.monotonic()-before<100:
+        try:
+            status,body=product_get(api_port,"/v1/status",admin)
+            if status==200:
+                known=json.loads(body).get("nodes",[])
+                if len(known)==3:break
+        except OSError: pass
+        time.sleep(2)
+    present=sorted(n.get("nodeId") for n in known)
+    print(json.dumps({"stage":"membership","nodes":present}),flush=True)
+    if len(known)!=3: raise RuntimeError("product membership was incomplete")
+    if not (trial/"cli/node_modules").exists(): raise RuntimeError("Cowctl dependencies are not ready")
+    example=trial/"examples"/"durable-counter"
+    workspace=Path(local)/"durable-counter"
+    shutil.copytree(example,workspace)
+    wrangler=workspace/"wrangler.jsonc"
+    worker=json.loads(wrangler.read_text())
+    worker.pop("d1_databases",None)
+    wrangler.write_text(json.dumps(worker))
+    (workspace/"src/index.js").write_text("""import { DurableObject } from 'cloudflare:workers';
+export class Counter extends DurableObject {
+  async fetch(request) {
+    const id = new URL(request.url).searchParams.get('id');
+    if (!id) return new Response('ready');
+    const key = 'write/' + id;
+    if (request.method === 'POST') await this.ctx.storage.put(key, id);
+    return Response.json({ id: await this.ctx.storage.get(key) ?? null });
+  }
+}
+export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host').fetch(request); } };
+""")
+    settings={"controlPlane":f"http://127.0.0.1:{api_port}","ingress":f"http://127.0.0.1:{ingress[0]}","tenant":"cow318"}
+    (workspace/"cowctl.json").write_text(json.dumps(settings))
+    def cowctl(args,token):
+        p=subprocess.run(["node",str(cli),*args],cwd=workspace,env={**os.environ,"COWCTL_TOKEN":token},
+            capture_output=True,text=True,timeout=90)
+        if p.returncode:
+            err=p.stderr.replace(token,"<redacted>")
+            raise RuntimeError("cowctl command failed: "+err[-650:])
+        return p.stdout
+    cowctl(["tenant","create","cow318"],admin)
+    issued=cowctl(["credential","create","--tenant","cow318"],admin)
+    tenant=issued.strip().splitlines()[-1].strip()
+    if len(tenant)<15 or len(tenant)>220: raise RuntimeError("unrecognized tenant credential shape")
+    cowctl(["deploy","--no-wait"],tenant)
+    print("product durable example deployed",flush=True)
+    method_path="/cow318/durable-counter"
+    before=time.monotonic()
+    while time.monotonic()-before<75:
+        try:
+            if all(product_get(port,method_path)[0]==200 for port in ingress): break
+        except OSError: pass
+        time.sleep(2)
+    else: raise RuntimeError("deployment did not converge through all three ingresses")
+
+    def write(port, id):
+        conn=http.client.HTTPConnection("127.0.0.1",port,timeout=20)
+        try:
+            conn.request("POST",method_path+"?id="+id)
+            with conn.getresponse() as r:
+                payload = r.read()
+                replied = json.loads(payload).get("id") if r.status==200 else None
+                return {"id":id,"status":r.status,"acknowledged":r.status==200 and replied==id}
+        except (OSError,http.client.HTTPException):
+            return {"id":id,"status":0,"acknowledged":False}
+        finally:
+            conn.close()
+    def valid(port,id):
+        try:
+            code,body=product_get(port,method_path+"?id="+id)
+            return code==200 and json.loads(body).get("id")==id
+        except (OSError, http.client.HTTPException):
+            return False
+    def check_matches(ids):
+        return all(valid(port,id) for port in ingress for id in ids)
+
+    base=[write(port,f"baseline-{i}") for i,port in enumerate(ingress)]
+    print(json.dumps({"stage":"product-baseline","writes":base,"perGatewayConsistent":check_matches([w["id"] for w in base])}),flush=True)
+    assert all(w["acknowledged"] for w in base) and check_matches([w["id"] for w in base])
+    ledger=[w["id"] for w in base]
+    management=remote(h0,bash(["docker","run","--rm","--network","none","--user","0",*secret_mount,
+        "--entrypoint","cat",candidate,"/var/lib/coworkerd-secrets/init/management-token"])).stdout.strip()
+    def inspect(node_port):
+        status, body = product_get(node_port,"/__coworkerd/state",management)
+        if status!=200: return {"http":status}
+        doc=json.loads(body)
+        held=doc.get("durableShards",{}).get("held",{}).get("namespaces",{})
+        positions=[(namespace,row.get("shard"),row.get("epoch")) for namespace,state in held.items()
+            for row in state.get("shards",[])]
+        return {"storage":{k:doc.get("storage",{}).get(k) for k in ("conditionalPutAtomic","appliedTenantsRevision")},
+                "held":positions}
+    def snapshot(label):
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            samples=list(pool.map(inspect,ingress))
+        owners={}
+        for i,sample in enumerate(samples):
+            for ns,shard,epoch in sample.get("held",[]):
+                owners.setdefault((ns,shard),[]).append((i+1,epoch))
+        overlaps=[{"namespaceTag":hashlib.sha256(ns.encode()).hexdigest()[:12],"shard":shard,
+            "claims":claims} for (ns,shard),claims in owners.items() if len(claims)>1]
+        print(json.dumps({"stage":"product-shard-snapshot","label":label,"holdersSeen":len(owners),
+            "readableNodes":sum("held" in s for s in samples),"overlaps":overlaps,
+            "revisions":[x.get("storage",{}).get("appliedTenantsRevision") for x in samples]}),flush=True)
+        if not owners or not all("held" in sample for sample in samples):
+            raise RuntimeError("the ownership snapshot is incomplete")
+        return overlaps
+    assert not snapshot("healthy")
+    def experiment(name, down, up):
+        began=time.time()
+        started=[]
+        def workload():
+            for i in range(12):
+                at=time.time()
+                receipt=write(ingress[i%3],f"{name}-{i}")
+                receipt.update(startedAtMs=round(at*1000),endedAtMs=round(time.time()*1000))
+                started.append(receipt)
+                time.sleep(0.4)
+        def deployment():
+            try:
+                cowctl(["deploy","--no-wait","--version",name],tenant)
+                return {"ok": True}
+            except RuntimeError as error:
+                match = re.search(r"[A-Z][A-Z_]+:", str(error))
+                return {"ok": False, "code": match.group()[:-1] if match else "unknown"}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            writes=pool.submit(workload)
+            time.sleep(0.5)
+            try:
+                down()
+                active=time.time()
+                moved=pool.submit(deployment)
+                time.sleep(8)
+            finally:
+                up()
+                healing=time.time()
+            writes.result()
+            deployed=moved.result()
+        ledger.extend(w["id"] for w in started if w["acknowledged"])
+        deadline=time.monotonic()+110
+        while time.monotonic()<deadline:
+            if check_matches(ledger): break
+            time.sleep(4)
+        else:
+            print(json.dumps({"stage":"product-missing-after-heal","fault":name}),flush=True)
+            raise RuntimeError("one or more acknowledged Durable Object writes could not be read after healing")
+        assert not snapshot(name+"-healed")
+        print(json.dumps({"stage":"product-fault","fault":name,"faultStartedAtMs":round(began*1000),
+            "faultActiveAtMs":round(active*1000),"healingAtMs":round(healing*1000),"writes":started,
+            "deploymentAcknowledged":deployed["ok"],"deploymentCode":deployed.get("code"),"acknowledgedAcrossAllGateways":len(ledger)}),flush=True)
+    experiment("member-restart",lambda:operate(4,["kill"]),lambda:operate(4,["start"]))
+    experiment("member-pause",lambda:operate(3,["pause"]),lambda:operate(3,["unpause"]))
+    experiment("network-partition",lambda:partition(True),lambda:partition(False))
+    experiment("store-restart",
+        lambda:parallel([lambda n=n:operate(n,["stop","-t","2"]) for n in range(1,5)]),
+        lambda:parallel([lambda n=n:operate(n,["start"]) for n in range(1,5)]))

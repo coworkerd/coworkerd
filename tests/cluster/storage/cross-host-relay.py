@@ -19,8 +19,8 @@ async def run(inr,inw,p):
         if outw: outw.close()
 async def main():
     for pair in sys.argv[1:]:
-        ip, port = pair.split(":")
-        await asyncio.start_server(lambda r,w,p=int(port): run(r,w,p),ip,8333)
+        ip, port, listen = pair.split(":")
+        await asyncio.start_server(lambda r,w,p=int(port): run(r,w,p),ip,int(listen))
     print("relay ready",flush=True)
     reader=asyncio.StreamReader()
     await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader),sys.stdin.buffer)

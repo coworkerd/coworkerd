@@ -46,7 +46,36 @@ classification says `acknowledged-body-mismatch`. The individual HTTP responses 
 read unavailability. The runner now reports these outcomes separately, with both failing the gate.
 [Raw repeat records](storage-repeat.jsonl)
 
-These properties are measured for the observed operations. Disk pressure, a separate workload run
-from each partition side, and the product's ownership and manifest guarantees during these storage
-faults require further evidence. The upstream failure modes remain documented in the
+## Storage writers confined to each side of the partition
+
+| Writer side | Races across the phase | Races overlapping the applied cut | Races started after the cut and before healing | Winners in races started after the cut | Cumulative acknowledged bodies verified through all gateways after healing |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One member | 10 | 4 | 1 | 0 | 16/16 |
+| Three members | 10 | 5 | 2 | 2 | 26/26 |
+
+No round had two winners. Races that began before the cut can overlap the cut even if a writer
+received its response before all links were down. The table uses start times for its winner count.
+[Raw partition-side records](storage-partition-sides.jsonl)
+
+## First Coworkerd product pass
+
+The Linux product binaries came from Coworkerd main at `1e4192a4a6adf4faaa4d86cd3afb5f6de197c701`
+and the [CI cluster artifact](https://github.com/coworkerd/coworkerd/actions/runs/47108824677/artifacts/15723120778).
+The local Docker image index was `sha256:cc6ddc6f2ce3cb55e2691ba1527d2618907e168fa8d6d555bdfa7a9b21a23431`.
+One Coworkerd process ran on each host with its own IAM identity. All three reported the same
+tenant-index revision at the healthy baseline, and a Durable Object write sent through each ingress
+was visible through all three. The client assigned each write a separate durable key.
+
+| Fault | Durable Object writes overlapping the applied fault | Acknowledged during those races | Deployment started under fault | Cumulative acknowledged write keys verified through all ingresses |
+| --- | ---: | ---: | --- | ---: |
+| Member killed and restarted | 9 | 9 | Client failed | 15/15 |
+| Member paused and resumed | 9 | 9 | Client acknowledged the deployment | 27/27 |
+
+The deployment result records the client outcome of this run. The client failure's cause and the
+manifest identity at each gateway were not collected on that first pass. The product cases above
+cover continuity and read-back of the acknowledged application keys. [Raw product records](product-first-pass.jsonl)
+
+These properties are measured for the observed operations. Disk pressure and the product's
+ownership and manifest guarantees during these storage faults require further evidence.
+The upstream failure modes remain documented in the
 [lock assessment](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7386857782).

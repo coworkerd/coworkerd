@@ -16,6 +16,25 @@ docker pull rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b4
 python3 tests/cluster/storage/cross-host-storage.py HOST_A HOST_B HOST_C > storage-trial.log
 ```
 
+Run the partition with its writers confined first to the minority and then to the majority:
+
+```sh
+python3 tests/cluster/storage/cross-host-storage.py --partition-sides HOST_A HOST_B HOST_C > partition-trial.log
+```
+
+To run the Coworkerd workload, preload the same amd64 Coworkerd image on all three hosts. Keep the
+source commit, image ID and build receipt with the output. Install the CLI dependencies and run:
+
+```sh
+npm ci --prefix cli
+python3 tests/cluster/storage/cross-host-storage.py --product-image IMAGE HOST_A HOST_B HOST_C > product-trial.log
+```
+
+The product run uses the three node policies and distinct identities from the installation guide.
+It deploys a Durable Object that writes one key per successful request, checks those keys from
+each ingress after faults, starts a deployment during each fault, and samples shard holders and
+tenant-index revisions from all three nodes after recovery.
+
 The controller records UTC epoch milliseconds when the fault starts, becomes active, and begins
 healing. Each round includes the time the client dispatched the writes and received their results.
 Count rounds that overlap the active fault window separately from writes before and after the

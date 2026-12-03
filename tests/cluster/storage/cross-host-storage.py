@@ -13,8 +13,13 @@ import tempfile
 import time
 
 parser = argparse.ArgumentParser(description="Run a storage-only conformance trial on three test hosts.")
+parser.add_argument("--product-image", help="run product qualification with this preloaded amd64 Docker image")
+parser.add_argument("--partition-sides", action="store_true",
+                    help="run the partition twice with writers confined to each side")
 parser.add_argument("hosts", nargs=3, help="SSH destinations for dedicated Linux test hosts")
 args = parser.parse_args()
+if args.partition_sides and args.product_image:
+    parser.error("choose either the partition-side run or the product run")
 hosts = args.hosts
 if len(set(hosts)) != 3 or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@-]*", host) for host in hosts):
     parser.error("provide three distinct SSH destinations")
@@ -32,11 +37,16 @@ def ip(member):
     return f"10.217.163.{10+member}"
 
 
+def nodeip(node):
+    return f"10.217.163.{20+node}"
+
+
 members = {0: [1, 2], 1: [3], 2: [4]}
 root = []
 processes = []
 base_local = 45380
 base_remote = 45480
+product_peers = [(n, nodeip(n), 8934) for n in range(1, 4)] if args.product_image else []
 
 def remote(h, cmd, data=None, check=True, timeout=80):
     p = subprocess.run(ssh_opts + [h, cmd], input=data, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
@@ -73,9 +83,12 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
         dest=[n for n in range(1,5) if n not in members[i]]
         for n in dest:
             remote(h,bash(["sudo","-n","ip","addr","add",ip(n)+"/32","dev",network_bridge]))
+        peers = [(n, address, port) for n, address, port in product_peers if n != i + 1]
+        for n, address, port in peers:
+            remote(h, bash(["sudo", "-n", "ip", "addr", "add", address+"/32", "dev", network_bridge]))
         d=next(d for source,d in root if source==h)
         remote(h,f"umask 077; cat > {d}/relay.py",(sources/"cross-host-relay.py").read_text())
-        p=subprocess.Popen(ssh_opts+[h,bash(["python3","-u",d+"/relay.py",*[f"{ip(n)}:{base_remote+n}" for n in dest]])],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        p=subprocess.Popen(ssh_opts+[h,bash(["python3","-u",d+"/relay.py",*[f"{ip(n)}:{base_remote+n}:8333" for n in dest], *[f"{address}:{base_remote+10+n}:{port}" for n,address,port in peers]])],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         processes.append(p)
         if p.stdout.readline().strip()!="relay ready":
             raise RuntimeError("test proxy could not bind")
@@ -109,11 +122,16 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
                     vol=f"{network}-{stamp}-{n}"
                     remote(h,bash(["docker","rm","-f",vol]),check=False,timeout=15)
                     remote(h,bash(["docker","volume","rm",vol]),check=False,timeout=15)
+            if args.product_image:
+                for suffix in ("node", "api", "private", "scratch"):
+                    item = f"{network}-{stamp}-{suffix}"
+                    remote(h, bash(["docker","rm","-f",item]),check=False,timeout=15)
+                    remote(h, bash(["docker","volume","rm",item]),check=False,timeout=15)
             inspected = remote(h, bash(["docker","network","inspect",network,"--format",
                 '{{index .Labels "org.coworkerd.rustfs-conformance"}}']),check=False,timeout=15)
             if inspected.stdout.strip() == stamp:
                 remote(h,bash(["docker","network","rm",network]),check=False,timeout=15)
-            remote(h,bash(["rm","-f",d+"/rustfs.env",d+"/relay.py"])+" && "+bash(["rmdir",d]),check=False,timeout=15)
+            remote(h,bash(["rm","-f",d+"/rustfs.env",d+"/relay.py",d+"/setup.sh",d+"/rustfs-deploy-policy.json",d+"/rustfs-node-policy.json"])+" && "+bash(["rmdir",d]),check=False,timeout=15)
     def stopped(_signal_number, _frame):
         raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM, stopped)
@@ -135,6 +153,14 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
                     options.extend(["-L",f"127.0.0.1:{base_local+n}:{ip(n)}:8333"])
                 else:
                     options.extend(["-R",f"127.0.0.1:{base_remote+n}:127.0.0.1:{base_local+n}"])
+            for n, address, port in product_peers:
+                if n == i + 1:
+                    options.extend(["-L", f"127.0.0.1:{base_local+10+n}:{address}:{port}",
+                                    "-L", f"127.0.0.1:{base_local+20+n}:{address}:8930"])
+                else:
+                    options.extend(["-R", f"127.0.0.1:{base_remote+10+n}:127.0.0.1:{base_local+10+n}"])
+            if args.product_image and i == 0:
+                options.extend(["-L", f"127.0.0.1:{base_local+30}:{nodeip(4)}:8940"])
             session(h,options)
         time.sleep(1)
         if any(p.poll() is not None for p in processes): raise RuntimeError("test SSH forwarding failed to bind")
@@ -163,6 +189,23 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
                             print(line,flush=True)
                 raise SystemExit(2)
             time.sleep(3)
+        def operate(member, action):
+            i=next(i for i, nodes in members.items() if member in nodes)
+            c=f"{network}-{stamp}-{member}"
+            remote(hosts[i],bash(["docker",*action,c]))
+        def partition(enabled):
+            single=2
+            for h,i in enumerate(hosts):
+                for n in ([1,2,3] if h==single else [4]):
+                    rule=["sudo","-n","iptables","-I" if enabled else "-D","INPUT","-i",network_bridge,
+                        "-d",ip(n),"-p","tcp","--dport","8333","-m","comment","--comment",stamp,"-j","REJECT"]
+                    remote(i,bash(rule),check=enabled)
+        if args.product_image:
+            from cross_host_product import run_product
+            run_product(args.product_image, hosts, sources, local, root, network, stamp, image,
+                        base_local, ip, nodeip, remote, bash, ssh_opts, parallel, partition, operate)
+            raise SystemExit(0)
+
         for name,data in {"config.json":json.dumps({
             "credential":{"accessKey":access,"secretKey":secret},"ports":[base_local+n for n in range(1,5)]})}.items():
             fd=os.open(f"{local}/{name}",os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
@@ -221,17 +264,6 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
                 time.sleep(3)
             print(json.dumps({"stage":"heal-timeout","statuses":statuses}),flush=True)
             return False
-        def operate(member, action):
-            i=next(i for i, nodes in members.items() if member in nodes)
-            c=f"{network}-{stamp}-{member}"
-            remote(hosts[i],bash(["docker",*action,c]))
-        def partition(enabled):
-            single=2
-            for h,i in enumerate(hosts):
-                for n in ([1,2,3] if h==single else [4]):
-                    rule=["sudo","-n","iptables","-I" if enabled else "-D","INPUT","-i",network_bridge,
-                        "-d",ip(n),"-p","tcp","--dport","8333","-m","comment","--comment",stamp,"-j","REJECT"]
-                    remote(i,bash(rule),check=enabled)
         def note(phase,stage):
             print(json.dumps({"phase":phase,"stage":stage,"atMs":int(time.time()*1000)}),flush=True)
         print("all storage endpoints ready",flush=True)
@@ -244,6 +276,9 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
             "whole-store-restart":(lambda: parallel([lambda n=n:operate(n,["stop","-t","2"]) for n in range(1,5)]),
                 lambda: parallel([lambda n=n:operate(n,["start"]) for n in range(1,5)])),
         }
+        if args.partition_sides:
+            phases = {name: (lambda: partition(True), lambda: partition(False))
+                      for name in ("partition-minority", "partition-majority")}
         for phase,(down,up) in phases.items():
             def fault():
                 note(phase,"fault-start")
