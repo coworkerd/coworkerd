@@ -149,24 +149,26 @@ public:
 
   kj::Promise<StagedRead> readSynced(
       PeerJournalDataLocation location, PeerJournalSource expected, uint64_t ownerSequence) {
-    std::lock_guard lock(mutex);
-    KJ_REQUIRE(!stopping, "the peer journal is stopping");
-    KJ_REQUIRE(location.generation != 0 && location.generation <= syncedDataGeneration,
-        "peer journal generation is not covered by a completed sync", location.generation);
-    KJ_REQUIRE(leasedRead.expired(), "full: peer journal read staging is in use");
-    auto pair = kj::newPromiseAndCrossThreadFulfiller<StagedRead>();
-    auto lease = std::make_shared<ReadLease>();
-    if (!readThread.joinable()) {
-      try {
-        readThread = std::thread([this] { runReads(); });
-      } catch (const std::system_error& error) {
-        KJ_FAIL_REQUIRE("cannot start peer journal read worker", error.what());
-      }
-    }
-    leasedRead = lease;
-    pendingRead.emplace(ReadJob{location, std::move(expected), ownerSequence, std::move(lease), kj::mv(pair.fulfiller)});
-    changed.notify_all();
-    return kj::mv(pair.promise);
+    return enqueueRead<StagedRead>(location, std::move(expected), ownerSequence,
+        [location](const PeerJournalFile::Reader& reader, const PeerJournalSource& source,
+            uint64_t sequence, const std::shared_ptr<ReadLease>& lease) {
+      auto entry = reader.read(location.frame);
+      KJ_REQUIRE(entry.source == source && entry.nodeSequence == sequence,
+          "peer journal frame identity differs from its receipt", location.generation, location.frame.offset, sequence);
+      return StagedRead(lease, std::move(entry));
+    });
+  }
+
+  kj::Promise<bool> compareSyncedRetryChunk(PeerJournalDataLocation location, PeerJournalSource expected,
+      uint64_t ownerSequence, uint32_t wireOffset, uint32_t expectedChecksum, std::string encodedChunk) {
+    KJ_REQUIRE(!encodedChunk.empty() && encodedChunk.size() <= APPEND_CHUNK_BYTES,
+        "peer journal retry piece exceeds the staging bounds");
+    return enqueueRead<bool>(location, std::move(expected), ownerSequence,
+        [location, wireOffset, expectedChecksum, chunk = std::move(encodedChunk)](
+            const PeerJournalFile::Reader& reader, const PeerJournalSource& source, uint64_t sequence,
+            const std::shared_ptr<ReadLease>&) {
+      return reader.matchesRetryChunk(location.frame, source, sequence, wireOffset, expectedChecksum, chunk);
+    });
   }
 
   Clock::time_point now() const {
@@ -182,6 +184,59 @@ public:
   }
 
 private:
+  template <typename Result, typename Read>
+  kj::Promise<Result> enqueueRead(PeerJournalDataLocation location, PeerJournalSource expected,
+      uint64_t ownerSequence, Read read) {
+    std::lock_guard lock(mutex);
+    KJ_REQUIRE(!stopping, "the peer journal is stopping");
+    KJ_REQUIRE(location.generation != 0 && location.generation <= syncedDataGeneration,
+        "peer journal generation is not covered by a completed sync", location.generation);
+    KJ_REQUIRE(leasedRead.expired(), "full: peer journal read staging is in use");
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<Result>();
+    auto lease = std::make_shared<ReadLease>();
+    if (!readThread.joinable()) {
+      try {
+        readThread = std::thread([this] { runReads(); });
+      } catch (const std::system_error& error) {
+        KJ_FAIL_REQUIRE("cannot start peer journal read worker", error.what());
+      }
+    }
+    leasedRead = lease;
+    pendingRead.emplace([this, location, expected = std::move(expected), ownerSequence, lease = std::move(lease),
+        read = std::optional(std::move(read)), reply = kj::mv(pair.fulfiller)]() mutable {
+      auto release = [&] {
+        // Drop the incoming piece before admitting another read. A full-frame
+        // result has its own reference to the same lease.
+        read.reset();
+        lease.reset();
+      };
+      if (!reply->isWaiting()) {
+        release();
+        return;
+      }
+      try {
+        auto result = [&] {
+          const PeerJournalFile::Reader reader(settings.directory / (std::to_string(location.generation) + ".data"),
+              settings.recordBytes);
+          return (*read)(reader, expected, ownerSequence, lease);
+        }();
+        release();
+        reply->fulfill(std::move(result));
+      } catch (kj::Exception& error) {
+        release();
+        reply->reject(kj::mv(error));
+      } catch (const std::exception& error) {
+        release();
+        reply->reject(KJ_EXCEPTION(FAILED, "peer journal read failed", error.what()));
+      } catch (...) {
+        release();
+        reply->reject(KJ_EXCEPTION(FAILED, "unknown peer journal read failure"));
+      }
+    });
+    changed.notify_all();
+    return kj::mv(pair.promise);
+  }
+
   struct ValidateJob {
     PeerJournalSource source;
     std::shared_ptr<const std::string> encoded;
@@ -200,14 +255,6 @@ private:
     uint64_t charge;
     kj::Own<kj::CrossThreadPromiseFulfiller<Receipt>> reply;
   };
-  struct ReadJob {
-    PeerJournalDataLocation location;
-    PeerJournalSource source;
-    uint64_t ownerSequence;
-    std::shared_ptr<ReadLease> lease;
-    kj::Own<kj::CrossThreadPromiseFulfiller<StagedRead>> reply;
-  };
-
   void runReads() {
     std::unique_lock lock(mutex);
     for (;;) {
@@ -216,27 +263,7 @@ private:
       auto job = std::move(*pendingRead);
       pendingRead.reset();
       lock.unlock();
-      if (job.reply->isWaiting()) {
-        try {
-          const auto location = job.location;
-          const PeerJournalFile::Reader reader(settings.directory / (std::to_string(location.generation) + ".data"),
-              settings.recordBytes);
-          auto entry = reader.read(location.frame);
-          const bool matches = entry.source == job.source && entry.nodeSequence == job.ownerSequence;
-          KJ_REQUIRE(matches, "peer journal frame identity differs from its receipt", location.generation,
-              location.frame.offset, job.ownerSequence);
-          job.reply->fulfill(StagedRead(std::move(job.lease), std::move(entry)));
-        } catch (kj::Exception& error) {
-          job.lease.reset();
-          job.reply->reject(kj::mv(error));
-        } catch (const std::exception& error) {
-          job.lease.reset();
-          job.reply->reject(KJ_EXCEPTION(FAILED, "peer journal read failed", error.what()));
-        } catch (...) {
-          job.lease.reset();
-          job.reply->reject(KJ_EXCEPTION(FAILED, "unknown peer journal read failure"));
-        }
-      }
+      job();
       lock.lock();
     }
   }
@@ -547,7 +574,7 @@ private:
   std::condition_variable changed;
   std::deque<Job> jobs;
   std::deque<ControlJob> controls;
-  std::optional<ReadJob> pendingRead;
+  std::optional<kj::Function<void()>> pendingRead;
   std::weak_ptr<ReadLease> leasedRead;
   std::multiset<Clock::time_point> pendingAppends;
   std::unique_ptr<DataFile> active, prepared;
@@ -581,6 +608,12 @@ kj::Promise<PeerJournalWorker::Receipt> PeerJournalWorker::append(Validated reco
 kj::Promise<PeerJournalWorker::StagedRead> PeerJournalWorker::readSynced(
     PeerJournalDataLocation location, PeerJournalSource expected, uint64_t ownerSequence) {
   return impl->readSynced(location, std::move(expected), ownerSequence);
+}
+
+kj::Promise<bool> PeerJournalWorker::compareSyncedRetryChunk(PeerJournalDataLocation location, PeerJournalSource expected,
+    uint64_t ownerSequence, uint32_t wireOffset, uint32_t expectedChecksum, std::string encodedChunk) {
+  return impl->compareSyncedRetryChunk(
+      location, std::move(expected), ownerSequence, wireOffset, expectedChecksum, std::move(encodedChunk));
 }
 
 PeerJournalWorker::ControlAdmission PeerJournalWorker::appendControl(PeerJournalSource source, size_t positions,

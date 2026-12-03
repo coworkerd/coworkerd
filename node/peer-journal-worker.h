@@ -100,6 +100,13 @@ public:
   // and reserves its own staging for any copies retained after this result.
   kj::Promise<StagedRead> readSynced(
       PeerJournalDataLocation location, PeerJournalSource expected, uint64_t ownerSequence);
+  // Compare one append piece on the same read worker and staging slot as
+  // readSynced. Admission refusals throw synchronously. The promise returns
+  // false on a request mismatch and rejects on invalid disk evidence or I/O.
+  // The caller reserves staging before copying encodedChunk and rechecks
+  // live eligibility after the comparison before using it for credit.
+  kj::Promise<bool> compareSyncedRetryChunk(PeerJournalDataLocation location, PeerJournalSource expected,
+      uint64_t ownerSequence, uint32_t wireOffset, uint32_t expectedChecksum, std::string encodedChunk);
   // Charge one framed position for TRIM or the full DROP position count.
   // The materializer runs synchronously after disk and queue admission.
   ControlAdmission appendControl(PeerJournalSource source, size_t positions,
