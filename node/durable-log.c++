@@ -9645,6 +9645,7 @@ std::string DurableLog::openIncoming(const std::string& nodeId, uint64_t ownerEp
       clearIncomingFragment(buffer);
       if (persistent) {
         buffer.heldRetry.reset();
+        buffer.fragmentedJournalRetry.reset();
         buffer.needsAppendStart = false;
         // Keep the appended records and existing queue, while any delayed
         // completion from a retired sink loses the authority to grant credit.
@@ -9739,7 +9740,7 @@ void DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std:
     std::string().swap(record.header);
     buffer.byObject[record.objectName].insert(sequence);
     buffer.positions.emplace(sequence, PeerBuffer::HeldPosition{std::move(record), receiptEpoch, part, journalLocation,
-        std::move(retryChunkChecksums)});
+        std::move(retryChunkChecksums), uint32_t(encoded.size())});
     if (receiptEpoch) buffer.uncredited.insert(sequence);
   }
   if (!receiptEpoch) buffer.acceptedSeq = std::max(buffer.acceptedSeq, sequence);
@@ -9825,6 +9826,7 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
   if (pendingPeerAppendCalls >= MAX_PENDING_PEER_APPEND_CALLS ||
       (owner != pendingPeerAppendCallsByOwner.end() && owner->second >= MAX_PENDING_PEER_APPEND_CALLS_PER_OWNER)) {
     buffer.heldRetry.reset();
+    buffer.fragmentedJournalRetry.reset();
     buffer.needsAppendStart = true;
     ++bufferRefusals;
     return AppendResult{0, "full: too many persistent peer append calls are pending"};
@@ -9836,15 +9838,28 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
     return AppendResult{0, "full: retry the persistent record from its first piece"};
   }
   buffer.needsAppendStart = false;
+  if (recordOffset == 0) buffer.fragmentedJournalRetry.reset();
   const bool continuingRetry = recordOffset != 0 && buffer.heldRetry.has_value();
   const auto heldMatch = buffer.matchHeldAppend(bytes, partial, recordOffset);
   const auto duplicate = heldMatch && !heldMatch->diskOnly ? std::optional(heldMatch->sequence) : std::nullopt;
   std::optional<JournalRetry> journalRetry;
+  auto fragmented = buffer.fragmentedJournalRetry;
   std::shared_ptr<PeerRecoveryStaging> retryStaging;
   std::string journalRefusal;
+  uint32_t checksum = 0;
   if (heldMatch && heldMatch->diskOnly) {
     const auto position = buffer.positions.find(heldMatch->sequence);
-    if (partial || bytes.size() > APPEND_CHUNK_BYTES) {
+    if (partial && position != buffer.positions.end() && !position->second.retryChunkChecksums.empty() &&
+        position->second.journalLocation) {
+      if (heldMatch->framedLength != position->second.encodedLength) {
+        buffer.needsAppendStart = true;
+        journalRefusal = "conflicting bytes or length for a persistent record";
+      } else {
+        fragmented = std::make_shared<FragmentedJournalRetry>(FragmentedJournalRetry{
+            {heldMatch->sequence, position->second.receiverEpoch, *position->second.journalLocation},
+            position->second.encodedLength + 4});
+      }
+    } else if (partial || bytes.size() > APPEND_CHUNK_BYTES) {
       buffer.needsAppendStart = true;
       journalRefusal = "full: a disk-only retry requires a complete append chunk";
     } else if (heldMatch->framedLength != bytes.size() - 4) {
@@ -9861,13 +9876,33 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
       journalRetry = JournalRetry{heldMatch->sequence, position->second.receiverEpoch, *position->second.journalLocation};
     }
   }
+  if (fragmented) {
+    journalRefusal = admitFragmentedJournalRetry(buffer, *fragmented, recordOffset, bytes.size(), partial,
+        retryStaging, checksum);
+    if (!journalRefusal.empty()) {
+      buffer.fragmentedJournalRetry.reset();
+      buffer.needsAppendStart = true;
+      fragmented.reset();
+    }
+  }
   const bool full = !incomingRoom(bytes.size());
   const bool conflictingRetry = continuingRetry && !duplicate;
   const auto admittedAt = hooks.peerJournal ? hooks.peerJournal->now() : PeerJournalWorker::Clock::now();
+  const auto fragmentCharge = fragmented ? bytes.size() : 0;
+  if (fragmented) retryStaging->retryBytes += fragmentCharge;
+  auto releaseRetry = kj::defer([staging = retryStaging, fragmentCharge] {
+    if (fragmentCharge) staging->retryBytes -= fragmentCharge;
+  });
   std::string queued;
-  if (journalRetry) queued = bytes.substr(4);
+  if (fragmented) queued = bytes.substr(recordOffset == 0 ? 4 : 0);
+  else if (journalRetry) queued = bytes.substr(4);
   else if (journalRefusal.empty() && !full && !duplicate && !conflictingRetry) queued = bytes;
-  const auto queuedBytes = journalRetry ? 0 : queued.size();
+  const auto queuedBytes = (fragmented || journalRetry) ? 0 : queued.size();
+  const auto endOffset = fragmented ? recordOffset + uint32_t(bytes.size()) : 0;
+  if (fragmented) {
+    fragmented->admittedThrough = endOffset;
+    buffer.fragmentedJournalRetry = partial ? fragmented : nullptr;
+  }
   auto reply = kj::newPromiseAndFulfiller<AppendResult>();
   if (owner == pendingPeerAppendCallsByOwner.end()) {
     owner = pendingPeerAppendCallsByOwner.try_emplace(buffer.nodeId, 0).first;
@@ -9878,12 +9913,17 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
   auto& tail = buffer.appendTail;
   kj::Promise<void> prior = tail ? tail->addBranch() : kj::Promise<void>(kj::READY_NOW);
   tail.emplace(prior.then([this, streamId, partial, recordOffset, full, duplicate, conflictingRetry, admittedAt,
-                            queuedBytes, journalRetry, retryStaging = std::move(retryStaging),
+                            queuedBytes, journalRetry, fragmented = std::move(fragmented), endOffset, checksum,
+                            releaseRetry = kj::mv(releaseRetry),
                             journalRefusal = std::move(journalRefusal),
                             queued = std::move(queued)]() mutable -> kj::Promise<AppendResult> {
     pendingPeerAppendBytes -= queuedBytes;
+    if (fragmented) {
+      return retryPersistentJournalPiece(streamId, std::move(fragmented), recordOffset, endOffset, checksum,
+          std::move(queued)).attach(kj::mv(releaseRetry));
+    }
     if (journalRetry) {
-      return retryPersistentJournal(streamId, *journalRetry, std::move(queued)).attach(std::move(retryStaging));
+      return retryPersistentJournal(streamId, *journalRetry, std::move(queued)).attach(kj::mv(releaseRetry));
     }
     if (!journalRefusal.empty()) {
       auto* buffer = currentPersistentIncoming(streamId);
@@ -9968,19 +10008,20 @@ DurableLog::AppendResult DurableLog::creditPersistentRecord(PeerBuffer& buffer, 
   return {std::min(through, buffer.answeredSeq()), {}};
 }
 
+bool DurableLog::holdsJournalReceipt(const PeerBuffer& buffer, const JournalRetry& retry) {
+  const auto position = buffer.positions.find(retry.sequence);
+  return position != buffer.positions.end() && position->second.receiverEpoch == retry.receiverEpoch &&
+      position->second.journalLocation == retry.location;
+}
+
 kj::Promise<DurableLog::AppendResult> DurableLog::retryPersistentJournal(
     uint64_t streamId, JournalRetry retry, std::string encoded) {
-  auto sameReceipt = [&](const PeerBuffer& buffer) {
-    const auto position = buffer.positions.find(retry.sequence);
-    return position != buffer.positions.end() && position->second.receiverEpoch == retry.receiverEpoch &&
-        position->second.journalLocation == retry.location;
-  };
   auto* buffer = currentPersistentIncoming(streamId);
   if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
   clearIncomingFragment(*buffer);
   if (buffer->receiverEpoch != retry.receiverEpoch)
     co_return AppendResult{0, "the persistent record belongs to an earlier receiver epoch"};
-  if (!sameReceipt(*buffer)) co_return AppendResult{0, "the persistent record was retired"};
+  if (!holdsJournalReceipt(*buffer, retry)) co_return AppendResult{0, "the persistent record was retired"};
   if (buffer->controlBlocksCredit()) co_return AppendResult{0, "full: peer journal control is not durable"};
   if (auto refusal = persistentRecordRefusal(*buffer, buffer->positions.at(retry.sequence).record); !refusal.empty())
     co_return AppendResult{0, std::move(refusal)};
@@ -9999,9 +10040,88 @@ kj::Promise<DurableLog::AppendResult> DurableLog::retryPersistentJournal(
   }
   buffer = currentPersistentIncoming(streamId);
   if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
-  if (!sameReceipt(*buffer)) co_return AppendResult{0, "the persistent record was retired"};
+  if (!holdsJournalReceipt(*buffer, retry)) co_return AppendResult{0, "the persistent record was retired"};
   if (!sameBytes) co_return AppendResult{0, "conflicting bytes for a persistent record"};
   co_return creditPersistentRecord(*buffer, retry.sequence, false);
+}
+
+std::string DurableLog::admitFragmentedJournalRetry(PeerBuffer& buffer, FragmentedJournalRetry& retry,
+    uint32_t recordOffset, size_t bytes, bool partial, std::shared_ptr<PeerRecoveryStaging>& staging,
+    uint32_t& checksum) {
+  if (retry.failed || retry.admittedThrough != recordOffset)
+    return "full: retry the persistent record from its first piece";
+  if (recordOffset >= retry.framedLength || recordOffset % APPEND_CHUNK_BYTES != 0 ||
+      bytes != std::min<size_t>(APPEND_CHUNK_BYTES, retry.framedLength - recordOffset) ||
+      partial != (bytes < retry.framedLength - recordOffset)) {
+    return "conflicting bytes or length for a persistent record";
+  }
+  if (buffer.receiverEpoch != retry.receipt.receiverEpoch)
+    return "the persistent record belongs to an earlier receiver epoch";
+  if (!hooks.peerJournal || !holdsJournalReceipt(buffer, retry.receipt))
+    return "the persistent record has no readable journal receipt";
+  if (buffer.controlBlocksCredit()) return "full: peer journal control is not durable";
+  const auto& checksums = buffer.positions.at(retry.receipt.sequence).retryChunkChecksums;
+  const auto index = recordOffset / APPEND_CHUNK_BYTES;
+  if (index >= checksums.size()) return "the persistent record has no retry piece checksum";
+
+  auto available = peerRecoveryStaging.lock();
+  if (available) {
+    if (retry.staging.lock() != available || bytes > APPEND_WINDOW_BYTES - available->retryBytes)
+      return "full: peer journal recovery staging is in use";
+  } else {
+    available = std::make_shared<PeerRecoveryStaging>();
+    retry.staging = available;
+    peerRecoveryStaging = available;
+  }
+  staging = std::move(available);
+  checksum = checksums[index];
+  return {};
+}
+
+kj::Promise<DurableLog::AppendResult> DurableLog::retryPersistentJournalPiece(uint64_t streamId,
+    std::shared_ptr<FragmentedJournalRetry> retry, uint32_t recordOffset, uint32_t endOffset, uint32_t checksum,
+    std::string encoded) {
+  const auto& receipt = retry->receipt;
+  const auto sequence = receipt.sequence;
+  const auto partial = endOffset < retry->framedLength;
+  bool verified = false;
+  KJ_DEFER(if (!verified) retry->failed = true);
+  // Admission may be ahead of comparison because the owner pipelines pieces.
+  // Only the ordered chain can advance the prefix that has actually matched.
+  if (retry->failed || retry->verifiedThrough != recordOffset)
+    co_return AppendResult{0, "full: retry the persistent record from its first piece"};
+  auto* buffer = currentPersistentIncoming(streamId);
+  if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
+  if (recordOffset == 0) clearIncomingFragment(*buffer);
+  if (buffer->receiverEpoch != receipt.receiverEpoch)
+    co_return AppendResult{0, "the persistent record belongs to an earlier receiver epoch"};
+  if (!holdsJournalReceipt(*buffer, receipt)) co_return AppendResult{0, "the persistent record was retired"};
+  if (buffer->controlBlocksCredit()) co_return AppendResult{0, "full: peer journal control is not durable"};
+  if (auto refusal = persistentRecordRefusal(*buffer, buffer->positions.at(sequence).record); !refusal.empty())
+    co_return AppendResult{0, std::move(refusal)};
+
+  const PeerJournalSource source{buffer->nodeId, buffer->nodeEpoch, buffer->instance, receipt.receiverEpoch};
+  const auto worker = hooks.peerJournal;
+  bool sameBytes;
+  try {
+    sameBytes = co_await worker->compareSyncedRetryChunk(
+        receipt.location, source, sequence, recordOffset, checksum, std::move(encoded));
+  } catch (const kj::Exception& error) {
+    log("peer-journal-retry-read-failed", "\"owner\":" + quote(source.nodeId) +
+        ",\"sequence\":" + std::to_string(sequence) + ",\"offset\":" + std::to_string(recordOffset) +
+        ",\"reason\":" + quote(error.getDescription().cStr()));
+    co_return AppendResult{0, "full: the peer journal could not verify a persistent retry"};
+  }
+  buffer = currentPersistentIncoming(streamId);
+  if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
+  if (!holdsJournalReceipt(*buffer, receipt)) co_return AppendResult{0, "the persistent record was retired"};
+  if (!sameBytes) co_return AppendResult{0, "conflicting bytes for a persistent record"};
+  auto result = creditPersistentRecord(*buffer, sequence, partial);
+  if (result.refusal.empty()) {
+    retry->verifiedThrough = endOffset;
+    verified = true;
+  }
+  co_return result;
 }
 
 kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
@@ -10266,6 +10386,7 @@ void DurableLog::closeIncoming(uint64_t streamId) {
     buffer.streamId = 0;
     clearIncomingFragment(buffer);
     buffer.heldRetry.reset();
+    buffer.fragmentedJournalRetry.reset();
     return;
   }
   incomingBytes -= std::min<uint64_t>(incomingBytes, found->second.bytes);

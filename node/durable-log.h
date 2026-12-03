@@ -740,6 +740,20 @@ private:
     struct Retry { uint32_t attempts = 0; bool pending = false; };
     std::map<uint64_t, Retry> fullRetries;
   };
+  // One reservation per holder for peer journal recovery staging. A pipelined
+  // retry may share it across pieces of the same record, within the send window.
+  struct PeerRecoveryStaging { uint64_t retryBytes = 0; };
+  struct JournalRetry {
+    uint64_t sequence, receiverEpoch;
+    PeerJournalDataLocation location;
+  };
+  struct FragmentedJournalRetry {
+    JournalRetry receipt;
+    uint32_t framedLength;
+    uint32_t admittedThrough = 0, verifiedThrough = 0;
+    bool failed = false;
+    std::weak_ptr<PeerRecoveryStaging> staging;
+  };
   // What this node buffers for one owner it is a peer of.
   struct PeerBuffer {
     std::string nodeId, instance;
@@ -752,6 +766,7 @@ private:
     struct HeldRetry { uint64_t sequence; size_t nextOffset; };
     struct HeldMatch { uint64_t sequence; bool diskOnly; uint32_t framedLength = 0; };
     std::optional<HeldRetry> heldRetry;
+    std::shared_ptr<FragmentedJournalRetry> fragmentedJournalRetry;
     bool needsAppendStart = false;
     std::optional<HeldMatch> matchHeldAppend(std::string_view chunk, bool partial, uint32_t recordOffset);
     uint64_t acceptedSeq = 0, droppedTo = 0, bytes = 0, records = 0, refusedRecords = 0;
@@ -765,6 +780,7 @@ private:
       std::optional<TransactionPart> part;
       std::optional<PeerJournalDataLocation> journalLocation;
       std::vector<uint32_t> retryChunkChecksums;
+      uint32_t encodedLength;
     };
     std::map<uint64_t, HeldPosition> positions;
     // Appended records awaiting a successful credit check. Keep their bytes
@@ -805,11 +821,12 @@ private:
   kj::Promise<AppendResult> appendPersistentRecord(
       uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset,
       std::chrono::steady_clock::time_point admittedAt);
-  struct JournalRetry {
-    uint64_t sequence, receiverEpoch;
-    PeerJournalDataLocation location;
-  };
+  static bool holdsJournalReceipt(const PeerBuffer& buffer, const JournalRetry& retry);
   kj::Promise<AppendResult> retryPersistentJournal(uint64_t streamId, JournalRetry retry, std::string encoded);
+  std::string admitFragmentedJournalRetry(PeerBuffer& buffer, FragmentedJournalRetry& retry, uint32_t recordOffset,
+      size_t bytes, bool partial, std::shared_ptr<PeerRecoveryStaging>& staging, uint32_t& checksum);
+  kj::Promise<AppendResult> retryPersistentJournalPiece(uint64_t streamId, std::shared_ptr<FragmentedJournalRetry> retry,
+      uint32_t recordOffset, uint32_t endOffset, uint32_t checksum, std::string encoded);
 
   void taskFailed(kj::Exception&& error) override;
   void log(const std::string& event, const std::string& fields) const;
@@ -1458,9 +1475,6 @@ private:
   bool stopped = false;
   std::map<uint64_t, InFlight> inFlight;         // nodeSeq -> what waits for its peers
   uint64_t nextStreamId = 0, incomingBytes = 0, pendingPeerAppendBytes = 0;
-  // One reservation per holder for peer journal recovery staging. Hold it
-  // from admission until the job has used the staged bytes.
-  struct PeerRecoveryStaging {};
   std::weak_ptr<PeerRecoveryStaging> peerRecoveryStaging;
   static constexpr size_t MAX_PENDING_PEER_APPEND_CALLS = 4096;
   static constexpr size_t MAX_PENDING_PEER_APPEND_CALLS_PER_OWNER = MAX_PENDING_PEER_APPEND_CALLS / 4;
