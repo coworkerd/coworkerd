@@ -35,10 +35,23 @@ index 686da3c..3a76701 100644
    hook->setPipeline(PipelineHook::from(kj::mv(pipeline)));
  }
 diff --git a/c++/src/capnp/rpc.c++ b/c++/src/capnp/rpc.c++
-index b50bca6..ff9c5de 100644
+index b50bca6..993c543 100644
 --- a/c++/src/capnp/rpc.c++
 +++ b/c++/src/capnp/rpc.c++
-@@ -2989,6 +2989,7 @@ private:
+@@ -34,6 +34,12 @@
+ #include <kj/map.h>
+
+ namespace capnp {
++
++void OutgoingRpcMessage::attachLifetime(kj::Own<void> attachment) {
++  KJ_REQUIRE(lifetime.get() == nullptr, "an outgoing message already has a lifetime attachment");
++  lifetime = kj::mv(attachment);
++}
++
+ namespace _ {  // private
+
+ [[noreturn]] void throwNo3ph() {
+@@ -2989,6 +2995,7 @@ private:
    class RpcServerResponse {
    public:
      virtual AnyPointer::Builder getResultsBuilder() = 0;
@@ -46,7 +59,7 @@ index b50bca6..ff9c5de 100644
    };
 
    class RpcServerResponseImpl final: public RpcServerResponse {
-@@ -3004,6 +3005,11 @@ private:
+@@ -3004,6 +3011,11 @@ private:
        return capTable.imbue(payload.getContent());
      }
 
@@ -58,7 +71,7 @@ index b50bca6..ff9c5de 100644
      inline bool hasCapabilities() {
        return capTable.getTable().size() > 0;
      }
-@@ -3393,6 +3399,12 @@ private:
+@@ -3393,6 +3405,12 @@ private:
          return results;
        }
      }
@@ -72,18 +85,15 @@ index b50bca6..ff9c5de 100644
        KJ_IF_SOME(f, tailCallPipelineFulfiller) {
          f->fulfill(AnyPointer::Pipeline(kj::mv(pipeline)));
 diff --git a/c++/src/capnp/rpc.h b/c++/src/capnp/rpc.h
-index d9c4412..a61ecf7 100644
+index d9c4412..cdadf82 100644
 --- a/c++/src/capnp/rpc.h
 +++ b/c++/src/capnp/rpc.h
-@@ -213,6 +213,14 @@ public:
+@@ -213,6 +213,11 @@ public:
    // Get the total size of the message, for flow control purposes. Although the caller could
    // also call getBody().targetSize(), doing that would walk the message tree, whereas typical
    // implementations can compute the size more cheaply by summing segment sizes.
 +
-+  void attachLifetime(kj::Own<void> attachment) {
-+    KJ_REQUIRE(lifetime.get() == nullptr, "an outgoing message already has a lifetime attachment");
-+    lifetime = kj::mv(attachment);
-+  }
++  void attachLifetime(kj::Own<void> attachment);
 +
 +private:
 +  kj::Own<void> lifetime;
