@@ -1,0 +1,321 @@
+{
+  "rates": {
+    "bounded-reader-abba-1": [
+      {
+        "side": "baseline",
+        "clients": 8,
+        "n": 55686,
+        "elapsedMs": 12002.501255,
+        "rps": 4639.532945418551,
+        "p50Ms": 1.670666999999412,
+        "p99Ms": 2.2576249999992797
+      },
+      {
+        "side": "baseline",
+        "clients": 32,
+        "n": 50578,
+        "elapsedMs": 12006.531048,
+        "rps": 4212.540641239176,
+        "p50Ms": 7.303667000000132,
+        "p99Ms": 18.325459000000137
+      },
+      {
+        "side": "candidate",
+        "clients": 8,
+        "n": 80145,
+        "elapsedMs": 12021.04863,
+        "rps": 6667.055634396847,
+        "p50Ms": 1.134791999999834,
+        "p99Ms": 2.113582999999835
+      },
+      {
+        "side": "candidate",
+        "clients": 32,
+        "n": 81262,
+        "elapsedMs": 12007.854048000001,
+        "rps": 6767.404040319328,
+        "p50Ms": 4.463917000000038,
+        "p99Ms": 8.392540999999255
+      }
+    ],
+    "bounded-stream-abba-1": [],
+    "bounded-stream-reuse-abba-1": [
+      {
+        "side": "baseline",
+        "clients": 8,
+        "n": 3800,
+        "elapsedMs": 12050.733756,
+        "rps": 315.333495614572,
+        "p50Ms": 24.668291999999838,
+        "p99Ms": 30.27654199999961,
+        "mibPerSecond": 1261.333982458288,
+        "ttfbP50Ms": 1.783958999999868,
+        "ttfbP99Ms": 2.424250000000029
+      },
+      {
+        "side": "baseline",
+        "clients": 32,
+        "n": 4256,
+        "elapsedMs": 12032.650296,
+        "rps": 353.7042875263164,
+        "p50Ms": 88.3403330000001,
+        "p99Ms": 104.86333400000012,
+        "mibPerSecond": 1414.8171501052657,
+        "ttfbP50Ms": 6.622000000000298,
+        "ttfbP99Ms": 8.859666000000288
+      },
+      {
+        "side": "candidate",
+        "clients": 8,
+        "n": 4929,
+        "elapsedMs": 12013.959463,
+        "rps": 410.2727344120056,
+        "p50Ms": 19.214833,
+        "p99Ms": 24.541957999999795,
+        "mibPerSecond": 1641.0909376480224,
+        "ttfbP50Ms": 1.2298339999997552,
+        "ttfbP99Ms": 2.057416000000103
+      },
+      {
+        "side": "candidate",
+        "clients": 32,
+        "n": 6320,
+        "elapsedMs": 12074.85338,
+        "rps": 523.4018005111379,
+        "p50Ms": 61.054707999999664,
+        "p99Ms": 73.12304100000028,
+        "mibPerSecond": 2093.6072020445517,
+        "ttfbP50Ms": 3.1272919999992155,
+        "ttfbP99Ms": 5.740582999999788
+      }
+    ],
+    "bounded-copy-diagnostic-1": [
+      {
+        "side": "baseline",
+        "clients": 8,
+        "n": 28034,
+        "elapsedMs": 6001.2998370000005,
+        "rps": 4671.321340613763,
+        "p50Ms": 1.6423330000002352,
+        "p99Ms": 3.1737499999999272
+      },
+      {
+        "side": "baseline",
+        "clients": 32,
+        "n": 24813,
+        "elapsedMs": 6004.525378,
+        "rps": 4132.383233970903,
+        "p50Ms": 7.291250000000218,
+        "p99Ms": 13.803667000000132
+      },
+      {
+        "side": "candidate",
+        "clients": 8,
+        "n": 39287,
+        "elapsedMs": 6001.121627,
+        "rps": 6546.609524333175,
+        "p50Ms": 1.1378340000001117,
+        "p99Ms": 2.78137500000048
+      },
+      {
+        "side": "candidate",
+        "clients": 32,
+        "n": 40303,
+        "elapsedMs": 6013.094836,
+        "rps": 6702.538559463358,
+        "p50Ms": 4.3915420000003,
+        "p99Ms": 14.423707999999351
+      }
+    ]
+  },
+  "invalidStreamWindows": [
+    {
+      "round": 1,
+      "side": "baseline",
+      "clients": 8,
+      "warmFailures": 14,
+      "timedFailures": 88,
+      "errors": [
+        "HTTP 503, bytes=208, valid=false",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted"
+      ]
+    },
+    {
+      "round": 2,
+      "side": "candidate",
+      "clients": 8,
+      "warmFailures": 31,
+      "timedFailures": 104,
+      "errors": [
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted"
+      ]
+    },
+    {
+      "round": 2,
+      "side": "candidate",
+      "clients": 32,
+      "warmFailures": 0,
+      "timedFailures": 32,
+      "errors": [
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted"
+      ]
+    },
+    {
+      "round": 3,
+      "side": "candidate",
+      "clients": 8,
+      "warmFailures": 32,
+      "timedFailures": 104,
+      "errors": [
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted"
+      ]
+    },
+    {
+      "round": 4,
+      "side": "baseline",
+      "clients": 8,
+      "warmFailures": 24,
+      "timedFailures": 80,
+      "errors": [
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted",
+        "body aborted"
+      ]
+    }
+  ],
+  "copyDiagnostic": [
+    {
+      "side": "baseline",
+      "clients": 8,
+      "samples": 35,
+      "maxCopies": 1,
+      "completedWarmAndMeasured": 37262,
+      "observedSettledTotal": 37262,
+      "unobservedSettlements": 0,
+      "owners": [
+        {
+          "instance": 1,
+          "settledDelta": 37262,
+          "share": 1.0,
+          "sampledPeakPermille": 510
+        }
+      ],
+      "requestDurationMs": {
+        "max": 21,
+        "mean": 14.028571428571428
+      }
+    },
+    {
+      "side": "baseline",
+      "clients": 32,
+      "samples": 37,
+      "maxCopies": 1,
+      "completedWarmAndMeasured": 32839,
+      "observedSettledTotal": 32839,
+      "unobservedSettlements": 0,
+      "owners": [
+        {
+          "instance": 1,
+          "settledDelta": 32839,
+          "share": 1.0,
+          "sampledPeakPermille": 544
+        }
+      ],
+      "requestDurationMs": {
+        "max": 22,
+        "mean": 15.945945945945946
+      }
+    },
+    {
+      "side": "candidate",
+      "clients": 8,
+      "samples": 36,
+      "maxCopies": 2,
+      "completedWarmAndMeasured": 52220,
+      "observedSettledTotal": 52220,
+      "unobservedSettlements": 0,
+      "owners": [
+        {
+          "instance": 1,
+          "settledDelta": 32507,
+          "share": 0.6225009574875526,
+          "sampledPeakPermille": 777
+        },
+        {
+          "instance": 2,
+          "settledDelta": 19713,
+          "share": 0.3774990425124473,
+          "sampledPeakPermille": 791
+        }
+      ],
+      "requestDurationMs": {
+        "max": 28,
+        "mean": 16.75
+      }
+    },
+    {
+      "side": "candidate",
+      "clients": 32,
+      "samples": 40,
+      "maxCopies": 2,
+      "completedWarmAndMeasured": 53556,
+      "observedSettledTotal": 53556,
+      "unobservedSettlements": 0,
+      "owners": [
+        {
+          "instance": 1,
+          "settledDelta": 27468,
+          "share": 0.5128837105086265,
+          "sampledPeakPermille": 832
+        },
+        {
+          "instance": 2,
+          "settledDelta": 26088,
+          "share": 0.48711628949137353,
+          "sampledPeakPermille": 828
+        }
+      ],
+      "requestDurationMs": {
+        "max": 31,
+        "mean": 18.85
+      }
+    }
+  ]
+}

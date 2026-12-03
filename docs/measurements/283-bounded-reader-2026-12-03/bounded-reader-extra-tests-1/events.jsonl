@@ -1,0 +1,4 @@
+{"at": "2026-12-03T21:39:24.631057+08:00", "kind": "start", "command": ["bash", "-c", "bash LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/test-bounded-fairness.sh LOCAL_ROOT/codes/workerd-283-fixed-reader bounded-fairness-v3 && bash LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/test-bounded-peer.sh"]}
+{"at": "2026-12-03T21:39:24.632892+08:00", "kind": "child", "pid": 58874}
+{"at": "2026-12-03T21:39:33.195349+08:00", "kind": "exit", "exit": 1}
+{"at": "2026-12-03T21:39:33.196846+08:00", "kind": "released"}

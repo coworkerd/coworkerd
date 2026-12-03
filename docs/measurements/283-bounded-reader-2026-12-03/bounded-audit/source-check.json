@@ -1,0 +1,17 @@
+[
+  {
+    "file": "rpc.c++",
+    "sha256": "6a69a6fa5472f3d6874cebc82b2c5028b1365c5958c36e94bf7dfa82511089c4",
+    "matchesPreviouslyRead": true
+  },
+  {
+    "file": "rpc-twoparty.c++",
+    "sha256": "fb8bcabff934b7452d7c04a0ffccf9209c98589cc120f71235b80d21db836788",
+    "matchesPreviouslyRead": true
+  },
+  {
+    "file": "rpc-twoparty.h",
+    "sha256": "8ab75f3bb800d1cc21eabc61ac007fa443be238a548eac9699978cdcab342782",
+    "matchesPreviouslyRead": true
+  }
+]

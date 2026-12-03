@@ -1,0 +1,4 @@
+{"at": "2026-12-03T21:35:52.213993+08:00", "kind": "start", "command": ["bash", "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/build-fixed-reader.sh", "LOCAL_ROOT/codes/workerd-283-fixed-reader", "bounded-reader-candidate"]}
+{"at": "2026-12-03T21:35:52.215295+08:00", "kind": "child", "pid": 58074}
+{"at": "2026-12-03T21:36:26.846088+08:00", "kind": "exit", "exit": 1}
+{"at": "2026-12-03T21:36:26.847861+08:00", "kind": "released"}

@@ -1,0 +1,4 @@
+{"at": "2026-12-03T21:39:57.999731+08:00", "kind": "start", "command": ["bash", "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/test-bounded-peer.sh"]}
+{"at": "2026-12-03T21:39:58.001640+08:00", "kind": "child", "pid": 58989}
+{"at": "2026-12-03T21:39:58.723784+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T21:40:00.111419+08:00", "kind": "released"}

@@ -1,0 +1,4 @@
+{"at": "2026-12-03T21:44:18.568644+08:00", "kind": "start", "command": ["bash", "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/run-fixed-abba.sh", "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/bounded-stream-abba-1"]}
+{"at": "2026-12-03T21:44:18.569844+08:00", "kind": "child", "pid": 60464}
+{"at": "2026-12-03T21:47:47.202558+08:00", "kind": "exit", "exit": 1}
+{"at": "2026-12-03T21:47:47.203572+08:00", "kind": "released"}

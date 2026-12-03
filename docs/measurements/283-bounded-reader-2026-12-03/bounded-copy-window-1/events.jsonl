@@ -1,0 +1,4 @@
+{"at": "2026-12-03T21:58:39.858443+08:00", "kind": "start", "command": ["bash", "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/run-fixed-abba.sh", "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/bounded-copy-diagnostic-1"]}
+{"at": "2026-12-03T21:58:39.859667+08:00", "kind": "child", "pid": 64361}
+{"at": "2026-12-03T22:00:29.321032+08:00", "kind": "exit", "exit": 0}
+{"at": "2026-12-03T22:00:29.322006+08:00", "kind": "released"}
