@@ -7,6 +7,7 @@ const ingress = 'node-2';
 
 export const frozenPeerReceiptOptions = {
   launcherSandbox: true,
+  nodeComposeResources: { cpus: 2 },
   membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
   configureNode: node => ({
     ingressPlacement: node === ingress,
@@ -45,8 +46,8 @@ export async function statelessFrozenPeerReceipt(cluster) {
     .map(line => JSON.parse(line.slice('[attempt] '.length)))
     .filter(row => row.target === workerId + '@v1');
 
-  assert.equal(json(await send(home), 200, 'warm copy at home').nodeId, home);
-  assert.equal(json(await send(ingress), 200, 'warm peer route').nodeId, home);
+  assert.deepEqual(json(await send(home), 200, 'warm copy at home'), { nodeId: home, calls: 1 });
+  assert.deepEqual(json(await send(ingress), 200, 'warm peer route'), { nodeId: home, calls: 2 });
   const before = await attempts();
   let paused = false;
   let first;
@@ -92,9 +93,16 @@ export async function statelessFrozenPeerReceipt(cluster) {
     const states = await Promise.all(cluster.nodes.map(node => cluster.state(node)));
     assert.ok(states.every(state => state.placement.proxyingIngress === 0));
     assert.ok(states.every(state => !state.leases.some(lease => lease.treeId === first.treeId)));
+    assert.ok(states.every(state => state.droppedExecutions === 0),
+      'the bounded execution history retained every record in this case');
     const dispatched = states.flatMap(state => state.executions)
       .filter(row => row.treeId === first.treeId && row.dispatched);
+    console.log(`Frozen-before-receipt first-tree retained dispatches: ${dispatched.length}`);
     assert.ok(dispatched.length <= 1, 'the first call entered at most one handler');
   }, { timeout: 10000, interval: 100 });
-  assert.equal(json(await send(home), 200, 'resumed warm-home request').nodeId, home);
+  const resumed = json(await send(home), 200, 'resumed warm-home request');
+  assert.equal(resumed.nodeId, home);
+  console.log(`Frozen-before-receipt resumed warm-home call count: ${resumed.calls}`);
+  assert.ok(resumed.calls === 3 || resumed.calls === 4,
+    'the frozen call ran at most once on the warm home');
 }
