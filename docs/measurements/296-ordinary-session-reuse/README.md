@@ -1,5 +1,7 @@
 # Ordinary session reuse under CPU-driven growth
 
+This page preserves the initial registration-reuse reproduction on its original workload and pair. A later workload with 10,000,000 CPU iterations per call exposed a second failure after that fix: two authenticated FENCED receipts under reversing owner CPU samples. See the [retained double-FENCED evidence](double-fenced/). The initial results below are not final-pair acceptance and do not exclude that remaining path. The [final-pair saturation repeatability record](reselection-stability/) covers 30 fresh clusters on the stacked reuse and bounded-reselection fixes; the complete remaining local and publication gates are separate.
+
 The current-product regression fails with the published kernel and passes with the ordinary registration fix. The final fixture uses 32 clients with 200,000 dependent integer iterations per call. One client holds its response for one second while the other 31 sustain CPU load; this makes overlapping calls across an owner transition observable without changing any growth gate. Every response checks HTTP 200, the request ID, computed checksum and node. Each of two rounds must observe overlapping active copies and two owner CPU peaks of at least 700 permille. Between rounds, owners must exit, release descriptors and retain their isolates; both retained copies must serve again.
 
 | Final fixture | Round | HTTP 200 | HTTP 503 | Owner CPU peaks (permille) | Both active |
