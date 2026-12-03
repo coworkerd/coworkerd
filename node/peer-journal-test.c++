@@ -1833,6 +1833,33 @@ void runPeerJournalCreditTests() {
       KJ_REQUIRE(::pwrite(file.get(), &original, 1, at.frame.end - 1) == 1);
     }
     {
+      const auto at = *held.positions.at(3).journalLocation;
+      const auto file = journal / (std::to_string(at.generation) + ".data");
+      const auto saved = journal / "retained.data";
+      std::filesystem::rename(file, saved);
+      KJ_DEFER({
+        std::error_code ignored;
+        std::filesystem::rename(saved, file, ignored);
+      });
+
+      // The first generation still supplies an earlier record. A missing
+      // later generation must refuse the whole page, without a cursor.
+      refused(holder.readRemoteTail(ask).wait(io.waitScope), "the peer journal could not read the held tail");
+      KJ_REQUIRE(holder.peerRecoveryStaging.expired());
+      const auto before = tailWorker->snapshot();
+      const auto retry = holder.appendPersistentIncoming(id, frame(3), false, 0).wait(io.waitScope);
+      KJ_REQUIRE(retry.accepted == 0 && retry.refusal == "full: the peer journal could not verify a persistent retry");
+      const auto after = tailWorker->snapshot();
+      KJ_REQUIRE(after.appendedBytes == before.appendedBytes && after.reservedBytes == before.reservedBytes &&
+          after.syncedBytes == before.syncedBytes && held.positions.at(3).journalLocation == at &&
+          held.held.at(3).empty() && holder.peerRecoveryStaging.expired());
+
+      std::filesystem::rename(saved, file);
+      const auto restored = holder.readRemoteTail(ask).wait(io.waitScope);
+      KJ_REQUIRE(restored.refusal.empty() && restored.count == 4 && restored.firstSeq == 1 && restored.lastSeq == 4 &&
+          !restored.more);
+    }
+    {
       PausedIo reading(nextReadGate);
       auto pending = holder.readRemoteTail(ask);
       reading.wait(timer, io.waitScope);
