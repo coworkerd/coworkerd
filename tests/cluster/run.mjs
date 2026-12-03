@@ -11,6 +11,7 @@ import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementHopLi
   placementHopDescriptorLimit, placementStreamWorker } from './ingress-placement.mjs';
 import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
+import { statelessCpuGrowth } from './stateless-cpu-growth.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
 import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner, statelessColdWait, statelessColdCancel,
   statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers, statelessTenantWaitingIsolation }
@@ -202,6 +203,11 @@ function defaultSuites() {
     { selected: [['stateless-daemon-admission', statelessDaemonAdmission]], options: {
       singleNode: true, platformFixture: () => [], daemonSampleFixture: true,
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+    } },
+    { selected: [['stateless-cpu-growth', statelessCpuGrowth]], options: {
+      singleNode: true, nodeComposeResources: {cpus: 4, mem_limit: '4g', memswap_limit: '4g'},
+      configureNode: () => ({ingressPlacement: true, processPool: {count: 1, ordinaryCopyLingerMs: 1500},
+        quarantineProcesses: 0, durableObjects: {processes: 0, peers: 0}}),
     } },
     { selected: [['stateless-copy-growth', statelessCopyGrowth]], options: {
       singleNode: true,

@@ -279,9 +279,11 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
   # Prepared grants a dispatcher. It is neither proof of execution nor proof
   # that the attempt can be replayed. A refusal is legal only after the owner
   # fences this attempt before execution. A dropped reply supplies no proof.
+  # ordinaryReselected suppresses optional balancing after the node's one
+  # authenticated FENCED reselection; it never suppresses owner validity checks.
   open @0 (attempt :NativeExecutionAttempt, cfBlobJson :Text, coworkerdProps :AnyPointer,
            budgetLifetime :Capability, budgetTicket :UInt64, lease :NativeLeaseControl,
-           ordinaryCpuHeadroom :Bool)
+           ordinaryCpuHeadroom :Bool, ordinaryReselected :Bool)
       -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
   # An absent or expired attempt record supplies no proof of non-execution.
   cancel @1 (attempt :NativeExecutionAttempt)

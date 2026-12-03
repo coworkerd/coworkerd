@@ -1045,7 +1045,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           attemptRecord->outcome = Outcome::UNCERTAIN;
       });
       auto submitted = connection->prepareOpen(invocationId.getString(), descriptor, props,
-          kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease), !threadedDurable && call->ordinaryCpuHeadroom)
+          kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease), !threadedDurable && call->ordinaryCpuHeadroom,
+          !threadedDurable && reselected)
           .send([&](const NativeExecutionAttempt& attempt) {
         endpoint = attempt.endpoint;
         sequence = attempt.sequence;
