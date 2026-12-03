@@ -1,8 +1,10 @@
 #include "peer-journal.h"
 #include "durable-log.h"
+#include "durable-tail-rpc.h"
 #include "durable-transaction.h"
 #include "peer-journal-worker.h"
 #include "durable-shards.h"
+#include "rpc-clock.h"
 #include "support.h"
 
 #include <kj/timer.h>
@@ -122,6 +124,64 @@ namespace {
 
 constexpr uint32_t RECORD_LIMIT = 1 << 20;
 const PeerJournalSource SOURCE{"source-a", 2, "first-process", 3};
+
+#ifdef __linux__
+class HeldTailRpcFixture final: public v1::rpc::PeerServer::Server {
+public:
+  HeldTailRpcFixture(DurableLog& log, MembershipView& member): log(log), member(member) {}
+
+  kj::Promise<void> fetchDurableTail(FetchDurableTailContext context) override {
+    return serveDurableTail(log, kj::mv(context),
+        [this](const std::string& destination) { return member.heldEpochs.contains(destination); });
+  }
+
+  kj::Promise<void> keepAlive(KeepAliveContext) override { return kj::READY_NOW; }
+
+private:
+  DurableLog& log;
+  MembershipView& member;
+};
+
+class PauseTailReply final: public kj::AsyncIoStream {
+public:
+  PauseTailReply(kj::AsyncIoStream& stream, size_t minBytes): stream(stream), minBytes(minBytes) {}
+
+  kj::Promise<void> whenPaused() { return kj::mv(entered.promise); }
+  void resume() { released.fulfiller->fulfill(); }
+  size_t pausedBytes() const { return bytes; }
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minimum, size_t maximum) override {
+    return stream.tryRead(buffer, minimum, maximum);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::byte> data) override {
+    co_await pause(data.size());
+    co_await stream.write(data);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+    size_t total = 0;
+    for (const auto piece : pieces) total += piece.size();
+    co_await pause(total);
+    co_await stream.write(pieces);
+  }
+  kj::Promise<void> whenWriteDisconnected() override { return stream.whenWriteDisconnected(); }
+  void shutdownWrite() override { stream.shutdownWrite(); }
+  void abortRead() override { stream.abortRead(); }
+
+private:
+  kj::Promise<void> pause(size_t size) {
+    if (bytes != 0 || size < minBytes) return kj::READY_NOW;
+    bytes = size;
+    entered.fulfiller->fulfill();
+    return kj::mv(released.promise);
+  }
+
+  kj::AsyncIoStream& stream;
+  const size_t minBytes;
+  size_t bytes = 0;
+  kj::PromiseFulfillerPair<void> entered = kj::newPromiseAndFulfiller<void>();
+  kj::PromiseFulfillerPair<void> released = kj::newPromiseAndFulfiller<void>();
+};
+#endif
 
 std::string encodedRecord(uint64_t ownerEpoch, uint64_t sequence) {
   LogRecord record;
@@ -1716,6 +1776,63 @@ void runPeerJournalCreditTests() {
       const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
           PeerJournalWorker::Clock::now() - start).count();
       KJ_LOG(INFO, "held tail drained through the page service", records, pages, bytes, elapsed);
+    }
+    {
+      const auto wholePage = frameRecords({encoded(1), encoded(2), encoded(3), encoded(4)});
+      const auto nextPage = frameRecords({encoded(3), encoded(4)});
+      const auto destination = std::to_string(SOURCE.receiverEpoch);
+      auto pipe = io.provider->newTwoWayPipe();
+      PauseTailReply outbound(*pipe.ends[0], wholePage.size());
+      CoarseTwoPartyServer server(v1::rpc::PeerServer::Client(kj::heap<HeldTailRpcFixture>(holder, member)));
+      auto session = server.accept(outbound);
+      CoarseTwoPartyClient client(*pipe.ends[1]);
+      auto peer = client.bootstrap().castAs<v1::rpc::PeerServer>();
+      timer.timeoutAfter(30 * kj::SECONDS, peer.keepAliveRequest().send().ignoreResult()).wait(io.waitScope);
+      auto request = [&](uint64_t after, const std::string& epoch) {
+        auto call = peer.fetchDurableTailRequest();
+        auto fields = call.initRequest();
+        fields.setNamespaceId(ask.namespaceId.c_str());
+        fields.setShard(ask.shard);
+        fields.setShardEpoch(ask.shardEpoch);
+        fields.setOwnerNodeId(ask.ownerNodeId.c_str());
+        fields.setOwnerNodeEpoch(ask.ownerNodeEpoch);
+        fields.setObjectId(ask.objectId.c_str());
+        fields.setAfterSeq(after);
+        fields.setDestinationEpoch(epoch.c_str());
+        return call.send().dropPipeline();
+      };
+      auto first = request(0, destination);
+      timer.timeoutAfter(30 * kj::SECONDS, outbound.whenPaused()).wait(io.waitScope);
+      KJ_REQUIRE(!first.poll(io.waitScope) && holder.peerRecoveryStaging.expired());
+
+      // The transport still owns the first reply while the next disk page
+      // acquires staging. An outbound budget needs to account for both.
+      PausedIo reading(nextReadGate);
+      auto second = request(2, destination);
+      reading.wait(timer, io.waitScope);
+      KJ_REQUIRE(!first.poll(io.waitScope) && !second.poll(io.waitScope));
+      KJ_REQUIRE(!holder.peerRecoveryStaging.expired() && outbound.pausedBytes() >= wholePage.size());
+      KJ_LOG(INFO, "held-tail RPC has an outbound write while the next disk page is staged", outbound.pausedBytes());
+      reading.resume();
+      outbound.resume();
+
+      auto check = [](auto& response, uint64_t firstSeq, uint32_t count, const std::string& expected) {
+        auto result = response.getResult();
+        const auto data = result.getRecords();
+        KJ_REQUIRE(result.getRefused().size() == 0 && result.getCount() == count && !result.getMore());
+        KJ_REQUIRE(result.getFirstSeq() == firstSeq && result.getLastSeq() == 4 && result.getDroppedTo() == 0);
+        KJ_REQUIRE(std::string_view(reinterpret_cast<const char*>(data.begin()), data.size()) == expected);
+      };
+      auto firstReply = timer.timeoutAfter(30 * kj::SECONDS, kj::mv(first)).wait(io.waitScope);
+      auto secondReply = timer.timeoutAfter(30 * kj::SECONDS, kj::mv(second)).wait(io.waitScope);
+      check(firstReply, 1, 4, wholePage);
+      check(secondReply, 3, 2, nextPage);
+      KJ_REQUIRE(holder.peerRecoveryStaging.expired());
+
+      auto stale = timer.timeoutAfter(30 * kj::SECONDS, request(0, "99")).wait(io.waitScope);
+      auto refusal = stale.getResult();
+      KJ_REQUIRE(refusal.getRefused() == "this node does not hold the epoch the request is for");
+      KJ_REQUIRE(refusal.getRecords().size() == 0 && refusal.getCount() == 0 && refusal.getLastSeq() == 0);
     }
     {
       PausedIo reading(nextReadGate);

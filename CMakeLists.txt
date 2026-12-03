@@ -142,6 +142,7 @@ add_library(coworkerd-node OBJECT
   node/membership.c++
   node/durable-shards.c++
   node/durable-log.c++
+  node/durable-tail-rpc.c++
   node/peer-journal.c++
   node/peer-journal-worker.c++
   node/alarm-publication.c++
@@ -211,6 +212,7 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   ${DURABLE_TAIL_TEST_HEADERS}
   node/memory-watermark.c++
   node/durable-log.c++
+  node/durable-tail-rpc.c++
   node/peer-journal.c++
   node/peer-journal-worker.c++
   node/alarm-publication.c++
