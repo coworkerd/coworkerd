@@ -444,12 +444,17 @@ A later healthy-store run on the merged retry change in #224 passed direct init 
 both RustFS and SeaweedFS. It observed no complete 503 replies in either separate relay fixture.
 [Post-#224 comparison](../object-storage-acceptance.md#healthy-comparison-after-the-client-retry-change)
 
-RustFS 1.0.7 can be used on the basis of these healthy, single-host tests. The direct S3 probes
-observed one winner and consistent read-back for the conditional create and replacement rounds that
-passed. On this topology, the observed median response time for a contended create was about 1.3 s.
+These healthy, single-host results apply to RustFS 1.0.7. Later builds with changes to the distributed
+lock were outside this evaluation. The direct S3 probes observed one winner and consistent read-back
+for the completed conditional create and replacement rounds. On this topology, the observed median
+response time for a contended create was about 1.3 s.
 The four-member setup still uses RustFS's distributed lock. Under heavier concurrent writes to one
 bucket, the shared lock can time out and return HTTP 503 even when all storage members run on one
-machine. [Upstream lock report](https://github.com/rustfs/rustfs/issues/9329) ·
+machine. Coworkerd 0.6.1 uses bounded retries with backoff on retryable 503 responses and reads back a
+conditional create to check its outcome. If the retries run out, the request can still fail. If the
+store acknowledges two different bodies for one key or loses an acknowledged object, Coworkerd
+cannot repair the inconsistency through retries.
+[Upstream lock report](https://github.com/rustfs/rustfs/issues/9329) ·
 [Coworkerd assessment](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7386857782)
 
 Operation across hosts is unverified. The tests did not cover a RustFS member being killed, paused or
