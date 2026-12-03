@@ -16,7 +16,6 @@ export const frozenPeerReceiptOptions = {
     peerTimeoutMs: 2500,
     processPool: { count: 1 },
     quarantineProcesses: 0,
-    sandbox: { syscalls: { mode: 'enforce', steady: { mode: 'enforce' } } },
   }),
 };
 
