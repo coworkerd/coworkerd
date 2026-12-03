@@ -1,0 +1,57 @@
+{
+  "baseline": "634a6dd5415f891a560d4ed50f83bb1ff1150fa2",
+  "fixed": "9f375320addb8a8986d11d97540d25da45d726d7",
+  "fixedTree": "0fb0b93ebab86b2ccb1055dc18526470b6666d9f",
+  "cpus": 4,
+  "cpuset": "0-3",
+  "filter": "threaded-server-test.c++:249",
+  "records": [
+    {
+      "label": "baseline",
+      "variant": "default",
+      "file": "baseline-default.json.gz",
+      "sha256": "3f0b53721924eb5fd98c1069fa136e446e63321263d40627415c4f23e7815ecd",
+      "count": 100
+    },
+    {
+      "label": "baseline",
+      "variant": "autogates",
+      "file": "baseline-autogates.json.gz",
+      "sha256": "29a3376e87aa6e76af9a671d2d4e8ce33ddbf959aacb75441031a9d36cbb85cc",
+      "count": 100
+    },
+    {
+      "label": "fixed",
+      "variant": "default",
+      "file": "fixed-default.json.gz",
+      "sha256": "a810b46e09bd81eb1720bfc5da7de6ec31bc0ea4a1b18edab027d6e6975a034d",
+      "count": 100
+    },
+    {
+      "label": "fixed",
+      "variant": "autogates",
+      "file": "fixed-autogates.json.gz",
+      "sha256": "623462f2abd0a5c17d010e83e31b27b87f69a379489136ff3da8ae7893f31adf",
+      "count": 100
+    }
+  ],
+  "baselineTestExit": 0,
+  "baselineWrapperExit": 1,
+  "baselineCopyFailure": "empty output directory permission preservation; log/XML recovered before fixed run",
+  "fixedTestExit": 0,
+  "fixedWrapperExit": 0,
+  "hostedFailure": {
+    "run": 47050879671,
+    "job": 144062351405,
+    "kernel": "634a6dd5415f891a560d4ed50f83bb1ff1150fa2",
+    "failure": "threaded-server-test.c++:386 unclaimedRegistrations 1 expected0 after lookupEOF",
+    "target": "threaded-server-test@",
+    "passedCases": 127,
+    "failedCases": 1,
+    "logSha256": "f2a3fb9ff61727121bcde314c22cb46ba66ae6017bd5904fa875b3967338faa8"
+  },
+  "logs": {
+    "baseline.log": "c7b1be20ce86646d24bf377645c3b689bca7b4b0625b1e7044a2d82925a3d900",
+    "fixed.log": "4733aaa87a71834207dfd4949e72efff5f3349767681bfb2bb73b954f9a190c3"
+  }
+}
