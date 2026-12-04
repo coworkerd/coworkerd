@@ -1907,8 +1907,10 @@ public:
       co_return;
     }
     if (mode == Mode::SLOW_FAILURE) {
-      waiting.fulfiller->fulfill();
-      co_await kj::mv(release.promise);
+      if (requests == 1) {
+        waiting.fulfiller->fulfill();
+        co_await kj::mv(release.promise);
+      }
       response.send(503, "Service Unavailable", headers, uint64_t(0));
       co_return;
     }
@@ -2024,12 +2026,13 @@ void cacheSingleFlight() {
       if (failure) KJ_REQUIRE(result.bytes.empty() && result.reason == "code unavailable: fetch failed HTTP 503");
       else KJ_REQUIRE(result.bytes == "good" && result.reason.empty());
     }
-    KJ_REQUIRE(service.requests == 1);
+    const auto tries = 1 + (failure ? config.max503Retries : 0);
+    KJ_REQUIRE(service.requests == tries, "all callers share the same GET retries");
     if (failure) KJ_REQUIRE(std::filesystem::is_empty(settings.directory));
     service.mode = Mode::GOOD;
     KJ_REQUIRE(cache.read(key, 2000).wait(io.waitScope).bytes == "good");
     KJ_REQUIRE(cache.read(key, 2000).wait(io.waitScope).bytes == "good");
-    KJ_REQUIRE(service.requests == (failure ? 2 : 1));
+    KJ_REQUIRE(service.requests == tries + (failure ? 1 : 0));
     KJ_REQUIRE(number(cache.json(), "entries") == 1 && number(cache.json(), "fetchSucceeded") == 1);
   }
 }

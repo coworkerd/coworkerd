@@ -5045,6 +5045,8 @@ struct DurableLogChannelTest {
     config.bucket = "b";
     config.accessKey = "test-only";
     config.secretKey = "test-only";
+    // This test holds the clock while checking the publication fence. Deliver the terminal store failure directly.
+    config.max503Retries = 0;
     MembershipView membership;
     membership.heldEpochs.insert("9");
     DurableLog log({"peer", "instance", temp, {}}, config, io.provider->getNetwork(), clock, *io.lowLevelProvider,
