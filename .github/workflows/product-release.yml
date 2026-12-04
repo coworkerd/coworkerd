@@ -7,6 +7,10 @@ on:
         description: Product version without the v prefix (must match cli/package.json)
         required: true
         type: string
+      verify_only:
+        description: 'Build and test the release packages on both architectures without creating a draft.'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -170,6 +174,7 @@ jobs:
           overwrite: true
 
   draft:
+    if: ${{ !inputs.verify_only }}
     needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 20
