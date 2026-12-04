@@ -1,0 +1,20 @@
+{
+  "source": "ebb6dd57b556e36c19d08cf8dbaf309025eb6a62",
+  "architecture": "Linux ARM64",
+  "wasm": {
+    "heap": 105780,
+    "heapStatisticsExternal": 0,
+    "v8TotalExternal": 67108864,
+    "allocatorOwned": 0,
+    "scriptResultEmpty": false,
+    "expectedMemoryResult": "FAIL"
+  },
+  "previousTargeted": "10 passed, 1 Wasm failed; JSG target passed",
+  "rawLogSha256": {
+    "ledger-targeted-1/tests.log": "ba92cf5b3ff5d20034bd4531cd385563e26e271c8d9f207706367a9877c49411",
+    "ledger-diagnostic-1/tests.log": "b8e059eca6e98651129885ea45481a8395d018cca8780766ac328bc9250790eb",
+    "ledger-diagnostic-1/jsg-tests.log": "e302a4c0b4b5093236918b4a27255047f164abff3dc33802e9f91aeb706576da",
+    "ledger-diagnostic-2/tests.log": "22a0ee166500e87f6d5cadb5f3e80c2d820b7074b29c29a3b78e216dbbac98f3",
+    "ledger-diagnostic-2/jsg-tests.log": "fafa94179d7ca41debc70219d5cef99a0b78c528e0835e6c5cf4853a1999e1d6"
+  }
+}
