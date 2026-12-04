@@ -704,6 +704,10 @@ traffic during the fills and recovery after release. For a Durable Object waitin
 on an upstream, the ordinary admission line also refused new plain HTTP while
 an already-open socket kept exchanging messages. [Waiting-route evidence][waiting-route-readings]
 
+When the node reaches its egress memory limit during a running Worker's upstream call,
+the Worker's `fetch()` rejects with `Error: EGRESS_FAILED: node egress memory` and the
+Worker decides what HTTP response to return.
+
 The 0.6.0 baseline measured about 216 KiB in the node and 187 KiB in the ordinary
 process per same-node stateless socket. The 2 GiB run stopped serving ordinary requests
 at 512 open sockets. In the later per-call transport, the same-node relay change

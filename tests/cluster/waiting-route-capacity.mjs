@@ -9,7 +9,8 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Cluster, eventually, request } from './cluster.mjs';
 
-const routes = ['forwarded-websocket', 'durable-websocket', 'stateless-upstream', 'durable-upstream'];
+const routes = ['local-websocket', 'forwarded-websocket', 'durable-websocket',
+  'stateless-upstream', 'durable-upstream'];
 const [kernelArg, route, output, limitArg = '8192', ...extra] = process.argv.slice(2);
 const limit = Number(limitArg);
 assert.ok(kernelArg && routes.includes(route) && output && !extra.length &&
@@ -76,8 +77,9 @@ async function serve(request, owner) {
     try {
       return await fetch('http://${originAlias}:8080/hold/' + path.split('/').at(-1));
     } catch (error) {
-      return Response.json({ code: 'WORKER_SUBREQUEST_FAILED', reason: error.message, dispatched: true },
-        { status: 502 });
+      return Response.json({
+        code: 'WORKER_SUBREQUEST_FAILED', exception: error.name, reason: error.message, dispatched: true,
+      }, { status: 502 });
     }
   }
   if (request.headers.get('Upgrade') === 'websocket') return socketResponse(owner);
@@ -338,6 +340,32 @@ async function peerRefusal(name, since) {
       row.failure.dispatched === false && /memory|descriptor/i.test(row.failure.reason));
 }
 
+async function processEvents() {
+  const observers = forwarded ? [ingress, execution] : [ingress];
+  for (const node of observers) {
+    let events = [];
+    let captureError;
+    try {
+      await eventually('retiring ordinary processes logged their exit', async () => {
+        const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node],
+          { maxBuffer: 32 * 1024 * 1024, cleanup: true });
+        events = logs.split('\n').flatMap(line => {
+          const prefix = ['[process] ', '[process-rotation] '].find(value => line.startsWith(value));
+          return prefix ? [{ type: prefix.trim(), ...JSON.parse(line.slice(prefix.length)) }] : [];
+        });
+        const exits = new Set(events.filter(event => event.type === '[process]' && event.event === 'exit')
+          .map(event => `${event.processId}/${event.generation}`));
+        const ordinaryRotations = events.filter(event =>
+          event.type === '[process-rotation]' && event.event === 'start' && /^p\d+$/.test(event.processId));
+        assert.ok(ordinaryRotations.every(event => exits.has(`${event.processId}/${event.oldGeneration}`)));
+      }, { timeout: 15_000, interval: 500 });
+    } catch (error) {
+      captureError = String(error);
+    }
+    await record('process-events', { node, events, captureError });
+  }
+}
+
 async function closeOneLoadSocket(id, socket) {
   if (socket.readyState === WebSocket.CLOSED) {
     sockets.delete(id);
@@ -467,7 +495,8 @@ try {
   } else if (forwarded) {
     await closeLoadSocketsOutsideOwner(warm);
   }
-  const mayReplace = Boolean(boundary.peerReceipt);
+  const mayReplace = Boolean(boundary.peerReceipt ||
+    (route === 'local-websocket' && boundary.refusal.matches.some(failure => /memory/i.test(failure.reason))));
   const full = await sample('full', held, 1, mayReplace);
   if (warmSamples && loadedSamples) {
     await record('slopes', { added: 96, values: slopes(warmSamples, loadedSamples, 96) });
@@ -528,6 +557,7 @@ try {
   }
   throw error;
 } finally {
+  if (cluster.started) await processEvents();
   for (const { socket } of sockets.values()) socket.terminate();
   probeSocket?.terminate();
   for (const client of httpClients.values()) client.destroy();
