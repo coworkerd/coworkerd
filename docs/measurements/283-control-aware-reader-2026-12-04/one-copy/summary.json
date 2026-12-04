@@ -1,0 +1,2029 @@
+{
+  "invalid": [],
+  "cells": [
+    {
+      "side": "baseline",
+      "clients": 8,
+      "windows": 2,
+      "n": 51672,
+      "elapsedMs": 12003.697213,
+      "rps": 4304.673725361819,
+      "p50Ms": 1.7182920000004742,
+      "p99Ms": 4.31183400000009,
+      "perWindowRps": [
+        4683.286759822562,
+        3926.151684698102
+      ],
+      "cpu": [
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "79752214",
+              "ticks": 341,
+              "percentOfCore": 56.822657359882356,
+              "main": {
+                "tid": 7,
+                "ticks": 341,
+                "percentOfCore": 56.822657359882356
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 341,
+                "percentOfCore": 56.822657359882356
+              },
+              "threads": [
+                {
+                  "tid": 7,
+                  "ticks": 341,
+                  "percentOfCore": 56.822657359882356
+                },
+                {
+                  "tid": 39,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 41,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                }
+              ]
+            },
+            "worker": {
+              "pid": 40,
+              "start": "79752321",
+              "ticks": 313,
+              "percentOfCore": 52.156867312736594,
+              "main": {
+                "tid": 40,
+                "ticks": 0,
+                "percentOfCore": 0
+              },
+              "busiest": {
+                "tid": 167,
+                "ticks": 297,
+                "percentOfCore": 49.49070157151044
+              },
+              "threads": [
+                {
+                  "tid": 40,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 49,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 50,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 51,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 52,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 53,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 55,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 56,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 57,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 58,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 59,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 60,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 61,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 62,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 63,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 64,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 65,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 67,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 68,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 108,
+                  "ticks": 13,
+                  "percentOfCore": 2.1662596647462484
+                },
+                {
+                  "tid": 167,
+                  "ticks": 297,
+                  "percentOfCore": 49.49070157151044
+                }
+              ]
+            },
+            "client": {
+              "pid": 176,
+              "start": "79753350",
+              "ticks": 109,
+              "percentOfCore": 18.163254112103157,
+              "main": {
+                "tid": 176,
+                "ticks": 105,
+                "percentOfCore": 17.49671267679662
+              },
+              "busiest": {
+                "tid": 176,
+                "ticks": 105,
+                "percentOfCore": 17.49671267679662
+              },
+              "threads": [
+                {
+                  "tid": 176,
+                  "ticks": 105,
+                  "percentOfCore": 17.49671267679662
+                },
+                {
+                  "tid": 183,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 184,
+                  "ticks": 2,
+                  "percentOfCore": 0.333270717653269
+                },
+                {
+                  "tid": 185,
+                  "ticks": 1,
+                  "percentOfCore": 0.1666353588266345
+                },
+                {
+                  "tid": 186,
+                  "ticks": 1,
+                  "percentOfCore": 0.1666353588266345
+                },
+                {
+                  "tid": 187,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 188,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 191,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 192,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 193,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 194,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                }
+              ]
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 965,
+              "idle": 5097,
+              "iowait": 0,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 1.6080312126770226,
+            "busyPercent": 15.918838667106565
+          }
+        },
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 6,
+              "start": "79768200",
+              "ticks": 346,
+              "percentOfCore": 57.641977464486075,
+              "main": {
+                "tid": 6,
+                "ticks": 344,
+                "percentOfCore": 57.30878684330408
+              },
+              "busiest": {
+                "tid": 6,
+                "ticks": 344,
+                "percentOfCore": 57.30878684330408
+              },
+              "threads": [
+                {
+                  "tid": 6,
+                  "ticks": 344,
+                  "percentOfCore": 57.30878684330408
+                },
+                {
+                  "tid": 37,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 39,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                }
+              ]
+            },
+            "worker": {
+              "pid": 38,
+              "start": "79768311",
+              "ticks": 309,
+              "percentOfCore": 51.47795097261907,
+              "main": {
+                "tid": 38,
+                "ticks": 0,
+                "percentOfCore": 0
+              },
+              "busiest": {
+                "tid": 111,
+                "ticks": 294,
+                "percentOfCore": 48.97902131375407
+              },
+              "threads": [
+                {
+                  "tid": 38,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 42,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 43,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 44,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 45,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 46,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 47,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 48,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 49,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 50,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 51,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 52,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 53,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 54,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 55,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 56,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 57,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 58,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 59,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 111,
+                  "ticks": 294,
+                  "percentOfCore": 48.97902131375407
+                },
+                {
+                  "tid": 112,
+                  "ticks": 13,
+                  "percentOfCore": 2.165739037683003
+                }
+              ]
+            },
+            "client": {
+              "pid": 140,
+              "start": "79769353",
+              "ticks": 113,
+              "percentOfCore": 18.825270096783026,
+              "main": {
+                "tid": 140,
+                "ticks": 108,
+                "percentOfCore": 17.992293543828023
+              },
+              "busiest": {
+                "tid": 140,
+                "ticks": 108,
+                "percentOfCore": 17.992293543828023
+              },
+              "threads": [
+                {
+                  "tid": 140,
+                  "ticks": 108,
+                  "percentOfCore": 17.992293543828023
+                },
+                {
+                  "tid": 147,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 148,
+                  "ticks": 1,
+                  "percentOfCore": 0.16659531059100022
+                },
+                {
+                  "tid": 149,
+                  "ticks": 1,
+                  "percentOfCore": 0.16659531059100022
+                },
+                {
+                  "tid": 150,
+                  "ticks": 1,
+                  "percentOfCore": 0.16659531059100022
+                },
+                {
+                  "tid": 151,
+                  "ticks": 1,
+                  "percentOfCore": 0.16659531059100022
+                },
+                {
+                  "tid": 152,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 155,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 156,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 157,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 158,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                }
+              ]
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 965,
+              "idle": 5088,
+              "iowait": 1,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 1.607644747203152,
+            "busyPercent": 15.93987446316485
+          }
+        }
+      ]
+    },
+    {
+      "side": "baseline",
+      "clients": 32,
+      "windows": 2,
+      "n": 48444,
+      "elapsedMs": 12009.719007,
+      "rps": 4033.7330100532636,
+      "p50Ms": 7.609332999999879,
+      "p99Ms": 20.086624999999913,
+      "perWindowRps": [
+        4180.661847129859,
+        3886.795827010898
+      ],
+      "cpu": [
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "79752214",
+              "ticks": 333,
+              "percentOfCore": 55.453511057328946,
+              "main": {
+                "tid": 7,
+                "ticks": 333,
+                "percentOfCore": 55.453511057328946
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 333,
+                "percentOfCore": 55.453511057328946
+              },
+              "threads": [
+                {
+                  "tid": 7,
+                  "ticks": 333,
+                  "percentOfCore": 55.453511057328946
+                },
+                {
+                  "tid": 39,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 41,
+                  "ticks": 1,
+                  "percentOfCore": 0.16652706023221905
+                }
+              ]
+            },
+            "worker": {
+              "pid": 40,
+              "start": "79752321",
+              "ticks": 302,
+              "percentOfCore": 50.291172190130155,
+              "main": {
+                "tid": 40,
+                "ticks": 0,
+                "percentOfCore": 0
+              },
+              "busiest": {
+                "tid": 247,
+                "ticks": 289,
+                "percentOfCore": 48.12632040711131
+              },
+              "threads": [
+                {
+                  "tid": 40,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 49,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 50,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 51,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 52,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 53,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 55,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 56,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 57,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 58,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 59,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 60,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 61,
+                  "ticks": 1,
+                  "percentOfCore": 0.16652706023221905
+                },
+                {
+                  "tid": 62,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 63,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 64,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 65,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 67,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 68,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 108,
+                  "ticks": 13,
+                  "percentOfCore": 2.1648517830188476
+                },
+                {
+                  "tid": 247,
+                  "ticks": 289,
+                  "percentOfCore": 48.12632040711131
+                }
+              ]
+            },
+            "client": {
+              "pid": 228,
+              "start": "79754284",
+              "ticks": 104,
+              "percentOfCore": 17.31881426415078,
+              "main": {
+                "tid": 228,
+                "ticks": 100,
+                "percentOfCore": 16.652706023221906
+              },
+              "busiest": {
+                "tid": 228,
+                "ticks": 100,
+                "percentOfCore": 16.652706023221906
+              },
+              "threads": [
+                {
+                  "tid": 228,
+                  "ticks": 100,
+                  "percentOfCore": 16.652706023221906
+                },
+                {
+                  "tid": 235,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 236,
+                  "ticks": 2,
+                  "percentOfCore": 0.3330541204644381
+                },
+                {
+                  "tid": 237,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 238,
+                  "ticks": 1,
+                  "percentOfCore": 0.16652706023221905
+                },
+                {
+                  "tid": 239,
+                  "ticks": 1,
+                  "percentOfCore": 0.16652706023221905
+                },
+                {
+                  "tid": 240,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 243,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 244,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 245,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 246,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                }
+              ]
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 965,
+              "idle": 5101,
+              "iowait": 0,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 1.606986131240914,
+            "busyPercent": 15.908341575997362
+          }
+        },
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 6,
+              "start": "79768200",
+              "ticks": 338,
+              "percentOfCore": 56.289343567834244,
+              "main": {
+                "tid": 6,
+                "ticks": 337,
+                "percentOfCore": 56.122807048402784
+              },
+              "busiest": {
+                "tid": 6,
+                "ticks": 337,
+                "percentOfCore": 56.122807048402784
+              },
+              "threads": [
+                {
+                  "tid": 6,
+                  "ticks": 337,
+                  "percentOfCore": 56.122807048402784
+                },
+                {
+                  "tid": 37,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 39,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                }
+              ]
+            },
+            "worker": {
+              "pid": 38,
+              "start": "79768311",
+              "ticks": 297,
+              "percentOfCore": 49.46134627114429,
+              "main": {
+                "tid": 38,
+                "ticks": 1,
+                "percentOfCore": 0.16653651943146228
+              },
+              "busiest": {
+                "tid": 221,
+                "ticks": 284,
+                "percentOfCore": 47.29637151853528
+              },
+              "threads": [
+                {
+                  "tid": 38,
+                  "ticks": 1,
+                  "percentOfCore": 0.16653651943146228
+                },
+                {
+                  "tid": 42,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 43,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 44,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 45,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 46,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 47,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 48,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 49,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 50,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 51,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 52,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 53,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 54,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 55,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 56,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 57,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 58,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 59,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 112,
+                  "ticks": 12,
+                  "percentOfCore": 1.9984382331775472
+                },
+                {
+                  "tid": 221,
+                  "ticks": 284,
+                  "percentOfCore": 47.29637151853528
+                }
+              ]
+            },
+            "client": {
+              "pid": 197,
+              "start": "79770312",
+              "ticks": 105,
+              "percentOfCore": 17.486334540303538,
+              "main": {
+                "tid": 197,
+                "ticks": 99,
+                "percentOfCore": 16.487115423714766
+              },
+              "busiest": {
+                "tid": 197,
+                "ticks": 99,
+                "percentOfCore": 16.487115423714766
+              },
+              "threads": [
+                {
+                  "tid": 197,
+                  "ticks": 99,
+                  "percentOfCore": 16.487115423714766
+                },
+                {
+                  "tid": 209,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 210,
+                  "ticks": 1,
+                  "percentOfCore": 0.16653651943146228
+                },
+                {
+                  "tid": 211,
+                  "ticks": 1,
+                  "percentOfCore": 0.16653651943146228
+                },
+                {
+                  "tid": 212,
+                  "ticks": 1,
+                  "percentOfCore": 0.16653651943146228
+                },
+                {
+                  "tid": 213,
+                  "ticks": 1,
+                  "percentOfCore": 0.16653651943146228
+                },
+                {
+                  "tid": 214,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 217,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 218,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 219,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 220,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                }
+              ]
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 906,
+              "idle": 5128,
+              "iowait": 0,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 1.508820866049048,
+            "busyPercent": 15.014915478952602
+          }
+        }
+      ]
+    },
+    {
+      "side": "candidate",
+      "clients": 8,
+      "windows": 2,
+      "n": 81194,
+      "elapsedMs": 12001.915755000002,
+      "rps": 6765.086645952714,
+      "p50Ms": 1.1179590000001554,
+      "p99Ms": 1.8977500000000873,
+      "perWindowRps": [
+        6790.412069603326,
+        6739.761193465254
+      ],
+      "cpu": [
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "79757689",
+              "ticks": 524,
+              "percentOfCore": 87.31934340651655,
+              "main": {
+                "tid": 7,
+                "ticks": 524,
+                "percentOfCore": 87.31934340651655
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 524,
+                "percentOfCore": 87.31934340651655
+              },
+              "threads": [
+                {
+                  "tid": 7,
+                  "ticks": 524,
+                  "percentOfCore": 87.31934340651655
+                },
+                {
+                  "tid": 38,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 40,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                }
+              ]
+            },
+            "worker": {
+              "pid": 39,
+              "start": "79757795",
+              "ticks": 496,
+              "percentOfCore": 82.65342429319124,
+              "main": {
+                "tid": 39,
+                "ticks": 1,
+                "percentOfCore": 0.16663996833304687
+              },
+              "busiest": {
+                "tid": 150,
+                "ticks": 472,
+                "percentOfCore": 78.65406505319811
+              },
+              "threads": [
+                {
+                  "tid": 39,
+                  "ticks": 1,
+                  "percentOfCore": 0.16663996833304687
+                },
+                {
+                  "tid": 44,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 45,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 46,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 47,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 48,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 49,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 50,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 51,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 52,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 53,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 54,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 55,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 56,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 57,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 58,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 59,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 60,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 61,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 100,
+                  "ticks": 21,
+                  "percentOfCore": 3.499439334993984
+                },
+                {
+                  "tid": 150,
+                  "ticks": 472,
+                  "percentOfCore": 78.65406505319811
+                }
+              ]
+            },
+            "client": {
+              "pid": 159,
+              "start": "79758818",
+              "ticks": 169,
+              "percentOfCore": 28.16215464828492,
+              "main": {
+                "tid": 159,
+                "ticks": 166,
+                "percentOfCore": 27.66223474328578
+              },
+              "busiest": {
+                "tid": 159,
+                "ticks": 166,
+                "percentOfCore": 27.66223474328578
+              },
+              "threads": [
+                {
+                  "tid": 159,
+                  "ticks": 166,
+                  "percentOfCore": 27.66223474328578
+                },
+                {
+                  "tid": 166,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 167,
+                  "ticks": 1,
+                  "percentOfCore": 0.16663996833304687
+                },
+                {
+                  "tid": 168,
+                  "ticks": 1,
+                  "percentOfCore": 0.16663996833304687
+                },
+                {
+                  "tid": 169,
+                  "ticks": 1,
+                  "percentOfCore": 0.16663996833304687
+                },
+                {
+                  "tid": 170,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 171,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 174,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 175,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 176,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 177,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                }
+              ]
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 1398,
+              "idle": 4631,
+              "iowait": 1,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 2.329626757295995,
+            "busyPercent": 23.18407960199005
+          }
+        },
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "79763093",
+              "ticks": 523,
+              "percentOfCore": 87.15280267480104,
+              "main": {
+                "tid": 7,
+                "ticks": 522,
+                "percentOfCore": 86.98616251672301
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 522,
+                "percentOfCore": 86.98616251672301
+              },
+              "threads": [
+                {
+                  "tid": 7,
+                  "ticks": 522,
+                  "percentOfCore": 86.98616251672301
+                },
+                {
+                  "tid": 39,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 41,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                }
+              ]
+            },
+            "worker": {
+              "pid": 40,
+              "start": "79763199",
+              "ticks": 492,
+              "percentOfCore": 81.98695777438262,
+              "main": {
+                "tid": 40,
+                "ticks": 0,
+                "percentOfCore": 0
+              },
+              "busiest": {
+                "tid": 142,
+                "ticks": 468,
+                "percentOfCore": 77.9875939805103
+              },
+              "threads": [
+                {
+                  "tid": 40,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 47,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 48,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 50,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 51,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 52,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 53,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 54,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 55,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 56,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 57,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 58,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 59,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 60,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 61,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 62,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 63,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 64,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 65,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 101,
+                  "ticks": 22,
+                  "percentOfCore": 3.666083477716296
+                },
+                {
+                  "tid": 142,
+                  "ticks": 468,
+                  "percentOfCore": 77.9875939805103
+                }
+              ]
+            },
+            "client": {
+              "pid": 151,
+              "start": "79764221",
+              "ticks": 170,
+              "percentOfCore": 28.328826873262287,
+              "main": {
+                "tid": 151,
+                "ticks": 166,
+                "percentOfCore": 27.66226624095023
+              },
+              "busiest": {
+                "tid": 151,
+                "ticks": 166,
+                "percentOfCore": 27.66226624095023
+              },
+              "threads": [
+                {
+                  "tid": 151,
+                  "ticks": 166,
+                  "percentOfCore": 27.66226624095023
+                },
+                {
+                  "tid": 158,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 159,
+                  "ticks": 1,
+                  "percentOfCore": 0.16664015807801344
+                },
+                {
+                  "tid": 160,
+                  "ticks": 1,
+                  "percentOfCore": 0.16664015807801344
+                },
+                {
+                  "tid": 161,
+                  "ticks": 1,
+                  "percentOfCore": 0.16664015807801344
+                },
+                {
+                  "tid": 162,
+                  "ticks": 2,
+                  "percentOfCore": 0.3332803161560269
+                },
+                {
+                  "tid": 163,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 166,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 167,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 168,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 169,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                }
+              ]
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 1393,
+              "idle": 4631,
+              "iowait": 0,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 2.3212974020267274,
+            "busyPercent": 23.12416998671979
+          }
+        }
+      ]
+    },
+    {
+      "side": "candidate",
+      "clients": 32,
+      "windows": 2,
+      "n": 83274,
+      "elapsedMs": 12007.616631,
+      "rps": 6935.0981596974,
+      "p50Ms": 4.366333999999824,
+      "p99Ms": 7.3937919999998485,
+      "perWindowRps": [
+        7087.2004281966265,
+        6783.0044191171355
+      ],
+      "cpu": [
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "79757689",
+              "ticks": 574,
+              "percentOfCore": 95.60866402935119,
+              "main": {
+                "tid": 7,
+                "ticks": 572,
+                "percentOfCore": 95.27553279579944
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 572,
+                "percentOfCore": 95.27553279579944
+              },
+              "threads": [
+                {
+                  "tid": 7,
+                  "ticks": 572,
+                  "percentOfCore": 95.27553279579944
+                },
+                {
+                  "tid": 38,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 40,
+                  "ticks": 1,
+                  "percentOfCore": 0.16656561677587314
+                }
+              ]
+            },
+            "worker": {
+              "pid": 39,
+              "start": "79757795",
+              "ticks": 508,
+              "percentOfCore": 84.61533332214356,
+              "main": {
+                "tid": 39,
+                "ticks": 0,
+                "percentOfCore": 0
+              },
+              "busiest": {
+                "tid": 239,
+                "ticks": 485,
+                "percentOfCore": 80.78432413629848
+              },
+              "threads": [
+                {
+                  "tid": 39,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 44,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 45,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 46,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 47,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 48,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 49,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 50,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 51,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 52,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 53,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 54,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 55,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 56,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 57,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 58,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 59,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 60,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 61,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 100,
+                  "ticks": 22,
+                  "percentOfCore": 3.6644435690692094
+                },
+                {
+                  "tid": 239,
+                  "ticks": 485,
+                  "percentOfCore": 80.78432413629848
+                }
+              ]
+            },
+            "client": {
+              "pid": 221,
+              "start": "79759801",
+              "ticks": 171,
+              "percentOfCore": 28.48272046867431,
+              "main": {
+                "tid": 221,
+                "ticks": 167,
+                "percentOfCore": 27.816458001570815
+              },
+              "busiest": {
+                "tid": 221,
+                "ticks": 167,
+                "percentOfCore": 27.816458001570815
+              },
+              "threads": [
+                {
+                  "tid": 221,
+                  "ticks": 167,
+                  "percentOfCore": 27.816458001570815
+                },
+                {
+                  "tid": 227,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 228,
+                  "ticks": 1,
+                  "percentOfCore": 0.16656561677587314
+                },
+                {
+                  "tid": 229,
+                  "ticks": 1,
+                  "percentOfCore": 0.16656561677587314
+                },
+                {
+                  "tid": 230,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 231,
+                  "ticks": 1,
+                  "percentOfCore": 0.16656561677587314
+                },
+                {
+                  "tid": 232,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 235,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 236,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 237,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 238,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                }
+              ]
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 1438,
+              "idle": 4567,
+              "iowait": 0,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 2.3952135692370558,
+            "busyPercent": 23.94671107410491
+          }
+        },
+        {
+          "hz": 100,
+          "processes": {
+            "node": {
+              "pid": 7,
+              "start": "79763093",
+              "ticks": 571,
+              "percentOfCore": 95.10363470388911,
+              "main": {
+                "tid": 7,
+                "ticks": 570,
+                "percentOfCore": 94.93707842594885
+              },
+              "busiest": {
+                "tid": 7,
+                "ticks": 570,
+                "percentOfCore": 94.93707842594885
+              },
+              "threads": [
+                {
+                  "tid": 7,
+                  "ticks": 570,
+                  "percentOfCore": 94.93707842594885
+                },
+                {
+                  "tid": 39,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 41,
+                  "ticks": 1,
+                  "percentOfCore": 0.16655627794026115
+                }
+              ]
+            },
+            "worker": {
+              "pid": 40,
+              "start": "79763199",
+              "ticks": 503,
+              "percentOfCore": 83.77780780395136,
+              "main": {
+                "tid": 40,
+                "ticks": 1,
+                "percentOfCore": 0.16655627794026115
+              },
+              "busiest": {
+                "tid": 231,
+                "ticks": 478,
+                "percentOfCore": 79.61390085544483
+              },
+              "threads": [
+                {
+                  "tid": 40,
+                  "ticks": 1,
+                  "percentOfCore": 0.16655627794026115
+                },
+                {
+                  "tid": 47,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 48,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 50,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 51,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 52,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 53,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 54,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 55,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 56,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 57,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 58,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 59,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 60,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 61,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 62,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 63,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 64,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 65,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 101,
+                  "ticks": 22,
+                  "percentOfCore": 3.6642381146857455
+                },
+                {
+                  "tid": 231,
+                  "ticks": 478,
+                  "percentOfCore": 79.61390085544483
+                }
+              ]
+            },
+            "client": {
+              "pid": 202,
+              "start": "79765194",
+              "ticks": 171,
+              "percentOfCore": 28.481123527784657,
+              "main": {
+                "tid": 202,
+                "ticks": 167,
+                "percentOfCore": 27.814898416023613
+              },
+              "busiest": {
+                "tid": 202,
+                "ticks": 167,
+                "percentOfCore": 27.814898416023613
+              },
+              "threads": [
+                {
+                  "tid": 202,
+                  "ticks": 167,
+                  "percentOfCore": 27.814898416023613
+                },
+                {
+                  "tid": 213,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 214,
+                  "ticks": 1,
+                  "percentOfCore": 0.16655627794026115
+                },
+                {
+                  "tid": 215,
+                  "ticks": 1,
+                  "percentOfCore": 0.16655627794026115
+                },
+                {
+                  "tid": 216,
+                  "ticks": 1,
+                  "percentOfCore": 0.16655627794026115
+                },
+                {
+                  "tid": 217,
+                  "ticks": 1,
+                  "percentOfCore": 0.16655627794026115
+                },
+                {
+                  "tid": 218,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 227,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 228,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 229,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                },
+                {
+                  "tid": 230,
+                  "ticks": 0,
+                  "percentOfCore": 0
+                }
+              ]
+            }
+          },
+          "host": {
+            "ticks": {
+              "busy": 1446,
+              "idle": 4565,
+              "iowait": 0,
+              "steal": 0
+            },
+            "logicalCpus": 10,
+            "busyCores": 2.4084037790161763,
+            "busyPercent": 24.05589752121111
+          }
+        }
+      ]
+    }
+  ]
+}
