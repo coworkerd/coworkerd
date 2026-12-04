@@ -1,0 +1,29 @@
+{
+  "baseline": "PASS but native child log not captured in Compose; separate recapture pending",
+  "candidate": "FAIL, native log recovered from automatic failure diagnostics",
+  "candidateOtherExternalAtBothRefusals": 0,
+  "finalExistingProcessCharge": 95753828,
+  "finalSqliteDelta": 7340032,
+  "projected": 103093860,
+  "ceiling": 102760448,
+  "excess": 333412,
+  "rawSha256": {
+    "candidate-budget-events.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "candidate-quotas.jsonl": "4d1c21d01fc1a61cbc9df9dacc0acff5b666f7d4b9ea2017f26adc253726cb8f",
+    "candidate-compose.log": "31d163a05d421ac059a53e7804ccfda82216727b42850ea11ddb5a339972891e",
+    "baseline-budget-events.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "baseline-binary.sha256": "53770cbf00f6ce054719c017f79a5a0ad43089174d4278e185b280a4fb7b89d7",
+    "candidate.log": "37ab8a4223f51e154538395b414a3e4c247f0e09cbd354a2fb7a7fbac11ae967",
+    "baseline-states.jsonl": "a7083ba41244d8a4ce60e4d1d47339903a7620d091318bbd5d5591b2bea0d120",
+    "candidate.exit": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "baseline-compose.log": "9db4ed451e8742619ee912d3fae79fc0ed99ec27873a508497e5d210dd8c8d48",
+    "baseline.log": "f38aeee059148cd86a597479c88e9f593e774b2a849ef915e6a35864bd335a14",
+    "candidate-child.log": "7c7d07819daf0385ede302e776533b64f4185b54ed2970b871250ff8ed20b18d",
+    "candidate-binary.sha256": "8ac487a68238d946f049b36aca948b9b2abce8adafe473b52f269f715f30ee97",
+    "inputs.json": "993dd3b11e50eeaae41126fabbd87e611f50ef91c82e3916ac8e0a2ddf8a8428",
+    "candidate-states.jsonl": "4a6b2731a5a42e8e47e9746b8e031624ebc1a7b5d3a57870ba7c95880d246f22",
+    "baseline.exit": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "analysis.json": "ee455420848325496e7761ee5e3230d7650d8e99350ddbefb5ce79f00b272119",
+    "baseline-quotas.jsonl": "c32485b3ce032217a068ed59353364e16f5365b8043b3f854b700b86ec9f9b8c"
+  }
+}
