@@ -1,5 +1,5 @@
-name: Long SQL isolation measurement
-run-name: Long SQL isolation (${{ inputs.architecture }})
+name: Launcher audit diagnosis
+run-name: Launcher audit diagnosis (${{ inputs.architecture }})
 
 on:
   workflow_dispatch:
@@ -19,7 +19,7 @@ permissions:
 jobs:
   measure:
     runs-on: ${{ inputs.architecture == 'linux-arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       KERNEL_ARCH: ${{ inputs.architecture }}
       CC: clang-19
@@ -44,20 +44,37 @@ jobs:
           python3 scripts/fetch-kernel.py --arch "$KERNEL_ARCH"
           bash scripts/build.sh
           cmake --build build --target coworkerd-launcher
-      - name: Measure on the idle runner
+      - name: Check audit access and run the retained pin
         shell: bash
         run: |
-          mkdir -p build/isolation-evidence
-          lscpu > build/isolation-evidence/host.txt
-          free -m >> build/isolation-evidence/host.txt
-          docker ps >> build/isolation-evidence/host.txt
+          mkdir -p build/syscall-diagnosis
+          {
+            git rev-parse HEAD
+            cat kernel/artifacts.json
+            uname -sm
+            cat /proc/sys/kernel/seccomp/actions_logged
+            since="@$(date +%s)"
+            if sudo -n dmesg --color=never --time-format=iso --since "$since" >/dev/null; then
+              printf '%s\n' 'Host dmesg is readable'
+            fi
+          } > build/syscall-diagnosis/identity.txt 2>&1
           kernel=$(python3 scripts/fetch-kernel.py --arch "$KERNEL_ARCH" --installed)
-          node tests/cluster/long-sql-isolation.mjs "$kernel" build/isolation-evidence/report.jsonl \
-            2>&1 | tee build/isolation-evidence/measurement.log
-      - name: Preserve raw evidence
+          observe_status=0
+          bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-observe \
+            2>&1 | tee build/syscall-diagnosis/observe.log || observe_status=$?
+          for trial in 1 2 3 4 5 6 7 8; do
+            printf 'Original enforced frozen-peer trial %s\n' "$trial"
+            bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" stateless-frozen-peer-receipt \
+              2>&1 | tee "build/syscall-diagnosis/enforce-$trial.log"
+          done
+          exit "$observe_status"
+      - name: Preserve launcher evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: long-sql-isolation-${{ inputs.architecture }}
-          path: build/isolation-evidence/
-          if-no-files-found: ignore
+          name: launcher-audit-old-pin
+          path: |
+            build/syscall-diagnosis/
+            build/cluster-diagnostics/
+          if-no-files-found: error
+          retention-days: 30
