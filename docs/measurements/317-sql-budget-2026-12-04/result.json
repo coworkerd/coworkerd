@@ -1,0 +1,19 @@
+{
+  "baseline": "PASS",
+  "candidate": "FAIL after reopen materialize",
+  "baselineArgumentsBytes": 27262976,
+  "candidateArgumentsBytes": 28311552,
+  "nativeMemoryComponents": "not exposed in durable lifecycle; need diagnostic source",
+  "rawSha256": {
+    "candidate-quotas.jsonl": "681f36e1a64b1edc9b3d42a0e5502d0d6c1bbe6e7d3eddf2bf04b0b6db66965c",
+    "baseline-binary.sha256": "56e5f6f8dc6618f63e523e0f7d9bb3da4ee2a2c080a23b88f3c6f07b9b07b3ca",
+    "candidate.log": "1afaec2e79bac8df3114ae566432967e7f05b85138292adcbdc7b2027b29b55e",
+    "baseline-states.jsonl": "31763edc66dc24705c0e27452ede4b56ef9cfcb4e47e4c5ff96c9bc8578c0fee",
+    "candidate.exit": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "baseline.log": "bd4f4ebc2d69b49f6ab9f2c2f29b1acc18614024bfc5879793e6e4f0dd37af35",
+    "candidate-binary.sha256": "410966c5ceaa7b14d1dd8aa46f5047e538c61d24a85dbaa2fde8de545e163c84",
+    "candidate-states.jsonl": "ff0f986c4ea4303cae71f8e392ce141765ee5b1ba6cabe6652ad91bac9925007",
+    "baseline.exit": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "baseline-quotas.jsonl": "21b598c4660ba8d8bff7dbc893bc917996f0319f085312735f2be7f7ab45c4b3"
+  }
+}
