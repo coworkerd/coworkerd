@@ -1,0 +1,26 @@
+Preparing coworkerd:coworkerd-test-b4b9d7195000
+Starting Compose project coworkerd-test-b4b9d7195000
+Docker memory before cases:
+coworkerd-test-b4b9d7195000-apiserver-1 6.648MiB / 7.75GiB
+coworkerd-test-b4b9d7195000-node-1-1 35.68MiB / 7.75GiB
+coworkerd-test-b4b9d7195000-node-2-1 35.75MiB / 7.75GiB
+coworkerd-test-b4b9d7195000-node-3-1 35.76MiB / 7.75GiB
+coworkerd-test-b4b9d7195000-storage-1 105.9MiB / 7.75GiB
+RUN syscalls-observe
+{"phase":"startup","node":"node-1","notifications":0,"errors":0,"observed":[],"denied":0,"processes":[{"processId":"p0","processClass":"ordinary","pid":43,"generation":1,"exitCount":0,"observed":[]},{"processId":"q0","processClass":"quarantine","pid":44,"generation":1,"exitCount":0,"observed":[]},{"processId":"q1","processClass":"quarantine","pid":45,"generation":1,"exitCount":0,"observed":[]},{"processId":"d0","processClass":"durable","pid":46,"generation":1,"exitCount":0,"observed":[]}]}
+{"phase":"startup","node":"node-2","notifications":0,"errors":0,"observed":[],"denied":0,"processes":[{"processId":"p0","processClass":"ordinary","pid":43,"generation":1,"exitCount":0,"observed":[]},{"processId":"q0","processClass":"quarantine","pid":44,"generation":1,"exitCount":0,"observed":[]},{"processId":"q1","processClass":"quarantine","pid":45,"generation":1,"exitCount":0,"observed":[]},{"processId":"d0","processClass":"durable","pid":46,"generation":1,"exitCount":0,"observed":[]}]}
+{"phase":"startup","node":"node-3","notifications":0,"errors":0,"observed":[],"denied":0,"processes":[{"processId":"p0","processClass":"ordinary","pid":43,"generation":1,"exitCount":0,"observed":[]},{"processId":"q0","processClass":"quarantine","pid":44,"generation":1,"exitCount":0,"observed":[]},{"processId":"q1","processClass":"quarantine","pid":45,"generation":1,"exitCount":0,"observed":[]},{"processId":"d0","processClass":"durable","pid":46,"generation":1,"exitCount":0,"observed":[]}]}
+deployed syscall-profile/probe v1 (active)
+  package: 3 files, 5120 bytes; built in 2.3 s, deployed in 2.4 s
+  trial load: node-3 (its quarantine process), 24 ms
+  route */syscall-profile/probe  ->  http://127.0.0.1:63175/syscall-profile/probe
+  served by 3 nodes (tenant index revision 3) in 4.6 s
+{"phase":"requests","node":"node-1","notifications":0,"errors":0,"observed":[],"denied":0,"processes":[{"processId":"p0","processClass":"ordinary","pid":43,"generation":1,"exitCount":0,"observed":[]},{"processId":"q0","processClass":"quarantine","pid":44,"generation":1,"exitCount":0,"observed":[]},{"processId":"q1","processClass":"quarantine","pid":45,"generation":1,"exitCount":0,"observed":[]},{"processId":"d0","processClass":"durable","pid":46,"generation":1,"exitCount":0,"observed":[]}]}
+{"phase":"requests","node":"node-2","notifications":0,"errors":0,"observed":[],"denied":0,"processes":[{"processId":"p0","processClass":"ordinary","pid":43,"generation":1,"exitCount":0,"observed":[]},{"processId":"q0","processClass":"quarantine","pid":44,"generation":1,"exitCount":0,"observed":[]},{"processId":"q1","processClass":"quarantine","pid":45,"generation":1,"exitCount":0,"observed":[]},{"processId":"d0","processClass":"durable","pid":46,"generation":1,"exitCount":0,"observed":[]}]}
+{"phase":"requests","node":"node-3","notifications":0,"errors":0,"observed":[],"denied":0,"processes":[{"processId":"p0","processClass":"ordinary","pid":43,"generation":1,"exitCount":0,"observed":[]},{"processId":"q0","processClass":"quarantine","pid":44,"generation":1,"exitCount":0,"observed":[]},{"processId":"q1","processClass":"quarantine","pid":45,"generation":1,"exitCount":0,"observed":[]},{"processId":"d0","processClass":"durable","pid":46,"generation":1,"exitCount":0,"observed":[]}]}
+node-1: 0 syscall observation log lines
+node-2: 0 syscall observation log lines
+node-3: 0 syscall observation log lines
+PASS syscalls-observe (12.3 s)
+1 executed, 0 failed
+Cluster run including setup and cleanup: 43.5 s
