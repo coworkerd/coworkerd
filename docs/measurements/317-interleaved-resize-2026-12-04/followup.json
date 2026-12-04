@@ -1,0 +1,69 @@
+{
+  "results": {
+    "c004f415d": "FAIL; interrupt still pending at return",
+    "8e5896ac7": "FAIL; MEMORY and process charged, script completes; peak269055632",
+    "119a31de+ef6f31a3b": "FAIL; MEMORY and process charged, script completes; peak276925844"
+  },
+  "rawHashes": [
+    {
+      "run": "sweep-safe-interrupt-diagnostic-1",
+      "file": "base-source.txt",
+      "originalSha256": "2a655f33503c6e771da20f4f02a0c90d7f155e9f03e235259e1b193f4ea3b077"
+    },
+    {
+      "run": "sweep-safe-interrupt-diagnostic-1",
+      "file": "source.sha256",
+      "originalSha256": "72e96e20c29cd84d42585603085af289560b03980642ad86e3e364eab8caf062"
+    },
+    {
+      "run": "sweep-safe-interrupt-diagnostic-1",
+      "file": "tests.log",
+      "originalSha256": "06f6851a2b4bf3885f1bf04104c34f9bf8734a7e883164794a2612e75e0d4ead"
+    },
+    {
+      "run": "sweep-safe-interrupt-diagnostic-1",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    },
+    {
+      "run": "sweep-safe-epilogue-settle-1",
+      "file": "base-source.txt",
+      "originalSha256": "d34906dc15965e86c907ecaddd08a59c940be3ee0e1cfa35cc9dc61c5c08a1b2"
+    },
+    {
+      "run": "sweep-safe-epilogue-settle-1",
+      "file": "source.sha256",
+      "originalSha256": "30cdd37ff81171074852683eba7abb18534b9197b79ae43c3f303184a2dae966"
+    },
+    {
+      "run": "sweep-safe-epilogue-settle-1",
+      "file": "tests.log",
+      "originalSha256": "7127f6f00b4b4aa94dbfe1e0a99ca039c3fa7070626680d1b67c16a23555bcad"
+    },
+    {
+      "run": "sweep-safe-epilogue-settle-1",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    },
+    {
+      "run": "interleaved-resize-baseline-1",
+      "file": "base-source.txt",
+      "originalSha256": "18e0cbab7e34c408939c097386aa2b3c2e5c41a2fe30a3155cef6b029109bd09"
+    },
+    {
+      "run": "interleaved-resize-baseline-1",
+      "file": "source.sha256",
+      "originalSha256": "87189f9fb490b4e025b08aedd69bd593b96ea3360a6166a0f02d55d14f70255c"
+    },
+    {
+      "run": "interleaved-resize-baseline-1",
+      "file": "tests.log",
+      "originalSha256": "eb3bee1ede19f20eda64daade8dfa2800ecb2daafab243ee285649f91279c032"
+    },
+    {
+      "run": "interleaved-resize-baseline-1",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    }
+  ]
+}
