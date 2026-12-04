@@ -117,7 +117,8 @@ The kernel archive build runs two launcher cases against the freshly generated s
 quarantine and durable processes. Each serves a Worker, a Durable Object and a database query. The first uses the
 default startup `observe` and steady-state `off` settings and requires zero observations. The second installs both
 tables in `enforce` and requires zero denials and process exits. Run them explicitly on a host prepared for the
-launcher when checking an unpublished archive.
+launcher when checking an unpublished archive. The startup and request snapshots include each node's memory
+protection key probe so the result also records whether that path was available.
 
 ```sh
 bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-observe
