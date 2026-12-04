@@ -1,0 +1,19 @@
+{
+  "baseRuntime": "119a31de",
+  "baseTestCommit": "8203d4b2d",
+  "candidateTestCommit": "7dc910e9e",
+  "both": {
+    "collections": 0,
+    "externalBytes": 268435456,
+    "memoryCause": 0,
+    "processOtherExternal": 0,
+    "scriptCompleted": true
+  },
+  "scope": "Existing zero-collection pure-resize gap; maintainer7408417159 separates from317. No claimfixed.",
+  "rawHashes": {
+    "pure-resize-baseline-1/tests.log": "9ffccc65645f9aa0235b973caf4ddb2d14e08421e8cf5f6016e07d729b46af20",
+    "pure-resize-baseline-1/base-source.txt": "de813c2e64ae5d7f7d1ac6fdf007bf47eaf0649323aba9d0e8e0fdb808b3710e",
+    "sweep-safe-growth-2/tests.log": "c375a6f1f985f24f6ff9199d98cfc39a19f5402f6870e6d93363f976b2c78b7e",
+    "sweep-safe-growth-2/base-source.txt": "86aaa5b54db78f50dc781b93c9bc615638e30045d43a0f20afcc8f668b0febf7"
+  }
+}
