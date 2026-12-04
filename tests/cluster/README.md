@@ -657,6 +657,11 @@ For a failed case, `build/cluster-diagnostics/<project>/<case>/` keeps the failu
 and logs, and each node's workerd logs after teardown. HTTP status checks and JSON parse failures include
 the response body in the failure report.
 
+Launcher cases also keep `kernel-seccomp.log`. On the Linux Docker host it records seccomp audit lines
+since the cluster started, including the kernel's syscall number and audit architecture when available.
+The file records when a log source was inaccessible. Compare its timestamps with the denials in
+`compose.log`. Audit PIDs are host PIDs.
+
 On the hosted kernel archive job, download `cluster-failure-<arch>-<attempt>` from the workflow run to
 get those files and the cluster runner's combined output in `cluster.log`.
 
