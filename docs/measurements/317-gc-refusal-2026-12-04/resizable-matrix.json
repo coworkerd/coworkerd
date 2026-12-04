@@ -1,0 +1,14 @@
+{
+  "baseline": {
+    "source": "458792ef4616612b6a71865b9a9fed76411ab958",
+    "exit": 0,
+    "fullLogSha256": "c988f3708e25801019b3d4e76c2ccebdd4372eb787968c2a808b53ee1bd819f8",
+    "childSha256": "a0a1cec8be5b00909e872d9e078176d80b0128cf810db49a4cd32d9631a2841c"
+  },
+  "candidate": {
+    "source": "de8ee2e3f6c637414e1c70d5798a09dbcb49dea9",
+    "exit": 3,
+    "fullLogSha256": "f0c90d06a92454574df938ca353b3eb7dd25b38e45d805d6e3148d3293767c9b",
+    "childSha256": "8b8a280e327119e6141cf58faa3e4a11ded91f98e01ca55e1f5671aa4d33056d"
+  }
+}

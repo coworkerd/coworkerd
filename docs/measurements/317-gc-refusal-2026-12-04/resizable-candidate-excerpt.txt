@@ -1,0 +1,2 @@
+workerd/threaded/threaded-server-test.c++:4250: failed: expected limits.memoryState->load() == LimitCause::MEMORY [(can't stringify) == (can't stringify)]
+[ FAIL ] threaded-server-test.c++:4370: resizable ArrayBuffer growth is charged to the tenant memory limit (5.439584ms)
