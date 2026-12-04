@@ -49,6 +49,10 @@ own tag and the publisher resumes interrupted drafts using the exact same archiv
 Bazel cache jobs compile for reuse and create no release assets. They skip the first pin, which already
 has both 0.6.0 archives. A product PR moving the pin uses the published archives.
 
+A hosted x86-64 archive needs a runner with usable memory protection keys. The job checks allocation
+before compiling and verifies that the profile covered protection-key memory changes for every process
+class during startup and steady workloads.
+
 For local builds and profiles, see [Building the kernel from source](../CONTRIBUTING.md#building-the-kernel-from-source).
 `scripts/package-kernel.py` writes the base tag `kernel-<commit-prefix>` for a local build, the
 archive, and `SHA256SUMS`. The package, install and release commands verify the expected commit and

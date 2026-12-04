@@ -5,6 +5,23 @@ set -euo pipefail
 control=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export CC=clang-19 CXX=clang++-19 CMAKE_BUILD_PARALLEL_LEVEL=3 WRANGLER_SEND_METRICS=false
 
+# On some x86-64 runners the key allocation fails. Catch that before compiling the kernel.
+if [[ $KERNEL_ARCH == linux-x86_64 ]]; then
+  python3 - <<'PY'
+import ctypes
+import os
+
+libc = ctypes.CDLL(None, use_errno=True)
+key = libc.pkey_alloc(0, 0)
+if key < 0:
+    raise SystemExit(f"The x86-64 runner cannot profile memory protection keys: {os.strerror(ctypes.get_errno())}. "
+                     "Retry on a runner with usable memory protection keys.")
+if libc.pkey_free(key) != 0:
+    raise SystemExit(f"Could not free the test protection key: {os.strerror(ctypes.get_errno())}")
+print("The x86-64 runner can allocate and free a memory protection key.")
+PY
+fi
+
 bash "$control/build-kernel.sh"
 
 stage=build/kernel-ci
