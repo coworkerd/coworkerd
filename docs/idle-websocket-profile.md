@@ -4,6 +4,11 @@ Measurements and proposal by Team cow-b for issue #74. [Issue and scope](https:/
 
 ## Readings
 
+The opening baseline and the [default stateless slot test](#default-stateless-capacity-on-a-2-gib-node)
+describe the 0.6.0 execution model. For resource-based admission and the readings
+for the 0.6.1 model, see the [waiting-call guide](guide/install.md#waiting-call-admission).
+Later comparisons on this page identify their own product and kernel revisions.
+
 The ordinary path added about **403 KiB** locally or **438 KiB** across the two daemons and the ordinary child when forwarded. A parked threaded DO used about **578 KiB** along the full Worker route. Most of that cost sat in the node and the ordinary intermediary. Parked sockets on one threaded object added about **6 KiB** each in the durable child, compared with **153 KiB** in the retired upstream child.
 
 | Route | Ingress daemon | Executing daemon | Ordinary child | Durable child |
@@ -328,6 +333,9 @@ In both the local and forwarded tests with 64 ordinary slots and 32 sockets, 32 
 The first #186 delivery keeps the ordinary socket's native credit and loop for compatibility. The agreed follow-up is a socket owner that can multiplex many idle sockets on a small number of loops. [#186](https://github.com/coworkerd/coworkerd/issues/186) · [Maintainer decision](https://github.com/coworkerd/workerd/pull/41#issuecomment-7246343816).
 
 ## Default stateless capacity on a 2 GiB node
+
+This section describes the 0.6.0 thread-and-slot model. See the
+[waiting-call guide](guide/install.md#waiting-call-admission) for current capacity readings.
 
 Two fresh Linux ARM64 nodes ran the pinned product with a cgroup v2 limit of 2,147,483,648 bytes and zero node swap. The Docker guest had 7.75 GiB of RAM. The configuration used product defaults for the ordinary process pool, quarantine and durable processes, placement, and WebSocket allowance. One ordinary workerd generation served the socket upgrades and the plain HTTP probes in each run.
 

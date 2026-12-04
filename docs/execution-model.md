@@ -220,6 +220,9 @@ Exercise local, forwarded and cross-home upgrades, plus an ordinary wrapper as a
 
 ## Baselines and verification
 
+The [waiting-call guide](guide/install.md#measured-cost-of-a-waiting-call) summarizes the
+readings for the 0.6.1 model and links the original measurements.
+
 The design reads product `main` at `4f7d3c01541f` after #210. It carries the kernel archive pin from #192, `0dc60056c344` (tree `8c1f73ff7834`, also the tree of fork `coworkerd` at `bc33bd14b40e`). The table gives historical observations at their own revisions. For #207, read the next before/after pair on the same runner with exact product and fork revisions and identical configuration, fixture, warm-up and instrumentation. [Product base](https://github.com/coworkerd/coworkerd/commit/4f7d3c01541f0e88996f4c678d4da5c2228130fa) · [Kernel archive pin](https://github.com/coworkerd/coworkerd/blob/4f7d3c01541f0e88996f4c678d4da5c2228130fa/kernel/artifacts.json)
 
 | Existing reading | Result and interpretation |

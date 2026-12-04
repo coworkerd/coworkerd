@@ -1,5 +1,9 @@
 # Single-node waiting-call capacity
 
+These are historical readings for the 0.6.0 execution model. The
+[waiting-call guide](guide/install.md#waiting-call-admission) describes resource-based
+admission and links measurements for the 0.6.1 execution model.
+
 The fixture deploys one stateless Worker to one ordinary process. Each ordinary HTTP call makes
 one outbound HTTP request through the node to a private upstream. The upstream records entry and
 release on a monotonic clock and returns the request ID. The client verifies the reply and serving
