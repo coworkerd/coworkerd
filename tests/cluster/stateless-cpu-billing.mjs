@@ -3,6 +3,8 @@ import { eventually, json, request } from './cluster.mjs';
 
 const TENANT = 'stateless-cpu-billing';
 export const billingWorker = TENANT + '/worker';
+// Growth needs another 0.7 CPU of headroom, even with no sampled usage.
+export const billingCpuQuota = 0.5;
 const TURNS = 8;
 const ITERATIONS = 4_000_000;
 const CALLS = 16;
@@ -56,6 +58,13 @@ export async function statelessCpuBilling(cluster) {
   const usage = state => Object.values(state.usage.hours)
     .reduce((total, hour) => total + (hour[TENANT]?.cpuMs ?? 0), 0);
   const before = await cluster.state(node);
+  const initial = before.processes.entries.filter(child => child.processClass === 'ordinary');
+  assert.equal(initial.length, 1);
+  const cpu = await cluster.compose(['exec', '-T', node, 'sh', '-ec',
+    'cat /sys/fs/cgroup/cpu.max; grep "^Cpus_allowed_list:" "/proc/$1/status"', 'sh', String(initial[0].pid)]);
+  const [quota, period] = cpu.trim().split('\n')[0].split(/\s+/).map(Number);
+  assert.ok(Number.isSafeInteger(quota) && Number.isSafeInteger(period) && period > 0);
+  assert.equal(quota / period, billingCpuQuota, 'both modes need the same quota below copy growth');
   const cpuBefore = usage(before);
   const call = async (block, width) => {
     const path = `/${billingWorker}?block=${block}&width=${width}`;
@@ -81,7 +90,10 @@ export async function statelessCpuBilling(cluster) {
     blocks.push({ width, lanes });
   }
   const invocations = [...warm, ...blocks.flatMap(block => block.lanes)];
-  assert.equal(new Set(invocations.map(call => call.copy)).size, 1);
+  const copies = calls => [...new Set(calls.map(call => call.copy))];
+  assert.equal(copies(invocations).length, 1, JSON.stringify({
+    warm: copies(warm), blocks: blocks.map(block => ({ width: block.width, copies: copies(block.lanes) })),
+  }));
   assert.equal(new Set(invocations.map(call => call.invocation)).size, invocations.length);
   const ids = new Set(invocations.map(call => call.invocation));
   const rows = await eventually('the actual CPU meter has reported every completed call', async () => {
@@ -111,9 +123,7 @@ export async function statelessCpuBilling(cluster) {
     return current;
   });
   const ordinary = state.processes.entries.filter(child => child.processClass === 'ordinary');
-  const initial = before.processes.entries.filter(child => child.processClass === 'ordinary');
   assert.equal(ordinary.length, 1);
-  assert.equal(initial.length, 1);
   const [child] = ordinary;
   assert.equal(child.generation, initial[0].generation);
   assert.equal(child.pid, initial[0].pid);
@@ -125,8 +135,6 @@ export async function statelessCpuBilling(cluster) {
   assert.ok([...isolateIds][0]);
   const resident = child.lifecycle.residentWorkers.filter(copy => copy.workerId === billingWorker);
   assert.equal(resident.length, 1);
-  const cpu = await cluster.compose(['exec', '-T', node, 'sh', '-ec',
-    'cat /sys/fs/cgroup/cpu.max; grep "^Cpus_allowed_list:" "/proc/$1/status"', 'sh', String(child.pid)]);
   const billedMs = lanes => lanes.map(call => totals.get(call.invocation) / 1e6);
   const results = blocks.map(block => ({ ...block, billedMs: billedMs(block.lanes) }));
   const samples = width => results.filter(block => block.width === width).flatMap(block => block.billedMs);
@@ -139,7 +147,8 @@ export async function statelessCpuBilling(cluster) {
   const p90DifferenceMs = Math.abs(quantile(concurrent, 0.9) - quantile(alone, 0.9));
   console.log(JSON.stringify({ event: 'stateless-cpu-billing', daemonSha256: state.server.binarySha256,
     childSha256: child.binarySha256, processId: child.processId, pid: child.pid, generation: child.generation,
-    copy: resident[0].instance, cpu: cpu.trim(), warm, results, rows, expectedMs, tenantMs: usage(state) - cpuBefore,
+    copy: resident[0].instance, cpu: { quota, period, details: cpu.trim() },
+    warm, results, rows, expectedMs, tenantMs: usage(state) - cpuBefore,
     median, mad, noiseMs, medianDifferenceMs, p90DifferenceMs }));
   assert.ok(noiseMs <= 0.1 * median, `alone runs exceed the declared noise budget: ${noiseMs} ms`);
   assert.ok(medianDifferenceMs <= noiseMs, `alone vs concurrent median differs by ${medianDifferenceMs} ms`);

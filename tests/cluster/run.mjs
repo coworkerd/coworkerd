@@ -13,7 +13,7 @@ import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
 import { statelessCpuGrowth } from './stateless-cpu-growth.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
-import { statelessCpuBilling, billingWorker } from './stateless-cpu-billing.mjs';
+import { statelessCpuBilling, billingCpuQuota, billingWorker } from './stateless-cpu-billing.mjs';
 import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner, statelessColdWait, statelessColdCancel,
   statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers, statelessTenantWaitingIsolation }
   from './stateless-copy-lifecycle.mjs';
@@ -188,7 +188,7 @@ function defaultSuites() {
       singleNode: true,
     } },
     { selected: [['stateless-cpu-billing', statelessCpuBilling]], options: {
-      singleNode: true, nodeComposeResources: { cpus: 4 },
+      singleNode: true, nodeComposeResources: { cpus: billingCpuQuota },
       nodeEnvironment: () => ({ COWORKERD_CPU_BILLING_WORKER_FOR_TEST: billingWorker }),
     } },
     { selected: [['stateless-waits', statelessWaits]], options: {
