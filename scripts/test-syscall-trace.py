@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Check the steady-state boundary in launcher traces."""
 
+from pathlib import Path
+import runpy
 import unittest
 
 from syscall_trace import launcher_steady_start
+
+check_protection_key_coverage = runpy.run_path(str(Path(__file__).with_name('summarise-kernel-profile.py')))[
+    'check_protection_key_coverage']
 
 
 class LauncherSteadyStartTest(unittest.TestCase):
@@ -34,6 +39,27 @@ class LauncherSteadyStartTest(unittest.TestCase):
         self.assertIsNone(self.steady_start(
             '10 3.000000 prctl(PR_SET_DUMPABLE, SUID_DUMP_DISABLE) = -1 EINVAL (Invalid argument)',
         ))
+
+
+class ProtectionKeyCoverageTest(unittest.TestCase):
+    def test_all_process_classes_cover_both_phases(self):
+        processes = [
+            {'processClass': role, 'counts': {phase: {'pkey_mprotect': 1}}}
+            for role in ('ordinary', 'quarantine', 'durable')
+            for phase in ('startup', 'syscall-requests')
+        ]
+        check_protection_key_coverage(processes)
+        with self.assertRaisesRegex(ValueError, 'durable steady'):
+            check_protection_key_coverage(processes[:-1])
+
+    def test_failed_key_allocations_do_not_cover_the_call(self):
+        processes = [
+            {'processClass': role, 'counts': {'startup': {'pkey_alloc': 1}},
+             'errors': {'startup': {'pkey_alloc ENOSPC': 1}}}
+            for role in ('ordinary', 'quarantine', 'durable')
+        ]
+        with self.assertRaisesRegex(ValueError, 'durable startup, durable steady'):
+            check_protection_key_coverage(processes)
 
 
 if __name__ == '__main__':

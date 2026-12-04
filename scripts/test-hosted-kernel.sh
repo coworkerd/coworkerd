@@ -21,7 +21,12 @@ bash scripts/build.sh -DCOWORKERD_TEST_WORKERD=
 
 bash "$control/with-launcher-sandbox.sh" node "$control/profile-kernel.mjs" "$raw" "$stage/traces" \
   2>&1 | tee "$stage/cluster.log"
-python3 "$control/summarise-kernel-profile.py" "$stage/traces" "$raw" "$stage/profiles"
+profile_options=()
+if [[ $KERNEL_ARCH == linux-x86_64 ]]; then
+  profile_options+=(--require-protection-keys)
+fi
+python3 "$control/summarise-kernel-profile.py" "$stage/traces" "$raw" "$stage/profiles" "${profile_options[@]}" \
+  2>&1 | tee -a "$stage/cluster.log"
 profiles=()
 for profile in "$stage/profiles/"*.json; do
   profiles+=(--profile "$profile")
