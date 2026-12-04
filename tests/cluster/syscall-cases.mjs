@@ -41,7 +41,7 @@ export async function syscallRequests(cluster) {
 
 export async function assertLauncherProcesses(cluster, startup, steady) {
   return eventually('every process class is ready through the launcher', () => Promise.all(cluster.nodes.map(async node => {
-    const { processes: { entries, sandbox } } = await cluster.state(node);
+    const { processes: { configuration, entries, sandbox } } = await cluster.state(node);
     const { syscalls } = sandbox;
     assert.equal(sandbox.mode, 'launcher', node);
     assert.equal(sandbox.active, true, node);
@@ -65,16 +65,16 @@ export async function assertLauncherProcesses(cluster, startup, steady) {
       assert.equal(observed.layers.noNewPrivs, true, label);
       assert.equal(observed.seccompFilters, Number(startup !== 'off') + Number(steady !== 'off'), label);
     }
-    return { node, entries, syscalls };
+    return { node, entries, syscalls, protectionKeys: configuration.v8Sandbox?.protectionKeys ?? null };
   })));
 }
 
 export async function syscallRegression(cluster, enforce) {
   const modes = enforce ? ['enforce', 'enforce'] : ['observe', 'off'];
   const report = (phase, nodes) => {
-    for (const { node, entries, syscalls } of nodes) {
+    for (const { node, entries, syscalls, protectionKeys } of nodes) {
       const { notifications, errors, observed, denied } = syscalls;
-      console.log(JSON.stringify({ phase, node, notifications, errors, observed, denied,
+      console.log(JSON.stringify({ phase, node, protectionKeys, notifications, errors, observed, denied,
         processes: entries.map(({ processId, processClass, pid, generation, exitCount, sandbox }) => ({
           processId, processClass, pid, generation, exitCount, observed: sandbox.syscalls.observed,
         })) }));

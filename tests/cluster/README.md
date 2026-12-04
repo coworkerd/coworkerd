@@ -117,7 +117,8 @@ The kernel archive build runs two launcher cases against the freshly generated s
 quarantine and durable processes. Each serves a Worker, a Durable Object and a database query. The first uses the
 default startup `observe` and steady-state `off` settings and requires zero observations. The second installs both
 tables in `enforce` and requires zero denials and process exits. Run them explicitly on a host prepared for the
-launcher when checking an unpublished archive.
+launcher when checking an unpublished archive. The startup and request snapshots include each node's memory
+protection key probe so the result also records whether that path was available.
 
 ```sh
 bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-observe
@@ -656,6 +657,11 @@ archive, Docker images and temporary volumes. These are observed values from the
 For a failed case, `build/cluster-diagnostics/<project>/<case>/` keeps the failure report, Compose status
 and logs, and each node's workerd logs after teardown. HTTP status checks and JSON parse failures include
 the response body in the failure report.
+
+Launcher cases also keep `kernel-seccomp.log`. On the Linux Docker host it records seccomp audit lines
+since the cluster started, including the kernel's syscall number and audit architecture when available.
+The file records when a log source was inaccessible. Compare its timestamps with the denials in
+`compose.log`. Audit PIDs are host PIDs.
 
 On the hosted kernel archive job, download `cluster-failure-<arch>-<attempt>` from the workflow run to
 get those files and the cluster runner's combined output in `cluster.log`.
