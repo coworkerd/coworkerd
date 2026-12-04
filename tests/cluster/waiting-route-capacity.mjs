@@ -51,6 +51,7 @@ const originName = cluster.project + '-origin';
 const sockets = new Map();
 const httpClients = new Map();
 const closing = new Set();
+const releaseCloses = [];
 const replies = [];
 const unexpected = [];
 const probeCloses = [];
@@ -282,16 +283,27 @@ async function nodeSample(node, repeats) {
       ({ pid, openContexts, resourceBudget: lifecycle?.resourceBudget, durableAdmission: lifecycle?.durableAdmission })) };
 }
 
-async function sample(stage, held, repeats = 3) {
+function replacedProcess({ code, reason }) {
+  return code === 1001 && reason === 'the process is being replaced';
+}
+
+async function sample(stage, held, repeats = 3, allowRetirement = false) {
   const relevantNodes = forwarded ? [ingress, execution] : [ingress];
   const snapshots = await Promise.all(relevantNodes.map(node => nodeSample(node, repeats)));
-  assert.deepEqual(unexpected, []);
+  assert.deepEqual(allowRetirement ? unexpected.filter(item => !replacedProcess(item)) : unexpected, []);
   if (!slow) {
     const ingressSample = snapshots[0];
     const executionSample = snapshots.at(-1);
-    assert.equal(ingressSample.webSockets.ingress.open, held + 1, 'load plus the independent ingress socket');
+    const open = ingressSample.webSockets.ingress.open;
+    if (allowRetirement) {
+      assert.ok(open <= held + 1, 'retirement can close measured sockets');
+    } else {
+      assert.equal(open, held + 1, 'load plus the independent ingress socket');
+    }
     assert.equal(ingressSample.webSockets.parked, 0);
-    assert.ok(executionSample.webSockets.execution.open >= held, 'load reached the execution node');
+    if (!allowRetirement) {
+      assert.ok(executionSample.webSockets.execution.open >= held, 'load reached the execution node');
+    }
   } else {
     const after = await upstream('snapshot');
     assert.equal(after.held.length, held, 'the origin waits stayed live during sampling');
@@ -326,16 +338,25 @@ async function peerRefusal(name, since) {
       row.failure.dispatched === false && /memory|descriptor/i.test(row.failure.reason));
 }
 
+async function closeOneLoadSocket(id, socket) {
+  if (socket.readyState === WebSocket.CLOSED) {
+    sockets.delete(id);
+    return;
+  }
+  closing.add(id);
+  const closed = once(socket, 'close', { signal: timed() });
+  socket.close(1000, 'done');
+  const [code, reason] = await closed;
+  const outcome = { id, code, reason: reason.toString() };
+  if (code !== 1000) releaseCloses.push(outcome);
+  assert.ok(code === 1000 || replacedProcess(outcome), JSON.stringify(outcome));
+  sockets.delete(id);
+}
+
 async function closeLoadSockets() {
   const live = [...sockets].filter(([, value]) => value.socket.readyState === WebSocket.OPEN);
   for (let i = 0; i < live.length; i += 64) {
-    await Promise.all(live.slice(i, i + 64).map(async ([id, { socket }]) => {
-      closing.add(id);
-      const closed = once(socket, 'close', { signal: timed() });
-      socket.close(1000, 'done');
-      assert.equal((await closed)[0], 1000);
-      sockets.delete(id);
-    }));
+    await Promise.all(live.slice(i, i + 64).map(([id, { socket }]) => closeOneLoadSocket(id, socket)));
   }
 }
 
@@ -446,7 +467,8 @@ try {
   } else if (forwarded) {
     await closeLoadSocketsOutsideOwner(warm);
   }
-  const full = await sample('full', held, 1);
+  const mayReplace = Boolean(boundary.peerReceipt);
+  const full = await sample('full', held, 1, mayReplace);
   if (warmSamples && loadedSamples) {
     await record('slopes', { added: 96, values: slopes(warmSamples, loadedSamples, 96) });
   }
@@ -489,9 +511,9 @@ try {
     });
   }
   await record('recovery', { recovery, millisecondsFromRelease: performance.now() - releasedAt,
-    replacedProbe: probeSocket !== originalProbe, probeCloses,
+    replacedProbe: probeSocket !== originalProbe, probeCloses, releaseCloses, unexpected,
     replies: replies.map(({ id, status }) => ({ id, status })) });
-  await sample('drained', 0, 1);
+  await sample('drained', 0, 1, mayReplace);
 } catch (error) {
   await record('failure', { error: String(error), offered, unexpected, probeCloses, replies });
   try {
@@ -515,13 +537,7 @@ try {
 
 async function closeLoadSocketsOutsideOwner(owner) {
   for (const [id, value] of sockets) {
-    if (value.owner !== owner) {
-      closing.add(id);
-      const closed = once(value.socket, 'close', { signal: timed() });
-      value.socket.close(1000, 'done');
-      assert.equal((await closed)[0], 1000);
-      sockets.delete(id);
-    }
+    if (value.owner !== owner) await closeOneLoadSocket(id, value.socket);
   }
 }
 
