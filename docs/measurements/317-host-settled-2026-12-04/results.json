@@ -1,0 +1,71 @@
+{
+  "results": {
+    "1": "compile failure missing PressureDecision;0 tests",
+    "2": "old churn expectationFAIL; unbounded pendingheap fixtureOOM; clear testsPASS; not fullpass",
+    "3": "only pendingheap preconditionFAIL:25,327,248 bytes <32MiB; other shorttestsPASS"
+  },
+  "scope": "7411054028: no settling for changed nonowned figure; belowlimit RAB deferred346; test carry atlimit andnext epilogue. Growthgate/churn assertion no longer acceptance scope.",
+  "next": "056b2e068 uses bounded larger realheap; targeted4 andindependentclearcontrols pending",
+  "rawHashes": [
+    {
+      "run": "host-settled-targeted-1",
+      "file": "base-source.txt",
+      "originalSha256": "9f65b7fefd60bc8e99b700ac8f022652c96de7bdcff6e120b538dca91235cd3f"
+    },
+    {
+      "run": "host-settled-targeted-1",
+      "file": "source.sha256",
+      "originalSha256": "e5fc64e54049135d3e80e2f6fab6c5932fe1d9142bf5acf0eeef7f57bba3c119"
+    },
+    {
+      "run": "host-settled-targeted-1",
+      "file": "tests.log",
+      "originalSha256": "b76844840b1ff1174e2268908ece0e94fec65ed492d3224561ea188970c4c9de"
+    },
+    {
+      "run": "host-settled-targeted-1",
+      "file": "tests.exit",
+      "originalSha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865"
+    },
+    {
+      "run": "host-settled-targeted-2",
+      "file": "base-source.txt",
+      "originalSha256": "6101adcd2be12ee092f1f7fde484a8bf3d7434226a127bec374ac65b61a0306d"
+    },
+    {
+      "run": "host-settled-targeted-2",
+      "file": "source.sha256",
+      "originalSha256": "9df7d02b5fe27f3c28c7d5c976880e459d5862254b8bf2707141c61eee79277e"
+    },
+    {
+      "run": "host-settled-targeted-2",
+      "file": "tests.log",
+      "originalSha256": "4379616507c5f73df1e5a05070bd46bf202c9ed63c8760c146e91d31e37b4f4c"
+    },
+    {
+      "run": "host-settled-targeted-2",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    },
+    {
+      "run": "host-settled-targeted-3",
+      "file": "base-source.txt",
+      "originalSha256": "bb41178612ada96705d02c006b0b768cd12d5887e571c8c3dc8d2d730bd31ccf"
+    },
+    {
+      "run": "host-settled-targeted-3",
+      "file": "source.sha256",
+      "originalSha256": "ca75d32d01dbd483ce6aed8528f30fe0519235fd40e56ec26fcaa101e6c0137f"
+    },
+    {
+      "run": "host-settled-targeted-3",
+      "file": "tests.log",
+      "originalSha256": "6514bdfc85f96273ac99c3fc10bb4b5274e3f1a60060731a735410552f870a03"
+    },
+    {
+      "run": "host-settled-targeted-3",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    }
+  ]
+}
