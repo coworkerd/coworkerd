@@ -184,7 +184,7 @@ function defaultSuites() {
       nodeEnvironment: () => ({ COWORKERD_TEST_DISPATCH_GENERATION: dispatchGenerationWorker }),
     } },
     { selected: [['stateless-cpu-neighbor', statelessCpuNeighbor]], options: {
-      singleNode: true,
+      singleNode: true, nodeComposeResources: { cpus: 4 },
     } },
     { selected: [['stateless-waits', statelessWaits]], options: {
       singleNode: true, budgetLifetime: statelessOrigin,
