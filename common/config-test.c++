@@ -79,6 +79,9 @@ void placementConfiguration(Fixture& fixture) {
   KJ_REQUIRE(coworkerd::ServerConfig{}.initialPlacementHops == 3);
   KJ_REQUIRE(fixture.load("{}").initialPlacementHops == 3);
   KJ_REQUIRE(fixture.load(R"({"initialPlacementHops":4})").initialPlacementHops == 4);
+  KJ_REQUIRE(coworkerd::ServerConfig{}.subcalls == "local");
+  KJ_REQUIRE(fixture.load("{}").subcalls == "local");
+  KJ_REQUIRE(fixture.load(R"({"placement":{"subcalls":"home"}})").subcalls == "home");
 }
 
 void memoryConfiguration(Fixture& fixture) {
