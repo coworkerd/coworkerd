@@ -5,7 +5,8 @@ import { createRequire } from 'node:module';
 import { eventually, json, request } from './cluster.mjs';
 
 const CORES = 4;
-const BURN_LIMIT_MS = 1000;
+const BURN_LIMIT_MS = 1500;
+const BUSY_PERMILLE = 700;
 
 function cpusInList(list) {
   return list.split(',').reduce((count, range) => {
@@ -26,7 +27,6 @@ export async function statelessCpuNeighbor(cluster) {
     export default { fetch(request) {
       const mode = new URL(request.url).searchParams;
       if (mode.has('burn')) {
-        console.log('stateless-cpu-neighbor-start ' + Date.now());
         for (;;) { /* the per-call CPU limit terminates this turn */ }
       }
       if (mode.has('compute')) {
@@ -48,15 +48,11 @@ export async function statelessCpuNeighbor(cluster) {
     } };
   `);
   const neighborPath = '/' + tenant.name + '/neighbor';
-  await cluster.deploy(tenant, 'neighbor', `export default { fetch() {
-    return Response.json({ name: 'neighbor', enteredAt: Date.now() });
-  } };`);
+  await cluster.deploy(tenant, 'neighbor', 'export default { fetch() { return new Response("neighbor"); } };');
   const neighbor = async () => {
     const start = performance.now();
-    const result = json(await request(ingress, neighborPath), 200, 'CPU neighbor');
-    assert.equal(result.name, 'neighbor');
-    assert.ok(Number.isSafeInteger(result.enteredAt));
-    return { elapsedMs: performance.now() - start, enteredAt: result.enteredAt };
+    assert.deepEqual(await request(ingress, neighborPath), { status: 200, text: 'neighbor' });
+    return performance.now() - start;
   };
   const ordinary = async () => {
     const state = await cluster.state(node);
@@ -90,19 +86,20 @@ export async function statelessCpuNeighbor(cluster) {
   assert.ok(period > 0 && Number.isSafeInteger(period));
 
   const quiet = [];
-  for (let i = 0; i < 15; ++i) quiet.push((await neighbor()).elapsedMs);
+  for (let i = 0; i < 15; ++i) quiet.push(await neighbor());
   const quietP90Ms = quiet.toSorted((a, b) => a - b)[Math.ceil(quiet.length * 0.9) - 1];
   // The burner and neighbor need two runnable copy threads. On four effective
   // CPUs, leave a full cgroup replenishment period for node and kernel work
   // above the warmed quiet p90. A noisy baseline cannot consume the burn window.
   const boundMs = quietP90Ms + period / 1000;
-  assert.ok(boundMs <= BURN_LIMIT_MS / 4, `neighbor baseline too noisy for a ${BURN_LIMIT_MS} ms burn: ${boundMs} ms`);
+  assert.ok(boundMs <= BURN_LIMIT_MS / 6, `neighbor baseline too noisy for a ${BURN_LIMIT_MS} ms burn: ${boundMs} ms`);
   let ended = false;
   const burn = request(ingress, path + '?burn').then(
     reply => ({ reply }), error => ({ error })).finally(() => { ended = true; });
   const busy = [];
+  let burner;
   try {
-    const burner = await eventually('the CPU burner owns a running copy', async () => {
+    burner = await eventually('the active copy has used CPU during the uninterrupted turn', async () => {
       const child = await ordinary();
       assert.equal(child.pid, before.pid);
       assert.equal(child.generation, before.generation);
@@ -110,8 +107,11 @@ export async function statelessCpuNeighbor(cluster) {
         copy.workerId === tenant.name + '/worker' && copy.active > 0);
       assert.equal(active.length, 1);
       assert.equal(active[0].active, 1);
-      return active[0].instance;
-    }, { timeout: 650, interval: 10 });
+      const owner = child.lifecycle.copyOwners.find(owner => owner.instance === active[0].instance);
+      assert.equal(owner?.inFlight, 1);
+      assert.ok(owner.cpuPermille >= BUSY_PERMILLE);
+      return owner;
+    }, { timeout: 1100, interval: 20 });
     assert.equal(ended, false, 'the burner has not completed when neighbor probes begin');
     for (let i = 0; i < 3; ++i) {
       busy.push(await neighbor());
@@ -121,27 +121,27 @@ export async function statelessCpuNeighbor(cluster) {
     assert.equal(child.pid, before.pid);
     assert.equal(child.generation, before.generation);
     const copies = child.lifecycle.residentWorkers;
-    assert.ok(copies.some(copy => copy.workerId === tenant.name + '/worker' && copy.instance === burner));
+    assert.ok(copies.some(copy => copy.workerId === tenant.name + '/worker' && copy.instance === burner.instance));
     const light = copies.filter(copy => copy.workerId === tenant.name + '/neighbor');
     assert.equal(light.length, 1);
-    assert.notEqual(light[0].instance, burner, 'the two workers use different copies of the same process');
+    assert.notEqual(light[0].instance, burner.instance, 'the two workers use different copies of the same process');
   } finally {
     await burn;
   }
   const { reply, error } = await burn;
   if (error) throw error;
   assert.equal(json(reply, 503, 'long stateless CPU turn').code, 'CPU_LIMIT_EXCEEDED');
-  const start = await eventually('burn start is visible in the child log', async () => {
-    const log = await cluster.compose(['exec', '-T', node, 'cat', '/var/lib/coworkerd/logs/workerd.log']);
-    const matches = [...log.matchAll(/^stateless-cpu-neighbor-start (\d+)$/gm)];
-    assert.equal(matches.length, 1);
-    return Number(matches[0][1]);
-  });
+  const state = await cluster.state(node);
+  const child = state.processes.entries.find(entry => entry.processClass === 'ordinary');
+  assert.equal(child.pid, before.pid);
+  assert.equal(child.generation, before.generation);
+  assert.match(state.server.binarySha256, /^[a-f0-9]{64}$/);
+  assert.match(child.binarySha256, /^[a-f0-9]{64}$/);
   console.log(JSON.stringify({ event: 'stateless-cpu-neighbor', quota, period, affinity, effectiveCores,
-    burnLimitMs: BURN_LIMIT_MS, quiet, quietP90Ms, boundMs, burnerEnteredAt: start, busy }));
-  for (const row of busy) {
-    assert.ok(row.enteredAt >= start, 'the neighbor entered after the CPU turn started');
-    assert.ok(row.elapsedMs <= boundMs, `neighbor took ${row.elapsedMs} ms with ${effectiveCores} CPUs, bound ${boundMs} ms`);
+    daemonSha256: state.server.binarySha256, childSha256: child.binarySha256, pid: child.pid,
+    generation: child.generation, burnLimitMs: BURN_LIMIT_MS, burner, quiet, quietP90Ms, boundMs, busy }));
+  for (const elapsedMs of busy) {
+    assert.ok(elapsedMs <= boundMs, `neighbor took ${elapsedMs} ms with ${effectiveCores} CPUs, bound ${boundMs} ms`);
   }
   await setLimit(30);
 
