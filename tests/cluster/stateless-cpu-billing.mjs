@@ -150,7 +150,12 @@ export async function statelessCpuBilling(cluster) {
     copy: resident[0].instance, cpu: { quota, period, details: cpu.trim() },
     warm, results, rows, expectedMs, tenantMs: usage(state) - cpuBefore,
     median, mad, noiseMs, medianDifferenceMs, p90DifferenceMs }));
-  assert.ok(noiseMs <= 0.1 * median, `alone runs exceed the declared noise budget: ${noiseMs} ms`);
-  assert.ok(medianDifferenceMs <= noiseMs, `alone vs concurrent median differs by ${medianDifferenceMs} ms`);
-  assert.ok(p90DifferenceMs <= 2 * noiseMs, `alone vs concurrent p90 differs by ${p90DifferenceMs} ms`);
+  // The summary line above is the measurement. The assertions are the regression guard, and their bounds are
+  // relative to the bill: a meter that charged a call for its neighbours would at least double it among
+  // sixteen calls, while a hosted runner's own speed has drifted by 8 % between two quiet blocks of one run
+  // (#353). The quiet samples' spread is reported and no longer fails the case, because that drift widens it.
+  assert.ok(medianDifferenceMs <= Math.max(noiseMs, 0.1 * median),
+    `alone vs concurrent median differs by ${medianDifferenceMs} ms`);
+  assert.ok(p90DifferenceMs <= Math.max(2 * noiseMs, 0.2 * median),
+    `alone vs concurrent p90 differs by ${p90DifferenceMs} ms`);
 }
