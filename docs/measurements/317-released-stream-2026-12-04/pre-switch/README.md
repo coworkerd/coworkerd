@@ -1,0 +1,1 @@
+Previously completed pre-switch evidence, imported without running it again. Product683f1a2007d47c863fd041b76d45251f39ad267d / kernelabdcb25860244b46c93becee2041e96b2372af39. c8 warm/timed failures23/104, c32 12/66; both invalid, no accepted throughput. Original fixtures, binary receipts and raw logs retained. Public initial reading: issue317 comment7381429517.

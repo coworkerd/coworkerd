@@ -1,0 +1,47 @@
+{
+  "clientImage": "node:22-trixie@sha256:f92a4668ece057eff6b83ed531b5f6277892b5c8fa8c1df4ea4ef470bf92b91e",
+  "harnessRoot": "LOCAL_ROOT/codes/coworkerd-283-after",
+  "baseline": {
+    "checkout": "LOCAL_ROOT/codes/coworkerd-283-parent",
+    "product": "683f1a2007d47c863fd041b76d45251f39ad267d",
+    "productTree": "62ccb5d5c227d0d24589be4a363b8716cc621fd1",
+    "workerd": "abdcb25860244b46c93becee2041e96b2372af39",
+    "workerdTree": "8b558f4281878ad9ed62058809e3aef9fc9dbf16",
+    "archiveSha256": "64070a6b893e39bbdd8e23fdcea098e7d00795b7610e22e180bf659851f8857f",
+    "bin": "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/inputs/baseline/bin",
+    "kernel": "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/inputs/baseline/kernel",
+    "binarySha256": {
+      "coworkerd": "74f99fecfc56fc079b0a38c5b4bf63d47603ccbb917ecffddfacd1a83cc65577",
+      "coworkerd-apiserver": "8e5ec84e05cb50ad45caa27e173d4cdff5c3b329a51484d34f4f2698a5c0b8d0",
+      "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+      "workerd": "73a75f185b7190c2a724ce494c935f7f9ff17a9eec3b1c446cb632e5b029c824",
+      "coworkerd-threaded": "f6acf84dd03db70ab6dd82f102d1b387b6525443b9f4ecb9c9863e303488ac04"
+    }
+  },
+  "candidate": {
+    "checkout": "LOCAL_ROOT/codes/coworkerd-283-parent",
+    "product": "683f1a2007d47c863fd041b76d45251f39ad267d",
+    "productTree": "62ccb5d5c227d0d24589be4a363b8716cc621fd1",
+    "workerd": "abdcb25860244b46c93becee2041e96b2372af39",
+    "workerdTree": "8b558f4281878ad9ed62058809e3aef9fc9dbf16",
+    "archiveSha256": "64070a6b893e39bbdd8e23fdcea098e7d00795b7610e22e180bf659851f8857f",
+    "bin": "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/inputs/baseline/bin",
+    "kernel": "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/inputs/baseline/kernel",
+    "binarySha256": {
+      "coworkerd": "74f99fecfc56fc079b0a38c5b4bf63d47603ccbb917ecffddfacd1a83cc65577",
+      "coworkerd-apiserver": "8e5ec84e05cb50ad45caa27e173d4cdff5c3b329a51484d34f4f2698a5c0b8d0",
+      "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+      "workerd": "73a75f185b7190c2a724ce494c935f7f9ff17a9eec3b1c446cb632e5b029c824",
+      "coworkerd-threaded": "f6acf84dd03db70ab6dd82f102d1b387b6525443b9f4ecb9c9863e303488ac04"
+    }
+  },
+  "fixedCopy": false,
+  "diagnosticStatePolling": false,
+  "fixture": {
+    "kind": "streamed",
+    "bytes": 4194304,
+    "chunkBytes": 65536,
+    "ttfb": "request-start to first body data callback"
+  },
+  "scope": "one fresh parent cluster, c8 then c32; original allocating4MiB fixture"
+}
