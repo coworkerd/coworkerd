@@ -1,0 +1,7 @@
+{
+  "x86_64": {
+    "pkey_mprotect": "Changes memory protection with an available hardware protection key.",
+    "pkey_alloc": "Allocates a protection key on hosts that provide usable keys.",
+    "pkey_free": "Releases an allocated protection key on hosts that provide usable keys."
+  }
+}
