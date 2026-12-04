@@ -1,0 +1,112 @@
+{
+  "results": {
+    "growth-gated-settle-1": "FAIL exit74 builtin-only heap OOM; later tests not run",
+    "growth-gated-settle-2": "FAIL same",
+    "growth-isolated-heap-1": "FAIL exit74 standalone",
+    "growth-control-heap-1": "FAIL exit74 on pre-growth-gate2aa runtime",
+    "growth-isolated-churn-1": "PASS actual near-limit churn/frequency assertions"
+  },
+  "causality": "Early-return explanation not established; original119a heap control is pending. No full-suite pass.",
+  "rawHashes": [
+    {
+      "run": "growth-gated-settle-1",
+      "file": "base-source.txt",
+      "originalSha256": "72cf0ed1a1dce76c8fb3194cfaf6f55d4e1390ca5eb37b18e8c7c83aeb962edd"
+    },
+    {
+      "run": "growth-gated-settle-1",
+      "file": "source.sha256",
+      "originalSha256": "6050fe5bbd345edd48a2a5639f5d0ecab5d974a6d4ab04ed97ff04d14913d7e0"
+    },
+    {
+      "run": "growth-gated-settle-1",
+      "file": "tests.log",
+      "originalSha256": "b5c34553b82abd0b9afd5ecd204d476c20e55f9e33008f36350f36c0fb2d2928"
+    },
+    {
+      "run": "growth-gated-settle-1",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    },
+    {
+      "run": "growth-gated-settle-2",
+      "file": "base-source.txt",
+      "originalSha256": "ac5585a377b91654b2d00e9d44e90ee07c6dbfe125473c04d2da13b0a3d98cd6"
+    },
+    {
+      "run": "growth-gated-settle-2",
+      "file": "source.sha256",
+      "originalSha256": "4932eb1c422bc3da56e1269c8b47b03e50c28b58722fe6aa8edcb8b1980664b1"
+    },
+    {
+      "run": "growth-gated-settle-2",
+      "file": "tests.log",
+      "originalSha256": "a955f26cc82aba7057e2952f0aaea478bb16b5734fdd8b93b06caca4b16fcaf5"
+    },
+    {
+      "run": "growth-gated-settle-2",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    },
+    {
+      "run": "growth-isolated-heap-1",
+      "file": "base-source.txt",
+      "originalSha256": "ac5585a377b91654b2d00e9d44e90ee07c6dbfe125473c04d2da13b0a3d98cd6"
+    },
+    {
+      "run": "growth-isolated-heap-1",
+      "file": "source.sha256",
+      "originalSha256": "4932eb1c422bc3da56e1269c8b47b03e50c28b58722fe6aa8edcb8b1980664b1"
+    },
+    {
+      "run": "growth-isolated-heap-1",
+      "file": "tests.log",
+      "originalSha256": "9c1674331421a2a201b335b5170b427d8a90875cd78b5a04a30a828c46aa3046"
+    },
+    {
+      "run": "growth-isolated-heap-1",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    },
+    {
+      "run": "growth-control-heap-1",
+      "file": "base-source.txt",
+      "originalSha256": "704ffb85feb3c6d4b601e336aaac97b7861ab4c8b7bea70680f9ba649f9ebbe0"
+    },
+    {
+      "run": "growth-control-heap-1",
+      "file": "source.sha256",
+      "originalSha256": "a922068e1a4316ab6dcf7a1494daecdbdae194e8e1576ecb381bd2c8198557c0"
+    },
+    {
+      "run": "growth-control-heap-1",
+      "file": "tests.log",
+      "originalSha256": "72f112ececf0ee5b38a7bf8ddb6419d142428f5d5d4045d4c967a589bf97cac0"
+    },
+    {
+      "run": "growth-control-heap-1",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    },
+    {
+      "run": "growth-isolated-churn-1",
+      "file": "base-source.txt",
+      "originalSha256": "ac5585a377b91654b2d00e9d44e90ee07c6dbfe125473c04d2da13b0a3d98cd6"
+    },
+    {
+      "run": "growth-isolated-churn-1",
+      "file": "source.sha256",
+      "originalSha256": "4932eb1c422bc3da56e1269c8b47b03e50c28b58722fe6aa8edcb8b1980664b1"
+    },
+    {
+      "run": "growth-isolated-churn-1",
+      "file": "tests.log",
+      "originalSha256": "280bd2344fe5183d7af26941f0b2e39decec5f325d90b6049a77df21c6eee590"
+    },
+    {
+      "run": "growth-isolated-churn-1",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    }
+  ]
+}
