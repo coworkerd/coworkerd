@@ -1,0 +1,74 @@
+diff --git a/src/workerd/threaded/BUILD.bazel b/src/workerd/threaded/BUILD.bazel
+index b458c713c..eab2289ef 100644
+--- a/src/workerd/threaded/BUILD.bazel
++++ b/src/workerd/threaded/BUILD.bazel
+@@ -119,6 +119,7 @@ wd_cc_binary(
+     srcs = [
+         "protocol.h",
+         "threaded-server.c++",
++        "batch-trace.h",
+     ],
+     malloc = "//src/workerd/server:malloc",
+     target_compatible_with = ["@platforms//os:linux"],
+@@ -131,6 +132,7 @@ wd_cc_binary(
+     srcs = [
+         "protocol.h",
+         "threaded-server.c++",
++        "batch-trace.h",
+     ],
+     local_defines = ["COWORKERD_FATAL_TEST_BUILD"],
+     malloc = "//src/workerd/server:malloc",
+@@ -144,6 +146,7 @@ wd_cc_binary(
+     srcs = [
+         "protocol.h",
+         "threaded-server.c++",
++        "batch-trace.h",
+     ],
+     local_defines = ["COWORKERD_ORDINARY_TEST_BUILD"],
+     malloc = "//src/workerd/server:malloc",
+@@ -167,6 +170,7 @@ wd_cc_library(
+     testonly = True,
+     textual_hdrs = [
+         "threaded-server.c++",
++        "batch-trace.h",
+         "protocol.h",
+     ],
+     deps = THREADED_DEPS,
+diff --git a/src/workerd/threaded/threaded-server.c++ b/src/workerd/threaded/threaded-server.c++
+index 07e14b696..7742e73e7 100644
+--- a/src/workerd/threaded/threaded-server.c++
++++ b/src/workerd/threaded/threaded-server.c++
+@@ -4,6 +4,7 @@
+ 
+ #include "fatal-attribution.h"
+ #include "execution-deadline.h"
++#include "batch-trace.h"
+ #include "isolate-busy.h"
+ #include "durable-reply.h"
+ #include "protocol.h"
+@@ -11046,12 +11047,14 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
+     });
+     capnp::BufferedMessageStream plain(*stream, capnp::IncomingRpcMessage::getShortLivedCallback());
+     std::optional<ObservedExecutionWriter> observed;
++    std::optional<threaded::BatchMessageStream> batchTrace;
+     std::optional<threaded::SessionReadBoundary> boundary;
+     std::optional<capnp::TwoPartyVatNetwork> network;
+     if (getenv("COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST") != nullptr) {
+       observed.emplace(*stream);
+       boundary.emplace(*observed, [&network] { return network->getCurrentQueueCount() != 0; });
+-      network.emplace(*boundary, capnp::rpc::twoparty::Side::SERVER, options);
++      batchTrace.emplace(*boundary, endpoint.sessionIncarnation);
++      network.emplace(*batchTrace, capnp::rpc::twoparty::Side::SERVER, options);
+       observed->sample = kj::Function<void(size_t, size_t, size_t)>(
+           [&network, endpoint, bulk, trace = coworkerd::native::WireTrace{}](
+               size_t active, size_t largest, size_t framing) mutable {
+@@ -11060,7 +11063,8 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
+       });
+     } else {
+       boundary.emplace(plain, [&network] { return network->getCurrentQueueCount() != 0; });
+-      network.emplace(*boundary, capnp::rpc::twoparty::Side::SERVER, options);
++      batchTrace.emplace(*boundary, endpoint.sessionIncarnation);
++      network.emplace(*batchTrace, capnp::rpc::twoparty::Side::SERVER, options);
+     }
+     auto rpc = capnp::makeRpcServer(*network, capnp::Capability::Client(
+         kj::heap<RegisteredExecutionBootstrap>(

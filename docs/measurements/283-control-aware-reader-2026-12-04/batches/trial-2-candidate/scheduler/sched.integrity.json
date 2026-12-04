@@ -1,0 +1,12 @@
+{
+  "sampleType": 66951,
+  "file": "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/reader-batch-measure-2/trial-2-candidate/scheduler/sched.data",
+  "kinds": {
+    "203": 152509,
+    "201": 299995,
+    "195": 451
+  },
+  "duplicateSamples": [],
+  "lostRecords": [],
+  "schedulerDiscontinuities": []
+}

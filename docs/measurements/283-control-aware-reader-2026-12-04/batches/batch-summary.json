@@ -1,0 +1,130 @@
+{
+  "baseline": {
+    "windowNs": [
+      795828858291451,
+      795830862698202
+    ],
+    "warmBeginNs": 795826853682700,
+    "applicationReplies": 8748,
+    "threads": [
+      {
+        "hostTid": 53373,
+        "firstCallNs": 795825956817492,
+        "firstCallAfterWarmMs": -896.865208,
+        "forkNs": null,
+        "forkAfterWarmMs": null,
+        "measuredRpcCalls": 26244,
+        "callsPerCompleteActivation": {
+          "n": 974,
+          "total": 26244,
+          "mean": 26.944558521560573,
+          "median": 31.0,
+          "p99": 64
+        },
+        "callsPerNonemptyActivation": {
+          "n": 969,
+          "total": 26244,
+          "mean": 27.08359133126935,
+          "median": 32,
+          "p99": 64
+        },
+        "returnsPerCompletedWrite": {
+          "n": 558,
+          "total": 26220,
+          "mean": 46.98924731182796,
+          "median": 33.0,
+          "p99": 64
+        },
+        "messagesPerCompletedWrite": {
+          "n": 558,
+          "total": 139700,
+          "mean": 250.3584229390681,
+          "median": 196.0,
+          "p99": 352
+        }
+      }
+    ]
+  },
+  "candidate": {
+    "windowNs": [
+      795873792242305,
+      795875796627056
+    ],
+    "warmBeginNs": 795871786920721,
+    "applicationReplies": 14301,
+    "threads": [
+      {
+        "hostTid": 55910,
+        "firstCallNs": 795870893590762,
+        "firstCallAfterWarmMs": -893.329959,
+        "forkNs": null,
+        "forkAfterWarmMs": null,
+        "measuredRpcCalls": 20610,
+        "callsPerCompleteActivation": {
+          "n": 687,
+          "total": 20610,
+          "mean": 30,
+          "median": 18,
+          "p99": 189
+        },
+        "callsPerNonemptyActivation": {
+          "n": 580,
+          "total": 20610,
+          "mean": 35.53448275862069,
+          "median": 23.0,
+          "p99": 192
+        },
+        "returnsPerCompletedWrite": {
+          "n": 20833,
+          "total": 20610,
+          "mean": 0.9892958287332597,
+          "median": 1,
+          "p99": 3
+        },
+        "messagesPerCompletedWrite": {
+          "n": 20833,
+          "total": 108135,
+          "mean": 5.190563049008784,
+          "median": 4,
+          "p99": 20
+        }
+      },
+      {
+        "hostTid": 56127,
+        "firstCallNs": 795872454226971,
+        "firstCallAfterWarmMs": 667.30625,
+        "forkNs": 795872453883679,
+        "forkAfterWarmMs": 666.962958,
+        "measuredRpcCalls": 23701,
+        "callsPerCompleteActivation": {
+          "n": 782,
+          "total": 23701,
+          "mean": 30.308184143222505,
+          "median": 20.0,
+          "p99": 146
+        },
+        "callsPerNonemptyActivation": {
+          "n": 690,
+          "total": 23701,
+          "mean": 34.34927536231884,
+          "median": 24.0,
+          "p99": 148
+        },
+        "returnsPerCompletedWrite": {
+          "n": 23952,
+          "total": 23682,
+          "mean": 0.9887274549098196,
+          "median": 1.0,
+          "p99": 3
+        },
+        "messagesPerCompletedWrite": {
+          "n": 23952,
+          "total": 124775,
+          "mean": 5.20937708750835,
+          "median": 4.0,
+          "p99": 20
+        }
+      }
+    ]
+  }
+}
