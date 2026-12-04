@@ -241,7 +241,8 @@ std::string memberRecordJson(const MemberRecord& record) {
       ",\"address\":" + quote(record.address) + ",\"startedAtUnixMs\":" + std::to_string(record.startedAtUnixMs) +
       ",\"state\":" + quote(record.state) + ",\"writtenAtUnixMs\":" + std::to_string(record.writtenAtUnixMs) +
       ",\"instance\":" + quote(record.instance) + ",\"durableProcesses\":" + std::to_string(record.durableProcesses) +
-      ",\"peerCapabilities\":" + quote(std::to_string(record.peerCapabilities)) + "}";
+      ",\"peerCapabilities\":" + quote(std::to_string(record.peerCapabilities)) +
+      ",\"durableRootReader\":" + std::to_string(uint32_t(record.durableRootReader)) + "}";
 }
 
 std::optional<MemberRecord> parseMemberRecord(const std::string& bytes, std::string* error) {
@@ -277,6 +278,9 @@ std::optional<MemberRecord> parseMemberRecord(const std::string& bytes, std::str
       record.peerCapabilities = parsePeerCapabilities(std::string_view(text.begin(), text.size())).value_or(0) &
           KNOWN_PEER_CAPABILITIES;
     }
+    const auto readerFloor = json::field(reader, "durableRootReader");
+    if (readerFloor.isNumber() && readerFloor.getNumber() == uint32_t(DurableRootFormat::MULTIPART))
+      record.durableRootReader = DurableRootFormat::MULTIPART;
     return record;
   } catch (const kj::Exception& exception) {
     if (error) *error = exception.getDescription().cStr();

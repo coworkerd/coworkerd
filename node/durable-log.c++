@@ -11040,7 +11040,10 @@ std::string DurableLog::json() const {
     else if (object.state == ObjectState::REBUILDING) ++rebuildingNow;
     else if (object.state == ObjectState::REPAIR) ++repairing;
   }
-  out << "{\"enabled\":" << (enabled() ? "true" : "false") << ",\"nodeEpoch\":\"" << nodeEpoch
+  out << "{\"enabled\":" << (enabled() ? "true" : "false")
+      << ",\"multipartReaderFloorAtStart\":"
+      << (settings.rootFormatAtStart == DurableRootFormat::MULTIPART ? "true" : "false")
+      << ",\"nodeEpoch\":\"" << nodeEpoch
       << "\",\"earlierRecords\":" << earlierRecords << ",\"ownerFences\":" << ownerFenceEvents
       << ",\"storeClient\":" << (store ? store->stats().json() : std::string("null"))
       << ",\"storeProcess\":" << objectStoreProcessConnections().json()

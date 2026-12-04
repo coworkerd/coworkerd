@@ -1,5 +1,7 @@
 #pragma once
 
+#include "durable-root-format.h"
+
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
 
@@ -26,6 +28,7 @@ public:
   virtual kj::Promise<void> run() = 0;
   virtual void reload() = 0;
   virtual std::optional<ObjectResponse> startupRootFormat() const { return std::nullopt; }
+  virtual DurableRootFormat durableRootFormatAtStart() const { return DurableRootFormat::UNKNOWN; }
   // The current revision's view. Callers use it synchronously; apply replaces
   // Worker entries in place between event-loop turns.
   virtual const DeploymentState& state() const = 0;

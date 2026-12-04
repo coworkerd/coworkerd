@@ -1210,6 +1210,15 @@ void storeIngressRoutingPublication(bool incrementalReader) {
   KJ_REQUIRE(recovered && observer.revision() == 3 && sinkCalls == 4 && intactThroughSink);
   KJ_REQUIRE(recovered->select(host, "/app").workerId == "alpha/fixture" &&
       recovered->select(host, "/probe").kind == Kind::SELECTED);
+
+  KJ_REQUIRE(deployment->durableRootFormatAtStart() == DurableRootFormat::LEGACY);
+  put(DO_ROOT_FORMAT_KEY, DO_ROOT_MULTIPART_BYTES);
+  deployment->refresh().wait(io.waitScope);
+  deployment->start().wait(io.waitScope);
+  KJ_REQUIRE(deployment->durableRootFormatAtStart() == DurableRootFormat::LEGACY);
+  auto restarted = newDesiredState(config, {}, network, timer, headers);
+  restarted->start().wait(io.waitScope);
+  KJ_REQUIRE(restarted->durableRootFormatAtStart() == DurableRootFormat::MULTIPART);
 }
 
 void nodeCpuUse() {

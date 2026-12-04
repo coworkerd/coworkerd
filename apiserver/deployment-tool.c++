@@ -1490,8 +1490,80 @@ kj::Promise<std::string> controlSweepCleanup(ControlContext& context) {
   co_return "{\"due\":" + std::to_string(due.size()) + ",\"objects\":" + cleanupJson(total) + "}";
 }
 
+namespace {
+using ReaderMembership = std::map<std::pair<std::string, uint64_t>, std::string>;
+
+bool freshReaderHeartbeat(uint64_t date, uint64_t heartbeat, uint64_t maxAgeMs) {
+  if (!date || !heartbeat) return false;
+  return heartbeat > date ? heartbeat - date <= 1000 : date - heartbeat <= maxAgeMs;
+}
+
+kj::Promise<ReaderMembership> readMultipartReaders(ObjectStore& storage, uint64_t maxAgeMs) {
+  const auto listing = co_await storage.list(MEMBERS_PREFIX);
+  KJ_REQUIRE(listing.dateUnixMs != 0, "the member listing has no store clock");
+  const auto nodes = readMemberListing(listing);
+  ReaderMembership readers;
+  for (const auto& [id, node] : nodes) {
+    uint64_t newestRegistration = 0;
+    for (const auto& [epoch, listed] : node.epochs)
+      if (listed.registered) newestRegistration = epoch;
+    // Check the current registration of every identity. Also check an earlier
+    // epoch if it can still be live, for example during reregistration.
+    for (const auto& [epoch, listed] : node.epochs) {
+      if (!listed.heartbeat && newestRegistration != epoch) continue;
+      const auto fresh = freshReaderHeartbeat(listed.pageDateUnixMs, listed.heartbeatUnixMs, maxAgeMs);
+      if (listed.heartbeat && (!listed.pageDateUnixMs || !listed.heartbeatUnixMs))
+        KJ_FAIL_REQUIRE("a listed heartbeat has no verifiable store time", id.c_str(), epoch);
+      if (!fresh && newestRegistration != epoch) continue;
+      KJ_REQUIRE(fresh && listed.registered, "a member has no complete fresh registration and heartbeat",
+          id.c_str(), epoch);
+      const auto registration = co_await storage.get(memberRegistrationKey(id, epoch));
+      const auto heartbeat = co_await storage.get(memberHeartbeatKey(id, epoch));
+      KJ_REQUIRE(registration.status == 200 && heartbeat.status == 200 &&
+          freshReaderHeartbeat(heartbeat.dateUnixMs, heartbeat.lastModifiedUnixMs, maxAgeMs),
+          "a member registration or heartbeat could not be verified", id.c_str(), epoch);
+      const auto registered = parseMemberRecord(registration.bytes);
+      const auto live = parseMemberRecord(heartbeat.bytes);
+      KJ_REQUIRE(registered.has_value() && live.has_value() && registered->nodeId == id && live->nodeId == id &&
+          registered->epoch == epoch && live->epoch == epoch && registered->instance == live->instance,
+          "member identity changed or is incomplete", id.c_str(), epoch);
+      KJ_REQUIRE(registered->durableRootReader == DurableRootFormat::MULTIPART &&
+          live->durableRootReader == DurableRootFormat::MULTIPART,
+          "a registered member lacks the multipart durable-history reader", id.c_str(), epoch);
+      readers.emplace(std::make_pair(id, epoch), live->instance);
+    }
+  }
+  KJ_REQUIRE(!readers.empty(), "there is no complete live member view");
+  co_return readers;
+}
+
+kj::Promise<bool> enableMultipartHistory(ObjectStore& storage, kj::Timer& timer, uint64_t maxAgeMs) {
+  const auto marker = co_await storage.get(DO_ROOT_FORMAT_KEY);
+  KJ_REQUIRE(marker.status == 200, "cannot read the current Durable Object root marker", marker.status);
+  const auto format = parseDurableRootFormat(marker.bytes);
+  if (format == DurableRootFormat::MULTIPART) co_return false;
+  KJ_REQUIRE(format == DurableRootFormat::LEGACY && !marker.etag.empty(),
+      "the existing Durable Object root marker must have the legacy format and a usable ETag");
+  const auto started = timer.now();
+  const auto readers = co_await readMultipartReaders(storage, maxAgeMs);
+  const auto checked = co_await readMultipartReaders(storage, maxAgeMs);
+  KJ_REQUIRE(readers == checked && timer.now() - started < maxAgeMs * kj::MILLISECONDS,
+      "membership changed or the complete check became stale; retry after the cluster settles");
+  kj::Maybe<kj::Exception> uncertain;
+  try {
+    if (co_await storage.putIfMatch(DO_ROOT_FORMAT_KEY, DO_ROOT_MULTIPART_BYTES, marker.etag)) co_return true;
+  } catch (kj::Exception& error) {
+    uncertain = kj::mv(error);
+  }
+  const auto settled = co_await storage.get(DO_ROOT_FORMAT_KEY);
+  if (settled.status == 200 && settled.bytes == DO_ROOT_MULTIPART_BYTES) co_return false;
+  KJ_IF_SOME(error, uncertain) { kj::throwFatalException(kj::mv(error)); }
+  failConflict("the Durable Object root marker changed before the conditional upgrade");
+}
+}  // namespace
+
 int runDeploymentTool(int argc, char** argv) {
-  KJ_REQUIRE(argc > 0, "usage: coworkerd-apiserver tool <init|apply|upsert|remove|show|compile> [--storage-endpoint URL] "
+  KJ_REQUIRE(argc > 0, "usage: coworkerd-apiserver tool <init|enable-multipart-history|apply|upsert|remove|show|compile> [--storage-endpoint URL] "
       "[--storage-bucket B] [--tenant T] [--manifest PATH] [--worker ID]... [--no-trial | --trial-server URL] "
       "[--trial-timeout-ms N] [--trial-address-map ADVERTISED=DIALED]... [--membership objectStore [--membership-ttl-seconds N] "
       "[--membership-grace-ms N]] [--token TOKEN], or coworkerd-apiserver tool secret <put|delete|list> ...");
@@ -1592,6 +1664,14 @@ int runDeploymentTool(int argc, char** argv) {
   auto headers = kj::HttpHeaderTable::Builder().build();
   auto& timer = io.provider->getTimer();
   ObjectStore storage(objectConfig, io.provider->getNetwork(), timer);
+  if (operation == "enable-multipart-history") {
+    const auto maxAgeMs = uint64_t(options.memberTtlSeconds) * 1000 + options.memberGraceMs;
+    KJ_REQUIRE(maxAgeMs > 0, "the membership freshness window must be positive");
+    const bool changed = enableMultipartHistory(storage, timer, maxAgeMs).wait(io.waitScope);
+    std::cout << "{\"operation\":\"enable-multipart-history\",\"durableRootFormat\":2,\"changed\":"
+              << (changed ? "true" : "false") << "}" << std::endl;
+    return 0;
+  }
   ManifestStore state(storage, timer, loadKey(arguments.keyFile), std::cerr);
   options.memberStore = &storage;
   if (operation == "init") {
@@ -1602,7 +1682,8 @@ int runDeploymentTool(int argc, char** argv) {
       KJ_REQUIRE(!storage.hasAny("do/").wait(io.waitScope),
           "this bucket contains old-format Durable Object data; this version does not read it; use a new bucket; nothing written");
     } else {
-      KJ_REQUIRE(rootFormat.bytes == DO_ROOT_FORMAT_BYTES, "the bucket has an incompatible Durable Object format marker; use a new bucket");
+      KJ_REQUIRE(parseDurableRootFormat(rootFormat.bytes) != DurableRootFormat::UNKNOWN,
+          "the bucket has an incompatible Durable Object format marker; use a new bucket");
     }
     // A new cluster's bucket: its marker, and empty indexes so that the nodes' first reads find their hints.
     const bool present = storage.get(CLUSTER_FORMAT_KEY).wait(io.waitScope).status == 200;
@@ -1611,7 +1692,7 @@ int runDeploymentTool(int argc, char** argv) {
       const auto created = storage.create(DO_ROOT_FORMAT_KEY, DO_ROOT_FORMAT_BYTES).wait(io.waitScope);
       if (!created.created) {
         rootFormat = storage.get(DO_ROOT_FORMAT_KEY).wait(io.waitScope);
-        KJ_REQUIRE(rootFormat.status == 200 && rootFormat.bytes == DO_ROOT_FORMAT_BYTES,
+        KJ_REQUIRE(rootFormat.status == 200 && parseDurableRootFormat(rootFormat.bytes) != DurableRootFormat::UNKNOWN,
             "the bucket has an incompatible Durable Object format marker; use a new bucket");
       }
     }

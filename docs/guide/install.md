@@ -896,6 +896,16 @@ Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless pla
   which attaches by path, stop the node first, then replace the file: a running node keeps executing the launcher it opened at startup, which after a replacement is no longer at the profile's path (how the profile then applies has not been tested).
 - **Version**: `coworkerd --version` (`coworkerd-apiserver --version` in the same format) prints the version, product source revision, full workerd fork commit and launcher SHA-256. The release JSON record includes the matching kernel archive tag and digest. The state endpoint reports the fork commit as `version.workerdCommit`.
 
+### Durable Object multipart history
+
+The release that enables multipart WAL history has an independent Durable Object reader floor. Upgrade the node daemon, control plane and paired execution kernel first. Drain all older processes and prevent them from regaining ownership or store access. Do not run the transition while an older process still has access to the cluster.
+
+Before advancing the floor, stop or upgrade **every 0.6.0 node process**, including nodes temporarily disconnected from membership. A running 0.6.0 node checks the marker only at startup. The command can check registered members but cannot observe a disconnected process. Version 0.6.1 introduced the runtime check. When the marker changes, nodes with that check drain and exit. Restart them on a release that supports the new marker.
+
+From the compatible control-plane package, run `coworkerd-apiserver tool enable-multipart-history` with the cluster’s storage credentials. Set `--membership-ttl-seconds` and `--membership-grace-ms` to the values used by its nodes. The command requires matching reader capability on each current registration and fresh heartbeat, and verifies that the member identities remain stable. It conditionally replaces `cluster/format/do-root-1` in one write. The change is one way. Older node daemons refuse to start, and older initializers refuse to initialize the bucket. Keep the new marker even when all nodes are stopped.
+
+A capable node must restart and read the new marker from the store before it can enter the protected replication and writer readiness checks. Its state reports `durableLog.multipartReaderFloorAtStart`. Reading the new marker alone does not enable multipart writes.
+
 ### Recovery limits
 
 1. **A short or damaged log or sidecar tail**, such as after a short write on a full disk or a power loss, can leave earlier log files on disk indefinitely. At the first open of an affected object, recovery waits for surviving peer tails (25 seconds by default). A live predecessor or unreadable membership data can extend that wait. If recovery cuts history, it publishes a full snapshot.
