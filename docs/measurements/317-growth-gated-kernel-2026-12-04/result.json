@@ -1,0 +1,35 @@
+{
+  "source": "6220d1e7d0d09b9966525d834fcc3b0369e4900d",
+  "tree": "560a585910d6e5315c1735dadd53946e6ddcaf99",
+  "childSha256": "ae9559427d9274f2007d589c55c38a681f0cc5916670010b5c600d28410f4c3c",
+  "shortRegressionRepeats": 20,
+  "kernelTargets": "39/39 PASS",
+  "productGates": "pending on this exact child",
+  "independentRead": "started per7410569438",
+  "rawHashes": [
+    {
+      "file": "kernel-source.txt",
+      "originalSha256": "c1ae76d9568a6460081640efa35a98c65e39c1491b909ed2891303751fe5e921"
+    },
+    {
+      "file": "kernel-binaries.sha256",
+      "originalSha256": "cde13179ed41e0942e8e411a3ac921008619f3c9d3c06020cfc283df9cd14d8c"
+    },
+    {
+      "file": "verified-current.json",
+      "originalSha256": "56221de84143b0c61ceddb60f7423e00cde43fa6b0c36eaa1c42157001b0c83c"
+    },
+    {
+      "file": "repeated-tests.log",
+      "originalSha256": "7e77989c6d76f7932255b76ecb47423b92efc4bdc8043aa5950238735c28d0ca"
+    },
+    {
+      "file": "kernel-tests.log",
+      "originalSha256": "a97f927a3c9404947ad20a3e27252887945f5b42d5d09e990a82a77bbfc19837"
+    },
+    {
+      "file": "kernel-tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    }
+  ]
+}
