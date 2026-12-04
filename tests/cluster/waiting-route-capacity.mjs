@@ -471,8 +471,12 @@ try {
       if (held >= nextProbe) {
         const status = await probes('below-' + held);
         await record('progress', { held, status });
-        assert.equal(status.plain.status, 200);
-        assert.equal(status.sameRoute.status, 200);
+        for (const probe of [status.plain, status.sameRoute]) {
+          if (probe.status !== 200) {
+            assert.ok(namedRefusal({ status: probe.status, body: probe.text }),
+              'Plain traffic stopped for an unnamed reason');
+          }
+        }
         assert.equal(status.socket.echo, 'below-' + held);
         nextProbe += 256;
       }

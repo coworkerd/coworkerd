@@ -678,7 +678,7 @@ separate captures and cannot be subtracted from RSS to obtain a resident breakdo
 
 | Route | Node RSS (KiB) | Process RSS (KiB) | Added FDs, node / process | Added threads, node / process | Retained state beyond buffers |
 | --- | ---: | ---: | --- | --- | --- |
-| Stateless WebSocket, same node | Unmeasured | Unmeasured | Unmeasured | See mixed fill below | Current allocation split unmeasured. [Earlier relay profile](https://github.com/coworkerd/coworkerd/pull/212) |
+| Stateless WebSocket, same node | 150.4 | 133.5 ordinary | 1 / 0 | 0 / 0 | Gateway request, local relay and Worker context. Allocation split unmeasured on the current pair. [Same-node fill][waiting-route-readings] |
 | Stateless WebSocket, forwarded | 92.3 ingress, 134.2 execution | 133.5 ordinary on execution node | 1 ingress, 0 execution / 0 | 0 / 0 | Gateway request, peer relay and Worker context. Allocation split unmeasured on the current pair. [Forwarded fill][waiting-route-readings] |
 | Durable Object WebSocket, parked on the same node | 213.7 | 18.8 ordinary, 17.7 durable | 0.99 / 0 ordinary, 0 durable | 0 / 0 | Separate node heap captures name the ingress route coroutine (10.70 KiB), relay (1.63 KiB), and managed pump (1.42 KiB) per socket. Child allocation split unmeasured. [#209 parked profile](../idle-websocket-profile.md#cost-of-an-added-parked-socket) |
 | Durable Object WebSocket, accepted without hibernation | 309.3 | 219.1 ordinary, 112.4 durable | 2 / 1 ordinary, 0 durable | 0 / 0 | Ordinary and durable relay state and the object's socket handlers. Allocation split unmeasured. [Non-hibernating fill][waiting-route-readings] |
@@ -699,7 +699,7 @@ The parked row includes the ordinary process's resident pages after the upgrade 
 handoff. Its descriptors stayed fixed and its copy-owner and in-flight counts returned
 to zero while the sockets remained parked. [#209 parked profile](../idle-websocket-profile.md#cost-of-an-added-parked-socket)
 
-The four additional fills record the first named resource refusals, independent
+The route fills record the first named resource refusals, independent
 traffic during the fills and recovery after release. For a Durable Object waiting
 on an upstream, the ordinary admission line also refused new plain HTTP while
 an already-open socket kept exchanging messages. [Waiting-route evidence][waiting-route-readings]

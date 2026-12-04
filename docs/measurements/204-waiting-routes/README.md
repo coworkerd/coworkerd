@@ -10,6 +10,7 @@ before response headers and returned the request ID when released.
 
 | Route | First observed resource refusal | Confirmed held population | Ordinary HTTP and open sockets | Recovery |
 | --- | --- | --- | --- | --- |
+| Stateless WebSocket, same node | HTTP 503, `ordinary admission resource unavailable: memory` in the placement receipt | 2,080 load sockets held at the first receipt | Both plain HTTP probes returned 503 at that line. The existing control and load sockets echoed | HTTP, a replacement control socket and a fresh local upgrade worked within 687 ms from the start of release |
 | Stateless WebSocket forwarded to a peer, stock descriptor limits | Execution peer's pre-dispatch `OVERLOADED`, `ordinary admission resource unavailable: memory` | 2,080–2,112 sockets on the execution peer in three runs with matching receipts | Plain HTTP and new upgrades went through another node. One run verified an echo on the original peer at the refusal. In another, process replacement closed the existing load and control sockets with 1001 before the boundary echo | Plain HTTP, a new socket echo and an upgrade on the alternate node worked within 79 ms from the start of release in the final run |
 | Stateless WebSocket forwarded to a peer, node descriptor limit 4,096 | HTTP 503, `WEBSOCKET_NODE_CAPACITY`, `node descriptors` at ingress | 1,456 open at the first receipt and 1,469 after the remaining in-flight handshakes settled | Independent and same-Worker HTTP returned 200. The control socket and a socket forwarded to the peer echoed | Fresh upgrade reached the same peer after 365 ms from the start of release |
 | WebSocket accepted by a Durable Object without hibernation | HTTP 503, `OVERLOADED`, `node memory` on the WebSocket line | 912 open at the first receipt and after the batch | Independent and same-object HTTP returned 200. The control socket and a socket on the loaded object echoed | Fresh upgrade reached the same object after 541 ms from the start of release |
@@ -46,6 +47,8 @@ forwarded cost row comes from the run with a 4,096-descriptor node limit.
 
 | Route and process | RSS KiB per wait | FDs per wait | Threads per wait |
 | --- | ---: | ---: | ---: |
+| Same-node stateless WebSocket, node | 150.4 | 1 | 0 |
+| Same-node stateless WebSocket, ordinary process | 133.5 | 0 | 0 |
 | Forwarded WebSocket, ingress node | 92.3 | 1 | 0 |
 | Forwarded WebSocket, execution node | 134.2 | 0 | 0 |
 | Forwarded WebSocket, ordinary process on execution node | 133.5 | 0 | 0 |
@@ -58,7 +61,7 @@ forwarded cost row comes from the run with a 4,096-descriptor node limit.
 | Durable Object slow upstream, ordinary process | 218.8 | 1 | 0 |
 | Durable Object slow upstream, durable process | 89.2 | 1 | 0 |
 
-Forwarding keeps gateway request, peer relay and Worker context state. The
+Stateless sockets keep gateway request, relay and Worker context state. The
 non-hibernating Durable Object path keeps ordinary and durable relay state and
 the object's socket handlers. Slow upstream waits keep the gateway and egress
 attempts, the suspended Worker context and, on the Durable Object route, the
@@ -91,6 +94,8 @@ process/PID evidence. All fixture revisions used the same runtime image.
   `d15c95bb1f4075899142d091e15116d2378ece7c`.
 - Stock forwarded close-through-replacement rerun: `954b8c11030603b1dc3c91c2b0c4fad6aa2cb884`.
 - Stock forwarded reroute and service recovery: `a576c67c44fef9d66a66ce2a1d79a5a34cf6a447`.
+- Same-node stateless WebSocket and follow-up process logs:
+  `674b81f9cc2fb06d8373226acb86a97c2dc6109c`.
 
 [Run receipts, sample values and preserved failures](readings.json.gz)
 
@@ -101,6 +106,7 @@ The fixture starts and removes its own cluster and checks its own route.
 ```sh
 # Set kernel to the verified archive directory.
 ulimit -n 16384
+node tests/cluster/waiting-route-capacity.mjs "$kernel" local-websocket local.jsonl
 node tests/cluster/waiting-route-capacity.mjs "$kernel" forwarded-websocket forwarded-stock.jsonl
 COWORKERD_FILL_NOFILE=4096 node tests/cluster/waiting-route-capacity.mjs "$kernel" forwarded-websocket forwarded.jsonl
 node tests/cluster/waiting-route-capacity.mjs "$kernel" durable-websocket durable-socket.jsonl
