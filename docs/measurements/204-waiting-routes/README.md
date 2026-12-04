@@ -37,6 +37,31 @@ line remained available. On the Durable Object upstream route the node sampled
 414,776,496 bytes against a 386,547,057-byte ordinary line. In both cases the
 cgroup had headroom and recorded zero OOM kills.
 
+## Why the admitted sockets closed
+
+The repeats on the same verified image captured the daemon logs before teardown.
+The process pool [queues automatic memory rotation at the ordinary RSS admission line](https://github.com/coworkerd/coworkerd/blob/b9d4348504499cd626431c78a3c89222adfe395e/node/process-pool.c%2B%2B#L4108-L4119).
+When generation 2 becomes ready and takes the slot, the [retiring-generation callback](https://github.com/coworkerd/coworkerd/blob/b9d4348504499cd626431c78a3c89222adfe395e/node/main.c%2B%2B#L12283-L12286)
+sends 1001 to remaining sockets on generation 1.
+
+| Repeat | Ordinary rotation trigger | New generation spawn reason | Old generation exit reason | WebSockets sent away at switch |
+| --- | --- | --- | --- | ---: |
+| Forwarded WebSocket, execution peer | `memory` | `rotation` | `signal 15` | 2,081 |
+| Durable Object slow upstream, ordinary process | `memory` | `rotation` | `signal 15` | 1 control socket |
+| Same-node stateless WebSocket | `memory` | `rotation` | `signal 15` | 145 still open during client release |
+
+In each repeat the ordinary slot `p0` switched from generation 1 to 2 using
+the same executable. The Durable Object process stayed on generation 1.
+Its upstream repeat held 1,280 before the same node memory refusal and
+rotated the ordinary process during release. An earlier repeat stopped
+because the plain control probe saw a named memory refusal before the
+load requests did. The archive retains that observation. The forwarded
+logs repeat observed rotation before it captured a peer refusal. The
+separate stock fills above capture that refusal directly.
+
+The memory rotation behavior that closes admitted sockets is tracked in
+[#336](https://github.com/coworkerd/coworkerd/issues/336) for 0.6.1.
+
 ## Incremental cost
 
 Subtract the median of three 32-wait samples from the median of three 128-wait
@@ -96,6 +121,8 @@ process/PID evidence. All fixture revisions used the same runtime image.
 - Stock forwarded reroute and service recovery: `a576c67c44fef9d66a66ce2a1d79a5a34cf6a447`.
 - Same-node stateless WebSocket and follow-up process logs:
   `674b81f9cc2fb06d8373226acb86a97c2dc6109c`.
+- Durable upstream exit receipt after recording the early plain-control refusal:
+  `15806e158dcb2fdec2590ad196935899000f2c98`.
 
 [Run receipts, sample values and preserved failures](readings.json.gz)
 
