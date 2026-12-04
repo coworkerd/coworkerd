@@ -1,0 +1,4 @@
+{"at": "2026-12-04T10:35:36.479283+08:00", "kind": "start", "command": ["bash", "LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/run-release.sh", "LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/release-allocating-stream-1"]}
+{"at": "2026-12-04T10:35:36.481262+08:00", "kind": "child", "pid": 69763}
+{"at": "2026-12-04T10:36:30.393395+08:00", "kind": "exit", "exit": 1}
+{"at": "2026-12-04T10:36:30.394623+08:00", "kind": "released"}

@@ -1,0 +1,21 @@
+{
+  "invalid": [
+    {
+      "side": "baseline",
+      "round": 1,
+      "clients": 8,
+      "exit": 1,
+      "error": "AssertionError [ERR_ASSERTION]: all warm-up replies must validate\n\n16 !== 0\n\n    at measureWindow (file://LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/release-allocating-stream-1/http-experiments.mjs:167:12)\n    at async trial (file://LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/release-allocating-stream-1/http-experiments.mjs:241:47)\n    at async file://LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/release-allocating-stream-1/http-experiments.mjs:261:21",
+      "reason": null
+    },
+    {
+      "side": "baseline",
+      "round": 1,
+      "clients": 32,
+      "exit": 1,
+      "error": "AssertionError [ERR_ASSERTION]: all timed replies must validate\n\n32 !== 0\n\n    at measureWindow (file://LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/release-allocating-stream-1/http-experiments.mjs:168:12)\n    at async trial (file://LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/release-allocating-stream-1/http-experiments.mjs:241:47)\n    at async file://LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/release-allocating-stream-1/http-experiments.mjs:261:21",
+      "reason": null
+    }
+  ],
+  "cells": []
+}

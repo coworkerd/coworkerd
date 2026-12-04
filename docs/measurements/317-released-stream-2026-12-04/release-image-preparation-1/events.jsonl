@@ -1,0 +1,4 @@
+{"at": "2026-12-04T10:34:52.663388+08:00", "kind": "start", "command": ["bash", "LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/prepare-release.sh"]}
+{"at": "2026-12-04T10:34:52.666267+08:00", "kind": "child", "pid": 69610}
+{"at": "2026-12-04T10:34:54.408973+08:00", "kind": "exit", "exit": 1}
+{"at": "2026-12-04T10:34:54.871253+08:00", "kind": "released"}

@@ -1,0 +1,36 @@
+[
+  {
+    "clients": 8,
+    "warmFailures": 16,
+    "timedFailures": 80,
+    "warmExamples": [
+      "body aborted",
+      "HTTP 503, bytes=191, valid=false",
+      "HTTP 503, bytes=191, valid=false",
+      "body aborted",
+      "body aborted"
+    ],
+    "timedExamples": [
+      "HTTP 503, bytes=191, valid=false",
+      "body aborted",
+      "HTTP 503, bytes=191, valid=false",
+      "body aborted",
+      "body aborted"
+    ],
+    "acceptedThroughput": null
+  },
+  {
+    "clients": 32,
+    "warmFailures": 0,
+    "timedFailures": 32,
+    "warmExamples": [],
+    "timedExamples": [
+      "body aborted",
+      "body aborted",
+      "body aborted",
+      "body aborted",
+      "body aborted"
+    ],
+    "acceptedThroughput": null
+  }
+]

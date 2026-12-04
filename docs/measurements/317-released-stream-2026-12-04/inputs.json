@@ -1,0 +1,54 @@
+{
+  "clientImage": "node:22-trixie@sha256:f92a4668ece057eff6b83ed531b5f6277892b5c8fa8c1df4ea4ef470bf92b91e",
+  "harnessRoot": "LOCAL_ROOT/codes/coworkerd-283-after",
+  "baseline": {
+    "checkout": "LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/release-0.6.0/package/coworkerd-0.6.0-linux-arm64",
+    "product": "e949e6422e45c464ef2d678a717e7937541265fa",
+    "releaseTag": "v0.6.0",
+    "releaseImage": "sha256:ed8eb5fd6db5e22025db2a73ab1065602160d88755d9e1c6ad16ff282b815801",
+    "packageSha256": "cb19c04a68d18869a9c54d0e69a4538a3247908064cea8613c783212a5783647",
+    "imageArchiveSha256": "5f83b3ea73c7d1f4c86b1aff3c7f86cddf9352caf9bb57cc8bd5335d1627b62d",
+    "bin": "LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/release-0.6.0/package/coworkerd-0.6.0-linux-arm64/bin",
+    "kernel": "LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/release-0.6.0/package/coworkerd-0.6.0-linux-arm64/bin",
+    "binarySha256": {
+      "coworkerd": "3ebfbca494be3f82a8d6f8af202cf8cde42e8272c88b36ef17e1f23a4aa9cb60",
+      "coworkerd-apiserver": "315063793e3de941f1d43db8c12537e109047c2910ab1bb9fdd1ac2bfc8f715a",
+      "coworkerd-launcher": "bb26b6aae249c02524fcbe7a8dcc27b13290d4e54c06ed5453c6515b0c2350cd",
+      "coworkerd-threaded": "720dfdbe46c2ee99a5f7595b52a4bf134bf43d0f7bd71afe052fbf76b38160dd"
+    },
+    "archiveConfigSha256": "1583e65f3158e3c20649fb82982d7fddf4c8e81691f824d58a1e287f8cb22a49"
+  },
+  "candidate": {
+    "checkout": "LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/release-0.6.0/package/coworkerd-0.6.0-linux-arm64",
+    "product": "e949e6422e45c464ef2d678a717e7937541265fa",
+    "releaseTag": "v0.6.0",
+    "releaseImage": "sha256:ed8eb5fd6db5e22025db2a73ab1065602160d88755d9e1c6ad16ff282b815801",
+    "packageSha256": "cb19c04a68d18869a9c54d0e69a4538a3247908064cea8613c783212a5783647",
+    "imageArchiveSha256": "5f83b3ea73c7d1f4c86b1aff3c7f86cddf9352caf9bb57cc8bd5335d1627b62d",
+    "bin": "LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/release-0.6.0/package/coworkerd-0.6.0-linux-arm64/bin",
+    "kernel": "LOCAL_ROOT/.local/share/cow-b/pre-review/317-evidence/release-0.6.0/package/coworkerd-0.6.0-linux-arm64/bin",
+    "binarySha256": {
+      "coworkerd": "3ebfbca494be3f82a8d6f8af202cf8cde42e8272c88b36ef17e1f23a4aa9cb60",
+      "coworkerd-apiserver": "315063793e3de941f1d43db8c12537e109047c2910ab1bb9fdd1ac2bfc8f715a",
+      "coworkerd-launcher": "bb26b6aae249c02524fcbe7a8dcc27b13290d4e54c06ed5453c6515b0c2350cd",
+      "coworkerd-threaded": "720dfdbe46c2ee99a5f7595b52a4bf134bf43d0f7bd71afe052fbf76b38160dd"
+    },
+    "archiveConfigSha256": "1583e65f3158e3c20649fb82982d7fddf4c8e81691f824d58a1e287f8cb22a49"
+  },
+  "fixedCopy": false,
+  "diagnosticStatePolling": false,
+  "fixture": {
+    "kind": "streamed",
+    "bytes": 4194304,
+    "chunkBytes": 65536,
+    "ttfb": "request-start to first body data callback"
+  },
+  "scope": "one fresh 0.6.0 published-image cluster, c8 then c32, original allocating4MiB fixture and limits",
+  "harnessProvenance": {
+    "path": "LOCAL_ROOT/codes/coworkerd-283-after",
+    "sha256": "de49f1830b9c39764fe1a63972d1481b11f3141e3c66d7c95241abb71e52f61f",
+    "note": "Same test driver and deployment CLI as completed pre-switch reading; all server executables and image unchanged from v0.6.0 release."
+  },
+  "fixtureSha256": "875098821f9db1b1425a3ac15534806082c82501a1dffbd1881ccd923e6a9f7a",
+  "clientSha256": "33cbd7b4788ba7556b6594971e3e7bb48d6c9b96e4849db7a9b26856f71d9c80"
+}

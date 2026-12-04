@@ -1,0 +1,114 @@
+{
+  "architecture": "arm64",
+  "config": {
+    "User": "coworkerd:coworkerd",
+    "ExposedPorts": {
+      "8930/tcp": {},
+      "8934/tcp": {},
+      "8940/tcp": {}
+    },
+    "Env": [
+      "PATH=/opt/coworkerd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    ],
+    "Entrypoint": [
+      "coworkerd-entrypoint"
+    ],
+    "Cmd": [
+      "node"
+    ],
+    "WorkingDir": "/var/lib/coworkerd",
+    "Labels": {
+      "org.opencontainers.image.description": "Coworkerd: the node daemon, the control plane (with the deployment tool), the execution kernel",
+      "org.opencontainers.image.title": "coworkerd",
+      "org.opencontainers.image.version": "0.6.0"
+    },
+    "ArgsEscaped": true
+  },
+  "created": "2026-11-28T17:12:33.950957328Z",
+  "history": [
+    {
+      "created": "2026-10-05T00:00:00Z",
+      "created_by": "# debian.sh --arch 'arm64' out/ 'trixie' '@1791158400'",
+      "comment": "debuerreotype 0.17"
+    },
+    {
+      "created": "2026-11-28T17:12:33.209814437Z",
+      "created_by": "ARG COWORKERD_VERSION=0.6.0",
+      "comment": "buildkit.dockerfile.v0",
+      "empty_layer": true
+    },
+    {
+      "created": "2026-11-28T17:12:33.209814437Z",
+      "created_by": "LABEL org.opencontainers.image.title=coworkerd org.opencontainers.image.description=Coworkerd: the node daemon, the control plane (with the deployment tool), the execution kernel org.opencontainers.image.version=0.6.0",
+      "comment": "buildkit.dockerfile.v0",
+      "empty_layer": true
+    },
+    {
+      "created": "2026-11-28T17:12:33.209814437Z",
+      "created_by": "RUN |1 COWORKERD_VERSION=0.6.0 /bin/sh -c apt-get update  && apt-get install -y --no-install-recommends ca-certificates  && rm -rf /var/lib/apt/lists/* # buildkit",
+      "comment": "buildkit.dockerfile.v0"
+    },
+    {
+      "created": "2026-11-28T17:12:33.313962379Z",
+      "created_by": "RUN |1 COWORKERD_VERSION=0.6.0 /bin/sh -c useradd --system --uid 10001 --user-group --home-dir /var/lib/coworkerd --no-create-home --shell /usr/sbin/nologin coworkerd  && install -d -o coworkerd -g coworkerd -m 0750 /var/lib/coworkerd /var/lib/coworkerd-secrets  && install -d -o coworkerd -g coworkerd -m 0700 /var/lib/coworkerd-storage  && install -o coworkerd -g coworkerd -m 0600 /dev/null /var/lib/coworkerd-storage/.coworkerd # buildkit",
+      "comment": "buildkit.dockerfile.v0"
+    },
+    {
+      "created": "2026-11-28T17:12:33.93112174Z",
+      "created_by": "COPY bin/coworkerd bin/coworkerd-apiserver bin/coworkerd-launcher bin/coworkerd-threaded bin/coworkerd-syscalls-startup.txt bin/coworkerd-syscalls-steady.txt /opt/coworkerd/bin/ # buildkit",
+      "comment": "buildkit.dockerfile.v0"
+    },
+    {
+      "created": "2026-11-28T17:12:33.940979712Z",
+      "created_by": "COPY docker/entrypoint.sh /usr/local/bin/coworkerd-entrypoint # buildkit",
+      "comment": "buildkit.dockerfile.v0"
+    },
+    {
+      "created": "2026-11-28T17:12:33.940979712Z",
+      "created_by": "ENV PATH=/opt/coworkerd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "comment": "buildkit.dockerfile.v0",
+      "empty_layer": true
+    },
+    {
+      "created": "2026-11-28T17:12:33.940979712Z",
+      "created_by": "USER coworkerd:coworkerd",
+      "comment": "buildkit.dockerfile.v0",
+      "empty_layer": true
+    },
+    {
+      "created": "2026-11-28T17:12:33.950957328Z",
+      "created_by": "WORKDIR /var/lib/coworkerd",
+      "comment": "buildkit.dockerfile.v0"
+    },
+    {
+      "created": "2026-11-28T17:12:33.950957328Z",
+      "created_by": "EXPOSE map[8930/tcp:{} 8934/tcp:{} 8940/tcp:{}]",
+      "comment": "buildkit.dockerfile.v0",
+      "empty_layer": true
+    },
+    {
+      "created": "2026-11-28T17:12:33.950957328Z",
+      "created_by": "ENTRYPOINT [\"coworkerd-entrypoint\"]",
+      "comment": "buildkit.dockerfile.v0",
+      "empty_layer": true
+    },
+    {
+      "created": "2026-11-28T17:12:33.950957328Z",
+      "created_by": "CMD [\"node\"]",
+      "comment": "buildkit.dockerfile.v0",
+      "empty_layer": true
+    }
+  ],
+  "os": "linux",
+  "rootfs": {
+    "type": "layers",
+    "diff_ids": [
+      "sha256:258ba1f62b513e7bb7492d3cc8ce445e4ef176a14980f193f789b6d7270ae61c",
+      "sha256:738749f9558b5f6a8596086a88f734b4523e1b0fe9fb8185e0087c92b5261432",
+      "sha256:ddcc4f6067e3efa36e87a0abd11491e72bce362e5a62096c29be6eff238de577",
+      "sha256:119014885281a4a62f6312e2e8e80f07b1aff325a6dc3b3c2ddc5ee148457e4b",
+      "sha256:f060d5a340da1303764f30679be10b90fa0d411f17ef69a0895218ae6a0203ff",
+      "sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef"
+    ]
+  }
+}
