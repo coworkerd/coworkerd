@@ -1,6 +1,6 @@
 # Installing and running Coworkerd
 
-> For release 0.6.0.
+> For release 0.6.1.
 > For platform operators meeting Coworkerd for the first time: follow this page to start a cluster on your own machine, create a tenant, deploy a Worker and send the first request.
 > Tenants, credentials, deployments, logs, new versions, rollbacks, secrets and usage are done with the command line `cowctl`, see the [quickstart](quickstart.md); this page covers installation, startup, configuration and operations.
 
@@ -13,17 +13,17 @@ nodes keep recovered SQLite files and an append log, while the control plane mir
 and runs on that node or another one according to the placement rules. The **control plane** `coworkerd-apiserver` and its operations tool, with the same identity, are the only writers of the desired state (tenants, credentials, deployments), and `cowctl` talks only to the control plane;
 nodes read desired state and write their own membership, suspects, usage and WAL segments, plus shared Durable Object ownership and history, each with an object storage identity of its own (section 4, "Object storage identities").
 
-Download the files for your architecture from [release v0.6.0](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.0).
+Download the files for your architecture from [release v0.6.1](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.1).
 Each version comes in two architectures (`linux/amd64`, `linux/arm64`), three files each, plus one checksum file:
 
 | File | Contents |
 | --- | --- |
-| `coworkerd-0.6.0-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.6.0-linux-<arch>/` (the next table) |
-| `coworkerd-0.6.0-linux-<arch>-image.tar.gz` | The image `coworkerd:0.6.0`, for `docker load` |
-| `coworkerd-0.6.0-linux-<arch>.json` | The release record: which sources and binaries this architecture's package was built from, each with its SHA-256 and the required GLIBC version of each binary |
+| `coworkerd-0.6.1-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.6.1-linux-<arch>/` (the next table) |
+| `coworkerd-0.6.1-linux-<arch>-image.tar.gz` | The image `coworkerd:0.6.1`, for `docker load` |
+| `coworkerd-0.6.1-linux-<arch>.json` | The release record: which sources and binaries this architecture's package was built from, each with its SHA-256 and the required GLIBC version of each binary |
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
-In the 0.6.0 release record, `image.id` is the digest of the image configuration in the saved archive. Docker's containerd
+In the release record, `image.id` is the digest of the image configuration in the saved archive. Docker's containerd
 image store (the default on new Docker Engine 29 installations) can show an image manifest or index digest as the
 loaded image ID. Verify the downloaded image archive against `SHA256SUMS`.
 
@@ -72,9 +72,9 @@ maintain. Coworkerd only measures and reports: it does not change the driver, ke
 ```bash
 # 1. Verify, unpack, load the image (amd64 as the example)
 sha256sum -c --ignore-missing SHA256SUMS      # skips the other architecture's lines when you downloaded only one; on a Mac: shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.6.0-linux-amd64.tar.gz
-docker load -i coworkerd-0.6.0-linux-amd64-image.tar.gz
-cd coworkerd-0.6.0-linux-amd64/docker
+tar -xzf coworkerd-0.6.1-linux-amd64.tar.gz
+docker load -i coworkerd-0.6.1-linux-amd64-image.tar.gz
+cd coworkerd-0.6.1-linux-amd64/docker
 
 # 2. Start the cluster: the object store, initialization, one node and the control plane; --wait waits until the ingress is ready (usually 10-30 seconds)
 docker compose up -d --wait
@@ -126,7 +126,7 @@ Common operations:
 | Rotate the cluster key | `docker compose run --rm secrets rotate-cluster-key add`, then `promote`, then `retire` (section 12) |
 | Stop (keep the data) | `docker compose down` |
 | Stop and delete all data | `docker compose down -v` |
-| Show the version | `docker run --rm coworkerd:0.6.0 version` |
+| Show the version | `docker run --rm coworkerd:0.6.1 version` |
 
 Allow about 30 seconds for `docker compose down` with the bundled SeaweedFS. The filer's gRPC drain can take
 15 seconds, followed by the volume server's 10-second heartbeat wait. A later `up -d --wait` on retained volumes
@@ -136,7 +136,7 @@ To change ports, tokens or the project directory, copy `.env.example` to `.env` 
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `COWORKERD_VERSION` | `0.6.0` | The tag of the image the services start |
+| `COWORKERD_VERSION` | `0.6.1` | The tag of the image the services start |
 | `COWORKERD_BIND` | `127.0.0.1` | The local address the ingress ports and the control plane's port bind to; set `0.0.0.0` to let other machines reach them |
 | `COWORKERD_HTTP_PORT` (`_2`, `_3`) | `18080` (`18081`, `18082`) | The local port of node-1's (node-2's, node-3's) ingress |
 | `COWORKERD_CONTROL_PORT` | `18090` | The local port of the control plane (the API `cowctl` connects to) |
@@ -158,7 +158,7 @@ docker compose run --rm secrets add-node node-4
 cat > docker-compose.node-4.yml <<'YAML'
 services:
   node-4:
-    image: coworkerd:${COWORKERD_VERSION:-0.6.0}
+    image: coworkerd:${COWORKERD_VERSION:-0.6.1}
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
@@ -319,13 +319,18 @@ Three modes (`sandbox.syscalls.mode`, default `observe`):
 | --- | --- | --- |
 | `off` | No filter is installed | Temporarily, while investigating a sandbox problem |
 | `observe` | A call outside the allowlist **is first reported to the server, then executed as usual**; the process behaves the same (the kernel's "notify the supervisor, then allow", from 5.5; the supervisor is the local node process) | The default. Run a new allowlist this way first |
-| `enforce` | A call outside the allowlist **kills the whole process**; the server classifies such an exit as `syscall-denied` and counts it into that slot's restart backoff, and the tenant requests in flight at the time get 503 | With a locally generated table after the checks below |
+| `enforce` | A call outside the allowlist **kills the whole process**; the server classifies such an exit as `syscall-denied` and counts it into that slot's restart backoff, and the tenant requests in flight at the time get 503 | After the checks below |
 
-**For 0.6.0, do not use `enforce` with either published table.** With both tables set to `enforce`, a child process
-can be killed before it is ready. Keep the defaults of `observe` for the startup table (`sandbox.syscalls.mode`)
-and `off` for the steady-state table (`sandbox.syscalls.steady.mode`). See [#163](https://github.com/coworkerd/coworkerd/issues/163).
+**Both published tables can be enforced.** The release's package test starts ordinary, quarantine and durable
+processes on three nodes with both tables in `enforce`, on both architectures, and fails if the filter ends a
+process. In 0.6.0, enforcing both could kill a child process before it was ready
+([#163](https://github.com/coworkerd/coworkerd/issues/163)). The defaults stay `observe` for the startup table
+(`sandbox.syscalls.mode`) and `off` for the steady-state table (`sandbox.syscalls.steady.mode`). A table is
+generated from profiles, and a host or a load can reach a call that the profiles did not. Check on your own
+hosts before you enforce.
 
-**Before switching a locally generated startup table from `observe` to `enforce`**, run both checks below.
+**Before switching the startup table from `observe` to `enforce`**, run both checks below. This applies to the
+published table and to a locally generated one.
 
 1. run a complete regression (not just a core subset), with zero observations;
 2. soak with real traffic for a while (for example 2 hours of mixed load), still with zero observations.
@@ -371,8 +376,8 @@ The launcher installs the startup table, which has to contain the calls used onl
 `sandbox.syscalls.steady.mode` (`off`/`observe`/`enforce`, default `off`; environment variable `COWORKERD_SANDBOX_SYSCALLS_STEADY`); workerd writes a line `[coworkerd-seccomp]` into `logs/workerd.log` saying what it installed; the state endpoint's
 `processes.sandbox.syscalls.steady` reports the mode and the table's hash, each process's `sandbox.syscalls.steadyMode` its mode and `sandbox.observed.layers.steadySyscalls` whether the second filter is on.
 
-Leave the published steady-state table `off` in 0.6.0. For locally generated tables, run the steady-state table in
-`observe` first and switch it to `enforce` only after the checks above produce zero steady-state reports in `logs/workerd.log`.
+The steady-state table is `off` by default. Run it in `observe` first and switch it to `enforce` only after the
+checks above produce zero steady-state reports in `logs/workerd.log`.
 Steady `observe` also requires the startup table to be in `enforce`: each process has only one seccomp notification listener, which startup `observe` holds, so the node rejects steady `observe` under startup `observe` with an `EBUSY` reason (`auto` warns and leaves steady off; `launcher` refuses to start); steady `enforce` is unaffected.
 It is part of a workerd upgrade too: workerd reads only the table's call numbers, without a digest check, and the node checks it against the binary only at its own start, so replace it in the same order as the startup table.
 
@@ -463,11 +468,18 @@ cannot repair the inconsistency through retries.
 [Upstream lock report](https://github.com/rustfs/rustfs/issues/9329) ·
 [Coworkerd assessment](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7386857782)
 
-Operation across hosts is unverified. The tests did not cover a RustFS member being killed, paused or
-restarted during writes, a partition between storage members and its healing, or a restart of the
-whole store. The tests provide no guarantee of one winner per conditional write, consistent winner
-read-back across gateways, or survival of acknowledged writes under those conditions.
-[Distributed qualification](https://github.com/coworkerd/coworkerd/issues/318)
+Across hosts, RustFS 1.0.7 with four members on three hosts passed the correctness criteria of
+[#318](https://github.com/coworkerd/coworkerd/issues/318) under the recorded faults: a member killed and
+restarted, a member paused and resumed, the storage links split three to one and healed, a member's
+volume full, and the whole store stopped and restarted. No two conditional writers succeeded for one
+key, no acknowledged write was lost, and no successful read returned bytes other than the acknowledged
+ones. The result covers this version, this layout and these faults.
+[Qualification record](../../tests/cluster/storage/evidence/rustfs-cross-host/qualification.md)
+
+During such a fault the store answers some requests with 503 or not at all. Coworkerd retries reads, and
+it reads a conditional create back before sending it again. A request whose retries run out fails. A
+deployment can answer 503 although its version took effect, so read the Worker's versions before
+deploying again. [#344](https://github.com/coworkerd/coworkerd/issues/344)
 
 For evaluation, create an IAM user for the control plane and a separate IAM user for each Coworkerd node. Use the
 [deploy policy](../../tests/cluster/storage/rustfs-deploy-policy.json) for the control plane and the
@@ -483,10 +495,11 @@ into the service's credential file with restricted permissions. The control plan
 identity and each node uses its own `server.json`. Configure the external endpoint and bucket in each service's
 `storage` settings. The packaged `secrets` and `storage` services manage the bundled SeaweedFS identities.
 
-When evaluating the 0.6.0 package, run the storage self-check directly against the endpoint with the deploy credential and one node
+Run the storage self-check directly against the endpoint with the deploy credential and one node
 credential at a time. Require `contract.ok`, `conditionalPutAtomic` and `policy.ok` to be true and the
 count in `concurrency.statuses.error` to be zero or absent. A nonzero count is a failed check even
-when each key had one winner. It counts create exceptions whose details the release does not report.
+when each key had one winner. `concurrency.errors` lists each failure with its HTTP status and S3 code
+when the store gave them.
 After the check passes, initialize the bucket with the operations tool as described below.
 
 **The configuration file** `/etc/coworkerd/config.json` (at minimum the nodeId, the object store and the secrets key; the rest in section 5):
@@ -938,9 +951,14 @@ Changing the token: edit `.env` (or the environment file), then start the nodes 
 
 ## 9. Upgrades and draining
 
-Install 0.6.0 with new data directories, a new bucket and new configuration. Coworkerd does not carry forward
-0.5 data or configuration, including for clusters that run only stateless Workers. The rolling procedure below
-applies to compatible releases of an existing cluster. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.
+**From 0.6.0 to 0.6.1.** 0.6.1 reads and writes the same bucket format markers as 0.6.0 (`cluster/format/1` and
+`cluster/format/do-root-1`). Starting 0.6.1 on the bucket and data directories of a 0.6.0 cluster has not been
+tested, and neither has a cluster that runs 0.6.0 and 0.6.1 nodes together. A new installation with new data
+directories and a new bucket is the tested path. Before a 0.6.1 node starts, remove the configuration fields it
+refuses, which the [changelog](../../CHANGELOG.md) lists.
+
+Coworkerd does not carry forward 0.5 data or configuration, including for clusters that run only stateless
+Workers. The rolling procedure below applies to compatible releases of an existing cluster. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.
 Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless placement can try a different node on the same revision. A Durable Object whose shard owner has the other revision is unavailable from that node until the upgrade restores compatible peers.
 
 - **One node exits**: `SIGTERM` (`docker compose stop`, `systemctl stop`) or `coworkerd-apiserver tool drain --server http://<ingress> --wait`
