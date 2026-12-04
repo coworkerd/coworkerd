@@ -1,0 +1,20 @@
+[ TEST ] threaded-server-test.c++:4285: one ArrayBuffer above the memory limit ends the execution as MEMORY_LIMIT_EXCEEDED
+[ PASS ] threaded-server-test.c++:4285: one ArrayBuffer above the memory limit ends the execution as MEMORY_LIMIT_EXCEEDED (7.340875ms)
+[ TEST ] threaded-server-test.c++:4336: collectible ArrayBuffer chunks survive repeated allocation retries
+[ PASS ] threaded-server-test.c++:4336: collectible ArrayBuffer chunks survive repeated allocation retries (32.681666ms)
+[ TEST ] threaded-server-test.c++:4343: retained ArrayBuffer chunks terminate before exceeding the live limit
+workerd/threaded/threaded-server-test.c++:4314: failed: expected result.IsEmpty() == (expected == LimitCause::MEMORY) [false == true]
+workerd/threaded/threaded-server-test.c++:4315: failed: expected caught.HasTerminated() == (expected == LimitCause::MEMORY) [false == true]
+workerd/threaded/threaded-server-test.c++:4324: failed: expected completed >= 0 [-1 >= 0]
+workerd/threaded/threaded-server-test.c++:4330: failed: expected completed >= 1920 && completed <= 2048; completed = -1
+[ FAIL ] threaded-server-test.c++:4343: retained ArrayBuffer chunks terminate before exceeding the live limit (14.560625ms)
+[ TEST ] threaded-server-test.c++:4350: final oversized ArrayBuffer failure cannot be caught or continued
+workerd/threaded/threaded-server-test.c++:4314: failed: expected result.IsEmpty() == (expected == LimitCause::MEMORY) [false == true]
+workerd/threaded/threaded-server-test.c++:4315: failed: expected caught.HasTerminated() == (expected == LimitCause::MEMORY) [false == true]
+workerd/threaded/threaded-server-test.c++:4324: failed: expected completed >= 0 [-1 >= 0]
+workerd/threaded/threaded-server-test.c++:4330: failed: expected completed >= 1920 && completed <= 2048; completed = -1
+[ FAIL ] threaded-server-test.c++:4350: final oversized ArrayBuffer failure cannot be caught or continued (1.301583ms)
+[ TEST ] threaded-server-test.c++:4357: buffer allocation retry preserves process memory pressure
+[ PASS ] threaded-server-test.c++:4357: buffer allocation retry preserves process memory pressure (709ns)
+3 test(s) passed 
+2 test(s) failed 

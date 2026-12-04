@@ -1,0 +1,14 @@
+{
+  "source": "6643da6d1",
+  "base": "bf46cdc91",
+  "childSha256": "8b8a280e327119e6141cf58faa3e4a11ded91f98e01ca55e1f5671aa4d33056d",
+  "fullTestsLogSha256": "08d6286e97e2aa2c944b69e1601936adf087394cbca85ff32c4f3f343e0e2a01",
+  "buildPassed": true,
+  "passed": 3,
+  "failed": 2,
+  "failedNames": [
+    "retained ArrayBuffer chunks terminate before exceeding the live limit",
+    "final oversized ArrayBuffer failure cannot be caught or continued"
+  ],
+  "streamComparisonRun": false
+}
