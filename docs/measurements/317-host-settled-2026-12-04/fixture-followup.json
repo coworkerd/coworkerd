@@ -1,0 +1,49 @@
+{
+  "results": {
+    "4": "Only host-side IsExecutionTerminating assertionFAIL;MEMORY,pending refusal andpeak checksPASS",
+    "5": "compileFAIL missing V8 External type tag;no tests"
+  },
+  "next": "a30d6bfdd callback with explicit tag checks termination in sameJSentry;candidate/controlsequence pending",
+  "rawHashes": [
+    {
+      "run": "host-settled-targeted-4",
+      "file": "base-source.txt",
+      "originalSha256": "58fb86d65534bf6f422050cf04828c63d3fe0b47f8b37976c5c6061d5562d7d7"
+    },
+    {
+      "run": "host-settled-targeted-4",
+      "file": "source.sha256",
+      "originalSha256": "832fe216273febd9fb00f5839605e7df338ebee72b87da373ed6fb77a5374297"
+    },
+    {
+      "run": "host-settled-targeted-4",
+      "file": "tests.log",
+      "originalSha256": "ff082abebb62a451dfe11176664c9c956f474c099678bb0986f791ae4455e239"
+    },
+    {
+      "run": "host-settled-targeted-4",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    },
+    {
+      "run": "host-settled-targeted-5",
+      "file": "base-source.txt",
+      "originalSha256": "aecf0572944f0997c71c643ab9104730aaf458d7a7b4324d210b63a994ed5804"
+    },
+    {
+      "run": "host-settled-targeted-5",
+      "file": "source.sha256",
+      "originalSha256": "e7b251448b881dde769115977c3737009ca7614ebc6008d2dcb04e14811bd33b"
+    },
+    {
+      "run": "host-settled-targeted-5",
+      "file": "tests.log",
+      "originalSha256": "b2800f7ea82f5c01a11291af131849bea173b7bf4ea23c68d67ea72e7640356d"
+    },
+    {
+      "run": "host-settled-targeted-5",
+      "file": "tests.exit",
+      "originalSha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865"
+    }
+  ]
+}
