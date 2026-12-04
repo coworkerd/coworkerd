@@ -1,0 +1,97 @@
+{
+  "singleRunCounts": {
+    "gated": {
+      "settles": 61,
+      "eligible": 487,
+      "collections": 487
+    },
+    "ungated": {
+      "settles": 170,
+      "eligible": 853,
+      "collections": 853
+    }
+  },
+  "interpretation": "Both passed old fraction check; full collections inflate denominator. Young-collection denominator and20 repeats pending. No throughput claim.",
+  "rawHashes": [
+    {
+      "run": "growth-gated-churn-2",
+      "file": "base-source.txt",
+      "originalSha256": "30f8ecb3706e31c4a13535d8f892de83a1fa239dcb48c37a3ae53da6df784a3e"
+    },
+    {
+      "run": "growth-gated-churn-2",
+      "file": "source.sha256",
+      "originalSha256": "a5f1d9a8d71f4416a562670190a2df03f1ef7515f12c6863ad9765eff2b65496"
+    },
+    {
+      "run": "growth-gated-churn-2",
+      "file": "tests.log",
+      "originalSha256": "f10d6ce5a9d2d3d0e0a2c2a7087d103cfbc150e688e4e6574f7708696d716c6e"
+    },
+    {
+      "run": "growth-gated-churn-2",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "run": "growth-gated-churn-3",
+      "file": "base-source.txt",
+      "originalSha256": "91b090712fc9789f17ac2f5953faab5438eac887df15c6a2d10da864e2786e80"
+    },
+    {
+      "run": "growth-gated-churn-3",
+      "file": "source.sha256",
+      "originalSha256": "98966c393bd137a1ebbd17e6da6ebfc6ff0d1b8fe03aa13403bcf5ca634dc1d4"
+    },
+    {
+      "run": "growth-gated-churn-3",
+      "file": "tests.log",
+      "originalSha256": "1584dcf582426a8c84c555467a30d6ba691542a47be7df20faf14f9e9adbc65d"
+    },
+    {
+      "run": "growth-gated-churn-3",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "run": "growth-ungated-churn-2",
+      "file": "base-source.txt",
+      "originalSha256": "01df0312b7a4de46e33e4b810d96ac55a89775447d601b43713b4fc30d431fa6"
+    },
+    {
+      "run": "growth-ungated-churn-2",
+      "file": "source.sha256",
+      "originalSha256": "63851c191d20480b4e9046d824d327c13afc6cc8aedfa529483355efb82ff1b7"
+    },
+    {
+      "run": "growth-ungated-churn-2",
+      "file": "tests.log",
+      "originalSha256": "8894aa580e1441e533a764c754854927e2189c455f2b340c8395ed3a1fa18815"
+    },
+    {
+      "run": "growth-ungated-churn-2",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "run": "growth-ungated-churn-3",
+      "file": "base-source.txt",
+      "originalSha256": "6c3c25d097fbbfd17d5e66630483a754063b7eff3d1a4066465d859297e38c1f"
+    },
+    {
+      "run": "growth-ungated-churn-3",
+      "file": "source.sha256",
+      "originalSha256": "a79a11f8994af67e9b3bcd5071369e9fcfc3ce6feabf1fc6e6c347d2c9bcd170"
+    },
+    {
+      "run": "growth-ungated-churn-3",
+      "file": "tests.log",
+      "originalSha256": "ccedb90de4abb47cfc774a00c6146b26369853d41a5493ff8190db12c0fdd0a6"
+    },
+    {
+      "run": "growth-ungated-churn-3",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    }
+  ]
+}
