@@ -1,0 +1,25 @@
+{
+  "candidate": "e754c37c5",
+  "baselineRuntime": "119a31de",
+  "baselineTestOnly": "d215967da",
+  "baselineWasm": "FAIL missing MEMORY",
+  "candidateTests": "11/11 PASS Linux ARM64, one run",
+  "ordinaryAfterCollection": {
+    "stats": 16777216,
+    "total": 16777216,
+    "owned": 16777216
+  },
+  "ordinaryPlusResizableAfterCollection": {
+    "stats": 33554432,
+    "total": 33554432,
+    "owned": 16777216
+  },
+  "rawHashes": {
+    "total-baseline-1/tests.log": "a953747c05fcbf81b6d59e08e77018ea3cd0bcb03af6f6ebf8af14e0583cae00",
+    "total-candidate-1/tests.log": "a94fb5fafe1f7867fa8cde830cdd73cebcff7ac0542331f690ccef4ec7cf8249",
+    "total-candidate-1/test-detail.log": "da23e50d86bfb61194589a099df743909000e525c53fc66d68cbb95a37f126fe",
+    "total-candidate-1/base-source.txt": "2bed7da7f32a4cf9d345b40b5b828f69c0cb853359c8917d6bbf66f509015953",
+    "total-candidate-1/source.sha256": "f5009f6ccd6aa8abaab5ffaf912b07aaf9dfd2a48b010f0d19dd4e7bc5a3bdcc",
+    "total-candidate-1/test-binary.sha256": "69a8a424b6678e2823899810fc08f4b5d6b711d882b7e112c946ddcb5112c780"
+  }
+}
