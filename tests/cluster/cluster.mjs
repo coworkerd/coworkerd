@@ -388,7 +388,10 @@ export class Cluster {
     console.log(await this.runCowctl(args, { cwd, token: tenant.token }));
   }
 
-  runCowctl(args, options) {
+  runCowctl(args, options = {}) {
+    if (args[0] === 'deploy') {
+      options = { ...options, env: { ...options.env, COWCTL_DEPLOY_PROGRESS: '1' } };
+    }
     if (this.cowctl) return this.command(this.cowctl, args, options);
     return this.command(process.execPath, [join(root, 'cli/bin/cowctl.mjs'), ...args], options);
   }

@@ -398,11 +398,19 @@ async function deploy(args) {
   if (route !== undefined && !/^(\/|[^/\s]+\/)/.test(route)) throw usage("--route takes /<prefix> or <host>/<prefix>");
   for (const name of options.secret ?? []) if (!SECRET_NAME.test(name)) throw usage("--secret takes a name (a JavaScript identifier), never a value");
   tokenOf(config);
+  const traceStarted = performance.now();
+  // Emit before each wait so an interrupted command leaves its current stage.
+  const progress = process.env.COWCTL_DEPLOY_PROGRESS === "1"
+    ? phase => console.error(`cowctl deploy phase: ${phase} (+${Math.round(performance.now() - traceStarted)} ms)`)
+    : () => {};
+
   // The next free number among the Worker's versions (v1, v2, ...), unless named.
+  progress("read-worker-state");
   const known = await workerState(config, tenant, worker);
   let number = Math.max(0, ...(known?.versions ?? []).map(v => versionNumber(v.versionId))) + 1;
   let version = options.version ?? `v${number}`;
   const started = performance.now();
+  progress("prepare-project");
   const temporary = await mkdtemp(join(tmpdir(), "coworkerd-deploy-"));
   try {
     const { adapt } = await import(ADAPTER.href).catch(error => {
@@ -421,13 +429,18 @@ async function deploy(args) {
     const built = version;
     const builtMs = performance.now() - started;
     for (let attempt = 0; ; attempt++) {
+      progress("assemble-archive");
       const { archive: body, manifest, files } = await packageOf(output, worker, built, version, route, !options["no-activate"]);
       try {
+        progress("submit-version");
         const answer = await call(config, "PUT", `${workerPath(tenant, worker)}/versions/${version}${options["no-activate"] ? "" : "?activate=true"}`,
           { body, headers: { "content-type": "application/x-tar" } });
         report(config, `${tenant}/${worker}`, version, manifest, answer.json, { files, bytes: body.length, builtMs, totalMs: performance.now() - started,
           activated: !options["no-activate"], secrets: converted.record.secrets?.names ?? [] });
-        if (!options["no-activate"] && !options["no-wait"]) await waitForNodes(config, Number(answer.json?.record?.revision ?? 0));
+        if (!options["no-activate"] && !options["no-wait"]) {
+          progress("wait-for-nodes");
+          await waitForNodes(config, Number(answer.json?.record?.revision ?? 0));
+        }
         return;
       } catch (error) {
         // Someone else took this number in the meantime: the next one (a version named with --version is never renumbered).
@@ -448,6 +461,7 @@ async function deploy(args) {
       }
     }
   } finally {
+    progress("remove-temporary-files");
     await rm(temporary, { recursive: true, force: true });
   }
 }
