@@ -1,0 +1,13 @@
+{
+  "syscalls-observe.log": "65bb900310ba654a5afc130e6af2cc18b9b58a9e49c9180e8e18ff80e7545c22",
+  "syscalls-enforce.log": "99a88c825fad0bff8dc6acaac47ff202494cbfebd5ebcc06141102626227af29",
+  "syscalls-observe.exit": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+  "syscalls-enforce.exit": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+  "verified-current.json": "ab8d88f40b3589b0706e30037f8792e8a98ea0411f16fd757566235d2bc07e0d",
+  "profiles/node-3-coworkerd-threaded.json": "a54d799f909b5045f6fc804d65e60996ce11021f5e4417c170d6d82e68158272",
+  "profiles/node-2-coworkerd-threaded.json": "2b3e279ae6fbe2214a33585f12f9069684674c2d5f9161915ab4ae2974e8f885",
+  "profiles/node-1-coworkerd-threaded.json": "538a81d04fae7071c7bba833826ffa47dddfd0b358b7f20b1c7cdfb468fb6c58",
+  "generated-allowlist/coworkerd-syscalls-startup.txt": "e5d02f130afade9122e9e1a551165e3dbab711cb2e7e62b03ed75097af5b9fad",
+  "generated-allowlist/coworkerd-syscalls-steady.txt": "5fe623a956c9e33f682f707375a0134ffbafe16732b801a4f79dbf5ed105080b",
+  "generated-allowlist/allowlist.json": "82e83ed4da568d0cab730fb2bde24b651976a96944fb1c24fd34cb02c7313824"
+}
