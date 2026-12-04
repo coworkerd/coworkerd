@@ -2116,6 +2116,16 @@ struct ProcessGeneration {
             auto pending = call == calls.end() ? preparedCpuUsage.end() : preparedCpuUsage.find(call->second);
             if (pending == preparedCpuUsage.end()) (*cpuUsage)[tenant] += total - before;
             else pending->second->add(cpuUsage, tenant, total - before);
+            static const auto* billingWorkerForTest = std::getenv("COWORKERD_CPU_BILLING_WORKER_FOR_TEST");
+            if (billingWorkerForTest != nullptr &&
+                std::string_view(report.getWorkerId().cStr()) == billingWorkerForTest) {
+              std::cout << "[cpu-billing-test] {\"event\":" << json::quote(event)
+                  << ",\"invocationId\":" << json::quote(report.getInvocationId().cStr())
+                  << ",\"isolate\":" << json::quote(report.getIsolate().cStr())
+                  << ",\"pid\":" << spawnPid << ",\"chargedNs\":" << total - before
+                  << ",\"cpuUsedNs\":" << report.getCpuUsedNs() << ",\"gcExcludedNs\":" << report.getGcExcludedNs()
+                  << "}" << std::endl;
+            }
           }
           if (event == "completed") { if (metered != meteredCpu.end()) meteredCpu.erase(metered); }
           else if (total > before) meteredCpu[report.getInvocationId().cStr()] = total;
