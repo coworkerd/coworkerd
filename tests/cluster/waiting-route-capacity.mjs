@@ -348,10 +348,14 @@ try {
   await cluster.start();
   await record('images', { product: await cluster.command('docker', ['image', 'inspect', '--format', '{{.Id}}', image]) });
   if (slow) {
+    // Publish the sampler on loopback. The Worker resolves the origin's alias
+    // on the backend network, whose isolated bridge has no host route.
     await cluster.command('docker', ['run', '--detach', '--rm', '--name', originName,
-      '--network', cluster.project + '_backend', '--network-alias', originAlias,
-      '--publish', '127.0.0.1::8080', originImage, 'node', '-e', origin]);
+      '--network', cluster.project + '_frontend', '--publish', '127.0.0.1::8080',
+      originImage, 'node', '-e', origin]);
     originStarted = true;
+    await cluster.command('docker', ['network', 'connect', '--alias', originAlias,
+      cluster.project + '_backend', originName]);
     originUrl = 'http://' + await cluster.command('docker', ['port', originName, '8080/tcp']);
     const used = await cluster.command('docker', ['inspect', '--format', '{{.Image}}', originName]);
     await record('origin', { image: used, sourceSha256: createHash('sha256').update(origin).digest('hex') });
