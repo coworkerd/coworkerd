@@ -1,0 +1,15 @@
+{
+  "source": [
+    "bbe526e5450420015fe937107a266615a983b813",
+    "93f0ad266fa4c775b2dc8efa0d5ff8f00917b583"
+  ],
+  "kernelTargetsPassed": 39,
+  "shortRepetitionsPassed": 20,
+  "rawSha256": {
+    "kernel-source.txt": "368a470df99752547c6868f3545e1c9a126ea3797b0842032348cc8ff42c935c",
+    "kernel-binaries.sha256": "611dd8596b5487ce5c5928696ac4094b0c30be381d38eb2355bd00614d9c7a5a",
+    "repeated-tests.log": "296b620b9b174a35f17b31613771edfddbc4e4a41355306bd45b6093d4f61293",
+    "kernel-tests.log": "88cd04cb81db800e57477b4632db07c4a12ef9ad3aa4bcf6b2b67b9fad1cbf45",
+    "kernel-tests.exit": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+  }
+}
