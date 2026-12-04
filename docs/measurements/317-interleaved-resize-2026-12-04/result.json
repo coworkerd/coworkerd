@@ -1,0 +1,27 @@
+{
+  "source": "b163319ece933629407c3c696cdbb3fb39f86f9a",
+  "result": "FAIL",
+  "collections": 26,
+  "externalBytes": 268435456,
+  "memoryCause": 0,
+  "processOtherExternal": 0,
+  "scope": "Interleaved allocations induce GC; remains in #317. Pure resize without GC is separately tracked by #346.",
+  "logs": [
+    {
+      "file": "base-source.txt",
+      "originalSha256": "be6f63b612654ab85ee36a09f3388b8cb687b1b29009e54d3120624c0d29c510"
+    },
+    {
+      "file": "source.sha256",
+      "originalSha256": "91847d41d43a3968aee388662334e543a3bdb549b52fa7d371523a25a2ae13e1"
+    },
+    {
+      "file": "tests.log",
+      "originalSha256": "efe1fb33d85d80e215df78fc59f5a439c9517919f64d27edf115c83e78597a18"
+    },
+    {
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    }
+  ]
+}
