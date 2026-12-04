@@ -1,0 +1,48 @@
+{
+  "baseline": "119a runtime +9d92a58f6 test PASS;16MiB processother",
+  "candidate": "6220 runtime +df663034d test FAIL;0 processother despite16MiB liveRAB",
+  "next": "7cc8998e4 host-settled revision under test; no result yet",
+  "prior6220Profile": "Complete profile,allowlist startup62/steady55,observe/enforcePASS, not evidence against this regression",
+  "rawHashes": [
+    {
+      "run": "below-limit-charge-baseline-1",
+      "file": "base-source.txt",
+      "originalSha256": "41e05a2bb2c052276fb6a8495d97c54bf92fe3d4aeb9eff0f3d580538e4405de"
+    },
+    {
+      "run": "below-limit-charge-baseline-1",
+      "file": "source.sha256",
+      "originalSha256": "e8bf700da6d8855be45dc16e04552a165c40f46165bbbe6ec6146b0d19abcdfc"
+    },
+    {
+      "run": "below-limit-charge-baseline-1",
+      "file": "tests.log",
+      "originalSha256": "d65a639e04a3bf4d32f4417016c0245318afe6aa47c3ca9dd5e2ced6e84026c9"
+    },
+    {
+      "run": "below-limit-charge-baseline-1",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "run": "below-limit-charge-candidate-1",
+      "file": "base-source.txt",
+      "originalSha256": "b48a2d1542bba1197cb9c05d7e065682a4d5c8f34cbb01f3fbe4d3b769f15c10"
+    },
+    {
+      "run": "below-limit-charge-candidate-1",
+      "file": "source.sha256",
+      "originalSha256": "0716b9681cbf70e63e804c338d91e7c5f4f4a9a5cf0760ebccadefd4881f1fbc"
+    },
+    {
+      "run": "below-limit-charge-candidate-1",
+      "file": "tests.log",
+      "originalSha256": "49e0ed028769654eaf4ae7e4d49521458643eb8e963f7b7759037f2f4e91a6dd"
+    },
+    {
+      "run": "below-limit-charge-candidate-1",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    }
+  ]
+}
