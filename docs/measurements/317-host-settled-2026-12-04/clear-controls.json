@@ -1,0 +1,89 @@
+{
+  "candidate": "ab2288acc shortsetPASS includingpendingrefusal sameJSentry",
+  "observeControl": "824a7ba34 FAIL atpre-finish observe assertion:12582912!=0",
+  "finishControl": "b9c004a11 FAIL atGCprologue:12582912!=0 twice",
+  "sourceDifference": "Eachcontrol differsfromcandidate byonlyitsoneproductionclear deletion",
+  "previousFailure": "a30d6bfdd finalstatementcallback didnotobservependingtermination; preserved",
+  "rawHashes": [
+    {
+      "run": "host-settled-targeted-6",
+      "file": "base-source.txt",
+      "originalSha256": "675ee699d9842b9bf98c841e50b8a4c967d8369f09d2a8cf060707a176617e5d"
+    },
+    {
+      "run": "host-settled-targeted-6",
+      "file": "source.sha256",
+      "originalSha256": "94df57ef8e4ebd3d9623d3ef4f99f5b15dde5032ab47f765ef25e423b40fe4e0"
+    },
+    {
+      "run": "host-settled-targeted-6",
+      "file": "tests.log",
+      "originalSha256": "be2eb961d2074391d597ad61742a9cf26e5eb5861f70b34b242bb1be364a6e58"
+    },
+    {
+      "run": "host-settled-targeted-6",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    },
+    {
+      "run": "host-settled-targeted-7",
+      "file": "base-source.txt",
+      "originalSha256": "2aa3c0539ed6b4284138eee53c2ebf086043ac1d053cabcc8d312452311e7d0c"
+    },
+    {
+      "run": "host-settled-targeted-7",
+      "file": "source.sha256",
+      "originalSha256": "871f3ecf1ea4e647de04322719799c1c5e5231a90f941ee72be880460b697c79"
+    },
+    {
+      "run": "host-settled-targeted-7",
+      "file": "tests.log",
+      "originalSha256": "4f22530e6e4c8e523194f8306d3624770d7e00a874ad8fc52c4ee98aa17cfc5a"
+    },
+    {
+      "run": "host-settled-targeted-7",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "run": "host-observe-clear-control-1",
+      "file": "base-source.txt",
+      "originalSha256": "8a45132d31cdcbaa1dc0e30e8a677c97e70945d1751f0af788d3d21c537f58f1"
+    },
+    {
+      "run": "host-observe-clear-control-1",
+      "file": "source.sha256",
+      "originalSha256": "267c98aff4abc8481de567e525dc65df9079351203db92c59bfc49c902618226"
+    },
+    {
+      "run": "host-observe-clear-control-1",
+      "file": "tests.log",
+      "originalSha256": "dee2b857960759643c2d358d5090a850f2b03c8c9e642f1957d41f453d3a4fc3"
+    },
+    {
+      "run": "host-observe-clear-control-1",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    },
+    {
+      "run": "host-finish-clear-control-1",
+      "file": "base-source.txt",
+      "originalSha256": "3c127c8c4d72470cf443c54873dd681db7827a28773ad5e4256c591f2b6e9f58"
+    },
+    {
+      "run": "host-finish-clear-control-1",
+      "file": "source.sha256",
+      "originalSha256": "07d3d534b497425f1a301ca4237ab2d5068809db965b1ceb89e59eb5d91e7933"
+    },
+    {
+      "run": "host-finish-clear-control-1",
+      "file": "tests.log",
+      "originalSha256": "2037cfefc3c594a39b6091a3488aee9a92bea2c99ebae7aff02c423dd59d8207"
+    },
+    {
+      "run": "host-finish-clear-control-1",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    }
+  ]
+}
