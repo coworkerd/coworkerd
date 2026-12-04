@@ -1,0 +1,51 @@
+{
+  "clientImage": "node:22-trixie@sha256:f92a4668ece057eff6b83ed531b5f6277892b5c8fa8c1df4ea4ef470bf92b91e",
+  "harnessRoot": "<local-path>",
+  "baseline": {
+    "checkout": "<local-path>",
+    "product": "1e4192a4a6adf4faaa4d86cd3afb5f6de197c701",
+    "productTree": "432926d1d2e77f989ac66b094c49477348958b80",
+    "workerd": "d7800731063970ec7a13fd823b4b2bf55137b35d",
+    "workerdTree": "523e943a31aa5f14bbfde02c4cd9c183308c6a77",
+    "archiveSha256": null,
+    "bin": "<local-path>",
+    "kernel": "<local-path>",
+    "binarySha256": {
+      "coworkerd": "64c607221546654262e8952f3e8a394d0d0a96a4b290c009d47e36af65d69f9c",
+      "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+      "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+      "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+      "coworkerd-threaded": "a0a1cec8be5b00909e872d9e078176d80b0128cf810db49a4cd32d9631a2841c"
+    },
+    "build": "local Release --nostamp; exact source and binary hashes",
+    "runtimeBase": "119a31de"
+  },
+  "candidate": {
+    "checkout": "<local-path>",
+    "product": "1e4192a4a6adf4faaa4d86cd3afb5f6de197c701",
+    "productTree": "432926d1d2e77f989ac66b094c49477348958b80",
+    "workerd": "be2d28819e9a69cb5ecac3cf2a0526b1cdc0be77",
+    "workerdTree": "0efe29b2048748451870fc0390fbf0d8fb0d389b",
+    "archiveSha256": null,
+    "bin": "<local-path>",
+    "kernel": "<local-path>",
+    "binarySha256": {
+      "coworkerd": "64c607221546654262e8952f3e8a394d0d0a96a4b290c009d47e36af65d69f9c",
+      "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+      "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+      "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+      "coworkerd-threaded": "8b8a280e327119e6141cf58faa3e4a11ded91f98e01ca55e1f5671aa4d33056d"
+    },
+    "build": "local Release --nostamp; exact source and binary hashes",
+    "runtimeBase": "bf46cdc91"
+  },
+  "fixedCopy": false,
+  "diagnosticStatePolling": false,
+  "fixture": {
+    "kind": "streamed",
+    "bytes": 4194304,
+    "chunkBytes": 65536,
+    "ttfb": "request-start to first body data callback"
+  },
+  "scope": "Same original allocating4MiB fixture; unchanged119a runtime versus no-V8 GC refusal candidate; same product binaries and limits; no diagnostic logging. Failed windows invalid."
+}
