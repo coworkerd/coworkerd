@@ -1,0 +1,42 @@
+{
+  "clientImage": "node:22-trixie@sha256:f92a4668ece057eff6b83ed531b5f6277892b5c8fa8c1df4ea4ef470bf92b91e",
+  "harnessRoot": "LOCAL_ROOT/codes/coworkerd-283-after",
+  "baseline": {
+    "checkout": "LOCAL_ROOT/codes/coworkerd-283-fixed-main",
+    "product": "1e4192a4a6adf4faaa4d86cd3afb5f6de197c701",
+    "productTree": "432926d1d2e77f989ac66b094c49477348958b80",
+    "workerd": "0b9168328bd9c53188db47ae67a9c31ee020d718",
+    "workerdTree": "43df981802bd42524ce0c9fdae88baae7122bf62",
+    "archiveSha256": null,
+    "bin": "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/production/node-bin",
+    "kernel": "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/clock-322-final-v2/kernel",
+    "binarySha256": {
+      "coworkerd": "64c607221546654262e8952f3e8a394d0d0a96a4b290c009d47e36af65d69f9c",
+      "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+      "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+      "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+      "coworkerd-threaded": "f1f2e5bb928e05d69b258b5da32ce8cfcfde9f9935d3c729ace68b4b492773c4"
+    },
+    "build": "local Release --nostamp; exact source and binary hashes"
+  },
+  "candidate": {
+    "checkout": "LOCAL_ROOT/codes/coworkerd-283-fixed-main",
+    "product": "1e4192a4a6adf4faaa4d86cd3afb5f6de197c701",
+    "productTree": "432926d1d2e77f989ac66b094c49477348958b80",
+    "workerd": "119a31de0d1b964fc09e3039780613a5bfd54da9",
+    "workerdTree": "1998567006f10e17f9a696682b354d92e686dbe4",
+    "archiveSha256": null,
+    "bin": "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/production/node-bin",
+    "kernel": "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/reader-clock-final/kernel",
+    "binarySha256": {
+      "coworkerd": "64c607221546654262e8952f3e8a394d0d0a96a4b290c009d47e36af65d69f9c",
+      "coworkerd-apiserver": "c7fc9cf01197079b186d6564d5c613e5d0819d1c1b50217717246ed650c6d268",
+      "coworkerd-launcher": "9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4",
+      "workerd": "3cee182be94d5d6686c8db499427fc594ed4c389ff1381deaa7dd5ce4d111d05",
+      "coworkerd-threaded": "a0a1cec8be5b00909e872d9e078176d80b0128cf810db49a4cd32d9631a2841c"
+    },
+    "build": "local Release --nostamp; exact source and binary hashes"
+  },
+  "fixedCopy": false,
+  "diagnosticStatePolling": false
+}

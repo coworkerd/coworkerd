@@ -1,0 +1,12 @@
+{
+  "sampleType": 66951,
+  "file": "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/reader-clock-overlap-1/trial-1-baseline/scheduler/sched.data",
+  "kinds": {
+    "203": 134997,
+    "201": 266471,
+    "195": 451
+  },
+  "duplicateSamples": [],
+  "lostRecords": [],
+  "schedulerDiscontinuities": []
+}

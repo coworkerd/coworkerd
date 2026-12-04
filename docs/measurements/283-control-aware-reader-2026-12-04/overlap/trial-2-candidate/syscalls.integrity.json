@@ -1,0 +1,11 @@
+{
+  "sampleType": 1479,
+  "file": "LOCAL_ROOT/.local/share/cow-b/pre-review/283-evidence/reader-clock-overlap-1/trial-2-candidate/scheduler/syscalls.data",
+  "kinds": {
+    "23": 1584589,
+    "24": 1584623
+  },
+  "duplicateSamples": [],
+  "lostRecords": [],
+  "schedulerDiscontinuities": []
+}
