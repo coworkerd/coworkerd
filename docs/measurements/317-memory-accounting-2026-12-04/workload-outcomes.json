@@ -1,0 +1,14 @@
+[
+  {
+    "clients": 8,
+    "exit": 1,
+    "warmFailures": 16,
+    "timedFailures": 64
+  },
+  {
+    "clients": 32,
+    "exit": 0,
+    "warmFailures": 0,
+    "timedFailures": 0
+  }
+]

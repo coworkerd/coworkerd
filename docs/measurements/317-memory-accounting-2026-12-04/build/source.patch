@@ -1,0 +1,138 @@
+diff --git a/src/workerd/api/streams/queue.c++ b/src/workerd/api/streams/queue.c++
+index 239af233f..27ccf2b4e 100644
+--- a/src/workerd/api/streams/queue.c++
++++ b/src/workerd/api/streams/queue.c++
+@@ -5,6 +5,7 @@
+ #include "queue.h"
+ 
+ #include <workerd/io/features.h>
++#include <workerd/io/io-context.h>
+ #include <workerd/jsg/jsg.h>
+ 
+ #include <kj/common.h>
+@@ -155,6 +156,7 @@ kj::Maybe<kj::Array<kj::byte>> valueToBytes(jsg::Lock& js, jsg::JsRef<jsg::JsVal
+ }  // namespace
+ 
+ jsg::Promise<DrainingReadResult> ValueQueue::Consumer::drainingRead(jsg::Lock& js, size_t maxRead) {
++  streamDiagnostic317("drain-start", js.v8Isolate, IoContext::hasCurrent() ? &IoContext::current() : nullptr, this, 0, 0, size());
+   // If there are pending regular reads, reject - mutual exclusion.
+   if (hasReadRequests()) {
+     return js.rejectedPromise<DrainingReadResult>(
+@@ -202,6 +204,8 @@ jsg::Promise<DrainingReadResult> ValueQueue::Consumer::drainingRead(jsg::Lock& j
+             chunks.add(kj::mv(bytes));
+             ready.queueTotalSize -= entry.entry->getSize();
+             ready.buffer.pop_front();
++            streamDiagnostic317("drain-collected", js.v8Isolate, IoContext::hasCurrent() ? &IoContext::current() : nullptr, &impl,
++                chunks.size(), totalRead, ready.queueTotalSize);
+           } else {
+             auto error = js.typeError(
+                 "Draining read encountered a value that cannot be converted to bytes"_kj);
+diff --git a/src/workerd/api/streams/queue.h b/src/workerd/api/streams/queue.h
+index 50c514d3d..b565adf55 100644
+--- a/src/workerd/api/streams/queue.h
++++ b/src/workerd/api/streams/queue.h
+@@ -12,7 +12,21 @@
+ #include <workerd/util/small-weak-vector.h>
+ #include <workerd/util/state-machine.h>
+ 
++#include <cstdio>
++#include <ctime>
++#include <unistd.h>
++
+ namespace workerd::api {
++inline void streamDiagnostic317(const char* phase, void* isolate, void* context, void* object,
++    size_t chunks, size_t bytes, size_t queued) {
++  static const bool enabled = access("/diagnostics/memory317", F_OK) == 0;
++  if (!enabled) return;
++  timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
++  fprintf(stderr, "[stream317] ns=%llu isolate=%p context=%p object=%p phase=%s chunks=%zu bytes=%zu queued=%zu\n",
++      (unsigned long long)t.tv_sec * 1000000000 + t.tv_nsec, isolate, context, object,
++      phase, chunks, bytes, queued);
++}
++
+ 
+ // ============================================================================
+ // Queues
+diff --git a/src/workerd/api/streams/standard.c++ b/src/workerd/api/streams/standard.c++
+index 80eb27de9..90d3f38c8 100644
+--- a/src/workerd/api/streams/standard.c++
++++ b/src/workerd/api/streams/standard.c++
+@@ -3769,6 +3769,11 @@ kj::Promise<void> pumpToImpl(IoContext& ioContext,
+       DrainingReadResult result = co_await prp.promise.exclusiveJoin(
+           rejectWhenWriteDisconnected<DrainingReadResult>(*sink));
+ 
++      size_t diagnosticBytes = 0;
++      for (auto& chunk: result.chunks) diagnosticBytes += chunk.size();
++      streamDiagnostic317("write-start", nullptr, &ioContext, reader.get(), result.chunks.size(), diagnosticBytes, 0);
++      KJ_DEFER(streamDiagnostic317("write-end", nullptr, &ioContext, reader.get(), 0, 0, 0));
++
+       // Write all the chunks we received using vectored write for efficiency.
+       // Fast path: hand chunks to the sink synchronously via tryWriteSync() when it can
+       // accept data immediately, avoiding a round-trip through the KJ event loop.
+diff --git a/src/workerd/threaded/threaded-server.c++ b/src/workerd/threaded/threaded-server.c++
+index b680ab9f5..a763b7908 100644
+--- a/src/workerd/threaded/threaded-server.c++
++++ b/src/workerd/threaded/threaded-server.c++
+@@ -1113,12 +1113,26 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
+     } else
+       pendingPressure.store(true);
+   }
++  std::atomic<uint64_t> diagnosticRejects{0}, diagnosticGc{0};
++  void diagnostic317(const char* phase, size_t requested = 0, v8::HeapStatistics* stats = nullptr) {
++    static const bool enabled = access("/diagnostics/memory317", F_OK) == 0;
++    if (!enabled) return;
++    timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
++    fprintf(stderr, "[memory317] ns=%llu isolate=%p phase=%s requested=%zu maximum=%llu cachedHeap=%llu owned=%llu rejects=%llu gc=%llu heapUsed=%zu heapTotal=%zu v8External=%zu cause=%u\n",
++        (unsigned long long)t.tv_sec * 1000000000 + t.tv_nsec, (void*)isolate, phase, requested,
++        (unsigned long long)maximum, (unsigned long long)heap.load(), (unsigned long long)external.load(),
++        (unsigned long long)diagnosticRejects.load(), (unsigned long long)diagnosticGc.load(),
++        stats ? stats->used_heap_size() : 0, stats ? stats->total_heap_size() : 0,
++        stats ? stats->external_memory() : 0, unsigned(cause->load()));
++  }
+   bool reserve(size_t size) {
+     if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
+     auto used = external.load();
+     for (;;) {
+       auto base = heap.load();
+       if (size > maximum || base > maximum - size || used > maximum - size - base) {
++        diagnosticRejects.fetch_add(1);
++        diagnostic317("allocator-refused", size);
+         cause->store(LimitCause::MEMORY);
+         if (isolate) isolate->TerminateExecution();
+         return false;
+@@ -1137,6 +1151,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
+         }
+       }
+     }
++    if (diagnosticRejects.load() != 0) diagnostic317("allocator-reserved-after-refusal", size);
+     return true;
+   }
+   void *Allocate(size_t size) override {
+@@ -1168,6 +1183,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
+     auto owned = external.load();
+     auto other = stats.external_memory() > owned ? stats.external_memory() - owned : 0;
+     auto bytes = stats.used_heap_size() + other + owned;
++    if (afterGc || bytes >= maximum || diagnosticRejects.load() != 0)
++      diagnostic317(afterGc ? "observe-after-gc" : "observe", 0, &stats);
+     auto peak = peakUsedBytes.load();
+     while (peak < bytes && !peakUsedBytes.compare_exchange_weak(peak, bytes)) {}
+     // The allocator compares against live bytes observed after collection;
+@@ -1199,8 +1216,16 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
+     // Soft tenant checks run after collection. The fixed hard reserve covers
+     // one maximum-sized V8 object.
+     value->SetOOMErrorHandler(&nativeOom);
+-    value->AddGCEpilogueCallback([](v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *opaque) {
+-      static_cast<MemoryBudget *>(opaque)->observe(true);
++    value->AddGCPrologueCallback([](v8::Isolate* isolate, v8::GCType type, v8::GCCallbackFlags, void* opaque) {
++      auto& budget = *static_cast<MemoryBudget*>(opaque);
++      v8::HeapStatistics stats; isolate->GetHeapStatistics(&stats);
++      budget.diagnostic317("gc-start", static_cast<size_t>(type), &stats);
++    }, this);
++    value->AddGCEpilogueCallback([](v8::Isolate *, v8::GCType type, v8::GCCallbackFlags, void *opaque) {
++      auto& budget = *static_cast<MemoryBudget*>(opaque);
++      budget.diagnosticGc.fetch_add(1);
++      budget.diagnostic317("gc-end-type", static_cast<size_t>(type));
++      budget.observe(true);
+     }, this);
+     // V8 takes the first object of the young large-object space without a
+     // collection, so no tenant check sees it until the next one, and the next
