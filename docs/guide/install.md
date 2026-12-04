@@ -668,6 +668,52 @@ Ordinary and quarantine processes start execution threads on demand for stateles
 
 The node and native process budget their own socket descriptors. Native admission leaves 10% of the configured process memory budget as headroom, capped at 8 MiB, against measured RSS. An ordinary process that reaches its budget or an earlier configured rotation threshold is rotated through the normal drain. The native process also reserves memory and descriptors when it starts an owner. A pre-dispatch resource refusal names the limiting resource when known. CPU headroom governs growth to additional copies, and per-invocation limits continue to apply. [Execution model](../execution-model.md)
 
+#### Measured cost of a waiting call
+
+These Linux ARM64 readings are for the 0.6.1 execution model at the revisions in the
+linked reports. RSS is incremental KiB per added wait between populated plateaus.
+FD and thread deltas cover the measured node and native processes. A shared session
+or copy can have a fixed cost when it first opens. Live heap allocations come from
+separate captures and cannot be subtracted from RSS to obtain a resident breakdown.
+
+| Route | Node RSS (KiB) | Process RSS (KiB) | Added FDs, node / process | Added threads, node / process | Retained state beyond buffers |
+| --- | ---: | ---: | --- | --- | --- |
+| Stateless WebSocket, same node | Unmeasured | Unmeasured | Unmeasured | See mixed fill below | Current allocation split unmeasured. [Earlier relay profile](https://github.com/coworkerd/coworkerd/pull/212) |
+| Stateless WebSocket, forwarded | Unmeasured | Unmeasured | Unmeasured | Unmeasured | Current allocation split unmeasured. [Earlier ingress adapter profile](../idle-websocket-profile.md#forwarded-websocket-ingress-adapter) |
+| Durable Object WebSocket, parked on the same node | 213.7 | 18.8 ordinary, 17.7 durable | 0.99 / 0 ordinary, 0 durable | 0 / 0 | Separate node heap captures name the ingress route coroutine (10.70 KiB), relay (1.63 KiB), and managed pump (1.42 KiB) per socket. Child allocation split unmeasured. [#209 parked profile](../idle-websocket-profile.md#cost-of-an-added-parked-socket) |
+| Durable Object WebSocket, accepted without hibernation | Unmeasured | Unmeasured | Unmeasured | Unmeasured | Unmeasured |
+| Stateless server-sent event stream, same node | 133.6–134.1 | 137.9–139.9 ordinary | About 1 / 0 | 0 / 0 | The gateway request and stream continuations remain live. Allocation split unmeasured on this pair. [#208 settled profile][waiting-session-profile] |
+| Stateless call waiting for upstream headers, same node | 149.5–151.1 | 125.9–126.5 ordinary | About 3 / 1 | 0 / 0 | The gateway request, egress attempt and Worker context remain live. Allocation split unmeasured on this pair. [#208 settled profile][waiting-session-profile] |
+| Durable Object call waiting for upstream headers, same node | Unmeasured | Unmeasured | Unmeasured | Unmeasured | Unmeasured |
+
+In the accepted mixed fill, 1,305 streams and 434 stateless sockets on a 1,408 MiB
+node reached the WebSocket memory admission line. The same processes served a fresh
+call within 206 ms of the final client close. A separate mixed run held 1,500 streams
+and 500 sockets with three daemon threads and 21–22 child threads, the same counts
+as at rest. The parked same-node fill held 4,268 sockets on a 2 GiB node before a
+memory refusal. A descriptor-constrained run held 1,470. Plain HTTP and an existing
+socket kept working at the parked boundary. [#207 acceptance](https://github.com/coworkerd/coworkerd/issues/207#issuecomment-7396276581) ·
+[#209 acceptance](https://github.com/coworkerd/coworkerd/issues/209#issuecomment-7362266644)
+
+The parked row includes the ordinary process's resident pages after the upgrade and
+handoff. Its descriptors stayed fixed and its copy-owner and in-flight counts returned
+to zero while the sockets remained parked. [#209 parked profile](../idle-websocket-profile.md#cost-of-an-added-parked-socket)
+
+The 0.6.0 baseline measured about 216 KiB in the node and 187 KiB in the ordinary
+process per same-node stateless socket. The 2 GiB run stopped serving ordinary requests
+at 512 open sockets. In the later per-call transport, the same-node relay change
+measured about 141 KiB in the node and 185–186 KiB in the ordinary process per socket.
+The node heap capture identified promise arenas, the gateway coroutine and the relay
+object alongside read-ahead and HTTP input buffers.
+[0.6.0 WebSocket baseline](../idle-websocket-profile.md#readings) ·
+[#212 relay profile](https://github.com/coworkerd/coworkerd/pull/212)
+
+The [0.6.0 HTTP waiting-call runs](../waiting-call-capacity.md) cover the previous
+thread-and-slot model. The [execution model](../execution-model.md#baselines-and-verification)
+records intermediate builds and comparisons.
+
+[waiting-session-profile]: https://github.com/coworkerd/coworkerd/tree/024f4285ad23890d2f5f5debabec3a52de774ff5/docs/measurements/208-session-switch-2026-12-02
+
 ### Invocation budgets
 
 Each invocation starts with 10,000 subrequests by default, including invocations through Service Bindings and Durable Object calls. Set `limits.subrequests` in a Worker's Wrangler configuration to give that version a limit from 1 through 10,000,000. An administrator can set a lower tenant default for versions that omit the field.
