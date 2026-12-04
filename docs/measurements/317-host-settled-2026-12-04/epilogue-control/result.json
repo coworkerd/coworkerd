@@ -1,0 +1,13 @@
+{
+  "control": "27be352a5",
+  "candidate": "1e3488cd5",
+  "result": "intended assertion failure",
+  "reservationHeap": 786432,
+  "actualTotalHeap": 17305600,
+  "rawSha256": {
+    "tests.log": "5dac5353329ca0b8d72b3b6301d9891778dbac9778f233c7ff51baab8ccc56a5",
+    "tests.exit": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2",
+    "source.sha256": "5c4a0330a28cd81c941aff1d2866aa9e61fd06685912b039ea21efa7084be9d3",
+    "base-source.txt": "907cc306cb62852f84ddad5c2b4c4b5dd09cd86d9e6ceb936044472ff644bc52"
+  }
+}
