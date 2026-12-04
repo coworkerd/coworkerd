@@ -88,7 +88,9 @@ After the last restart, direct reads through all four storage gateways returned 
 and byte hashes for the 18 observed manifest, index and shard epoch keys. The shard snapshots show
 the state after healing. They do not cover a deliberately induced Coworkerd owner transfer while
 storage is degraded. Deployment failures were retained as failures without attributing them to a
-particular RustFS operation. [Raw product repeat and revision read-back records](product-all-faults.jsonl)
+particular RustFS operation. The original partition rule also cut the control plane’s path to
+its configured gateway. [Raw product repeat and revision read-back records](product-all-faults.jsonl) ·
+[Follow-up diagnosis and member-only partition test](diagnosis.md)
 
 The repository runner reproduced the deployment outcomes and the post-healing shard snapshots.
 In this run one Durable Object write returned 503 during the partition phase and two returned

@@ -14,7 +14,7 @@ import time
 
 def run_product(product_image, hosts, sources, local, temporary_dirs, network, stamp, store_image,
                 base_local, ip, nodeip, remote, bash, ssh_opts, parallel, partition, operate,
-                take_over_only=False):
+                take_over_only=False, partition_only=False):
     root = temporary_dirs
     image = store_image
     trial = sources.parents[2]
@@ -131,9 +131,18 @@ export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host
 """)
     settings={"controlPlane":f"http://127.0.0.1:{api_port}","ingress":f"http://127.0.0.1:{ingress[0]}","tenant":"cow318"}
     (workspace/"cowctl.json").write_text(json.dumps(settings))
-    def cowctl(args,token):
-        p=subprocess.run(["node",str(cli),*args],cwd=workspace,env={**os.environ,"COWCTL_TOKEN":token},
+    def cowctl(args,token, trace=None):
+        command = ["node"]
+        env = {**os.environ, "COWCTL_TOKEN": token}
+        if trace is not None:
+            command.extend(["--import", str(sources/"cross-host-control-trace.mjs")])
+            env["COWORKERD_TRIAL_CONTROL"] = settings["controlPlane"]
+        p=subprocess.run([*command,str(cli),*args],cwd=workspace,env=env,
             capture_output=True,text=True,timeout=90)
+        if trace is not None:
+            prefix = "cow318-control "
+            trace.extend(json.loads(line[len(prefix):]) for line in p.stderr.splitlines()
+                if line.startswith(prefix))
         if p.returncode:
             err=p.stderr.replace(token,"<redacted>")
             raise RuntimeError("cowctl command failed: "+err[-650:])
@@ -281,12 +290,14 @@ export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host
                 started.append(receipt)
                 time.sleep(0.4)
         def deployment():
+            trace = []
             try:
-                cowctl(["deploy","--no-wait","--version",name],tenant)
-                return {"ok": True}
+                cowctl(["deploy","--no-wait","--version",name],tenant,trace)
+                return {"ok": True, "requests": trace}
             except RuntimeError as error:
                 match = re.search(r"[A-Z][A-Z_]+:", str(error))
-                return {"ok": False, "code": match.group()[:-1] if match else "unknown"}
+                return {"ok": False, "code": match.group()[:-1] if match else "unknown", "requests": trace}
+        gateway_status = None
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             writes=pool.submit(workload)
             time.sleep(0.5)
@@ -294,6 +305,19 @@ export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host
                 down()
                 active=time.time()
                 moved=pool.submit(deployment)
+                if name == "network-partition" and partition_only:
+                    # Probe from the actual control-plane container. A
+                    # readiness error still proves the HTTP path is reachable.
+                    command = (
+                        "exec 3<>/dev/tcp/rustfs-4/8333 && "
+                        "printf 'GET /health/ready HTTP/1.1\\r\\nHost: rustfs-4:8333\\r\\n"
+                        "Connection: close\\r\\n\\r\\n' >&3 && "
+                        "IFS= read -r line <&3 && printf '%s\\n' \"$line\""
+                    )
+                    check = remote(h0, bash(["docker", "exec", api, "timeout", "4", "bash", "-c", command]),
+                        check=False, timeout=12)
+                    match = re.match(r"HTTP/\d\.\d ([1-5]\d\d)", check.stdout)
+                    gateway_status = int(match.group(1)) if match else 0
                 time.sleep(8)
             finally:
                 up()
@@ -312,12 +336,16 @@ export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host
         check_revisions(name+"-healed")
         print(json.dumps({"stage":"product-fault","fault":name,"faultStartedAtMs":round(began*1000),
             "faultActiveAtMs":round(active*1000),"healingAtMs":round(healing*1000),"writes":started,
-            "deploymentAcknowledged":deployed["ok"],"deploymentCode":deployed.get("code"),"acknowledgedAcrossAllGateways":len(ledger)}),flush=True)
-    experiment("member-restart",lambda:operate(4,["kill"]),lambda:operate(4,["start"]))
-    experiment("member-pause",lambda:operate(3,["pause"]),lambda:operate(3,["unpause"]))
+            "deploymentAcknowledged":deployed["ok"],"deploymentCode":deployed.get("code"),
+            "deploymentRequests":deployed["requests"],"controlPlaneGatewayReadiness":gateway_status,
+            "acknowledgedAcrossAllGateways":len(ledger)}),flush=True)
+    if not partition_only:
+        experiment("member-restart",lambda:operate(4,["kill"]),lambda:operate(4,["start"]))
+        experiment("member-pause",lambda:operate(3,["pause"]),lambda:operate(3,["unpause"]))
     experiment("network-partition",lambda:partition(True),lambda:partition(False))
-    experiment("store-restart",
-        lambda:parallel([lambda n=n:operate(n,["stop","-t","2"]) for n in range(1,5)]),
-        lambda:parallel([lambda n=n:operate(n,["start"]) for n in range(1,5)]))
+    if not partition_only:
+        experiment("store-restart",
+            lambda:parallel([lambda n=n:operate(n,["stop","-t","2"]) for n in range(1,5)]),
+            lambda:parallel([lambda n=n:operate(n,["start"]) for n in range(1,5)]))
     if revision_failures:
         raise RuntimeError("gateway revision read-back failed for " + ", ".join(revision_failures))

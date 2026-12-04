@@ -16,14 +16,18 @@ parser = argparse.ArgumentParser(description="Run RustFS conformance on three te
 parser.add_argument("--product-image", help="run product qualification with this preloaded amd64 Docker image")
 parser.add_argument("--product-takeover-only", action="store_true",
                     help="run the healthy product baseline and the ownership handoff case")
+parser.add_argument("--product-partition-only", action="store_true",
+                    help="run the healthy product baseline and the storage-member partition case")
 parser.add_argument("--partition-sides", action="store_true",
                     help="run the partition twice with writers confined to each side")
 parser.add_argument("hosts", nargs=3, help="SSH destinations for dedicated Linux test hosts")
 args = parser.parse_args()
 if args.partition_sides and args.product_image:
     parser.error("choose either the partition-side run or the product run")
-if args.product_takeover_only and not args.product_image:
-    parser.error("--product-takeover-only needs --product-image")
+if (args.product_takeover_only or args.product_partition_only) and not args.product_image:
+    parser.error("a product-only case needs --product-image")
+if args.product_takeover_only and args.product_partition_only:
+    parser.error("select one product-only case")
 hosts = args.hosts
 if len(set(hosts)) != 3 or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@-]*", host) for host in hosts):
     parser.error("provide three distinct SSH destinations")
@@ -34,7 +38,14 @@ ssh_opts = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 stamp = secrets.token_hex(4)
 network = "rustfs-qualify-" + stamp
 network_bridge = "rfq-" + stamp
-test_prefix = "10.217.165" if args.product_takeover_only else "10.217.163"
+if args.product_partition_only:
+    test_prefix, base_local = "10.217.166", 46280
+elif args.product_takeover_only:
+    test_prefix, base_local = "10.217.165", 45980
+elif args.product_image:
+    test_prefix, base_local = "10.217.164", 45680
+else:
+    test_prefix, base_local = "10.217.163", 45380
 subnet = test_prefix + ".0/24"
 
 
@@ -49,8 +60,7 @@ def nodeip(node):
 members = {0: [1, 2], 1: [3], 2: [4]}
 root = []
 processes = []
-base_local = 45980 if args.product_takeover_only else 45380
-base_remote = 46080 if args.product_takeover_only else 45480
+base_remote = base_local + 100
 product_peers = [(n, nodeip(n), 8934) for n in range(1, 4)] if args.product_image else []
 
 def remote(h, cmd, data=None, check=True, timeout=80):
@@ -199,12 +209,16 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
             c=f"{network}-{stamp}-{member}"
             remote(hosts[i],bash(["docker",*action,c]))
         def partition(enabled):
-            single=2
-            for h,i in enumerate(hosts):
-                for n in ([1,2,3] if h==single else [4]):
-                    rule=["sudo","-n","iptables","-I" if enabled else "-D","INPUT","-i",network_bridge,
-                        "-d",ip(n),"-p","tcp","--dport","8333","-m","comment","--comment",stamp,"-j","REJECT"]
-                    remote(i,bash(rule),check=enabled)
+            for index, host in enumerate(hosts):
+                destinations = [1, 2, 3] if index == 2 else [4]
+                # The peer traffic reaches these relay addresses on the host.
+                # Leave Coworkerd and its client-to-gateway path on the bridge.
+                for source in members[index]:
+                    for target in destinations:
+                        rule = ["sudo", "-n", "iptables", "-I" if enabled else "-D", "INPUT",
+                            "-i", network_bridge, "-s", ip(source), "-d", ip(target), "-p", "tcp",
+                            "--dport", "8333", "-m", "comment", "--comment", stamp, "-j", "REJECT"]
+                        remote(host, bash(rule), check=enabled)
         for name,data in {"config.json":json.dumps({
             "credential":{"accessKey":access,"secretKey":secret},"ports":[base_local+n for n in range(1,5)]})}.items():
             fd=os.open(f"{local}/{name}",os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
@@ -213,7 +227,7 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
             from cross_host_product import run_product
             run_product(args.product_image, hosts, sources, local, root, network, stamp, image,
                         base_local, ip, nodeip, remote, bash, ssh_opts, parallel, partition, operate,
-                        take_over_only=args.product_takeover_only)
+                        take_over_only=args.product_takeover_only, partition_only=args.product_partition_only)
             raise SystemExit(0)
         def invoke(phase, previous=None):
             args=["node",str(sources/"cross-host-probe.mjs"),f"{local}/config.json",phase]
@@ -254,18 +268,33 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
             elif fault and rounds != 10:
                 failures.append((phase, "incomplete-fault-workload"))
             return results
-        def ready():
+        def ready(phase):
             deadline=time.monotonic()+150
             while time.monotonic()<deadline:
-                statuses=[]
+                checks=[]
                 for n in range(1,5):
+                    check = {"gateway": n, "status": 0}
                     try:
                         conn=http.client.HTTPConnection("127.0.0.1",base_local+n,timeout=3)
                         conn.request("GET","/health/ready")
-                        with conn.getresponse() as x: statuses.append(x.status)
-                    except OSError: statuses.append(0)
+                        with conn.getresponse() as x:
+                            check["status"] = x.status
+                            data = json.loads(x.read(65536))
+                            details = data.get("details", {})
+                            storage = details.get("storage", {})
+                            facts = {"ready": data.get("ready"), "readQuorum": storage.get("readQuorum"),
+                                "writeQuorum": storage.get("writeQuorum"),
+                                "lockQuorum": details.get("lock", {}).get("ready")}
+                            check.update({k: v for k, v in facts.items() if isinstance(v, bool)})
+                    except (OSError, ValueError, http.client.HTTPException):
+                        pass
                     finally: conn.close()
-                if statuses==[200]*4: return True
+                    check["atMs"] = int(time.time()*1000)
+                    checks.append(check)
+                statuses=[check["status"] for check in checks]
+                if statuses==[200]*4:
+                    print(json.dumps({"phase":phase,"stage":"gateway-readiness","checks":checks}),flush=True)
+                    return True
                 time.sleep(3)
             print(json.dumps({"stage":"heal-timeout","statuses":statuses}),flush=True)
             return False
@@ -296,7 +325,7 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
                     note(phase,"healing-started")
             new=observations(invoke(phase),fault)
             previous.extend(new)
-            if not ready(): raise RuntimeError("storage readiness was not restored")
+            if not ready(phase): raise RuntimeError("storage readiness was not restored")
             note(phase,"all-gateways-ready")
             observations(invoke(phase+"-verify",previous))
         if failures:

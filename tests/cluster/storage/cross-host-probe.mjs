@@ -4,7 +4,19 @@ import { requestShape, hash } from './s3-request.mjs';
 const {credential, ports} = JSON.parse(await readFile(process.argv[2]));
 const phase = process.argv[3];
 const bucket = phase === 'product-revisions' ? 'coworkerd' : 'coworkerd-318';
+function responseDiagnostics(headers) {
+  const requestId = headers['x-amz-request-id'];
+  const cause = headers['x-rustfs-error-cause'];
+  const retryAfter = headers['retry-after'];
+  return {
+    requestId: typeof requestId === 'string' && /^[a-fA-F0-9-]{8,64}$/.test(requestId) ? requestId : undefined,
+    cause: typeof cause === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(cause) ? cause : undefined,
+    retryAfter: typeof retryAfter === 'string' && /^\d{1,6}$/.test(retryAfter) ? Number(retryAfter) : undefined,
+  };
+}
 const ask = (gateway, method, key, body, condition, query) => new Promise((resolve) => {
+  const startedAtMs = Date.now();
+  const finish = fields => resolve({ startedAtMs, endedAtMs: Date.now(), ...fields });
   const shape = requestShape('rustfs-' + (gateway + 1), method, key, {
     credential, body, condition, query, container: bucket,
   });
@@ -12,12 +24,13 @@ const ask = (gateway, method, key, body, condition, query) => new Promise((resol
     signal:AbortSignal.timeout(15000)}, res => {
       const data = [];
       res.on('data',part=>data.push(part));
-      res.on('error',()=>resolve({status:0}));
-      res.on('end',()=>{const bytes=Buffer.concat(data); resolve({status:res.statusCode, etag:res.headers.etag,hash:hash(bytes),
+      res.on('error',()=>finish({status:0}));
+      res.on('end',()=>{const bytes=Buffer.concat(data); finish({status:res.statusCode, etag:res.headers.etag,hash:hash(bytes),
+        ...responseDiagnostics(res.headers),
         ...(query && res.statusCode===200 ? {listing:bytes.toString()} : {}),
         s3Code:bytes.toString().match(/<Code>([A-Za-z][A-Za-z0-9]{0,63})<\/Code>/)?.[1]});});
     });
-  req.on('error',()=>resolve({status:0}));
+  req.on('error',()=>finish({status:0}));
   req.end(body);
 });
 if (phase === 'product-revisions') {
@@ -68,7 +81,10 @@ if (phase === 'baseline') {
   for (const item of prior) {
     const reads = await Promise.all(ports.map((_,g) => ask(g,'GET',item.key)));
     const same = reads.every(r => r.status === 200 && r.hash === item.hash);
-    output({kind:'acknowledged-after-heal', key:item.key, same, reads:reads.map(r=>({status:r.status, hash:r.hash}))});
+    output({kind:'acknowledged-after-heal', key:item.key, same, reads:reads.map((r, index) => ({
+      gateway:index+1, status:r.status, hash:r.hash, code:r.s3Code, cause:r.cause, requestId:r.requestId,
+      retryAfter:r.retryAfter, startedAtMs:r.startedAtMs, endedAtMs:r.endedAtMs,
+    }))});
   }
   process.exit(0);
 }

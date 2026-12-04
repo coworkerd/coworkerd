@@ -9,7 +9,8 @@ Use dedicated test hosts with Docker access, noninteractive SSH and sudo, Python
 Before running, pull the pinned RustFS image on each host. The controller needs Python 3 and Node
 22 or later. SSH host keys must already be known. The test creates a bridge on each host and
 forwards only its own ports over SSH. The test subnet has to be free on each host. The temporary
-iptables rules only match traffic attempting to reach the test bridges' RustFS relays.
+iptables rules match traffic from the RustFS member containers to the test bridges' RustFS relays.
+Coworkerd can still reach an isolated gateway during a storage-member partition.
 
 ```sh
 docker pull rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
@@ -41,12 +42,22 @@ Add `--product-takeover-only` to start with a healthy product and then drain the
 Coworkerd owner while one storage member is paused. The check looks for a higher ownership
 epoch on another node and tries a write before resuming the storage member.
 
+Add `--product-partition-only` to run only the product baseline and the storage-member partition.
+The control-plane container probes its configured gateway during the cut and records the
+gateway's HTTP status to distinguish a reachable degraded gateway from a broken client path.
+
 The controller records UTC epoch milliseconds when the fault starts, becomes active, and begins
 healing. Each round includes the time the client dispatched the writes and received their results.
 Count rounds that overlap the active fault window separately from writes before and after the
 window. Zero winners can occur during an outage. Any round with two successful responses needs
 investigation. The controller reads every acknowledged body through each gateway after healing
 and again after subsequent faults. A read-back row includes whether all four bodies matched.
+
+The recovery records include each gateway's readiness timestamp and reported read, write and
+lock quorum. A read-back can include the S3 error code, error cause and request ID when RustFS
+provides them. The product run records the control-plane method and route category for each
+deploy request, alongside the API error and storage operation if the response identifies it.
+These records distinguish the pre-deploy lookup from the version upload and activation request.
 
 The log uses synthetic keys, status codes and payload hashes. Credentials are generated for the
 test, passed over SSH, and kept in temporary files removed during teardown. Run the storage
