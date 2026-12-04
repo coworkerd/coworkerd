@@ -14,7 +14,7 @@ import time
 
 def run_product(product_image, hosts, sources, local, temporary_dirs, network, stamp, store_image,
                 base_local, ip, nodeip, remote, bash, ssh_opts, parallel, partition, operate,
-                take_over_only=False, partition_only=False):
+                take_over_only=False, partition_only=False, disk_fault=None):
     root = temporary_dirs
     image = store_image
     trial = sources.parents[2]
@@ -82,9 +82,13 @@ def run_product(product_image, hosts, sources, local, temporary_dirs, network, s
             "-e",f"COWORKERD_PEER_LISTEN_ADDRESS={named}","--init","--cpus=2","-m","3072m",candidate,"node"]
         remote(h,bash(args))
     api=f"{network}-{stamp}-api"
+    # The disk-pressure run measures deployment through a healthy member of
+    # the set while another member exhausts its dedicated volume.
+    api_gateway = 1 if disk_fault is not None else 4
+    print(json.dumps({"stage": "product-control-storage", "gateway": api_gateway}), flush=True)
     args=["docker","run","-d","--name",api,"--network",network,"--ip",nodeip(4),*access_hosts,
         "--mount",f"type=volume,source={ownership},target=/var/lib/coworkerd-secrets,volume-subpath=apiserver,readonly",
-        "-e","COWORKERD_STORAGE_ENDPOINT=http://rustfs-4:8333","--init","-m","768m",candidate,"apiserver"]
+        "-e",f"COWORKERD_STORAGE_ENDPOINT=http://rustfs-{api_gateway}:8333","--init","-m","768m",candidate,"apiserver"]
     remote(h0,bash(args))
     api_port=base_local+30
     ingress=[base_local+20+n for n in range(1,4)]
@@ -117,18 +121,22 @@ def run_product(product_image, hosts, sources, local, temporary_dirs, network, s
     worker=json.loads(wrangler.read_text())
     worker.pop("d1_databases",None)
     wrangler.write_text(json.dumps(worker))
-    (workspace/"src/index.js").write_text("""import { DurableObject } from 'cloudflare:workers';
+    worker_source = """import { DurableObject } from 'cloudflare:workers';
 export class Counter extends DurableObject {
   async fetch(request) {
     const id = new URL(request.url).searchParams.get('id');
-    if (!id) return new Response('ready');
+    if (!id) return new Response('__TEST_VERSION__');
     const key = 'write/' + id;
     if (request.method === 'POST') await this.ctx.storage.put(key, id);
     return Response.json({ id: await this.ctx.storage.get(key) ?? null });
   }
 }
 export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host').fetch(request); } };
-""")
+"""
+    def write_worker(version):
+        (workspace/"src/index.js").write_text(worker_source.replace("__TEST_VERSION__", version))
+
+    write_worker("v1")
     settings={"controlPlane":f"http://127.0.0.1:{api_port}","ingress":f"http://127.0.0.1:{ingress[0]}","tenant":"cow318"}
     (workspace/"cowctl.json").write_text(json.dumps(settings))
     def cowctl(args,token, trace=None):
@@ -279,7 +287,18 @@ export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host
         if revision_failures:
             raise RuntimeError("gateway revision read-back failed for " + ", ".join(revision_failures))
         return
+    version_failures = []
+
+    def worker_state():
+        status, body = product_get(api_port, "/v1/tenants/cow318/workers/durable-counter", tenant)
+        if status != 200:
+            raise RuntimeError(f"Worker version state returned HTTP {status}")
+        state = json.loads(body)
+        return state["activeVersion"], sorted(v["versionId"] for v in state["versions"])
+
     def experiment(name, down, up):
+        active_before, versions_before = worker_state()
+        write_worker(name)
         began=time.time()
         started=[]
         def workload():
@@ -339,13 +358,49 @@ export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host
             "deploymentAcknowledged":deployed["ok"],"deploymentCode":deployed.get("code"),
             "deploymentRequests":deployed["requests"],"controlPlaneGatewayReadiness":gateway_status,
             "acknowledgedAcrossAllGateways":len(ledger)}),flush=True)
-    if not partition_only:
-        experiment("member-restart",lambda:operate(4,["kill"]),lambda:operate(4,["start"]))
-        experiment("member-pause",lambda:operate(3,["pause"]),lambda:operate(3,["unpause"]))
-    experiment("network-partition",lambda:partition(True),lambda:partition(False))
-    if not partition_only:
-        experiment("store-restart",
-            lambda:parallel([lambda n=n:operate(n,["stop","-t","2"]) for n in range(1,5)]),
-            lambda:parallel([lambda n=n:operate(n,["start"]) for n in range(1,5)]))
+
+        active_after, versions_after = worker_state()
+        retry = None
+        if not deployed["ok"] and active_after == active_before and versions_after == versions_before:
+            retry = deployment()
+        expected_versions = sorted([*versions_before, name])
+        deadline = time.monotonic() + 90
+        serving = []
+        while time.monotonic() < deadline:
+            try:
+                serving = [product_get(port, method_path) == (200, name.encode()) for port in ingress]
+                if all(serving):
+                    break
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(2)
+        active_final, versions_final = worker_state()
+        reads_match = check_matches(ledger)
+        print(json.dumps({"stage": "product-deploy-recovery", "fault": name,
+            "activeBefore": active_before, "activeAfterFault": active_after,
+            "versionPresentAfterFault": name in versions_after, "retried": retry is not None,
+            "retryAcknowledged": retry["ok"] if retry else None,
+            "retryRequests": retry["requests"] if retry else [],
+            "activeFinal": active_final, "singleNewVersion": versions_final == expected_versions,
+            "servingNewVersion": serving, "acknowledgedKeysReadable": reads_match}), flush=True)
+        if not (active_final == name and versions_final == expected_versions
+                and len(serving) == len(ingress) and all(serving) and reads_match):
+            version_failures.append(name)
+        assert not snapshot(name+"-deployment-final")
+        check_revisions(name+"-deployment-final")
+
+    if disk_fault is not None:
+        experiment("member-disk-full", *disk_fault)
+    else:
+        if not partition_only:
+            experiment("member-restart",lambda:operate(4,["kill"]),lambda:operate(4,["start"]))
+            experiment("member-pause",lambda:operate(3,["pause"]),lambda:operate(3,["unpause"]))
+        experiment("network-partition",lambda:partition(True),lambda:partition(False))
+        if not partition_only:
+            experiment("store-restart",
+                lambda:parallel([lambda n=n:operate(n,["stop","-t","2"]) for n in range(1,5)]),
+                lambda:parallel([lambda n=n:operate(n,["start"]) for n in range(1,5)]))
     if revision_failures:
         raise RuntimeError("gateway revision read-back failed for " + ", ".join(revision_failures))
+    if version_failures:
+        raise RuntimeError("deployment recovery failed for " + ", ".join(version_failures))

@@ -22,6 +22,8 @@ parser.add_argument("--partition-sides", action="store_true",
                     help="run the partition twice with writers confined to each side")
 parser.add_argument("--member-restart-runs", type=int, choices=range(1, 6),
                     help="run only the standalone member restart case this many times (1–5)")
+parser.add_argument("--member-disk-full", action="store_true",
+                    help="run only the disk-full case on a bounded temporary member volume")
 parser.add_argument("hosts", nargs=3, help="SSH destinations for dedicated Linux test hosts")
 args = parser.parse_args()
 if args.partition_sides and args.product_image:
@@ -30,8 +32,9 @@ if args.member_restart_runs and (args.partition_sides or args.product_image):
     parser.error("--member-restart-runs is a standalone storage run")
 if (args.product_takeover_only or args.product_partition_only) and not args.product_image:
     parser.error("a product-only case needs --product-image")
-if args.product_takeover_only and args.product_partition_only:
-    parser.error("select one product-only case")
+if sum((args.product_takeover_only, args.product_partition_only, args.member_disk_full,
+        bool(args.member_restart_runs), args.partition_sides)) > 1:
+    parser.error("select one fault subset")
 hosts = args.hosts
 if len(set(hosts)) != 3 or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@-]*", host) for host in hosts):
     parser.error("provide three distinct SSH destinations")
@@ -42,7 +45,11 @@ ssh_opts = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 stamp = secrets.token_hex(4)
 network = "rustfs-qualify-" + stamp
 network_bridge = "rfq-" + stamp
-if args.product_partition_only:
+if args.member_disk_full and args.product_image:
+    test_prefix, base_local = "10.217.168", 46880
+elif args.member_disk_full:
+    test_prefix, base_local = "10.217.167", 46580
+elif args.product_partition_only:
     test_prefix, base_local = "10.217.166", 46280
 elif args.product_takeover_only:
     test_prefix, base_local = "10.217.165", 45980
@@ -118,11 +125,15 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
             raise RuntimeError("the pinned RustFS image is absent")
         for n in members[i]:
             vol=f"{network}-{stamp}-{n}"
-            remote(h,bash(["docker","volume","create",vol]))
+            if args.member_disk_full and n == 4:
+                data_mount = ["--tmpfs", "/data:size=256m,mode=0777"]
+            else:
+                remote(h,bash(["docker","volume","create",vol]))
+                data_mount = ["--mount", f"type=volume,source={vol},target=/data"]
             tokens=["docker","run","-d","--name",vol,"--network",network,"--ip",ip(n),"--hostname",f"rustfs-{n}",
                     "--env-file",d+"/rustfs.env","-e","RUSTFS_ADDRESS=:8333","-e","RUSTFS_CONSOLE_ENABLE=false",
                     "-e","RUSTFS_OBS_LOGGER_LEVEL=error","--init","-m","768m",
-                    "--mount",f"type=volume,source={vol},target=/data","-e",
+                    *data_mount,"-e",
                     "RUSTFS_VOLUMES="+" ".join(f"http://rustfs-{j}:8333/data/store" for j in range(1,5))]
             for j in range(1,5):
                 tokens.extend(["--add-host",f"rustfs-{j}:{ip(j)}"])
@@ -212,6 +223,30 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
             i=next(i for i, nodes in members.items() if member in nodes)
             c=f"{network}-{stamp}-{member}"
             remote(hosts[i],bash(["docker",*action,c]))
+        def disk_full(enabled):
+            target = f"{network}-{stamp}-4"
+            # Prove the target is the disposable, size-limited mount before any
+            # write. Verify zero free blocks rather than relying on dd's status.
+            verify = (
+                'test "$(stat -f -c %T /data)" = tmpfs; '
+                'set -- $(df -Pk /data | tail -n 1); '
+                'test "$2" -eq 262144; '
+            )
+            if enabled:
+                operation = (
+                    'dd if=/dev/zero of=/data/.qualification-fill bs=1M count=256 2>/dev/null || :; '
+                    'set -- $(df -Pk /data | tail -n 1); test "$4" -eq 0; '
+                )
+            else:
+                operation = (
+                    'rm -f /data/.qualification-fill; '
+                    'set -- $(df -Pk /data | tail -n 1); test "$4" -gt 0; '
+                )
+            state = remote(hosts[2], bash(["docker", "exec", target, "sh", "-ec",
+                verify + operation + 'printf "%s\n" "$4"']), timeout=30)
+            print(json.dumps({"stage": "disk-capacity", "member": 4,
+                "full": enabled, "availableKiB": int(state.stdout.strip())}), flush=True)
+
         def partition(enabled):
             for index, host in enumerate(hosts):
                 destinations = [1, 2, 3] if index == 2 else [4]
@@ -231,7 +266,8 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
             from cross_host_product import run_product
             run_product(args.product_image, hosts, sources, local, root, network, stamp, image,
                         base_local, ip, nodeip, remote, bash, ssh_opts, parallel, partition, operate,
-                        take_over_only=args.product_takeover_only, partition_only=args.product_partition_only)
+                        take_over_only=args.product_takeover_only, partition_only=args.product_partition_only,
+                        disk_fault=(lambda: disk_full(True), lambda: disk_full(False)) if args.member_disk_full else None)
             raise SystemExit(0)
         def invoke(phase, previous=None):
             args=["node",str(sources/"cross-host-probe.mjs"),f"{local}/config.json",phase]
@@ -320,6 +356,8 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
         if args.member_restart_runs:
             restart = phases["member-restart"]
             phases = {f"member-restart-{n}": restart for n in range(1, args.member_restart_runs + 1)}
+        if args.member_disk_full:
+            phases = {"member-disk-full": (lambda: disk_full(True), lambda: disk_full(False))}
         for phase,(down,up) in phases.items():
             def fault():
                 note(phase,"fault-start")

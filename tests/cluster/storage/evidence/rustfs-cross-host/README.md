@@ -107,7 +107,44 @@ node snapshots were readable and showed one holder for the observed shard. All f
 gateways agreed on the listing and bytes of the 12 observed revision keys.
 [Raw ownership handoff records](product-owner-handoff.jsonl)
 
-The first-read 503 after readiness and the failed deployment attempts leave distributed
-qualification open. Disk pressure was outside these runs. The fault pass used the product's
-general storage contract rather than reproducing individual upstream reports.
-[Upstream lock assessment](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7386857782)
+## Product deployment recovery
+
+A repeat with member-only network isolation checked the active Worker version
+and version list after each fault. When a deployment had returned an error and
+both fields still matched the pre-fault state, the runner resubmitted the same
+explicit version once.
+
+| Fault | Initial version PUT | After-healing action | One new version served through three ingresses | Acknowledged keys read back through three ingresses |
+| --- | ---: | --- | --- | ---: |
+| Configured gateway restarted | 503 reading the definition | Resubmitted once | Yes | 15 |
+| Another member paused | 200 | Checked the committed version | Yes | 27 |
+| Members partitioned 3/1 | 503 waiting for a storage response | Resubmitted once | Yes | 36 |
+| Entire store restarted | 503 reading the definition | Resubmitted once | Yes | 47 |
+
+All three initially failed submissions left the prior active version and version
+list in place when inspected after healing. The results show how the operator can
+recover by checking state before resubmitting. The runner performs the resubmission.
+[Deployment recovery records](product-deployment-recovery.jsonl)
+
+## One full storage volume
+
+The fixture used a dedicated 256 MiB tmpfs for member 4 and measured zero free
+blocks during the fault. In the direct S3 run, five of ten conditional races
+overlapped the full-volume window. None had two winners. After releasing the
+filler, all four gateways returned the acknowledged bytes for all 18 keys
+(72 successful reads). [Storage records](storage-member-disk-full.jsonl)
+
+The first product attempt used gateway 4 and timed out waiting for a storage
+response on the initial deployment, before the disk was filled. The repeat used
+gateway 1 for the control plane and successfully applied the disk fault on member 4.
+All seven Durable Object writes that overlapped the fault were acknowledged.
+The deployment started while the disk was full and returned success after space
+was restored. All three product ingresses served the one new version and returned
+all 15 acknowledged keys. After recovery the observed holder, revision listing
+and revision bytes agreed, across three product nodes and four storage gateways
+respectively. This tests capacity exhaustion rather than slow physical I/O.
+[Initial baseline receipt](product-disk-fixture-baseline-timeout.jsonl) ·
+[Product disk fault records](product-member-disk-full.jsonl)
+
+See the [distributed qualification result](qualification.md) for what can be
+concluded from these observations, including the failed first-read gate.

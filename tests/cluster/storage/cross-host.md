@@ -16,6 +16,12 @@ Use `--member-restart-runs 3` for a standalone repeat of the member restart case
 the same topology. Each round uses distinct object keys. If the first read-back
 fails, the runner checks those keys again and preserves the original failure.
 
+Use `--member-disk-full` with or without `--product-image` to test a full member
+volume. The runner mounts a dedicated 256 MiB tmpfs on member 4, confirms the size
+and filesystem type, fills that mount, and verifies zero free blocks. It removes the
+filler before checking recovery. The other three members use normal test volumes.
+The product case configures its control plane to use member 1 while member 4 is full.
+
 ```sh
 docker pull rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
 python3 tests/cluster/storage/cross-host-storage.py HOST_A HOST_B HOST_C > storage-trial.log
@@ -62,6 +68,10 @@ lock quorum. A read-back can include the S3 error code, error cause and request 
 provides them. The product run records the control-plane method and route category for each
 deploy request, alongside the API error and storage operation if the response identifies it.
 These records distinguish the pre-deploy lookup from the version upload and activation request.
+After healing, the product runner reads the active version and version list. It
+resubmits a failed deployment once only when both match the state before the fault.
+It checks that exactly one new version is registered and served through all three
+ingresses, and reads back the acknowledged Durable Object keys and revision objects.
 
 The log uses synthetic keys, status codes and payload hashes. Credentials are generated for the
 test, passed over SSH, and kept in temporary files removed during teardown. Run the storage
