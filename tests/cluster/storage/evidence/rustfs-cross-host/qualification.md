@@ -21,8 +21,10 @@ post-healing reads. [Diagnosis and receipts](diagnosis.md)
 Coworkerd already retries S3 GETs and listings that return `503 SlowDown` or
 `503 ServiceUnavailable`. The shared client defaults to three retries with jittered
 backoff and a recovery deadline starting at the first qualifying 503. A caller can
-impose a shorter deadline. GETs with a 503 that has no recognized S3 error code
-return an explicit error to their caller.
+impose a shorter deadline. A bare 503 returns to a GET or listing caller immediately. RustFS returned 19
+503s without an S3 code during the direct fault run. The old first-read receipt
+cannot establish whether its 503 carried a code. The product retry gap is tracked
+in [#343](https://github.com/coworkerd/coworkerd/issues/343).
 [Retry classification and budget](https://github.com/coworkerd/coworkerd/blob/1e4192a4a6adf4faaa4d86cd3afb5f6de197c701/common/object-store.c%2B%2B#L212) ·
 [Send loop](https://github.com/coworkerd/coworkerd/blob/1e4192a4a6adf4faaa4d86cd3afb5f6de197c701/common/object-store.c%2B%2B#L443) ·
 [Client defaults](https://github.com/coworkerd/coworkerd/blob/1e4192a4a6adf4faaa4d86cd3afb5f6de197c701/common/object-store.h#L42)
@@ -40,8 +42,10 @@ The outcome run included 48 direct S3 races. Thirty-seven had one winner. All
 writer got a success response. Ten left the original state intact. In the
 eleventh, a conditional create during the 3/1 partition reached storage and its
 client received no HTTP response. All four gateways subsequently returned that
-writer's bytes. The hash of a different writer that received `503 ServiceUnavailable`
-was absent from those reads. This is a transport ambiguity resolved by read-back.
+writer's bytes. Across the run, the bytes of all 31 writers that received explicit
+503 responses were absent. Twelve responses carried `ServiceUnavailable` and 19
+carried no S3 code. The applied write had no HTTP response, and read-back settled
+its outcome.
 [Direct S3 outcome receipts](storage-write-outcomes.jsonl)
 
 In the product repeat, five Durable Object write requests returned 503. After
@@ -67,9 +71,11 @@ resubmission. In the outcome repeat, the resubmission after the whole-store
 restart itself returned 503 while waiting for an object-store response. The
 active version and version list then showed the new version once, all three
 ingresses served it, and all four gateways agreed on the revision listings and
-bytes. The operator can settle an ambiguous deployment response by checking
-version state before deciding whether to resubmit. The receipt does not identify
-the precise storage request that timed out.
+bytes. This is a product reporting gap. The deployment returned a failure after
+a timeout even though the version took effect. The evidence harness resolved the
+outcome by reading version state. Product-side resolution is tracked in
+[#344](https://github.com/coworkerd/coworkerd/issues/344). The receipt does not
+identify the precise storage request that timed out.
 [Deployment recovery records](product-deployment-recovery.jsonl) ·
 [Outcome repeat](product-write-outcomes.jsonl)
 
