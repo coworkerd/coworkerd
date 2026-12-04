@@ -10,6 +10,7 @@ before response headers and returned the request ID when released.
 
 | Route | First observed resource refusal | Confirmed held population | Ordinary HTTP and open sockets | Recovery |
 | --- | --- | --- | --- | --- |
+| Stateless WebSocket forwarded to a peer, stock descriptor limits | Execution peer's pre-dispatch `OVERLOADED`, `ordinary admission resource unavailable: memory` | 2,080–2,112 sockets on the execution peer in three runs with matching receipts | Plain HTTP and new upgrades went through another node. One run verified an echo on the original peer at the refusal. In another, process replacement closed the existing load and control sockets with 1001 before the boundary echo | Plain HTTP, a new socket echo and an upgrade on the alternate node worked within 79 ms from the start of release in the final run |
 | Stateless WebSocket forwarded to a peer, node descriptor limit 4,096 | HTTP 503, `WEBSOCKET_NODE_CAPACITY`, `node descriptors` at ingress | 1,456 open at the first receipt and 1,469 after the remaining in-flight handshakes settled | Independent and same-Worker HTTP returned 200. The control socket and a socket forwarded to the peer echoed | Fresh upgrade reached the same peer after 365 ms from the start of release |
 | WebSocket accepted by a Durable Object without hibernation | HTTP 503, `OVERLOADED`, `node memory` on the WebSocket line | 912 open at the first receipt and after the batch | Independent and same-object HTTP returned 200. The control socket and a socket on the loaded object echoed | Fresh upgrade reached the same object after 541 ms from the start of release |
 | Stateless Worker waiting for upstream headers | HTTP 502, `EGRESS_FAILED: node egress memory`, after the Worker started | 1,479 at the private upstream | Independent and same-Worker HTTP returned 200. The control socket echoed | HTTP and echo recovered within 1,031 ms from the start of release. A fresh wait reached the upstream and returned its ID |
@@ -19,6 +20,14 @@ The WebSocket and Durable Object HTTP 503 receipts identify a rejection before
 dispatch. For the stateless upstream route the Worker had already called
 `fetch()` when the node refused its egress reservation. Its 502 is an
 application response that preserves the egress error.
+
+The initial stock forwarded attempt recorded 2,080 process-replacement
+closes but lost the refusal receipt because its probe stopped at the closed
+socket. The reruns preserve the execution peer's receipt before checking
+echo and recovery. Two early fixture runs imposed stronger recovery
+requirements than service availability by requiring normal close on
+every socket and a return to the same peer. The final run explicitly
+records process replacement and the node that serves the fresh upgrade.
 
 The non-hibernating WebSocket held a single warm object and used
 `WebSocket.accept()`. At the boundary the node sampled 344,994,320 bytes of
@@ -32,7 +41,8 @@ cgroup had headroom and recorded zero OOM kills.
 Subtract the median of three 32-wait samples from the median of three 128-wait
 samples and divide by 96. Compare each process at the same PID and generation.
 RSS includes resident allocator pages. The samples measure whole-process costs
-and do not resolve live allocations, buffers or stacks individually.
+and do not resolve live allocations, buffers or stacks individually. The
+forwarded cost row comes from the run with a 4,096-descriptor node limit.
 
 | Route and process | RSS KiB per wait | FDs per wait | Threads per wait |
 | --- | ---: | ---: | ---: |
@@ -68,10 +78,21 @@ The production image ID was
 The daemon SHA-256 was `7818b9e176a7212e9df24f64674ba132f983fbd97b559dc221d62484d46bff83`
 and the threaded kernel SHA-256 was
 `a0a1cec8be5b00909e872d9e078176d80b0128cf810db49a4cd32d9631a2841c`.
-Node.js was 22.18.0. Each run records its own fixture hash and process/PID
-evidence. The initial fixture source was `b9d434850449`; the reruns that
-record close reasons and can check recovery through a process replacement
-used `d15c95bb1f40` with the same runtime image.
+The control plane and launcher SHA-256 values were
+`af1559ed2da93add064ee235f54893359c1eb391a4fadd31a35ee699d6793578` and
+`9b4732c592a83cfe067ce021a8c4c34f238e6850e071786d2796637a90c36fd4`.
+The sidecar image was
+`sha256:b3306ccb2b2bac748e9a42f51a5a70e563e92e5caf3e0aa2a2272466a08b9be6`.
+Node.js was 22.18.0. Each archived run records its fixture SHA-256 and
+process/PID evidence. All fixture revisions used the same runtime image.
+
+- Initial runs: `b9d4348504499cd626431c78a3c89222adfe395e`.
+- Descriptor-constrained forward, both upstream reruns and the first stock peer receipt:
+  `d15c95bb1f4075899142d091e15116d2378ece7c`.
+- Stock forwarded close-through-replacement rerun: `954b8c11030603b1dc3c91c2b0c4fad6aa2cb884`.
+- Stock forwarded reroute and service recovery: `a576c67c44fef9d66a66ce2a1d79a5a34cf6a447`.
+
+[Run receipts, sample values and preserved failures](readings.json.gz)
 
 Use the [cluster requirements](../../../tests/cluster/README.md#requirements-and-commands)
 and its `COWORKERD_CLUSTER_RELEASE_IMAGE` override to reuse the product image.
@@ -80,6 +101,7 @@ The fixture starts and removes its own cluster and checks its own route.
 ```sh
 # Set kernel to the verified archive directory.
 ulimit -n 16384
+node tests/cluster/waiting-route-capacity.mjs "$kernel" forwarded-websocket forwarded-stock.jsonl
 COWORKERD_FILL_NOFILE=4096 node tests/cluster/waiting-route-capacity.mjs "$kernel" forwarded-websocket forwarded.jsonl
 node tests/cluster/waiting-route-capacity.mjs "$kernel" durable-websocket durable-socket.jsonl
 node tests/cluster/waiting-route-capacity.mjs "$kernel" stateless-upstream stateless-upstream.jsonl
