@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.6.1 (2026-12-05)
+
+0.6.1 changes how calls execute. A call that waits holds no thread, no call slot and no connection of its
+own, and a node admits work by memory and descriptors. See the [0.6.1 release notes](docs/releases/0.6.1.md).
+
+- **Behavior change.** A stateless Worker runs on the event loop of an isolate copy, and each call is a task
+  on that loop. A copy has one thread while it has work. A call that waits for an upstream, streams a
+  response or holds a WebSocket keeps its state and shares that thread. A Worker that keeps a copy busy gets
+  further copies when cores and memory allow. Up to 0.6.0 each call had a thread of its own.
+  [Execution model](docs/execution-model.md)
+
+- A Worker that streams a response in freshly allocated chunks is no longer ended with
+  `MEMORY_LIMIT_EXCEEDED` under load, as it was in 0.6.0. The memory limit is applied after V8 has
+  collected and retried the allocation, and a buffer that is already freed is no longer counted twice.
+  [#317](https://github.com/coworkerd/coworkerd/issues/317)
+
 - **Behavior change.** Memory, age and request count no longer trigger process rotation. Remove
   `rotation.residentBytes`, `rotation.maxAgeMs` and `rotation.maxRequests` and their environment equivalents
   before starting a node. Resource refusal, idle reclaim and invocation limits handle memory pressure.
@@ -46,7 +62,7 @@
   `/v1` version objects report it as `workerdCommit` wherever they expose kernel provenance. The legacy
   `workerdUpstream`, `patchSeries` and `patchSeriesSha256` keys remain in the responses that previously included
   them and return `null` from current daemons. The control plane forwards values reported by older nodes.
-  The published 0.6.0 kernel archives are reused. [Kernel contribution and release workflow](docs/kernel.md)
+  [Kernel contribution and release workflow](docs/kernel.md)
 
 - Durable admission now accounts for retained memory and actual descriptors. The compatibility field
   `processPool.inFlightLimit` no longer sets a durable call ceiling, and startup configuration no longer
@@ -62,6 +78,44 @@
   bucket's format. If the marker cannot be read, that one operation fails and can be retried when
   the store answers, and the node keeps running. Until now a node compared the marker only when
   it started. [Troubleshooting](docs/guide/install.md#10-troubleshooting)
+
+- The object-store client retries transient answers, where 0.6.0 took a 503 as final. GET, HEAD and listings
+  retry HTTP 500, 502, 503 and 504. After such an answer a conditional create reads its key back, and sends
+  the PUT again only after a 404. The default is three retries with randomized backoff (`storage.max503Retries`,
+  `storage.operationTimeoutMs`, `storage.retryInitialBackoffMs`, `storage.retryMaxBackoffMs`).
+  `coworkerd check storage` reports each failed concurrent create with its status. [Object store retries](docs/guide/install.md#object-store-retries)
+
+- A node at its own memory line refuses ordinary requests with `503 OVERLOADED` and reason `node memory`,
+  or `node memory sample unavailable` when its last reading is older than 1.5 seconds. The node state reports
+  `memory.daemonSampleAgeMs`, `memory.daemonOrdinaryRefusal` and `memory.daemonWebSocketRefusal`. When the
+  node reaches its egress memory limit during a Worker's upstream call, the Worker's `fetch()` rejects with
+  `EGRESS_FAILED: node egress memory`. [Inbound WebSocket capacity](docs/guide/install.md#inbound-websocket-capacity)
+
+- RustFS 1.0.7 with four members on three hosts passed the correctness criteria under member, network, disk
+  and whole-store faults. The install guide states the scope.
+  [RustFS evaluation](docs/guide/install.md#rustfs-evaluation) · [#318](https://github.com/coworkerd/coworkerd/issues/318)
+
+- Both published system call tables can be enforced. In 0.6.0, enforcing both could kill a child process
+  before it was ready. The tables now include a reviewed list of calls that depend on the host, and the
+  release's package test runs every process class with both tables in `enforce`. The defaults do not change.
+  [System call allowlist](docs/guide/install.md#system-call-allowlist) · [#163](https://github.com/coworkerd/coworkerd/issues/163)
+
+- When storage is unreachable while a Durable Object opens or its root is prepared, the tenant sees the
+  storage error. 0.6.0 answered `internal error`. [#54](https://github.com/coworkerd/coworkerd/issues/54)
+
+- A burst of first opens of Durable Objects no longer leaves other calls and the node's state endpoint
+  waiting for seconds. The ingress listener and cold routing no longer wait for the node's event loop to go
+  idle, and the file work of rebuilding an object runs off that loop.
+  [#174](https://github.com/coworkerd/coworkerd/issues/174) · [#22](https://github.com/coworkerd/coworkerd/issues/22)
+
+- A warm isolate no longer keeps a record for each thread that has left it.
+  [#170](https://github.com/coworkerd/coworkerd/issues/170)
+
+- First-run fixes from the 0.6.0 package. The control plane answers `GET /__coworkerd/ready`, which the
+  Compose health check uses. Database create and delete results carry `tenantIndexRevision`, and `cowctl`
+  waits on it. `cowctl d1 create` prints its heading before the progress lines, and `cowctl` says how to
+  store a new credential. The sandbox Compose file takes a named AppArmor profile from
+  `COWORKERD_SANDBOX_APPARMOR_PROFILE`. The quickstart and the install guide are corrected. [#177](https://github.com/coworkerd/coworkerd/issues/177) · [#182](https://github.com/coworkerd/coworkerd/issues/182)
 
 ## 0.6.0 (2026-11-29)
 
