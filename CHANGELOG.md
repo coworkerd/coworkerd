@@ -80,10 +80,16 @@ own, and a node admits work by memory and descriptors. See the [0.6.1 release no
   it started. [Troubleshooting](docs/guide/install.md#10-troubleshooting)
 
 - The object-store client retries transient answers, where 0.6.0 took a 503 as final. GET, HEAD and listings
-  retry HTTP 500, 502, 503 and 504. A conditional create reads its key back after such an answer or a lost
-  reply, and sends the PUT again only after a 404. The default is three retries with randomized backoff
-  (`storage.max503Retries`, `storage.operationTimeoutMs`). `coworkerd check storage` reports each failed
-  concurrent create with its status. [Object store retries](docs/guide/install.md#object-store-retries)
+  retry HTTP 500, 502, 503 and 504. After such an answer a conditional create reads its key back, and sends
+  the PUT again only after a 404. The default is three retries with randomized backoff (`storage.max503Retries`,
+  `storage.operationTimeoutMs`, `storage.retryInitialBackoffMs`, `storage.retryMaxBackoffMs`).
+  `coworkerd check storage` reports each failed concurrent create with its status. [Object store retries](docs/guide/install.md#object-store-retries)
+
+- A node at its own memory line refuses ordinary requests with `503 OVERLOADED` and reason `node memory`,
+  or `node memory sample unavailable` when its last reading is older than 1.5 seconds. The node state reports
+  `memory.daemonSampleAgeMs`, `memory.daemonOrdinaryRefusal` and `memory.daemonWebSocketRefusal`. When the
+  node reaches its egress memory limit during a Worker's upstream call, the Worker's `fetch()` rejects with
+  `EGRESS_FAILED: node egress memory`. [Inbound WebSocket capacity](docs/guide/install.md#inbound-websocket-capacity)
 
 - RustFS 1.0.7 with four members on three hosts passed the correctness criteria under member, network, disk
   and whole-store faults. The install guide states the scope.
@@ -107,8 +113,9 @@ own, and a node admits work by memory and descriptors. See the [0.6.1 release no
 
 - First-run fixes from the 0.6.0 package. The control plane answers `GET /__coworkerd/ready`, which the
   Compose health check uses. Database create and delete results carry `tenantIndexRevision`, and `cowctl`
-  waits on it. `cowctl d1 create` prints its heading before the progress lines. The quickstart and the
-  install guide are corrected. [#177](https://github.com/coworkerd/coworkerd/issues/177) · [#182](https://github.com/coworkerd/coworkerd/issues/182)
+  waits on it. `cowctl d1 create` prints its heading before the progress lines, and `cowctl` says how to
+  store a new credential. The sandbox Compose file takes a named AppArmor profile from
+  `COWORKERD_SANDBOX_APPARMOR_PROFILE`. The quickstart and the install guide are corrected. [#177](https://github.com/coworkerd/coworkerd/issues/177) · [#182](https://github.com/coworkerd/coworkerd/issues/182)
 
 ## 0.6.0 (2026-11-29)
 

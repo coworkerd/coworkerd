@@ -99,7 +99,7 @@ the sample. The numbers describe this Worker and its HTTP connections. Separatel
 measurements, the released kernel reserves 68 MiB plus 256 KiB per configured native call slot
 against the process memory budget at startup. That reservation reduces the budget available
 to resident Workers, including when the pool is idle. The daemon also sizes task and descriptor
-headroom for quarantine and replacement generations. [Installation guide](guide/install.md#waiting-call-capacity)
+headroom for quarantine and replacement generations. [Installation guide](guide/install.md#waiting-call-admission)
 
 ## Reproduction
 
