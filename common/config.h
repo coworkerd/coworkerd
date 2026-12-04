@@ -261,8 +261,8 @@ struct ServerConfig {
   uint32_t rejectionAvoidMs = 100;
   uint32_t connectBackoffMs = 100;
   std::string loadBandForTest = "green";
-  // placement.subcalls: "home" (the default) or "local" (the calling node first), see the schema.
-  std::string subcalls = "home";
+  // placement.subcalls: "local" (the default: the calling node first) or "home", see the schema.
+  std::string subcalls = "local";
   bool memoryWatermarkEnabled = true;
   uint64_t memoryBudgetBytes = 0;
   HostCheckConfig hostCheck;
