@@ -912,7 +912,7 @@ struct ServerConfig {
     connectTimeoutMs @7 :UInt32 = 2000;
     readTimeoutMs @8 :UInt32 = 5000;
     createTimeoutMs @9 :UInt32 = 30000;
-    # Recovery budget starts at the first retryable 503 for a request or listing page. Zero derives the budget
+    # Recovery budget starts at the first retryable HTTP failure for a request or listing page. Zero derives the budget
     # from phase timeouts and the backoff settings.
     operationTimeoutMs @10 :UInt32 = 0;
     max503Retries @11 :UInt32 = 3;

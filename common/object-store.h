@@ -39,9 +39,9 @@ struct ObjectStoreConfig {
   uint32_t idleConnections = 64;
   uint32_t idleConnectionMs = 2000;
   uint32_t writeIdleConnectionMs = 1000;
-  // Budget starting at the first retryable 503 for one request or listing page. Zero derives it from the phase settings.
+  // Budget starting at the first retryable HTTP failure for one request or listing page. Zero derives it from the phase settings.
   uint32_t operationTimeoutMs = 0;
-  uint32_t max503Retries = 3;
+  uint32_t max503Retries = 3;  // Retry budget for transient HTTP responses.
   uint32_t retryInitialBackoffMs = 100;
   uint32_t retryMaxBackoffMs = 400;
 
@@ -145,7 +145,7 @@ struct CreateResult {
   // The create's outcome required reading the key after an ambiguous answer or a transport failure.
   bool readBack = false;
   uint32_t retries = 0;  // Additional conditional PUTs actually attempted.
-  bool confirmedAfter503 = false;  // Read-back confirmed our bytes after a retryable PUT reply.
+  bool confirmedAfter503 = false;  // Read-back confirmed our bytes after an HTTP 503 PUT reply.
 };
 
 // The terminal failure of create(), with the HTTP status, filtered S3 code, a fixed request category and retry count.
@@ -256,8 +256,8 @@ private:
   Lane lanes[2];
   kj::TimePoint recoveryDeadline(bool create = false) const;
   // Returns false when the limit or the operation deadline leaves no time for another attempt.
-  kj::Promise<bool> waitToRetry503(uint32_t retries, kj::TimePoint deadline);
-  // A read-back inherits the create's 503 budget when one is running. Otherwise a retryable reply starts its own.
+  kj::Promise<bool> waitToRetryTransient(uint32_t retries, kj::TimePoint deadline);
+  // A read-back inherits the create's HTTP retry budget when one is running. Otherwise a retryable reply starts its own.
   kj::Promise<ObjectResponse> send(Call call, kj::Maybe<kj::TimePoint> deadline = kj::none);
   // One attempt, every phase bounded (connect, write, answer, each read): on a kept connection of the call's lane
   // unless `fresh` or none is young enough for it, else on a new one, with an HTTP client of its
