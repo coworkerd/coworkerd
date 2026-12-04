@@ -11734,7 +11734,7 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
   }
   if (nativeGenerations != 0) {
     constexpr uint64_t minimumMemory = 72ull << 20;
-    KJ_REQUIRE(pool.threadedMemoryBytes - std::min<uint64_t>(pool.threadedMemoryBytes / 10, 8ull << 20) > minimumMemory,
+    KJ_REQUIRE(coworkerd::ordinaryProcessRssAdmissionLine(pool.threadedMemoryBytes) > minimumMemory,
         "native process memory budget leaves no room for a Worker", minimumMemory, pool.threadedMemoryBytes);
   }
   for (auto [name, field] : {std::pair{"COWORKERD_IDLE_EVICT_MS", &pool.idleEvictMs},
@@ -11743,22 +11743,6 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
                              std::pair{"COWORKERD_ROTATION_BINARY_CHECK_MS", &pool.rotationBinaryCheckMs},
                              std::pair{"COWORKERD_ROTATION_RETRY_MS", &pool.rotationRetryMs}})
     *field = static_cast<uint32_t>(environmentUnsigned(name, *field, UINT32_MAX));
-  for (auto [name, field] : {std::pair{"COWORKERD_ROTATION_MAX_AGE_MS", &pool.rotationMaxAgeMs},
-                             std::pair{"COWORKERD_ROTATION_MAX_REQUESTS", &pool.rotationMaxRequests},
-                             std::pair{"COWORKERD_ROTATION_RESIDENT_BYTES", &pool.rotationResidentBytes}})
-    *field = environmentUnsigned(name, *field, UINT64_MAX);
-  if (std::getenv("COWORKERD_ROTATION_RESIDENT_BYTES")) {
-    pool.rotationResidentBytesDefault = false;
-    pool.rotationResidentBytesSource = "environment";
-  }
-  // The memory threshold nobody gave: 70% of this node's memory, so that a process whose memory keeps growing is
-  // replaced before the node's memory runs out, whatever else rotates it.
-  if (pool.rotationResidentBytesDefault) {
-    const auto [bytes, source] = coworkerd::MemoryWatermark::nodeMemory(config.memoryBudgetBytes);
-    pool.rotationResidentBytes = bytes / 10 * 7;
-    pool.rotationResidentBytesDefault = false;
-    pool.rotationResidentBytesSource = "default: 70% of " + source + " (" + std::to_string(bytes) + " bytes)";
-  }
   if (const char* mode = std::getenv("COWORKERD_SANDBOX_MODE")) pool.sandboxMode = mode;
   if (const char* mode = std::getenv("COWORKERD_SANDBOX_SYSCALLS")) pool.syscallsMode = mode;
   if (const char* path = std::getenv("COWORKERD_SANDBOX_ALLOWLIST")) pool.allowlistPath = path;
@@ -11858,8 +11842,7 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
       << ",\"watchdog\":" << b(p.watchdog) << ",\"idleEvictMs\":" << p.idleEvictMs
       << "},\"limits\":{\"cpuLimitMs\":" << p.cpuLimitMs << ",\"memoryLimitMiB\":" << p.memoryLimitMiB
       << "},\"rotation\":{\"drainTimeoutMs\":" << p.rotationDrainTimeoutMs << ",\"termGraceMs\":" << p.rotationTermGraceMs
-      << ",\"binaryCheckMs\":" << p.rotationBinaryCheckMs << ",\"maxAgeMs\":" << p.rotationMaxAgeMs << ",\"maxRequests\":" << p.rotationMaxRequests
-      << ",\"residentBytes\":" << p.rotationResidentBytes << ",\"residentBytesSource\":" << q(p.rotationResidentBytesSource)
+      << ",\"binaryCheckMs\":" << p.rotationBinaryCheckMs
       << ",\"retryMs\":" << p.rotationRetryMs
       << "},\"sandbox\":{\"mode\":" << q(p.sandboxMode) << ",\"launcherPath\":" << q(p.launcherPath)
       << ",\"protectionKeys\":" << q(p.protectionKeys)

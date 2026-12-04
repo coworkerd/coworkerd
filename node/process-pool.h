@@ -71,6 +71,7 @@ public:
   bool cpuLimitExceeded() const;
   bool memoryLimitExceeded() const;
   bool processMemoryPressure() const;
+  void noteNativeAdmitted() const;
   const std::string processId;
   const uint64_t generation;
   std::string invocationId, treeId, workerId, versionId;

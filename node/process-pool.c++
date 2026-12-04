@@ -1184,7 +1184,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           if (threadedDurable) recordAdmissionRefusal(name);
           if (!threadedDurable && denial.owner == Owner::PROCESS &&
               (denial.resource == Resource::MEMORY || denial.resource == Resource::DESCRIPTORS))
-            refuseCapacity(kj::str("ordinary admission resource unavailable: ", name));
+            refuseCapacity(denial.resource == Resource::MEMORY ? ORDINARY_PROCESS_MEMORY_REFUSAL
+                : "ordinary admission resource unavailable: descriptors");
           refuseCapacity(name);
         }
         if (denial.reason == Reason::LEASE_EXPIRED) {
@@ -1230,6 +1231,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
       KJ_REQUIRE(!sqlCall || !sqlCall->sqlClientGone, "SQL client disconnected before native application entry");
       cancelPendingSql.cancel();
       traceOpen("prepared");
+      call->noteNativeAdmitted();
       if (refused.get() != nullptr) refused->fulfill(PreExecutionRefusal::NONE);
       ready->fulfill();
       co_return kj::mv(prepared.dispatcher);
@@ -1799,6 +1801,7 @@ struct ProcessGeneration {
   uint32_t completedDurableResponses = 0;
   uint32_t admissionInFlight() const { return inFlight - completedDurableResponses; }
   uint64_t dispatched = 0;
+  ProcessRssWarning rssWarning;
   std::map<std::string, ProcessCall*> calls;
   // RPC failure may finish the calls before waitpid observes the crash. This is
   // diagnostic data only: it never holds a ProcessCall or delays its release.
@@ -2168,6 +2171,9 @@ ProcessCall::ProcessCall(std::shared_ptr<ProcessGeneration> process,
   ++this->process->inFlight;
 }
 ProcessCall::~ProcessCall() { finish(); }
+void ProcessCall::noteNativeAdmitted() const {
+  if (!process->durable) process->rssWarning.admitted();
+}
 void ProcessCall::sqlClientDisconnected() noexcept {
   sqlClientGone = true;
   if (closeSqlInput) closeSqlInput();
@@ -2367,7 +2373,7 @@ public:
   std::map<uint64_t, RequestState> rotationRequests;
   std::map<std::string, uint64_t> rotationCounts, rotationReasons;
   uint64_t nextRotationId = 1, nextRequestId = 1;
-  double automaticRetryAt = 0, nextMemoryCheck = 0, nextBinaryCheck = 0, nextLauncherCheck = 0;
+  double automaticRetryAt = 0, nextBinaryCheck = 0, nextLauncherCheck = 0;
   double nextThreadStartCheck = 0;
   uint64_t automaticBackoffMs = 0;
   BinaryHasher hasher;
@@ -2495,15 +2501,6 @@ public:
         char* end = nullptr; auto value = std::strtoull(text, &end, 10);
         KJ_REQUIRE(*text && *text != '-' && end && !*end && value <= UINT32_MAX, "invalid process pool override", setting.first);
         *setting.second = static_cast<uint32_t>(value);
-      }
-    }
-    for (const auto& setting : {std::pair{"COWORKERD_ROTATION_MAX_AGE_MS", &this->config.rotationMaxAgeMs},
-                               std::pair{"COWORKERD_ROTATION_MAX_REQUESTS", &this->config.rotationMaxRequests},
-                               std::pair{"COWORKERD_ROTATION_RESIDENT_BYTES", &this->config.rotationResidentBytes}}) {
-      if (auto* text = std::getenv(setting.first)) {
-        char* end = nullptr; auto value = std::strtoull(text, &end, 10);
-        KJ_REQUIRE(*text && *text != '-' && end && !*end, "invalid rotation override", setting.first);
-        *setting.second = value;
       }
     }
     // The node's V8 sandbox plan bounds residents per process whatever the environment asks.
@@ -4105,27 +4102,50 @@ public:
     if (checkThreadStarts) nextThreadStartCheck = now + 500;
     for (size_t i = 0; i < slots.size(); ++i) {
       const auto& p = slots[i].current;
-      // A durable process is never replaced for its age or its requests: its objects would all start again.
       if (!p || p->pid == 0 || p->readyAt == 0 || slots[i].durable) continue;
       if (checkThreadStarts && !p->rotateForThreadStarts) {
         const auto snapshot = p->lifecycle.read(&p->lastThreadStartPublication);
         p->rotateForThreadStarts = snapshot.find("\"rotateForThreadStarts\":true") != std::string::npos;
       }
       if (p->rotateForThreadStarts) enqueueAutomatic(i, "thread-starts");
-      else if (config.rotationMaxAgeMs && now - p->readyAt >= double(config.rotationMaxAgeMs)) enqueueAutomatic(i, "age");
-      else if (config.rotationMaxRequests && p->dispatched >= config.rotationMaxRequests) enqueueAutomatic(i, "requests");
     }
-    if (now >= nextMemoryCheck) {
-      nextMemoryCheck = now + 1000;
-      const auto ordinaryAdmissionLine = config.threadedMemoryBytes -
-          std::min<uint64_t>(config.threadedMemoryBytes / 10, 8ull << 20);
-      for (size_t i = 0; i < slots.size(); ++i) {
-        const auto& p = slots[i].current;
-        const auto threshold = slots[i].durable ? config.rotationResidentBytes :
-            (config.rotationResidentBytes == 0 ? ordinaryAdmissionLine :
-                std::min(config.rotationResidentBytes, ordinaryAdmissionLine));
-        if (p && p->pid > 0 && p->readyAt > 0 && MemoryWatermark::rotationDue(p->pid, threshold))
-          enqueueAutomatic(i, "memory");
+  }
+
+  kj::Promise<void> watchProcessRss() {
+    const auto processBudget = config.threadedMemoryBytes;
+    const auto ordinaryLine = ordinaryProcessRssAdmissionLine(processBudget);
+    auto& timer = provider.getTimer();
+    while (!shuttingDown) {
+      co_await timer.afterDelay(1 * kj::SECONDS);
+      if (shuttingDown) break;
+      std::vector<std::shared_ptr<ProcessGeneration>> processes;
+      std::vector<int> pids;
+      for (const auto& slot : slots) {
+        const auto& p = slot.current;
+        if (!p || p->pid <= 0 || p->state != "ready") continue;
+        processes.push_back(p);
+        pids.push_back(p->pid);
+      }
+      if (pids.empty()) continue;
+      auto samples = co_await backgroundValue([pids] {
+        std::vector<uint64_t> rss;
+        rss.reserve(pids.size());
+        for (int pid : pids) rss.push_back(MemoryWatermark::residentBytes(pid));
+        return rss;
+      });
+      if (shuttingDown) break;
+      const auto now = mono();
+      for (size_t i = 0; i < processes.size(); ++i) {
+        auto& p = *processes[i];
+        if (p.pid != pids[i] || p.state != "ready") continue;
+        const auto limit = p.durable ? processBudget : ordinaryLine;
+        if (auto elapsed = p.rssWarning.observe(now, samples[i], limit, !p.durable)) {
+          std::cout << "[process-rss] {\"event\":\"sustained\",\"processId\":\"" << p.id
+              << "\",\"processClass\":\"" << processClass(p) << "\",\"generation\":" << p.generation << ",\"pid\":" << p.pid
+              << ",\"rssBytes\":" << samples[i] << ",\"limitBytes\":" << limit
+              << ",\"limitKind\":\"" << (p.durable ? "slot-budget" : "admission") << "\",\"aboveMs\":" << uint64_t(*elapsed)
+              << ",\"observedAtUnixMs\":" << wall() << "}" << std::endl;
+        }
       }
     }
   }
@@ -4472,9 +4492,8 @@ public:
     std::ostringstream out;
     out << std::setprecision(17) << "{\"configuration\":{\"drainTimeoutMs\":" << config.rotationDrainTimeoutMs
         << ",\"termGraceMs\":" << config.rotationTermGraceMs << ",\"binaryCheckMs\":" << config.rotationBinaryCheckMs
-        << ",\"maxAgeMs\":" << config.rotationMaxAgeMs << ",\"maxRequests\":" << config.rotationMaxRequests
-        << ",\"residentBytes\":" << config.rotationResidentBytes << ",\"residentBytesSource\":\""
-        << escape(config.rotationResidentBytesSource) << "\",\"retryMs\":" << config.rotationRetryMs
+        << ",\"maxAgeMs\":0,\"maxRequests\":0,\"residentBytes\":0,\"residentBytesSource\":\"removed\""
+        << ",\"retryMs\":" << config.rotationRetryMs
         << ",\"concurrency\":1},\"binary\":{\"path\":\"" << escape(config.threadedExecutable)
         << "\",\"sha256\":\"" << hasher.lookup(configuredBinary)
         << "\",\"checks\":" << binaryChecks << ",\"changes\":" << binaryChanges << ",\"changedAtUnixMs\":" << binaryChangedAtUnixMs
@@ -4512,6 +4531,7 @@ ProcessPool::ProcessPool(ProcessPoolConfig config,
         std::move(bindingAddress), std::move(sourceAddress), provider, eventPort, headers, suspects, configuredNodeMemory)) {}
 ProcessPool::~ProcessPool() noexcept(false) = default;
 kj::Promise<void> ProcessPool::run() {
+  impl->tasks.add(impl->watchProcessRss());
   if (impl->config.durableProcesses > 0 && !impl->config.threadedDurableTestStorage) impl->tasks.add(impl->watchUnconfirmedCloses());
   while (true) {
     impl->refresh();
@@ -4919,6 +4939,8 @@ OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, kj::StringPtr des
   // From this send onward, a lost connection or a dead child is never retried.
   auto result = p->runtime->open(descriptor, std::move(nativeProps), kj::mv(budgetLifetime), [call] { call->dispatched = true; }, [call](PreExecutionRefusal reason, kj::StringPtr message) {
     call->preExecutionRefusal = reason;
+    if (reason == PreExecutionRefusal::CAPACITY && message == ORDINARY_PROCESS_MEMORY_REFUSAL)
+      call->process->rssWarning.memoryRefused();
     if (call->threadedDurableRole()) call->dispatched = false;
     if (call->onNativeRefused) call->onNativeRefused(reason, message);
   }, threadedSql ? call : nullptr, std::move(requestLease), call, std::move(pendingDurableAdmission));

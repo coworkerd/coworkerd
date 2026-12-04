@@ -110,11 +110,23 @@ An ordinary or quarantine slot is replaced by a new generation in steps, at most
 3. drain the old generation until its calls and request contexts -- `waitUntil` work included -- have ended, for at most `rotation.drainTimeoutMs` (30 s); what is still running then is killed and ends as `RESULT_UNCERTAIN`;
 4. close the node's connections to it, send SIGTERM, and SIGKILL after `rotation.termGraceMs` (5 s).
 
-**Triggers**: the content of the workerd file changes (checked every `rotation.binaryCheckMs`, 1 s); by hand (`POST /__coworkerd/rotate`, `coworkerd-apiserver tool rotate`); a generation's resident memory reaches `rotation.residentBytes` -- by default 70% of the node's memory: its container's `memory.max`, else `memoryBudgetBytes`, else the machine's, which the state endpoint names (`processes.rotation.configuration.residentBytesSource`); and, both off by default, a generation ready for `rotation.maxAgeMs` or one that took `rotation.maxRequests` calls. A failed automatic rotation is retried after `rotation.retryMs` (5 s), doubling. Durable processes use a different sequence: stop new dispatch, close connections and drain the old generation, exit it, then start and wait for its replacement. Incoming object calls may wait for that replacement. They rotate on binary changes, manual rotation, the memory threshold and the secret dictionary (below), never on age or request count even when those triggers are configured. Quarantine processes rotate too; replacing the launcher does not trigger a rotation. A request that lasts longer than the drain period can be cut by a rotation.
+**Triggers.** Workerd executable changes start a rotation (checked every `rotation.binaryCheckMs`, 1 s by default).
+An operator can also request one with `POST /__coworkerd/rotate` or `coworkerd-apiserver tool rotate`.
+A failed automatic rotation is retried after `rotation.retryMs` (5 s), doubling. Exhausted copy-thread starts
+in ordinary or quarantine slots and an unconfirmed storage close in a durable slot have their own recovery rotations.
+Replacing the launcher takes effect on node restart. A durable slot stops dispatch, drains and exits before its
+replacement starts, so it has a single writer for each object's database. Incoming object calls may wait for the replacement.
 
 **The secret dictionary's trigger** (the log writers' dictionary of secret values, [errors](guide/errors.md)): a durable process keeps every secret value it received until its generation is gone. When one tenant's earlier values pinned in a slot's current generation pass 512 KiB, the node rotates that slot (at most once every 10 minutes per slot); the old generation's values leave the dictionary 60 s after it is gone. A tenant that triggers it a second time within an hour rotates nothing: its Durable Object calls with secrets are refused on that node instead (`SECRET_UNAVAILABLE`, its earlier values grow too fast) until the hour has passed, when the next trigger rotates again. A tenant that changes a 1 KiB secret every hour triggers it about every 512 hours. Since every tenant of the slot sees a rotation (its Durable Object calls wait for the new generation, its WebSockets close with `1001`), one tenant can still cause one an hour on its node.
 
-**Why not every hour.** Up to 0.4.0 every process was replaced every hour, because its resident memory kept growing between rotations. The collections of section 4 keep it level -- measured, an hour of the tree of Workers at 15 requests a second per root without rotation on an amd64 machine: the node's processes together rose to 891 MiB in the first 40 minutes and to 894 MiB by the end (0.4.0's, beside them, to 3,205 MiB) -- while a new generation only rebuilt every isolate, with its cold loads and its first, largest collection, and cut the requests longer than the drain. The memory threshold stays as the bound. Rotation is also how workerd is upgraded on a running node; measured, rotating a node's slots under load failed no request.
+**Why processes stay up under load.** Rotation rebuilds the same Workers and incurs cold loads and their first
+collection. It can also interrupt admitted work. Memory pressure is handled by resource refusal, idle-copy reclaim
+and limits on growing invocations. The node exposes each generation's RSS in `/__coworkerd/state`. For ordinary and
+quarantine slots, `[process-rss]` logs a sustained five-second period above the RSS admission line after a process-memory
+refusal, while no new native open is accepted. For durable slots the same log reports five seconds above the memory
+budget planned for the process. The line names the generation, measured RSS, applicable limit and elapsed time.
+Automatic rotation for memory, age and request count has been removed. The node refuses startup if the configuration still specifies
+`rotation.residentBytes`, `rotation.maxAgeMs` or `rotation.maxRequests`, including their environment equivalents.
 
 ## 10. Logs
 
