@@ -490,6 +490,7 @@ try {
     assert.equal(status.plain.status, 200);
     assert.equal(status.sameRoute.status, 200);
     if (durable) assert.match(status.sameRoute.text, /^[a-f0-9-]{36}$/);
+    else if (mayReplace) assert.ok(cluster.nodes.includes(status.sameRoute.text));
     else assert.equal(status.sameRoute.text, warm);
     assert.deepEqual(status.socket, { echo: 'recovered' });
     if (slow) {
@@ -498,7 +499,9 @@ try {
     } else {
       const opened = await openSocket(loadUrl, 0);
       await closeLoadSockets();
-      assert.equal(opened.owner, status.sameRoute.text);
+      if (mayReplace) assert.ok(cluster.nodes.includes(opened.owner), JSON.stringify(opened));
+      else assert.equal(opened.owner, status.sameRoute.text);
+      status.resumedUpgradeOwner = opened.owner;
     }
     return status;
   });

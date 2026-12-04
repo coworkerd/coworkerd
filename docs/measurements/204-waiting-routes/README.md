@@ -1,0 +1,87 @@
+# Waiting routes at the first resource boundary
+
+These are Linux ARM64 readings for [#204](https://github.com/coworkerd/coworkerd/issues/204).
+Each route ran in a fresh Docker cluster. The fixture used default product
+admission and process policies, two CPUs per node, no swap and a 2 GiB memory
+cgroup per node unless stated otherwise. The private slow upstream held requests
+before response headers and returned the request ID when released.
+
+## First refusal and service
+
+| Route | First observed resource refusal | Confirmed held population | Ordinary HTTP and open sockets | Recovery |
+| --- | --- | --- | --- | --- |
+| Stateless WebSocket forwarded to a peer, node descriptor limit 4,096 | HTTP 503, `WEBSOCKET_NODE_CAPACITY`, `node descriptors` at ingress | 1,456 open at the first receipt and 1,469 after the remaining in-flight handshakes settled | Independent and same-Worker HTTP returned 200. The control socket and a socket forwarded to the peer echoed | Fresh upgrade reached the same peer after 365 ms from the start of release |
+| WebSocket accepted by a Durable Object without hibernation | HTTP 503, `OVERLOADED`, `node memory` on the WebSocket line | 912 open at the first receipt and after the batch | Independent and same-object HTTP returned 200. The control socket and a socket on the loaded object echoed | Fresh upgrade reached the same object after 541 ms from the start of release |
+| Stateless Worker waiting for upstream headers | HTTP 502, `EGRESS_FAILED: node egress memory`, after the Worker started | 1,479 at the private upstream | Independent and same-Worker HTTP returned 200. The control socket echoed | HTTP and echo recovered within 1,031 ms from the start of release. A fresh wait reached the upstream and returned its ID |
+| Durable Object waiting for upstream headers | HTTP 503, `OVERLOADED`, `node memory` on the ordinary admission line | 1,232 at the private upstream, with 1,232 roots and 1,232 nested calls | Independent and same-object HTTP succeeded below the boundary. Both received HTTP 503 at the boundary. The control socket still echoed | During release the ordinary process was replaced and the control socket closed with 1001. HTTP and a replacement socket worked within 1,282 ms from the start of release. A fresh wait reached the upstream and returned its ID |
+
+The WebSocket and Durable Object HTTP 503 receipts identify a rejection before
+dispatch. For the stateless upstream route the Worker had already called
+`fetch()` when the node refused its egress reservation. Its 502 is an
+application response that preserves the egress error.
+
+The non-hibernating WebSocket held a single warm object and used
+`WebSocket.accept()`. At the boundary the node sampled 344,994,320 bytes of
+daemon admission memory against a 343,597,384-byte WebSocket line. The ordinary
+line remained available. On the Durable Object upstream route the node sampled
+414,776,496 bytes against a 386,547,057-byte ordinary line. In both cases the
+cgroup had headroom and recorded zero OOM kills.
+
+## Incremental cost
+
+Subtract the median of three 32-wait samples from the median of three 128-wait
+samples and divide by 96. Compare each process at the same PID and generation.
+RSS includes resident allocator pages. The samples measure whole-process costs
+and do not resolve live allocations, buffers or stacks individually.
+
+| Route and process | RSS KiB per wait | FDs per wait | Threads per wait |
+| --- | ---: | ---: | ---: |
+| Forwarded WebSocket, ingress node | 92.3 | 1 | 0 |
+| Forwarded WebSocket, execution node | 134.2 | 0 | 0 |
+| Forwarded WebSocket, ordinary process on execution node | 133.5 | 0 | 0 |
+| Non-hibernating DO WebSocket, node | 309.3 | 2 | 0 |
+| Non-hibernating DO WebSocket, ordinary process | 219.1 | 1 | 0 |
+| Non-hibernating DO WebSocket, durable process | 112.4 | 0 | 0 |
+| Stateless slow upstream, node | 152.4 | 3 | 0 |
+| Stateless slow upstream, ordinary process | 131.8 | 1 | 0 |
+| Durable Object slow upstream, node | 270.4 | 4 | 0 |
+| Durable Object slow upstream, ordinary process | 218.8 | 1 | 0 |
+| Durable Object slow upstream, durable process | 89.2 | 1 | 0 |
+
+Forwarding keeps gateway request, peer relay and Worker context state. The
+non-hibernating Durable Object path keeps ordinary and durable relay state and
+the object's socket handlers. Slow upstream waits keep the gateway and egress
+attempts, the suspended Worker context and, on the Durable Object route, the
+binding and home event. Allocation sizes for that state are unmeasured on this
+build. For earlier profiles that distinguish buffers and named heap stacks,
+see the [guide](../../guide/install.md#measured-cost-of-a-waiting-call).
+
+## Provenance and reproduction
+
+The Linux ARM64 product image used the runtime at
+`b9d4348504499cd626431c78a3c89222adfe395e` on the
+`2614439d7e9b5b38745e2fc4e4430ba4768b6ce4` mainline base with kernel
+`119a31de0d1b964fc09e3039780613a5bfd54da9`. The verified ARM64 kernel archive
+SHA-256 was `1091697dae55941de67d75b2cc81653991b947ddb3189cb1eeaea2fec419ec04`.
+The production image ID was
+`sha256:4dc276bd4a97b91a02243609488a2afe507d9baab5331b4d92f86e4f2492d058`.
+The daemon SHA-256 was `7818b9e176a7212e9df24f64674ba132f983fbd97b559dc221d62484d46bff83`
+and the threaded kernel SHA-256 was
+`a0a1cec8be5b00909e872d9e078176d80b0128cf810db49a4cd32d9631a2841c`.
+Node.js was 22.18.0. Each run records its own fixture hash and process/PID
+evidence. The initial fixture source was `b9d434850449`; the reruns that
+record close reasons and can check recovery through a process replacement
+used `d15c95bb1f40` with the same runtime image.
+
+Use the [cluster requirements](../../../tests/cluster/README.md#requirements-and-commands)
+and its `COWORKERD_CLUSTER_RELEASE_IMAGE` override to reuse the product image.
+The fixture starts and removes its own cluster and checks its own route.
+
+```sh
+# Set kernel to the verified archive directory.
+ulimit -n 16384
+COWORKERD_FILL_NOFILE=4096 node tests/cluster/waiting-route-capacity.mjs "$kernel" forwarded-websocket forwarded.jsonl
+node tests/cluster/waiting-route-capacity.mjs "$kernel" durable-websocket durable-socket.jsonl
+node tests/cluster/waiting-route-capacity.mjs "$kernel" stateless-upstream stateless-upstream.jsonl
+node tests/cluster/waiting-route-capacity.mjs "$kernel" durable-upstream durable-upstream.jsonl
+```

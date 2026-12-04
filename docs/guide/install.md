@@ -679,12 +679,12 @@ separate captures and cannot be subtracted from RSS to obtain a resident breakdo
 | Route | Node RSS (KiB) | Process RSS (KiB) | Added FDs, node / process | Added threads, node / process | Retained state beyond buffers |
 | --- | ---: | ---: | --- | --- | --- |
 | Stateless WebSocket, same node | Unmeasured | Unmeasured | Unmeasured | See mixed fill below | Current allocation split unmeasured. [Earlier relay profile](https://github.com/coworkerd/coworkerd/pull/212) |
-| Stateless WebSocket, forwarded | Unmeasured | Unmeasured | Unmeasured | Unmeasured | Current allocation split unmeasured. [Earlier ingress adapter profile](../idle-websocket-profile.md#forwarded-websocket-ingress-adapter) |
+| Stateless WebSocket, forwarded | 92.3 ingress, 134.2 execution | 133.5 ordinary on execution node | 1 ingress, 0 execution / 0 | 0 / 0 | Gateway request, peer relay and Worker context. Allocation split unmeasured on the current pair. [Forwarded fill][waiting-route-readings] |
 | Durable Object WebSocket, parked on the same node | 213.7 | 18.8 ordinary, 17.7 durable | 0.99 / 0 ordinary, 0 durable | 0 / 0 | Separate node heap captures name the ingress route coroutine (10.70 KiB), relay (1.63 KiB), and managed pump (1.42 KiB) per socket. Child allocation split unmeasured. [#209 parked profile](../idle-websocket-profile.md#cost-of-an-added-parked-socket) |
-| Durable Object WebSocket, accepted without hibernation | Unmeasured | Unmeasured | Unmeasured | Unmeasured | Unmeasured |
+| Durable Object WebSocket, accepted without hibernation | 309.3 | 219.1 ordinary, 112.4 durable | 2 / 1 ordinary, 0 durable | 0 / 0 | Ordinary and durable relay state and the object's socket handlers. Allocation split unmeasured. [Non-hibernating fill][waiting-route-readings] |
 | Stateless server-sent event stream, same node | 133.6–134.1 | 137.9–139.9 ordinary | About 1 / 0 | 0 / 0 | The gateway request and stream continuations remain live. Allocation split unmeasured on this pair. [#208 settled profile][waiting-session-profile] |
-| Stateless call waiting for upstream headers, same node | 149.5–151.1 | 125.9–126.5 ordinary | About 3 / 1 | 0 / 0 | The gateway request, egress attempt and Worker context remain live. Allocation split unmeasured on this pair. [#208 settled profile][waiting-session-profile] |
-| Durable Object call waiting for upstream headers, same node | Unmeasured | Unmeasured | Unmeasured | Unmeasured | Unmeasured |
+| Stateless call waiting for upstream headers, same node | 152.4 | 131.8 ordinary | 3 / 1 | 0 / 0 | Gateway request, egress attempt and Worker context. Allocation split unmeasured. [Stateless upstream fill][waiting-route-readings] |
+| Durable Object call waiting for upstream headers, same node | 270.4 | 218.8 ordinary, 89.2 durable | 4 / 1 ordinary, 1 durable | 0 / 0 | Gateway request, egress attempt, ordinary context, binding and home event. Allocation split unmeasured. [Durable Object upstream fill][waiting-route-readings] |
 
 In the accepted mixed fill, 1,305 streams and 434 stateless sockets on a 1,408 MiB
 node reached the WebSocket memory admission line. The same processes served a fresh
@@ -698,6 +698,11 @@ socket kept working at the parked boundary. [#207 acceptance](https://github.com
 The parked row includes the ordinary process's resident pages after the upgrade and
 handoff. Its descriptors stayed fixed and its copy-owner and in-flight counts returned
 to zero while the sockets remained parked. [#209 parked profile](../idle-websocket-profile.md#cost-of-an-added-parked-socket)
+
+The four additional fills record the first named resource refusals, independent
+traffic during the fills and recovery after release. For a Durable Object waiting
+on an upstream, the ordinary admission line also refused new plain HTTP while
+an already-open socket kept exchanging messages. [Waiting-route evidence][waiting-route-readings]
 
 The 0.6.0 baseline measured about 216 KiB in the node and 187 KiB in the ordinary
 process per same-node stateless socket. The 2 GiB run stopped serving ordinary requests
@@ -713,6 +718,7 @@ thread-and-slot model. The [execution model](../execution-model.md#baselines-and
 records intermediate builds and comparisons.
 
 [waiting-session-profile]: https://github.com/coworkerd/coworkerd/tree/024f4285ad23890d2f5f5debabec3a52de774ff5/docs/measurements/208-session-switch-2026-12-02
+[waiting-route-readings]: ../measurements/204-waiting-routes/README.md
 
 ### Invocation budgets
 
