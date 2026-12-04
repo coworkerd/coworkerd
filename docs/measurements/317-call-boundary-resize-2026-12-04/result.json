@@ -1,0 +1,91 @@
+{
+  "results": {
+    "baseline-1": "FAIL only external>=32MiB expectation; actual29MiB and other checks pass",
+    "candidate-1": "PASS",
+    "baseline-2": "PASS exact actual external charge",
+    "candidate-2": "PASS exact actual external charge"
+  },
+  "scopeDecision": "7409216391; builtin-only delayed termination under346, JavaScript call variant stays317",
+  "rawHashes": [
+    {
+      "run": "call-resize-baseline-1",
+      "file": "base-source.txt",
+      "originalSha256": "b634d3d67d8f69a04f34c06741f4d668ccf2d256bd3d4d470f0aa7174b883463"
+    },
+    {
+      "run": "call-resize-baseline-1",
+      "file": "source.sha256",
+      "originalSha256": "33c7addc689553f77ab04f2c3b48100ccebb5de35e8923050a2c54cf42b79b3c"
+    },
+    {
+      "run": "call-resize-baseline-1",
+      "file": "tests.log",
+      "originalSha256": "39947217a54523549a3063263b78607f9091b7becce73aca1643c39ac2cdcffd"
+    },
+    {
+      "run": "call-resize-baseline-1",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    },
+    {
+      "run": "call-resize-candidate-1",
+      "file": "base-source.txt",
+      "originalSha256": "861508391ca5f649005e06a14614c0220862e4bb62e2b5320c497c87947e55c7"
+    },
+    {
+      "run": "call-resize-candidate-1",
+      "file": "source.sha256",
+      "originalSha256": "f292d56d1afb54b9944a75375f2d9b54de4744a367d6014e96d315033ebc9f81"
+    },
+    {
+      "run": "call-resize-candidate-1",
+      "file": "tests.log",
+      "originalSha256": "3883423808c8144f3757889e7852244a4d4266e9e98efc219db7fe9375c7f9e5"
+    },
+    {
+      "run": "call-resize-candidate-1",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "run": "call-resize-baseline-2",
+      "file": "base-source.txt",
+      "originalSha256": "030db44f8d7d92cbf4640e12d2c896cf0a6f994da31cb6be817b97fdbc492dc5"
+    },
+    {
+      "run": "call-resize-baseline-2",
+      "file": "source.sha256",
+      "originalSha256": "cc09402995f2a142ba5a3ae9a189dc8d5df04fa823752d5d0dfe0f75fa301af0"
+    },
+    {
+      "run": "call-resize-baseline-2",
+      "file": "tests.log",
+      "originalSha256": "c624483320341c01f3959d9dee6241722874727f318651f4ebb4d99a3528ac7f"
+    },
+    {
+      "run": "call-resize-baseline-2",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "run": "call-resize-candidate-2",
+      "file": "base-source.txt",
+      "originalSha256": "704ffb85feb3c6d4b601e336aaac97b7861ab4c8b7bea70680f9ba649f9ebbe0"
+    },
+    {
+      "run": "call-resize-candidate-2",
+      "file": "source.sha256",
+      "originalSha256": "a922068e1a4316ab6dcf7a1494daecdbdae194e8e1576ecb381bd2c8198557c0"
+    },
+    {
+      "run": "call-resize-candidate-2",
+      "file": "tests.log",
+      "originalSha256": "0961328e4a94a62e41b83242eda3bb7943e5d478945de5ccf43fbcdda87a11fd"
+    },
+    {
+      "run": "call-resize-candidate-2",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    }
+  ]
+}
