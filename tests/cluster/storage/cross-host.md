@@ -12,6 +12,10 @@ forwards only its own ports over SSH. The test subnet has to be free on each hos
 iptables rules match traffic from the RustFS member containers to the test bridges' RustFS relays.
 Coworkerd can still reach an isolated gateway during a storage-member partition.
 
+Use `--member-restart-runs 3` for a standalone repeat of the member restart case on
+the same topology. Each round uses distinct object keys. If the first read-back
+fails, the runner checks those keys again and preserves the original failure.
+
 ```sh
 docker pull rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
 python3 tests/cluster/storage/cross-host-storage.py HOST_A HOST_B HOST_C > storage-trial.log

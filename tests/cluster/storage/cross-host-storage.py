@@ -20,10 +20,14 @@ parser.add_argument("--product-partition-only", action="store_true",
                     help="run the healthy product baseline and the storage-member partition case")
 parser.add_argument("--partition-sides", action="store_true",
                     help="run the partition twice with writers confined to each side")
+parser.add_argument("--member-restart-runs", type=int, choices=range(1, 6),
+                    help="run only the standalone member restart case this many times (1–5)")
 parser.add_argument("hosts", nargs=3, help="SSH destinations for dedicated Linux test hosts")
 args = parser.parse_args()
 if args.partition_sides and args.product_image:
     parser.error("choose either the partition-side run or the product run")
+if args.member_restart_runs and (args.partition_sides or args.product_image):
+    parser.error("--member-restart-runs is a standalone storage run")
 if (args.product_takeover_only or args.product_partition_only) and not args.product_image:
     parser.error("a product-only case needs --product-image")
 if args.product_takeover_only and args.product_partition_only:
@@ -313,6 +317,9 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
         if args.partition_sides:
             phases = {name: (lambda: partition(True), lambda: partition(False))
                       for name in ("partition-minority", "partition-majority")}
+        if args.member_restart_runs:
+            restart = phases["member-restart"]
+            phases = {f"member-restart-{n}": restart for n in range(1, args.member_restart_runs + 1)}
         for phase,(down,up) in phases.items():
             def fault():
                 note(phase,"fault-start")
@@ -327,7 +334,15 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
             previous.extend(new)
             if not ready(phase): raise RuntimeError("storage readiness was not restored")
             note(phase,"all-gateways-ready")
+            gate_start = len(failures)
             observations(invoke(phase+"-verify",previous))
+            if args.member_restart_runs and len(failures) > gate_start:
+                # Keep the first gate failure. A second receipt measures whether
+                # the unavailable or inconsistent object became readable.
+                failed_keys = {failure[1] for failure in failures[gate_start:]}
+                failed_items = [item for item in previous if item["key"] in failed_keys]
+                if failed_items:
+                    observations(invoke(phase+"-retry-verify",failed_items))
         if failures:
             print(json.dumps({"stage":"conformance-failures","failures":failures}),flush=True)
             raise SystemExit(1)

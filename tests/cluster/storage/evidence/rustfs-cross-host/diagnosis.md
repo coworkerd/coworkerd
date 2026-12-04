@@ -17,11 +17,13 @@ object GET failing shortly afterward are compatible outcomes.
 [RustFS health HTTP response](https://github.com/rustfs/rustfs/blob/1.0.7/rustfs/src/server/health.rs) ·
 [Cache default](https://github.com/rustfs/rustfs/blob/1.0.7/crates/config/src/constants/health.rs)
 
-The earlier run observed one first-read 503 on a gateway after readiness, although the
-other three returned the acknowledged bytes and the same gateway returned them later.
-The retained receipt contains the HTTP status and response digest. It lacks the
-request ID, S3 error code and RustFS cause header, so it cannot identify a failed
-namespace lock, a per-object quorum failure or another internal cause.
+The earlier run observed one first-read 503 after readiness. Gateway 1 had acknowledged
+the winning replacement for that key and later returned the correct bytes. Gateway 4
+was the member that restarted. The other three gateways returned the acknowledged
+bytes on the first pass. The retained GET receipt has the HTTP status and response
+digest. It lacks the request ID, S3 error code and RustFS cause header. A separate
+replacement attempt through gateway 3 returned `ServiceUnavailable` during the fault.
+That PUT receipt does not identify the later GET error on gateway 1.
 [Original raw repeat](storage-repeat.jsonl)
 
 Two instrumented runs each exercised the healthy control and the four fault phases.
@@ -30,6 +32,16 @@ bytes. The probes now retain status, request ID, error code, cause header when a
 and timestamps. The original post-readiness failure did not recur in these runs.
 [First instrumented run](storage-readiness-diagnostics.jsonl) ·
 [Second instrumented run](storage-readiness-diagnostics-repeat.jsonl)
+
+A focused repeat on the same three hosts restarted member 4 three more times.
+Each cycle ran ten conditional-write races on distinct keys. Seventeen races
+overlapped the applied fault, and no race had more than one winner. The first
+GET in each recovery cycle started 62–67 ms after all four gateways reported ready.
+The three cycles returned HTTP 200 with the expected bytes on all 336 post-restart
+GETs (72, 112 and 152, including previously acknowledged keys). The original
+post-readiness 503 did not recur. A failed read would trigger one additional
+read-back of the affected key while preserving the original failure.
+[Focused restart receipts](storage-member-restart-focused.jsonl)
 
 ## Deployment requests
 
