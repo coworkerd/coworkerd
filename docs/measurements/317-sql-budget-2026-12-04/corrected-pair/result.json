@@ -1,0 +1,15 @@
+{
+  "testSource": "9f42961d",
+  "baseline": "119a31de runtime d780 test-only source PASS",
+  "candidate": "fc56843bc PASS",
+  "rawSha256": {
+    "candidate-quotas.jsonl": "adb13cebe86649afdc582ab31531bc890bd3c49abc0324a98e3d9357cd4e377f",
+    "baseline-binary.sha256": "56e5f6f8dc6618f63e523e0f7d9bb3da4ee2a2c080a23b88f3c6f07b9b07b3ca",
+    "candidate.log": "9bae29555bd12dd73cac6db739d3e009c1cfd7a75ca2bb091088175ec782e55b",
+    "candidate.exit": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "baseline.log": "8498d30f22fbb62271896e4c4fa26726fdea8dbcfa9c004092243d59d996d527",
+    "candidate-binary.sha256": "410966c5ceaa7b14d1dd8aa46f5047e538c61d24a85dbaa2fde8de545e163c84",
+    "baseline.exit": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "baseline-quotas.jsonl": "f5717bf05fe561640ddb065d04dbb6cf0d51db7c2723968ab91b471190b31f3b"
+  }
+}
