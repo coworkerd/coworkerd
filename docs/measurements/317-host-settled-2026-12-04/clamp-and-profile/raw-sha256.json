@@ -1,0 +1,15 @@
+{
+  "host-clamp-targeted-1/tests.log": "b730a781c9963c3757371607ecb8ada1f17d9f6d213aae213ee91a729b4b9be1",
+  "host-clamp-targeted-1/tests.exit": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+  "host-clamp-targeted-1/base-source.txt": "2afb760dc4e3caf721cc088b2feb8db6b7161d196c48dc9065938c28292ad935",
+  "host-clamp-targeted-1/source.sha256": "814879e54350e3515ad66d0755a642391d5a1a0b75ca817a3c4a488a1f91e350",
+  "host-settled-full-1/syscalls-observe.log": "d6a98c19a873861d1cf4b4944d204af6fcf7fbcf563c52366b97cbd90994546f",
+  "host-settled-full-1/syscalls-enforce.log": "685b81bfc329fa95a5fa4718a6e629c0323b479d998358ff8657486a5fa1f005",
+  "host-settled-full-1/verified-current.json": "95995af03d596144961a24d9ee903efa03655208eb2f58c3b0f5c371f8447076",
+  "host-settled-full-1/profiles/node-3-coworkerd-threaded.json": "7ce1385be174d5f8239ab6bfcbb580cf461c3b6d202069d2437661b0f41ae9a0",
+  "host-settled-full-1/profiles/node-2-coworkerd-threaded.json": "85e5f53a0d2570b25a2c0e82c4f159ad1842d4311f15f9188f87476f419507dc",
+  "host-settled-full-1/profiles/node-1-coworkerd-threaded.json": "7c4efebabe73428e00487208439ed47c6dc45e511006abb209e46e75affe31d8",
+  "host-settled-full-1/generated-allowlist/coworkerd-syscalls-startup.txt": "d8922314de9743ca44da63791075e0f69f0d38f6969ca700901f6e428be0a715",
+  "host-settled-full-1/generated-allowlist/coworkerd-syscalls-steady.txt": "2dd4e7a3b38094e2db38fc6c9a485a6a8257008254640e4826cea9150c2c362c",
+  "host-settled-full-1/generated-allowlist/allowlist.json": "3a71d6bba207229ef78950afff885d9a8ee2bc8a0a12e751ae97e411f54b70a4"
+}
