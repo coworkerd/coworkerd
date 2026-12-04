@@ -1,0 +1,56 @@
+{
+  "baseline": {
+    "source": "d7800731063970ec7a13fd823b4b2bf55137b35d",
+    "childSha256": "a0a1cec8be5b00909e872d9e078176d80b0128cf810db49a4cd32d9631a2841c",
+    "fullLogSha256": "a0f0cbe6623047d3bf94a78a7421ff803f7989c7f7f54b859e6c338e5d4e8cce",
+    "results": [
+      [
+        "PASS",
+        "one ArrayBuffer above the memory limit ends the execution as MEMORY_LIMIT_EXCEEDED"
+      ],
+      [
+        "PASS",
+        "collectible ArrayBuffer chunks survive repeated allocation retries"
+      ],
+      [
+        "FAIL",
+        "retained ArrayBuffer chunks terminate before exceeding the live limit"
+      ],
+      [
+        "FAIL",
+        "final oversized ArrayBuffer failure cannot be caught or continued"
+      ],
+      [
+        "PASS",
+        "buffer allocation retry preserves process memory pressure"
+      ]
+    ]
+  },
+  "candidate": {
+    "source": "be2d28819e9a69cb5ecac3cf2a0526b1cdc0be77",
+    "childSha256": "8b8a280e327119e6141cf58faa3e4a11ded91f98e01ca55e1f5671aa4d33056d",
+    "fullLogSha256": "f51d3bcdc1a6d5b8f4ef28eb607715428d042c5df244f5877a4618de3bc95b31",
+    "results": [
+      [
+        "PASS",
+        "one ArrayBuffer above the memory limit ends the execution as MEMORY_LIMIT_EXCEEDED"
+      ],
+      [
+        "PASS",
+        "collectible ArrayBuffer chunks survive repeated allocation retries"
+      ],
+      [
+        "FAIL",
+        "retained ArrayBuffer chunks terminate before exceeding the live limit"
+      ],
+      [
+        "FAIL",
+        "final oversized ArrayBuffer failure cannot be caught or continued"
+      ],
+      [
+        "PASS",
+        "buffer allocation retry preserves process memory pressure"
+      ]
+    ]
+  }
+}
