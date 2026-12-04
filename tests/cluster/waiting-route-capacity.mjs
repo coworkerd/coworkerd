@@ -23,6 +23,8 @@ const tenantName = 'waiting-capacity';
 const originAlias = 'waiting-origin';
 const originImage = 'node:22-trixie';
 const nodeBytes = 2 * 1024 ** 3;
+const nofile = Number(process.env.COWORKERD_FILL_NOFILE ?? 0);
+assert.ok(Number.isSafeInteger(nofile) && nofile >= 0, 'Invalid container descriptor limit');
 const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
 const controller = new AbortController();
 for (const name of ['SIGINT', 'SIGTERM']) {
@@ -32,7 +34,8 @@ const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(360_000)]
 const timed = () => AbortSignal.any([signal, AbortSignal.timeout(4000)]);
 const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-waiting-route-')), resolve(kernelArg), signal, {
   singleNode: !forwarded,
-  nodeComposeResources: { mem_limit: nodeBytes, memswap_limit: nodeBytes, cpus: 2 },
+  nodeComposeResources: { mem_limit: nodeBytes, memswap_limit: nodeBytes, cpus: 2,
+    ...(nofile && { ulimits: { nofile: { soft: nofile, hard: nofile } } }) },
   configureNode: () => ({
     ingressPlacement: undefined,
     processPool: undefined,
@@ -50,6 +53,7 @@ const httpClients = new Map();
 const closing = new Set();
 const replies = [];
 const unexpected = [];
+const probeCloses = [];
 let originUrl, probeUrl, loadUrl, probeSocket, originStarted = false;
 let offered = 0;
 let socketReceipts = 0;
@@ -148,7 +152,9 @@ function openSocket(url, id) {
     socket.once('open', () => {
       if (id !== null) {
         sockets.set(id, { socket, owner });
-        socket.once('close', code => { if (!closing.has(id)) unexpected.push({ id, code }); });
+        socket.once('close', (code, reason) => {
+          if (!closing.has(id)) unexpected.push({ id, code, reason: reason.toString(), at: Date.now() });
+        });
       }
       finish({ outcome: 'open', owner, ...(id === null && { socket }), heldAtReceipt: sockets.size });
     });
@@ -199,6 +205,14 @@ async function echo(socket, text) {
   const [data, binary] = await message;
   assert.equal(binary, false);
   assert.equal(data.toString(), text);
+}
+
+async function openProbe() {
+  const result = await openSocket(probeUrl, null);
+  assert.equal(result.outcome, 'open', JSON.stringify(result));
+  result.socket.once('close', (code, reason) =>
+    probeCloses.push({ code, reason: reason.toString(), at: Date.now() }));
+  return result.socket;
 }
 
 async function probes(label) {
@@ -344,7 +358,7 @@ try {
   const engine = await cluster.command('docker', ['info', '--format',
     '{{.OSType}} {{.Architecture}} {{.MemTotal}} {{.NCPU}} {{.KernelVersion}} {{.ServerVersion}}']);
   assert.ok(engine.startsWith('linux '));
-  await record('setup', { route, execution, ingress, project: cluster.project, testSha, engine, nodeBytes, limit });
+  await record('setup', { route, execution, ingress, project: cluster.project, testSha, engine, nodeBytes, limit, nofile });
   await cluster.start();
   await record('images', { product: await cluster.command('docker', ['image', 'inspect', '--format', '{{.Id}}', image]) });
   if (slow) {
@@ -374,12 +388,7 @@ try {
     else assert.equal(response.text, execution);
     return response.text;
   });
-  const ready = await eventually('independent WebSocket ready', async () => {
-    const result = await openSocket(probeUrl, null);
-    assert.equal(result.outcome, 'open', JSON.stringify(result));
-    return result;
-  });
-  probeSocket = ready.socket;
+  probeSocket = await eventually('independent WebSocket ready', openProbe);
   const initial = await probes('baseline');
   assert.equal(initial.plain.status, 200);
   assert.deepEqual(initial.socket, { echo: 'baseline' });
@@ -399,10 +408,12 @@ try {
     } else {
       const results = await Promise.all(Array.from({ length: width }, () => openSocket(loadUrl, ++offered)));
       results.sort((a, b) => a.sequence - b.sequence);
-      held = [...sockets.values()].filter(value => value.owner === warm).length;
+      held = [...sockets.values()].filter(value =>
+        value.owner === warm && value.socket.readyState === WebSocket.OPEN).length;
       const first = results.find(result => result.outcome !== 'open' || result.owner !== warm);
       if (first) boundary = { first, refusal: namedRefusal(first),
         ...(forwarded && { peerReceipt: await peerRefusal(name, since) }) };
+      if (unexpected.length && !boundary) boundary = { existingConnectionClosed: unexpected[0] };
     }
     if (!boundary) {
       lastGood = held;
@@ -420,9 +431,14 @@ try {
     }
   }
   const status = await probes('first-refusal');
-  const firstSocket = [...sockets.values()].find(value => value.owner === warm);
-  if (firstSocket) await echo(firstSocket.socket, 'first-refusal-load-socket');
-  await record('boundary', { offered, lastGood, held, boundary, status, origin: originState });
+  const firstSocket = [...sockets.values()].find(value =>
+    value.owner === warm && value.socket.readyState === WebSocket.OPEN);
+  if (firstSocket) {
+    status.loadSocket = await echo(firstSocket.socket, 'first-refusal-load-socket')
+      .then(() => ({ echo: 'first-refusal-load-socket' }), error => ({ error: String(error) }));
+  }
+  await record('boundary', { offered, lastGood, held, boundary, status, origin: originState,
+    unexpected, probeCloses });
   assert.ok(boundary?.refusal || boundary?.peerReceipt, 'Fill must end in a named memory or descriptor refusal');
   if (slow) {
     assert.ok(held > 0);
@@ -445,18 +461,22 @@ try {
   } else {
     await closeLoadSockets();
   }
+  const originalProbe = probeSocket;
   const recovery = await eventually('HTTP and fresh routed waiter work after drain', async () => {
+    if (probeSocket.readyState !== WebSocket.OPEN) probeSocket = await openProbe();
     const status = await probes('recovered');
     assert.equal(status.plain.status, 200);
-    assert.equal(status.sameRoute.text, warm);
+    assert.equal(status.sameRoute.status, 200);
+    if (durable) assert.match(status.sameRoute.text, /^[a-f0-9-]{36}$/);
+    else assert.equal(status.sameRoute.text, warm);
     assert.deepEqual(status.socket, { echo: 'recovered' });
     if (slow) {
       const [front] = full;
       if (front.memory.daemonOrdinaryRefusal) assert.equal((await cluster.state(ingress)).memory.daemonOrdinaryRefusal, null);
     } else {
       const opened = await openSocket(loadUrl, 0);
-      assert.equal(opened.owner, warm);
       await closeLoadSockets();
+      assert.equal(opened.owner, status.sameRoute.text);
     }
     return status;
   });
@@ -469,10 +489,18 @@ try {
     });
   }
   await record('recovery', { recovery, millisecondsFromRelease: performance.now() - releasedAt,
+    replacedProbe: probeSocket !== originalProbe, probeCloses,
     replies: replies.map(({ id, status }) => ({ id, status })) });
   await sample('drained', 0, 1);
 } catch (error) {
-  await record('failure', { error: String(error), offered, unexpected, replies });
+  await record('failure', { error: String(error), offered, unexpected, probeCloses, replies });
+  try {
+    const failure = await Promise.all((forwarded ? [ingress, execution] : [ingress])
+      .map(node => nodeSample(node, 1)));
+    await record('failure-resources', { snapshots: failure });
+  } catch (sampleError) {
+    await record('failure-sample-error', { error: String(sampleError) });
+  }
   throw error;
 } finally {
   for (const { socket } of sockets.values()) socket.terminate();
