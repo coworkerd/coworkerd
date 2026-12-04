@@ -1,0 +1,69 @@
+{
+  "results": {
+    "original119a+b36e8b088": "builtin-only heap exits74; maint7409867756 tracks347",
+    "e41479135": "shortsetPASS includingJS-call heap/RAB andchurn",
+    "dd6065e15": "ungatedchurnPASS; test does not distinguish gate yet"
+  },
+  "rawHashes": [
+    {
+      "run": "builtin-heap-baseline-1",
+      "file": "base-source.txt",
+      "originalSha256": "d6ad2a3d56f8909ba7b3d179cd591225aaa02a61745f7860b76717bd0e55c2c3"
+    },
+    {
+      "run": "builtin-heap-baseline-1",
+      "file": "source.sha256",
+      "originalSha256": "0252e2cb526f0234459bce9ad466114df71d67b70ac9216c3af9d2cef0496144"
+    },
+    {
+      "run": "builtin-heap-baseline-1",
+      "file": "tests.log",
+      "originalSha256": "96d1e05d2a6ea5aed500aba36f0cc2301f7ba1638910d45152d1a39dece49644"
+    },
+    {
+      "run": "builtin-heap-baseline-1",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    },
+    {
+      "run": "growth-gated-settle-3",
+      "file": "base-source.txt",
+      "originalSha256": "d2fbdd1d62606a10ef3d2c6c9548a60a87f0a7bbdbf4be508b7f2d05018da6c7"
+    },
+    {
+      "run": "growth-gated-settle-3",
+      "file": "source.sha256",
+      "originalSha256": "9263cfac7fcb8abc91acf443c742d91fc8f3bba82594724dbe77b44d2ec0775f"
+    },
+    {
+      "run": "growth-gated-settle-3",
+      "file": "tests.log",
+      "originalSha256": "a4355de443f65a5daaec33173c3486d28d66d5d41d84a86efaafcdffce5a89d0"
+    },
+    {
+      "run": "growth-gated-settle-3",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "run": "growth-ungated-churn-1",
+      "file": "base-source.txt",
+      "originalSha256": "0d72e25028497af2adf2330951f5c95b2616738d9c3510c15dfd13f7be374e5f"
+    },
+    {
+      "run": "growth-ungated-churn-1",
+      "file": "source.sha256",
+      "originalSha256": "6e92dffc9e0845d0c41c28c31ff997d3b5c15da01232889b07a361a95ef05c88"
+    },
+    {
+      "run": "growth-ungated-churn-1",
+      "file": "tests.log",
+      "originalSha256": "18df6624b8d35e01dbe126dbb07dfb02523247b84d7f4ed7f094bdb84bd92bd2"
+    },
+    {
+      "run": "growth-ungated-churn-1",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    }
+  ]
+}
