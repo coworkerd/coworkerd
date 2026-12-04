@@ -1,0 +1,575 @@
+{
+  "counts": {
+    "growth-gated-churn-4": [
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      }
+    ],
+    "growth-gated-churn-5": [
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 61,
+        "eligible": 487,
+        "collections": 487,
+        "young": 487
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      },
+      {
+        "settles": 60,
+        "eligible": 485,
+        "collections": 485,
+        "young": 485
+      }
+    ],
+    "growth-ungated-churn-4": [
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 171,
+        "eligible": 855,
+        "collections": 855,
+        "young": 855
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 171,
+        "eligible": 855,
+        "collections": 855,
+        "young": 855
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      }
+    ],
+    "growth-ungated-churn-5": [
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      },
+      {
+        "settles": 170,
+        "eligible": 853,
+        "collections": 853,
+        "young": 853
+      }
+    ]
+  },
+  "scope": "Pair4 both20pass; pair5 gated20pass/ungated20fail at empirical1/6. Maint7410300881 supersedes numeric assertion with deterministic per-trigger condition; no universal rate claim.",
+  "rawHashes": [
+    {
+      "run": "growth-gated-churn-4",
+      "file": "base-source.txt",
+      "originalSha256": "51a2619825bdc7c674caed68532feba98a1fceaf54d05d75dac48f3adea45e8f"
+    },
+    {
+      "run": "growth-gated-churn-4",
+      "file": "source.sha256",
+      "originalSha256": "454e12f12f363590e3ffe19ed72dd9a557af6e72e61a5e92dd6e817c1bc94090"
+    },
+    {
+      "run": "growth-gated-churn-4",
+      "file": "tests.log",
+      "originalSha256": "6cda7253987eb114c9136e116e10ff720d825b68d6b407f1138551e946ce9995"
+    },
+    {
+      "run": "growth-gated-churn-4",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "run": "growth-gated-churn-5",
+      "file": "base-source.txt",
+      "originalSha256": "f456317cf0bb04e697916d0ce4d8a0a10f5d6ebeabefd83df21ce57a0a723bf3"
+    },
+    {
+      "run": "growth-gated-churn-5",
+      "file": "source.sha256",
+      "originalSha256": "45d634645827b35f4111104fce60d2e9c212095d0a75a876264873bb1a876add"
+    },
+    {
+      "run": "growth-gated-churn-5",
+      "file": "tests.log",
+      "originalSha256": "e6bde151a5172cf372639f726c99f175a5d7a9b5b7073897cfefed014c811701"
+    },
+    {
+      "run": "growth-gated-churn-5",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "run": "growth-ungated-churn-4",
+      "file": "base-source.txt",
+      "originalSha256": "a12cbe5784b42cdbd8ac2820a4d8b234f10773622129895b427b5928dc3ed71b"
+    },
+    {
+      "run": "growth-ungated-churn-4",
+      "file": "source.sha256",
+      "originalSha256": "4e70ff8fad38ba8c2b9a92e49c7ff1ee3a07080d66fe4211f3c5652276575076"
+    },
+    {
+      "run": "growth-ungated-churn-4",
+      "file": "tests.log",
+      "originalSha256": "b1c27f3b6d0ec14db51c63aa0f2a18e4a36ea934c2a6544bf00602bf9e12c826"
+    },
+    {
+      "run": "growth-ungated-churn-4",
+      "file": "tests.exit",
+      "originalSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "run": "growth-ungated-churn-5",
+      "file": "base-source.txt",
+      "originalSha256": "6762828e563f19872c0c484be7971dabacdcb2344f6075f188c547315ed20a6b"
+    },
+    {
+      "run": "growth-ungated-churn-5",
+      "file": "source.sha256",
+      "originalSha256": "a94373fb37d3bf217dd97f649079d57c1159ff83fafaebb1480f853c5d2d19ea"
+    },
+    {
+      "run": "growth-ungated-churn-5",
+      "file": "tests.log",
+      "originalSha256": "834cbdb1164c530b008cf7008176de2333a440835fad66adbd305bad57e4cab9"
+    },
+    {
+      "run": "growth-ungated-churn-5",
+      "file": "tests.exit",
+      "originalSha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2"
+    }
+  ]
+}
