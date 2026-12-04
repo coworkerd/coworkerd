@@ -1,0 +1,23 @@
+{
+  "product": "89acf3e4dedc258c3b4bf029316e5bcc911a0209",
+  "kernel": "fc56843bc",
+  "executed": 101,
+  "passed": 100,
+  "failed": [
+    "threaded-sql-process-memory"
+  ],
+  "rawSha256": {
+    "output.log": "dbb6f1cadc8c777dc0d6252b78d79a0ac161608a28dca32d06653990ef6bd03f",
+    "inventory.txt": "443106339be30c5d5d33a22e31ebb8e3c0e11768a9e4934179610edd2969a9f9",
+    "quotas.jsonl": "a5781b78871b6c225d6b375c0bf733b3c82042f6e0ae609261d31ed89344daa3",
+    "failure/compose-ps.txt": "212044c3a534a8b292c828ae50a658003db3497a0b01f04b65f516ae9abd5ac9",
+    "failure/failure.txt": "df7245f8fe2fa2efb515c7e74dd4d6d7f98711b8b09a796935b194bc756d8e82",
+    "failure/compose.log": "9429d1f92ec65ad663a77191cedd852a4ba0426ea19202871131a83e7896fb34",
+    "failure/node-1/q0.pid": "084c799cd551dd1d8d5c5f9a5d593b2e931f5e36122ee5c793c1d08a19839cc0",
+    "failure/node-1/d0.pid": "b1ce0aa6fdf3cf349d773243dab9fbbe09d30619f38b0c1e8977e28c4f0bc495",
+    "failure/node-1/q1.pid": "0e55092af0746630c98d1b2e0d960617c33f8ea7b55739fd18cb7cd5342a28ca",
+    "failure/node-1/p0.pid": "040316eca5e77dbb2212c1efe8b81cb23bc67ce0ac8cb5c9d902d98bd45ddfa1",
+    "failure/node-1/workerd.pid": "040316eca5e77dbb2212c1efe8b81cb23bc67ce0ac8cb5c9d902d98bd45ddfa1",
+    "failure/node-1/workerd.log": "49b482205f5529eef5e85e6b3cd9f8b3b45640b574f912e7d0f1d32f5a78a3ce"
+  }
+}
