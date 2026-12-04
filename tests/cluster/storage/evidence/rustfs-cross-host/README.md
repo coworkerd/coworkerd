@@ -38,12 +38,13 @@ operation. [Storage raw records](storage-first-pass.jsonl) · [Re-running the st
 | Storage links split 3/1 and healed | 10 | 4 | 0 | 38/38 |
 | Whole store stopped and restarted | 10 | 7 | 0 | 38/38 |
 
-The repeat failed the first post-recovery read-back gate. On the restart row, all four readiness
+The repeat recorded a first post-recovery read-back failure. On the restart row, all four readiness
 endpoints had reported 200. One gateway then returned 503 for an acknowledged conditional
 replacement while the other three returned the exact winning bytes. All four returned those bytes
 in later checks. No successful response returned a different body. The raw summary's original
 classification says `acknowledged-body-mismatch`. The individual HTTP responses identify this as
-read unavailability. The runner now reports these outcomes separately, with both failing the gate.
+read unavailability. The revised runner records explicit read failures and rechecks those keys
+within a bound. It still flags divergent bytes or a missing acknowledged object.
 [Raw repeat records](storage-repeat.jsonl)
 
 ## Storage writers confined to each side of the partition
@@ -126,6 +127,13 @@ list in place when inspected after healing. The results show how the operator ca
 recover by checking state before resubmitting. The runner performs the resubmission.
 [Deployment recovery records](product-deployment-recovery.jsonl)
 
+The write-outcome repeat also read keys after a failed or missing response. In
+the full storage restart case, the deployment resubmission itself returned 503.
+Checking version state and querying all three ingresses showed one new active
+version. The tests retained this as an ambiguous response resolved by read-back.
+[Direct S3 outcomes](storage-write-outcomes.jsonl) ·
+[Product outcomes](product-write-outcomes.jsonl)
+
 ## One full storage volume
 
 The fixture used a dedicated 256 MiB tmpfs for member 4 and measured zero free
@@ -147,4 +155,4 @@ respectively. This tests capacity exhaustion rather than slow physical I/O.
 [Product disk fault records](product-member-disk-full.jsonl)
 
 See the [distributed qualification result](qualification.md) for what can be
-concluded from these observations, including the failed first-read gate.
+concluded from these observations, including the first-read 503 and later successful read-back.

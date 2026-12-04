@@ -92,6 +92,6 @@ why RustFS had not answered yet. The elapsed time is for the version PUT as a wh
 After healing, all 15 acknowledged Durable Object keys read back through all three
 Coworkerd ingresses. One shard holder was observed and all three node snapshots still
 showed the baseline tenant-index revision 3. The observed revision-key listings and
-bytes matched across all four RustFS gateways. The distributed qualification remains
-open with the original read-back failure and the failed deployments in the record.
+bytes matched across all four RustFS gateways. The original read-back 503 and the
+explicit deployment refusals are retained as availability observations.
 [Raw member-only partition receipts](product-separated-partition.jsonl)

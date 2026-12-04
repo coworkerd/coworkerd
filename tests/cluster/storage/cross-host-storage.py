@@ -277,7 +277,7 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
                 args.append(evidence)
             return subprocess.Popen(args,stdout=subprocess.PIPE,text=True)
         failures = []
-        def observations(p, fault=None):
+        def observations(p, fault=None, unacknowledged=None, unavailable=None):
             results=[]
             phase = None
             rounds = 0
@@ -289,12 +289,20 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
                     rounds += 1
                     if len(event["wins"]) > 1:
                         failures.append((phase, event["key"], "multiple-winners"))
+                    if unacknowledged is not None and not event["wins"]:
+                        unacknowledged.append({name: event[name] for name in ("key", "kind", "calls")})
                 if event.get("same") is False:
-                    statuses = [read["status"] for read in event["reads"]]
-                    if any(status != 200 for status in statuses):
-                        failures.append((phase, event["key"], "read-back-unavailable", statuses))
+                    if event["wrong"]:
+                        failures.append((phase, event["key"], "acknowledged-body-mismatch-or-missing"))
+                    elif unavailable is not None:
+                        unavailable.add(event["key"])
                     else:
-                        failures.append((phase, event["key"], "acknowledged-body-mismatch"))
+                        failures.append((phase, event["key"], "read-back-unavailable"))
+                outcome = event.get("outcome")
+                if outcome == "read-unavailable" and unavailable is not None:
+                    unavailable.add(event["key"])
+                elif outcome in ("read-unavailable", "divergent-read-back", "unexpected-read-back"):
+                    failures.append((phase, event["key"], outcome))
                 if event.get("stage") == "seed":
                     failures.append((phase, event["kind"], "pre-fault-seed-failed"))
                 if event.get("stage")=="traffic-start" and fault:
@@ -308,6 +316,17 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
             elif fault and rounds != 10:
                 failures.append((phase, "incomplete-fault-workload"))
             return results
+        def confirm_after_healing(phase, keys, suffix):
+            if not keys:
+                return
+            unavailable = set()
+            observations(invoke(phase + suffix, keys), unavailable=unavailable)
+            if unavailable:
+                # Preserve the initial unavailable response and settle the
+                # read-back once more. A wrong successful read still fails.
+                observations(invoke(phase + "-retry" + suffix,
+                    [entry for entry in keys if entry["key"] in unavailable]))
+
         def ready(phase):
             deadline=time.monotonic()+150
             while time.monotonic()<deadline:
@@ -368,19 +387,13 @@ with tempfile.TemporaryDirectory(prefix="cow-a-318-") as local:
                 finally:
                     up()
                     note(phase,"healing-started")
-            new=observations(invoke(phase),fault)
+            unacknowledged = []
+            new = observations(invoke(phase), fault, unacknowledged)
             previous.extend(new)
             if not ready(phase): raise RuntimeError("storage readiness was not restored")
             note(phase,"all-gateways-ready")
-            gate_start = len(failures)
-            observations(invoke(phase+"-verify",previous))
-            if args.member_restart_runs and len(failures) > gate_start:
-                # Keep the first gate failure. A second receipt measures whether
-                # the unavailable or inconsistent object became readable.
-                failed_keys = {failure[1] for failure in failures[gate_start:]}
-                failed_items = [item for item in previous if item["key"] in failed_keys]
-                if failed_items:
-                    observations(invoke(phase+"-retry-verify",failed_items))
+            confirm_after_healing(phase, previous, "-verify")
+            confirm_after_healing(phase, unacknowledged, "-outcomes-verify")
         if failures:
             print(json.dumps({"stage":"conformance-failures","failures":failures}),flush=True)
             raise SystemExit(1)

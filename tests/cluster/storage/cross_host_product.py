@@ -191,6 +191,17 @@ export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host
     def check_matches(ids):
         return all(valid(port,id) for port in ingress for id in ids)
 
+    def write_readback(port, key):
+        try:
+            status, body = product_get(port, method_path + "?id=" + key)
+            value = json.loads(body).get("id") if status == 200 else None
+        except (OSError, http.client.HTTPException, ValueError):
+            return {"status": 0, "state": "unavailable"}
+        state = "unavailable"
+        if status == 200:
+            state = "present" if value == key else "absent" if value is None else "unexpected"
+        return {"status": status, "state": state}
+
     base=[write(port,f"baseline-{i}") for i,port in enumerate(ingress)]
     print(json.dumps({"stage":"product-baseline","writes":base,"perGatewayConsistent":check_matches([w["id"] for w in base])}),flush=True)
     assert all(w["acknowledged"] for w in base) and check_matches([w["id"] for w in base])
@@ -376,6 +387,16 @@ export default { fetch(request, env) { return env.COUNTERS.getByName('cross-host
             time.sleep(2)
         active_final, versions_final = worker_state()
         reads_match = check_matches(ledger)
+        for write_result in started:
+            if write_result["acknowledged"]:
+                continue
+            key = write_result["id"]
+            readback = [write_readback(port, key) for port in ingress]
+            print(json.dumps({"stage": "product-write-outcome-after-heal", "fault": name, "key": key,
+                "writeStatus": write_result["status"], "readback": readback}), flush=True)
+            states = {read["state"] for read in readback}
+            if states not in ({"present"}, {"absent"}):
+                version_failures.append(name + ": " + key + " read-back incomplete or inconsistent")
         print(json.dumps({"stage": "product-deploy-recovery", "fault": name,
             "activeBefore": active_before, "activeAfterFault": active_after,
             "versionPresentAfterFault": name in versions_after, "retried": retry is not None,

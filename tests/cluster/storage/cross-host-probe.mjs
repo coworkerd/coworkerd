@@ -71,6 +71,11 @@ const gateways = phase === 'partition-minority' ? [3, 3, 3, 3] :
   phase === 'partition-majority' ? [0, 1, 2, 0] : [0, 1, 2, 3];
 const output = x => console.log(JSON.stringify({phase, ...x}));
 const prior = checkPrior ? JSON.parse(await readFile(process.argv[4])) : {};
+const outcomeVerify = phase.endsWith('-outcomes-verify');
+const readEvidence = (read, index) => ({
+  gateway: index + 1, status: read.status, hash: read.hash, code: read.s3Code, cause: read.cause,
+  requestId: read.requestId, retryAfter: read.retryAfter, startedAtMs: read.startedAtMs, endedAtMs: read.endedAtMs,
+});
 if (phase === 'baseline') {
   const setup = await ask(0, 'PUT', '', '');
   if (setup.status !== 200) {
@@ -80,11 +85,27 @@ if (phase === 'baseline') {
 } else if (checkPrior) {
   for (const item of prior) {
     const reads = await Promise.all(ports.map((_,g) => ask(g,'GET',item.key)));
-    const same = reads.every(r => r.status === 200 && r.hash === item.hash);
-    output({kind:'acknowledged-after-heal', key:item.key, same, reads:reads.map((r, index) => ({
-      gateway:index+1, status:r.status, hash:r.hash, code:r.s3Code, cause:r.cause, requestId:r.requestId,
-      retryAfter:r.retryAfter, startedAtMs:r.startedAtMs, endedAtMs:r.endedAtMs,
-    }))});
+    if (outcomeVerify) {
+      const values = new Set(reads.map(read => read.status === 200 ? read.hash :
+        read.status === 404 ? 'missing' : null));
+      const initial = item.kind === 'replace' ? hash('seed') : 'missing';
+      const unavailable = values.delete(null);
+      const [observed] = values;
+      const matched = item.calls.find(call => call.hash === observed);
+      const applied = matched && matched.status !== 412 && matched.status !== 409;
+      let outcome;
+      if (values.size > 1) outcome = 'divergent-read-back';
+      else if (values.size === 1 && observed !== initial && !applied) outcome = 'unexpected-read-back';
+      else if (unavailable) outcome = 'read-unavailable';
+      else outcome = applied ? 'applied-without-acknowledgment' : 'not-applied';
+      output({kind:'write-outcome-after-heal', key:item.key, outcome,
+        matchedStatus:outcome === 'applied-without-acknowledgment' ? matched.status : undefined,
+        reads:reads.map(readEvidence)});
+    } else {
+      const same = reads.every(r => r.status === 200 && r.hash === item.hash);
+      const wrong = reads.some(r => (r.status === 200 && r.hash !== item.hash) || r.status === 404);
+      output({kind:'acknowledged-after-heal', key:item.key, same, wrong, reads:reads.map(readEvidence)});
+    }
   }
   process.exit(0);
 }
@@ -107,7 +128,7 @@ const race = async item => {
   const wins=calls.flatMap((r,writer)=>r.status===200 ?
     [{gateway:gateways[writer]+1, writer, hash:hash(payloads[writer])}] : []);
   output({kind:item.kind,key:item.key,startedAtMs,endedAtMs:Date.now(),
-    calls:calls.map((r,writer)=>({gateway:gateways[writer]+1,status:r.status,code:r.s3Code})),wins});
+    calls:calls.map((r,writer)=>({gateway:gateways[writer]+1,status:r.status,code:r.s3Code,hash:hash(payloads[writer])})),wins});
 };
 if (mode==='fault') {
   // Start ordinary writes before the test supervisor takes a member or link down.

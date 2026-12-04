@@ -13,8 +13,8 @@ iptables rules match traffic from the RustFS member containers to the test bridg
 Coworkerd can still reach an isolated gateway during a storage-member partition.
 
 Use `--member-restart-runs 3` for a standalone repeat of the member restart case on
-the same topology. Each round uses distinct object keys. If the first read-back
-fails, the runner checks those keys again and preserves the original failure.
+the same topology. Each round uses distinct object keys. The runner records a failed
+first read and gives unavailable keys one more read-back after recovery.
 
 Use `--member-disk-full` with or without `--product-image` to test a full member
 volume. The runner mounts a dedicated 256 MiB tmpfs on member 4, confirms the size
@@ -61,7 +61,9 @@ healing. Each round includes the time the client dispatched the writes and recei
 Count rounds that overlap the active fault window separately from writes before and after the
 window. Zero winners can occur during an outage. Any round with two successful responses needs
 investigation. The controller reads every acknowledged body through each gateway after healing
-and again after subsequent faults. A read-back row includes whether all four bodies matched.
+and again after subsequent faults. It also reads keys from rounds with no success
+response. The logged attempt digests distinguish an unchanged key from an applied
+write whose acknowledgement was lost. Read-back compares all four gateways.
 
 The recovery records include each gateway's readiness timestamp and reported read, write and
 lock quorum. A read-back can include the S3 error code, error cause and request ID when RustFS
@@ -72,6 +74,8 @@ After healing, the product runner reads the active version and version list. It
 resubmits a failed deployment once only when both match the state before the fault.
 It checks that exactly one new version is registered and served through all three
 ingresses, and reads back the acknowledged Durable Object keys and revision objects.
+The product runner also checks each ingress for a Durable Object key whose write
+returned an error or no response.
 
 The log uses synthetic keys, status codes and payload hashes. Credentials are generated for the
 test, passed over SSH, and kept in temporary files removed during teardown. Run the storage

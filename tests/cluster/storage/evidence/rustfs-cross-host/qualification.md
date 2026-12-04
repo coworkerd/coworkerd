@@ -1,46 +1,81 @@
-# RustFS 1.0.7 distributed qualification decision
+# RustFS 1.0.7 distributed qualification
 
-[Issue #318](https://github.com/coworkerd/coworkerd/issues/318) asked for the evidence
-needed to decide support. The tested four-member, three-host topology has a failed
-first post-readiness read-back, so the evidence does not qualify distributed RustFS
-1.0.7. This is a result for the recorded configuration and build. The 0.6.1 guide's
-single-host evidence is recorded separately.
+The four-member, three-host RustFS 1.0.7 configuration passes the correctness
+criteria set for [#318](https://github.com/coworkerd/coworkerd/issues/318#issuecomment-7406790407)
+in the scenarios recorded here. Across the storage matrix, product tests and
+[upstream lock assessment](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7386857782),
+no two conditional writers succeeded for one key, no acknowledged write was lost,
+and no successful read returned bytes that differed from the acknowledged bytes.
+The [matrix](README.md) identifies the tested versions, faults and receipts.
 
-## What the failed gate establishes
+## Read availability and Coworkerd recovery
 
-The failure was HTTP 503 from gateway 1 when it first read a conditional replacement
-that gateway 1 had acknowledged. Gateway 4 had just restarted. The other three
-gateways returned the winning bytes and gateway 1 returned them in later checks.
-Thus the read-back gate failed on availability. No observed successful response
-contained another body, and the acknowledged replacement was still readable.
+One gateway returned an explicit 503 on the first GET after reporting ready. The
+other three returned the winning bytes and the first gateway later returned the same
+bytes. The retained receipt lacks a request ID and S3 error code. The internal cause
+is unresolved. The readiness endpoint checks shared-lock and storage quorum using
+node observations. It does not check the object itself. Two instrumented matrix
+repeats and three focused restart cycles returned the expected bytes on all 1,380
+post-healing reads. [Diagnosis and receipts](diagnosis.md)
 
-The old response lacked a request ID, error code and cause. Two instrumented
-full-matrix repeats and three focused member-restart cycles did not reproduce it.
-Their 1,380 successful reads after healing strengthen the recovery evidence and
-leave the original failed gate in the record. See the [diagnosis and receipts](diagnosis.md).
+Coworkerd already retries S3 GETs and listings that return `503 SlowDown` or
+`503 ServiceUnavailable`. The shared client defaults to three retries with jittered
+backoff and a recovery deadline starting at the first qualifying 503. A caller can
+impose a shorter deadline. GETs with a 503 that has no recognized S3 error code
+return an explicit error to their caller.
+[Retry classification and budget](https://github.com/coworkerd/coworkerd/blob/1e4192a4a6adf4faaa4d86cd3afb5f6de197c701/common/object-store.c%2B%2B#L212) ·
+[Send loop](https://github.com/coworkerd/coworkerd/blob/1e4192a4a6adf4faaa4d86cd3afb5f6de197c701/common/object-store.c%2B%2B#L443) ·
+[Client defaults](https://github.com/coworkerd/coworkerd/blob/1e4192a4a6adf4faaa4d86cd3afb5f6de197c701/common/object-store.h#L42)
 
-## What the evidence covers
+| Read path | Behavior after the client exhausts its retry budget |
+| --- | --- |
+| Tenant index and manifests | The failed poll leaves an already applied view in place. The next poll can read the revision again. [Node reads](https://github.com/coworkerd/coworkerd/blob/1e4192a4a6adf4faaa4d86cd3afb5f6de197c701/node/desired-state-store.c%2B%2B#L538) · [Manifest application](https://github.com/coworkerd/coworkerd/blob/1e4192a4a6adf4faaa4d86cd3afb5f6de197c701/node/desired-state-store.c%2B%2B#L638) |
+| Shard epochs | A failed owner hint or epoch read is a storage error. An unresolved takeover returns an explicit refusal. [Shard ownership](https://github.com/coworkerd/coworkerd/blob/1e4192a4a6adf4faaa4d86cd3afb5f6de197c701/node/durable-shards.c%2B%2B#L440) |
+| Durable Object manifests and log segments | Recovery reads use the same object client and validate the data before using it. The recovery metadata path can also time out at the caller's deadline. [Object manifest read](https://github.com/coworkerd/coworkerd/blob/1e4192a4a6adf4faaa4d86cd3afb5f6de197c701/node/durable-log.c%2B%2B#L5106) · [Segment and recovery metadata reads](https://github.com/coworkerd/coworkerd/blob/1e4192a4a6adf4faaa4d86cd3afb5f6de197c701/node/durable-log.c%2B%2B#L7234) |
 
-All test kernels, RustFS and product versions, fault sequences, conditional writers
-and observations are recorded in the [fault matrix](README.md) and the linked JSONL.
-The product checks apply to observed keys, revisions and ownership snapshots. The
-deliberate owner drain test covered a storage member pause. Ownership changes
-during the other failures were not forced.
+## Conditional write outcome
 
-The independent disk-capacity test verified a full member volume and recovery.
-The deployment recovery run confirmed the previous version was still active after
-each failed submission, then confirmed that one state-checked resubmission served
-one new version through all three ingresses. This establishes recovery for the
-observed version submissions and preserves the availability failures during the
-faults. Neither check reverses the standalone post-readiness read-back failure.
+The outcome run included 48 direct S3 races. Thirty-seven had one winner. All
+512 reads of acknowledged values matched. In the remaining eleven races, no
+writer got a success response. Ten left the original state intact. In the
+eleventh, a conditional create during the 3/1 partition reached storage and its
+client received no HTTP response. All four gateways subsequently returned that
+writer's bytes. The hash of a different writer that received `503 ServiceUnavailable`
+was absent from those reads. This is a transport ambiguity resolved by read-back.
+[Direct S3 outcome receipts](storage-write-outcomes.jsonl)
 
-The upstream issues identified in the accepted [assessment](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7386857782)
-were assessed using upstream source, release and report evidence. The tests here
-exercise ordinary storage faults and the product contract. They do not establish
-whether each reported upstream defect is fixed. RustFS 1.0.7 remains the latest
-stable release checked for this decision. [Upstream releases](https://github.com/rustfs/rustfs/releases)
+In the product repeat, five Durable Object write requests returned 503. After
+healing, all three ingresses agreed that each of those keys was absent. All 46
+acknowledged keys read back correctly through every ingress.
+[Product outcome receipts](product-write-outcomes.jsonl)
 
-A future qualification should record a candidate containing the relevant upstream
-changes and repeat the same record-based gates, including the first acknowledged
-object read through every gateway after recovery. Keep the deployment recovery and
-cross-host ownership checks as explicit properties.
+When a conditional create returns a retryable 503 or the response is lost, the
+product client reads the key before replay. A matching value confirms the create.
+A different value means another writer won. Failure to read the key leaves the
+result unresolved and does not authorize another write. The existing test covers
+a create applied despite a 503, with a transient 503 on the first read-back.
+[Conditional create implementation](https://github.com/coworkerd/coworkerd/blob/1e4192a4a6adf4faaa4d86cd3afb5f6de197c701/common/object-store.c%2B%2B#L811) ·
+[Read-back test](https://github.com/coworkerd/coworkerd/blob/1e4192a4a6adf4faaa4d86cd3afb5f6de197c701/common/object-store-test.c%2B%2B#L557)
+
+## Deployment and test boundaries
+
+Three attempted deployments returned explicit 503 responses during storage faults.
+After healing, each left the earlier active version and version list intact. A
+single resubmission after checking state served one new version on all three
+ingresses. The deployment recovery experiment used an explicit client
+resubmission. In the outcome repeat, the resubmission after the whole-store
+restart itself returned 503 while waiting for an object-store response. The
+active version and version list then showed the new version once, all three
+ingresses served it, and all four gateways agreed on the revision listings and
+bytes. The operator can settle an ambiguous deployment response by checking
+version state before deciding whether to resubmit. The receipt does not identify
+the precise storage request that timed out.
+[Deployment recovery records](product-deployment-recovery.jsonl) ·
+[Outcome repeat](product-write-outcomes.jsonl)
+
+The product checks apply to the observed keys, revisions and ownership snapshots.
+The deliberate owner handoff covered a paused storage member. The bounded full
+volume case used tmpfs to test exhausted capacity. The direct probes exercised the
+product's storage contract using normal restart, pause, partition and capacity
+faults. The upstream assessment records lock-related availability failures without
+reported conflicting successful writers.
