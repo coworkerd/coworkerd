@@ -99,6 +99,35 @@ void memoryConfiguration(Fixture& fixture) {
       "a deliberate environment override permits zero");
 }
 
+void rotationConfiguration(Fixture& fixture) {
+  const auto config = fixture.load(R"({"rotation":{"binaryCheckMs":0,"drainTimeoutMs":123,"termGraceMs":456,"retryMs":789}})");
+  const auto& pool = config.processPool;
+  KJ_REQUIRE(pool.rotationBinaryCheckMs == 0 && pool.rotationDrainTimeoutMs == 123 &&
+      pool.rotationTermGraceMs == 456 && pool.rotationRetryMs == 789);
+  for (const auto& [field, environment] : std::array{
+      std::pair{"residentBytes", "COWORKERD_ROTATION_RESIDENT_BYTES"},
+      std::pair{"maxAgeMs", "COWORKERD_ROTATION_MAX_AGE_MS"},
+      std::pair{"maxRequests", "COWORKERD_ROTATION_MAX_REQUESTS"},
+  }) {
+    for (const auto* value : {"0", "1000"}) {
+      std::string refusal;
+      try { fixture.load(std::string("{\"rotation\":{\"") + field + "\":" + value + "}}"); }
+      catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
+      KJ_REQUIRE(refusal.find(std::string("rotation.") + field + " was removed") != std::string::npos &&
+          refusal.find("no longer trigger rotation") != std::string::npos, value, refusal.c_str());
+    }
+    for (const auto* value : {"", "0"}) {
+      KJ_SYSCALL(setenv(environment, value, 1));
+      std::string refusal;
+      try { coworkerd::ServerConfig::load({}); }
+      catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
+      KJ_SYSCALL(unsetenv(environment));
+      KJ_REQUIRE(refusal.find(environment) != std::string::npos && refusal.find("was removed") != std::string::npos &&
+          refusal.find("no longer trigger rotation") != std::string::npos, value, refusal.c_str());
+    }
+  }
+}
+
 void webSocketConfiguration(Fixture& fixture) {
   const auto defaults = fixture.load("{}");
   KJ_REQUIRE(defaults.webSocketsPerNode == 0 && defaults.durableSocketFrameBytesPerNode == (128ull << 20));
@@ -237,6 +266,7 @@ int main(int argc, char** argv) {
     else if (label == "placement") placementConfiguration(fixture);
     else if (label == "memory") memoryConfiguration(fixture);
     else if (label == "websocket") webSocketConfiguration(fixture);
+    else if (label == "rotation") rotationConfiguration(fixture);
     else if (label == "durable") durableConfiguration(fixture);
     else if (label == "egress") egressConfiguration(fixture);
     else if (label == "liveness-grace") livenessGraceConfiguration(fixture);

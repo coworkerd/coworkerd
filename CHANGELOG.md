@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Behavior change.** Memory, age and request count no longer trigger process rotation. Remove
+  `rotation.residentBytes`, `rotation.maxAgeMs` and `rotation.maxRequests` and their environment equivalents
+  before starting a node. Resource refusal, idle reclaim and invocation limits handle memory pressure.
+  Inspect per-generation RSS in the node state and `[process-rss]` logs for sustained pressure.
+  Binary upgrades and manual rotations continue. [Process rotation](docs/process-isolation.md#9-process-rotation)
+
 - **Behavior change.** Ingress WebSockets are admitted by the node's memory and descriptor budgets by
   default. A positive `ingress.webSocketsPerNode` still caps pending upgrades and open sockets.
   Forwarded upgrades meet the WebSocket memory line at the execution node and at a separate Durable

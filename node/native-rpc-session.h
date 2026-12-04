@@ -59,6 +59,7 @@ struct NativeExecutionAttempt {
   }
 };
 
+inline constexpr char ORDINARY_PROCESS_MEMORY_REFUSAL[] = "ordinary admission resource unavailable: memory";
 inline constexpr char NATIVE_REGISTRATION_CAPACITY[] = "NATIVE_REGISTRATION_CAPACITY";
 inline constexpr char NATIVE_REGISTRATION_UNAVAILABLE[] = "NATIVE_REGISTRATION_UNAVAILABLE";
 inline constexpr char NATIVE_REGISTRATION_UNCERTAIN[] = "NATIVE_REGISTRATION_UNCERTAIN";
@@ -204,7 +205,7 @@ public:
       const char* reason;
       switch (static_cast<Resource>(detail)) {
         case Resource::MEMORY: reason = durable ? "child registration memory"
-            : "ordinary admission resource unavailable: memory"; break;
+            : ORDINARY_PROCESS_MEMORY_REFUSAL; break;
         case Resource::DESCRIPTORS: reason = durable ? "child registration descriptors"
             : "ordinary admission resource unavailable: descriptors"; break;
         case Resource::THREADS: reason = "child registration threads"; break;
