@@ -10252,12 +10252,15 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
     const auto limit = peerJournalIndexLimit();
     if (charge > limit - std::min(peerJournalIndexBytes, limit)) {
       ++bufferRefusals;
+      ++buffer->refusedRecords;
       co_return AppendResult{0, "full: peer journal record index budget"};
     }
     peerJournalIndexBytes += charge;
     indexCharge = charge;
     auto appended = co_await worker->append(std::move(*validated), admittedAt);
     if (!appended.position) co_return AppendResult{0, std::move(appended.refusal)};
+    if (hooks.peerJournalReceiptForTest)
+      hooks.peerJournalReceiptForTest(appended.dataGeneration, *appended.position);
     KJ_REQUIRE(appended.dataGeneration != 0, "the peer journal returned a receipt without a file generation");
     receipt = *appended.position;
     journalLocation = PeerJournalDataLocation{appended.dataGeneration, receipt};

@@ -397,6 +397,8 @@ public:
     // Component fixture for testing append receipts independently of the worker.
     std::function<kj::Promise<PeerJournalFile::Position>(PeerJournalSource, std::shared_ptr<const std::string>)>
         appendPeerJournal;
+    // Fault injection after a real append and before the holder validates the receipt.
+    std::function<void(uint64_t&, PeerJournalFile::Position&)> peerJournalReceiptForTest;
   };
   DurableLog(Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
       kj::LowLevelAsyncIoProvider& lowLevel, const MembershipView& membership, Hooks hooks);
@@ -909,6 +911,7 @@ private:
   friend struct DurableLogChannelTest;
   friend struct DurableTailTest;
   friend void runPeerJournalCreditTests();
+  friend void runPeerJournalReceiverEpochTests();
   kj::Promise<void> readChannel(Channel& channel);
   bool consumeChannelInbox(Channel& channel, bool sliced);
   void onMessage(Channel& channel, std::string_view message);

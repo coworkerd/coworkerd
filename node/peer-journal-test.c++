@@ -1733,8 +1733,14 @@ void runPeerJournalCreditTests() {
     store.backend = "directory";
     store.directory = temp;
     store.endpoint = "unused";
+    enum class ReceiptFault { NONE, MISSING_GENERATION, SHORT_EXTENT };
+    ReceiptFault fault = ReceiptFault::NONE;
     DurableLog::Hooks hooks;
     hooks.peerJournal = budgetWorker;
+    hooks.peerJournalReceiptForTest = [&](uint64_t& generation, PeerJournalFile::Position& position) {
+      if (fault == ReceiptFault::MISSING_GENERATION) generation = 0;
+      if (fault == ReceiptFault::SHORT_EXTENT) position.end = position.offset;
+    };
     DurableLog holder({"receiver", "instance", stack, {}}, store, io.provider->getNetwork(), timer,
         *io.lowLevelProvider, membership, std::move(hooks));
     holder.setNodeEpoch(SOURCE.receiverEpoch).wait(io.waitScope);
@@ -1771,6 +1777,7 @@ void runPeerJournalCreditTests() {
     const auto before = budgetWorker->snapshot();
     const auto refused = submit(secondary, 2).wait(io.waitScope);
     KJ_REQUIRE(refused.accepted == 0 && refused.refusal == "full: peer journal record index budget");
+    KJ_REQUIRE(holder.incoming.at(secondary).refusedRecords == 1);
     holder.closeIncoming(primary);
     primary = open(SOURCE);
     const auto duplicate = submit(primary, 1).wait(io.waitScope);
@@ -1783,6 +1790,59 @@ void runPeerJournalCreditTests() {
     KJ_REQUIRE(holder.peerJournalIndexBytes == charge);
     holder.dropPersistentIncoming(secondary, 1, [](size_t) { return uint64_t(2); }).wait(io.waitScope);
     KJ_REQUIRE(holder.peerJournalIndexBytes == 0);
+
+    for (const auto sequence : {3u, 4u}) {
+      PausedIo writing(nextWriteGate);
+      auto pending = submit(primary, sequence);
+      writing.wait(timer, io.waitScope);
+      KJ_REQUIRE(holder.peerJournalIndexBytes == charge && holder.incomingBytes == 0);
+      if (sequence == 3) {
+        holder.trimPersistentIncoming(primary, sequence).wait(io.waitScope);
+      } else {
+        holder.dropPersistentIncoming(primary, 1, [&](size_t) { return uint64_t(sequence); }).wait(io.waitScope);
+      }
+      KJ_REQUIRE(holder.peerJournalIndexBytes == charge && !holder.incoming.at(primary).positions.contains(sequence));
+      writing.resume();
+      const auto retired = pending.wait(io.waitScope);
+      KJ_REQUIRE(retired.accepted == 0 && retired.refusal == "the persistent record was retired");
+      KJ_REQUIRE(holder.peerJournalIndexBytes == 0 && holder.incomingBytes == 0 &&
+          holder.pendingPeerAppendBytes == 0 && !holder.incoming.at(primary).positions.contains(sequence));
+    }
+    {
+      PausedIo writing(nextWriteGate);
+      auto pending = submit(primary, 5);
+      writing.wait(timer, io.waitScope);
+      KJ_REQUIRE(holder.peerJournalIndexBytes == charge);
+      holder.closeIncoming(primary);
+      primary = open(SOURCE);
+      writing.resume();
+      const auto retired = pending.wait(io.waitScope);
+      auto& restored = holder.incoming.at(primary);
+      KJ_REQUIRE(retired.accepted == 0 && retired.refusal == "this persistent stream was retired");
+      KJ_REQUIRE(restored.positions.at(5).indexCharge == charge && restored.uncredited.contains(5));
+      KJ_REQUIRE(holder.peerJournalIndexBytes == charge && holder.incomingBytes == encoded(5).size());
+      KJ_REQUIRE(submit(primary, 5).wait(io.waitScope).accepted == 5 && !restored.uncredited.contains(5));
+      KJ_REQUIRE(holder.peerJournalIndexBytes == charge);
+      holder.trimPersistentIncoming(primary, 5).wait(io.waitScope);
+      KJ_REQUIRE(holder.peerJournalIndexBytes == 0 && holder.incomingBytes == 0);
+    }
+    for (const auto invalid : {ReceiptFault::MISSING_GENERATION, ReceiptFault::SHORT_EXTENT}) {
+      fault = invalid;
+      const auto bytes = budgetWorker->snapshot().appendedBytes;
+      const auto sequence = invalid == ReceiptFault::MISSING_GENERATION ? 6u : 7u;
+      PausedIo writing(nextWriteGate);
+      auto pending = submit(primary, sequence);
+      writing.wait(timer, io.waitScope);
+      KJ_REQUIRE(holder.peerJournalIndexBytes == charge);
+      writing.resume();
+      const auto refused = pending.wait(io.waitScope);
+      KJ_REQUIRE(refused.accepted == 0 && refused.refusal == "the peer journal could not append");
+      KJ_REQUIRE(budgetWorker->snapshot().appendedBytes > bytes && holder.peerJournalIndexBytes == 0 &&
+          holder.incomingBytes == 0 && holder.pendingPeerAppendBytes == 0 &&
+          !holder.incoming.at(primary).positions.contains(sequence));
+    }
+    fault = ReceiptFault::NONE;
+    KJ_REQUIRE(submit(primary, 8).wait(io.waitScope).accepted == 8 && holder.peerJournalIndexBytes == charge);
   }
 
   {
@@ -2212,6 +2272,7 @@ void runPeerJournalCreditTests() {
   PausedIo syncing(nextSyncGate);
   auto reply = submit(1);
   writing.wait(timer, io.waitScope);
+  const auto withheldCharge = log.peerJournalIndexBytes;
   worker->advanceClockForTest(interval);
   writing.resume();
   syncing.wait(timer, io.waitScope);
@@ -2220,7 +2281,8 @@ void runPeerJournalCreditTests() {
   const auto appended = worker->snapshot();
   KJ_REQUIRE(appended.appendedBytes > 0 && appended.syncedBytes == 0 && appended.reservedBytes == appended.appendedBytes);
   KJ_REQUIRE(appended.failedSyncFile.empty());
-  KJ_REQUIRE(log.incoming.at(stream).uncredited.contains(1) && log.peerJournalIndexBytes != 0);
+  KJ_REQUIRE(withheldCharge != 0 && log.incoming.at(stream).uncredited.contains(1) &&
+      log.peerJournalIndexBytes == withheldCharge && log.incoming.at(stream).positions.at(1).indexCharge == withheldCharge);
   KJ_REQUIRE(log.json().find("\"restartRequired\":false,\"failedSyncFile\":null") != std::string::npos);
   KJ_REQUIRE(std::filesystem::file_size(journalFile) == appended.appendedBytes);
   DurableTailAsk ask;
@@ -2249,6 +2311,7 @@ void runPeerJournalCreditTests() {
   const auto retry = log.appendPersistentIncoming(stream, std::string_view(retryBytes).substr(splitAt), false, splitAt)
       .wait(io.waitScope);
   KJ_REQUIRE(retry.accepted == 1 && retry.refusal.empty() && log.tailFor(ask).records.size() == 1);
+  KJ_REQUIRE(log.peerJournalIndexBytes == withheldCharge && !log.incoming.at(stream).uncredited.contains(1));
   KJ_REQUIRE(worker->snapshot().appendedBytes == appended.appendedBytes &&
       worker->snapshot().reservedBytes == appended.reservedBytes);
   KJ_REQUIRE(std::filesystem::file_size(journalFile) == appended.appendedBytes);
@@ -2517,14 +2580,18 @@ void runPeerJournalReceiverEpochTests() {
   auto frame = [](uint64_t sequence) { return frameRecords({encodedRecord(SOURCE.nodeEpoch, sequence)}); };
   const auto oldStream = enterEpoch(SOURCE.receiverEpoch);
   KJ_REQUIRE(log.appendPersistentIncoming(oldStream, frame(1), false, 0).wait(io.waitScope).accepted == 1);
+  const auto charge = log.peerJournalIndexBytes;
+  KJ_REQUIRE(charge > 0);
   const auto first = worker->snapshot();
   PausedIo writing(nextWriteGate);
   auto oldReply = log.appendPersistentIncoming(oldStream, frame(2), false, 0);
   writing.wait(timer, io.waitScope);
+  KJ_REQUIRE(log.peerJournalIndexBytes == 2 * charge && log.incomingBytes == frame(1).size() - 4);
 
   const auto newEpoch = SOURCE.receiverEpoch + 1;
   const auto currentStream = enterEpoch(newEpoch);
   KJ_REQUIRE(currentStream != oldStream);
+  KJ_REQUIRE(log.peerJournalIndexBytes == 2 * charge);
   const auto staleStream = log.appendPersistentIncoming(oldStream, frame(1), false, 0).wait(io.waitScope);
   KJ_REQUIRE(staleStream.accepted == 0 && !staleStream.refusal.empty());
   auto queuedRetry = log.appendPersistentIncoming(currentStream, frame(2), false, 0);
@@ -2535,6 +2602,9 @@ void runPeerJournalReceiverEpochTests() {
   const auto refusedRetry = queuedRetry.wait(io.waitScope);
   KJ_REQUIRE(refusedRetry.accepted == 0 && refusedRetry.refusal.find("receiver epoch") != std::string::npos,
       refusedRetry.accepted, refusedRetry.refusal.c_str());
+  const auto& retained = log.incoming.at(currentStream);
+  KJ_REQUIRE(log.peerJournalIndexBytes == 2 * charge && retained.positions.at(2).indexCharge == charge &&
+      retained.positions.at(2).receiverEpoch == SOURCE.receiverEpoch && retained.uncredited.contains(2));
   const auto previouslyCredited = log.appendPersistentIncoming(currentStream, frame(1), false, 0).wait(io.waitScope);
   KJ_REQUIRE(previouslyCredited.accepted == 0 && previouslyCredited.refusal.find("receiver epoch") != std::string::npos);
 
@@ -2553,6 +2623,7 @@ void runPeerJournalReceiverEpochTests() {
   const auto fresh = log.appendPersistentIncoming(currentStream, std::string_view(freshFrame).substr(split), false, split)
       .wait(io.waitScope);
   KJ_REQUIRE(fresh.accepted == 3 && fresh.refusal.empty());
+  KJ_REQUIRE(log.peerJournalIndexBytes == 3 * charge);
 
   worker->advanceClockForTest(interval / 2);
   until([&] { return worker->snapshot().syncedBytes == 3 * first.appendedBytes; });
