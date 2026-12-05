@@ -5817,19 +5817,34 @@ async function threadedSocketRetirement(cluster) {
     const currentOpens = async () => (await cluster.state(owner.nodeId)).executions.filter(row =>
       row.target.startsWith(`${tenant.name}/sleeper@`) &&
       row.kind === 'durable' && row.processGeneration === generation);
+    const reservationCounters = ({ reservedBytes, reservedDescriptors, running, waiting }) =>
+      ({ reservedBytes, reservedDescriptors, running, waiting });
+    const samples = [];
+    const observationStarted = performance.now();
     let waiting;
     try {
       waiting = await eventually('the open waits at the home and holds only its close-wait bytes', async () => {
         const pending = (await currentOpens()).filter(row =>
           row.openAttempts?.some(open => open.outcome === 'pendingReceipt'));
+        const sample = {
+          pendingAtMs: Math.round(performance.now() - observationStarted),
+          pendingOpens: pending.length,
+        };
+        samples.push(sample);
         assert.equal(pending.length, 1);
         const state = await activity();
+        sample.countersAtMs = Math.round(performance.now() - observationStarted);
+        sample.counters = reservationCounters(state);
         assert.equal(state.running, baseline.running);
         assert.equal(state.waiting, baseline.waiting);
         assert.equal(state.reservedDescriptors, baseline.reservedDescriptors);
         assert.ok(state.reservedBytes > baseline.reservedBytes);
         return pending[0];
       }, { timeout: 2000, interval: 25 });
+    } catch (error) {
+      const diagnostics = { baseline: reservationCounters(baseline), samples };
+      throw new Error(`${error.message}
+Close-wait reservation observations ${JSON.stringify(diagnostics)}`, { cause: error });
     } finally {
       canceledOpen.abort();
     }
