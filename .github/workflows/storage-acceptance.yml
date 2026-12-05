@@ -21,8 +21,8 @@ concurrency:
   group: storage-acceptance-${{ github.ref }}
 
 env:
-  PRODUCT_VERSION: '0.6.0'
-  PRODUCT_COMMIT: e949e6422e45c464ef2d678a717e7937541265fa
+  PRODUCT_VERSION: '0.6.1'
+  PRODUCT_COMMIT: 5bed21731e152d72d37eaf281b085bec7f80001f
   WRANGLER_SEND_METRICS: 'false'
 
 jobs:

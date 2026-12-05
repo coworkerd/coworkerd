@@ -332,7 +332,7 @@ function s3SamplingValidity() {
 }
 
 try {
-  process.env.COWORKERD_CLUSTER_RELEASE_IMAGE = process.env.COWORKERD_CLUSTER_RELEASE_IMAGE || 'coworkerd:0.6.0';
+  process.env.COWORKERD_CLUSTER_RELEASE_IMAGE = process.env.COWORKERD_CLUSTER_RELEASE_IMAGE || 'coworkerd:0.6.1';
   process.env.COWORKERD_CLUSTER_COWCTL = join(productRoot, 'bin', 'cowctl');
   evidence.source = (await readFile(join(productRoot, 'VERSION'), 'utf8')).match(/^source ([0-9a-f]+)$/m)?.[1];
   assert.ok(evidence.source);
@@ -343,8 +343,7 @@ try {
     await check('packaged-quickstart-and-graceful-takeover', () => quickstart(cluster));
     await check('s3-consistency-and-identities', () => s3(cluster));
     if (measure && evidence.s3) await check('s3-sampling-validity', s3SamplingValidity);
-    // The official 0.6.0 create response predates the revision fields tested on main.
-    await check('sql-atomicity', () => cases['sql-atomicity'](cluster, { checkCreateRevision: false }));
+    await check('sql-atomicity', () => cases['sql-atomicity'](cluster));
     if (!measure) await check('durable-takeover', () => cases['durable-takeover'](cluster));
   }, measure ? {} : { probeMode: 'direct', probeKey: 'directStorageCheck' });
   if (!measure) await fixture((cluster, probe) => check('durable-peer-ack', async () => {
