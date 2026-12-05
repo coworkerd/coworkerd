@@ -1737,6 +1737,7 @@ void runPeerJournalCreditTests() {
     ReceiptFault fault = ReceiptFault::NONE;
     DurableLog::Hooks hooks;
     hooks.peerJournal = budgetWorker;
+    hooks.evictSyncedPeerPayloads = true;
     hooks.peerJournalReceiptForTest = [&](uint64_t& generation, PeerJournalFile::Position& position) {
       if (fault == ReceiptFault::MISSING_GENERATION) generation = 0;
       if (fault == ReceiptFault::SHORT_EXTENT) position.end = position.offset;
@@ -1843,6 +1844,20 @@ void runPeerJournalCreditTests() {
     }
     fault = ReceiptFault::NONE;
     KJ_REQUIRE(submit(primary, 8).wait(io.waitScope).accepted == 8 && holder.peerJournalIndexBytes == charge);
+    holder.settings.config.peerBufferBytes = 4 * RECORD_LIMIT;
+    for (uint64_t sequence = 9; sequence <= 73; ++sequence)
+      KJ_REQUIRE(submit(primary, sequence).wait(io.waitScope).accepted == sequence);
+    budgetWorker->advanceClockForTest(interval / 2);
+    until([&] { return budgetWorker->snapshot().syncedDataGeneration >=
+        holder.incoming.at(primary).positions.at(73).journalLocation->generation; });
+    KJ_REQUIRE(holder.peerJournalIndexBytes == 66 * charge && holder.peerEvictions.size() == 66);
+    KJ_REQUIRE(holder.evictSyncedPeerPayloadBatch());
+    KJ_REQUIRE(holder.peerJournalIndexBytes == 66 * charge && holder.peerEvictions.size() == 2 &&
+        holder.incomingBytes == 2 * encoded(8).size());
+    holder.dropPersistentIncoming(primary, 1, [](size_t) { return uint64_t(72); }).wait(io.waitScope);
+    KJ_REQUIRE(holder.peerEvictions.size() == 1 && holder.peerJournalIndexBytes == 65 * charge);
+    KJ_REQUIRE(!holder.evictSyncedPeerPayloadBatch() && holder.peerEvictions.empty() && holder.incomingBytes == 0 &&
+        holder.peerJournalIndexBytes == 65 * charge);
   }
 
   {
@@ -1864,6 +1879,7 @@ void runPeerJournalCreditTests() {
     store.endpoint = "unused";
     DurableLog::Hooks tailHooks;
     tailHooks.peerJournal = tailWorker;
+    tailHooks.evictSyncedPeerPayloads = true;
     kj::TimerImpl clock(timer.now());
     DurableLog::Settings tailSettings{"receiver", "instance", stack, {}, true, 0, 1000};
     tailSettings.config.recoverParallelism = 1;
@@ -1881,17 +1897,53 @@ void runPeerJournalCreditTests() {
     until([&] { return tailWorker->snapshot().syncedBytes == 4 * frameBytes; });
     auto& held = holder.incoming.at(id);
     KJ_REQUIRE(held.positions.at(1).journalLocation->generation != held.positions.at(3).journalLocation->generation);
-    for (const auto seq : {1, 3, 4}) {
-      auto& bytes = held.held.at(seq);
-      held.bytes -= bytes.size();
-      holder.incomingBytes -= bytes.size();
-      std::string().swap(bytes);
-    }
     DurableTailAsk ask{std::string(64, 'a'), SOURCE.nodeId, 0, 1, SOURCE.nodeEpoch, 0, std::string(64, 'b')};
     const auto pageBytes = encoded(1).size();
     const auto refused = [](const DurableTailAnswer& page, std::string_view reason) {
       KJ_REQUIRE(page.refusal == reason && page.records.empty() && !page.count && !page.more && !page.lastSeq);
     };
+    {
+      const auto second = frame(2);
+      const auto split = second.size() / 2;
+      const auto prefix = holder.appendPersistentIncoming(id, std::string_view(second).substr(0, split), true, 0)
+          .wait(io.waitScope);
+      KJ_REQUIRE(prefix.refusal.empty());
+      const auto indexBytes = holder.peerJournalIndexBytes;
+      KJ_REQUIRE(!holder.evictSyncedPeerPayloadBatch());
+      KJ_REQUIRE(held.held.at(1).empty() && held.held.at(3).empty() && held.held.at(4).empty() && !held.held.at(2).empty());
+      PausedIo reading(nextReadGate);
+      auto pending = holder.readRemoteTail(ask);
+      reading.wait(timer, io.waitScope);
+      const auto last = holder.appendPersistentIncoming(id, std::string_view(second).substr(split), false, split)
+          .wait(io.waitScope);
+      KJ_REQUIRE(last.accepted == 2 && last.refusal.empty());
+      KJ_REQUIRE(!holder.evictSyncedPeerPayloadBatch() && holder.peerEvictions.empty());
+      KJ_REQUIRE(held.held.at(2).empty() && holder.incomingBytes == 0 && holder.peerJournalIndexBytes == indexBytes);
+      reading.resume();
+      refused(pending.wait(io.waitScope), "the peer tail changed while reading the journal");
+      KJ_REQUIRE(holder.peerRecoveryStaging.expired());
+      const auto retried = holder.readRemoteTail(ask).wait(io.waitScope);
+      KJ_REQUIRE(retried.refusal.empty() && retried.count == 4 && !retried.more);
+      for (size_t n = 0; n < retried.records.size(); ++n)
+        KJ_REQUIRE(encodeLogRecord(retried.records[n].record) == encoded(n + 1));
+    }
+    {
+      const auto byteFrame = frame(5);
+      const auto split = byteFrame.size() / 2;
+      const auto tail = std::string_view(byteFrame);
+      KJ_REQUIRE(holder.appendPersistentIncoming(id, tail, false, 0).wait(io.waitScope).accepted == 5);
+      const auto position = *held.positions.at(5).journalLocation;
+      KJ_REQUIRE(holder.appendPersistentIncoming(id, tail.substr(0, split), true, 0).wait(io.waitScope).refusal.empty());
+      tailWorker->advanceClockForTest(interval / 2);
+      until([&] { return tailWorker->snapshot().syncedDataGeneration >= position.generation; });
+      KJ_REQUIRE(!holder.evictSyncedPeerPayloadBatch() && !held.held.at(5).empty());
+      clock.advanceTo(clock.now() + 1000 * kj::MILLISECONDS);
+      KJ_REQUIRE(!holder.evictSyncedPeerPayloadBatch() && held.held.at(5).empty());
+      const auto orphaned = holder.appendPersistentIncoming(id, tail.substr(split), false, split).wait(io.waitScope);
+      KJ_REQUIRE(orphaned.accepted == 0 && orphaned.refusal == "full: retry the persistent record from its first piece");
+      KJ_REQUIRE(holder.appendPersistentIncoming(id, tail, false, 0).wait(io.waitScope).accepted == 5);
+      holder.dropIncoming(id, {5});
+    }
     {
       const auto first = holder.readRemoteTailPage(ask, pageBytes).wait(io.waitScope);
       KJ_REQUIRE(first.count == 1 && first.firstSeq == 1 && first.lastSeq == 1 && first.more && first.refusal.empty());
@@ -2405,6 +2457,7 @@ void runPeerJournalCreditTests() {
     std::filesystem::create_directory(stack);
     DurableLog::Hooks fragmentHooks;
     fragmentHooks.peerJournal = fragmentWorker;
+    fragmentHooks.evictSyncedPeerPayloads = true;
     DurableLog holder({"receiver", "instance", stack, {}}, store, io.provider->getNetwork(), timer,
         *io.lowLevelProvider, membership, std::move(fragmentHooks));
     holder.setNodeEpoch(SOURCE.receiverEpoch).wait(io.waitScope);
@@ -2432,11 +2485,26 @@ void runPeerJournalCreditTests() {
     const auto& held = holder.incoming.at(id).positions.at(sequence);
     KJ_REQUIRE(held.journalLocation.has_value() && held.retryChunkChecksums == expected);
     const auto location = *held.journalLocation;
+    const auto residentPiece = [&](size_t at) {
+      const auto offset = at * APPEND_CHUNK_BYTES;
+      return holder.appendPersistentIncoming(id, std::string_view(framed).substr(offset, APPEND_CHUNK_BYTES),
+          at < 2, uint32_t(offset)).wait(io.waitScope);
+    };
+    KJ_REQUIRE(residentPiece(0).refusal.empty());
+    KJ_REQUIRE(fragmentWorker->snapshot().syncedDataGeneration < location.generation);
+    KJ_REQUIRE(!holder.evictSyncedPeerPayloadBatch() && !holder.incoming.at(id).held.at(sequence).empty());
     fragmentWorker->advanceClockForTest(interval / 2);
     until([&] {
       const auto status = fragmentWorker->snapshot();
       return status.syncedBytes == status.appendedBytes;
     });
+    const auto retainedIndexBytes = holder.peerJournalIndexBytes;
+    KJ_REQUIRE(!holder.evictSyncedPeerPayloadBatch() && !holder.incoming.at(id).held.at(sequence).empty());
+    KJ_REQUIRE(residentPiece(1).refusal.empty());
+    const auto residentRetry = residentPiece(2);
+    KJ_REQUIRE(residentRetry.refusal.empty() && residentRetry.accepted == sequence);
+    KJ_REQUIRE(!holder.evictSyncedPeerPayloadBatch() && holder.incoming.at(id).held.at(sequence).empty());
+    KJ_REQUIRE(holder.incomingBytes == 0 && holder.peerJournalIndexBytes == retainedIndexBytes);
     id = openStream();
     const auto& restored = holder.incoming.at(id).positions.at(sequence);
     KJ_REQUIRE(restored.receiverEpoch == SOURCE.receiverEpoch && restored.journalLocation == location &&
@@ -2450,13 +2518,8 @@ void runPeerJournalCreditTests() {
           restored.retryChunkChecksums[i], chunk));
     }
 
-    // Set up a synced, uncredited receipt with no resident payload. Eviction
-    // itself is exercised by the separate cluster acceptance case.
+    // Reuse the actually evicted receipt in the withheld-credit fixture.
     auto& buffer = holder.incoming.at(id);
-    auto& resident = buffer.held.at(sequence);
-    buffer.bytes -= resident.size();
-    holder.incomingBytes -= resident.size();
-    std::string().swap(resident);
     buffer.acceptedSeq = 1;
     buffer.uncredited.insert(sequence);
     holder.settings.config.peerBufferBytes = holder.incomingBytes;
