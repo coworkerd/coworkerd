@@ -36,6 +36,7 @@ public:
     Validated& operator=(Validated&&) noexcept = default;
     const LogRecord& metadata() const { return record; }
     std::optional<TransactionPart> transactionPart() const { return part; }
+    size_t retryChecksumCapacity() const { return retryChunkChecksums.capacity(); }
 
   private:
     friend class Impl;
@@ -141,6 +142,7 @@ public:
   ControlAdmission appendControl(PeerJournalSource source, size_t positions,
       kj::FunctionParam<PeerJournalControl::Operation()> materialize);
   bool controlsEnabled() const;
+  uint64_t diskByteLimit() const;
   Snapshot snapshot() const;
   std::string creditRefusal() const;
   Clock::time_point now() const;
