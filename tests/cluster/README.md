@@ -656,7 +656,13 @@ archive, Docker images and temporary volumes. These are observed values from the
 
 For a failed case, `build/cluster-diagnostics/<project>/<case>/` keeps the failure report, Compose status
 and logs, and each node's workerd logs after teardown. HTTP status checks and JSON parse failures include
-the response body in the failure report.
+the response body in the failure report. A failed `cowctl deploy` also retains its stderr
+phase markers in `failure.txt`, including when the harness terminates it at the 60-second
+command limit. The last marker distinguishes state lookup, project conversion, archive
+assembly, version submission, node convergence and temporary file cleanup. Version submission
+includes waiting for the HTTP response, so that marker alone cannot distinguish the control
+plane's publication, trial load and manifest operations. Set `COWCTL_DEPLOY_PROGRESS=1`
+to enable the same markers in a standalone run.
 
 Launcher cases also keep `kernel-seccomp.log`. On the Linux Docker host it records seccomp audit lines
 since the cluster started, including the kernel's syscall number and audit architecture when available.

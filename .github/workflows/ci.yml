@@ -44,10 +44,10 @@ jobs:
       - &install-cli
         name: Install CLI dependencies
         run: npm ci --prefix cli --registry=https://registry.npmjs.org
-      - name: Test syscall trace parsing and audit diagnostics
+      - name: Test syscall trace parsing and cluster diagnostics
         run: |
           python3 scripts/test-syscall-trace.py
-          node --test tests/cluster/seccomp-audit.test.mjs
+          node --test tests/cluster/seccomp-audit.test.mjs tests/cluster/cowctl-deploy-diagnostics.test.mjs
       - name: Test kernel archive verification
         run: python3 scripts/test-kernel-artifacts.py
       - name: Verify workerd commit and tree against the fork
