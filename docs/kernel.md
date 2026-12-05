@@ -49,6 +49,11 @@ own tag and the publisher resumes interrupted drafts using the exact same archiv
 Bazel cache jobs compile for reuse and create no release assets. They skip the first pin, which already
 has both 0.6.0 archives. A product PR moving the pin uses the published archives.
 
+The allowlist generator adds the reviewed [host-dependent calls](../scripts/syscall-host-variants.json)
+to both tables on the listed architecture. The build log and `allowlist.json` record whether the
+profile observed each call. The same x86-64 protection-key calls are included regardless of whether
+the archive runner can allocate a key.
+
 For local builds and profiles, see [Building the kernel from source](../CONTRIBUTING.md#building-the-kernel-from-source).
 `scripts/package-kernel.py` writes the base tag `kernel-<commit-prefix>` for a local build, the
 archive, and `SHA256SUMS`. The package, install and release commands verify the expected commit and

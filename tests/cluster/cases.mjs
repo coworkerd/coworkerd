@@ -2354,26 +2354,33 @@ async function threadedSqlProcessMemory(cluster) {
     return child.lifecycle.durableAdmission;
   };
 
+  const empty = await snapshot();
+  let singleCopyCharge;
   for (const [index, db] of selected.entries()) {
     await query(db, [
       { sql: 'CREATE TABLE ledger (value INTEGER)' },
       { sql: 'INSERT INTO ledger VALUES (?)', params: [index] },
     ]);
-    await eventually(`${index + 1} open databases have separate SQLite heap reservations`, async () => {
+    const opened = await eventually(`${index + 1} open databases have separate SQLite heap reservations`, async () => {
       const state = await snapshot();
       assert.equal(state.residentRoots, index + 1);
       assert.equal(state.sqliteHeapReservedBytes, (index + 1) * MiB);
+      return state;
     });
+    if (index === 0) singleCopyCharge = opened.copyMemoryReservedBytes - empty.copyMemoryReservedBytes;
   }
 
   const opens = async () => (await cluster.state(owner)).durableLog.threadedHomeIo.openSamples;
   const allOpen = await snapshot();
   const openSamples = await opens();
   const room = allOpen.copyMemoryMaximum - allOpen.copyMemoryReservedBytes;
-  // SQLite evaluates all four arguments before entering printf. Each blob
-  // stays below the per-value limit, and only the small string goes to V8.
-  // Keep six MiB above the sampled headroom so a collection cannot hide the refusal.
-  const blobBytes = (Math.ceil(room / MiB) + 6) * MiB / 4;
+  const step = allOpen.sqliteHeapReservedBytes / selected.length;
+  assert.equal(step, MiB);
+  const reopenedCharge = allOpen.copyMemoryReservedBytes - 2 * singleCopyCharge;
+  // Leave one SQLite step for rounding and one free after reopening a single copy.
+  const payloadBytes = Math.floor((allOpen.copyMemoryMaximum - reopenedCharge - 2 * step) / step) * step;
+  const blobBytes = payloadBytes / 4;
+  assert.ok(payloadBytes > room + step, `payload ${payloadBytes} must exceed three-copy room ${room}`);
   assert.ok(blobBytes >= MiB && blobBytes <= 7 * MiB,
     `expected room for a process-only refusal, got ${room} bytes`);
   const materialize = {
@@ -2409,6 +2416,14 @@ async function threadedSqlProcessMemory(cluster) {
   });
 
   assert.deepEqual((await query(first, read)).results, [{ value: 0 }]);
+  const reopened = await eventually('the reopened copy has its own reservation', async () => {
+    const state = await snapshot();
+    assert.equal(state.residentRoots, 1);
+    assert.equal(state.sqliteHeapReservedBytes, step);
+    return state;
+  });
+  assert.ok(reopened.copyMemoryMaximum - reopened.copyMemoryReservedBytes >= payloadBytes + 2 * step,
+    `reopened copy must leave rounding and free-step headroom for ${payloadBytes} bytes`);
   assert.deepEqual((await query(first, materialize)).results, [{ value: 'fits' }]);
   await eventually('the reopened database returns the temporary heap after executing the same query', async () => {
     const state = await snapshot();
@@ -5802,19 +5817,34 @@ async function threadedSocketRetirement(cluster) {
     const currentOpens = async () => (await cluster.state(owner.nodeId)).executions.filter(row =>
       row.target.startsWith(`${tenant.name}/sleeper@`) &&
       row.kind === 'durable' && row.processGeneration === generation);
+    const reservationCounters = ({ reservedBytes, reservedDescriptors, running, waiting }) =>
+      ({ reservedBytes, reservedDescriptors, running, waiting });
+    const samples = [];
+    const observationStarted = performance.now();
     let waiting;
     try {
       waiting = await eventually('the open waits at the home and holds only its close-wait bytes', async () => {
         const pending = (await currentOpens()).filter(row =>
           row.openAttempts?.some(open => open.outcome === 'pendingReceipt'));
+        const sample = {
+          pendingAtMs: Math.round(performance.now() - observationStarted),
+          pendingOpens: pending.length,
+        };
+        samples.push(sample);
         assert.equal(pending.length, 1);
         const state = await activity();
+        sample.countersAtMs = Math.round(performance.now() - observationStarted);
+        sample.counters = reservationCounters(state);
         assert.equal(state.running, baseline.running);
         assert.equal(state.waiting, baseline.waiting);
         assert.equal(state.reservedDescriptors, baseline.reservedDescriptors);
         assert.ok(state.reservedBytes > baseline.reservedBytes);
         return pending[0];
       }, { timeout: 2000, interval: 25 });
+    } catch (error) {
+      const diagnostics = { baseline: reservationCounters(baseline), samples };
+      throw new Error(`${error.message}
+Close-wait reservation observations ${JSON.stringify(diagnostics)}`, { cause: error });
     } finally {
       canceledOpen.abort();
     }

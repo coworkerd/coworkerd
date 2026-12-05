@@ -26,12 +26,14 @@ npm ci --prefix cli --registry=https://registry.npmjs.org
 kernel="${KERNEL_DIR:-$(python3 scripts/fetch-kernel.py)}"
 bash scripts/build.sh -DCOWORKERD_TEST_WORKERD="$kernel/workerd"
 cmake --build build --target coworkerd-platform-test
-node tests/cluster/run.mjs "$kernel"
+bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel"
 ```
 
 The commands fetch the architecture's pinned kernel by default. To use a kernel you built, set `KERNEL_DIR` to
 the directory containing `workerd`, `coworkerd-threaded` and the two `allowlist/coworkerd-syscalls-*.txt` files.
 See [building the kernel from source](../../CONTRIBUTING.md#building-the-kernel-from-source).
+The suite includes a launcher case. On a host that restricts unprivileged user namespaces, the wrapper above
+installs and removes its temporary AppArmor profile; use it for a shard or a single launcher case too.
 For a single case, pass its name after the kernel directory:
 
 ```sh
@@ -48,7 +50,7 @@ The required Linux check passes when the Linux build, unit tests and all four sh
 ```sh
 node tests/cluster/run.mjs --list
 node tests/cluster/run.mjs --list --shard 1/4
-node tests/cluster/run.mjs "$kernel" --shard 1/4
+bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" --shard 1/4
 ```
 
 Each case that holds peer acknowledgements starts a fresh Compose project. Durable slots run the threaded server in every project.
@@ -115,11 +117,12 @@ The kernel archive build runs two launcher cases against the freshly generated s
 quarantine and durable processes. Each serves a Worker, a Durable Object and a database query. The first uses the
 default startup `observe` and steady-state `off` settings and requires zero observations. The second installs both
 tables in `enforce` and requires zero denials and process exits. Run them explicitly on a host prepared for the
-launcher when checking an unpublished archive.
+launcher when checking an unpublished archive. The startup and request snapshots include each node's memory
+protection key probe so the result also records whether that path was available.
 
 ```sh
-node tests/cluster/run.mjs "$kernel" syscalls-observe
-node tests/cluster/run.mjs "$kernel" syscalls-enforce
+bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-observe
+bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-enforce
 ```
 
 To observe memory and threads as an evaluated ordinary copy changes owners:
@@ -653,7 +656,18 @@ archive, Docker images and temporary volumes. These are observed values from the
 
 For a failed case, `build/cluster-diagnostics/<project>/<case>/` keeps the failure report, Compose status
 and logs, and each node's workerd logs after teardown. HTTP status checks and JSON parse failures include
-the response body in the failure report.
+the response body in the failure report. A failed `cowctl deploy` also retains its stderr
+phase markers in `failure.txt`, including when the harness terminates it at the 60-second
+command limit. The last marker distinguishes state lookup, project conversion, archive
+assembly, version submission, node convergence and temporary file cleanup. Version submission
+includes waiting for the HTTP response, so that marker alone cannot distinguish the control
+plane's publication, trial load and manifest operations. Set `COWCTL_DEPLOY_PROGRESS=1`
+to enable the same markers in a standalone run.
+
+Launcher cases also keep `kernel-seccomp.log`. On the Linux Docker host it records seccomp audit lines
+since the cluster started, including the kernel's syscall number and audit architecture when available.
+The file records when a log source was inaccessible. Compare its timestamps with the denials in
+`compose.log`. Audit PIDs are host PIDs.
 
 On the hosted kernel archive job, download `cluster-failure-<arch>-<attempt>` from the workflow run to
 get those files and the cluster runner's combined output in `cluster.log`.

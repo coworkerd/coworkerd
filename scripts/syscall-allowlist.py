@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Generates the system call allowlist of a workerd build from profiles of that build.
 
-This is a step of the build (docs/guide/install.md, "System call allowlist"): a release ships the allowlist of the
-workerd in the same package, never a list written into the code, because the set belongs to those bytes and
-that toolchain -- following upstream, changing the compiler or turning on another build option can change it.
+This is a step of the build (docs/guide/install.md, "System call allowlist"). A release ships the allowlist
+of the workerd in the same package. The set belongs to those bytes and that toolchain.
 scripts/syscall-profile.mjs produces the profiles; scripts/release.sh
 checks that the allowlist names the workerd it ships and records both digests.
 
@@ -23,11 +22,12 @@ Writes into DIR:
   coworkerd-syscalls-steady.txt   the same for the steady state (workerd's in-process tightening); not installed
                                   by the launcher, since a filter that survives the execv must allow execve
   allowlist.json                  both sets with every call's evidence (which run's which window, how often),
-                                  the always-allowed entries with their reason, and the two files' digests
+                                  the always-allowed entries, reviewed host-dependent calls with observation
+                                  status, and the two files' digests
 
-The sets come from the measured profiles only -- every call seen in any run, so one quiet repetition cannot
-narrow the list -- plus the calls below, which no profile reliably shows and which the kernel or the launcher
-can raise at any time. `--relax` adds a call with the reason "added by the operator" (for a call attributed
+The sets contain every call seen in any run, the always-allowed calls below, and the reviewed calls in
+syscall-host-variants.json that the profiling host may not exercise. `--relax` adds a call with the reason
+"added by the operator" (for a call attributed
 from the observe mode's reports, docs/guide/install.md); `--drop` leaves one out, which is how an artificial
 denial is made to check the enforce mode.
 """
@@ -206,7 +206,18 @@ def main() -> int:
                 evidence[call][key] = int(evidence[call].get(key, 0)) + int(count)
     if not startup and not steady:
         raise SystemExit("the profiles hold no call")
-    always = {**ALWAYS, **(AMD64_ALWAYS if platform.machine() in ("x86_64", "amd64") else {})}
+    architecture = platform.machine()
+    arch = "x86_64" if architecture == "amd64" else architecture
+    host_calls = json.loads((ROOT / "scripts/syscall-host-variants.json").read_text()).get(arch, {})
+    host_variants = {}
+    for call, reason in host_calls.items():
+        call_evidence = evidence.setdefault(call, {})
+        observed = any(int(count) > 0 for count in call_evidence.values())
+        host_variants[call] = {"reason": reason, "observed": observed}
+        call_evidence["host-dependent"] = reason
+    startup.update(host_variants)
+    steady.update(host_variants)
+    always = {**ALWAYS, **(AMD64_ALWAYS if arch == "x86_64" else {})}
     for call, reason in always.items():
         startup.add(call)
         steady.add(call)
@@ -227,7 +238,7 @@ def main() -> int:
         evidence.setdefault(call, {})["dropped"] = "left out by --drop"
     unknown = sorted(call for call in startup | steady if call not in table)
     if unknown:
-        raise SystemExit(f"these calls are unknown on {platform.machine()}: {unknown}")
+        raise SystemExit(f"these calls are unknown on {architecture}: {unknown}")
 
     out = Path(options.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -243,7 +254,7 @@ def main() -> int:
         "generatedBy": "scripts/syscall-allowlist.py",
         "generatedAtUnixMs": int(time.time() * 1000),
         "generatedAt": generated_at,
-        "architecture": platform.machine(),
+        "architecture": architecture,
         "headers": headers(),
         # Every workerd this list belongs to; the first is the one the profiles were measured on.
         "workerd": {"sha256": workerd_sha256, "sha256s": workerd_digests,
@@ -255,6 +266,7 @@ def main() -> int:
                    "calls": {call: table[call] for call in sorted(steady, key=lambda c: table[c])}},
         "startupOnly": sorted(startup - steady, key=lambda c: table[c]),
         "always": {**always, **STARTUP_ONLY_ALWAYS},
+        "hostVariants": host_variants,
         "dropped": dropped,
         "relaxed": [call for call in filter(None, options.relax.split(","))],
         "evidence": evidence,
@@ -263,7 +275,7 @@ def main() -> int:
     (out / "allowlist.json").write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
     print(json.dumps({"startup": len(startup), "steady": len(steady), "startupOnly": record["startupOnly"],
                       "workerdSha256": workerd_sha256, "workerdSha256s": workerd_digests,
-                      "architecture": record["architecture"], "files": files, "out": str(out)}))
+                      "architecture": architecture, "hostVariants": host_variants, "files": files, "out": str(out)}))
     return 0
 
 

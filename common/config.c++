@@ -128,6 +128,11 @@ ServerConfig ServerConfig::load(const fs::path& path) {
     KJ_REQUIRE(std::getenv(name) == nullptr, name,
         "is not a setting any more. Remove it. Set processPool.ordinaryCopyLingerMs for ordinary owner linger.");
   }
+  for (auto name : {"COWORKERD_ROTATION_RESIDENT_BYTES", "COWORKERD_ROTATION_MAX_AGE_MS",
+                   "COWORKERD_ROTATION_MAX_REQUESTS"}) {
+    KJ_REQUIRE(std::getenv(name) == nullptr, name,
+        "was removed. Remove it. Memory, process age and request count no longer trigger rotation.");
+  }
   if (path.empty()) return {};
   auto text = readFile(path);
   // The file as plain JSON first: whether a field appears is read from the file itself (a reader returns a field's
@@ -164,6 +169,10 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   for (auto field : {"tenantInFlightLimit", "tenantAdmissionWaitMs", "threadedThreadIdleMs"}) {
     KJ_REQUIRE(!given({"processPool", field}), kj::str("processPool.", field,
         " is not a setting any more. Remove it. Set processPool.ordinaryCopyLingerMs for ordinary owner linger."));
+  }
+  for (auto field : {"residentBytes", "maxAgeMs", "maxRequests"}) {
+    KJ_REQUIRE(!given({"rotation", field}), kj::str("rotation.", field,
+        " was removed. Remove it. Memory, process age and request count no longer trigger rotation."));
   }
   KJ_REQUIRE(!given({"ingress", "webSocketsPerTenant"}),
       "ingress.webSocketsPerTenant was removed. Delete it to use the default node limit, "
@@ -280,10 +289,6 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.processPool.rotationDrainTimeoutMs = rotation.getDrainTimeoutMs();
   result.processPool.rotationTermGraceMs = rotation.getTermGraceMs();
   result.processPool.rotationBinaryCheckMs = rotation.getBinaryCheckMs();
-  result.processPool.rotationMaxAgeMs = rotation.getMaxAgeMs();
-  result.processPool.rotationMaxRequests = rotation.getMaxRequests();
-  result.processPool.rotationResidentBytes = rotation.getResidentBytes();
-  result.processPool.rotationResidentBytesDefault = !given({"rotation", "residentBytes"}).has_value();
   result.processPool.rotationRetryMs = rotation.getRetryMs();
   auto sandbox = root.getSandbox();
   result.processPool.sandboxMode = sandbox.getMode().cStr();

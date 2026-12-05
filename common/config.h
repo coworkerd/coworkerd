@@ -42,17 +42,10 @@ struct ProcessPoolConfig {
   int memoryBandFd = -1;
   // Process rotation: a slot's next generation takes new calls while the previous one drains.
   // Set by ServerConfig.rotation; environment overrides: COWORKERD_ROTATION_{DRAIN_TIMEOUT_MS,
-  // TERM_GRACE_MS,BINARY_CHECK_MS,MAX_AGE_MS,MAX_REQUESTS,RESIDENT_BYTES,RETRY_MS}.
+  // TERM_GRACE_MS,BINARY_CHECK_MS,RETRY_MS}.
   uint32_t rotationDrainTimeoutMs = 30000;
   uint32_t rotationTermGraceMs = 5000;
   uint32_t rotationBinaryCheckMs = 1000;    // 0 disables the executable-change trigger
-  uint64_t rotationMaxAgeMs = 0;            // 0 = off (the default)
-  uint64_t rotationMaxRequests = 0;         // 0 = off
-  uint64_t rotationResidentBytes = 0;       // 0 = off
-  // Neither the file nor the environment gave residentBytes: the node sets it to 70% of its memory at startup
-  // (node/main.c++), and says where that came from.
-  bool rotationResidentBytesDefault = true;
-  std::string rotationResidentBytesSource = "configuration";
   uint32_t rotationRetryMs = 5000;          // first retry after a failed automatic rotation (then doubling)
   // The sandbox: each workerd started through coworkerd-launcher in its least-privilege environment
   // (launcher/PROTOCOL.md). "off" starts workerd directly; "launcher" through the launcher, and the
@@ -261,8 +254,8 @@ struct ServerConfig {
   uint32_t rejectionAvoidMs = 100;
   uint32_t connectBackoffMs = 100;
   std::string loadBandForTest = "green";
-  // placement.subcalls: "home" (the default) or "local" (the calling node first), see the schema.
-  std::string subcalls = "home";
+  // placement.subcalls: "local" (the default: the calling node first) or "home", see the schema.
+  std::string subcalls = "local";
   bool memoryWatermarkEnabled = true;
   uint64_t memoryBudgetBytes = 0;
   HostCheckConfig hostCheck;

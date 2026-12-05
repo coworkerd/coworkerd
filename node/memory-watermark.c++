@@ -351,8 +351,25 @@ uint64_t MemoryWatermark::residentBytes(int pid) {
 #endif
   return 0;
 }
-bool MemoryWatermark::rotationDue(int pid, uint64_t thresholdBytes) {
-  return thresholdBytes > 0 && pid > 0 && residentBytes(pid) >= thresholdBytes;
+uint64_t ordinaryProcessRssAdmissionLine(uint64_t processBudget) {
+  return processBudget - std::min<uint64_t>(processBudget / 10, 8ull << 20);
+}
+
+std::optional<double> ProcessRssWarning::observe(double now, uint64_t rss, uint64_t limit, bool requiresRefusal) {
+  if (rss <= limit) {
+    *this = {};
+    return std::nullopt;
+  }
+  if (requiresRefusal && !refused) return std::nullopt;
+  if (!aboveSince || now - previousSample > 2000) {
+    aboveSince = now;
+    reported = false;
+  }
+  previousSample = now;
+  const auto elapsed = now - *aboveSince;
+  if (elapsed < 5000 || reported) return std::nullopt;
+  reported = true;
+  return elapsed;
 }
 std::pair<uint64_t, std::string> MemoryWatermark::nodeMemory(uint64_t configuredBudget) {
   uint64_t bytes = 0;

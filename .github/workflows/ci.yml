@@ -44,8 +44,10 @@ jobs:
       - &install-cli
         name: Install CLI dependencies
         run: npm ci --prefix cli --registry=https://registry.npmjs.org
-      - name: Test syscall trace parsing
-        run: python3 scripts/test-syscall-trace.py
+      - name: Test syscall trace parsing and cluster diagnostics
+        run: |
+          python3 scripts/test-syscall-trace.py
+          node --test tests/cluster/seccomp-audit.test.mjs tests/cluster/cowctl-deploy-diagnostics.test.mjs
       - name: Test kernel archive verification
         run: python3 scripts/test-kernel-artifacts.py
       - name: Verify workerd commit and tree against the fork
@@ -199,7 +201,7 @@ jobs:
           du -sh build
           docker version --format 'Docker Engine {{.Server.Version}}'
           docker compose version
-          node tests/cluster/run.mjs "$PWD/build" --shard "$SHARD"
+          bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$PWD/build" --shard "$SHARD"
       - name: Upload cluster failure diagnostics
         if: failure() && steps.cluster-tests.outcome == 'failure' && hashFiles('build/cluster-diagnostics/**') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

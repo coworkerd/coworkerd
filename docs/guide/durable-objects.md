@@ -233,15 +233,13 @@ reset of a copy also discards every in-memory tree in that copy.
 A burst of first calls to many of a Worker's objects can queue while each home opens SQLite
 connections for its isolate copy one at a time. A Worker's completed Durable Object fetch
 returns its process and node admission credits once the node relays the complete response.
-The home keeps its session until transport cleanup finishes. The node reserves descriptors
-for a small number of extra raw calls per durable process, so an open completed transport
-can coexist with a replacement. By default the limits are 512 admitted calls and 544 raw
-calls. Reaching either limit stops new admission to that process. If the home ceiling
-blocks a new object or database placement, an otherwise reclaimable object home can be treated as
-settling for up to one second after its response. Retrying placement uses the existing
-retirement deadline. The process permits at most one sixteenth of its slots, rounded down
-with a minimum of one, to wait on this settling path. An answered session still open after
-one second counts as busy. Pace large sets of first calls. If a refusal is marked
+The home and node share a session across calls. Each call uses admission memory for its
+own event and transport state until that state is released. New homes and objects also
+need memory and descriptors. A capacity refusal can identify home capacity, descriptors,
+or memory at the node, process or copy as applicable. If the home ceiling blocks a new
+object or database placement, an otherwise reclaimable object home can be treated as
+settling for up to one second after its response. Retrying placement uses the retirement
+deadline. Pace large sets of first calls. If a refusal is marked
 `dispatched: false` and `retryable: true`, back off before retrying the call. A client
 timeout on its own leaves the outcome uncertain.
 
@@ -256,13 +254,16 @@ A write past the object or tenant cap is refused at confirmation with `413 DO_OB
 
 ### Threaded object admission
 
-While one event is executing, up to **512 events** can wait in the object's mailbox, each bounded by its existing request
-deadline. The root and its facets share that capacity. The home frees an entry when it begins delivery,
+Each object's mailbox has a **2 MiB (2,097,152 bytes)** budget. Admission on the
+per-call transport also has a depth bound of **512 queued events** per object.
+The root and its facets share the applicable bounds. Each queued event keeps its
+request deadline. The home frees an entry when it begins delivery,
 or when the queued event expires or is canceled. Events already delivered, including events suspended
 at an `await`, are outside the waiting count.
 
-Those entries share **2 MiB (2,097,152 bytes)** for encoded invocation descriptors and any
-node-delivered WebSocket message payloads. HTTP bodies stream separately. A large descriptor or
+The byte bound covers encoded invocation descriptors and any
+node-delivered WebSocket message payloads. On a shared session it also charges the stored event
+and its index entry. HTTP bodies stream separately. A large descriptor or
 message can fill the byte allowance with fewer events. The child can also refuse while the mailbox
 has room if it cannot reserve memory or descriptors from the shared budget, it cannot place a cold
 tree, or the assigned home is resetting. Node admission limits can refuse a call before it reaches

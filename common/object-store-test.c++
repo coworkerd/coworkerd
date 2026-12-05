@@ -58,7 +58,7 @@ public:
     EXTRA,         // 200, then at once a whole second answer nobody asked for; the connection stays open
     EXTRA_LATE,    // the same, the second answer 20 ms later
     EXTRA_SPLIT,   // the same, the second answer in two pieces 20 ms apart ("HTTP/1.1 200 OK\r\nCont", then the rest)
-    RATE_LIMIT = 429, INTERNAL_ERROR = 500, BAD_GATEWAY = 502, GATEWAY_TIMEOUT = 504,
+    RATE_LIMIT = 429, INTERNAL_ERROR = 500, BAD_GATEWAY = 502, BARE_503 = 503, GATEWAY_TIMEOUT = 504,
   };
 
   explicit FakeStore(kj::AsyncIoContext& io): FakeStore(io, io.provider->getTimer()) {}
@@ -202,6 +202,7 @@ private:
         case Act::RATE_LIMIT:
         case Act::INTERNAL_ERROR:
         case Act::BAD_GATEWAY:
+        case Act::BARE_503:
         case Act::GATEWAY_TIMEOUT:
           co_await respond(*stream, request, static_cast<uint>(act),
               act == Act::INTERNAL_ERROR ? "<Error><Code>InternalError</Code></Error>" : ""); break;
@@ -537,16 +538,28 @@ void backoffSafety() {
   KJ_REQUIRE(within(io, store.request(kj::HttpMethod::PUT, "")).status == 503 && fake.count("PUT") == writes + 2);
   KJ_REQUIRE(store.stats().retries == 0);
 
-  fake.decide = [](const Seen&) { return Act::OTHER_503; };
-  const auto calls = fake.seen.size();
-  KJ_REQUIRE(within(io, store.get("do/read")).status == 503 && fake.seen.size() == calls + 1);
-  KJ_REQUIRE(fails(io, store.create("do/no-read-back", "value")) && fake.seen.size() == calls + 2);
-
-  for (auto act : {Act::RATE_LIMIT, Act::INTERNAL_ERROR, Act::BAD_GATEWAY, Act::GATEWAY_TIMEOUT}) {
+  const std::string content = "code bytes";
+  const auto contentKey = "modules/" + objectSha256(content);
+  for (auto act : {Act::BARE_503, Act::OTHER_503, Act::BAD_GATEWAY}) {
     fake.decide = [act](const Seen&) { return act; };
     const auto before = fake.seen.size();
-    KJ_REQUIRE(within(io, store.get("do/terminal")).status == static_cast<uint>(act));
+    KJ_REQUIRE(fails(io, store.put(contentKey, content)));
     KJ_REQUIRE(fake.seen.size() == before + 1);
+  }
+
+  fake.decide = [](const Seen&) { return Act::RATE_LIMIT; };
+  const auto calls = fake.seen.size();
+  KJ_REQUIRE(within(io, store.get("do/terminal")).status == 429 && fake.seen.size() == calls + 1);
+
+  for (auto act : {Act::INTERNAL_ERROR, Act::BAD_GATEWAY, Act::BARE_503, Act::OTHER_503, Act::GATEWAY_TIMEOUT}) {
+    ObjectStore reader(config, io.provider->getNetwork(), io.provider->getTimer());
+    bool first = true;
+    fake.decide = [&](const Seen&) { return std::exchange(first, false) ? act : Act::ANSWER; };
+    const auto before = fake.seen.size();
+    KJ_REQUIRE(within(io, reader.get("do/transient")).status == 200);
+    KJ_REQUIRE(fake.seen.size() == before + 2 && reader.stats().retries == 1);
+    const uint64_t expected503s = (act == Act::BARE_503 || act == Act::OTHER_503) ? 1 : 0;
+    KJ_REQUIRE(reader.stats().retries503 == expected503s);
   }
 
   // HEAD carries a status only.
@@ -554,13 +567,13 @@ void backoffSafety() {
   fake.decide = [&](const Seen&) { return std::exchange(firstHead, false) ? Act::UNAVAILABLE : Act::ANSWER; };
   KJ_REQUIRE(within(io, store.request(kj::HttpMethod::HEAD, "do/key")).status == 200);
   KJ_REQUIRE(fake.count("HEAD") == 2 && store.stats().retries503 == 1);
-  // The first PUT was applied despite its 503. Reading the same payload can confirm it without another PUT.
+  // A bare 503 can follow an applied create. A read-back confirms it without another PUT.
   std::string committed;
   bool firstReadBack = true;
   fake.decide = [&](const Seen& request) {
     if (request.method == "PUT") {
       committed = request.body;
-      return Act::UNAVAILABLE;
+      return Act::BARE_503;
     }
     if (std::exchange(firstReadBack, false)) return Act::SLOW_DOWN;
     return committed == request.key() ? Act::ANSWER : Act::NOT_FOUND;
@@ -570,10 +583,15 @@ void backoffSafety() {
   KJ_REQUIRE(result.created && result.readBack && result.retries == 0 && result.confirmedAfter503);
   KJ_REQUIRE(fake.seen.size() == before + 3 && fake.seen[before + 1].method == "GET" &&
       fake.seen[before + 2].method == "GET");
+  fake.decide = [](const Seen& request) { return request.method == "PUT" ? Act::BAD_GATEWAY : Act::ANSWER; };
+  const auto putsAfter503 = fake.count("PUT");
+  result = within(io, store.create("do/committed-after-502", "do/committed-after-502"));
+  KJ_REQUIRE(result.created && result.readBack && result.retries == 0 && !result.confirmedAfter503);
+  KJ_REQUIRE(fake.count("PUT") == putsAfter503 + 1);
   fake.decide = [](const Seen& request) { return request.method == "PUT" ? Act::UNAVAILABLE : Act::ANSWER; };
   result = within(io, store.create("do/other", "my bytes"));
   KJ_REQUIRE(!result.created && result.status == 412 && result.readBack && result.retries == 0 &&
-      !result.confirmedAfter503 && fake.seen.size() == before + 5);
+      !result.confirmedAfter503 && fake.seen.size() == before + 7);
   // A retry can meet a concurrent winner. Only the bytes read after the conflict determine its outcome.
   bool first = true;
   unsigned gets = 0;
@@ -628,23 +646,23 @@ void backoffDeadline() {
 
   config.retryInitialBackoffMs = config.retryMaxBackoffMs = 500;
   ObjectStore noTimeToRetry(config, network, timer);
-  fake.decide = [](const Seen&) { return Act::SLOW_DOWN; };
+  fake.decide = [](const Seen&) { return Act::BARE_503; };
   auto result = within(io, noTimeToRetry.get("do/no-time"));
-  KJ_REQUIRE(result.status == 503 && objectErrorCode(result.bytes) == "SlowDown");
+  KJ_REQUIRE(result.status == 503 && objectErrorCode(result.bytes).empty());
   KJ_REQUIRE(fake.seen.size() == 1 && noTimeToRetry.stats().retries == 0);
 
   // Keep the jitter range (40–80 ms) distinct from the connect and answer timers.
   config.retryInitialBackoffMs = config.retryMaxBackoffMs = 80;
   ObjectStore store(config, network, timer);
   bool first = true;
-  fake.decide = [&](const Seen&) { return std::exchange(first, false) ? Act::UNAVAILABLE : Act::HOLD; };
+  fake.decide = [&](const Seen&) { return std::exchange(first, false) ? Act::BAD_GATEWAY : Act::HOLD; };
   const auto getStarted = timer.now();
   auto get = store.get("do/retry-times-out");
   timer.advanceTo(awaitTimer(2, getStarted + 40 * kj::MILLISECONDS, getStarted + 80 * kj::MILLISECONDS));
   timer.advanceTo(awaitTimer(3, getStarted + recoveryBudget));
   result = within(io, kj::mv(get));
-  KJ_REQUIRE(result.status == 503 && objectErrorCode(result.bytes) == "ServiceUnavailable" && fake.seen.size() == 3);
-  KJ_REQUIRE(store.stats().readTimeouts == 1 && store.stats().retries503 == 1);
+  KJ_REQUIRE(result.status == 502 && objectErrorCode(result.bytes).empty() && fake.seen.size() == 3);
+  KJ_REQUIRE(store.stats().readTimeouts == 1 && store.stats().retries == 1 && store.stats().retries503 == 0);
 
   fake.decide = [](const Seen& request) { return request.method == "PUT" ? Act::UNAVAILABLE : Act::HOLD; };
   const auto createStarted = timer.now();

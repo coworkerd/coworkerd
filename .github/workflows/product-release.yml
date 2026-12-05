@@ -7,6 +7,10 @@ on:
         description: Product version without the v prefix (must match cli/package.json)
         required: true
         type: string
+      verify_only:
+        description: 'Build and test the release packages on both architectures without creating a draft.'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -144,7 +148,7 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/cluster-results.log"
           bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" syscalls-enforce \
             2>&1 | tee -a "$RUNNER_TEMP/cluster-results.log"
-          node tests/cluster/run.mjs "$kernel" | tee -a "$RUNNER_TEMP/cluster-results.log"
+          bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" | tee -a "$RUNNER_TEMP/cluster-results.log"
           awk '/^PASS syscalls-/ { print }' "$RUNNER_TEMP/cluster-results.log" >> "$GITHUB_STEP_SUMMARY"
           tail -n 2 "$RUNNER_TEMP/cluster-results.log" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload cluster failure diagnostics
@@ -170,6 +174,7 @@ jobs:
           overwrite: true
 
   draft:
+    if: ${{ !inputs.verify_only }}
     needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 20

@@ -1310,6 +1310,42 @@ void nativeConfig() {
   KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains("is not a setting any more"));
 }
 
+void processRssWarning() {
+  KJ_REQUIRE(ordinaryProcessRssAdmissionLine(343597383) == 335208775);
+  KJ_REQUIRE(ordinaryProcessRssAdmissionLine(64ull << 20) == 60397978);
+
+  ProcessRssWarning ordinary;
+  for (int ms = 0; ms <= 5000; ms += 1000)
+    KJ_REQUIRE(!ordinary.observe(ms, 101, 100, true), "an admission refusal is required");
+  ordinary.memoryRefused();
+  for (int ms = 6000; ms < 11000; ms += 1000)
+    KJ_REQUIRE(!ordinary.observe(ms, 101, 100, true));
+  KJ_REQUIRE(ordinary.observe(11000, 101, 100, true).value_or(0) == 5000);
+  KJ_REQUIRE(!ordinary.observe(12000, 102, 100, true), "only one warning per episode");
+  ordinary.admitted();
+  for (int ms = 13000; ms <= 18000; ms += 1000)
+    KJ_REQUIRE(!ordinary.observe(ms, 101, 100, true), "successful admission clears the refusal");
+  ordinary.memoryRefused();
+  KJ_REQUIRE(!ordinary.observe(19000, 101, 100, true));
+  KJ_REQUIRE(!ordinary.observe(20000, 100, 100, true), "recovery clears the refusal at the admission line");
+  for (int ms = 21000; ms <= 26000; ms += 1000)
+    KJ_REQUIRE(!ordinary.observe(ms, 101, 100, true));
+  ordinary.memoryRefused();
+  for (int ms = 27000; ms < 32000; ms += 1000)
+    KJ_REQUIRE(!ordinary.observe(ms, 101, 100, true));
+  KJ_REQUIRE(ordinary.observe(32000, 101, 100, true).value_or(0) == 5000);
+
+  ProcessRssWarning durable;
+  KJ_REQUIRE(!durable.observe(0, 201, 200, false));
+  KJ_REQUIRE(!durable.observe(5000, 201, 200, false), "missing samples cannot establish sustained RSS");
+  KJ_REQUIRE(!durable.observe(6000, 0, 200, false), "an unavailable sample clears the observation");
+  for (int ms = 7000; ms < 12000; ms += 1000)
+    KJ_REQUIRE(!durable.observe(ms, 201, 200, false));
+  KJ_REQUIRE(durable.observe(12000, 201, 200, false).value_or(0) == 5000,
+      "durable RSS above the slot budget can warn without an admission refusal");
+  KJ_REQUIRE(!durable.observe(13000, 201, 200, false));
+}
+
 void ordinaryResourceAdmission() {
   auto execution = std::make_shared<NativeExecutionByteBudget>(500);
   {
@@ -1871,8 +1907,10 @@ public:
       co_return;
     }
     if (mode == Mode::SLOW_FAILURE) {
-      waiting.fulfiller->fulfill();
-      co_await kj::mv(release.promise);
+      if (requests == 1) {
+        waiting.fulfiller->fulfill();
+        co_await kj::mv(release.promise);
+      }
       response.send(503, "Service Unavailable", headers, uint64_t(0));
       co_return;
     }
@@ -1988,12 +2026,13 @@ void cacheSingleFlight() {
       if (failure) KJ_REQUIRE(result.bytes.empty() && result.reason == "code unavailable: fetch failed HTTP 503");
       else KJ_REQUIRE(result.bytes == "good" && result.reason.empty());
     }
-    KJ_REQUIRE(service.requests == 1);
+    const auto tries = 1 + (failure ? config.max503Retries : 0);
+    KJ_REQUIRE(service.requests == tries, "all callers share the same GET retries");
     if (failure) KJ_REQUIRE(std::filesystem::is_empty(settings.directory));
     service.mode = Mode::GOOD;
     KJ_REQUIRE(cache.read(key, 2000).wait(io.waitScope).bytes == "good");
     KJ_REQUIRE(cache.read(key, 2000).wait(io.waitScope).bytes == "good");
-    KJ_REQUIRE(service.requests == (failure ? 2 : 1));
+    KJ_REQUIRE(service.requests == tries + (failure ? 1 : 0));
     KJ_REQUIRE(number(cache.json(), "entries") == 1 && number(cache.json(), "fetchSucceeded") == 1);
   }
 }
@@ -2232,6 +2271,7 @@ int main(int argc, char* argv[]) {
   else if (name == "durable-admission-budget") durableAdmissionBudget();
   else if (name == "ingress-descriptor-plan") ingressDescriptorPlan();
   else if (name == "ordinary-resource-admission") ordinaryResourceAdmission();
+  else if (name == "process-rss-warning") processRssWarning();
   else if (name == "ingress-routing-view") ingressRoutingView();
   else if (name == "ingress-routing-publication") ingressRoutingPublication();
   else if (name == "runtime-root-format") runtimeRootFormat();

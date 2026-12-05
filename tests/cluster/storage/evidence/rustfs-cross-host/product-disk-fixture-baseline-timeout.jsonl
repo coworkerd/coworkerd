@@ -1,0 +1,5 @@
+{"stage":"topology","hosts":3,"membersPerHost":[2,1,1],"storeImage":"sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"}
+{"stage":"product-image","digest":"sha256:cc6ddc6f2ce3cb55e2691ba1527d2618907e168fa8d6d555bdfa7a9b21a23431"}
+{"stage":"product-storage-check","contract":true,"conditionalPutAtomic":true,"policy":true}
+{"stage":"membership","nodes":["node-1","node-2","node-3"]}
+{"stage":"product-baseline-deploy-failed","controlStorageGateway":4,"code":"STORAGE_UNAVAILABLE","timeoutPhase":"answer","diskFaultApplied":false}

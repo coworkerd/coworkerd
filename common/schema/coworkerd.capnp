@@ -279,9 +279,11 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
   # Prepared grants a dispatcher. It is neither proof of execution nor proof
   # that the attempt can be replayed. A refusal is legal only after the owner
   # fences this attempt before execution. A dropped reply supplies no proof.
+  # ordinaryReselected suppresses optional balancing after the node's one
+  # authenticated FENCED reselection; it never suppresses owner validity checks.
   open @0 (attempt :NativeExecutionAttempt, cfBlobJson :Text, coworkerdProps :AnyPointer,
            budgetLifetime :Capability, budgetTicket :UInt64, lease :NativeLeaseControl,
-           ordinaryCpuHeadroom :Bool)
+           ordinaryCpuHeadroom :Bool, ordinaryReselected :Bool)
       -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
   # An absent or expired attempt record supplies no proof of non-execution.
   cancel @1 (attempt :NativeExecutionAttempt)
@@ -648,8 +650,7 @@ struct ServerConfig {
   }
 
   struct DurableObjectsConfig {
-    # The durable processes d0, d1, ...: each object runs in one of them, chosen by the object's id. They are not replaced
-    # with age; they rotate when the workerd file changes, by hand and at rotation.residentBytes, each draining first.
+    # Each object runs in one durable process chosen by the object's id. Its generation drains before its replacement starts.
     processes @0 :UInt32 = 1;
     # An object's write is answered once K peers hold its frames: the first `peers` nodes after the object's shard on the
     # member ring, or one fewer than the live members when there are not that many. 0 keeps every write on this node
@@ -911,7 +912,7 @@ struct ServerConfig {
     connectTimeoutMs @7 :UInt32 = 2000;
     readTimeoutMs @8 :UInt32 = 5000;
     createTimeoutMs @9 :UInt32 = 30000;
-    # Recovery budget starts at the first retryable 503 for a request or listing page. Zero derives the budget
+    # Recovery budget starts at the first retryable HTTP failure for a request or listing page. Zero derives the budget
     # from phase timeouts and the backoff settings.
     operationTimeoutMs @10 :UInt32 = 0;
     max503Retries @11 :UInt32 = 3;
@@ -975,14 +976,10 @@ struct RotationConfig {
   termGraceMs @1 :UInt32 = 5000;
   # How often the workerd executable is checked for a change; 0 turns that trigger off.
   binaryCheckMs @2 :UInt32 = 1000;
-  # Age, dispatched-request and resident-memory limits of a generation; 0 turns each off. A generation rotates when
-  # its workerd file changes (an upgrade), by hand, and when its resident memory reaches residentBytes -- not with age
-  # by default: a process's memory stays bounded by the collections (gc), and a new generation would only rebuild every
-  # isolate and its first, largest collection. residentBytes left out of the file: 70% of the node's memory (its
-  # container's memory.max, else memoryBudgetBytes, else the machine's).
-  maxAgeMs @3 :UInt64 = 0;
-  maxRequests @4 :UInt64 = 0;
-  residentBytes @5 :UInt64 = 0;
+  # Reserved for the removed maxAgeMs, maxRequests and residentBytes settings.
+  unused3 @3 :Void;
+  unused4 @4 :Void;
+  unused5 @5 :Void;
   # First retry after a failed automatic rotation (then doubling).
   retryMs @6 :UInt32 = 5000;
 }

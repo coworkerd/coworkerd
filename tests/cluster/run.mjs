@@ -11,11 +11,14 @@ import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementHopLi
   placementHopDescriptorLimit, placementStreamWorker } from './ingress-placement.mjs';
 import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
+import { statelessCpuGrowth } from './stateless-cpu-growth.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
+import { statelessCpuBilling, billingCpuQuota, billingWorker } from './stateless-cpu-billing.mjs';
 import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner, statelessColdWait, statelessColdCancel,
   statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers, statelessTenantWaitingIsolation }
   from './stateless-copy-lifecycle.mjs';
 import { statelessPlacementOptions, statelessPlacementReceipt } from './stateless-placement-receipt.mjs';
+import { frozenPeerReceiptOptions, statelessFrozenPeerReceipt } from './stateless-frozen-peer-receipt.mjs';
 import { statelessDaemonAdmission } from './stateless-daemon-admission.mjs';
 import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connectedRequestLease,
   disconnectedRequestLease, gracefulCloseRequestLease, peerPartitionRequestLease, responseDrainRequestLease,
@@ -182,7 +185,11 @@ function defaultSuites() {
       nodeEnvironment: () => ({ COWORKERD_TEST_DISPATCH_GENERATION: dispatchGenerationWorker }),
     } },
     { selected: [['stateless-cpu-neighbor', statelessCpuNeighbor]], options: {
-      singleNode: true,
+      singleNode: true, nodeComposeResources: { cpus: 4 },
+    } },
+    { selected: [['stateless-cpu-billing', statelessCpuBilling]], options: {
+      singleNode: true, nodeComposeResources: { cpus: billingCpuQuota },
+      nodeEnvironment: () => ({ COWORKERD_CPU_BILLING_WORKER_FOR_TEST: billingWorker }),
     } },
     { selected: [['stateless-waits', statelessWaits]], options: {
       singleNode: true, budgetLifetime: statelessOrigin,
@@ -199,9 +206,16 @@ function defaultSuites() {
       singleNode: true,
       configureNode: () => ({ quarantineProcesses: 0 }),
     } },
+    { selected: [['stateless-frozen-peer-receipt', statelessFrozenPeerReceipt]],
+      options: frozenPeerReceiptOptions },
     { selected: [['stateless-daemon-admission', statelessDaemonAdmission]], options: {
       singleNode: true, platformFixture: () => [], daemonSampleFixture: true,
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+    } },
+    { selected: [['stateless-cpu-growth', statelessCpuGrowth]], options: {
+      singleNode: true, nodeComposeResources: {cpus: 4, mem_limit: '4g', memswap_limit: '4g'},
+      configureNode: () => ({ingressPlacement: true, processPool: {count: 1, ordinaryCopyLingerMs: 1500},
+        quarantineProcesses: 0, durableObjects: {processes: 0, peers: 0}}),
     } },
     { selected: [['stateless-copy-growth', statelessCopyGrowth]], options: {
       singleNode: true,

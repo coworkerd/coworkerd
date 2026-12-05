@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { seccompAuditSince } from './seccomp-audit.mjs';
 
 const exec = promisify(execFile);
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -329,6 +330,7 @@ export class Cluster {
     this.built = true;
     console.log(`Starting Compose project ${this.project}`);
     this.started = true;
+    this.startedAt = Date.now();
     await this.compose(['up', '-d', '--wait', '--wait-timeout', '120'], { timeout: 180000 });
     await Promise.all([...this.nodes, 'apiserver'].map(service => this.refreshUrl(service)));
     this.admin = await this.compose(['exec', '-T', 'apiserver', 'coworkerd-entrypoint', 'tool', 'admin-credential']);
@@ -386,7 +388,10 @@ export class Cluster {
     console.log(await this.runCowctl(args, { cwd, token: tenant.token }));
   }
 
-  runCowctl(args, options) {
+  runCowctl(args, options = {}) {
+    if (args[0] === 'deploy') {
+      options = { ...options, env: { ...options.env, COWCTL_DEPLOY_PROGRESS: '1' } };
+    }
     if (this.cowctl) return this.command(this.cowctl, args, options);
     return this.command(process.execPath, [join(root, 'cli/bin/cowctl.mjs'), ...args], options);
   }
@@ -415,6 +420,12 @@ export class Cluster {
     const options = { cleanup: true, timeout: 10000 };
     const composeLog = join(directory, 'compose.log');
     await Promise.all([
+      ...(this.launcherSandbox ? [capture('host seccomp audit', async () => {
+        const output = process.platform === 'linux'
+          ? await seccompAuditSince((program, args) => this.command(program, args, options), this.startedAt)
+          : '# Host seccomp audit unavailable outside Linux. Run on the Docker host to collect it.\n';
+        await writeFile(join(directory, 'kernel-seccomp.log'), output, { mode: 0o600 });
+      })] : []),
       capture('Compose status', async () => {
         const status = await this.compose(['ps', '-a'], options);
         console.error(status);

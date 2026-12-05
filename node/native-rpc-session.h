@@ -59,6 +59,7 @@ struct NativeExecutionAttempt {
   }
 };
 
+inline constexpr char ORDINARY_PROCESS_MEMORY_REFUSAL[] = "ordinary admission resource unavailable: memory";
 inline constexpr char NATIVE_REGISTRATION_CAPACITY[] = "NATIVE_REGISTRATION_CAPACITY";
 inline constexpr char NATIVE_REGISTRATION_UNAVAILABLE[] = "NATIVE_REGISTRATION_UNAVAILABLE";
 inline constexpr char NATIVE_REGISTRATION_UNCERTAIN[] = "NATIVE_REGISTRATION_UNCERTAIN";
@@ -204,7 +205,7 @@ public:
       const char* reason;
       switch (static_cast<Resource>(detail)) {
         case Resource::MEMORY: reason = durable ? "child registration memory"
-            : "ordinary admission resource unavailable: memory"; break;
+            : ORDINARY_PROCESS_MEMORY_REFUSAL; break;
         case Resource::DESCRIPTORS: reason = durable ? "child registration descriptors"
             : "ordinary admission resource unavailable: descriptors"; break;
         case Resource::THREADS: reason = "child registration threads"; break;
@@ -244,7 +245,8 @@ public:
   PreparedOpen prepareOpen(kj::StringPtr invocationId, kj::StringPtr descriptor,
       kj::Maybe<capnp::AnyPointer::Reader> props = kj::none,
       capnp::Capability::Client budgetLifetime = nullptr, uint64_t budgetTicket = 0,
-      kj::Maybe<v1::rpc::NativeLeaseControl::Client> lease = kj::none, bool ordinaryCpuHeadroom = false) {
+      kj::Maybe<v1::rpc::NativeLeaseControl::Client> lease = kj::none, bool ordinaryCpuHeadroom = false,
+      bool ordinaryReselected = false) {
     KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
     KJ_REQUIRE(invocationId.size() > 0, "native invocation needs an identity");
     auto request = bootstrap.castAs<v1::rpc::NativeExecutionSession>().openRequest();
@@ -262,6 +264,7 @@ public:
     request.setBudgetTicket(budgetTicket);
     KJ_IF_SOME(control, lease) { request.setLease(kj::mv(control)); }
     request.setOrdinaryCpuHeadroom(ordinaryCpuHeadroom);
+    request.setOrdinaryReselected(ordinaryReselected);
     return PreparedOpen(shared_from_this(), kj::mv(request), kj::mv(values));
   }
 

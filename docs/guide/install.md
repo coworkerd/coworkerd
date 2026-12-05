@@ -1,6 +1,6 @@
 # Installing and running Coworkerd
 
-> For release 0.6.0.
+> For release 0.6.1.
 > For platform operators meeting Coworkerd for the first time: follow this page to start a cluster on your own machine, create a tenant, deploy a Worker and send the first request.
 > Tenants, credentials, deployments, logs, new versions, rollbacks, secrets and usage are done with the command line `cowctl`, see the [quickstart](quickstart.md); this page covers installation, startup, configuration and operations.
 
@@ -13,17 +13,17 @@ nodes keep recovered SQLite files and an append log, while the control plane mir
 and runs on that node or another one according to the placement rules. The **control plane** `coworkerd-apiserver` and its operations tool, with the same identity, are the only writers of the desired state (tenants, credentials, deployments), and `cowctl` talks only to the control plane;
 nodes read desired state and write their own membership, suspects, usage and WAL segments, plus shared Durable Object ownership and history, each with an object storage identity of its own (section 4, "Object storage identities").
 
-Download the files for your architecture from [release v0.6.0](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.0).
+Download the files for your architecture from [release v0.6.1](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.1).
 Each version comes in two architectures (`linux/amd64`, `linux/arm64`), three files each, plus one checksum file:
 
 | File | Contents |
 | --- | --- |
-| `coworkerd-0.6.0-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.6.0-linux-<arch>/` (the next table) |
-| `coworkerd-0.6.0-linux-<arch>-image.tar.gz` | The image `coworkerd:0.6.0`, for `docker load` |
-| `coworkerd-0.6.0-linux-<arch>.json` | The release record: which sources and binaries this architecture's package was built from, each with its SHA-256 and the required GLIBC version of each binary |
+| `coworkerd-0.6.1-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.6.1-linux-<arch>/` (the next table) |
+| `coworkerd-0.6.1-linux-<arch>-image.tar.gz` | The image `coworkerd:0.6.1`, for `docker load` |
+| `coworkerd-0.6.1-linux-<arch>.json` | The release record: which sources and binaries this architecture's package was built from, each with its SHA-256 and the required GLIBC version of each binary |
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
-In the 0.6.0 release record, `image.id` is the digest of the image configuration in the saved archive. Docker's containerd
+In the release record, `image.id` is the digest of the image configuration in the saved archive. Docker's containerd
 image store (the default on new Docker Engine 29 installations) can show an image manifest or index digest as the
 loaded image ID. Verify the downloaded image archive against `SHA256SUMS`.
 
@@ -72,9 +72,9 @@ maintain. Coworkerd only measures and reports: it does not change the driver, ke
 ```bash
 # 1. Verify, unpack, load the image (amd64 as the example)
 sha256sum -c --ignore-missing SHA256SUMS      # skips the other architecture's lines when you downloaded only one; on a Mac: shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.6.0-linux-amd64.tar.gz
-docker load -i coworkerd-0.6.0-linux-amd64-image.tar.gz
-cd coworkerd-0.6.0-linux-amd64/docker
+tar -xzf coworkerd-0.6.1-linux-amd64.tar.gz
+docker load -i coworkerd-0.6.1-linux-amd64-image.tar.gz
+cd coworkerd-0.6.1-linux-amd64/docker
 
 # 2. Start the cluster: the object store, initialization, one node and the control plane; --wait waits until the ingress is ready (usually 10-30 seconds)
 docker compose up -d --wait
@@ -126,7 +126,7 @@ Common operations:
 | Rotate the cluster key | `docker compose run --rm secrets rotate-cluster-key add`, then `promote`, then `retire` (section 12) |
 | Stop (keep the data) | `docker compose down` |
 | Stop and delete all data | `docker compose down -v` |
-| Show the version | `docker run --rm coworkerd:0.6.0 version` |
+| Show the version | `docker run --rm coworkerd:0.6.1 version` |
 
 Allow about 30 seconds for `docker compose down` with the bundled SeaweedFS. The filer's gRPC drain can take
 15 seconds, followed by the volume server's 10-second heartbeat wait. A later `up -d --wait` on retained volumes
@@ -136,7 +136,7 @@ To change ports, tokens or the project directory, copy `.env.example` to `.env` 
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `COWORKERD_VERSION` | `0.6.0` | The tag of the image the services start |
+| `COWORKERD_VERSION` | `0.6.1` | The tag of the image the services start |
 | `COWORKERD_BIND` | `127.0.0.1` | The local address the ingress ports and the control plane's port bind to; set `0.0.0.0` to let other machines reach them |
 | `COWORKERD_HTTP_PORT` (`_2`, `_3`) | `18080` (`18081`, `18082`) | The local port of node-1's (node-2's, node-3's) ingress |
 | `COWORKERD_CONTROL_PORT` | `18090` | The local port of the control plane (the API `cowctl` connects to) |
@@ -158,7 +158,7 @@ docker compose run --rm secrets add-node node-4
 cat > docker-compose.node-4.yml <<'YAML'
 services:
   node-4:
-    image: coworkerd:${COWORKERD_VERSION:-0.6.0}
+    image: coworkerd:${COWORKERD_VERSION:-0.6.1}
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
@@ -319,13 +319,18 @@ Three modes (`sandbox.syscalls.mode`, default `observe`):
 | --- | --- | --- |
 | `off` | No filter is installed | Temporarily, while investigating a sandbox problem |
 | `observe` | A call outside the allowlist **is first reported to the server, then executed as usual**; the process behaves the same (the kernel's "notify the supervisor, then allow", from 5.5; the supervisor is the local node process) | The default. Run a new allowlist this way first |
-| `enforce` | A call outside the allowlist **kills the whole process**; the server classifies such an exit as `syscall-denied` and counts it into that slot's restart backoff, and the tenant requests in flight at the time get 503 | With a locally generated table after the checks below |
+| `enforce` | A call outside the allowlist **kills the whole process**; the server classifies such an exit as `syscall-denied` and counts it into that slot's restart backoff, and the tenant requests in flight at the time get 503 | After the checks below |
 
-**For 0.6.0, do not use `enforce` with either published table.** With both tables set to `enforce`, a child process
-can be killed before it is ready. Keep the defaults of `observe` for the startup table (`sandbox.syscalls.mode`)
-and `off` for the steady-state table (`sandbox.syscalls.steady.mode`). See [#163](https://github.com/coworkerd/coworkerd/issues/163).
+**Both published tables can be enforced.** The release's package test starts ordinary, quarantine and durable
+processes on three nodes with both tables in `enforce`, on both architectures, and fails if the filter ends a
+process. In 0.6.0, enforcing both could kill a child process before it was ready
+([#163](https://github.com/coworkerd/coworkerd/issues/163)). The defaults stay `observe` for the startup table
+(`sandbox.syscalls.mode`) and `off` for the steady-state table (`sandbox.syscalls.steady.mode`). A table is
+generated from profiles, and a host or a load can reach a call that the profiles did not. Check on your own
+hosts before you enforce.
 
-**Before switching a locally generated startup table from `observe` to `enforce`**, run both checks below.
+**Before switching the startup table from `observe` to `enforce`**, run both checks below. This applies to the
+published table and to a locally generated one.
 
 1. run a complete regression (not just a core subset), with zero observations;
 2. soak with real traffic for a while (for example 2 hours of mixed load), still with zero observations.
@@ -371,8 +376,8 @@ The launcher installs the startup table, which has to contain the calls used onl
 `sandbox.syscalls.steady.mode` (`off`/`observe`/`enforce`, default `off`; environment variable `COWORKERD_SANDBOX_SYSCALLS_STEADY`); workerd writes a line `[coworkerd-seccomp]` into `logs/workerd.log` saying what it installed; the state endpoint's
 `processes.sandbox.syscalls.steady` reports the mode and the table's hash, each process's `sandbox.syscalls.steadyMode` its mode and `sandbox.observed.layers.steadySyscalls` whether the second filter is on.
 
-Leave the published steady-state table `off` in 0.6.0. For locally generated tables, run the steady-state table in
-`observe` first and switch it to `enforce` only after the checks above produce zero steady-state reports in `logs/workerd.log`.
+The steady-state table is `off` by default. Run it in `observe` first and switch it to `enforce` only after the
+checks above produce zero steady-state reports in `logs/workerd.log`.
 Steady `observe` also requires the startup table to be in `enforce`: each process has only one seccomp notification listener, which startup `observe` holds, so the node rejects steady `observe` under startup `observe` with an `EBUSY` reason (`auto` warns and leaves steady off; `launcher` refuses to start); steady `enforce` is unaffected.
 It is part of a workerd upgrade too: workerd reads only the table's call numbers, without a digest check, and the node checks it against the binary only at its own start, so replace it in the same order as the startup table.
 
@@ -420,14 +425,12 @@ and a read of `cluster/credentials/current`, must be refused with `AccessDenied`
 
 #### Object store retries
 
-Coworkerd retries a complete HTTP 503 reply with S3 code `SlowDown` or `ServiceUnavailable` for GET, HEAD, ListObjectsV2, create-if-absent, and signed plain PUTs of code objects whose key is the SHA-256 of the payload. HEAD has no error body and is eligible on status alone. Mutable PUTs, including heartbeats, usage, state hints and alarm markers, are sent once because replay could overwrite a newer value. Bucket creation and POST requests are also sent once.
-DELETE uses one attempt because the store may have deleted the object before the reply was lost or returned 503. A replay could remove a republished alarm marker, membership record, blob, or code object at the same key.
+GET, HEAD and ListObjectsV2 retry HTTP 500, 502, 503 and 504, including responses without an S3 error code.
+A signed plain PUT of a code object can retry HTTP 503 with `SlowDown` or `ServiceUnavailable` when the key is the SHA-256 of its payload. Mutable PUTs, bucket creation and POST requests are sent once. DELETE also uses one attempt, because a replay after a lost reply could remove an object recreated at the same key. HTTP 429 is returned to the caller.
 
-The overload retry policy is limited to S3's 503 responses. HTTP 500, including `InternalError`, is surfaced as an internal failure because the store may already have applied the operation and this policy covers explicit overload replies. AWS recommends retrying `InternalError` and notes that a PUT can take effect before that error arrives. HTTP 502 and 504 report a gateway response or timeout and provide no S3 overload signal or reliable write outcome. HTTP 429 can carry a service-specific `Retry-After` and is returned to the caller. S3's `SlowDown` is handled through HTTP 503. [Amazon S3 error guidance](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/ErrorBestPractices.html) · [HTTP gateway errors](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.6) · [HTTP 429](https://www.rfc-editor.org/rfc/rfc6585.html#section-4)
+A conditional create reads the key back after one of the four transient status codes or a lost reply. Matching bytes confirm the create, different bytes mean another writer won, and a 404 allows another conditional PUT within the retry budget. If the budget runs out, the client reports the store status and any filtered S3 error code it received.
 
-A create reads the key after a retryable 503 or a lost reply. Matching bytes confirm the create, different bytes mean another writer won, and only a 404 allows another conditional PUT. If all attempts return a retryable error, the final store status and filtered S3 code are reported.
-
-By default there are at most three retries after HTTP 503, with randomized waits of 50–100 ms, 100–200 ms, and 200–400 ms. The short initial wait gives a transient overload time to subside. The growing ranges spread competing writers and cap total backoff at 700 ms. The first retryable 503 starts a recovery deadline for that request or listing page, including pauses, read-backs and subsequent attempts. First attempts keep their connect, reply and per-chunk timeouts. GET, HEAD, listing pages and conditional creates still have one transport retry with their usual phase budgets when no 503 recovery is underway. A shorter deadline imposed by the caller still applies. [Amazon S3 guidance on HTTP 503](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance-design-patterns.html)
+By default there are at most three retries, with randomized waits of 50–100 ms, 100–200 ms, and 200–400 ms. The first eligible HTTP failure starts a recovery deadline for the request or listing page, including pauses, read-backs and subsequent attempts. First attempts use their connect, reply and per-chunk timeouts. When no HTTP retry deadline is active, GET, HEAD, listings and conditional creates have one transport retry under their usual phase budgets. A shorter caller deadline still applies.
 
 #### RustFS evaluation
 
@@ -440,8 +443,43 @@ check recorded zero create exceptions. The same run's separate RustFS relay fixt
 check reported 11 unattributed create exceptions out of 160.
 [Compatibility and latency results](../object-storage-acceptance.md)
 
-RustFS is currently unsupported because healthy-store qualification has recorded failures and cross-host
-operation and storage faults during writes remain unverified. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
+A later healthy-store run on the merged retry change in #224 passed direct init and two deployments on
+both RustFS and SeaweedFS. It observed no complete 503 replies in either separate relay fixture.
+[Post-#224 comparison](../object-storage-acceptance.md#healthy-comparison-after-the-client-retry-change)
+
+A build from commit `1e4192a4` then passed all six compatibility cases on RustFS 1.0.7 and SeaweedFS 4.48
+on the same hosted machine. The cases covered the native storage check, quickstart, deployment
+and tenant index convergence, S3 consistency and identities, SQL atomicity, Durable Object owner
+takeover and peer acknowledgement. Each direct probe reported 20 successful creates, 140 failed
+preconditions and zero terminal errors. Product recovery ran with the storage members healthy.
+[Six-case comparison and build receipt](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7387351916)
+
+RustFS 1.0.7 can be used within the tested single-host scope. Later builds with changes to the distributed
+lock were outside this evaluation. The direct S3 probes observed one winner and consistent read-back
+for the completed conditional create and replacement rounds. In the hosted paired baseline, the
+client-observed median for conditional creates on one key was 13 ms with two writers (two of 16
+replies took about 1.3 s) and 1.283 s with sixteen writers (128 replies).
+The four-member setup still uses RustFS's distributed lock. Under heavier concurrent writes to one
+bucket, the shared lock can time out and return HTTP 503 even when all storage members run on one
+machine. Coworkerd 0.6.1 uses bounded retries with backoff on retryable 503 responses and reads back a
+conditional create to check its outcome. If the retries run out, the request can still fail. If the
+store acknowledges two different bodies for one key or loses an acknowledged object, Coworkerd
+cannot repair the inconsistency through retries.
+[Upstream lock report](https://github.com/rustfs/rustfs/issues/9329) ·
+[Coworkerd assessment](https://github.com/coworkerd/coworkerd/issues/190#issuecomment-7386857782)
+
+Across hosts, RustFS 1.0.7 with four members on three hosts passed the correctness criteria of
+[#318](https://github.com/coworkerd/coworkerd/issues/318) under the recorded faults: a member killed and
+restarted, a member paused and resumed, the storage links split three to one and healed, a member's
+volume full, and the whole store stopped and restarted. No two conditional writers succeeded for one
+key, no acknowledged write was lost, and no successful read returned bytes other than the acknowledged
+ones. The result covers this version, this layout and these faults.
+[Qualification record](../../tests/cluster/storage/evidence/rustfs-cross-host/qualification.md)
+
+During such a fault the store answers some requests with 503 or not at all. Coworkerd retries reads, and
+it reads a conditional create back before sending it again. A request whose retries run out fails. A
+deployment can answer 503 although its version took effect, so read the Worker's versions before
+deploying again. [#344](https://github.com/coworkerd/coworkerd/issues/344)
 
 For evaluation, create an IAM user for the control plane and a separate IAM user for each Coworkerd node. Use the
 [deploy policy](../../tests/cluster/storage/rustfs-deploy-policy.json) for the control plane and the
@@ -457,10 +495,11 @@ into the service's credential file with restricted permissions. The control plan
 identity and each node uses its own `server.json`. Configure the external endpoint and bucket in each service's
 `storage` settings. The packaged `secrets` and `storage` services manage the bundled SeaweedFS identities.
 
-When evaluating the 0.6.0 package, run the storage self-check directly against the endpoint with the deploy credential and one node
+Run the storage self-check directly against the endpoint with the deploy credential and one node
 credential at a time. Require `contract.ok`, `conditionalPutAtomic` and `policy.ok` to be true and the
 count in `concurrency.statuses.error` to be zero or absent. A nonzero count is a failed check even
-when each key had one winner. It counts create exceptions whose details the release does not report.
+when each key had one winner. `concurrency.errors` lists each failure with its HTTP status and S3 code
+when the store gave them.
 After the check passes, initialize the bucket with the operations tool as described below.
 
 **The configuration file** `/etc/coworkerd/config.json` (at minimum the nodeId, the object store and the secrets key; the rest in section 5):
@@ -546,8 +585,8 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `storage.bucket` / `storage.region` | `coworkerd` / `us-east-1` | The bucket and the region |
 | `storage.credentialsFile` | none: the environment variables `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | The node's own identity `{"accessKey","secretKey"}` (the control plane: the deploy identity) |
 | `storage.connectTimeoutMs` / `storage.readTimeoutMs` / `storage.createTimeoutMs` | `2000` / `5000` / `30000` | Phase timeouts for connecting, awaiting or transferring a reply, and awaiting a create-if-absent reply |
-| `storage.operationTimeoutMs` | `0` | Recovery budget starting at the first retryable 503. An explicit value must cover `connectTimeoutMs` plus the larger reply timeout and be at most 900000 ms. `0` uses the greater of 30 seconds and twice the connection-plus-reply budget plus `max503Retries × retryMaxBackoffMs`. Defaults are 30 s for ordinary requests and 65.2 s for conditional creates |
-| `storage.max503Retries` | `3` | Maximum retries after HTTP 503 per request, from 0 to 10. `0` disables HTTP 503 replays |
+| `storage.operationTimeoutMs` | `0` | Recovery budget starting at the first eligible HTTP failure. An explicit value must cover `connectTimeoutMs` plus the larger reply timeout and be at most 900000 ms. `0` uses the greater of 30 seconds and twice the connection-plus-reply budget plus `max503Retries × retryMaxBackoffMs`. Defaults are 30 s for ordinary requests and 65.2 s for conditional creates |
+| `storage.max503Retries` | `3` | Maximum retries after an eligible HTTP failure per request, from 0 to 10. `0` disables those replays |
 | `storage.retryInitialBackoffMs` / `storage.retryMaxBackoffMs` | `100` / `400` | The upper end of the initial randomized delay and its cap, both positive and at most 60000 ms. The upper end doubles at each retry up to the cap, and the lower end is half that value |
 | `storage.timeoutMs` | `30000` | How long a prefetch waits for one object |
 | `secrets.keyFile` | required | The cluster's secrets key `{"key":"<64 lowercase hexadecimal characters>"}` (that field only), readable by its owner only; the same file on the control plane and every node. The environment variable `COWORKERD_SECRETS_KEY_FILE` overrides it |
@@ -577,7 +616,7 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `ingress.tcpKeepalive.idleSeconds`, `intervalSeconds`, `probes` | `30`, `10`, `3` | TCP keepalive for accepted ingress connections. With the defaults, an unresponsive TCP endpoint is detected in about 60 seconds even while the response is silent. A socket error or a client FIN after the Worker reads the body starts the drain promptly. If an unread body hides the FIN, a reset or keepalive detects the disconnect. |
 | `ingress.webSocketsPerNode` | `0` (use resource limits) | A positive value caps pending upgrades and open connections across all tenants on this ingress node. See [inbound WebSocket capacity](#inbound-websocket-capacity) |
 | `durableObjects.socketFrameBytesPerNode` | `134217728` (128 MiB) | Budget shared by all tenants for text and binary payloads in transit to threaded homes on this node. Each message reserves twice its payload size. `0` refuses all nonempty data messages that need home delivery. See [Durable Object WebSockets](durable-objects.md#4-websockets-and-hibernation) |
-| `rotation.*` | see the schema | Process rotation, which replaces a process by a new generation with in-flight requests completing in the old one: `binaryCheckMs` (rotate when the workerd file changes, default 1000), `residentBytes` (earlier resident memory rotation threshold; left out, 70% of the node's memory. Ordinary processes also rotate when their configured process memory budget is reached), `maxAgeMs` (default `0`, off; a value replaces every process after that long, as releases before 0.4.1 did every hour), `maxRequests`, `drainTimeoutMs` and others |
+| `rotation.*` | see the schema | A changed workerd executable or an operator request rotates the process. `binaryCheckMs` defaults to 1000. `drainTimeoutMs`, `termGraceMs` and `retryMs` control drain, termination and retry. Remove the retired `residentBytes`, `maxAgeMs` and `maxRequests` settings and their environment equivalents before starting the node |
 | `sandbox.mode` | `auto` | The least-privilege environment of workerd ("Sandbox" in section 4): `auto` turns it on when the prerequisites are met, otherwise runs without it and warns; `launcher` refuses to start without them; `off` turns it off |
 | `sandbox.launcherPath` | `coworkerd-launcher` in the directory of `coworkerd` | The launcher. The node checks and fixes it at startup: replacing the file while running triggers no rotation, and the state endpoint's `processes.sandbox.pendingRestart` says the new one is used only after a restart |
 | `sandbox.protectionKeys` | `auto` | The V8 sandbox's fence ("The V8 sandbox and memory protection keys" in section 4): `auto` and `off` run with guard regions in this release, `required` refuses to start without memory protection keys. The environment variable `COWORKERD_SANDBOX_PROTECTION_KEYS` overrides it |
@@ -611,6 +650,10 @@ uses the node-wide count. The usual limits still apply. [Cluster placement](http
 
 Remove `placement.rootLimit`, `placement.nestedLimit`, `placement.tenantRootLimit`, `placement.tenantNestedLimit`, `placement.tenantBorrowBelowPercent`, `processPool.tenantInFlightLimit`, `processPool.tenantAdmissionWaitMs` and `processPool.threadedThreadIdleMs` from existing configurations. Remove `COWORKERD_TENANT_IN_FLIGHT_LIMIT`, `COWORKERD_THREADED_TENANT_IN_FLIGHT_LIMIT` and `COWORKERD_THREADED_THREAD_IDLE_MS` from service environments. Startup names any retired setting it finds. Set `processPool.ordinaryCopyLingerMs` to control how long a quiet execution owner stays attached. Ordinary and quarantine admission uses measured memory and descriptors.
 
+Remove `rotation.residentBytes`, `rotation.maxAgeMs` and `rotation.maxRequests` from existing configurations. Also
+remove `COWORKERD_ROTATION_RESIDENT_BYTES`, `COWORKERD_ROTATION_MAX_AGE_MS` and `COWORKERD_ROTATION_MAX_REQUESTS`
+from service environments. Startup identifies any of these settings that are still present.
+
 All fields are in `ServerConfig` of the source `common/schema/coworkerd.capnp`. Fields with `ForTest` are for tests only; do not set them in production. A configuration that names `etcdEndpoint` or `etcdCredentialsFile`, or `etcd` as a backend, is refused with a sentence that says 0.4 has no etcd (section 9).
 
 **Per-Worker limits**: the CPU and memory limits are also properties of the Worker (`limits` of `PATCH /v1/tenants/{t}/workers/{w}`, at most the tenant's
@@ -620,7 +663,8 @@ All fields are in `ServerConfig` of the source `common/schema/coworkerd.capnp`. 
 If stateless calls to the same Worker share a promise, a CPU limit that interrupts one call's microtask checkpoint can discard another call's continuation queued there. The other call keeps its own context and CPU meter and can reach its own deadline if nothing wakes it.
 
 **Environment variable overrides** (take precedence over the configuration file): `COWORKERD_MANAGEMENT_TOKEN`, `COWORKERD_ADMIN_CREDENTIAL` (control plane), `COWORKERD_SECRETS_KEY_FILE`, `COWORKERD_PEER_KEY_FILE`, `COWORKERD_DRAIN_TIMEOUT_MS`, `COWORKERD_LOAD_CHECK` (`0`/`1`),
-`COWORKERD_CPU_LIMIT_MS`, `COWORKERD_MEMORY_LIMIT_MIB`, `COWORKERD_QUARANTINE_PROCESSES`, `COWORKERD_IDLE_EVICT_MS`, `COWORKERD_MEMORY_WATERMARK_ENABLED`, `COWORKERD_ROTATION_*`,
+`COWORKERD_CPU_LIMIT_MS`, `COWORKERD_MEMORY_LIMIT_MIB`, `COWORKERD_QUARANTINE_PROCESSES`, `COWORKERD_IDLE_EVICT_MS`, `COWORKERD_MEMORY_WATERMARK_ENABLED`, `COWORKERD_ROTATION_DRAIN_TIMEOUT_MS`, `COWORKERD_ROTATION_TERM_GRACE_MS`,
+`COWORKERD_ROTATION_BINARY_CHECK_MS`, `COWORKERD_ROTATION_RETRY_MS`,
 `COWORKERD_SANDBOX_MODE`, `COWORKERD_SANDBOX_SYSCALLS`, `COWORKERD_SANDBOX_ALLOWLIST`, `COWORKERD_SANDBOX_SYSCALLS_STEADY`, `COWORKERD_SANDBOX_STEADY_ALLOWLIST`, `COWORKERD_EGRESS_MODE`, `COWORKERD_EGRESS_DEFAULT_POLICY`,
 and for the Workers' logs `COWORKERD_TENANT_LOG_BUFFER_BYTES`, `COWORKERD_WORKER_LOG_TOTAL_BYTES`, `COWORKERD_WORKER_LOG_LINES_PER_SECOND`, `COWORKERD_WORKER_LOG_MAX_LINE_BYTES`, `COWORKERD_WORKERD_LOG_MAX_BYTES`, `COWORKERD_WORKERD_LOG_FILES`.
 Some settings have no field in the file and are set only this way: `COWORKERD_LEASE_TTL_MS` for preparation, WebSocket message leases and bounded actor-originated trees (default `30000`) and the legacy overrides described under [invocation budgets](#invocation-budgets);
@@ -638,7 +682,63 @@ with `COWORKERD_CONFIG=<file>` set, that file is used directly. Both ways give t
 
 Ordinary and quarantine processes start execution threads on demand for stateless Worker copies. Calls waiting for upstream I/O, streaming or WebSocket events keep their contexts and can share a copy with other calls. The last task starts the thread's linger interval. The evaluated isolate remains available for a new owner according to its idle and memory rules.
 
-The node and native process budget their own socket descriptors. Native admission leaves 10% of the configured process memory budget as headroom, capped at 8 MiB, against measured RSS. An ordinary process that reaches its budget or an earlier configured rotation threshold is rotated through the normal drain. The native process also reserves memory and descriptors when it starts an owner. A pre-dispatch resource refusal names the limiting resource when known. CPU headroom governs growth to additional copies, and per-invocation limits continue to apply. [Execution model](../execution-model.md)
+The node and native process budget their own socket descriptors. Native admission leaves 10% of the configured process memory budget as headroom, capped at 8 MiB, against measured RSS. At that line the child refuses new work and can reclaim idle copies. Admitted work continues within its limits. Each generation's RSS remains visible in `/__coworkerd/state`, and `[process-rss]` logs sustained RSS pressure. The native process also reserves memory and descriptors when it starts an owner. A pre-dispatch resource refusal names the limiting resource when known. CPU headroom governs growth to additional copies, and per-invocation limits continue to apply. [Execution model](../execution-model.md)
+
+#### Measured cost of a waiting call
+
+These Linux ARM64 readings are for the 0.6.1 execution model at the revisions in the
+linked reports. RSS is incremental KiB per added wait between populated plateaus.
+FD and thread deltas cover the measured node and native processes. A shared session
+or copy can have a fixed cost when it first opens. Live heap allocations come from
+separate captures and cannot be subtracted from RSS to obtain a resident breakdown.
+
+| Route | Node RSS (KiB) | Process RSS (KiB) | Added FDs, node / process | Added threads, node / process | Retained state beyond buffers |
+| --- | ---: | ---: | --- | --- | --- |
+| Stateless WebSocket, same node | 150.4 | 133.5 ordinary | 1 / 0 | 0 / 0 | Gateway request, local relay and Worker context. Allocation split unmeasured on the current pair. [Same-node fill][waiting-route-readings] |
+| Stateless WebSocket, forwarded | 92.3 ingress, 134.2 execution | 133.5 ordinary on execution node | 1 ingress, 0 execution / 0 | 0 / 0 | Gateway request, peer relay and Worker context. Allocation split unmeasured on the current pair. [Forwarded fill][waiting-route-readings] |
+| Durable Object WebSocket, parked on the same node | 213.7 | 18.8 ordinary, 17.7 durable | 0.99 / 0 ordinary, 0 durable | 0 / 0 | Separate node heap captures name the ingress route coroutine (10.70 KiB), relay (1.63 KiB), and managed pump (1.42 KiB) per socket. Child allocation split unmeasured. [#209 parked profile](../idle-websocket-profile.md#cost-of-an-added-parked-socket) |
+| Durable Object WebSocket, accepted without hibernation | 309.3 | 219.1 ordinary, 112.4 durable | 2 / 1 ordinary, 0 durable | 0 / 0 | Ordinary and durable relay state and the object's socket handlers. Allocation split unmeasured. [Non-hibernating fill][waiting-route-readings] |
+| Stateless server-sent event stream, same node | 133.6–134.1 | 137.9–139.9 ordinary | About 1 / 0 | 0 / 0 | The gateway request and stream continuations remain live. Allocation split unmeasured on this pair. [#208 settled profile][waiting-session-profile] |
+| Stateless call waiting for upstream headers, same node | 152.4 | 131.8 ordinary | 3 / 1 | 0 / 0 | Gateway request, egress attempt and Worker context. Allocation split unmeasured. [Stateless upstream fill][waiting-route-readings] |
+| Durable Object call waiting for upstream headers, same node | 270.4 | 218.8 ordinary, 89.2 durable | 4 / 1 ordinary, 1 durable | 0 / 0 | Gateway request, egress attempt, ordinary context, binding and home event. Allocation split unmeasured. [Durable Object upstream fill][waiting-route-readings] |
+
+In the accepted mixed fill, 1,305 streams and 434 stateless sockets on a 1,408 MiB
+node reached the WebSocket memory admission line. The same processes served a fresh
+call within 206 ms of the final client close. A separate mixed run held 1,500 streams
+and 500 sockets with three daemon threads and 21–22 child threads, the same counts
+as at rest. The parked same-node fill held 4,268 sockets on a 2 GiB node before a
+memory refusal. A descriptor-constrained run held 1,470. Plain HTTP and an existing
+socket kept working at the parked boundary. [#207 acceptance](https://github.com/coworkerd/coworkerd/issues/207#issuecomment-7396276581) ·
+[#209 acceptance](https://github.com/coworkerd/coworkerd/issues/209#issuecomment-7362266644)
+
+The parked row includes the ordinary process's resident pages after the upgrade and
+handoff. Its descriptors stayed fixed and its copy-owner and in-flight counts returned
+to zero while the sockets remained parked. [#209 parked profile](../idle-websocket-profile.md#cost-of-an-added-parked-socket)
+
+The route fills record the first named resource refusals, independent
+traffic during the fills and recovery after release. For a Durable Object waiting
+on an upstream, the ordinary admission line also refused new plain HTTP while
+an already-open socket kept exchanging messages. [Waiting-route evidence][waiting-route-readings]
+
+When the node reaches its egress memory limit during a running Worker's upstream call,
+the Worker's `fetch()` rejects with `Error: EGRESS_FAILED: node egress memory` and the
+Worker decides what HTTP response to return.
+
+The 0.6.0 baseline measured about 216 KiB in the node and 187 KiB in the ordinary
+process per same-node stateless socket. The 2 GiB run stopped serving ordinary requests
+at 512 open sockets. In the later per-call transport, the same-node relay change
+measured about 141 KiB in the node and 185–186 KiB in the ordinary process per socket.
+The node heap capture identified promise arenas, the gateway coroutine and the relay
+object alongside read-ahead and HTTP input buffers.
+[0.6.0 WebSocket baseline](../idle-websocket-profile.md#readings) ·
+[#212 relay profile](https://github.com/coworkerd/coworkerd/pull/212)
+
+The [0.6.0 HTTP waiting-call runs](../waiting-call-capacity.md) cover the previous
+thread-and-slot model. The [execution model](../execution-model.md#baselines-and-verification)
+records intermediate builds and comparisons.
+
+[waiting-session-profile]: https://github.com/coworkerd/coworkerd/tree/024f4285ad23890d2f5f5debabec3a52de774ff5/docs/measurements/208-session-switch-2026-12-02
+[waiting-route-readings]: ../measurements/204-waiting-routes/README.md
 
 ### Invocation budgets
 
@@ -669,7 +769,7 @@ The ingress node counts pending upgrades and open WebSockets together across all
 
 A forwarded upgrade also meets the WebSocket memory line at its execution node and at a separate Durable Object home. Each node reserves room for short requests where it will keep socket state.
 
-The node reserves fixed descriptors for active and replacement processes, listeners, storage and other files. The rest form the shared descriptor budget for ingress, Binding, egress and native execution sessions. Part of the fixed reserve covers accepted ingress, Binding and egress streams. The node raises its soft `RLIMIT_NOFILE` as needed for the effective WebSocket ceiling and fixed infrastructure, subject to the hard limit. If a listener hits the OS descriptor limit, it retries while established connections continue.
+The node reserves fixed descriptors for active and replacement processes, listeners, storage and other files. The rest form the shared descriptor budget for ingress, Binding, egress and native execution sessions. Part of the fixed reserve covers accepted ingress, Binding and egress streams. The node raises its soft `RLIMIT_NOFILE` as needed for the effective WebSocket ceiling and fixed infrastructure, subject to the hard limit. The node refuses to start when the hard limit does not cover its fixed descriptors, one native session for each ordinary and quarantine process and one WebSocket. If a listener hits the OS descriptor limit, it retries while established connections continue.
 
 The startup configuration and `webSockets.limitPerNode` on `/__coworkerd/state` show the effective ceiling. The same state section reports `inUse` for pending upgrades and open connections, plus `places` and `refused` by tenant. `processes.invocationDescriptors` reports descriptors by owner, including the accepted-stream reserve and remaining common budget. `processes.nativeExecutionMemory` reports retained bytes by use.
 
@@ -851,9 +951,14 @@ Changing the token: edit `.env` (or the environment file), then start the nodes 
 
 ## 9. Upgrades and draining
 
-Install 0.6.0 with new data directories, a new bucket and new configuration. Coworkerd does not carry forward
-0.5 data or configuration, including for clusters that run only stateless Workers. The rolling procedure below
-applies to compatible releases of an existing cluster. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.
+**From 0.6.0 to 0.6.1.** 0.6.1 reads and writes the same bucket format markers as 0.6.0 (`cluster/format/1` and
+`cluster/format/do-root-1`). Starting 0.6.1 on the bucket and data directories of a 0.6.0 cluster has not been
+tested, and neither has a cluster that runs 0.6.0 and 0.6.1 nodes together. A new installation with new data
+directories and a new bucket is the tested path. Before a 0.6.1 node starts, remove the configuration fields it
+refuses, which the [changelog](../../CHANGELOG.md) lists.
+
+Coworkerd does not carry forward 0.5 data or configuration, including for clusters that run only stateless
+Workers. The rolling procedure below applies to compatible releases of an existing cluster. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.
 Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless placement can try a different node on the same revision. A Durable Object whose shard owner has the other revision is unavailable from that node until the upgrade restores compatible peers.
 
 - **One node exits**: `SIGTERM` (`docker compose stop`, `systemctl stop`) or `coworkerd-apiserver tool drain --server http://<ingress> --wait`

@@ -4,10 +4,27 @@
 #include <kj/timer.h>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
 namespace coworkerd {
+
+// Mirrors the native ordinary and quarantine RSS guard.
+uint64_t ordinaryProcessRssAdmissionLine(uint64_t processBudget);
+
+class ProcessRssWarning {
+public:
+  void memoryRefused() { refused = true; }
+  void admitted() { *this = {}; }
+  // One warning per continuous episode. A sample of zero is unavailable.
+  std::optional<double> observe(double now, uint64_t rss, uint64_t limit, bool requiresRefusal);
+
+private:
+  std::optional<double> aboveSince;
+  double previousSample = 0;
+  bool refused = false, reported = false;
+};
 
 // The Server owns the signal. Children only load the published atomic word.
 class MemoryWatermark final {
@@ -56,11 +73,8 @@ public:
   int channelDescriptor() const;
   static uint64_t residentBytes(int pid);
   // The memory this node may use, and where that came from: its cgroup's memory.max (a container's limit), else the
-  // configured budget, else the machine's physical memory. Rotation's default memory threshold is a share of it.
+  // configured budget, else the machine's physical memory.
   static std::pair<uint64_t, std::string> nodeMemory(uint64_t configuredBudget);
-  // Memory-triggered process rotation (rotation.residentBytes, 70% of the node's memory by default since 0.4.1): true when the process's resident
-  // memory reached the threshold. 0 disables it.
-  static bool rotationDue(int pid, uint64_t thresholdBytes);
 private:
   class Impl;
   std::unique_ptr<Impl> impl;

@@ -148,6 +148,18 @@ and raw exception messages. These diagnostics would keep the direct connection a
 acceptance gate.
 Packaged probe output and its init and validate checks are tracked separately in [#215](https://github.com/coworkerd/coworkerd/issues/215).
 
+### Healthy comparison after the client retry change
+
+The released package in the preceding tests predates the client retry change in #224. A later,
+separate run used binaries from its merged main commit `dbfedb3b5d773e05cfda86f8cd3e1f937f76d914`.
+RustFS 1.0.7 and SeaweedFS 4.48 each completed 20 direct probe rounds with one winner per round,
+140 precondition outcomes, and zero terminal create errors. Both served two successive deployments
+at the expected tenant index revision on all three ingresses. Both reported zero `confirmedAfter503`
+and zero repeated PUTs. Separate relay observations also recorded zero complete 503 replies.
+The run covered packaged init and deployments on healthy stores. The complete compatibility suite
+was run against 0.6.0, and recovery from an observed 503 was not exercised in this merged-commit run.
+[Run 46334888848 and its evidence](https://github.com/coworkerd/coworkerd/actions/runs/46334888848/artifacts/15339797056)
+
 ## Revised paired measurement
 
 The manually dispatched paired job ran RustFS then SeaweedFS on one dedicated Ubuntu 24.04 runner with
@@ -223,6 +235,43 @@ shard epoch.
 
 The recovery measurements include Compose and client polling and all five observations on each backend
 passed the data and epoch checks. [Deployment and takeover samples](https://github.com/coworkerd/coworkerd/actions/runs/46255571533/artifacts/15308359172)
+
+### Request-correlated RustFS timing
+
+A separate local Linux ARM64 Docker sample used the same RustFS 1.0.7 image index and four healthy
+gateways. A direct Node client used the [same signed conditional PUT shape](../tests/cluster/storage/s3-request.mjs)
+against one gateway. There were eight measured rounds per pattern after one warm-up, with no overlap across
+rounds and no Agent queue admissions. All 40 timed requests matched RustFS HTTP completion and nested
+span records by the SHA-256 of the server-issued request ID. All 128 cross-gateway read-backs of the
+32 acknowledged writes returned matching bodies and ETags.
+
+| Request pattern and response | Replies | Client total p50 (ms) | Server request to response p50 (ms) | Erasure-store PUT span p50 (ms, approx.) |
+| --- | ---: | ---: | ---: | ---: |
+| One writer, `200` | 8 | 14.21 | 12.5 | 9.53 |
+| Two writers on separate keys, `200` | 16 | 25.36 | 21.0 | 16.08 |
+| Two writers on a shared key, `200` | 8 | 23.74 | 20.5 | 15.05 |
+| Two writers on a shared key, `412` | 8 | 24.54 | 21.0 | 18.09 |
+
+Both replies in two shared-key rounds took over a second, including two successful creates. All four
+slow replies were measured at 1.283–1.319 s end to end and 1.279–1.314 s from the server request context
+to production of an HTTP response. Within the enclosing server PUT operation, the
+`put_object_with_old_current_size` span recorded approximately 1.27–1.31 s idle and 0.85–1.48 ms busy.
+The idle interval places the wait inside the erasure-store PUT for these requests. RustFS records time
+outside the span's entered sections as idle. The logs do not identify which operation it was awaiting.
+The span times are inclusive and rounded by the logger. This local trace and the hosted timing above
+are separate samples.
+[RustFS HTTP completion](https://github.com/rustfs/rustfs/blob/03c8a1733d57a6ffc3095f63f765d396f5d04a3a/rustfs/src/server/layer.rs#L671-L728) ·
+[Erasure-store span](https://github.com/rustfs/rustfs/blob/03c8a1733d57a6ffc3095f63f765d396f5d04a3a/crates/ecstore/src/set_disk/ops/object.rs#L4180-L4189)
+
+The [client receipt](object-storage-acceptance/rustfs-2026-11-30/client-redacted.json) and
+[RustFS receipt](object-storage-acceptance/rustfs-2026-11-30/rustfs-redacted.json) preserve the observed
+durations and hashed request IDs without credentials, raw headers or object bodies. Verify the retained
+files and recompute the table from the repository root.
+
+```sh
+(cd docs/object-storage-acceptance/rustfs-2026-11-30 && shasum -a 256 -c SHA256SUMS)
+node tests/cluster/storage/verify-rustfs-timing.mjs
+```
 
 ## Legacy queue-biased observations
 
@@ -317,6 +366,6 @@ Cross-host operation remains unverified. During ongoing writes, storage-member e
 resume, network partition and healing, and whole-store restart also remain unverified. The at-most-one
 winner, consistent winner read-back, preservation of acknowledged writes and same-topology native probe
 still need evidence for each of those conditions. The direct-path exceptions, their relationship to
-earlier untraced exceptions and the cause of the approximately 1.3 s contended create also remain
-unresolved. RustFS is currently unsupported. #190 stays open for qualification and a future support
+earlier untraced exceptions and the specific wait within the approximately 1.3 s erasure-store PUT
+also remain unresolved. RustFS is currently unsupported. #190 stays open for qualification and a future support
 decision. [Qualification issue](https://github.com/coworkerd/coworkerd/issues/190)
