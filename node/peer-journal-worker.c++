@@ -139,7 +139,7 @@ public:
     return {reservedBytes + controlReservedBytes + materializingControlBytes,
         appendedBytes + controlSyncedBytes, syncedBytes + controlSyncedBytes,
         oldest ? std::chrono::duration_cast<std::chrono::milliseconds>(now - *oldest) : std::chrono::milliseconds(0),
-        checkCredit(now), diskFailed || controlFailed || prepareFailed, failedSyncFile};
+        checkCredit(now), diskFailed || controlFailed || prepareFailed, failedSyncFile, syncedDataGeneration};
   }
 
   std::string creditRefusal() const {
