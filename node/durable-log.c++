@@ -9723,6 +9723,21 @@ bool DurableLog::incomingRoom(uint64_t bytes) const {
   return bytes <= available - std::min(pendingPeerAppendBytes, available);
 }
 
+uint64_t DurableLog::peerJournalIndexLimit() const {
+  return std::min(settings.config.peerBufferBytes / 4, hooks.peerJournal->diskByteLimit());
+}
+
+uint64_t DurableLog::peerJournalRecordCharge(const LogRecord& record, size_t retryChecksumCapacity) {
+  // Count the held payload slot, its position, the credit slot and both
+  // levels of the object index. Charge the object slot per record even
+  // when several records share it, with room for tree and allocator overhead.
+  constexpr uint64_t fixed = sizeof(std::pair<const uint64_t, std::string>) +
+      sizeof(std::pair<const uint64_t, PeerBuffer::HeldPosition>) + 2 * sizeof(uint64_t) +
+      sizeof(std::pair<const std::string, std::set<uint64_t>>) + 5 * 64;
+  return fixed + 2 * (record.objectName.capacity() + 1) + record.storageId.capacity() + 1 +
+      record.facetName.capacity() + 1 + retryChecksumCapacity * sizeof(uint32_t);
+}
+
 void DurableLog::clearIncomingFragment(PeerBuffer& buffer) {
   incomingBytes -= std::min<uint64_t>(incomingBytes, buffer.fragment.size());
   buffer.bytes -= std::min<uint64_t>(buffer.bytes, buffer.fragment.size());
@@ -9770,11 +9785,13 @@ DurableLog::AppendResult DurableLog::prepareIncoming(PeerBuffer& buffer, std::st
   return result;
 }
 
-void DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded,
+bool DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded,
     uint64_t receiptEpoch, std::optional<TransactionPart> part,
-    std::optional<PeerJournalDataLocation> journalLocation, std::vector<uint32_t> retryChunkChecksums) {
+    std::optional<PeerJournalDataLocation> journalLocation, std::vector<uint32_t> retryChunkChecksums,
+    uint64_t indexCharge) {
   const auto sequence = record.nodeSeq;
-  if (buffer.held.emplace(sequence, encoded).second) {
+  const bool inserted = buffer.held.try_emplace(sequence, encoded).second;
+  if (inserted) {
     buffer.bytes += encoded.size();
     incomingBytes += encoded.size();
     ++buffer.records;
@@ -9782,10 +9799,11 @@ void DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std:
     std::string().swap(record.header);
     buffer.byObject[record.objectName].insert(sequence);
     buffer.positions.emplace(sequence, PeerBuffer::HeldPosition{std::move(record), receiptEpoch, part, journalLocation,
-        std::move(retryChunkChecksums), uint32_t(encoded.size())});
+        std::move(retryChunkChecksums), uint32_t(encoded.size()), indexCharge});
     if (receiptEpoch) buffer.uncredited.insert(sequence);
   }
   if (!receiptEpoch) buffer.acceptedSeq = std::max(buffer.acceptedSeq, sequence);
+  return inserted;
 }
 
 // Legacy sessions still answer after memory admission. Protected sessions can
@@ -10227,7 +10245,17 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
   PeerJournalFile::Position receipt;
   std::optional<PeerJournalDataLocation> journalLocation;
   std::vector<uint32_t> retryChunkChecksums;
+  uint64_t indexCharge = 0;
+  KJ_DEFER(peerJournalIndexBytes -= indexCharge);
   if (worker) {
+    const auto charge = peerJournalRecordCharge(record->record, validated->retryChecksumCapacity());
+    const auto limit = peerJournalIndexLimit();
+    if (charge > limit - std::min(peerJournalIndexBytes, limit)) {
+      ++bufferRefusals;
+      co_return AppendResult{0, "full: peer journal record index budget"};
+    }
+    peerJournalIndexBytes += charge;
+    indexCharge = charge;
     auto appended = co_await worker->append(std::move(*validated), admittedAt);
     if (!appended.position) co_return AppendResult{0, std::move(appended.refusal)};
     KJ_REQUIRE(appended.dataGeneration != 0, "the peer journal returned a receipt without a file generation");
@@ -10254,8 +10282,8 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
     }
   }
   if (retained && sequence > retained->droppedTo && !retained->isolated.contains(sequence)) {
-    holdIncoming(*retained, std::move(record->record), *encoded, source.receiverEpoch, record->part, journalLocation,
-        std::move(retryChunkChecksums));
+    if (holdIncoming(*retained, std::move(record->record), *encoded, source.receiverEpoch, record->part, journalLocation,
+        std::move(retryChunkChecksums), indexCharge)) indexCharge = 0;
   }
   if (!buffer) co_return AppendResult{0, "this persistent stream was retired"};
   co_return creditPersistentRecord(*buffer, sequence, false);
@@ -10310,15 +10338,17 @@ bool DurableLog::PeerBuffer::holdsFramed(std::string_view framed) const {
       (held.contains(prefix->sequence) || prefix->sequence <= droppedTo || isolated.contains(prefix->sequence));
 }
 
-void DurableLog::PeerBuffer::forgetPosition(uint64_t sequence) {
+uint64_t DurableLog::PeerBuffer::forgetPosition(uint64_t sequence) {
   uncredited.erase(sequence);
   auto position = positions.find(sequence);
-  if (position == positions.end()) return;
+  if (position == positions.end()) return 0;
   auto indexed = byObject.find(position->second.record.objectName);
   KJ_DASSERT(indexed != byObject.end() && indexed->second.contains(sequence));
   indexed->second.erase(sequence);
   if (indexed->second.empty()) byObject.erase(indexed);
+  const auto indexCharge = position->second.indexCharge;
   positions.erase(position);
+  return indexCharge;
 }
 
 void DurableLog::trimIncoming(uint64_t streamId, uint64_t upTo) {
@@ -10329,7 +10359,7 @@ void DurableLog::trimIncoming(uint64_t streamId, uint64_t upTo) {
     if (entry->first > upTo) break;
     incomingBytes -= std::min<uint64_t>(incomingBytes, entry->second.size());
     buffer.bytes -= std::min<uint64_t>(buffer.bytes, entry->second.size());
-    buffer.forgetPosition(entry->first);
+    peerJournalIndexBytes -= buffer.forgetPosition(entry->first);
     entry = buffer.held.erase(entry);
   }
   buffer.droppedTo = std::max(buffer.droppedTo, upTo);
@@ -10344,7 +10374,7 @@ void DurableLog::dropIncoming(uint64_t streamId, const std::vector<uint64_t>& se
   for (auto sequence : sequences) {
     if (!buffer.receiverEpoch || sequence > buffer.droppedTo) buffer.isolated.insert(sequence);
     buffer.fencedSeqs.erase(sequence);
-    buffer.forgetPosition(sequence);
+    peerJournalIndexBytes -= buffer.forgetPosition(sequence);
     auto entry = buffer.held.find(sequence);
     if (entry == buffer.held.end()) continue;
     incomingBytes -= std::min<uint64_t>(incomingBytes, entry->second.size());
@@ -11142,6 +11172,8 @@ std::string DurableLog::json() const {
         << journal.appendedBytes << "\",\"syncedBytes\":\"" << journal.syncedBytes << "\",\"syncedDataGeneration\":\""
         << journal.syncedDataGeneration << "\",\"oldestUnsyncedMs\":"
         << journal.oldestUnsynced.count() << ",\"refusal\":" << quote(journal.refusal)
+        << ",\"recordIndexBytes\":\"" << peerJournalIndexBytes << "\",\"recordIndexLimitBytes\":\""
+        << peerJournalIndexLimit() << "\""
         << ",\"restartRequired\":" << (journal.restartRequired ? "true" : "false")
         << ",\"failedSyncFile\":" << (journal.failedSyncFile.empty() ? "null" : quote(journal.failedSyncFile)) << "}";
   }

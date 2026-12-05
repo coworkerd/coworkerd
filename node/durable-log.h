@@ -788,13 +788,14 @@ private:
       std::optional<PeerJournalDataLocation> journalLocation;
       std::vector<uint32_t> retryChunkChecksums;
       uint32_t encodedLength;
+      uint64_t indexCharge;
     };
     std::map<uint64_t, HeldPosition> positions;
     // Appended records awaiting a successful credit check. Keep their bytes
     // for exact retry matching and leave them out of the live recovery tail.
     std::set<uint64_t> uncredited;
     std::map<std::string, std::set<uint64_t>, std::less<>> byObject;
-    void forgetPosition(uint64_t sequence);
+    uint64_t forgetPosition(uint64_t sequence);
     std::set<uint64_t> isolated;          // a late append cannot undo DROP on a replacement stream
     // Records refused as fenced that no drop or trim has covered. The sequence answered stays below the lowest of
     // them, so no later record makes the refused one count as held at an owner that reads the answers cumulatively
@@ -814,10 +815,12 @@ private:
   bool incomingRoom(uint64_t bytes) const;
   void clearIncomingFragment(PeerBuffer& buffer);
   AppendResult prepareIncoming(PeerBuffer& buffer, std::string_view& bytes, bool partial, std::string& reassembled);
-  void holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded,
+  bool holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded,
       uint64_t receiptEpoch = 0, std::optional<TransactionPart> part = std::nullopt,
       std::optional<PeerJournalDataLocation> journalLocation = std::nullopt,
-      std::vector<uint32_t> retryChunkChecksums = {});
+      std::vector<uint32_t> retryChunkChecksums = {}, uint64_t indexCharge = 0);
+  uint64_t peerJournalIndexLimit() const;
+  static uint64_t peerJournalRecordCharge(const LogRecord& record, size_t retryChecksumCapacity);
   PeerBuffer* currentPersistentIncoming(uint64_t streamId);
   bool persistentControlOwner(const PeerBuffer& buffer) const;
   kj::Promise<void> controlPersistentIncoming(uint64_t streamId, size_t positions,
@@ -1501,6 +1504,7 @@ private:
   bool stopped = false;
   std::map<uint64_t, InFlight> inFlight;         // nodeSeq -> what waits for its peers
   uint64_t nextStreamId = 0, incomingBytes = 0, pendingPeerAppendBytes = 0;
+  uint64_t peerJournalIndexBytes = 0;  // Protected record reservations and retained index entries.
   std::weak_ptr<PeerRecoveryStaging> peerRecoveryStaging;
   std::weak_ptr<PeerTailReplyReservation> peerTailReply;
   static constexpr size_t MAX_PENDING_PEER_APPEND_CALLS = 4096;

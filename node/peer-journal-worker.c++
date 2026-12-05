@@ -132,6 +132,8 @@ public:
     return settings.controlFileBytes >= minimum && settings.queueBytes >= minimum;
   }
 
+  uint64_t diskByteLimit() const { return settings.diskBytes; }
+
   Snapshot snapshot() const {
     std::lock_guard lock(mutex);
     const auto now = clockNow();
@@ -645,6 +647,7 @@ PeerJournalWorker::ControlAdmission PeerJournalWorker::appendControl(PeerJournal
 }
 
 bool PeerJournalWorker::controlsEnabled() const { return impl->controlsEnabled(); }
+uint64_t PeerJournalWorker::diskByteLimit() const { return impl->diskByteLimit(); }
 
 PeerJournalWorker::Snapshot PeerJournalWorker::snapshot() const { return impl->snapshot(); }
 std::string PeerJournalWorker::creditRefusal() const { return impl->creditRefusal(); }

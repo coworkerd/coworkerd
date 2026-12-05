@@ -1714,6 +1714,78 @@ void runPeerJournalCreditTests() {
   };
 
   {
+    const auto journal = directory / "index-budget-journal";
+    const auto stack = directory / "index-budget-holder";
+    std::filesystem::create_directory(journal);
+    std::filesystem::create_directory(stack);
+    auto budgetWorker = std::make_shared<PeerJournalWorker>(PeerJournalWorker::Settings{
+        journal, RECORD_LIMIT, RECORD_LIMIT, 2 * RECORD_LIMIT, RECORD_LIMIT, 4, interval,
+        PeerJournalWorker::Clock::time_point{}, 4096});
+    until([&] { return budgetWorker->creditRefusal().empty(); });
+    const PeerJournalSource other{"other", SOURCE.nodeEpoch, "other-instance", SOURCE.receiverEpoch};
+    MembershipView membership;
+    membership.heldEpochs.insert(std::to_string(SOURCE.receiverEpoch));
+    for (const auto& source : {SOURCE, other}) {
+      membership.members.emplace(source.nodeId, Member{.id = source.nodeId, .epoch = std::to_string(source.nodeEpoch),
+          .instance = source.instance});
+    }
+    ObjectStoreConfig store;
+    store.backend = "directory";
+    store.directory = temp;
+    store.endpoint = "unused";
+    DurableLog::Hooks hooks;
+    hooks.peerJournal = budgetWorker;
+    DurableLog holder({"receiver", "instance", stack, {}}, store, io.provider->getNetwork(), timer,
+        *io.lowLevelProvider, membership, std::move(hooks));
+    holder.setNodeEpoch(SOURCE.receiverEpoch).wait(io.waitScope);
+    const auto open = [&](const PeerJournalSource& source) {
+      uint64_t stream = 0;
+      KJ_REQUIRE(holder.openIncoming(source.nodeId, source.nodeEpoch, source.instance,
+          std::to_string(source.receiverEpoch), 1, stream, true).empty());
+      return stream;
+    };
+    const auto submit = [&](uint64_t stream, uint64_t sequence) {
+      return holder.appendPersistentIncoming(stream, frame(sequence), false, 0);
+    };
+    auto primary = open(SOURCE);
+    const auto secondary = open(other);
+    {
+      PausedIo writing(nextWriteGate);
+      auto pending = submit(primary, 1);
+      writing.wait(timer, io.waitScope);
+      KJ_REQUIRE(holder.peerJournalIndexBytes >= 256 && holder.incoming.at(primary).held.empty());
+      shortWriteSteps = 2;
+      writing.resume();
+      const auto failed = pending.wait(io.waitScope);
+      KJ_REQUIRE(failed.accepted == 0 && failed.refusal == "full: peer journal append failed");
+      KJ_REQUIRE(holder.peerJournalIndexBytes == 0 && shortWriteSteps == 0);
+    }
+    until([&] { return budgetWorker->creditRefusal().empty(); });
+    KJ_REQUIRE(submit(primary, 1).wait(io.waitScope).accepted == 1);
+    const auto charge = holder.peerJournalIndexBytes;
+    KJ_REQUIRE(charge >= 256 && charge == holder.incoming.at(primary).positions.at(1).indexCharge);
+    KJ_REQUIRE(holder.json().find("\"recordIndexBytes\":\"" + std::to_string(charge) + "\"") != std::string::npos);
+    KJ_REQUIRE(holder.peerJournalIndexLimit() == 2 * RECORD_LIMIT);
+    holder.settings.config.peerBufferBytes = 4 * charge;
+    KJ_REQUIRE(holder.peerJournalIndexLimit() == charge && holder.incomingRoom(frame(2).size()));
+    const auto before = budgetWorker->snapshot();
+    const auto refused = submit(secondary, 2).wait(io.waitScope);
+    KJ_REQUIRE(refused.accepted == 0 && refused.refusal == "full: peer journal record index budget");
+    holder.closeIncoming(primary);
+    primary = open(SOURCE);
+    const auto duplicate = submit(primary, 1).wait(io.waitScope);
+    KJ_REQUIRE(duplicate.accepted == 1 && duplicate.refusal.empty() && holder.peerJournalIndexBytes == charge);
+    const auto after = budgetWorker->snapshot();
+    KJ_REQUIRE(after.appendedBytes == before.appendedBytes && after.reservedBytes == before.reservedBytes);
+    holder.trimPersistentIncoming(primary, 1).wait(io.waitScope);
+    KJ_REQUIRE(holder.peerJournalIndexBytes == 0);
+    KJ_REQUIRE(submit(secondary, 2).wait(io.waitScope).accepted == 2);
+    KJ_REQUIRE(holder.peerJournalIndexBytes == charge);
+    holder.dropPersistentIncoming(secondary, 1, [](size_t) { return uint64_t(2); }).wait(io.waitScope);
+    KJ_REQUIRE(holder.peerJournalIndexBytes == 0);
+  }
+
+  {
     const auto journal = directory / "held-tail-journal";
     const auto stack = directory / "held-tail-holder";
     std::filesystem::create_directory(journal);
@@ -2148,6 +2220,7 @@ void runPeerJournalCreditTests() {
   const auto appended = worker->snapshot();
   KJ_REQUIRE(appended.appendedBytes > 0 && appended.syncedBytes == 0 && appended.reservedBytes == appended.appendedBytes);
   KJ_REQUIRE(appended.failedSyncFile.empty());
+  KJ_REQUIRE(log.incoming.at(stream).uncredited.contains(1) && log.peerJournalIndexBytes != 0);
   KJ_REQUIRE(log.json().find("\"restartRequired\":false,\"failedSyncFile\":null") != std::string::npos);
   KJ_REQUIRE(std::filesystem::file_size(journalFile) == appended.appendedBytes);
   DurableTailAsk ask;
