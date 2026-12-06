@@ -2,13 +2,26 @@
 
 ## Unreleased
 
+## 0.6.2 (2026-12-06)
+
+0.6.2 moves the execution kernel to upstream workerd `v1.20261203.1` with V8 15.9.128.39. Configuration, `/v1`,
+the bucket format and the limits are those of 0.6.1. See the [0.6.2 release notes](docs/releases/0.6.2.md).
+
 - The kernel advances to upstream workerd `v1.20261203.1` with V8 15.9.128.39. WebSockets gain
   `bufferedAmount`, `onopen`/`onmessage`/`onclose`/`onerror`, and binary `send(Blob)`;
   SQL cursors gain `close()` and disposal; compression streams accept `"brotli"`.
-  Aborted response bodies remain errors, and `performance.mark()` and `performance.measure()`
+  A response body aborted by its producer is an error instead of a completed body, and
+  `performance.mark()` and `performance.measure()`
   structured-clone their `detail`. The compatibility table extends to 2026-12-17; an upload still
   cannot use a future UTC date. Tenant isolates do not use upstream's new V8 loading hint.
   See [the 0.6.2 compatibility changes](docs/releases/0.6.2.md) for flags and Node module observations.
+- An isolate is told that it is idle when its last request in flight ends, and V8 can collect then. 0.6.1 did
+  not do this.
+- On x86-64 the steady system call allowlist gains `arch_prctl`: V8 15.9 asks the kernel for the address
+  untag mask while it runs. The other allowlists hold the calls of 0.6.1.
+- Two internal steps of the peer journal work are included (#314, #356). The capability they belong to stays
+  off ([#201](https://github.com/coworkerd/coworkerd/issues/201)).
+
 
 ## 0.6.1 (2026-12-05)
 

@@ -1,6 +1,6 @@
 # Installing and running Coworkerd
 
-> For release 0.6.1.
+> For release 0.6.2.
 > For platform operators meeting Coworkerd for the first time: follow this page to start a cluster on your own machine, create a tenant, deploy a Worker and send the first request.
 > Tenants, credentials, deployments, logs, new versions, rollbacks, secrets and usage are done with the command line `cowctl`, see the [quickstart](quickstart.md); this page covers installation, startup, configuration and operations.
 
@@ -13,14 +13,14 @@ nodes keep recovered SQLite files and an append log, while the control plane mir
 and runs on that node or another one according to the placement rules. The **control plane** `coworkerd-apiserver` and its operations tool, with the same identity, are the only writers of the desired state (tenants, credentials, deployments), and `cowctl` talks only to the control plane;
 nodes read desired state and write their own membership, suspects, usage and WAL segments, plus shared Durable Object ownership and history, each with an object storage identity of its own (section 4, "Object storage identities").
 
-Download the files for your architecture from [release v0.6.1](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.1).
+Download the files for your architecture from [release v0.6.2](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.2).
 Each version comes in two architectures (`linux/amd64`, `linux/arm64`), three files each, plus one checksum file:
 
 | File | Contents |
 | --- | --- |
-| `coworkerd-0.6.1-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.6.1-linux-<arch>/` (the next table) |
-| `coworkerd-0.6.1-linux-<arch>-image.tar.gz` | The image `coworkerd:0.6.1`, for `docker load` |
-| `coworkerd-0.6.1-linux-<arch>.json` | The release record: which sources and binaries this architecture's package was built from, each with its SHA-256 and the required GLIBC version of each binary |
+| `coworkerd-0.6.2-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.6.2-linux-<arch>/` (the next table) |
+| `coworkerd-0.6.2-linux-<arch>-image.tar.gz` | The image `coworkerd:0.6.2`, for `docker load` |
+| `coworkerd-0.6.2-linux-<arch>.json` | The release record: which sources and binaries this architecture's package was built from, each with its SHA-256 and the required GLIBC version of each binary |
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
 In the release record, `image.id` is the digest of the image configuration in the saved archive. Docker's containerd
@@ -72,9 +72,9 @@ maintain. Coworkerd only measures and reports: it does not change the driver, ke
 ```bash
 # 1. Verify, unpack, load the image (amd64 as the example)
 sha256sum -c --ignore-missing SHA256SUMS      # skips the other architecture's lines when you downloaded only one; on a Mac: shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.6.1-linux-amd64.tar.gz
-docker load -i coworkerd-0.6.1-linux-amd64-image.tar.gz
-cd coworkerd-0.6.1-linux-amd64/docker
+tar -xzf coworkerd-0.6.2-linux-amd64.tar.gz
+docker load -i coworkerd-0.6.2-linux-amd64-image.tar.gz
+cd coworkerd-0.6.2-linux-amd64/docker
 
 # 2. Start the cluster: the object store, initialization, one node and the control plane; --wait waits until the ingress is ready (usually 10-30 seconds)
 docker compose up -d --wait
@@ -126,7 +126,7 @@ Common operations:
 | Rotate the cluster key | `docker compose run --rm secrets rotate-cluster-key add`, then `promote`, then `retire` (section 12) |
 | Stop (keep the data) | `docker compose down` |
 | Stop and delete all data | `docker compose down -v` |
-| Show the version | `docker run --rm coworkerd:0.6.1 version` |
+| Show the version | `docker run --rm coworkerd:0.6.2 version` |
 
 Allow about 30 seconds for `docker compose down` with the bundled SeaweedFS. The filer's gRPC drain can take
 15 seconds, followed by the volume server's 10-second heartbeat wait. A later `up -d --wait` on retained volumes
@@ -136,7 +136,7 @@ To change ports, tokens or the project directory, copy `.env.example` to `.env` 
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `COWORKERD_VERSION` | `0.6.1` | The tag of the image the services start |
+| `COWORKERD_VERSION` | `0.6.2` | The tag of the image the services start |
 | `COWORKERD_BIND` | `127.0.0.1` | The local address the ingress ports and the control plane's port bind to; set `0.0.0.0` to let other machines reach them |
 | `COWORKERD_HTTP_PORT` (`_2`, `_3`) | `18080` (`18081`, `18082`) | The local port of node-1's (node-2's, node-3's) ingress |
 | `COWORKERD_CONTROL_PORT` | `18090` | The local port of the control plane (the API `cowctl` connects to) |
@@ -158,7 +158,7 @@ docker compose run --rm secrets add-node node-4
 cat > docker-compose.node-4.yml <<'YAML'
 services:
   node-4:
-    image: coworkerd:${COWORKERD_VERSION:-0.6.1}
+    image: coworkerd:${COWORKERD_VERSION:-0.6.2}
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
@@ -950,6 +950,12 @@ A development node whose configuration says `management.allowWithoutToken: true`
 Changing the token: edit `.env` (or the environment file), then start the nodes and the control plane again one by one with the new value -- each daemon reads the token from its environment only when it starts; the internal tool uses the new token. While a node's token differs from the control plane's, the control plane's trial loads, state and log reads and announcements to that node are refused with 401 -- a trial load then moves on to another node, and a deployment fails, with `503 TRIAL_UNAVAILABLE` naming `HTTP 401: the node requires the management token`, only when no node takes it; a refused announcement also lets the control plane's announced addresses drop out of the destinations that node keeps tenant code from, ten minutes after the last one it accepted (at once on a node started after the change), so then only what `egress.clusterAddresses` names stays refused there --, so do not leave them apart for long. Changing the admin credential likewise: edit it and restart the control plane; tenant credentials are replaced through `cowctl credential` (issue a new one, revoke the old one), without restarts.
 
 ## 9. Upgrades and draining
+
+**From 0.6.1 to 0.6.2.** 0.6.2 changes the execution kernel. It reads and writes the same bucket format markers as
+0.6.1 and takes the same configuration. Starting 0.6.2 on the bucket and data directories of a 0.6.1 cluster has not
+been tested, and neither has a cluster that runs 0.6.1 and 0.6.2 nodes together. A new installation with new data
+directories and a new bucket is the tested path. A restarted node rebuilds each Durable Object from the object
+store at its first request ([recovery limits](#recovery-limits)).
 
 **From 0.6.0 to 0.6.1.** 0.6.1 reads and writes the same bucket format markers as 0.6.0 (`cluster/format/1` and
 `cluster/format/do-root-1`). Starting 0.6.1 on the bucket and data directories of a 0.6.0 cluster has not been
