@@ -1,6 +1,6 @@
 # Coworkerd compatibility scope: which features of a wrangler project work
 
-> For release 0.6.1. Compiled from [compatibility with Cloudflare Workers](https://github.com/coworkerd/coworkerd/blob/main/docs/compatibility.md).
+> For release 0.6.2. Compiled from [compatibility with Cloudflare Workers](https://github.com/coworkerd/coworkerd/blob/main/docs/compatibility.md).
 > `cowctl deploy` uses wrangler to read the configuration and build the project, then converts it into a Coworkerd code bundle; unsupported configuration keys are listed together at conversion and refused -- rule files in the asset directory after the build, compatibility dates and flags at upload --, never silently ignored.
 
 ## 1. What works
@@ -8,7 +8,7 @@
 | wrangler configuration / feature | Notes |
 | --- | --- |
 | `name`, `main` | The Worker name (the name within the tenant, full name `tenant/name`; lowercase letters, digits and `-`, at most 63 characters) and the main module; `main` may be TypeScript, built by wrangler |
-| `compatibility_date` | Carried by each version; may not be later than the bundled kernel table limit (`v1.20261114.1`, 2026-11-21), or the UTC date on the day of upload |
+| `compatibility_date` | Carried by each version; may not be later than the bundled kernel table limit (`v1.20261203.1`, 2026-12-17), or the UTC date on the day of upload |
 | `compatibility_flags` | The non-experimental flags this workerd knows, including `nodejs_compat`; the platform always turns on `enable_request_signal`, and `disable_request_signal` is refused |
 | `vars` | Plain-text and JSON environment variables, part of the version definition; at most 64, each at most 5 KiB |
 | Secrets | Names come from the project's `.dev.vars.example` (only the names are read) or `deploy --secret NAME`; values are set with `cowctl secret put`, stored in the cluster, and read in the Worker as `env.NAME`; at most 64, each at most 5 KiB of UTF-8 text without NUL. `cowctl` never reads `.dev.vars` or `.env` and never publishes them; a project with its own wrangler builds in place, where a wrangler too old for `--env-file`, or the project's own build command, can still read them; wrangler's own `secrets` key (`secrets.required`) is refused at conversion (section 2) |
@@ -28,6 +28,10 @@
 The control plane and nodes compare version dates with their own current UTC date. With clocks advancing normally,
 a definition accepted today remains acceptable on later days. Keep both clocks synchronized with NTP: a node whose
 clock is more than a day behind the control plane can reject a definition the control plane has accepted.
+
+The [0.6.2 compatibility changes](../releases/0.6.2.md) describe the new WebSocket and SQL cursor APIs,
+Brotli compression streams, structured-cloned timing details, and the optional WebSocket URL and fetch error flags.
+The kernel's `udp_ingress` flag does not add UDP ingress to Coworkerd: the platform routes HTTP and WebSockets.
 
 **Accepted, ignored, with a notice** (Cloudflare's own platform settings, which do not change what the code does): `observability`, `placement`, `workers_dev`, `preview_urls`,
 and entries with empty values (`[]`, `{}` and the like, which build tools often write). In a configuration redirected by a build tool such as a Vite plugin, fields wrangler computes itself and fields equal to their defaults are ignored as well.

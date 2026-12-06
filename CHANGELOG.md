@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The kernel advances to upstream workerd `v1.20261203.1` with V8 15.9.128.39. WebSockets gain
+  `bufferedAmount`, `onopen`/`onmessage`/`onclose`/`onerror`, and binary `send(Blob)`;
+  SQL cursors gain `close()` and disposal; compression streams accept `"brotli"`.
+  Aborted response bodies remain errors, and `performance.mark()` and `performance.measure()`
+  structured-clone their `detail`. The compatibility table extends to 2026-12-17; an upload still
+  cannot use a future UTC date. Tenant isolates do not use upstream's new V8 loading hint.
+  See [the 0.6.2 compatibility changes](docs/releases/0.6.2.md) for flags and Node module observations.
+
 ## 0.6.1 (2026-12-05)
 
 0.6.1 changes how calls execute. A call that waits holds no thread, no call slot and no connection of its

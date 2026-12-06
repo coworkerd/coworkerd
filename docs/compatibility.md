@@ -34,7 +34,7 @@ The threaded kernel loads a Worker version with its modules, compatibility date,
 | Item | Rule | Why |
 | --- | --- | --- |
 | Compatibility date | A real date, not later than the maximum of the bundled workerd | Later dates name behaviour this runtime does not have |
-| Compatibility flags | On the allowed list generated from the bundled workerd's sources (both names of every non-experimental flag, 294 in all) | Experimental features stay off |
+| Compatibility flags | On the allowed list generated from the bundled workerd's sources (both names of every non-experimental flag, 318 in all) | Experimental features stay off |
 | Modules | Safe names (no `..`, not absolute, not starting with `__coworkerd_`), a supported type (ES module, CommonJS, text, data, JSON, WebAssembly), a main module that is an ES or CommonJS module; at most 10 MiB together, uncompressed | The bridge and the cache address modules by name and hash; counting uncompressed is simple and predictable |
 | Variables | At most 64, JavaScript identifiers, each at most 5 KiB, plain text or JSON | Names, types and sizes are checked at deployment |
 | Secret names | At most 64 per version, JavaScript identifiers, none shared with a variable or Binding | Secrets, variables and Bindings share one `env` |
