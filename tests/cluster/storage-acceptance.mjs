@@ -332,7 +332,7 @@ function s3SamplingValidity() {
 }
 
 try {
-  process.env.COWORKERD_CLUSTER_RELEASE_IMAGE = process.env.COWORKERD_CLUSTER_RELEASE_IMAGE || 'coworkerd:0.6.1';
+  process.env.COWORKERD_CLUSTER_RELEASE_IMAGE = process.env.COWORKERD_CLUSTER_RELEASE_IMAGE || 'coworkerd:0.6.2';
   process.env.COWORKERD_CLUSTER_COWCTL = join(productRoot, 'bin', 'cowctl');
   evidence.source = (await readFile(join(productRoot, 'VERSION'), 'utf8')).match(/^source ([0-9a-f]+)$/m)?.[1];
   assert.ok(evidence.source);
