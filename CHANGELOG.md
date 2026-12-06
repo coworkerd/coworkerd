@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- A call that keeps allocating without returning to the host, such as an optimized loop that retains arrays through
+  builtins alone, ends as `MEMORY_LIMIT_EXCEEDED` with its heap at most 64 MiB above its memory limit, in a Worker and
+  in a Durable Object, and its process goes on serving the other tenants. Up to 0.6.2 V8 could leave such a loop
+  without an interrupt check, and the limit did not end it. V8 now leaves out the interrupt check of a loop only when
+  the loop runs fewer than 5,000 iterations and contains no other loop and no call.
+  [#347](https://github.com/coworkerd/coworkerd/issues/347)
+- The pages a resizable `ArrayBuffer` or a growable `SharedArrayBuffer` commits as it grows in place count toward
+  the memory limit when they are committed: a growth past the limit throws a `RangeError` and the call ends as
+  `MEMORY_LIMIT_EXCEEDED`. Up to 0.6.2 they were counted only at the next collection or the next return to the
+  host. [#346](https://github.com/coworkerd/coworkerd/issues/346)
+
 ## 0.6.2 (2026-12-06)
 
 0.6.2 moves the execution kernel to upstream workerd `v1.20261203.1` with V8 15.9.128.39. Configuration, `/v1`,
