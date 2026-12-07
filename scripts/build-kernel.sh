@@ -68,9 +68,14 @@ if [[ ${KERNEL_COMPILE_TESTS_ONLY:-false} == true ]]; then
   time bazel "${bazel_startup[@]}" build "${build_options[@]}" --build_tests_only "${test_targets[@]}"
 else
   # Run one test at a time because the threaded-server tests allocate several GiB of heap.
+  # The fork keeps upstream's .bazelrc, which stops a large test after 60 seconds. The
+  # threaded-server test used 49 to 52 of them in the 0.6.2 build, so a slower runner fails it.
+  # A large test gets 300 seconds here, Bazel's stock limit for a medium test. The limit only
+  # stops a hung test. Small and medium tests keep upstream's limits.
   test_started=$SECONDS
   bazel "${bazel_startup[@]}" test "${build_options[@]}" \
     --build_tests_only --local_test_jobs=1 --cache_test_results=no --test_output=errors \
+    --test_timeout=3,15,300,300 \
     "${test_targets[@]}" || test_status=$?
   printf '### Bazel kernel tests\n\nElapsed after the executable build: %d s. Bazel exit: %d.\n\n' \
     "$((SECONDS - test_started))" "$test_status" | tee -a "$GITHUB_STEP_SUMMARY"
