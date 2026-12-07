@@ -28,14 +28,27 @@ const cpuLoad = `
   for (let i = 0; i < 50_000_000; ++i) result = Math.imul(result ^ i, 16777619);
   export default { fetch() { return new Response(String(result)); } };
 `;
+const memoryLoad = `
+  const retained = new Uint8Array(64 * 1024 * 1024);
+  retained.fill(1);
+  export default { fetch() { return new Response(String(retained.length)); } };
+`;
 
 export async function trialLoadLimits(cluster) {
   const tenant = await cluster.tenant('trial-limits');
-  const worker = 'loading';
+  for (const [worker, source, low, high, limit] of [
+    ['cpu', cpuLoad, { cpuMs: 1, memoryMiB: 128 }, { cpuMs: 2000, memoryMiB: 128 }, 'cpu'],
+    ['memory', memoryLoad, { cpuMs: 2000, memoryMiB: 16 }, { cpuMs: 2000, memoryMiB: 128 }, 'memory'],
+  ]) {
+    await checkTrialLimits(cluster, tenant, worker, source, low, high, limit);
+  }
+}
+
+async function checkTrialLimits(cluster, tenant, worker, source, low, high, limit) {
   const path = `${tenant.path}/workers/${worker}`;
   const response = await fetch(`${cluster.urls.apiserver}${path}/versions/v1`, {
     method: 'PUT', headers: { authorization: `Bearer ${tenant.token}`, 'content-type': 'application/x-tar' },
-    body: await packageVersion(cluster, tenant, worker, 'v1', cpuLoad), signal: AbortSignal.timeout(30000),
+    body: await packageVersion(cluster, tenant, worker, 'v1', source), signal: AbortSignal.timeout(30000),
   });
   json({ status: response.status, text: await response.text() }, 200, 'stage a version without activating');
   const before = await cluster.api(path, { token: tenant.token });
@@ -48,11 +61,16 @@ export async function trialLoadLimits(cluster) {
   const trial = async limits => json(await request(cluster.urls[cluster.nodes[0]], '/__coworkerd/trial-load', {
     method: 'POST', token: cluster.management, body: { ...body, limits }, timeout: 10000,
   }), 200, 'trial with prospective limits');
-  const refused = await trial({ cpuMs: 1, memoryMiB: 128 });
+  for (const limits of [null, { cpuMs: 0 }, { memoryMiB: -1 }, { cpuMs: 1.5 }, { other: 1 }]) {
+    json(await request(cluster.urls[cluster.nodes[0]], '/__coworkerd/trial-load', {
+      method: 'POST', token: cluster.management, body: { ...body, limits },
+    }), 400, 'malformed prospective limits');
+  }
+  const refused = await trial(low);
   assert.equal(refused.ok, false, JSON.stringify(refused));
   assert.equal(refused.category, 'LIMIT_EXCEEDED', JSON.stringify(refused));
-  assert.equal(refused.limit, 'cpu', JSON.stringify(refused));
-  const accepted = await trial({ cpuMs: 2000, memoryMiB: 128 });
+  assert.equal(refused.limit, limit, JSON.stringify(refused));
+  const accepted = await trial(high);
   assert.equal(accepted.ok, true, JSON.stringify(accepted));
   const after = await cluster.api(path, { token: tenant.token });
   assert.deepEqual(after, before, 'trial-only limits must not change the active version or Worker limits');
