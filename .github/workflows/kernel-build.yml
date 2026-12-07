@@ -147,8 +147,9 @@ jobs:
             sha256sum control/scripts/build-kernel.sh
             printf '%s\n' "$BAZELISK_SHA256"
           } | sha256sum | cut -c1-24)
-          prefix="bazel-actions-v2-$KERNEL_ARCH-$ImageVersion-$fingerprint-"
-          printf 'prefix=%s\nname=%s%s\n' "$prefix" "$prefix" "$KERNEL_COMMIT" >> "$GITHUB_OUTPUT"
+          family="bazel-actions-v2-$KERNEL_ARCH-$ImageVersion-"
+          prefix="$family$fingerprint-"
+          printf 'family=%s\nprefix=%s\nname=%s%s\n' "$family" "$prefix" "$prefix" "$KERNEL_COMMIT" >> "$GITHUB_OUTPUT"
       - name: Find a seed from a verified workflow run
         id: seed
         if: inputs.cold != true
@@ -156,6 +157,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CACHE_FAMILY: ${{ steps.cache-key.outputs.family }}
           CACHE_PREFIX: ${{ steps.cache-key.outputs.prefix }}
           CURRENT_CACHE: ${{ steps.cache-key.outputs.name }}
         run: bash control/scripts/find-kernel-cache.sh
