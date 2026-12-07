@@ -10,8 +10,8 @@
   [#347](https://github.com/coworkerd/coworkerd/issues/347)
 - The pages a resizable `ArrayBuffer` or a growable `SharedArrayBuffer` commits as it grows in place count toward
   the memory limit when they are committed: a growth past the limit throws a `RangeError` and the call ends as
-  `MEMORY_LIMIT_EXCEEDED`. Up to 0.6.2 they were counted only at the next collection or the next return to the
-  host. [#346](https://github.com/coworkerd/coworkerd/issues/346)
+  `MEMORY_LIMIT_EXCEEDED`. Up to 0.6.2 such a growth was not counted when it happened.
+  [#346](https://github.com/coworkerd/coworkerd/issues/346)
 
 ## 0.6.2 (2026-12-06)
 
