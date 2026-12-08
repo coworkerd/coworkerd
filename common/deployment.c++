@@ -618,20 +618,23 @@ DeploymentInput readDeploymentManifest(const std::filesystem::path& manifestPath
   auto manifest = message.initRoot<rpc::Manifest>();
   capnp::JsonCodec json;
   json.setRejectUnknownFields(true);
-  json.decode(kj::arrayPtr(bytes.data(), bytes.size()), manifest);
   DeploymentInput input;
   // Validate the original JSON as PATCH does: distinguish absent fields from explicit zero/null.
   capnp::MallocMessageBuilder rawMessage;
   auto raw = rawMessage.initRoot<capnp::JsonValue>();
   json.decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), raw);
-  if (auto list = coworkerd::json::field(raw, "workers"); list.isArray()) {
-    for (auto worker : list.getArray()) for (auto field : worker.getObject()) {
+  KJ_REQUIRE(raw.isObject(), "manifest must be an object");
+  for (auto top : raw.getObject()) if (top.getName() == "workers" && top.getValue().isArray()) {
+    for (auto worker : top.getValue().getArray()) for (auto field : worker.getObject()) {
       if (field.getName() == "limits") {
         const auto id = qualified(coworkerd::json::text(worker, "workerId"));
         KJ_REQUIRE(input.limits.emplace(id, readWorkerLimits(field.getValue())).second, "duplicate Worker limits");
+        // The typed schema uses zero for inheritance, whereas the public JSON uses null or omission.
+        for (auto limit : field.getValue().getObject()) if (limit.getValue().isNull()) limit.getValue().setNumber(0);
       }
     }
   }
+  json.decode(raw.asReader(), manifest);
   std::set<std::string> workers;
   const std::string date = manifest.getCompatibilityDate().cStr();
   for (auto worker : manifest.getWorkers()) {
