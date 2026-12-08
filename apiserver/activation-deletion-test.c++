@@ -1,0 +1,153 @@
+#include "control.h"
+
+#include <kj/encoding.h>
+
+#include <iostream>
+#include <sstream>
+#include <strings.h>
+
+using namespace coworkerd;
+
+namespace {
+class Store final: public kj::HttpService {
+public:
+  explicit Store(const kj::HttpHeaderTable& table): table(table) {}
+  std::map<std::string, std::string> objects;
+  uint32_t tenantPuts = 0;
+
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& input, Response& response) override {
+    std::string target = url.cStr(), key = target.substr(0, target.find('?'));
+    if (key == "/coworkerd") key.clear();
+    else {
+      KJ_REQUIRE(key.starts_with("/coworkerd/"));
+      key.erase(0, std::string("/coworkerd/").size());
+    }
+    uint status = 200;
+    std::string bytes;
+    if (method == kj::HttpMethod::GET && target.find("list-type=2") != std::string::npos) {
+      std::string prefix;
+      if (const auto at = target.find("prefix="); at != std::string::npos) {
+        auto encoded = target.substr(at + 7, target.find('&', at) - (at + 7));
+        prefix = kj::decodeUriComponent(kj::arrayPtr(encoded.data(), encoded.size())).cStr();
+      }
+      bytes = "<ListBucketResult><IsTruncated>false</IsTruncated>";
+      for (const auto& [name, value] : objects) if (name.starts_with(prefix)) {
+        bytes += "<Contents><Key>" + name + "</Key><Size>" + std::to_string(value.size()) + "</Size>"
+            "<LastModified>2026-01-01T00:00:00Z</LastModified></Contents>";
+      }
+      bytes += "</ListBucketResult>";
+    } else if (method == kj::HttpMethod::GET) {
+      if (auto found = objects.find(key); found != objects.end()) bytes = found->second;
+      else status = 404;
+    } else if (method == kj::HttpMethod::HEAD) {
+      status = objects.contains(key) ? 200 : 404;
+    } else if (method == kj::HttpMethod::DELETE) {
+      objects.erase(key);
+      status = 204;
+    } else if (method == kj::HttpMethod::PUT) {
+      auto data = co_await input.readAllText();
+      bool conditional = false;
+      headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+        if (strcasecmp(name.cStr(), "if-none-match") == 0 && value == "*") conditional = true;
+      });
+      if (key.starts_with("tenants/")) ++tenantPuts;
+      if (conditional && objects.contains(key)) status = 412;
+      else objects[key] = data.cStr();
+    } else KJ_FAIL_REQUIRE("unexpected store method");
+    kj::HttpHeaders answerHeaders(table);
+    auto output = response.send(status, "fixture", answerHeaders, uint64_t(bytes.size()));
+    if (!bytes.empty()) co_await output->write(kj::arrayPtr(bytes.data(), bytes.size()).asBytes());
+  }
+private:
+  const kj::HttpHeaderTable& table;
+};
+
+void activationDuringDeletion(bool remove) {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  auto& network = io.provider->getNetwork();
+  auto address = network.parseAddress("127.0.0.1", 0).wait(io.waitScope);
+  auto listener = address->listen();
+  kj::HttpHeaderTable headers;
+  Store service(headers);
+  kj::HttpServer server(timer, headers, service);
+  auto http = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
+  ObjectStoreConfig config;
+  config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
+  config.accessKey = "fixture";
+  config.secretKey = "fixture";
+  ObjectStore storage(config, network, timer);
+  std::ostringstream log;
+  ManifestStore state(storage, timer, std::nullopt, log);
+  ControlContext context{storage, state, timer, network, headers, "fixture"};
+  VersionDefinition version;
+  version.workerId = "gone/app";
+  version.versionId = "v1";
+  version.format = "v2";
+  version.compatibilityDate = "2026-01-01";
+  version.mainModule = "index.js";
+  version.contentHash = deploymentSha256(version.key());
+  version.definitionHash = deploymentSha256(definitionEncoding(version));
+  state.rememberDefinition(version);
+  state.writeTenant("gone", [&](TenantManifest& next) -> kj::Promise<void> {
+    next.record.emplace();
+    next.record->name = "gone";
+    next.workers["app"].versions["v1"] = {version.definitionHash, 1};
+    next.workers["app"].active = {"v1", version.definitionHash, {}};
+    co_return;
+  }, true).wait(io.waitScope);
+  const auto unchanged = controlActivate(context, "gone/app", "v1", std::nullopt).wait(io.waitScope);
+  KJ_REQUIRE(unchanged.find("\"unchanged\":true") != std::string::npos, unchanged.c_str());
+
+  // Hold the tenant's turn while the mirror still names an active tenant. Queue
+  // deletion before activation, then let activation read that mirror and block
+  // behind deletion. No timer or network speed determines this ordering.
+  auto release = kj::newPromiseAndFulfiller<void>();
+  auto held = state.writeTenant("gone", [&](TenantManifest&) -> kj::Promise<void> {
+    co_await kj::mv(release.promise);
+  }, false).eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(!held.poll(io.waitScope));
+  auto deleting = state.writeTenant("gone", [](TenantManifest& next) -> kj::Promise<void> {
+    next.record->status = "deleting";
+    co_return;
+  }, false).eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(!deleting.poll(io.waitScope));
+  kj::Promise<void> forgotten = kj::READY_NOW;
+  if (remove) {
+    forgotten = state.forgetTenant("gone").then([](ManifestStore::Forgotten result) {
+      KJ_REQUIRE(result.failed == 0 && result.removed > 0);
+    }).eagerlyEvaluate(nullptr);
+    KJ_REQUIRE(!forgotten.poll(io.waitScope));
+  }
+  const auto putsBefore = service.tenantPuts;
+  auto activation = controlActivate(context, "gone/app", "v1", std::nullopt).eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(!activation.poll(io.waitScope), "activation must wait behind deletion");
+  KJ_REQUIRE(service.tenantPuts == putsBefore, "the blocked activation must not write");
+  release.fulfiller->fulfill();
+  held.wait(io.waitScope);
+  deleting.wait(io.waitScope);
+  forgotten.wait(io.waitScope);
+  const auto answer = activation.wait(io.waitScope);
+  if (remove) {
+    for (const auto& [key, bytes] : service.objects)
+      KJ_REQUIRE(!key.starts_with("tenants/gone/"), "activation must not recreate deleted tenant objects", key.c_str());
+    KJ_REQUIRE(state.tenant("gone") == nullptr, "the deleted tenant must stay absent");
+  }
+  const auto reason = remove ? "there is no tenant gone" : "tenant gone is being deleted; nothing written";
+  KJ_REQUIRE(answer.find("\"ok\":false") != std::string::npos && answer.find(reason) != std::string::npos,
+      "activation must refuse the tenant state seen under its turn", answer.c_str());
+  KJ_REQUIRE(answer.find("unchanged") == std::string::npos);
+}
+}  // namespace
+
+int main() {
+  try {
+    activationDuringDeletion(true);
+    activationDuringDeletion(false);
+    return 0;
+  } catch (const kj::Exception& error) {
+    std::cerr << error.getDescription().cStr() << '\n';
+    return 1;
+  }
+}

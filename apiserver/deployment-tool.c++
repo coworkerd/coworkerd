@@ -50,6 +50,13 @@ constexpr size_t STATUS_PROBLEM_LIMIT = 20;
 // A secret's value of fewer bytes than this occurs in reasons by chance ("1" in a revision number): only a longer one
 // found in a failure's reason withholds the reason.
 constexpr size_t WITHHELD_MIN_BYTES = 8;
+// Publishing immutable objects precedes the manifest and cannot apply a deployment.
+// Only uncertainty at/after that manifest boundary reaches the deployment API.
+constexpr kj::Exception::DetailTypeId DEPLOYMENT_OUTCOME_UNKNOWN_DETAIL = 0x636f776b2d64756eull;
+void markDeploymentOutcomeUnknown(kj::Exception& error) {
+  error.setDetail(DEPLOYMENT_OUTCOME_UNKNOWN_DETAIL, kj::heapArray<kj::byte>(0));
+}
+
 
 // ---------------------------------------------------------------------------
 // Deployment tool: one tenant's manifest at a time (common/tenant-manifest.h), its next revision written only if
@@ -689,26 +696,39 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
   }
   Plan planned;
   const auto submittedAtUnixMs = nowUnixMs();
-  auto written = co_await state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-    requireWritable(tenant, next, options.controlPlane);
-    co_await state.fetchDefinitions(namedDefinitions(next));
-    const TenantManifest base = next;
-    auto attemptInput = co_await input(base, state.stateOf(tenant, &base));
-    planned = plan(operation, next, state, attemptInput, options);
-    // A concurrent PATCH/default update must not commit a budget different from the successful trial's.
-    for (const auto& worker : preview.trialLoaded) {
-      const auto current = planned.trialLimits.find(worker);
-      if (current == planned.trialLimits.end() || current->second != preview.trialLimits.at(worker))
-        failConflict("activation limits changed during trial load; retry the activation");
-    }
-  }, !options.publishOnly, options.maxRetries + 1);
+  ManifestStore::Written written;
+  try {
+    written = co_await state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
+      requireWritable(tenant, next, options.controlPlane);
+      co_await state.fetchDefinitions(namedDefinitions(next));
+      const TenantManifest base = next;
+      auto attemptInput = co_await input(base, state.stateOf(tenant, &base));
+      planned = plan(operation, next, state, attemptInput, options);
+      // A concurrent PATCH/default update must not commit a budget different from the successful trial's.
+      for (const auto& worker : preview.trialLoaded) {
+        const auto current = planned.trialLimits.find(worker);
+        if (current == planned.trialLimits.end() || current->second != preview.trialLimits.at(worker))
+          failConflict("activation limits changed during trial load; retry the activation");
+      }
+    }, !options.publishOnly, options.maxRetries + 1);
+  } catch (kj::Exception& error) {
+    if (isWriteOutcomeUnknown(error)) markDeploymentOutcomeUnknown(error);
+    throw;
+  }
   // The objects this write found there, once more now that its manifest names them: one a cleanup removed meanwhile is
   // written again.
   uint64_t rewritten = 0;
-  for (const auto& [key, bytes] : reused) {
-    if (co_await storage->exists(key)) continue;
-    co_await storage->put(key, bytes);
-    ++rewritten;
+  try {
+    for (const auto& [key, bytes] : reused) {
+      if (co_await storage->exists(key)) continue;
+      co_await storage->put(key, bytes);
+      ++rewritten;
+    }
+  } catch (kj::Exception& error) {
+    // The manifest has committed; repairing a reused object cannot turn that
+    // into a deployment that definitely left nothing applied.
+    if (isStorageFailure(error)) markDeploymentOutcomeUnknown(error);
+    throw;
   }
   if (rewritten) report << ",\"rewrittenAfterCommit\":" << rewritten;
   if (options.publishOnly) {
@@ -967,7 +987,8 @@ std::string controlSuccess(const std::string& printed) {
   while (!record.empty() && (record.back() == '\n' || record.back() == ' ')) record.pop_back();
   return "{\"ok\":true,\"record\":" + (record.empty() ? std::string("null") : record) + '}';
 }
-std::string controlFailure(const kj::Exception& error, const std::string& printed, const std::string& withheld = {}) {
+std::string controlFailure(const kj::Exception& error, const std::string& printed, const std::string& withheld = {},
+    bool deployment = false) {
   std::string reason = error.getDescription().cStr();
   // A secret's value never leaves in a reason (as the secret tool withholds it).
   if (withheld.size() >= WITHHELD_MIN_BYTES &&
@@ -978,7 +999,8 @@ std::string controlFailure(const kj::Exception& error, const std::string& printe
   // Only a refused trial prints before it refuses: its record is the last line.
   if (auto line = record.rfind('\n'); line != std::string::npos) record = record.substr(line + 1);
   // The failure's kind decides its answer (main.c++), never its reason's words: the store's, another writer's, or else.
-  const char* kind = isStorageFailure(error) ? "storage" : isWriteConflict(error) ? "conflict"
+  const char* kind = deployment && error.getDetail(DEPLOYMENT_OUTCOME_UNKNOWN_DETAIL) != kj::none ? "deployment-outcome-unknown"
+      : isStorageFailure(error) ? "storage" : isWriteConflict(error) ? "conflict"
       : error.getType() == kj::Exception::Type::DISCONNECTED ? "disconnected"
       : error.getType() == kj::Exception::Type::OVERLOADED ? "overloaded" : "failed";
   return "{\"ok\":false,\"kind\":\"" + std::string(kind) + "\",\"reason\":" + quote(reason) +
@@ -1100,7 +1122,7 @@ kj::Promise<std::string> controlDeploy(ControlContext& context, std::filesystem:
     TrialContext trials{context.network, context.headers, context.token};
     co_await write(Operation::UPSERT, context.timer, context.state, &context.storage, options, trials, out);
   } catch (const kj::Exception& error) {
-    co_return controlFailure(error, out.str());
+    co_return controlFailure(error, out.str(), {}, true);
   }
   co_return controlSuccess(out.str());
 }
@@ -1122,6 +1144,17 @@ kj::Promise<std::string> controlActivate(ControlContext& context, std::string wo
       auto state = context.state.stateOf(tenantOf(workerId), &manifest);
       const auto* worker = state.worker(workerId);
       if (worker && worker->valid && worker->versionId == versionId && (!limits || worker->limits == *limits)) {
+        // The mirror can already hold the pointer while its hint/index write
+        // failed. A same-version retry must finish that publication too.
+        try {
+          co_await context.state.writeTenant(tenantOf(workerId), [&](TenantManifest& next) -> kj::Promise<void> {
+            requireWritable(tenantOf(workerId), next, true);
+            co_return;
+          }, true);
+        } catch (kj::Exception& error) {
+          if (isWriteOutcomeUnknown(error)) markDeploymentOutcomeUnknown(error);
+          throw;
+        }
         co_return controlSuccess("{\"operation\":\"activate\",\"unchanged\":true,\"workerId\":" + quote(workerId) +
             ",\"versionId\":" + quote(versionId) + ",\"readRevision\":\"" + std::to_string(context.state.index().revision) + "\"}");
       }
@@ -1132,7 +1165,7 @@ kj::Promise<std::string> controlActivate(ControlContext& context, std::string wo
     TrialContext trials{context.network, context.headers, context.token};
     co_await write(Operation::UPSERT, context.timer, context.state, nullptr, options, trials, out);
   } catch (const kj::Exception& error) {
-    co_return controlFailure(error, out.str());
+    co_return controlFailure(error, out.str(), {}, true);
   }
   co_return controlSuccess(out.str());
 }
