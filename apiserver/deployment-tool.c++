@@ -1,5 +1,6 @@
 #include "control.h"
 #include "deployment.h"
+#include "deployment-limits.h"
 #include "coworkerd.capnp.h"
 #include "manifests.h"
 #include "object-store.h"
@@ -22,6 +23,18 @@
 #include <sstream>
 
 namespace coworkerd {
+void activateWorker(TenantManifest& manifest, const std::string& worker,
+    const VersionPin& pin, std::optional<WorkerLimits> requested) {
+  if (requested && manifest.record) {
+    const auto reason = workerLimitsRefusal(*manifest.record, *requested);
+    if (!reason.empty()) kj::throwFatalException(kj::Exception(kj::Exception::Type::FAILED,
+        __FILE__, __LINE__, kj::str(reason.c_str())));
+  }
+  auto& entry = manifest.workers[workerNameOf(worker)];
+  const auto limits = requested.value_or(entry.active ? entry.active->limits : WorkerLimits{});
+  entry.active = ManifestPointer{pin.versionId, pin.definitionHash, limits};
+}
+
 namespace {
 using namespace json;
 namespace rpc = v1::rpc;
@@ -102,6 +115,7 @@ struct ToolOptions {
     std::string workerId, versionId;
     // The Worker's routes after the change; unset keeps the routes it has.
     std::optional<std::vector<RouteDefinition>> routes;
+    std::optional<WorkerLimits> limits;
   };
   std::optional<Activation> activation;
 };
@@ -110,6 +124,8 @@ struct Plan {
   std::vector<std::string> workers;                                 // Workers whose pointers this change writes
   std::vector<std::shared_ptr<const VersionDefinition>> published;  // versions new to the tenant's version tables
   std::set<std::string> removed;                                    // Workers whose pointers and routes this change removes
+  std::map<std::string, WorkerLimits> trialLimits;
+  std::set<std::string> trialLoaded;
 };
 
 // Every Worker valid before the change stays valid unless the change removes it.
@@ -198,6 +214,8 @@ Plan plan(Operation operation, TenantManifest& next, const ManifestStore& state,
   const auto& tenant = options.tenant;
   const TenantManifest base = next;
   const auto before = state.stateOf(tenant, &base);
+  if (options.publishOnly && !desired.limits.empty())
+    refuse("an upload without activation takes no limits; name them on an activating upload or :activate");
   auto& removed = result.removed;
   const char* name = operation == Operation::APPLY ? "apply" : operation == Operation::UPSERT ? "upsert" : "remove";
   if (operation == Operation::REMOVE) {
@@ -254,9 +272,10 @@ Plan plan(Operation operation, TenantManifest& next, const ManifestStore& state,
     for (const auto& id : batch) {
       const auto& pin = desired.active.at(id);
       auto& worker = next.workers[workerNameOf(id)];
-      // The Worker's own limits stay with its pointer whatever version it names.
-      const WorkerLimits limits = worker.active ? worker.active->limits : WorkerLimits{};
-      worker.active = ManifestPointer{pin.versionId, pin.definitionHash, limits};
+      auto requested = desired.limits.find(id);
+      activateWorker(next, id, pin, requested == desired.limits.end()
+          ? std::nullopt : std::optional(requested->second));
+      result.trialLimits.emplace(id, activationTrialLimits(next, id));
       if (auto version = desired.versions.find(id + "@" + pin.versionId); version != desired.versions.end()) {
         activateNamespaces(worker, *version->second, base.revision + 1);
         requireDatabases(next, *version->second);
@@ -447,18 +466,19 @@ TrialVerdict readTrialVerdict(const std::string& body) {
 // Trials of every version whose pointer this change moves; adds the "trial"
 // field to the report, or writes the refusal's record to `out` and refuses.
 kj::Promise<void> runTrials(kj::Timer& timer, TrialContext& context, const char* operation,
-    const DeploymentInput& desired, const DeploymentState& before, const std::vector<std::string>& workers, uint64_t revision,
+    const DeploymentInput& desired, const DeploymentState& before, Plan& plan, uint64_t revision,
     const ToolOptions& options, std::ostream& report, std::ostream& out) {
   if (!options.trial) { report << ",\"trial\":{\"enabled\":false}"; co_return; }
   const auto phaseStarted = nowUnixMs();
   std::string records;
   size_t skipped = 0;
   std::vector<std::shared_ptr<const VersionDefinition>> versions;
-  for (const auto& id : workers) {
+  for (const auto& id : plan.workers) {
     const auto& version = desired.versions.at(id + "@" + desired.active.at(id).versionId);
     const auto* current = before.worker(id);
     // Not new: the pointer already names this definition.
-    if (current && current->pointerError.empty() && current->definitionHash == version->definitionHash) continue;
+    if (current && current->pointerError.empty() && current->definitionHash == version->definitionHash &&
+        (!desired.limits.contains(id) || current->limits == desired.limits.at(id))) continue;
     if (!version->hasCode()) { ++skipped; continue; }  // static assets only: nothing to load
     versions.push_back(version);
   }
@@ -483,7 +503,8 @@ kj::Promise<void> runTrials(kj::Timer& timer, TrialContext& context, const char*
     const auto body = "{\"workerId\":" + quote(version->workerId) + ",\"versionId\":" + quote(version->versionId) +
         ",\"definitionHash\":" + quote(version->definitionHash) + ",\"contentHash\":" + quote(version->contentHash) +
         ",\"revision\":\"" + std::to_string(revision) + "\",\"timeoutMs\":" + std::to_string(options.trialTimeoutMs) +
-        ",\"routed\":" + (routed ? "true" : "false") + "}";
+        ",\"routed\":" + (routed ? "true" : "false") + ",\"limits\":" +
+        workerLimitsJson(plan.trialLimits.at(version->workerId)) + "}";
     // Home first, as the Servers place this Worker: the isolate the trial
     // leaves behind is where its requests go.
     std::vector<TrialMember> order = members;
@@ -539,6 +560,7 @@ kj::Promise<void> runTrials(kj::Timer& timer, TrialContext& context, const char*
           "; nothing flipped (the version was not published: it does not load)", record);
     }
     records += std::string(records.empty() ? "" : ",") + record;
+    plan.trialLoaded.insert(version->workerId);
   }
   report << ",\"trial\":{\"enabled\":true,\"server\":" << (options.trialServer.empty() ? std::string("\"members\"") : quote(options.trialServer))
          << ",\"timeoutMs\":" << options.trialTimeoutMs << ",\"versions\":[" << records << "],\"skippedWithoutCode\":" << skipped
@@ -570,6 +592,7 @@ kj::Promise<DeploymentInput> activationInput(ManifestStore& state, const TenantM
   DeploymentInput input;
   input.versions.emplace(version->key(), version);
   input.active.emplace(activation.workerId, versionPin(*version));
+  if (activation.limits) input.limits.emplace(activation.workerId, *activation.limits);
   if (activation.routes) input.routes = *activation.routes;
   else if (auto owned = before.routesByWorker().find(activation.workerId); owned != before.routesByWorker().end()) {
     for (const auto& key : owned->second) {
@@ -657,10 +680,13 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
     // Every new version loads on a node before anything flips (before the manifest names it). An upload without
     // activation moves no pointer: its versions are tried when one is activated.
     if (options.publishOnly) report << ",\"trial\":{\"enabled\":false,\"atActivation\":true}";
-    else co_await runTrials(timer, trials, name, previewInput, before, preview.workers, readRevision, options, report, out);
+    else co_await runTrials(timer, trials, name, previewInput, before, preview, readRevision, options, report, out);
     report << ",\"publishedDefinitions\":" << preview.published.size();
   }
-  if (options.pauseMs) co_await timer.afterDelay(options.pauseMs * kj::MILLISECONDS);
+  if (options.pauseMs) {
+    std::cerr << "deployment paused before write; trial-loaded-workers: " << preview.trialLoaded.size() << std::endl;
+    co_await timer.afterDelay(options.pauseMs * kj::MILLISECONDS);
+  }
   Plan planned;
   const auto submittedAtUnixMs = nowUnixMs();
   auto written = co_await state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
@@ -669,6 +695,12 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
     const TenantManifest base = next;
     auto attemptInput = co_await input(base, state.stateOf(tenant, &base));
     planned = plan(operation, next, state, attemptInput, options);
+    // A concurrent PATCH/default update must not commit a budget different from the successful trial's.
+    for (const auto& worker : preview.trialLoaded) {
+      const auto current = planned.trialLimits.find(worker);
+      if (current == planned.trialLimits.end() || current->second != preview.trialLimits.at(worker))
+        failConflict("activation limits changed during trial load; retry the activation");
+    }
   }, !options.publishOnly, options.maxRetries + 1);
   // The objects this write found there, once more now that its manifest names them: one a cleanup removed meanwhile is
   // written again.
@@ -1058,6 +1090,8 @@ kj::Promise<std::string> controlDeploy(ControlContext& context, std::filesystem:
       refuse("the package's manifest must name " + versionId + " as the active version of Worker " + workerId);
     for (const auto& route : input.routes)
       if (route.workerId != workerId) refuse("the package's routes may only name Worker " + workerId);
+    for (const auto& [id, limits] : input.limits)
+      if (id != workerId) refuse("the package's limits may only name Worker " + workerId);
     auto options = controlOptions(context);
     options.tenant = tenant;
     options.manifest = manifest;
@@ -1075,7 +1109,7 @@ kj::Promise<std::string> controlDeploy(ControlContext& context, std::filesystem:
 // its routes unless `routes` is given (PUT routes is the activation of the active version with new routes).
 // A version already active, with no routes to change, answers {"unchanged":true}.
 kj::Promise<std::string> controlActivate(ControlContext& context, std::string workerId, std::string versionId,
-    std::optional<std::vector<RouteDefinition>> routes) {
+    std::optional<std::vector<RouteDefinition>> routes, std::optional<WorkerLimits> limits) {
   std::ostringstream out;
   try {
     if (!workerFullName(workerId) || (!versionId.empty() && !deploymentSafeName(versionId))) refuse("invalid workerId or versionId");
@@ -1087,14 +1121,14 @@ kj::Promise<std::string> controlActivate(ControlContext& context, std::string wo
       co_await context.state.fetchDefinitions(namedDefinitions(manifest));
       auto state = context.state.stateOf(tenantOf(workerId), &manifest);
       const auto* worker = state.worker(workerId);
-      if (worker && worker->valid && worker->versionId == versionId) {
+      if (worker && worker->valid && worker->versionId == versionId && (!limits || worker->limits == *limits)) {
         co_return controlSuccess("{\"operation\":\"activate\",\"unchanged\":true,\"workerId\":" + quote(workerId) +
             ",\"versionId\":" + quote(versionId) + ",\"readRevision\":\"" + std::to_string(context.state.index().revision) + "\"}");
       }
     }
     auto options = controlOptions(context);
     options.tenant = tenantOf(workerId);
-    options.activation = ToolOptions::Activation{workerId, versionId, routes};
+    options.activation = ToolOptions::Activation{workerId, versionId, routes, limits};
     TrialContext trials{context.network, context.headers, context.token};
     co_await write(Operation::UPSERT, context.timer, context.state, nullptr, options, trials, out);
   } catch (const kj::Exception& error) {

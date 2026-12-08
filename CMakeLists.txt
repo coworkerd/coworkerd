@@ -178,17 +178,24 @@ add_executable(coworkerd-platform-definition-test EXCLUDE_FROM_ALL
 target_link_libraries(coworkerd-platform-definition-test PRIVATE common)
 add_test(NAME node-platform-definition COMMAND coworkerd-platform-definition-test)
 
+add_library(coworkerd-control
+  apiserver/deployment-tool.c++
+  apiserver/manifests.c++
+  apiserver/tenants.c++
+)
+target_link_libraries(coworkerd-control PUBLIC common)
 add_executable(coworkerd-apiserver
   apiserver/main.c++
   apiserver/database-seed-verification.c++
   apiserver/database-time-travel.c++
-  apiserver/deployment-tool.c++
-  apiserver/manifests.c++
-  apiserver/tenants.c++
   apiserver/rotation-tool.c++
 )
 target_include_directories(coworkerd-apiserver PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apiserver")
-target_link_libraries(coworkerd-apiserver PRIVATE common)
+target_link_libraries(coworkerd-apiserver PRIVATE coworkerd-control)
+add_executable(coworkerd-deployment-limits-test EXCLUDE_FROM_ALL apiserver/deployment-limits-test.c++)
+target_link_libraries(coworkerd-deployment-limits-test PRIVATE coworkerd-control)
+add_test(NAME deployment-manifest-limits COMMAND coworkerd-deployment-limits-test manifest)
+add_test(NAME deployment-activation-limits COMMAND coworkerd-deployment-limits-test activation)
 
 # The workerd processes' launcher: Linux only; the node starts workerd through it when the sandbox
 # is on (launcher/PROTOCOL.md). It reads the release metadata from the same generated header.
@@ -441,7 +448,7 @@ if(COWORKERD_TEST_JUNIT)
 endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
-  DEPENDS coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
+  DEPENDS coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
     coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-native-rpc-session-test
   USES_TERMINAL)

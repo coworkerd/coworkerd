@@ -13,6 +13,20 @@
   `peer-leg-busy` with `local-deferred-busy` and `peer-deferred-busy`; it adds `peer-binding-ended`,
   `local-deferred-client-ended` and `local-deferred-home-ended` terminal outcomes. Up to 0.6.2 a busy first window
   kept that bridge for the life of the connection. [#291](https://github.com/coworkerd/coworkerd/issues/291)
+
+- The SQLite heap cluster test holds pending work while observing a warmed page cache and opening all 256 objects,
+  so idle trimming or retirement cannot race a slow observer or setup. Failures report the round, baseline and timed
+  reservation samples.
+  [#358](https://github.com/coworkerd/coworkerd/issues/358)
+
+- A Worker's CPU and memory limits can be set with its first activating upload, or when activating a staged version.
+  Trial loading uses the requested limits within tenant ceilings; a failed trial preserves the previous version and
+  limits. Deploys without limits and rollbacks keep the Worker's current values. Wrangler `limits.cpu_ms` is accepted,
+  and `cowctl deploy --memory-mib N` sets memory. An upload without activation refuses limits.
+  Upgrade nodes before the control plane: every trial now sends prospective limits, which 0.6.2 nodes reject;
+  without an upgraded node, activations and rollbacks that need a trial return `503 TRIAL_UNAVAILABLE`.
+  [#275](https://github.com/coworkerd/coworkerd/issues/275)
+
 - A missing `node:*` import with Node compatibility enabled is reported as `UNSUPPORTED_NODE_MODULE`,
   with the missing module's name, instead of incorrectly asking for `nodejs_compat`. The classification
   accounts for explicit flags and date defaults, on both module registries. A version with Node
