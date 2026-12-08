@@ -2310,7 +2310,7 @@ void manifestWriteOutcomes() {
             if (injecting && ((key == revision && (fault == Fault::LOST_CREATE || fault == Fault::UNREADABLE_CREATE)) ||
                 (key == tenantHintKey("outcomes") && fault == Fault::LOST_HINT) ||
                 (key == indexRevision && fault == Fault::UNREADABLE_INDEX))) {
-              co_await kj::NEVER_DONE;
+              co_await kj::Promise<void>(kj::NEVER_DONE);
             }
           }
         } else KJ_FAIL_REQUIRE("unexpected store method");
