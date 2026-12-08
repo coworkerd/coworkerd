@@ -40,6 +40,8 @@ public:
     } else if (method == kj::HttpMethod::GET) {
       if (auto found = objects.find(key); found != objects.end()) bytes = found->second;
       else status = 404;
+    } else if (method == kj::HttpMethod::HEAD) {
+      status = objects.contains(key) ? 200 : 404;
     } else if (method == kj::HttpMethod::DELETE) {
       objects.erase(key);
       status = 204;
