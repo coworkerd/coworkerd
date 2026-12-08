@@ -59,6 +59,17 @@ For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally l
 `COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
 from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
 
+### Busy WebSocket handoff
+
+`websocket-parked-busy-local`, `websocket-parked-busy-forwarded`,
+`websocket-parked-busy-home-peer` and `websocket-parked-busy-two-peers` run in the default suite.
+They hold an actual relay write while both original handoff proofs match, keep it pending past the
+initial two-second window, and then release it. Each case checks the deferred disposition before
+release, progress for an unrelated request, commitment after release, numbered messages on both
+sides of the switch, the original close code and reason, one home terminal event, and zero remaining
+socket/frame charges. The lifecycle fixture's read-only `hold-socket-handoff-write` gate controls
+that write; a node log confirms entry before the test releases the acknowledgement gate.
+
 ### Object storage compatibility
 
 Download the [Coworkerd release](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.0), verify its

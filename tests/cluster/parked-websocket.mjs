@@ -816,3 +816,124 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
     await Promise.all([ackGate, duplicateGate, dropGate, releaseGate, replayGate].map(gate => rm(gate, { force: true })));
   }
 }
+
+// Hold a real relay write across the first offer window, with both original
+// proofs already matched. This makes the busy boundary deterministic on fast
+// and slow machines without delaying the proof or changing message counters.
+export async function parkedWebSocketBusyHandoff(cluster, route) {
+  const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
+  const ingress = cluster.nodes[0];
+  const execution = route === 'forwarded' ? cluster.nodes[1]
+    : route === 'two-peers' ? cluster.nodes[2] : ingress;
+  const home = route === 'local' ? ingress : cluster.nodes[1];
+  const peer = execution !== home;
+  const tenant = await cluster.tenant('busy-' + route);
+  if (cluster.nodes.length > 1) await waitForDurableMembership(cluster);
+  const rank = (key, node) => createHash('sha256').update(`${key}\0${node}`).digest().readBigUInt64BE();
+  const placedOn = (key, owner) => cluster.nodes.every(node => node === owner || rank(key, owner) > rank(key, node));
+  const worker = Array.from({ length: 128 }, (_, n) => 'socket-' + n)
+    .find(name => placedOn(`${tenant.name}/${name}`, execution));
+  assert.ok(worker);
+  await cluster.deploy(tenant, worker, parkedWorker.replace("getByName('same-object')",
+    "getByName(new URL(request.url).searchParams.get('name'))"), parkedWorkerOptions);
+  const { namespaceId, shards } = await cluster.api(`${tenant.path}/workers/${worker}/namespaces/Receiver`,
+    { token: tenant.token });
+  const object = Array.from({ length: 128 }, (_, n) => 'object-' + n).find(name => {
+    const id = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('name').update(name).digest();
+    return placedOn(`${namespaceId}/${id.readBigUInt64BE() % BigInt(shards)}`, home);
+  });
+  assert.ok(object);
+  const url = new URL(`/${tenant.name}/${worker}/`, cluster.urls[ingress]);
+  url.searchParams.set('name', object);
+  url.searchParams.set('hold', '1');
+  url.searchParams.set('observe-close', '1');
+  await setParkedHomeHold(url, true, cluster.signal);
+  await setParkedHomeHold(url, false, cluster.signal);
+  const readyOrdinary = state => state.processes.entries.find(row => row.processClass === 'ordinary' && row.state === 'ready');
+  const baseline = await eventually('the setup calls have settled', async () => {
+    const ordinary = readyOrdinary(await cluster.state(execution));
+    assert.ok(ordinary?.contextsCompleted > 0);
+    assert.ok(ordinary.lifecycle.copyOwners.every(owner => owner.inFlight === 0));
+    return { open: ordinary.openContexts, completed: ordinary.contextsCompleted };
+  });
+  url.protocol = 'ws:';
+  const ackGate = join(cluster.durableLifecycleGate, 'hold-socket-handoff-ack');
+  const writeGate = join(cluster.durableLifecycleGate, 'hold-socket-handoff-write');
+  await writeFile(ackGate, '');
+  await writeFile(writeGate, '');
+  const socket = new WebSocket(url, { handshakeTimeout: 10000, perMessageDeflate: false });
+  socket.on('error', () => {});
+  const replies = [];
+  socket.on('message', data => replies.push(JSON.parse(data.toString()).data));
+  const next = event => once(socket, event,
+    { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(15000)]) });
+  const deferred = peer ? 'peer-deferred-busy' : 'local-deferred-busy';
+  const committed = route === 'local' ? 'local-committed' : route === 'forwarded' ? 'forwarded-committed'
+    : route === 'home-peer' ? 'home-peer-committed' : 'two-peers-committed';
+  const frames = Array.from({ length: 16 }, (_, n) => `numbered ${n} ${'x'.repeat(1024)}`);
+  try {
+    await next('open');
+    // Sending starts a write while the receipt is still held, so the immediate
+    // handoff path cannot commit before this case has made the route busy.
+    for (const frame of frames.slice(0, 8)) socket.send(frame);
+    await eventually('the relay is holding an actual frame write', async () => {
+      const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', execution]);
+      assert.match(logs, /\[websocket-test\] handoff frame write held/);
+    }, { interval: 10, timeout: 1500 });
+    await rm(ackGate);
+    await eventually('the busy connection crosses its first handoff deadline', async () => {
+      const state = await cluster.state(execution);
+      assert.equal(state.webSockets.handoffProofs[peer ? 'peer-matched' : 'matched'], 1);
+      assert.equal(state.webSockets.handoffDispositions[deferred], 1);
+      assert.equal(state.webSockets.handoffDispositions[committed] ?? 0, 0);
+    }, { interval: 25, timeout: 8000 });
+    assert.deepEqual(await request(cluster.urls[ingress], `/${tenant.name}/${worker}/health`),
+      { status: 200, text: 'ready' }, 'an unrelated call still completes');
+    await rm(writeGate);
+    await eventually('all frames before the later handoff arrive in order', () =>
+      assert.deepEqual(replies, frames.slice(0, 8)));
+    await eventually('the quiet connection commits after the first window', async () => {
+      const state = await cluster.state(execution);
+      assert.equal(state.webSockets.handoffDispositions[committed], 1);
+      assert.equal(state.webSockets.handoffDispositions[peer ? 'peer-leg-busy' : 'local-leg-busy'] ?? 0, 0);
+    });
+    await eventually('the ordinary context retires while the connection stays open', async () => {
+      const state = await cluster.state(execution);
+      const ordinary = readyOrdinary(state);
+      assert.ok(ordinary);
+      assert.equal(ordinary.openContexts, baseline.open, 'ordinary contexts return to the pre-upgrade baseline: ' +
+        JSON.stringify({ baseline, open: ordinary.openContexts, completed: ordinary.contextsCompleted,
+          owners: ordinary.lifecycle.copyOwners, relays: state.webSockets.execution }));
+      assert.ok(ordinary.contextsCompleted >= baseline.completed + 2, 'the upgrade and unrelated call completed');
+      assert.ok(ordinary.lifecycle.copyOwners.every(owner => owner.inFlight === 0));
+      assert.equal(state.webSockets.execution.open, route === 'home-peer' ? 0 : 1, 'the old execution relay retired');
+    });
+    for (const frame of frames.slice(8)) socket.send(frame);
+    await eventually('every numbered frame arrives exactly once across the switch', () =>
+      assert.deepEqual(replies, frames));
+    const closed = next('close');
+    socket.close(1000, 'after deferred handoff');
+    const [code, reason] = await closed;
+    assert.deepEqual([code, reason.toString()], [1000, 'after deferred handoff']);
+    const closeUrl = new URL(url);
+    closeUrl.protocol = 'http:';
+    closeUrl.pathname += 'home-close';
+    closeUrl.searchParams.delete('hold');
+    await eventually('the home receives exactly one terminal close', async () => {
+      const response = await fetch(closeUrl, { signal: cluster.signal });
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { record: { code: 1000, wasClean: true, events: 1 }, sockets: 0 });
+    });
+    await eventually('all relay and frame charges are released', async () => {
+      for (const node of new Set([ingress, execution, home])) {
+        const state = await cluster.state(node);
+        assert.equal(state.webSockets.inUse, 0);
+        assert.equal(state.webSockets.execution.open, 0);
+        assert.equal(state.webSockets.homeFrames.reservedBytes, 0);
+      }
+    });
+  } finally {
+    socket.terminate();
+    await Promise.all([ackGate, writeGate].map(path => rm(path, { force: true })));
+  }
+}
