@@ -1453,9 +1453,11 @@ private:
     uint status = 422;
     std::string code = std::string(area) == "secret" ? "SECRET_REFUSED" : "DEPLOYMENT_REFUSED", extra;
     // The failure's kind first (deployment-tool.c++ controlFailure): the store's is 503 STORAGE_UNAVAILABLE -- the desired
-    // state and the packages are the object store's, and a write that met its failure did not complete --, other
+    // state and the packages are the object store's -- unless the write may have applied; other
     // writers that kept winning 409 CONFLICT.
-    if (kind == "storage") {
+    if (kind == "deployment-outcome-unknown") {
+      status = 503; code = "DEPLOYMENT_OUTCOME_UNKNOWN";
+    } else if (kind == "storage") {
       status = 503; code = "STORAGE_UNAVAILABLE";
     } else if (kind == "conflict") {
       status = 409; code = "CONFLICT";
@@ -1726,6 +1728,11 @@ int runControlPlane(const std::vector<std::string>& args) {
   });
   auto address = io.provider->getNetwork().parseAddress(settings.listenAddress.c_str()).wait(io.waitScope);
   auto listener = address->listen();
+  // Port zero asks the OS to choose an unused port; report and advertise the
+  // bound endpoint, so callers need not reserve and release a port first.
+  if (settings.listenAddress.ends_with(":0"))
+    settings.listenAddress.replace(settings.listenAddress.rfind(':') + 1, std::string::npos,
+        std::to_string(listener->getPort()));
   std::cout << "[control] {\"event\":\"configuration\",\"version\":" << versionJson() << ",\"configFile\":\""
             << jsonEscape(settings.configFile) << "\",\"listenAddress\":\"" << jsonEscape(settings.listenAddress)
             << "\",\"storage\":{\"endpoint\":\""

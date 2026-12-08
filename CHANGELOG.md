@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A deployment or activation whose storage write may have applied answers `DEPLOYMENT_OUTCOME_UNKNOWN`
+  when its result cannot be confirmed, including index contention after the manifest committed. `cowctl`
+  exits with 3 and prints the same-version deploy or rollback command that is safe to repeat; an absent
+  version in the control plane's mirror does not prove failure. A confirmed read-back still succeeds;
+  a failure before the write keeps `STORAGE_UNAVAILABLE`, and a confirmed revert keeps `CONFLICT`. [#344](https://github.com/coworkerd/coworkerd/issues/344)
+
 - The SQLite heap cluster test holds pending work while observing a warmed page cache and opening all 256 objects,
   so idle trimming or retirement cannot race a slow observer or setup. Failures report the round, baseline and timed
   reservation samples.
