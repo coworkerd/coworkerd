@@ -44,21 +44,29 @@ Once the Worker accepted a WebSocket (`101`), the connection ends with a close c
 
 **Durable Object calls**: what a stub's `fetch()` answers when the object's request fails -- the Worker decides what its own client gets. The refusals of the table above apply as well (`WORKER_INVALID`, `TENANT_UNAVAILABLE`, `VERSION_UNAVAILABLE`, `SECRET_UNAVAILABLE`, `OVERLOADED`, `SUBREQUEST_BUDGET_EXHAUSTED`, and `LEASE_EXPIRED`). A call to an object goes to the node that owns the object's shard ([cluster state](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md), section 11); when that node refuses it, or cannot be reached, the node of the caller looks for the owner once more and sends it once more, and answers the second refusal: `PEER_UNAVAILABLE` (`503`) when the owner could not be reached, the owner's own code otherwise; once sent, a call whose answer did not come back is `RESULT_UNCERTAIN`. While a shard has no owner a node can reach, its objects' calls fail this way until another node takes the shard over.
 
-If the threaded durable child explicitly refuses admission or cannot reserve the cold isolate copy for an admitted call,
+If the threaded durable child explicitly refuses admission, cannot reserve the cold isolate copy, or runs out of
+process capacity while loading,
 `stub.fetch()` returns HTTP 503 with `code: "OVERLOADED"`,
 `dispatched: false` and `retryable: true`. The object never ran the operation, so the caller can retry a write.
 This applies to both Worker and object callers, including calls forwarded to another node.
 The owner returns this refusal after routing the call, so the existing owner lookup retry has already ended.
 A caller's retry is a new binding call and uses its own subrequest and, for D1, query allowance.
 
+The durable runtime reports a Worker load failure with the `LOAD_FAILED` category and
+`dispatched: false`. The operation's handler never started. A readiness refusal from the WAL
+channel allows the owner to place the call once more if the Binding's parent lease is live.
+Calls forwarded with the caller lease are eligible for this retry. The owner keeps the same call
+and parent deadline.
+
 | HTTP | `code` | Meaning | Executed? | What to do |
 | --- | --- | --- | --- | --- |
 | 500 | `EXECUTION_FAILED` | The object's class threw; `reason` has the exception's message. The object stays as it was: the same instance takes the next request | Partly executed | Fix the class; retry what is safe to retry |
+| 503 | `LOAD_FAILED` | The Durable Object's Worker could not load its package (`package-unavailable`), evaluate the module or find the declared class (`evaluation`), or complete startup within its CPU or memory limit (`limit`) | Handler never started | `package-unavailable` can recover when the package is available. For `evaluation` or `limit`, fix the code and deploy again |
 | 503 | `CPU_LIMIT_EXCEEDED`, `MEMORY_LIMIT_EXCEEDED` | The object's request went over a limit, which ends the version isolate in that durable process: the object -- and every other object of the version there -- is constructed again at its next request, with its stored data (`EXECUTION_FAILED` with 503 when workerd reset the object otherwise) | Partly executed | Do less per request; retry what is safe to retry |
 | 503 | `SQL_LIMIT_EXCEEDED` | An HTTP SQL or D1 query or batch reached its 30-second wall deadline | The current transaction rolls back. Earlier confirmed segments remain. Concurrent `STORAGE_UNAVAILABLE` or `RESULT_UNCERTAIN` keeps its confirmation meaning | Split the work into smaller transactions |
 | 508 | `DO_HOP_LIMIT` | More than 8 Durable Object calls in a row (an object calling an object calling an object, ...) | Not executed | Shorten the chain |
 | 409 | `DO_NAMESPACE_UNAVAILABLE` | The Worker's active version does not declare the object's class, or the class's namespace is being deleted (`deleted_classes`); a namespace Binding that cannot be used throws an error starting with this code from `idFromName`, `newUniqueId`, `idFromString` and `get` | Not executed | Deploy a version that declares the class and binds it |
-| 503 | `DO_UNAVAILABLE` | The node's durable process for this object is not ready -- starting, or being replaced -- and did not become ready within 5 seconds; or no node that runs durable processes could take the object's shard | Not executed | Retry |
+| 503 | `DO_UNAVAILABLE` | The durable process or WAL channel is unavailable, the Worker copy is resetting, no node could take the shard, or the runtime refused a routing descriptor that did not match the object | Not executed | Retry a temporary refusal. A routing descriptor mismatch carries `retryable: false` |
 | 409 | `DO_SHARD_EPOCH_MISMATCH` | The call reached a node that does not hold the object's shard at the epoch the caller's node expected (that node's view of the owner was stale); answered to the stub only when the caller's node met it again after looking for the owner once more | Not executed | Retry |
 | 503 | `DO_OWNER_EXPIRED` | The node that owns the object's shard -- or the node of the caller -- could not write its membership heartbeat for the TTL and gave up its shards; another node takes them over a TTL plus the grace after its last heartbeat | Not executed | Retry (after about 30 seconds) |
 | 503 | `DO_OWNER_DRAINING` | The node that owns the object's shard is draining: it finishes the object's requests in flight and then releases the shard, which another node takes at once | Not executed | Retry |

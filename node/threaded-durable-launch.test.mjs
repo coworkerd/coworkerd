@@ -13,7 +13,8 @@ as canceled, and the first definition must still load afterwards on the other ho
 
 The `open-refusals` mode calls a namespace whose declared class is missing from the bundle,
 injects a one-shot WAL readiness refusal for a working object, and opens an event while its
-copy is waiting for a reset after reaching its memory limit.
+copy is waiting for a reset after reaching its memory limit. A Worker already serving an HTTP
+request opens an object after a reload selects a new active version with a failing module.
 
 The positional single-node fixture opts in with `durableObjects.threadedTestStorage: true`.
 The node creates a fresh temporary stack for the run and refuses object-store configuration, peers, and
@@ -197,7 +198,7 @@ const manifestPath = join(fixture, 'workers', 'manifest.json');
 const descriptorLimitedThreaded = join(fixture, 'threaded-fd-limit');
 const workerId = 'counter';
 const token = 'fixture-management-placeholder';
-const configuredCpuLimitMs = cpuEvents || boundedEvents ? 500 : scenario === undefined ? 1200 : undefined;
+const configuredCpuLimitMs = cpuEvents || boundedEvents ? 500 : openRefusals ? 250 : scenario === undefined ? 1200 : undefined;
 const config = {
   nodeId: 'fixture',
   ...(configuredCpuLimitMs === undefined ? {} : { cpuLimitMs: configuredCpuLimitMs }),
@@ -601,6 +602,11 @@ fixtureRun: try {
       const counter = env.COUNTERS.get(env.COUNTERS.idFromName(url.pathname));
       try {
         const query = url.searchParams;
+        if (query.has("deferDoOpen")) {
+          ++ordinaryHeld;
+          try { await request.text(); } finally { --ordinaryHeld; }
+          return await counter.fetch(new Request(request.url));
+        }
         if (query.has("sharedJsRpc")) {
           const value = new Uint8Array(3 * 1024 * 1024 + 31).fill(83);
           value[value.length - 1] = 79;
@@ -642,25 +648,37 @@ fixtureRun: try {
   }
   const routes = [{ host: '*', pathPrefix: '/', workerId }];
   const workers = [{ workerId, activeVersion: 'v1', versions: [version] }];
+  let loadWorker;
   if (openRefusals) {
-    const brokenId = 'missing-class';
-    const brokenModules = join(fixture, 'workers', brokenId, 'v1');
-    await mkdir(brokenModules, {recursive: true});
-    const brokenSource = `
+    const fixtureVersion = async (id, versionId, fixtureSource) => {
+      const directory = join(fixture, 'workers', id, versionId);
+      await mkdir(directory, {recursive: true});
+      const pack = JSON.stringify({modules: [
+        {bytes: Buffer.byteLength(fixtureSource), name: 'index.js', sha256: hash(fixtureSource), type: 'esm'},
+      ]});
+      await writeFile(join(directory, 'index.js'), fixtureSource);
+      await writeFile(join(directory, 'package.json'), pack);
+      return {...version, versionId, contentHash: hash(pack)};
+    };
+    const missingClass = `
       export default {
         fetch(request, env) {
           return env.COUNTERS.get(env.COUNTERS.idFromName("missing")).fetch(request);
         }
       };
     `;
-    const brokenPackage = JSON.stringify({modules: [
-      {bytes: Buffer.byteLength(brokenSource), name: 'index.js', sha256: hash(brokenSource), type: 'esm'},
-    ]});
-    await writeFile(join(brokenModules, 'index.js'), brokenSource);
-    await writeFile(join(brokenModules, 'package.json'), brokenPackage);
-    routes.unshift({host: '*', pathPrefix: '/missing-class', workerId: brokenId});
-    workers.push({workerId: brokenId, activeVersion: 'v1',
-      versions: [{...version, contentHash: hash(brokenPackage)}]});
+    routes.unshift({host: '*', pathPrefix: '/missing-class', workerId: 'missing-class'});
+    workers.push({workerId: 'missing-class', activeVersion: 'v1',
+      versions: [await fixtureVersion('missing-class', 'v1', missingClass)]});
+    const loadId = 'load-refusal';
+    loadWorker = {workerId: loadId, activeVersion: 'v1', versions: await Promise.all([
+      fixtureVersion(loadId, 'v1', source),
+      fixtureVersion(loadId, 'throw', 'throw new Error("fixture durable module failure");\n' + source),
+      fixtureVersion(loadId, 'cpu', 'let sum = 0; for (let i = 0; i < 10000; ++i) ' +
+        'for (let j = 0; j < 100000; ++j) sum = (sum + j) | 0; export const spun = sum;\n' + source),
+    ])};
+    routes.unshift({host: '*', pathPrefix: '/load-refusal', workerId: loadId});
+    workers.push(loadWorker);
   }
   if (warmCopies || loadCancel) {
     const secondId = 'second-counter';
@@ -678,7 +696,8 @@ fixtureRun: try {
     workers.push({workerId: secondId, activeVersion: 'v1',
       versions: [{...version, contentHash: hash(secondPackage)}]});
   }
-  await writeFile(manifestPath, JSON.stringify({compatibilityDate: '2026-08-27', routes, workers}));
+  const manifest = {compatibilityDate: '2026-08-27', routes, workers};
+  await writeFile(manifestPath, JSON.stringify(manifest));
 
   await writeConfig({ ...config, storage: { endpoint: 'http://127.0.0.1:1' } });
   await refuseStart(/requires the positional single-node fixture and disposable local storage/);
@@ -759,13 +778,15 @@ fixtureRun: try {
   assert.equal(await readOrdinaryRoleRefusal(socketPath), 'R');
   if (scenario === 'ordinary-role-probe') break fixtureRun;
   if (openRefusals) {
-    const request = path => fetch(`http://127.0.0.1:${port}${path}`, {signal: AbortSignal.timeout(5000)});
+    const request = (path, options) =>
+      fetch(`http://127.0.0.1:${port}${path}`, {...options, signal: AbortSignal.timeout(6000)});
     const executions = async () => {
       const response = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
         headers: {Authorization: `Bearer ${token}`}, signal: AbortSignal.timeout(5000),
       });
       assert.equal(response.status, 200);
-      return (await response.json()).executions.filter(row => row.kind === 'durable');
+      return (await response.json()).executions.filter(row => row.kind === 'durable')
+        .sort((left, right) => left.sequence - right.sequence);
     };
     const missing = await request('/missing-class');
     const failure = await missing.json();
@@ -831,6 +852,58 @@ fixtureRun: try {
     const afterReset = await request('/retry-wal?nativeShared&marker=after-reset');
     assert.equal(afterReset.status, 200);
     assert.equal((await afterReset.json()).entries, 1);
+
+    const selectVersion = async versionId => {
+      loadWorker.activeVersion = versionId;
+      await writeFile(manifestPath, JSON.stringify(manifest));
+      const reloaded = await request('/__coworkerd/reload', {
+        method: 'POST', headers: {Authorization: `Bearer ${token}`},
+      });
+      assert.equal(reloaded.status, 200, await reloaded.text());
+    };
+    for (const [versionId, category, reason] of [
+      ['throw', 'evaluation', 'loadEvaluationFailed'], ['cpu', 'limit', 'loadLimitExceeded'],
+    ]) {
+      let upload;
+      const uploadBody = new ReadableStream({
+        start(controller) {
+          upload = controller;
+          controller.enqueue(new Uint8Array([1]));
+        },
+      });
+      const pending = request('/load-refusal?deferDoOpen', {method: 'POST', body: uploadBody, duplex: 'half'});
+      pending.catch(() => {});
+      try {
+        let held = 0;
+        for (const until = performance.now() + 2500; performance.now() < until;) {
+          const probe = await request('/load-refusal?nativeOrdinary&marker=before-reload');
+          assert.equal(probe.status, 200);
+          held = (await probe.json()).held;
+          if (held !== 0) break;
+          await delay(15);
+        }
+        assert.equal(held, 1, 'the original Worker is waiting for the body before opening the object');
+        await selectVersion(versionId);
+      } finally {
+        upload.close();
+      }
+      const refused = await pending;
+      const body = await refused.json();
+      assert.equal(refused.status, 503, JSON.stringify(body) + diagnostics);
+      assert.equal(body.code, 'LOAD_FAILED');
+      assert.equal(body.category, category);
+      assert.equal(body.dispatched, false);
+      assert.equal(body.retryable, false);
+      assert.ok(!JSON.stringify(body).includes('fixture durable module failure'));
+      const attempts = (await executions()).filter(row => row.target === `default/load-refusal@${versionId}`);
+      assert.equal(attempts.length, 1);
+      const [failed] = attempts;
+      assert.equal(failed.dispatched, false);
+      assert.equal(failed.httpStatus, 503);
+      assert.equal(failed.resultUncertain, false);
+      assert.deepEqual(failed.openAttempts.map(row => [row.outcome, row.refusal]), [['refused', reason]]);
+      await selectVersion('v1');
+    }
     console.log(JSON.stringify({scenario, load: failure.code, category: failure.category,
       wal: wal.openAttempts[0].refusal, handlerEntries: result.entries, reset: true}));
     break fixtureRun;

@@ -102,10 +102,21 @@ Use the private generation endpoint to select or start a cold owner and hand off
 Before exporting a durable event dispatcher, the runtime can return a matching refusal for a
 classified Worker load failure, capacity failure, invalid route, or unavailable WAL channel or copy.
 Load failure receipts name a category from the ordinary Worker contract. The node returns fixed
-public reasons and records the refused attempt as undispatched. A Binding call with a live parent
-lease can be placed once more after a WAL readiness refusal. The retry keeps the parent and call
-sequence and opens a fresh native attempt. The WAL check runs before loading the Worker or opening
-the actor. A missing receipt leaves the outcome uncertain. [#277](https://github.com/coworkerd/coworkerd/issues/277)
+public reasons and records the refused attempt as undispatched. The Worker load can evaluate module
+code. The operation's handler requires a dispatcher.
+
+A Binding call with a live parent lease can be placed once more after a WAL readiness refusal.
+The retry keeps the parent and call sequence and opens a fresh native attempt. A forwarded Binding
+call carries the caller lease capability when it has one. The shard owner watches that lease and
+can take the same one retry. Without the capability the owner returns the refusal to the caller.
+The WAL check runs before loading the Worker or opening the actor. A stopped channel can refuse
+until the node observes the missing channel and requests generation replacement through its durable
+dispatch check. The node's existing storage refusal applies once that check sees the missing channel.
+
+A copy can reach its memory limit during preparation. If a root has been published, it stays owned
+by the copy and reset clears it. A channel that stops during WAL reservation after the readiness
+check can leave an uncertain result. So can a copy that reaches its limit after the prepared
+receipt, including before the handler starts. [#277](https://github.com/coworkerd/coworkerd/issues/277)
 
 An idle session retains only session state after its last attempt settles. It stays available while the owner serves work, then closes on retirement or resource reclamation with its FD and buffers released on that owner. For ordinary copies, the #207 thread linger coalesces trains of short calls while the same session is reusable. Idle traffic leaves the deadline alone. Expiry, resource pressure or generation drain fences new claims, closes the empty sessions and stops the thread. The warm isolate can outlive the thread under #207's cache rules. Its next thread uses a fresh endpoint incarnation even if the copy identity stays the same. Durable homes close empty sessions at their existing retirement decision. Measure sequential reuse, startup churn and idle thread and FD residency against #207's chosen linger. [Maintainer decision on warm isolates and order of landing](https://github.com/coworkerd/coworkerd/pull/211#issuecomment-7256362621)
 

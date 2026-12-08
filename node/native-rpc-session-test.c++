@@ -159,8 +159,11 @@ public:
     auto result = context.getResults().initResult();
     result.setAttempt(attempt);
     const auto descriptor = params.getCfBlobJson();
-    if (descriptor == "wal-unavailable") {
-      result.initRefused().setReason(rpc::NativeExecutionRefusal::WAL_UNAVAILABLE);
+    if (descriptor.startsWith("wal-unavailable")) {
+      auto refused = result.initRefused();
+      refused.setReason(rpc::NativeExecutionRefusal::WAL_UNAVAILABLE);
+      if (descriptor == "wal-unavailable-owner") refused.setOwner(rpc::NativeResourceOwner::PROCESS);
+      if (descriptor == "wal-unavailable-resource") refused.setResource(rpc::NativeResource::MEMORY);
       return kj::READY_NOW;
     }
     if (descriptor == "capacity" || descriptor == "stale" || descriptor == "unknown-owner" ||
@@ -360,9 +363,8 @@ void exerciseExecutionReceipts() {
   expectFailure(session->prepareOpen("fifth", "unset").send(registerAttempt), "no disposition");
   expectFailure(session->prepareOpen("future-refusal", "unknown-refusal").send(registerAttempt), "unknown refusal");
   expectFailure(session->prepareOpen("future-owner", "unknown-owner").send(registerAttempt), "known owner and resource");
-  auto wal = timer.timeoutAfter(5 * kj::SECONDS,
-      session->prepareOpen("unready-wal", "wal-unavailable").send(registerAttempt)).wait(io.waitScope);
-  KJ_REQUIRE(wal.get<coworkerd::NativeExecutionRefused>().reason == rpc::NativeExecutionRefusal::WAL_UNAVAILABLE);
+  expectFailure(session->prepareOpen("unready-wal", "wal-unavailable").send(registerAttempt),
+      "received a durable refusal on an ordinary execution session");
 
   auto received = kj::newPromiseAndFulfiller<void>();
   auto dropped = kj::newPromiseAndFulfiller<void>();
@@ -379,6 +381,44 @@ void exerciseExecutionReceipts() {
     KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED, error);
   }
   KJ_REQUIRE(opens.size() == 11 && opens == registered && dispatches == 1);
+  session.reset();
+  timer.timeoutAfter(5 * kj::SECONDS, deferredDeletes.onEmpty()).wait(io.waitScope);
+}
+
+void exerciseDurableExecutionRefusals() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  TaskErrors errors;
+  kj::TaskSet deferredDeletes(errors);
+  uint dispatches = 0;
+  ExecutionBootstrap::Opens opens;
+  int fds[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+  auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
+  session->setStream(io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[0])));
+  auto peer = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[1]));
+  const coworkerd::NativeExecutionEndpoint endpoint{0, "fixture-epoch", 42, 3, 2, 1};
+  coworkerd::CoarseTwoPartyServer server(
+      rpc::NativeExecutionSession::Client(kj::heap<ExecutionBootstrap>(endpoint, dispatches, opens)));
+  auto listening = acknowledgeRegistration(*peer, endpoint, false, true)
+      .then([&] { return server.accept(*peer); }).eagerlyEvaluate(nullptr);
+  const coworkerd::NativeExecutionEndpoint requested{0, "fixture-epoch", 42, 0, 0, 0};
+  auto registered = timer.timeoutAfter(5 * kj::SECONDS,
+      session->registerExecution({}, "fixture:42", requested, "route", true)).wait(io.waitScope);
+  KJ_REQUIRE(KJ_REQUIRE_NONNULL(registered).endpoint == endpoint);
+  auto open = [&](kj::StringPtr descriptor) {
+    auto request = session->prepareOpen("unready-wal", descriptor);
+    return timer.timeoutAfter(5 * kj::SECONDS,
+        request.send([](const auto&) {})).wait(io.waitScope);
+  };
+  KJ_REQUIRE(open("wal-unavailable").get<coworkerd::NativeExecutionRefused>().reason ==
+      rpc::NativeExecutionRefusal::WAL_UNAVAILABLE);
+  for (auto descriptor: {"wal-unavailable-owner", "wal-unavailable-resource"}) {
+    auto error = kj::runCatchingExceptions([&] { (void)open(descriptor); });
+    KJ_REQUIRE(error != kj::none, "invalid durable capacity fields yielded a receipt", descriptor);
+    KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains("unexpected capacity fields"));
+  }
+  KJ_REQUIRE(dispatches == 0 && opens.size() == 3);
   session.reset();
   timer.timeoutAfter(5 * kj::SECONDS, deferredDeletes.onEmpty()).wait(io.waitScope);
 }
@@ -851,6 +891,7 @@ void exerciseLargeNativeJsValue() {
 int main() {
   exerciseSession();
   exerciseExecutionReceipts();
+  exerciseDurableExecutionRefusals();
   exerciseExistingExecutionHint();
   rejectStaleRegistration();
   reportRegistrationResource();

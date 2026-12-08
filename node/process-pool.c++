@@ -1214,7 +1214,6 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           }
         }();
         if (durableRefusal != PreExecutionRefusal::NONE) {
-          KJ_REQUIRE(threadedDurable, "received a durable refusal on an ordinary execution session");
           confirmRefusal(durableRefusal);
           const auto contract = durableStartRefusalContract(durableRefusal);
           kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(FAILED, contract.reason), contract.code));
