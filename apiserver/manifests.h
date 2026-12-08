@@ -172,7 +172,7 @@ private:
   kj::Promise<void> repairIndex();
   kj::Promise<void> repairCredentials();
   // A tenant's revision made visible (its hint, the index), and the index's verdict on it.
-  kj::Promise<void> complete(const std::string& tenant, const TenantManifest& base, Written& result);
+  kj::Promise<void> complete(const std::string& tenant, const TenantManifest& base, Written& result, bool& reverted);
   // A tenant's write the index refused: the record back to `base`'s (the manifest before the write), or a creation's
   // objects removed.
   kj::Promise<void> revert(const std::string& tenant, const TenantManifest& base);
