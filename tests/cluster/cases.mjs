@@ -2305,11 +2305,20 @@ async function threadedObjectSqlHeap(cluster) {
     socket.terminate();
   }
 
+  const opensStarted = performance.now();
+  const holdLimitMs = 30000; // the kernel's WAIT_UNTIL_LIMIT after the response
+  const checkHoldWindow = openedCount => {
+    const elapsedMs = Math.round(performance.now() - opensStarted);
+    assert.ok(elapsedMs < holdLimitMs, 'SQLite connection setup exceeded its waitUntil hold window: ' +
+      JSON.stringify({ openedCount, elapsedMs, holdLimitMs }));
+    return elapsedMs;
+  };
   assert.deepEqual(json(await call(0, 'hold-cursor'), 200, 'keep a live cursor until retirement'), first);
   const count = 256;
-  // Open serially to keep cold storage recovery load low, but hold each root's
-  // waitUntil work until every connection is observed. Slow setup can exceed
-  // the ten-second idle retirement without losing the first roots.
+  // Open serially to keep cold storage recovery load low. Each root's waitUntil
+  // hold lasts at most 30 seconds after its response; idle retirement follows
+  // ten seconds later. Observe within the first hold's 30-second window, so a
+  // slower setup fails with its elapsed time before relying on expired work.
   for (let index = 1; index < count; ++index) {
     const response = await call(index, 'probe', { hold: '1' });
     if (response.status === 503) {
@@ -2317,9 +2326,12 @@ async function threadedObjectSqlHeap(cluster) {
     }
     const reply = json(response, 200, `open ordinary object ${index}`);
     assert.deepEqual(reply.values, [{ value: 1 }]);
+    checkHoldWindow(index + 1);
   }
+  const opensElapsedMs = checkHoldWindow(count);
   const allOpen = async () => {
     const state = await snapshot();
+    checkHoldWindow(count);
     assert.equal(state.residentRoots, count);
     assert.equal(state.objectSqliteConnections, count);
     assert.ok(state.sqliteHeapReservedBytes >= count * step);
@@ -2329,6 +2341,7 @@ async function threadedObjectSqlHeap(cluster) {
   const full = await eventually('all 256 SQLite connections are open at the same time', allOpen,
     { timeout: 5000 });
   const heldOpen = await allOpen();
+  const holdObservationElapsedMs = checkHoldWindow(count);
   // The single-connection rounds above check idle trimming. Here the held work
   // makes the simultaneous connection count stable; release it before closing.
   await Promise.all(Array.from({ length: count }, async (_, index) => {
@@ -2364,6 +2377,7 @@ async function threadedObjectSqlHeap(cluster) {
     unconfirmedAfterRetirement: idle.unconfirmedCloseIdentities,
     unconfirmedAfterReopen: afterReopen.unconfirmedCloseIdentities,
     pid: original.pid, generation: original.generation, openConnections: count,
+    opensElapsedMs, holdObservationElapsedMs, holdLimitMs, holdMarginMs: holdLimitMs - holdObservationElapsedMs,
     oneConnectionReservedBytes: opened.sqliteHeapReservedBytes,
     warmedConnectionReservedBytes: warmed.sqliteHeapReservedBytes,
     warmedConnectionIdleBytes: trimmed.sqliteHeapReservedBytes,
