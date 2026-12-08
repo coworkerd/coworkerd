@@ -1,9 +1,9 @@
 {
-  "workerdCommit": "09a46a3ad66ef6f8dcc990a3955411fa3a8c876f",
-  "workerdTree": "50839d561f72f09b173797c557e7e68fd23f788e",
-  "releaseTag": "kernel-09a46a3ad66e-run-47787891679-1",
+  "workerdCommit": "c9922a7486157103113ca6d075070accaa8c2953",
+  "workerdTree": "4b86d6e7335cf8fabff5da77b5708ba1141075bb",
+  "releaseTag": "kernel-c9922a748615-run-48032258154-1",
   "archives": {
-    "linux-x86_64": "0d6525271f7d8a0ad7b68d46d624d3e5bba30f9be5c164c9b5405ef5d8b759e9",
-    "linux-arm64": "02b84039702fdfab5eb2cba95b5ac5a768649d2aa7c33c06fe317dfb4238fb6a"
+    "linux-x86_64": "fe9fc5bc53df0c4541ec474a250d2e5dcdfbdc89180467dce3ad9a53584c2ae0",
+    "linux-arm64": "cc7aa0be53fc94a7c7d2023975fb60b377a68c537e30ed105fb9c0b934b92497"
   }
 }
