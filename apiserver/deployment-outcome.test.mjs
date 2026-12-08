@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -7,9 +7,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { promisify } from 'node:util';
 
-const run = promisify(execFile);
 const binary = process.argv[2];
 
 test('the HTTP deployment API distinguishes a confirmed write, an uncertain write, and a known refusal',
@@ -40,6 +38,22 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
       clearTimeout(timeout);
     }
   };
+  const run = (file, args, options, signal) => new Promise((resolve, reject) => {
+    const command = spawn(file, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+    command.stdout.on('data', data => { logs += data; });
+    command.stderr.on('data', data => { logs += data; });
+    // execFile's AbortSignal sends SIGTERM even with killSignal: SIGKILL on
+    // Node 22. Keep the process handle so a stuck fixture cannot outlive us.
+    const abort = () => command.kill('SIGKILL');
+    signal.addEventListener('abort', abort, { once: true });
+    command.once('error', reject);
+    command.once('close', (code, killedBy) => {
+      signal.removeEventListener('abort', abort);
+      if (code === 0) resolve();
+      else reject(new Error(`${file} exited with ${killedBy ?? code}`));
+    });
+    if (signal.aborted) abort();
+  });
   let trials = 0;
   const reply = (response, status, bytes = '') => response.writeHead(status, {
     'content-length': Buffer.byteLength(bytes),
@@ -126,7 +140,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   const env = { ...process.env, AWS_ACCESS_KEY_ID: 'fixture', AWS_SECRET_ACCESS_KEY: 'fixture-only' };
   await step('tool init', signal => run(binary,
     ['tool', 'init', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd'],
-    { env, signal, killSignal: 'SIGKILL' }), 8000);
+    { env }, signal), 8000);
   const keyFile = join(directory, 'key.json');
   await writeFile(keyFile, JSON.stringify({ key: 'ab'.repeat(32) }), { mode: 0o600 });
   const config = join(directory, 'server.json');
@@ -178,7 +192,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     // BSD tar otherwise includes AppleDouble files for macOS extended attributes.
     await step(`archive ${version}`, signal => run('tar',
       ['-cf', join(root, 'package.tar'), '-C', root, 'manifest.json', 'app'],
-      { env: { ...process.env, COPYFILE_DISABLE: '1' }, signal, killSignal: 'SIGKILL' }));
+      { env: { ...process.env, COPYFILE_DISABLE: '1' } }, signal));
     return readFile(join(root, 'package.tar'));
   };
   const archive = await archiveFor('v1');
