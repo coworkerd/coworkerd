@@ -8,6 +8,11 @@
   version in the control plane's mirror does not prove failure. A confirmed read-back still succeeds;
   a failure before the write keeps `STORAGE_UNAVAILABLE`, and a confirmed revert keeps `CONFLICT`. [#344](https://github.com/coworkerd/coworkerd/issues/344)
 
+- The SQLite heap cluster test holds pending work while observing a warmed page cache and opening all 256 objects,
+  so idle trimming or retirement cannot race a slow observer or setup. Failures report the round, baseline and timed
+  reservation samples.
+  [#358](https://github.com/coworkerd/coworkerd/issues/358)
+
 - A Worker's CPU and memory limits can be set with its first activating upload, or when activating a staged version.
   Trial loading uses the requested limits within tenant ceilings; a failed trial preserves the previous version and
   limits. Deploys without limits and rollbacks keep the Worker's current values. Wrangler `limits.cpu_ms` is accepted,
