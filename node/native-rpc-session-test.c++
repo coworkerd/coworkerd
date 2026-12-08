@@ -159,6 +159,10 @@ public:
     auto result = context.getResults().initResult();
     result.setAttempt(attempt);
     const auto descriptor = params.getCfBlobJson();
+    if (descriptor == "wal-unavailable") {
+      result.initRefused().setReason(rpc::NativeExecutionRefusal::WAL_UNAVAILABLE);
+      return kj::READY_NOW;
+    }
     if (descriptor == "capacity" || descriptor == "stale" || descriptor == "unknown-owner" ||
         descriptor == "unknown-refusal") {
       if (descriptor == "stale") {
@@ -356,6 +360,9 @@ void exerciseExecutionReceipts() {
   expectFailure(session->prepareOpen("fifth", "unset").send(registerAttempt), "no disposition");
   expectFailure(session->prepareOpen("future-refusal", "unknown-refusal").send(registerAttempt), "unknown refusal");
   expectFailure(session->prepareOpen("future-owner", "unknown-owner").send(registerAttempt), "known owner and resource");
+  auto wal = timer.timeoutAfter(5 * kj::SECONDS,
+      session->prepareOpen("unready-wal", "wal-unavailable").send(registerAttempt)).wait(io.waitScope);
+  KJ_REQUIRE(wal.get<coworkerd::NativeExecutionRefused>().reason == rpc::NativeExecutionRefusal::WAL_UNAVAILABLE);
 
   auto received = kj::newPromiseAndFulfiller<void>();
   auto dropped = kj::newPromiseAndFulfiller<void>();
@@ -371,7 +378,7 @@ void exerciseExecutionReceipts() {
   } catch (const kj::Exception& error) {
     KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED, error);
   }
-  KJ_REQUIRE(opens.size() == 10 && opens == registered && dispatches == 1);
+  KJ_REQUIRE(opens.size() == 11 && opens == registered && dispatches == 1);
   session.reset();
   timer.timeoutAfter(5 * kj::SECONDS, deferredDeletes.onEmpty()).wait(io.waitScope);
 }

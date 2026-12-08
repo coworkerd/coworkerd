@@ -559,6 +559,14 @@ void durableAdmissionBudget() {
   const auto canceled = durableStartRefusalContract(Refusal::LEASE_EXPIRED);
   KJ_REQUIRE(canceled.status == 503 && std::string_view(canceled.code) == "LEASE_EXPIRED" &&
       canceled.notExecuted && !canceled.retryable);
+  const auto evaluation = durableStartRefusalContract(Refusal::LOAD_EVALUATION_FAILED);
+  KJ_REQUIRE(evaluation.status == 503 && std::string_view(evaluation.code) == "LOAD_FAILED" &&
+      std::string_view(evaluation.category) == "evaluation" && evaluation.notExecuted && !evaluation.retryable);
+  const auto package = durableStartRefusalContract(Refusal::LOAD_PACKAGE_UNAVAILABLE);
+  KJ_REQUIRE(package.status == 503 && std::string_view(package.code) == "LOAD_FAILED" &&
+      std::string_view(package.category) == "package-unavailable" && package.notExecuted && package.retryable);
+  const auto wal = durableStartRefusalContract(Refusal::WAL_UNAVAILABLE);
+  KJ_REQUIRE(wal.status == 503 && std::string_view(wal.code) == "DO_UNAVAILABLE" && wal.notExecuted && wal.retryable);
   const auto unanswered = durableStartRefusalContract(Refusal::NONE);
   KJ_REQUIRE(unanswered.status == 503 && std::string_view(unanswered.code) == "RESULT_UNCERTAIN" &&
       !unanswered.notExecuted && !unanswered.retryable);

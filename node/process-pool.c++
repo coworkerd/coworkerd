@@ -783,6 +783,11 @@ static v1::rpc::NativeExecutionRefusal localOpenRefusal(PreExecutionRefusal refu
     case PreExecutionRefusal::UNAVAILABLE: return Reason::UNAVAILABLE;
     case PreExecutionRefusal::RETIRING: return Reason::RETIRING;
     case PreExecutionRefusal::LEASE_EXPIRED: return Reason::LEASE_EXPIRED;
+    case PreExecutionRefusal::LOAD_PACKAGE_UNAVAILABLE: return Reason::LOAD_PACKAGE_UNAVAILABLE;
+    case PreExecutionRefusal::LOAD_EVALUATION_FAILED: return Reason::LOAD_EVALUATION_FAILED;
+    case PreExecutionRefusal::LOAD_LIMIT_EXCEEDED: return Reason::LOAD_LIMIT_EXCEEDED;
+    case PreExecutionRefusal::WAL_UNAVAILABLE: return Reason::WAL_UNAVAILABLE;
+    case PreExecutionRefusal::INVALID_DURABLE_ROUTE: return Reason::INVALID_DURABLE_ROUTE;
   }
   KJ_UNREACHABLE;
 }
@@ -1197,6 +1202,22 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           confirmRefusal(PreExecutionRefusal::STORAGE_CLOSE_UNCONFIRMED);
           kj::throwRecoverableException(tagRpcError(
               KJ_EXCEPTION(DISCONNECTED, "durable storage close is unconfirmed"), "DO_UNAVAILABLE"));
+        }
+        const auto durableRefusal = [&] {
+          switch (denial.reason) {
+            case Reason::LOAD_PACKAGE_UNAVAILABLE: return PreExecutionRefusal::LOAD_PACKAGE_UNAVAILABLE;
+            case Reason::LOAD_EVALUATION_FAILED: return PreExecutionRefusal::LOAD_EVALUATION_FAILED;
+            case Reason::LOAD_LIMIT_EXCEEDED: return PreExecutionRefusal::LOAD_LIMIT_EXCEEDED;
+            case Reason::WAL_UNAVAILABLE: return PreExecutionRefusal::WAL_UNAVAILABLE;
+            case Reason::INVALID_DURABLE_ROUTE: return PreExecutionRefusal::INVALID_DURABLE_ROUTE;
+            default: return PreExecutionRefusal::NONE;
+          }
+        }();
+        if (durableRefusal != PreExecutionRefusal::NONE) {
+          KJ_REQUIRE(threadedDurable, "received a durable refusal on an ordinary execution session");
+          confirmRefusal(durableRefusal);
+          const auto contract = durableStartRefusalContract(durableRefusal);
+          kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(FAILED, contract.reason), contract.code));
         }
         if (denial.reason == Reason::FENCED || denial.reason == Reason::RETIRING) {
           forgetSharedRoute(endpoint.nodeIncarnation + "\n" + sharedKey, endpoint.sessionIncarnation);

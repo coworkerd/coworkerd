@@ -472,6 +472,15 @@ private:
         case Reason::FENCED:
         case Reason::RETIRING:
           break;
+        case Reason::LOAD_PACKAGE_UNAVAILABLE:
+        case Reason::LOAD_EVALUATION_FAILED:
+        case Reason::LOAD_LIMIT_EXCEEDED:
+        case Reason::WAL_UNAVAILABLE:
+        case Reason::INVALID_DURABLE_ROUTE:
+          KJ_REQUIRE(owner == v1::rpc::NativeResourceOwner::UNSPECIFIED &&
+              resource == v1::rpc::NativeResource::UNSPECIFIED,
+              "native durable refusal carried unexpected capacity fields");
+          break;
         default:
           KJ_FAIL_REQUIRE("native execution receipt has an unknown refusal");
       }

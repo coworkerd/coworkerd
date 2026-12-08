@@ -2011,6 +2011,7 @@ public:
         contract.status);
     value.notExecuted = contract.notExecuted;
     value.retryable = contract.retryable;
+    value.category = contract.category;
     return value;
   }
 
@@ -8842,11 +8843,17 @@ private:
           slot->decide(false);
           auto refusal = server.durableStartRefusal(reason);
           server.observeLocalRefusal(refusal, "durableObject");
+          slot->report(refusal.status, refusal.code);
           log(line, target, slot->process.get(), refusal.status, refusal.code, started);
-          if (!retired && reason == coworkerd::PreExecutionRefusal::RETIRING &&
+          if (refusal.code == "LOAD_FAILED") {
+            server.loadFailed(*version, refusal, server.placementConfig().serverId, "durableObject", false);
+          }
+          const bool retryWal = reason == coworkerd::PreExecutionRefusal::WAL_UNAVAILABLE && request.allocation;
+          if (!retired && line.attempt == 1 &&
+              (retryWal || reason == coworkerd::PreExecutionRefusal::RETIRING) &&
               (!request.allocation || !requestLeaseEnded(request.allocation->requestLease)) &&
               remainingLeaseMs(deadline) > 0) {
-            auto previous = slot->process;
+            auto previous = retryWal ? nullptr : slot->process;
             slot->finish();
             ++line.attempt;
             co_return co_await runHere(std::move(request), requestedVersion, std::move(line),

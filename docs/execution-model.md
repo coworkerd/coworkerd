@@ -99,6 +99,14 @@ Open a session on demand for a pair of owners, keyed by the node forwarding loop
 
 Use the private generation endpoint to select or start a cold owner and hand off an unopened FD. The registration handshake binds the FD to an accepting incarnation before either end constructs RPC state. The handshake reserves only session transport resources. Cache only route hints and authenticated endpoint identities on the node loop. For a warm request, the accepting owner checks the hint and claims admission when it receives the open, without a separate routing exchange through the process manager. The durable routing authority remains responsible for the object and home assignment and serializes the event reservation with reset, retirement and lease checks. For a stale hint, return a fenced refusal before an execution claim, refresh and use normal placement. The claim and the transition to retiring share one ownership boundary. Preserve version, isolation, storage epochs, invocation parent and authorization checks on every request. Peer, Binding and WAL transports keep their existing authorities.
 
+Before exporting a durable event dispatcher, the runtime can return a matching refusal for a
+classified Worker load failure, capacity failure, invalid route, or unavailable WAL channel or copy.
+Load failure receipts name a category from the ordinary Worker contract. The node returns fixed
+public reasons and records the refused attempt as undispatched. A Binding call with a live parent
+lease can be placed once more after a WAL readiness refusal. The retry keeps the parent and call
+sequence and opens a fresh native attempt. The WAL check runs before loading the Worker or opening
+the actor. A missing receipt leaves the outcome uncertain. [#277](https://github.com/coworkerd/coworkerd/issues/277)
+
 An idle session retains only session state after its last attempt settles. It stays available while the owner serves work, then closes on retirement or resource reclamation with its FD and buffers released on that owner. For ordinary copies, the #207 thread linger coalesces trains of short calls while the same session is reusable. Idle traffic leaves the deadline alone. Expiry, resource pressure or generation drain fences new claims, closes the empty sessions and stops the thread. The warm isolate can outlive the thread under #207's cache rules. Its next thread uses a fresh endpoint incarnation even if the copy identity stays the same. Durable homes close empty sessions at their existing retirement decision. Measure sequential reuse, startup churn and idle thread and FD residency against #207's chosen linger. [Maintainer decision on warm isolates and order of landing](https://github.com/coworkerd/coworkerd/pull/211#issuecomment-7256362621)
 
 An ordinary owner fences a quiet copy and notifies its node sessions before it joins. It leaves as

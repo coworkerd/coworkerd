@@ -59,7 +59,10 @@ struct InvocationBudget {
   }
 };
 
-enum class PreExecutionRefusal { NONE, CAPACITY, STORAGE_CLOSE_UNCONFIRMED, UNAVAILABLE, RETIRING, LEASE_EXPIRED };
+enum class PreExecutionRefusal {
+  NONE, CAPACITY, STORAGE_CLOSE_UNCONFIRMED, UNAVAILABLE, RETIRING, LEASE_EXPIRED,
+  LOAD_PACKAGE_UNAVAILABLE, LOAD_EVALUATION_FAILED, LOAD_LIMIT_EXCEEDED, WAL_UNAVAILABLE, INVALID_DURABLE_ROUTE
+};
 
 struct DurableStartRefusal {
   uint32_t status;
@@ -67,6 +70,7 @@ struct DurableStartRefusal {
   const char* reason;
   bool notExecuted;
   bool retryable;
+  const char* category = "";
 };
 
 inline constexpr DurableStartRefusal durableStartRefusalContract(PreExecutionRefusal refusal) {
@@ -89,6 +93,26 @@ inline constexpr DurableStartRefusal durableStartRefusalContract(PreExecutionRef
   }
   if (refusal == PreExecutionRefusal::LEASE_EXPIRED) {
     return {503, "LEASE_EXPIRED", "The durable routing lease expired before the operation started.", true, false};
+  }
+  if (refusal == PreExecutionRefusal::LOAD_PACKAGE_UNAVAILABLE) {
+    return {503, "LOAD_FAILED", "The Worker code package could not be fetched or verified.",
+        true, true, "package-unavailable"};
+  }
+  if (refusal == PreExecutionRefusal::LOAD_EVALUATION_FAILED) {
+    return {503, "LOAD_FAILED", "The Worker could not be loaded or its Durable Object class was missing.",
+        true, false, "evaluation"};
+  }
+  if (refusal == PreExecutionRefusal::LOAD_LIMIT_EXCEEDED) {
+    return {503, "LOAD_FAILED", "The Worker exceeded its resource limit while loading.",
+        true, false, "limit"};
+  }
+  if (refusal == PreExecutionRefusal::WAL_UNAVAILABLE) {
+    return {503, "DO_UNAVAILABLE", "The durable WAL channel was unavailable before the operation started.",
+        true, true};
+  }
+  if (refusal == PreExecutionRefusal::INVALID_DURABLE_ROUTE) {
+    return {503, "DO_UNAVAILABLE", "The durable routing descriptor did not match the selected object.",
+        true, false};
   }
   return {503, "RESULT_UNCERTAIN", "execution result uncertain", false, false};
 }
