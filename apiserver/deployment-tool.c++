@@ -684,7 +684,7 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
     report << ",\"publishedDefinitions\":" << preview.published.size();
   }
   if (options.pauseMs) {
-    std::cerr << "deployment paused before write" << std::endl;
+    std::cerr << "deployment paused before write; trial-loaded-workers: " << preview.trialLoaded.size() << std::endl;
     co_await timer.afterDelay(options.pauseMs * kj::MILLISECONDS);
   }
   Plan planned;
