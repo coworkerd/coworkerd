@@ -239,7 +239,7 @@ with the admin credential it also shows each node's processes and the revision o
 | Command | Purpose |
 | --- | --- |
 | `cowctl init --tenant T [--url URL] [--ingress URL] [--token-file FILE] [--route PREFIX] [--force]` | Write `cowctl.json` |
-| `cowctl deploy [--no-activate] [--version ID] [--route PREFIX] [--secret NAME]... [--no-wait]` | Build, upload a new version, trial-load, switch, wait for the nodes |
+| `cowctl deploy [--no-activate] [--version ID] [--route PREFIX] [--secret NAME]... [--memory-mib N] [--no-wait]` | Build, upload a new version, trial-load, switch, wait for the nodes |
 | `cowctl versions` | The versions; `*` marks the active one |
 | `cowctl rollback <version> [--no-wait]` | Make a version the active one |
 | `cowctl remove [--yes]` | Stop serving this Worker (its versions are kept; `deploy` again restores it) |

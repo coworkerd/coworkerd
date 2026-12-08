@@ -122,6 +122,8 @@ struct DeploymentInput {
   std::map<std::string, std::shared_ptr<const VersionDefinition>> versions;
   VersionPins active;
   std::vector<RouteDefinition> routes;
+  // Present only for this activation; never part of a version's immutable definition.
+  std::map<std::string, WorkerLimits> limits;
 };
 
 bool deploymentSafeName(const std::string& value);
