@@ -13,11 +13,33 @@ const run = promisify(execFile);
 const binary = process.argv[2];
 
 test('the HTTP deployment API distinguishes a confirmed write, an uncertain write, and a known refusal',
-    { timeout: 60000 }, async t => {
+    { timeout: 50000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'coworkerd-deployment-api-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
   const objects = new Map();
   let fault;
+  let logs = '';
+  let child;
+  let exited;
+  const step = async (name, action, timeoutMs = 5000) => {
+    const controller = new AbortController();
+    let timeout;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(() => action(controller.signal)),
+        new Promise((_, reject) => {
+          timeout = setTimeout(() => {
+            reject(new Error(`exceeded ${timeoutMs} ms`));
+            controller.abort();
+          }, timeoutMs);
+        }),
+      ]);
+    } catch (error) {
+      throw new Error(`deployment fixture step: ${name}; fault: ${fault?.kind ?? 'none'}; ${error.message}\n` +
+        `control plane log:\n${logs || '(no output)'}`, { cause: error });
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
   let trials = 0;
   const reply = (response, status, bytes = '') => response.writeHead(status, {
     'content-length': Buffer.byteLength(bytes),
@@ -77,12 +99,34 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     if (request.method === 'DELETE') { objects.delete(key); return reply(response, 204); }
     return objects.has(key) ? reply(response, 200, objects.get(key)) : reply(response, 404);
   });
-  store.listen(0, '127.0.0.1');
-  await once(store, 'listening');
-  t.after(() => { store.closeAllConnections(); return new Promise(done => store.close(done)); });
+  // Stop the client before its store, and bound cleanup independently of the
+  // test signal so a failed wait can report before CTest's outer deadline.
+  t.after(async () => {
+    try {
+      if (child && child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGTERM');
+        const kill = setTimeout(() => child.kill('SIGKILL'), 1000);
+        try { await step('stop control plane', () => exited, 3000); }
+        finally { clearTimeout(kill); }
+      }
+    } finally {
+      try {
+        await step('close object store', () => new Promise(done => {
+          store.close(done);
+          store.closeAllConnections();
+        }), 2000);
+      } finally { await rm(directory, { recursive: true, force: true }); }
+    }
+  });
+  await step('listen object store', signal => {
+    store.listen(0, '127.0.0.1');
+    return once(store, 'listening', { signal });
+  });
   const endpoint = `http://127.0.0.1:${store.address().port}`;
   const env = { ...process.env, AWS_ACCESS_KEY_ID: 'fixture', AWS_SECRET_ACCESS_KEY: 'fixture-only' };
-  await run(binary, ['tool', 'init', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd'], { env });
+  await step('tool init', signal => run(binary,
+    ['tool', 'init', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd'],
+    { env, signal, killSignal: 'SIGKILL' }), 8000);
   const keyFile = join(directory, 'key.json');
   await writeFile(keyFile, JSON.stringify({ key: 'ab'.repeat(32) }), { mode: 0o600 });
   const config = join(directory, 'server.json');
@@ -91,26 +135,38 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     secrets: { keyFile },
     control: { listenAddress: '127.0.0.1:0', adminCredential: 'fixture-admin-token', pollIntervalMs: 3600000 },
   }));
-  const child = spawn(binary, ['--config', config], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let logs = '';
-  const exited = once(child, 'exit');
-  t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM'); await exited; });
+  child = spawn(binary, ['--config', config], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  exited = once(child, 'exit');
+  // A failed spawn is also reported by the readiness wait.
+  void exited.catch(() => {});
   child.stderr.on('data', data => { logs += data; });
-  const port = await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error(`control plane did not start: ${logs}`)), 10000);
-    child.stdout.on('data', data => {
+  const port = await step('control plane ready', signal => new Promise((resolve, reject) => {
+    const cleanup = () => {
+      child.stdout.off('data', ready);
+      child.off('exit', stopped);
+      child.off('error', failed);
+      signal.removeEventListener('abort', aborted);
+    };
+    const ready = data => {
       logs += data;
-      const ready = logs.match(/\[control\] ready http=127\.0\.0\.1:(\d+)/);
-      if (ready) { clearTimeout(timeout); resolve(Number(ready[1])); }
-    });
-    child.once('exit', () => { clearTimeout(timeout); reject(new Error(logs)); });
-  });
-  const request = async (path, method = 'GET', body) => {
+      const match = logs.match(/\[control\] ready http=127\.0\.0\.1:(\d+)/);
+      if (match) { cleanup(); child.stdout.on('data', data => { logs += data; }); resolve(Number(match[1])); }
+    };
+    const stopped = () => { cleanup(); reject(new Error('control plane exited before ready')); };
+    const failed = error => { cleanup(); reject(error); };
+    const aborted = () => { cleanup(); reject(new Error('ready wait aborted')); };
+    child.stdout.on('data', ready);
+    child.once('exit', stopped);
+    child.once('error', failed);
+    signal.addEventListener('abort', aborted, { once: true });
+  }), 8000);
+  const request = (path, method = 'GET', body) => step(`${method} /v1/${path}`, async signal => {
     const response = await fetch(`http://127.0.0.1:${port}/v1/${path}`, {
-      method, body, headers: { authorization: 'Bearer fixture-admin-token' }, signal: t.signal,
+      method, body, headers: { authorization: 'Bearer fixture-admin-token' },
+      signal: AbortSignal.any([t.signal, signal]),
     });
     return { status: response.status, body: await response.json() };
-  };
+  });
   const source = 'export default { fetch() { return new Response("ready"); } };';
   const archiveFor = async version => {
     const manifest = { compatibilityDate: '2026-10-01', workers: [{ workerId: 'app', activeVersion: version,
@@ -119,7 +175,10 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     await mkdir(join(root, 'app', version), { recursive: true });
     await writeFile(join(root, 'app', version, 'index.js'), source);
     await writeFile(join(root, 'manifest.json'), JSON.stringify(manifest));
-    await run('tar', ['-cf', join(root, 'package.tar'), '-C', root, 'manifest.json', 'app']);
+    // BSD tar otherwise includes AppleDouble files for macOS extended attributes.
+    await step(`archive ${version}`, signal => run('tar',
+      ['-cf', join(root, 'package.tar'), '-C', root, 'manifest.json', 'app'],
+      { env: { ...process.env, COPYFILE_DISABLE: '1' }, signal, killSignal: 'SIGKILL' }));
     return readFile(join(root, 'package.tar'));
   };
   const archive = await archiveFor('v1');
