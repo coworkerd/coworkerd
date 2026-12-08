@@ -3407,12 +3407,25 @@ struct DurableLogChannelTest {
       };
       KJ_DEFER({ resume(); log.ownerTailReadHookForTest = {}; });
       until([&] { return pause->started.load(); });
+      // The owner WAL reader runs one job at a time, in order, so every read queued ahead of the held one has
+      // finished. Its result can still be waiting for this event loop, and a read is counted only when its result
+      // arrives: a resend to a peer whose session an isolation has retired meanwhile is one. Take those results
+      // before counting. No other read can finish until the held one is resumed.
+      io.waitScope.poll();
       const auto before = log.ownerWalReads;
       DurableTailAsk other{ns, "owner", 1, ask.shardEpoch, 9, 0, neighbor};
       const auto reply = timer.timeoutAfter(2 * kj::SECONDS, log.readRemoteTail(other)).wait(io.waitScope);
-      KJ_REQUIRE(reply.refusal.empty() && reply.ownerConfirmed && reply.count == 1 && reply.lastSeq == 1 &&
-          reply.records.front().record.frameBytes == recoveryPage(ns + "/" + neighbor, page).frameBytes &&
-          log.ownerWalReads == before && !waiting.poll(io.waitScope));
+      // One condition per check, so that a failure names the condition and its values.
+      KJ_REQUIRE(reply.refusal.empty(), "the neighbouring tail is refused", reply.refusal.c_str());
+      KJ_REQUIRE(reply.ownerConfirmed && reply.count == 1 && reply.lastSeq == 1 && reply.records.size() == 1,
+          "the neighbouring tail is not its one confirmed record", reply.ownerConfirmed, reply.count, reply.lastSeq,
+          reply.records.size());
+      const auto& neighborFrames = reply.records.front().record.frameBytes;
+      KJ_REQUIRE(neighborFrames == recoveryPage(ns + "/" + neighbor, page).frameBytes,
+          "the neighbouring tail has other frame bytes", neighborFrames.size());
+      KJ_REQUIRE(!waiting.poll(io.waitScope), "the paused tail answered before it was resumed");
+      // Checked after the poll, so that the check covers the whole time the page read is held.
+      KJ_REQUIRE(log.ownerWalReads == before, "an owner WAL read was counted while the page read was held");
       update();
       if (cancel) {
         KJ_REQUIRE(log.ownerTailPages.active() == 1);

@@ -1662,6 +1662,29 @@ void shutdownSignals() {
 }
 
 void trialVerdicts() {
+  KJ_REQUIRE(!nodeCompatibilityEnabled("2026-08-03", {}));
+  KJ_REQUIRE(nodeCompatibilityEnabled("2026-08-04", {}));
+  KJ_REQUIRE(nodeCompatibilityEnabled("2024-01-01", {"nodejs_compat"}));
+  KJ_REQUIRE(nodeCompatibilityEnabled("2024-01-01", {"nodejs_compat_v2"}));
+  KJ_REQUIRE(nodeCompatibilityEnabled("2026-08-04", {"no_nodejs_compat"}));
+  KJ_REQUIRE(nodeCompatibilityEnabled("2026-08-04", {"no_nodejs_compat_v2"}));
+  KJ_REQUIRE(!nodeCompatibilityEnabled("2026-08-04", {"no_nodejs_compat", "no_nodejs_compat_v2"}));
+  // Both module registries report the missing module. Only a version without Node compatibility
+  // should be told to enable it; an enabled version needs a different module or runtime support.
+  for (const auto* missing : {"Error: No such module \"node:unprovided\".\n  imported from \"index.js\"",
+      "Error: Module not found: node:unprovided\n  at index.js:1:1"}) {
+    auto off = classifyTrialFailure("evaluation", "Error", missing, false, false, 30000, 128, false);
+    auto on = classifyTrialFailure("evaluation", "Error", missing, false, false, 30000, 128, true);
+    KJ_REQUIRE(off.category == "COMPATIBILITY_FLAG" && off.message.find("need the nodejs_compat") != std::string::npos);
+    KJ_REQUIRE(on.category == "UNSUPPORTED_NODE_MODULE" && on.limit.empty());
+    KJ_REQUIRE(on.message.find("node:unprovided") != std::string::npos && on.message.find("index.js") != std::string::npos);
+    KJ_REQUIRE(on.message.find("Node compatibility is enabled") != std::string::npos &&
+        on.message.find("need the nodejs_compat") == std::string::npos);
+    KJ_REQUIRE(classifyLoadRejection("evaluation", "Error", missing, false, false, 30000, 128, true).category == on.category);
+  }
+  for (const auto* missing : {"Error: No such module \"missing.js\".", "Error: Module not found: file:///missing.js"})
+    for (bool enabled : {false, true})
+      KJ_REQUIRE(classifyTrialFailure("evaluation", "Error", missing, false, false, 30000, 128, enabled).category == "MISSING_MODULE");
   auto bridge = classifyTrialFailure("bridge", "Error", "Missing trusted ordinary worker plan", false, false, 30000, 128);
   KJ_REQUIRE(bridge.category == "LOAD_FAILED" && bridge.limit.empty() &&
       bridge.message == "the trial could not reach the runtime: remote exception: remote.jsg.Error: Missing trusted ordinary worker plan");
