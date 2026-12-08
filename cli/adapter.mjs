@@ -172,7 +172,10 @@ async function run(command, args, cwd) {
   const startedAtUnixMs = Date.now(), start = performance.now();
   // A custom build command finds the project's own binaries first, as under `npm run`.
   const path = [join(cwd, "node_modules", ".bin"), process.env.PATH].filter(Boolean).join(delimiter);
-  const child = spawn(process.execPath, [command, ...args], { cwd, env: { ...process.env, PATH: path, WRANGLER_SEND_METRICS: "false", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"] });
+  // With its banner, Wrangler asks the npm registry for its latest version (the update check), and its process ends
+  // only after that request has ended. The banner is hidden, which leaves that request out.
+  const child = spawn(process.execPath, [command, ...args], { cwd, env: { ...process.env, PATH: path, WRANGLER_SEND_METRICS: "false",
+    WRANGLER_HIDE_BANNER: "true", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "", stderr = "";
   child.stdout.on("data", c => { stdout += c; }); child.stderr.on("data", c => { stderr += c; });
   const exitCode = await new Promise((done, reject) => { child.on("error", reject); child.on("close", done); });
