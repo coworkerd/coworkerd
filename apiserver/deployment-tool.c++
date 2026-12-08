@@ -1147,7 +1147,8 @@ kj::Promise<std::string> controlActivate(ControlContext& context, std::string wo
         // The mirror can already hold the pointer while its hint/index write
         // failed. A same-version retry must finish that publication too.
         try {
-          co_await context.state.writeTenant(tenantOf(workerId), [](TenantManifest&) -> kj::Promise<void> {
+          co_await context.state.writeTenant(tenantOf(workerId), [&](TenantManifest& next) -> kj::Promise<void> {
+            requireWritable(tenantOf(workerId), next, true);
             co_return;
           }, true);
         } catch (kj::Exception& error) {

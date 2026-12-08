@@ -196,6 +196,10 @@ add_executable(coworkerd-deployment-limits-test EXCLUDE_FROM_ALL apiserver/deplo
 target_link_libraries(coworkerd-deployment-limits-test PRIVATE coworkerd-control)
 add_test(NAME deployment-manifest-limits COMMAND coworkerd-deployment-limits-test manifest)
 add_test(NAME deployment-activation-limits COMMAND coworkerd-deployment-limits-test activation)
+add_executable(coworkerd-activation-deletion-test EXCLUDE_FROM_ALL apiserver/activation-deletion-test.c++)
+target_link_libraries(coworkerd-activation-deletion-test PRIVATE coworkerd-control)
+add_test(NAME deployment-activation-deletion COMMAND coworkerd-activation-deletion-test)
+set_tests_properties(deployment-activation-deletion PROPERTIES TIMEOUT 20)
 
 # The workerd processes' launcher: Linux only; the node starts workerd through it when the sandbox
 # is on (launcher/PROTOCOL.md). It reads the release metadata from the same generated header.
@@ -446,7 +450,7 @@ if(COWORKERD_TEST_JUNIT)
 endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
-  DEPENDS coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
+  DEPENDS coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
     coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-native-rpc-session-test
   USES_TERMINAL)
