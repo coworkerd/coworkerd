@@ -41,6 +41,8 @@ usage: cowctl <command> [options]              (in the project's directory)
                               build with Wrangler, upload as a new version, trial-load it and make it active; then
                               wait (at most 15 s) until every node serves it. --no-activate only uploads (no route,
                               no trial load: both come with the activation, cowctl rollback <version>)
+                              limits.cpu_ms and --memory-mib replace both Worker limits; either one alone resets
+                              the other to inheritance. --no-activate refuses limits.cpu_ms; stage through the API.
   versions                    the Worker's versions, the active one marked
   rollback <version> [--no-wait]
                               make an earlier version active again (and wait until every node serves it)

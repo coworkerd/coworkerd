@@ -10393,7 +10393,8 @@ private:
 // "contentHash" (lets the definition be fetched from the object store),
 // "revision" (the tenant index's revision that published it, which this Server's view
 // must reach first), "timeoutMs" (whole trial, default 5000) and "routed"
-// (the Worker has routes, so its default export must serve fetch). The answer
+// (the Worker has routes, so its default export must serve fetch), and "limits"
+// (the prospective CPU/memory budget; absent fields select node defaults). The answer
 // is 200 with a verdict, 400 for a malformed request.
 //
 // Verdict categories: MISSING_MODULE, SYNTAX_ERROR, TOP_LEVEL_THROW,

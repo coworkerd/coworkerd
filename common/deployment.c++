@@ -625,8 +625,9 @@ DeploymentInput readDeploymentManifest(const std::filesystem::path& manifestPath
   json.decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), raw);
   KJ_REQUIRE(raw.isObject(), "manifest must be an object");
   for (auto top : raw.getObject()) if (top.getName() == "workers" && top.getValue().isArray()) {
-    for (auto worker : top.getValue().getArray()) for (auto field : worker.getObject()) {
-      if (field.getName() == "limits") {
+    for (auto worker : top.getValue().getArray()) {
+      KJ_REQUIRE(worker.isObject(), "each workers entry must be an object");
+      for (auto field : worker.getObject()) if (field.getName() == "limits") {
         const auto id = qualified(coworkerd::json::text(worker, "workerId"));
         KJ_REQUIRE(input.limits.emplace(id, readWorkerLimits(field.getValue())).second, "duplicate Worker limits");
         // The typed schema uses zero for inheritance, whereas the public JSON uses null or omission.

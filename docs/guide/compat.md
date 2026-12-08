@@ -50,7 +50,11 @@ and entries with empty values (`[]`, `{}` and the like, which build tools often 
 CPU and memory limits are Worker properties in Coworkerd. An activating deploy that names them replaces both
 fields; a deploy without them and a rollback keep the current values. Wrangler `limits.cpu_ms` maps to
 `workers[].limits.cpuMs`; `cowctl deploy --memory-mib N` supplies memory MiB. Unset fields inherit tenant and node
-defaults. Cloudflare documents [`limits.cpu_ms` in Wrangler configuration](https://developers.cloudflare.com/workers/wrangler/configuration/#limits)
+defaults. A deploy with only Wrangler `limits.cpu_ms` resets any previously set Worker memory limit to inheritance;
+`--memory-mib` alone likewise resets CPU. `cowctl deploy --no-activate` refuses projects that name `limits.cpu_ms`:
+to stage such a project, upload through the API with the Worker-level limits object omitted, then name the limits
+on `:activate`. `cowctl rollback` names no limits and keeps the current ones.
+Cloudflare documents [`limits.cpu_ms` in Wrangler configuration](https://developers.cloudflare.com/workers/wrangler/configuration/#limits)
 and [128 MB per isolate](https://developers.cloudflare.com/workers/platform/limits/#memory).
 These references do not establish what a Cloudflare rollback does to the CPU setting; no rollback equivalence is claimed.
 

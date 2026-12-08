@@ -715,6 +715,8 @@ private:
       co_return co_await fail(response, 400, "INVALID_REQUEST",
           "an upload without activation takes no limits; name them with ?activate=true or in POST .../versions/{v}:activate");
     for (const auto& [workerId, limits] : input.limits) {
+      if (workerId != id) co_return co_await fail(response, 400, "INVALID_REQUEST",
+          "the package's limits may only name Worker " + id);
       auto reason = coworkerd::workerLimitsRefusal(tenant, limits);
       if (!reason.empty()) co_return co_await fail(response, 422, "QUOTA_EXCEEDED", reason);
     }

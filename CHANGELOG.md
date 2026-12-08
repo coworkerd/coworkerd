@@ -6,6 +6,8 @@
   Trial loading uses the requested limits within tenant ceilings; a failed trial preserves the previous version and
   limits. Deploys without limits and rollbacks keep the Worker's current values. Wrangler `limits.cpu_ms` is accepted,
   and `cowctl deploy --memory-mib N` sets memory. An upload without activation refuses limits.
+  Upgrade nodes before the control plane: every trial now sends prospective limits, which 0.6.2 nodes reject;
+  without an upgraded node, activations and rollbacks that need a trial return `503 TRIAL_UNAVAILABLE`.
   [#275](https://github.com/coworkerd/coworkerd/issues/275)
 
 - A call that keeps allocating without returning to the host, such as an optimized loop that retains arrays through

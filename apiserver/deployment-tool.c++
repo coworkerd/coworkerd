@@ -125,6 +125,7 @@ struct Plan {
   std::vector<std::shared_ptr<const VersionDefinition>> published;  // versions new to the tenant's version tables
   std::set<std::string> removed;                                    // Workers whose pointers and routes this change removes
   std::map<std::string, WorkerLimits> trialLimits;
+  std::set<std::string> trialLoaded;
 };
 
 // Every Worker valid before the change stays valid unless the change removes it.
@@ -465,7 +466,7 @@ TrialVerdict readTrialVerdict(const std::string& body) {
 // Trials of every version whose pointer this change moves; adds the "trial"
 // field to the report, or writes the refusal's record to `out` and refuses.
 kj::Promise<void> runTrials(kj::Timer& timer, TrialContext& context, const char* operation,
-    const DeploymentInput& desired, const DeploymentState& before, const Plan& plan, uint64_t revision,
+    const DeploymentInput& desired, const DeploymentState& before, Plan& plan, uint64_t revision,
     const ToolOptions& options, std::ostream& report, std::ostream& out) {
   if (!options.trial) { report << ",\"trial\":{\"enabled\":false}"; co_return; }
   const auto phaseStarted = nowUnixMs();
@@ -559,6 +560,7 @@ kj::Promise<void> runTrials(kj::Timer& timer, TrialContext& context, const char*
           "; nothing flipped (the version was not published: it does not load)", record);
     }
     records += std::string(records.empty() ? "" : ",") + record;
+    plan.trialLoaded.insert(version->workerId);
   }
   report << ",\"trial\":{\"enabled\":true,\"server\":" << (options.trialServer.empty() ? std::string("\"members\"") : quote(options.trialServer))
          << ",\"timeoutMs\":" << options.trialTimeoutMs << ",\"versions\":[" << records << "],\"skippedWithoutCode\":" << skipped
@@ -681,7 +683,10 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
     else co_await runTrials(timer, trials, name, previewInput, before, preview, readRevision, options, report, out);
     report << ",\"publishedDefinitions\":" << preview.published.size();
   }
-  if (options.pauseMs) co_await timer.afterDelay(options.pauseMs * kj::MILLISECONDS);
+  if (options.pauseMs) {
+    std::cerr << "deployment paused before write" << std::endl;
+    co_await timer.afterDelay(options.pauseMs * kj::MILLISECONDS);
+  }
   Plan planned;
   const auto submittedAtUnixMs = nowUnixMs();
   auto written = co_await state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
@@ -691,8 +696,9 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
     auto attemptInput = co_await input(base, state.stateOf(tenant, &base));
     planned = plan(operation, next, state, attemptInput, options);
     // A concurrent PATCH/default update must not commit a budget different from the successful trial's.
-    if (options.trial && planned.trialLimits != preview.trialLimits)
-      failConflict("activation limits changed during trial load; retry the activation");
+    for (const auto& worker : preview.trialLoaded)
+      if (planned.trialLimits.at(worker) != preview.trialLimits.at(worker))
+        failConflict("activation limits changed during trial load; retry the activation");
   }, !options.publishOnly, options.maxRetries + 1);
   // The objects this write found there, once more now that its manifest names them: one a cleanup removed meanwhile is
   // written again.
@@ -1082,6 +1088,8 @@ kj::Promise<std::string> controlDeploy(ControlContext& context, std::filesystem:
       refuse("the package's manifest must name " + versionId + " as the active version of Worker " + workerId);
     for (const auto& route : input.routes)
       if (route.workerId != workerId) refuse("the package's routes may only name Worker " + workerId);
+    for (const auto& [id, limits] : input.limits)
+      if (id != workerId) refuse("the package's limits may only name Worker " + workerId);
     auto options = controlOptions(context);
     options.tenant = tenant;
     options.manifest = manifest;
