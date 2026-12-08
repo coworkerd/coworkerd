@@ -584,9 +584,27 @@ private:
         if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
         auto text = co_await readBody(body, response);
         if (!text) co_return;
-        if (text->find_first_not_of(" \t\r\n{}") != std::string::npos)
-          co_return co_await fail(response, 400, "INVALID_REQUEST", "the activation takes no body (routes: PUT .../routes)");
-        co_return co_await answer(response, co_await coworkerd::controlActivate(context, id, version, std::nullopt), "deploy");
+        std::optional<coworkerd::WorkerLimits> limits;
+        std::optional<std::string> invalid;
+        try {
+          if (text->find_first_not_of(" \t\r\n") != std::string::npos) {
+            capnp::MallocMessageBuilder message;
+            auto json = message.initRoot<capnp::JsonValue>();
+            capnp::JsonCodec().decodeRaw(kj::arrayPtr(text->data(), text->size()), json);
+            KJ_REQUIRE(json.isObject(), "the activation body is {\"limits\":{...}} or {} (routes: PUT .../routes)");
+            for (auto field : json.asReader().getObject()) {
+              KJ_REQUIRE(field.getName() == "limits" && !limits, "the activation takes one optional limits object");
+              limits = coworkerd::readWorkerLimits(field.getValue());
+            }
+          }
+        } catch (const kj::Exception& error) { invalid = error.getDescription().cStr(); }
+        if (invalid) co_return co_await fail(response, 400, "INVALID_REQUEST", *invalid);
+        if (limits) {
+          auto reason = coworkerd::workerLimitsRefusal(record, *limits);
+          if (!reason.empty()) co_return co_await fail(response, 422, "QUOTA_EXCEEDED", reason);
+        }
+        co_return co_await answer(response,
+            co_await coworkerd::controlActivate(context, id, version, std::nullopt, limits), "deploy");
       }
       if (is(kj::HttpMethod::PUT)) {
         auto activate = query.find("activate");
@@ -693,6 +711,13 @@ private:
     }
     if (invalid) co_return co_await fail(response, 400, "INVALID_REQUEST", *invalid);
     archive = nullptr;
+    if (!activate && !input.limits.empty())
+      co_return co_await fail(response, 400, "INVALID_REQUEST",
+          "an upload without activation takes no limits; name them with ?activate=true or in POST .../versions/{v}:activate");
+    for (const auto& [workerId, limits] : input.limits) {
+      auto reason = coworkerd::workerLimitsRefusal(tenant, limits);
+      if (!reason.empty()) co_return co_await fail(response, 422, "QUOTA_EXCEEDED", reason);
+    }
     // The tenant's quotas (control-plane-api.md section 3), against one read of its state.
     auto counts = coworkerd::tenantCounts(state, tenant.name);
     if (!counts.hasWorker(id) && counts.versions.size() >= tenant.quotas.workers)
@@ -787,12 +812,8 @@ private:
       invalid = error.getDescription().cStr();
     }
     if (invalid) co_return co_await fail(response, 400, "INVALID_REQUEST", *invalid);
-    if (value.cpuMs > tenant.quotas.maxWorkerCpuMs)
-      co_return co_await fail(response, 422, "QUOTA_EXCEEDED", "maxWorkerCpuMs: " + std::to_string(value.cpuMs) + " ms is above tenant " +
-          tenant.name + "'s ceiling of " + std::to_string(tenant.quotas.maxWorkerCpuMs) + " ms");
-    if (value.memoryMiB > tenant.quotas.maxWorkerMemoryMiB)
-      co_return co_await fail(response, 422, "QUOTA_EXCEEDED", "maxWorkerMemoryMiB: " + std::to_string(value.memoryMiB) + " MiB is above tenant " +
-          tenant.name + "'s ceiling of " + std::to_string(tenant.quotas.maxWorkerMemoryMiB) + " MiB");
+    if (auto reason = coworkerd::workerLimitsRefusal(tenant, value); !reason.empty())
+      co_return co_await fail(response, 422, "QUOTA_EXCEEDED", reason);
     co_return co_await answer(response, co_await coworkerd::controlLimits(context, id, value), "deploy");
   }
 
@@ -1455,7 +1476,8 @@ private:
           }
         }
       } catch (const kj::Exception&) {}
-    } else if (reason.starts_with("durableObjectNamespaces: ")) {
+    } else if (reason.starts_with("durableObjectNamespaces: ") || reason.starts_with("maxWorkerCpuMs: ") ||
+        reason.starts_with("maxWorkerMemoryMiB: ")) {
       status = 422; code = "QUOTA_EXCEEDED";
     } else if (has("run the trial load")) {
       status = 503; code = "TRIAL_UNAVAILABLE";

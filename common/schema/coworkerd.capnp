@@ -1232,6 +1232,7 @@ struct Manifest {
     workerId @0 :Text;
     activeVersion @1 :Text;
     versions @2 :List(Version);
+    limits @3 :WorkerLimits;
   }
 
   struct Version {

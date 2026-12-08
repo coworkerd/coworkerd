@@ -620,6 +620,18 @@ DeploymentInput readDeploymentManifest(const std::filesystem::path& manifestPath
   json.setRejectUnknownFields(true);
   json.decode(kj::arrayPtr(bytes.data(), bytes.size()), manifest);
   DeploymentInput input;
+  // Validate the original JSON as PATCH does: distinguish absent fields from explicit zero/null.
+  capnp::MallocMessageBuilder rawMessage;
+  auto raw = rawMessage.initRoot<capnp::JsonValue>();
+  json.decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), raw);
+  if (auto list = coworkerd::json::field(raw, "workers"); list.isArray()) {
+    for (auto worker : list.getArray()) for (auto field : worker.getObject()) {
+      if (field.getName() == "limits") {
+        const auto id = qualified(coworkerd::json::text(worker, "workerId"));
+        KJ_REQUIRE(input.limits.emplace(id, readWorkerLimits(field.getValue())).second, "duplicate Worker limits");
+      }
+    }
+  }
   std::set<std::string> workers;
   const std::string date = manifest.getCompatibilityDate().cStr();
   for (auto worker : manifest.getWorkers()) {
