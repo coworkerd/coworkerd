@@ -15,8 +15,18 @@ struct TrialVerdict {
   std::string limit;     // "cpu" or "memory" for LIMIT_EXCEEDED
   std::string message;
 };
+
+// Either Node compatibility generation enables node:* imports. Both default on from this date
+// in the pinned workerd compatibility schema; disabling one does not disable the other.
+inline bool nodeCompatibilityEnabled(std::string_view date, const std::vector<std::string>& flags) {
+  auto has = [&](const char* flag) { return std::find(flags.begin(), flags.end(), flag) != flags.end(); };
+  const bool defaultOn = date >= "2026-08-04";
+  return has("nodejs_compat") || has("nodejs_compat_v2") ||
+      (defaultOn && (!has("no_nodejs_compat") || !has("no_nodejs_compat_v2")));
+}
+
 inline TrialVerdict classifyTrialFailure(const std::string& stage, const std::string& name, const std::string& raw,
-    bool cpuExceeded, bool memoryExceeded, uint32_t cpuLimitMs, uint32_t memoryLimitMiB) {
+    bool cpuExceeded, bool memoryExceeded, uint32_t cpuLimitMs, uint32_t memoryLimitMiB, bool nodeCompatibility = false) {
   if (stage == "bridge") return {"LOAD_FAILED", "",
       "the trial could not reach the runtime: remote exception: remote.jsg.Error: " + raw};
   std::string text = raw;
@@ -63,10 +73,16 @@ inline TrialVerdict classifyTrialFailure(const std::string& stage, const std::st
       head.find("__coworkerd_tenant__.js") != std::string::npos)
     return {"ENTRYPOINT_MISSING", "", "the script has no default export"};
   const std::string missing = "Error: No such module \"";
-  if (head.starts_with(missing)) {
-    const auto module = head.substr(missing.size(), head.find('"', missing.size()) - missing.size());
-    if (module.starts_with("node:"))
+  const std::string missingNew = "Error: Module not found: ";
+  std::optional<std::string> module;
+  if (head.starts_with(missing)) module = head.substr(missing.size(), head.find('"', missing.size()) - missing.size());
+  else if (head.starts_with(missingNew)) module = head.substr(missingNew.size());
+  if (module) {
+    if (module->starts_with("node:")) {
+      if (nodeCompatibility) return {"UNSUPPORTED_NODE_MODULE", "", detail +
+          "; Node compatibility is enabled, but this runtime does not provide the module with this version's compatibility settings"};
       return {"COMPATIBILITY_FLAG", "", detail + "; node:* modules need the nodejs_compat compatibility flag"};
+    }
     return {"MISSING_MODULE", "", detail};
   }
   if (error == "SyntaxError") return {"SYNTAX_ERROR", "", detail};
@@ -99,9 +115,10 @@ inline std::optional<CallPathPlatformFailure> callPathPlatformFailure(const std:
 // the runtime reported. Without a reported stage the general load
 // classification applies.
 inline TrialVerdict classifyLoadRejection(const std::string& reportedStage, const std::string& name,
-    const std::string& raw, bool cpuExceeded, bool memoryExceeded, uint32_t cpuLimitMs, uint32_t memoryLimitMiB) {
+    const std::string& raw, bool cpuExceeded, bool memoryExceeded, uint32_t cpuLimitMs, uint32_t memoryLimitMiB,
+    bool nodeCompatibility = false) {
   return classifyTrialFailure(reportedStage.empty() ? "load" : reportedStage, name, raw, cpuExceeded, memoryExceeded,
-      cpuLimitMs, memoryLimitMiB);
+      cpuLimitMs, memoryLimitMiB, nodeCompatibility);
 }
 
 }  // namespace coworkerd

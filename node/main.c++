@@ -2525,7 +2525,7 @@ public:
         } else {
           const auto applied = runtime.effectiveLimits(probe.workerId);
           auto verdict = classifyLoadRejection(string("stage"), string("name"), string("message"), probe.cpuExceeded, probe.memoryExceeded,
-              applied.cpuMs, applied.memoryMiB);
+              applied.cpuMs, applied.memoryMiB, coworkerd::nodeCompatibilityEnabled(version->compatibilityDate, version->compatibilityFlags));
           category = verdict.category == "LIMIT_EXCEEDED" ? "limit" : "evaluation";
           detail = verdict.category.empty() ? "LOAD_FAILED" : verdict.category;
           message = verdict.message;
@@ -3207,7 +3207,8 @@ private:
     };
     if (slot && (durable == nullptr || threadedDurable)) {
       slot->executionDecision = std::move(decision);
-      if (!threadedDurable) pendingDispatchDecisions[invocationId] = {generation, slot};
+      if (!threadedDurable) pendingDispatchDecisions[invocationId] = {generation, slot,
+          coworkerd::nodeCompatibilityEnabled(version->compatibilityDate, version->compatibilityFlags)};
     } else {
       decision(true);
     }
@@ -3315,7 +3316,8 @@ public:
         refused.code = platform->code; refused.category = platform->category; refused.reason = platform->reason;
       } else {
         auto limits = runtime.effectiveLimits(slot->process->workerId);
-        auto verdict = classifyLoadRejection(stage, "Error", reason, false, false, limits.cpuMs, limits.memoryMiB);
+        auto verdict = classifyLoadRejection(stage, "Error", reason, false, false, limits.cpuMs, limits.memoryMiB,
+            found->second.nodeCompatibility);
         refused.category = verdict.category == "LIMIT_EXCEEDED" ? "limit" : "evaluation";
         refused.reason = verdict.message;
       }
@@ -4058,6 +4060,7 @@ private:
   struct PendingDispatchDecision {
     InvocationLeaseGeneration generation;
     std::weak_ptr<AdmissionSlot> slot;
+    bool nodeCompatibility = false;
   };
   std::map<std::string, PendingDispatchDecision> pendingDispatchDecisions;
   struct DispatchGenerationFixture {
@@ -10400,7 +10403,8 @@ private:
 // Verdict categories: MISSING_MODULE, SYNTAX_ERROR, TOP_LEVEL_THROW,
 // TOP_LEVEL_AWAIT (a top-level await that never settles: workerd refuses it
 // at once), ENTRYPOINT_MISSING, COMPATIBILITY_FLAG (a node:* module the
-// version's flags do not provide), INVALID_MODULE (Wasm or data that cannot be
+// version's flags do not provide), UNSUPPORTED_NODE_MODULE (Node compatibility is on but
+// the module is unavailable with these settings), INVALID_MODULE (Wasm or data that cannot be
 // compiled or decoded), LIMIT_EXCEEDED (CPU or memory, while loading),
 // TIMEOUT (while loading), LOAD_FAILED (anything else, e.g. the process died
 // without a culprit), and UNAVAILABLE (this Server could not try: no
@@ -10697,7 +10701,7 @@ private:
             verdict = {"UNAVAILABLE", "", "native process admission budget is full; nothing executed"};
           } else {
             verdict = classifyTrialFailure(string("stage"), string("name"), string("message"), cpuExceeded, memoryExceeded,
-                    applied.cpuMs, applied.memoryMiB);
+                    applied.cpuMs, applied.memoryMiB, coworkerd::nodeCompatibilityEnabled(version->compatibilityDate, version->compatibilityFlags));
           }
         }
       }

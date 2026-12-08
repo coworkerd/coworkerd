@@ -10,6 +10,11 @@
   without an upgraded node, activations and rollbacks that need a trial return `503 TRIAL_UNAVAILABLE`.
   [#275](https://github.com/coworkerd/coworkerd/issues/275)
 
+- A missing `node:*` import with Node compatibility enabled is reported as `UNSUPPORTED_NODE_MODULE`,
+  with the missing module's name, instead of incorrectly asking for `nodejs_compat`. The classification
+  accounts for explicit flags and date defaults, on both module registries. A version with Node
+  compatibility disabled still receives `COMPATIBILITY_FLAG`.
+  [#276](https://github.com/coworkerd/coworkerd/issues/276)
 - A call that keeps allocating without returning to the host, such as an optimized loop that retains arrays through
   builtins alone, ends as `MEMORY_LIMIT_EXCEEDED`, in a Worker and in a Durable Object, and its process goes on
   serving the other tenants. Its heap ends above the memory limit by at most one young generation of V8 (64 MiB) and
