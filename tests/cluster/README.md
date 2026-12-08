@@ -72,7 +72,8 @@ All twelve cases below run in the default suite:
   `websocket-parked-busy-home-peer-client`, and `websocket-parked-busy-home-peer-object` close from
   either end during deferral; `websocket-parked-busy-two-peers-lost-leg` loses the forwarded ingress.
 
-The lifecycle directory is mounted writable for these cases. When the node holds an actual relay write
+The per-test lifecycle scratch directory is mounted writable for these cases and permits writes
+from the container UID (10001), which may differ from the host runner UID. When the node holds an actual relay write
 at `hold-socket-handoff-write`, it writes `socket-handoff-write-held` and removes
 `hold-socket-handoff-ack` in the same event-loop turn. The harness observes that marker; it does not
 query a node log or release the acknowledgement within the two-second proof window. Both original

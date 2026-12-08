@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { closeSync, openSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -181,7 +181,13 @@ export class Cluster {
   async start() {
     if (this.peerAckGate) await mkdir(this.peerAckGate, { mode: 0o755 });
     if (this.fatalControl) await mkdir(this.fatalControl, { mode: 0o755 });
-    if (this.durableLifecycleGate) await mkdir(this.durableLifecycleGate, { mode: 0o755 });
+    if (this.durableLifecycleGate) {
+      await mkdir(this.durableLifecycleGate, { mode: 0o755 });
+      // The container runs as UID 10001, which differs from the Linux runner.
+      // Explicit chmod also survives the host umask. Only this per-test scratch
+      // directory is shared for node-written markers and host-written gates.
+      if (this.writableDurableLifecycle) await chmod(this.durableLifecycleGate, 0o777);
+    }
     if (this.ordinaryJoinGate) await mkdir(this.ordinaryJoinGate, { mode: 0o755 });
     if (this.daemonSampleDirectory) await mkdir(this.daemonSampleDirectory, { mode: 0o755 });
     const overrides = {};
