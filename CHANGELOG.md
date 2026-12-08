@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The SQLite heap cluster test holds pending work while observing a warmed page cache and opening all 256 objects,
+  so idle trimming or retirement cannot race a slow observer or setup. Failures report the round, baseline and timed
+  reservation samples.
+  [#358](https://github.com/coworkerd/coworkerd/issues/358)
 - A missing `node:*` import with Node compatibility enabled is reported as `UNSUPPORTED_NODE_MODULE`,
   with the missing module's name, instead of incorrectly asking for `nodejs_compat`. The classification
   accounts for explicit flags and date defaults, on both module registries. A version with Node
