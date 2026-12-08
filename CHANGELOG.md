@@ -12,6 +12,11 @@
   the memory limit when they are committed: a growth past the limit throws a `RangeError` and the call ends as
   `MEMORY_LIMIT_EXCEEDED`. Up to 0.6.2 such a growth was not counted when it happened.
   [#346](https://github.com/coworkerd/coworkerd/issues/346)
+- A Worker whose `compatibility_date` is 2026-11-17 or later, or that sets `new_module_registry`, loads on
+  workerd's new module registry, as on Cloudflare. Up to 0.6.2 such a Worker was refused at deployment unless it
+  set `legacy_module_registry`. What a Worker sees on the new registry is in section 3 of the
+  [compatibility scope](docs/guide/compat.md).
+  [#369](https://github.com/coworkerd/coworkerd/issues/369)
 
 ## 0.6.2 (2026-12-06)
 
