@@ -4,6 +4,7 @@ import { constants, existsSync, readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, open, link, rename, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, delimiter, dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { unstable_readConfig, experimental_readRawConfig, unstable_defaultWranglerConfig } from "wrangler";
 // The asset walk `wrangler dev` runs (the same .assetsignore rules and content-type table, ignore@5.3.1 and mime@4.0.7,
@@ -168,18 +169,56 @@ function supportsEnvFile(builder) {
   const dist = join(builder.packageDirectory, "wrangler-dist", "cli.js");
   return existsSync(dist) && readFileSync(dist, "utf8").includes('"env-file": {');
 }
-async function run(command, args, cwd) {
+// A dry run records its result in Wrangler's output file (WRANGLER_OUTPUT_FILE_PATH): the "deploy" entry, appended once
+// the build has written every output file, after the "wrangler-session" entry Wrangler writes when it starts. A Wrangler
+// that a custom build command runs adds a session of its own, and the result then counts as not recorded. Lines without
+// their newline are still being written.
+async function recordedResult(file) {
+  try {
+    const entries = (await readFile(file, "utf8")).split("\n").slice(0, -1).map(line => JSON.parse(line));
+    return entries.filter(entry => entry?.type === "wrangler-session").length === 1 && entries.at(-1)?.type === "deploy";
+  } catch {
+    return false;
+  }
+}
+// Wrangler 4.136.1 makes its update check, a request to the npm registry, while it reads a configuration that has a
+// field it does not know, and its process exits only when that request has ended. Where Wrangler waits for that check
+// it waits at most 3 s (UPDATE_CHECK_TIMEOUT_MS), longer than the 1 s it gives its metrics at the end of a command. So
+// a Wrangler still running 3 s after it recorded its result waits for a request it does not itself wait for: the
+// adapter ends it, and the build has the recorded result. The files the adapter reads are written before the record.
+export const RECORDED_RESULT_GRACE_MS = 3_000;
+async function run(command, args, cwd, record) {
   const startedAtUnixMs = Date.now(), start = performance.now();
   // A custom build command finds the project's own binaries first, as under `npm run`.
   const path = [join(cwd, "node_modules", ".bin"), process.env.PATH].filter(Boolean).join(delimiter);
-  // With its banner, Wrangler asks the npm registry for its latest version (the update check), and its process ends
-  // only after that request has ended. The banner is hidden, which leaves that request out.
+  // With its banner, Wrangler asks the npm registry for its latest version (the update check), and its process exits
+  // only after that request has ended. The banner is hidden, which leaves that request out. The output file is the
+  // build's own: Wrangler takes WRANGLER_OUTPUT_FILE_PATH before WRANGLER_OUTPUT_FILE_DIRECTORY.
   const child = spawn(process.execPath, [command, ...args], { cwd, env: { ...process.env, PATH: path, WRANGLER_SEND_METRICS: "false",
-    WRANGLER_HIDE_BANNER: "true", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"] });
-  let stdout = "", stderr = "";
+    WRANGLER_HIDE_BANNER: "true", NO_COLOR: "1", WRANGLER_OUTPUT_FILE_PATH: record }, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "", stderr = "", endedAfterRecord = false;
   child.stdout.on("data", c => { stdout += c; }); child.stderr.on("data", c => { stderr += c; });
-  const exitCode = await new Promise((done, reject) => { child.on("error", reject); child.on("close", done); });
-  return { command: [process.execPath, command, ...args], cwd, startedAtUnixMs, elapsedMs: performance.now() - start, exitCode, stdout, stderr };
+  const closed = new Promise((done, reject) => { child.on("error", reject); child.on("close", done); });
+  const over = closed.then(() => true, () => true);
+  // A process that exits on its own, before or after its record, gives the build its exit code, as does one that
+  // records no result. One that has not exited RECORDED_RESULT_GRACE_MS after its record gets SIGTERM: Wrangler's
+  // launcher (bin/wrangler.js) passes it on to the Wrangler process, which runs its exit handlers (they remove its
+  // temporary directories) and exits, and the request it waited for ends with it; esbuild's service process exits when
+  // the Wrangler process has. A process that does not exit on SIGTERM is waited for. A process that has exited while a
+  // process it started still holds its output open gets no signal (kill() returns false once the child has exited),
+  // and the build has its exit code.
+  const bound = (async () => {
+    while (!(await Promise.race([over, sleep(250, false, { ref: false })]))) {
+      if (!(await recordedResult(record))) continue;
+      if (!(await Promise.race([over, sleep(RECORDED_RESULT_GRACE_MS, false, { ref: false })]))) {
+        endedAfterRecord = child.kill("SIGTERM");
+      }
+      return;
+    }
+  })();
+  const [exitCode] = await Promise.all([closed, bound]);
+  return { command: [process.execPath, command, ...args], cwd, startedAtUnixMs, elapsedMs: performance.now() - start, exitCode,
+    ...(endedAfterRecord && { endedAfterRecord }), stdout, stderr };
 }
 async function files(directory, prefix = "") {
   const result = [];
@@ -364,8 +403,8 @@ export async function adapt({ config: userConfigPath, output, workerId, versionI
     const emptyEnv = supportsEnvFile(builder) ? join(temporary, "empty.env") : null;
     if (emptyEnv) await writeFile(emptyEnv, "");
     const build = await run(builder.cli, ["deploy", "--dry-run", "--config", buildConfig, "--outdir", outdir,
-      ...(emptyEnv ? ["--env-file", emptyEnv] : [])], buildRoot);
-    if (build.exitCode !== 0) throw new Error(`Wrangler build failed: ${build.stderr}\n${build.stdout}`);
+      ...(emptyEnv ? ["--env-file", emptyEnv] : [])], buildRoot, join(temporary, "wrangler-output.jsonl"));
+    if (build.exitCode !== 0 && !build.endedAfterRecord) throw new Error(`Wrangler build failed: ${build.stderr}\n${build.stdout}`);
     // The asset directory as Wrangler resolves it (relative to the configuration), read after the build has run.
     let assets = [], assetDirectory = null, configuredDirectory = null, ruleFiles = [];
     if (assetsConfig) {
@@ -846,4 +885,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     ...(record.assets && record.assets.runWorkerFirst !== false ? { runWorkerFirst: record.assets.runWorkerFirst } : {}),
     ...(record.secrets?.names.length ? { secrets: record.secrets.names } : {}),
     configPath: record.usedConfigPath, wrangler: record.wrangler, wranglerSource: record.wranglerSource, ignored: record.ignored.map(i => i.key) }));
+  // It exits when it has printed its result, as every cowctl command does: with a field Wrangler does not know, reading
+  // the configuration in this process started Wrangler's update check, a request this process does not wait for.
+  process.exit(0);
 }
