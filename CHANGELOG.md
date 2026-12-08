@@ -3,8 +3,9 @@
 ## Unreleased
 
 - A call that keeps allocating without returning to the host, such as an optimized loop that retains arrays through
-  builtins alone, ends as `MEMORY_LIMIT_EXCEEDED` with its heap at most 64 MiB above its memory limit, in a Worker and
-  in a Durable Object, and its process goes on serving the other tenants. Up to 0.6.2 V8 could leave such a loop
+  builtins alone, ends as `MEMORY_LIMIT_EXCEEDED`, in a Worker and in a Durable Object, and its process goes on
+  serving the other tenants. Its heap ends above the memory limit by at most one young generation of V8 (64 MiB) and
+  what the code allocates in two intervals between interrupt checks. Up to 0.6.2 V8 could leave such a loop
   without an interrupt check, and the limit did not end it. V8 now leaves out the interrupt check of a loop only when
   the loop runs fewer than 5,000 iterations and contains no other loop and no call.
   [#347](https://github.com/coworkerd/coworkerd/issues/347)
@@ -12,6 +13,26 @@
   the memory limit when they are committed: a growth past the limit throws a `RangeError` and the call ends as
   `MEMORY_LIMIT_EXCEEDED`. Up to 0.6.2 such a growth was not counted when it happened.
   [#346](https://github.com/coworkerd/coworkerd/issues/346)
+- A `WebAssembly.Memory` counts toward the memory limit at its length, page by page as its pages are committed. Up
+  to 0.6.2 a memory that had grown was charged at the next power of two of its length, up to twice its size,
+  against the Worker's limit and against its process's reservation.
+  [#363](https://github.com/coworkerd/coworkerd/issues/363)
+- A collection that finds a Worker's memory count at its limit no longer ends the call by itself: the count is
+  collected and taken again at V8's next interrupt check, and the limit decides on that. Up to 0.6.2 a scavenge
+  could end a call as `MEMORY_LIMIT_EXCEEDED` on old-generation objects that were already dead.
+  [#348](https://github.com/coworkerd/coworkerd/issues/348)
+- A call that ends because its process is short of memory is reported as `PROCESS_MEMORY_PRESSURE` also when V8
+  runs its last-resort collection on the way, and the Worker's isolate stays in use. Up to 0.6.2 such a call was
+  reported as the Worker's own `MEMORY_LIMIT_EXCEEDED`. A Worker at its own limit is reported as that, under
+  process pressure too.
+  [#342](https://github.com/coworkerd/coworkerd/issues/342)
+- A runtime API implemented in Rust fails with a `RangeError` when the memory limit refuses a buffer it makes, as
+  the APIs implemented in C++ do.
+- A Worker whose `compatibility_date` is 2026-11-17 or later, or that sets `new_module_registry`, loads on
+  workerd's new module registry, as on Cloudflare. Up to 0.6.2 such a Worker was refused at deployment unless it
+  set `legacy_module_registry`. What a Worker sees on the new registry is in section 3 of the
+  [compatibility scope](docs/guide/compat.md).
+  [#369](https://github.com/coworkerd/coworkerd/issues/369)
 
 ## 0.6.2 (2026-12-06)
 

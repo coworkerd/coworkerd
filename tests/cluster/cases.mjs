@@ -59,6 +59,33 @@ async function deployment(cluster) {
   }
 }
 
+// The module registry a Worker loads on follows its compatibility date and flags, as in upstream workerd: the
+// new registry from 2026-11-17 or with new_module_registry on an earlier date, the legacy registry before
+// that date or with legacy_module_registry on a later one. Only the new registry gives a module
+// import.meta.url, under file:///bundle/.
+async function moduleRegistrySelection(cluster) {
+  const tenant = await cluster.tenant('registry-test');
+  const source = 'export default { fetch() { return new Response(String(import.meta.url)); } };';
+  const legacy = /^undefined$/, current = /^file:\/\/\/bundle\/[^/]+\.js$/;
+  const selections = [
+    ['before', { compatibility_date: '2026-11-16' }, legacy],
+    ['from', { compatibility_date: '2026-11-17' }, current],
+    ['asked', { compatibility_date: '2026-11-01', compatibility_flags: ['new_module_registry'] }, current],
+    ['kept', { compatibility_date: '2026-11-17', compatibility_flags: ['legacy_module_registry'] }, legacy],
+  ];
+  for (const [name, wrangler, expected] of selections) {
+    await cluster.deploy(tenant, name, source, { wrangler });
+    await eventually(`${name} serves on all three ingresses`, async () => {
+      const observed = await Promise.all(
+        cluster.nodes.map(node => request(cluster.urls[node], `/${tenant.name}/${name}`)));
+      for (const answer of observed) {
+        assert.equal(answer.status, 200, JSON.stringify(answer));
+        assert.match(answer.text, expected);
+      }
+    });
+  }
+}
+
 async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
   const [node, otherNode] = cluster.nodes;
   const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
@@ -5998,7 +6025,8 @@ Close-wait reservation observations ${JSON.stringify(diagnostics)}`, { cause: er
 }
 
 // The profiler uses the standard cluster. Its node-level fault runs last.
-export const cases = { 'version-provenance': versionProvenance, deployment, 'sql-atomicity': sqlAtomicity,
+export const cases = { 'version-provenance': versionProvenance, deployment,
+  'module-registry-selection': moduleRegistrySelection, 'sql-atomicity': sqlAtomicity,
   'invocation-budgets': invocationBudgets, 'd1-invocation-budgets': d1InvocationBudgets, 'cpu-isolation': cpuIsolation,
   'process-replacement': processReplacement, 'log-quota': logQuota,
   'durable-takeover': durableTakeover };
