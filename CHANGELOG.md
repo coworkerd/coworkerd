@@ -13,6 +13,11 @@
   `peer-leg-busy` with `local-deferred-busy` and `peer-deferred-busy`; it adds `peer-binding-ended`,
   `local-deferred-client-ended` and `local-deferred-home-ended` terminal outcomes. Up to 0.6.2 a busy first window
   kept that bridge for the life of the connection. [#291](https://github.com/coworkerd/coworkerd/issues/291)
+- A missing `node:*` import with Node compatibility enabled is reported as `UNSUPPORTED_NODE_MODULE`,
+  with the missing module's name, instead of incorrectly asking for `nodejs_compat`. The classification
+  accounts for explicit flags and date defaults, on both module registries. A version with Node
+  compatibility disabled still receives `COMPATIBILITY_FLAG`.
+  [#276](https://github.com/coworkerd/coworkerd/issues/276)
 - A call that keeps allocating without returning to the host, such as an optimized loop that retains arrays through
   builtins alone, ends as `MEMORY_LIMIT_EXCEEDED`, in a Worker and in a Durable Object, and its process goes on
   serving the other tenants. Its heap ends above the memory limit by at most one young generation of V8 (64 MiB) and
@@ -48,7 +53,14 @@
   to the npm registry for Wrangler's latest version. Up to 0.6.2 a build made that request unless Wrangler had made it
   within the hour, and the build, and so `cowctl deploy`, did not end before the request had: a registry that answered
   slowly or not at all held the deploy. Wrangler still makes the request when the configuration has a field it does
-  not know, for example an empty one that `cowctl` ignores with a notice.
+  not know, for example an empty one that `cowctl` ignores with a notice, and a build does not wait for it: when
+  Wrangler has recorded the build's result in its output file and has not exited 3 seconds later, `cowctl` ends it
+  and the build has the recorded result. `cowctl`, which reads the configuration through Wrangler's interface, makes
+  the same request itself and exits without waiting for it; the adapter's own command line
+  (`node cli/adapter.mjs CONFIG OUTPUT`, `lib/cowctl/adapter.mjs` in a release) now also exits when it has printed
+  its result. A project's own Wrangler that records no result in that file is waited for until it exits, as up to
+  0.6.2. The build's output file is its own: a caller's `WRANGLER_OUTPUT_FILE_PATH` or
+  `WRANGLER_OUTPUT_FILE_DIRECTORY` receives nothing of the build.
   [#372](https://github.com/coworkerd/coworkerd/issues/372)
 
 ## 0.6.2 (2026-12-06)
