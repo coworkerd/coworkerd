@@ -48,7 +48,7 @@ kj::Promise<std::string> controlWorkers(ManifestStore& state, std::string tenant
 kj::Promise<std::string> controlDeploy(ControlContext& context, std::filesystem::path manifest, std::string workerId,
     std::string versionId, bool activate);
 kj::Promise<std::string> controlActivate(ControlContext& context, std::string workerId, std::string versionId,
-    std::optional<std::vector<RouteDefinition>> routes);
+    std::optional<std::vector<RouteDefinition>> routes, std::optional<WorkerLimits> limits = std::nullopt);
 kj::Promise<std::string> controlRemove(ControlContext& context, std::string workerId);
 kj::Promise<std::string> controlLimits(ControlContext& context, std::string workerId, WorkerLimits limits);
 kj::Promise<std::string> controlDeleteVersion(ControlContext& context, std::string workerId, std::string versionId);

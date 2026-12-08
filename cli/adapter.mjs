@@ -79,7 +79,7 @@ export function unsupportedKeys(raw) {
   for (const key of Object.keys(raw.build ?? {})) if (!["command", "cwd", "watch_dir"].includes(key)) found.push(`build.${key}`);
   if (raw.limits !== undefined && raw.limits !== null) {
     if (typeof raw.limits !== "object" || Array.isArray(raw.limits)) found.push("limits");
-    else for (const key of Object.keys(raw.limits)) if (key !== "subrequests") found.push(`limits.${key}`);
+    else for (const key of Object.keys(raw.limits)) if (!["subrequests", "cpu_ms"].includes(key)) found.push(`limits.${key}`);
   }
   // Durable Objects: a namespace Binding names a class of this Worker; migrations declare, delete and rename classes.
   for (const key of Object.keys(raw.durable_objects ?? {})) if (key !== "bindings") found.push(`durable_objects.${key}`);
@@ -354,6 +354,9 @@ export async function adapt({ config: userConfigPath, output, workerId, versionI
   for (const item of ignored) onIgnored(item);
   if (rejected.length) throw new Error(`Unsupported Wrangler configuration: ${rejected.join(", ")}`);
   const subrequests = rawConfig.limits?.subrequests;
+  const cpuMs = rawConfig.limits?.cpu_ms;
+  if (cpuMs !== undefined && (!Number.isInteger(cpuMs) || cpuMs < 1 || cpuMs > 0xffffffff))
+    throw new Error("limits.cpu_ms must be a positive whole number of milliseconds, at most 4294967295");
   if (subrequests !== undefined && (!Number.isInteger(subrequests) || subrequests < 1 || subrequests > 10_000_000))
     throw new Error("limits.subrequests must be a whole number between 1 and 10,000,000");
   const config = unstable_readConfig({ config: configPath });
@@ -442,7 +445,8 @@ export async function adapt({ config: userConfigPath, output, workerId, versionI
         ...(assetsBinding !== undefined ? [{ name: assetsBinding, assets: true }] : [])],
       ...(assetsConfig ? { assets: { notFoundHandling, ...(runWorkerFirst === true ? { runWorkerFirst: true } : {}),
         ...(Array.isArray(runWorkerFirst) ? { runWorkerFirstRules: runWorkerFirst } : {}) } } : {}) };
-    const deployment = { workers: [{ workerId: id, activeVersion: versionId, versions: [version] }],
+    const deployment = { workers: [{ workerId: id, activeVersion: versionId, versions: [version],
+      ...(cpuMs !== undefined ? { limits: { cpuMs } } : {}) }],
       routes: [{ host: "*", pathPrefix: pathPrefix ?? `/${id}`, workerId: id }] };
     await mkdir(dirname(resolve(output)), { recursive: true });
     await mkdir(resolve(output));

@@ -76,6 +76,8 @@ struct TenantRecord {
   WorkerLimits defaultLimits;
   std::string deletion = "null";  // the deletion's progress (a JSON object) while deleting
 };
+// Empty when allowed, otherwise the same named quota refusal for PATCH and activation.
+std::string workerLimitsRefusal(const TenantRecord& tenant, const WorkerLimits& limits);
 std::string tenantRecordJson(const TenantRecord& tenant);
 // Lenient: fields a later version adds are ignored; a record without a valid name throws.
 TenantRecord decodeTenantRecord(const std::string& bytes);

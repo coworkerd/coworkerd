@@ -110,6 +110,16 @@ WorkerLimits readWorkerLimits(Json::Reader object, bool tenantDefaults) {
   return limits;
 }
 
+std::string workerLimitsRefusal(const TenantRecord& tenant, const WorkerLimits& limits) {
+  if (limits.cpuMs > tenant.quotas.maxWorkerCpuMs)
+    return "maxWorkerCpuMs: " + std::to_string(limits.cpuMs) + " ms is above tenant " + tenant.name +
+        "'s ceiling of " + std::to_string(tenant.quotas.maxWorkerCpuMs) + " ms";
+  if (limits.memoryMiB > tenant.quotas.maxWorkerMemoryMiB)
+    return "maxWorkerMemoryMiB: " + std::to_string(limits.memoryMiB) + " MiB is above tenant " + tenant.name +
+        "'s ceiling of " + std::to_string(tenant.quotas.maxWorkerMemoryMiB) + " MiB";
+  return {};
+}
+
 namespace {
 struct QuotaField { const char* name; uint64_t TenantQuotas::* field; };
 constexpr QuotaField QUOTA_FIELDS[] = {

@@ -9,6 +9,7 @@ import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertStatus, eventually, json, request } from './cluster.mjs';
+import { trialLoadLimits, versionUploadLimits, versionActivationConcurrency } from './version-upload-limits.mjs';
 import { nodeModuleVerdicts } from './node-module-verdicts.mjs';
 
 function respondWith(value) {
@@ -6026,7 +6027,9 @@ Close-wait reservation observations ${JSON.stringify(diagnostics)}`, { cause: er
 }
 
 // The profiler uses the standard cluster. Its node-level fault runs last.
-export const cases = { 'version-provenance': versionProvenance, deployment, 'node-module-verdicts': nodeModuleVerdicts,
+export const cases = { 'version-provenance': versionProvenance, deployment, 'trial-load-limits': trialLoadLimits,
+  'version-upload-limits': versionUploadLimits, 'version-activation-concurrency': versionActivationConcurrency,
+  'node-module-verdicts': nodeModuleVerdicts,
   'module-registry-selection': moduleRegistrySelection, 'sql-atomicity': sqlAtomicity,
   'invocation-budgets': invocationBudgets, 'd1-invocation-budgets': d1InvocationBudgets, 'cpu-isolation': cpuIsolation,
   'process-replacement': processReplacement, 'log-quota': logQuota,

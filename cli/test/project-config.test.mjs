@@ -39,3 +39,24 @@ test('Wrangler subrequest limits travel with the uploaded version and are checke
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('Wrangler CPU limits belong to the Worker and do not change version identity', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coworkerd-cpu-config-'));
+  try {
+    const config = join(directory, 'wrangler.toml');
+    const base = 'name = "test-worker"\nmain = "index.js"\ncompatibility_date = "2026-01-01"\n';
+    await writeFile(join(directory, 'index.js'), 'export default { fetch: () => new Response("ready") };');
+    for (const value of ['0', '-1', '1.5', '"100"', '4_294_967_296']) {
+      await writeFile(config, `${base}[limits]\ncpu_ms = ${value}\n`);
+      await assert.rejects(adapt({ config, output: join(directory, 'invalid') }), /limits.cpu_ms must be a positive whole number/);
+    }
+    await writeFile(config, `${base}[limits]\ncpu_ms = 2000\nsubrequests = 50\n`);
+    const named = (await adapt({ config, output: join(directory, 'named') })).deployment.workers[0];
+    assert.deepEqual(named.limits, { cpuMs: 2000 });
+    assert.deepEqual(named.versions[0].limits, { subrequests: 50 });
+    await writeFile(config, `${base}[limits]\nsubrequests = 50\n`);
+    const omitted = (await adapt({ config, output: join(directory, 'omitted') })).deployment.workers[0];
+    assert.equal(omitted.limits, undefined);
+    assert.deepEqual(named.versions, omitted.versions);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});

@@ -173,4 +173,23 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   assert.equal(JSON.parse(objects.get(latestIndexKey)).tenants[tenant].manifestRev, 5,
     'same-version rollback completes the index even when the mirror already has the active pointer');
 
+  // Changing limits on the active version must bypass the unchanged shortcut.
+  // Retrying the identical limits after a committed but unpublished write must
+  // finish the index without running another trial or adding another revision.
+  const limits = { cpuMs: 100, memoryMiB: 128 };
+  fault = { kind: 'hint', tenant, revision: 6, hits: 0 };
+  const changedLimits = await request(`${workerPath}/versions/v1:activate`, 'POST', JSON.stringify({ limits }));
+  assert.equal(changedLimits.status, 503, JSON.stringify(changedLimits));
+  assert.equal(changedLimits.body.code, 'DEPLOYMENT_OUTCOME_UNKNOWN', JSON.stringify(changedLimits));
+  assert.ok(fault.hits > 0);
+  assert.equal(trials, 3, 'changing limits on the active version must run a trial');
+  const changedManifest = JSON.parse(objects.get(`tenants/${tenant}/manifest/${'6'.padStart(20, '0')}`));
+  assert.deepEqual(changedManifest.workers.app.active.limits, limits);
+  fault = undefined;
+  const limitsRetry = await request(`${workerPath}/versions/v1:activate`, 'POST', JSON.stringify({ limits }));
+  assert.equal(limitsRetry.status, 200, JSON.stringify(limitsRetry));
+  assert.equal(trials, 3, 'retrying identical active limits completes publication without another trial');
+  assert.ok(!objects.has(`tenants/${tenant}/manifest/${'7'.padStart(20, '0')}`));
+  const limitsIndexKey = [...objects.keys()].filter(key => /^cluster\/tenants\/\d+$/.test(key)).sort().at(-1);
+  assert.equal(JSON.parse(objects.get(limitsIndexKey)).tenants[tenant].manifestRev, 6);
 });

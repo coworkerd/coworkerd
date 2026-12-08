@@ -8,6 +8,14 @@
   version in the control plane's mirror does not prove failure. A confirmed read-back still succeeds;
   a failure before the write keeps `STORAGE_UNAVAILABLE`, and a confirmed revert keeps `CONFLICT`. [#344](https://github.com/coworkerd/coworkerd/issues/344)
 
+- A Worker's CPU and memory limits can be set with its first activating upload, or when activating a staged version.
+  Trial loading uses the requested limits within tenant ceilings; a failed trial preserves the previous version and
+  limits. Deploys without limits and rollbacks keep the Worker's current values. Wrangler `limits.cpu_ms` is accepted,
+  and `cowctl deploy --memory-mib N` sets memory. An upload without activation refuses limits.
+  Upgrade nodes before the control plane: every trial now sends prospective limits, which 0.6.2 nodes reject;
+  without an upgraded node, activations and rollbacks that need a trial return `503 TRIAL_UNAVAILABLE`.
+  [#275](https://github.com/coworkerd/coworkerd/issues/275)
+
 - A missing `node:*` import with Node compatibility enabled is reported as `UNSUPPORTED_NODE_MODULE`,
   with the missing module's name, instead of incorrectly asking for `nodejs_compat`. The classification
   accounts for explicit flags and date defaults, on both module registries. A version with Node
