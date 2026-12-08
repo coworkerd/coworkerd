@@ -28,7 +28,7 @@ void activateWorker(TenantManifest& manifest, const std::string& worker,
   if (requested && manifest.record) {
     const auto reason = workerLimitsRefusal(*manifest.record, *requested);
     if (!reason.empty()) kj::throwFatalException(kj::Exception(kj::Exception::Type::FAILED,
-        __FILE__, __LINE__, kj::str(reason)));
+        __FILE__, __LINE__, kj::str(reason.c_str())));
   }
   auto& entry = manifest.workers[workerNameOf(worker)];
   const auto limits = requested.value_or(entry.active ? entry.active->limits : WorkerLimits{});

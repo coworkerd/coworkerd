@@ -14,7 +14,7 @@ template <typename F> void refuses(F&& action, std::string_view reason) {
     refused = true;
     KJ_REQUIRE(std::string(e.getDescription().cStr()).find(reason) != std::string::npos, e);
   }
-  KJ_REQUIRE(refused, "expected a refusal", reason);
+  KJ_REQUIRE(refused, "expected a refusal");
 }
 
 void manifestLimits() {
@@ -63,7 +63,6 @@ void activationLimits() {
   KJ_REQUIRE(active->limits == (WorkerLimits{500, 0}), "same-version activation replaces both limits");
   KJ_REQUIRE(activationTrialLimits(manifest, first.workerId) == (WorkerLimits{500, 128}));
   // The tenant ceiling was lowered since the earlier check/trial. No part of this write may apply.
-  const auto before = tenantManifestJson(manifest);
   manifest.record->quotas.maxWorkerCpuMs = 400;
   const auto lowered = tenantManifestJson(manifest);
   refuses([&] { activateWorker(manifest, first.workerId, next, WorkerLimits{500, 0}); }, "maxWorkerCpuMs:");
