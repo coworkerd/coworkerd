@@ -58,7 +58,7 @@ export async function eventually(description, probe, { timeout = 30000, interval
 export class Cluster {
   constructor(directory, kernel, signal, {
     holdPeerAcks = false, durableFixtureNodes = [], membership, confirmTimeoutMs, versionDrainTimeoutMs,
-    controlDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
+    controlDurableLifecycle = false, writableDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
     budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
     databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false, ordinaryJoinGateNode, ordinaryTestBinary,
     composeOverlay, useComposeNodeConfig = false, daemonSampleFixture = false, fourNodes = false,
@@ -86,6 +86,7 @@ export class Cluster {
     this.peerAckGate = holdPeerAcks ? join(directory, 'peer-acks') : null;
     this.fatalTestBinary = fatalTestBinary;
     this.fatalControl = fatalTestBinary ? join(directory, 'fatal-control') : null;
+    this.writableDurableLifecycle = writableDurableLifecycle;
     this.durableLifecycleGate = controlDurableLifecycle ? join(directory, 'durable-lifecycle') : null;
     this.ordinaryJoinGateNode = ordinaryJoinGateNode;
     this.ordinaryJoinGate = ordinaryJoinGateNode ? join(directory, 'ordinary-join') : null;
@@ -296,7 +297,7 @@ export class Cluster {
       if (this.durableLifecycleGate && this.durableFixtureNodes.has(node)) {
         const gate = '/tmp/cluster-test-durable-lifecycle';
         overrides[node].environment.COWORKERD_DO_TEST_LIFECYCLE_DIR = gate;
-        overrides[node].volumes.push({ type: 'bind', source: this.durableLifecycleGate, target: gate, read_only: true });
+        overrides[node].volumes.push({ type: 'bind', source: this.durableLifecycleGate, target: gate, read_only: !this.writableDurableLifecycle });
       }
       if (this.peerAckGate) {
         const gate = '/tmp/cluster-test-peer-acks';

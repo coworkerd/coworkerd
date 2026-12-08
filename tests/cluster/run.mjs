@@ -266,10 +266,15 @@ function defaultSuites() {
       configureNode: () => ({ ...configureLocalHttpRelay(), quarantineProcesses: 0, drainTimeoutMs: 15000 }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
     } },
-    ...['local', 'forwarded', 'home-peer', 'two-peers'].map(route => ({
-      selected: [[`websocket-parked-busy-${route}`, cluster => parkedWebSocketBusyHandoff(cluster, route)]],
+    ...[['local', 0], ['forwarded', 0], ['home-peer', 0], ['two-peers', 0],
+      ['local', 35000], ['home-peer', 35000], ['local', 0, true],
+      ['local', 0, false, 'client'], ['local', 0, false, 'object'],
+      ['home-peer', 0, false, 'client'], ['home-peer', 0, false, 'object'],
+      ['two-peers', 0, false, 'lost-leg']].map(([route, holdMs, park, ending]) => ({
+      selected: [[`websocket-parked-busy-${route}${holdMs ? '-long' : park ? '-park' : ending ? '-' + ending : ''}`,
+        cluster => parkedWebSocketBusyHandoff(cluster, route, { holdMs, park, ending })]],
       options: {
-        singleNode: route === 'local', controlDurableLifecycle: true,
+        singleNode: route === 'local', controlDurableLifecycle: true, writableDurableLifecycle: true,
         nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
         durableFixtureNodes: ['node-1', 'node-2', 'node-3'],
         configureNode: node => ({

@@ -1,5 +1,6 @@
 #include "invocation-contract.h"
 #include "invocation-leases.h"
+#include "websocket-handoff-progress.h"
 #include "admission-credits.h"
 #include "event-loop.h"
 #include "forwarding-loop.h"
@@ -1788,6 +1789,10 @@ public:
   // The connection ended: its lease expires as any other from here on.
   void releaseLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
     leases.releaseSocket(invocationId, generation);
+  }
+  bool holdsSocketLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
+    const auto* lease = leases.find(invocationId);
+    return lease != nullptr && lease->generation == generation && lease->held;
   }
 
   // ---- A Worker's log lines: 256 KB an event ----
@@ -4731,22 +4736,15 @@ public:
     }
     return true;
   }
-  bool canAcceptLocalHandoff() {
+  bool canAcceptLocalHandoff(bool allowParked = false) {
     return managed && !closing && !outerBroken && managedInput->local && !managedInput->local->committed &&
-        !managedInput->aborted && !attached.fulfiller->isWaiting() && managed->alive(managedOwner) && !parked();
+        !managedInput->aborted && !attached.fulfiller->isWaiting() && managed->alive(managedOwner) &&
+        (allowParked || !parked());
   }
   // Allocate a notification only while a confirmed handoff awaits a boundary.
   // Both directions keep their normal flow control; no idle-socket timer remains.
-  kj::Promise<void> onHandoffProgress() {
-    handoffProgress.emplace(kj::newPromiseAndFulfiller<void>());
-    return kj::mv(handoffProgress->promise);
-  }
-  void notifyHandoffProgress() {
-    if (!handoffProgress) return;
-    auto pending = std::move(*handoffProgress);
-    handoffProgress.reset();
-    if (pending.fulfiller->isWaiting()) pending.fulfiller->fulfill();
-  }
+  kj::Promise<void> onHandoffProgress() { return handoffProgress.wait(); }
+  void notifyHandoffProgress() { handoffProgress.notify(); }
   bool readyForLocalHandoff(const WebSocketRelay* previous = nullptr) {
     if (!canAcceptLocalHandoff() || managedWrites != 0) return false;
     // Both node relays observe the same ordered application messages. The
@@ -4889,6 +4887,7 @@ public:
   const FacetStarts* parkedFacetStarts() const { return facetStarts.get(); }
   void park(uint64_t generation, ManagedSocket::Snapshot snapshot, std::shared_ptr<FacetStarts> starts) {
     managed->parkOpen(managedOwner, generation, std::move(snapshot));
+    notifyHandoffProgress();
     facetStarts = std::move(starts);
     if (!durableProcessId.empty()) {
       durableLog->objectConnectionClosed(durableObject, durableProcessId, durableGeneration);
@@ -4907,6 +4906,7 @@ public:
     setPlace(process, home.generation);
     holdObject(*durableLog, durableObject, process, home.generation);
     managed->adopt(managedOwner, std::move(home));
+    notifyHandoffProgress();
   }
   const auto& automaticResponse() const { return managed->automatic(); }
   bool configureManaged(uint64_t nodeEpoch, rpc::ThreadedSocketAuthority::Reader authority,
@@ -5210,8 +5210,15 @@ private:
           if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
             const auto gate = fs::path(test) / "hold-socket-handoff-write";
             std::error_code error;
-            if (fs::exists(gate, error)) {
-              std::cout << "[websocket-test] handoff frame write held" << std::endl;
+            if (fs::exists(gate, error) && (!towardWorker ||
+                !fs::exists(fs::path(test) / "hold-socket-handoff-client-write", error))) {
+              // The busy fixture releases the proof from this same event-loop
+              // turn. It need not fit a Docker log query into the offer window.
+              const auto signal = fs::path(test) / "signal-socket-handoff-write";
+              if (fs::exists(signal, error)) {
+                std::ofstream(fs::path(test) / "socket-handoff-write-held").put('1');
+                fs::remove(fs::path(test) / "hold-socket-handoff-ack");
+              }
               co_await waitForSocketTestGate(timer, gate);
             }
           }
@@ -5374,7 +5381,7 @@ private:
   kj::Own<kj::WebSocket> outer, inner;
   std::unique_ptr<HandoffRead> handoffRead, peerHandoffRead;
   kj::Canceler ordinaryHandoffReads;
-  std::optional<kj::PromiseFulfillerPair<void>> handoffProgress;
+  coworkerd::WebSocketHandoffProgress handoffProgress;
   Writer outerWriter;
   std::optional<Writer> innerWriter;
   std::optional<ManagedSocket> managed;
@@ -5737,13 +5744,32 @@ private:
 
   kj::Promise<void> completeLateLocalHandoff(std::string homeId, double expiresAt) {
     auto& server = *slot->server;
-    bool deferred = false;
-    while (relay.get() != nullptr && !requestLeaseEnded(slot->requestLease)) {
+    bool deferred = false, finished = false;
+    auto finish = [&](std::string_view reason) {
+      finished = true;
+      server.webSockets().recordHandoffDisposition(reason);
+    };
+    KJ_DEFER(if (!finished) server.webSockets().recordHandoffDisposition(
+        deferred ? "local-deferred-client-ended" : "local-attempt-cancelled"));
+    while (true) {
+      const bool afterWindow = monotonicTimeMs() >= expiresAt;
+      if (relay.get() == nullptr || !relay->handoffLegsOpen()) {
+        finish(afterWindow ? "local-deferred-client-ended" : "local-leg-unavailable");
+        co_return;
+      }
+      if (afterWindow ? !server.holdsSocketLease(slot->process->invocationId, slot->leaseGeneration)
+                      : requestLeaseEnded(slot->requestLease)) {
+        finish("local-lease-ended");
+        co_return;
+      }
       auto* found = server.webSockets().managedSocket(homeId);
-      if (found == nullptr) co_return;
+      if (found == nullptr) {
+        finish("local-home-ended");
+        co_return;
+      }
       auto& home = kj::downcast<WebSocketRelay>(*found);
-      if (!relay->canReleaseOriginalLegs(home) || !home.canAcceptLocalHandoff()) {
-        server.webSockets().recordHandoffDisposition("local-leg-unavailable");
+      if (!relay->canReleaseOriginalLegs(home) || !home.canAcceptLocalHandoff(afterWindow)) {
+        finish(afterWindow ? "local-deferred-home-ended" : "local-leg-unavailable");
         co_return;
       }
       if (home.readyForLocalHandoff(relay.get())) {
@@ -5751,7 +5777,7 @@ private:
         auto state = home.commitLocalHandoff(kj::mv(original.client), localIngressAt,
             std::move(original.pendingClientRead), relay.get());
         rememberHandoff(std::move(state));
-        server.webSockets().recordHandoffDisposition(
+        finish(
             localIngressAt ? "local-committed-after-101" : "forwarded-committed-after-101");
         lateRetirement = retireOrdinaryLeg(kj::mv(original.worker));
         co_return;
@@ -5771,20 +5797,31 @@ private:
   kj::Promise<void> completePeerHandoff(std::shared_ptr<PeerSocketHandoffAttempt> attempt) {
     auto& server = *slot->server;
     auto& sockets = server.webSockets();
-    bool homeReleased = false, deferred = false;
+    bool homeReleased = false, deferred = false, finished = false;
+    auto finish = [&](std::string_view reason) {
+      finished = true;
+      sockets.recordHandoffDisposition(reason);
+    };
+    KJ_DEFER(if (!finished) sockets.recordHandoffDisposition("peer-client-ended"));
     while (true) {
-      if (relay.get() == nullptr || !relay->handoffLegsOpen() || requestLeaseEnded(slot->requestLease)) {
-        sockets.recordHandoffDisposition("peer-client-ended");
+      const bool afterWindow = monotonicTimeMs() >= attempt->expiresAt;
+      if (relay.get() == nullptr || !relay->handoffLegsOpen()) {
+        finish("peer-client-ended");
+        co_return;
+      }
+      if (afterWindow ? !server.holdsSocketLease(slot->process->invocationId, slot->leaseGeneration)
+                      : requestLeaseEnded(slot->requestLease)) {
+        finish("peer-lease-ended");
         co_return;
       }
       const auto* member = server.member(attempt->node);
       if (member == nullptr || member->epoch != std::to_string(attempt->nodeEpoch) ||
           member->state != "active" || !attempt->sessionIsCurrent()) {
-        sockets.recordHandoffDisposition("peer-session-ended");
+        finish("peer-session-ended");
         co_return;
       }
       if (attempt->binding != nullptr && !attempt->binding->handoffLegsOpen()) {
-        sockets.recordHandoffDisposition("peer-binding-ended");
+        finish("peer-binding-ended");
         co_return;
       }
       if (attempt->homeReady && attempt->binding != nullptr && relay->readyForPeerHandoff(*attempt->binding)) {
@@ -5795,11 +5832,11 @@ private:
           try {
             auto release = attempt->home.releaseHttpRequest().send();
             if (!(co_await server.clock().timeoutAfter(duration, kj::mv(release))).getAccepted()) {
-              sockets.recordHandoffDisposition("peer-home-refused");
+              finish("peer-home-refused");
               co_return;
             }
           } catch (const kj::Exception&) {
-            sockets.recordHandoffDisposition("peer-release-unavailable");
+            finish("peer-release-unavailable");
             co_return;
           }
           homeReleased = true;
@@ -5819,6 +5856,7 @@ private:
           lifetime->cancel(KJ_EXCEPTION(DISCONNECTED, "the upgraded peer WebSocket request ended"));
         });
         noteHandoff(localIngressAt ? "home-peer-committed" : "two-peers-committed");
+        finished = true;
         lateRetirement = retireWebSocketLeg(server.clock(), kj::mv(original.worker), std::move(ordinaryHandoffProof))
             .then([&clock = server.clock(), socket = kj::mv(binding.client)]() mutable {
           return retireWebSocketLeg(clock, kj::mv(socket));
@@ -5832,7 +5870,7 @@ private:
         co_await server.clock().afterDelay(10 * kj::MILLISECONDS);
       } else {
         if (!attempt->homeReady || attempt->binding == nullptr) {
-          sockets.recordHandoffDisposition("peer-home-unready");
+          finish("peer-home-unready");
           co_return;
         }
         if (!deferred) {
