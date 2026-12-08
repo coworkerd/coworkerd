@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { closeSync, openSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -58,7 +58,7 @@ export async function eventually(description, probe, { timeout = 30000, interval
 export class Cluster {
   constructor(directory, kernel, signal, {
     holdPeerAcks = false, durableFixtureNodes = [], membership, confirmTimeoutMs, versionDrainTimeoutMs,
-    controlDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
+    controlDurableLifecycle = false, writableDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
     budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
     databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false, ordinaryJoinGateNode, ordinaryTestBinary,
     composeOverlay, useComposeNodeConfig = false, daemonSampleFixture = false, fourNodes = false,
@@ -86,6 +86,7 @@ export class Cluster {
     this.peerAckGate = holdPeerAcks ? join(directory, 'peer-acks') : null;
     this.fatalTestBinary = fatalTestBinary;
     this.fatalControl = fatalTestBinary ? join(directory, 'fatal-control') : null;
+    this.writableDurableLifecycle = writableDurableLifecycle;
     this.durableLifecycleGate = controlDurableLifecycle ? join(directory, 'durable-lifecycle') : null;
     this.ordinaryJoinGateNode = ordinaryJoinGateNode;
     this.ordinaryJoinGate = ordinaryJoinGateNode ? join(directory, 'ordinary-join') : null;
@@ -180,7 +181,13 @@ export class Cluster {
   async start() {
     if (this.peerAckGate) await mkdir(this.peerAckGate, { mode: 0o755 });
     if (this.fatalControl) await mkdir(this.fatalControl, { mode: 0o755 });
-    if (this.durableLifecycleGate) await mkdir(this.durableLifecycleGate, { mode: 0o755 });
+    if (this.durableLifecycleGate) {
+      await mkdir(this.durableLifecycleGate, { mode: 0o755 });
+      // The container runs as UID 10001, which differs from the Linux runner.
+      // Explicit chmod also survives the host umask. Only this per-test scratch
+      // directory is shared for node-written markers and host-written gates.
+      if (this.writableDurableLifecycle) await chmod(this.durableLifecycleGate, 0o777);
+    }
     if (this.ordinaryJoinGate) await mkdir(this.ordinaryJoinGate, { mode: 0o755 });
     if (this.daemonSampleDirectory) await mkdir(this.daemonSampleDirectory, { mode: 0o755 });
     const overrides = {};
@@ -296,7 +303,7 @@ export class Cluster {
       if (this.durableLifecycleGate && this.durableFixtureNodes.has(node)) {
         const gate = '/tmp/cluster-test-durable-lifecycle';
         overrides[node].environment.COWORKERD_DO_TEST_LIFECYCLE_DIR = gate;
-        overrides[node].volumes.push({ type: 'bind', source: this.durableLifecycleGate, target: gate, read_only: true });
+        overrides[node].volumes.push({ type: 'bind', source: this.durableLifecycleGate, target: gate, read_only: !this.writableDurableLifecycle });
       }
       if (this.peerAckGate) {
         const gate = '/tmp/cluster-test-peer-acks';

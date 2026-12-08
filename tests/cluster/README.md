@@ -59,6 +59,31 @@ For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally l
 `COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
 from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
 
+### Busy WebSocket handoff
+
+All twelve cases below run in the default suite:
+
+- `websocket-parked-busy-local`, `websocket-parked-busy-forwarded`,
+  `websocket-parked-busy-home-peer`, and `websocket-parked-busy-two-peers` cover the four routes.
+- `websocket-parked-busy-local-long` and `websocket-parked-busy-home-peer-long` hold the write for
+  35 seconds, beyond the upgrade request's 30-second drain limit.
+- `websocket-parked-busy-local-park` parks the home during deferral and waits for adoption before commitment.
+- `websocket-parked-busy-local-client`, `websocket-parked-busy-local-object`,
+  `websocket-parked-busy-home-peer-client`, and `websocket-parked-busy-home-peer-object` close from
+  either end during deferral; `websocket-parked-busy-two-peers-lost-leg` loses the forwarded ingress.
+
+The per-test lifecycle scratch directory is mounted writable for these cases and permits writes
+from the container UID (10001), which may differ from the host runner UID. When the node holds an actual relay write
+at `hold-socket-handoff-write`, it writes `socket-handoff-write-held` and removes
+`hold-socket-handoff-ack` in the same event-loop turn. The harness observes that marker; it does not
+query a node log or release the acknowledgement within the two-second proof window. Both original
+proofs match before that window ends, while the write remains held past it.
+
+The successful handoff cases check the deferred disposition, unrelated-request progress, commitment
+at a quiet boundary, and ordered numbered messages sent while the gate is released. Close/lost-leg
+cases check the terminal disposition and waiter cleanup instead of commitment. All cases check the
+original close code and reason where applicable, one home terminal event, and released socket/frame charges.
+
 ### Object storage compatibility
 
 Download the [Coworkerd release](https://github.com/coworkerd/coworkerd/releases/tag/v0.6.0), verify its
