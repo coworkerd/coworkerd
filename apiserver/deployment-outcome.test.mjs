@@ -82,7 +82,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     storage: { endpoint, bucket: 'coworkerd', connectTimeoutMs: 100, readTimeoutMs: 100,
       createTimeoutMs: 100, max503Retries: 0 },
     secrets: { keyFile },
-    control: { listenAddress: `127.0.0.1:${port}`, adminCredential: 'fixture-admin', pollIntervalMs: 3600000 },
+    control: { listenAddress: `127.0.0.1:${port}`, adminCredential: 'fixture-admin-token', pollIntervalMs: 3600000 },
   }));
   const child = spawn(binary, ['--config', config], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let logs = '';
@@ -99,7 +99,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   });
   const request = async (path, method = 'GET', body) => {
     const response = await fetch(`http://127.0.0.1:${port}/v1/${path}`, {
-      method, body, headers: { authorization: 'Bearer fixture-admin' }, signal: t.signal,
+      method, body, headers: { authorization: 'Bearer fixture-admin-token' }, signal: t.signal,
     });
     return { status: response.status, body: await response.json() };
   };

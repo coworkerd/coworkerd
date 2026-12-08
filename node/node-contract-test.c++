@@ -2275,8 +2275,11 @@ void manifestWriteOutcomes() {
       kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
           kj::AsyncInputStream& input, Response& response) override {
         std::string target = url.cStr(), key = target.substr(0, target.find('?'));
-        KJ_REQUIRE(key.starts_with("/coworkerd/"));
-        key.erase(0, std::string("/coworkerd/").size());
+        if (key == "/coworkerd") key.clear();
+        else {
+          KJ_REQUIRE(key.starts_with("/coworkerd/"));
+          key.erase(0, std::string("/coworkerd/").size());
+        }
         kj::HttpHeaders answerHeaders(table);
         uint status = 200;
         std::string bytes;
@@ -2297,6 +2300,8 @@ void manifestWriteOutcomes() {
               (fault == Fault::UNREADABLE_INDEX && key == indexRevision)) && objects.contains(key)) status = 503;
           else if (auto found = objects.find(key); found != objects.end()) bytes = found->second;
           else status = 404;
+        } else if (method == kj::HttpMethod::HEAD) {
+          status = objects.contains(key) ? 200 : 404;
         } else if (method == kj::HttpMethod::PUT) {
           auto data = co_await input.readAllText();
           bool conditional = false;
