@@ -150,7 +150,9 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     control: { listenAddress: '127.0.0.1:0', adminCredential: 'fixture-admin-token', pollIntervalMs: 3600000 },
   }));
   child = spawn(binary, ['--config', config], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  exited = once(child, 'exit');
+  // `close` follows exit and draining both output pipes, so the stopped event
+  // is available when the successful shutdown is checked below.
+  exited = once(child, 'close');
   // A failed spawn is also reported by the readiness wait.
   void exited.catch(() => {});
   child.stderr.on('data', data => { logs += data; });
@@ -265,4 +267,14 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   assert.ok(!objects.has(`tenants/${tenant}/manifest/${'7'.padStart(20, '0')}`));
   const limitsIndexKey = [...objects.keys()].filter(key => /^cluster\/tenants\/\d+$/.test(key)).sort().at(-1);
   assert.equal(JSON.parse(objects.get(limitsIndexKey)).tenants[tenant].manifestRev, 6);
+
+  // A passing request path must also shut down cleanly. SIGKILL is only the
+  // after-hook's recovery for a failed test, never evidence of a healthy stop.
+  await step('control plane graceful stop', async () => {
+    child.kill('SIGTERM');
+    const [code, signal] = await exited;
+    assert.equal(signal, null, 'control plane must exit normally after SIGTERM');
+    assert.equal(code, 0, 'control plane must exit successfully after SIGTERM');
+    assert.match(logs, /^\[control\] \{"event":"stopped"\}/m);
+  }, 3000);
 });
