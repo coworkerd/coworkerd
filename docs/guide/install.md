@@ -660,6 +660,15 @@ All fields are in `ServerConfig` of the source `common/schema/coworkerd.capnp`. 
 `maxWorkerCpuMs` and `maxWorkerMemoryMiB`; when absent, the tenant's default limits, and when those are absent, the node's `cpuLimitMs` and `memoryLimitMiB`), recorded in the tenant's manifest with the active version.
 **Nodes apply them per Worker**: each isolate in the same workerd process uses its own Worker's limits (the state endpoint's `workerLimits` shows the value in effect as `applied`, for each Worker whose own or tenant's limits apply, at most 256 per tenant); a Worker for which neither it nor its tenant names a limit uses the node's configuration. The process-wide WebAssembly memory limit of a generation is the largest memory limit named for any Worker of the deployment (its own, else its tenant's default), or the node's `memoryLimitMiB` if that is larger; a newly started generation starts with it.
 
+To set limits on the first deployment, use Wrangler `limits.cpu_ms` for CPU and
+`cowctl deploy --memory-mib 256` for memory. They must fit the tenant's ceilings. The upload API accepts
+`workers[].limits: {"cpuMs":2000,"memoryMiB":256}` with `?activate=true`; a staged version can be activated with
+`POST .../versions/{v}:activate` and `{"limits":{"cpuMs":2000,"memoryMiB":256}}`.
+The supplied object replaces both fields: an omitted field or `null` inherits the tenant default, then the node's.
+Without a limits object, a deploy or rollback keeps the Worker's current limits. An upload without activation refuses
+limits; they are not saved for later. Every trial load uses the limits its successful activation would leave in effect,
+and only a successful trial permits the pointer and limits to be written together. A failed trial preserves both.
+
 If stateless calls to the same Worker share a promise, a CPU limit that interrupts one call's microtask checkpoint can discard another call's continuation queued there. The other call keeps its own context and CPU meter and can reach its own deadline if nothing wakes it.
 
 **Environment variable overrides** (take precedence over the configuration file): `COWORKERD_MANAGEMENT_TOKEN`, `COWORKERD_ADMIN_CREDENTIAL` (control plane), `COWORKERD_SECRETS_KEY_FILE`, `COWORKERD_PEER_KEY_FILE`, `COWORKERD_DRAIN_TIMEOUT_MS`, `COWORKERD_LOAD_CHECK` (`0`/`1`),

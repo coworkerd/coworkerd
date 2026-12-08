@@ -63,6 +63,7 @@ void activationLimits() {
   KJ_REQUIRE(active->limits == (WorkerLimits{500, 0}), "same-version activation replaces both limits");
   KJ_REQUIRE(activationTrialLimits(manifest, first.workerId) == (WorkerLimits{500, 128}));
   // The tenant ceiling was lowered since the earlier check/trial. No part of this write may apply.
+  KJ_REQUIRE(workerLimitsRefusal(*manifest.record, WorkerLimits{500, 0}).empty());
   manifest.record->quotas.maxWorkerCpuMs = 400;
   const auto lowered = tenantManifestJson(manifest);
   refuses([&] { activateWorker(manifest, first.workerId, next, WorkerLimits{500, 0}); }, "maxWorkerCpuMs:");

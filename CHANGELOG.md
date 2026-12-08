@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A Worker's CPU and memory limits can be set with its first activating upload, or when activating a staged version.
+  Trial loading uses the requested limits within tenant ceilings; a failed trial preserves the previous version and
+  limits. Deploys without limits and rollbacks keep the Worker's current values. Wrangler `limits.cpu_ms` is accepted,
+  and `cowctl deploy --memory-mib N` sets memory. An upload without activation refuses limits.
+  [#275](https://github.com/coworkerd/coworkerd/issues/275)
+
 - A call that keeps allocating without returning to the host, such as an optimized loop that retains arrays through
   builtins alone, ends as `MEMORY_LIMIT_EXCEEDED`, in a Worker and in a Durable Object, and its process goes on
   serving the other tenants. Its heap ends above the memory limit by at most one young generation of V8 (64 MiB) and

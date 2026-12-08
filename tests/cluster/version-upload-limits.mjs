@@ -90,6 +90,17 @@ export async function versionUploadLimits(cluster, suffix = '') {
     assert.equal((await activate('first', 'v1', { limits }, 400)).code, 'INVALID_REQUEST');
   }
   assert.deepEqual(await read('first'), state);
+  const cli = join(cluster.directory, `${tenant.name}-cli`);
+  await mkdir(cli);
+  await writeFile(join(cli, 'index.js'), cpuLoad);
+  await writeFile(join(cli, 'wrangler.json'), JSON.stringify({ name: 'cli', main: 'index.js',
+    compatibility_date: '2026-10-01', limits: { cpu_ms: 2000 } }));
+  await writeFile(join(cli, 'cowctl.json'), JSON.stringify({ tenant: tenant.name, worker: 'cli', controlPlane: cluster.urls.apiserver }));
+  await cluster.runCowctl(['deploy', '--version', 'v1', '--memory-mib', '256', '--no-wait'], { cwd: cli, token: tenant.token });
+  assert.deepEqual((await read('cli')).limits, good);
+  await assert.rejects(cluster.runCowctl(['deploy', '--version', 'v2', '--no-activate'], { cwd: cli, token: tenant.token }),
+    /upload without activation takes no limits/);
+  assert.equal((await read('cli')).versions.length, 1);
 }
 
 const cpuLoad = `
