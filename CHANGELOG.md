@@ -33,6 +33,12 @@
   set `legacy_module_registry`. What a Worker sees on the new registry is in section 3 of the
   [compatibility scope](docs/guide/compat.md).
   [#369](https://github.com/coworkerd/coworkerd/issues/369)
+- `cowctl` runs Wrangler with its banner hidden, and so without the update check that comes with the banner: a request
+  to the npm registry for Wrangler's latest version. Up to 0.6.2 a build made that request unless Wrangler had made it
+  within the hour, and the build, and so `cowctl deploy`, did not end before the request had: a registry that answered
+  slowly or not at all held the deploy. Wrangler still makes the request when the configuration has a field it does
+  not know, for example an empty one that `cowctl` ignores with a notice.
+  [#372](https://github.com/coworkerd/coworkerd/issues/372)
 
 ## 0.6.2 (2026-12-06)
 
