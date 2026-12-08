@@ -3798,9 +3798,10 @@ public:
     return serverConfig.serverId + "." + epoch() + "-trial-" + std::to_string(nextTrialSequence++);
   }
   OpenEvent openTrial(const VersionDefinition& version, const std::shared_ptr<coworkerd::ProcessCall>& process,
-      const std::string& invocationId, double deadline) {
+      const std::string& invocationId, double deadline, const coworkerd::WorkerLimits* limits = nullptr) {
     auto descriptor = encodeDescriptor(version, invocationId, invocationId, 0, 0, 0, deadline,
-        std::make_shared<const VersionPins>(), *process, serverConfig.serverId, "", true);
+        std::make_shared<const VersionPins>(), *process, serverConfig.serverId, "", true,
+        false, {}, false, nullptr, nullptr, {}, nullptr, limits);
     process->workerId = version.workerId; process->versionId = version.versionId;
     process->invocationId = invocationId; process->treeId = invocationId;
     return runtime.open(process, descriptor, version.definitionHash);
@@ -3847,7 +3848,8 @@ private:
       const std::string& ingressServerId, const std::string& entrypoint, bool trial = false,
       bool loadCheck = false, const std::string& sourceInvocationId = {}, bool coldLoaded = false,
       const DurableTarget* durable = nullptr, const coworkerd::RootDispatch* root = nullptr,
-      const std::string& dispatchReceipt = {}, const coworkerd::DurableLog* durableLog = nullptr) const {
+      const std::string& dispatchReceipt = {}, const coworkerd::DurableLog* durableLog = nullptr,
+      const coworkerd::WorkerLimits* trialLimits = nullptr) const {
     auto encodeJson = [&](rpc::InvocationDescriptor::Reader descriptor) {
       capnp::MallocMessageBuilder message(128);
       auto json = message.initRoot<capnp::JsonValue>();
@@ -3924,7 +3926,8 @@ private:
     descriptor.setColdLoaded(coldLoaded);
     // The threaded loader uses these limits when identifying and creating the isolate.
     // A zero limit selects the process default.
-    auto limits = namedLimits(version.workerId);
+    // An activating deployment supplies its prospective limits without changing live Worker state.
+    auto limits = trialLimits ? *trialLimits : namedLimits(version.workerId);
     if (process.threadedDurableRole()) {
       limits.cpuMs = std::min(limits.cpuMs, coworkerd::ProcessPoolConfig::DURABLE_CPU_CEILING_MS);
     }
@@ -10393,7 +10396,8 @@ private:
 // "contentHash" (lets the definition be fetched from the object store),
 // "revision" (the tenant index's revision that published it, which this Server's view
 // must reach first), "timeoutMs" (whole trial, default 5000) and "routed"
-// (the Worker has routes, so its default export must serve fetch). The answer
+// (the Worker has routes, so its default export must serve fetch), and "limits"
+// (the prospective CPU/memory budget; absent fields select node defaults). The answer
 // is 200 with a verdict, 400 for a malformed request.
 //
 // Verdict categories: MISSING_MODULE, SYNTAX_ERROR, TOP_LEVEL_THROW,
@@ -10413,6 +10417,8 @@ struct TrialRequest {
   uint64_t revision = 0;
   uint32_t timeoutMs = 5000;
   bool routed = false;
+  // Worker and tenant inheritance is resolved by the control plane; zero uses the node default.
+  std::optional<coworkerd::WorkerLimits> limits;
 };
 
 class TrialService final {
@@ -10478,6 +10484,8 @@ private:
       } else if (name == "routed") {
         KJ_REQUIRE(value.isBoolean(), "routed must be a boolean");
         request.routed = value.getBoolean();
+      } else if (name == "limits") {
+        request.limits = coworkerd::readWorkerLimits(value);
       } else KJ_FAIL_REQUIRE("unknown field", name.c_str());
     }
     KJ_REQUIRE(coworkerd::workerFullName(request.workerId) && safeName(request.versionId), "invalid workerId or versionId");
@@ -10491,10 +10499,10 @@ private:
 
   kj::Promise<std::string> probe(const VersionDefinition& version,
       const std::shared_ptr<coworkerd::ProcessCall>& process, const std::string& invocationId,
-      double deadline) {
+      double deadline, const coworkerd::WorkerLimits* limits) {
     auto opened = [&] {
       try {
-        return server.openTrial(version, process, invocationId, deadline);
+        return server.openTrial(version, process, invocationId, deadline, limits);
       } catch (const ProcessUnavailable& error) {
         // Nothing was sent (the secret dictionary could not take the values): this node's condition, not the code's.
         auto failure = KJ_EXCEPTION(DISCONNECTED, "not sent", error.reason.c_str());
@@ -10599,10 +10607,14 @@ private:
         generation = process->generation;
         dispatched = true;
         const auto probeStarted = monotonicTimeMs();
+        auto applied = request.limits.value_or(server.effectiveLimits(request.workerId));
+        if (!applied.cpuMs) applied.cpuMs = server.cpuLimitMs();
+        if (!applied.memoryMiB) applied.memoryMiB = server.memoryLimitMiB();
+        applied.cpuMs = std::min(applied.cpuMs, 300000u);
         std::string report, failure, notSent;
         bool timedOut = false;
         try {
-          report = co_await probe(*version, process, invocationId, deadline);
+          report = co_await probe(*version, process, invocationId, deadline, request.limits ? &*request.limits : nullptr);
         } catch (const kj::Exception& error) {
           if (error.getDetail(TRIAL_NOT_SENT_DETAIL) != kj::none) notSent = "this node's secret dictionary cannot take the version's secret values now";
           else failure = error.getDescription().cStr();
@@ -10688,7 +10700,6 @@ private:
             dispatched = false;
             verdict = {"UNAVAILABLE", "", "native process admission budget is full; nothing executed"};
           } else {
-            const auto applied = server.effectiveLimits(request.workerId);
             verdict = classifyTrialFailure(string("stage"), string("name"), string("message"), cpuExceeded, memoryExceeded,
                     applied.cpuMs, applied.memoryMiB, coworkerd::nodeCompatibilityEnabled(version->compatibilityDate, version->compatibilityFlags));
           }
