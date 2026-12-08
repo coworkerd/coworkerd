@@ -57,7 +57,7 @@ public:
     } else KJ_FAIL_REQUIRE("unexpected store method");
     kj::HttpHeaders answerHeaders(table);
     auto output = response.send(status, "fixture", answerHeaders, uint64_t(bytes.size()));
-    co_await output->write(kj::arrayPtr(bytes.data(), bytes.size()).asBytes());
+    if (!bytes.empty()) co_await output->write(kj::arrayPtr(bytes.data(), bytes.size()).asBytes());
   }
 private:
   const kj::HttpHeaderTable& table;
