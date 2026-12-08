@@ -696,9 +696,11 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
     auto attemptInput = co_await input(base, state.stateOf(tenant, &base));
     planned = plan(operation, next, state, attemptInput, options);
     // A concurrent PATCH/default update must not commit a budget different from the successful trial's.
-    for (const auto& worker : preview.trialLoaded)
-      if (planned.trialLimits.at(worker) != preview.trialLimits.at(worker))
+    for (const auto& worker : preview.trialLoaded) {
+      const auto current = planned.trialLimits.find(worker);
+      if (current == planned.trialLimits.end() || current->second != preview.trialLimits.at(worker))
         failConflict("activation limits changed during trial load; retry the activation");
+    }
   }, !options.publishOnly, options.maxRetries + 1);
   // The objects this write found there, once more now that its manifest names them: one a cleanup removed meanwhile is
   // written again.
