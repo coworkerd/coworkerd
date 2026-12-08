@@ -31,7 +31,7 @@ import { cpuLimitOptimizedLoops, memoryLimitObject, memoryLimitResizable, memory
 import { forwardedWebSocket } from './forwarded-websocket.mjs';
 import { durableWebSocketAdmission, forwardedWebSocketAdmission, webSocketResourceAdmission }
   from './websocket-resource-admission.mjs';
-import { forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle }
+import { forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle, parkedWebSocketBusyHandoff }
   from './parked-websocket.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
@@ -266,6 +266,24 @@ function defaultSuites() {
       configureNode: () => ({ ...configureLocalHttpRelay(), quarantineProcesses: 0, drainTimeoutMs: 15000 }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
     } },
+    ...[['local', 0], ['forwarded', 0], ['home-peer', 0], ['two-peers', 0],
+      ['local', 35000], ['home-peer', 35000], ['local', 0, true],
+      ['local', 0, false, 'client'], ['local', 0, false, 'object'],
+      ['home-peer', 0, false, 'client'], ['home-peer', 0, false, 'object'],
+      ['two-peers', 0, false, 'lost-leg']].map(([route, holdMs, park, ending]) => ({
+      selected: [[`websocket-parked-busy-${route}${holdMs ? '-long' : park ? '-park' : ending ? '-' + ending : ''}`,
+        cluster => parkedWebSocketBusyHandoff(cluster, route, { holdMs, park, ending })]],
+      options: {
+        singleNode: route === 'local', controlDurableLifecycle: true, writableDurableLifecycle: true,
+        nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
+        durableFixtureNodes: ['node-1', 'node-2', 'node-3'],
+        configureNode: node => ({
+          ingressPlacement: (route === 'forwarded' || route === 'two-peers') && node === 'node-1',
+          placement: { homeProbability: 1 },
+          processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
+        }),
+      },
+    })),
     { selected: [['websocket-parked-lifecycle', cluster => checkNativeDurableEvents(cluster, 'socket', 4,
       parkedWebSocketLifecycle)]], options: {
       singleNode: true,

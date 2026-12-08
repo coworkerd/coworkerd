@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- An untouched WebSocket passed through an ordinary Worker from a hibernatable Durable Object can hand off to
+  the node after its initial two-second window was busy. Once both original proofs have matched, the node waits
+  for the same live route to reach a frame boundary, then releases the ordinary response bridge. Missing or
+  refused proofs keep their existing behavior. Deferred routes retain the ordinary context, socket-held invocation
+  lease and both relays until commitment or close; the upgrade request's 30-second drain does not end this wait.
+  A parked home can wake and finish the same handoff. Closing, fencing, a lost lease or leg/session, or a refused
+  peer release ends the attempt and releases its waiter. The peer home's HTTP request is released at the first
+  safe boundary and stays released if another write delays commitment. State replaces `local-leg-busy` and
+  `peer-leg-busy` with `local-deferred-busy` and `peer-deferred-busy`; it adds `peer-binding-ended`,
+  `local-deferred-client-ended` and `local-deferred-home-ended` terminal outcomes. Up to 0.6.2 a busy first window
+  kept that bridge for the life of the connection. [#291](https://github.com/coworkerd/coworkerd/issues/291)
+
 - A deployment or activation whose storage write may have applied answers `DEPLOYMENT_OUTCOME_UNKNOWN`
   when its result cannot be confirmed, including index contention after the manifest committed. `cowctl`
   exits with 3 and prints the same-version deploy or rollback command that is safe to repeat; an absent
