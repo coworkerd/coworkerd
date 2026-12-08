@@ -884,7 +884,8 @@ export async function parkedWebSocketBusyHandoff(cluster, route) {
     await eventually('the busy connection crosses its first handoff deadline', async () => {
       const state = await cluster.state(execution);
       assert.equal(state.webSockets.handoffProofs[peer ? 'peer-matched' : 'matched'], 1);
-      assert.equal(state.webSockets.handoffDispositions[deferred], 1);
+      assert.equal((state.webSockets.handoffDispositions[deferred] ?? 0) +
+        (state.webSockets.handoffDispositions[peer ? 'peer-leg-busy' : 'local-leg-busy'] ?? 0), 1);
       assert.equal(state.webSockets.handoffDispositions[committed] ?? 0, 0);
     }, { interval: 25, timeout: 8000 });
     assert.deepEqual(await request(cluster.urls[ingress], `/${tenant.name}/${worker}/health`),
@@ -895,6 +896,7 @@ export async function parkedWebSocketBusyHandoff(cluster, route) {
     await eventually('the quiet connection commits after the first window', async () => {
       const state = await cluster.state(execution);
       assert.equal(state.webSockets.handoffDispositions[committed], 1);
+      assert.equal(state.webSockets.handoffDispositions[deferred], 1);
       assert.equal(state.webSockets.handoffDispositions[peer ? 'peer-leg-busy' : 'local-leg-busy'] ?? 0, 0);
     });
     await eventually('the ordinary context retires while the connection stays open', async () => {
