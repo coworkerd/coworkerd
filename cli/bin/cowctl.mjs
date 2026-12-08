@@ -447,8 +447,9 @@ async function deploy(args) {
         if (error.code === "VERSION_EXISTS" && !options.version && attempt < 5) { version = `v${++number}`; continue; }
         if (error.code === "DEPLOYMENT_OUTCOME_UNKNOWN") {
           throw new Failure(`deploy outcome unknown: version ${version} may have been applied.\n` +
-            `Check cowctl versions --tenant ${tenant} --worker ${worker} before another deploy; do not assume nothing changed.`,
-          { detail: error.detail });
+            `It is safe to repeat the same package and options with cowctl deploy --version ${version} --tenant ${tenant} --worker ${worker}.\n` +
+            `Keep the same version; cowctl versions reads a mirror, so an absent entry does not prove the write failed.`,
+          { code: 3, detail: error.detail });
         }
         if (error.code === "QUOTA_EXCEEDED") throw new Failure(`deploy refused: tenant ${tenant}'s quota: ${error.message.replace(/^QUOTA_EXCEEDED: /, "")}`);
         if (error.code === "HOSTNAME_NOT_OWNED") throw new Failure(`deploy refused: ${error.message.replace(/^HOSTNAME_NOT_OWNED: /, "")}`);
@@ -520,8 +521,9 @@ async function rollback(args) {
   } catch (error) {
     if (error.code === "DEPLOYMENT_OUTCOME_UNKNOWN") {
       throw new Failure(`rollback outcome unknown: version ${version} may be active.\n` +
-        `Check cowctl versions --tenant ${tenant} --worker ${worker} before another activation; do not assume nothing changed.`,
-      { detail: error.detail });
+        `It is safe to repeat cowctl rollback ${version} --tenant ${tenant} --worker ${worker}.\n` +
+        `cowctl versions reads a mirror, so an absent entry does not prove the activation failed.`,
+      { code: 3, detail: error.detail });
     }
     if (error.code === "LOAD_FAILED") throw new Failure(`rollback refused: ${version} does not load: ${error.detail?.message ?? error.message}`);
     throw new Failure(`rollback failed: ${error.message}`);

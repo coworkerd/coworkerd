@@ -329,12 +329,13 @@ kj::Promise<ManifestStore::Written> ManifestStore::writeTenant(std::string name,
   Written result;
   result.submittedAtUnixMs = nowMs();
   auto completeAttempt = [&](const TenantManifest& base) -> kj::Promise<void> {
+    bool reverted = false;
     try {
-      co_await complete(name, base, result);
+      co_await complete(name, base, result, reverted);
     } catch (kj::Exception& error) {
       // The manifest already exists. A failed hint or index cannot prove the
       // deployment was not applied, even when this request was an idempotent retry.
-      if (isStorageFailure(error)) markWriteOutcomeUnknown(error);
+      if (!reverted) markWriteOutcomeUnknown(error);
       throw;
     }
   };
@@ -390,7 +391,7 @@ kj::Promise<ManifestStore::Written> ManifestStore::writeTenant(std::string name,
 
 // A tenant's revision made visible: its hint, then the index -- a failure of either thrown (the store's: the write is not
 // done; the revision stays and is completed later) -- then the index's verdict on it.
-kj::Promise<void> ManifestStore::complete(const std::string& name, const TenantManifest& base, Written& result) {
+kj::Promise<void> ManifestStore::complete(const std::string& name, const TenantManifest& base, Written& result, bool& reverted) {
   const auto revision = result.manifest.revision;
   if (result.changed || hintPending.contains(name)) co_await writeTenantHint(name, revision);
   auto entry = tenantIndex.tenants.find(name);
@@ -411,6 +412,7 @@ kj::Promise<void> ManifestStore::complete(const std::string& name, const TenantM
   if (auto refused = indexRefusals.find(name); refused != indexRefusals.end() && refused->second.first == revision) {
     const auto reason = refused->second.second;
     co_await revert(name, base);
+    reverted = true;
     failConflict(reason + "; nothing written");
   }
   auto now = tenantIndex.tenants.find(name);

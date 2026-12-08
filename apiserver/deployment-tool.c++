@@ -1110,6 +1110,16 @@ kj::Promise<std::string> controlActivate(ControlContext& context, std::string wo
       auto state = context.state.stateOf(tenantOf(workerId), &manifest);
       const auto* worker = state.worker(workerId);
       if (worker && worker->valid && worker->versionId == versionId) {
+        // The mirror can already hold the pointer while its hint/index write
+        // failed. A same-version retry must finish that publication too.
+        try {
+          co_await context.state.writeTenant(tenantOf(workerId), [](TenantManifest&) -> kj::Promise<void> {
+            co_return;
+          }, true);
+        } catch (kj::Exception& error) {
+          if (isWriteOutcomeUnknown(error)) markDeploymentOutcomeUnknown(error);
+          throw;
+        }
         co_return controlSuccess("{\"operation\":\"activate\",\"unchanged\":true,\"workerId\":" + quote(workerId) +
             ",\"versionId\":" + quote(versionId) + ",\"readRevision\":\"" + std::to_string(context.state.index().revision) + "\"}");
       }

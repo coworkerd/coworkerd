@@ -3,9 +3,10 @@
 ## Unreleased
 
 - A deployment or activation whose storage write may have applied answers `DEPLOYMENT_OUTCOME_UNKNOWN`
-  when its result cannot be confirmed. `cowctl` names the attempted version and asks the operator to inspect
-  it before another deploy or activation. A confirmed read-back still succeeds; a failure before the write
-  keeps `STORAGE_UNAVAILABLE`. [#344](https://github.com/coworkerd/coworkerd/issues/344)
+  when its result cannot be confirmed, including index contention after the manifest committed. `cowctl`
+  exits with 3 and prints the same-version deploy or rollback command that is safe to repeat; an absent
+  version in the control plane's mirror does not prove failure. A confirmed read-back still succeeds;
+  a failure before the write keeps `STORAGE_UNAVAILABLE`, and a confirmed revert keeps `CONFLICT`. [#344](https://github.com/coworkerd/coworkerd/issues/344)
 
 - A missing `node:*` import with Node compatibility enabled is reported as `UNSUPPORTED_NODE_MODULE`,
   with the missing module's name, instead of incorrectly asking for `nodejs_compat`. The classification

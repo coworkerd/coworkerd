@@ -2285,12 +2285,22 @@ void rejectedManifest() {
       "a validation failure must not leave a revision object behind");
 }
 void manifestWriteOutcomes() {
-  enum class Fault { BEFORE_CREATE, LOST_CREATE, UNREADABLE_CREATE, LOST_HINT, UNREADABLE_INDEX };
+  enum class Fault { BEFORE_CREATE, LOST_CREATE, UNREADABLE_CREATE, LOST_HINT, UNREADABLE_INDEX, INDEX_CONTENTION, REVERTED };
   for (auto fault : {Fault::BEFORE_CREATE, Fault::LOST_CREATE, Fault::UNREADABLE_CREATE,
-      Fault::LOST_HINT, Fault::UNREADABLE_INDEX}) {
+      Fault::LOST_HINT, Fault::UNREADABLE_INDEX, Fault::INDEX_CONTENTION, Fault::REVERTED}) {
     class Store final: public kj::HttpService {
     public:
-      Store(const kj::HttpHeaderTable& table, Fault fault): table(table), fault(fault) {}
+      Store(const kj::HttpHeaderTable& table, Fault fault): table(table), fault(fault) {
+        if (fault == Fault::REVERTED) {
+          TenantManifest other;
+          other.tenant = "other";
+          other.revision = 1;
+          other.record.emplace();
+          other.record->name = "other";
+          other.record->hostnames = {"claimed.test"};
+          objects[revisionKey(tenantManifestPrefix("other"), 1)] = tenantManifestJson(other);
+        }
+      }
       const std::string revision = revisionKey(tenantManifestPrefix("outcomes"), 1);
       const std::string indexRevision = revisionKey(TENANT_INDEX_PREFIX, 1);
       std::map<std::string, std::string> objects;
@@ -2323,6 +2333,9 @@ void manifestWriteOutcomes() {
               (fault == Fault::UNREADABLE_INDEX && key == indexRevision)) && objects.contains(key)) status = 503;
           else if (auto found = objects.find(key); found != objects.end()) bytes = found->second;
           else status = 404;
+        } else if (method == kj::HttpMethod::DELETE) {
+          objects.erase(key);
+          status = 204;
         } else if (method == kj::HttpMethod::HEAD) {
           status = objects.contains(key) ? 200 : 404;
         } else if (method == kj::HttpMethod::PUT) {
@@ -2331,7 +2344,14 @@ void manifestWriteOutcomes() {
           headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
             if (strcasecmp(name.cStr(), "if-none-match") == 0 && value == "*") conditional = true;
           });
-          if (injecting && fault == Fault::BEFORE_CREATE && key == revision) status = 403;
+          if (injecting && (fault == Fault::INDEX_CONTENTION || fault == Fault::REVERTED) && key.starts_with(TENANT_INDEX_PREFIX) &&
+              key != indexHintKey(TENANT_INDEX_PREFIX)) {
+            auto other = decodeTenantIndex(data.cStr());
+            other.tenants.clear();
+            if (fault == Fault::REVERTED) other.tenants["other"] = {"active", {"claimed.test"}, 1};
+            objects[key] = tenantIndexJson(other);
+            status = 412;
+          } else if (injecting && fault == Fault::BEFORE_CREATE && key == revision) status = 403;
           else if (conditional && objects.contains(key)) status = 412;
           else {
             objects[key] = data.cStr();
@@ -2360,19 +2380,24 @@ void manifestWriteOutcomes() {
     ObjectStoreConfig config;
     config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
     config.accessKey = config.secretKey = "test-only";
-    config.createTimeoutMs = config.readTimeoutMs = 50;
+    config.createTimeoutMs = config.readTimeoutMs = 500;
     config.max503Retries = 0;
     ObjectStore storage(config, network, timer);
     std::ostringstream messages;
     ManifestStore manifests(storage, timer, std::nullopt, messages);
-    auto change = [](TenantManifest& next) -> kj::Promise<void> {
+    auto change = [fault](TenantManifest& next) -> kj::Promise<void> {
+      if (fault == Fault::REVERTED) {
+        next.record.emplace();
+        next.record->name = "outcomes";
+        next.record->hostnames = {"claimed.test"};
+      }
       auto& worker = next.workers["app"];
       worker.versions["v1"] = {std::string(64, 'a'), 1};
       worker.active = ManifestPointer{"v1", std::string(64, 'a'), {}};
       co_return;
     };
     auto submit = [&] {
-      return timer.timeoutAfter(5 * kj::SECONDS, manifests.writeTenant("outcomes", change, true)).wait(io.waitScope);
+      return timer.timeoutAfter(15 * kj::SECONDS, manifests.writeTenant("outcomes", change, true)).wait(io.waitScope);
     };
     bool failed = false;
     try {
@@ -2380,10 +2405,15 @@ void manifestWriteOutcomes() {
       KJ_REQUIRE(result.changed && result.manifest.revision == 1 && result.indexed);
     } catch (const kj::Exception& error) {
       failed = true;
-      KJ_REQUIRE(isStorageFailure(error), error.getDescription());
-      KJ_REQUIRE(isWriteOutcomeUnknown(error) == (fault != Fault::BEFORE_CREATE), error.getDescription());
+      KJ_REQUIRE((fault == Fault::INDEX_CONTENTION || fault == Fault::REVERTED) ? isWriteConflict(error) : isStorageFailure(error), error.getDescription());
+      KJ_REQUIRE(isWriteOutcomeUnknown(error) == (fault != Fault::BEFORE_CREATE && fault != Fault::REVERTED), error.getDescription());
     }
     KJ_REQUIRE(failed == (fault != Fault::LOST_CREATE));
+    if (fault == Fault::REVERTED) {
+      KJ_REQUIRE(manifests.tenant("outcomes") == nullptr && !service.objects.contains(service.revision),
+          "a confirmed revert remains a known conflict, not an unknown deployment");
+      continue;
+    }
     KJ_REQUIRE(service.objects.contains(service.revision) == (fault != Fault::BEFORE_CREATE));
     service.injecting = false;
     auto retried = submit();

@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 const run = promisify(execFile);
 const cli = fileURLToPath(new URL('../bin/cowctl.mjs', import.meta.url));
 
-test('an unknown deployment or activation names the version to inspect and is not retried', { timeout: 30000 }, async t => {
+test('an unknown deployment or activation names the same-version retry and uses exit status 3 and is not retried', { timeout: 30000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'coworkerd-deploy-outcome-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   let code = 'DEPLOYMENT_OUTCOME_UNKNOWN';
@@ -49,15 +49,18 @@ test('an unknown deployment or activation names the version to inspect and is no
     cwd: directory, signal: t.signal,
     env: { ...process.env, COWCTL_TOKEN: 'fixture-only-token', WRANGLER_SEND_METRICS: 'false' },
   });
-  await assert.rejects(invoke(['deploy', '--no-wait', '--version', 'v1']), error => {
+  await assert.rejects(invoke(['deploy', '--no-wait']), error => {
     assert.match(error.stderr, /deploy outcome unknown: version v1 may have been applied/);
-    assert.match(error.stderr, /cowctl versions --tenant outcomes --worker app before another deploy/);
+    assert.equal(error.code, 3);
+    assert.match(error.stderr, /safe to repeat.*cowctl deploy --version v1 --tenant outcomes --worker app/);
+    assert.match(error.stderr, /absent entry does not prove/);
     assert.doesNotMatch(error.stdout, /^deployed /m);
     return true;
   });
   await assert.rejects(invoke(['rollback', 'v1', '--no-wait']), error => {
     assert.match(error.stderr, /rollback outcome unknown: version v1 may be active/);
-    assert.match(error.stderr, /cowctl versions --tenant outcomes --worker app before another activation/);
+    assert.equal(error.code, 3);
+    assert.match(error.stderr, /safe to repeat cowctl rollback v1 --tenant outcomes --worker app/);
     return true;
   });
   assert.deepEqual(writes, [
@@ -66,6 +69,7 @@ test('an unknown deployment or activation names the version to inspect and is no
   ]);
   code = 'STORAGE_UNAVAILABLE';
   await assert.rejects(invoke(['deploy', '--no-wait', '--version', 'v1']), error => {
+    assert.equal(error.code, 1);
     assert.match(error.stderr, /deploy failed: STORAGE_UNAVAILABLE/);
     assert.doesNotMatch(error.stderr, /outcome unknown/);
     return true;

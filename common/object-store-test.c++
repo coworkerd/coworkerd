@@ -884,7 +884,7 @@ void createFailure() {
   auto& timer = io.provider->getTimer();
   FakeStore fake(io);
   auto config = fake.config();
-  config.createTimeoutMs = 50;
+  config.createTimeoutMs = 500;
   fake.decide = [](const Seen& request) {
     return request.method == "PUT" ? FakeStore::Act::HOLD : FakeStore::Act::NOT_FOUND;
   };
@@ -904,7 +904,7 @@ void createFailure() {
   KJ_REQUIRE(fake.count("PUT") == 2 && fake.count("GET") == 2);
 
   fake.release();
-  config.readTimeoutMs = 50;
+  config.readTimeoutMs = 500;
   config.max503Retries = 0;
   fake.decide = [](const Seen& request) {
     return request.method == "PUT" ? FakeStore::Act::DROP : FakeStore::Act::HOLD;

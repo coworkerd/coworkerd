@@ -1704,6 +1704,11 @@ int runControlPlane(const std::vector<std::string>& args) {
   });
   auto address = io.provider->getNetwork().parseAddress(settings.listenAddress.c_str()).wait(io.waitScope);
   auto listener = address->listen();
+  // Port zero asks the OS to choose an unused port; report and advertise the
+  // bound endpoint, so callers need not reserve and release a port first.
+  if (settings.listenAddress.ends_with(":0"))
+    settings.listenAddress.replace(settings.listenAddress.rfind(':') + 1, std::string::npos,
+        std::to_string(listener->getPort()));
   std::cout << "[control] {\"event\":\"configuration\",\"version\":" << versionJson() << ",\"configFile\":\""
             << jsonEscape(settings.configFile) << "\",\"listenAddress\":\"" << jsonEscape(settings.listenAddress)
             << "\",\"storage\":{\"endpoint\":\""
