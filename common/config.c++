@@ -192,7 +192,6 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.peerListenAddress = root.getPeerListenAddress().cStr();
   result.initialPlacementHops = root.getInitialPlacementHops();
   result.ingressPlacement = root.getIngressPlacement();
-  result.memoryWatermarkEnabled = root.getMemoryWatermarkEnabled();
   result.memoryBudgetBytes = root.getMemoryBudgetBytes();
   result.hostCheck = {root.getHostCheck().getIntervalMs(), root.getHostCheck().getSampleMiB()};
   KJ_REQUIRE(result.hostCheck.intervalMs == 0 ||
@@ -209,7 +208,6 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.avoidMaxMs = placement.getAvoidMaxMs();
   result.rejectionAvoidMs = placement.getRejectionAvoidMs();
   result.connectBackoffMs = placement.getConnectBackoffMs();
-  result.loadBandForTest = placement.getLoadBandForTest().cStr();
   result.subcalls = placement.getSubcalls().cStr();
   KJ_REQUIRE(result.subcalls == "home" || result.subcalls == "local",
       "placement.subcalls is \"home\" or \"local\"", result.subcalls.c_str());
@@ -217,8 +215,6 @@ ServerConfig ServerConfig::load(const fs::path& path) {
       "placement durations must be positive");
   KJ_REQUIRE(std::isfinite(result.homeProbability) && result.homeProbability >= 0 && result.homeProbability <= 1,
       "homeProbability must be in [0, 1]");
-  KJ_REQUIRE(result.loadBandForTest == "green" || result.loadBandForTest == "yellow" || result.loadBandForTest == "red",
-      "invalid loadBandForTest");
   auto pool = root.getProcessPool();
   result.processPool = {pool.getCount(), pool.getInFlightLimit(), pool.getBasePort(),
     pool.getProbeIntervalMs(), pool.getStuckTimeoutMs(),

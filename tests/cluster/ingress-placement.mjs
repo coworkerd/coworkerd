@@ -3,6 +3,17 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, json, request } from './cluster.mjs';
 
 async function checkIngressPlacement(cluster, enabled) {
+  for (const node of cluster.nodes) {
+    const state = await cluster.state(node);
+    assert.ok(!('loadBand' in state.placement), 'retired band is absent from placement state');
+    assert.ok(!('effectiveBand' in state.memory) && !('thresholds' in state.memory),
+      'retired whole-node band is absent from memory state');
+    assert.equal(state.memory.daemonSampleIntervalMs, 500);
+    assert.equal(state.memory.daemonSampleMaxAgeMs, 1500);
+    assert.ok(state.memory.daemonBudgetBytes > 0, 'the daemon keeps its own memory budget');
+    assert.equal(state.memory.daemonClaimHeadroomBytes,
+      Math.min(Math.floor(state.memory.daemonBudgetBytes / 10), 512 * 1024 * 1024));
+  }
   const tenant = await cluster.tenant('ingress-placement');
   const worker = 'where';
   const workerId = `${tenant.name}/${worker}`;
@@ -68,6 +79,7 @@ async function placementLogs(cluster, workerId, tag) {
 function assertSoftRefusal(attempt, nodeId, code) {
   assert.equal(attempt.nodeId, nodeId);
   assert.equal(attempt.saturationFallback, false);
+  assert.ok(!('loadBand' in attempt.failure), 'retired band is absent from refusal JSON');
   assert.deepEqual({
     code: attempt.failure?.code, dispatched: attempt.failure?.dispatched, retryable: attempt.failure?.retryable,
   }, { code, dispatched: false, retryable: true });
@@ -186,13 +198,13 @@ export async function ingressPlacementSaturation(cluster) {
   assert.equal(json(await call(), 200, 'call finds an idle candidate').nodeId, idle);
   const attempts = (await placementLogs(cluster, workerId, 'attempt')).sort((a, b) => a.attempt - b.attempt);
   assert.equal(attempts.length, 3);
-  assertSoftRefusal(attempts[0], home, 'WORKER_SATURATED');
+  assertSoftRefusal(attempts[0], home, 'NODE_CPU_SATURATED');
   assertSoftRefusal(attempts[1], ingress, 'NODE_CPU_SATURATED');
   assert.equal(attempts[2].nodeId, idle);
   assert.equal(attempts[2].failure, null);
   const executions = await placementLogs(cluster, workerId, 'execution');
   assert.deepEqual(executions.map(row => [row.treeId, row.nodeId]), [[attempts[0].treeId, idle]]);
-  console.log(`Busy isolate on ${home}, full CPU on ${ingress}, executed once on ${idle}`);
+  console.log(`Full CPU on ${home} and ${ingress}, executed once on ${idle}`);
 
   // The ingress has a live peer connection from the successful call. Pause the receiver after
   // that connection was established so the next open goes unanswered.
@@ -203,7 +215,7 @@ export async function ingressPlacementSaturation(cluster) {
     const additional = (await placementLogs(cluster, workerId, 'attempt'))
       .filter(row => row.treeId !== attempts[0].treeId).sort((a, b) => a.attempt - b.attempt);
     assert.equal(additional.length, 3);
-    assertSoftRefusal(additional[0], home, 'WORKER_SATURATED');
+    assertSoftRefusal(additional[0], home, 'NODE_CPU_SATURATED');
     assertSoftRefusal(additional[1], ingress, 'NODE_CPU_SATURATED');
     assert.equal(additional[2].nodeId, idle);
     assert.equal(additional[2].failure?.code, 'RESULT_UNCERTAIN');
@@ -221,13 +233,13 @@ export async function ingressPlacementAllBusy(cluster) {
   const readRoots = () => Promise.all(candidates.map(async node =>
     (await cluster.state(node)).placement.inFlight.roots));
   for (const node of candidates) {
-    assert.equal(json(await call(), 200, 'all-busy fallback with tied load').nodeId, node);
+    assert.equal(json(await call(), 200, 'all-busy fallback with equal health priority').nodeId, node);
     await eventually('every root slot was released', async () => assert.deepEqual(await readRoots(), [0, 0, 0]));
   }
 
   const attempts = await placementLogs(cluster, workerId, 'attempt');
   assert.ok(attempts.every(row => row.nodeId !== skipped), 'fallback stays within the first-pass candidates');
-  const firstPass = [[home, 'WORKER_SATURATED'], [ingress, 'NODE_CPU_SATURATED'], [peer, 'WORKER_SATURATED']];
+  const firstPass = [[home, 'NODE_CPU_SATURATED'], [ingress, 'NODE_CPU_SATURATED'], [peer, 'NODE_CPU_SATURATED']];
   const fallbacks = attempts.filter(row => row.saturationFallback);
   assert.equal(fallbacks.length, candidates.length);
   for (const fallback of fallbacks) {
@@ -294,7 +306,7 @@ export async function ingressPlacementUnrelatedStreams(cluster) {
 
     for (const node of [home, ingress, peer]) {
       const response = json(await call(), 200, 'all-busy fallback with unrelated idle streams');
-      assert.equal(response.nodeId, node, 'an unrelated stream does not add to the hot Worker count');
+      assert.equal(response.nodeId, node, 'idle streams do not change CPU fallback priority');
       await eventually('the hot root released its slot and all idle streams remain', async () => {
         assert.equal(await readRoots(), streamCount);
         assert.equal((await cluster.state(home)).placement.inFlight.roots, 0);
@@ -306,50 +318,5 @@ export async function ingressPlacementUnrelatedStreams(cluster) {
       { timeout: 8000 });
   } finally {
     controller.abort();
-  }
-}
-
-export async function ingressPlacementLiveSaturation(cluster) {
-  const [home] = cluster.nodes;
-  const { workerId, call } = await placementWorker(cluster, { source: `export default { async fetch(request) {
-    let checksum = 1234;
-    if (new URL(request.url).searchParams.has('busy')) {
-      const until = Date.now() + 8500;
-      do {
-        for (let i = 0; i < 200_000_000; ++i)
-          checksum = (Math.imul(checksum ^ i, 1664525) + 1013904223) | 0;
-        await scheduler.wait(1);
-      } while (Date.now() < until);
-    }
-    return Response.json({ nodeId: request.cf.nodeId, checksum });
-  } };` });
-  assert.equal(json(await call(), 200, 'warm call').nodeId, home);
-  const read = async () => {
-    const state = await cluster.state(home);
-    const process = state.processes.entries.find(entry => entry.processClass === 'ordinary');
-    const isolate = process?.lifecycle?.residentWorkers.find(row => row.workerId === workerId && row.versionId === 'v1');
-    assert.ok(isolate?.isolateBusy, 'the kernel must publish the busy reading');
-    return { permille: isolate.isolateBusy.permille, instance: isolate.instance,
-      softRefusals: state.placement.rejections.WORKER_SATURATED ?? 0 };
-  };
-  const warm = await eventually('the warm isolate has a busy-time reading', read);
-  const busyCall = call('?busy');
-  busyCall.catch(() => {});
-  try {
-    const busy = await eventually('the serving isolate crosses the threshold', async () => {
-      const reading = await read();
-      assert.equal(reading.instance, warm.instance);
-      assert.ok(reading.permille >= 900, `sample was ${reading.permille} permille`);
-      return reading;
-    }, { timeout: 6500, interval: 100 });
-
-    // Let the node's once-per-second reader observe the kernel publication.
-    await delay(1250);
-    const { nodeId: peer } = json(await call(), 200, 'probe while the home isolate is busy');
-    assert.ok(cluster.nodes.includes(peer) && peer !== home);
-    assert.equal((await read()).softRefusals, busy.softRefusals + 1);
-    console.log(`Live isolate on ${home} reached ${busy.permille} permille. Probe ran on ${peer}`);
-  } finally {
-    assert.equal(json(await busyCall, 200, 'busy call').nodeId, home);
   }
 }

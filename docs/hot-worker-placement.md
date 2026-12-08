@@ -1,5 +1,7 @@
 # Hot Worker placement with spare CPU
 
+> Historical measurements of the placement policy before #272. Current node admission uses node CPU and process-owned resource limits; the Worker saturation counters below describe the measured baseline.
+
 This measurement covers the hot Worker and light tenant in [#31](https://github.com/coworkerd/coworkerd/issues/31).
 
 The rates in the 15-second and one-minute windows below describe early throughput. The 5.67 replies/s

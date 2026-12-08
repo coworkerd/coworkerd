@@ -1,7 +1,5 @@
 #pragma once
 
-#include <kj/async.h>
-#include <kj/timer.h>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -26,16 +24,13 @@ private:
   bool refused = false, reported = false;
 };
 
-// The Server owns the signal. Children only load the published atomic word.
+// Samples the daemon against its own budget; each runtime process owns its admission guard.
 class MemoryWatermark final {
 public:
   // Called at main entry, before configuration, large allocations, or drainer forks.
   static void initializeDaemonThp();
-  MemoryWatermark(bool enabled, uint64_t configuredBudget, std::string testSamplePath = {});
+  MemoryWatermark(uint64_t configuredBudget, std::string testSamplePath = {});
   ~MemoryWatermark();
-  kj::Promise<void> run(kj::Timer& timer);
-  void setTestBand(const std::string& value);
-  std::string effectiveBand() const;
   const char* ordinaryDaemonRefusal();
   const char* webSocketDaemonRefusal();
   static const char* ordinaryDaemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing = false);
@@ -68,9 +63,6 @@ public:
   static std::string daemonJson(const std::string& containers, DaemonAllocatorSample allocated);
   // Own or peer Durable Object append activity, for the daemon's idle allocator trim.
   static void noteDaemonAppend();
-  // The shared memory holding the published band (one 32-bit word), passed to each workerd at
-  // startup and mapped read-only there; -1 while the watermark is off.
-  int channelDescriptor() const;
   static uint64_t residentBytes(int pid);
   // The memory this node may use, and where that came from: its cgroup's memory.max (a container's limit), else the
   // configured budget, else the machine's physical memory.

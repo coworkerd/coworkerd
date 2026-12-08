@@ -15,7 +15,7 @@ int runHostCheckChild(int argc, char** argv);
 
 class HostCheck final {
 public:
-  HostCheck(HostCheckConfig config, std::function<std::string()> memoryBand);
+  HostCheck(HostCheckConfig config, std::function<bool()> memoryRefused);
   ~HostCheck();
   kj::Promise<void> run(kj::Timer& timer);
   std::string json() const;

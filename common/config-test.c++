@@ -85,9 +85,9 @@ void placementConfiguration(Fixture& fixture) {
 }
 
 void memoryConfiguration(Fixture& fixture) {
-  const auto config = fixture.load(R"({"memoryWatermarkEnabled":true,"memoryBudgetBytes":2147483648,"processPool":{"count":4}})");
-  KJ_REQUIRE(config.memoryWatermarkEnabled && config.memoryBudgetBytes == 2147483648ULL && config.processPool.count == 4,
-      "explicit watermark budget and pool size must be preserved");
+  const auto config = fixture.load(R"({"memoryBudgetBytes":2147483648,"processPool":{"count":4}})");
+  KJ_REQUIRE(config.memoryBudgetBytes == 2147483648ULL && config.processPool.count == 4,
+      "explicit memory budget and pool size must be preserved");
   KJ_REQUIRE(config.processPool.memoryLimitMiB == 128, "default limit must be 128 MiB");
   KJ_REQUIRE(fixture.load(R"({"memoryLimitMiB":64})").processPool.memoryLimitMiB == 64, "explicit limit must be 64 MiB");
   std::string refusal;

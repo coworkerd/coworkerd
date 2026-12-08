@@ -19,7 +19,6 @@
 #include "process-heat.h"
 #include "cpu-capacity.h"
 #include "node-cpu.h"
-#include "isolate-saturation.h"
 #include "placement-contract-test.h"
 #include "json.h"
 #include "process-culprit.h"
@@ -1250,28 +1249,6 @@ void nodeCpuUse() {
   KJ_REQUIRE(!cpu.full(6000), "missing usage clears the reading");
 }
 
-void isolateSaturation() {
-  const auto readings = parseIsolateSaturation(R"JSON({"residentWorkers":[
-    {"planRevision":"agree", "instance":2, "isolate":"worker-a", "isolateBusy":{"throughMonotonicMs":5000,"permille":900}},
-    {"planRevision":"agree", "instance":1, "isolate":"worker-a", "isolateBusy":{"throughMonotonicMs":4800,"permille":1000}},
-    {"planRevision":"below", "instance":1, "isolate":"worker-b", "isolateBusy":{"throughMonotonicMs":5000,"permille":899}},
-    {"planRevision":"loading", "instance":1, "isolate":"worker-c", "isolateBusy":{"throughMonotonicMs":5000,"permille":1000}},
-    {"planRevision":"loading", "instance":2, "isolate":"worker-c"},
-    {"planRevision":"multiple", "instance":1, "isolate":"worker-d", "isolateBusy":{"throughMonotonicMs":5000,"permille":1000}},
-    {"planRevision":"multiple", "instance":2, "isolate":"worker-e", "isolateBusy":{"throughMonotonicMs":5000,"permille":1000}},
-    {"planRevision":"missing", "instance":1, "isolate":"worker-f"},
-    {"planRevision":"invalid", "instance":1, "isolate":"worker-g", "isolateBusy":{"throughMonotonicMs":5000,"permille":1001}}
-  ]})JSON");
-  KJ_REQUIRE(readings.size() == 1 && readings.at("agree") == 5000,
-      "only the latest valid, unambiguous sample at the inclusive threshold should survive");
-  KJ_REQUIRE(hasSaturatedPlan(readings, "agree", 7500));
-  KJ_REQUIRE(!hasSaturatedPlan(readings, "agree", 7501), "stale window end");
-  KJ_REQUIRE(!hasSaturatedPlan(readings, "agree", 4999), "future window end");
-  KJ_REQUIRE(!hasSaturatedPlan(readings, "absent", 5000));
-  KJ_REQUIRE(parseIsolateSaturation("{").empty());
-  KJ_REQUIRE(parseIsolateSaturation(R"({"residentWorkers":[]})").empty());
-}
-
 void nativeConfig() {
   TempDir directory;
   write(directory / "default.json", "{}");
@@ -2472,7 +2449,6 @@ int main(int argc, char* argv[]) {
   else if (name == "identity") identity();
   else if (name == "placement") placementContracts();
   else if (name == "cpu-saturation") nodeCpuUse();
-  else if (name == "isolate-saturation") isolateSaturation();
   else if (name == "cpu-culprit-current-behavior") cpuCulpritCurrentBehavior();
   else if (name == "memory-culprit") memoryCulprit();
   else if (name == "package") package();

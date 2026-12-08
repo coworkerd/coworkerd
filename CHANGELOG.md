@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Node admission removes `WORKER_SATURATED` and `LOAD_BAND_REJECTED`: copy growth replaces the
+  single-isolate signal, while memory and descriptors are checked by their owning processes.
+  `NODE_CPU_SATURATED`, readiness and resource refusals remain. CPU fallback rotates candidates of
+  equal health priority without sorting in-flight counts. The whole-node band, its 100 ms sampler,
+  shared descriptor and placement/refusal `loadBand` fields are removed. Remove
+  `memoryWatermarkEnabled`, `placement.loadBandForTest` and `COWORKERD_MEMORY_WATERMARK_ENABLED`
+  from configurations. Host diagnostics use the daemon's own memory refusal. Daemon sampling,
+  budget, allocator trimming and process rotation remain; legacy kernel lifecycle fields and the
+  runtime sampling-rule change are coordinated separately with the kernel archive.
+  [#272](https://github.com/coworkerd/coworkerd/issues/272)
+
 - An untouched WebSocket passed through an ordinary Worker from a hibernatable Durable Object can hand off to
   the node after its initial two-second window was busy. Once both original proofs have matched, the node waits
   for the same live route to reach a frame boundary, then releases the ordinary response bridge. Missing or
