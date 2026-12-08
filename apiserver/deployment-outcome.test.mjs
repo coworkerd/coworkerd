@@ -39,7 +39,9 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     const definition = fault && key.startsWith('definitions/');
     const applied = fault && objects.has(`tenants/${fault.tenant}/manifest/${'2'.padStart(20, '0')}`);
     if (request.method === 'PUT') {
-      if (revision && fault.kind === 'before') { ++fault.hits; return reply(response, 503); }
+      if (revision && ['before', 'transient'].includes(fault.kind)) {
+        ++fault.hits; return reply(response, fault.kind === 'before' ? 403 : 503);
+      }
       if (request.headers['if-none-match'] === '*' && objects.has(key)) return reply(response, 412);
       objects.set(key, body);
       if ((definition && fault.kind === 'definition') || (revision && ['confirmed', 'unreadable'].includes(fault.kind)) ||
@@ -111,7 +113,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   await writeFile(join(directory, 'manifest.json'), JSON.stringify(manifest));
   await run('tar', ['-cf', join(directory, 'package.tar'), '-C', directory, 'manifest.json', 'app']);
   const archive = await readFile(join(directory, 'package.tar'));
-  for (const kind of ['definition', 'before', 'confirmed', 'unreadable', 'hint', 'index', 'repair']) {
+  for (const kind of ['definition', 'before', 'transient', 'confirmed', 'unreadable', 'hint', 'index', 'repair']) {
     const tenant = `outcome-${kind}`;
     const created = await request('tenants', 'POST', JSON.stringify({ name: tenant }));
     assert.equal(created.status, 200, JSON.stringify(created));
@@ -122,7 +124,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     assert.equal(first.status, kind === 'confirmed' ? 200 : 503, JSON.stringify(first));
     if (kind !== 'confirmed') assert.equal(first.body.code,
       ['before', 'definition'].includes(kind) ? 'STORAGE_UNAVAILABLE' : 'DEPLOYMENT_OUTCOME_UNKNOWN', JSON.stringify(first));
-    assert.equal(objects.has(`tenants/${tenant}/manifest/${'2'.padStart(20, '0')}`), !['before', 'definition'].includes(kind));
+    assert.equal(objects.has(`tenants/${tenant}/manifest/${'2'.padStart(20, '0')}`), !['before', 'definition', 'transient'].includes(kind));
     fault = undefined;
     const retry = await request(path, 'PUT', archive);
     assert.equal(retry.status, 200, JSON.stringify(retry));

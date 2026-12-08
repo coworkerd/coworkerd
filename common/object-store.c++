@@ -828,7 +828,7 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
   kj::Maybe<kj::TimePoint> deadline;
   uint32_t attempts = 0, transientRetries = 0;
   bool retriedTransport = false, saw503 = false;
-  bool outcomeUnknown = false, unresolvedTransportWrite = false;
+  bool outcomeUnknown = false;
   std::optional<ObjectResponse> lastTransient;
   try {
     while (true) {
@@ -843,9 +843,9 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
       }
       const bool retryable = transientStoreStatus(response.status);
       KJ_IF_SOME(error, failure) {
-        unresolvedTransportWrite |= error.getDetail(S3_WRITE_STARTED_DETAIL) != kj::none;
+        outcomeUnknown |= error.getDetail(S3_WRITE_STARTED_DETAIL) != kj::none;
       }
-      outcomeUnknown = unresolvedTransportWrite || retryable;
+      outcomeUnknown |= retryable;
       saw503 = saw503 || response.status == 503;
       KJ_IF_SOME(error, failure) {
         if (error.getType() != kj::Exception::Type::OVERLOADED) ++statistics.failures;
@@ -883,9 +883,9 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
           ++statistics.createsUnknown;
           failHttp("object store read failed: ", back, true);
         }
-        // Absence after a completed HTTP refusal resolves that attempt. A PUT whose
-        // reply was lost may still finish after this GET, so preserve that uncertainty.
-        outcomeUnknown = unresolvedTransportWrite;
+        // A transport failure or a gateway's 5xx can race a PUT still running at
+        // the store. A 404 permits the existing conditional replay, but does not
+        // prove that the earlier PUT cannot finish after this read.
         if (retryable && (co_await waitToRetryTransient(transientRetries, KJ_ASSERT_NONNULL(deadline)))) {
           if (response.status == 503) ++statistics.retries503;
           lastTransient = std::move(response);

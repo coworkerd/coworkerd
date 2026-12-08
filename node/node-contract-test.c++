@@ -2308,7 +2308,7 @@ void manifestWriteOutcomes() {
           headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
             if (strcasecmp(name.cStr(), "if-none-match") == 0 && value == "*") conditional = true;
           });
-          if (injecting && fault == Fault::BEFORE_CREATE && key == revision) status = 503;
+          if (injecting && fault == Fault::BEFORE_CREATE && key == revision) status = 403;
           else if (conditional && objects.contains(key)) status = 412;
           else {
             objects[key] = data.cStr();

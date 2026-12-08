@@ -913,12 +913,14 @@ void createFailure() {
   KJ_REQUIRE(failure(unreadable, true).readBack, "a lost write plus failed read-back remains unknown");
   fake.release();
 
-  fake.decide = [](const Seen& request) {
-    return request.method == "PUT" ? FakeStore::Act::BARE_503 : FakeStore::Act::NOT_FOUND;
-  };
-  ObjectStore absent(config, network, timer);
-  KJ_REQUIRE(failure(absent, false).status == 503,
-      "absence after a completed refusal must not be reported as an unknown write");
+  for (const auto status : {FakeStore::Act::BARE_503, FakeStore::Act::BAD_GATEWAY}) {
+    fake.decide = [status](const Seen& request) {
+      return request.method == "PUT" ? status : FakeStore::Act::NOT_FOUND;
+    };
+    ObjectStore absent(config, network, timer);
+    KJ_REQUIRE(failure(absent, true).status != 0,
+        "a 404 after a gateway failure cannot rule out a PUT that finishes later");
+  }
 
   fake.decide = [](const Seen& request) {
     return request.method == "PUT" ? FakeStore::Act::DROP : FakeStore::Act::ANSWER;

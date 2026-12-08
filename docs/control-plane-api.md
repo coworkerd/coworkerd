@@ -95,7 +95,8 @@ A change over a quota is refused with `422 QUOTA_EXCEEDED` and the quota's name 
 A deployment or activation can answer `503 DEPLOYMENT_OUTCOME_UNKNOWN` if the manifest write may have
 applied but its read-back, hint, index, or post-commit object repair cannot be confirmed. This is different
 from `STORAGE_UNAVAILABLE` before a write was sent. A lost create reply whose read-back matches the
-submitted bytes still succeeds. Inspect the attempted version and active pointer before another deploy;
+submitted bytes still succeeds. A 404 after a gateway failure does not rule out an earlier PUT
+finishing later, so it also keeps the unknown outcome. Inspect the attempted version and active pointer before another deploy;
 `cowctl` prints that version and the `cowctl versions` command. Resubmitting the same version uses the
 existing manifest entry and completes any unfinished publication; it does not create a second version.
 
