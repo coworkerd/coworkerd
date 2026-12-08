@@ -888,25 +888,50 @@ void createFailure() {
   fake.decide = [](const Seen& request) {
     return request.method == "PUT" ? FakeStore::Act::HOLD : FakeStore::Act::NOT_FOUND;
   };
-  auto failure = [&](ObjectStore& store) -> ObjectCreateFailure {
+  auto failure = [&](ObjectStore& store, bool unknown) -> ObjectCreateFailure {
     try {
       within(io, store.create("do/create-failure", "bytes"));
     } catch (const kj::Exception& error) {
       KJ_REQUIRE(isStorageFailure(error));
+      KJ_REQUIRE(isWriteOutcomeUnknown(error) == unknown, error.getDescription());
       return describeObjectCreateFailure(error);
     }
     KJ_FAIL_REQUIRE("the create unexpectedly succeeded");
   };
   ObjectStore slow(config, network, timer);
-  const auto timeout = failure(slow);
+  const auto timeout = failure(slow, true);
   KJ_REQUIRE(timeout.category == "timed-out" && timeout.status == 0 && !timeout.readBack);
   KJ_REQUIRE(fake.count("PUT") == 2 && fake.count("GET") == 2);
+
+  fake.release();
+  config.readTimeoutMs = 50;
+  config.max503Retries = 0;
+  fake.decide = [](const Seen& request) {
+    return request.method == "PUT" ? FakeStore::Act::DROP : FakeStore::Act::HOLD;
+  };
+  ObjectStore unreadable(config, network, timer);
+  KJ_REQUIRE(failure(unreadable, true).readBack, "a lost write plus failed read-back remains unknown");
+  fake.release();
+
+  fake.decide = [](const Seen& request) {
+    return request.method == "PUT" ? FakeStore::Act::BARE_503 : FakeStore::Act::NOT_FOUND;
+  };
+  ObjectStore absent(config, network, timer);
+  KJ_REQUIRE(failure(absent, false).status == 503,
+      "absence after a completed refusal must not be reported as an unknown write");
+
+  fake.decide = [](const Seen& request) {
+    return request.method == "PUT" ? FakeStore::Act::DROP : FakeStore::Act::ANSWER;
+  };
+  ObjectStore confirmed(config, network, timer);
+  const auto resolved = within(io, confirmed.create("do/confirmed", "do/confirmed"));
+  KJ_REQUIRE(resolved.created && resolved.readBack, "matching read-back still resolves a lost write reply");
 
   auto loopback = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
   config.endpoint = "http://127.0.0.1:" + std::to_string(loopback->getPort());
   loopback = nullptr;
   ObjectStore unavailable(config, network, timer);
-  const auto refused = failure(unavailable);
+  const auto refused = failure(unavailable, false);
   KJ_REQUIRE(refused.category == "refused" && refused.status == 0 && refused.readBack);
 }
 

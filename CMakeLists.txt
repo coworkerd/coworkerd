@@ -370,7 +370,7 @@ foreach(case fenced full cut-short limit corrupt fenced-reconnect full-reconnect
   add_test(NAME durable-refused-owner-${case} COMMAND coworkerd-durable-channel-test refused-owner ${case})
 endforeach()
 foreach(case native-config cpu-affinity-and-process-heat deadlines event-loop shutdown-signals once-per-turn memory-events durable-not-sent tenant-line-truncation trial-verdicts leases tree-lease budget identity placement cpu-saturation isolate-saturation package module-types cache
-    cache-unavailable cache-deadline cache-capacity cache-single-flight cpu-culprit-current-behavior memory-culprit rejected-manifest)
+    cache-unavailable cache-deadline cache-capacity cache-single-flight cpu-culprit-current-behavior memory-culprit rejected-manifest manifest-write-outcomes)
   add_test(NAME node-${case} COMMAND coworkerd-node-contract-test ${case})
 endforeach()
 add_test(NAME node-durable-home-plan COMMAND coworkerd-node-contract-test durable-home-plan)
@@ -457,6 +457,10 @@ foreach(case clean non-atomic http disconnect partial-http read-back recovered r
     "$<TARGET_FILE:coworkerd-apiserver>")
   set_tests_properties(node-storage-check-${case} PROPERTIES TIMEOUT 30)
 endforeach()
+add_test(NAME apiserver-deployment-outcome COMMAND "${COWORKERD_TEST_NODE}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/deployment-outcome.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
+set_tests_properties(apiserver-deployment-outcome PROPERTIES TIMEOUT 65)
+
 # A configured patched Workerd is external to the CMake targets. This component
 # starts a single process on a loopback port, with no node, control plane, or storage.
 if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
@@ -583,7 +587,7 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
 else()
   message(STATUS "Kernel tests omitted (no COWORKERD_TEST_WORKERD): node-log-redaction, node-child-memory, node-threaded-durable-launch, node-threaded-durable-rpc-events, node-threaded-durable-rpc-output-gate, node-threaded-durable-rpc-cpu, node-threaded-durable-http-isolation, node-threaded-durable-http-output-gate, node-threaded-durable-http-memory, node-threaded-durable-http-overlap, node-threaded-durable-group-refusal, node-threaded-durable-http, node-threaded-durable-placement, node-threaded-durable-queues, node-threaded-durable-fd-limit and node-threaded-durable-memory-reservation (Linux only)")
 endif()
-foreach(case export import migrations project-config wrangler-environment)
+foreach(case export import migrations project-config wrangler-environment deployment-outcome)
   add_test(NAME cli-${case} COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/cli/test/${case}.test.mjs")
 endforeach()
 add_test(NAME node-error-contract COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/node/error-contract.test.mjs")

@@ -39,6 +39,8 @@
 #include <iostream>
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
+#include <kj/encoding.h>
+#include <strings.h>
 #include <latch>
 #include <limits>
 #include <random>
@@ -2259,6 +2261,115 @@ void rejectedManifest() {
   KJ_REQUIRE(service.writes == 0 && storage.get(revisionKey(prefix, 1)).wait(io.waitScope).status == 404,
       "a validation failure must not leave a revision object behind");
 }
+void manifestWriteOutcomes() {
+  enum class Fault { BEFORE_CREATE, LOST_CREATE, UNREADABLE_CREATE, LOST_HINT, UNREADABLE_INDEX };
+  for (auto fault : {Fault::BEFORE_CREATE, Fault::LOST_CREATE, Fault::UNREADABLE_CREATE,
+      Fault::LOST_HINT, Fault::UNREADABLE_INDEX}) {
+    class Store final: public kj::HttpService {
+    public:
+      Store(const kj::HttpHeaderTable& table, Fault fault): table(table), fault(fault) {}
+      const std::string revision = revisionKey(tenantManifestPrefix("outcomes"), 1);
+      const std::string indexRevision = revisionKey(TENANT_INDEX_PREFIX, 1);
+      std::map<std::string, std::string> objects;
+      bool injecting = true;
+      kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+          kj::AsyncInputStream& input, Response& response) override {
+        std::string target = url.cStr(), key = target.substr(0, target.find('?'));
+        KJ_REQUIRE(key.starts_with("/coworkerd/"));
+        key.erase(0, std::string("/coworkerd/").size());
+        kj::HttpHeaders answerHeaders(table);
+        uint status = 200;
+        std::string bytes;
+        if (method == kj::HttpMethod::GET && target.find("list-type=2") != std::string::npos) {
+          std::string prefix;
+          if (const auto at = target.find("prefix="); at != std::string::npos) {
+            auto encoded = target.substr(at + 7, target.find('&', at) - (at + 7));
+            prefix = kj::decodeUriComponent(kj::arrayPtr(encoded.data(), encoded.size())).cStr();
+          }
+          bytes = "<ListBucketResult><IsTruncated>false</IsTruncated>";
+          for (const auto& [name, value] : objects) if (name.starts_with(prefix)) {
+            bytes += "<Contents><Key>" + name + "</Key><Size>" + std::to_string(value.size()) + "</Size>"
+                "<LastModified>2026-01-01T00:00:00Z</LastModified></Contents>";
+          }
+          bytes += "</ListBucketResult>";
+        } else if (method == kj::HttpMethod::GET) {
+          if (injecting && ((fault == Fault::UNREADABLE_CREATE && key == revision) ||
+              (fault == Fault::UNREADABLE_INDEX && key == indexRevision)) && objects.contains(key)) status = 503;
+          else if (auto found = objects.find(key); found != objects.end()) bytes = found->second;
+          else status = 404;
+        } else if (method == kj::HttpMethod::PUT) {
+          auto data = co_await input.readAllText();
+          bool conditional = false;
+          headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+            if (strcasecmp(name.cStr(), "if-none-match") == 0 && value == "*") conditional = true;
+          });
+          if (injecting && fault == Fault::BEFORE_CREATE && key == revision) status = 503;
+          else if (conditional && objects.contains(key)) status = 412;
+          else {
+            objects[key] = data.cStr();
+            if (injecting && ((key == revision && (fault == Fault::LOST_CREATE || fault == Fault::UNREADABLE_CREATE)) ||
+                (key == tenantHintKey("outcomes") && fault == Fault::LOST_HINT) ||
+                (key == indexRevision && fault == Fault::UNREADABLE_INDEX))) {
+              co_await kj::NEVER_DONE;
+            }
+          }
+        } else KJ_FAIL_REQUIRE("unexpected store method");
+        auto output = response.send(status, "test", answerHeaders, uint64_t(bytes.size()));
+        if (!bytes.empty()) co_await output->write(kj::arrayPtr(bytes.data(), bytes.size()).asBytes());
+      }
+    private:
+      const kj::HttpHeaderTable& table;
+      const Fault fault;
+    };
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    auto& network = io.provider->getNetwork();
+    auto listener = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+    kj::HttpHeaderTable table;
+    Store service(table, fault);
+    kj::HttpServer server(timer, table, service);
+    auto http = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
+    ObjectStoreConfig config;
+    config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
+    config.accessKey = config.secretKey = "test-only";
+    config.createTimeoutMs = config.readTimeoutMs = 50;
+    config.max503Retries = 0;
+    ObjectStore storage(config, network, timer);
+    std::ostringstream messages;
+    ManifestStore manifests(storage, timer, std::nullopt, messages);
+    auto change = [](TenantManifest& next) -> kj::Promise<void> {
+      auto& worker = next.workers["app"];
+      worker.versions["v1"] = {std::string(64, 'a'), 1};
+      worker.active = ManifestPointer{"v1", std::string(64, 'a'), {}};
+      co_return;
+    };
+    auto submit = [&] {
+      return timer.timeoutAfter(5 * kj::SECONDS, manifests.writeTenant("outcomes", change, true)).wait(io.waitScope);
+    };
+    bool failed = false;
+    try {
+      auto result = submit();
+      KJ_REQUIRE(result.changed && result.manifest.revision == 1 && result.indexed);
+    } catch (const kj::Exception& error) {
+      failed = true;
+      KJ_REQUIRE(isStorageFailure(error), error.getDescription());
+      KJ_REQUIRE(isWriteOutcomeUnknown(error) == (fault != Fault::BEFORE_CREATE), error.getDescription());
+    }
+    KJ_REQUIRE(failed == (fault != Fault::LOST_CREATE));
+    KJ_REQUIRE(service.objects.contains(service.revision) == (fault != Fault::BEFORE_CREATE));
+    service.injecting = false;
+    auto retried = submit();
+    KJ_REQUIRE(retried.manifest.revision == 1 && retried.indexed);
+    KJ_REQUIRE(retried.changed == (fault == Fault::BEFORE_CREATE));
+    auto again = submit();
+    KJ_REQUIRE(!again.changed && again.manifest.revision == 1);
+    const auto saved = decodeTenantManifest(service.objects.at(service.revision));
+    KJ_REQUIRE(saved.workers.at("app").versions.size() == 1 && saved.workers.at("app").active->versionId == "v1");
+    KJ_REQUIRE(!service.objects.contains(revisionKey(tenantManifestPrefix("outcomes"), 2)),
+        "resubmitting the same version must not create a second manifest revision");
+  }
+}
+
 }  // namespace
 }  // namespace coworkerd
 
@@ -2314,6 +2425,7 @@ int main(int argc, char* argv[]) {
   else if (name == "cache-capacity") cacheCapacity();
   else if (name == "cache-single-flight") cacheSingleFlight();
   else if (name == "rejected-manifest") rejectedManifest();
+  else if (name == "manifest-write-outcomes") manifestWriteOutcomes();
   else if (name == "compact-invocation-json") compactInvocationJson();
   else KJ_FAIL_REQUIRE("unknown contract test", argv[1]);
 }

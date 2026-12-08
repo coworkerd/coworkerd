@@ -183,6 +183,7 @@ std::string errorCode(const std::string& body) {
 
 constexpr kj::Exception::DetailTypeId S3_HTTP_DETAIL = 0x636f776b2d733368ull;
 constexpr kj::Exception::DetailTypeId S3_READ_BACK_DETAIL = 0x636f776b2d733362ull;
+constexpr kj::Exception::DetailTypeId S3_WRITE_STARTED_DETAIL = 0x636f776b2d777374ull;
 constexpr kj::Exception::DetailTypeId S3_CREATE_RETRIES_DETAIL = 0x636f776b2d733374ull;
 
 void setHttpFailure(kj::Exception& error, uint status, const std::string& code = {}) {
@@ -238,6 +239,12 @@ void failStorage(const std::string& description) {
   kj::throwFatalException(storageFailure(kj::Exception::Type::FAILED, kj::str(description.c_str())));
 }
 bool isStorageFailure(const kj::Exception& error) { return error.getDetail(STORAGE_FAILURE_DETAIL) != kj::none; }
+void markWriteOutcomeUnknown(kj::Exception& error) {
+  error.setDetail(WRITE_OUTCOME_UNKNOWN_DETAIL, kj::heapArray<kj::byte>(0));
+}
+bool isWriteOutcomeUnknown(const kj::Exception& error) {
+  return error.getDetail(WRITE_OUTCOME_UNKNOWN_DETAIL) != kj::none;
+}
 ObjectCreateFailure describeObjectCreateFailure(const kj::Exception& error) {
   ObjectCreateFailure failure;
   KJ_IF_SOME(detail, error.getDetail(S3_HTTP_DETAIL)) {
@@ -744,6 +751,11 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
     failure = kj::getCaughtExceptionAsKj();
   }
   KJ_IF_SOME(error, failure) {
+    // Connection setup failed before this block. Once a PUT has been sent, a lost answer
+    // can hide an applied write; an explicit non-transient refusal cannot.
+    if (write && (result.status == 0 || result.status == 200 || transientStoreStatus(result.status))) {
+      error.setDetail(S3_WRITE_STARTED_DETAIL, kj::heapArray<kj::byte>(0));
+    }
     // A connection can fail partway through the response body. Keep the status already received.
     if (result.status != 0) setHttpFailure(error, result.status);
     if (reused && error.getType() != kj::Exception::Type::OVERLOADED) ++(write ? counts.reusedWriteFailures : counts.reusedReadFailures);
@@ -816,6 +828,7 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
   kj::Maybe<kj::TimePoint> deadline;
   uint32_t attempts = 0, transientRetries = 0;
   bool retriedTransport = false, saw503 = false;
+  bool outcomeUnknown = false, unresolvedTransportWrite = false;
   std::optional<ObjectResponse> lastTransient;
   try {
     while (true) {
@@ -829,6 +842,10 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
         failure = kj::getCaughtExceptionAsKj();
       }
       const bool retryable = transientStoreStatus(response.status);
+      KJ_IF_SOME(error, failure) {
+        unresolvedTransportWrite |= error.getDetail(S3_WRITE_STARTED_DETAIL) != kj::none;
+      }
+      outcomeUnknown = unresolvedTransportWrite || retryable;
       saw503 = saw503 || response.status == 503;
       KJ_IF_SOME(error, failure) {
         if (error.getType() != kj::Exception::Type::OVERLOADED) ++statistics.failures;
@@ -866,6 +883,9 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
           ++statistics.createsUnknown;
           failHttp("object store read failed: ", back, true);
         }
+        // Absence after a completed HTTP refusal resolves that attempt. A PUT whose
+        // reply was lost may still finish after this GET, so preserve that uncertainty.
+        outcomeUnknown = unresolvedTransportWrite;
         if (retryable && (co_await waitToRetryTransient(transientRetries, KJ_ASSERT_NONNULL(deadline)))) {
           if (response.status == 503) ++statistics.retries503;
           lastTransient = std::move(response);
@@ -889,6 +909,7 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
       failHttp("object create failed: the key is absent after a conflicting answer, ", response);
     }
   } catch (kj::Exception& error) {
+    if (outcomeUnknown) markWriteOutcomeUnknown(error);
     if (attempts > 1) error.setDetail(S3_CREATE_RETRIES_DETAIL, kj::heapArray(kj::str(attempts - 1).asBytes()));
     throw;
   }

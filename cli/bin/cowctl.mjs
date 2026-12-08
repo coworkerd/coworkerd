@@ -445,6 +445,11 @@ async function deploy(args) {
       } catch (error) {
         // Someone else took this number in the meantime: the next one (a version named with --version is never renumbered).
         if (error.code === "VERSION_EXISTS" && !options.version && attempt < 5) { version = `v${++number}`; continue; }
+        if (error.code === "DEPLOYMENT_OUTCOME_UNKNOWN") {
+          throw new Failure(`deploy outcome unknown: version ${version} may have been applied.\n` +
+            `Check cowctl versions --tenant ${tenant} --worker ${worker} before another deploy; do not assume nothing changed.`,
+          { detail: error.detail });
+        }
         if (error.code === "QUOTA_EXCEEDED") throw new Failure(`deploy refused: tenant ${tenant}'s quota: ${error.message.replace(/^QUOTA_EXCEEDED: /, "")}`);
         if (error.code === "HOSTNAME_NOT_OWNED") throw new Failure(`deploy refused: ${error.message.replace(/^HOSTNAME_NOT_OWNED: /, "")}`);
         if (error.code === "DEPLOYMENT_REFUSED" && /secret/i.test(error.message) && /without a value|missing secret/i.test(error.message)) {
@@ -513,6 +518,11 @@ async function rollback(args) {
     if (!(before?.routes ?? []).length) console.log("  it has no route: cowctl deploy --route ... (or PUT .../routes) gives it one");
     if (!options["no-wait"]) await waitForNodes(config, Number(answer.revision ?? 0));
   } catch (error) {
+    if (error.code === "DEPLOYMENT_OUTCOME_UNKNOWN") {
+      throw new Failure(`rollback outcome unknown: version ${version} may be active.\n` +
+        `Check cowctl versions --tenant ${tenant} --worker ${worker} before another activation; do not assume nothing changed.`,
+      { detail: error.detail });
+    }
     if (error.code === "LOAD_FAILED") throw new Failure(`rollback refused: ${version} does not load: ${error.detail?.message ?? error.message}`);
     throw new Failure(`rollback failed: ${error.message}`);
   }

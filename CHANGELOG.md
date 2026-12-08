@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A deployment or activation whose storage write may have applied answers `DEPLOYMENT_OUTCOME_UNKNOWN`
+  when its result cannot be confirmed. `cowctl` names the attempted version and asks the operator to inspect
+  it before another deploy or activation. A confirmed read-back still succeeds; a failure before the write
+  keeps `STORAGE_UNAVAILABLE`. [#344](https://github.com/coworkerd/coworkerd/issues/344)
+
 - A call that keeps allocating without returning to the host, such as an optimized loop that retains arrays through
   builtins alone, ends as `MEMORY_LIMIT_EXCEEDED`, in a Worker and in a Durable Object, and its process goes on
   serving the other tenants. Its heap ends above the memory limit by at most one young generation of V8 (64 MiB) and

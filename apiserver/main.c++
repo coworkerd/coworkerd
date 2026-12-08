@@ -1430,9 +1430,11 @@ private:
     uint status = 422;
     std::string code = std::string(area) == "secret" ? "SECRET_REFUSED" : "DEPLOYMENT_REFUSED", extra;
     // The failure's kind first (deployment-tool.c++ controlFailure): the store's is 503 STORAGE_UNAVAILABLE -- the desired
-    // state and the packages are the object store's, and a write that met its failure did not complete --, other
+    // state and the packages are the object store's -- unless the write may have applied; other
     // writers that kept winning 409 CONFLICT.
-    if (kind == "storage") {
+    if (kind == "deployment-outcome-unknown") {
+      status = 503; code = "DEPLOYMENT_OUTCOME_UNKNOWN";
+    } else if (kind == "storage") {
       status = 503; code = "STORAGE_UNAVAILABLE";
     } else if (kind == "conflict") {
       status = 409; code = "CONFLICT";

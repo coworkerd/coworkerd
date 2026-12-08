@@ -328,6 +328,16 @@ kj::Promise<ManifestStore::Written> ManifestStore::writeTenant(std::string name,
   auto held = co_await turn("tenant:" + name);
   Written result;
   result.submittedAtUnixMs = nowMs();
+  auto completeAttempt = [&](const TenantManifest& base) -> kj::Promise<void> {
+    try {
+      co_await complete(name, base, result);
+    } catch (kj::Exception& error) {
+      // The manifest already exists. A failed hint or index cannot prove the
+      // deployment was not applied, even when this request was an idempotent retry.
+      if (isStorageFailure(error)) markWriteOutcomeUnknown(error);
+      throw;
+    }
+  };
   // A tenant the mirror does not hold: what the store has (the leftovers of a deleted tenant, a tenant only the
   // operations tool writes) is its current manifest.
   if (!manifests.contains(name)) co_await reloadTenant(name);
@@ -344,7 +354,7 @@ kj::Promise<ManifestStore::Written> ManifestStore::writeTenant(std::string name,
       // Already in the latest manifest (a request tried again -- perhaps after an attempt that created its revision
       // and was answered with a failure): it completes as a write does, its hint and the index brought up to it.
       result.manifest = base;
-      co_await complete(name, base, result);
+      co_await completeAttempt(base);
       co_return result;
     }
     next.revision = base.revision + 1;
@@ -364,7 +374,7 @@ kj::Promise<ManifestStore::Written> ManifestStore::writeTenant(std::string name,
       adoptManifest(std::move(next));
       log << "[state] {\"event\":\"manifest\",\"tenant\":\"" << name << "\",\"revision\":" << result.manifest.revision
                 << ",\"generation\":" << result.manifest.generation << ",\"attempts\":" << attempt << "}" << std::endl;
-      co_await complete(name, base, result);
+      co_await completeAttempt(base);
       co_return result;
     }
     ++stats.conflicts;

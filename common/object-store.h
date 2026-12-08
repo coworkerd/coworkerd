@@ -106,6 +106,11 @@ kj::Exception storageFailure(kj::Exception::Type type, kj::String description);
 [[noreturn]] void failStorage(const std::string& description);
 inline void requireStorage(bool condition, const std::string& description) { if (!condition) failStorage(description); }
 bool isStorageFailure(const kj::Exception& error);
+// A write may have applied, but its acknowledgement or read-back did not establish the outcome.
+// This is distinct from an unavailable store before a write was sent.
+constexpr kj::Exception::DetailTypeId WRITE_OUTCOME_UNKNOWN_DETAIL = 0x636f776b2d77756eull;
+void markWriteOutcomeUnknown(kj::Exception& error);
+bool isWriteOutcomeUnknown(const kj::Exception& error);
 // A write that other writers kept winning: every attempt to create an aggregate's next revision met one another writer
 // had created first (409 CONFLICT). The same detail mechanism, so that no reason's words decide it either.
 constexpr kj::Exception::DetailTypeId WRITE_CONFLICT_DETAIL = 0x636f776b2d636f6eull;
