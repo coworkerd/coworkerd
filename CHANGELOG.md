@@ -9,6 +9,12 @@
   `dispatched: false` and `retryable: true`, previously an HTTP 502 response.
   [#277](https://github.com/coworkerd/coworkerd/issues/277)
 
+- On macOS, SIGTERM and SIGINT wake the node and control plane through a self-pipe.
+  A kqueue signal notification could arrive before the signal appeared pending, leaving shutdown
+  waiting until another signal. Deployment API tests now require a clean SIGTERM exit and bound
+  each setup, request and cleanup step with phase and process-log diagnostics.
+  [#387](https://github.com/coworkerd/coworkerd/issues/387)
+
 - An untouched WebSocket passed through an ordinary Worker from a hibernatable Durable Object can hand off to
   the node after its initial two-second window was busy. Once both original proofs have matched, the node waits
   for the same live route to reach a frame boundary, then releases the ordinary response bridge. Missing or
