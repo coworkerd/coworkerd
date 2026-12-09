@@ -1666,6 +1666,12 @@ void shutdownSignals() {
   KJ_REQUIRE(kill(getpid(), SIGINT) == 0);
   KJ_REQUIRE(signals.next(io.unixEventPort).wait(io.waitScope) == SIGINT,
       "cancelling a waiter must not lose the next signal");
+  KJ_REQUIRE(kill(getpid(), SIGTERM) == 0);
+  KJ_REQUIRE(kill(getpid(), SIGINT) == 0);
+  const int first = signals.next(io.unixEventPort).wait(io.waitScope);
+  const int second = signals.next(io.unixEventPort).wait(io.waitScope);
+  KJ_REQUIRE(first != second && (first == SIGTERM || first == SIGINT) &&
+      (second == SIGTERM || second == SIGINT), "both signals queued before the wait must arrive");
 }
 
 void trialVerdicts() {

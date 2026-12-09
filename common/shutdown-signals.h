@@ -61,7 +61,7 @@ public:
     }
     struct sigaction action = {};
     action.sa_handler = &receive;
-    action.sa_mask = mask;
+    sigfillset(&action.sa_mask);
     KJ_SYSCALL(sigaction(SIGTERM, &action, &oldTerm)); termInstalled = true;
     KJ_SYSCALL(sigaction(SIGINT, &action, &oldInt)); intInstalled = true;
     signalWriter = writer;
@@ -127,8 +127,7 @@ private:
     const unsigned char value = static_cast<unsigned char>(signum);
     const int fd = signalWriter;
     if (fd >= 0) {
-      ssize_t written;
-      do { written = write(fd, &value, sizeof(value)); } while (written < 0 && errno == EINTR);
+      (void)write(fd, &value, sizeof(value));
       // EAGAIN means shutdown notifications already fill the pipe. They remain
       // readable; a signal storm must never block the interrupted thread.
     }
