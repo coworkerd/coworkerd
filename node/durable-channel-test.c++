@@ -6,6 +6,7 @@
 #include "durable-transaction.h"
 #include "durable-shards.h"
 #include "parked-websocket.h"
+#include "websocket-handoff-progress.h"
 #include "recovery-history.h"
 
 #include "support.h"
@@ -551,6 +552,51 @@ struct DurableLogChannelTest {
           break;
       }
     }
+  }
+
+  static void webSocketHandoffProgress() {
+    auto io = kj::setupAsyncIo();
+    auto progress = std::make_unique<WebSocketHandoffProgress>();
+    auto first = progress->wait();
+    KJ_REQUIRE(!first.poll(io.waitScope), "a waiter remains asleep before relay progress");
+    progress->notify();
+    KJ_REQUIRE(first.poll(io.waitScope), "completion wakes the pending boundary check");
+    first.wait(io.waitScope);
+    progress->notify(); // completion without a waiter must not be retained as a future wake
+    auto second = progress->wait();
+    KJ_REQUIRE(!second.poll(io.waitScope), "a second wait needs new progress");
+    second = nullptr; // the other relay won exclusiveJoin
+    auto rearmed = progress->wait();
+    KJ_REQUIRE(!rearmed.poll(io.waitScope));
+    progress->notify();
+    KJ_REQUIRE(rearmed.poll(io.waitScope), "a canceled subscription does not steal the next completion");
+    rearmed.wait(io.waitScope);
+    auto closing = progress->wait();
+    progress.reset();
+    KJ_REQUIRE(closing.poll(io.waitScope), "relay destruction wakes its waiter");
+    closing.wait(io.waitScope); // a successful wake, not a broken-fulfiller rejection
+  }
+
+  static void webSocketHandoffPosition() {
+    using Socket = ParkedWebSocket;
+    const Socket::Owner owner{4, 8}, staleOwner{4, 7};
+    const Socket::Home home{"upgrade", 11};
+    Socket socket(owner, home);
+    KJ_REQUIRE(socket.handoffPosition(owner, home.generation) == 0);
+    KJ_REQUIRE(!socket.handoffPosition(owner, home.generation + 1), "another home generation cannot hand off");
+    KJ_REQUIRE(!socket.handoffPosition(staleOwner, home.generation), "a stale owner cannot hand off");
+    const auto application = socket.receive(owner, "message");
+    KJ_REQUIRE(!socket.handoffPosition(owner, home.generation), "an application frame is still in flight");
+    KJ_REQUIRE(socket.complete(owner, application.position));
+    KJ_REQUIRE(socket.handoffPosition(owner, home.generation) == application.position);
+    KJ_REQUIRE(socket.configure(owner, home, std::pair{std::string("ping"), std::string("pong")}));
+    const auto automatic = socket.receive(owner, "ping");
+    KJ_REQUIRE(automatic.action == Socket::Frame::Action::ANSWER);
+    KJ_REQUIRE(!socket.handoffPosition(owner, home.generation), "an automatic reply is still in flight");
+    KJ_REQUIRE(socket.answered(owner, automatic.position, 1000));
+    KJ_REQUIRE(socket.handoffPosition(owner, home.generation) == automatic.position);
+    socket.fence(owner);
+    KJ_REQUIRE(!socket.handoffPosition(owner, home.generation), "a fenced connection cannot hand off");
   }
 
   static void parkedWebSocket() {
@@ -3407,12 +3453,25 @@ struct DurableLogChannelTest {
       };
       KJ_DEFER({ resume(); log.ownerTailReadHookForTest = {}; });
       until([&] { return pause->started.load(); });
+      // The owner WAL reader runs one job at a time, in order, so every read queued ahead of the held one has
+      // finished. Its result can still be waiting for this event loop, and a read is counted only when its result
+      // arrives: a resend to a peer whose session an isolation has retired meanwhile is one. Take those results
+      // before counting. No other read can finish until the held one is resumed.
+      io.waitScope.poll();
       const auto before = log.ownerWalReads;
       DurableTailAsk other{ns, "owner", 1, ask.shardEpoch, 9, 0, neighbor};
       const auto reply = timer.timeoutAfter(2 * kj::SECONDS, log.readRemoteTail(other)).wait(io.waitScope);
-      KJ_REQUIRE(reply.refusal.empty() && reply.ownerConfirmed && reply.count == 1 && reply.lastSeq == 1 &&
-          reply.records.front().record.frameBytes == recoveryPage(ns + "/" + neighbor, page).frameBytes &&
-          log.ownerWalReads == before && !waiting.poll(io.waitScope));
+      // One condition per check, so that a failure names the condition and its values.
+      KJ_REQUIRE(reply.refusal.empty(), "the neighbouring tail is refused", reply.refusal.c_str());
+      KJ_REQUIRE(reply.ownerConfirmed && reply.count == 1 && reply.lastSeq == 1 && reply.records.size() == 1,
+          "the neighbouring tail is not its one confirmed record", reply.ownerConfirmed, reply.count, reply.lastSeq,
+          reply.records.size());
+      const auto& neighborFrames = reply.records.front().record.frameBytes;
+      KJ_REQUIRE(neighborFrames == recoveryPage(ns + "/" + neighbor, page).frameBytes,
+          "the neighbouring tail has other frame bytes", neighborFrames.size());
+      KJ_REQUIRE(!waiting.poll(io.waitScope), "the paused tail answered before it was resumed");
+      // Checked after the poll, so that the check covers the whole time the page read is held.
+      KJ_REQUIRE(log.ownerWalReads == before, "an owner WAL read was counted while the page read was held");
       update();
       if (cancel) {
         KJ_REQUIRE(log.ownerTailPages.active() == 1);
@@ -5728,6 +5787,8 @@ int main(int argc, char* argv[]) {
   else if (mode == "threaded-channel") coworkerd::DurableLogChannelTest::threadedChannel();
   else if (mode == "threaded-channel-eof") coworkerd::DurableLogChannelTest::threadedChannelEof();
   else if (mode == "parked-websocket") coworkerd::DurableLogChannelTest::parkedWebSocket();
+  else if (mode == "websocket-handoff-progress") coworkerd::DurableLogChannelTest::webSocketHandoffProgress();
+  else if (mode == "websocket-handoff-position") coworkerd::DurableLogChannelTest::webSocketHandoffPosition();
   else if (mode == "websocket-frame-budget") coworkerd::DurableLogChannelTest::webSocketFrameBudget();
   else if (mode == "websocket-upload-budget") coworkerd::DurableLogChannelTest::webSocketUploadBudget();
   else if (mode == "threaded-alarms") coworkerd::DurableLogChannelTest::threadedAlarms();

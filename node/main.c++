@@ -1,5 +1,6 @@
 #include "invocation-contract.h"
 #include "invocation-leases.h"
+#include "websocket-handoff-progress.h"
 #include "admission-credits.h"
 #include "event-loop.h"
 #include "forwarding-loop.h"
@@ -1789,6 +1790,10 @@ public:
   void releaseLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
     leases.releaseSocket(invocationId, generation);
   }
+  bool holdsSocketLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
+    const auto* lease = leases.find(invocationId);
+    return lease != nullptr && lease->generation == generation && lease->held;
+  }
 
   // ---- A Worker's log lines: 256 KB an event ----
   // workerd sends the event's console lines to the node, which
@@ -2526,7 +2531,7 @@ public:
         } else {
           const auto applied = runtime.effectiveLimits(probe.workerId);
           auto verdict = classifyLoadRejection(string("stage"), string("name"), string("message"), probe.cpuExceeded, probe.memoryExceeded,
-              applied.cpuMs, applied.memoryMiB);
+              applied.cpuMs, applied.memoryMiB, coworkerd::nodeCompatibilityEnabled(version->compatibilityDate, version->compatibilityFlags));
           category = verdict.category == "LIMIT_EXCEEDED" ? "limit" : "evaluation";
           detail = verdict.category.empty() ? "LOAD_FAILED" : verdict.category;
           message = verdict.message;
@@ -3208,7 +3213,8 @@ private:
     };
     if (slot && (durable == nullptr || threadedDurable)) {
       slot->executionDecision = std::move(decision);
-      if (!threadedDurable) pendingDispatchDecisions[invocationId] = {generation, slot};
+      if (!threadedDurable) pendingDispatchDecisions[invocationId] = {generation, slot,
+          coworkerd::nodeCompatibilityEnabled(version->compatibilityDate, version->compatibilityFlags)};
     } else {
       decision(true);
     }
@@ -3316,7 +3322,8 @@ public:
         refused.code = platform->code; refused.category = platform->category; refused.reason = platform->reason;
       } else {
         auto limits = runtime.effectiveLimits(slot->process->workerId);
-        auto verdict = classifyLoadRejection(stage, "Error", reason, false, false, limits.cpuMs, limits.memoryMiB);
+        auto verdict = classifyLoadRejection(stage, "Error", reason, false, false, limits.cpuMs, limits.memoryMiB,
+            found->second.nodeCompatibility);
         refused.category = verdict.category == "LIMIT_EXCEEDED" ? "limit" : "evaluation";
         refused.reason = verdict.message;
       }
@@ -3797,9 +3804,10 @@ public:
     return serverConfig.serverId + "." + epoch() + "-trial-" + std::to_string(nextTrialSequence++);
   }
   OpenEvent openTrial(const VersionDefinition& version, const std::shared_ptr<coworkerd::ProcessCall>& process,
-      const std::string& invocationId, double deadline) {
+      const std::string& invocationId, double deadline, const coworkerd::WorkerLimits* limits = nullptr) {
     auto descriptor = encodeDescriptor(version, invocationId, invocationId, 0, 0, 0, deadline,
-        std::make_shared<const VersionPins>(), *process, serverConfig.serverId, "", true);
+        std::make_shared<const VersionPins>(), *process, serverConfig.serverId, "", true,
+        false, {}, false, nullptr, nullptr, {}, nullptr, limits);
     process->workerId = version.workerId; process->versionId = version.versionId;
     process->invocationId = invocationId; process->treeId = invocationId;
     return runtime.open(process, descriptor, version.definitionHash);
@@ -3846,7 +3854,8 @@ private:
       const std::string& ingressServerId, const std::string& entrypoint, bool trial = false,
       bool loadCheck = false, const std::string& sourceInvocationId = {}, bool coldLoaded = false,
       const DurableTarget* durable = nullptr, const coworkerd::RootDispatch* root = nullptr,
-      const std::string& dispatchReceipt = {}, const coworkerd::DurableLog* durableLog = nullptr) const {
+      const std::string& dispatchReceipt = {}, const coworkerd::DurableLog* durableLog = nullptr,
+      const coworkerd::WorkerLimits* trialLimits = nullptr) const {
     auto encodeJson = [&](rpc::InvocationDescriptor::Reader descriptor) {
       capnp::MallocMessageBuilder message(128);
       auto json = message.initRoot<capnp::JsonValue>();
@@ -3923,7 +3932,8 @@ private:
     descriptor.setColdLoaded(coldLoaded);
     // The threaded loader uses these limits when identifying and creating the isolate.
     // A zero limit selects the process default.
-    auto limits = namedLimits(version.workerId);
+    // An activating deployment supplies its prospective limits without changing live Worker state.
+    auto limits = trialLimits ? *trialLimits : namedLimits(version.workerId);
     if (process.threadedDurableRole()) {
       limits.cpuMs = std::min(limits.cpuMs, coworkerd::ProcessPoolConfig::DURABLE_CPU_CEILING_MS);
     }
@@ -4056,6 +4066,7 @@ private:
   struct PendingDispatchDecision {
     InvocationLeaseGeneration generation;
     std::weak_ptr<AdmissionSlot> slot;
+    bool nodeCompatibility = false;
   };
   std::map<std::string, PendingDispatchDecision> pendingDispatchDecisions;
   struct DispatchGenerationFixture {
@@ -4637,6 +4648,7 @@ public:
     this->tenant = coworkerd::tenantOf(this->identity.workerId);
   }
   ~WebSocketRelay() noexcept(false) {
+    notifyHandoffProgress();
     if (managedInput) managedInput->committedRelay = nullptr;
     managedCommands.cancel("the node closed the socket");
     if (managedInput && !managedInput->handoffOffer.empty()) {
@@ -4731,10 +4743,15 @@ public:
     }
     return true;
   }
-  bool canAcceptLocalHandoff() {
+  bool canAcceptLocalHandoff(bool allowParked = false) {
     return managed && !closing && !outerBroken && managedInput->local && !managedInput->local->committed &&
-        !managedInput->aborted && !attached.fulfiller->isWaiting() && managed->alive(managedOwner) && !parked();
+        !managedInput->aborted && !attached.fulfiller->isWaiting() && managed->alive(managedOwner) &&
+        (allowParked || !parked());
   }
+  // Allocate a notification only while a confirmed handoff awaits a boundary.
+  // Both directions keep their normal flow control; no idle-socket timer remains.
+  kj::Promise<void> onHandoffProgress() { return handoffProgress.wait(); }
+  void notifyHandoffProgress() { handoffProgress.notify(); }
   bool readyForLocalHandoff(const WebSocketRelay* previous = nullptr) {
     if (!canAcceptLocalHandoff() || managedWrites != 0) return false;
     // Both node relays observe the same ordered application messages. The
@@ -4838,6 +4855,7 @@ public:
     ++managedWrites;
     auto writing = kj::defer([this] {
       if (--managedWrites == 0) parkWriteTimeout = kj::none;
+      notifyHandoffProgress();
     });
     KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) {
       return managedCommands.wrap(closeFrom(false, close.code,
@@ -4876,6 +4894,7 @@ public:
   const FacetStarts* parkedFacetStarts() const { return facetStarts.get(); }
   void park(uint64_t generation, ManagedSocket::Snapshot snapshot, std::shared_ptr<FacetStarts> starts) {
     managed->parkOpen(managedOwner, generation, std::move(snapshot));
+    notifyHandoffProgress();
     facetStarts = std::move(starts);
     if (!durableProcessId.empty()) {
       durableLog->objectConnectionClosed(durableObject, durableProcessId, durableGeneration);
@@ -4894,6 +4913,7 @@ public:
     setPlace(process, home.generation);
     holdObject(*durableLog, durableObject, process, home.generation);
     managed->adopt(managedOwner, std::move(home));
+    notifyHandoffProgress();
   }
   const auto& automaticResponse() const { return managed->automatic(); }
   bool configureManaged(uint64_t nodeEpoch, rpc::ThreadedSocketAuthority::Reader authority,
@@ -5101,6 +5121,7 @@ private:
           if (!managedInput->aborted) throw;
         }
         managed->answered(managedOwner, action.position, wallTimeMsForTest());
+        notifyHandoffProgress();
         if (managedInput->aborted) continue;
         ++toClient;
         continue;
@@ -5133,6 +5154,7 @@ private:
           !disconnected && syntheticClose == SyntheticClose::NONE,
           transportError, managedFacet});
       managed->complete(managedOwner, action.position);
+      notifyHandoffProgress();
       if (syntheticClose != SyntheticClose::NONE) co_return;
       if (managedInput->aborted && !closingFrame) continue;
       if (!result.delivered) {
@@ -5188,9 +5210,26 @@ private:
       ++(towardWorker ? toWorker : toClient);
       if (towardWorker && hooks.message) hooks.message();
       ++bridgeWrites;
-      auto written = kj::defer([this]() { --bridgeWrites; });
+      auto written = kj::defer([this]() { --bridgeWrites; notifyHandoffProgress(); });
       bool sent = true;
       try {
+        if (handoffRead) {
+          if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
+            const auto gate = fs::path(test) / "hold-socket-handoff-write";
+            std::error_code error;
+            if (fs::exists(gate, error) && (!towardWorker ||
+                !fs::exists(fs::path(test) / "hold-socket-handoff-client-write", error))) {
+              // The busy fixture releases the proof from this same event-loop
+              // turn. It need not fit a Docker log query into the offer window.
+              const auto signal = fs::path(test) / "signal-socket-handoff-write";
+              if (fs::exists(signal, error)) {
+                std::ofstream(fs::path(test) / "socket-handoff-write-held").put('1');
+                fs::remove(fs::path(test) / "hold-socket-handoff-ack");
+              }
+              co_await waitForSocketTestGate(timer, gate);
+            }
+          }
+        }
         co_await to.send(destination, kj::mv(message));
       } catch (const kj::Exception&) {
         sent = false;
@@ -5275,6 +5314,7 @@ private:
   void beginClosing() {
     if (closing) return;
     closing = true;
+    notifyHandoffProgress();
     grace = timer.afterDelay(CLOSE_GRACE_MS * kj::MILLISECONDS).then([this]() -> kj::Promise<void> {
       if (cause.empty()) cause = "grace";
       auto answer = [this](Writer& writer, kj::WebSocket& socket, bool broken) -> kj::Promise<void> {
@@ -5348,6 +5388,7 @@ private:
   kj::Own<kj::WebSocket> outer, inner;
   std::unique_ptr<HandoffRead> handoffRead, peerHandoffRead;
   kj::Canceler ordinaryHandoffReads;
+  coworkerd::WebSocketHandoffProgress handoffProgress;
   Writer outerWriter;
   std::optional<Writer> innerWriter;
   std::optional<ManagedSocket> managed;
@@ -5710,12 +5751,32 @@ private:
 
   kj::Promise<void> completeLateLocalHandoff(std::string homeId, double expiresAt) {
     auto& server = *slot->server;
-    while (monotonicTimeMs() < expiresAt && relay.get() != nullptr && !requestLeaseEnded(slot->requestLease)) {
+    bool deferred = false, finished = false;
+    auto finish = [&](std::string_view reason) {
+      finished = true;
+      server.webSockets().recordHandoffDisposition(reason);
+    };
+    KJ_DEFER(if (!finished) server.webSockets().recordHandoffDisposition(
+        deferred ? "local-deferred-client-ended" : "local-attempt-cancelled"));
+    while (true) {
+      const bool afterWindow = monotonicTimeMs() >= expiresAt;
+      if (relay.get() == nullptr || !relay->handoffLegsOpen()) {
+        finish(afterWindow ? "local-deferred-client-ended" : "local-leg-unavailable");
+        co_return;
+      }
+      if (afterWindow ? !server.holdsSocketLease(slot->process->invocationId, slot->leaseGeneration)
+                      : requestLeaseEnded(slot->requestLease)) {
+        finish("local-lease-ended");
+        co_return;
+      }
       auto* found = server.webSockets().managedSocket(homeId);
-      if (found == nullptr) co_return;
+      if (found == nullptr) {
+        finish("local-home-ended");
+        co_return;
+      }
       auto& home = kj::downcast<WebSocketRelay>(*found);
-      if (!relay->canReleaseOriginalLegs(home) || !home.canAcceptLocalHandoff()) {
-        server.webSockets().recordHandoffDisposition("local-leg-unavailable");
+      if (!relay->canReleaseOriginalLegs(home) || !home.canAcceptLocalHandoff(afterWindow)) {
+        finish(afterWindow ? "local-deferred-home-ended" : "local-leg-unavailable");
         co_return;
       }
       if (home.readyForLocalHandoff(relay.get())) {
@@ -5723,44 +5784,66 @@ private:
         auto state = home.commitLocalHandoff(kj::mv(original.client), localIngressAt,
             std::move(original.pendingClientRead), relay.get());
         rememberHandoff(std::move(state));
-        server.webSockets().recordHandoffDisposition(
+        finish(
             localIngressAt ? "local-committed-after-101" : "forwarded-committed-after-101");
         lateRetirement = retireOrdinaryLeg(kj::mv(original.worker));
         co_return;
       }
-      co_await server.clock().afterDelay(20 * kj::MILLISECONDS);
+      if (monotonicTimeMs() < expiresAt) {
+        co_await server.clock().afterDelay(20 * kj::MILLISECONDS);
+      } else {
+        if (!deferred) {
+          server.webSockets().recordHandoffDisposition("local-deferred-busy");
+          deferred = true;
+        }
+        co_await relay->onHandoffProgress().exclusiveJoin(home.onHandoffProgress());
+      }
     }
-    server.webSockets().recordHandoffDisposition("local-leg-busy");
   }
 
   kj::Promise<void> completePeerHandoff(std::shared_ptr<PeerSocketHandoffAttempt> attempt) {
     auto& server = *slot->server;
     auto& sockets = server.webSockets();
-    bool homeReleased = false;
-    while (monotonicTimeMs() < attempt->expiresAt) {
-      if (relay.get() == nullptr || !relay->handoffLegsOpen() || requestLeaseEnded(slot->requestLease)) {
-        sockets.recordHandoffDisposition("peer-client-ended");
+    bool homeReleased = false, deferred = false, finished = false;
+    auto finish = [&](std::string_view reason) {
+      finished = true;
+      sockets.recordHandoffDisposition(reason);
+    };
+    KJ_DEFER(if (!finished) sockets.recordHandoffDisposition("peer-client-ended"));
+    while (true) {
+      const bool afterWindow = monotonicTimeMs() >= attempt->expiresAt;
+      if (relay.get() == nullptr || !relay->handoffLegsOpen()) {
+        finish("peer-client-ended");
+        co_return;
+      }
+      if (afterWindow ? !server.holdsSocketLease(slot->process->invocationId, slot->leaseGeneration)
+                      : requestLeaseEnded(slot->requestLease)) {
+        finish("peer-lease-ended");
         co_return;
       }
       const auto* member = server.member(attempt->node);
       if (member == nullptr || member->epoch != std::to_string(attempt->nodeEpoch) ||
           member->state != "active" || !attempt->sessionIsCurrent()) {
-        sockets.recordHandoffDisposition("peer-session-ended");
+        finish("peer-session-ended");
+        co_return;
+      }
+      if (attempt->binding != nullptr && !attempt->binding->handoffLegsOpen()) {
+        finish("peer-binding-ended");
         co_return;
       }
       if (attempt->homeReady && attempt->binding != nullptr && relay->readyForPeerHandoff(*attempt->binding)) {
         if (!homeReleased) {
-          const auto remaining = remainingLeaseMs(attempt->expiresAt);
-          if (remaining == 0) break;
-          const auto duration = static_cast<int64_t>(remaining * 1000000) * kj::NANOSECONDS;
+          // The original proof was matched before its deadline. Releasing this
+          // same live home transport gets a bounded round trip of its own.
+          const auto duration = SOCKET_HANDOFF_OFFER_LIFETIME;
           try {
             auto release = attempt->home.releaseHttpRequest().send();
             if (!(co_await server.clock().timeoutAfter(duration, kj::mv(release))).getAccepted()) {
-              sockets.recordHandoffDisposition("peer-home-refused");
+              finish("peer-home-refused");
               co_return;
             }
           } catch (const kj::Exception&) {
-            sockets.recordHandoffDisposition("peer-release-unavailable");
+            finish("peer-release-unavailable");
             co_return;
           }
           homeReleased = true;
@@ -5780,6 +5863,7 @@ private:
           lifetime->cancel(KJ_EXCEPTION(DISCONNECTED, "the upgraded peer WebSocket request ended"));
         });
         noteHandoff(localIngressAt ? "home-peer-committed" : "two-peers-committed");
+        finished = true;
         lateRetirement = retireWebSocketLeg(server.clock(), kj::mv(original.worker), std::move(ordinaryHandoffProof))
             .then([&clock = server.clock(), socket = kj::mv(binding.client)]() mutable {
           return retireWebSocketLeg(clock, kj::mv(socket));
@@ -5789,9 +5873,20 @@ private:
         }).eagerlyEvaluate(nullptr);
         co_return;
       }
-      co_await server.clock().afterDelay(10 * kj::MILLISECONDS);
+      if (monotonicTimeMs() < attempt->expiresAt) {
+        co_await server.clock().afterDelay(10 * kj::MILLISECONDS);
+      } else {
+        if (!attempt->homeReady || attempt->binding == nullptr) {
+          finish("peer-home-unready");
+          co_return;
+        }
+        if (!deferred) {
+          sockets.recordHandoffDisposition("peer-deferred-busy");
+          deferred = true;
+        }
+        co_await relay->onHandoffProgress().exclusiveJoin(attempt->binding->onHandoffProgress());
+      }
     }
-    sockets.recordHandoffDisposition(attempt->homeReady ? "peer-leg-busy" : "peer-home-unready");
   }
 
   void localTransportEnded() {
@@ -10400,13 +10495,15 @@ private:
 // "contentHash" (lets the definition be fetched from the object store),
 // "revision" (the tenant index's revision that published it, which this Server's view
 // must reach first), "timeoutMs" (whole trial, default 5000) and "routed"
-// (the Worker has routes, so its default export must serve fetch). The answer
+// (the Worker has routes, so its default export must serve fetch), and "limits"
+// (the prospective CPU/memory budget; absent fields select node defaults). The answer
 // is 200 with a verdict, 400 for a malformed request.
 //
 // Verdict categories: MISSING_MODULE, SYNTAX_ERROR, TOP_LEVEL_THROW,
 // TOP_LEVEL_AWAIT (a top-level await that never settles: workerd refuses it
 // at once), ENTRYPOINT_MISSING, COMPATIBILITY_FLAG (a node:* module the
-// version's flags do not provide), INVALID_MODULE (Wasm or data that cannot be
+// version's flags do not provide), UNSUPPORTED_NODE_MODULE (Node compatibility is on but
+// the module is unavailable with these settings), INVALID_MODULE (Wasm or data that cannot be
 // compiled or decoded), LIMIT_EXCEEDED (CPU or memory, while loading),
 // TIMEOUT (while loading), LOAD_FAILED (anything else, e.g. the process died
 // without a culprit), and UNAVAILABLE (this Server could not try: no
@@ -10419,6 +10516,8 @@ struct TrialRequest {
   uint64_t revision = 0;
   uint32_t timeoutMs = 5000;
   bool routed = false;
+  // Worker and tenant inheritance is resolved by the control plane; zero uses the node default.
+  std::optional<coworkerd::WorkerLimits> limits;
 };
 
 class TrialService final {
@@ -10484,6 +10583,8 @@ private:
       } else if (name == "routed") {
         KJ_REQUIRE(value.isBoolean(), "routed must be a boolean");
         request.routed = value.getBoolean();
+      } else if (name == "limits") {
+        request.limits = coworkerd::readWorkerLimits(value);
       } else KJ_FAIL_REQUIRE("unknown field", name.c_str());
     }
     KJ_REQUIRE(coworkerd::workerFullName(request.workerId) && safeName(request.versionId), "invalid workerId or versionId");
@@ -10497,10 +10598,10 @@ private:
 
   kj::Promise<std::string> probe(const VersionDefinition& version,
       const std::shared_ptr<coworkerd::ProcessCall>& process, const std::string& invocationId,
-      double deadline) {
+      double deadline, const coworkerd::WorkerLimits* limits) {
     auto opened = [&] {
       try {
-        return server.openTrial(version, process, invocationId, deadline);
+        return server.openTrial(version, process, invocationId, deadline, limits);
       } catch (const ProcessUnavailable& error) {
         // Nothing was sent (the secret dictionary could not take the values): this node's condition, not the code's.
         auto failure = KJ_EXCEPTION(DISCONNECTED, "not sent", error.reason.c_str());
@@ -10605,10 +10706,14 @@ private:
         generation = process->generation;
         dispatched = true;
         const auto probeStarted = monotonicTimeMs();
+        auto applied = request.limits.value_or(server.effectiveLimits(request.workerId));
+        if (!applied.cpuMs) applied.cpuMs = server.cpuLimitMs();
+        if (!applied.memoryMiB) applied.memoryMiB = server.memoryLimitMiB();
+        applied.cpuMs = std::min(applied.cpuMs, 300000u);
         std::string report, failure, notSent;
         bool timedOut = false;
         try {
-          report = co_await probe(*version, process, invocationId, deadline);
+          report = co_await probe(*version, process, invocationId, deadline, request.limits ? &*request.limits : nullptr);
         } catch (const kj::Exception& error) {
           if (error.getDetail(TRIAL_NOT_SENT_DETAIL) != kj::none) notSent = "this node's secret dictionary cannot take the version's secret values now";
           else failure = error.getDescription().cStr();
@@ -10694,9 +10799,8 @@ private:
             dispatched = false;
             verdict = {"UNAVAILABLE", "", "native process admission budget is full; nothing executed"};
           } else {
-            const auto applied = server.effectiveLimits(request.workerId);
             verdict = classifyTrialFailure(string("stage"), string("name"), string("message"), cpuExceeded, memoryExceeded,
-                    applied.cpuMs, applied.memoryMiB);
+                    applied.cpuMs, applied.memoryMiB, coworkerd::nodeCompatibilityEnabled(version->compatibilityDate, version->compatibilityFlags));
           }
         }
       }

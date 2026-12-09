@@ -8,6 +8,44 @@
   that cannot create the Worker's isolate group returns HTTP 503 `OVERLOADED` with
   `dispatched: false` and `retryable: true`, previously an HTTP 502 response.
   [#277](https://github.com/coworkerd/coworkerd/issues/277)
+
+- An untouched WebSocket passed through an ordinary Worker from a hibernatable Durable Object can hand off to
+  the node after its initial two-second window was busy. Once both original proofs have matched, the node waits
+  for the same live route to reach a frame boundary, then releases the ordinary response bridge. Missing or
+  refused proofs keep their existing behavior. Deferred routes retain the ordinary context, socket-held invocation
+  lease and both relays until commitment or close; the upgrade request's 30-second drain does not end this wait.
+  A parked home can wake and finish the same handoff. Closing, fencing, a lost lease or leg/session, or a refused
+  peer release ends the attempt and releases its waiter. The peer home's HTTP request is released at the first
+  safe boundary and stays released if another write delays commitment. State replaces `local-leg-busy` and
+  `peer-leg-busy` with `local-deferred-busy` and `peer-deferred-busy`; it adds `peer-binding-ended`,
+  `local-deferred-client-ended` and `local-deferred-home-ended` terminal outcomes. Up to 0.6.2 a busy first window
+  kept that bridge for the life of the connection. [#291](https://github.com/coworkerd/coworkerd/issues/291)
+
+- A deployment or activation whose storage write may have applied answers `DEPLOYMENT_OUTCOME_UNKNOWN`
+  when its result cannot be confirmed, including index contention after the manifest committed. `cowctl`
+  exits with 3 and prints the same-version deploy or rollback command that is safe to repeat; an absent
+  version in the control plane's mirror does not prove failure. A confirmed read-back still succeeds;
+  a failure before the write keeps `STORAGE_UNAVAILABLE`, and a confirmed revert keeps `CONFLICT`. [#344](https://github.com/coworkerd/coworkerd/issues/344)
+
+- The SQLite heap cluster test holds pending work while observing a warmed page cache and opening all 256 objects,
+  so idle trimming or retirement cannot race a slow observer or setup. Failures report the round, baseline and timed
+  reservation samples.
+  [#358](https://github.com/coworkerd/coworkerd/issues/358)
+
+- A Worker's CPU and memory limits can be set with its first activating upload, or when activating a staged version.
+  Trial loading uses the requested limits within tenant ceilings; a failed trial preserves the previous version and
+  limits. Deploys without limits and rollbacks keep the Worker's current values. Wrangler `limits.cpu_ms` is accepted,
+  and `cowctl deploy --memory-mib N` sets memory. An upload without activation refuses limits.
+  Upgrade nodes before the control plane: every trial now sends prospective limits, which 0.6.2 nodes reject;
+  without an upgraded node, activations and rollbacks that need a trial return `503 TRIAL_UNAVAILABLE`.
+  [#275](https://github.com/coworkerd/coworkerd/issues/275)
+
+- A missing `node:*` import with Node compatibility enabled is reported as `UNSUPPORTED_NODE_MODULE`,
+  with the missing module's name, instead of incorrectly asking for `nodejs_compat`. The classification
+  accounts for explicit flags and date defaults, on both module registries. A version with Node
+  compatibility disabled still receives `COMPATIBILITY_FLAG`.
+  [#276](https://github.com/coworkerd/coworkerd/issues/276)
+
 - A call that keeps allocating without returning to the host, such as an optimized loop that retains arrays through
   builtins alone, ends as `MEMORY_LIMIT_EXCEEDED`, in a Worker and in a Durable Object, and its process goes on
   serving the other tenants. Its heap ends above the memory limit by at most one young generation of V8 (64 MiB) and
@@ -43,7 +81,14 @@
   to the npm registry for Wrangler's latest version. Up to 0.6.2 a build made that request unless Wrangler had made it
   within the hour, and the build, and so `cowctl deploy`, did not end before the request had: a registry that answered
   slowly or not at all held the deploy. Wrangler still makes the request when the configuration has a field it does
-  not know, for example an empty one that `cowctl` ignores with a notice.
+  not know, for example an empty one that `cowctl` ignores with a notice, and a build does not wait for it: when
+  Wrangler has recorded the build's result in its output file and has not exited 3 seconds later, `cowctl` ends it
+  and the build has the recorded result. `cowctl`, which reads the configuration through Wrangler's interface, makes
+  the same request itself and exits without waiting for it; the adapter's own command line
+  (`node cli/adapter.mjs CONFIG OUTPUT`, `lib/cowctl/adapter.mjs` in a release) now also exits when it has printed
+  its result. A project's own Wrangler that records no result in that file is waited for until it exits, as up to
+  0.6.2. The build's output file is its own: a caller's `WRANGLER_OUTPUT_FILE_PATH` or
+  `WRANGLER_OUTPUT_FILE_DIRECTORY` receives nothing of the build.
   [#372](https://github.com/coworkerd/coworkerd/issues/372)
 
 ## 0.6.2 (2026-12-06)

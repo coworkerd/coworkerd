@@ -37,10 +37,12 @@ usage: cowctl <command> [options]              (in the project's directory)
 
   init --tenant T [--url URL] [--ingress URL] [--token-file FILE] [--worker NAME] [--route PREFIX] [--force]
                               write cowctl.json: the tenant, the control plane, the ingress, where the credential is
-  deploy [--no-activate] [--version ID] [--route PREFIX] [--secret NAME]... [--no-wait]
+  deploy [--no-activate] [--version ID] [--route PREFIX] [--secret NAME]... [--memory-mib N] [--no-wait]
                               build with Wrangler, upload as a new version, trial-load it and make it active; then
                               wait (at most 15 s) until every node serves it. --no-activate only uploads (no route,
                               no trial load: both come with the activation, cowctl rollback <version>)
+                              limits.cpu_ms and --memory-mib replace both Worker limits; either one alone resets
+                              the other to inheritance. --no-activate refuses limits.cpu_ms; stage through the API.
   versions                    the Worker's versions, the active one marked
   rollback <version> [--no-wait]
                               make an earlier version active again (and wait until every node serves it)
@@ -332,9 +334,12 @@ async function filesBelow(root, prefix = "") {
 // (and its manifest) renamed when the number the adapter built under is already taken, and the route the
 // command line names (a <host>/<prefix> route: the adapter itself only takes a path prefix). An upload without activation
 // names no route (routes come with the activation).
-async function packageOf(output, worker, built, version, route, activate = true) {
+async function packageOf(output, worker, built, version, route, activate = true, memoryMiB) {
   const manifest = JSON.parse(await readFile(join(output, "manifest.json"), "utf8"));
   for (const entry of manifest.workers) {
+    if (memoryMiB !== undefined) entry.limits = { ...entry.limits, memoryMiB };
+    if (!activate && entry.limits !== undefined)
+      throw usage("an upload without activation takes no limits; deploy with activation or name limits in POST .../versions/{v}:activate");
     if (entry.activeVersion === built) entry.activeVersion = version;
     for (const v of entry.versions) if (v.versionId === built) v.versionId = version;
   }
@@ -381,8 +386,13 @@ async function init(args) {
 
 async function deploy(args) {
   const { options, positional } = parse(args, { "no-activate": "flag", version: "value", route: "value", secret: "list", worker: "value",
-    config: "value", tenant: "value", "no-wait": "flag" });
+    config: "value", tenant: "value", "memory-mib": "value", "no-wait": "flag" });
   if (positional.length) throw usage(`deploy takes no arguments: ${positional.join(" ")}`);
+  const memoryMiB = options["memory-mib"] === undefined ? undefined : Number(options["memory-mib"]);
+  if (memoryMiB !== undefined && (!/^\d+$/.test(options["memory-mib"]) || !Number.isInteger(memoryMiB) || memoryMiB < 1 || memoryMiB > 0xffffffff))
+    throw usage("--memory-mib must be a positive whole number of MiB, at most 4294967295");
+  if (options["no-activate"] && memoryMiB !== undefined)
+    throw usage("--memory-mib takes effect on activation; an upload without activation takes no limits");
   if (options["no-activate"] && options.route !== undefined)
     throw usage("--route takes effect when a version is activated: an upload without activation (--no-activate) takes no route");
   const config = loadConfig();
@@ -430,7 +440,7 @@ async function deploy(args) {
     const builtMs = performance.now() - started;
     for (let attempt = 0; ; attempt++) {
       progress("assemble-archive");
-      const { archive: body, manifest, files } = await packageOf(output, worker, built, version, route, !options["no-activate"]);
+      const { archive: body, manifest, files } = await packageOf(output, worker, built, version, route, !options["no-activate"], memoryMiB);
       try {
         progress("submit-version");
         const answer = await call(config, "PUT", `${workerPath(tenant, worker)}/versions/${version}${options["no-activate"] ? "" : "?activate=true"}`,
@@ -445,6 +455,12 @@ async function deploy(args) {
       } catch (error) {
         // Someone else took this number in the meantime: the next one (a version named with --version is never renumbered).
         if (error.code === "VERSION_EXISTS" && !options.version && attempt < 5) { version = `v${++number}`; continue; }
+        if (error.code === "DEPLOYMENT_OUTCOME_UNKNOWN") {
+          throw new Failure(`deploy outcome unknown: version ${version} may have been applied.\n` +
+            `It is safe to repeat the same package and options with cowctl deploy --version ${version} --tenant ${tenant} --worker ${worker}.\n` +
+            `Keep the same version; cowctl versions reads a mirror, so an absent entry does not prove the write failed.`,
+          { code: 3, detail: error.detail });
+        }
         if (error.code === "QUOTA_EXCEEDED") throw new Failure(`deploy refused: tenant ${tenant}'s quota: ${error.message.replace(/^QUOTA_EXCEEDED: /, "")}`);
         if (error.code === "HOSTNAME_NOT_OWNED") throw new Failure(`deploy refused: ${error.message.replace(/^HOSTNAME_NOT_OWNED: /, "")}`);
         if (error.code === "DEPLOYMENT_REFUSED" && /secret/i.test(error.message) && /without a value|missing secret/i.test(error.message)) {
@@ -513,6 +529,12 @@ async function rollback(args) {
     if (!(before?.routes ?? []).length) console.log("  it has no route: cowctl deploy --route ... (or PUT .../routes) gives it one");
     if (!options["no-wait"]) await waitForNodes(config, Number(answer.revision ?? 0));
   } catch (error) {
+    if (error.code === "DEPLOYMENT_OUTCOME_UNKNOWN") {
+      throw new Failure(`rollback outcome unknown: version ${version} may be active.\n` +
+        `It is safe to repeat cowctl rollback ${version} --tenant ${tenant} --worker ${worker}.\n` +
+        `cowctl versions reads a mirror, so an absent entry does not prove the activation failed.`,
+      { code: 3, detail: error.detail });
+    }
     if (error.code === "LOAD_FAILED") throw new Failure(`rollback refused: ${version} does not load: ${error.detail?.message ?? error.message}`);
     throw new Failure(`rollback failed: ${error.message}`);
   }

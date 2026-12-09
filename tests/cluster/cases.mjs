@@ -9,6 +9,8 @@ import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertStatus, eventually, json, request } from './cluster.mjs';
+import { trialLoadLimits, versionUploadLimits, versionActivationConcurrency } from './version-upload-limits.mjs';
+import { nodeModuleVerdicts } from './node-module-verdicts.mjs';
 
 function respondWith(value) {
   return `export default { fetch() { return new Response(${JSON.stringify(value)}); } };`;
@@ -2011,6 +2013,17 @@ async function objectSqlHeapFixture(cluster) {
     import { DurableObject } from 'cloudflare:workers';
     export class Store extends DurableObject {
       instance = crypto.randomUUID();
+      heldWork = new Map();
+      holdWork(kind) {
+        if (this.heldWork.has(kind)) throw new Error('work is already held: ' + kind);
+        this.ctx.waitUntil(new Promise(resolve => this.heldWork.set(kind, resolve)));
+      }
+      releaseWork(kind) {
+        const release = this.heldWork.get(kind);
+        this.heldWork.delete(kind);
+        release?.();
+        return Boolean(release);
+      }
       alarm() {}
       async fetch(request) {
         const { searchParams } = new URL(request.url);
@@ -2023,12 +2036,23 @@ async function objectSqlHeapFixture(cluster) {
         if (mode === 'socket-cache') {
           const [client, socket] = Object.values(new WebSocketPair());
           socket.accept();
-          socket.addEventListener('message', () => {
+          socket.addEventListener('message', event => {
+            if (event.data === 'release-warm') {
+              socket.send(this.releaseWork('warm') ? 'released' : 'not held');
+              return;
+            }
+            this.holdWork('warm');
             sql.exec("SELECT instr(payload, x'01') FROM warm_pages").one();
             socket.send(this.instance);
           });
-          socket.addEventListener('close', event => socket.close(event.code, event.reason));
+          socket.addEventListener('close', event => {
+            this.releaseWork('warm');
+            socket.close(event.code, event.reason);
+          });
           return new Response(null, { status: 101, webSocket: client });
+        }
+        if (mode === 'release-warm' || mode === 'release-root') {
+          return Response.json({ released: this.releaseWork(mode.slice('release-'.length)) });
         }
         if (mode === 'seed') {
           sql.exec('CREATE TABLE ledger (value INTEGER)');
@@ -2036,14 +2060,17 @@ async function objectSqlHeapFixture(cluster) {
           return Response.json({ instance: this.instance, values: values() });
         }
         if (mode === 'probe') {
+          if (searchParams.get('hold') === '1') this.holdWork('root');
           return Response.json({ instance: this.instance,
             values: sql.exec('SELECT 1 AS value').toArray() });
         }
         if (mode === 'warm-cache') {
+          this.holdWork('warm');
           sql.exec('CREATE TABLE warm_pages AS SELECT zeroblob(196608) AS payload');
           sql.exec('SELECT length(payload) FROM warm_pages').one();
         }
         if (mode === 'hold-cursor') {
+          this.holdWork('root');
           this.cursor = sql.exec('SELECT value FROM ledger UNION ALL SELECT 100');
         }
         let code, dispatched, retryable, blockedWrite, alarm;
@@ -2168,6 +2195,23 @@ async function objectSqlHeapFixture(cluster) {
 async function threadedObjectSqlHeap(cluster) {
   const step = 64 * 1024;
   const { original, snapshot, call, logs, socketUrl } = await objectSqlHeapFixture(cluster);
+  const observeHeap = async (description, round, baseline, check, options = {}) => {
+    const started = performance.now();
+    const samples = [];
+    try {
+      return await eventually(description, async () => {
+        const state = await snapshot();
+        samples.push({ elapsedMs: Math.round(performance.now() - started),
+          residentRoots: state.residentRoots, connections: state.objectSqliteConnections,
+          reservedBytes: state.sqliteHeapReservedBytes });
+        check(state);
+        return state;
+      }, { timeout: 5000, interval: 20, ...options });
+    } catch (error) {
+      throw new Error(`${error.message}\nSQLite reservation observations ${JSON.stringify({ round, baseline, samples })}`,
+        { cause: error });
+    }
+  };
   const baseline = await snapshot();
   assert.equal(baseline.residentRoots, 0);
   assert.equal(baseline.sqliteHeapReservedBytes, 0);
@@ -2214,12 +2258,14 @@ async function threadedObjectSqlHeap(cluster) {
   }
 
   assert.deepEqual(json(await call(0, 'warm-cache'), 200, 'warm the ordinary SQLite page cache'), first);
-  const warmed = await eventually('the larger page cache is charged', async () => {
-    const state = await snapshot();
+  // waitUntil keeps this event pending until the harness has observed its charge.
+  // Reading the reply alone does not prevent the one-second idle trim.
+  await delay(2000); // observation may arrive after an idle-trim interval
+  const warmed = await observeHeap('the larger page cache is charged', 'http', opened.sqliteHeapReservedBytes, state => {
     assert.equal(state.objectSqliteConnections, 1);
     assert.ok(state.sqliteHeapReservedBytes > opened.sqliteHeapReservedBytes, JSON.stringify(state));
-    return state;
-  }, { timeout: 1000, interval: 20 });
+  });
+  assert.deepEqual(json(await call(0, 'release-warm'), 200, 'release the warmed HTTP event'), { released: true });
   const trimmed = await eventually('idle SQLite gives back unpinned cache and unused credit', async () => {
     const state = await snapshot();
     assert.equal(state.objectSqliteConnections, 1);
@@ -2232,22 +2278,26 @@ async function threadedObjectSqlHeap(cluster) {
   try {
     const waitFor = event => once(socket, event, { signal: AbortSignal.timeout(5000) });
     await waitFor('open');
+    let socketBaseline = trimmed;
     for (let i = 0; i < 2; ++i) {
       const message = waitFor('message');
       socket.send('warm');
       assert.equal((await message)[0].toString(), first.instance);
-      const socketWarm = await eventually('the active WebSocket warmed its SQLite page cache', async () => {
-        const state = await snapshot();
-        assert.equal(state.objectSqliteConnections, 1);
-        assert.ok(state.sqliteHeapReservedBytes > trimmed.sqliteHeapReservedBytes, JSON.stringify(state));
-        return state.sqliteHeapReservedBytes;
-      }, { timeout: 1000, interval: 20 });
-      await eventually('the idle WebSocket gives back excess SQLite credit', async () => {
-        const state = await snapshot();
-        assert.equal(state.objectSqliteConnections, 1);
-        assert.ok(state.sqliteHeapReservedBytes < socketWarm, JSON.stringify(state));
-        assert.equal(socket.readyState, WebSocket.OPEN);
-      }, { timeout: 5000 });
+      await delay(2000); // keep the charge observable even when the reader is delayed
+      const socketWarm = await observeHeap('the active WebSocket warmed its SQLite page cache', i + 1,
+        socketBaseline.sqliteHeapReservedBytes, state => {
+          assert.equal(state.objectSqliteConnections, 1);
+          assert.ok(state.sqliteHeapReservedBytes > socketBaseline.sqliteHeapReservedBytes, JSON.stringify(state));
+        });
+      const released = waitFor('message');
+      socket.send('release-warm');
+      assert.equal((await released)[0].toString(), 'released');
+      socketBaseline = await observeHeap('the idle WebSocket gives back excess SQLite credit', i + 1,
+        socketWarm.sqliteHeapReservedBytes, state => {
+          assert.equal(state.objectSqliteConnections, 1);
+          assert.ok(state.sqliteHeapReservedBytes < socketWarm.sqliteHeapReservedBytes, JSON.stringify(state));
+          assert.equal(socket.readyState, WebSocket.OPEN);
+        });
     }
     const closed = waitFor('close');
     socket.close(1000);
@@ -2256,19 +2306,33 @@ async function threadedObjectSqlHeap(cluster) {
     socket.terminate();
   }
 
+  const opensStarted = performance.now();
+  const holdLimitMs = 30000; // the kernel's WAIT_UNTIL_LIMIT after the response
+  const checkHoldWindow = openedCount => {
+    const elapsedMs = Math.round(performance.now() - opensStarted);
+    assert.ok(elapsedMs < holdLimitMs, 'SQLite connection setup exceeded its waitUntil hold window: ' +
+      JSON.stringify({ openedCount, elapsedMs, holdLimitMs }));
+    return elapsedMs;
+  };
   assert.deepEqual(json(await call(0, 'hold-cursor'), 200, 'keep a live cursor until retirement'), first);
   const count = 256;
-  // Open one root at a time to keep cold storage recovery load low.
+  // Open serially to keep cold storage recovery load low. Each root's waitUntil
+  // hold lasts at most 30 seconds after its response; idle retirement follows
+  // ten seconds later. Observe within the first hold's 30-second window, so a
+  // slower setup fails with its elapsed time before relying on expired work.
   for (let index = 1; index < count; ++index) {
-    const response = await call(index, 'probe');
+    const response = await call(index, 'probe', { hold: '1' });
     if (response.status === 503) {
       console.error('Last storage rebuild error:', (await logs()).objects.lastError);
     }
     const reply = json(response, 200, `open ordinary object ${index}`);
     assert.deepEqual(reply.values, [{ value: 1 }]);
+    checkHoldWindow(index + 1);
   }
+  const opensElapsedMs = checkHoldWindow(count);
   const allOpen = async () => {
     const state = await snapshot();
+    checkHoldWindow(count);
     assert.equal(state.residentRoots, count);
     assert.equal(state.objectSqliteConnections, count);
     assert.ok(state.sqliteHeapReservedBytes >= count * step);
@@ -2277,9 +2341,13 @@ async function threadedObjectSqlHeap(cluster) {
   };
   const full = await eventually('all 256 SQLite connections are open at the same time', allOpen,
     { timeout: 5000 });
-  await delay(1600);
-  const idleOpen = await allOpen();
-  assert.ok(idleOpen.sqliteHeapReservedBytes <= full.sqliteHeapReservedBytes);
+  const heldOpen = await allOpen();
+  const holdObservationElapsedMs = checkHoldWindow(count);
+  // The single-connection rounds above check idle trimming. Here the held work
+  // makes the simultaneous connection count stable; release it before closing.
+  await Promise.all(Array.from({ length: count }, async (_, index) => {
+    assert.deepEqual(json(await call(index, 'release-root'), 200, `release object ${index}`), { released: true });
+  }));
   const advance = join(cluster.durableLifecycleGate, 'idle-offset-next');
   await writeFile(advance, '180000');
   await rename(advance, join(cluster.durableLifecycleGate, 'idle-offset-ms'));
@@ -2310,14 +2378,14 @@ async function threadedObjectSqlHeap(cluster) {
     unconfirmedAfterRetirement: idle.unconfirmedCloseIdentities,
     unconfirmedAfterReopen: afterReopen.unconfirmedCloseIdentities,
     pid: original.pid, generation: original.generation, openConnections: count,
+    opensElapsedMs, holdObservationElapsedMs, holdLimitMs, holdMarginMs: holdLimitMs - holdObservationElapsedMs,
     oneConnectionReservedBytes: opened.sqliteHeapReservedBytes,
     warmedConnectionReservedBytes: warmed.sqliteHeapReservedBytes,
     warmedConnectionIdleBytes: trimmed.sqliteHeapReservedBytes,
     fullSqliteReservedBytes: full.sqliteHeapReservedBytes,
-    meanConnectionReservedBytesBeforeClose: idleOpen.sqliteHeapReservedBytes / count,
-    idleOpenSqliteReservedBytes: idleOpen.sqliteHeapReservedBytes,
-    freedAtIdleBytes: full.sqliteHeapReservedBytes - idleOpen.sqliteHeapReservedBytes,
-    returnedSqliteBytes: idleOpen.sqliteHeapReservedBytes - idle.sqliteHeapReservedBytes,
+    meanHeldConnectionReservedBytes: heldOpen.sqliteHeapReservedBytes / count,
+    heldOpenSqliteReservedBytes: heldOpen.sqliteHeapReservedBytes,
+    returnedSqliteBytes: heldOpen.sqliteHeapReservedBytes - idle.sqliteHeapReservedBytes,
     copyMemoryMaximum: full.copyMemoryMaximum, fullCopyMemoryReservedBytes: full.copyMemoryReservedBytes,
     idleCopyMemoryReservedBytes: idle.copyMemoryReservedBytes,
   }));
@@ -6025,7 +6093,9 @@ Close-wait reservation observations ${JSON.stringify(diagnostics)}`, { cause: er
 }
 
 // The profiler uses the standard cluster. Its node-level fault runs last.
-export const cases = { 'version-provenance': versionProvenance, deployment,
+export const cases = { 'version-provenance': versionProvenance, deployment, 'trial-load-limits': trialLoadLimits,
+  'version-upload-limits': versionUploadLimits, 'version-activation-concurrency': versionActivationConcurrency,
+  'node-module-verdicts': nodeModuleVerdicts,
   'module-registry-selection': moduleRegistrySelection, 'sql-atomicity': sqlAtomicity,
   'invocation-budgets': invocationBudgets, 'd1-invocation-budgets': d1InvocationBudgets, 'cpu-isolation': cpuIsolation,
   'process-replacement': processReplacement, 'log-quota': logQuota,
