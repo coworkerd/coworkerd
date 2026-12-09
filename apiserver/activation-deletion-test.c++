@@ -139,12 +139,81 @@ void activationDuringDeletion(bool remove) {
       "activation must refuse the tenant state seen under its turn", answer.c_str());
   KJ_REQUIRE(answer.find("unchanged") == std::string::npos);
 }
+void limitsDuringCeilingChange(bool cpu) {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  auto& network = io.provider->getNetwork();
+  auto address = network.parseAddress("127.0.0.1", 0).wait(io.waitScope);
+  auto listener = address->listen();
+  kj::HttpHeaderTable headers;
+  Store service(headers);
+  kj::HttpServer server(timer, headers, service);
+  auto http = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
+  ObjectStoreConfig config;
+  config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
+  config.accessKey = "fixture";
+  config.secretKey = "fixture";
+  ObjectStore storage(config, network, timer);
+  std::ostringstream log;
+  ManifestStore state(storage, timer, std::nullopt, log);
+  ControlContext context{storage, state, timer, network, headers, "fixture"};
+  state.writeTenant("limits", [](TenantManifest& next) -> kj::Promise<void> {
+    next.record.emplace();
+    next.record->name = "limits";
+    next.record->quotas.maxWorkerCpuMs = 1000;
+    next.record->quotas.maxWorkerMemoryMiB = 512;
+    next.workers["app"].active = {"v1", std::string(64, 'a'), {100, 64}};
+    co_return;
+  }, true).wait(io.waitScope);
+  const WorkerLimits requested{500, 256};
+  KJ_REQUIRE(workerLimitsRefusal(*state.tenant("limits")->record, requested).empty(), "the handler's earlier check passes");
+
+  auto release = kj::newPromiseAndFulfiller<void>();
+  auto held = state.writeTenant("limits", [&](TenantManifest&) -> kj::Promise<void> {
+    co_await kj::mv(release.promise);
+  }, false).eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(!held.poll(io.waitScope));
+  auto lowering = state.writeTenant("limits", [&](TenantManifest& next) -> kj::Promise<void> {
+    if (cpu) next.record->quotas.maxWorkerCpuMs = 400;
+    else next.record->quotas.maxWorkerMemoryMiB = 128;
+    co_return;
+  }, false).eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(!lowering.poll(io.waitScope));
+  auto updating = controlLimits(context, "limits/app", requested).eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(!updating.poll(io.waitScope), "the limits write waits behind the ceiling change");
+  release.fulfiller->fulfill();
+  held.wait(io.waitScope);
+  const auto lowered = lowering.wait(io.waitScope);
+  const auto answer = updating.wait(io.waitScope);
+  const std::string quota = cpu ? "maxWorkerCpuMs" : "maxWorkerMemoryMiB";
+  KJ_REQUIRE(answer.find("\"ok\":false") != std::string::npos &&
+      answer.find("\"kind\":\"failed\"") != std::string::npos &&
+      answer.find("\"reason\":\"" + quota + ": ") != std::string::npos,
+      "the refusal must begin with the quota name for the API's 422 QUOTA_EXCEEDED mapping", answer.c_str());
+  KJ_REQUIRE(tenantManifestJson(*state.tenant("limits")) == tenantManifestJson(lowered.manifest),
+      "a refused limits write must not change the manifest or advance its revision");
+
+  const auto& ceilings = state.tenant("limits")->record->quotas;
+  const WorkerLimits boundary{static_cast<uint32_t>(ceilings.maxWorkerCpuMs), static_cast<uint32_t>(ceilings.maxWorkerMemoryMiB)};
+  for (const auto limits : {boundary, WorkerLimits{}}) {
+    const auto allowed = controlLimits(context, "limits/app", limits).wait(io.waitScope);
+    KJ_REQUIRE(allowed.find("\"ok\":true") != std::string::npos, allowed.c_str());
+    KJ_REQUIRE(state.tenant("limits")->workers.at("app").active->limits == limits,
+        "values at the ceilings and explicit inheritance remain allowed");
+  }
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
-    activationDuringDeletion(true);
-    activationDuringDeletion(false);
+    if (argc == 2 && std::string_view(argv[1]) == "limits") {
+      limitsDuringCeilingChange(true);
+      limitsDuringCeilingChange(false);
+    } else {
+      KJ_REQUIRE(argc == 1);
+      activationDuringDeletion(true);
+      activationDuringDeletion(false);
+    }
     return 0;
   } catch (const kj::Exception& error) {
     std::cerr << error.getDescription().cStr() << '\n';
