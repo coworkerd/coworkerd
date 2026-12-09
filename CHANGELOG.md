@@ -2,12 +2,21 @@
 
 ## Unreleased
 
+## 0.6.3 (2026-12-10)
+
+In 0.6.3 a Worker's memory limit and CPU limit also end optimized loops, the memory limit counts buffers as they
+grow in place, and a call that a limit has ended runs no more of the Worker's code. Node admission loses the Worker saturation gate and
+the whole-node memory band. The kernel stays on upstream workerd `v1.20261203.1` with V8 15.9.128.39. See the
+[0.6.3 release notes](docs/releases/0.6.3.md).
+
 - A Durable Object open returns a specific refusal when the runtime can confirm that the event
   never started. Worker load failures return `LOAD_FAILED` with the load category. A WAL channel
   that is still coming up or an isolate whose reset did not finish within five seconds can return
   `DO_UNAVAILABLE`. A process
   that cannot create the Worker's isolate group returns HTTP 503 `OVERLOADED` with
-  `dispatched: false` and `retryable: true`, previously an HTTP 502 response.
+  `dispatched: false` and `retryable: true`, previously an HTTP 502 response. An invalid route returns
+  `DO_UNAVAILABLE` that is not retryable. After a WAL refusal the first attempt can be placed once more while
+  the calling Binding's parent lease is live.
   [#277](https://github.com/coworkerd/coworkerd/issues/277)
 
 - `cowctl deploy` and `rollback` report a lost control-plane reply as an unknown outcome (exit 3),

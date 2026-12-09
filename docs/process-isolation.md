@@ -95,9 +95,9 @@ and wake the object on the next message. Evicting a version's Worker tears down 
 working set into green, yellow and red bands, sends that band through shared memory, or refuses
 forwarded and nested calls from it. Its daemon samples its own memory every 500 ms and admits
 local, forwarded and nested traffic against its own budget. The pinned runtime checks its own
-RSS before ordinary ownership acceptance and can reclaim idle isolates. Its sampling interval
-and headroom still differ from the daemon's; the kernel update remains separate work under
-[#272](https://github.com/coworkerd/coworkerd/issues/272). See the exact current rules in
+RSS before ordinary ownership acceptance and can reclaim idle isolates. It samples about
+every 500 ms, treats a missing sample or one older than 1.5 seconds as a refusal, and leaves 10%
+of its process budget as headroom, capped at 512 MiB ([#272](https://github.com/coworkerd/coworkerd/issues/272)). See the exact current rules in
 [resource admission](execution-model.md#resource-admission-and-lifetime-of-a-process-generation).
 
 Earlier on/off measurements of the whole-node watermark describe the retired band mechanism,
