@@ -15,6 +15,13 @@
   does not revisit it in the CPU fallback pass.
   [#272](https://github.com/coworkerd/coworkerd/issues/272)
 
+- Once a memory or CPU limit has decided to end a call, no more of the Worker's code runs in that call: no `catch`
+  or `finally` block, and nothing after a refused buffer allocation, a `memory.grow` or a
+  `WebAssembly.instantiate()`. The call ends as `MEMORY_LIMIT_EXCEEDED` or `CPU_LIMIT_EXCEEDED` as before. Up to
+  0.6.2 a Worker could catch the `RangeError` of an allocation refused at the memory limit and run on to the end
+  of that entry into its code. (V8 patches 0063 and 0064.)
+  [#337](https://github.com/coworkerd/coworkerd/issues/337)
+
 - On macOS, SIGTERM and SIGINT wake the node and control plane through a self-pipe.
   A kqueue signal notification could arrive before the signal appeared pending, leaving shutdown
   waiting until another signal. Deployment API tests now require a clean SIGTERM exit and bound
