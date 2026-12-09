@@ -65,12 +65,10 @@ function workerResponses() {
     /\brefusal\(error\.quarantine \? "([A-Z_]+)" : "([A-Z_]+)",[\s\S]*?, (\d{3}), root\);/);
   for (const code of [quarantine, unavailable]) add(processStatus, code);
 
-  const [, isolateBusy, cpuFull, saturationStatus] = evidence(generic,
-    /refusal\(workerBusy \? coworkerd::(\w+) : coworkerd::(\w+),\s*workerBusy \? "[^"]+" : "[^"]+", (\d{3}), root\)/);
-  for (const symbol of [isolateBusy, cpuFull]) {
-    const [, code] = evidence(placement, new RegExp(`const char\\* ${symbol} = "([A-Z_]+)"`));
-    add(saturationStatus, code);
-  }
+  const [, cpuFull, saturationStatus] = evidence(generic,
+    /refusal\(coworkerd::(\w+), "node CPU full", (\d{3}), root\)/);
+  const [, saturationCode] = evidence(placement, new RegExp(`const char\\* ${cpuFull} = "([A-Z_]+)"`));
+  add(saturationStatus, saturationCode);
 
   const [, missing, brokenRoute, brokenWorker] = evidence(generic,
     /std::string code = missing \? "([A-Z_]+)" : selected\.kind == Kind::ROUTE_INVALID \? "([A-Z_]+)" : "([A-Z_]+)"/);

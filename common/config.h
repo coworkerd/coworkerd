@@ -38,8 +38,6 @@ struct ProcessPoolConfig {
   uint32_t durableMaxHomes = 0;
   uint32_t idleEvictMs = 300000;
   uint32_t heatIdleMs = 30000;
-  // The memory band's shared memory (MemoryWatermark), passed to every workerd; -1 when off.
-  int memoryBandFd = -1;
   // Process rotation: a slot's next generation takes new calls while the previous one drains.
   // Set by ServerConfig.rotation; environment overrides: COWORKERD_ROTATION_{DRAIN_TIMEOUT_MS,
   // TERM_GRACE_MS,BINARY_CHECK_MS,RETRY_MS}.
@@ -253,10 +251,8 @@ struct ServerConfig {
   uint32_t avoidMaxMs = 2000;
   uint32_t rejectionAvoidMs = 100;
   uint32_t connectBackoffMs = 100;
-  std::string loadBandForTest = "green";
   // placement.subcalls: "local" (the default: the calling node first) or "home", see the schema.
   std::string subcalls = "local";
-  bool memoryWatermarkEnabled = true;
   uint64_t memoryBudgetBytes = 0;
   HostCheckConfig hostCheck;
   bool ingressPlacement = true;

@@ -42,7 +42,7 @@ for (const [label, options, override, expected] of cases) {
     const port = await reservePort();
     const config = join(stack, 'node.json');
     await writeFile(config, JSON.stringify({ nodeId: 'memory-component', processPool: { count: 1 },
-      quarantineProcesses: 0, sandbox: { mode: 'off', syscalls: { mode: 'off' } }, management: { allowWithoutToken: true }, memoryWatermarkEnabled: false,
+      quarantineProcesses: 0, sandbox: { mode: 'off', syscalls: { mode: 'off' } }, management: { allowWithoutToken: true },
       peerListenAddress: '127.0.0.1:0', ...options }));
     child = spawn(nodeBinary, [manifest, threaded, `127.0.0.1:${port}`, '127.0.0.1:0', '127.0.0.1:0', config],
       { env: { ...environment, ...override }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });

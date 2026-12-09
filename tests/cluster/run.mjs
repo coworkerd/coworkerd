@@ -7,9 +7,8 @@ import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAd
 import { Cluster } from './cluster.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementHopLimit, ingressPlacementSaturation, ingressPlacementAllBusy,
-  ingressPlacementUnrelatedStreams, ingressPlacementLiveSaturation, placementHoldBudget, placementHoldWorker,
+  ingressPlacementUnrelatedStreams, placementHoldBudget, placementHoldWorker,
   placementHopDescriptorLimit, placementStreamWorker } from './ingress-placement.mjs';
-import { isolateBusy } from './isolate-busy.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
 import { statelessCpuGrowth } from './stateless-cpu-growth.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
@@ -106,14 +105,12 @@ function defaultSuites() {
   const regularCases = { 'ingress-placement-default': ingressPlacementDefault, ...cases };
   const placementCases = {
     'ingress-placement': { test: ingressPlacementEnabled },
-    'isolate-busy': { test: isolateBusy },
-    'ingress-placement-saturation': { test: ingressPlacementSaturation, isolatePermilleOnThird: 899 },
-    'ingress-placement-all-busy': { test: ingressPlacementAllBusy, isolatePermilleOnThird: 900, fourNodes: true },
+    'ingress-placement-saturation': { test: ingressPlacementSaturation, cpuPermilleOnThird: 949 },
+    'ingress-placement-all-busy': { test: ingressPlacementAllBusy, cpuPermilleOnThird: 950, fourNodes: true },
     'ingress-placement-unrelated-streams': {
-      test: ingressPlacementUnrelatedStreams, isolatePermilleOnThird: 900,
+      test: ingressPlacementUnrelatedStreams, cpuPermilleOnThird: 950,
       placements: [{ workerId: placementStreamWorker, nodeId: 'node-3' }],
     },
-    'ingress-placement-live-saturation': { test: ingressPlacementLiveSaturation },
   };
   return [
     { selected: [['native-session-loss-outcomes', sessionLossOutcomes]], options: sessionLossOptions },
@@ -170,19 +167,18 @@ function defaultSuites() {
         },
       };
     }),
-    ...Object.entries(placementCases).map(([name, { test, isolatePermilleOnThird, placements, fourNodes }]) => ({
+    ...Object.entries(placementCases).map(([name, { test, cpuPermilleOnThird, placements, fourNodes }]) => ({
       selected: [[name, test]],
       options: {
         fourNodes,
         configureNode: () => ({
           ingressPlacement: true,
           ...(placements && { placements }),
-          ...(isolatePermilleOnThird && { peerTimeoutMs: 1200 }),
+          ...(cpuPermilleOnThird && { peerTimeoutMs: 1200 }),
           placement: { homeProbability: 1 },
         }),
-        nodeEnvironment: isolatePermilleOnThird ? node => ({
-          COWORKERD_WORKER_BUSY_PERMILLE_FOR_TEST: { 'node-1': 900, 'node-2': 899 }[node] ?? isolatePermilleOnThird,
-          COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: node === 'node-2' ? 950 : 949,
+        nodeEnvironment: cpuPermilleOnThird ? node => ({
+          COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: node === 'node-1' || node === 'node-2' ? 950 : cpuPermilleOnThird,
         }) : undefined,
       },
     })),
@@ -357,7 +353,7 @@ function defaultSuites() {
         soft: placementHopDescriptorLimit, hard: placementHopDescriptorLimit,
       } } },
       nodeEnvironment: () => ({
-        COWORKERD_WORKER_BUSY_PERMILLE_FOR_TEST: '0', COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: '0',
+        COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: '0',
       }),
       configureNode: node => ({
         ingressPlacement: node === 'node-2',

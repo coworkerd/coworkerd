@@ -1,7 +1,6 @@
 #include "process-culprit.h"
 #include "process-pool.h"
 #include "native-resource-plan.h"
-#include "isolate-saturation.h"
 #include "request-lease.h"
 #include "native-rpc-session.h"
 #include "event-loop.h"
@@ -146,7 +145,7 @@ bool workerdInherits(std::string_view name) {
 }
 // Descriptor numbers each workerd inherits (see process-pool.h); the launcher's own two, which it
 // closes before workerd runs.
-constexpr int EVENT_FD = 3, LISTEN_FD = 4, LIFECYCLE_FD = 5, BAND_FD = 6;
+constexpr int EVENT_FD = 3, LISTEN_FD = 4, LIFECYCLE_FD = 5;
 constexpr int LAUNCHER_STATUS_FD = 7, LAUNCHER_PROGRAM_FD = 8;
 // A durable process's end of the Durable Object log channel (the launcher leaves it alone: it touches only 7 and 8).
 constexpr int DURABLE_LOG_FD = 9;
@@ -154,7 +153,7 @@ constexpr int DURABLE_LOG_FD = 9;
 constexpr int PARENT_FD = 10;
 constexpr int ORDINARY_RSS_FD = 11;
 constexpr int LAST_WORKERD_SPAWN_TARGET = std::max({STDOUT_FILENO, STDERR_FILENO, EVENT_FD,
-    LISTEN_FD, LIFECYCLE_FD, BAND_FD, LAUNCHER_STATUS_FD, LAUNCHER_PROGRAM_FD,
+    LISTEN_FD, LIFECYCLE_FD, LAUNCHER_STATUS_FD, LAUNCHER_PROGRAM_FD,
     DURABLE_LOG_FD, PARENT_FD, ORDINARY_RSS_FD});
 template <int target>
 constexpr int spawnTarget() {
@@ -1864,7 +1863,6 @@ struct ProcessGeneration {
   uint64_t lastThreadStartPublication = 0;
   bool rotateForThreadStarts = false;
   bool storageCloseUnconfirmed = false;
-  SaturatedPlans saturatedPlans;
   // Tenant request contexts. workerd writes a `completed` row when a request's context
   // ends -- after its waitUntil work, whether or not it ran JavaScript, limits or not -- so
   // a dispatched invocation stays open until that row is read.
@@ -2328,7 +2326,6 @@ public:
   kj::UnixEventPort& eventPort;
   const kj::HttpHeaderTable& headers;
   Suspects& suspects;
-  int bandFd = -1;  // the Server's own copy of the band's shared memory, above the child descriptor targets
   uint64_t quarantineDispatches = 0, trialDispatches = 0, durableDispatches = 0;
   // The Durable Object log channel of each durable generation (node/durable-log.h).
   std::function<int(const std::string&, uint64_t)> durableChannelOpen;
@@ -2551,15 +2548,11 @@ public:
                  path.c_str(), error ? strerror(error) : "the socket accepts connections");
       std::filesystem::remove(entry.path());
     }
-    if (this->config.memoryBandFd >= 0) {
-      bandFd = fcntl(this->config.memoryBandFd, F_DUPFD_CLOEXEC, LAST_WORKERD_SPAWN_TARGET + 1);
-      KJ_REQUIRE(bandFd >= 0, "cannot keep the memory band descriptor");
-    }
     setUpSandbox();
     configuredBinary = statSignature(this->config.threadedExecutable);
     std::cout << "[process-pool] {\"event\":\"channels\",\"runDirectory\":\"" << escape(runDirectory)
         << "\",\"binding\":\"" << escape(this->bindingAddress) << "\",\"source\":\"" << escape(this->sourceAddress)
-        << "\",\"memoryBand\":" << (bandFd >= 0 ? "true" : "false")
+        << "\""
         << ",\"ignored\":{\"processPool.basePort\":" << this->config.basePort << "}}" << std::endl;
   }
   ~Impl() noexcept(false) {
@@ -2573,7 +2566,6 @@ public:
       p->pid = 0;
       ::unlink(p->socketPath.c_str());
     });
-    if (bandFd >= 0) ::close(bandFd);
     if (sandbox.launcherFd >= 0) ::close(sandbox.launcherFd);
   }
   void taskFailed(kj::Exception&& error) override {
@@ -3190,9 +3182,6 @@ public:
     inherit<LISTEN_FD>(actions, listener);
     inherit<LIFECYCLE_FD>(actions, lifecycle);
     inherit<PARENT_FD>(actions, parentRead);
-    if (bandFd >= 0) {
-      inherit<BAND_FD>(actions, bandFd);
-    }
     // The Durable Object log channel: the node keeps its own end and reads the frames the process ships.
     int durableLogFd = -1;
     auto closeDurableLog = kj::defer([&durableLogFd] { if (durableLogFd >= 0) ::close(durableLogFd); });
@@ -3268,7 +3257,6 @@ public:
       childEnvironment.push_back("COWORKERD_INTERNAL_TEST_ALARM_WALL_MS=" +
           std::to_string(*config.alarmWallMsForTest));
     }
-    if (bandFd >= 0) childEnvironment.push_back("COWORKERD_MEMORY_BAND_FD=" + std::to_string(BAND_FD));
     // The Durable Object log (workerd's patch coworkerd-wal-shipper.h): where to ship the frames, how long a commit
     // waits for the node's answer, and when to checkpoint.
     if (durableLogFd >= 0) {
@@ -4575,13 +4563,6 @@ bool ProcessPool::available(const std::string& worker) {
   return false;
 }
 uint32_t ProcessPool::durableProcesses() const { return impl->config.durableProcesses; }
-bool ProcessPool::durableHot(const std::string& hash) const {
-  for (const auto& s : impl->slots) if (s.durable && s.current && s.current->pid > 0) {
-    auto found = s.current->heat.find(hash);
-    if (found != s.current->heat.end() && mono() - found->second <= impl->config.heatIdleMs) return true;
-  }
-  return false;
-}
 std::string ProcessPool::durableProcessFor(const std::string& objectKey) const { return impl->durableSlotFor(objectKey); }
 bool ProcessPool::durableCloseRecoveryPending(const std::string& objectKey) const {
   const auto& rotation = impl->rotation;
@@ -4756,11 +4737,6 @@ std::shared_ptr<ProcessCall> ProcessPool::select(const std::string& worker) {
   if (quarantine) ++impl->quarantineDispatches;
   return std::shared_ptr<ProcessCall>(new ProcessCall(process));
 }
-bool ProcessPool::workerSaturated(const std::string& worker, std::string_view planRevision, double nowMs) const {
-  if (planRevision.empty()) return false;
-  const auto process = ordinaryProcess(worker, quarantined(worker));
-  return process && hasSaturatedPlan(process->saturatedPlans, planRevision, nowMs);
-}
 std::optional<std::pair<std::string, uint64_t>> ProcessPool::threadedGenerationHint(const std::string& worker) const {
   const auto quarantine = quarantined(worker);
   std::vector<std::string> ids;
@@ -4896,32 +4872,6 @@ std::vector<SecretDictionary::Residents> ProcessPool::residentPlans() const {
   });
   return result;
 }
-kj::Promise<void> ProcessPool::sampleWorkerSaturation() {
-  std::vector<std::string> snapshots;
-  std::vector<std::shared_ptr<ProcessGeneration>> generations;
-  for (const auto& slot : impl->slots) {
-    auto process = slot.current;
-    if (!process || slot.durable || process->pid <= 0) continue;
-    auto snapshot = process->lifecycle.read();
-    if (snapshot.find("\"isolateBusy\":") == std::string::npos) {
-      process->saturatedPlans.clear();
-      continue;
-    }
-    snapshots.push_back(std::move(snapshot));
-    generations.push_back(std::move(process));
-  }
-  if (snapshots.empty()) co_return;
-  // Parse the existing publication on the background worker and leave a bounded lookup on admission.
-  auto pending = backgroundValue([snapshots = std::move(snapshots)] {
-    std::vector<SaturatedPlans> result;
-    result.reserve(snapshots.size());
-    for (const auto& snapshot : snapshots) result.push_back(parseIsolateSaturation(snapshot));
-    return result;
-  });
-  auto sampled = co_await kj::mv(pending);
-  for (size_t i = 0; i < generations.size(); ++i) generations[i]->saturatedPlans = std::move(sampled[i]);
-}
-
 OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, kj::StringPtr descriptor, const std::string& hash,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     bool threadedSql, std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {

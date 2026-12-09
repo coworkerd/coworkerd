@@ -19,7 +19,6 @@
 #include "process-heat.h"
 #include "cpu-capacity.h"
 #include "node-cpu.h"
-#include "isolate-saturation.h"
 #include "placement-contract-test.h"
 #include "json.h"
 #include "process-culprit.h"
@@ -458,48 +457,47 @@ void ingressRoutingDifferential(uint32_t seed) {
 }
 
 void admissionCreditLifetime() {
-  const std::string worker = "alpha/root";
   AdmissionCredits owner;
-  auto original = owner.reserve(true, &worker);
+  auto original = owner.reserve(true);
   auto root = std::move(original);
-  auto nested = owner.reserve(false, &worker);
+  auto nested = owner.reserve(false);
   original.release();
-  KJ_REQUIRE(owner.roots() == 1 && owner.nested() == 1 && owner.worker(worker) == 2);
+  KJ_REQUIRE(owner.roots() == 1 && owner.nested() == 1);
   root.release();
-  { auto replacement = owner.reserve(true, &worker);
+  { auto replacement = owner.reserve(true);
     root.release();
-    KJ_REQUIRE(owner.roots() == 1 && owner.worker(worker) == 2, "duplicate completion debited a new credit"); }
-  KJ_REQUIRE(owner.total() == 1 && owner.worker(worker) == 1);
+    KJ_REQUIRE(owner.roots() == 1, "duplicate completion debited a new credit"); }
+  KJ_REQUIRE(owner.total() == 1);
   nested.release();
-  KJ_REQUIRE(owner.total() == 0 && owner.worker(worker) == 0);
-  { auto durable = owner.reserve(false, nullptr);
-    KJ_REQUIRE(owner.nested() == 1 && owner.worker(worker) == 0); }
+  KJ_REQUIRE(owner.total() == 0);
+  { auto durable = owner.reserve(false);
+    KJ_REQUIRE(owner.nested() == 1); }
   KJ_REQUIRE(owner.total() == 0 && owner.activeTotal() == 0);
 
   {
-    auto answered = owner.reserve(false, &worker);
+    auto answered = owner.reserve(false);
     answered.returnAdmission();
-    KJ_REQUIRE(owner.nested() == 0 && owner.worker(worker) == 0,
-        "response completion returns node and Worker admission");
+    KJ_REQUIRE(owner.nested() == 0,
+        "response completion returns node admission");
     KJ_REQUIRE(owner.activeRoots() == 0 && owner.activeNested() == 1,
         "the answered transport still counts as executing");
 
     auto transport = std::move(answered);
-    auto replacement = owner.reserve(false, &worker);
+    auto replacement = owner.reserve(false);
     answered.release();
     transport.returnAdmission();
-    KJ_REQUIRE(owner.nested() == 1 && owner.activeNested() == 2 &&
+    KJ_REQUIRE(owner.nested() == 1 && owner.activeNested() == 2,
         "the replacement uses the returned credit while both transports are active");
     transport.release();
     transport.release();
-    KJ_REQUIRE(owner.nested() == 1 && owner.activeNested() == 1 &&
+    KJ_REQUIRE(owner.nested() == 1 && owner.activeNested() == 1,
         "teardown only returns the answered transport's execution count");
   }
   KJ_REQUIRE(owner.total() == 0 && owner.activeTotal() == 0);
 
   {
     AdmissionCredits retiring;
-    auto stopped = retiring.reserve(false, &worker);
+    auto stopped = retiring.reserve(false);
     retiring.stop();
     stopped.release();
     KJ_REQUIRE(retiring.total() == 1 && retiring.activeTotal() == 1, "a stopped owner must ignore completion");
@@ -510,14 +508,14 @@ void admissionCreditLifetime() {
   {
     AdmissionCredits retiring;
     oldOwner = AdmissionCreditsTest::observeOwner(retiring);
-    late.emplace(retiring.reserve(true, &worker));
+    late.emplace(retiring.reserve(true));
     KJ_REQUIRE(!oldOwner.expired() && retiring.total() == 1);
   }
   KJ_REQUIRE(oldOwner.expired(), "a live reservation must not extend its owner's lifetime");
-  auto live = owner.reserve(true, &worker);
+  auto live = owner.reserve(true);
   late->release();
-  KJ_REQUIRE(owner.total() == 1 && owner.worker(worker) == 1,
-      "a late completion from the retired owner must not touch an identically named live slot");
+  KJ_REQUIRE(owner.total() == 1,
+      "a late completion from the retired owner must not touch a live owner");
 }
 
 struct TempDir {
@@ -786,7 +784,6 @@ void invocationLeaseGeneration(const std::string_view which) {
   InvocationLeases leases;
   AdmissionCredits credits;
   const std::string key = "node.invocation";
-  const std::string worker = "alpha/worker";
   auto oldRequest = std::make_shared<RequestLease>(timer);
   InvocationLeaseState previous{"old-tree", {4, 2}, 0, 100, nullptr, "ingress"};
   if (which == "expiry") {
@@ -806,7 +803,7 @@ void invocationLeaseGeneration(const std::string_view which) {
   previous.requestLease = oldRequest;
   const auto old = leases.add(key, std::move(previous));
   leases.holdBudget(key, old);
-  auto oldCredit = credits.reserve(true, &worker);
+  auto oldCredit = credits.reserve(true);
   auto ready = kj::newPromiseAndFulfiller<void>();
   auto finishOld = [&] {
     if (which == "budget") {
@@ -835,7 +832,7 @@ void invocationLeaseGeneration(const std::string_view which) {
   if (which == "socket") leases.holdSocket(key, current, 150);
   auto* lease = leases.find(key);
   KJ_REQUIRE(lease && lease->budget.debit(true) == BudgetDebit::charged);
-  auto newCredit = credits.reserve(true, &worker);
+  auto newCredit = credits.reserve(true);
   KJ_REQUIRE(credits.roots() == 2);
 
   ready.fulfiller->fulfill();
@@ -847,7 +844,7 @@ void invocationLeaseGeneration(const std::string_view which) {
     KJ_REQUIRE(live->budget.remaining == 3 && live->budget.d1Remaining == 1 && !currentRequest->isClosed(),
         "the old completion must leave the replacement balance and request untouched");
     KJ_REQUIRE(live->held == (which == "socket") && live->expiresAtMonotonicMs == (which == "socket" ? 150 : 100));
-    KJ_REQUIRE(credits.roots() == 1 && credits.worker(worker) == 1);
+    KJ_REQUIRE(credits.roots() == 1);
   };
   checkReplacement();
   finishOld();
@@ -863,7 +860,7 @@ void invocationLeaseGeneration(const std::string_view which) {
   newCredit.release();
   KJ_REQUIRE(!leases.releaseBudget(key, current, 150) && !leases.find(key));
   newCredit.release();
-  KJ_REQUIRE(credits.total() == 0 && credits.worker(worker) == 0);
+  KJ_REQUIRE(credits.total() == 0);
 }
 
 void invocationLeaseSocketLogEvent() {
@@ -1248,28 +1245,6 @@ void nodeCpuUse() {
   write(stat, "user_usec 10\n");
   cpu.sample(6000);
   KJ_REQUIRE(!cpu.full(6000), "missing usage clears the reading");
-}
-
-void isolateSaturation() {
-  const auto readings = parseIsolateSaturation(R"JSON({"residentWorkers":[
-    {"planRevision":"agree", "instance":2, "isolate":"worker-a", "isolateBusy":{"throughMonotonicMs":5000,"permille":900}},
-    {"planRevision":"agree", "instance":1, "isolate":"worker-a", "isolateBusy":{"throughMonotonicMs":4800,"permille":1000}},
-    {"planRevision":"below", "instance":1, "isolate":"worker-b", "isolateBusy":{"throughMonotonicMs":5000,"permille":899}},
-    {"planRevision":"loading", "instance":1, "isolate":"worker-c", "isolateBusy":{"throughMonotonicMs":5000,"permille":1000}},
-    {"planRevision":"loading", "instance":2, "isolate":"worker-c"},
-    {"planRevision":"multiple", "instance":1, "isolate":"worker-d", "isolateBusy":{"throughMonotonicMs":5000,"permille":1000}},
-    {"planRevision":"multiple", "instance":2, "isolate":"worker-e", "isolateBusy":{"throughMonotonicMs":5000,"permille":1000}},
-    {"planRevision":"missing", "instance":1, "isolate":"worker-f"},
-    {"planRevision":"invalid", "instance":1, "isolate":"worker-g", "isolateBusy":{"throughMonotonicMs":5000,"permille":1001}}
-  ]})JSON");
-  KJ_REQUIRE(readings.size() == 1 && readings.at("agree") == 5000,
-      "only the latest valid, unambiguous sample at the inclusive threshold should survive");
-  KJ_REQUIRE(hasSaturatedPlan(readings, "agree", 7500));
-  KJ_REQUIRE(!hasSaturatedPlan(readings, "agree", 7501), "stale window end");
-  KJ_REQUIRE(!hasSaturatedPlan(readings, "agree", 4999), "future window end");
-  KJ_REQUIRE(!hasSaturatedPlan(readings, "absent", 5000));
-  KJ_REQUIRE(parseIsolateSaturation("{").empty());
-  KJ_REQUIRE(parseIsolateSaturation(R"({"residentWorkers":[]})").empty());
 }
 
 void nativeConfig() {
@@ -2485,7 +2460,6 @@ int main(int argc, char* argv[]) {
   else if (name == "identity") identity();
   else if (name == "placement") placementContracts();
   else if (name == "cpu-saturation") nodeCpuUse();
-  else if (name == "isolate-saturation") isolateSaturation();
   else if (name == "cpu-culprit-current-behavior") cpuCulpritCurrentBehavior();
   else if (name == "memory-culprit") memoryCulprit();
   else if (name == "package") package();

@@ -609,7 +609,7 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `suspectProbation` | `true` | After the deadline, keep stateless calls in quarantine until one invocation dispatched there after expiry fully completes without killing or crashing the process. Each node releases independently; probation is local and lost on restart. `false` restores release at expiry; no effect with `quarantineProcesses: 0`. See [process isolation](https://github.com/coworkerd/coworkerd/blob/main/docs/process-isolation.md), section 7 |
 | `cpuLimitMs` | `30000` | Default CPU milliseconds per Worker request, Durable Object event or database event, with Worker and tenant limits taking precedence for the invocation and `COWORKERD_CPU_LIMIT_MS` overriding the file, while values above 30,000 ms raise only the stateless Worker default up to 300,000 ms |
 | `memoryLimitMiB` | `128` | Memory MiB per isolate by default. Worker or tenant limits take precedence |
-| `hostCheck.intervalMs` | `60000` | Independent first-touch check at startup and once per interval; `0` disables it, otherwise `1000` to `86400000` ms. A yellow or red memory band skips the round. No measurement process or sample mapping remains between rounds |
+| `hostCheck.intervalMs` | `60000` | Independent first-touch check at startup and once per interval; `0` disables it, otherwise `1000` to `86400000` ms. The daemon's own memory refusal skips the round. No measurement process or sample mapping remains between rounds |
 | `hostCheck.sampleMiB` | `16` | Fresh anonymous memory touched per round, `1` to `4096` MiB; larger samples increase both detection probability and cost. A failed helper is reported in `state.host` and retried at the next interval; service continues |
 | `idleEvictMs` | `300000` | How long a Worker may stay idle before it is evicted |
 | `drainTimeoutMs` | `30000` | How long to wait for in-flight calls when exiting; `0` turns the drain off (a drain closes the node's WebSocket connections with `1001` at its start) |
@@ -641,12 +641,17 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `placement.*`, `membership.*`, `desiredState.*` | see the schema | Detailed parameters of placement, membership and the desired state; `storage` is the shorthand of `desiredState.objectStore` (they cannot both be given) and puts the desired state and the membership on the object store, which a node requires. Entries in `placements` use `nodeId`, and Workers their full name `tenant/Worker` |
 | `control.*` | see "The control plane" in section 4 | Used only by `coworkerd-apiserver` (`listenAddress`, `adminCredential`, `pathRouting`, `maxUploadBytes`, `serverTimeoutMs`, `pollIntervalMs`, `temporaryDirectory`), but every daemon validates the section: a malformed `control` section stops a node too |
 
-With dynamic ingress placement, a candidate can decline a new stateless root at 90% isolate busy
-time or 95% of available node CPU over about 3 s. The isolate reading requires a threaded kernel
-with busy-time reporting. Linux cgroup v2 CPU usage covers the node's own cgroup and its
-descendants. When the first pass finds no candidate, ingress can retry soft refusals, preferring
-fewer in-flight calls for that Worker among equally healthy nodes. For a CPU saturation refusal it
-uses the node-wide count. The usual limits still apply. [Cluster placement](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#7-placement)
+With dynamic ingress placement, a candidate can decline a new stateless root at 95% of available
+node CPU over about three seconds. Linux cgroup v2 usage covers the node's own cgroup and its
+descendants. If the first pass finds no candidate, ingress may revisit explicit CPU refusals once,
+rotating equally healthy candidates without sorting by in-flight counts. Each process still checks
+its own memory, descriptors and readiness. There is no isolate-saturation or whole-node memory-band
+gate. [Cluster placement](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#7-placement)
+
+Remove the retired `memoryWatermarkEnabled`, `placement.loadBandForTest` and
+`COWORKERD_MEMORY_WATERMARK_ENABLED` settings. `memoryBudgetBytes` remains the fallback node
+budget; daemon memory admission and allocator trimming remain enabled. The old load-band test
+endpoint is removed. The host diagnostic skips a round when the daemon refuses memory.
 
 Remove `placement.rootLimit`, `placement.nestedLimit`, `placement.tenantRootLimit`, `placement.tenantNestedLimit`, `placement.tenantBorrowBelowPercent`, `processPool.tenantInFlightLimit`, `processPool.tenantAdmissionWaitMs` and `processPool.threadedThreadIdleMs` from existing configurations. Remove `COWORKERD_TENANT_IN_FLIGHT_LIMIT`, `COWORKERD_THREADED_TENANT_IN_FLIGHT_LIMIT` and `COWORKERD_THREADED_THREAD_IDLE_MS` from service environments. Startup names any retired setting it finds. Set `processPool.ordinaryCopyLingerMs` to control how long a quiet execution owner stays attached. Ordinary and quarantine admission uses measured memory and descriptors.
 
@@ -673,7 +678,7 @@ The control-plane trial still has a 5-second wall-time bound, regardless of `cpu
 If stateless calls to the same Worker share a promise, a CPU limit that interrupts one call's microtask checkpoint can discard another call's continuation queued there. The other call keeps its own context and CPU meter and can reach its own deadline if nothing wakes it.
 
 **Environment variable overrides** (take precedence over the configuration file): `COWORKERD_MANAGEMENT_TOKEN`, `COWORKERD_ADMIN_CREDENTIAL` (control plane), `COWORKERD_SECRETS_KEY_FILE`, `COWORKERD_PEER_KEY_FILE`, `COWORKERD_DRAIN_TIMEOUT_MS`, `COWORKERD_LOAD_CHECK` (`0`/`1`),
-`COWORKERD_CPU_LIMIT_MS`, `COWORKERD_MEMORY_LIMIT_MIB`, `COWORKERD_QUARANTINE_PROCESSES`, `COWORKERD_IDLE_EVICT_MS`, `COWORKERD_MEMORY_WATERMARK_ENABLED`, `COWORKERD_ROTATION_DRAIN_TIMEOUT_MS`, `COWORKERD_ROTATION_TERM_GRACE_MS`,
+`COWORKERD_CPU_LIMIT_MS`, `COWORKERD_MEMORY_LIMIT_MIB`, `COWORKERD_QUARANTINE_PROCESSES`, `COWORKERD_IDLE_EVICT_MS`, `COWORKERD_ROTATION_DRAIN_TIMEOUT_MS`, `COWORKERD_ROTATION_TERM_GRACE_MS`,
 `COWORKERD_ROTATION_BINARY_CHECK_MS`, `COWORKERD_ROTATION_RETRY_MS`,
 `COWORKERD_SANDBOX_MODE`, `COWORKERD_SANDBOX_SYSCALLS`, `COWORKERD_SANDBOX_ALLOWLIST`, `COWORKERD_SANDBOX_SYSCALLS_STEADY`, `COWORKERD_SANDBOX_STEADY_ALLOWLIST`, `COWORKERD_EGRESS_MODE`, `COWORKERD_EGRESS_DEFAULT_POLICY`,
 and for the Workers' logs `COWORKERD_TENANT_LOG_BUFFER_BYTES`, `COWORKERD_WORKER_LOG_TOTAL_BYTES`, `COWORKERD_WORKER_LOG_LINES_PER_SECOND`, `COWORKERD_WORKER_LOG_MAX_LINE_BYTES`, `COWORKERD_WORKERD_LOG_MAX_BYTES`, `COWORKERD_WORKERD_LOG_FILES`.
@@ -941,7 +946,6 @@ these ports either (section 11).
 | `GET /__coworkerd/ready` | Readiness (503 while draining, and while an ordinary process slot is not ready -- the quarantine shards, where trial loads and suspect tenants run, do not count, and `state` shows them under `readiness`; load balancers take the node out on it) | Not needed |
 | `GET /__coworkerd/probe` | Liveness (200 as long as the process is there) | Not needed |
 | `GET /__coworkerd/state` | State: `nodeId`, members (`membership`), the object store (`storage`: its create-if-absent measurement, the clock check and `appliedTenantsRevision`, the tenant index revision it serves), tenants (`tenants`), per-tenant usage (`usage`), processes (including the quarantine shards, per-tenant suspects and durable admission counts), deployment, version (`version`), effective configuration (`configuration`), the Durable Object shards it holds, its takeovers, releases and refusals and its owner cache (`durableShards`), the objects' log -- the confirmation latency, what is not confirmed and not sealed, the segments and uploads, the peers, the rebuilds, this machine's files, the alarms it has to fire, the namespaces it holds objects of and what each tenant's objects hold (`durableLog`) --, counters; on both the ingress and the peer port | Needed |
-| `state.processes.entries[].lifecycle.residentWorkers[].isolateBusy` | For a ready threaded stateless isolate, wall time under its lock after initialization in the latest 3,000 ms window, in nanoseconds and thousandths. Each row identifies the Worker, version and isolate instance within its process generation. See [stateless isolate busy time](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#7-placement) for the time base and what counts. | Needed |
 | `state.host` | First-touch diagnostics: whether enabled/available, completed and skipped rounds, total MiB, counts of chunks at least 20/100 ms, the maximum chunk's wall and system CPU, last stall time, last result/error and balloon features | Needed |
 | `state.memory.daemon` | Daemon RSS/PSS/anonymous/swap and `anonHugeBytes` (Linux smaps; macOS RSS), glibc allocator in-use/free/mmap bytes, and retained container entries/payload bytes (including the log drainer's tenant buffers); unavailable measurements are `null` | Needed |
 | `GET /__coworkerd/logs?worker=<tenant>/<worker>` | A Worker's recent log lines on this node, what `/v1`'s logs gather (on both the ingress and the peer port) | Needed |
@@ -950,7 +954,7 @@ these ports either (section 11).
 | `POST /__coworkerd/drain`, `GET /__coworkerd/drain` | Start exiting (like SIGTERM), see the drain's progress | Needed |
 | `POST /__coworkerd/rotate?all=1`, `GET /__coworkerd/rotation` | Process rotation | Needed |
 | `POST /__coworkerd/trial-load` | Trial load (used by the deployment tool; on both the ingress and the peer port) | Needed |
-| `POST /__coworkerd/load-band`, `POST /__coworkerd/reload` | For tests and the file backend | Needed |
+| `POST /__coworkerd/reload` | For tests and the file backend | Needed |
 
 A node needs a token (`management.token` or `COWORKERD_MANAGEMENT_TOKEN`) and refuses to start without one; everything under `/__coworkerd/` except `ready` and `probe` needs
 `Authorization: Bearer <token>`, otherwise 401; each refusal is logged as a line `[management] {"event":"unauthorized",...}` (without the token).
@@ -1016,8 +1020,7 @@ same guest. Match `host.lastStallAtUnixMs` and `[host-check]`'s `observedAtUnixM
 chunk's `systemMs` close to its `wallMs` is consistent with the host first-touch stalls we measured; a long wall time
 with little CPU can instead be a scheduling or explicit process pause. These measurements identify evidence, not a
 universal diagnosis. Check the host's reclaim/reservation policy with its operator (section 1); do not solve this by
-raising tenants' CPU limits. The periodic check uses its own process, releases each sample, and skips yellow/red
-memory bands. It logs its first outcome even when disabled, and later only rounds with chunks at least 20 ms.
+raising tenants' CPU limits. The periodic check uses its own process, releases each sample, and skips a round while the daemon's own memory budget refuses new work. It logs its first outcome even when disabled, and later only rounds with chunks at least 20 ms.
 
 For a tenant that exhausts memory, the process may be ended by the watchdog or may crash itself with a V8 OOM.
 `[process-kill]` and `[process-memory-crash]` can identify the same culprit; both carry the full `inFlight` list,

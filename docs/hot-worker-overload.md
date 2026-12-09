@@ -1,5 +1,7 @@
 # A hot Worker above three-node capacity
 
+> Historical measurements of the placement policy before #272. Current node admission uses node CPU and process-owned resource limits; the Worker saturation counters below describe the measured baseline.
+
 This measurement covers the overload acceptance case in [#31](https://github.com/coworkerd/coworkerd/issues/31).
 It uses the ordinary ingress fixture and the stateless compute Worker from the
 [hot Worker placement measurement](hot-worker-placement.md).

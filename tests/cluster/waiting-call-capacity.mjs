@@ -131,7 +131,7 @@ function productProcesses(state) {
 }
 
 function nodeReading(state) {
-  return { inFlight: state.placement.inFlight, loadBand: state.placement.loadBand,
+  return { inFlight: state.placement.inFlight,
     placementRejections: state.placement.rejections, egress: state.egress.tenants[tenantName],
     processes: state.processes.entries.map(({ processId, processClass, generation, pid, inFlight, lifecycle }) =>
       ({ processId, processClass, generation, pid, inFlight, copyThreads: lifecycle?.copyThreads,

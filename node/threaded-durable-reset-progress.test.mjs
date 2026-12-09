@@ -141,8 +141,7 @@ try {
   const config = JSON.stringify({nodeId: 'fixture',
     durableObjects: {processes: 1, threadedTestStorage: true, maxHomes: 1},
     processPool: {count: 1, inFlightLimit: 4}, quarantineProcesses: 0,
-    sandbox: {mode: 'off', syscalls: {mode: 'off'}}, peerListenAddress: '127.0.0.1:0',
-    memoryWatermarkEnabled: false, hostCheck: {intervalMs: 0}, management: {token},
+    sandbox: {mode: 'off', syscalls: {mode: 'off'}}, peerListenAddress: '127.0.0.1:0', hostCheck: {intervalMs: 0}, management: {token},
   });
   await writeFile(manifestPath, manifest);
   await writeFile(configPath, config);
