@@ -544,6 +544,14 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}" load-cancel)
     set_tests_properties(node-threaded-durable-load-cancel PROPERTIES TIMEOUT 30)
+    add_test(NAME node-threaded-durable-open-refusals COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
+      "${COWORKERD_TEST_THREADED_PATH}" open-refusals)
+    set_tests_properties(node-threaded-durable-open-refusals PROPERTIES TIMEOUT 25)
+    add_test(NAME node-shared-application-durable-exit COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
+      "${COWORKERD_TEST_THREADED_PATH}" shared-application-durable-exit)
+    set_tests_properties(node-shared-application-durable-exit PROPERTIES TIMEOUT 30)
     add_test(NAME node-threaded-durable-rpc-events COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}" events)

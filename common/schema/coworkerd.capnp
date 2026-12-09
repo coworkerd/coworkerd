@@ -231,6 +231,11 @@ enum NativeExecutionRefusal @0xb92212efddbf25e7 {
   storageCloseUnconfirmed @4;
   fenced @5;
   retiring @6;
+  loadPackageUnavailable @7;
+  loadEvaluationFailed @8;
+  loadLimitExceeded @9;
+  walUnavailable @10;
+  invalidDurableRoute @11;
 }
 
 enum NativeResourceOwner @0xf317e35d1873ab17 {
