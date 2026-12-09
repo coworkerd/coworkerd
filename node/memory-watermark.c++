@@ -274,7 +274,7 @@ uint64_t MemoryWatermark::residentBytes(int pid) {
   return 0;
 }
 uint64_t ordinaryProcessRssAdmissionLine(uint64_t processBudget) {
-  return processBudget - std::min<uint64_t>(processBudget / 10, 8ull << 20);
+  return processBudget - std::min<uint64_t>(processBudget / 10, 512ull << 20);
 }
 
 std::optional<double> ProcessRssWarning::observe(double now, uint64_t rss, uint64_t limit, bool requiresRefusal) {
