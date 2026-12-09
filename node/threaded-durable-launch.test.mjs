@@ -13,7 +13,7 @@ as canceled, and the first definition must still load afterwards on the other ho
 
 The `open-refusals` mode calls a namespace whose declared class is missing from the bundle,
 injects a one-shot WAL readiness refusal for a working object, and opens an event while its
-copy is waiting for a reset after reaching its memory limit. A Worker already serving an HTTP
+copy outlives the five-second recovery bound after reaching its memory limit. A Worker serving an HTTP
 request opens an object after a reload selects a new active version with a failing module.
 
 The positional single-node fixture opts in with `durableObjects.threadedTestStorage: true`.
@@ -833,7 +833,9 @@ fixtureRun: try {
       assert.ok([502, 503].includes(exceeded.status));
       assert.match(await exceeded.text(), /MEMORY_LIMIT_EXCEEDED/);
       assert.equal((await readAdmission(socketPath)).isolateResets, 0);
+      const resetWaitStarted = performance.now();
       const invalid = await request('/retry-wal');
+      assert.ok(performance.now() - resetWaitStarted >= 5000, 'the held reset must exhaust the recovery bound');
       const body = await invalid.json();
       assert.equal(invalid.status, 503, JSON.stringify(body) + diagnostics);
       assert.equal(body.code, 'DO_UNAVAILABLE');

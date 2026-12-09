@@ -4,7 +4,8 @@
 
 - A Durable Object open returns a specific refusal when the runtime can confirm that the event
   never started. Worker load failures return `LOAD_FAILED` with the load category. A WAL channel
-  that is still coming up or an isolate awaiting reset can return `DO_UNAVAILABLE`. A process
+  that is still coming up or an isolate whose reset did not finish within five seconds can return
+  `DO_UNAVAILABLE`. A process
   that cannot create the Worker's isolate group returns HTTP 503 `OVERLOADED` with
   `dispatched: false` and `retryable: true`, previously an HTTP 502 response.
   [#277](https://github.com/coworkerd/coworkerd/issues/277)

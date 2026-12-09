@@ -117,8 +117,12 @@ The WAL check runs before loading the Worker or opening the actor. A stopped cha
 until the node observes the missing channel and requests generation replacement through its durable
 dispatch check. The node's existing storage refusal applies once that check sees the missing channel.
 
-A copy can reach its memory limit during preparation. If a root has been published, it stays owned
-by the copy and reset clears it. A channel that stops during WAL reservation after the readiness
+An open that reaches a memory-invalid copy before its maintenance turn holds the home and waits
+for reset inside the same five-second recovery bound as an open during reset. It wakes maintenance
+after installing the copy waiter. The lease deadline and cancellation still apply; a changed tree
+or binding fences the attempt. If recovery exceeds the bound, the open returns `DO_UNAVAILABLE`.
+A copy can also reach its memory limit during preparation, which returns a refusal. If a root has
+been published, it stays owned by the copy and reset clears it. A channel that stops during WAL reservation after the readiness
 check can leave an uncertain result. So can a copy that reaches its limit after the prepared
 receipt, including before the handler starts. [#277](https://github.com/coworkerd/coworkerd/issues/277)
 

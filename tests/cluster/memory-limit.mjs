@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 
 import { eventually, json, request } from './cluster.mjs';
 
@@ -113,28 +112,10 @@ export async function memoryLimitObject(cluster) {
   const body = json(response, 503, 'retaining loop in a Durable Object');
   // The caller's fetch() reports the object's failure; the limit's code is in the code or in the reason.
   assert.match(`${body.code} ${body.reason}`, /MEMORY_LIMIT_EXCEEDED/);
-  // An open can reach the invalid copy before its next maintenance turn starts the reset.
-  // Only an explicit undispatched refusal permits another attempt at the replacement copy.
   const [node] = cluster.nodes;
   const recoveryStarted = performance.now();
-  const recoveryBy = recoveryStarted + 2000;
-  let refusals = 0;
-  for (;;) {
-    const remaining = Math.ceil(recoveryBy - performance.now());
-    assert.ok(remaining > 0, 'the object must answer within two seconds after the memory limit ends the call');
-    const ready = await request(cluster.urls[node], path, { timeout: remaining });
-    if (ready.status === 200) {
-      assert.deepEqual(ready, { status: 200, text: 'ready' });
-      break;
-    }
-    const refusal = json(ready, 503, 'open while the invalid copy is resetting');
-    assert.equal(refusal.code, 'DO_UNAVAILABLE');
-    assert.equal(refusal.dispatched, false);
-    assert.equal(refusal.retryable, true);
-    ++refusals;
-    await delay(25);
-  }
-  console.log(`Durable memory recovery: ${refusals} refused opens, ${(performance.now() - recoveryStarted).toFixed(1)} ms`);
+  assert.deepEqual(await request(cluster.urls[node], path), { status: 200, text: 'ready' });
+  console.log(`Durable memory recovery: 0 refused opens, ${(performance.now() - recoveryStarted).toFixed(1)} ms`);
   const recovered = await processOf(cluster, node, 'durable');
   assert.equal(recovered.pid, original.pid, 'the memory reset kept the durable process');
   assert.equal(recovered.generation, original.generation);
