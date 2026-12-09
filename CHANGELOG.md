@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Once a memory or CPU limit has decided to end a call, no more of the Worker's code runs in that call: no `catch`
+  or `finally` block, and nothing after a refused buffer allocation, a `memory.grow` or a
+  `WebAssembly.instantiate()`. The call ends as `MEMORY_LIMIT_EXCEEDED` or `CPU_LIMIT_EXCEEDED` as before. Up to
+  0.6.2 a Worker could catch the `RangeError` of an allocation refused at the memory limit and run on to the end
+  of that entry into its code. (V8 patches 0063 and 0064.)
+  [#337](https://github.com/coworkerd/coworkerd/issues/337)
+
 - An untouched WebSocket passed through an ordinary Worker from a hibernatable Durable Object can hand off to
   the node after its initial two-second window was busy. Once both original proofs have matched, the node waits
   for the same live route to reach a frame boundary, then releases the ordinary response bridge. Missing or
