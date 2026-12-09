@@ -213,7 +213,7 @@ Keep the follow-up on the existing loop. Use a deterministic barrier to hold a c
 - Before moving dispatch, pin the observable `AdmissionSlot::finish()` order with a deterministic test. Check execution decision, lease close, process completion, durable notification, credit return and object activity cleanup. Include duplicate completion.
 - Serve namespace ownership through an owner-thread lookup or an immutable projection. Cover a dispatch during a namespace update. The catalog's `namespaceOwnerIndex` performs lazy mutation.
 
-These checks came from the review of the single-loop increment. The 0.6.3 implementation merges after 0.6.2 is released. [Maintainer review](https://github.com/coworkerd/coworkerd/pull/199#issuecomment-7251831099)
+These checks came from the review of the single-loop increment. The implementation is planned for 0.6.4. [Maintainer review](https://github.com/coworkerd/coworkerd/pull/199#issuecomment-7251831099)
 
 ### Incremental routing publication
 

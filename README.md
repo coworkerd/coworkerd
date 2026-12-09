@@ -23,7 +23,7 @@ series; Coworkerd adds what a shared, multi-tenant cluster needs around it:
 
 Accounts, billing and user interfaces are left to the platform on top. [Components and boundaries](docs/components.md) describes how the pieces fit together.
 
-## Status: 0.6.2
+## Status: 0.6.3
 
 Stateless Workers, Durable Objects and databases all use one backend, the threaded server. The package ships
 `coworkerd-threaded`, the node daemon, the control plane, the launcher and `cowctl`. Each architecture also has
@@ -31,6 +31,8 @@ a container image and Compose files for one or three nodes. From 0.6.1 a call th
 connection of its own, and a node admits work by memory and descriptors. See the
 [0.6.1 release notes](docs/releases/0.6.1.md). 0.6.2 moves the kernel to upstream workerd `v1.20261203.1`
 with V8 15.9 and changes nothing else in the platform. See the [0.6.2 release notes](docs/releases/0.6.2.md).
+In 0.6.3 a Worker's memory limit and CPU limit also end optimized loops, the memory limit counts buffers as they
+grow in place, and a call that a limit has ended runs no more of the Worker's code. See the [0.6.3 release notes](docs/releases/0.6.3.md).
 
 The `/v1` API changes only by adding fields and endpoints until 1.0.
 
@@ -58,12 +60,12 @@ Boundaries to know about:
 ## Trying it
 
 With Docker Engine 28 or newer, Docker Compose v2 and Node.js 22.5 or newer, a cluster, a tenant and a first deployed
-Worker from the current 0.6.2 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
+Worker from the current 0.6.3 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
 
 ```bash
-tar -xzf coworkerd-0.6.2-linux-arm64.tar.gz
-docker load -i coworkerd-0.6.2-linux-arm64-image.tar.gz
-cd coworkerd-0.6.2-linux-arm64 && export PATH="$PWD/bin:$PATH"
+tar -xzf coworkerd-0.6.3-linux-arm64.tar.gz
+docker load -i coworkerd-0.6.3-linux-arm64-image.tar.gz
+cd coworkerd-0.6.3-linux-arm64 && export PATH="$PWD/bin:$PATH"
 (cd docker && docker compose --profile cluster up -d --wait)
 ```
 
