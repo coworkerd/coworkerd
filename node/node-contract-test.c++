@@ -1288,8 +1288,10 @@ void nativeConfig() {
 }
 
 void processRssWarning() {
-  KJ_REQUIRE(ordinaryProcessRssAdmissionLine(343597383) == 335208775);
+  KJ_REQUIRE(ordinaryProcessRssAdmissionLine(343597383) == 309237645);
   KJ_REQUIRE(ordinaryProcessRssAdmissionLine(64ull << 20) == 60397978);
+  KJ_REQUIRE(ordinaryProcessRssAdmissionLine(1ull << 30) == 966367642);
+  KJ_REQUIRE(ordinaryProcessRssAdmissionLine(8ull << 30) == (7680ull << 20));
 
   ProcessRssWarning ordinary;
   for (int ms = 0; ms <= 5000; ms += 1000)

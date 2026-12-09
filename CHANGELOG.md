@@ -18,8 +18,9 @@
   shared descriptor and placement/refusal `loadBand` fields are removed. Remove
   `memoryWatermarkEnabled`, `placement.loadBandForTest` and `COWORKERD_MEMORY_WATERMARK_ENABLED`
   from configurations. Host diagnostics use the daemon's own memory refusal. Daemon sampling,
-  budget, allocator trimming and process rotation remain; legacy kernel lifecycle fields and the
-  runtime sampling-rule change are coordinated separately with the kernel archive. During a mixed
+  budget, allocator trimming and process rotation remain. Runtime lifecycle snapshots remove
+  `isolateBusy` and its lock observer/window. Runtime RSS is sampled every 500 ms and expires
+  after 1.5 seconds; admission leaves 10% of the process budget, capped at 512 MiB. During a mixed
   upgrade, a 0.6.2 node’s `WORKER_SATURATED` is an ordinary retryable refusal; the upgraded node
   does not revisit it in the CPU fallback pass.
   [#272](https://github.com/coworkerd/coworkerd/issues/272)

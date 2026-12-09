@@ -233,9 +233,9 @@ The authenticated node state (`GET /__coworkerd/state`) reports `httpForwarder.d
 **Retired placement observations.** The node no longer samples or parses isolate lock hold time,
 publishes a memory-band word to runtime processes, or exposes `loadBand` in placement/refusals.
 Its `memory` state retains the daemon's sample, budget, headroom, refusal and sample age; the
-whole-node band, thresholds and duration counters are removed. The currently pinned kernel
-can still include `isolateBusy` in its raw lifecycle publication. It is ignored by placement;
-removing that legacy publication is coordinated with the next kernel archive.
+whole-node band, thresholds and duration counters are removed. The runtime no longer publishes
+`isolateBusy` in lifecycle snapshots or maintains its isolate lock observer and busy window.
+Copy-thread CPU samples remain available for copy growth.
 
 **Forwarding.** A forwarded call carries its Worker and version, the lock table, the call tree's identity and the remaining time -- a duration, so clocks need not agree -- but never secrets or request bytes. The receiver resolves the invocation's own budget, records a forwarded request as the tree's root, executes or refuses it, and never forwards it again. The request body flows only after the receiver accepted the call, so a refused call goes to the next candidate as it is. A call is addressed to the epoch the sender's table names: a process accepts every epoch it has held, expired ones included, while a process that started again holds only its new epoch and refuses calls addressed to its previous life.
 
