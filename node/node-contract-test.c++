@@ -1621,8 +1621,8 @@ void memoryEvents() {
   close(fd);
 }
 
-// SIGTERM and SIGINT reach the node through its signalfd: one raised before anyone waits is not lost, a wait
-// with nothing pending waits, and they arrive in order.
+// Shutdown signals survive arrival before a wait and cancellation of a wait,
+// and an empty receiver waits instead of inventing a notification.
 void shutdownSignals() {
   ShutdownSignals signals;
   auto io = kj::setupAsyncIo();
@@ -1634,6 +1634,19 @@ void shutdownSignals() {
   KJ_REQUIRE(later.wait(io.waitScope) == SIGINT);
   KJ_REQUIRE(kill(getpid(), SIGTERM) == 0);
   KJ_REQUIRE(signals.next(io.unixEventPort).wait(io.waitScope) == SIGTERM);
+  {
+    auto cancelled = signals.next(io.unixEventPort);
+    KJ_REQUIRE(!cancelled.poll(io.waitScope));
+  }
+  KJ_REQUIRE(kill(getpid(), SIGINT) == 0);
+  KJ_REQUIRE(signals.next(io.unixEventPort).wait(io.waitScope) == SIGINT,
+      "cancelling a waiter must not lose the next signal");
+  KJ_REQUIRE(kill(getpid(), SIGTERM) == 0);
+  KJ_REQUIRE(kill(getpid(), SIGINT) == 0);
+  const int first = signals.next(io.unixEventPort).wait(io.waitScope);
+  const int second = signals.next(io.unixEventPort).wait(io.waitScope);
+  KJ_REQUIRE(first != second && (first == SIGTERM || first == SIGINT) &&
+      (second == SIGTERM || second == SIGINT), "both signals queued before the wait must arrive");
 }
 
 void trialVerdicts() {
