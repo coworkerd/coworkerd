@@ -4364,12 +4364,17 @@ async function durableCopyReservationRefusal(cluster) {
     await rename(next, join(cluster.durableLifecycleGate, 'idle-offset-ms'));
   };
   for (const [index, write] of writes.entries()) {
-    // Packaging may have outlasted normal idle retirement. Warm the database
-    // explicitly after preparation, recording its last use ahead of the clock
-    // used for observation. The later advance still tests a real idle retirement.
-    await setIdleOffset(offset + 180000);
-    assert.deepEqual(await rows(), expected, 'prepare the confirmed ledger for the retirement test');
+    // Observe preparation's root fully retired before opening the root whose
+    // retirement we measure. A 1/1 snapshot alone cannot distinguish an old
+    // root awaiting retirement from the new root opened by this read.
+    offset += 180000;
     await setIdleOffset(offset);
+    await eventually('the previous database root and copy are retired before warm-up', async () => {
+      const state = await databaseCopyState();
+      assert.equal(state.residentRoots, 0);
+      assert.equal(state.homes, 0);
+    });
+    assert.deepEqual(await rows(), expected, 'prepare the confirmed ledger for the retirement test');
     const resident = await eventually('the current database root and copy are reported resident', async () => {
       const state = await databaseCopyState();
       assert.equal(state.residentRoots, 1);

@@ -167,9 +167,10 @@ retires it and a reopen verifies the committed value. The case requires zero
 after mailbox admission. Fetch, RPC, public SQL, and D1 `run()` and `exec()` each confirm that the write
 did not start and that one retry applies it once. A Durable Object exception after writing and a SQL
 constraint failure retain their ordinary error results. After Worker packaging, the SQL preparation
-explicitly reopens the database and records its last use ahead of the observation clock. Advancing
-that clock then verifies a new idle retirement; slow packaging cannot silently retire the root
-before this observation begins.
+advances the idle clock and observes zero resident roots and homes before reopening the database.
+Only the subsequent one-root, one-home state supplies the retirement baseline. Advancing the clock
+again must retire exactly that root; the clock never steps backward, and preparation's retirement
+cannot be counted again when packaging finishes near the normal idle deadline.
 
 `durable-threaded-process-selection-refusal` explicitly retires the preparation database before each
 object phase in its single-home fixture. The held object response must still refuse a competing SQL
