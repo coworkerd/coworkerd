@@ -20,17 +20,6 @@ inline uint32_t advancePlacementAvoidance(uint32_t& failures, uint32_t advertise
   return delay;
 }
 
-// Moderately hot versions can continue through yellow. Red still admits the
-// ingress node's own root, but rejects forwarded roots and nested calls.
-template <typename IsHot>
-const char* placementBandRefusal(bool check, bool root, bool forwardedRoot, std::string_view band, IsHot isHot) {
-  if (check && (!root || forwardedRoot) && (band == "red" || (band == "yellow" && !isHot()))) {
-    return band == "red" ? (forwardedRoot ? "red band rejects forwarded roots" : "red band rejects nested invocations")
-                        : "yellow band rejects cold version";
-  }
-  return nullptr;
-}
-
 inline bool consumePlacementHop(uint8_t& hops) {
   if (hops == 0) return false;
   --hops;
@@ -42,22 +31,16 @@ inline const char* placementExhaustionReason(uint8_t hops) {
 }
 
 inline constexpr const char* PACKAGE_UNAVAILABLE = "package-unavailable";
-inline constexpr const char* WORKER_SATURATED = "WORKER_SATURATED";
 inline constexpr const char* NODE_CPU_SATURATED = "NODE_CPU_SATURATED";
 inline bool placementSaturationRefusal(std::string_view code) {
-  return code == WORKER_SATURATED || code == NODE_CPU_SATURATED;
+  return code == NODE_CPU_SATURATED;
 }
 
-struct SaturatedPlacementCandidate {
-  std::string nodeId;
-  uint32_t inFlight;
-};
-
 template <typename Priority>
-void orderSaturationFallbacks(std::vector<SaturatedPlacementCandidate>& candidates,
+void orderSaturationFallbacks(std::vector<std::string>& candidates,
     uint64_t tieOffset, Priority priority) {
   auto score = [&](const auto& candidate) {
-    return std::pair{priority(candidate.nodeId), candidate.inFlight};
+    return priority(candidate);
   };
   std::stable_sort(candidates.begin(), candidates.end(), [&](const auto& a, const auto& b) {
     return score(a) < score(b);

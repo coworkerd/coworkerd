@@ -103,12 +103,9 @@ async function nodePlacement(node) {
   assert.equal(ordinary.length, 1);
   if (!sampled) return placement;
   const copies = ordinary[0].lifecycle?.residentWorkers ?? [];
-  const hotCopies = copies.filter(row => row.workerId === hot);
-  const hotBusy = hotCopies.map(row => row.isolateBusy).filter(Boolean)
-    .sort((a, b) => b.permille - a.permille);
   const workerContexts = worker => copies.filter(row => row.workerId === worker)
     .reduce((sum, row) => sum + row.active, 0);
-  return { ...placement, isolateBusy: hotBusy[0] ?? null,
+  return { ...placement,
     hotContexts: workerContexts(hot), lightContexts: workerContexts(light) };
 }
 
@@ -140,9 +137,9 @@ function counterDelta(before, after) {
 async function nodeSnapshot() {
   const readings = await Promise.all(nodes.map(node => nodePlacement(node)));
   return Object.fromEntries(nodes.map((node, i) => {
-    const { inFlight, decisions, rejections, isolateBusy } = readings[i];
+    const { inFlight, decisions, rejections } = readings[i];
     assert.equal(inFlight.nested, 0);
-    return [node, { roots: inFlight.roots, decisions, rejections, isolateBusy }];
+    return [node, { roots: inFlight.roots, decisions, rejections }];
   }));
 }
 
@@ -163,8 +160,7 @@ async function sampleRoots(start, windowMs) {
     const sentMs = performance.now() - start;
     const snapshot = await nodeSnapshot();
     const roots = Object.fromEntries(nodes.map(node => [node, snapshot[node].roots]));
-    const isolateBusy = Object.fromEntries(nodes.map(node => [node, snapshot[node].isolateBusy]));
-    samples.push({ sentMs, receivedMs: performance.now() - start, roots, isolateBusy });
+    samples.push({ sentMs, receivedMs: performance.now() - start, roots });
   }
   return samples;
 }

@@ -98,8 +98,8 @@ private:
 // The Server and its workerd processes talk only over descriptors the Server creates. Each
 // generation inherits, under fixed numbers: 1 and 2, its output pipes; 3, the write end of
 // its limit event pipe; 4, its listening Unix socket <stack>/run/<slot>-<generation>.sock (probes
-// and the runtime RPC); 5, shared memory for its lifecycle snapshot; 6, the memory band's shared
-// memory (when the watermark is on). The runtime calls back over <stack>/run/binding.sock and
+// and the runtime RPC); 5, shared memory for its lifecycle snapshot. Descriptor 6 is unused.
+// The runtime calls back over <stack>/run/binding.sock and
 // source.sock, which `bindingAddress` and `sourceAddress` name. With the sandbox the launcher
 // also gets 7 (its status socket) and 8 (the workerd file); it closes both before workerd runs. For
 // parent liveness, workerd inherits only the read end at 10; only this node keeps the
@@ -145,8 +145,6 @@ public:
   std::shared_ptr<ProcessCall> select(const std::string& worker);
   std::shared_ptr<InvocationSocketBudget> invocationSocketBudget() const;
   std::shared_ptr<NativeExecutionByteBudget> invocationMemoryBudget() const;
-  kj::Promise<void> sampleWorkerSaturation();
-  bool workerSaturated(const std::string& worker, std::string_view planRevision, double nowMs) const;
   // Scheduling hint only: no refresh, process admission, or dispatch commitment.
   std::optional<std::pair<std::string, uint64_t>> threadedGenerationHint(const std::string& worker) const;
   // A trial load's process: a quarantine process, the tenant's shard.
@@ -154,8 +152,6 @@ public:
   // Durable Objects: the durable process of an object (by its key, <namespace id>/<object id>: the same one while the
   // durable slots are), whether it takes a call now, and a call on it.
   uint32_t durableProcesses() const;
-  // A version executed on a durable process within the placement idle period (the yellow band's test for a cold one).
-  bool durableHot(const std::string& hash) const;
   std::string durableProcessFor(const std::string& objectKey) const;
   bool durableCloseRecoveryPending(const std::string& objectKey) const;
   bool durableAvailable(const std::string& objectKey);

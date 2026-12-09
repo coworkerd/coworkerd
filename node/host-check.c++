@@ -247,7 +247,7 @@ int runHostCheckChild(int argc, char** argv) {
 class HostCheck::Impl {
 public:
   HostCheckConfig config;
-  std::function<std::string()> memoryBand;
+  std::function<bool()> memoryRefused;
   Balloon detected = balloon();
   pid_t pid = 0;
   int result = -1, parentWrite = -1;
@@ -258,7 +258,7 @@ public:
   uint64_t rounds = 0, skipped = 0, errors = 0, touched = 0, count20 = 0, count100 = 0, lastStall = 0;
   double maximumWall = 0, maximumSystem = 0;
   std::string lastResult = "null", lastError;
-  Impl(HostCheckConfig config, std::function<std::string()> band): config(config), memoryBand(std::move(band)) {}
+  Impl(HostCheckConfig config, std::function<bool()> memoryRefused): config(config), memoryRefused(std::move(memoryRefused)) {}
   ~Impl() {
     closeFd(parentWrite); closeFd(result);
     if (pid > 0) {
@@ -368,7 +368,7 @@ public:
     if (pid > 0 && !timedOut && now - spawnedAt >= ROUND_TIMEOUT_MS) { timedOut = true; kill(pid, SIGKILL); }
     if (now < nextRound) return;
     nextRound = now + config.intervalMs;
-    if (pid > 0 || memoryBand() != "green") { ++skipped; log(); return; }
+    if (pid > 0 || memoryRefused()) { ++skipped; log(); return; }
     spawn();
   }
   void tickFailed(const char* reason) noexcept {
@@ -386,8 +386,8 @@ public:
     catch (...) { tickFailed("unknown host check failure"); }
   }
 };
-HostCheck::HostCheck(HostCheckConfig config, std::function<std::string()> band)
-    : impl(std::make_unique<Impl>(config, std::move(band))) {}
+HostCheck::HostCheck(HostCheckConfig config, std::function<bool()> memoryRefused)
+    : impl(std::make_unique<Impl>(config, std::move(memoryRefused))) {}
 HostCheck::~HostCheck() = default;
 std::string HostCheck::json() const { return impl->json(); }
 bool HostCheck::takeOomExposure() { const bool exposed = impl->exposure || impl->pid > 0; impl->exposure = false; return exposed; }

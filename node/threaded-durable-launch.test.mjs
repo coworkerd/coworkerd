@@ -211,7 +211,6 @@ const config = {
   quarantineProcesses: 0,
   sandbox: { mode: 'off', syscalls: { mode: 'off' } },
   peerListenAddress: '127.0.0.1:0',
-  memoryWatermarkEnabled: false,
   hostCheck: { intervalMs: 0 },
   management: { token },
 };

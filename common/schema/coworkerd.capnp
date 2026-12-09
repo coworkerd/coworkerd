@@ -433,7 +433,7 @@ interface CallerLease $Cxx.allowCancellation {
 struct InvocationRejection {
   code @0 :Text;
   reason @1 :Text;
-  loadBand @2 :Text;
+  unusedLoadBand @2 :Text; # Reserved pointer slot; no longer read or written.
   inFlight @3 :UInt32;
   limit @4 :UInt32;
   avoidMs @5 :UInt32;
@@ -442,10 +442,10 @@ struct InvocationRejection {
   category @7 :Text;
   notExecuted @8 :Bool;
   retryable @9 :Bool;
-  # WORKER_SATURATED: other stateless calls for this Worker on the candidate.
-  workerLoad :union {
-    unreported @10 :Void;
-    inFlight @11 :UInt32;
+  # Preserve the retired union's wire layout for rolling upgrades.
+  unusedWorkerLoad :union {
+    unused10 @10 :Void;
+    unused11 @11 :UInt32;
   }
 }
 
@@ -572,7 +572,7 @@ struct ServerConfig {
   quarantineProcesses @14 :UInt32 = 2;
   idleEvictMs @17 :UInt32 = 300000;
   unused18 @18 :Void;
-  memoryWatermarkEnabled @19 :Bool = true;
+  unusedMemoryWatermark @19 :Bool = true; # Retired; preserve the wire slot.
   memoryBudgetBytes @20 :UInt64 = 0;
   memoryLimitMiB @21 :UInt32 = 128;
   suspectBaseMs @15 :UInt32 = 600000;
@@ -1041,7 +1041,7 @@ struct PlacementConfig {
   avoidMaxMs @4 :UInt32 = 2000;
   rejectionAvoidMs @5 :UInt32 = 100;
   connectBackoffMs @6 :UInt32 = 100;
-  loadBandForTest @7 :Text = "green";
+  unusedLoadBand @7 :Text = "green"; # Retired; preserve the wire slot.
   unused8 @8 :Void;
   # Stateless Service Binding fetch and method calls try the caller's node first, then the ordinary warm/home policy.
   # Measurements found lower local p99 at both tested tenant counts and all three RTTs, at the cost of additional

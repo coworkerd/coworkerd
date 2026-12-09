@@ -8,32 +8,6 @@
 namespace coworkerd {
 inline void placementContracts() {
   placementTransitions();
-  struct BandCase {
-    const char* name;
-    bool root, forwarded, hot;
-    const char* band;
-    const char* reason;
-  };
-  constexpr BandCase bands[] = {
-    {"red band rejects a forwarded root", true, true, false, "red", "red band rejects forwarded roots"},
-    {"red band rejects a nested invocation", false, false, false, "red", "red band rejects nested invocations"},
-    {"red band admits the local root", true, false, false, "red", nullptr},
-    {"green band admits a forwarded root", true, true, false, "green", nullptr},
-    {"yellow band rejects a cold forwarded root", true, true, false, "yellow", "yellow band rejects cold version"},
-    {"yellow band admits a hot forwarded root", true, true, true, "yellow", nullptr},
-    {"yellow band rejects a cold nested invocation", false, false, false, "yellow", "yellow band rejects cold version"},
-    {"yellow band admits a hot nested invocation", false, false, true, "yellow", nullptr},
-  };
-  for (const auto& row : bands) {
-    unsigned consulted = 0;
-    const char* reason = placementBandRefusal(true, row.root, row.forwarded, row.band,
-        [&] { ++consulted; return row.hot; });
-    KJ_REQUIRE((reason == nullptr) == (row.reason == nullptr), row.name);
-    if (reason) {
-      KJ_REQUIRE(std::string_view(reason) == row.reason, row.name);
-    }
-    KJ_REQUIRE(consulted == unsigned(std::string_view(row.band) == "yellow" && (!row.root || row.forwarded)), row.name);
-  }
   struct BackoffCase {
     const char* name;
     uint32_t prior, advertised, connect, maximum, next, delay;
@@ -74,7 +48,7 @@ inline void placementContracts() {
 
   struct OutcomeCase { const char* name; const char* code; const char* category; bool anotherCandidate; };
   constexpr OutcomeCase outcomes[] = {
-    {"load-band refusal allows retry", "LOAD_BAND_REJECTED", "", true},
+    {"node CPU refusal allows retry", "NODE_CPU_SATURATED", "", true},
     {"overload allows retry", "OVERLOADED", "", true},
     {"peer unavailability allows retry", "PEER_UNAVAILABLE", "", true},
     {"uncertain result stops retry", "RESULT_UNCERTAIN", "", false},
@@ -116,21 +90,19 @@ inline void placementContracts() {
     });
     KJ_REQUIRE(bool(order == row.expected), row.name);
   }
-  const std::vector<SaturatedPlacementCandidate> saturated{
-    {"home", 9}, {"peer1", 3}, {"peer2", 3}, {"avoided", 1}, {"local", 0},
-  };
-  for (uint64_t offset = 0; offset < 2; ++offset) {
+  const Nodes saturated{"home", "peer1", "peer2", "avoided", "local"};
+  for (uint64_t offset = 0; offset < 3; ++offset) {
     auto candidates = saturated;
     orderSaturationFallbacks(candidates, offset, [](const auto& nodeId) {
       if (nodeId == "local") return 2;
       return nodeId == "avoided" ? 1 : 0;
     });
     Nodes actual;
-    for (const auto& candidate : candidates) actual.push_back(candidate.nodeId);
-    Nodes expected{"peer1", "peer2", "home", "avoided", "local"};
-    if (offset) std::swap(expected[0], expected[1]);
+    for (const auto& candidate : candidates) actual.push_back(candidate);
+    Nodes expected{"home", "peer1", "peer2", "avoided", "local"};
+    std::rotate(expected.begin(), expected.begin() + offset, expected.begin() + 3);
     KJ_REQUIRE(actual == expected,
-        "fallback keeps the health priority, prefers fewer in-flight calls and rotates equal loads");
+        "CPU fallback keeps health priority and rotates equal-priority candidates");
   }
 }
 } // namespace coworkerd

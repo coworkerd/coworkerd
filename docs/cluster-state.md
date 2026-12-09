@@ -100,8 +100,8 @@ A node also measures, in the background at startup, whether the store's create-i
 The authenticated state endpoint includes `host`. This is local observed state; it is not written to membership,
 sent to peers or used for admission. `hostCheck.intervalMs` defaults to 60000 and `hostCheck.sampleMiB` to 16.
 An interval of 0 disables the check. Each enabled round execs an independent helper, maps fresh anonymous memory,
-touches every page and releases it. There is no idle helper or retained sample memory. Yellow/red memory bands
-skip a round; a round still running at the next interval is also skipped. A helper failure or 30 s timeout does not
+touches every page and releases it. There is no idle helper or retained sample memory. A refusal from the daemon's own memory budget
+skips a round; a round still running at the next interval is also skipped. A helper failure or 30 s timeout does not
 stop service, and a later interval tries again. The helper dies with the node, including a node killed by SIGKILL.
 
 | `host` field | Meaning (since this node started) |
@@ -211,52 +211,31 @@ created during a burst converge back to the home as load falls.
 With `ingressPlacement` off (it is on by default), and for a Worker with a static entry in `placements`, ingress requests execute where they arrive. A static entry also sends the Worker's Binding calls to its one node, without other candidates; it is an operations tool.
 
 **Stateless root saturation.** When dynamic ingress placement has more than one candidate to try,
-the first pass lets a node refuse a root before dispatch with `WORKER_SATURATED` or
-`NODE_CPU_SATURATED`. The Worker threshold is 900 permille of isolate lock hold time over the
-threaded kernel's last 3 s. The node uses a recent sample for the requested plan revision in the
-process generation that would serve it. A missing, stale or ambiguous sample supplies no saturation
-signal. A catalog change clears the node's plan lookup. The Worker's saturation reading becomes
-eligible again after the node prepares that plan on the next dispatch.
+the first pass can refuse a root before dispatch with `NODE_CPU_SATURATED`. Its threshold is
+950 permille of the node's available CPU over about three seconds. On Linux, cgroup v2 `cpu.stat`
+covers the daemon, runtime processes and other work in that cgroup and its descendants. The
+denominator uses CPU affinity and every visible ancestor quota. A missing or stale reading
+supplies no CPU signal. A single busy Worker copy is not a node-wide admission signal: its
+runtime can grow more copies when CPU and resources are available.
 
-The CPU threshold is 950 permille of the node's available CPU. On Linux the node reads about 3 s of
-usage from its own cgroup v2 `cpu.stat`, which covers the daemon, its runtime processes and any
-other work in that cgroup and its descendants. The denominator uses the node's CPU affinity and
-every visible ancestor quota. A node without that reading can still use the isolate signal.
-
-Each soft refusal explicitly reports that the call has not been dispatched and can be retried.
-If the first pass finds no candidate that can serve, the ingress can revisit candidates from that
-same pass that sent an explicit soft refusal, with the saturation preference disabled. Among
-candidates with the same health priority, it tries the fewest in-flight calls first. Worker saturation reports
-stateless roots and Binding calls for that Worker. CPU saturation and refusals from older peers
-that lack the Worker count use the node-wide count. Each ingress rotates ties across its fallback decisions.
-Nodes under avoidance go behind other candidates, and a draining or expired ingress tries itself
-last. Each candidate gets at most one such retry. The original admission checks and deadline still apply.
-An uncertain outcome ends either pass. Soft refusals do not add node-wide avoidance. The
-`[attempt]` log records `saturationFallback` and the state endpoint counts saturation refusals
-by code and successful second-pass placements under the `saturationFallback` decision.
+A soft refusal reports that the call has not been dispatched and can be retried. If no candidate
+serves the first pass, the ingress may revisit its explicit CPU refusals once with that preference
+disabled. It rotates candidates with equal health priority, without sorting by call counts.
+Nodes under avoidance go behind other candidates; a draining or expired ingress tries itself
+last. Process readiness, resource admission and the original deadline still apply. An uncertain
+outcome ends either pass. Soft refusals do not add node-wide avoidance. `[attempt]` records
+`saturationFallback`; state counts the refusal code and successful `saturationFallback` decisions.
 
 The authenticated node state (`GET /__coworkerd/state`) reports `httpForwarder.direct` and `httpForwarder.bridge`. They count ordinary public HTTP dispatches by the transport selected at ingress since the node started. Direct dispatch qualifies for a same-node GET or HEAD with a known-empty request body and a resolved local dispatcher. The bridge count includes remote dispatches and other requests handled by the forwarder. The counters are updated before settlement and exclude WebSocket upgrades.
 
-**Invocation resources.** A node checks daemon RSS and charges tracked descriptors and retained bytes before submitting a new call. The execution owner reserves its initial state before acknowledging the open. A proven shortage can return `503 OVERLOADED` before dispatch. The memory band also applies to placement. Yellow refuses cold forwarded roots and nested calls, and red refuses all forwarded roots and nested calls. The daemon memory check covers local ingress too. Under `processes.invocationDescriptors`, `ingress`, `binding`, `egressClient` and `egressUpstream` count sockets owned for those routes, and `native` counts execution sockets. `acceptedFromReserve` counts the accepted streams covered by the 32-descriptor fixed share. `remaining` accounts for all tracked sockets beyond that share. `processes.nativeExecutionMemory` shows the budget and bytes owned by registrations, waiters, sessions, submitted opens, attempts, buffered values and the public and internal stream routes.
+**Invocation resources.** A node checks daemon RSS and charges tracked descriptors and retained bytes before submitting a new call. The execution owner reserves its initial state before acknowledging the open. A proven shortage can return `503 OVERLOADED` before dispatch. There is no whole-node memory-band gate. The same daemon and process resource checks apply to local, forwarded and nested traffic, without a warm/cold exemption. Under `processes.invocationDescriptors`, `ingress`, `binding`, `egressClient` and `egressUpstream` count sockets owned for those routes, and `native` counts execution sockets. `acceptedFromReserve` counts the accepted streams covered by the 32-descriptor fixed share. `remaining` accounts for all tracked sockets beyond that share. `processes.nativeExecutionMemory` shows the budget and bytes owned by registrations, waiters, sessions, submitted opens, attempts, buffered values and the public and internal stream routes.
 
-**Stateless isolate busy time.** The threaded kernel reports `isolateBusy` on each loaded stateless
-isolate in the node's lifecycle snapshot. The reading covers the 3,000 ms sliding window ending at
-`throughMonotonicMs`, the latest completed 100 ms boundary on the node's monotonic clock. `busyNs`
-is the wall time under the isolate lock in that window, including the part of any current hold that
-falls within the window. `permille` is that fraction rounded down in thousandths (0–1,000). Time
-queued for the lock or awaiting asynchronous I/O outside it is excluded. JavaScript, synchronous
-work and garbage collection under the lock count.
-
-Each reading belongs to one Worker, version, plan revision and isolate instance in one process
-generation. The window starts empty when the Worker becomes ready, and only lock holds after
-initialization contribute. The reading ages to zero when idle. Distinct instances and nodes have
-independent windows. A retiring isolate and its replacement can appear in the same snapshot with
-the same plan revision and different instance IDs. A new snapshot drops an isolate's reading when
-it leaves.
-
-The lifecycle publisher targets a 100 ms cadence. A busy maintenance thread can delay publication,
-and an exited process entry can still show its final snapshot. Use the process PID and sample
-timestamp to identify a live, recent reading. The field appears only on loaded stateless isolates.
+**Retired placement observations.** The node no longer samples or parses isolate lock hold time,
+publishes a memory-band word to runtime processes, or exposes `loadBand` in placement/refusals.
+Its `memory` state retains the daemon's sample, budget, headroom, refusal and sample age; the
+whole-node band, thresholds and duration counters are removed. The currently pinned kernel
+can still include `isolateBusy` in its raw lifecycle publication. It is ignored by placement;
+removing that legacy publication is coordinated with the next kernel archive.
 
 **Forwarding.** A forwarded call carries its Worker and version, the lock table, the call tree's identity and the remaining time -- a duration, so clocks need not agree -- but never secrets or request bytes. The receiver resolves the invocation's own budget, records a forwarded request as the tree's root, executes or refuses it, and never forwards it again. The request body flows only after the receiver accepted the call, so a refused call goes to the next candidate as it is. A call is addressed to the epoch the sender's table names: a process accepts every epoch it has held, expired ones included, while a process that started again holds only its new epoch and refuses calls addressed to its previous life.
 
