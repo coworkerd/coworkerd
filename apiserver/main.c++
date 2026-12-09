@@ -11,6 +11,7 @@
 #include "object-state.h"
 #include "sql-http-cancellation.h"
 #include "support.h"
+#include "shutdown-signals.h"
 
 #include <capnp/compat/byte-stream.h>
 #include <capnp/compat/http-over-capnp.h>
@@ -1691,9 +1692,8 @@ int runControlPlane(const std::vector<std::string>& args) {
     settings.instance = std::string(host[0] ? host : "apiserver") + ":" + std::to_string(::getpid());
   }
 
-  // SIGTERM and SIGINT end the API between requests' turns (captured before the event loop exists).
-  kj::UnixEventPort::captureSignal(SIGTERM);
-  kj::UnixEventPort::captureSignal(SIGINT);
+  // Capture shutdown before the event loop starts; a signal before next() stays queued.
+  coworkerd::ShutdownSignals shutdown;
   auto io = kj::setupAsyncIo();
   auto headerTable = kj::HttpHeaderTable::Builder().build();
   auto& timer = io.provider->getTimer();
@@ -1751,7 +1751,7 @@ int runControlPlane(const std::vector<std::string>& args) {
             << settings.secretsKeySource << "\",\"secretsKey\":\"" << state.secretsKey()->fingerprint() << "\",\"state\":" << state.json()
             << "}}" << std::endl;
   std::cout << "[control] ready http=" << settings.listenAddress << std::endl;
-  auto stop = io.unixEventPort.onSignal(SIGTERM).exclusiveJoin(io.unixEventPort.onSignal(SIGINT));
+  auto stop = shutdown.next(io.unixEventPort);
   const auto announced = controlAddresses(settings.listenAddress);
   std::string body = "{\"instance\":\"" + jsonEscape(settings.instance) + "\",\"addresses\":[";
   for (size_t i = 0; i < announced.size(); ++i) body += (i ? ",\"" : "\"") + jsonEscape(announced[i]) + "\"";
