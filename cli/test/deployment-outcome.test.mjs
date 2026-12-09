@@ -76,3 +76,103 @@ test('an unknown deployment or activation names the same-version retry and uses 
   });
   assert.equal(writes.length, 3, 'none of the failures automatically retries or chooses a new version');
 });
+
+// Consume the entire request and apply it before cutting the reply: the client
+// must not infer rejection from its socket error or allocate a fresh version.
+for (const loss of ['socket', 'body', 'gateway-502', 'gateway-504']) {
+  test(`a lost ${loss} reply preserves the deploy/rollback version on an explicit retry`, { timeout: 45000 }, async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'coworkerd-lost-reply-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const versions = new Set();
+    const writes = [];
+    let loseReply = true;
+    const server = createServer((request, response) => {
+      request.resume();
+      request.once('end', () => {
+        if (request.method === 'GET') {
+          response.end(JSON.stringify({ activeVersion: 'v1', versions: [...versions].map(versionId => ({ versionId })), routes: [] }));
+          return;
+        }
+        const version = /\/versions\/([^?:]+)/.exec(request.url)[1];
+        versions.add(version);
+        writes.push({ method: request.method, version });
+        if (!loseReply) {
+          response.end(JSON.stringify({ unchanged: true, record: {} }));
+        } else if (loss === 'socket') {
+          response.destroy();
+        } else if (loss === 'body') {
+          response.writeHead(200, { 'content-type': 'application/json', 'content-length': '1000' });
+          response.write('{"record":', () => response.destroy());
+        } else {
+          response.writeHead(Number(loss.slice(-3)));
+          response.end('upstream reply lost');
+        }
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => {
+      server.closeAllConnections();
+      return new Promise(done => server.close(done));
+    });
+    await Promise.all([
+      writeFile(join(directory, 'cowctl.json'), JSON.stringify({ tenant: 'outcomes', worker: 'app',
+        controlPlane: `http://127.0.0.1:${server.address().port}` })),
+      writeFile(join(directory, 'wrangler.json'), JSON.stringify({ name: 'app', main: 'index.js', compatibility_date: '2026-10-01' })),
+      writeFile(join(directory, 'index.js'), 'export default { fetch: () => new Response("ready") };'),
+    ]);
+    const invoke = args => run(process.execPath, [cli, ...args], { cwd: directory, signal: t.signal,
+      env: { ...process.env, COWCTL_TOKEN: 'fixture-only-token', WRANGLER_SEND_METRICS: 'false' } });
+    for (const command of ['deploy', 'rollback']) {
+      loseReply = true;
+      let retry;
+      await assert.rejects(invoke([command, ...(command === 'rollback' ? ['v1'] : []), '--no-wait']), error => {
+        assert.equal(error.code, 3);
+        assert.match(error.stderr, new RegExp(`${command} outcome unknown: version v1 may`));
+        assert.doesNotMatch(error.stderr, /cannot reach the control plane|is the cluster running/);
+        assert.doesNotMatch(error.stdout, /^deployed |is already the active version/m);
+        retry = /cowctl ((?:deploy --version|rollback) v1 --tenant outcomes --worker app)\./.exec(error.stderr)?.[1];
+        assert.ok(retry, 'the diagnostic supplies the same-version retry');
+        return true;
+      });
+      assert.equal(writes.length, command === 'deploy' ? 1 : 3, 'no automatic write retry');
+      loseReply = false;
+      const result = await invoke(retry.split(' '));
+      assert.match(result.stdout, command === 'deploy' ? /deployed outcomes\/app v1/ : /v1 is already the active version/);
+      assert.deepEqual([...versions], ['v1'], 'following the printed retry does not create v2');
+    }
+    assert.deepEqual(writes, [
+      { method: 'PUT', version: 'v1' }, { method: 'PUT', version: 'v1' },
+      { method: 'POST', version: 'v1' }, { method: 'POST', version: 'v1' },
+    ]);
+  });
+}
+
+test('a connection refused before the activation write keeps the unreachable diagnostic and exit status 1', { timeout: 10000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'coworkerd-no-control-plane-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  let writes = 0;
+  // Complete the initial state read, then stop listening before the POST. This
+  // exercises the write's classification, not just the earlier GET's error.
+  const server = createServer((request, response) => {
+    if (request.method !== 'GET') writes++;
+    response.setHeader('connection', 'close');
+    response.once('finish', () => server.close());
+    response.end(JSON.stringify({ versions: [], routes: [] }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  await writeFile(join(directory, 'cowctl.json'), JSON.stringify({ tenant: 'outcomes', worker: 'app',
+    controlPlane: `http://127.0.0.1:${server.address().port}` }));
+  await assert.rejects(run(process.execPath, [cli, 'rollback', 'v1', '--no-wait'], {
+    cwd: directory, signal: t.signal, env: { ...process.env, COWCTL_TOKEN: 'fixture-only-token' },
+  }), error => {
+    assert.equal(error.code, 1);
+    assert.match(error.stderr, /cannot reach the control plane.*ECONNREFUSED/);
+    assert.match(error.stderr, /is the cluster running/);
+    assert.doesNotMatch(error.stderr, /outcome unknown|safe to repeat/);
+    return true;
+  });
+  assert.equal(writes, 0);
+});
