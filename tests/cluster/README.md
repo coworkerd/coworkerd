@@ -191,7 +191,16 @@ retires it and a reopen verifies the committed value. The case requires zero
 `durable-threaded-copy-reservation-refusal` consumes a one-shot marker at the cold-copy reservation step
 after mailbox admission. Fetch, RPC, public SQL, and D1 `run()` and `exec()` each confirm that the write
 did not start and that one retry applies it once. A Durable Object exception after writing and a SQL
-constraint failure retain their ordinary error results.
+constraint failure retain their ordinary error results. After Worker packaging, the SQL preparation
+advances the idle clock and observes zero resident roots and homes before reopening the database.
+Only the subsequent one-root, one-home state supplies the retirement baseline. Advancing the clock
+again must retire exactly that root; the clock never steps backward, and preparation's retirement
+cannot be counted again when packaging finishes near the normal idle deadline.
+
+`durable-threaded-process-selection-refusal` explicitly retires the preparation database before each
+object phase in its single-home fixture. The held object response must still refuse a competing SQL
+write before dispatch; cancellation restores capacity, and a single retry performs the write once.
+The completed-response phase still checks retained attempt accounting while new events reuse the home.
 
 ### Threaded object residency
 
@@ -419,6 +428,8 @@ third database waits for write confirmation with another query queued behind it.
 displaced database and reads its previously confirmed row. It then holds all three homes busy and
 checks the capacity refusal and recovery. A test fixture holds the final reservation past the
 one-second deadline so the case also verifies that the refusal is counted and the home is reusable.
+During that final probe, two WAL-blocked writes protect the other homes. There is exactly one
+eligible victim, so the retirement count does not depend on retries choosing a second idle database.
 
 `durable-threaded-database-admission-mixed` configures four homes and runs a serial SQL scan while
 tenant objects from six definitions compete for the released homes in the same process.

@@ -1202,19 +1202,42 @@ async function threadedDatabaseAdmission(cluster) {
   assert.deepEqual(queued, [{ id: 1 }, { id: 2 }]);
   assert.deepEqual(json(await sql(overflow, probe), 200, 'retry after drain').results, [{ value: 17 }]);
 
-  const beforeDeadline = await observe('three homes are idle before the next admission',
+  // Make only one database eligible for the deadline probe. With three idle
+  // roots, a retry may legitimately retire another root while the first copy's
+  // reservation is still held; that is a different admission scenario.
+  for (const db of [first, blocked, oldestIdle]) {
+    assert.deepEqual(await read(db), [{ id: 1 }, { id: 2 }]);
+  }
+  await observe('the deadline probe starts with three settled database homes',
     { residentRoots: 3, running: 0, waiting: 0, pendingCommits: 0 });
+  const protectedWrites = [];
   const holdReservation = join(cluster.durableLifecycleGate, 'hold-database-reservation');
-  await writeFile(holdReservation, '');
+  await writeFile(gate, '');
   try {
-    assert.deepEqual(json(await sql(newcomer, probe), 200, 'retry after a retirement deadline').results,
-      [{ value: 17 }]);
-    await observe('the stranded reservation produces one refusal without pinning its home', {
-      admissionRetirements: beforeDeadline.admissionRetirements + 1,
-      overloaded: beforeDeadline.overloaded + 1, residentRoots: 3, idleRetirements: 0,
-    });
+    for (const db of [first, blocked]) {
+      protectedWrites.push(insert(db, 3).catch(error => ({ error })));
+    }
+    const beforeDeadline = await observe('two WAL confirmations protect the other deadline-probe homes',
+      { residentRoots: 3, running: 2, waiting: 0, pendingCommits: 2 });
+    await writeFile(holdReservation, '');
+    try {
+      assert.deepEqual(json(await sql(newcomer, probe), 200, 'retry after a retirement deadline').results,
+        [{ value: 17 }]);
+      await observe('the stranded reservation produces one refusal without pinning its home', {
+        admissionRetirements: beforeDeadline.admissionRetirements + 1,
+        overloaded: beforeDeadline.overloaded + 1, residentRoots: 3, idleRetirements: 0,
+        running: 2, pendingCommits: 2,
+      });
+    } finally {
+      await unlink(holdReservation);
+    }
   } finally {
-    await unlink(holdReservation);
+    await unlink(gate);
+    await Promise.all(protectedWrites);
+  }
+  for (const result of await Promise.all(protectedWrites)) {
+    if (result.error) throw result.error;
+    assert.equal(json(result, 200, 'protected deadline-probe write').success, true);
   }
   console.log('Three busy homes refused a fourth database. Idle admission preserved the queued read and confirmed rows.');
 }
@@ -1619,6 +1642,26 @@ async function durableProcessSelectionRefusal(cluster) {
     durable_objects: { bindings: [{ name: 'OBJECT', class_name: 'Reply' }] },
     migrations: [{ tag: 'v1', new_sqlite_classes: ['Reply'] }],
   } });
+  let idleOffset = 0;
+  const retirePreparedHome = async () => {
+    const before = await durableGeneration(cluster, owner);
+    // Preparation must not leave the database's only home competing with the
+    // object whose held response is supposed to consume it in the actual test.
+    const next = join(cluster.durableLifecycleGate, 'idle-offset-next');
+    idleOffset += 180000;
+    await writeFile(next, String(idleOffset));
+    await rename(next, join(cluster.durableLifecycleGate, 'idle-offset-ms'));
+    await eventually('idle preparation releases its root and exclusive home', async () => {
+      const current = await durableGeneration(cluster, owner);
+      assert.equal(current.pid, before.pid);
+      assert.equal(current.generation, before.generation);
+      assert.equal(current.lifecycle.durableAdmission.running, 0);
+      assert.equal(current.lifecycle.durableAdmission.waiting, 0);
+      assert.equal(current.lifecycle.durableAdmission.residentRoots, 0);
+      assert.equal(current.lifecycle.durableAdmission.homes, 0);
+    });
+  };
+  await retirePreparedHome();
   const gate = join(cluster.durableLifecycleGate, 'hold-durable-process-selection');
   const waitForSelection = count => eventually('the SQL write is waiting to select its process', async () => {
     const log = await cluster.compose(['logs', '--no-color', owner]);
@@ -1671,6 +1714,7 @@ async function durableProcessSelectionRefusal(cluster) {
     assert.equal(ordinary.inFlight, 0);
   }, { timeout: 3000, interval: 25 });
   await attemptCounts(0, 0);
+  await retirePreparedHome();
   const holdRelease = join(cluster.durableLifecycleGate, 'hold-durable-http-release');
   const completed = () => request(cluster.urls[owner], '/' + tenant.name + '/worker/completed');
   await writeFile(holdRelease, '');
@@ -4314,17 +4358,31 @@ async function durableCopyReservationRefusal(cluster) {
     () => callWorker('counter-fetch', 'exec'),
   ];
   const databaseCopyState = async () => (await durableGeneration(cluster, owner)).lifecycle.durableAdmission;
+  const setIdleOffset = async value => {
+    const next = join(cluster.durableLifecycleGate, 'idle-offset-next');
+    await writeFile(next, String(value));
+    await rename(next, join(cluster.durableLifecycleGate, 'idle-offset-ms'));
+  };
   for (const [index, write] of writes.entries()) {
+    // Observe preparation's root fully retired before opening the root whose
+    // retirement we measure. A 1/1 snapshot alone cannot distinguish an old
+    // root awaiting retirement from the new root opened by this read.
+    offset += 180000;
+    await setIdleOffset(offset);
+    await eventually('the previous database root and copy are retired before warm-up', async () => {
+      const state = await databaseCopyState();
+      assert.equal(state.residentRoots, 0);
+      assert.equal(state.homes, 0);
+    });
+    assert.deepEqual(await rows(), expected, 'prepare the confirmed ledger for the retirement test');
     const resident = await eventually('the current database root and copy are reported resident', async () => {
       const state = await databaseCopyState();
       assert.equal(state.residentRoots, 1);
       assert.equal(state.homes, 1);
       return state;
     });
-    offset += 180000;
-    const advance = join(cluster.durableLifecycleGate, 'idle-offset-next');
-    await writeFile(advance, String(offset));
-    await rename(advance, join(cluster.durableLifecycleGate, 'idle-offset-ms'));
+    offset += 360000;
+    await setIdleOffset(offset);
     await eventually('a new idle retirement releases the database root and its exclusive home', async () => {
       const state = await databaseCopyState();
       assert.equal(state.idleRetirements, resident.idleRetirements + 1);
