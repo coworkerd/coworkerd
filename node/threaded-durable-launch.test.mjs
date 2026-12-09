@@ -11,6 +11,11 @@ A TCP reset from its only caller ends the home event and cancels the load. A sec
 definition on the same home must answer with its own code, the abandoned load must be counted
 as canceled, and the first definition must still load afterwards on the other home.
 
+The `open-refusals` mode calls a namespace whose declared class is missing from the bundle,
+injects a one-shot WAL readiness refusal for a working object, and opens an event while its
+copy outlives the five-second recovery bound after reaching its memory limit. A Worker serving an HTTP
+request opens an object after a reload selects a new active version with a failing module.
+
 The positional single-node fixture opts in with `durableObjects.threadedTestStorage: true`.
 The node creates a fresh temporary stack for the run and refuses object-store configuration, peers, and
 an existing Durable Object storage directory in the fixture stack. Use this setting only with disposable
@@ -100,6 +105,7 @@ const events = scenario === 'events';
 const rpcCpu = scenario === 'rpc-cpu-events';
 const cpuEvents = scenario === 'cpu-events' || rpcCpu;
 const loadCancel = scenario === 'load-cancel';
+const openRefusals = scenario === 'open-refusals';
 const httpIsolation = scenario === 'http-isolation';
 const rpcOutputGate = scenario === 'rpc-output-gate';
 const outputGate = scenario === 'http-output-gate' || rpcOutputGate;
@@ -134,7 +140,7 @@ const queues = scenario === 'queues' || queueLimit || queueMemory;
 const mailboxBytes = queues ? 64 * 1024 : 2 * 1024 * 1024;
 const placementControl = scenario === 'placement-control';
 const placement = scenario === 'placement' || placementControl;
-const exerciseEvents = loadCancel || cpuEvents || warmCopies || boundedEvents || measure || placement || httpLifecycle || outputGate || httpMemory || groupRefusal || overlap || sharedApplication;
+const exerciseEvents = loadCancel || openRefusals || cpuEvents || warmCopies || boundedEvents || measure || placement || httpLifecycle || outputGate || httpMemory || groupRefusal || overlap || sharedApplication;
 const homeCount = Number(homeArg);
 const treesPerHome = Number(treeArg);
 const maxHomes = overlap ? 4
@@ -169,6 +175,7 @@ const env = {
   ...(homeResource ? { COWORKERD_DO_TEST_FD_HEADROOM: '447' } : {}),
   ...(registrationCapacity ? { COWORKERD_DO_TEST_FD_HEADROOM: '506' } : {}),
   ...(groupRefusal ? { COWORKERD_DO_TEST_REFUSE_GROUP: '1' } : {}),
+  ...(openRefusals ? { COWORKERD_DO_TEST_LIFECYCLE_DIR: join(scratch, 'lifecycle') } : {}),
   ...(loadCancel ? { COWORKERD_THREADED_SOURCE_DELAY_FOR_TEST: '2500',
     COWORKERD_LEASE_TTL_MS: '4000' } : {}),
   ...(httpMemory ? { COWORKERD_DO_TEST_PLACEMENT_BYTES: String(memoryPlacementMiB * 1024 * 1024) } : {}),
@@ -191,11 +198,11 @@ const manifestPath = join(fixture, 'workers', 'manifest.json');
 const descriptorLimitedThreaded = join(fixture, 'threaded-fd-limit');
 const workerId = 'counter';
 const token = 'fixture-management-placeholder';
-const configuredCpuLimitMs = cpuEvents || boundedEvents ? 500 : scenario === undefined ? 1200 : undefined;
+const configuredCpuLimitMs = cpuEvents || boundedEvents ? 500 : openRefusals ? 250 : scenario === undefined ? 1200 : undefined;
 const config = {
   nodeId: 'fixture',
   ...(configuredCpuLimitMs === undefined ? {} : { cpuLimitMs: configuredCpuLimitMs }),
-  ...(httpMemory ? { memoryLimitMiB: 128 } : {}),
+  ...(httpMemory || openRefusals ? { memoryLimitMiB: 128 } : {}),
   durableObjects: {
     processes: 1, threadedTestStorage: true, maxHomes, ...(measure || placement || queues || httpLifecycle || httpMemory ? { residentObjects: 0 } : {}),
   },
@@ -362,6 +369,9 @@ fixtureRun: try {
       async fetch(request) {
         isolate ??= crypto.randomUUID();
         const query = new URL(request.url).searchParams;
+        if (query.has("exceedCopyMemory")) {
+          this.allocation = new Uint8Array(256 * 1024 * 1024).fill(1);
+        }
         if (query.has("plannedRotation")) {
           const audit = query.getAll("audit");
           if (audit.length > 0) return Response.json(Object.fromEntries(await this.ctx.storage.get(audit)));
@@ -591,6 +601,11 @@ fixtureRun: try {
       const counter = env.COUNTERS.get(env.COUNTERS.idFromName(url.pathname));
       try {
         const query = url.searchParams;
+        if (query.has("deferDoOpen")) {
+          ++ordinaryHeld;
+          try { await request.text(); } finally { --ordinaryHeld; }
+          return await counter.fetch(new Request(request.url));
+        }
         if (query.has("sharedJsRpc")) {
           const value = new Uint8Array(3 * 1024 * 1024 + 31).fill(83);
           value[value.length - 1] = 79;
@@ -632,6 +647,38 @@ fixtureRun: try {
   }
   const routes = [{ host: '*', pathPrefix: '/', workerId }];
   const workers = [{ workerId, activeVersion: 'v1', versions: [version] }];
+  let loadWorker;
+  if (openRefusals) {
+    const fixtureVersion = async (id, versionId, fixtureSource) => {
+      const directory = join(fixture, 'workers', id, versionId);
+      await mkdir(directory, {recursive: true});
+      const pack = JSON.stringify({modules: [
+        {bytes: Buffer.byteLength(fixtureSource), name: 'index.js', sha256: hash(fixtureSource), type: 'esm'},
+      ]});
+      await writeFile(join(directory, 'index.js'), fixtureSource);
+      await writeFile(join(directory, 'package.json'), pack);
+      return {...version, versionId, contentHash: hash(pack)};
+    };
+    const missingClass = `
+      export default {
+        fetch(request, env) {
+          return env.COUNTERS.get(env.COUNTERS.idFromName("missing")).fetch(request);
+        }
+      };
+    `;
+    routes.unshift({host: '*', pathPrefix: '/missing-class', workerId: 'missing-class'});
+    workers.push({workerId: 'missing-class', activeVersion: 'v1',
+      versions: [await fixtureVersion('missing-class', 'v1', missingClass)]});
+    const loadId = 'load-refusal';
+    loadWorker = {workerId: loadId, activeVersion: 'v1', versions: await Promise.all([
+      fixtureVersion(loadId, 'v1', source),
+      fixtureVersion(loadId, 'throw', 'throw new Error("fixture durable module failure");\n' + source),
+      fixtureVersion(loadId, 'cpu', 'let sum = 0; for (let i = 0; i < 10000; ++i) ' +
+        'for (let j = 0; j < 100000; ++j) sum = (sum + j) | 0; export const spun = sum;\n' + source),
+    ])};
+    routes.unshift({host: '*', pathPrefix: '/load-refusal', workerId: loadId});
+    workers.push(loadWorker);
+  }
   if (warmCopies || loadCancel) {
     const secondId = 'second-counter';
     const secondModules = join(fixture, 'workers', secondId, 'v1');
@@ -648,7 +695,8 @@ fixtureRun: try {
     workers.push({workerId: secondId, activeVersion: 'v1',
       versions: [{...version, contentHash: hash(secondPackage)}]});
   }
-  await writeFile(manifestPath, JSON.stringify({compatibilityDate: '2026-08-27', routes, workers}));
+  const manifest = {compatibilityDate: '2026-08-27', routes, workers};
+  await writeFile(manifestPath, JSON.stringify(manifest));
 
   await writeConfig({ ...config, storage: { endpoint: 'http://127.0.0.1:1' } });
   await refuseStart(/requires the positional single-node fixture and disposable local storage/);
@@ -673,6 +721,7 @@ fixtureRun: try {
   });
 
   const port = await reservePort();
+  if (openRefusals) await mkdir(env.COWORKERD_DO_TEST_LIFECYCLE_DIR);
   child = spawn(nodeBinary, args(port), { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   for (const stream of [child.stdout, child.stderr]) {
     stream.on('data', bytes => { diagnostics = (diagnostics + bytes).slice(-5000); });
@@ -727,6 +776,139 @@ fixtureRun: try {
   assert.equal(empty.homeReservedDescriptors, 0);
   assert.equal(await readOrdinaryRoleRefusal(socketPath), 'R');
   if (scenario === 'ordinary-role-probe') break fixtureRun;
+  if (openRefusals) {
+    const request = (path, options) =>
+      fetch(`http://127.0.0.1:${port}${path}`, {...options, signal: AbortSignal.timeout(6000)});
+    const executions = async () => {
+      const response = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
+        headers: {Authorization: `Bearer ${token}`}, signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(response.status, 200);
+      return (await response.json()).executions.filter(row => row.kind === 'durable')
+        .sort((left, right) => left.sequence - right.sequence);
+    };
+    const missing = await request('/missing-class');
+    const failure = await missing.json();
+    assert.equal(missing.status, 503, JSON.stringify(failure) + diagnostics);
+    assert.equal(failure.code, 'LOAD_FAILED');
+    assert.equal(failure.category, 'evaluation');
+    assert.equal(failure.dispatched, false);
+    assert.equal(failure.retryable, false);
+    const refused = await executions();
+    assert.equal(refused.length, 1, JSON.stringify(refused));
+    const [load] = refused;
+    assert.equal(load.dispatched, false);
+    assert.equal(load.httpStatus, 503);
+    assert.equal(load.resultUncertain, false);
+    assert.deepEqual(load.openAttempts.map(row => [row.outcome, row.refusal]), [
+      ['refused', 'loadEvaluationFailed'],
+    ]);
+    await waitForAdmission(socketPath, 0, 0, {running: 0, retainedAttemptBytes: 0});
+
+    await writeFile(join(env.COWORKERD_DO_TEST_LIFECYCLE_DIR, 'wal-open-refusal'), '1');
+    const recovered = await request('/retry-wal?nativeShared&marker=after-wal');
+    const result = await recovered.json();
+    assert.equal(recovered.status, 200, JSON.stringify(result) + diagnostics);
+    assert.equal(result.entries, 1);
+    const [, wal, retry] = await executions();
+    assert.ok(wal && retry);
+    assert.equal(wal.dispatched, false);
+    assert.equal(wal.httpStatus, 503);
+    assert.equal(wal.resultUncertain, false);
+    assert.deepEqual(wal.openAttempts.map(row => [row.outcome, row.refusal]), [['refused', 'walUnavailable']]);
+    assert.equal(retry.dispatched, true);
+    assert.deepEqual(retry.openAttempts.map(row => row.outcome), ['prepared']);
+    assert.notEqual(retry.invocationId, wal.invocationId);
+    assert.equal(retry.parentInvocationId, wal.parentInvocationId);
+    for (const field of ['treeId', 'callSequence', 'expiresAtMonotonicMs']) {
+      assert.equal(wal[field], retry[field], field);
+    }
+    assert.equal((await executions()).length, 3);
+    await waitForAdmission(socketPath, 0, 0, {running: 0, retainedAttemptBytes: 0});
+
+    const resetGate = join(env.COWORKERD_DO_TEST_LIFECYCLE_DIR, 'hold-copy-reset');
+    await writeFile(resetGate, '1');
+    try {
+      const exceeded = await request('/retry-wal?exceedCopyMemory');
+      assert.ok([502, 503].includes(exceeded.status));
+      assert.match(await exceeded.text(), /MEMORY_LIMIT_EXCEEDED/);
+      assert.equal((await readAdmission(socketPath)).isolateResets, 0);
+      const resetWaitStarted = performance.now();
+      const invalid = await request('/retry-wal');
+      assert.ok(performance.now() - resetWaitStarted >= 5000, 'the held reset must exhaust the recovery bound');
+      const body = await invalid.json();
+      assert.equal(invalid.status, 503, JSON.stringify(body) + diagnostics);
+      assert.equal(body.code, 'DO_UNAVAILABLE');
+      assert.equal(body.dispatched, false);
+      assert.equal(body.retryable, true);
+      const attempt = (await executions()).at(-1);
+      assert.equal(attempt.dispatched, false);
+      assert.deepEqual(attempt.openAttempts.map(row => [row.outcome, row.refusal]), [['refused', 'unavailable']]);
+    } finally {
+      await unlink(resetGate);
+    }
+    const resetBy = performance.now() + 4500;
+    while ((await readAdmission(socketPath)).isolateResets === 0 && performance.now() < resetBy) await delay(20);
+    assert.equal((await readAdmission(socketPath)).isolateResets, 1);
+    const afterReset = await request('/retry-wal?nativeShared&marker=after-reset');
+    assert.equal(afterReset.status, 200);
+    assert.equal((await afterReset.json()).entries, 1);
+
+    const selectVersion = async versionId => {
+      loadWorker.activeVersion = versionId;
+      await writeFile(manifestPath, JSON.stringify(manifest));
+      const reloaded = await request('/__coworkerd/reload', {
+        method: 'POST', headers: {Authorization: `Bearer ${token}`},
+      });
+      assert.equal(reloaded.status, 200, await reloaded.text());
+    };
+    for (const [versionId, category, reason] of [
+      ['throw', 'evaluation', 'loadEvaluationFailed'], ['cpu', 'limit', 'loadLimitExceeded'],
+    ]) {
+      let upload;
+      const uploadBody = new ReadableStream({
+        start(controller) {
+          upload = controller;
+          controller.enqueue(new Uint8Array([1]));
+        },
+      });
+      const pending = request('/load-refusal?deferDoOpen', {method: 'POST', body: uploadBody, duplex: 'half'});
+      pending.catch(() => {});
+      try {
+        let held = 0;
+        for (const until = performance.now() + 2500; performance.now() < until;) {
+          const probe = await request('/load-refusal?nativeOrdinary&marker=before-reload');
+          assert.equal(probe.status, 200);
+          held = (await probe.json()).held;
+          if (held !== 0) break;
+          await delay(15);
+        }
+        assert.equal(held, 1, 'the original Worker is waiting for the body before opening the object');
+        await selectVersion(versionId);
+      } finally {
+        upload.close();
+      }
+      const refused = await pending;
+      const body = await refused.json();
+      assert.equal(refused.status, 503, JSON.stringify(body) + diagnostics);
+      assert.equal(body.code, 'LOAD_FAILED');
+      assert.equal(body.category, category);
+      assert.equal(body.dispatched, false);
+      assert.equal(body.retryable, false);
+      assert.ok(!JSON.stringify(body).includes('fixture durable module failure'));
+      const attempts = (await executions()).filter(row => row.target === `default/load-refusal@${versionId}`);
+      assert.equal(attempts.length, 1);
+      const [failed] = attempts;
+      assert.equal(failed.dispatched, false);
+      assert.equal(failed.httpStatus, 503);
+      assert.equal(failed.resultUncertain, false);
+      assert.deepEqual(failed.openAttempts.map(row => [row.outcome, row.refusal]), [['refused', reason]]);
+      await selectVersion('v1');
+    }
+    console.log(JSON.stringify({scenario, load: failure.code, category: failure.category,
+      wal: wal.openAttempts[0].refusal, handlerEntries: result.entries, reset: true}));
+    break fixtureRun;
+  }
   const objectId = 'b'.repeat(64);
   if (sharedApplication) {
     const opens = () => Array.from(sharedDiagnostics.matchAll(/^\[native-shared-test\] (\{[^\n]*\})$/gm),
@@ -2317,8 +2499,10 @@ fixtureRun: try {
       method: 'POST', body: 'must not reach the actor', signal: AbortSignal.timeout(5000),
     });
     const refusal = await refused.text();
-    assert.equal(refused.status, 502, refusal + '\n' + diagnostics);
-    assert.match(JSON.parse(refusal).error, /OVERLOADED/);
+    assert.equal(refused.status, 503, refusal + '\n' + diagnostics);
+    assert.equal(JSON.parse(refusal).code, 'OVERLOADED');
+    assert.equal(JSON.parse(refusal).dispatched, false);
+    assert.equal(JSON.parse(refusal).retryable, true);
     const empty = await waitForAdmission(socketPath, 0);
     assert.equal(empty.groupCreationRefusals, 1);
     for (const field of ['trees', 'residentRoots', 'homes', 'running']) assert.equal(empty[field], 0, field);

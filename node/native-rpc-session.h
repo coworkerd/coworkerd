@@ -235,7 +235,7 @@ public:
     requested.sessionIncarnation = confirmed.sessionIncarnation;
     KJ_REQUIRE(confirmed == requested, "native execution registration belongs to a different generation or session");
     if (decision == 'A') {
-      auto state = kj::heap<ExecutionState>(confirmed);
+      auto state = kj::heap<ExecutionState>(confirmed, durable);
       startRpc(options, true);
       execution = kj::mv(state);
     }
@@ -472,6 +472,16 @@ private:
         case Reason::FENCED:
         case Reason::RETIRING:
           break;
+        case Reason::LOAD_PACKAGE_UNAVAILABLE:
+        case Reason::LOAD_EVALUATION_FAILED:
+        case Reason::LOAD_LIMIT_EXCEEDED:
+        case Reason::WAL_UNAVAILABLE:
+        case Reason::INVALID_DURABLE_ROUTE:
+          KJ_REQUIRE(self->execution->durable, "received a durable refusal on an ordinary execution session");
+          KJ_REQUIRE(owner == v1::rpc::NativeResourceOwner::UNSPECIFIED &&
+              resource == v1::rpc::NativeResource::UNSPECIFIED,
+              "native durable refusal carried unexpected capacity fields");
+          break;
         default:
           KJ_FAIL_REQUIRE("native execution receipt has an unknown refusal");
       }
@@ -502,8 +512,9 @@ private:
   };
 
   struct ExecutionState {
-    explicit ExecutionState(NativeExecutionEndpoint endpoint): endpoint(endpoint) {}
+    explicit ExecutionState(NativeExecutionEndpoint endpoint, bool durable): endpoint(endpoint), durable(durable) {}
     NativeExecutionEndpoint endpoint;
+    const bool durable;
     uint64_t lastSequence = 0;
     bool submittedOpen = false;
     kj::Own<kj::PromiseFulfiller<void>> firstSubmission;

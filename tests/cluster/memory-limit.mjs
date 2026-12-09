@@ -73,7 +73,7 @@ async function callBeside(cluster, path, bystanderPath, processClass) {
   assert.equal(after.pid, before.pid, `the ${processClass} process stayed`);
   assert.equal(after.generation, before.generation);
   assert.deepEqual(await request(ingress, bystanderPath), { status: 200, text: 'bystander' });
-  return { response, elapsedMs };
+  return { response, elapsedMs, process: before };
 }
 
 // A Worker's retaining loop ends as MEMORY_LIMIT_EXCEEDED at the default memory limit.
@@ -108,11 +108,17 @@ export async function memoryLimitObject(cluster) {
   } });
   const path = `/${tenant.name}/retain`;
   const bystander = await prepare(cluster, tenant, path);
-  const { response } = await callBeside(cluster, `${path}/loop`, bystander, 'durable');
+  const { response, process: original } = await callBeside(cluster, `${path}/loop`, bystander, 'durable');
   const body = json(response, 503, 'retaining loop in a Durable Object');
   // The caller's fetch() reports the object's failure; the limit's code is in the code or in the reason.
   assert.match(`${body.code} ${body.reason}`, /MEMORY_LIMIT_EXCEEDED/);
-  assert.deepEqual(await request(cluster.urls[cluster.nodes[0]], path), { status: 200, text: 'ready' });
+  const [node] = cluster.nodes;
+  const recoveryStarted = performance.now();
+  assert.deepEqual(await request(cluster.urls[node], path), { status: 200, text: 'ready' });
+  console.log(`Durable memory recovery: 0 refused opens, ${(performance.now() - recoveryStarted).toFixed(1)} ms`);
+  const recovered = await processOf(cluster, node, 'durable');
+  assert.equal(recovered.pid, original.pid, 'the memory reset kept the durable process');
+  assert.equal(recovered.generation, original.generation);
 }
 
 // A resizable ArrayBuffer grown in place past the memory limit: its pages are charged as they are committed.
