@@ -1214,6 +1214,11 @@ kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj
           }
         }();
         if (durableRefusal != PreExecutionRefusal::NONE) {
+          // An empty home can start draining when its refused Open settles.
+          // Require registration to resolve the route again for WAL retry.
+          if (durableRefusal == PreExecutionRefusal::WAL_UNAVAILABLE) {
+            forgetSharedRoute(endpoint.nodeIncarnation + "\n" + sharedKey, endpoint.sessionIncarnation);
+          }
           confirmRefusal(durableRefusal);
           const auto contract = durableStartRefusalContract(durableRefusal);
           kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(FAILED, contract.reason), contract.code));
