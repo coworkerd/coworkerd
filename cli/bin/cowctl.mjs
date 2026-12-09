@@ -217,7 +217,15 @@ const tenantPath = (tenant) => `/v1/tenants/${tenant}`;
 const workerPath = (tenant, worker) => `${tenantPath(tenant)}/workers/${worker}`;
 
 // ---- the control plane ------------------------------------------------------------------------------------
-async function call(config, method, path, { body, headers = {}, expect = [200], signal } = {}) {
+// Only failures known to precede sending HTTP prove that a deployment was not applied.
+// In particular, a reset/timeout is not evidence that the control plane rejected the write.
+function failedBeforeSend(error) {
+  if (error instanceof AggregateError) return error.errors.length > 0 && error.errors.every(failedBeforeSend);
+  if (error?.cause) return failedBeforeSend(error.cause);
+  return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(error?.code);
+}
+
+async function call(config, method, path, { body, headers = {}, expect = [200], signal, deploymentWrite = false } = {}) {
   const token = tokenOf(config);
   let response;
   try {
@@ -226,18 +234,37 @@ async function call(config, method, path, { body, headers = {}, expect = [200], 
     const failure = new Failure(`cannot reach the control plane at ${config.controlPlane} (${error.cause?.code ?? error.message}); ` +
       `is the cluster running? (docker compose up -d --wait)`);
     failure.cause = error;
+    if (deploymentWrite && !failedBeforeSend(error)) {
+      failure.code = "DEPLOYMENT_OUTCOME_UNKNOWN";
+      failure.outcomeCause = error.cause?.code ?? error.code ?? error.message;
+    }
     throw failure;
   }
-  const text = await response.text();
+  let text;
+  try {
+    text = await response.text();
+  } catch (error) {
+    if (!deploymentWrite) throw error;
+    const failure = new Failure("the control plane's reply was interrupted");
+    failure.code = "DEPLOYMENT_OUTCOME_UNKNOWN";
+    failure.outcomeCause = "reply interrupted";
+    failure.cause = error;
+    throw failure;
+  }
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch {}
   if (expect.includes(response.status)) return { status: response.status, json, text };
   const reason = json?.reason ?? (text.slice(0, 400) || `HTTP ${response.status}`);
-  const code = json?.code ?? `HTTP_${response.status}`;
+  // A gateway can lose the upstream reply after applying a write. A structured API
+  // refusal still takes precedence (for example STORAGE_UNAVAILABLE).
+  const code = json?.code ?? (deploymentWrite && [502, 504].includes(response.status)
+    ? "DEPLOYMENT_OUTCOME_UNKNOWN" : `HTTP_${response.status}`);
   if (response.status === 401) throw new Failure(`the control plane refused the credential (${code}): check COWCTL_TOKEN or ${config.tokenFile}`, { detail: json });
   const failure = new Failure(`${code}: ${reason}`, { detail: json });
   failure.status = response.status;
   failure.code = code;
+  if (deploymentWrite && !json?.code && [502, 504].includes(response.status))
+    failure.outcomeCause = `gateway HTTP ${response.status}`;
   throw failure;
 }
 
@@ -444,7 +471,7 @@ async function deploy(args) {
       try {
         progress("submit-version");
         const answer = await call(config, "PUT", `${workerPath(tenant, worker)}/versions/${version}${options["no-activate"] ? "" : "?activate=true"}`,
-          { body, headers: { "content-type": "application/x-tar" } });
+          { body, headers: { "content-type": "application/x-tar" }, deploymentWrite: true });
         report(config, `${tenant}/${worker}`, version, manifest, answer.json, { files, bytes: body.length, builtMs, totalMs: performance.now() - started,
           activated: !options["no-activate"], secrets: converted.record.secrets?.names ?? [] });
         if (!options["no-activate"] && !options["no-wait"]) {
@@ -457,6 +484,7 @@ async function deploy(args) {
         if (error.code === "VERSION_EXISTS" && !options.version && attempt < 5) { version = `v${++number}`; continue; }
         if (error.code === "DEPLOYMENT_OUTCOME_UNKNOWN") {
           throw new Failure(`deploy outcome unknown: version ${version} may have been applied.\n` +
+            `Cause: ${error.outcomeCause ?? error.message}\n` +
             `It is safe to repeat the same package and options with cowctl deploy --version ${version} --tenant ${tenant} --worker ${worker}.\n` +
             `Keep the same version; cowctl versions reads a mirror, so an absent entry does not prove the write failed.`,
           { code: 3, detail: error.detail });
@@ -522,7 +550,7 @@ async function rollback(args) {
   const config = loadConfig(), tenant = tenantOf(options, config), worker = workerOf(options, config);
   const before = await workerState(config, tenant, worker);
   try {
-    const answer = (await call(config, "POST", `${workerPath(tenant, worker)}/versions/${version}:activate`)).json;
+    const answer = (await call(config, "POST", `${workerPath(tenant, worker)}/versions/${version}:activate`, { deploymentWrite: true })).json;
     if (answer.unchanged) { console.log(`${worker}: ${version} is already the active version`); return; }
     console.log(`${worker}: ${version} is active (was ${before?.activeVersion ?? "none"})`);
     // An activation keeps the Worker's routes: one that never had any answers only through Service Bindings.
@@ -531,6 +559,7 @@ async function rollback(args) {
   } catch (error) {
     if (error.code === "DEPLOYMENT_OUTCOME_UNKNOWN") {
       throw new Failure(`rollback outcome unknown: version ${version} may be active.\n` +
+        `Cause: ${error.outcomeCause ?? error.message}\n` +
         `It is safe to repeat cowctl rollback ${version} --tenant ${tenant} --worker ${worker}.\n` +
         `cowctl versions reads a mirror, so an absent entry does not prove the activation failed.`,
       { code: 3, detail: error.detail });

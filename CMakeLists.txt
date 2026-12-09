@@ -198,7 +198,8 @@ add_test(NAME deployment-activation-limits COMMAND coworkerd-deployment-limits-t
 add_executable(coworkerd-activation-deletion-test EXCLUDE_FROM_ALL apiserver/activation-deletion-test.c++)
 target_link_libraries(coworkerd-activation-deletion-test PRIVATE coworkerd-control)
 add_test(NAME deployment-activation-deletion COMMAND coworkerd-activation-deletion-test)
-set_tests_properties(deployment-activation-deletion PROPERTIES TIMEOUT 20)
+add_test(NAME deployment-limits-write COMMAND coworkerd-activation-deletion-test limits)
+set_tests_properties(deployment-activation-deletion deployment-limits-write PROPERTIES TIMEOUT 20)
 
 # The workerd processes' launcher: Linux only; the node starts workerd through it when the sandbox
 # is on (launcher/PROTOCOL.md). It reads the release metadata from the same generated header.
