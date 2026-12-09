@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `cowctl deploy` and `rollback` report a lost control-plane reply as an unknown outcome (exit 3),
+  naming the same version to retry. Socket resets, interrupted response bodies and unstructured gateway
+  502/504 replies no longer imply that the write failed. Known connection-establishment failures retain
+  the unreachable-control-plane diagnostic. [#384](https://github.com/coworkerd/coworkerd/issues/384)
+
 - Worker limits updates recheck the tenant's current CPU and memory ceilings inside the manifest write,
   so a queued update sees an administrator's preceding ceiling change and returns `422 QUOTA_EXCEEDED`
   without changing the Worker. [#379](https://github.com/coworkerd/coworkerd/issues/379)
