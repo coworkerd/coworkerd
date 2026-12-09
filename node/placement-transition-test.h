@@ -31,7 +31,6 @@ inline void placementTransitions() {
     {"hot binding stays local", {Good,Good,Good}, "2", "s2", 8,false,true},
     {"binding falls back when Home is offline", {Offline,Good,Good}, "12", "s2", 8,false},
     {"subsequent binding call avoids offline Home", {Offline,Good,Good}, "2", "s2", 8,false,false,false,"1"},
-    {"binding falls back when Home refuses resources", {Capacity,Good,Good}, "12", "s2", 8,false},
     {"binding still avoids Home after recovery", {Good,Good,Good}, "2", "s2", 8,false,true,false,"1"},
     {"binding returns to Home after avoidance expires", {Good,Good,Good}, "1", "s1", 8,false},
     {"binding stops after an uncertain result", {Uncertain,Good,Good}, "1", "RESULT_UNCERTAIN", 8,false},
@@ -70,7 +69,7 @@ inline void placementTransitions() {
     {"stale ingress loses hot-local priority", {Good,Good,Good}, "1", "s1", 8,true,true,false,"","",true},
     {"all nodes return proven resource refusal", {Capacity,Capacity,Capacity}, "123", "PLACEMENT_EXHAUSTED", 8,false,false,false,"","",false},
   };
-  static_assert(std::size(rows) == 45);
+  static_assert(std::size(rows) == 44);
   struct Member { std::string state; };
   for (const auto& row : rows) {
     std::map<std::string, Member> members;

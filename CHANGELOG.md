@@ -10,7 +10,9 @@
   `memoryWatermarkEnabled`, `placement.loadBandForTest` and `COWORKERD_MEMORY_WATERMARK_ENABLED`
   from configurations. Host diagnostics use the daemon's own memory refusal. Daemon sampling,
   budget, allocator trimming and process rotation remain; legacy kernel lifecycle fields and the
-  runtime sampling-rule change are coordinated separately with the kernel archive.
+  runtime sampling-rule change are coordinated separately with the kernel archive. During a mixed
+  upgrade, a 0.6.2 node’s `WORKER_SATURATED` is an ordinary retryable refusal; the upgraded node
+  does not revisit it in the CPU fallback pass.
   [#272](https://github.com/coworkerd/coworkerd/issues/272)
 
 - An untouched WebSocket passed through an ordinary Worker from a hibernatable Durable Object can hand off to

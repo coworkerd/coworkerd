@@ -85,6 +85,25 @@ void placementConfiguration(Fixture& fixture) {
 }
 
 void memoryConfiguration(Fixture& fixture) {
+  for (const auto& [field, json] : std::array{
+      std::pair{"memoryWatermarkEnabled", R"({"memoryWatermarkEnabled":false})"},
+      std::pair{"placement.loadBandForTest", R"({"placement":{"loadBandForTest":"green"}})"},
+  }) {
+    std::string refusal;
+    try { fixture.load(json); }
+    catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
+    KJ_REQUIRE(refusal.find(std::string(field) + " was removed") != std::string::npos &&
+        refusal.find("Remove it.") != std::string::npos, refusal.c_str());
+  }
+  for (const auto* value : {"", "0", "1"}) {
+    KJ_SYSCALL(setenv("COWORKERD_MEMORY_WATERMARK_ENABLED", value, 1));
+    std::string refusal;
+    try { coworkerd::ServerConfig::load({}); }
+    catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
+    KJ_SYSCALL(unsetenv("COWORKERD_MEMORY_WATERMARK_ENABLED"));
+    KJ_REQUIRE(refusal.find("COWORKERD_MEMORY_WATERMARK_ENABLED was removed") != std::string::npos &&
+        refusal.find("Remove it.") != std::string::npos, value, refusal.c_str());
+  }
   const auto config = fixture.load(R"({"memoryBudgetBytes":2147483648,"processPool":{"count":4}})");
   KJ_REQUIRE(config.memoryBudgetBytes == 2147483648ULL && config.processPool.count == 4,
       "explicit memory budget and pool size must be preserved");

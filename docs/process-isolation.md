@@ -1,6 +1,6 @@
 # Process isolation and resource governance
 
-This document is for operators and security reviewers, and for contributors to the node's process pool and to the workerd fork. It describes how a node runs tenant code: the pool of workerd processes and its watchdog, the CPU and memory limits of every isolate, how a culprit is identified and kept in quarantine processes, eviction, the memory watermark and process rotation, the logs, the channels between a node and its processes, the environment the launcher sets up and the system call allowlist -- with what each costs and, in the last section, where isolation ends. The configuration keys and their defaults are in the [installation guide](guide/install.md), section 5.
+This document is for operators and security reviewers, and for contributors to the node's process pool and to the workerd fork. It describes how a node runs tenant code: the pool of workerd processes and its watchdog, the CPU and memory limits of every isolate, how a culprit is identified and kept in quarantine processes, eviction, process memory admission and process rotation, the logs, the channels between a node and its processes, the environment the launcher sets up and the system call allowlist -- with what each costs and, in the last section, where isolation ends. The configuration keys and their defaults are in the [installation guide](guide/install.md), section 5.
 
 ## 1. The model
 
@@ -19,7 +19,7 @@ So each mechanism handles what the one before it cannot:
 | An isolate allocates too much | The memory limit terminates it inside its isolate |
 | V8 hits a fatal error | workerd writes any available attribution before exiting |
 | The node confirms a culprit | The tenant becomes a suspect and its stateless calls run in quarantine processes |
-| Idle isolates hold memory | Idle eviction, earlier and faster under the memory watermark |
+| Idle isolates hold memory | Idle eviction and reclamation under the owning process’s memory budget |
 | A long-lived isolate's garbage collection runs inside a request | Its CPU is not charged to the request, within its Worker's budget; idle isolates are collected between requests |
 | A process's memory keeps growing | Process rotation replaces it with a new generation at a memory threshold |
 | Tenant code attacks the host | The launcher's namespaces, no capabilities and the system call allowlist |
@@ -79,7 +79,7 @@ A Worker can have its own CPU and memory limits, set through `/v1` within its te
 
 `quarantineProcesses` `0` turns quarantine off: suspicions are still recorded but change nothing, and trial loads use the ordinary processes.
 
-## 8. Eviction and the memory watermark
+## 8. Eviction and process memory admission
 
 Idle collections (section 4) run in the same loop of workerd's evictor.
 
@@ -91,15 +91,17 @@ new ordinary object needs a place. The upstream backend retires idle trees after
 Retirement closes facets before the root and protects active work. Hibernatable WebSockets stay connected
 and wake the object on the next message. Evicting a version's Worker tears down its idle object trees first.
 
-**The memory watermark** is the node's, on Linux: every 100 ms it reads its cgroup's working set (`memory.current` minus `inactive_file`) against `memory.max`, or against `memoryBudgetBytes` when the container has no limit, and sets a band; with neither, the watermark is off. Red is from 90 %, yellow from 75 %, back to green below 65 %, and red steps down to yellow below 75 %. workerd's evictor reads the band from shared memory.
+**Memory admission belongs to each process.** The node no longer samples a whole-cgroup
+working set into green, yellow and red bands, sends that band through shared memory, or refuses
+forwarded and nested calls from it. Its daemon samples its own memory every 500 ms and admits
+local, forwarded and nested traffic against its own budget. The pinned runtime checks its own
+RSS before ordinary ownership acceptance and can reclaim idle isolates. Its sampling interval
+and headroom still differ from the daemon's; the kernel update remains separate work under
+[#272](https://github.com/coworkerd/coworkerd/issues/272). See the exact current rules in
+[resource admission](execution-model.md#resource-admission-and-lifetime-of-a-process-generation).
 
-| Band | Eviction | Placement |
-| --- | --- | --- |
-| Green | Idle for `idleEvictMs` | Normal |
-| Yellow | The least recently used idle Worker first, idle at least 5 s, one at a time | Forwarded and nested calls for versions that have not run on this node within `placement.idleMs` are refused |
-| Red | The same, idle at least 1 s | All forwarded and nested calls are refused |
-
-A request executing on the node that received it is never refused by the band. Measured on three containers limited to 2 GiB with a stream of new Workers, in ten-minute runs with the watermark on and off three times each: with it, no call failed, no process was killed for memory; without it, 1,120 calls failed and the kernel killed processes 154 times in all.
+Earlier on/off measurements of the whole-node watermark describe the retired band mechanism,
+not the current admission policy or a measurement of this revision.
 
 ## 9. Process rotation
 
@@ -144,7 +146,6 @@ workerd listens on no TCP port, has no network beyond what the sandbox leaves it
 | 3 | The event pipe: limit events, culprits, out-of-memory identities and the end of every request, one `write()` per row | Unchanged |
 | 4 | The threaded server's listening Unix socket, `run/<slot>-<generation>.sock` | The server's I/O layer takes ownership under another descriptor number (7 in the measured processes); 4 is reused for an epoll instance |
 | 5 | Shared memory with the double-buffered snapshot of resident Workers and their lifecycle | Mapped once, then closed; the number is reused and the mapping remains in `/proc/<pid>/maps` |
-| 6 (only with the watermark on) | Shared memory with the memory band, sealed against resizing | Mapped once, then closed; the number is reused and the mapping remains in `/proc/<pid>/maps` |
 | 9 (durable processes) | Transaction frames and confirmation / checkpoint commands over an inherited socket to the node's replicator | Unchanged |
 | 10 (since 0.5.3) | The parent-liveness channel, an inherited socketpair: workerd exits when its node dies | Unchanged |
 | `run/binding.sock`, `run/source.sock` | The threaded server's Bindings, version code and tenant log requests (`POST /v1/log`) | Paths, not inherited descriptor numbers |

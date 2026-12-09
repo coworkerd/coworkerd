@@ -2103,7 +2103,7 @@ public:
     auto failure = check();
     if (!failure) {
       if (slot) co_return Admission{std::nullopt, std::move(slot)};
-      auto reserved = reserve(root, worker, durable);
+      auto reserved = reserve(root, worker);
       if (reserved.slot) co_return reserved;
       failure = std::move(reserved.refused);
     }
@@ -2130,14 +2130,14 @@ public:
     return runtime.invocationSocketBudget()->acceptedOverBudget();
   }
 
-  Admission reserve(bool root, const std::string& worker, const DurableTarget* durable = nullptr) {
+  Admission reserve(bool root, const std::string& worker) {
     if (requestDescriptorsOverBudget()) return {nodeResourceRefusal("node descriptors", root), {}};
     // Keep a dispatch's metadata for the lifetime of its slot, even after the
     // foreground response returns its active admission counter.
     auto memory = reserveRequestMemory(root, 4096 + worker.size());
     if (memory.get() == nullptr) return {nodeResourceRefusal("node invocation memory", root), {}};
     auto slot = std::make_shared<AdmissionSlot>(
-        admissionCredits.reserve(root, durable ? nullptr : &worker), kj::mv(memory));
+        admissionCredits.reserve(root), kj::mv(memory));
     slot->server = this;
     slot->root = root;
     return {std::nullopt, std::move(slot)};

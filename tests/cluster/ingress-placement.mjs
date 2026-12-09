@@ -277,6 +277,9 @@ export async function ingressPlacementAllBusy(cluster) {
 
 export const placementStreamWorker = 'saturation-neighbor/idle-stream';
 
+// Every candidate reports the same injected CPU pressure. The second pass must
+// rotate equal-health candidates once each even while another tenant holds 24
+// streams on the peer: a held stream is not a load reading or a sorting weight.
 export async function ingressPlacementUnrelatedStreams(cluster) {
   const [home, ingress, peer] = cluster.nodes;
   const { call } = await placementWorker(cluster);
@@ -306,7 +309,7 @@ export async function ingressPlacementUnrelatedStreams(cluster) {
 
     for (const node of [home, ingress, peer]) {
       const response = json(await call(), 200, 'all-busy fallback with unrelated idle streams');
-      assert.equal(response.nodeId, node, 'idle streams do not change CPU fallback priority');
+      assert.equal(response.nodeId, node, 'equal-health CPU fallback rotates through every node despite held peer streams');
       await eventually('the hot root released its slot and all idle streams remain', async () => {
         assert.equal(await readRoots(), streamCount);
         assert.equal((await cluster.state(home)).placement.inFlight.roots, 0);

@@ -133,6 +133,8 @@ ServerConfig ServerConfig::load(const fs::path& path) {
     KJ_REQUIRE(std::getenv(name) == nullptr, name,
         "was removed. Remove it. Memory, process age and request count no longer trigger rotation.");
   }
+  KJ_REQUIRE(std::getenv("COWORKERD_MEMORY_WATERMARK_ENABLED") == nullptr,
+      "COWORKERD_MEMORY_WATERMARK_ENABLED was removed. Remove it. Each process enforces its own memory budget.");
   if (path.empty()) return {};
   auto text = readFile(path);
   // The file as plain JSON first: whether a field appears is read from the file itself (a reader returns a field's
@@ -174,6 +176,10 @@ ServerConfig ServerConfig::load(const fs::path& path) {
     KJ_REQUIRE(!given({"rotation", field}), kj::str("rotation.", field,
         " was removed. Remove it. Memory, process age and request count no longer trigger rotation."));
   }
+  KJ_REQUIRE(!given({"memoryWatermarkEnabled"}),
+      "memoryWatermarkEnabled was removed. Remove it. Each process enforces its own memory budget.");
+  KJ_REQUIRE(!given({"placement", "loadBandForTest"}),
+      "placement.loadBandForTest was removed. Remove it. Each process enforces its own memory budget.");
   KJ_REQUIRE(!given({"ingress", "webSocketsPerTenant"}),
       "ingress.webSocketsPerTenant was removed. Delete it to use the default node limit, "
       "or set ingress.webSocketsPerNode to a shared limit.");

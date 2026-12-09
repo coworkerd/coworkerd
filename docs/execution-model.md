@@ -69,16 +69,13 @@ Use the same termination boundary as homes. The limits thread holds the registra
 
 ### Resource admission and lifetime of a process generation
 
-The daemon keeps one fifth of the node memory budget. It samples its own live allocation/RSS
-reading every 500 ms, treats a reading older than 1.5 s as unavailable, and refuses ordinary work
-above its budget minus 10%, capped at 512 MiB. Resuming leaves another 5%, capped at 256 MiB.
-WebSocket admission keeps its existing larger headroom. These checks and tracked descriptor/byte
-reservations cover local, forwarded and nested traffic. The whole-node memory band and the
-Worker-isolate saturation gate are removed; the process that owns a resource decides admission.
+The whole-node memory band and the Worker-isolate saturation gate are removed; the process
+that owns a resource decides admission. Tracked descriptor and byte reservations cover local,
+forwarded and nested traffic.
 
-On the current pinned kernel, the ordinary child checks the latest RSS sample before ownership acceptance. Its headroom is 10% of its process memory budget, capped at 8 MiB. The kernel-side change to the 500 ms / 512 MiB rule is tracked separately with #272's archive work; the node-side removal does not claim to change the pinned runtime. A separate sampler reads the resident-page field in `statm` about every 100 ms. A missing sample or one older than 500 ms gives a proven pre-execution unavailable result. A sample above the admission line gives a proven memory refusal and asks the manager to reclaim idle isolates. The manager fences idle owners and waits for their joins before it concludes that no idle isolate can be reclaimed.
+On the current pinned kernel, the ordinary child checks the latest RSS sample before ownership acceptance. Its headroom is the smaller of 10% of its process memory budget and the larger of 8 MiB or 1 MiB per call thread (`min(budget / 10, max(8 MiB, 1 MiB × call threads))`). The kernel-side change to the 500 ms / 512 MiB rule is tracked separately with #272's archive work; the node-side removal does not claim to change the pinned runtime. A separate sampler reads the resident-page field in `statm` about every 100 ms. A missing sample or one older than 500 ms gives a proven pre-execution unavailable result. A sample above the admission line gives a proven memory refusal and asks the manager to reclaim idle isolates. The manager fences idle owners and waits for their joins before it concludes that no idle isolate can be reclaimed.
 
-The daemon admits ordinary ingress, Binding and forwarded calls against its 20% node memory share. Every 500 ms it samples live allocator bytes on glibc and RSS on other supported hosts. A valid sample expires after 1.5 seconds. Ordinary calls leave 10% of the daemon budget as headroom, capped at 512 MiB. Ingress WebSocket upgrades leave 20%, capped at 1,024 MiB, so long-lived sockets leave room for short calls. Both lines resume after usage falls a further 5% of budget, capped at 256 MiB. A refusal names node memory and carries proof before dispatch. Established sockets deliver frames under their own budgets. The existing cgroup pressure band applies independently.
+The daemon admits ordinary ingress, Binding and forwarded calls against its 20% node memory share. Every 500 ms it samples live allocator bytes on glibc and RSS on other supported hosts. A valid sample expires after 1.5 seconds. Ordinary calls leave 10% of the daemon budget as headroom, capped at 512 MiB. Ingress WebSocket upgrades leave 20%, capped at 1,024 MiB, so long-lived sockets leave room for short calls. Both lines resume after usage falls a further 5% of budget, capped at 256 MiB. A refusal names node memory and carries proof before dispatch. Established sockets deliver frames under their own budgets.
 
 RSS over the WebSocket memory line requests allocator trimming even during durable appends. The interval starts at one second and doubles to at most a minute when trimming releases no pages. Live allocator bytes can fall when calls close even while the allocator retains resident pages. The status endpoint reports the cached reading and the admission lines.
 
