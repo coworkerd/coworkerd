@@ -1199,6 +1199,9 @@ kj::Promise<std::string> controlLimits(ControlContext& context, std::string work
       auto entry = next.workers.find(workerNameOf(workerId));
       if (entry == next.workers.end() || !entry->second.active)
         refuse("Worker " + workerId + " is not deployed (its limits travel with its active version)");
+      // The request's earlier check can precede an administrator lowering a ceiling.
+      // Recheck the record of this write, including after a manifest conflict/retry.
+      if (auto reason = workerLimitsRefusal(*next.record, limits); !reason.empty()) refuse(reason);
       versionId = entry->second.active->versionId;
       previous = entry->second.active->limits;
       entry->second.active->limits = limits;

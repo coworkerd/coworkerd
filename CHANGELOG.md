@@ -7,6 +7,10 @@
   502/504 replies no longer imply that the write failed. Known connection-establishment failures retain
   the unreachable-control-plane diagnostic. [#384](https://github.com/coworkerd/coworkerd/issues/384)
 
+- Worker limits updates recheck the tenant's current CPU and memory ceilings inside the manifest write,
+  so a queued update sees an administrator's preceding ceiling change and returns `422 QUOTA_EXCEEDED`
+  without changing the Worker. [#379](https://github.com/coworkerd/coworkerd/issues/379)
+
 - Node admission removes `WORKER_SATURATED` and `LOAD_BAND_REJECTED`: copy growth replaces the
   single-isolate signal, while memory and descriptors are checked by their owning processes.
   `NODE_CPU_SATURATED`, readiness and resource refusals remain. CPU fallback rotates candidates of
