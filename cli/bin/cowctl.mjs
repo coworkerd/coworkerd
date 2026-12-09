@@ -234,7 +234,10 @@ async function call(config, method, path, { body, headers = {}, expect = [200], 
     const failure = new Failure(`cannot reach the control plane at ${config.controlPlane} (${error.cause?.code ?? error.message}); ` +
       `is the cluster running? (docker compose up -d --wait)`);
     failure.cause = error;
-    if (deploymentWrite && !failedBeforeSend(error)) failure.code = "DEPLOYMENT_OUTCOME_UNKNOWN";
+    if (deploymentWrite && !failedBeforeSend(error)) {
+      failure.code = "DEPLOYMENT_OUTCOME_UNKNOWN";
+      failure.outcomeCause = error.cause?.code ?? error.code ?? error.message;
+    }
     throw failure;
   }
   let text;
@@ -244,6 +247,7 @@ async function call(config, method, path, { body, headers = {}, expect = [200], 
     if (!deploymentWrite) throw error;
     const failure = new Failure("the control plane's reply was interrupted");
     failure.code = "DEPLOYMENT_OUTCOME_UNKNOWN";
+    failure.outcomeCause = "reply interrupted";
     failure.cause = error;
     throw failure;
   }
@@ -259,6 +263,8 @@ async function call(config, method, path, { body, headers = {}, expect = [200], 
   const failure = new Failure(`${code}: ${reason}`, { detail: json });
   failure.status = response.status;
   failure.code = code;
+  if (deploymentWrite && !json?.code && [502, 504].includes(response.status))
+    failure.outcomeCause = `gateway HTTP ${response.status}`;
   throw failure;
 }
 
@@ -478,6 +484,7 @@ async function deploy(args) {
         if (error.code === "VERSION_EXISTS" && !options.version && attempt < 5) { version = `v${++number}`; continue; }
         if (error.code === "DEPLOYMENT_OUTCOME_UNKNOWN") {
           throw new Failure(`deploy outcome unknown: version ${version} may have been applied.\n` +
+            `Cause: ${error.outcomeCause ?? error.message}\n` +
             `It is safe to repeat the same package and options with cowctl deploy --version ${version} --tenant ${tenant} --worker ${worker}.\n` +
             `Keep the same version; cowctl versions reads a mirror, so an absent entry does not prove the write failed.`,
           { code: 3, detail: error.detail });
@@ -552,6 +559,7 @@ async function rollback(args) {
   } catch (error) {
     if (error.code === "DEPLOYMENT_OUTCOME_UNKNOWN") {
       throw new Failure(`rollback outcome unknown: version ${version} may be active.\n` +
+        `Cause: ${error.outcomeCause ?? error.message}\n` +
         `It is safe to repeat cowctl rollback ${version} --tenant ${tenant} --worker ${worker}.\n` +
         `cowctl versions reads a mirror, so an absent entry does not prove the activation failed.`,
       { code: 3, detail: error.detail });

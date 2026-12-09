@@ -129,6 +129,8 @@ for (const loss of ['socket', 'body', 'gateway-502', 'gateway-504']) {
       await assert.rejects(invoke([command, ...(command === 'rollback' ? ['v1'] : []), '--no-wait']), error => {
         assert.equal(error.code, 3);
         assert.match(error.stderr, new RegExp(`${command} outcome unknown: version v1 may`));
+        const cause = loss === 'socket' ? 'UND_ERR_SOCKET' : loss === 'body' ? 'reply interrupted' : `gateway HTTP ${loss.slice(-3)}`;
+        assert.match(error.stderr, new RegExp(`\\nCause: ${cause}\\n`));
         assert.doesNotMatch(error.stderr, /cannot reach the control plane|is the cluster running/);
         assert.doesNotMatch(error.stdout, /^deployed |is already the active version/m);
         retry = /cowctl ((?:deploy --version|rollback) v1 --tenant outcomes --worker app)\./.exec(error.stderr)?.[1];
@@ -157,7 +159,7 @@ test('a connection refused before the activation write keeps the unreachable dia
   const server = createServer((request, response) => {
     if (request.method !== 'GET') writes++;
     response.setHeader('connection', 'close');
-    response.once('finish', () => server.close());
+    server.close(); // Stop accepting before sending the GET reply; keep this connection alive to finish it.
     response.end(JSON.stringify({ versions: [], routes: [] }));
   });
   server.listen(0, '127.0.0.1');
