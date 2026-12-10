@@ -1,0 +1,16 @@
+--- a/c++/src/kj/compat/http.c++
++++ b/c++/src/kj/compat/http.c++
+@@ -8237,6 +8237,13 @@
+ 
+     if (statusCode == 204 || statusCode == 304) {
+       // No entity-body.
++      if (statusCode == 304) {
++        // A 304 may announce the selected representation's length. Preserve
++        // that metadata without using it as the length of a response body.
++        KJ_IF_SOME(length, headers.get(HttpHeaderId::CONTENT_LENGTH)) {
++          connectionHeaders[HttpHeaders::BuiltinIndices::CONTENT_LENGTH] = length;
++        }
++      }
+     } else if (statusCode == 205) {
+       // Status code 205 also has no body, but unlike 204 and 304, it must explicitly encode an
+       // empty body, e.g. using content-length: 0. I'm guessing this is one of those things,

@@ -83,7 +83,7 @@ std::optional<EgressSource> process(const std::string& token) {
   return std::nullopt;
 }
 
-void intercept(const std::string& mode) {
+void intercept(const std::string& mode, bool wire = false) {
   std::ostringstream logs;
   auto* originalOutput = std::cout.rdbuf(logs.rdbuf());
   KJ_DEFER(std::cout.rdbuf(originalOutput));
@@ -127,11 +127,13 @@ void intercept(const std::string& mode) {
             if (mode == "thrown") KJ_FAIL_REQUIRE("OUTBOUND_UNAVAILABLE");
             kj::HttpHeaders headers(table);
             headers.addPtrPtr("x-coworkerd-egress-error", "EGRESS_FAILED: fabricated");
-            if (mode == "head" || mode == "not-modified" || mode == "no-content") {
-              const auto status = mode == "head" ? 200u : mode == "not-modified" ? 304u : 204u;
-              const auto length = mode == "no-content" ? 0u : 15u;
+            if (mode == "head" || mode.starts_with("not-modified") || mode == "no-content") {
+              const auto status = mode == "head" ? 200u : mode.starts_with("not-modified") ? 304u : 204u;
+              const auto length = mode == "head" || mode == "not-modified" ? 15u : 0u;
               if (length) headers.set(kj::HttpHeaderId::CONTENT_LENGTH, "15");
-              auto output = response.send(status, "Bodyless", headers, uint64_t(length));
+              // HTTP-over-Cap'n Proto carries zero body bytes separately from
+              // the representation length in the response header.
+              auto output = response.send(status, "Bodyless", headers, uint64_t(0));
               co_return;
             }
             auto output = response.send(503, "Service Unavailable", headers, kj::none);
@@ -146,8 +148,17 @@ void intercept(const std::string& mode) {
   Capture response;
   bool failed = false;
   try {
-    service.request(mode == "head" ? kj::HttpMethod::HEAD : kj::HttpMethod::GET,
-        "http://unresolved.invalid/", headers, body, response).wait(io.waitScope);
+    const auto method = mode == "head" ? kj::HttpMethod::HEAD : kj::HttpMethod::GET;
+    if (wire) {
+      auto pipe = io.provider->newTwoWayPipe();
+      kj::HttpServer server(timer, table, service);
+      auto served = server.listenHttp(kj::mv(pipe.ends[0])).eagerlyEvaluate(nullptr);
+      auto client = kj::newHttpClient(table, *pipe.ends[1]);
+      auto remote = kj::newHttpService(*client);
+      remote->request(method, "http://unresolved.invalid/", headers, body, response).wait(io.waitScope);
+    } else {
+      service.request(method, "http://unresolved.invalid/", headers, body, response).wait(io.waitScope);
+    }
   } catch (const kj::Exception&) { failed = true; }
   KJ_REQUIRE(service.json().find("\"lookups\":0") != std::string::npos);
   KJ_REQUIRE(service.egressBytes("customer") == 0);
@@ -186,10 +197,11 @@ void intercept(const std::string& mode) {
       KJ_REQUIRE(!failed && response.error == "EGRESS_FAILED: timeout");
     } else if (mode == "depth") {
       KJ_REQUIRE(!failed && response.status == 508 && response.error.starts_with("BINDING_HOP_LIMIT:"));
-    } else if (mode == "head" || mode == "not-modified" || mode == "no-content") {
+    } else if (mode == "head" || mode.starts_with("not-modified") || mode == "no-content") {
       KJ_REQUIRE(!failed && response.error.empty() && response.bytes.empty());
-      KJ_REQUIRE(response.status == (mode == "head" ? 200u : mode == "not-modified" ? 304u : 204u));
-      if (mode != "no-content") KJ_REQUIRE(response.contentLength == "15" && response.announced.orDefault(0) == 15);
+      KJ_REQUIRE(response.status == (mode == "head" ? 200u : mode.starts_with("not-modified") ? 304u : 204u));
+      KJ_REQUIRE(response.announced.orDefault(1) == (wire && mode == "head" ? 15u : 0u));
+      KJ_REQUIRE(response.contentLength == (mode == "head" || mode == "not-modified" ? "15" : ""));
     } else {
       KJ_FAIL_REQUIRE("unknown isolated egress test mode", mode.c_str());
     }
@@ -291,5 +303,6 @@ int main(int argc, char** argv) {
   const std::string mode = argv[1];
   if (mode == "reservation" || mode == "background-reservation") reservation(mode == "background-reservation");
   else if (mode == "private-grant" || mode == "without-private-grant") privateGrant(mode == "private-grant");
+  else if (mode.ends_with("-wire")) intercept(mode.substr(0, mode.size() - 5), true);
   else intercept(mode);
 }

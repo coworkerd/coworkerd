@@ -126,7 +126,7 @@ export async function outboundWorker(cluster) {
     const reply = await call(node, first, op);
     assert.equal(reply.error, undefined, JSON.stringify(reply));
     assert.equal(reply.status, status);
-    assert.equal(reply.length, length);
+    assert.equal(reply.length, length, `${op} representation length`);
     assert.equal(reply.body, '');
   }
   assert.equal((await call(node, first, 'timeout')).error, 'EGRESS_FAILED: timeout');
