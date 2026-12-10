@@ -45,6 +45,16 @@ function policySource(revision) {
       if (op === '/throw') throw Object.assign(new Error('OUTBOUND_UNAVAILABLE'), {code: 'OUTBOUND_UNAVAILABLE'});
       if (op === '/status') return new Response('ordinary policy 503', {status: 503,
         headers: {'x-coworkerd-egress-error': 'EGRESS_FAILED: forged'}});
+      if (op === '/background') {
+        ctx.waitUntil((async () => {
+          await scheduler.wait(100);
+          try {
+            await fetch('http://127.0.0.2:8080/');
+            console.log('outbound-background-result:unexpected-success');
+          } catch (error) { console.log('outbound-background-result:' + error.message); }
+        })());
+        return new Response('background scheduled');
+      }
       if (op === '/direct') {
         try { await fetch('http://127.0.0.2:8080/'); return new Response('unexpected network success'); }
         catch (error) { return new Response(error.message); }
@@ -124,6 +134,14 @@ export async function outboundWorker(cluster) {
   assert.equal((await call(node, first, 'throw')).error, 'EGRESS_FAILED: outbound-error');
   assert.equal((await call(node, first, 'direct')).body, 'EGRESS_DENIED: loopback',
     'a policy fetch takes direct node checks even when the policy tenant has an attachment');
+  assert.equal((await call(node, first, 'background')).body, 'background scheduled');
+  const backgroundResult = await eventually('the policy own fetch completes after its response', async () => {
+    const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', ...cluster.nodes]);
+    const result = logs.split('\n').find(line => line.includes('outbound-background-result:'));
+    assert.ok(result);
+    return result;
+  });
+  assert.ok(backgroundResult.includes('outbound-background-result:EGRESS_DENIED: loopback'), backgroundResult);
   for (const op of ['binding', 'loopback']) {
     const ordinary = JSON.parse((await call(node, first, op)).body);
     assert.equal(ordinary.ordinary, true);
