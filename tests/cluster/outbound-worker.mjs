@@ -15,10 +15,10 @@ export const outboundWorkerOptions = {
 
 async function patchTenant(cluster, tenant, body) {
   await cluster.api(tenant.path, { method: 'PATCH', body });
-  const { revision } = await cluster.api('/v1/tenants');
+  const { storage: { tenantsRevision: revision } } = await cluster.api('/v1/status');
   await eventually('all nodes observed the attachment revision', async () => {
     for (const node of cluster.nodes) {
-      assert.ok(BigInt((await cluster.state(node)).tenants.revision) >= BigInt(revision));
+      assert.ok(BigInt((await cluster.state(node)).storage.appliedTenantsRevision) >= BigInt(revision));
     }
   });
 }
