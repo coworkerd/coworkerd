@@ -643,7 +643,7 @@ async function remove(args) {
           `Not confirmed deleted: ${remaining.slice(i).join(", ")}.\n${retry}`);
       }
     }
-    console.log(`${worker}: removed; deleted ${remaining.length} version${remaining.length === 1 ? "" : "s"} (secrets stay)`);
+    console.log(`${worker}: removed; deleted ${remaining.length} version${remaining.length === 1 ? "" : "s"} (secrets and Durable Object namespaces stay)`);
     return;
   }
   try {
