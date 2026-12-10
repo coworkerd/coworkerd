@@ -7,6 +7,7 @@
 #include "coworkerd.capnp.h"
 #include "config.h"
 #include "invocation-contract.h"
+#include "execution-grant.h"
 #include "egress.h"
 #include "suspects.h"
 #include "tenancy.h"
@@ -185,6 +186,11 @@ public:
   std::vector<SecretDictionary::Residents> residentPlans() const;
   // The quarantine process a tenant's trials and (when it is a suspect) calls go to first; "" without one.
   std::string quarantineShard(const std::string& tenant) const;
+  OpenEvent open(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
+      std::shared_ptr<capnp::MallocMessageBuilder> nativeProps = {},
+      kj::Maybe<capnp::Capability::Client> budgetLifetime = kj::none,
+      std::shared_ptr<RequestLease> requestLease = {}, std::shared_ptr<void> pendingDurableAdmission = {});
+  // Load checks and trials have no published invocation lease/grant.
   OpenEvent open(std::shared_ptr<ProcessCall> call, kj::StringPtr descriptor,
       const std::string& definitionHash,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps = {},

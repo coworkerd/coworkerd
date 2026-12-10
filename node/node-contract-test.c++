@@ -5,6 +5,9 @@
 #include "invocation-contract.h"
 #include "invocation-leases.h"
 #include "admission-credits.h"
+#include "admission-finish.h"
+#include "execution-grant.h"
+#include <type_traits>
 #include "ingress-routing.h"
 #include "desired-state.h"
 #include "durable-root-guard.h"
@@ -72,6 +75,127 @@ struct AdmissionCreditsTest {
 };
 
 namespace {
+
+// These observers stand in for process/durable/server side effects, but use
+// the same finish routine as AdmissionSlot and real admission/lease lifetimes.
+void admissionFinishOrder() {
+  struct Process {
+    std::string processId = "process";
+    uint64_t generation = 19;
+    bool dispatched = false, finished = false;
+    std::function<void()> observe;
+    void finish() { if (!finished) { observe(); finished = true; } }
+  };
+  struct Durable {
+    std::function<void()> observe;
+    void objectRequestFinished(const std::string& object, const std::string& process, uint64_t generation) {
+      KJ_REQUIRE(object == "object" && process == "process" && generation == 19);
+      observe();
+    }
+  };
+  struct Server {
+    std::function<void()> observe;
+    void objectEnd(const std::string& key, uint16_t hops) {
+      KJ_REQUIRE(key == "object-key" && hops == 3);
+      observe();
+    }
+  };
+  struct Slot {
+    AdmissionCredits::Reservation credit;
+    std::shared_ptr<RequestLease> requestLease;
+    std::shared_ptr<Process> process;
+    bool closeLeaseOnFinish = true, decided = false;
+    struct Activity { std::string key; uint16_t hops; };
+    std::optional<Activity> objectActivity;
+    std::string durableObject = "object";
+    Durable* durableLog = nullptr;
+    Server* server = nullptr;
+    std::function<void(bool)> decision;
+    void decide(bool executed) { if (!std::exchange(decided, true)) decision(executed); }
+  };
+  auto io = kj::setupAsyncIo();
+  // Ordinary pending/sent, durable pending/sent, and no-process teardown;
+  // root/nested reservations; early durable admission return; shared leases.
+  for (bool root : {false, true}) for (int path : {0, 1, 2, 3, 4})
+      for (bool closeLease : {false, true}) {
+    AdmissionCredits credits;
+    auto other = credits.reserve(!root);  // Never release another operation.
+    Slot slot{credits.reserve(root), std::make_shared<RequestLease>(io.provider->getTimer()), {}};
+    slot.closeLeaseOnFinish = closeLease;
+    bool durable = path == 2 || path == 3;
+    bool earlyReturn = path == 3;
+    if (path != 4) slot.process = std::make_shared<Process>();
+    if (slot.process) slot.process->dispatched = path == 1 || path == 3;
+    if (earlyReturn) slot.credit.returnAdmission();
+    const auto admissionBefore = earlyReturn ? 1u : 2u;
+    std::vector<std::string> order;
+    slot.decision = [&](bool executed) {
+      KJ_REQUIRE(executed == (path == 1 || path == 3 || path == 4));
+      KJ_REQUIRE(!slot.requestLease->isClosed());
+      KJ_REQUIRE(!slot.process || !slot.process->finished);
+      KJ_REQUIRE(credits.activeTotal() == 2 && credits.total() == admissionBefore);
+      order.push_back("decision");
+    };
+    if (slot.process) slot.process->observe = [&] {
+      KJ_REQUIRE(slot.decided && slot.requestLease->isClosed() == closeLease);
+      KJ_REQUIRE(credits.activeTotal() == 2 && credits.total() == admissionBefore);
+      KJ_REQUIRE(!durable || slot.objectActivity.has_value());
+      order.push_back("process");
+    };
+    Durable log{[&] {
+      KJ_REQUIRE(slot.process->finished && slot.requestLease->isClosed() == closeLease);
+      KJ_REQUIRE(!slot.objectActivity.has_value(), "detach object activity before its callback");
+      KJ_REQUIRE(credits.activeTotal() == 2 && credits.total() == admissionBefore,
+          "durable notification must precede credit return");
+      order.push_back("durable");
+    }};
+    Server server{[&] {
+      KJ_REQUIRE(slot.process->finished && order.back() == "durable");
+      KJ_REQUIRE(credits.activeTotal() == 1 && credits.total() == 1,
+          "object cleanup must observe returned admission and execution credits");
+      order.push_back("object");
+    }};
+    if (durable) {
+      slot.objectActivity.emplace(Slot::Activity{"object-key", 3});
+      slot.durableLog = &log;
+      slot.server = &server;
+    }
+    finishAdmissionSlot(slot);
+    const std::vector<std::string> expected = durable
+        ? std::vector<std::string>{"decision", "process", "durable", "object"}
+        : path == 4 ? std::vector<std::string>{"decision"}
+                    : std::vector<std::string>{"decision", "process"};
+    KJ_REQUIRE(order == expected && credits.activeTotal() == 1 && credits.total() == 1);
+    KJ_REQUIRE(slot.requestLease->isClosed() == closeLease);
+    finishAdmissionSlot(slot);
+    KJ_REQUIRE(order == expected && credits.activeTotal() == 1 && credits.total() == 1,
+        "duplicate completion must not repeat effects or return another operation's credit");
+  }
+}
+
+void executionGrantOwnership() {
+  static_assert(!std::is_copy_constructible_v<ExecutionGrant>);
+  static_assert(std::is_nothrow_move_constructible_v<ExecutionGrant>);
+  auto produce = [] {
+    std::string invocation = "invocation-37", process = "process-9", hash(64, 'a');
+    std::string descriptor = R"({"invocationId":"invocation-37","nested":{"order":37}})";
+    ExecutionGrant grant(invocation, 37, 81, process, 9, hash, descriptor, false);
+    // Change and destroy the producer's inputs before the consumer runs.
+    invocation.assign(200, 'x'); process.clear(); hash.clear(); descriptor.assign(1000, 'y');
+    return grant;
+  };
+  auto grant = produce();
+  auto consume = [](ExecutionGrant value) {
+    KJ_REQUIRE(value.matches("invocation-37", 37, "process-9", 9));
+    KJ_REQUIRE(!value.matches("replacement", 37, "process-9", 9));
+    KJ_REQUIRE(!value.matches("invocation-37", 38, "process-9", 9));
+    KJ_REQUIRE(!value.matches("invocation-37", 37, "other-process", 9));
+    KJ_REQUIRE(!value.matches("invocation-37", 37, "process-9", 10));
+    KJ_REQUIRE(value.leaseGeneration == 81 && value.definitionHash == std::string(64, 'a') && !value.threadedSql);
+    KJ_REQUIRE(value.descriptor == R"({"invocationId":"invocation-37","nested":{"order":37}})");
+  };
+  consume(std::move(grant));
+}
 
 void ingressRoutingView() {
   using Kind = DeploymentState::Selection::Kind;
@@ -2501,6 +2625,8 @@ int main(int argc, char* argv[]) {
   else if (name == "ingress-routing-differential") {
     for (uint32_t seed : {1, 2, 3, 7, 11, 42, 101, 2026}) ingressRoutingDifferential(seed);
   }
+  else if (name == "admission-finish-order") admissionFinishOrder();
+  else if (name == "execution-grant-ownership") executionGrantOwnership();
   else if (name == "admission-credit-lifetime") admissionCreditLifetime();
   else if (name == "peer-half-close") { peerHalfClose(); httpReadBeforeFin(); }
   else if (name == "peer-session-liveness") peerSessionLiveness();
