@@ -140,23 +140,20 @@ try {
   const baseline = { ...await snapshot(), budget: await expectBudget(0) };
 
   const waves = [];
-  let defaultRefusal;
+  let defaultDelivery;
   if (defaultMailbox) {
     const previous = homeOverloads(await state());
     const [socket] = sockets;
-    const closed = next(socket, 'close');
+    const reply = next(socket, 'message');
     const start = samples.length;
     socket.send(fullMessage);
-    const [code, reason] = await closed;
-    assert.equal(code, 1013);
-    assert.equal(reason.toString(), 'Durable Object socket wake refused');
+    const [message, isBinary] = await reply;
+    assert.equal(isBinary, false);
+    assert.deepEqual(JSON.parse(message.toString()), [messageBytes, 0x5a, 0x5a, 0xa5, 0xa5]);
     const active = summarize(samples.slice(start));
-    const overloaded = await eventually('the home recorded one admission refusal', async () => {
-      const delta = homeOverloads(await state()) - previous;
-      assert.equal(delta, 1);
-      return delta;
-    });
-    defaultRefusal = { code, reason: reason.toString(), overloads: overloaded, active, settledBudget: await expectBudget(0) };
+    const settledBudget = await eventually('the default-limit upload returned its reservation', () => expectBudget(0));
+    assert.equal(homeOverloads(await state()), previous, 'the payload does not consume the descriptor mailbox');
+    defaultDelivery = { messageBytes, active, settledBudget };
   }
 
   for (let offset = 0; !defaultMailbox && offset < sockets.length; offset += waveSize) {
@@ -201,8 +198,7 @@ try {
   const drained = await snapshot();
   const finalState = await state();
   assert.deepEqual(processIds(finalState), pids, 'the measured processes stayed on the same generation');
-  const remaining = defaultMailbox ? sockets.slice(1) : sockets;
-  assert.ok(remaining.every(socket => socket.readyState === WebSocket.OPEN), 'the other connections stayed open');
+  assert.ok(sockets.every(socket => socket.readyState === WebSocket.OPEN), 'all connections stayed open');
   const sampled = summarize(samples);
   await writeFile(stopSampler, '');
   await Promise.race([samplerClosed, delay(5000, undefined, { ref: false }).then(() => {
@@ -219,7 +215,7 @@ try {
   assert.ok(peakBytes > 0 && peakBytes <= limitBytes);
   assert.equal(oomKills, 0);
   console.log(JSON.stringify({ node, pids, connectionCount, waveSize, messageBytes, reservationBytes,
-    baseline, waves, defaultRefusal, drained, sampled, cgroup: { limitBytes, swapLimitBytes, peakBytes, oomKills } }));
+    baseline, waves, defaultDelivery, drained, sampled, cgroup: { limitBytes, swapLimitBytes, peakBytes, oomKills } }));
 } catch (error) {
   console.error('Socket closes before fixture cleanup:', closures);
   console.error('Socket send backlog:', sockets.map(socket => socket.bufferedAmount));
