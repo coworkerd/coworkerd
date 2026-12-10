@@ -319,14 +319,20 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
   ExecutionSession connection;
   using Outcome = NativeOpenAttempt::Outcome;
   const auto outcomes = operation->nativeOutcomes;
+  auto publishOutcomes = operation->outcomeReporter();
   auto nextAttempt = [&]() -> NativeOpenAttempt* {
     if (!outcomes) return nullptr;
     KJ_ASSERT(outcomes->openCount < outcomes->opens.size());
-    return &outcomes->opens[outcomes->openCount++];
+    auto* attempt = &outcomes->opens[outcomes->openCount++];
+    publishOutcomes();
+    return attempt;
   };
   auto* attemptRecord = nextAttempt();
-  KJ_DEFER(if (attemptRecord && attemptRecord->outcome == Outcome::QUEUED)
-      attemptRecord->outcome = Outcome::NOT_SENT);
+  KJ_DEFER({
+    if (attemptRecord && attemptRecord->outcome == Outcome::QUEUED)
+      attemptRecord->outcome = Outcome::NOT_SENT;
+    publishOutcomes();
+  });
   try {
     capnp::MallocMessageBuilder builder;
     capnp::JsonCodec codec;
@@ -364,6 +370,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         attemptRecord->outcome = Outcome::NOT_SENT;
         attemptRecord->refusal = localOpenRefusal(reason);
       }
+      publishOutcomes();
       onRefused(reason, message);
       if (refused.get() != nullptr) refused->fulfill(kj::mv(reason));
     };
@@ -416,6 +423,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         }
         if (code == NATIVE_REGISTRATION_UNCERTAIN) {
           if (attemptRecord) attemptRecord->outcome = Outcome::UNCERTAIN;
+          publishOutcomes();
           throw;
         }
         if (code != NATIVE_NODE_CAPACITY && code != NATIVE_REGISTRATION_CAPACITY) throw;
@@ -562,9 +570,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       };
       // After the send boundary, only a validated reply can establish a refusal or preparation.
       // Keep observing it independently of the caller's wait.
-      auto settleAttempt = kj::defer([outcomes, attemptRecord] {
+      auto settleAttempt = kj::defer([outcomes, attemptRecord, publishOutcomes] {
         if (attemptRecord && attemptRecord->outcome == Outcome::PENDING_RECEIPT)
           attemptRecord->outcome = Outcome::UNCERTAIN;
+        publishOutcomes();
       });
       // Retirement may now be published by another loop. Recheck at the send
       // boundary; a retirement racing after this check is still classified by
@@ -604,6 +613,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
               endpoint.executionOwner, endpoint.executionIncarnation, endpoint.sessionIncarnation, sequence,
               openBytes};
         }
+        publishOutcomes();
       });
       auto cancelPendingSql = kj::defer([&] {
         if (threadedSql) operation->lifetime->sqlClientDisconnected();
@@ -654,7 +664,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       auto reply = kj::newPromiseAndFulfiller<NativeExecutionOpenResult>();
       auto& waiter = *reply.fulfiller;
       auto receiptWatch = threadedDurable ? cancelWatch : nullptr;
-      tasks.add(submitted.then([&waiter, attemptRecord, budgetTicket, receiptWatch](NativeExecutionOpenResult result) {
+      tasks.add(submitted.then([&waiter, attemptRecord, budgetTicket, receiptWatch, publishOutcomes](NativeExecutionOpenResult result) {
         if (receiptWatch) receiptWatch->cancel("the durable open receipt arrived");
         if (attemptRecord) {
           if (result.is<NativeExecutionRefused>()) {
@@ -665,10 +675,12 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
                 ? Outcome::PREPARED : Outcome::UNCERTAIN;
           }
         }
+        publishOutcomes();
         if (waiter.isWaiting()) waiter.fulfill(kj::mv(result));
-      }, [&waiter, connection, openCredit, attemptRecord, receiptWatch](kj::Exception&& error) {
+      }, [&waiter, connection, openCredit, attemptRecord, receiptWatch, publishOutcomes](kj::Exception&& error) {
         if (receiptWatch) receiptWatch->cancel("the durable open ended");
         if (attemptRecord) attemptRecord->outcome = Outcome::UNCERTAIN;
+        publishOutcomes();
         if (error.getType() == kj::Exception::Type::DISCONNECTED && connection->queuedWriteBytes() != 0)
           connection->retainFailedOpen(kj::mv(openCredit->node), kj::mv(openCredit->session));
         if (waiter.isWaiting()) waiter.reject(kj::mv(error));

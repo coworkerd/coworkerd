@@ -1350,7 +1350,8 @@ class ControlNativeStarts {
   struct Pending {
     ExecutionReturnId id;
     std::weak_ptr<ProcessCall> call;
-    NativeStartReport applied;
+    std::weak_ptr<NativeInvocationOutcomes> outcomes;
+    bool submitted = false, admitted = false;
   };
 public:
   explicit ControlNativeStarts(std::shared_ptr<NativeExecutionByteBudget> memory): reports(std::move(memory)) {}
@@ -1360,7 +1361,7 @@ public:
     const auto id = sender->identity();
     // If allocation throws, sender destruction still queues a terminal record;
     // drain discards the unbound report and releases its reservation.
-    pending.emplace(id.ticket, Pending{id, call, {}});
+    pending.emplace(id.ticket, Pending{id, call, call->nativeOutcomes});
     return sender;
   }
   void drain() {
@@ -1368,15 +1369,22 @@ public:
       auto found = pending.find(update->id.ticket);
       if (found == pending.end()) continue;
       KJ_ASSERT(found->second.id == update->id);
-      const auto previous = found->second.applied;
+      const bool submitted = found->second.submitted, admitted = found->second.admitted;
       auto call = found->second.call.lock();
-      found->second.applied = update->report;
+      auto outcomes = found->second.outcomes.lock();
+      found->second.submitted = update->report.submitted;
+      found->second.admitted = update->report.admitted;
       if (update->terminal) pending.erase(found);
+      // Execution diagnostics can outlive ProcessCall (for example, a receipt
+      // arriving after its caller timed out). Never overwrite response-owned
+      // httpStatus/resultUncertain with transport defaults or a delayed reply.
+      if (outcomes && update->report.hasOutcomes)
+        static_cast<NativeOpenSnapshot&>(*outcomes) = update->report.outcomes;
       if (!call) continue;
       KJ_ASSERT(call->invocationSequence == update->id.invocationSequence &&
           call->generation == update->id.processGeneration);
-      if (update->report.submitted && !previous.submitted) call->noteNativeSubmitted();
-      if (update->report.admitted && !previous.admitted) call->noteNativeAdmitted();
+      if (update->report.submitted && !submitted) call->noteNativeSubmitted();
+      if (update->report.admitted && !admitted) call->noteNativeAdmitted();
     }
   }
 private:
@@ -4100,10 +4108,20 @@ OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string 
   std::function<void()> admitted = nativeStart
       ? std::function<void()>([nativeStart, receiver] { nativeStart->admitted(); receiver->drain(); })
       : std::function<void()>([call] { call->noteNativeAdmitted(); });
+  auto outcomes = call->nativeOutcomes;
+  std::function<void(const NativeOpenSnapshot&)> publishOutcomes;
+  if (nativeStart) {
+    KJ_REQUIRE(outcomes != nullptr, "ordinary native execution has no diagnostics record");
+    outcomes = std::make_shared<NativeInvocationOutcomes>(*outcomes);
+    publishOutcomes = [nativeStart, receiver](const NativeOpenSnapshot& snapshot) {
+      nativeStart->outcomes(snapshot);
+      receiver->drain();
+    };
+  }
   auto operation = std::make_shared<NativeExecutionState>(call->invocationId, call->generation,
-      call->nativeOutcomes, call->ordinaryCpuHeadroom,
+      std::move(outcomes), call->ordinaryCpuHeadroom,
       std::shared_ptr<NativeExecutionLifetime>(call, &call->nativeLifetime),
-      std::move(admitted));
+      std::move(admitted), std::move(publishOutcomes));
   // Aliased storage preserves the old call lifetime through receipt/lease work,
   // and cancellation still observes upgrades after the send coroutine returns.
   // There is no reverse reference from ProcessCall to the transport state.

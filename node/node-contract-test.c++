@@ -175,6 +175,70 @@ void admissionFinishOrder() {
   }
 }
 
+void nativeOpenReports() {
+  using Outcome = NativeOpenAttempt::Outcome;
+  using Refusal = v1::rpc::NativeExecutionRefusal;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(NativeStartReports::RECORD_BYTES);
+  NativeStartReports reports(memory);
+  auto sender = reports.reserve(7, 80, 9);
+  KJ_REQUIRE(sender.has_value());
+  const auto id = sender->identity();
+  NativeInvocationOutcomes visible;
+  visible.httpStatus = 504;
+  visible.resultUncertain = true;
+  std::latch callerGone(1), lateReceipt(1);
+  std::thread transport([&, sender = std::move(*sender)]() mutable {
+    auto source = std::move(sender).activate();
+    auto outcomes = std::make_shared<NativeInvocationOutcomes>();
+    auto lifetime = std::make_shared<NativeExecutionLifetime>();
+    std::weak_ptr<NativeExecutionLifetime> weakLifetime = lifetime;
+    auto operation = std::make_unique<NativeExecutionState>("call", 9, outcomes, true,
+        std::move(lifetime), [] {}, [source](const NativeOpenSnapshot& report) { source->outcomes(report); });
+    auto observe = operation->outcomeReporter();
+    outcomes->openCount = 1;
+    observe(); // queued, not yet submitted
+    source->submitted();
+    outcomes->opens[0] = {Outcome::PENDING_RECEIPT, Refusal::UNSPECIFIED, 1, 11, 21, 31, 4096};
+    observe();
+    outcomes->opens[0].outcome = Outcome::REFUSED;
+    outcomes->opens[0].refusal = Refusal::FENCED;
+    observe();
+    outcomes->openCount = 2;
+    outcomes->opens[1] = {Outcome::PENDING_RECEIPT, Refusal::UNSPECIFIED, 2, 12, 22, 32, 8192};
+    observe();
+    // The caller timed out. The independent receipt observer must retain its
+    // own storage/publisher, but must not retain the caller's lifetime state.
+    operation.reset(); source.reset();
+    KJ_REQUIRE(weakLifetime.expired());
+    callerGone.count_down(); lateReceipt.wait();
+    outcomes->opens[1].outcome = Outcome::PREPARED;
+    observe();
+  });
+  callerGone.wait();
+  auto first = reports.take();
+  KJ_REQUIRE(first.has_value() && first->id == id && !first->terminal);
+  KJ_REQUIRE(first->report.submitted && !first->report.admitted && first->report.hasOutcomes);
+  KJ_REQUIRE(first->report.outcomes.openCount == 2 &&
+      first->report.outcomes.opens[0].outcome == Outcome::REFUSED &&
+      first->report.outcomes.opens[1].outcome == Outcome::PENDING_RECEIPT);
+  static_cast<NativeOpenSnapshot&>(visible) = first->report.outcomes;
+  KJ_REQUIRE(visible.httpStatus == 504 && visible.resultUncertain);
+  KJ_REQUIRE(reports.size() == 1 && !reports.reserve(8, 81, 9).has_value());
+  lateReceipt.count_down(); transport.join();
+  auto final = reports.take();
+  KJ_REQUIRE(final.has_value() && final->id == id && final->terminal && final->revision > first->revision);
+  KJ_REQUIRE(final->report.submitted && !final->report.admitted && final->report.hasOutcomes);
+  static_cast<NativeOpenSnapshot&>(visible) = final->report.outcomes;
+  KJ_REQUIRE(visible.openCount == 2 && visible.opens[0].outcome == Outcome::REFUSED &&
+      visible.opens[0].refusal == Refusal::FENCED && visible.opens[0].sequence == 31);
+  KJ_REQUIRE(visible.opens[1].outcome == Outcome::PREPARED && visible.opens[1].session == 22 &&
+      visible.opens[1].sequence == 32 && visible.opens[1].reservedOpenBytes == 8192);
+  KJ_REQUIRE(visible.httpStatus == 504 && visible.resultUncertain,
+      "a late native receipt must not rewrite the response already returned to the client");
+  KJ_REQUIRE(reports.size() == 0 && !reports.take().has_value());
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+}
+
 void nativeStartReports() {
   constexpr size_t count = 4;
   auto memory = std::make_shared<NativeExecutionByteBudget>(NativeStartReports::RECORD_BYTES * count);
@@ -3012,6 +3076,7 @@ int main(int argc, char* argv[]) {
     for (uint32_t seed : {1, 2, 3, 7, 11, 42, 101, 2026}) ingressRoutingDifferential(seed);
   }
   else if (name == "admission-finish-order") admissionFinishOrder();
+  else if (name == "native-open-reports") nativeOpenReports();
   else if (name == "native-start-reports") nativeStartReports();
   else if (name == "execution-progress-snapshots") executionProgressSnapshots();
   else if (name == "execution-completion-reservations") executionCompletionReservations();

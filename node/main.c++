@@ -3249,6 +3249,7 @@ private:
     process->invocationId = invocationId; process->treeId = treeId;
     process->invocationSequence = sequence;
     process->invocationDeadlineMonotonicMs = expiresAtMonotonicMs;
+    process->nativeOutcomes = std::make_shared<coworkerd::NativeInvocationOutcomes>();
     if (durable == nullptr) {
       nativeStart = runtime.reserveNativeStart(process, static_cast<uint64_t>(generation));
       if (!nativeStart) {
@@ -3261,7 +3262,6 @@ private:
       executions.pop_front();
       ++droppedExecutions;
     }
-    process->nativeOutcomes = std::make_shared<coworkerd::NativeInvocationOutcomes>();
     executions.push_back(std::make_shared<ExecutionRecord>(ExecutionRecord{
       sequence, process->processId, process->generation,
       treeId,

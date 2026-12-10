@@ -1,15 +1,18 @@
 #pragma once
 
 #include "execution-progress.h"
+#include "native-execution-state.h"
 
 namespace coworkerd {
 
 struct NativeStartReport {
   bool submitted = false;
   bool admitted = false;
+  bool hasOutcomes = false;
+  NativeOpenSnapshot outcomes;
 };
 
-// Reports native submission/acceptance, not HTTP admission, response completion,
+// Reports native submission/acceptance/receipts, not HTTP admission, response completion,
 // or budget release. A sender is moved to its transport owner before use. Its
 // activated Source can be shared by callbacks on THAT owner, never concurrently
 // mutated by multiple event loops. Only the reserved queue crosses owners.
@@ -36,6 +39,12 @@ public:
       report.admitted = true;
       return queue->publish(id, ++revision, report);
     }
+    bool outcomes(const NativeOpenSnapshot& snapshot) {
+      KJ_REQUIRE(snapshot.openCount <= snapshot.opens.size());
+      report.outcomes = snapshot;
+      report.hasOutcomes = true;
+      return queue->publish(id, ++revision, report);
+    }
     ExecutionReturnId identity() const { return id; }
   private:
     friend class NativeStartReports;
@@ -60,9 +69,10 @@ public:
     std::shared_ptr<Source> source;
   };
 
-  // Includes the source and its shared_ptr control block, allocated BEFORE the
-  // grant is handed off, even when it is never activated or the consumer stalls.
-  static constexpr uint64_t SOURCE_BYTES = sizeof(Source) + 128;
+  // Includes the source/control block, owner-local diagnostic copy and receipt
+  // publisher storage. Charged BEFORE handoff, including an abandoned grant or
+  // a stalled consumer; the transport cannot need new capacity for a report.
+  static constexpr uint64_t SOURCE_BYTES = sizeof(Source) + sizeof(NativeInvocationOutcomes) + 384;
   static constexpr uint64_t RECORD_BYTES = Queue::RECORD_BYTES + SOURCE_BYTES;
   explicit NativeStartReports(std::shared_ptr<NativeExecutionByteBudget> memory)
       : queue(std::make_shared<Queue>(std::move(memory))) {}

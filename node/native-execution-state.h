@@ -18,11 +18,16 @@ struct NativeOpenAttempt {
   uint64_t reservedOpenBytes = 0;
 };
 
-struct NativeInvocationOutcomes {
+// Transport-owned diagnostics. HTTP status/uncertainty belong to the response
+// owner and are deliberately excluded from snapshots sent by receipt observers.
+struct NativeOpenSnapshot {
   // A matching FENCED receipt permits one more open in this generation.
   // A retiring generation's replacement has its own execution record.
   std::array<NativeOpenAttempt, 2> opens;
   size_t openCount = 0;
+};
+
+struct NativeInvocationOutcomes: NativeOpenSnapshot {
   unsigned httpStatus = 0;
   bool resultUncertain = false;
 };
@@ -42,17 +47,19 @@ struct NativeExecutionLifetime {
 };
 
 // Mutable state belongs to the loop that owns the native RPC session. This is
-// not a grant and must not be shared across loops. The existing control path
-// supplies control-local outcomes and callbacks; a forwarding transport must
-// supply its own local outcomes and publish bounded reports to the control owner.
+// not a grant and must not be shared across loops. Ordinary execution supplies
+// a separate diagnostic copy and publishes bounded snapshots; the durable/load
+// adapter still supplies its original control-local outcomes. Lifecycle flags
+// and callbacks also remain local to their constructing owner.
 // In particular the native send does not borrow a ProcessCall to read flags.
 struct NativeExecutionState {
   NativeExecutionState(std::string invocationId, uint64_t generation,
       std::shared_ptr<NativeInvocationOutcomes> outcomes, bool ordinaryCpuHeadroom,
-      std::shared_ptr<NativeExecutionLifetime> lifetime, std::function<void()> admitted)
+      std::shared_ptr<NativeExecutionLifetime> lifetime, std::function<void()> admitted,
+      std::function<void(const NativeOpenSnapshot&)> outcomesChanged = {})
       : invocationId(std::move(invocationId)), generation(generation), nativeOutcomes(std::move(outcomes)),
         ordinaryCpuHeadroom(ordinaryCpuHeadroom), lifetime(std::move(lifetime)),
-        admitted(std::move(admitted)) {}
+        admitted(std::move(admitted)), outcomesChanged(std::move(outcomesChanged)) {}
 
   const std::string invocationId;
   const uint64_t generation;
@@ -60,8 +67,17 @@ struct NativeExecutionState {
   const bool ordinaryCpuHeadroom;
   const std::shared_ptr<NativeExecutionLifetime> lifetime;
   void noteNativeAdmitted() const { if (admitted) admitted(); }
+  // Receipt observation may outlive the waiting request/operation. Retain only
+  // owner-local diagnostic storage and its value publisher, not lifecycle state
+  // or a ProcessCall. Both creation and use remain on the transport owner.
+  std::function<void()> outcomeReporter() const {
+    return [outcomes = nativeOutcomes, publish = outcomesChanged] {
+      if (outcomes && publish) publish(*outcomes);
+    };
+  }
 private:
   const std::function<void()> admitted;
+  const std::function<void(const NativeOpenSnapshot&)> outcomesChanged;
 };
 
 }  // namespace coworkerd
