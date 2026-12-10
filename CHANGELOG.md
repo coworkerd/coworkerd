@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A Durable Object's background work is no longer cut off 35 seconds after its event. A quiet
+  object's WebSocket message handler, `waitUntil` work and timers can continue until completion
+  or object lifecycle cancellation, under the existing pending-operation retirement rules.
+  Answered socket events return their mailbox place while retained attempt memory stays charged.
+  Ordinary Workers keep their 30-second background limit and cleanup margin.
+  [#425](https://github.com/coworkerd/coworkerd/issues/425)
+
 - A Durable Object alarm whose Worker cannot be loaded (`LOAD_FAILED` with category `evaluation` or `limit`) is a
   failed attempt, retried with backoff; when the retries are spent, a clear request that fails is sent again after
   the last backoff step (64 seconds). `package-unavailable` is retried without counting.

@@ -390,8 +390,8 @@ and all its changes are validated and published in **one** kernel archive:
    Durable Object dispatch, accounting and cancellation. Product routing requires this kernel; its
    interim between-events case rejects as specified above. The new field must not be activated on
    an old runtime. Old lists remain for tenants without an attachment during this transition.
-3. Add the actor registration and per-operation context to that **same open kernel PR**, with its
-   product-side validation, revocation and background cases in the routing PR. This is a second
+3. Add the explicit native actor-owned mark and per-operation roots to that **same open kernel PR**,
+   with product-side validation, connection-owned revocation and background cases in the routing PR. This is a second
    implementation step, not a second kernel publication. Complete the paired local gate and publish
    one archive; land the product record/API/CLI, routing and pin together through the usual
    publication process. The record tests themselves do not need the new kernel; enabling the API does.
@@ -425,8 +425,9 @@ Tests use local fixture services and cover:
   and the policy retains its own CPU/request/subrequest accounting. Assert that policy dispatch stays
   on the admitting node, local capacity refusal never tries a peer, and the policy's Service Bindings
   retain their normal placement. Include request/depth accounting and bounded streaming/cancellation.
-- Durable Object background work, the interim closed failure, owner replacement and activation during
-  an already admitted stream; no stale event continuation receives a new root or renewed deadline.
+- Durable Object background work, owner replacement and activation during an already admitted stream.
+  A running event whose lease expired is refused; once its event ends, later work follows the newest
+  running event or the explicit actor-owned rule above. A missing lease alone never authorizes a root.
 - Startup rejects the removed node configuration, and the example and migration instructions are
   exercised with the public API and `cowctl` commands.
 - Report outgoing-request latency and CPU with no attachment versus an attached policy that only
