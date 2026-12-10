@@ -77,7 +77,9 @@ test('outbound tenant records persist, validate and expose only authorized confi
     }] });
   }
   const manifest = join(directory, 'manifest.json');
-  await writeFile(manifest, JSON.stringify({ compatibilityDate: '2026-10-01', workers }));
+  await writeFile(manifest, JSON.stringify({ compatibilityDate: '2026-10-01', workers,
+    routes: [{ host: '*', pathPrefix: '/policy-fixture', workerId: 'policy' }],
+  }));
   await execute(binary, ['tool', 'apply', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd',
     '--tenant', 'platform', '--manifest', manifest, '--no-trial'],
     { env, timeout: 5000, killSignal: 'SIGKILL' });
