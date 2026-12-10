@@ -127,9 +127,22 @@ Use `ctx.getWebSockets(tag?)`, `ctx.getTags(ws)` and `ctx.setWebSocketAutoRespon
 
 Inbound upgrades use the [WebSocket ceiling shared by all tenants on the ingress node](install.md#inbound-websocket-capacity). Compression is disabled. CPU is charged as message handlers execute.
 
-With the default [home mailbox](#threaded-object-admission), an incoming message over 2 MiB that reaches
-home admission is refused and the socket closes with `1013`. The mailbox's remaining capacity can also
-refuse a smaller message. See [#61](https://github.com/coworkerd/coworkerd/issues/61).
+Text and binary messages may contain up to **32 MiB (33,554,432 bytes)**. Delivery needs headroom in
+both the node and the home process. The [home mailbox](#threaded-object-admission) counts the event's
+descriptor and queue metadata, not its message payload. If the home cannot reserve the resources
+needed for delivery, the socket closes with `1013` and reason `Durable Object socket wake refused`.
+The per-message maximum does not reserve that capacity for every connection.
+
+The home receives a payload of `P` bytes only if its available auxiliary memory can reserve
+`2 * P + 16 KiB`. The total auxiliary allowance is one eighth of
+`processPool.threadedMemoryBytes`, shared with admission metadata and other native transfers.
+For a 32 MiB payload alone, that setting must therefore be at least **512 MiB plus 128 KiB**,
+with additional headroom for the other users of the allowance. By default it is 80% of the node's
+memory budget divided by the ordinary, quarantine and Durable process counts plus one. With
+the default counts (one ordinary, two quarantine and one Durable), this requires about **3.2 GiB
+of node memory**. A 1 GiB node has room for a message of about **10 MiB**, and a 2 GiB node about
+**20 MiB**, before subtracting other uses of the allowance. These are capacity estimates, not
+delivery guarantees under memory pressure.
 
 An eligible tree retires after about ten seconds from its last event or the end of its last blocker. An otherwise idle tree with a standard `ws.accept()` connection has a deadline between 70 and 140 seconds. An I/O or wait-until operation can protect the tree for up to 15 minutes from that operation's start. The home checks for queued and live requests before retiring a tree and closes its idle standard sockets on retirement.
 
@@ -151,6 +164,12 @@ relay buffering before the managed relay receives the message, protocol overhead
 are outside this accounting. Node state reports the limit, current reservations and cumulative refusals
 under `webSockets.homeFrames`.
 
+The home process reserves its auxiliary memory before reading the message body, independently of
+the node's frame budget. A message that fits the node budget can still exceed the available home
+capacity described above. The
+[maximum-message tests](../../tests/cluster/README.md#maximum-websocket-messages) state their
+node capacity explicitly.
+
 Parking and adoption calls each have a five-second response bound. After a lost reply the home gives the node another five seconds to confirm the transfer. A pending write can defer parking for five seconds from the first refusal it causes. If the write still blocks parking, the node closes that connection.
 
 On a threaded Durable Object, return the peer of a `ctx.acceptWebSocket()` socket in an HTTP 101 response. A parent can forward the response from its facet. Calling `accept()` on the peer throws `NotSupportedError`, including when the parent receives it from a facet fetch. If the request ends before the parent forwards the response, the unupgraded socket closes and leaves the facet's socket list.
@@ -171,7 +190,7 @@ async alarm({ retryCount, isRetry }) {
 
 `setAlarm`, `getAlarm` and `deleteAlarm` store the time in the object's database, replicated and recovered with it. The shard owner schedules due alarms and invokes `alarm(alarmInfo)` as an event. A successful handler's unchanged alarm is deleted; setting another time preserves that new alarm. A throwing handler is retried with backoff; a class without a handler has its alarm removed.
 
-Each object runs one alarm handler at a time. A failed handler gets up to six retries on the firing owner, with delays of about 2, 4, 8, 16, 32 and 64 seconds. Capacity and recovery deferrals leave the retry count unchanged. When the handler opts out of retries or reaches the final failed retry, the owner clears that schedule through the same confirmation path as other storage writes. A new owner starts its own retry count, so handlers must tolerate repeated delivery across takeover. Threaded alarms share ordinary request admission without a reserved share per tenant. Many slow alarms from one tenant can occupy the node. Recovery preparation remains bounded.
+Each object runs one alarm handler at a time. A failed handler gets up to six retries on the firing owner, with delays of about 2, 4, 8, 16, 32 and 64 seconds. A Worker whose code cannot be loaded (`LOAD_FAILED` with category `evaluation` or `limit`) counts as a failed handler: if it still cannot be loaded at the final retry, the alarm is cleared, and the clearing is tried about every 64 seconds until the Worker loads. `package-unavailable`, capacity and recovery deferrals leave the retry count unchanged. When the handler opts out of retries or reaches the final failed retry, the owner clears that schedule through the same confirmation path as other storage writes. A new owner starts its own retry count, so handlers must tolerate repeated delivery across takeover. Threaded alarms share ordinary request admission without a reserved share per tenant. Many slow alarms from one tenant can occupy the node. Recovery preparation remains bounded.
 
 After an owner node stops, the surviving nodes with durable processes find its shards that have pending alarms, and each such shard's next owner takes it without waiting for a request: at each membership change and every `durableObjects.alarmDiscoveryIntervalMs` (60 s), at most `durableObjects.alarmTakeoverConcurrency` (4) takeovers at a time on a node. An object is opened only when its alarm is due. A shard without pending alarms gets its new owner when a request reaches it. This needs the node storage permissions on `alarm-wake/by-owner/` (see the [installation guide](install.md)); without them alarms fire after the shard's next request.
 
@@ -254,17 +273,16 @@ A write past the object or tenant cap is refused at confirmation with `413 DO_OB
 
 ### Threaded object admission
 
-Each object's mailbox has a **2 MiB (2,097,152 bytes)** budget. Admission on the
-per-call transport also has a depth bound of **512 queued events** per object.
+Each object's mailbox has a **2 MiB (2,097,152 bytes)** budget on the shared session.
 The root and its facets share the applicable bounds. Each queued event keeps its
 request deadline. The home frees an entry when it begins delivery,
 or when the queued event expires or is canceled. Events already delivered, including events suspended
 at an `await`, are outside the waiting count.
 
-The byte bound covers encoded invocation descriptors and any
-node-delivered WebSocket message payloads. On a shared session it also charges the stored event
-and its index entry. HTTP bodies stream separately. A large descriptor or
-message can fill the byte allowance with fewer events. The child can also refuse while the mailbox
+The byte bound covers encoded invocation descriptors, the stored event and its index entry.
+HTTP and node-delivered WebSocket bodies stream separately; WebSocket payloads use the
+frame and native transport budgets described above. A large descriptor can fill the byte
+allowance with fewer events. The child can also refuse while the mailbox
 has room if it cannot reserve memory or descriptors from the shared budget, it cannot place a cold
 tree, or the assigned home is resetting. Node admission limits can refuse a call before it reaches
 the child.

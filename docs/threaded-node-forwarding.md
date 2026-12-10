@@ -285,7 +285,8 @@ Each loop counts its refusals atomically; the control owner folds them into the 
 once more after drain. Each collection adds the count in one operation, retains one
 60-second-window entry and writes one refusal log row with `count: N`. Single refusals
 carry `count: 1`; log consumers sum that field rather than count rows. The window is
-measured from control collection time, including after a stall. It never reads mutable control state to refuse.
+measured from control collection time, including after a stall. A loop never reads mutable
+control state to refuse.
 
 A node-private capability hands the request over by a single-use ticket. The ticket
 names an owned selection and its version/closure pins; it is not taken from an HTTP

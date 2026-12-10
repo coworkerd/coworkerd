@@ -203,6 +203,21 @@ prepared as section 4 describes runs it with `docker-compose.sandbox.yml`) and o
 The [cluster integration suite](tests/cluster/README.md) starts its own three-node cluster and object store. Use its
 runner to check all cases, one case or a shard on Linux.
 
+## Taking an issue
+
+Nobody is assigned work here. Anyone may take an open issue:
+
+- The [roadmap](https://github.com/coworkerd/coworkerd/issues/23) lists what comes next, in order, and says which
+  issues are taken. `help wanted` marks an issue that is ready and free to take; `not ready` marks one whose finish line
+  is not written yet.
+- To take one, say so in a comment on the issue, with a sentence on how you mean to do it. You need not wait for an
+  answer. When two people take the same issue, the first comment counts.
+- When the change touches a protocol, a stored format, or the isolation or the limits of Workers, describe the design
+  on the issue and wait for a maintainer's answer before you write the code.
+- When you stop, say so and link what you have. An issue whose taker has not written for a week is free again: ask on
+  the issue, then take it.
+- For something that is not on the list, open an issue first, or send the pull request if it is small.
+
 ## Sending a change
 
 - `main` is protected: a change lands through a pull request that passes the repository's checks (listed above)

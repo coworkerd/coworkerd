@@ -117,6 +117,14 @@ inline constexpr DurableStartRefusal durableStartRefusalContract(PreExecutionRef
   return {503, "RESULT_UNCERTAIN", "execution result uncertain", false, false};
 }
 
+// An alarm answer that counts against the alarm's retries: its handler failed, or the Worker's own code cannot be
+// loaded (evaluation, limit). A code package that could not be fetched or verified, like every other refusal before
+// the handler, counts against nothing.
+inline bool alarmAnswerFailed(uint32_t status, const std::string& code, const std::string& category) {
+  if (status == 500 && code == "EXECUTION_FAILED") return true;
+  return code == "LOAD_FAILED" && (category == "evaluation" || category == "limit");
+}
+
 // A Durable Object call nothing was sent for: SECRET_UNAVAILABLE when the node's secret dictionary could not take
 // its values -- the code its admission gives when the values do not fit, whichever of the two finds it -- and
 // DO_UNAVAILABLE when the durable process is not ready.

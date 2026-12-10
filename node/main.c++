@@ -9050,7 +9050,7 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
   if (answer.overflowed)
     co_return coworkerd::AlarmResult{coworkerd::AlarmOutcome::UNAVAILABLE, 0, CollectedResponse::OVERFLOW_REASON};
   // Tenant code that cannot load is a handler failure too; platform refusals count against nothing.
-  std::string outcome, reason, code;
+  std::string outcome, reason, code, category;
   uint64_t atUnixMs = 0;
   try {
     capnp::MallocMessageBuilder message;
@@ -9060,6 +9060,7 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
     if (auto field = coworkerd::json::field(reader, "outcome"); field.isString()) outcome = field.getString().cStr();
     if (auto field = coworkerd::json::field(reader, "reason"); field.isString()) reason = field.getString().cStr();
     if (auto field = coworkerd::json::field(reader, "code"); field.isString()) code = field.getString().cStr();
+    if (auto field = coworkerd::json::field(reader, "category"); field.isString()) category = field.getString().cStr();
     if (auto field = coworkerd::json::field(reader, "atUnixMs"); field.isNumber() && field.getNumber() > 0)
       atUnixMs = uint64_t(field.getNumber());
   } catch (const kj::Exception&) {
@@ -9075,7 +9076,7 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
     result.resume = durableLog.waitForAlarmRebuild(alarm.namespaceId, alarm.objectId);co_return kj::mv(result);
   }
   if (alarmCapacityRefusal(code, reason)) co_return capacityResult(code, reason);
-  if (answer.status == 500 && code == "EXECUTION_FAILED")
+  if (coworkerd::alarmAnswerFailed(answer.status, code, category))
     co_return coworkerd::AlarmResult{coworkerd::AlarmOutcome::FAILED, 0, reason};
   co_return coworkerd::AlarmResult{coworkerd::AlarmOutcome::UNAVAILABLE, 0,
       reason.empty() ? "the object answered " + std::to_string(answer.status) : reason};
