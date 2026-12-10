@@ -1024,8 +1024,9 @@ struct EgressService::Impl {
           throw;
         }
         const auto code = rpcFailureCode(error);
+        const bool untagged = error.getDetail(COWORKERD_CODE_DETAIL_ID) == kj::none;
         failed = code == "BINDING_HOP_LIMIT" ? "depth" : code == "OUTBOUND_LIMIT" ? "outbound-limit" :
-            code == "OUTBOUND_TIMEOUT" || error.getType() == kj::Exception::Type::OVERLOADED ? "timeout" :
+            code == "OUTBOUND_TIMEOUT" || (untagged && error.getType() == kj::Exception::Type::OVERLOADED) ? "timeout" :
             code == "OUTBOUND_UNAVAILABLE" ? "outbound-unavailable" : "outbound-error";
         status = failed == "depth" ? 508 : failed == "outbound-limit" ? 429 : failed == "outbound-unavailable" ? 503 : 502;
       }

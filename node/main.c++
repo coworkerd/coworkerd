@@ -8486,7 +8486,11 @@ public:
     auto http = opened.dispatcher.getHttpServiceRequest().send();
     auto service = factory.capnpToKj(http.getHttp());
     PolicyResponse tracked(response, outcome);
-    auto call = service->request(method, url, headers, body, tracked);
+    auto call = service->request(method, url, headers, body, tracked).catch_(
+        [result = outcome](kj::Exception&& error) -> kj::Promise<void> {
+      const auto code = result->code.empty() ? rpcFailureCode(error) : result->code;
+      return coworkerd::tagRpcError(kj::mv(error), mappedCode(code));
+    });
     // This timer stops constraining the exchange once response headers arrive;
     // the body and WebSocket retain their own invocation lease.
     remaining = static_cast<int64_t>(std::max(0.0, deadline - monotonicTimeMs())) * kj::MILLISECONDS;

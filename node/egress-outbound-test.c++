@@ -111,6 +111,9 @@ void intercept(const std::string& mode) {
           ++calls;
           if (mode == "timeout") kj::throwFatalException(tagRpcError(
               KJ_EXCEPTION(OVERLOADED, "fixture header deadline"), "OUTBOUND_TIMEOUT"));
+          if (mode == "untagged-timeout") kj::throwFatalException(KJ_EXCEPTION(OVERLOADED, "fixture admission timer"));
+          if (mode == "tagged-overloaded") kj::throwFatalException(tagRpcError(
+              KJ_EXCEPTION(OVERLOADED, "fixture typed refusal"), "OUTBOUND_UNAVAILABLE"));
           if (mode == "depth") kj::throwFatalException(tagRpcError(
               KJ_EXCEPTION(FAILED, "fixture depth exhaustion"), "BINDING_HOP_LIMIT"));
           if (mode == "unavailable") kj::throwFatalException(tagRpcError(
@@ -173,13 +176,13 @@ void intercept(const std::string& mode) {
     if (mode == "response") {
       KJ_REQUIRE(!failed && response.status == 503 && response.error.empty() &&
           response.bytes == "policy response", "an ordinary policy 503 remains an ordinary response");
-    } else if (mode == "unavailable") {
+    } else if (mode == "unavailable" || mode == "tagged-overloaded") {
       KJ_REQUIRE(!failed && response.error == "EGRESS_FAILED: outbound-unavailable");
     } else if (mode == "thrown") {
       KJ_REQUIRE(!failed && response.error == "EGRESS_FAILED: outbound-error");
     } else if (mode == "stalled") {
       KJ_REQUIRE(failed && cancelled && response.bytes == "policy response");
-    } else if (mode == "timeout") {
+    } else if (mode == "timeout" || mode == "untagged-timeout") {
       KJ_REQUIRE(!failed && response.error == "EGRESS_FAILED: timeout");
     } else if (mode == "depth") {
       KJ_REQUIRE(!failed && response.status == 508 && response.error.starts_with("BINDING_HOP_LIMIT:"));

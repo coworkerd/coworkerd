@@ -38,6 +38,7 @@ function policySource(revision) {
     async function handle(request, env, ctx) {
       const op = new URL(request.url).pathname;
       if (op === '/timeout') await scheduler.wait(10_000);
+      if (op === '/cpu') { console.log('outbound-policy-cpu-started'); while (true) {} }
       if (op === '/head') return new Response(null, {headers: {'Content-Length': '15'}});
       if (op === '/no-content') return new Response(null, {status: 204});
       if (op === '/not-modified') return new Response(null, {status: 304, headers: {'Content-Length': '15'}});
@@ -76,6 +77,16 @@ export async function outboundWorker(cluster) {
   await cluster.deploy(platform, 'helper', `export default {fetch() {return fetch('http://unresolved.invalid/ordinary');}};`);
   const wrangler = {services: [{binding: 'HELPER', service: 'helper'}]};
   await cluster.deploy(platform, 'policy', policySource('v1'), {wrangler});
+  await cluster.api(`${platform.path}/workers/policy`, {
+    token: platform.token, method: 'PATCH', body: {limits: {cpuMs: 100}},
+  });
+  await eventually('the policy CPU limit is applied on every node', async () => {
+    const status = await cluster.api('/v1/status');
+    for (const current of cluster.nodes) {
+      assert.equal(String((await cluster.state(current)).storage.appliedTenantsRevision),
+        String(status.storage.tenantsRevision));
+    }
+  });
   await cluster.deploy(first, 'caller', customerSource);
   await cluster.deploy(second, 'caller', customerSource);
   await patchTenant(cluster, platform, {outbound: {worker: `${platform.name}/guard`}});
@@ -119,6 +130,10 @@ export async function outboundWorker(cluster) {
     assert.equal(ordinary.source.tenant, platform.name);
     assert.equal(ordinary.source.worker, `${platform.name}/${op === 'binding' ? 'helper' : 'policy'}`);
   }
+  assert.equal((await call(node, first, 'cpu')).error, 'EGRESS_FAILED: outbound-limit');
+  const cpuLogs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', ...cluster.nodes]);
+  assert.ok(cpuLogs.includes('outbound-policy-cpu-started'), 'the limited policy entered its handler');
+  assert.ok(cpuLogs.includes('CPU_LIMIT_EXCEEDED'), 'the native CPU limit was observed');
   await cluster.deploy(platform, 'policy', policySource('v2'), {version: 'v2', wrangler});
   // The deployment command waits for activation. Wait for the selected version
   // to appear before making the assertions about the next customer fetch.
