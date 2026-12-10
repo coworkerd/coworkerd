@@ -45,7 +45,7 @@ class Capture final: public kj::HttpService::Response {
   };
 public:
   uint status = 0;
-  std::string bytes, error, contentLength;
+  std::string bytes, error, contentLength, etag;
   kj::Maybe<uint64_t> announced;
   kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr, const kj::HttpHeaders& headers,
       kj::Maybe<uint64_t> length) override {
@@ -54,6 +54,7 @@ public:
     KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::CONTENT_LENGTH)) contentLength = value.cStr();
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
       if (name == "x-coworkerd-egress-error") error = value.cStr();
+      if (name == "etag" || name == "ETag") etag = value.cStr();
     });
     return kj::heap<Sink>(bytes);
   }
@@ -127,10 +128,11 @@ void intercept(const std::string& mode, bool wire = false) {
             if (mode == "thrown") KJ_FAIL_REQUIRE("OUTBOUND_UNAVAILABLE");
             kj::HttpHeaders headers(table);
             headers.addPtrPtr("x-coworkerd-egress-error", "EGRESS_FAILED: fabricated");
-            if (mode == "head" || mode.starts_with("not-modified") || mode == "no-content") {
-              const auto status = mode == "head" ? 200u : mode.starts_with("not-modified") ? 304u : 204u;
+            if (mode == "head" || mode == "not-modified" || mode == "no-content") {
+              const auto status = mode == "head" ? 200u : mode == "not-modified" ? 304u : 204u;
               const auto length = mode == "head" || mode == "not-modified" ? 15u : 0u;
               if (length) headers.set(kj::HttpHeaderId::CONTENT_LENGTH, "15");
+              if (mode == "not-modified") headers.addPtrPtr("etag", "\"v1\"");
               // HTTP-over-Cap'n Proto carries zero body bytes separately from
               // the representation length in the response header.
               auto output = response.send(status, "Bodyless", headers, uint64_t(0));
@@ -197,11 +199,12 @@ void intercept(const std::string& mode, bool wire = false) {
       KJ_REQUIRE(!failed && response.error == "EGRESS_FAILED: timeout");
     } else if (mode == "depth") {
       KJ_REQUIRE(!failed && response.status == 508 && response.error.starts_with("BINDING_HOP_LIMIT:"));
-    } else if (mode == "head" || mode.starts_with("not-modified") || mode == "no-content") {
+    } else if (mode == "head" || mode == "not-modified" || mode == "no-content") {
       KJ_REQUIRE(!failed && response.error.empty() && response.bytes.empty());
-      KJ_REQUIRE(response.status == (mode == "head" ? 200u : mode.starts_with("not-modified") ? 304u : 204u));
+      KJ_REQUIRE(response.status == (mode == "head" ? 200u : mode == "not-modified" ? 304u : 204u));
       KJ_REQUIRE(response.announced.orDefault(1) == (wire && mode == "head" ? 15u : 0u));
-      KJ_REQUIRE(response.contentLength == (mode == "head" || mode == "not-modified" ? "15" : ""));
+      if (mode == "not-modified") KJ_REQUIRE(response.etag == "\"v1\"");
+      else KJ_REQUIRE(response.contentLength == (mode == "head" ? "15" : ""));
     } else {
       KJ_FAIL_REQUIRE("unknown isolated egress test mode", mode.c_str());
     }

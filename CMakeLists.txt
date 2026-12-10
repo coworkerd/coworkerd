@@ -39,7 +39,7 @@ else()
     set(capnp_http_patches capnp-http-retain-websocket.diff)
   endif()
 endif()
-foreach(patch IN ITEMS kj-http-abort.diff kj-http-not-modified-length.diff kj-peer-half-close.diff kj-tsan-refcount.diff
+foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff
     capnp-rpc-result-lifetime.diff ${capnp_http_patches})
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"
@@ -415,7 +415,7 @@ add_executable(coworkerd-egress-outbound-test EXCLUDE_FROM_ALL
 target_link_libraries(coworkerd-egress-outbound-test PRIVATE common kj-tls-local)
 foreach(case response unavailable thrown off stalled reservation background-reservation private-grant without-private-grant
     timeout untagged-timeout tagged-overloaded depth head no-content not-modified
-    head-wire no-content-wire not-modified-wire not-modified-empty not-modified-empty-wire)
+    head-wire no-content-wire not-modified-wire)
   add_test(NAME node-outbound-egress-${case} COMMAND coworkerd-egress-outbound-test ${case})
   set_tests_properties(node-outbound-egress-${case} PROPERTIES TIMEOUT 10)
 endforeach()

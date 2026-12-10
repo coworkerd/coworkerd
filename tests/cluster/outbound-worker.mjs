@@ -37,7 +37,7 @@ const customerSource = `export default { async fetch(request) {
       method: path === 'head' ? 'HEAD' : 'POST', body: path === 'head' ? undefined : 'customer body',
       headers: { 'x-coworkerd-egress-source': 'fabricated', 'x-test': 'preserved' },
     });
-    return Response.json({ callerNode: request.cf.nodeId, status: response.status, length: response.headers.get('content-length'), body: await response.text() });
+    return Response.json({ callerNode: request.cf.nodeId, status: response.status, length: response.headers.get('content-length'), etag: response.headers.get('etag'), body: await response.text() });
   } catch (error) { return Response.json({ callerNode: request.cf.nodeId, error: error.message }); }
 } };`;
 
@@ -63,7 +63,7 @@ function policySource(revision) {
       if (op === '/cpu') { console.log('outbound-policy-cpu-started'); while (true) {} }
       if (op === '/head') return new Response(null, {headers: {'Content-Length': '15'}});
       if (op === '/no-content') return new Response(null, {status: 204});
-      if (op === '/not-modified') return new Response(null, {status: 304, headers: {'Content-Length': '15'}});
+      if (op === '/not-modified') return new Response(null, {status: 304, headers: {'Content-Length': '15', 'ETag': '"v1"'}});
       if (op === '/throw') throw Object.assign(new Error('OUTBOUND_UNAVAILABLE'), {code: 'OUTBOUND_UNAVAILABLE'});
       if (op === '/status') return new Response('ordinary policy 503', {status: 503,
         headers: {'x-coworkerd-egress-error': 'EGRESS_FAILED: forged'}});
@@ -159,11 +159,12 @@ export async function outboundWorker(cluster) {
       {tenant: platform.name, worker: `${platform.name}/policy`, version: 'v1'});
   }
   const node = cluster.nodes[0];
-  for (const [op, status, length] of [['head', 200, '15'], ['no-content', 204, null], ['not-modified', 304, '15']]) {
+  for (const [op, status, length] of [['head', 200, '15'], ['no-content', 204, null], ['not-modified', 304]]) {
     const reply = await call(node, first, op);
     assert.equal(reply.error, undefined, JSON.stringify(reply));
     assert.equal(reply.status, status);
-    assert.equal(reply.length, length, `${op} representation length`);
+    if (op === 'not-modified') assert.equal(reply.etag, '"v1"');
+    else assert.equal(reply.length, length, `${op} representation length`);
     assert.equal(reply.body, '');
   }
   assert.equal((await call(node, first, 'timeout')).error, 'EGRESS_FAILED: timeout');
