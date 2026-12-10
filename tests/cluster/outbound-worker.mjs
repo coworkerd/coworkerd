@@ -44,21 +44,22 @@ const customerSource = `export default { async fetch(request) {
 function policySource(revision) {
   return `import { WorkerEntrypoint } from 'cloudflare:workers';
     let instance;
-    let policyReady, ordinaryDone;
-    const mixedPolicy = new Promise(resolve => { policyReady = resolve; });
-    const mixedOrdinary = new Promise(resolve => { ordinaryDone = resolve; });
+    let mixedPolicy = false, mixedOrdinary = false;
     async function handle(request, env, ctx) {
       instance ??= crypto.randomUUID();
       const op = new URL(request.url).pathname;
       if (op.endsWith('/ordinary-role')) {
-        await mixedPolicy;
+        while (!mixedPolicy) await scheduler.wait(1);
         const ordinary = await (await fetch('http://unresolved.invalid/ordinary')).json();
         const reply = {instance, node: request.cf.nodeId, ordinary,
           source: env.COWORKERD_OUTBOUND_SOURCE ?? null, marker: env.marker ?? null};
-        ordinaryDone();
+        mixedOrdinary = true;
         return Response.json(reply);
       }
-      if (op === '/mixed') { policyReady(); await mixedOrdinary; }
+      if (op === '/mixed') {
+        mixedPolicy = true;
+        while (!mixedOrdinary) await scheduler.wait(1);
+      }
       if (op === '/timeout') await scheduler.wait(10_000);
       if (op === '/cpu') { console.log('outbound-policy-cpu-started'); while (true) {} }
       if (op === '/head') return new Response(null, {headers: {'Content-Length': '15'}});
