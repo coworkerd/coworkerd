@@ -239,6 +239,11 @@ public:
   kj::Promise<std::string> closeAll();
   Killed killAll(const std::string& reason);
 private:
+  OpenEvent openOwned(std::shared_ptr<ProcessCall> call, std::string descriptor,
+      const std::string& definitionHash, std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
+      kj::Maybe<capnp::Capability::Client> budgetLifetime, bool threadedSql,
+      std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission);
+
   std::shared_ptr<ProcessGeneration> ordinaryProcess(const std::string& worker, bool quarantine) const;
   std::shared_ptr<ProcessCall> admitDurableAttempt(std::shared_ptr<ProcessGeneration> process);
   class Impl;

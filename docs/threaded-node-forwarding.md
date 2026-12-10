@@ -221,7 +221,8 @@ These checks came from the review of the single-loop increment. The implementati
 move-only `ExecutionGrant`. It carries the invocation/lease/process identities, definition
 hash, serialized descriptor and SQL transport choice. The consumer checks the invocation
 sequence and process generation against its control-owned operation before opening it.
-The native send takes its own descriptor copy before the grant is destroyed. Load checks
+The descriptor moves from the grant into the native send coroutine frame; its local
+view remains valid for the lifetime of that send. Load checks
 and trials continue through their existing entry point without an invocation lease.
 
 This preparatory step keeps every socket and all mutable attachments on the control loop:

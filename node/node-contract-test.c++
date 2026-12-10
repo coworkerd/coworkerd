@@ -7,6 +7,7 @@
 #include "admission-credits.h"
 #include "admission-finish.h"
 #include "execution-grant.h"
+#include "execution-completions.h"
 #include <type_traits>
 #include "ingress-routing.h"
 #include "desired-state.h"
@@ -171,6 +172,86 @@ void admissionFinishOrder() {
     KJ_REQUIRE(order == expected && credits.activeTotal() == 1 && credits.total() == 1,
         "duplicate completion must not repeat effects or return another operation's credit");
   }
+}
+
+void executionCompletionReservations() {
+  struct Report {
+    enum Kind { FINISHED, CLIENT_GONE, RETIRED, DRAINED } kind = FINISHED;
+    uint32_t status = 0;
+  };
+  using Queue = ExecutionCompletions<Report>;
+  constexpr size_t count = 64;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(Queue::RECORD_BYTES * count);
+  Queue queue(memory);
+  AdmissionCredits admission;
+  std::map<uint64_t, AdmissionCredits::Reservation> credits;
+  std::vector<ExecutionReturnId> ids;
+  for (size_t i = 0; i < count; ++i) {
+    auto id = queue.reserve(i + 1, 81, 9);
+    KJ_REQUIRE(id.has_value());
+    ids.push_back(*id);
+    credits.emplace(id->ticket, admission.reserve(true));
+  }
+  KJ_REQUIRE(!queue.reserve(100, 81, 9).has_value());
+  KJ_REQUIRE(!queue.take().has_value() && queue.size() == count);
+  const auto full = memory->snapshot();
+  KJ_REQUIRE(full[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == memory->limit);
+  std::latch start(4);
+  std::vector<std::thread> loops;
+  for (size_t loop = 0; loop < 4; ++loop) loops.emplace_back([&, loop] {
+    start.arrive_and_wait();
+    for (size_t i = loop; i < count; i += 4) {
+      const Report report{static_cast<Report::Kind>(i % 4), i % 4 == 0 ? 200u : 0u};
+      KJ_REQUIRE(queue.publish(ids[i], report));
+      KJ_REQUIRE(!queue.publish(ids[i], {Report::FINISHED, 599}));
+    }
+  });
+  // Do not pump the control consumer until every producer has finished. A full
+  // mailbox cannot park a producer waiting for the consumer to make room.
+  for (auto& loop : loops) loop.join();
+  KJ_REQUIRE(memory->snapshot() == full && queue.size() == count);
+  KJ_REQUIRE(admission.total() == count && admission.activeTotal() == count);
+  std::set<uint64_t> settled;
+  while (auto completion = queue.take()) {
+    const auto& id = completion->id;
+    KJ_REQUIRE(id.leaseGeneration == 81 && id.processGeneration == 9);
+    KJ_REQUIRE(settled.insert(id.ticket).second);
+    const auto index = id.invocationSequence - 1;
+    KJ_REQUIRE(completion->report.kind == static_cast<Report::Kind>(index % 4));
+    KJ_REQUIRE(completion->report.status == (index % 4 == 0 ? 200u : 0u));
+    credits.at(id.ticket).release();
+    credits.at(id.ticket).release();
+    KJ_REQUIRE(!queue.publish(id, {Report::CLIENT_GONE, 0}));
+    KJ_REQUIRE(admission.activeTotal() == count - settled.size());
+  }
+  KJ_REQUIRE(settled.size() == count && queue.size() == 0);
+  KJ_REQUIRE(admission.total() == 0 && admission.activeTotal() == 0);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+
+  // Reusing a logical invocation after a generation change must not allow its
+  // delayed completion, nor a forged/mismatched generation, to settle it.
+  auto next = queue.reserve(ids[0].invocationSequence, 82, 10);
+  KJ_REQUIRE(next.has_value() && next->ticket != ids[0].ticket);
+  KJ_REQUIRE(!queue.publish(ids[0], {Report::FINISHED, 200}));
+  auto stale = *next; stale.leaseGeneration = 81;
+  KJ_REQUIRE(!queue.publish(stale, {Report::FINISHED, 200}));
+  stale = *next; stale.processGeneration = 9;
+  KJ_REQUIRE(!queue.publish(stale, {Report::FINISHED, 200}));
+  stale = *next; ++stale.invocationSequence;
+  KJ_REQUIRE(!queue.publish(stale, {Report::FINISHED, 200}));
+  KJ_REQUIRE(!queue.take().has_value() && queue.size() == 1);
+  std::atomic<unsigned> accepted{0};
+  std::latch race(4); loops.clear();
+  for (int i = 0; i < 4; ++i) loops.emplace_back([&, i] {
+    race.arrive_and_wait();
+    if (queue.publish(*next, {static_cast<Report::Kind>(i), 0})) ++accepted;
+  });
+  for (auto& loop : loops) loop.join();
+  KJ_REQUIRE(accepted.load() == 1);
+  auto result = queue.take();
+  KJ_REQUIRE(result.has_value() && result->id == *next);
+  KJ_REQUIRE(!queue.take().has_value() && queue.size() == 0);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
 }
 
 void executionGrantOwnership() {
@@ -2626,6 +2707,7 @@ int main(int argc, char* argv[]) {
     for (uint32_t seed : {1, 2, 3, 7, 11, 42, 101, 2026}) ingressRoutingDifferential(seed);
   }
   else if (name == "admission-finish-order") admissionFinishOrder();
+  else if (name == "execution-completion-reservations") executionCompletionReservations();
   else if (name == "execution-grant-ownership") executionGrantOwnership();
   else if (name == "admission-credit-lifetime") admissionCreditLifetime();
   else if (name == "peer-half-close") { peerHalfClose(); httpReadBeforeFin(); }

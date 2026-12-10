@@ -459,14 +459,14 @@ public:
       active += execution.socket->activeWriteBytes();
     }
   }
-  kj::Promise<v1::rpc::EventDispatcher::Client> openThreaded(kj::String descriptor,
+  kj::Promise<v1::rpc::EventDispatcher::Client> openThreaded(std::string ownedDescriptor,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
       std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
       kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
       std::shared_ptr<ProcessCall> sqlCall, std::shared_ptr<RequestLease> lease,
       std::shared_ptr<const ProcessCall> call);
   kj::Own<kj::NetworkAddress> address;
-  OpenEvent open(kj::StringPtr descriptor, std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
+  OpenEvent open(std::string descriptor, std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
       kj::Maybe<capnp::Capability::Client> budgetLifetime, std::function<void()> onDispatched,
       std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused, std::shared_ptr<ProcessCall> sqlCall,
       std::shared_ptr<RequestLease> lease, std::shared_ptr<const ProcessCall> call,
@@ -474,7 +474,7 @@ public:
     auto ready = kj::newPromiseAndFulfiller<void>();
     auto refusal = threadedDurable ? kj::newPromiseAndFulfiller<PreExecutionRefusal>()
         : kj::PromiseFulfillerPair<PreExecutionRefusal>{PreExecutionRefusal::NONE, {}};
-    v1::rpc::EventDispatcher::Client dispatcher(openThreaded(kj::str(descriptor), std::move(nativeProps),
+    v1::rpc::EventDispatcher::Client dispatcher(openThreaded(std::move(descriptor), std::move(nativeProps),
         kj::mv(budgetLifetime), std::move(onDispatched), std::move(onRefused), kj::mv(ready.fulfiller),
         kj::mv(refusal.fulfiller), std::move(sqlCall), std::move(lease), std::move(call)));
     if (pendingDurableAdmission) {
@@ -791,11 +791,13 @@ static v1::rpc::NativeExecutionRefusal localOpenRefusal(PreExecutionRefusal refu
   KJ_UNREACHABLE;
 }
 
-kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(kj::String descriptor,
+kj::Promise<v1::rpc::EventDispatcher::Client> RuntimeConnection::openThreaded(std::string ownedDescriptor,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
     kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
     std::shared_ptr<ProcessCall> sqlCall, std::shared_ptr<RequestLease> lease, std::shared_ptr<const ProcessCall> call) {
+  // The coroutine frame owns the payload. The view never outlives this send.
+  const kj::StringPtr descriptor(ownedDescriptor.c_str(), ownedDescriptor.size());
   auto lifetime = shared_from_this();
   KJ_REQUIRE(deferredDeletes != nullptr);
   ExecutionSession connection;
@@ -4902,15 +4904,22 @@ OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, ExecutionGrant gr
     std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
   KJ_REQUIRE(call != nullptr && grant.matches(call->invocationId, call->invocationSequence, call->processId, call->generation),
       "execution grant does not match its control-loop operation");
-  // RuntimeConnection::open copies the descriptor into its owned async send
-  // before this value dies. All mutable attachments still belong to this loop.
-  return open(std::move(call), kj::StringPtr(grant.descriptor.c_str(), grant.descriptor.size()),
+  // Move the grant payload through to the async send's coroutine frame.
+  return openOwned(std::move(call), std::move(grant.descriptor),
       grant.definitionHash, std::move(nativeProps), kj::mv(budgetLifetime), grant.threadedSql,
       std::move(requestLease), std::move(pendingDurableAdmission));
 }
 OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, kj::StringPtr descriptor, const std::string& hash,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     bool threadedSql, std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
+  return openOwned(std::move(call), std::string(descriptor.cStr(), descriptor.size()), hash,
+      std::move(nativeProps), kj::mv(budgetLifetime), threadedSql,
+      std::move(requestLease), std::move(pendingDurableAdmission));
+}
+OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string descriptor,
+    const std::string& hash, std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
+    kj::Maybe<capnp::Capability::Client> budgetLifetime, bool threadedSql,
+    std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
   auto p = call->process;
   call->startedAtMonotonicMs = mono(); call->startedAtUnixMs = wall();
   p->calls.emplace(call->invocationId, call.get()); p->heat.touch(hash, mono());
@@ -4923,7 +4932,7 @@ OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, kj::StringPtr des
     p->openContexts[call->invocationId] = {call->workerId, call->versionId, 0, ticket};
   }
   // From this send onward, a lost connection or a dead child is never retried.
-  auto result = p->runtime->open(descriptor, std::move(nativeProps), kj::mv(budgetLifetime), [call] { call->dispatched = true; }, [call](PreExecutionRefusal reason, kj::StringPtr message) {
+  auto result = p->runtime->open(std::move(descriptor), std::move(nativeProps), kj::mv(budgetLifetime), [call] { call->dispatched = true; }, [call](PreExecutionRefusal reason, kj::StringPtr message) {
     call->preExecutionRefusal = reason;
     if (reason == PreExecutionRefusal::CAPACITY && message == ORDINARY_PROCESS_MEMORY_REFUSAL)
       call->process->rssWarning.memoryRefused();
