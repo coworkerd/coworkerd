@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import {writeFile} from 'node:fs/promises';
+import {mkdir, writeFile} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
 import {join} from 'node:path';
 import {eventually, request} from './cluster.mjs';
 
@@ -20,6 +21,10 @@ export const outboundMeasureOptions = {
 // A reading, not a performance threshold. Keep the protocol fixed before execution.
 export async function outboundWorkerMeasure(cluster) {
   const node = cluster.nodes[0];
+  const output = join(fileURLToPath(new URL('../../build/measurements/', import.meta.url)), cluster.project);
+  await mkdir(output, {recursive: true});
+  const resultFile = join(output, 'outbound-worker-measure.json');
+  console.log('Measurement results: ' + resultFile);
   const platform = await cluster.tenant('outbound-measure-policy');
   const customer = await cluster.tenant('outbound-measure-source');
   const patch = async (tenant, value) => {
@@ -47,6 +52,10 @@ export async function outboundWorkerMeasure(cluster) {
     "fetch('http://127.0.0.1:8080/stats').then(r => r.text()).then(console.log)"])).trim());
   const identity = async () => {
     const state = await cluster.state(node);
+    assert.match(state.server.binarySha256, /^[0-9a-f]{64}$/);
+    for (const child of state.processes.entries) {
+      if (child.pid) assert.match(child.binarySha256, /^[0-9a-f]{64}$/);
+    }
     return {daemon: state.server.binarySha256, children: state.processes.entries.map(child => ({
       processId: child.processId, pid: child.pid, generation: child.generation,
       sha256: child.binarySha256, processClass: child.processClass,
@@ -62,13 +71,14 @@ export async function outboundWorkerMeasure(cluster) {
     await Promise.all(Array.from({length: width}, async () => {
       while (performance.now() < until && failures.length === 0) {
         const begin = performance.now();
+        let response;
         try {
-          const response = await request(cluster.urls[node], url, {timeout: 10_000});
+          response = await request(cluster.urls[node], url, {timeout: 10_000});
           statuses[response.status] = (statuses[response.status] ?? 0) + 1;
           assert.equal(response.status, 200);
           assert.equal(response.text, body);
           latenciesMs.push(performance.now() - begin);
-        } catch (error) { failures.push(error.message); }
+        } catch (error) { failures.push({message: error.message, response}); }
       }
     }));
     return {elapsedMs: performance.now() - started, latenciesMs, failures, statuses};
@@ -79,7 +89,7 @@ export async function outboundWorkerMeasure(cluster) {
     cpuBoundary: 'cgroup snapshots surround the timed client calls, including snapshot execution overhead',
     counting: 'requests started before deadline, all responses drained; elapsed includes final responses',
     retries: 0, threshold: null}, windows: []};
-  const save = async () => writeFile(join(cluster.directory, 'outbound-worker-measure.json'),
+  const save = async () => writeFile(resultFile,
     JSON.stringify(report, null, 2) + '\n');
   const percentile = (values, fraction) => values.toSorted((a, b) => a - b)[Math.ceil(values.length * fraction) - 1];
   try {
@@ -88,6 +98,7 @@ export async function outboundWorkerMeasure(cluster) {
         const revision = await patch(customer, {outbound: mode === 'direct' ? null : {worker: `${platform.name}/policy`}});
         const row = {width, mode, revision, before: await identity()};
         report.windows.push(row);
+        await save();
         const warmOrigin = await received();
         row.warm = await sample(width, report.protocol.warmMs);
         row.warm.originDelta = await received() - warmOrigin;
@@ -102,6 +113,7 @@ export async function outboundWorkerMeasure(cluster) {
         row.cpuAfter = await cpu();
         row.timed.originDelta = await received() - origin;
         row.after = await identity();
+        assert.equal(row.after.daemon, row.before.daemon);
         const values = row.timed.latenciesMs;
         row.summary = {requests: values.length, elapsedMs: row.timed.elapsedMs,
           rps: values.length * 1000 / row.timed.elapsedMs,
@@ -117,5 +129,10 @@ export async function outboundWorkerMeasure(cluster) {
         assert.ok(values.length > 0 && row.summary.nodeCpuUsec > 0);
       }
     }
+  } catch (error) {
+    report.failure = {message: error.message, stack: error.stack};
+    try { report.failureState = await cluster.state(node); }
+    catch (stateError) { report.failureStateError = stateError.message; }
+    throw error;
   } finally { await save(); }
 }
