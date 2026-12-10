@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {durableBackgroundLifetime, durableBackgroundOptions} from './durable-background-lifetime.mjs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -421,7 +422,7 @@ async function main(args) {
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
     `Cases: ${[...names, 'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
       'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting',
-      'live-request-lease-capacity', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
+      'live-request-lease-capacity', 'durable-background-lifetime', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
   ].join('\n');
   if (args[0] === '--help' && args.length === 1) return console.log(help);
   const invalid = () => {
@@ -442,6 +443,8 @@ async function main(args) {
   } else if (args.length === 2 && !list && names.includes(selection)) {
     const suite = suites.find(({ selected }) => selected.some(([name]) => name === selection));
     suites = [{ ...suite, selected: suite.selected.filter(([name]) => name === selection) }];
+  } else if (args.length === 2 && !list && selection === 'durable-background-lifetime') {
+    suites = [{selected: [[selection, durableBackgroundLifetime]], options: durableBackgroundOptions}];
   } else if (args.length === 2 && !list && selection === 'websocket-admission-accounting') {
     suites = [{ selected: [[selection, webSocketAdmissionAccounting]], options: webSocketAdmissionOptions }];
   } else if (args.length === 2 && !list && selection === 'live-request-lease-capacity') {
