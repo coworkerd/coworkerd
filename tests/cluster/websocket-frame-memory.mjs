@@ -10,17 +10,18 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Cluster, eventually } from './cluster.mjs';
 
 const MiB = 1024 * 1024;
-const memoryLimitBytes = 512 * MiB;
 const connectionCount = 8;
 const waveSize = 2;
 const [kernel, mode, ...extra] = process.argv.slice(2);
-if (!kernel || extra.length || (mode && mode !== '--default-mailbox')) {
-  console.error('Usage: node tests/cluster/websocket-frame-memory.mjs <kernel-directory> [--default-mailbox]');
+if (!kernel || extra.length || (mode && !['--default-mailbox', '--maximum-message'].includes(mode))) {
+  console.error('Usage: node tests/cluster/websocket-frame-memory.mjs <kernel-directory> [--default-mailbox|--maximum-message]');
   process.exit(2);
 }
 const defaultMailbox = mode === '--default-mailbox';
-const messageBytes = defaultMailbox ? 3 * MiB : MiB / 2;
-const reservationBytes = defaultMailbox ? 128 * MiB : 2 * MiB;
+const maximumMessage = mode === '--maximum-message';
+const memoryLimitBytes = maximumMessage ? 4 * 1024 * MiB : 512 * MiB;
+const messageBytes = maximumMessage ? 32 * MiB : defaultMailbox ? 3 * MiB : MiB / 2;
+const reservationBytes = defaultMailbox || maximumMessage ? 128 * MiB : 2 * MiB;
 const sampleIntervalSeconds = defaultMailbox ? 0.02 : 0.005;
 
 const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
