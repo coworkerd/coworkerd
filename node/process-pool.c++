@@ -4897,6 +4897,17 @@ std::vector<SecretDictionary::Residents> ProcessPool::residentPlans() const {
   });
   return result;
 }
+OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
+    std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
+    std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
+  KJ_REQUIRE(call != nullptr && grant.matches(call->invocationId, call->invocationSequence, call->processId, call->generation),
+      "execution grant does not match its control-loop operation");
+  // RuntimeConnection::open copies the descriptor into its owned async send
+  // before this value dies. All mutable attachments still belong to this loop.
+  return open(std::move(call), kj::StringPtr(grant.descriptor.c_str(), grant.descriptor.size()),
+      grant.definitionHash, std::move(nativeProps), kj::mv(budgetLifetime), grant.threadedSql,
+      std::move(requestLease), std::move(pendingDurableAdmission));
+}
 OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, kj::StringPtr descriptor, const std::string& hash,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     bool threadedSql, std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
