@@ -63,5 +63,7 @@ export async function nodeModuleGuide(cluster) {
       else assert.match(answer.metaUrl, /^file:\/\/\/bundle\/[^/]+\.js$/);
     }
     console.log(`Node module guide: ${documented.length} imports match on ${registry}, ${answers.length} ingresses.`);
+    console.log(`Runtime inventory on ${registry}: ${answers[0][1].inventory.length} names; ` +
+      `not importable: ${JSON.stringify(answers[0][1].refused.map(item => item.name))}.`);
   }
 }

@@ -98,8 +98,8 @@ node:util node:util/types node:v8 node:vm node:wasi node:worker_threads node:zli
 ```
 
 An import that loads does not mean every exported operation works. For example, importing
-`node:child_process` does not let a Worker start host processes. `node:quic`, `node:sea` and
-`node:test/reporters` occur in `module.builtinModules` but do not import with these settings.
+`node:child_process` does not let a Worker start host processes. The runtime's
+`module.builtinModules` inventory alone does not establish that each entry imports.
 
 On the legacy registry, `import.meta.url` is absent. On the new registry it is `file:///bundle/`
 followed by the module's name. `createRequire()` returns a builtin's CommonJS default export,
