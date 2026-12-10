@@ -74,6 +74,9 @@ export async function webSocketMaximumMessage(cluster, route) {
   const url = new URL(`/${tenant.name}/${worker}/`, cluster.urls[ingress]);
   url.searchParams.set('name', object);
   await setParkedHomeHold(url, true, cluster.signal);
+  const homeState = await cluster.state(home);
+  const childBudget = homeState.processes.configuration.threadedMemoryBytes;
+  console.log(`Maximum-message capacity: node=${home}, child=${childBudget}, frame=${homeState.webSockets.homeFrames.limitBytes}`);
   url.protocol = 'ws:';
   const socket = new WebSocket(url, { handshakeTimeout: 10000, perMessageDeflate: false });
   const next = event => new Promise((resolve, reject) => {

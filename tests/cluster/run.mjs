@@ -267,7 +267,9 @@ function defaultSuites() {
       selected: [[`websocket-maximum-message-${route}`, cluster => webSocketMaximumMessage(cluster, route)]],
       options: {
         singleNode: route === 'local',
-        nodeComposeResources: { mem_limit: '1g', memswap_limit: '1g' },
+        // The default child budget scales with node memory. Keep room for the
+        // existing 64 MiB receive reservation in its 1/8 auxiliary allowance.
+        nodeComposeResources: { mem_limit: '4g', memswap_limit: '4g' },
         configureNode: node => ({
           ingressPlacement: (route === 'forwarded' || route === 'two-peers') && node === 'node-1',
           placement: { homeProbability: 1 },
