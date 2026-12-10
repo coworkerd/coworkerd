@@ -63,8 +63,9 @@ from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BI
 
 `node-module-guide` reads the builtin import list from the compatibility guide and compares it with
 imports in one Worker, deployed successively on the legacy and new registries. It tries both the
-documented names and the runtime's `module.builtinModules`, so a missing documented import and an
-importable builtin missing from the guide both fail. It also checks `import.meta.url` and the
+documented names and the runtime's `module.builtinModules`, plus the known mandatory-prefix names
+that inventory omits, so a missing documented import and an importable builtin missing from the
+guide both fail. It also checks `import.meta.url` and the
 CommonJS default exports returned by `createRequire()` through every ingress.
 
 ### Maximum WebSocket messages

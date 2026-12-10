@@ -13,6 +13,10 @@ export async function nodeModuleGuide(cluster) {
   assert.equal(new Set(documented).size, documented.length, 'the guide contains no duplicate module');
   for (const name of documented) assert.match(name, /^node:[a-z0-9_]+(?:\/[a-z0-9_]+)?$/);
 
+  // builtinModules omits mandatory node: names. Keep these probes independent of the guide,
+  // so removing an available prefix-only module from the guide still fails the comparison.
+  const prefixOnly = ['node:quic', 'node:sea', 'node:sqlite', 'node:test', 'node:test/reporters'];
+
   const tenant = await cluster.tenant('node-module-guide');
   for (const registry of ['legacy', 'new']) {
     const source = `
@@ -25,7 +29,9 @@ export async function nodeModuleGuide(cluster) {
           const inventory = [...new Set(builtinModules.map(name =>
             name.startsWith('node:') ? name : 'node:' + name))].sort();
           const imported = [], refused = [];
-          for (const name of [...new Set([...inventory, ...${JSON.stringify(documented)}])].sort()) {
+          for (const name of [...new Set([
+            ...inventory, ...${JSON.stringify(prefixOnly)}, ...${JSON.stringify(documented)},
+          ])].sort()) {
             try { await import(name); imported.push(name); }
             catch (error) { refused.push({ name, message: String(error) }); }
           }
