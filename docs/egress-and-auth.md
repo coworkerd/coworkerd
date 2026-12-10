@@ -95,3 +95,242 @@ Secrets' values are sealed before they are stored: AES-256-GCM under the cluster
 Service Binding and Durable Object method calls use workerd's `jsRpcSession()`. The runtime creates the bound target and the trusted envelope (tenant / Worker / version, hashes, tree identity, parent and call sequence, and deadline). The node resolves the tree's pinned versions and allocates the subrequest budget from its own state. Because a JS RPC session carries no `cf`, the shim encodes that envelope in its one method name. The node validates it and routes the session like the corresponding Binding fetch, returning a proxy of the target capability across the peer session when needed.
 
 Application arguments and return values are serialized by the calling isolate and decoded by the target isolate; nodes do not deserialize them as application data. Returned capabilities are held only for the tree's lease. The peer HMAC authenticates the session, not each argument, and all nodes share that key: this boundary trusts the nodes. A tenant controls neither the bound target nor the envelope used to attribute its call. See [compatibility](compatibility.md), section 7, for limits and failure shapes.
+
+## 10. Proposed tenant outbound Workers
+
+This section is the design proposed for [#415](https://github.com/coworkerd/coworkerd/issues/415).
+It is not implemented yet; sections 2 and 3 describe the running system. The change replaces
+node-local tenant lists with an administrator-selected Worker, while retaining the node's
+unconditional destination refusals, resolution pinning and resource accounting.
+
+### Tenant record and publication
+
+The administrator attaches a deployed Worker by its full name:
+
+```json
+{
+  "outbound": {
+    "worker": "platform/outbound",
+    "entrypoint": "Policy",
+    "params": { "params_object": { "customer_name": "customer-a", "allowedHosts": ["api.example.com"] } }
+  },
+  "egress": { "privateNetwork": false }
+}
+```
+
+`worker` is required and names `<tenant>/<worker>`, including another tenant's Worker.
+Omitting `entrypoint` selects the default export; a supplied entrypoint is a nonempty export name.
+`params` defaults to `{}` and contains JSON values, not capabilities. Its serialized UTF-8 form
+is limited to 64 KiB and nesting to 64 levels. Unknown fields and invalid names are rejected
+with `400 INVALID_REQUEST`. These bounds also apply when reading a stored record.
+
+For `POST /v1/tenants`, omission means no attachment and `privateNetwork: false`.
+For `PATCH /v1/tenants/{t}`, omission preserves the current value; `outbound: null` removes the
+attachment; an object replaces the whole attachment, including its parameters. An `egress`
+object changes only the fields it names; `privateNetwork` must be boolean. `egress: null` is
+invalid. Tenant credentials cannot write either field: the existing administrator check on
+create/PATCH remains before mutation. GET and list responses include the effective values.
+Parameters are configuration visible through the tenant record, not a secret store; credentials
+belong in the outbound Worker's own secret bindings.
+
+The fields live in `TenantRecord` inside the existing tenant manifest. The conditional manifest
+write and tenant-index revision publish them together. Nodes obtain them through `TenantView`;
+there is no new per-node configuration file or independently updated policy cache. A missing or
+malformed attached policy must not decode as an absent policy. The legacy file backend, which
+has no tenant records, uses the node's default policy and cannot attach an outbound Worker.
+
+The API validates the reference's shape but does not require an active version at write time.
+A platform can attach a policy before deploying it; calls remain closed until it is available.
+Deleting or deactivating the target leaves the attachment in place and makes calls fail closed.
+Tenant deletion follows the existing rule that deleting tenants start no work.
+
+### Request path and authority
+
+The node's authenticated egress entry remains the decision point for every ordinary Worker and
+Durable Object outgoing HTTP request. The kernel overwrites its private source header from the
+loaded Worker and current execution context. The node validates the process generation and
+execution lifetime before choosing a policy; an HTTP header supplied by application code is
+never an attachment, source identity, or instruction to skip a policy.
+
+After that validation:
+
+1. `egress.mode: off` refuses the request without invoking a policy.
+2. For a normal invocation with an attachment, the node snapshots the current tenant record,
+   resolves the outbound Worker's active version and dispatches its fetch entrypoint. It does
+   not resolve or connect to the requested destination first: the policy may return a response
+   without making a network request.
+3. For an invocation admitted specifically as an outbound Worker, its own global `fetch()` goes
+   directly to the node's destination checker. The exemption belongs to that invocation, not
+   to the Worker's name or tenant. Calling the same Worker through an ordinary route does not
+   grant the exemption. A Service Binding callee does not inherit it.
+4. With no attachment, the node applies the tenant's administrator-controlled network grant
+   and the node's default policy directly.
+
+The new dispatch operation is an internal node interface, not a public HTTP endpoint. Its
+outbound marker, caller identity, selected policy revision and parameters are node-owned
+admission data, carried with the existing trusted execution descriptor and peer routing.
+No caller-supplied `cf`, `ctx.props`, request header or request body supplies these fields.
+The kernel carries that marker only for the admitted outbound invocation and its retained I/O.
+
+An outbound dispatch uses a new routing subtree with the selected policy version and its normal
+Service Binding dependency closure. Its initial depth is the caller's depth plus one and its
+lifetime is bounded by the caller and the egress deadline. This permits selection of the current
+policy without mutating the caller's existing version-pin table. All subsequent dispatches in
+that subtree follow the ordinary pin checks. Cancellation of the outgoing request cancels the
+policy execution and releases its routing, body and admission credits.
+
+For Durable Object work between incoming events, the implementation must provide an actor-owned,
+bounded execution context tied to its owner generation. The present `fromDurableProcess` fallback
+in `chargeEgress()` is not enough authority to create a new invocation with a depth and deadline.
+An expired ordinary invocation stays rejected; a missing durable execution context fails closed.
+This requires a kernel/product protocol change, with tests for event completion, retained I/O,
+owner replacement and cancellation.
+
+### Parameters and the Worker environment
+
+Each key in `params` becomes `env.<key>`, matching the parameter delivery used by Cloudflare.
+The node also supplies `env.COWORKERD_OUTBOUND_SOURCE`:
+
+```json
+{ "tenant": "customer-a", "worker": "customer-a/api", "version": "v7" }
+```
+
+The source describes the immediate calling Worker, including a Durable Object's owning Worker.
+The reserved key cannot appear in `params`. Parameter names must not collide with the target's
+configured variables, secrets or bindings; a collision discovered when selecting a version fails
+before the handler starts. A later target deployment is checked again.
+
+These values must be an invocation-owned environment overlay. The kernel constructs a fresh JSON
+copy for the handler's `env` argument, or the named `WorkerEntrypoint` instance's `this.env`, while
+retaining the target's ordinary bindings. It never modifies the isolate's shared environment or
+cached exported handler. `Worker::Lock::getExportedHandler()` already constructs class instances
+and normally clones object handlers per event; the outbound path must also avoid its shared-handler
+branch when applying this overlay. Ordinary calls retain their current behavior.
+
+The overlay survives the request's asynchronous work and is released with that work. Mutation by
+one policy invocation cannot alter another invocation, the stored parameters or the trusted source
+record. Parameters are supplied to the fetch entrypoint, not made into new module-global bindings;
+code that imports the module-global `env` must use the entrypoint environment to read these values.
+The public compatibility notes must name this scope explicitly.
+
+### Destination rules and accounting
+
+Every actual connection made by the outbound Worker still uses section 3's unconditional refusals:
+cluster addresses on any port, loopback, link-local, metadata and reserved addresses, including their
+recognized IPv4-carrying IPv6 forms. The node resolves and checks every address and pins the connection
+to the checked result. Neither the attachment nor the private-network grant can remove these checks.
+
+`egress.privateNetwork: true` is an explicit administrator grant for that tenant's Workers to reach
+any otherwise permitted address and port, including private destinations. It does not turn on a
+node whose egress mode is off. With the grant false, direct egress follows `defaultPolicy` and
+`publicPorts`. A platform normally sets the grant only on the tenant holding its policy Workers;
+attaching one does not copy the grant to the customer. The outbound Worker's own tenant determines
+its actual connections' network permissions.
+
+The customer pays one subrequest for each global fetch, as today; dispatching the policy does not
+charge that customer a second subrequest. The policy runs as one invocation under its own Worker's
+CPU, memory and subrequest limits, and its CPU/request usage belongs to its own tenant. Its own
+fetches consume its own subrequest budget. Each policy dispatch adds one nesting level, including
+when the policy uses no network.
+
+Node-wide `egress.concurrency` and `egress.requestsPerSecond` remain per-tenant/node limits. The
+incoming customer request holds its egress slot through the returned body or WebSocket; a policy's
+network fetch holds a slot for the policy tenant. These are distinct operations, including when the
+two tenants are the same, and limits never turn into an unbounded queue. Parameters, routing state
+and streaming buffers count against existing node/child resource budgets. Network bytes are metered
+once, at the actual policy-point connection, to the tenant making that connection; the internal
+customer-to-policy transfer is not a second set of network egress bytes.
+
+The policy receives the original request URL, method, headers and streaming body, after removal of
+private transport headers. Its delivered Request has `redirect: "manual"`, as an incoming fetch event
+does today: forwarding it with `fetch(request)` returns a redirect to the customer, whose own
+follow/manual/error mode still decides what happens next. Its response streams back without collecting either body in full. A
+returned HTTP refusal such as 403 is a normal response. WebSocket upgrades and their subsequent
+messages retain the existing relay, backpressure and lifetime rules. Each redirect followed by the
+customer's fetch is a new policy invocation; redirects followed by the policy's own fetch visit the
+node checker directly. Service Bindings, Durable Object calls and D1 keep their own channels.
+`connect()` is already unsupported by `EgressWorker::connect()` and remains refused.
+
+### Failures and policy changes
+
+A configured policy never falls back to a direct connection. Proposed stable caller messages are:
+
+| Condition | Caller result |
+| --- | --- |
+| No active target, deleted target, missing entrypoint or load failure | `fetch()` rejects with `EGRESS_FAILED: outbound-unavailable` |
+| Handler throws or cannot produce a response | `fetch()` rejects with `EGRESS_FAILED: outbound-error` |
+| Policy execution is refused or ends at a CPU/memory/resource limit | `fetch()` rejects with `EGRESS_FAILED: outbound-limit` |
+| Caller lease, nesting or subrequest budget exhausted | Existing lease/depth/budget refusal, with no policy execution |
+| Policy returns an ordinary HTTP error response | That response reaches the caller |
+| Body/session fails after response headers | The body/session fails; no replay or alternate destination |
+
+Detailed target diagnostics stay in the platform/operator logs, not the customer's error message.
+The customer-facing failure names neither private addresses nor policy credentials. An `[egress]`
+record links the calling source, attachment revision, selected policy version and result without
+logging parameter contents. It distinguishes a policy response from a dispatch failure.
+
+Each outgoing request selects the latest policy revision and active target visible to its node.
+Already admitted requests keep their selected version through body completion, including WebSockets;
+activation does not replay or terminate them. After every node has observed a new revision, subsequent
+outgoing requests select it without a node restart or a caller redeployment. This is the existing
+manifest/activation propagation boundary, not an instantaneous cluster-wide transaction. Tests wait
+for the observed revision on every node before asserting the new decision.
+
+### Cloudflare compatibility and migration
+
+The comparison uses the [Cloudflare outbound Worker contract](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/configuration/outbound-workers/),
+checked on 2026-12-10. Fetch entrypoints and named `env` parameters use the same programming shape;
+the example can read `env.params_object` and return `fetch(request)`. Differences are explicit:
+
+- Cloudflare attaches an outbound Worker through a dispatch namespace and supplies values from
+  `dispatcher.get()`. Coworkerd attaches it to a tenant and supplies administrator-stored JSON;
+  dispatch namespaces and caller-selected outbound arguments are not added here.
+- Cloudflare's current documentation excludes requests originating from Durable Objects.
+  Coworkerd deliberately includes their global fetches, as required by this design.
+- The source metadata key and private-network grant are Coworkerd interfaces. Cloudflare does
+  not promise this metadata object. Parameter availability is the entrypoint scope described above.
+- Only bindings Coworkerd already supports keep their own channels. This change does not add
+  Cloudflare VPC, Hyperdrive or mTLS bindings.
+
+The implementation release removes `egress.tenants[]`, its allow/deny/internal rules and its two
+per-tenant rate overrides. Merely finding that key, including an empty list, stops a node with a
+message directing the operator to outbound Workers and `egress.privateNetwork`. The cluster defaults
+`egress.mode`, `defaultPolicy`, `publicPorts`, `clusterAddresses` and both rate limits remain.
+
+Migration deploys the policy Worker and its secrets, translates each tenant's allow/deny decisions
+into its code/parameters, grants private access to the policy tenant where required, and attaches it
+to customer tenants. The guide must explain that a host-name allowlist in policy code is not a
+replacement for DNS-pinned address classification at the node. The old per-tenant rate overrides
+have no direct replacement in this change; retain the cluster limits or implement application policy.
+
+Old binaries ignore new tenant-record fields, so a mixed old/new serving fleet cannot enforce this
+policy safely. The initial migration requires withdrawing old nodes before enabling attachments;
+a rollback must also remove the new policy configuration and restore the previous node rules before
+old nodes serve. The release procedure must make this breaking transition explicit rather than
+claim rolling compatibility from the record decoder's tolerance of unknown fields.
+
+### Implementation and acceptance
+
+The design lands before executable changes. Delivery then covers the common tenant codec and API/CLI,
+node policy selection/admission, the kernel's trusted execution context and environment overlay,
+removal of the old lists, the example, and the control-plane/install/compatibility/error documentation.
+The product and kernel changes travel as a reviewed pair through the normal kernel publication gate.
+
+Tests use local fixture services and cover:
+
+- Record create/read/update/clear/omit behavior, malformed data and administrator-only writes.
+  Codec and authorization mutations must make their corresponding tests fail.
+- One policy shared by two tenants and overlapping calls with different source identities/parameters,
+  including named and default entrypoints, both module registries and retained asynchronous work.
+- The example allows a private fixture for its attached customer while an unattached customer is
+  refused. A new policy version refuses it on every node without a restart. The network grant never
+  permits a cluster address; redirects and WebSocket upgrades follow the same decision path.
+- Missing/throwing/limited policies produce the documented failures and leave the fixture's received
+  request counter unchanged. A policy returning 403 is distinguished from a dispatch failure.
+- Outbound role is limited to the admitted invocation; ordinary routes and Service Binding callees
+  use their normal policies. Caller fields supplied as application data cannot replace trusted source
+  fields. Mutations removing the closed-failure and source-selection checks fail the relevant tests.
+- Request/subrequest/depth accounting, bounded streaming, cancellation, Durable Object background
+  work, owner replacement and activation during an already admitted stream.
+- Startup rejects the removed node configuration, and the example and migration instructions are
+  exercised with the public API and `cowctl` commands.
