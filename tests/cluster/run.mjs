@@ -453,7 +453,7 @@ async function main(args) {
       options: outboundWorkerOptions }];
   } else if (args.length === 2 && !list && selection === 'outbound-worker-headers') {
     suites = [{selected: [[selection, outboundWorkerHeaders]], options: {
-      singleNode: true, nodeEnvironment: {COWORKERD_LEASE_TTL_MS: '1000'},
+      singleNode: true, nodeEnvironment: () => ({COWORKERD_LEASE_TTL_MS: '1000'}),
       configureNode: () => ({processPool: {count: 1}, egress: {defaultPolicy: 'deny', timeoutMs: 10_000}}),
     }}];
   } else if (args.length === 2 && !list && selection === 'outbound-worker-resources') {
