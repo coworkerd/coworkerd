@@ -675,6 +675,7 @@ export async function outboundWorkerActor(cluster) {
     await released();
   }
   const independent = json(await call('independent'), 200, 'start independent background work');
+  const beforeUnrelated = new Set((await cluster.state(node)).executions.map(row => row.invocationId));
   const disconnected = new AbortController();
   const unrelated = fetch(cluster.urls[node] +
     `/${customer.name}/caller/unrelated?object=independent`, {
@@ -686,6 +687,19 @@ export async function outboundWorkerActor(cluster) {
       assert.ok(logs.includes('outbound-actor-unrelated-started:' + independent.instance));
       assert.ok(logs.includes('outbound-actor-policy:/probe-independent'));
       assert.ok(!logs.includes('"kind":"independent"'), 'policy is still pending before disconnect');
+      const state = await cluster.state(node);
+      const unrelatedEvent = state.executions.find(row => !beforeUnrelated.has(row.invocationId) &&
+        row.kind === 'durable' && row.target === `${customer.name}/caller@v1`);
+      assert.ok(unrelatedEvent, 'the unrelated event is identified while its client waits');
+      const policy = state.executions.filter(row => row.kind === 'outboundPolicy' &&
+        row.target === `${platform.name}/policy@v1`).at(-1);
+      assert.ok(policy);
+      assert.notEqual(policy.parentInvocationId, unrelatedEvent.invocationId,
+        'the unrelated event does not own the background policy');
+      const root = state.leases.find(row => row.invocationId === policy.parentInvocationId);
+      assert.ok(root);
+      assert.equal(root.depth, 0, 'the background operation owns a fresh source root');
+      assert.equal(policy.depth, 1);
     }, {timeout: 4000, interval: 50});
     disconnected.abort();
     assert.equal((await unrelated).error?.name, 'AbortError', 'the unrelated client disconnected before a response');
