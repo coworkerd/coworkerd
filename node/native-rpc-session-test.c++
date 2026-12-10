@@ -571,20 +571,24 @@ void rejectStaleRegistration() {
 }
 class WholeSocket final: public capnp::WebSocket::Server {
 public:
-  WholeSocket(size_t& messages, bool& stalled, kj::Promise<void> blocked)
-      : messages(messages), stalled(stalled), blocked(kj::mv(blocked)) {}
+  WholeSocket(size_t& messages, bool& stalled, kj::Promise<void> blocked,
+      size_t textBytes, size_t binaryBytes)
+      : messages(messages), stalled(stalled), blocked(kj::mv(blocked)),
+        textBytes(textBytes), binaryBytes(binaryBytes) {}
 
   kj::Promise<void> sendText(SendTextContext context) override {
     auto text = context.getParams().getText();
-    const size_t expected = messages == 0 ? 137 : 79'001;
-    KJ_REQUIRE(text.size() == expected && text[expected - 1] == 'z');
+    const size_t expected = messages == 0 ? 137 : textBytes;
+    KJ_REQUIRE(text.size() == expected);
+    for (auto byte: text) KJ_REQUIRE(byte == 'z');
     ++messages;
     return kj::READY_NOW;
   }
 
   kj::Promise<void> sendData(SendDataContext context) override {
     auto data = context.getParams().getData();
-    KJ_REQUIRE(data.size() == 95'731 && data[95'730] == 73);
+    KJ_REQUIRE(data.size() == binaryBytes);
+    for (auto byte: data) KJ_REQUIRE(byte == 73);
     stalled = true;
     ++messages;
     return kj::mv(blocked).attach(kj::defer([&pending = stalled] { pending = false; }));
@@ -594,9 +598,11 @@ private:
   size_t& messages;
   bool& stalled;
   kj::Promise<void> blocked;
+  size_t textBytes;
+  size_t binaryBytes;
 };
 
-void exerciseNativeWebSocket() {
+void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'731) {
   namespace native = coworkerd::native;
   int pair[2];
   KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
@@ -617,7 +623,8 @@ void exerciseNativeWebSocket() {
   size_t messages = 0;
   bool stalled = false;
   auto hold = kj::newPromiseAndFulfiller<void>();
-  capnp::WebSocket::Client deliver = kj::heap<WholeSocket>(messages, stalled, kj::mv(hold.promise));
+  capnp::WebSocket::Client deliver = kj::heap<WholeSocket>(
+      messages, stalled, kj::mv(hold.promise), textBytes, binaryBytes);
   coworkerd::CoarseTwoPartyServer server(capnp::Capability::Client(
       kj::heap<native::SocketReceiver>(kj::mv(deliver), receiving)));
   TaskErrors errors;
@@ -626,9 +633,9 @@ void exerciseNativeWebSocket() {
   coworkerd::CoarseTwoPartyClient client(*left);
   auto receiver = client.bootstrap().castAs<native::WireSocket>();
   capnp::WebSocket::Client source = kj::heap<native::SocketSender>(kj::cp(receiver), sending);
-  for (const size_t textBytes: {137, 79'001}) {
+  for (const size_t messageBytes: {size_t(137), textBytes}) {
     auto message = source.sendTextRequest();
-    auto chars = message.initText(textBytes).asArray();
+    auto chars = message.initText(messageBytes).asArray();
     std::memset(chars.begin(), 'z', chars.size());
     timer.timeoutAfter(2 * kj::SECONDS, message.send()).wait(wait);
     KJ_REQUIRE(used[0] == 0 && used[1] == 0, "complete text releases both directions");
@@ -636,7 +643,6 @@ void exerciseNativeWebSocket() {
   KJ_REQUIRE(messages == 2);
   {
     auto request = source.sendDataRequest();
-    constexpr size_t binaryBytes = 95'731;
     auto data = request.initData(binaryBytes);
     std::memset(data.begin(), 73, data.size());
     auto completed = request.send();
@@ -897,6 +903,9 @@ int main() {
   reportRegistrationResource();
   reportRegistrationUnavailable();
   exerciseNativeWebSocket();
+  // The advertised logical-message maximum crosses the bounded native wire
+  // window in fragments. Both payload kinds retain credit until delivery.
+  exerciseNativeWebSocket(32u << 20, 32u << 20);
   exerciseNativeBodyWindow();
   exerciseLargeNativeJsValue();
 }
