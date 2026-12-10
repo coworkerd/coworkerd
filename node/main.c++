@@ -9178,6 +9178,8 @@ kj::Promise<DurableSocketResult> deliverDurableSocket(DurableDispatch& durable, 
   auto result = co_await collectObjectResponse(kj::mv(opened), factory, headers, DURABLE_SOCKET_PATH,
       body, "application/octet-stream", kj::mv(upload));
   if (result.status == 204) co_return DurableSocketResult{true, {}};
+  std::cerr << "[socket-frame-diagnostic] status=" << result.status
+            << " reason=" << cleanReason(result.body) << std::endl;
   try {
     capnp::MallocMessageBuilder message;
     auto value = message.initRoot<capnp::JsonValue>();
