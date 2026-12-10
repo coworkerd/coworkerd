@@ -23,6 +23,12 @@ async function patchTenant(cluster, tenant, body) {
   });
 }
 
+async function workerLogs(cluster) {
+  return (await Promise.all(cluster.nodes.map(node => cluster.compose([
+    'exec', '-T', node, 'cat', '/var/lib/coworkerd/logs/workerd.log',
+  ])))).join('\n');
+}
+
 const customerSource = `export default { async fetch(request) {
   const path = new URL(request.url).searchParams.get('op') ?? 'identity';
   try {
@@ -138,7 +144,7 @@ export async function outboundWorker(cluster) {
     'a policy fetch takes direct node checks even when the policy tenant has an attachment');
   assert.equal((await call(node, first, 'background')).body, 'background scheduled');
   const backgroundResult = await eventually('the policy own fetch completes after its response', async () => {
-    const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', ...cluster.nodes]);
+    const logs = await workerLogs(cluster);
     const result = logs.split('\n').find(line => line.includes('outbound-background-result:'));
     assert.ok(result);
     return result;
@@ -151,8 +157,9 @@ export async function outboundWorker(cluster) {
     assert.equal(ordinary.source.worker, `${platform.name}/${op === 'binding' ? 'helper' : 'policy'}`);
   }
   assert.equal((await call(node, first, 'cpu')).error, 'EGRESS_FAILED: outbound-limit');
-  const cpuLogs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', ...cluster.nodes]);
-  assert.ok(cpuLogs.includes('outbound-policy-cpu-started'), 'the limited policy entered its handler');
+  const childLogs = await workerLogs(cluster);
+  const cpuLogs = childLogs + await cluster.compose(['logs', '--no-color', '--no-log-prefix', ...cluster.nodes]);
+  assert.ok(childLogs.includes('outbound-policy-cpu-started'), 'the limited policy entered its handler');
   assert.ok(cpuLogs.includes('CPU_LIMIT_EXCEEDED'), 'the native CPU limit was observed');
   await cluster.deploy(platform, 'policy', policySource('v2'), {version: 'v2', wrangler});
   // The deployment command waits for activation. Wait for the selected version
@@ -384,7 +391,7 @@ export async function outboundWorkerResources(cluster) {
     const pending = fetch(cluster.urls[node] + path + '/cancel', {signal: controller.signal})
       .then(response => response.text()).then(value => ({value}), error => ({error}));
     await eventually('the policy handler is executing before caller disconnect', async () => {
-      const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', ...cluster.nodes]);
+      const logs = await workerLogs(cluster);
       assert.ok(logs.includes('outbound-resource-executing'));
     }, {timeout: 4000, interval: 50});
     controller.abort();
