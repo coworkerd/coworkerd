@@ -322,6 +322,8 @@ Detailed target diagnostics stay in the platform/operator logs, not the customer
 The customer-facing failure names neither private addresses nor policy credentials. An `[egress]`
 record links the calling source, attachment revision, selected policy version and result without
 logging parameter contents. It distinguishes a policy response from a dispatch failure.
+The attachment revision is the tenant index revision at which that node observed this configuration;
+it may differ between nodes or after a restart for an otherwise identical attachment.
 
 Each outgoing request selects the latest policy revision and active target visible to its node.
 Already admitted requests keep their selected version through body completion, including WebSockets;
