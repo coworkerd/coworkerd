@@ -3,6 +3,7 @@
 #include "execution-progress.h"
 #include "native-execution-state.h"
 #include "invocation-contract.h"
+#include "request-lease-events.h"
 #include <algorithm>
 #include <array>
 
@@ -12,8 +13,7 @@ struct NativeStartReport {
   bool submitted = false;
   bool admitted = false;
   bool hasOutcomes = false;
-  bool responseEnded = false;
-  int64_t responseEndedAtNanos = 0;
+  RequestLeaseEvents leaseEvents;
   NativeOpenSnapshot outcomes;
   PreExecutionRefusal refusal = PreExecutionRefusal::NONE;
   // Only locally generated refusal reasons enter this channel, never arbitrary
@@ -26,7 +26,7 @@ struct NativeStartReport {
   kj::StringPtr refusalMessage() const { return kj::StringPtr(refusalText.data(), refusalSize); }
 };
 
-// Reports native submission/acceptance/receipts and HTTP response-end time,
+// Reports native submission/acceptance/receipts and HTTP response-end/scope-release events,
 // not HTTP admission, backend completion or budget release. A sender is moved
 // to its transport owner before use. Its
 // activated Source can be shared by callbacks on THAT owner, never concurrently
@@ -76,9 +76,11 @@ public:
       return queue->publish(id, ++revision, report);
     }
     bool responseEnded(int64_t observedAtNanos) {
-      if (report.responseEnded) return false;
-      report.responseEnded = true;
-      report.responseEndedAtNanos = observedAtNanos;
+      if (!report.leaseEvents.responseEnd(observedAtNanos)) return false;
+      return queue->publish(id, ++revision, report);
+    }
+    bool requestReleased(int64_t observedAtNanos) {
+      if (!report.leaseEvents.requestRelease(observedAtNanos)) return false;
       return queue->publish(id, ++revision, report);
     }
     ExecutionReturnId identity() const { return id; }

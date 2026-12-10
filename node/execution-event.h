@@ -15,6 +15,7 @@ struct OpenEvent {
   // Owner-local producer: the argument is nanoseconds from the KJ monotonic
   // origin. Its return channel carries values, never a RequestLease pointer.
   std::function<void(int64_t)> responseCompleted;
+  std::function<void(int64_t)> requestReleased;
 };
 
 }  // namespace coworkerd

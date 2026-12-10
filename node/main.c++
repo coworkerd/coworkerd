@@ -11291,8 +11291,14 @@ private:
       webSocket->versionId = selected.version->versionId;
     }
     auto requestLease = std::make_shared<coworkerd::RequestLease>(server.clock());
-    // The forwarder has already begun a normal drain after a complete response.
-    auto drainRequest = kj::defer([&requestLease]() { requestLease->abandon(); });
+    std::function<void(int64_t)> reportRequestReleased;
+    // After a complete response this release must leave its earlier drain
+    // unchanged. Before response completion it interrupts pending execution.
+    auto drainRequest = kj::defer([&requestLease, &reportRequestReleased, &timer = server.clock()] {
+      const auto at = timer.now();
+      if (reportRequestReleased) reportRequestReleased((at - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
+      else requestLease->abandonAt(at);
+    });
     if (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selected.version->workerId)) {
       auto allocation = server.allocateRoot(selected.pins, deadline);
       allocation.webSocketUpgrade = upgrade;
@@ -11323,6 +11329,7 @@ private:
     auto opening = local.slot;
     auto targetKey = std::move(local.targetKey);
     auto opened = server.startExecutionPreparation(kj::mv(local.preparation));
+    reportRequestReleased = std::move(opened.requestReleased);
     try {
       co_await kj::mv(opened.ready);
     } catch (const kj::Exception& error) {

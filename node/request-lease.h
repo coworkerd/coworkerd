@@ -31,11 +31,13 @@ public:
   bool wasAbandoned() const { return abandoned; }
   void watchCaller(kj::Promise<void> watch) { caller = kj::mv(watch).eagerlyEvaluate(nullptr); }
 
-  void abandon(kj::Duration remaining = REQUEST_DRAIN_LIMIT) {
+  void abandon(kj::Duration remaining = REQUEST_DRAIN_LIMIT) { abandonAt(timer.now(), remaining); }
+
+  void abandonAt(kj::TimePoint observedAt, kj::Duration remaining = REQUEST_DRAIN_LIMIT) {
     if (closed || draining || abandoned) return;
     abandoned = true;
     interruptionSignal.fulfiller->fulfill();
-    beginDrain(remaining);
+    beginDrainAt(observedAt, remaining);
   }
 
   // Only the first transition sets the drain deadline. A repeated notification

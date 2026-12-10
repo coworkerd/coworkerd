@@ -360,6 +360,83 @@ void nativeOpenReports() {
   KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
 }
 
+void requestReleaseReports() {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  const auto origin = kj::origin<kj::TimePoint>();
+  constexpr int64_t at = 1'500'000'123;
+  kj::TimerImpl clock(origin);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(4 * NativeStartReports::RECORD_BYTES);
+  NativeStartReports reports(memory);
+  std::vector<NativeStartReports::Sender> senders;
+  std::vector<ExecutionReturnId> ids;
+  std::array<std::unique_ptr<RequestLease>, 4> leases;
+  std::vector<kj::Promise<void>> interrupted;
+  for (size_t i = 0; i < 4; ++i) {
+    auto sender = reports.reserve(i + 1, i + 20, 8);
+    KJ_REQUIRE(sender.has_value()); ids.push_back(sender->identity());
+    senders.push_back(std::move(*sender));
+    leases[i] = std::make_unique<RequestLease>(clock);
+    interrupted.push_back(leases[i]->whenPendingCallInterrupted());
+  }
+  const auto full = memory->snapshot();
+  KJ_REQUIRE(!reports.reserve(5, 25, 8).has_value());
+  std::latch published(4), finish(1);
+  std::vector<std::thread> owners;
+  for (size_t i = 0; i < 4; ++i) owners.emplace_back([&, i, sender = std::move(senders[i])]() mutable {
+    auto source = std::move(sender).activate();
+    // Equal timestamps deliberately cannot be used to reconstruct producer
+    // order. One call is canceled before submission; a normal completion's
+    // later scope release must not masquerade as abandonment.
+    if (i != 2) source->submitted();
+    if (i == 0 || i == 3) { KJ_REQUIRE(source->responseEnded(at)); }
+    if (i != 3) { KJ_REQUIRE(source->requestReleased(at)); }
+    if (i == 1) { KJ_REQUIRE(source->responseEnded(at)); }
+    if (i != 3) { KJ_REQUIRE(!source->requestReleased(at + 60'000'000'000)); }
+    published.count_down(); finish.wait();
+  });
+  published.wait();
+  KJ_REQUIRE(memory->snapshot() == full);
+  clock.advanceTo(origin + 20 * kj::SECONDS);
+  std::array<RequestLeaseEvents, 4> consumed;
+  size_t count = 0;
+  while (auto update = reports.take()) {
+    const auto i = update->id.invocationSequence - 1;
+    KJ_REQUIRE(update->id == ids[i] && !update->terminal);
+    const auto& events = update->report.leaseEvents;
+    KJ_REQUIRE(events.requestReleased == (i != 3) && events.responseEnded == (i != 2));
+    KJ_REQUIRE(events.releaseBeforeResponse == (i == 1 || i == 2));
+    events.apply(*leases[i], consumed[i]);
+    consumed[i] = events;
+    KJ_REQUIRE(leases[i]->wasAbandoned() == (i == 1 || i == 2));
+    KJ_REQUIRE(interrupted[i].poll(waitScope) == (i == 1 || i == 2));
+    KJ_REQUIRE(!leases[i]->whenPendingCallInterrupted().poll(waitScope),
+        "background work begun during drain keeps the existing deadline");
+    KJ_REQUIRE(std::abs(leases[i]->remainingMs() - 11'500.000123) < 0.000001);
+    ++count;
+  }
+  KJ_REQUIRE(count == 4 && memory->snapshot() == full);
+  clock.advanceTo(origin + at * kj::NANOSECONDS + REQUEST_DRAIN_LIMIT);
+  for (auto& lease: leases) KJ_REQUIRE(lease->whenClosed().poll(waitScope));
+  clock.advanceTo(origin + 90 * kj::SECONDS);
+  finish.count_down();
+  for (auto& owner: owners) owner.join();
+  count = 0;
+  while (auto update = reports.take()) {
+    const auto i = update->id.invocationSequence - 1;
+    KJ_REQUIRE(update->terminal && update->id == ids[i]);
+    const auto& events = update->report.leaseEvents;
+    events.apply(*leases[i], consumed[i]);
+    KJ_REQUIRE(leases[i]->isClosed());
+    RequestLease delayed(clock);
+    events.apply(delayed, {});
+    KJ_REQUIRE(delayed.isClosed() && delayed.wasAbandoned() == (i == 1 || i == 2));
+    ++count;
+  }
+  KJ_REQUIRE(count == 4 && reports.size() == 0);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+}
+
 void responseEndReports() {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
@@ -402,9 +479,9 @@ void responseEndReports() {
   while (auto update = reports.take()) {
     const auto i = update->id.invocationSequence - 1;
     KJ_REQUIRE(update->id == ids[i] && !update->terminal && seen.insert(i).second);
-    KJ_REQUIRE(update->report.responseEnded && update->report.responseEndedAtNanos == observed);
+    KJ_REQUIRE(update->report.leaseEvents.responseEnded && update->report.leaseEvents.responseEndedAtNanos == observed);
     KJ_REQUIRE(update->report.submitted && update->report.admitted);
-    if (i != 1) leases[i]->beginDrainAt(origin + update->report.responseEndedAtNanos * kj::NANOSECONDS);
+    if (i != 1) leases[i]->beginDrainAt(origin + update->report.leaseEvents.responseEndedAtNanos * kj::NANOSECONDS);
   }
   KJ_REQUIRE(seen.size() == 4 && closing.poll(waitScope) && !waiting.poll(waitScope));
   KJ_REQUIRE(std::abs(live.remainingMs() - 11'500.000123) < 0.000001);
@@ -419,8 +496,8 @@ void responseEndReports() {
   while (auto update = reports.take()) {
     const auto i = update->id.invocationSequence - 1;
     KJ_REQUIRE(update->terminal && update->id == ids[i] && seen.insert(i).second);
-    KJ_REQUIRE(update->report.responseEndedAtNanos == observed);
-    leases[i]->beginDrainAt(origin + update->report.responseEndedAtNanos * kj::NANOSECONDS);
+    KJ_REQUIRE(update->report.leaseEvents.responseEndedAtNanos == observed);
+    leases[i]->beginDrainAt(origin + update->report.leaseEvents.responseEndedAtNanos * kj::NANOSECONDS);
   }
   KJ_REQUIRE(seen.size() == 4 && reports.size() == 0);
   KJ_REQUIRE(live.isClosed() && expired.isClosed() && abandoned.isClosed());
@@ -3351,6 +3428,7 @@ int main(int argc, char* argv[]) {
   else if (name == "native-start-reports") nativeStartReports();
   else if (name == "native-refusal-reports") nativeRefusalReports();
   else if (name == "response-end-reports") responseEndReports();
+  else if (name == "request-release-reports") requestReleaseReports();
   else if (name == "execution-progress-snapshots") executionProgressSnapshots();
   else if (name == "execution-completion-reservations") executionCompletionReservations();
   else if (name == "execution-budget-return-lifecycle") executionBudgetReturnLifecycle();
