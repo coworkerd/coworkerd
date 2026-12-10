@@ -16,7 +16,7 @@ export async function preparationAbandonment(cluster) {
   assert.equal(first.status, 503);
   const refusal = JSON.parse(first.text);
   assert.equal(refusal.code, 'PROCESS_UNAVAILABLE');
-  assert.equal(refusal.notExecuted, true);
+  assert.equal(refusal.dispatched, false);
   assert.equal(refusal.retryable, true);
 
   const records = state => state.executions.filter(row => row.target === preparationAbandonmentWorker + '@v1');
