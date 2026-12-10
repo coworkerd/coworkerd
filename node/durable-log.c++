@@ -9167,14 +9167,19 @@ kj::Promise<void> DurableLog::fireAlarm(std::string key, uint64_t token) {
       co_return;
     }
     case AlarmOutcome::FAILED: {
-      ++state.retries;
-      if (state.retries > ALARM_RETRY_MAX_TRIES) {
-        state.clearing = true;
-        log("alarm-retry-exhausted", fields);
-        co_return;  // The next validated dispatch conditionally clears the stored time.
+      // A clear request loads the Worker before it clears. When it fails, the alarm stays clearing and the request
+      // is sent again after the last step of the backoff; the retries are not counted again.
+      if (!ask.clear) {
+        ++state.retries;
+        if (state.retries > ALARM_RETRY_MAX_TRIES) {
+          state.clearing = true;
+          log("alarm-retry-exhausted", fields);
+          co_return;  // The next validated dispatch conditionally clears the stored time.
+        }
+        ++alarmRetries;
       }
-      ++alarmRetries;
-      const uint64_t seconds = uint64_t(ALARM_RETRY_START_SECONDS) << (state.retries - 1);
+      const uint64_t seconds = uint64_t(ALARM_RETRY_START_SECONDS) <<
+          ((ask.clear ? ALARM_RETRY_MAX_TRIES : state.retries) - 1);
       // A quarter of jitter, so the retries of many objects do not land together.
       const auto jitter = seconds * 1000 / 4;
       const uint64_t delay = seconds * 1000 - jitter / 2 + (jitter ? (randomBelow(jitter)) : 0);

@@ -720,13 +720,24 @@ struct DurableLogChannelTest {
     const auto count = attempts.size();
     complete(AlarmOutcome::FAILED);
     KJ_REQUIRE(attempts.size() == count + 1 && attempts.back().alarm.clear && log.alarmRetries == 6);
+    // A failed clear request (its Worker does not load) stays clearing and is sent again after the last backoff step.
+    complete(AlarmOutcome::FAILED);
+    const auto clearDue = log.alarms.at(key).notBeforeMs;
+    KJ_REQUIRE(log.alarms.at(key).clearing && log.alarms.at(key).retries == 7 && log.alarmRetries == 6);
+    KJ_REQUIRE(clearDue - now >= 64000 * 0.875 && clearDue - now < 64000 * 1.125);
+    now = clearDue - 1;
+    flush();
+    KJ_REQUIRE(attempts.size() == count + 1, "a failed clear request is not sent again before its step");
+    now = clearDue;
+    flush();
+    KJ_REQUIRE(attempts.size() == count + 2 && attempts.back().alarm.clear);
     const auto exhausted = attempts.back().alarm;
     log.alarmReported(name, 0, ++wall);
     flush();
-    KJ_REQUIRE(attempts.size() == count + 1 && !log.alarmFireIsCurrent(exhausted),
+    KJ_REQUIRE(attempts.size() == count + 2 && !log.alarmFireIsCurrent(exhausted),
         "a replacement schedule must wait for the old dispatch, whose token was invalidated");
     complete(AlarmOutcome::CLEARED);
-    KJ_REQUIRE(attempts.size() == count + 2 && attempts.back().alarm.retryCount == 0 &&
+    KJ_REQUIRE(attempts.size() == count + 3 && attempts.back().alarm.retryCount == 0 &&
         !attempts.back().alarm.clear && log.alarmFireIsCurrent(attempts.back().alarm));
 
     complete(AlarmOutcome::FAILED);

@@ -578,6 +578,21 @@ void durableAdmissionBudget() {
       !unanswered.notExecuted && !unanswered.retryable);
 }
 
+// An alarm answer counts against the retries when the handler failed or the Worker's own code cannot be loaded; a
+// code package that cannot be fetched or verified, and a refusal before the handler, count against nothing.
+void alarmAnswerClassification() {
+  using Refusal = PreExecutionRefusal;
+  const auto counted = [](Refusal refusal) {
+    const auto contract = durableStartRefusalContract(refusal);
+    return alarmAnswerFailed(contract.status, contract.code, contract.category);
+  };
+  KJ_REQUIRE(alarmAnswerFailed(500, "EXECUTION_FAILED", ""), "a handler that threw is a failed attempt");
+  KJ_REQUIRE(counted(Refusal::LOAD_EVALUATION_FAILED), "code that cannot be evaluated is a failed attempt");
+  KJ_REQUIRE(counted(Refusal::LOAD_LIMIT_EXCEEDED), "code over its limit while loading is a failed attempt");
+  KJ_REQUIRE(!counted(Refusal::LOAD_PACKAGE_UNAVAILABLE), "a package that cannot be fetched is not counted");
+  KJ_REQUIRE(!counted(Refusal::UNAVAILABLE), "an unavailable durable owner is not counted");
+}
+
 void peerHalfClose() {
   auto io = kj::setupAsyncIo();
   int fds[2];
@@ -2442,6 +2457,7 @@ int main(int argc, char* argv[]) {
   if (name == "native-config") nativeConfig();
   else if (name == "durable-home-plan") durableHomePlan();
   else if (name == "durable-admission-budget") durableAdmissionBudget();
+  else if (name == "alarm-answer-classification") alarmAnswerClassification();
   else if (name == "ingress-descriptor-plan") ingressDescriptorPlan();
   else if (name == "ordinary-resource-admission") ordinaryResourceAdmission();
   else if (name == "process-rss-warning") processRssWarning();
