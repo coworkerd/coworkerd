@@ -12470,10 +12470,13 @@ int run(Launch launch) {
         if (context.role) {
           route.operation = context.role->operation;
         } else if (context.attachment) {
+          route.policyWorker = context.attachment->config.worker;
+          route.attachmentRevision = context.attachment->revision;
           route.policy = [&server, &httpOverCapnpFactory, invocation, attachment = context.attachment](
-              std::shared_ptr<coworkerd::OutboundEgressOperation> operation, double deadline) -> kj::Own<kj::HttpService> {
-            return kj::heap<OutboundPolicyHttpService>(server, httpOverCapnpFactory,
-                server.allocateOutbound(invocation, attachment, std::move(operation), deadline));
+              std::shared_ptr<coworkerd::OutboundEgressOperation> operation, double deadline) -> coworkerd::EgressPolicyDispatch {
+            auto selected = server.allocateOutbound(invocation, attachment, std::move(operation), deadline);
+            auto version = selected.version->versionId;
+            return {kj::heap<OutboundPolicyHttpService>(server, httpOverCapnpFactory, std::move(selected)), std::move(version)};
           };
         }
         return route;

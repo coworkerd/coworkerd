@@ -5,6 +5,8 @@
 #include <kj/timer.h>
 
 #include <functional>
+#include <iostream>
+#include <sstream>
 #include <string>
 
 namespace {
@@ -82,6 +84,9 @@ std::optional<EgressSource> process(const std::string& token) {
 }
 
 void intercept(const std::string& mode) {
+  std::ostringstream logs;
+  auto* originalOutput = std::cout.rdbuf(logs.rdbuf());
+  KJ_DEFER(std::cout.rdbuf(originalOutput));
   auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
   NoNetwork network;
@@ -100,7 +105,9 @@ void intercept(const std::string& mode) {
         return EgressDebit::charged;
       }, {}, {}, {}, [&](const EgressInvocation&) {
         EgressRoute route;
-        route.policy = [&](std::shared_ptr<OutboundEgressOperation>, double) -> kj::Own<kj::HttpService> {
+        route.policyWorker = "platform/policy";
+        route.attachmentRevision = 37;
+        route.policy = [&](std::shared_ptr<OutboundEgressOperation>, double) -> EgressPolicyDispatch {
           ++calls;
           if (mode == "timeout") kj::throwFatalException(tagRpcError(
               KJ_EXCEPTION(OVERLOADED, "fixture header deadline"), "OUTBOUND_TIMEOUT"));
@@ -108,7 +115,7 @@ void intercept(const std::string& mode) {
               KJ_EXCEPTION(FAILED, "fixture depth exhaustion"), "BINDING_HOP_LIMIT"));
           if (mode == "unavailable") kj::throwFatalException(tagRpcError(
               KJ_EXCEPTION(FAILED, "native configuration refusal"), "OUTBOUND_UNAVAILABLE"));
-          return kj::heap<Policy>([&](const kj::HttpHeaders& incoming, kj::HttpService::Response& response)
+          return {kj::heap<Policy>([&](const kj::HttpHeaders& incoming, kj::HttpService::Response& response)
               -> kj::Promise<void> {
             KJ_DEFER(cancelled = true);
             incoming.forEach([](kj::StringPtr name, kj::StringPtr) {
@@ -127,7 +134,7 @@ void intercept(const std::string& mode) {
             auto output = response.send(503, "Service Unavailable", headers, kj::none);
             co_await output->write("policy response"_kj.asBytes());
             if (mode == "stalled") co_await kj::Promise<void>(kj::NEVER_DONE);
-          });
+          }), "selected-version"};
         };
         return route;
       });
@@ -142,6 +149,23 @@ void intercept(const std::string& mode) {
   KJ_REQUIRE(service.json().find("\"lookups\":0") != std::string::npos);
   KJ_REQUIRE(service.egressBytes("customer") == 0);
   KJ_REQUIRE(network.resolutions == 0 && network.connections == 0);
+  const auto state = service.json();
+  if (mode != "off") {
+    KJ_REQUIRE(state.find("\"totals\":{\"requests\":0,\"allowed\":0,\"denied\":0,\"failed\":0") != std::string::npos);
+    KJ_REQUIRE(state.find("\"policy\":{\"requests\":1") != std::string::npos);
+    const auto log = logs.str();
+    KJ_REQUIRE(log.find("\"host\":\"unresolved.invalid\"") != std::string::npos);
+    KJ_REQUIRE(log.find("\"policyWorker\":\"platform/policy\"") != std::string::npos);
+    KJ_REQUIRE(log.find("\"attachmentRevision\":37") != std::string::npos);
+    if (mode == "response") {
+      KJ_REQUIRE(log.find("\"policyVersion\":\"selected-version\"") != std::string::npos);
+      KJ_REQUIRE(state.find("\"policy\":{\"requests\":1,\"responses\":1,\"denied\":0,\"failed\":0}") != std::string::npos);
+    }
+    if (mode == "unavailable") {
+      KJ_REQUIRE(log.find("\"policyVersion\":null") != std::string::npos);
+      KJ_REQUIRE(state.find("\"policy\":{\"requests\":1,\"responses\":0,\"denied\":0,\"failed\":1}") != std::string::npos);
+    }
+  }
   if (mode == "off") {
     KJ_REQUIRE(calls == 0 && debits == 0 && response.status == 403 && response.error == "EGRESS_DENIED: mode-off");
   } else {
@@ -204,13 +228,13 @@ void reservation(bool background) {
           route.privateNetwork = true;
           return route;
         }
-        route.policy = [&](std::shared_ptr<OutboundEgressOperation> value, double) -> kj::Own<kj::HttpService> {
+        route.policy = [&](std::shared_ptr<OutboundEgressOperation> value, double) -> EgressPolicyDispatch {
           operation = std::move(value);
-          return kj::heap<Policy>([&](const kj::HttpHeaders&, kj::HttpService::Response& response) -> kj::Promise<void> {
+          return {kj::heap<Policy>([&](const kj::HttpHeaders&, kj::HttpService::Response& response) -> kj::Promise<void> {
             if (!background) co_await physical();
             kj::HttpHeaders headers(table);
             auto output = response.send(200, "OK", headers, uint64_t(0));
-          });
+          }), "policy-version"};
         };
         return route;
       });
@@ -226,6 +250,9 @@ void reservation(bool background) {
     physical().wait(io.waitScope);
   }
   KJ_REQUIRE(customerDebits == 1 && policyDebits == 2);
+  const auto state = service.json();
+  KJ_REQUIRE(state.find("\"totals\":{\"requests\":2,\"allowed\":0,\"denied\":2") != std::string::npos);
+  KJ_REQUIRE(state.find("\"policy\":{\"requests\":1,\"responses\":1,\"denied\":0,\"failed\":0}") != std::string::npos);
   KJ_REQUIRE(network.resolutions == 0 && network.connections == 0);
   KJ_REQUIRE(service.json().find("\"inFlight\":0") != std::string::npos);
   KJ_REQUIRE(service.egressBytes("customer") == 0 && service.egressBytes("platform") == 0);

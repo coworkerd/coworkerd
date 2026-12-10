@@ -43,10 +43,17 @@ struct EgressInvocation {
 
 enum class EgressDebit { charged, exhausted, expired, unknownSource, outboundUnavailable };
 
+struct EgressPolicyDispatch {
+  kj::Own<kj::HttpService> service;
+  std::string version;
+};
+
 struct EgressRoute {
   bool privateNetwork = false;
   std::shared_ptr<OutboundEgressOperation> operation;
-  std::function<kj::Own<kj::HttpService>(std::shared_ptr<OutboundEgressOperation>, double deadline)> policy;
+  std::string policyWorker;
+  uint64_t attachmentRevision = 0;
+  std::function<EgressPolicyDispatch(std::shared_ptr<OutboundEgressOperation>, double deadline)> policy;
 };
 
 class NativeExecutionByteBudget;
