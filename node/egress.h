@@ -39,6 +39,7 @@ struct EgressInvocation {
   InvocationExecutionSource execution;
   std::string invocationId;
   bool durable = false;
+  bool actorOwned = false;
 };
 
 enum class EgressDebit { charged, exhausted, expired, unknownSource, outboundUnavailable };

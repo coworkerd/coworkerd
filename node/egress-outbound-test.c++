@@ -299,6 +299,44 @@ void privateGrant(bool enabled) {
   KJ_REQUIRE(response.error == (enabled ? "EGRESS_FAILED: connect" : "EGRESS_DENIED: default-deny"));
 }
 
+void sourceOwnership() {
+  auto io = kj::setupAsyncIo();
+  NoNetwork network;
+  kj::HttpHeaderTable table;
+  EgressConfig config;
+  config.systemTrustStore = false;
+  config.mode = "off";
+  struct Case { bool durable; const char* fields; bool accepted; };
+  for (const auto& test : {
+      Case{true, "\"invocationId\":\"\",\"actorOwned\":true", true},
+      Case{false, "\"invocationId\":\"\",\"actorOwned\":true", false},
+      Case{true, "\"invocationId\":\"event\",\"actorOwned\":true", false},
+      Case{true, "\"invocationId\":\"event\",\"actorOwned\":false", true},
+      Case{false, "\"invocationId\":\"event\",\"actorOwned\":false", true},
+      Case{true, "\"invocationId\":\"event\"", true},
+      Case{true, "\"actorOwned\":\"true\"", false},
+      Case{true, "\"actorOwned\":true,\"actorOwned\":true", false}}) {
+    EgressService service(config, "fixture", network, io.provider->getTimer(), table,
+        [] { return std::vector<std::string>{}; },
+        [&](const std::string& token) -> std::optional<EgressSource> {
+          if (token == "fixture") return EgressSource{"copy", 1, test.durable};
+          return std::nullopt;
+        }, [](const EgressInvocation&) -> EgressDebit {
+          KJ_FAIL_REQUIRE("mode-off must not debit or dispatch");
+        });
+    kj::HttpHeaders headers(table);
+    headers.add("x-coworkerd-egress-source", kj::str(
+        "fixture {\"workerId\":\"customer/actor\",\"versionId\":\"v1\",", test.fields, "}"));
+    kj::NullStream body;
+    Capture response;
+    service.request(kj::HttpMethod::GET, "http://unresolved.invalid/", headers, body, response).wait(io.waitScope);
+    KJ_REQUIRE(response.status == 403);
+    KJ_REQUIRE(response.error == (test.accepted ? "EGRESS_DENIED: mode-off" : "EGRESS_DENIED: unknown-source"),
+        test.fields, response.error.c_str());
+  }
+  KJ_REQUIRE(network.resolutions == 0 && network.connections == 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -306,6 +344,7 @@ int main(int argc, char** argv) {
   const std::string mode = argv[1];
   if (mode == "reservation" || mode == "background-reservation") reservation(mode == "background-reservation");
   else if (mode == "private-grant" || mode == "without-private-grant") privateGrant(mode == "private-grant");
+  else if (mode == "source-ownership") sourceOwnership();
   else if (mode.ends_with("-wire")) intercept(mode.substr(0, mode.size() - 5), true);
   else intercept(mode);
 }

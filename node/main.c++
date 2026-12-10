@@ -1283,21 +1283,36 @@ public:
     };
   }
   coworkerd::EgressDebit chargeEgress(const coworkerd::EgressInvocation& invocation) {
+    const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
+    const bool attached = tenants && (tenants->outbound(tenant) || tenants->outboundUnavailable(tenant));
+    if (invocation.actorOwned) {
+      if (!invocation.durable || !invocation.invocationId.empty()) return coworkerd::EgressDebit::unknownSource;
+      if (!attached) return coworkerd::EgressDebit::charged;
+      if (!tenantUnavailable(tenant).empty() || tenants->outboundUnavailable(tenant))
+        return coworkerd::EgressDebit::outboundUnavailable;
+      auto source = desiredState.state().definition(
+          invocation.execution.worker + "@" + invocation.execution.version);
+      if (!source) return coworkerd::EgressDebit::outboundUnavailable;
+      if (invocationBudget(*source).remaining == 0) {
+        ++budgetRejections;
+        return coworkerd::EgressDebit::exhausted;
+      }
+      // The operation's root records its one debit when the policy is selected.
+      return coworkerd::EgressDebit::charged;
+    }
     auto* lease = leases.find(invocation.invocationId);
     if (lease && !lease->matchesExecution(invocation.execution)) {
       return coworkerd::EgressDebit::unknownSource;
     }
     if (!lease || !lease->hasActiveBudget(monotonicTimeMs()) ||
+        (attached && !lease->live(monotonicTimeMs())) ||
         (lease->requestLease && lease->requestLease->isClosed())) {
-      // An attached actor needs a registered event or background ownership
-      // context. A missing event never falls through to direct networking.
-      const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
-      if (!invocation.durable) {
+      // An event still governing actor work may expire. Only the kernel's
+      // explicit actor-owned mark can create a root after an event has ended.
+      if (!invocation.durable || attached) {
         ++expiredLeaseRejections;
         return coworkerd::EgressDebit::expired;
       }
-      if (tenants && (tenants->outbound(tenant) || tenants->outboundUnavailable(tenant)))
-        return coworkerd::EgressDebit::outboundUnavailable;
       return coworkerd::EgressDebit::charged;
     }
     if (tenants && tenants->outboundUnavailable(coworkerd::tenantOf(invocation.execution.worker)))
@@ -1326,9 +1341,15 @@ public:
     return result;
   }
 
+  struct OutboundActorRoot {
+    std::shared_ptr<AdmissionSlot> slot;
+    std::function<void()> release;
+    ~OutboundActorRoot() { if (release) release(); }
+  };
   struct OutboundSelection {
     std::shared_ptr<const VersionDefinition> version;
     ChildAllocation allocation;
+    std::shared_ptr<OutboundActorRoot> actorRoot;
   };
   OutboundSelection allocateOutbound(const coworkerd::EgressInvocation& invocation,
       std::shared_ptr<const coworkerd::OutboundPolicyAttachment> attachment,
@@ -1337,7 +1358,38 @@ public:
       kj::throwFatalException(coworkerd::tagRpcError(KJ_EXCEPTION(FAILED, reason), "OUTBOUND_UNAVAILABLE"));
     };
     const auto now = monotonicTimeMs();
-    const auto* parent = leases.find(invocation.invocationId);
+    auto parentId = invocation.invocationId;
+    std::shared_ptr<OutboundActorRoot> actorRoot;
+    if (invocation.actorOwned) {
+      if (!invocation.durable || !parentId.empty()) unavailable("invalid actor-owned outbound source");
+      const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
+      if (!tenantUnavailable(tenant).empty()) unavailable("the outbound source tenant is unavailable");
+      auto source = desiredState.state().definition(
+          invocation.execution.worker + "@" + invocation.execution.version);
+      if (!source) unavailable("the outbound source version is unavailable");
+      auto budget = invocationBudget(*source);
+      KJ_REQUIRE(budget.debit(false) == coworkerd::BudgetDebit::charged,
+          "the actor operation was admitted without a subrequest budget");
+      auto reserved = reserve(true, invocation.execution.worker);
+      if (reserved.refused) kj::throwFatalException(coworkerd::tagRpcError(
+          KJ_EXCEPTION(OVERLOADED, reserved.refused->reason.c_str()), "OUTBOUND_LIMIT"));
+      actorRoot = std::make_shared<OutboundActorRoot>();
+      actorRoot->slot = std::move(reserved.slot);
+      deadline = std::min(deadline, now + leaseConfig.ttlMs);
+      auto sourcePins = std::make_shared<const VersionPins>(
+          VersionPins{{source->workerId, coworkerd::versionPin(*source)}});
+      auto root = allocateRoot(std::move(sourcePins), deadline);
+      parentId = invocationId(nextSequence++);
+      InvocationLeaseState lease{root.treeId, budget, 0, deadline, root.pins, root.ingressServerId};
+      lease.executionSource = invocation.execution;
+      lease.requestLease = std::make_shared<coworkerd::RequestLease>(timer);
+      const auto generation = leases.add(parentId, std::move(lease));
+      KJ_ON_SCOPE_FAILURE(leases.discard(parentId, generation));
+      actorRoot->release = [this, lifetime = std::weak_ptr<int>(executionLifetime), parentId, generation] {
+        if (!lifetime.expired()) leases.discard(parentId, generation);
+      };
+    }
+    const auto* parent = leases.find(parentId);
     if (!parent || !parent->matchesExecution(invocation.execution) || !parent->hasActiveBudget(now) ||
         (parent->requestLease && parent->requestLease->isClosed())) unavailable("the outbound caller has ended");
     if (parent->depth >= MAX_BINDING_DEPTH) {
@@ -1355,12 +1407,12 @@ public:
     auto version = target->version;
     auto pins = target->closure;
     const auto depth = static_cast<uint16_t>(parent->depth + 1);
-    const auto parentRequest = parent->requestLease;
+    const auto parentRequest = invocation.actorOwned ? nullptr : parent->requestLease;
     const auto ingress = parent->ingressServerId;
     deadline = std::min(deadline, parent->childDeadline(now, leaseConfig.ttlMs));
     auto allocation = allocateRoot(std::move(pins), deadline);
     allocation.ingressRoot = false;
-    allocation.parentInvocationId = invocation.invocationId;
+    allocation.parentInvocationId = parentId;
     allocation.depth = depth;
     allocation.ingressServerId = ingress;
     allocation.entrypoint = attachment->config.entrypoint;
@@ -1383,7 +1435,7 @@ public:
     // A fixed event's deadline bounds admission and response headers. Once
     // answered, this operation's body or socket owns the child request lease.
     allocation.requestLease = std::move(childRequest);
-    return {std::move(version), std::move(allocation)};
+    return {std::move(version), std::move(allocation), std::move(actorRoot)};
   }
 
   // Each tenant this node knows of: its record's status and log quota, its Workers here (valid of all), whether it

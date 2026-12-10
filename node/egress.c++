@@ -897,12 +897,19 @@ struct EgressService::Impl {
       const auto space = sourceHeader->find(' ');
       const auto token = sourceHeader->substr(0, space);
       if (auto process = source(token); process && space != std::string::npos) {
+        bool validOwnership = true, ownershipSeen = false;
         try {
           capnp::MallocMessageBuilder message;
           auto json = message.initRoot<capnp::JsonValue>();
           const auto text = sourceHeader->substr(space + 1);
           capnp::JsonCodec().decodeRaw(kj::arrayPtr(text.data(), text.size()), json);
           if (json.isObject()) for (auto field : json.getObject()) {
+            if (field.getName() == "actorOwned") {
+              validOwnership = validOwnership && !ownershipSeen && field.getValue().isBool();
+              ownershipSeen = true;
+              if (validOwnership) invocation.actorOwned = field.getValue().getBool();
+              continue;
+            }
             if (!field.getValue().isString()) continue;
             const std::string name = field.getName().cStr(), value = field.getValue().getString().cStr();
             if (name == "workerId") ex.workerId = value;
@@ -911,7 +918,9 @@ struct EgressService::Impl {
           }
         } catch (const kj::Exception&) {}
         // The Worker's full name: its tenant is whose limits, rules and usage this request counts against.
-        if (workerFullName(ex.workerId) && safeName(ex.versionId)) {
+        if (invocation.actorOwned && (!process->durable || !invocation.invocationId.empty()))
+          validOwnership = false;
+        if (validOwnership && workerFullName(ex.workerId) && safeName(ex.versionId)) {
           ex.processId = process->processId + ":" + std::to_string(process->generation);
           ex.tenant = tenantOf(ex.workerId);
           invocation.execution = {ex.workerId, ex.versionId, process->processId, process->generation};
