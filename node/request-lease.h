@@ -41,12 +41,20 @@ public:
   // Only the first transition sets the drain deadline. A repeated notification
   // or a descendant beginning its own cleanup cannot buy another interval.
   void beginDrain(kj::Duration remaining = REQUEST_DRAIN_LIMIT) {
+    beginDrainAt(timer.now(), remaining);
+  }
+
+  // The producer's monotonic event time, not the receiving loop's current time,
+  // starts this interval. A queued response-end report cannot grant more drain
+  // time, reopen an ended lease, or replace an already fixed alarm deadline.
+  void beginDrainAt(kj::TimePoint observedAt, kj::Duration remaining = REQUEST_DRAIN_LIMIT) {
     if (closed || deadline != kj::none) return;
-    if (remaining <= 0 * kj::MILLISECONDS) {
+    const auto stopAt = observedAt + kj::min(remaining, REQUEST_DRAIN_LIMIT);
+    if (remaining <= 0 * kj::MILLISECONDS || stopAt <= timer.now()) {
       close();
       return;
     }
-    setLimit(kj::min(remaining, REQUEST_DRAIN_LIMIT));
+    setDeadline(stopAt);
     draining = true;
     closingSignal.fulfiller->fulfill();
   }
@@ -62,9 +70,9 @@ public:
   }
 
 private:
-  void setLimit(kj::Duration limit) {
+  void setLimit(kj::Duration limit) { setDeadline(timer.now() + limit); }
+  void setDeadline(kj::TimePoint stopAt) {
     KJ_REQUIRE(!closed && deadline == kj::none, "lease already has a deadline");
-    const auto stopAt = timer.now() + limit;
     deadline = stopAt;
     expire = timer.atTime(stopAt).then([this]() { close(); }).eagerlyEvaluate(nullptr);
   }

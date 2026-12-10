@@ -12,6 +12,8 @@ struct NativeStartReport {
   bool submitted = false;
   bool admitted = false;
   bool hasOutcomes = false;
+  bool responseEnded = false;
+  int64_t responseEndedAtNanos = 0;
   NativeOpenSnapshot outcomes;
   PreExecutionRefusal refusal = PreExecutionRefusal::NONE;
   // Only locally generated refusal reasons enter this channel, never arbitrary
@@ -24,8 +26,9 @@ struct NativeStartReport {
   kj::StringPtr refusalMessage() const { return kj::StringPtr(refusalText.data(), refusalSize); }
 };
 
-// Reports native submission/acceptance/receipts, not HTTP admission, response completion,
-// or budget release. A sender is moved to its transport owner before use. Its
+// Reports native submission/acceptance/receipts and HTTP response-end time,
+// not HTTP admission, backend completion or budget release. A sender is moved
+// to its transport owner before use. Its
 // activated Source can be shared by callbacks on THAT owner, never concurrently
 // mutated by multiple event loops. Only the reserved queue crosses owners.
 class NativeStartReports {
@@ -37,7 +40,7 @@ public:
     Source& operator=(const Source&) = delete;
     ~Source() noexcept {
       // Includes a grant abandoned before activation. Terminal means no more
-      // start notifications; it says nothing about the execution's outcome.
+      // producer notifications; it does not release the invocation budget.
       queue->publish(id, ++revision, report, true);
     }
     bool submitted() {
@@ -70,6 +73,12 @@ public:
       std::copy(message.begin(), message.end(), report.refusalText.begin());
       report.refusalSize = message.size();
       report.refusal = reason;
+      return queue->publish(id, ++revision, report);
+    }
+    bool responseEnded(int64_t observedAtNanos) {
+      if (report.responseEnded) return false;
+      report.responseEnded = true;
+      report.responseEndedAtNanos = observedAtNanos;
       return queue->publish(id, ++revision, report);
     }
     ExecutionReturnId identity() const { return id; }

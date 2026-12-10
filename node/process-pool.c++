@@ -1352,7 +1352,8 @@ class ControlNativeStarts {
     ExecutionReturnId id;
     std::weak_ptr<ProcessCall> call;
     std::weak_ptr<NativeInvocationOutcomes> outcomes;
-    bool submitted = false, admitted = false, refused = false;
+    bool submitted = false, admitted = false, refused = false, responseEnded = false;
+    std::shared_ptr<RequestLease> requestLease;
   };
 public:
   explicit ControlNativeStarts(std::shared_ptr<NativeExecutionByteBudget> memory): reports(std::move(memory)) {}
@@ -1365,24 +1366,37 @@ public:
     pending.emplace(id.ticket, Pending{id, call, call->nativeOutcomes});
     return sender;
   }
+  void bindRequestLease(ExecutionReturnId id, std::shared_ptr<RequestLease> lease) {
+    auto found = pending.find(id.ticket);
+    KJ_REQUIRE(found != pending.end() && found->second.id == id && !found->second.requestLease,
+        "request lease must bind to its reserved operation before native open");
+    found->second.requestLease = std::move(lease);
+  }
   void drain() {
     while (auto update = reports.take()) {
       auto found = pending.find(update->id.ticket);
       if (found == pending.end()) continue;
       KJ_ASSERT(found->second.id == update->id);
       const bool submitted = found->second.submitted, admitted = found->second.admitted;
-      const bool refused = found->second.refused;
+      const bool refused = found->second.refused, responseEnded = found->second.responseEnded;
+      auto requestLease = found->second.requestLease;
       auto call = found->second.call.lock();
       auto outcomes = found->second.outcomes.lock();
       found->second.submitted = update->report.submitted;
       found->second.admitted = update->report.admitted;
       found->second.refused = update->report.refusal != PreExecutionRefusal::NONE;
+      found->second.responseEnded = update->report.responseEnded;
       if (update->terminal) pending.erase(found);
       // Execution diagnostics can outlive ProcessCall (for example, a receipt
       // arriving after its caller timed out). Never overwrite response-owned
       // httpStatus/resultUncertain with transport defaults or a delayed reply.
       if (outcomes && update->report.hasOutcomes)
         static_cast<NativeOpenSnapshot&>(*outcomes) = update->report.outcomes;
+      // The tree lease can outlive its ProcessCall. Preserve the producer's
+      // deadline even if CONTROL did not consume until after call destruction.
+      if (requestLease && update->report.responseEnded && !responseEnded)
+        requestLease->beginDrainAt(kj::origin<kj::TimePoint>() +
+            update->report.responseEndedAtNanos * kj::NANOSECONDS);
       if (!call) continue;
       KJ_ASSERT(call->invocationSequence == update->id.invocationSequence &&
           call->generation == update->id.processGeneration);
@@ -4119,6 +4133,8 @@ OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string 
   call->nativeOpened = true;
   auto p = call->process;
   auto receiver = impl->nativeStarts;
+  const bool hasRequestLease = requestLease != nullptr;
+  if (nativeStart) receiver->bindRequestLease(nativeStart->identity(), requestLease);
   // The legacy adapter still runs on CONTROL and consumes immediately, keeping
   // submission/refusal/pressure ordering unchanged. A future accepting adapter
   // may capture only nativeStart; this receiver must never cross that boundary.
@@ -4162,6 +4178,10 @@ OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string 
   auto result = p->runtime->open(std::move(descriptor), std::move(nativeProps), kj::mv(budgetLifetime),
       std::move(submitted), std::move(refused), threadedSql, std::move(requestLease),
       std::move(operation), std::move(pendingDurableAdmission));
+  if (nativeStart && hasRequestLease) result.responseCompleted = [nativeStart, receiver](int64_t observedAtNanos) {
+    nativeStart->responseEnded(observedAtNanos);
+    receiver->drain();
+  };
   result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_([call](kj::Exception&& error) -> kj::Promise<void> {
     return call->rejectAfterCrash(kj::mv(error));
   }).attach(std::shared_ptr<ProcessCall>(call));

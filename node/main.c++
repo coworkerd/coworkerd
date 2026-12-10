@@ -10337,9 +10337,11 @@ public:
           kj::mv(workerService).attach(kj::mv(getHttp), kj::mv(opened.ready)), method,
           kj::mv(url), kj::mv(headers), requestBody, response, coworkerd::HttpRelayHooks{
         .headers = [timing](uint) { pathMark(timing, "response-headers"); },
-        .complete = [requestLease] {
+        .complete = [requestLease, completed = std::move(opened.responseCompleted), &timer = server.clock()] {
           const auto completedAt = wallTimeMsForTest();
-          requestLease->beginDrain();
+          const auto observedAt = timer.now();
+          if (completed) completed((observedAt - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
+          else requestLease->beginDrainAt(observedAt);
           return completedAt;
         },
         .lateFailure = [this, target = std::move(target)](const kj::Exception& error, uint64_t completedAt) {

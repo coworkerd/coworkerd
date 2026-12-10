@@ -360,6 +360,75 @@ void nativeOpenReports() {
   KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
 }
 
+void responseEndReports() {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  const auto origin = kj::origin<kj::TimePoint>();
+  kj::TimerImpl clock(origin);
+  constexpr int64_t observed = 1'500'000'123;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(4 * NativeStartReports::RECORD_BYTES);
+  NativeStartReports reports(memory);
+  std::vector<NativeStartReports::Sender> senders;
+  std::vector<ExecutionReturnId> ids;
+  for (size_t i = 0; i < 4; ++i) {
+    auto sender = reports.reserve(i + 1, i + 10, 7);
+    KJ_REQUIRE(sender.has_value()); ids.push_back(sender->identity());
+    senders.push_back(std::move(*sender));
+  }
+  const auto full = memory->snapshot();
+  KJ_REQUIRE(!reports.reserve(5, 15, 7).has_value());
+  std::latch published(4), finish(1);
+  std::vector<std::thread> owners;
+  for (auto& sender: senders) owners.emplace_back([&, sender = std::move(sender)]() mutable {
+    auto source = std::move(sender).activate();
+    source->submitted(); source->admitted();
+    KJ_REQUIRE(source->responseEnded(observed));
+    KJ_REQUIRE(!source->responseEnded(observed + 60'000'000'000),
+        "a duplicate response end cannot move the original timestamp");
+    published.count_down(); finish.wait();
+  });
+  // A paused CONTROL must not prevent the producer from publishing at full
+  // budget. No KJ object, lease, timer, or callback crosses to these producers.
+  published.wait();
+  KJ_REQUIRE(memory->snapshot() == full);
+  RequestLease live(clock), expired(clock), fixed(clock), abandoned(clock);
+  fixed.startFixed(15 * kj::MINUTES);
+  abandoned.abandon(5 * kj::SECONDS);
+  auto waiting = live.whenPendingCallInterrupted();
+  auto closing = live.whenClosing();
+  clock.advanceTo(origin + 20 * kj::SECONDS);
+  std::array<RequestLease*, 4> leases{&live, &expired, &fixed, &abandoned};
+  std::set<uint64_t> seen;
+  while (auto update = reports.take()) {
+    const auto i = update->id.invocationSequence - 1;
+    KJ_REQUIRE(update->id == ids[i] && !update->terminal && seen.insert(i).second);
+    KJ_REQUIRE(update->report.responseEnded && update->report.responseEndedAtNanos == observed);
+    KJ_REQUIRE(update->report.submitted && update->report.admitted);
+    if (i != 1) leases[i]->beginDrainAt(origin + update->report.responseEndedAtNanos * kj::NANOSECONDS);
+  }
+  KJ_REQUIRE(seen.size() == 4 && closing.poll(waitScope) && !waiting.poll(waitScope));
+  KJ_REQUIRE(std::abs(live.remainingMs() - 11'500.000123) < 0.000001);
+  KJ_REQUIRE(fixed.remainingMs() == 880'000 && abandoned.isClosed() && abandoned.wasAbandoned());
+  clock.advanceTo(origin + observed * kj::NANOSECONDS + REQUEST_DRAIN_LIMIT);
+  KJ_REQUIRE(live.whenClosed().poll(waitScope) && waiting.poll(waitScope));
+  // Terminal delivery may be delayed even longer than the entire drain limit.
+  clock.advanceTo(origin + 90 * kj::SECONDS);
+  finish.count_down();
+  for (auto& owner: owners) owner.join();
+  seen.clear();
+  while (auto update = reports.take()) {
+    const auto i = update->id.invocationSequence - 1;
+    KJ_REQUIRE(update->terminal && update->id == ids[i] && seen.insert(i).second);
+    KJ_REQUIRE(update->report.responseEndedAtNanos == observed);
+    leases[i]->beginDrainAt(origin + update->report.responseEndedAtNanos * kj::NANOSECONDS);
+  }
+  KJ_REQUIRE(seen.size() == 4 && reports.size() == 0);
+  KJ_REQUIRE(live.isClosed() && expired.isClosed() && abandoned.isClosed());
+  KJ_REQUIRE(expired.whenClosing().poll(waitScope) && expired.whenPendingCallInterrupted().poll(waitScope));
+  KJ_REQUIRE(fixed.remainingMs() == 810'000, "response reporting must not replace a fixed alarm deadline");
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+}
+
 void nativeRefusalReports() {
   constexpr char memoryReason[] = "ordinary admission resource unavailable: memory";
   const std::array<std::string, 8> reasons = {
@@ -3281,6 +3350,7 @@ int main(int argc, char* argv[]) {
   else if (name == "native-open-reports") nativeOpenReports();
   else if (name == "native-start-reports") nativeStartReports();
   else if (name == "native-refusal-reports") nativeRefusalReports();
+  else if (name == "response-end-reports") responseEndReports();
   else if (name == "execution-progress-snapshots") executionProgressSnapshots();
   else if (name == "execution-completion-reservations") executionCompletionReservations();
   else if (name == "execution-budget-return-lifecycle") executionBudgetReturnLifecycle();
