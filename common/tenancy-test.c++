@@ -37,7 +37,7 @@ void records() {
   auto cleared = record(R"(,"outbound":null,"egress":{"privateNetwork":false})");
   KJ_REQUIRE(!cleared.outbound && !cleared.privateNetwork);
   auto minimal = record(R"(,"outbound":{"worker":"platform/policy"})");
-  KJ_REQUIRE(minimal.outbound && minimal.outbound->worker == "platform/policy" &&
+  KJ_REQUIRE(minimal.outbound.has_value() && minimal.outbound->worker == "platform/policy" &&
       minimal.outbound->entrypoint.empty() && minimal.outbound->params == "{}");
   auto full = record(R"(,"outbound":{"worker":"platform/policy","entrypoint":"Policy","params":{"list":["api.example",null,true,3],"nested":{"name":"客户"}}},"egress":{"privateNetwork":true})");
   auto roundTrip = decodeTenantRecord(tenantRecordJson(full));
@@ -58,7 +58,7 @@ void records() {
   manifest.record = full;
   manifest.writer = {"node", "generation", 1};
   auto restored = decodeTenantManifest(tenantManifestJson(manifest));
-  KJ_REQUIRE(restored.record && restored.record->outbound == full.outbound && restored.record->privateNetwork);
+  KJ_REQUIRE(restored.record.has_value() && restored.record->outbound == full.outbound && restored.record->privateNetwork);
   KJ_REQUIRE(sameContent(manifest, restored));
   restored.record->outbound->params = "{}";
   KJ_REQUIRE(!sameContent(manifest, restored), "policy changes must publish a new manifest");
@@ -119,7 +119,7 @@ void bounds() {
     return value;
   };
   auto deepest = record(prefix + nested(MAX_OUTBOUND_PARAMS_DEPTH) + "}");
-  KJ_REQUIRE(deepest.outbound);
+  KJ_REQUIRE(deepest.outbound.has_value());
   TenantManifest manifest;
   manifest.tenant = "customer";
   manifest.record = deepest;
