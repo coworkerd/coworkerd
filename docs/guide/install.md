@@ -900,7 +900,7 @@ the API is `/v1/tenants/...` (the control plane, compose's `apiserver` service, 
 
 | Tenant quota (`--quota name=value`) | Default | Where it is enforced |
 | --- | --- | --- |
-| `workers`, `versionsPerWorker` | 100, 50 | In the control plane when a new version is uploaded, and `workers` also when a secret is set for a Worker the tenant does not have yet (when full, delete old versions first: the first version does no automatic cleanup) |
+| `workers`, `versionsPerWorker` | 100, 50 | In the control plane when a new version is uploaded, and `workers` also when a secret is set for a Worker the tenant does not have yet. When full, delete an inactive version with `cowctl versions delete <version>`, or stop serving a Worker and delete its versions with `cowctl remove --versions`; both ask for confirmation unless `--yes` is given. To free its `workers` quota place, also delete each remaining secret with `cowctl secret delete <NAME>`. A Worker with a Durable Object namespace keeps its place even after the namespace is marked deleting; ask the administrator for a higher `workers` quota. Versions are not cleaned up automatically. |
 | `packageBytes`, `assetFiles`, `assetBytes` | 160 MiB, 20000, 100 MiB | In the control plane on upload |
 | `secrets`, `hostnames` | 1000, 100 | In the control plane when a secret is set or a hostname registered |
 | `logLinesPerSecond`, `logBufferBytes` | 100, 1 MiB | On each node, per tenant (lines over the limit are counted in `[dropped]`; requests are not affected) |

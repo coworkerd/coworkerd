@@ -120,7 +120,10 @@ curl http://127.0.0.1:18080/acme/hello-world
 
 The first request above returns `Hello again!`; the request after the rollback returns `Hello from Coworkerd!`.
 
-Each `deploy` is a new version (`v1`, `v2`, ...; `--version` names it yourself), and old versions are kept (the number of versions kept per Worker is a tenant quota; when it is full, delete old ones first with the API's `DELETE /v1/tenants/{t}/workers/{w}/versions/{v}`: `cowctl` has no command for it);
+Each `deploy` is a new version (`v1`, `v2`, ...; `--version` names it yourself), and old versions are kept. Their number per Worker is a tenant quota; when it is full, delete an inactive version with `cowctl versions delete <version>`. The command asks you to type the version to confirm (`--yes` skips the question), and reports how many stored objects the control plane deleted, kept because they are shared, or deferred for its later cleanup. The active version cannot be deleted: activate another with `cowctl rollback <version>`, or stop serving the Worker with `cowctl remove`, first.
+
+`cowctl remove --versions` stops serving the Worker and deletes its versions; secrets and Durable Object namespaces stay. To free its `workers` quota place, delete each remaining secret with `cowctl secret delete <NAME>`; a Worker with a Durable Object namespace keeps its place even after the namespace is marked deleting, so ask the administrator for a higher quota. It asks you to type the Worker's name to confirm (`--yes` skips the question). If cleanup fails part way, the command names the versions whose deletion is not confirmed and exits with an error. Repeat it to continue from the versions the control plane still lists. Without `--versions`, `cowctl remove` keeps the versions.
+
 `rollback <version>` makes it the active version again (again trial-loading first). `deploy --no-activate` only uploads, without switching and without a trial load (the version is trial-loaded when it is activated) and without a route (it refuses `--route`); switch to it later with `rollback`.
 
 ```text
