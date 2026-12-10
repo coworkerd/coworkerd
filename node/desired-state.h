@@ -32,6 +32,7 @@ public:
   // Every forwarding loop keeps its own reader. Routing is available after
   // start(), and a reader need not access the catalog or the tenant index.
   IngressRoutingPublication::Reader ingressRoutingReader() const { return IngressRoutingPublication::Reader(routing); }
+  const IngressRoutingPublication& ingressRoutingPublication() const { return routing; }
   virtual std::shared_ptr<const VersionDefinition> find(
       const VersionPin& pin, std::string& reason) const = 0;
   virtual std::shared_ptr<const VersionDefinition> exact(

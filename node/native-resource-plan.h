@@ -123,9 +123,10 @@ public:
   using Totals = std::array<uint64_t, static_cast<size_t>(NativeExecutionBytes::COUNT)>;
   explicit NativeExecutionByteBudget(uint64_t limit): limit(limit) {}
 
-  Totals snapshot() const { return byKind; }
-  Totals peak() const { return peakByKind; }
+  Totals snapshot() const { std::lock_guard lock(mutex); return byKind; }
+  Totals peak() const { std::lock_guard lock(mutex); return peakByKind; }
   bool reserve(NativeExecutionBytes kind, uint64_t bytes) {
+    std::lock_guard lock(mutex);
     if (bytes > limit - used) return false;
     used += bytes;
     byKind[static_cast<size_t>(kind)] += bytes;
@@ -134,6 +135,7 @@ public:
     return true;
   }
   void release(NativeExecutionBytes kind, uint64_t bytes) {
+    std::lock_guard lock(mutex);
     auto& reserved = byKind[static_cast<size_t>(kind)];
     KJ_ASSERT(bytes <= reserved && bytes <= used);
     reserved -= bytes;
@@ -142,7 +144,8 @@ public:
 
   const uint64_t limit;
 private:
-  // All owners of this ledger run on the process pool's node loop.
+  // Forwarding requests reserve before crossing to the control owner.
+  mutable std::mutex mutex;
   uint64_t used = 0;
   Totals byKind{};
   Totals peakByKind{};

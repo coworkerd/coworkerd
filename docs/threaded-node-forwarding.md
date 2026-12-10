@@ -2,7 +2,7 @@
 
 With one forwarding loop per CPU, a comparable four-vCPU node is expected to serve **1,000–1,400 one-row reads/s from one warm database**. A single forwarding thread currently caps this path at about 740 reads/s in #94. Removing that shared cap exposes the database's own home as the next single-database limit. Its busiest thread took 0.631 ms CPU per read in #151, equivalent to about 1,580 reads/s at one full core. The lower estimated product range allows for CPU shared with forwarding and the ordinary process. [Database throughput study](database-throughput.md) · [Product profile](node-main-thread-profile.md#dispatch-descriptor-cpu) · [Separate home profile #195](https://github.com/coworkerd/coworkerd/issues/195)
 
-Design for [#95](https://github.com/coworkerd/coworkerd/issues/95). The first implementation keeps both passes of a nested invocation for placement, admission, leases, accounting, and durability. Membership, deployment decisions, the tenant index, and shard ownership stay on the main control loop. Use one implementation parameterized by loop count. A count of one runs the same path for diagnosis. Once the design is agreed, the steps can be built and reviewed for **0.6.3**. They merge after **0.6.2** is released. This PR supplies the design and prototype evidence. [Maintainer's rulings and release order](https://github.com/coworkerd/coworkerd/pull/193#issuecomment-7248392817)
+Design for [#95](https://github.com/coworkerd/coworkerd/issues/95). The first implementation keeps both passes of a nested invocation for placement, admission, leases, accounting, and durability. Membership, deployment decisions, the tenant index, and shard ownership stay on the main control loop. Use one implementation parameterized by loop count. A count of one runs the same path for diagnosis. The remaining ownership changes are being implemented in **0.6.4**, after the 0.6.3 release. The earlier increments supply the publication, lease and ingress-loop foundations; they do not yet move the whole request path off the control loop. [Maintainer's rulings and release order](https://github.com/coworkerd/coworkerd/pull/193#issuecomment-7248392817)
 
 The one-loop node spends 0.296 ms of main-thread CPU per plain reply, 0.876 ms per no-op object call, 1.030 ms per one-row read, and 1.140 ms per confirmed insert in the paired #151 product runs. The bare HTTP forwarder spent 0.078–0.105 ms of its own CPU. Most of the difference cannot be removed by changing how the listeners accept. Moving the work preserves the policy points and gives independent connections independent schedulers. Envoy uses this pattern for downstream affinity and per-loop upstream pools. [Product profile](node-main-thread-profile.md#dispatch-descriptor-cpu) · [Envoy threading model](https://www.envoyproxy.io/docs/envoy/v1.38.5/intro/arch_overview/intro/threading_model) · [Envoy connection lifecycle](https://www.envoyproxy.io/docs/envoy/latest/intro/life_of_a_request)
 
@@ -267,3 +267,43 @@ Before making dedicated forwarding the default, track the following cutover work
 Moving blocking file work away from today's loop remains necessary. Retain the file-only change, including its crash checks, order of side-file deletion, file and directory syncs and atomic replacements. Recovery workers return immutable results to the durability owner. They leave request threads available and avoid blocking that owner while it decides confirmation. The observed 24.308 and 37.767 ms candidate pauses on the busy-disk run occurred during predecessor tail collection. The 21.730 ms traced repeat implicated `fetchTails` and record decoding/encoding. It still belongs to #22's CPU slicing work or a separately reviewed handoff to a worker. [#22 file-I/O PR](https://github.com/coworkerd/coworkerd/pull/191) · [#22 measurements](https://github.com/coworkerd/coworkerd/issues/22#issuecomment-7247010993) · [Maintainer sequencing](https://github.com/coworkerd/coworkerd/issues/22#issuecomment-7247025497)
 
 An established plain request with a valid view and a warm generation continues while the main loop is busy. A request waiting for a new view or revocation result, cold generation, shard transition, or object preparation still pays the corresponding control-queue delay. A write waiting for the durability owner also pays that owner's queue and storage delay. Shared CPU or disk pressure can affect every loop. Measure all loop gaps and per-owner queue wait during a busy-disk takeover, sampling state every five seconds. Put ordinary warm traffic, unaffected-object reads, and reads and writes for the recovering shard in the same trace with their wait reasons. Keep #22's 20 ms recovery-loop gate and replication/ownership regressions visible. Forwarding progress elsewhere cannot substitute for the remaining recovery attribution or crash evidence.
+
+### Forwarder-owned route selection
+
+Each opt-in forwarding loop has its own reader of the immutable routing publication.
+Before it retains a selection, it reserves the request's metadata from the node's existing
+`NativeExecutionByteBudget`, under `INGRESS`. This is the same shared budget used by the
+control owner and native execution metadata; it is not a separate allowance per loop.
+Each request charges at least 4 KiB plus its URL, host, path and header allowance, so a
+control loop that stops consuming cannot accumulate an unbounded number of selections.
+The ledger serializes reservations, releases and snapshots across owners. Descriptor
+pressure is also checked before selection. Excess requests receive `503 OVERLOADED`,
+with `dispatched: false` and `retryable: true`, without waiting for the control loop.
+Both paths use the same rejection formatter, including observation and expiry timestamps.
+Each loop counts its refusals atomically; the control owner folds them into the existing
+`refusal|localIngress|OVERLOADED` counter and refusal log rows every 100 ms while it can
+make progress, and once more after drain. It never reads mutable control state to refuse.
+
+A node-private capability hands the request over by a single-use ticket. The ticket
+names an owned selection and its version/closure pins; it is not taken from an HTTP
+header. Its mailbox holds a weak reference while the sending request owns the record.
+Cancellation removes the ticket and returns its memory credit when the last owner
+releases it. The selected version is retained across a later routing publication.
+At consumption the control owner checks that the Worker still exists and is valid and
+that its tenant is still served. A snapshot grants neither of those permissions.
+Management traffic still uses the control service.
+
+This increment retains the private HTTP/body adapter. Admission, placement, execution
+connections, Binding/peer entry, and durability remain control-owned. It does not satisfy
+the final warm-traffic/control-stall or throughput gates. Those need the subsequent owner
+moves, not a change to the default thread count. The historical root-count and whole-node
+memory-band thresholds in this design are not reinstated: 0.6.3 resource admission remains
+the authority.
+
+The forwarding component fixtures run at one, two and four loops. They change the Worker's
+active record or tenant status between selection and owner consumption, publish a new
+version while retaining the old request, race the last shared metadata credit, cancel a
+pending ticket, and hold the control event loop while a bounded set of requests receives
+memory and descriptor refusals. They verify complete response bodies and that periodic
+collection and drain count every refusal exactly once. Existing HTTP affinity, streaming, WebSocket, cancellation and drain
+checks run through the same handoff.
