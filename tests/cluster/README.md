@@ -59,6 +59,21 @@ For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally l
 `COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
 from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
 
+### Maximum WebSocket messages
+
+`websocket-maximum-message-local`, `websocket-maximum-message-forwarded`,
+`websocket-maximum-message-home-peer` and `websocket-maximum-message-two-peers` check
+32 MiB text and binary deliveries to an active Durable Object and again after its socket parks.
+The tests verify the actual ordinary and Durable execution nodes, every text chunk, the binary
+SHA-256, normal closing, and released frame reservations. Each case sends four messages with
+one outstanding at a time; it is a functional delivery check, not a throughput measurement.
+
+Each node has a 4 GiB container memory bound. The message, isolate, mailbox and node frame
+limits keep their defaults. The node derives each child memory allowance from its container
+budget and process count; the test reports that allowance. A smaller node can refuse a legal-size
+message when its process auxiliary-memory reservation has insufficient headroom. The 4 GiB
+test bound is not a minimum system requirement or a promise of delivery under memory pressure.
+
 ### Busy WebSocket handoff
 
 All twelve cases below run in the default suite:
