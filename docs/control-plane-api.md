@@ -180,7 +180,7 @@ Fields of `workers[].versions[]`:
 
 | Field | Meaning |
 | --- | --- |
-| `versionId` | Version name from the URL: letters, digits, `_`, `-`, `.`; not empty, `.` or `..`. |
+| `versionId` | Version name from the URL: at most 255 letters, digits, `_`, `-`, `.`; not empty, `.` or `..`. |
 | `format` | Set to `"v2"` for a module/asset package. Omission selects legacy `"v1"`. |
 | `mainModule` | Name of the entry module in `package.json`; its type must be `esm` or `cjs`. May be empty only for a package with static assets. |
 | `contentHash` | Lowercase 64-digit SHA-256 of the canonical package JSON described below, for `v2`. |
