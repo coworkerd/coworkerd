@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { assertStatus, eventually, json, request } from './cluster.mjs';
 import { trialLoadLimits, versionUploadLimits, versionActivationConcurrency } from './version-upload-limits.mjs';
 import { nodeModuleVerdicts } from './node-module-verdicts.mjs';
+import { nodeModuleGuide } from './node-module-guide.mjs';
 import { uploadArchive } from './upload-archive.mjs';
 
 function respondWith(value) {
@@ -6156,6 +6157,7 @@ export const cases = { 'version-provenance': versionProvenance, deployment, 'tri
   'upload-archive-example': uploadArchive,
   'version-upload-limits': versionUploadLimits, 'version-activation-concurrency': versionActivationConcurrency,
   'node-module-verdicts': nodeModuleVerdicts,
+  'node-module-guide': nodeModuleGuide,
   'module-registry-selection': moduleRegistrySelection, 'sql-atomicity': sqlAtomicity,
   'invocation-budgets': invocationBudgets, 'd1-invocation-budgets': d1InvocationBudgets, 'cpu-isolation': cpuIsolation,
   'process-replacement': processReplacement, 'log-quota': logQuota,
