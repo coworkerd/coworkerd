@@ -112,7 +112,8 @@ the error codes in [docs/guide/errors.md](docs/guide/errors.md).
 
 ## Contributing and security
 
-How to build, try a change on a local cluster and send it is in [CONTRIBUTING.md](CONTRIBUTING.md). To report a
+Anyone can take an open issue from the [roadmap](https://github.com/coworkerd/coworkerd/issues/23).
+[CONTRIBUTING.md](CONTRIBUTING.md) says how, and how to build, try a change on a local cluster and send it. To report a
 vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## License
