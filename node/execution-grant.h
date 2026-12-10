@@ -22,6 +22,7 @@ struct ExecutionGrant {
   std::string definitionHash;
   std::string descriptor;
   bool threadedSql;
+  bool ordinaryCpuHeadroom = false;
   std::shared_ptr<const ExecutionDestination> destination;
   std::shared_ptr<const ExecutionIncarnationPublication> nodeIncarnation;
   // Ordinary grants reserve this return before any transport can open.

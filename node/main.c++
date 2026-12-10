@@ -3379,6 +3379,7 @@ private:
     coworkerd::ExecutionGrant grant(invocationId, sequence, static_cast<uint64_t>(generation),
         process->processId, process->generation, version->definitionHash,
         std::string(descriptor.cStr(), descriptor.size()), threadedSql);
+    grant.ordinaryCpuHeadroom = process->ordinaryCpuHeadroom;
     grant.destination = process->executionDestination();
     grant.nodeIncarnation = runtime.executionIncarnationPublication();
     grant.budgetReturn = std::move(budgetReturn);

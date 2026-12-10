@@ -54,6 +54,52 @@ capnp::Capability::Client newExecutionBudgetToken(ExecutionBudgetReturns::Token 
   return kj::heap<ReturnedBudgetLifetime>(std::move(token));
 }
 
+OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
+    std::shared_ptr<capnp::MallocMessageBuilder> localProps,
+    std::shared_ptr<RequestLease> localLease, std::function<void()> afterReport) {
+  KJ_REQUIRE(!threadedDurable && !grant.threadedSql && grant.nativeStart && grant.budgetReturn,
+      "ordinary native transport requires reserved start and budget returns");
+  KJ_REQUIRE(grant.destinationMatches() && grant.destination == destination &&
+      grant.nodeIncarnation != nullptr && grant.nodeIncarnation == executionIncarnation,
+      "native execution grant names another destination or incarnation publication");
+  auto matches = [&](ExecutionReturnId id) {
+    return id.invocationSequence == grant.invocationSequence && id.leaseGeneration == grant.leaseGeneration &&
+        id.processGeneration == grant.processGeneration;
+  };
+  const auto id = grant.nativeStart->identity();
+  KJ_REQUIRE(matches(id) && matches(grant.budgetReturn->identity()) &&
+      grant.clientState && grant.clientState->identity() == id,
+      "native execution grant contains another operation's returns or client state");
+  auto source = std::move(*grant.nativeStart).activate();
+  auto flush = [afterReport = std::move(afterReport)] { if (afterReport) afterReport(); };
+  auto submitted = [source, flush] { source->submitted(); flush(); };
+  auto admitted = [source, flush] { source->admitted(); flush(); };
+  auto refused = [source, flush](PreExecutionRefusal reason, kj::StringPtr message) {
+    source->refused(reason, message); flush();
+  };
+  auto outcomes = [source, flush](const NativeOpenSnapshot& snapshot) { source->outcomes(snapshot); flush(); };
+  auto operation = std::make_shared<NativeExecutionState>(std::move(grant.invocationId),
+      grant.processGeneration, std::make_shared<NativeInvocationOutcomes>(), grant.ordinaryCpuHeadroom,
+      std::make_shared<NativeExecutionLifetime>(std::move(grant.clientState)),
+      std::move(admitted), std::move(outcomes));
+  auto result = open(std::move(grant.descriptor), std::move(localProps),
+      newExecutionBudgetToken(std::move(*grant.budgetReturn)), std::move(submitted), std::move(refused),
+      false, localLease, std::move(operation), {});
+  if (localLease) {
+    result.responseCompleted = [source, flush, localLease](int64_t at) {
+      source->responseEnded(at);
+      localLease->beginDrainAt(kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS);
+      flush();
+    };
+    result.requestReleased = [source, flush, localLease](int64_t at) {
+      source->requestReleased(at);
+      localLease->abandonAt(kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS);
+      flush();
+    };
+  }
+  return result;
+}
+
 // An ordinary invocation's RPC export keeps its connection alive through its existing drain.
 // Durable objects report drain independently over the generation's parent socket.
 class ThreadedBudgetLifetime final: public v1::rpc::InvocationBudgetLifetime::Server {

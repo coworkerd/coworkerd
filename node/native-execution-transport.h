@@ -1,6 +1,7 @@
 #pragma once
 
 #include "execution-event.h"
+#include "execution-grant.h"
 #include "execution-budget-returns.h"
 #include "execution-destination.h"
 #include "execution-incarnation.h"
@@ -55,6 +56,14 @@ public:
       active += execution.socket->activeWriteBytes();
     }
   }
+  // Consumes only the owned ordinary grant. Props, lease, and report observer
+  // are constructed on THIS transport owner, never transferred from CONTROL.
+  // The legacy CONTROL adapter supplies an immediate local report drain; an
+  // accepting owner leaves that observer empty and uses the reserved channel.
+  OpenEvent openGranted(ExecutionGrant grant,
+      std::shared_ptr<capnp::MallocMessageBuilder> localProps = {},
+      std::shared_ptr<RequestLease> localLease = {}, std::function<void()> afterReport = {});
+
   kj::Promise<v1::rpc::EventDispatcher::Client> openThreaded(std::string ownedDescriptor,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
       std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,

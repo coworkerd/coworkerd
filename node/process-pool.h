@@ -234,9 +234,7 @@ private:
   OpenEvent openOwned(std::shared_ptr<ProcessCall> call, std::string descriptor,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
       kj::Maybe<capnp::Capability::Client> budgetLifetime, bool threadedSql,
-      std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission,
-      std::shared_ptr<NativeStartReports::Source> nativeStart = {},
-      std::shared_ptr<const ExecutionClientState> clientState = {});
+      std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission);
 
   std::shared_ptr<ProcessGeneration> ordinaryProcess(const std::string& worker, bool quarantine) const;
   std::shared_ptr<ProcessCall> admitDurableAttempt(std::shared_ptr<ProcessGeneration> process);

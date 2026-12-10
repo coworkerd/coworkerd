@@ -4075,26 +4075,27 @@ OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionG
   validateExecutionGrant(call, grant);
   KJ_REQUIRE(call->executionTracked && call->trackedLeaseGeneration == grant.leaseGeneration,
       "execution grant has no matching tracked lease");
-  std::shared_ptr<NativeStartReports::Source> nativeStart;
   if (grant.nativeStart) {
-    const auto id = grant.nativeStart->identity();
-    KJ_REQUIRE(id.invocationSequence == grant.invocationSequence && id.leaseGeneration == grant.leaseGeneration &&
-        id.processGeneration == grant.processGeneration, "execution grant has another operation's start reports");
-    KJ_REQUIRE(grant.clientState != nullptr && grant.clientState == call->clientState &&
-        grant.clientState->identity() == id, "execution grant has another operation's client state");
-    nativeStart = std::move(*grant.nativeStart).activate();
+    KJ_REQUIRE(!call->finished && !call->nativeOpened && !call->threadedDurableRole() &&
+        budgetLifetime == kj::none && !pendingDurableAdmission,
+        "ordinary native grant must consume a live tracked operation exactly once");
+    KJ_REQUIRE(grant.clientState == call->clientState && call->nativeOutcomes &&
+        call->nativeOutcomes->openCount == 0, "ordinary grant has another or already opened control record");
+    auto receiver = impl->nativeStarts;
+    receiver->bindRequestLease(grant.nativeStart->identity(), requestLease);
+    call->nativeOpened = true;
+    auto result = call->process->runtime->openGranted(std::move(grant), std::move(nativeProps),
+        std::move(requestLease), [receiver] { receiver->drain(); });
+    // Crash classification and ProcessCall lifetime stay outside the transport.
+    result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_(
+        [call](kj::Exception&& error) -> kj::Promise<void> { return call->rejectAfterCrash(kj::mv(error)); })
+        .attach(std::shared_ptr<ProcessCall>(call));
+    return result;
   }
-  if (grant.budgetReturn) {
-    const auto id = grant.budgetReturn->identity();
-    KJ_REQUIRE(id.invocationSequence == grant.invocationSequence && id.leaseGeneration == grant.leaseGeneration &&
-        id.processGeneration == grant.processGeneration, "execution grant has another operation's budget return");
-    KJ_REQUIRE(budgetLifetime == kj::none, "ordinary grant has two budget return owners");
-    budgetLifetime = newExecutionBudgetToken(std::move(*grant.budgetReturn));
-  }
-  // Move the grant payload through to the async send's coroutine frame.
+  KJ_REQUIRE(!grant.budgetReturn, "durable grant cannot carry an ordinary budget return");
   return openOwned(std::move(call), std::move(grant.descriptor),
       std::move(nativeProps), kj::mv(budgetLifetime), grant.threadedSql,
-      std::move(requestLease), std::move(pendingDurableAdmission), std::move(nativeStart), std::move(grant.clientState));
+      std::move(requestLease), std::move(pendingDurableAdmission));
 }
 OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, kj::StringPtr descriptor, const std::string& hash,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
@@ -4125,69 +4126,19 @@ void ProcessPool::beginExecutionTracking(const std::shared_ptr<ProcessCall>& cal
 OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string descriptor,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
     kj::Maybe<capnp::Capability::Client> budgetLifetime, bool threadedSql,
-    std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission,
-    std::shared_ptr<NativeStartReports::Source> nativeStart,
-    std::shared_ptr<const ExecutionClientState> clientState) {
+    std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
   KJ_REQUIRE(call->executionTracked && !call->finished && !call->nativeOpened,
       "native open must consume a live tracked operation exactly once");
   call->nativeOpened = true;
-  auto p = call->process;
-  auto receiver = impl->nativeStarts;
-  const bool hasRequestLease = requestLease != nullptr;
-  if (nativeStart) receiver->bindRequestLease(nativeStart->identity(), requestLease);
-  // The legacy adapter still runs on CONTROL and consumes immediately, keeping
-  // submission/refusal/pressure ordering unchanged. A future accepting adapter
-  // may capture only nativeStart; this receiver must never cross that boundary.
-  std::function<void()> submitted = nativeStart
-      ? std::function<void()>([nativeStart, receiver] { nativeStart->submitted(); receiver->drain(); })
-      : std::function<void()>([call] { call->noteNativeSubmitted(); });
-  std::function<void()> admitted = nativeStart
-      ? std::function<void()>([nativeStart, receiver] { nativeStart->admitted(); receiver->drain(); })
-      : std::function<void()>([call] { call->noteNativeAdmitted(); });
-  auto outcomes = call->nativeOutcomes;
-  std::shared_ptr<NativeExecutionLifetime> nativeLifetime;
-  std::function<void(const NativeOpenSnapshot&)> publishOutcomes;
-  if (nativeStart) {
-    KJ_REQUIRE(clientState != nullptr && clientState->identity() == nativeStart->identity());
-    nativeLifetime = std::make_shared<NativeExecutionLifetime>(std::move(clientState));
-    KJ_REQUIRE(outcomes != nullptr, "ordinary native execution has no diagnostics record");
-    outcomes = std::make_shared<NativeInvocationOutcomes>(*outcomes);
-    publishOutcomes = [nativeStart, receiver](const NativeOpenSnapshot& snapshot) {
-      nativeStart->outcomes(snapshot);
-      receiver->drain();
-    };
-  } else {
-    nativeLifetime = std::shared_ptr<NativeExecutionLifetime>(call, &call->nativeLifetime);
-  }
   auto operation = std::make_shared<NativeExecutionState>(call->invocationId, call->generation,
-      std::move(outcomes), call->ordinaryCpuHeadroom,
-      std::move(nativeLifetime),
-      std::move(admitted), std::move(publishOutcomes));
-  // Ordinary lifetime/diagnostics no longer alias ProcessCall. Cancellation can
-  // still observe its published upgrade after this coroutine returns. Durable
-  // SQL and load adapters keep their original local lifetime storage.
-  // From this send onward, a lost connection or a dead child is never retried.
-  std::function<void(PreExecutionRefusal, kj::StringPtr)> refused = nativeStart
-      ? std::function<void(PreExecutionRefusal, kj::StringPtr)>(
-          [nativeStart, receiver](PreExecutionRefusal reason, kj::StringPtr message) {
-        nativeStart->refused(reason, message);
-        receiver->drain();
-      })
-      : std::function<void(PreExecutionRefusal, kj::StringPtr)>(
-          [call](PreExecutionRefusal reason, kj::StringPtr message) { call->noteNativeRefused(reason, message); });
-  auto result = p->runtime->open(std::move(descriptor), std::move(nativeProps), kj::mv(budgetLifetime),
-      std::move(submitted), std::move(refused), threadedSql, std::move(requestLease),
-      std::move(operation), std::move(pendingDurableAdmission));
-  if (nativeStart && hasRequestLease) {
-    result.responseCompleted = [nativeStart, receiver](int64_t observedAtNanos) {
-      nativeStart->responseEnded(observedAtNanos);
-      receiver->drain();
-    };
-    result.requestReleased = [nativeStart, receiver](int64_t observedAtNanos) {
-      nativeStart->requestReleased(observedAtNanos);
-      receiver->drain();
-    };
-  }
+      call->nativeOutcomes, call->ordinaryCpuHeadroom,
+      std::shared_ptr<NativeExecutionLifetime>(call, &call->nativeLifetime),
+      [call] { call->noteNativeAdmitted(); });
+  // Durable, load and trial adapters remain CONTROL-local.
+  auto result = call->process->runtime->open(std::move(descriptor), std::move(nativeProps), kj::mv(budgetLifetime),
+      [call] { call->noteNativeSubmitted(); },
+      [call](PreExecutionRefusal reason, kj::StringPtr message) { call->noteNativeRefused(reason, message); },
+      threadedSql, std::move(requestLease), std::move(operation), std::move(pendingDurableAdmission));
   result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_([call](kj::Exception&& error) -> kj::Promise<void> {
     return call->rejectAfterCrash(kj::mv(error));
   }).attach(std::shared_ptr<ProcessCall>(call));
