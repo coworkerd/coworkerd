@@ -387,14 +387,16 @@ void actorBudget() {
                 ++policies;
                 KJ_REQUIRE(charged.actorBudget.has_value());
                 KJ_REQUIRE(charged.actorBudget->remaining == (kind == "live" ? 3 : 2));
-                return EgressPolicyDispatch{kj::heap<Policy>([&](const kj::HttpHeaders&, kj::HttpService::Response& response) {
+                return EgressPolicyDispatch{kj::heap<Policy>([&](const kj::HttpHeaders&, kj::HttpService::Response& response)
+                    -> kj::Promise<void> {
                   auto output = response.send(200, "OK", kj::HttpHeaders(table), uint64_t{0});
-                  return kj::Promise<void>(kj::READY_NOW).attach(kj::mv(output));
+                  co_return;
                 }), "v1"};
               };
             }
             return route;
           });
+      auto updates = service.run().eagerlyEvaluate(nullptr);
       kj::HttpHeaders headers(table);
       headers.add("x-coworkerd-egress-source", kj::str(
           "fixture {\"workerId\":\"customer/actor\",\"versionId\":\"v1\",\"invocationId\":\"",
