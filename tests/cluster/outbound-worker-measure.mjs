@@ -10,6 +10,7 @@ export const outboundMeasureOptions = {
   budgetLifetime: {
     tenant: 'outbound-measure-source', leaseMs: 30_000, originTimeoutMs: 5000,
     originSource: `let count = 0; require('node:http').createServer((request, response) => {
+      response.setHeader('Connection', 'close');
       if (request.url === '/stats') { response.end(String(count)); return; }
       ++count; response.end('x'.repeat(256));
     }).listen(8080, '0.0.0.0');`,
@@ -50,6 +51,13 @@ export async function outboundWorkerMeasure(cluster) {
   };
   const received = async () => Number((await cluster.compose(['exec', '-T', 'budget-origin', 'node', '-e',
     "fetch('http://127.0.0.1:8080/stats').then(r => r.text()).then(console.log)"])).trim());
+  const nodeTcp = async () => {
+    const raw = await cluster.compose(['exec', '-T', node, 'cat', '/proc/net/tcp'],
+      {maxBuffer: 16 * 1024 * 1024});
+    const rows = raw.split('\n').slice(1).map(line => line.trim().split(/\s+/))
+      .filter(fields => fields.length > 3 && Number.parseInt(fields[2].split(':')[1], 16) === 8080);
+    return {originSockets: rows.length, timeWait: rows.filter(fields => fields[3] === '06').length};
+  };
   const identity = async () => {
     const state = await cluster.state(node);
     assert.match(state.server.binarySha256, /^[0-9a-f]{64}$/);
@@ -88,6 +96,7 @@ export async function outboundWorkerMeasure(cluster) {
     cpuScope: 'node cgroup including child runtimes; fixture origin, client and control plane excluded',
     cpuBoundary: 'cgroup snapshots surround the timed client calls, including snapshot execution overhead',
     counting: 'requests started before deadline, all responses drained; elapsed includes final responses',
+    originConnection: 'source server sends Connection: close and actively closes each response',
     retries: 0, threshold: null}, windows: []};
   const save = async () => writeFile(resultFile,
     JSON.stringify(report, null, 2) + '\n');
@@ -96,7 +105,7 @@ export async function outboundWorkerMeasure(cluster) {
     for (const width of report.protocol.widths) {
       for (const mode of report.protocol.order) {
         const revision = await patch(customer, {outbound: mode === 'direct' ? null : {worker: `${platform.name}/policy`}});
-        const row = {width, mode, revision, before: await identity()};
+        const row = {width, mode, revision, before: await identity(), tcpBefore: await nodeTcp()};
         report.windows.push(row);
         await save();
         const warmOrigin = await received();
@@ -113,6 +122,7 @@ export async function outboundWorkerMeasure(cluster) {
         row.cpuAfter = await cpu();
         row.timed.originDelta = await received() - origin;
         row.after = await identity();
+        row.tcpAfter = await nodeTcp();
         assert.equal(row.after.daemon, row.before.daemon);
         const values = row.timed.latenciesMs;
         row.summary = {requests: values.length, elapsedMs: row.timed.elapsedMs,
