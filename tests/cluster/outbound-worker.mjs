@@ -43,8 +43,22 @@ const customerSource = `export default { async fetch(request) {
 
 function policySource(revision) {
   return `import { WorkerEntrypoint } from 'cloudflare:workers';
+    let instance;
+    let policyReady, ordinaryDone;
+    const mixedPolicy = new Promise(resolve => { policyReady = resolve; });
+    const mixedOrdinary = new Promise(resolve => { ordinaryDone = resolve; });
     async function handle(request, env, ctx) {
+      instance ??= crypto.randomUUID();
       const op = new URL(request.url).pathname;
+      if (op.endsWith('/ordinary-role')) {
+        await mixedPolicy;
+        const ordinary = await (await fetch('http://unresolved.invalid/ordinary')).json();
+        const reply = {instance, node: request.cf.nodeId, ordinary,
+          source: env.COWORKERD_OUTBOUND_SOURCE ?? null, marker: env.marker ?? null};
+        ordinaryDone();
+        return Response.json(reply);
+      }
+      if (op === '/mixed') { policyReady(); await mixedOrdinary; }
       if (op === '/timeout') await scheduler.wait(10_000);
       if (op === '/cpu') { console.log('outbound-policy-cpu-started'); while (true) {} }
       if (op === '/head') return new Response(null, {headers: {'Content-Length': '15'}});
@@ -73,7 +87,7 @@ function policySource(revision) {
       const body = await request.text();
       await new Promise(resolve => setTimeout(resolve, 30));
       if (before !== env.marker) throw new Error('shared invocation environment');
-      return Response.json({ source: env.COWORKERD_OUTBOUND_SOURCE, marker: env.marker,
+      return Response.json({ source: env.COWORKERD_OUTBOUND_SOURCE, marker: env.marker, instance,
         node: request.cf.nodeId, revision: ${JSON.stringify(revision)}, body,
         header: request.headers.get('x-test'), privateHeader: request.headers.has('x-coworkerd-egress-source') });
     }
@@ -126,6 +140,23 @@ export async function outboundWorker(cluster) {
       assert.equal(body.header, 'preserved');
       assert.equal(body.privateHeader, false);
     }
+    const [policyReply, ordinaryReply] = await Promise.all([
+      call(node, first, 'mixed'),
+      request(cluster.urls[node], `/${platform.name}/policy/ordinary-role`, {timeout: 10000}),
+    ]);
+    assert.equal(policyReply.status, 200, JSON.stringify(policyReply));
+    const policy = JSON.parse(policyReply.body);
+    const ordinary = json(ordinaryReply, 200, 'ordinary invocation overlapping its outbound role');
+    assert.equal(policy.instance, ordinary.instance, 'both roles ran in the same isolate');
+    assert.equal(ordinary.node, node);
+    assert.equal(policy.node, node);
+    assert.deepEqual(policy.source, {tenant: first.name, worker: `${first.name}/caller`, version: 'v1'});
+    assert.equal(policy.marker, 'first');
+    assert.equal(ordinary.source, null, 'ordinary execution has no outbound source overlay');
+    assert.equal(ordinary.marker, null, 'ordinary execution has no outbound parameter overlay');
+    assert.equal(ordinary.ordinary.ordinary, true, 'ordinary fetch follows the policy tenant attachment');
+    assert.deepEqual(ordinary.ordinary.source,
+      {tenant: platform.name, worker: `${platform.name}/policy`, version: 'v1'});
   }
   const node = cluster.nodes[0];
   for (const [op, status, length] of [['head', 200, '15'], ['no-content', 204, null], ['not-modified', 304, '15']]) {
