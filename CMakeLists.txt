@@ -479,6 +479,9 @@ endforeach()
 add_test(NAME apiserver-deployment-outcome COMMAND "${COWORKERD_TEST_NODE}"
   "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/deployment-outcome.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
 set_tests_properties(apiserver-deployment-outcome PROPERTIES TIMEOUT 65)
+add_test(NAME apiserver-tenant-outbound COMMAND "${COWORKERD_TEST_NODE}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/tenant-outbound.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
+set_tests_properties(apiserver-tenant-outbound PROPERTIES TIMEOUT 40)
 
 # A configured patched Workerd is external to the CMake targets. This component
 # starts a single process on a loopback port, with no node, control plane, or storage.

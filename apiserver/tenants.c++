@@ -102,7 +102,8 @@ std::optional<ApiAnswer> applyTenantFields(TenantRecord& tenant, capnp::JsonValu
   try {
     std::set<std::string> policyFields;
     for (auto entry : json.getObject()) {
-      const std::string name = entry.getName().cStr();
+      const auto key = entry.getName();
+      const std::string name(key.begin(), key.size());
       auto value = entry.getValue();
       if ((name == "outbound" || name == "egress") && !policyFields.insert(name).second)
         return invalid("duplicate field " + name);
