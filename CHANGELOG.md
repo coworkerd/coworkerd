@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `node:fs` shows a Worker's own modules as read-only files under `/bundle`, on both module registries, as on
+  Cloudflare. `/tmp` stays writable.
+  [#371](https://github.com/coworkerd/coworkerd/issues/371)
+
+- A buffer allocation that the tenant's memory budget refuses, and that V8 does not retry, leaves nothing recorded:
+  a later garbage collection no longer ends the call for an allocation whose failure was already reported.
+  [#370](https://github.com/coworkerd/coworkerd/issues/370)
+
 - Node dispatch consumes an owned execution grant on its existing control-loop path; a deterministic
   regression pins admission teardown ordering before the planned forwarding-loop transport move.
 
