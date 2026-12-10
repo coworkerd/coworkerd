@@ -119,6 +119,16 @@ export async function webSocketMaximumMessage(cluster, route) {
   }
   try {
     await next('open');
+    for (const node of cluster.nodes) {
+      const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node]);
+      const executions = logs.split('\n').filter(line => line.startsWith('[execution] '))
+        .map(line => JSON.parse(line.slice('[execution] '.length)))
+        .filter(row => row.target === `${tenant.name}/${worker}@v1`);
+      assert.equal(executions.some(row => row.kind === 'ingress'), node === execution,
+        `ordinary execution placement on ${node}`);
+      assert.equal(executions.some(row => row.kind === 'durable'), node === home,
+        `Durable Object placement on ${node}`);
+    }
     assert.equal((await cluster.state(home)).webSockets.parked, 0, 'the active home is held');
     console.log(`Maximum-message ${route}: text and binary to active home`);
     await bothKinds();
