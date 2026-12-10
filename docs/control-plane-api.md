@@ -35,7 +35,7 @@ Every request carries `Authorization: Bearer <credential>`. Answers are JSON, ap
 | `GET /v1/tenants/{t}/workers`, `GET .../workers/{w}` | The tenant or the administrator | The Workers: versions, active version, validity, limits, routes, secret names, Durable Object namespaces |
 | `PATCH /v1/tenants/{t}/workers/{w}` | The tenant or the administrator | The Worker's CPU and memory limits, within the tenant's maxima |
 | `DELETE /v1/tenants/{t}/workers/{w}` | The tenant or the administrator | Remove the Worker: its active version and routes go, its versions stay |
-| `PUT .../workers/{w}/versions/{v}` | The tenant or the administrator | Upload a package; `?activate=true` trial-loads and activates it, while a non-activating upload skips trial loading |
+| `PUT .../workers/{w}/versions/{v}` | The tenant or the administrator | Upload a [package archive](#61-upload-archive); `?activate=true` trial-loads and activates it, while a non-activating upload skips trial loading |
 | `POST .../workers/{w}/versions/{v}:activate` | The tenant or the administrator | Make an uploaded version active; optional body `{"limits":{"cpuMs":2000,"memoryMiB":256}}`; a rollback is the same |
 | `DELETE .../workers/{w}/versions/{v}` | The tenant or the administrator | Delete an inactive version |
 | `PUT .../workers/{w}/routes` | The tenant or the administrator | Replace the Worker's routes |
@@ -103,7 +103,7 @@ the inherited trial budget stale, activation answers `409 CONFLICT`; retry again
 
 ## 6. Versions and deployments
 
-- **Upload** (`PUT .../versions/{v}`): the package is a tar file of a manifest and the version's files. The control plane validates it (format, names, sizes, compatibility date and flags, quotas), stores its modules and assets in object storage by hash, writes the definition `definitions/<hash>` (created only if absent; an existing one must hold the same bytes), and, when the upload activates the version, has a node **trial-load** it in a quarantine process before the tenant's manifest names it: an active version exists only if it loads (one with only static assets has nothing to load and is not tried). A failed trial load answers `422 LOAD_FAILED` with a category; when no node can try, the answer is `503 TRIAL_UNAVAILABLE`.
+- **Upload** (`PUT .../versions/{v}`): the package is a [tar archive of a manifest and the version's files](#61-upload-archive). The control plane validates it (format, names, sizes, compatibility date and flags, quotas), stores its modules and assets in object storage by hash, writes the definition `definitions/<hash>` (created only if absent; an existing one must hold the same bytes), and, when the upload activates the version, has a node **trial-load** it in a quarantine process before the tenant's manifest names it: an active version exists only if it loads (one with only static assets has nothing to load and is not tried). A failed trial load answers `422 LOAD_FAILED` with a category; when no node can try, the answer is `503 TRIAL_UNAVAILABLE`.
 - **Versions are immutable.** A version id that already has a different definition is refused (`409 VERSION_EXISTS`); uploading the same content again keeps the definition; an activating upload may still change Worker limits. `cowctl deploy` names versions `v1`, `v2`, ... by itself and takes the next number on a conflict.
 - **Upload and activate** (`?activate=true`) is checked before anything is published: the Worker must be valid afterwards -- every declared secret has a value, every Binding target is valid and has Worker code, the closure has at most 64 Workers -- and no other valid Worker may become invalid; otherwise `422 DEPLOYMENT_REFUSED`. A failure of the object store is `503 STORAGE_UNAVAILABLE`, told by the failure's kind rather than by the words of its reason, so a refusal whose reason mentions the store is 422 like any other. An upload without it publishes the version without a trial load and checks none of this -- its activation does both (the answer's `record.trial` is `{"enabled":false,"atActivation":true}`) -- and lists no routes: one whose manifest lists routes or Worker limits is refused with `400 INVALID_REQUEST`, since routes are written by an activating upload or `PUT .../routes`.
 - **Activate** (`:activate`) moves the active pointer to a version uploaded before and keeps the Worker's routes; it is validated like an activating upload and trial-loads the version again unless it is already active with unchanged limits, or has only static assets. A rollback is activating an older version.
@@ -117,6 +117,151 @@ From 0.6.3 this code takes over the uncertain deployment outcomes previously rep
 - **Remove a Worker** (`DELETE .../workers/{w}`): its active pointer and routes go and nobody can call it; its versions and secrets stay. It is refused while another valid Worker binds it.
 - **Delete a tenant** is a sequence of steps -- the mark, the objects and the credentials are each recorded in the tenant's `deletion` (shown by `GET /v1/tenants/{t}`), leaving the index and removing the manifests are reported in the DELETE's answer (`index`, `manifests`): the tenant is first marked `deleting` in a new manifest revision that keeps its routes and active pointers, so every node refuses new requests to its Workers with `503 TENANT_UNAVAILABLE` and no other tenant takes its routes; then eligible code / asset objects only it uses go -- as for a version, those another tenant still references stay --, then its credentials, then the tenant leaves the index, and finally its manifests and their hint are removed. Calls of trees already running are not refused for the deletion, but can fail once their code is gone. Every step completes or the deletion stops there: a failure after the mark leaves the tenant `deleting` and answers `503 DELETION_INCOMPLETE`, naming the step -- an object the store does not remove, a definition of the tenant that cannot be read, a manifest object left in the last step -- and a mark that cannot be written, or that the tenant index does not name yet, answers `503 STORAGE_UNAVAILABLE`; deleting again goes on from there, every step a no-op where it is already done, until the recorded deletion steps finish. This does not reclaim Durable Object / D1 history in 0.5. Objects the cleanup defers (younger than `control.cleanupGraceMs`, or whose references cannot be read now) are left to the sweep, as for a version. A tenant created again under the name is not kept from the index by a deletion that stopped in its last step.
 - **Retention** is the platform's: there is no automatic cleanup of old versions.
+
+### 6.1. Upload archive
+
+Send the uncompressed tar bytes as the body of `PUT /v1/tenants/{t}/workers/{w}/versions/{v}`
+with the tenant's bearer credential. `Content-Type: application/x-tar` describes this body;
+it is not multipart, JSON, gzip or a tar file encoded as base64. Add `?activate=true` to
+trial-load and activate in the same operation. The tenant must already exist. See the
+[Python example](../examples/upload-archive/README.md) for a complete uploader using only
+the standard library, including tar creation and both levels of hashes.
+
+For a `v2` version with one module, the archive contains these three regular files:
+
+```text
+manifest.json
+<worker>/<version>/package.json
+<worker>/<version>/index.js
+```
+
+The tenant is supplied by the URL and is **not** part of an archive path or a manifest
+`workerId`. The manifest must hold exactly the version named by the URL, and name it as
+the Worker's `activeVersion` even for an upload without activation. That field identifies
+the package's selected version; the query parameter controls whether it becomes active.
+
+**Tar entries.** Use ustar headers and octal size/checksum fields. Each header is 512
+bytes, followed by exactly the declared content length and padding to the next 512-byte
+boundary; finish the archive with the conventional two zero blocks. The header checksum
+is the sum of its unsigned bytes with the eight checksum bytes treated as spaces. A ustar
+`prefix` plus `name`, or a local pax (`x`) `path` record, can carry a longer UTF-8 name.
+Pax records use `<decimal byte length> path=<path>\n`; the length includes the digits,
+space and newline. Use the ordinary header size for the content length.
+
+Regular entries (`0` or NUL) carry the files. Directory entries (`5`) are optional: the
+server makes directories as needed. Links and other entry types are refused. File names
+must be relative, at most 4,096 bytes, with no empty, `.` or `..` segment, trailing slash,
+backslash, ASCII control character or DEL. Each is either `manifest.json` or below the
+URL's `<worker>/<version>/`; a file may appear only once, and at most 30,000 regular files
+are accepted. Include every file named by the package. The total uploaded tar size,
+including headers and padding, is subject to both upload limits in section 5.
+
+Entry order, ownership, permissions and timestamps do not affect deployment. No
+deterministic timestamp or file ordering is required. Tar bytes and manifest formatting
+are not hashed as a whole. Extra files are not a way to supply runtime modules: the
+package's module and asset lists determine what is loaded or stored.
+
+**`manifest.json`.** This is a UTF-8 JSON object. Unknown fields are refused. Use one
+Worker and one version; omit optional fields rather than invent values. The full field
+set is below; the [schema](../common/schema/coworkerd.capnp) and
+[deployment validation](../common/deployment.c++) define their types and checks.
+
+| Field | Meaning |
+| --- | --- |
+| `workers` | List containing the Worker being uploaded. |
+| `routes` | Optional list of `{host, pathPrefix, workerId}`. `workerId` is this Worker's unqualified name; host ownership and prefix rules are in section 7. Omit or use `[]` for a non-activating upload. An activating upload with no routes keeps the current routes. |
+| `compatibilityDate` | Top-level date for the legacy `v1` format. A `v2` version supplies its own date instead. |
+| `workers[].workerId` | The Worker name from the URL. |
+| `workers[].activeVersion` | The version from the URL, including when `activate` is false. |
+| `workers[].versions` | List containing that version's definition below. |
+| `workers[].limits` | Optional `{cpuMs, memoryMiB}` Worker overrides; see section 5 for positive integer ranges and inheritance through omission or `null`. Allowed only with activation. These are separate from the version's subrequest limit. |
+
+Fields of `workers[].versions[]`:
+
+| Field | Meaning |
+| --- | --- |
+| `versionId` | Version name from the URL: at most 255 letters, digits, `_`, `-`, `.`; not empty, `.` or `..`. |
+| `format` | Set to `"v2"` for a module/asset package. Omission selects legacy `"v1"`. |
+| `mainModule` | Name of the entry module in `package.json`; its type must be `esm` or `cjs`. May be empty only for a package with static assets. |
+| `contentHash` | Lowercase 64-digit SHA-256 of the canonical package JSON described below, for `v2`. |
+| `compatibilityDate` | Required for `v2`: a real `YYYY-MM-DD` date, no later than today's UTC date or the pinned kernel's supported maximum. |
+| `compatibilityFlags` | Optional list of distinct flags from the product's supported allowlist. Unknown/experimental flags and `disable_request_signal` are refused. |
+| `packagePath` | Optional path to `package.json`, relative to the directory containing `manifest.json`; defaults to `<worker>/<version>/package.json`. It must remain inside the archive's extracted directory. Module and asset paths are relative to this file's directory. Use the default layout unless an integration needs another layout. |
+| `bindings` | Optional service/asset Binding list, described below. |
+| `variables` | Optional list of `{name, type, value}`. `type` is `"text"` (the default) or `"json"`; `value` is always a string. For `json`, the string contains JSON, which the server canonicalizes; duplicate keys in any object are refused. At most 64 variables, each value at most 5 KiB after canonicalization. |
+| `secrets` | Optional list of at most 64 secret names. Values are set separately through the secrets API and do not belong in this archive. |
+| `assets` | Optional `{notFoundHandling, runWorkerFirst, runWorkerFirstRules}`. Its presence must agree with a nonempty package asset list. `notFoundHandling` is `"none"` (default), `"404-page"` or `"single-page-application"`. `runWorkerFirst` defaults to false; setting it to true or supplying rules requires Worker code. Use either true or a rule list, not both. |
+| `durableObjects` | Optional list of `{binding, className, database}`. An ordinary Durable Object Binding names a class in `classes.declared` and omits `database`. A database Binding names an existing tenant database in `database` and uses `className: "__coworkerdSqlDatabase"`. |
+| `classes` | Optional `{declared, deleted, renamed}`: lists of SQLite Durable Object class names, deleted class names, and rename objects `{from, to}`. These describe the classes remaining after migrations, not Wrangler's tagged migration history. There are at most 64 entries across the three lists, and at most 64 Durable Object Bindings. |
+| `limits` | Optional `{subrequests}`; if present, `subrequests` is an integer from 1 through 10,000,000. This is part of the immutable version. |
+| `definitionHash` | Omit. The control plane computes the definition hash from the validated definition; uploaders do not supply it. |
+
+Each `bindings` entry has `name`, `workerId`, optional `entrypoint` (empty means the
+default entrypoint), and optional `assets` (false by default). A service Binding names
+another Worker in the same tenant using its unqualified name. An asset Binding sets
+`assets: true`, omits `workerId` and `entrypoint`, and requires both code and assets;
+at most one is allowed. Binding names and entrypoints use letters, digits, `_`, `-`,
+`.` and may not be empty, `.` or `..`. Variables, secrets and Durable Object Binding
+names are JavaScript identifiers (`A–Z`, `a–z`, `_`, `$`, then also digits). All names
+sharing `env` must be distinct. Durable class names are identifiers other than `default`
+and names beginning with `__coworkerd`; declared/deleted lists must be unique and
+disjoint. A rename has different `from` and `to`, and its `from` is no longer declared.
+Activation also checks the resulting namespace state and Binding targets.
+
+Asset `runWorkerFirstRules` use path patterns beginning with `/`, or `!/` for exclusion:
+at most 100 rules, at most 100 UTF-16 code units each, no controls, at least one positive
+rule, and no duplicates or redundant rules under another rule's trailing `*` within
+the positive or negative list.
+
+**`package.json`.** This UTF-8 JSON object has only `modules` and, when used, `assets`.
+`modules` is a list; it can be empty only when assets are present. An `assets` list,
+when supplied, must be nonempty.
+
+| Entry | All four required fields |
+| --- | --- |
+| `modules[]` | `name`: unique relative module path; `type`: `esm`, `cjs`, `text`, `data`, `json` or `wasm`; `sha256`: lowercase SHA-256 of the file's exact bytes; `bytes`: its nonnegative integer byte length. |
+| `assets[]` | `path`: unique request path starting with `/`; `contentType`: nonempty ASCII HTTP content type, at most 256 characters, with no controls or leading/trailing space; `sha256`: lowercase SHA-256 of exact asset bytes; `bytes`: nonnegative integer byte length. |
+
+Module files live at `<package directory>/<name>`. Names have no empty, `.` or `..`
+segment, leading/trailing slash, backslash, colon or controls, and do not begin with
+`__coworkerd_`. The declared and actual lengths/hashes must match; all code modules
+together are at most 10 MiB. A `json` module must contain valid JSON with no duplicate
+keys in any object, but its hash is still over the original file bytes, not reserialized JSON.
+
+Asset files live at `<package directory>/__coworkerd_assets/<path without its first />`.
+Asset paths are at most 4,096 bytes, with no empty, `.` or `..` segment, trailing slash,
+backslash or controls. Default package asset limits are 20,000 files, 25 MiB per file
+and 100 MiB together; the platform can configure these, and tenant quotas apply too.
+
+**Canonical package hash.** First validate lengths, types, paths and SHA-256 strings.
+Sort modules by the UTF-8 bytes of `name`, and assets by the UTF-8 bytes of `path`.
+Emit compact UTF-8 JSON with no spaces or trailing newline, with keys in this exact order:
+
+```text
+{"assets":[{"bytes":N,"contentType":"...","path":"...","sha256":"..."}],"modules":[{"bytes":N,"name":"...","sha256":"...","type":"..."}]}
+```
+
+Omit `assets` entirely when there are none, leaving `{"modules":[...]}`. Integers are
+decimal without exponent notation. Names, paths and content types admit no control
+characters; only `"` and `\` need JSON escaping. Leave non-ASCII UTF-8 and `/` unescaped.
+Hash those exact bytes with SHA-256
+and put the lowercase hexadecimal digest in the version's `contentHash`. The server
+parses and canonicalizes the uploaded `package.json` itself, so its input key order,
+list order and whitespace need not be canonical. Hashing the raw uploaded file works
+only if that file already has the canonical bytes. Module and asset hashes always
+cover the raw file bytes, including every newline; lengths count bytes, not characters.
+The archive's `manifest.json` has no uploader-supplied hash. The server computes the
+separate definition hash, which also covers version settings and Bindings.
+
+The legacy `v1` format has no package manifest: it supplies the one source file at
+`<worker>/<version>/<mainModule>`, and `contentHash` hashes that file directly. It uses
+the top-level compatibility date and does not support the `v2` flags, variables,
+secrets, assets or Durable Objects. New uploaders should use `v2`.
+
+The parser and canonical serializer are in [the upload handler](../apiserver/main.c++)
+and [code-package.c++](../common/code-package.c++). The
+`upload-archive-example` cluster case runs the example itself, including identical
+resubmission and serving its UTF-8 response through every node.
 
 ## 7. Routes and hostnames
 
