@@ -215,6 +215,31 @@ Keep the follow-up on the existing loop. Use a deterministic barrier to hold a c
 
 These checks came from the review of the single-loop increment. The implementation is planned for 0.6.4. [Maintainer review](https://github.com/coworkerd/coworkerd/pull/199#issuecomment-7251831099)
 
+### Owned execution grant on the current path
+
+`ServerCore::execute()` now hands the existing `ProcessPool::open()` path an owned,
+move-only `ExecutionGrant`. It carries the invocation/lease/process identities, definition
+hash, serialized descriptor and SQL transport choice. The consumer checks the invocation
+sequence and process generation against its control-owned operation before opening it.
+The native send takes its own descriptor copy before the grant is destroyed. Load checks
+and trials continue through their existing entry point without an invocation lease.
+
+This preparatory step keeps every socket and all mutable attachments on the control loop:
+`ProcessCall`, `AdmissionSlot`, request leases, native properties and budget capabilities
+are not grant fields. Descriptor encoding also remains on control. The subsequent transport
+move must reserve completion/cancellation capacity when issuing a grant, keep the shared
+32-idle-connection limit per generation across loops, and handle retire/cancel/drain before
+open. No transport migration or control-loop performance improvement is claimed here.
+
+`node-admission-finish-order` runs the production finish routine with real admission
+reservations and request leases. Observers check decision-before-close, closed lease before
+process completion, durable notification before credit return, and returned credits before
+object activity cleanup. It covers pending/sent ordinary and durable calls, early durable
+admission return, root/nested reservations, shared leases, absent process and duplicate finish;
+another operation's reservation stays charged. `node-execution-grant-ownership` destroys
+and changes the producer's inputs before consuming the grant, and checks operation identity
+and the exact descriptor after the move.
+
 ### Incremental routing publication
 
 The directory object-store fixture starts normally, then calls the production refresh entry point for 32 incremental catalog revisions. The control thread alternates an exact route and its hostname owner. A reader thread uses the ordinary publication reader and selects from the current and retained views while updates run. It checks each revision, the selected Worker's definition pin, and the tenant filter on a wildcard route. Ordinary Linux CI runs the routing CTests under ThreadSanitizer using the node contract target and its dependencies. [Publication review](https://github.com/coworkerd/coworkerd/pull/213#issuecomment-7261246339)

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Node dispatch consumes an owned execution grant on its existing control-loop path; a deterministic
+  regression pins admission teardown ordering before the planned forwarding-loop transport move.
+
 - A Durable Object alarm whose Worker cannot be loaded (`LOAD_FAILED` with category `evaluation` or `limit`) is a
   failed attempt, retried with backoff; when the retries are spent, a clear request that fails is sent again after
   the last backoff step (64 seconds). `package-unavailable` is retried without counting.

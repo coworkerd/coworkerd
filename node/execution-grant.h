@@ -1,0 +1,40 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <utility>
+
+namespace coworkerd {
+
+// An owned dispatch value, not the control loop's admission or lease owner.
+// No ProcessCall, KJ capability/promise, or borrowed descriptor crosses this
+// boundary. The first consumer is still the existing control-loop transport.
+struct ExecutionGrant {
+  std::string invocationId;
+  uint64_t invocationSequence;
+  uint64_t leaseGeneration;
+  std::string processId;
+  uint64_t processGeneration;
+  std::string definitionHash;
+  std::string descriptor;
+  bool threadedSql;
+
+  ExecutionGrant(std::string invocationId, uint64_t invocationSequence, uint64_t leaseGeneration,
+      std::string processId, uint64_t processGeneration, std::string definitionHash,
+      std::string descriptor, bool threadedSql)
+      : invocationId(std::move(invocationId)), invocationSequence(invocationSequence),
+        leaseGeneration(leaseGeneration), processId(std::move(processId)), processGeneration(processGeneration),
+        definitionHash(std::move(definitionHash)), descriptor(std::move(descriptor)), threadedSql(threadedSql) {}
+  ExecutionGrant(ExecutionGrant&&) = default;
+  ExecutionGrant& operator=(ExecutionGrant&&) = default;
+  ExecutionGrant(const ExecutionGrant&) = delete;
+  ExecutionGrant& operator=(const ExecutionGrant&) = delete;
+
+  bool matches(const std::string& invocation, uint64_t sequence,
+      const std::string& process, uint64_t generation) const {
+    return invocationId == invocation && invocationSequence == sequence &&
+        processId == process && processGeneration == generation;
+  }
+};
+
+}  // namespace coworkerd
