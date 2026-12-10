@@ -83,6 +83,9 @@ inline constexpr unsigned TENANT_POLICY_JSON_DEPTH = MAX_OUTBOUND_PARAMS_DEPTH +
 inline constexpr const char* OUTBOUND_SOURCE_BINDING = "COWORKERD_OUTBOUND_SOURCE";
 std::optional<TenantOutbound> readTenantOutbound(json::Json::Reader value);
 std::string tenantOutboundJson(const TenantOutbound& outbound);
+struct VersionDefinition;
+// A parameter or the trusted source overlay would hide this target binding.
+std::optional<std::string> outboundBindingCollision(const TenantOutbound& outbound, const VersionDefinition& target);
 
 struct TenantRecord {
   std::string name, status = "active";  // "active" or "deleting"
@@ -99,6 +102,8 @@ void applyTenantEgress(TenantRecord& tenant, json::Json::Reader object);
 // Empty when allowed, otherwise the same named quota refusal for PATCH and activation.
 std::string workerLimitsRefusal(const TenantRecord& tenant, const WorkerLimits& limits);
 std::string tenantRecordJson(const TenantRecord& tenant);
+// Tenant-credential response only: shows attachment presence, not its configuration.
+std::string tenantRecordPublicJson(const TenantRecord& tenant);
 // Lenient: fields a later version adds are ignored; a record without a valid name throws.
 TenantRecord decodeTenantRecord(const std::string& bytes);
 // A hostname a tenant may own: lowercase DNS labels of [a-z0-9-] (1 to 63 each), at most 253 characters, at least

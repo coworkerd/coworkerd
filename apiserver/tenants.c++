@@ -58,8 +58,10 @@ std::unique_ptr<Body> parseBody(const std::string& text, bool empty = false) {
   auto body = std::make_unique<Body>();
   auto root = body->message.initRoot<Json>();
   try {
+    capnp::JsonCodec codec;
+    codec.setMaxNestingDepth(TENANT_POLICY_JSON_DEPTH);
     if (empty && text.find_first_not_of(" \t\r\n") == std::string::npos) capnp::JsonCodec().decodeRaw("{}", root);
-    else capnp::JsonCodec().decodeRaw(kj::arrayPtr(text.data(), text.size()), root);
+    else codec.decodeRaw(kj::arrayPtr(text.data(), text.size()), root);
     if (!root.isObject()) body->problem = "the body is a JSON object";
   } catch (const kj::Exception& error) {
     body->problem = std::string("the body is not JSON: ") + error.getDescription().cStr();
@@ -98,9 +100,12 @@ std::optional<ApiAnswer> applyTenantFields(TenantRecord& tenant, capnp::JsonValu
     bool& hostnamesChanged) {
   hostnamesChanged = false;
   try {
+    std::set<std::string> policyFields;
     for (auto entry : json.getObject()) {
       const std::string name = entry.getName().cStr();
       auto value = entry.getValue();
+      if ((name == "outbound" || name == "egress") && !policyFields.insert(name).second)
+        return invalid("duplicate field " + name);
       if (name == "name") {
         if (!creating) return invalid("a tenant's name cannot change");
         continue;
@@ -122,8 +127,12 @@ std::optional<ApiAnswer> applyTenantFields(TenantRecord& tenant, capnp::JsonValu
         applyTenantQuotas(tenant.quotas, value);
       } else if (name == "defaultLimits") {
         tenant.defaultLimits = readWorkerLimits(value, true);
+      } else if (name == "outbound") {
+        tenant.outbound = readTenantOutbound(value);
+      } else if (name == "egress") {
+        applyTenantEgress(tenant, value);
       } else {
-        return invalid("unknown field " + name + " (name, hostnames, quotas, defaultLimits)");
+        return invalid("unknown field " + name + " (name, hostnames, quotas, defaultLimits, outbound, egress)");
       }
     }
   } catch (const kj::Exception& error) {
@@ -134,6 +143,21 @@ std::optional<ApiAnswer> applyTenantFields(TenantRecord& tenant, capnp::JsonValu
         std::to_string(tenant.quotas.hostnames));
   if (tenant.defaultLimits.cpuMs > tenant.quotas.maxWorkerCpuMs || tenant.defaultLimits.memoryMiB > tenant.quotas.maxWorkerMemoryMiB)
     return quota("defaultLimits: above maxWorkerCpuMs or maxWorkerMemoryMiB");
+  return std::nullopt;
+}
+
+std::optional<ApiAnswer> outboundConflict(const ManifestStore& state, const TenantRecord& tenant) {
+  if (!tenant.outbound) return std::nullopt;
+  const auto& policy = *tenant.outbound;
+  const auto* manifest = state.tenant(tenantOf(policy.worker));
+  if (!manifest) return std::nullopt;
+  auto worker = manifest->workers.find(workerNameOf(policy.worker));
+  if (worker == manifest->workers.end() || !worker->second.active) return std::nullopt;
+  auto target = state.definition(worker->second.active->definitionHash);
+  if (!target) return ApiAnswer::error(503, "STORAGE_UNAVAILABLE",
+      "the active outbound Worker's definition is not available for parameter validation");
+  if (auto name = outboundBindingCollision(policy, *target)) return ApiAnswer::error(409, "CONFLICT",
+      "outbound environment key collides with a target binding: " + *name);
   return std::nullopt;
 }
 
@@ -204,6 +228,7 @@ kj::Promise<ApiAnswer> createTenant(ManifestStore& state, std::string text) {
         refuseWith(refused, ApiAnswer::error(409, "CONFLICT", "tenant " + tenant.name + " already exists"));
       if (next.record && next.record->status == "deleting" && state.index().tenants.contains(tenant.name))
         refuseWith(refused, ApiAnswer::error(409, "CONFLICT", "tenant " + tenant.name + " is being deleted"));
+      if (auto problem = outboundConflict(state, tenant)) refuseWith(refused, *problem);
       // Hostnames are unique across tenants (the other tenants as the mirror holds them).
       for (const auto& [other, record] : recordsOf(state)) {
         if (other == tenant.name) continue;
@@ -244,6 +269,7 @@ kj::Promise<ApiAnswer> updateTenant(ManifestStore& state, std::string tenantName
       const auto previous = tenant.hostnames;
       bool hostnamesChanged = false;
       if (auto problem = applyTenantFields(tenant, body->json, false, hostnamesChanged)) refuseWith(refused, *problem);
+      if (auto problem = outboundConflict(state, tenant)) refuseWith(refused, *problem);
       if (hostnamesChanged) {
         for (const auto& [other, record] : recordsOf(state)) {
           if (other == tenantName) continue;

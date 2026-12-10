@@ -250,6 +250,22 @@ std::string tenantOutboundJson(const TenantOutbound& outbound) {
   return result + ",\"params\":" + outbound.params + '}';
 }
 
+std::optional<std::string> outboundBindingCollision(const TenantOutbound& outbound, const VersionDefinition& target) {
+  std::set<std::string> overlay{OUTBOUND_SOURCE_BINDING};
+  decoded(outbound.params, [&](Json::Reader params) {
+    for (auto entry : params.getObject()) {
+      const auto name = entry.getName();
+      overlay.emplace(name.begin(), name.size());
+    }
+    return true;
+  }, TENANT_POLICY_JSON_DEPTH);
+  for (const auto& variable : target.variables) if (overlay.contains(variable.name)) return variable.name;
+  for (const auto& secret : target.secrets) if (overlay.contains(secret)) return secret;
+  for (const auto& binding : target.bindings) if (overlay.contains(binding.name)) return binding.name;
+  for (const auto& binding : target.durableObjects) if (overlay.contains(binding.binding)) return binding.binding;
+  return std::nullopt;
+}
+
 void applyTenantEgress(TenantRecord& tenant, Json::Reader object) {
   KJ_REQUIRE(object.isObject(), "egress must be an object");
   bool seen = false;
@@ -264,17 +280,24 @@ void applyTenantEgress(TenantRecord& tenant, Json::Reader object) {
   tenant.privateNetwork = privateNetwork;
 }
 
-std::string tenantRecordJson(const TenantRecord& tenant) {
+namespace {
+std::string tenantRecordJsonImpl(const TenantRecord& tenant, bool publicView) {
   std::string out = "{\"name\":" + quote(tenant.name) + ",\"status\":" + quote(tenant.status) +
       ",\"createdAtUnixMs\":" + std::to_string(tenant.createdAtUnixMs) + ",\"updatedAtUnixMs\":" +
       std::to_string(tenant.updatedAtUnixMs) + ",\"hostnames\":[";
   for (size_t i = 0; i < tenant.hostnames.size(); ++i) out += (i ? "," : "") + quote(tenant.hostnames[i]);
   out += "],\"quotas\":" + tenantQuotasJson(tenant.quotas) + ",\"defaultLimits\":" + workerLimitsJson(tenant.defaultLimits);
-  out += ",\"outbound\":" + (tenant.outbound ? tenantOutboundJson(*tenant.outbound) : "null");
+  out += ",\"outbound\":";
+  if (publicView) out += tenant.outbound ? "{\"attached\":true}" : "{\"attached\":false}";
+  else out += tenant.outbound ? tenantOutboundJson(*tenant.outbound) : "null";
   out += std::string(",\"egress\":{\"privateNetwork\":") + (tenant.privateNetwork ? "true}" : "false}");
   if (tenant.deletion != "null" && !tenant.deletion.empty()) out += ",\"deletion\":" + tenant.deletion;
   return out + '}';
 }
+}  // namespace
+std::string tenantRecordJson(const TenantRecord& tenant) { return tenantRecordJsonImpl(tenant, false); }
+std::string tenantRecordPublicJson(const TenantRecord& tenant) { return tenantRecordJsonImpl(tenant, true); }
+
 TenantRecord decodeTenantRecord(const std::string& bytes) {
   return decoded(bytes, [](Json::Reader json) {
     TenantRecord tenant;

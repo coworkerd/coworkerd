@@ -1,5 +1,6 @@
 #include "tenancy.h"
 #include "tenant-manifest.h"
+#include "deployment.h"
 
 #include <capnp/message.h>
 #include <kj/debug.h>
@@ -41,6 +42,13 @@ void records() {
   auto full = record(R"(,"outbound":{"worker":"platform/policy","entrypoint":"Policy","params":{"list":["api.example",null,true,3],"nested":{"name":"客户"}}},"egress":{"privateNetwork":true})");
   auto roundTrip = decodeTenantRecord(tenantRecordJson(full));
   KJ_REQUIRE(roundTrip.outbound == full.outbound && roundTrip.privateNetwork);
+  const auto publicRecord = tenantRecordPublicJson(full);
+  KJ_REQUIRE(publicRecord.find("\"attached\":true") != std::string::npos &&
+      publicRecord.find("\"privateNetwork\":true") != std::string::npos);
+  for (const auto* hidden : {"platform/policy", "Policy", "api.example", "客户", "\"params\"", "\"entrypoint\""})
+    KJ_REQUIRE(publicRecord.find(hidden) == std::string::npos, "tenant response disclosed policy configuration", hidden);
+  KJ_REQUIRE(tenantRecordPublicJson(old).find("\"attached\":false") != std::string::npos);
+  rejected([&] { decodeTenantRecord(publicRecord); }, "outbound");
   // Destroying the decoder and another decode cannot alter owned parameter bytes.
   record(R"(,"outbound":{"worker":"platform/other","params":{"other":1}})");
   KJ_REQUIRE(full.outbound->params.find("客户") != std::string::npos);
@@ -120,15 +128,37 @@ void bounds() {
       "the record and manifest envelopes must allow the entire parameter depth");
   rejected([&] { record(prefix + nested(MAX_OUTBOUND_PARAMS_DEPTH + 1) + "}"); }, "64 nesting");
 }
+
+void collisions() {
+  const auto policy = *record(R"(,"outbound":{"worker":"platform/policy","params":{"policy":{}}})").outbound;
+  VersionDefinition target;
+  KJ_REQUIRE(!outboundBindingCollision(policy, target));
+  target.variables.push_back({"policy", "text", "test"});
+  KJ_REQUIRE(outboundBindingCollision(policy, target).value() == "policy");
+  target.variables.clear();
+  target.secrets.push_back("policy");
+  KJ_REQUIRE(outboundBindingCollision(policy, target).value() == "policy");
+  target.secrets.clear();
+  target.bindings.push_back({"policy", "platform/service", ""});
+  KJ_REQUIRE(outboundBindingCollision(policy, target).value() == "policy");
+  target.bindings.clear();
+  target.durableObjects.push_back({"policy", "Actor", ""});
+  KJ_REQUIRE(outboundBindingCollision(policy, target).value() == "policy");
+  target.durableObjects.clear();
+  target.secrets.push_back(OUTBOUND_SOURCE_BINDING);
+  KJ_REQUIRE(outboundBindingCollision(policy, target).value() == OUTBOUND_SOURCE_BINDING,
+      "the trusted source overlay must not hide a target binding");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
   try {
-    KJ_REQUIRE(argc == 2, "expected records, fields or bounds");
+    KJ_REQUIRE(argc == 2, "expected records, fields, bounds or collisions");
     const std::string name = argv[1];
     if (name == "records") records();
     else if (name == "fields") fields();
     else if (name == "bounds") bounds();
+    else if (name == "collisions") collisions();
     else KJ_FAIL_REQUIRE("unknown tenancy test", name.c_str());
     std::cout << "PASS " << name << '\n';
     return 0;
