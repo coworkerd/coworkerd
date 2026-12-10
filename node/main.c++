@@ -3838,7 +3838,7 @@ private:
       KJ_REQUIRE(!trial && !loadCheck && durable == nullptr,
           "outbound policy values belong to a stateless fetch invocation");
       const auto& call = *owned->outboundPolicy;
-      KJ_REQUIRE(call.attachment && call.attachment->config.worker == version.workerId,
+      KJ_REQUIRE(call.attachment != nullptr && call.attachment->config.worker == version.workerId,
           "outbound policy descriptor names a different Worker");
       auto policy = descriptor.initOutboundPolicy();
       policy.setParamsJson(call.attachment->config.params.c_str());
