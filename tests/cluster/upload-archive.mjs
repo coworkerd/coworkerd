@@ -31,6 +31,14 @@ export async function uploadArchive(cluster) {
     assert.equal(state.activeVersion, 'v1');
     assert.deepEqual(state.versions.map(version => version.versionId), ['v1']);
   }
+  await writeFile(source, 'export default { fetch() { return new Response("changed"); } };\n');
+  await assert.rejects(exec('python3', args, {
+    signal: cluster.signal, timeout: 70000, env: { ...process.env, COWCTL_TOKEN: tenant.token },
+  }), error => {
+    assert.match(error.stderr, /HTTP 409:.*VERSION_EXISTS/);
+    assert.doesNotMatch(error.stderr, /write may have applied/);
+    return true;
+  });
   for (const node of cluster.nodes) {
     await eventually(`archive example served by ${node}`, async () => {
       const response = await request(cluster.urls[node], `/${tenant.name}/hello`);

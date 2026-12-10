@@ -35,7 +35,7 @@ Every request carries `Authorization: Bearer <credential>`. Answers are JSON, ap
 | `GET /v1/tenants/{t}/workers`, `GET .../workers/{w}` | The tenant or the administrator | The Workers: versions, active version, validity, limits, routes, secret names, Durable Object namespaces |
 | `PATCH /v1/tenants/{t}/workers/{w}` | The tenant or the administrator | The Worker's CPU and memory limits, within the tenant's maxima |
 | `DELETE /v1/tenants/{t}/workers/{w}` | The tenant or the administrator | Remove the Worker: its active version and routes go, its versions stay |
-| `PUT .../workers/{w}/versions/{v}` | The tenant or the administrator | Upload a package; `?activate=true` trial-loads and activates it, while a non-activating upload skips trial loading |
+| `PUT .../workers/{w}/versions/{v}` | The tenant or the administrator | Upload a [package archive](#61-upload-archive); `?activate=true` trial-loads and activates it, while a non-activating upload skips trial loading |
 | `POST .../workers/{w}/versions/{v}:activate` | The tenant or the administrator | Make an uploaded version active; optional body `{"limits":{"cpuMs":2000,"memoryMiB":256}}`; a rollback is the same |
 | `DELETE .../workers/{w}/versions/{v}` | The tenant or the administrator | Delete an inactive version |
 | `PUT .../workers/{w}/routes` | The tenant or the administrator | Replace the Worker's routes |
@@ -103,7 +103,7 @@ the inherited trial budget stale, activation answers `409 CONFLICT`; retry again
 
 ## 6. Versions and deployments
 
-- **Upload** (`PUT .../versions/{v}`): the package is a tar file of a manifest and the version's files. The control plane validates it (format, names, sizes, compatibility date and flags, quotas), stores its modules and assets in object storage by hash, writes the definition `definitions/<hash>` (created only if absent; an existing one must hold the same bytes), and, when the upload activates the version, has a node **trial-load** it in a quarantine process before the tenant's manifest names it: an active version exists only if it loads (one with only static assets has nothing to load and is not tried). A failed trial load answers `422 LOAD_FAILED` with a category; when no node can try, the answer is `503 TRIAL_UNAVAILABLE`.
+- **Upload** (`PUT .../versions/{v}`): the package is a [tar archive of a manifest and the version's files](#61-upload-archive). The control plane validates it (format, names, sizes, compatibility date and flags, quotas), stores its modules and assets in object storage by hash, writes the definition `definitions/<hash>` (created only if absent; an existing one must hold the same bytes), and, when the upload activates the version, has a node **trial-load** it in a quarantine process before the tenant's manifest names it: an active version exists only if it loads (one with only static assets has nothing to load and is not tried). A failed trial load answers `422 LOAD_FAILED` with a category; when no node can try, the answer is `503 TRIAL_UNAVAILABLE`.
 - **Versions are immutable.** A version id that already has a different definition is refused (`409 VERSION_EXISTS`); uploading the same content again keeps the definition; an activating upload may still change Worker limits. `cowctl deploy` names versions `v1`, `v2`, ... by itself and takes the next number on a conflict.
 - **Upload and activate** (`?activate=true`) is checked before anything is published: the Worker must be valid afterwards -- every declared secret has a value, every Binding target is valid and has Worker code, the closure has at most 64 Workers -- and no other valid Worker may become invalid; otherwise `422 DEPLOYMENT_REFUSED`. A failure of the object store is `503 STORAGE_UNAVAILABLE`, told by the failure's kind rather than by the words of its reason, so a refusal whose reason mentions the store is 422 like any other. An upload without it publishes the version without a trial load and checks none of this -- its activation does both (the answer's `record.trial` is `{"enabled":false,"atActivation":true}`) -- and lists no routes: one whose manifest lists routes or Worker limits is refused with `400 INVALID_REQUEST`, since routes are written by an activating upload or `PUT .../routes`.
 - **Activate** (`:activate`) moves the active pointer to a version uploaded before and keeps the Worker's routes; it is validated like an activating upload and trial-loads the version again unless it is already active with unchanged limits, or has only static assets. A rollback is activating an older version.
@@ -188,7 +188,7 @@ Fields of `workers[].versions[]`:
 | `compatibilityFlags` | Optional list of distinct flags from the product's supported allowlist. Unknown/experimental flags and `disable_request_signal` are refused. |
 | `packagePath` | Optional path to `package.json`, relative to the directory containing `manifest.json`; defaults to `<worker>/<version>/package.json`. It must remain inside the archive's extracted directory. Module and asset paths are relative to this file's directory. Use the default layout unless an integration needs another layout. |
 | `bindings` | Optional service/asset Binding list, described below. |
-| `variables` | Optional list of `{name, type, value}`. `type` is `"text"` (the default) or `"json"`; `value` is always a string. For `json`, the string contains JSON, which the server canonicalizes. At most 64 variables, each value at most 5 KiB after canonicalization. |
+| `variables` | Optional list of `{name, type, value}`. `type` is `"text"` (the default) or `"json"`; `value` is always a string. For `json`, the string contains JSON, which the server canonicalizes; duplicate keys in any object are refused. At most 64 variables, each value at most 5 KiB after canonicalization. |
 | `secrets` | Optional list of at most 64 secret names. Values are set separately through the secrets API and do not belong in this archive. |
 | `assets` | Optional `{notFoundHandling, runWorkerFirst, runWorkerFirstRules}`. Its presence must agree with a nonempty package asset list. `notFoundHandling` is `"none"` (default), `"404-page"` or `"single-page-application"`. `runWorkerFirst` defaults to false; setting it to true or supplying rules requires Worker code. Use either true or a rule list, not both. |
 | `durableObjects` | Optional list of `{binding, className, database}`. An ordinary Durable Object Binding names a class in `classes.declared` and omits `database`. A database Binding names an existing tenant database in `database` and uses `className: "__coworkerdSqlDatabase"`. |
@@ -225,8 +225,8 @@ when supplied, must be nonempty.
 Module files live at `<package directory>/<name>`. Names have no empty, `.` or `..`
 segment, leading/trailing slash, backslash, colon or controls, and do not begin with
 `__coworkerd_`. The declared and actual lengths/hashes must match; all code modules
-together are at most 10 MiB. A `json` module must contain valid JSON, but its hash is
-still over the original file bytes, not reserialized JSON.
+together are at most 10 MiB. A `json` module must contain valid JSON with no duplicate
+keys in any object, but its hash is still over the original file bytes, not reserialized JSON.
 
 Asset files live at `<package directory>/__coworkerd_assets/<path without its first />`.
 Asset paths are at most 4,096 bytes, with no empty, `.` or `..` segment, trailing slash,
@@ -242,8 +242,9 @@ Emit compact UTF-8 JSON with no spaces or trailing newline, with keys in this ex
 ```
 
 Omit `assets` entirely when there are none, leaving `{"modules":[...]}`. Integers are
-decimal without exponent notation. Quote strings with JSON escapes for `"`, `\` and
-controls; leave non-ASCII UTF-8 and `/` unescaped. Hash those exact bytes with SHA-256
+decimal without exponent notation. Names, paths and content types admit no control
+characters; only `"` and `\` need JSON escaping. Leave non-ASCII UTF-8 and `/` unescaped.
+Hash those exact bytes with SHA-256
 and put the lowercase hexadecimal digest in the version's `contentHash`. The server
 parses and canonicalizes the uploaded `package.json` itself, so its input key order,
 list order and whitespace need not be canonical. Hashing the raw uploaded file works

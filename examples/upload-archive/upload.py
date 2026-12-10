@@ -14,6 +14,12 @@ import tarfile
 from urllib.parse import urlsplit
 
 
+class UploadFailure(RuntimeError):
+    def __init__(self, message, uncertain):
+        super().__init__(message)
+        self.uncertain = uncertain
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path, help="one self-contained ES module")
@@ -73,12 +79,14 @@ def main():
             "Authorization": f"Bearer {token}", "Content-Type": "application/x-tar",
         })
         response = connection.getresponse()
-        body = response.read().decode("utf-8")
-        if not 200 <= response.status < 300:
-            raise RuntimeError(f"HTTP {response.status}: {body}")
-        print(body)
+        body = response.read().decode("utf-8", errors="replace")
+    except (OSError, http.client.HTTPException) as error:
+        raise UploadFailure(str(error), uncertain=True) from error
     finally:
         connection.close()
+    if not 200 <= response.status < 300:
+        raise UploadFailure(f"HTTP {response.status}: {body}", uncertain=500 <= response.status < 600)
+    print(body)
 
 
 if __name__ == "__main__":
@@ -86,5 +94,6 @@ if __name__ == "__main__":
         main()
     except (OSError, ValueError, http.client.HTTPException, RuntimeError) as error:
         print(f"Upload did not report success: {error}", file=sys.stderr)
-        print("Keep the same file, version and options when retrying; the write may have applied.", file=sys.stderr)
+        if isinstance(error, UploadFailure) and error.uncertain:
+            print("Keep the same file, version and options when retrying; the write may have applied.", file=sys.stderr)
         sys.exit(1)
