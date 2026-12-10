@@ -422,7 +422,7 @@ struct EgressService::Impl {
   Impl(const EgressConfig& config, std::string serverId, kj::Network& network, kj::Timer& timer,
       const kj::HttpHeaderTable& headerTable, std::function<std::vector<std::string>()> clusterEndpoints,
       std::function<std::optional<EgressSource>(const std::string&)> source,
-      std::function<EgressDebit(const std::string&, bool)> charge,
+      std::function<EgressDebit(const EgressInvocation&)> charge,
       std::function<void(const std::string&, uint64_t)> metered,
       std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets)
       : config(config), serverId(std::move(serverId)), network(network), timer(timer), headerTable(headerTable),
@@ -791,8 +791,7 @@ struct EgressService::Impl {
     ++totalRequests;
     // Who sent it: the runtime's header, with the token of a live process.
     std::optional<std::string> sourceHeader;
-    std::string invocationId;
-    bool fromDurableProcess = false;
+    EgressInvocation invocation;
     bool repeated = false;
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
       if (!sameText(name, SOURCE_HEADER)) return;
@@ -812,14 +811,15 @@ struct EgressService::Impl {
             const std::string name = field.getName().cStr(), value = field.getValue().getString().cStr();
             if (name == "workerId") ex.workerId = value;
             else if (name == "versionId") ex.versionId = value;
-            else if (name == "invocationId") invocationId = value;
+            else if (name == "invocationId") invocation.invocationId = value;
           }
         } catch (const kj::Exception&) {}
         // The Worker's full name: its tenant is whose limits, rules and usage this request counts against.
         if (workerFullName(ex.workerId) && safeName(ex.versionId)) {
           ex.processId = process->processId + ":" + std::to_string(process->generation);
           ex.tenant = tenantOf(ex.workerId);
-          fromDurableProcess = process->durable;
+          invocation.execution = {ex.workerId, ex.versionId, process->processId, process->generation};
+          invocation.durable = process->durable;
         }
       }
     }
@@ -843,8 +843,12 @@ struct EgressService::Impl {
       if (!memoryCredit->isAcquired())
         co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node egress memory", 502);
     }
-    switch (charge(invocationId, fromDurableProcess)) {
+    switch (charge(invocation)) {
       case EgressDebit::charged: break;
+      case EgressDebit::unknownSource:
+        co_return co_await refuse(response, ex, &counts, "EGRESS_DENIED", "unknown-source", 403);
+      case EgressDebit::outboundUnavailable:
+        co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "outbound-unavailable", 503);
       case EgressDebit::exhausted:
         co_return co_await refuse(response, ex, &counts, "SUBREQUEST_BUDGET_EXHAUSTED",
             "this invocation has no remaining subrequests", 429);
@@ -1098,7 +1102,7 @@ struct EgressService::Impl {
   const kj::HttpHeaderTable& headerTable;
   std::function<std::vector<std::string>()> clusterEndpoints;
   std::function<std::optional<EgressSource>(const std::string&)> source;
-  std::function<EgressDebit(const std::string&, bool)> charge;
+  std::function<EgressDebit(const EgressInvocation&)> charge;
   std::function<void(const std::string&, uint64_t)> metered;
   std::shared_ptr<NativeExecutionByteBudget> memory;
   std::shared_ptr<InvocationSocketBudget> sockets;
@@ -1126,7 +1130,7 @@ struct EgressService::Impl {
 EgressService::EgressService(const EgressConfig& config, std::string serverId, kj::Network& network, kj::Timer& timer,
     const kj::HttpHeaderTable& headerTable, std::function<std::vector<std::string>()> clusterEndpoints,
     std::function<std::optional<EgressSource>(const std::string&)> source,
-    std::function<EgressDebit(const std::string&, bool)> charge,
+    std::function<EgressDebit(const EgressInvocation&)> charge,
     std::function<void(const std::string& tenant, uint64_t bytes)> metered,
     std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets)
     : impl(kj::heap<Impl>(config, std::move(serverId), network, timer, headerTable, std::move(clusterEndpoints), std::move(source),

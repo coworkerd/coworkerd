@@ -2,6 +2,7 @@
 
 #include "tenancy.h"
 
+#include <cstdint>
 #include <memory>
 #include <set>
 #include <string>
@@ -17,6 +18,14 @@ struct OutboundPolicyAttachment {
 
 struct OutboundRequestSource {
   std::string tenant, worker, version;
+};
+
+// Bound by the node when it publishes an execution, independently of any
+// invocation metadata sent by the runtime.
+struct InvocationExecutionSource {
+  std::string worker, version, processId;
+  uint64_t processGeneration = 0;
+  bool operator==(const InvocationExecutionSource&) const = default;
 };
 
 struct OutboundEgressOperation;

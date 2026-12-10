@@ -2478,6 +2478,46 @@ void requestCounters() {
   KJ_REQUIRE(counters.totals().at(key) == 1000001 && counters.json(63000).find("\"window60s\":{}") != std::string::npos);
 }
 
+void outboundInvocationIdentity() {
+  InvocationLeases leases;
+  const auto pins = std::make_shared<const VersionPins>();
+  const InvocationExecutionSource policySource{"platform/policy", "v1", "copy-1", 7};
+  auto attachment = std::make_shared<const OutboundPolicyAttachment>(
+      OutboundPolicyAttachment{TenantOutbound{"platform/policy", "", "{}"}, {OUTBOUND_SOURCE_BINDING}});
+  auto role = std::make_shared<const OutboundPolicyInvocation>(
+      OutboundPolicyInvocation{attachment, {"customer", "customer/api", "v2"}, {}});
+  auto make = [&] {
+    InvocationLeaseState lease{"tree", {4, 2}, 1, 100, pins, "ingress"};
+    lease.executionSource = policySource;
+    return lease;
+  };
+  auto policy = make();
+  policy.outboundPolicy = role;
+  const auto policyGeneration = leases.add("policy", std::move(policy));
+  leases.add("ordinary", make());
+  auto* current = leases.find("policy");
+  KJ_REQUIRE(current->matchesExecution(policySource) && current->outboundPolicy == role);
+  KJ_REQUIRE(leases.find("ordinary")->matchesExecution(policySource));
+  KJ_REQUIRE(!leases.find("ordinary")->outboundPolicy,
+      "another call of the same Worker and process has no outbound role");
+  for (const auto& changed : {
+      InvocationExecutionSource{"customer/api", "v1", "copy-1", 7},
+      InvocationExecutionSource{"platform/policy", "v2", "copy-1", 7},
+      InvocationExecutionSource{"platform/policy", "v1", "copy-2", 7},
+      InvocationExecutionSource{"platform/policy", "v1", "copy-1", 8}}) {
+    KJ_REQUIRE(!current->matchesExecution(changed));
+  }
+  leases.holdBudget("policy", policyGeneration);
+  leases.expire(100);
+  KJ_REQUIRE(leases.find("policy")->outboundPolicy == role,
+      "waitUntil retains its own role while the native event holds the budget");
+  KJ_REQUIRE(leases.find("ordinary") == nullptr);
+  leases.releaseBudget("policy", policyGeneration, 100);
+  KJ_REQUIRE(leases.find("policy") == nullptr);
+  leases.add("policy", make());
+  KJ_REQUIRE(!leases.find("policy")->outboundPolicy, "a new publication never recovers an old role");
+}
+
 void outboundAttachmentLifetime() {
   TenantView view;
   TenantRecord record;
@@ -2526,6 +2566,7 @@ int main(int argc, char* argv[]) {
   KJ_REQUIRE(argc == 2);
   const std::string_view name(argv[1]);
   if (name == "outbound-attachment-lifetime") outboundAttachmentLifetime();
+  else if (name == "outbound-invocation-identity") outboundInvocationIdentity();
   else if (name == "request-counters") requestCounters();
   else if (name == "native-config") nativeConfig();
   else if (name == "durable-home-plan") durableHomePlan();

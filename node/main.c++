@@ -1281,11 +1281,18 @@ public:
       tenant && tenant->defaultLimits.d1Queries ? tenant->defaultLimits.d1Queries : coworkerd::DEFAULT_D1_QUERY_LIMIT,
     };
   }
-  coworkerd::EgressDebit chargeEgress(const std::string& invocationId, bool fromDurableProcess) {
-    auto* lease = leases.find(invocationId);
-    if (!lease || !lease->hasActiveBudget(monotonicTimeMs())) {
-      // Actor work between incoming events still uses the node's egress policy.
-      if (fromDurableProcess) return coworkerd::EgressDebit::charged;
+  coworkerd::EgressDebit chargeEgress(const coworkerd::EgressInvocation& invocation) {
+    auto* lease = leases.find(invocation.invocationId);
+    if (lease && !lease->matchesExecution(invocation.execution)) {
+      return coworkerd::EgressDebit::unknownSource;
+    }
+    if (!lease || !lease->hasActiveBudget(monotonicTimeMs()) ||
+        (lease->requestLease && lease->requestLease->isClosed())) {
+      // An attached actor needs a registered event or background ownership
+      // context. A missing event never falls through to direct networking.
+      const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
+      if (tenants && tenants->outbound(tenant)) return coworkerd::EgressDebit::outboundUnavailable;
+      if (invocation.durable) return coworkerd::EgressDebit::charged;
       ++expiredLeaseRejections;
       return coworkerd::EgressDebit::expired;
     }
@@ -3061,6 +3068,8 @@ private:
     KJ_ASSERT(lease != nullptr, "execution requires a published invocation lease");
     const auto generation = lease->generation;
     KJ_ON_SCOPE_FAILURE(leases.discard(invocationId, generation));
+    lease->executionSource = coworkerd::InvocationExecutionSource{
+        version->workerId, version->versionId, process->processId, process->generation};
     if (!parentInvocationId.empty() && version->workerId == platformDefinitions.failChildOpenForTest) {
       KJ_FAIL_REQUIRE("child-open fixture stopped dispatch");
     }
@@ -12240,9 +12249,7 @@ int run(Launch launch) {
         return endpoints;
       },
       [&runtime](const std::string& token) { return runtime.egressSource(token); },
-      [&server](const std::string& invocationId, bool fromDurableProcess) {
-        return server.chargeEgress(invocationId, fromDurableProcess);
-      },
+      [&server](const coworkerd::EgressInvocation& invocation) { return server.chargeEgress(invocation); },
       // The tenant's hourly usage rows: egressBytes.
       [&tenantUsage](const std::string& tenant, uint64_t bytes) { tenantUsage.egress(tenant, bytes); },
       runtime.invocationMemoryBudget(), runtime.invocationSocketBudget());

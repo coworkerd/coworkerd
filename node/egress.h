@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "outbound-policy.h"
 
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
@@ -34,7 +35,13 @@ struct EgressSource {
   bool durable = false;
 };
 
-enum class EgressDebit { charged, exhausted, expired };
+struct EgressInvocation {
+  InvocationExecutionSource execution;
+  std::string invocationId;
+  bool durable = false;
+};
+
+enum class EgressDebit { charged, exhausted, expired, unknownSource, outboundUnavailable };
 
 class NativeExecutionByteBudget;
 struct InvocationSocketBudget;
@@ -48,7 +55,7 @@ public:
   EgressService(const EgressConfig& config, std::string serverId, kj::Network& network, kj::Timer& timer,
       const kj::HttpHeaderTable& headerTable, std::function<std::vector<std::string>()> clusterEndpoints,
       std::function<std::optional<EgressSource>(const std::string&)> source,
-      std::function<EgressDebit(const std::string& invocationId, bool fromDurableProcess)> charge,
+      std::function<EgressDebit(const EgressInvocation&)> charge,
       std::function<void(const std::string& tenant, uint64_t bytes)> metered = {},
       std::shared_ptr<NativeExecutionByteBudget> memory = {},
       std::shared_ptr<InvocationSocketBudget> sockets = {});
