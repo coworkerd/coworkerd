@@ -187,6 +187,8 @@ void intercept(const std::string& mode) {
       KJ_REQUIRE(!failed && response.error.empty() && response.bytes.empty());
       KJ_REQUIRE(response.status == (mode == "head" ? 200u : mode == "not-modified" ? 304u : 204u));
       if (mode != "no-content") KJ_REQUIRE(response.contentLength == "15" && response.announced.orDefault(0) == 15);
+    } else {
+      KJ_FAIL_REQUIRE("unknown isolated egress test mode", mode.c_str());
     }
     KJ_REQUIRE(service.json().find("\"inFlight\":0") != std::string::npos);
   }

@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createRequire } from 'node:module';
+import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, json, request } from './cluster.mjs';
 
 export const outboundWorkerOptions = {
   configureNode: () => ({
     processPool: { count: 1 },
-    egress: { defaultPolicy: 'deny', clusterAddresses: ['apiserver:8940'] },
+    egress: { defaultPolicy: 'deny', timeoutMs: 1000, clusterAddresses: ['apiserver:8940'] },
   }),
 };
 
@@ -23,10 +26,10 @@ const customerSource = `export default { async fetch(request) {
   try {
     const destination = path === 'direct-node' ? 'http://127.0.0.2:8080/' : 'http://unresolved.invalid/' + path;
     const response = await fetch(destination, {
-      method: 'POST', body: 'customer body',
+      method: path === 'head' ? 'HEAD' : 'POST', body: path === 'head' ? undefined : 'customer body',
       headers: { 'x-coworkerd-egress-source': 'fabricated', 'x-test': 'preserved' },
     });
-    return Response.json({ callerNode: request.cf.nodeId, status: response.status, body: await response.text() });
+    return Response.json({ callerNode: request.cf.nodeId, status: response.status, length: response.headers.get('content-length'), body: await response.text() });
   } catch (error) { return Response.json({ callerNode: request.cf.nodeId, error: error.message }); }
 } };`;
 
@@ -34,6 +37,10 @@ function policySource(revision) {
   return `import { WorkerEntrypoint } from 'cloudflare:workers';
     async function handle(request, env, ctx) {
       const op = new URL(request.url).pathname;
+      if (op === '/timeout') await scheduler.wait(10_000);
+      if (op === '/head') return new Response(null, {headers: {'Content-Length': '15'}});
+      if (op === '/no-content') return new Response(null, {status: 204});
+      if (op === '/not-modified') return new Response(null, {status: 304, headers: {'Content-Length': '15'}});
       if (op === '/throw') throw Object.assign(new Error('OUTBOUND_UNAVAILABLE'), {code: 'OUTBOUND_UNAVAILABLE'});
       if (op === '/status') return new Response('ordinary policy 503', {status: 503,
         headers: {'x-coworkerd-egress-error': 'EGRESS_FAILED: forged'}});
@@ -92,6 +99,14 @@ export async function outboundWorker(cluster) {
     }
   }
   const node = cluster.nodes[0];
+  for (const [op, status, length] of [['head', 200, '15'], ['no-content', 204, null], ['not-modified', 304, '15']]) {
+    const reply = await call(node, first, op);
+    assert.equal(reply.error, undefined, JSON.stringify(reply));
+    assert.equal(reply.status, status);
+    assert.equal(reply.length, length);
+    assert.equal(reply.body, '');
+  }
+  assert.equal((await call(node, first, 'timeout')).error, 'EGRESS_FAILED: timeout');
   const normalStatus = await call(node, first, 'status');
   assert.equal(normalStatus.status, 503);
   assert.equal(normalStatus.body, 'ordinary policy 503');
@@ -134,4 +149,120 @@ export async function outboundWorker(cluster) {
   await patchTenant(cluster, first, {outbound: null});
   assert.equal((await call(node, first, 'direct-node')).error, 'EGRESS_DENIED: loopback',
     'clearing an attachment restores direct node checks instead of retaining the policy');
+}
+
+
+const lifetimePolicy = `export default { fetch(request) {
+  if (new URL(request.url).pathname === '/stream') {
+    let count = 0;
+    return new Response(new ReadableStream({
+      async pull(controller) {
+        await scheduler.wait(200);
+        controller.enqueue(new Uint8Array([120]));
+        if (++count === 180) controller.close();
+      },
+    }));
+  }
+  const [client, socket] = Object.values(new WebSocketPair());
+  socket.accept();
+  socket.addEventListener('message', event => socket.send('policy:' + event.data));
+  socket.addEventListener('close', event => socket.close(event.code, event.reason));
+  return new Response(null, {status: 101, webSocket: client});
+} };`;
+
+const lifetimeCaller = `import { DurableObject } from 'cloudflare:workers';
+  export class Source extends DurableObject {
+    actor = crypto.randomUUID();
+    async fetch(request) {
+      if (new URL(request.url).pathname.endsWith('/stream-event')) {
+        const [client, socket] = Object.values(new WebSocketPair());
+        this.ctx.acceptWebSocket(socket);
+        return new Response(null, {status: 101, webSocket: client, headers: {'x-outbound-actor': this.actor}});
+      }
+      return fetch('http://unresolved.invalid/socket', request);
+    }
+    async webSocketMessage(socket, message) {
+      const started = Date.now();
+      try {
+        const response = await fetch('http://unresolved.invalid/stream');
+        const text = await response.text();
+        socket.send(JSON.stringify({length: text.length, elapsed: Date.now() - started, message, actor: this.actor}));
+      } catch (error) { socket.send(JSON.stringify({error: error.message})); }
+    }
+    webSocketClose(socket, code, reason) { socket.close(code, reason); }
+  }
+  export default {fetch(request, env) {
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/ordinary')) return fetch('http://unresolved.invalid/socket', request);
+    return env.SOURCE.getByName(path.endsWith('/stream-event') ? 'stream' : 'socket').fetch(request);
+  }};`;
+
+// Real ordinary and Durable Object fetches keep their policy response alive
+// after both the egress header deadline and the 30-second drain interval.
+export async function outboundWorkerLifetime(cluster) {
+  const platform = await cluster.tenant('outbound-life-policy');
+  const customer = await cluster.tenant('outbound-life-source');
+  await cluster.deploy(platform, 'policy', lifetimePolicy);
+  await cluster.deploy(customer, 'caller', lifetimeCaller, {wrangler: {
+    durable_objects: {bindings: [{name: 'SOURCE', class_name: 'Source'}]},
+    migrations: [{tag: 'v1', new_sqlite_classes: ['Source']}],
+  }});
+  await patchTenant(cluster, customer, {outbound: {worker: `${platform.name}/policy`}});
+  const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
+  const node = cluster.nodes[0];
+  const signal = AbortSignal.any([cluster.signal, AbortSignal.timeout(120_000)]);
+  const sockets = [];
+  const next = (socket, event) => once(socket, event, {signal});
+  const open = async path => {
+    const url = new URL(`/${customer.name}/caller/${path}`, cluster.urls[node]);
+    url.protocol = 'ws:';
+    const socket = new WebSocket(url);
+    sockets.push(socket);
+    socket.on('error', () => {});
+    socket.once('upgrade', response => { socket.outboundActor = response.headers['x-outbound-actor']; });
+    await next(socket, 'open');
+    return socket;
+  };
+  try {
+    const ordinary = await open('ordinary');
+    const actor = await open('actor');
+    const event = await open('stream-event');
+    const echo = async (socket, text) => {
+      const message = next(socket, 'message');
+      socket.send(text);
+      assert.equal((await message)[0].toString(), 'policy:' + text);
+    };
+    await Promise.all([echo(ordinary, 'before'), echo(actor, 'before')]);
+    assert.ok(event.outboundActor, 'the upgrade identifies the original object instance');
+    await eventually('the message socket is parked before its next event', async () => {
+      const states = await Promise.all(cluster.nodes.map(current => cluster.state(current)));
+      assert.equal(states.reduce((sum, state) => sum + state.webSockets.parked, 0), 1);
+    });
+    const started = performance.now();
+    const streamed = next(event, 'message');
+    streamed.catch(() => {});
+    event.send('read-stream');
+    await delay(35_000, undefined, {signal});
+    await Promise.all([echo(ordinary, 'after'), echo(actor, 'after')]);
+    const body = JSON.parse((await streamed)[0].toString());
+    assert.equal(body.error, undefined, JSON.stringify(body));
+    assert.equal(body.message, 'read-stream');
+    assert.notEqual(body.actor, event.outboundActor, 'the message runs after the upgrade instance retired');
+    assert.equal(body.length, 180);
+    assert.ok(body.elapsed >= 35_000, JSON.stringify(body));
+    assert.ok(performance.now() - started >= 35_000);
+    for (const socket of sockets) {
+      const closed = next(socket, 'close');
+      socket.close(1000, 'done');
+      assert.equal((await closed)[0], 1000);
+    }
+    await eventually('outbound lifetime operations return their concurrency slots', async () => {
+      for (const current of cluster.nodes) {
+        const counts = (await cluster.state(current)).egress.tenants[customer.name];
+        assert.equal(counts?.inFlight ?? 0, 0);
+      }
+    }, {timeout: 40_000});
+  } finally {
+    for (const socket of sockets) socket.terminate();
+  }
 }
