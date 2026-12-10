@@ -312,6 +312,7 @@ A configured policy never falls back to a direct connection. Proposed stable cal
 | --- | --- |
 | No active target, deleted target, missing entrypoint or load failure | `fetch()` rejects with `EGRESS_FAILED: outbound-unavailable` |
 | Handler throws or cannot produce a response | `fetch()` rejects with `EGRESS_FAILED: outbound-error` |
+| Policy response headers do not arrive before the egress deadline | `fetch()` rejects with `EGRESS_FAILED: timeout` |
 | Local node has no capacity for the policy, or policy execution is refused or ends at a CPU/memory/resource limit | `fetch()` rejects with `EGRESS_FAILED: outbound-limit`; no second placement candidate |
 | Caller lease, nesting or subrequest budget exhausted | Existing lease/depth/budget refusal, with no policy execution |
 | Policy returns an ordinary HTTP error response | That response reaches the caller |
