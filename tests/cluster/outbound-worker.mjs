@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, json, request } from './cluster.mjs';
@@ -394,5 +396,53 @@ export async function outboundWorkerResources(cluster) {
     await released();
   } finally {
     await cluster.command('docker', ['stop', '--time', '2', peer], {cleanup: true});
+  }
+}
+
+
+// The existing ordinary test binary holds source loading after native prepare,
+// so cancellation is observed before the cold policy can enter its handler.
+export async function outboundWorkerColdCancel(cluster) {
+  const node = cluster.nodes[0];
+  const platform = await cluster.tenant('outbound-cold-policy');
+  const customer = await cluster.tenant('outbound-cold-caller');
+  await cluster.deploy(platform, 'policy', `let calls = 0;
+    export default {fetch() {return new Response(String(++calls));}};`);
+  await cluster.deploy(customer, 'caller', `export default {fetch(request) {
+    if (new URL(request.url).pathname.endsWith('/health')) return new Response('ready');
+    return fetch('http://unresolved.invalid/');
+  }};`);
+  const path = `/${customer.name}/caller`;
+  assert.deepEqual(await request(cluster.urls[node], path + '/health'), {status: 200, text: 'ready'});
+  await patchTenant(cluster, customer, {outbound: {worker: `${platform.name}/policy`}});
+  const gate = join(cluster.ordinaryJoinGate, 'hold.load');
+  await writeFile(gate, '');
+  const controller = new AbortController();
+  const pending = fetch(cluster.urls[node] + path, {signal: controller.signal});
+  pending.catch(() => {});
+  try {
+    const prepared = await eventually('the cold policy native Open is prepared while source loading is held', async () => {
+      const state = await cluster.state(node);
+      const row = state.executions.find(row => row.kind === 'outboundPolicy' &&
+        row.target === `${platform.name}/policy@v1`);
+      assert.ok(row?.openAttempts?.some(attempt => attempt.outcome === 'prepared'));
+      assert.equal(state.egress.tenants[customer.name].inFlight, 1);
+      return row;
+    }, {timeout: 4000, interval: 25});
+    controller.abort();
+    await assert.rejects(pending, {name: 'AbortError'});
+    await eventually('cancelled policy preparation returns its lease and egress reservation', async () => {
+      const state = await cluster.state(node);
+      assert.equal(state.egress.tenants[customer.name].inFlight, 0);
+      assert.ok(!state.leases.some(lease => lease.invocationId === prepared.invocationId));
+      assert.equal(state.processes.nativeExecutionMemory.egressBytes, 0);
+    }, {timeout: 40_000, interval: 50});
+    await rm(gate);
+    assert.deepEqual(await request(cluster.urls[node], path, {timeout: 10_000}), {status: 200, text: '1'},
+      'the cancelled preparation did not enter the policy handler or consume a later concurrency slot');
+  } finally {
+    controller.abort();
+    await rm(gate, {force: true});
+    await Promise.allSettled([pending]);
   }
 }
