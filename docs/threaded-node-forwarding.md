@@ -281,8 +281,11 @@ pressure is also checked before selection. Excess requests receive `503 OVERLOAD
 with `dispatched: false` and `retryable: true`, without waiting for the control loop.
 Both paths use the same rejection formatter, including observation and expiry timestamps.
 Each loop counts its refusals atomically; the control owner folds them into the existing
-`refusal|localIngress|OVERLOADED` counter and refusal log rows every 100 ms while it can
-make progress, and once more after drain. It never reads mutable control state to refuse.
+`refusal|localIngress|OVERLOADED` counter every 100 ms while it can make progress, and
+once more after drain. Each collection adds the count in one operation, retains one
+60-second-window entry and writes one refusal log row with `count: N`. Single refusals
+carry `count: 1`; log consumers sum that field rather than count rows. The window is
+measured from control collection time, including after a stall. It never reads mutable control state to refuse.
 
 A node-private capability hands the request over by a single-use ticket. The ticket
 names an owned selection and its version/closure pins; it is not taken from an HTTP

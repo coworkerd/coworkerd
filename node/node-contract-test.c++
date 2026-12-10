@@ -1,4 +1,5 @@
 #include "bundle-cache.h"
+#include "request-counters.h"
 #include "config.h"
 #include "code-package.h"
 #include "invocation-contract.h"
@@ -2432,6 +2433,36 @@ void manifestWriteOutcomes() {
   }
 }
 
+void requestCounters() {
+  class LogBuffer: public std::stringbuf {
+  public:
+    int sync() override { ++flushes; return 0; }
+    unsigned flushes = 0;
+  } buffer;
+  std::ostream log(&buffer);
+  RequestCounters counters;
+  const std::string key = "refusal|localIngress|OVERLOADED";
+  counters.refuse(log, "node-1", "localIngress", "OVERLOADED", 1000, 7000, 1000000);
+  KJ_REQUIRE(counters.totals().at(key) == 1000000 && counters.window(1000).at(key) == 1000000);
+  KJ_REQUIRE(counters.eventCount() == 1 && buffer.flushes == 1,
+      "a stalled-loop batch must retain one event and flush one row, not one per refusal");
+  const auto line = buffer.str();
+  KJ_REQUIRE(std::count(line.begin(), line.end(), '\n') == 1);
+  KJ_REQUIRE(line.find("\"count\":1000000") != std::string::npos);
+  counters.refuse(log, "node-1", "localIngress", "OVERLOADED", 2000, 8000);
+  counters.observe("ingressAttempt", "node-2", "", 3000);
+  counters.refuse(log, "node-1", "localIngress", "OVERLOADED", 4000, 9000, 0);
+  KJ_REQUIRE(buffer.flushes == 2 && counters.eventCount() == 3);
+  KJ_REQUIRE(counters.totals().at(key) == 1000001 && counters.window(60999).at(key) == 1000001);
+  KJ_REQUIRE(counters.window(61000).at(key) == 1, "the complete batch expires at its collection-time boundary");
+  counters.prune(61000);
+  KJ_REQUIRE(counters.eventCount() == 2 && counters.window(62000).count(key) == 0);
+  KJ_REQUIRE(counters.window(62000).at("ingressAttempt|node-2|") == 1);
+  counters.prune(63000);
+  KJ_REQUIRE(counters.eventCount() == 0 && counters.eventKeyBytes() == 0);
+  KJ_REQUIRE(counters.totals().at(key) == 1000001 && counters.json(63000).find("\"window60s\":{}") != std::string::npos);
+}
+
 }  // namespace
 }  // namespace coworkerd
 
@@ -2439,7 +2470,8 @@ int main(int argc, char* argv[]) {
   using namespace coworkerd;
   KJ_REQUIRE(argc == 2);
   const std::string_view name(argv[1]);
-  if (name == "native-config") nativeConfig();
+  if (name == "request-counters") requestCounters();
+  else if (name == "native-config") nativeConfig();
   else if (name == "durable-home-plan") durableHomePlan();
   else if (name == "durable-admission-budget") durableAdmissionBudget();
   else if (name == "ingress-descriptor-plan") ingressDescriptorPlan();
