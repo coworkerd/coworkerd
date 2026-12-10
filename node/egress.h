@@ -43,6 +43,12 @@ struct EgressInvocation {
 
 enum class EgressDebit { charged, exhausted, expired, unknownSource, outboundUnavailable };
 
+struct EgressRoute {
+  bool privateNetwork = false;
+  std::shared_ptr<OutboundEgressOperation> operation;
+  std::function<kj::Own<kj::HttpService>(std::shared_ptr<OutboundEgressOperation>, double deadline)> policy;
+};
+
 class NativeExecutionByteBudget;
 struct InvocationSocketBudget;
 
@@ -58,7 +64,8 @@ public:
       std::function<EgressDebit(const EgressInvocation&)> charge,
       std::function<void(const std::string& tenant, uint64_t bytes)> metered = {},
       std::shared_ptr<NativeExecutionByteBudget> memory = {},
-      std::shared_ptr<InvocationSocketBudget> sockets = {});
+      std::shared_ptr<InvocationSocketBudget> sockets = {},
+      std::function<EgressRoute(const EgressInvocation&)> route = {});
   ~EgressService() noexcept(false);
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,

@@ -8456,6 +8456,130 @@ private:
   const kj::HttpHeaderTable& headerTable;
 };
 
+// A policy has exactly one local admission path. Its Service Bindings use the
+// ordinary dispatcher, but this entrypoint never selects a peer or retries a
+// second placement candidate.
+class OutboundPolicyHttpService final: public kj::HttpService {
+public:
+  OutboundPolicyHttpService(ServerCore& server, capnp::HttpOverCapnpFactory& factory,
+      ServerCore::OutboundSelection selected)
+      : server(server), factory(factory), selected(std::move(selected)) {}
+
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& body, Response& response) override {
+    KJ_REQUIRE(!used, "an outbound policy service carries one fetch");
+    used = true;
+    auto lease = selected.allocation.requestLease;
+    bool completed = false;
+    KJ_DEFER(if (completed) lease->beginDrain(); else lease->abandon());
+    const auto deadline = selected.allocation.expiresAtMonotonicMs;
+    auto remaining = static_cast<int64_t>(std::max(0.0, deadline - monotonicTimeMs())) * kj::MILLISECONDS;
+    auto opening = open().exclusiveJoin(lease->whenPendingCallInterrupted().then([]() -> kj::Promise<OpenEvent> {
+      return coworkerd::tagRpcError(KJ_EXCEPTION(DISCONNECTED, "outbound caller ended before dispatch"),
+          "OUTBOUND_UNAVAILABLE");
+    }));
+    auto opened = co_await server.clock().timeoutAfter(remaining, kj::mv(opening));
+    auto http = opened.dispatcher.getHttpServiceRequest().send();
+    auto service = factory.capnpToKj(http.getHttp());
+    PolicyResponse tracked(response, outcome);
+    auto call = service->request(method, url, headers, body, tracked);
+    // This timer stops constraining the exchange once response headers arrive;
+    // the body and WebSocket retain their own invocation lease.
+    remaining = static_cast<int64_t>(std::max(0.0, deadline - monotonicTimeMs())) * kj::MILLISECONDS;
+    auto headerLimit = server.clock().afterDelay(remaining).then([&tracked]() -> kj::Promise<void> {
+      if (tracked.started) return kj::NEVER_DONE;
+      return coworkerd::tagRpcError(KJ_EXCEPTION(OVERLOADED, "outbound policy response headers timed out"),
+          "OUTBOUND_UNAVAILABLE");
+    });
+    auto ended = lease->whenClosed().then([]() -> kj::Promise<void> {
+      return coworkerd::tagRpcError(KJ_EXCEPTION(DISCONNECTED, "outbound invocation lifetime ended"),
+          "OUTBOUND_UNAVAILABLE");
+    });
+    co_await kj::mv(call).exclusiveJoin(kj::mv(headerLimit)).exclusiveJoin(kj::mv(ended));
+    completed = true;
+  }
+
+private:
+  struct Outcome { std::string code; };
+  static kj::StringPtr mappedCode(const std::string& code) {
+    if (code == "OUTBOUND_UNAVAILABLE" || code == "VERSION_UNAVAILABLE" || code == "LOAD_FAILED" ||
+        code == "NOT_SUPPORTED" || code == "LEASE_EXPIRED") return "OUTBOUND_UNAVAILABLE";
+    if (code == "CPU_LIMIT_EXCEEDED" || code == "MEMORY_LIMIT_EXCEEDED" ||
+        code == "SUBREQUEST_BUDGET_EXHAUSTED" || code == "PROCESS_MEMORY_PRESSURE" ||
+        code == "OUTBOUND_LIMIT") return "OUTBOUND_LIMIT";
+    return "OUTBOUND_ERROR";
+  }
+  class PolicyResponse final: public Response {
+  public:
+    PolicyResponse(Response& inner, std::shared_ptr<Outcome> outcome): inner(inner), outcome(std::move(outcome)) {}
+    kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
+        kj::Maybe<uint64_t> length) override {
+      check();
+      return inner.send(status, text, headers, length);
+    }
+    kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+      check();
+      return inner.acceptWebSocket(headers);
+    }
+    bool started = false;
+  private:
+    void check() {
+      if (!outcome->code.empty()) kj::throwFatalException(coworkerd::tagRpcError(
+          KJ_EXCEPTION(FAILED, "outbound policy execution failed"), mappedCode(outcome->code)));
+      started = true;
+    }
+    Response& inner;
+    std::shared_ptr<Outcome> outcome;
+  };
+
+  kj::Promise<OpenEvent> open() {
+    const auto deadline = selected.allocation.expiresAtMonotonicMs;
+    auto refused = [&](const InvocationRejection& failure, bool capacity) -> void {
+      server.observeLocalRefusal(failure, "outboundPolicy");
+      const bool limited = failure.category == "limit" ||
+          (capacity && (failure.code == "OVERLOADED" || failure.code == "PROCESS_MEMORY_PRESSURE" ||
+                       failure.code == "WORKER_QUARANTINED"));
+      auto code = limited ? "OUTBOUND_LIMIT" : "OUTBOUND_UNAVAILABLE";
+      kj::throwFatalException(coworkerd::tagRpcError(KJ_EXCEPTION(FAILED, failure.reason.c_str()), code));
+    };
+    try {
+      auto admitted = co_await server.admit(selected.version->workerId, false, deadline);
+      if (admitted.refused) refused(*admitted.refused, true);
+      auto slot = std::move(admitted.slot);
+      auto unavailable = co_await server.ensureCode(*selected.version, deadline);
+      if (!unavailable.empty()) refused(server.refusal("VERSION_UNAVAILABLE", unavailable, 409), false);
+      if (auto missing = server.secretRefusal(*selected.version, false)) refused(*missing, false);
+      auto current = co_await server.admit(selected.version->workerId, false, deadline, true, false, nullptr, slot);
+      if (current.refused) refused(*current.refused, true);
+      auto check = co_await server.loadCheck(selected.version, selected.allocation.entrypoint, deadline, false);
+      if (check.refusal) refused(*check.refusal, false);
+      current = co_await server.admit(selected.version->workerId, false, deadline, true, false, nullptr, slot);
+      if (current.refused) refused(*current.refused, true);
+      if (requestLeaseEnded(selected.allocation.requestLease))
+        refused(server.refusal("LEASE_EXPIRED", "outbound caller ended before execution", 410), false);
+      slot->outcome = [result = outcome](uint, const std::string& code) { result->code = code; };
+      auto opened = server.executeAllocated(selected.version, "outboundPolicy", std::move(selected.allocation), slot, check);
+      try {
+        co_await kj::mv(opened.ready);
+      } catch (const kj::Exception& error) {
+        auto failure = server.ordinaryOpenFailure(*slot, error);
+        refused(failure, slot->capacityRejected);
+      }
+      opened.ready = kj::READY_NOW;
+      co_return std::move(opened);
+    } catch (const ProcessUnavailable& error) {
+      refused(server.processRefusal(error), true);
+    }
+    KJ_UNREACHABLE;
+  }
+
+  ServerCore& server;
+  capnp::HttpOverCapnpFactory& factory;
+  ServerCore::OutboundSelection selected;
+  std::shared_ptr<Outcome> outcome = std::make_shared<Outcome>();
+  bool used = false;
+};
+
 // Accept a peer open before preparing the object. Only the first event asks for recovery or opens workerd;
 // keeping the ready promise here preserves the event until its dispatcher and response are finished.
 class DeferredObjectDispatcher final: public rpc::EventDispatcher::Server {
@@ -12334,7 +12458,22 @@ int run(Launch launch) {
       [&server](const coworkerd::EgressInvocation& invocation) { return server.chargeEgress(invocation); },
       // The tenant's hourly usage rows: egressBytes.
       [&tenantUsage](const std::string& tenant, uint64_t bytes) { tenantUsage.egress(tenant, bytes); },
-      runtime.invocationMemoryBudget(), runtime.invocationSocketBudget());
+      runtime.invocationMemoryBudget(), runtime.invocationSocketBudget(),
+      [&server, &httpOverCapnpFactory](const coworkerd::EgressInvocation& invocation) {
+        const auto context = server.outboundContext(invocation);
+        coworkerd::EgressRoute route;
+        route.privateNetwork = context.privateNetwork;
+        if (context.role) {
+          route.operation = context.role->operation;
+        } else if (context.attachment) {
+          route.policy = [&server, &httpOverCapnpFactory, invocation, attachment = context.attachment](
+              std::shared_ptr<coworkerd::OutboundEgressOperation> operation, double deadline) -> kj::Own<kj::HttpService> {
+            return kj::heap<OutboundPolicyHttpService>(server, httpOverCapnpFactory,
+                server.allocateOutbound(invocation, attachment, std::move(operation), deadline));
+          };
+        }
+        return route;
+      });
   server.addStateSection("egress", [&egress]() { return egress.json(); });
   server.addStateSection("controlPlane", [&controlPlane]() { return controlPlane.json(); });
   server.addStateSection("peerAuth", [&peerAuth]() { return peerAuth.json(); });
