@@ -6,6 +6,7 @@
 
 #include <set>
 #include <barrier>
+#include <cctype>
 #include <future>
 #include <poll.h>
 #include <arpa/inet.h>
@@ -57,6 +58,12 @@ public:
     auto output = response.send(200, "OK", headers, body.size());
     if (method != kj::HttpMethod::HEAD) co_await output->write(body.asBytes());
   }
+
+  void observeForwardingRefusals(uint64_t count) override {
+    KJ_REQUIRE(std::this_thread::get_id() == owner);
+    forwardingRefusals += count;
+  }
+  uint64_t forwardingRefusals = 0;
 
   kj::Promise<void> requestSelected(std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
@@ -134,7 +141,7 @@ void mailboxLifetime() {
   KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
 }
 
-void stalledControl(unsigned count) {
+void stalledControl(unsigned count, bool descriptors = false) {
   using namespace coworkerd;
   auto io = kj::setupAsyncIo();
   capnp::ByteStreamFactory bytes;
@@ -156,11 +163,11 @@ void stalledControl(unsigned count) {
   routing.publish(IngressRoutingView(deployment, nullptr));
   IngressRoutingPublication::Reader reader(routing);
   KJ_REQUIRE(reader.get()->select("localhost", "/plain").kind == DeploymentState::Selection::Kind::SELECTED);
-  auto sockets = std::make_shared<InvocationSocketBudget>(64, 0);
+  auto sockets = std::make_shared<InvocationSocketBudget>(descriptors ? 0 : 64, 0);
   auto memory = std::make_shared<NativeExecutionByteBudget>(8192);
   ForwardingLoops loops(*io.lowLevelProvider, owner, factory, routing,
       "127.0.0.1:0", count, {}, sockets, memory);
-  auto running = loops.run().eagerlyEvaluate(nullptr);
+  auto running = loops.run(io.provider->getTimer()).eagerlyEvaluate(nullptr);
   std::promise<unsigned> refused;
   auto seen = refused.get_future();
   std::thread client([&] {
@@ -178,12 +185,43 @@ void stalledControl(unsigned count) {
         KJ_REQUIRE(send(fd, text.data(), text.size(), 0) == text.size());
         connections.push_back(kj::mv(owned)); waiting.push_back({fd, POLLIN, 0});
       }
-      KJ_REQUIRE(poll(waiting.data(), waiting.size(), 5000) > 0);
+      const unsigned expected = descriptors ? 8 : 7;  // One selection fits in the 8 KiB budget.
+      std::vector<std::string> replies(waiting.size());
       unsigned count = 0;
-      for (const auto& fd : waiting) if (fd.revents & POLLIN) {
-        char reply[2048]; auto size = recv(fd.fd, reply, sizeof(reply), 0);
-        KJ_REQUIRE(size > 0 && std::string_view(reply, size).starts_with("HTTP/1.1 503"));
-        ++count;
+      const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (count < expected) {
+        KJ_REQUIRE(std::chrono::steady_clock::now() < until);
+        KJ_REQUIRE(poll(waiting.data(), waiting.size(), 1000) >= 0);
+        for (size_t i = 0; i < waiting.size(); ++i) {
+          auto& fd = waiting[i];
+          if (!(fd.revents & (POLLIN | POLLHUP))) continue;
+          char buffer[2048]; const auto size = recv(fd.fd, buffer, sizeof(buffer), 0);
+          KJ_REQUIRE(size >= 0);
+          KJ_REQUIRE(size != 0, "refusal response closed before its complete body");
+          replies[i].append(buffer, size);
+          const auto& reply = replies[i];
+          const auto bodyAt = reply.find("\r\n\r\n");
+          if (bodyAt == std::string::npos) continue;
+          KJ_REQUIRE(reply.starts_with("HTTP/1.1 503"));
+          auto header = reply.substr(0, bodyAt);
+          for (auto& c : header) c = std::tolower(static_cast<unsigned char>(c));
+          const auto lengthAt = header.find("content-length:");
+          KJ_REQUIRE(lengthAt != std::string::npos);
+          const auto length = std::stoul(header.substr(lengthAt + 15));
+          if (reply.size() < bodyAt + 4 + length) continue;
+          const auto body = reply.substr(bodyAt + 4, length);
+          InvocationRejection rejection{503, "OVERLOADED",
+              descriptors ? "node descriptors" : "node ingress memory"};
+          rejection.notExecuted = rejection.retryable = true;
+          auto prefix = rejection.jsonWithReason(rejection.reason); prefix.pop_back();
+          KJ_REQUIRE(body.starts_with(prefix + ",\"error\":\"execution rejected before start\""));
+          for (const auto* field : {"observedAtUnixMs", "expiresAtMonotonicMs"}) {
+            const auto key = std::string("\"") + field + "\":";
+            const auto at = body.find(key);
+            KJ_REQUIRE(at != std::string::npos && std::stod(body.substr(at + key.size())) > 0);
+          }
+          fd.fd = -1; ++count;
+        }
       }
       refused.set_value(count);
     } catch (...) { refused.set_exception(std::current_exception()); }
@@ -191,10 +229,21 @@ void stalledControl(unsigned count) {
   // No KJ wait here: the control owner cannot consume any selected request.
   const bool ready = seen.wait_for(std::chrono::seconds(8)) == std::future_status::ready;
   client.join();
-  KJ_REQUIRE(ready && seen.get() > 0, "a stalled owner must not prevent bounded ingress refusal");
+  KJ_REQUIRE(ready, "a stalled owner must not prevent bounded ingress refusal");
+  const auto refusedCount = seen.get();
+  KJ_REQUIRE(refusedCount == (descriptors ? 8 : 7));
+  KJ_REQUIRE(owner.forwardingRefusals == 0, "only the control owner folds the counters");
   const auto peak = memory->peak()[static_cast<size_t>(NativeExecutionBytes::INGRESS)];
-  KJ_REQUIRE(peak >= 4096 && peak <= memory->limit);
+  KJ_REQUIRE((descriptors ? peak == 0 : (peak >= 4096 && peak <= memory->limit)));
+  // Check both periodic collection without a later request and the final drain flush.
+  if (descriptors) {
+    io.provider->getTimer().afterDelay(150 * kj::MILLISECONDS).wait(io.waitScope);
+    KJ_REQUIRE(owner.forwardingRefusals == refusedCount);
+  }
   loops.beginDrain(); loops.stopAccepting(); loops.drain().wait(io.waitScope);
+  KJ_REQUIRE(owner.forwardingRefusals == refusedCount);
+  io.provider->getTimer().afterDelay(150 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(owner.forwardingRefusals == refusedCount, "an exchanged count must not be observed twice");
   KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{},
       "cancellation and drain must return all pending selection credits");
 }
@@ -233,7 +282,7 @@ void test(unsigned count) {
       "127.0.0.1:0", count, {}, sockets, memory);
   KJ_REQUIRE(forwarding.port() != 0);
   auto address = network.parseAddress("127.0.0.1", forwarding.port()).wait(io.waitScope);
-  auto loopFailure = forwarding.run().eagerlyEvaluate(nullptr);
+  auto loopFailure = forwarding.run(timer).eagerlyEvaluate(nullptr);
   auto waitForSettlement = [&](const unsigned& completed) {
     const auto deadline = timer.now() + 5 * kj::SECONDS;
     while (completed == 0 && timer.now() < deadline) timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
@@ -389,4 +438,9 @@ int main(int argc, char** argv) {
   mailboxLifetime();
   test(count);
   stalledControl(count);
+  stalledControl(count, true);
+  KJ_REQUIRE(coworkerd::ingressHost("[::1]:8080") == "[::1]");
+  KJ_REQUIRE(coworkerd::ingressHost("example.test:8080") == "example.test");
+  KJ_REQUIRE(coworkerd::ingressHost("example.test") == "example.test");
+  KJ_REQUIRE(coworkerd::ingressPath("/ready?query=value") == "/ready");
 }

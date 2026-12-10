@@ -33,13 +33,16 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);
 
   uint16_t port() const { return boundPort; }
-  kj::Promise<void> run();
+  kj::Promise<void> run(kj::Timer& timer);
   void beginDrain();
   void stopAccepting();
   kj::Promise<void> drain();
 
 private:
   class Loop;
+  void collectRefusals();
+  kj::Promise<void> observeRefusals(kj::Timer& timer);
+  SelectedIngressOwner& gateway;
   std::shared_ptr<SelectedIngressMailbox> mailbox;
   capnp::TwoPartyServer owner;
   uint16_t boundPort = 0;

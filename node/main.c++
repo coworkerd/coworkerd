@@ -527,29 +527,7 @@ constexpr uint16_t MAX_DURABLE_HOPS = 8;
 constexpr uint16_t MAX_BINDING_DEPTH = 8;
 enum class SubrequestKind { worker, object, d1 };
 
-struct InvocationRejection {
-  uint status = 503;
-  std::string code;
-  std::string reason;
-  uint32_t inFlight = 0;
-  uint32_t limit = 0;
-  uint32_t avoidMs = 0;
-  std::string category;  // LOAD_FAILED: package-unavailable, evaluation, limit, secret-missing
-  bool notExecuted = false, retryable = false;
-
-  std::string json() const {
-    std::ostringstream out;
-    out << "{\"code\":\"" << jsonEscape(code) << "\",\"reason\":\"" << jsonEscape(cleanReason(reason))
-        << "\",\"inFlight\":" << inFlight
-        << ",\"limit\":" << limit << ",\"avoidMs\":" << avoidMs << ",\"status\":" << status;
-    if (!category.empty()) out << ",\"category\":\"" << jsonEscape(category) << "\"";
-    if (code == "LOAD_FAILED" && status == 409 && category == "limit")
-      out << ",\"dispatched\":false,\"retryable\":false";
-    else if (notExecuted) out << ",\"dispatched\":false,\"retryable\":" << (retryable ? "true" : "false");
-    out << "}";
-    return out.str();
-  }
-};
+using coworkerd::InvocationRejection;
 
 // A load failure is the version's own and the same everywhere -- except a code package
 // this Server could not get or verify, which another Server (another cache) may have.
@@ -4399,27 +4377,8 @@ const char* statusText(uint status) {
   }
 }
 
-// A Host header's host (RFC 3986 section 3.2.2): an IP literal keeps its brackets ([::1]:8080 is [::1]), a name or an
-// IPv4 address ends at the port's ':'.
-std::string hostWithoutPort(const std::string& host) {
-  if (host.starts_with('[')) {
-    const auto close = host.find(']');
-    return close == std::string::npos ? host : host.substr(0, close + 1);
-  }
-  const auto colon = host.find(':');
-  return colon == std::string::npos ? host : host.substr(0, colon);
-}
-
 std::string refusalBody(const InvocationRejection& refusal, double deadline, bool d1Error) {
-  auto body = refusal.json();
-  body.pop_back();
-  // Native D1 carries the error text into the exception's message and cause.
-  const auto error = d1Error ? refusal.code + ": " + cleanReason(refusal.reason) :
-      (refusal.code == "RESULT_UNCERTAIN" || refusal.code == "PROCESS_MEMORY_PRESSURE") ?
-          "execution result uncertain" : "execution rejected before start";
-  body += ",\"error\":\"" + jsonEscape(error) + "\",\"observedAtUnixMs\":" +
-      std::to_string(wallTimeMsForTest()) + ",\"expiresAtMonotonicMs\":" + std::to_string(deadline) + "}";
-  return body;
+  return coworkerd::invocationRefusalBody(refusal, deadline, cleanReason(refusal.reason), d1Error);
 }
 
 rpc::EventDispatcher::Client rejectedDispatcher(capnp::HttpOverCapnpFactory& factory,
@@ -10826,6 +10785,11 @@ public:
     return requestSelected({}, method, url, headers, requestBody, response);
   }
 
+  void observeForwardingRefusals(uint64_t count) override {
+    InvocationRejection refusal{503, "OVERLOADED", ""};
+    while (count-- > 0) server.observeLocalRefusal(refusal, "localIngress");
+  }
+
   kj::Promise<void> requestSelected(std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& requestBody, Response& response) override {
@@ -11010,19 +10974,15 @@ private:
     server.ingressBegin();
     KJ_DEFER(server.ingressEnd());
     auto timing = pathTiming("ingress");
-    auto hostHeader = headers.get(kj::HttpHeaderId::HOST);
-    std::string host = "localhost";
-    KJ_IF_SOME(value, hostHeader) {
-      host = value.cStr();
+    std::string host = prepared ? prepared->host : "localhost";
+    if (!prepared) {
+      KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::HOST)) { host = value.cStr(); }
+      host = coworkerd::ingressHost(std::move(host));
     }
-    host = hostWithoutPort(host);
-    std::string path = url.cStr();
-    auto query = path.find('?');
-    if (query != std::string::npos) path.resize(query);
+    const auto path = prepared ? prepared->path : coworkerd::ingressPath(url.cStr());
     const auto deadline = server.rootDeadline();
     auto selected = prepared ? prepared->selection : server.route(host, path);
     if (prepared) {
-      KJ_REQUIRE(prepared->host == host && prepared->path == path, "selected ingress target changed");
       server.noteSelectedRoute(selected);
     }
     if (selected.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED) {
@@ -12445,7 +12405,7 @@ int run(Launch launch) {
 
   auto ingress = [&]() -> kj::Promise<void> {
     if (forwarding) {
-      return forwarding->run()
+      return forwarding->run(timer)
           .exclusiveJoin(drain.started().then([&]() -> kj::Promise<void> {
         forwarding->beginDrain();
         return kj::NEVER_DONE;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ingress-routing.h"
+#include "invocation-rejection.h"
 #include "native-resource-plan.h"
 
 #include <kj/compat/http.h>
@@ -25,7 +26,6 @@ struct SelectedIngressRequest {
   std::string host, path;
   DeploymentState::Selection selection;
   std::unique_ptr<NativeExecutionByteCredit> memory;
-  uint64_t revision;
 };
 
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
@@ -37,7 +37,7 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
   const auto* view = reader.get();
   KJ_REQUIRE(view != nullptr, "ingress routing requires a published view");
   return std::make_shared<const SelectedIngressRequest>(SelectedIngressRequest{
-      host, path, view->select(host, path), std::move(credit), reader.revision()});
+      host, path, view->select(host, path), std::move(credit)});
 }
 
 // A ticket is consumed at most once. The sender owns the record while waiting;
@@ -84,6 +84,8 @@ inline std::pair<std::string, std::string> selectedIngressRefusal(
 
 class SelectedIngressOwner: public kj::HttpService {
 public:
+  // Called only on the control owner, including the final drain flush.
+  virtual void observeForwardingRefusals(uint64_t count) = 0;
   virtual kj::Promise<void> requestSelected(std::shared_ptr<const SelectedIngressRequest> selected,
       kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) = 0;

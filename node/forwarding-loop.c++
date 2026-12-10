@@ -204,11 +204,11 @@ public:
   ForwardingService(v1::rpc::SelectedIngress::Client gateway, capnp::HttpOverCapnpFactory& factory,
       const IngressRoutingPublication& routing, std::shared_ptr<SelectedIngressMailbox> mailbox,
       std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory,
-      const std::atomic<bool>& draining, kj::HttpHeaderId loopHeader, unsigned loop)
+      const std::atomic<bool>& draining, std::atomic<uint64_t>& refusals, kj::HttpHeaderId loopHeader, unsigned loop)
       : gateway(kj::mv(gateway)), factory(factory), reader(routing), mailbox(std::move(mailbox)),
         sockets(std::move(sockets)), memory(std::move(memory)),
         owner(factory.capnpToKj(this->gateway.controlRequest().send().getHttp())),
-        draining(draining), loopHeader(loopHeader), loopId(kj::str(loop)) {}
+        draining(draining), refusals(refusals), loopHeader(loopHeader), loopId(kj::str(loop)) {}
 
   bool shouldClose() override { return draining.load(std::memory_order_acquire); }
 
@@ -233,12 +233,15 @@ public:
       auto refused = headers.cloneShallow();
       refused.clear();
       refused.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
-      auto message = kj::str("{\"code\":\"OVERLOADED\",\"reason\":\"",
-          descriptors ? "node descriptors" : "node ingress memory",
-          "\",\"inFlight\":0,\"limit\":0,\"avoidMs\":0,\"status\":503,"
-          "\"dispatched\":false,\"retryable\":true,\"error\":\"execution rejected before start\"}");
-      auto output = traced.send(503, "Service Unavailable", refused, message.size());
-      if (method != kj::HttpMethod::HEAD) co_await output->write(message.asBytes());
+      InvocationRejection rejection{503, "OVERLOADED",
+          descriptors ? "node descriptors" : "node ingress memory"};
+      rejection.notExecuted = rejection.retryable = true;
+      // Only fixed platform text is formatted here: the redaction cache is control-owned.
+      const auto message = invocationRefusalBody(rejection, monotonicTimeMs(), rejection.reason);
+      refusals.fetch_add(1, std::memory_order_relaxed);
+      auto output = traced.send(rejection.status, "Service Unavailable", refused, message.size());
+      if (method != kj::HttpMethod::HEAD)
+        co_await output->write(kj::arrayPtr(message.data(), message.size()).asBytes());
       co_return;
     }
     const auto ticket = mailbox->put(selected);
@@ -287,6 +290,7 @@ private:
   std::shared_ptr<NativeExecutionByteBudget> memory;
   kj::Own<kj::HttpService> owner;
   const std::atomic<bool>& draining;
+  std::atomic<uint64_t>& refusals;
   kj::HttpHeaderId loopHeader;
   kj::String loopId;
 };
@@ -326,7 +330,7 @@ public:
     auto handoff = std::make_unique<Handoff>(Handoff{
         kj::mv(socket), kj::mv(channel), {}, kj::mv(exit.fulfiller), kj::mv(drained.fulfiller)});
     auto ready = handoff->started.get_future();
-    thread = std::thread([handoff = std::move(handoff), id, keepalive, &draining, &routing, sockets = std::move(sockets), memory = std::move(memory), mailbox = std::move(mailbox)] {
+    thread = std::thread([this, handoff = std::move(handoff), id, keepalive, &draining, &routing, sockets = std::move(sockets), memory = std::move(memory), mailbox = std::move(mailbox)] {
       ForwardingLogCallback logCallback;
       bool startedServing = false;
       try {
@@ -350,7 +354,7 @@ public:
         capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
         auto headers = builder.build();
         ForwardingService service(client.bootstrap().castAs<v1::rpc::SelectedIngress>(), factory,
-            routing, mailbox, sockets, memory, draining, loopHeader, id);
+            routing, mailbox, sockets, memory, draining, refusals, loopHeader, id);
         kj::HttpServer server(timer, *headers, service,
             {.callbacks = service, .cancelHttpOnClientDisconnect = true});
 
@@ -389,6 +393,7 @@ public:
     thread.join();
   }
 
+  std::atomic<uint64_t> refusals{0};
   kj::Promise<void> exited = kj::NEVER_DONE;
   kj::Promise<void> drainedConnection = kj::NEVER_DONE;
   void stopAccepting() { commands.close->fulfill(); }
@@ -411,7 +416,7 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
     capnp::HttpOverCapnpFactory& factory, const IngressRoutingPublication& routing,
     const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive,
     std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory)
-    : mailbox(std::make_shared<SelectedIngressMailbox>()),
+    : gateway(gateway), mailbox(std::make_shared<SelectedIngressMailbox>()),
       owner(kj::heap<SelectedGateway>(gateway, factory, mailbox)) {
   auto listeners = listenSockets(address, count);
   boundPort = listeners.port;
@@ -425,10 +430,23 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
 
 ForwardingLoops::~ForwardingLoops() noexcept(false) = default;
 
-kj::Promise<void> ForwardingLoops::run() {
+void ForwardingLoops::collectRefusals() {
+  uint64_t count = 0;
+  for (auto& loop : loops) count += loop->refusals.exchange(0, std::memory_order_relaxed);
+  if (count != 0) gateway.observeForwardingRefusals(count);
+}
+
+kj::Promise<void> ForwardingLoops::observeRefusals(kj::Timer& timer) {
+  for (;;) {
+    co_await timer.afterDelay(100 * kj::MILLISECONDS);
+    collectRefusals();
+  }
+}
+
+kj::Promise<void> ForwardingLoops::run(kj::Timer& timer) {
   auto exits = kj::heapArrayBuilder<kj::Promise<void>>(loops.size());
   for (auto& loop : loops) exits.add(kj::mv(loop->exited));
-  return kj::joinPromisesFailFast(exits.finish());
+  return kj::joinPromisesFailFast(exits.finish()).exclusiveJoin(observeRefusals(timer));
 }
 
 void ForwardingLoops::beginDrain() { draining.store(true, std::memory_order_release); }
@@ -443,7 +461,7 @@ kj::Promise<void> ForwardingLoops::drain() {
     loop->drain();
     done.add(kj::mv(loop->drainedConnection));
   }
-  return kj::joinPromisesFailFast(done.finish());
+  return kj::joinPromisesFailFast(done.finish()).then([this] { collectRefusals(); });
 }
 
 }  // namespace coworkerd

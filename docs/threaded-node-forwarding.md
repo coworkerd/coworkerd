@@ -279,6 +279,10 @@ control loop that stops consuming cannot accumulate an unbounded number of selec
 The ledger serializes reservations, releases and snapshots across owners. Descriptor
 pressure is also checked before selection. Excess requests receive `503 OVERLOADED`,
 with `dispatched: false` and `retryable: true`, without waiting for the control loop.
+Both paths use the same rejection formatter, including observation and expiry timestamps.
+Each loop counts its refusals atomically; the control owner folds them into the existing
+`refusal|localIngress|OVERLOADED` counter and refusal log rows every 100 ms while it can
+make progress, and once more after drain. It never reads mutable control state to refuse.
 
 A node-private capability hands the request over by a single-use ticket. The ticket
 names an owned selection and its version/closure pins; it is not taken from an HTTP
@@ -300,5 +304,6 @@ The forwarding component fixtures run at one, two and four loops. They change th
 active record or tenant status between selection and owner consumption, publish a new
 version while retaining the old request, race the last shared metadata credit, cancel a
 pending ticket, and hold the control event loop while a bounded set of requests receives
-memory refusals. Existing HTTP affinity, streaming, WebSocket, cancellation and drain
+memory and descriptor refusals. They verify complete response bodies and that periodic
+collection and drain count every refusal exactly once. Existing HTTP affinity, streaming, WebSocket, cancellation and drain
 checks run through the same handoff.
