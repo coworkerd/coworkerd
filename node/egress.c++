@@ -651,6 +651,7 @@ struct EgressService::Impl {
           return builtIn;
         }
         if (!builtIn.empty()) return builtIn;
+        if (privateNetwork) continue;
         if (any(r.allow, given, address)) continue;
         if (config.defaultPolicy == "public") {
           if (std::find(config.publicPorts.begin(), config.publicPorts.end(), d.port) != config.publicPorts.end()) continue;
@@ -934,9 +935,14 @@ struct EgressService::Impl {
         co_return co_await refuse(response, ex, &counts, "LEASE_EXPIRED", "the calling invocation has ended", 410);
     }
     const TenantRules* rules = nullptr;
-    if (auto found = tenants.find(policyTenant); found != tenants.end()) rules = &found->second;
+    const bool attachedOperation = bool(plan.policy) || plan.operation != nullptr;
+    if (!attachedOperation && !plan.privateNetwork) {
+      if (auto found = tenants.find(policyTenant); found != tenants.end()) rules = &found->second;
+    }
     const TenantRules* accountingRules = nullptr;
-    if (auto found = tenants.find(ex.tenant); found != tenants.end()) accountingRules = &found->second;
+    if (!attachedOperation) {
+      if (auto found = tenants.find(ex.tenant); found != tenants.end()) accountingRules = &found->second;
+    }
     const auto deadline = timer.now() + config.timeoutMs * kj::MILLISECONDS;
     std::shared_ptr<OutboundEgressCredit> reservation;
     bool reuseStart = false;

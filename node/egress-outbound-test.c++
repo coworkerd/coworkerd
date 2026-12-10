@@ -12,11 +12,14 @@ using namespace coworkerd;
 
 class NoNetwork final: public kj::Network {
 public:
+  uint resolutions = 0, connections = 0;
   kj::Promise<kj::Own<kj::NetworkAddress>> parseAddress(kj::StringPtr, uint) override {
-    KJ_FAIL_REQUIRE("this test must not resolve or open a network address");
+    ++resolutions;
+    KJ_FAIL_REQUIRE("the fixture does not resolve network addresses");
   }
   kj::Own<kj::NetworkAddress> getSockaddr(const void*, uint) override {
-    KJ_FAIL_REQUIRE("this test must not connect to a network address");
+    ++connections;
+    KJ_FAIL_REQUIRE("the fixture does not create connections");
   }
   kj::Own<kj::Network> restrictPeers(kj::ArrayPtr<const kj::StringPtr>,
       kj::ArrayPtr<const kj::StringPtr>) override { KJ_UNREACHABLE; }
@@ -123,6 +126,7 @@ void intercept(const std::string& mode) {
   } catch (const kj::Exception&) { failed = true; }
   KJ_REQUIRE(service.json().find("\"lookups\":0") != std::string::npos);
   KJ_REQUIRE(service.egressBytes("customer") == 0);
+  KJ_REQUIRE(network.resolutions == 0 && network.connections == 0);
   if (mode == "off") {
     KJ_REQUIRE(calls == 0 && debits == 0 && response.status == 403 && response.error == "EGRESS_DENIED: mode-off");
   } else {
@@ -199,14 +203,38 @@ void reservation(bool background) {
     physical().wait(io.waitScope);
   }
   KJ_REQUIRE(customerDebits == 1 && policyDebits == 2);
+  KJ_REQUIRE(network.resolutions == 0 && network.connections == 0);
   KJ_REQUIRE(service.json().find("\"inFlight\":0") != std::string::npos);
   KJ_REQUIRE(service.egressBytes("customer") == 0 && service.egressBytes("platform") == 0);
 }
+void privateGrant(bool enabled) {
+  auto io = kj::setupAsyncIo();
+  NoNetwork network;
+  kj::HttpHeaderTable table;
+  EgressConfig config;
+  config.systemTrustStore = false;
+  config.defaultPolicy = "deny";
+  EgressService service(config, "fixture", network, io.provider->getTimer(), table,
+      [] { return std::vector<std::string>{}; }, process,
+      [](const EgressInvocation&) { return EgressDebit::charged; }, {}, {}, {},
+      [enabled](const EgressInvocation&) { EgressRoute route; route.privateNetwork = enabled; return route; });
+  auto updates = service.run().eagerlyEvaluate(nullptr);
+  auto headers = sourceHeaders(table, false);
+  kj::NullStream body;
+  Capture response;
+  // The network implementation above never creates a socket. Count whether
+  // permission reaches that boundary for an otherwise public address/port.
+  service.request(kj::HttpMethod::GET, "http://1.1.1.1:8443/", headers, body, response).wait(io.waitScope);
+  KJ_REQUIRE(network.resolutions == 0 && network.connections == (enabled ? 1u : 0u));
+  KJ_REQUIRE(response.error == (enabled ? "EGRESS_FAILED: connect" : "EGRESS_DENIED: default-deny"));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   KJ_REQUIRE(argc == 2);
   const std::string mode = argv[1];
   if (mode == "reservation" || mode == "background-reservation") reservation(mode == "background-reservation");
+  else if (mode == "private-grant" || mode == "without-private-grant") privateGrant(mode == "private-grant");
   else intercept(mode);
 }
