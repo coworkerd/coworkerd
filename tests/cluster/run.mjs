@@ -269,7 +269,7 @@ function defaultSuites() {
         singleNode: route === 'local',
         // The default child budget scales with node memory. Keep room for the
         // existing 64 MiB receive reservation in its 1/8 auxiliary allowance.
-        nodeComposeResources: { mem_limit: '4g', memswap_limit: '4g' },
+        nodeComposeResources: { cpus: 2, mem_limit: '4g', memswap_limit: '4g' },
         configureNode: node => ({
           ingressPlacement: (route === 'forwarded' || route === 'two-peers') && node === 'node-1',
           placement: { homeProbability: 1 },

@@ -68,7 +68,7 @@ The tests verify the actual ordinary and Durable execution nodes, every text chu
 SHA-256, normal closing, and released frame reservations. Each case sends four messages with
 one outstanding at a time; it is a functional delivery check, not a throughput measurement.
 
-Each node has a 4 GiB container memory bound. The message, isolate, mailbox and node frame
+Each node has a two-CPU quota and a 4 GiB container memory bound. The message, isolate, mailbox and node frame
 limits keep their defaults. The node derives each child memory allowance from its container
 budget and process count; the test reports that allowance. A smaller node can refuse a legal-size
 message when its process auxiliary-memory reservation has insufficient headroom. The 4 GiB
@@ -472,8 +472,6 @@ node tests/cluster/websocket-frame-memory.mjs "$kernel" --maximum-message
 
 The maximum-message mode uses the same eight connections and four pairs, with 32 MiB messages,
 the default 128 MiB frame reservation and a 4 GiB node cgroup. All modes keep the mailbox default.
-The [shared-session acceptance record](../../docs/websocket-frame-delivery.md) includes the current
-measurements and the separate low-capacity refusal; the historical readings below remain unchanged.
 
 The measurement opens eight hibernatable connections from one tenant on `node-1`. The fixture
 sends one 512 KiB binary message per connection, two at a time, with a 2 MiB node reservation

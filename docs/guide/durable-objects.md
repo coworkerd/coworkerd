@@ -133,6 +133,17 @@ descriptor and queue metadata, not its message payload. If the home cannot reser
 needed for delivery, the socket closes with `1013` and reason `Durable Object socket wake refused`.
 The per-message maximum does not reserve that capacity for every connection.
 
+The home receives a payload of `P` bytes only if its available auxiliary memory can reserve
+`2 * P + 16 KiB`. The total auxiliary allowance is one eighth of
+`processPool.threadedMemoryBytes`, shared with admission metadata and other native transfers.
+For a 32 MiB payload alone, that setting must therefore be at least **512 MiB plus 128 KiB**,
+with additional headroom for the other users of the allowance. By default it is 80% of the node's
+memory budget divided by the ordinary, quarantine and Durable process counts plus one. With
+the default counts (one ordinary, two quarantine and one Durable), this requires about **3.2 GiB
+of node memory**. A 1 GiB node has room for a message of about **10 MiB**, and a 2 GiB node about
+**20 MiB**, before subtracting other uses of the allowance. These are capacity estimates, not
+delivery guarantees under memory pressure.
+
 An eligible tree retires after about ten seconds from its last event or the end of its last blocker. An otherwise idle tree with a standard `ws.accept()` connection has a deadline between 70 and 140 seconds. An I/O or wait-until operation can protect the tree for up to 15 minutes from that operation's start. The home checks for queued and live requests before retiring a tree and closes its idle standard sockets on retirement.
 
 When a threaded tree retires, the node parks the upgraded hibernatable WebSockets accepted by its root and facets. The home transfers them before canceling expired work or closing ordinary sockets. While parking is in progress, changes to hibernatable sockets such as `send()`, `close()`, `serializeAttachment()` and `ctx.setWebSocketAutoResponse()` throw `InvalidStateError`. The node answers WebSocket pings and matching auto-responses while the tree sleeps. An application message or a close requiring a handler opens the tree on its current shard owner and reaches the root or facet that accepted the socket. Each actor gets its sockets, tags, serialized attachments and automatic response configuration before its constructor runs.
@@ -153,11 +164,9 @@ relay buffering before the managed relay receives the message, protocol overhead
 are outside this accounting. Node state reports the limit, current reservations and cumulative refusals
 under `webSockets.homeFrames`.
 
-The home process separately reserves memory before reading the message body. Its native transport
-and admission metadata share one eighth of `processPool.threadedMemoryBytes`; receiving a 32 MiB
-message currently reserves 64 MiB plus 16 KiB there. That process allowance scales with the node's
-memory budget and process count by default. A small node, or other work using the same allowance,
-can therefore refuse a message that fits the node's frame budget. The
+The home process reserves its auxiliary memory before reading the message body, independently of
+the node's frame budget. A message that fits the node budget can still exceed the available home
+capacity described above. The
 [maximum-message tests](../../tests/cluster/README.md#maximum-websocket-messages) state their
 node capacity explicitly.
 
