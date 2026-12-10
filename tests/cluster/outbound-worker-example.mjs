@@ -96,7 +96,8 @@ export async function outboundWorkerExample(cluster) {
 
     await cli(['tenant', 'update', platform.name, '--no-private-network']);
     await observed();
-    assert.match((await call(cluster.nodes[0], customer, `${origin}/echo`)).error, /^EGRESS_DENIED:/);
+    assert.equal((await call(cluster.nodes[0], customer, `${origin}/echo`)).error, 'EGRESS_FAILED: outbound-error',
+      'the example does not catch its denied physical fetch, so the caller sees the policy failure');
     assert.equal(Number(await control('/count')), received, 'revoking the policy grant takes effect');
     await cli(['tenant', 'update', platform.name, '--private-network']);
     await cluster.deploy(platform, wrangler.name,
