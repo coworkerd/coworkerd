@@ -15,7 +15,6 @@ export function configureEgressLimits(node) {
       ...nodeLimits[node],
       defaultPolicy: 'deny',
       clusterAddresses: ['apiserver:8940'],
-      tenants: [{ tenant: tenantName, allowInternal: [origin], concurrency: 0, requestsPerSecond: 0 }],
     },
   };
 }
@@ -38,6 +37,7 @@ export async function egressLimits(cluster, checkResources = false) {
     });
 
     const tenant = await cluster.tenant(tenantName);
+    await cluster.grantPrivateNetwork(tenant);
     await cluster.deploy(tenant, 'probe', `export default { async fetch(request) {
       const run = async url => {
         try { return await (await fetch(url)).text(); }
