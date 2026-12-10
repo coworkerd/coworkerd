@@ -367,9 +367,17 @@ export async function outboundWorkerResources(cluster) {
   const peer = `${cluster.project}-outbound-origin`;
   await cluster.command('docker', ['run', '--detach', '--rm', '--name', peer,
     '--network', `${cluster.project}_backend`, '--network-alias', 'outbound-origin', 'node:22-trixie',
-    'node', '-e', `require('node:http').createServer((request, response) => {
+    'node', '-e', `let activeStreams = 0, closedStreams = 0;
+    require('node:http').createServer((request, response) => {
       if (request.url === '/ready') return response.end('ready');
+      if (request.url === '/stats') return response.end(JSON.stringify({activeStreams, closedStreams}));
       response.writeHead(200); response.write('begin:');
+      if (request.url === '/stream') {
+        ++activeStreams;
+        const timer = setTimeout(() => response.end('unexpected completion'), 60_000);
+        response.once('close', () => { clearTimeout(timer); --activeStreams; ++closedStreams; });
+        return;
+      }
       setTimeout(() => response.end('end'), 600);
     }).listen(8080, '0.0.0.0');`]);
   try {
@@ -387,6 +395,7 @@ export async function outboundWorkerResources(cluster) {
         await scheduler.wait(60_000);
         return new Response('should have been cancelled');
       }
+      if (op === '/stream-cancel') return fetch('http://outbound-origin:8080/stream');
       const first = await fetch('http://outbound-origin:8080/hold');
       let second;
       if (op === '/parallel') {
@@ -432,6 +441,27 @@ export async function outboundWorkerResources(cluster) {
       {first: 'begin:end', second: 'EGRESS_DENIED: concurrency-limit'});
     await released();
     assert.deepEqual(await totals(), {requests: 3, allowed: 2, denied: 1, policyRequests: 2, policyResponses: 2});
+
+    const streamController = new AbortController();
+    try {
+      const response = await fetch(cluster.urls[node] + path + '/stream-cancel', {signal: streamController.signal});
+      assert.equal(response.status, 200);
+      const reader = response.body.getReader();
+      const first = await reader.read();
+      assert.equal(first.done, false);
+      assert.equal(new TextDecoder().decode(first.value), 'begin:');
+      assert.equal((await cluster.state(node)).egress.tenants[customer.name].inFlight, 1);
+      streamController.abort();
+      await assert.rejects(reader.read(), {name: 'AbortError'});
+      await released();
+      await eventually('cancelling an answered body closes the physical origin stream', async () => {
+        const stats = await cluster.command('docker', ['exec', peer, 'node', '-e',
+          `fetch('http://127.0.0.1:8080/stats').then(async response => console.log(await response.text()))`]);
+        assert.deepEqual(JSON.parse(stats), {activeStreams: 0, closedStreams: 1});
+      });
+    } finally {
+      streamController.abort();
+    }
 
     const controller = new AbortController();
     const pending = fetch(cluster.urls[node] + path + '/cancel', {signal: controller.signal})
