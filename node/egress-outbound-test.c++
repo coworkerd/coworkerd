@@ -1,0 +1,212 @@
+#include "egress.h"
+#include "rpc-error.h"
+
+#include <kj/debug.h>
+#include <kj/timer.h>
+
+#include <functional>
+#include <string>
+
+namespace {
+using namespace coworkerd;
+
+class NoNetwork final: public kj::Network {
+public:
+  kj::Promise<kj::Own<kj::NetworkAddress>> parseAddress(kj::StringPtr, uint) override {
+    KJ_FAIL_REQUIRE("this test must not resolve or open a network address");
+  }
+  kj::Own<kj::NetworkAddress> getSockaddr(const void*, uint) override {
+    KJ_FAIL_REQUIRE("this test must not connect to a network address");
+  }
+  kj::Own<kj::Network> restrictPeers(kj::ArrayPtr<const kj::StringPtr>,
+      kj::ArrayPtr<const kj::StringPtr>) override { KJ_UNREACHABLE; }
+};
+
+class Capture final: public kj::HttpService::Response {
+  class Sink final: public kj::AsyncOutputStream {
+  public:
+    explicit Sink(std::string& bytes): bytes(bytes) {}
+    kj::Promise<void> write(kj::ArrayPtr<const kj::byte> data) override {
+      bytes.append(reinterpret_cast<const char*>(data.begin()), data.size());
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+      for (auto piece : pieces) bytes.append(reinterpret_cast<const char*>(piece.begin()), piece.size());
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
+  private:
+    std::string& bytes;
+  };
+public:
+  uint status = 0;
+  std::string bytes, error;
+  kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr, const kj::HttpHeaders& headers,
+      kj::Maybe<uint64_t>) override {
+    this->status = status;
+    headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+      if (name == "x-coworkerd-egress-error") error = value.cStr();
+    });
+    return kj::heap<Sink>(bytes);
+  }
+  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override { KJ_UNREACHABLE; }
+};
+
+class Policy final: public kj::HttpService {
+public:
+  using Handler = std::function<kj::Promise<void>(const kj::HttpHeaders&, Response&)>;
+  explicit Policy(Handler handler): handler(std::move(handler)) {}
+  kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream&, Response& response) override { return handler(headers, response); }
+private:
+  Handler handler;
+};
+
+kj::HttpHeaders sourceHeaders(const kj::HttpHeaderTable& table, bool policy) {
+  kj::HttpHeaders headers(table);
+  headers.addPtrPtr("x-coworkerd-egress-source", policy ?
+      "fixture {\"workerId\":\"platform/policy\",\"versionId\":\"v1\",\"invocationId\":\"policy\"}" :
+      "fixture {\"workerId\":\"customer/api\",\"versionId\":\"v2\",\"invocationId\":\"ordinary\"}");
+  return headers;
+}
+
+std::optional<EgressSource> process(const std::string& token) {
+  if (token == "fixture") return EgressSource{"copy", 1, false};
+  return std::nullopt;
+}
+
+void intercept(const std::string& mode) {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  NoNetwork network;
+  kj::HttpHeaderTable table;
+  EgressConfig config;
+  config.systemTrustStore = false;
+  config.defaultPolicy = "deny";
+  config.timeoutMs = 20;
+  if (mode == "off") config.mode = "off";
+  unsigned calls = 0, debits = 0;
+  bool cancelled = false;
+  EgressService service(config, "fixture", network, timer, table, [] { return std::vector<std::string>{}; }, process,
+      [&](const EgressInvocation& invocation) {
+        KJ_REQUIRE(invocation.execution.worker == "customer/api" && invocation.execution.version == "v2");
+        ++debits;
+        return EgressDebit::charged;
+      }, {}, {}, {}, [&](const EgressInvocation&) {
+        EgressRoute route;
+        route.policy = [&](std::shared_ptr<OutboundEgressOperation>, double) -> kj::Own<kj::HttpService> {
+          ++calls;
+          if (mode == "unavailable") kj::throwFatalException(tagRpcError(
+              KJ_EXCEPTION(FAILED, "native configuration refusal"), "OUTBOUND_UNAVAILABLE"));
+          return kj::heap<Policy>([&](const kj::HttpHeaders& incoming, kj::HttpService::Response& response)
+              -> kj::Promise<void> {
+            KJ_DEFER(cancelled = true);
+            incoming.forEach([](kj::StringPtr name, kj::StringPtr) {
+              KJ_REQUIRE(!name.startsWith("x-coworkerd-egress"));
+            });
+            if (mode == "thrown") KJ_FAIL_REQUIRE("OUTBOUND_UNAVAILABLE");
+            kj::HttpHeaders headers(table);
+            headers.addPtrPtr("x-coworkerd-egress-error", "EGRESS_FAILED: fabricated");
+            auto output = response.send(503, "Service Unavailable", headers, kj::none);
+            co_await output->write("policy response"_kj.asBytes());
+            if (mode == "stalled") co_await kj::Promise<void>(kj::NEVER_DONE);
+          });
+        };
+        return route;
+      });
+  auto headers = sourceHeaders(table, false);
+  kj::NullStream body;
+  Capture response;
+  bool failed = false;
+  try {
+    service.request(kj::HttpMethod::GET, "http://unresolved.invalid/", headers, body, response).wait(io.waitScope);
+  } catch (const kj::Exception&) { failed = true; }
+  KJ_REQUIRE(service.json().find("\"lookups\":0") != std::string::npos);
+  KJ_REQUIRE(service.egressBytes("customer") == 0);
+  if (mode == "off") {
+    KJ_REQUIRE(calls == 0 && debits == 0 && response.status == 403 && response.error == "EGRESS_DENIED: mode-off");
+  } else {
+    KJ_REQUIRE(calls == 1 && debits == 1);
+    if (mode == "response") {
+      KJ_REQUIRE(!failed && response.status == 503 && response.error.empty() &&
+          response.bytes == "policy response", "an ordinary policy 503 remains an ordinary response");
+    } else if (mode == "unavailable") {
+      KJ_REQUIRE(!failed && response.error == "EGRESS_FAILED: outbound-unavailable");
+    } else if (mode == "thrown") {
+      KJ_REQUIRE(!failed && response.error == "EGRESS_FAILED: outbound-error");
+    } else if (mode == "stalled") {
+      KJ_REQUIRE(failed && cancelled && response.bytes == "policy response");
+    }
+    KJ_REQUIRE(service.json().find("\"inFlight\":0") != std::string::npos);
+  }
+}
+
+void reservation(bool background) {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  NoNetwork network;
+  kj::HttpHeaderTable table;
+  EgressConfig config;
+  config.systemTrustStore = false;
+  // Give the hard refusal an explicit, host-independent classification.
+  config.clusterAddresses = {"127.0.0.1"};
+  config.concurrency = 1;
+  config.requestsPerSecond = 1;
+  std::shared_ptr<OutboundEgressOperation> operation;
+  EgressService* running = nullptr;
+  unsigned customerDebits = 0, policyDebits = 0;
+  auto physical = [&]() -> kj::Promise<void> {
+    auto headers = sourceHeaders(table, true);
+    kj::NullStream body;
+    Capture first, second;
+    co_await running->request(kj::HttpMethod::GET, "http://127.0.0.1/", headers, body, first);
+    KJ_REQUIRE(first.error == "EGRESS_DENIED: cluster", first.error.c_str());
+    co_await running->request(kj::HttpMethod::GET, "http://127.0.0.1/", headers, body, second);
+    KJ_REQUIRE(second.error == (background ? "EGRESS_DENIED: rate-limit" : "EGRESS_DENIED: concurrency-limit"),
+        second.error.c_str());
+  };
+  EgressService service(config, "fixture", network, timer, table, [] { return std::vector<std::string>{}; }, process,
+      [&](const EgressInvocation& invocation) {
+        if (invocation.execution.worker == "customer/api") ++customerDebits;
+        else ++policyDebits;
+        return EgressDebit::charged;
+      }, {}, {}, {}, [&](const EgressInvocation& invocation) {
+        EgressRoute route;
+        if (invocation.execution.worker == "platform/policy") {
+          route.operation = operation;
+          route.privateNetwork = true;
+          return route;
+        }
+        route.policy = [&](std::shared_ptr<OutboundEgressOperation> value, double) -> kj::Own<kj::HttpService> {
+          operation = std::move(value);
+          return kj::heap<Policy>([&](const kj::HttpHeaders&, kj::HttpService::Response& response) -> kj::Promise<void> {
+            if (!background) co_await physical();
+            kj::HttpHeaders headers(table);
+            auto output = response.send(200, "OK", headers, uint64_t(0));
+          });
+        };
+        return route;
+      });
+  running = &service;
+  auto updates = service.run().eagerlyEvaluate(nullptr);
+  auto headers = sourceHeaders(table, false);
+  kj::NullStream body;
+  Capture response;
+  service.request(kj::HttpMethod::GET, "http://unresolved.invalid/", headers, body, response).wait(io.waitScope);
+  KJ_REQUIRE(response.status == 200 && response.error.empty());
+  if (background) {
+    KJ_REQUIRE(operation->reservation.expired(), "the completed response released its concurrency slot");
+    physical().wait(io.waitScope);
+  }
+  KJ_REQUIRE(customerDebits == 1 && policyDebits == 2);
+  KJ_REQUIRE(service.json().find("\"inFlight\":0") != std::string::npos);
+  KJ_REQUIRE(service.egressBytes("customer") == 0 && service.egressBytes("platform") == 0);
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  KJ_REQUIRE(argc == 2);
+  const std::string mode = argv[1];
+  if (mode == "reservation" || mode == "background-reservation") reservation(mode == "background-reservation");
+  else intercept(mode);
+}

@@ -410,6 +410,13 @@ endfunction()
 add_forwarding_loop_case(one 1)
 add_forwarding_loop_case(two 2)
 add_forwarding_loop_case(four 4)
+add_executable(coworkerd-egress-outbound-test EXCLUDE_FROM_ALL
+  node/egress-outbound-test.c++ node/egress.c++)
+target_link_libraries(coworkerd-egress-outbound-test PRIVATE common kj-tls-local)
+foreach(case response unavailable thrown off stalled reservation background-reservation)
+  add_test(NAME node-outbound-egress-${case} COMMAND coworkerd-egress-outbound-test ${case})
+  set_tests_properties(node-outbound-egress-${case} PROPERTIES TIMEOUT 10)
+endforeach()
 add_test(NAME node-outbound-attachment-lifetime COMMAND coworkerd-node-contract-test outbound-attachment-lifetime)
 add_test(NAME node-outbound-invocation-identity COMMAND coworkerd-node-contract-test outbound-invocation-identity)
 add_test(NAME node-admission-credit-lifetime COMMAND coworkerd-node-contract-test admission-credit-lifetime)
@@ -460,7 +467,7 @@ if(COWORKERD_TEST_JUNIT)
 endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
-  DEPENDS coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
+  DEPENDS coworkerd-egress-outbound-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
     coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-native-rpc-session-test
   USES_TERMINAL)
