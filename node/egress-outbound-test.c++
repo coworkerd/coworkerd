@@ -327,7 +327,8 @@ void expiredEvent() {
   Capture response;
   service.request(kj::HttpMethod::GET, "http://unresolved.invalid/", sourceHeaders(table, false),
       body, response).wait(io.waitScope);
-  KJ_REQUIRE(response.error == "LEASE_EXPIRED", response.error.c_str());
+  KJ_REQUIRE(response.status == 410 && response.error == "LEASE_EXPIRED: the calling invocation has ended",
+      response.error.c_str());
   KJ_REQUIRE(policySelections == 0 && network.resolutions == 0 && network.connections == 0);
   KJ_REQUIRE(lease.budget.remaining == 3, "refusal neither refreshes nor spends the retained budget");
   const EgressInvocation event{*lease.executionSource, "ordinary", true, false};
