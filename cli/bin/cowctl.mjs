@@ -44,9 +44,11 @@ usage: cowctl <command> [options]              (in the project's directory)
                               limits.cpu_ms and --memory-mib replace both Worker limits; either one alone resets
                               the other to inheritance. --no-activate refuses limits.cpu_ms; stage through the API.
   versions                    the Worker's versions, the active one marked
+  versions delete <version> [--yes]
+                              delete an inactive version and report deleted, kept and deferred stored objects
   rollback <version> [--no-wait]
                               make an earlier version active again (and wait until every node serves it)
-  remove [--yes]              stop serving the Worker (its versions stay)
+  remove [--versions] [--yes] stop serving the Worker; --versions also deletes its versions
   secret put <NAME> [--from-file FILE] [--no-wait]
                               set a secret: the value from standard input (typed without echo) or the file
   secret list                 the secrets' names and lengths
@@ -527,6 +529,7 @@ function report(config, worker, version, manifest, answer, facts) {
 }
 
 async function versions(args) {
+  if (args[0] === "delete") return deleteVersion(args.slice(1));
   const { options, positional } = parse(args, { worker: "value", json: "flag", tenant: "value" });
   if (positional.length) throw usage("versions takes no arguments");
   const config = loadConfig(), tenant = tenantOf(options, config), worker = workerOf(options, config);
@@ -540,6 +543,43 @@ async function versions(args) {
       `package ${(v.contentHash ?? "").slice(0, 12)}${v.secrets?.length ? `  secrets ${v.secrets.join(",")}` : ""}${v.problem ? `  problem: ${v.problem}` : ""}`);
   }
   for (const r of found.routes) console.log(`  route ${r.host}${r.pathPrefix}${r.effective ? "" : " (not effective)"}  ->  ${urlOf(config, r)}`);
+}
+
+function checkVersionName(version) {
+  if (!VERSION_NAME.test(version) || version === "." || version === "..") throw usage(`not a version name: ${version}`);
+}
+
+async function deleteStoredVersion(config, tenant, worker, version) {
+  checkVersionName(version);
+  const answer = (await call(config, "DELETE", `${workerPath(tenant, worker)}/versions/${version}`)).json;
+  const objects = answer?.objects;
+  console.log(`${worker}: deleted version ${version}; objects: ${objects?.deletedObjects ?? "unknown"} deleted, ` +
+    `${objects?.keptObjects ?? "unknown"} kept, ${objects?.deferredObjects ?? "unknown"} deferred`);
+}
+
+async function deleteVersion(args) {
+  const { options, positional } = parse(args, { worker: "value", yes: "flag", tenant: "value" });
+  if (positional.length !== 1) throw usage("versions delete takes a version: cowctl versions delete <version> [--yes]");
+  const [version] = positional;
+  checkVersionName(version);
+  const config = loadConfig(), tenant = tenantOf(options, config), worker = workerOf(options, config);
+  const found = await workerState(config, tenant, worker);
+  if (!found) throw new Failure(`Worker ${worker} has never been deployed in tenant ${tenant}`);
+  if (found.activeVersion === version) {
+    throw new Failure(`${worker}: ${version} is active. Activate another version with cowctl rollback <version>, ` +
+      "or stop serving the Worker with cowctl remove, then delete the version.");
+  }
+  if (!options.yes) {
+    if (!process.stdin.isTTY) throw new Failure(`delete version ${version} of ${worker}: pass --yes to confirm`);
+    const answer = await prompt(`delete version ${version} of ${worker}? type the version to confirm: `);
+    if (answer.trim() !== version) throw new Failure("not deleted");
+  }
+  try {
+    await deleteStoredVersion(config, tenant, worker, version);
+  } catch (error) {
+    throw new Failure(`delete version ${version} failed: ${error.message}\n` +
+      "Use cowctl versions to check the active version; cowctl rollback <version> activates another version.");
+  }
 }
 
 async function rollback(args) {
@@ -570,13 +610,41 @@ async function rollback(args) {
 }
 
 async function remove(args) {
-  const { options, positional } = parse(args, { worker: "value", yes: "flag", tenant: "value" });
+  const { options, positional } = parse(args, { worker: "value", yes: "flag", tenant: "value", versions: "flag" });
   if (positional.length) throw usage("remove takes no arguments");
   const config = loadConfig(), tenant = tenantOf(options, config), worker = workerOf(options, config);
+  const action = `stop serving ${worker}${options.versions ? " and delete its versions" : ""}`;
   if (!options.yes) {
-    if (!process.stdin.isTTY) throw new Failure(`remove stops serving ${worker}: pass --yes to confirm`);
-    const answer = await prompt(`stop serving ${worker}? type its name to confirm: `);
+    if (!process.stdin.isTTY) throw new Failure(`${action}: pass --yes to confirm`);
+    const answer = await prompt(`${action}? type its name to confirm: `);
     if (answer.trim() !== worker) throw new Failure("not removed");
+  }
+  if (options.versions) {
+    const retry = `Run cowctl remove --versions --yes --tenant ${tenant} --worker ${worker} again to continue.`;
+    let found;
+    try {
+      found = await workerState(config, tenant, worker);
+      // The removal API refuses an already stopped Worker. Read its state so
+      // a repeated cleanup resumes with its remaining versions instead.
+      if (found && (found.activeVersion || found.routes.length)) {
+        await call(config, "DELETE", workerPath(tenant, worker));
+        found = await workerState(config, tenant, worker);
+      }
+    } catch (error) {
+      throw new Failure(`remove with versions stopped: ${error.message}\n` +
+        `Version cleanup has not started; remaining versions could not be confirmed.\n${retry}`);
+    }
+    const remaining = (found?.versions ?? []).map(version => version.versionId);
+    for (let i = 0; i < remaining.length; ++i) {
+      try {
+        await deleteStoredVersion(config, tenant, worker, remaining[i]);
+      } catch (error) {
+        throw new Failure(`version cleanup stopped at ${remaining[i]}: ${error.message}\n` +
+          `Not confirmed deleted: ${remaining.slice(i).join(", ")}.\n${retry}`);
+      }
+    }
+    console.log(`${worker}: removed; deleted ${remaining.length} version${remaining.length === 1 ? "" : "s"} (secrets stay)`);
+    return;
   }
   try {
     await call(config, "DELETE", workerPath(tenant, worker));
