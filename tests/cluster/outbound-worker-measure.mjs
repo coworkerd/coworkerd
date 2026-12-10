@@ -131,6 +131,19 @@ export async function outboundWorkerMeasure(cluster) {
     }
   } catch (error) {
     report.failure = {message: error.message, stack: error.stack};
+    // Capture the node's own network namespace before cluster cleanup removes it.
+    // The extra connection probe happens only after the measurement has failed.
+    report.failureNetwork = {};
+    for (const path of ['/proc/sys/net/ipv4/ip_local_port_range',
+        '/proc/sys/net/ipv4/ip_local_reserved_ports', '/proc/net/tcp', '/proc/net/tcp6', '/proc/net/sockstat']) {
+      try {report.failureNetwork[path] = await cluster.compose(['exec', '-T', node, 'cat', path],
+        {maxBuffer: 16 * 1024 * 1024});}
+      catch (error) {report.failureNetwork[path] = {error: error.message};}
+    }
+    try {
+      report.failureNetwork.connectProbe = await cluster.compose(['exec', '-T', node, 'bash', '-c',
+        'exec 3<>/dev/tcp/budget-origin/8080'], {timeout: 5000});
+    } catch (error) {report.failureNetwork.connectProbe = {error: error.message};}
     try { report.failureState = await cluster.state(node); }
     catch (stateError) { report.failureStateError = stateError.message; }
     throw error;
