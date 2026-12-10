@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -61,6 +62,25 @@ test('outbound tenant records persist, validate and expose only authorized confi
   const env = { ...process.env, AWS_ACCESS_KEY_ID: 'fixture', AWS_SECRET_ACCESS_KEY: 'fixture-only' };
   await execute(binary, ['tool', 'init', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd'],
     { env, timeout: 5000, killSignal: 'SIGKILL' });
+  // Publish an active target through the operations tool; no runtime or external
+  // destination is involved. The real API must consult this stored definition.
+  const source = 'export default { fetch() { return new Response("policy"); } };';
+  const contentHash = createHash('sha256').update(source).digest('hex');
+  const workers = [];
+  for (const workerId of ['policy', 'helper']) {
+    const root = join(directory, workerId, 'v1');
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, 'index.js'), source);
+    workers.push({ workerId, activeVersion: 'v1', versions: [{ versionId: 'v1',
+      mainModule: 'index.js', contentHash,
+      bindings: workerId === 'policy' ? [{ name: 'TARGET_BINDING', workerId: 'helper' }] : [],
+    }] });
+  }
+  const manifest = join(directory, 'manifest.json');
+  await writeFile(manifest, JSON.stringify({ compatibilityDate: '2026-10-01', workers }));
+  await execute(binary, ['tool', 'apply', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd',
+    '--tenant', 'platform', '--manifest', manifest, '--no-trial'],
+    { env, timeout: 5000, killSignal: 'SIGKILL' });
   const keyFile = join(directory, 'key.json');
   await writeFile(keyFile, JSON.stringify({ key: 'ab'.repeat(32) }), { mode: 0o600 });
   const config = join(directory, 'server.json');
@@ -99,6 +119,16 @@ test('outbound tenant records persist, validate and expose only authorized confi
   assert.deepEqual(admin.outbound, policy);
   const listed = ok(await request('tenants')).tenants.find(t => t.name === 'customer');
   assert.deepEqual(listed.outbound, policy);
+  const collision = { worker: 'platform/policy', params: { TARGET_BINDING: 'cannot replace a Binding' } };
+  const conflict = await request('tenants/customer', 'PATCH', { outbound: collision });
+  assert.equal(conflict.status, 409, JSON.stringify(conflict));
+  assert.equal(conflict.body.code, 'CONFLICT');
+  assert.match(JSON.stringify(conflict.body), /TARGET_BINDING/);
+  assert.deepEqual(ok(await request('tenants/customer')).tenant, admin);
+  const createConflict = await request('tenants', 'POST', { name: 'collision', outbound: collision });
+  assert.equal(createConflict.status, 409, JSON.stringify(createConflict));
+  assert.equal(createConflict.body.code, 'CONFLICT');
+  assert.equal((await request('tenants/collision')).status, 404);
   const token = ok(await request('tenants/customer/credentials', 'POST', {})).credential;
   const own = ok(await request('tenants/customer', 'GET', undefined, token)).tenant;
   assert.deepEqual(own.outbound, { attached: true });
