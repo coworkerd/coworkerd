@@ -312,6 +312,7 @@ A configured policy never falls back to a direct connection. Proposed stable cal
 | --- | --- |
 | No active target, deleted target, missing entrypoint or load failure | `fetch()` rejects with `EGRESS_FAILED: outbound-unavailable` |
 | Handler throws or cannot produce a response | `fetch()` rejects with `EGRESS_FAILED: outbound-error` |
+| Policy response headers do not arrive before the egress deadline | `fetch()` rejects with `EGRESS_FAILED: timeout` |
 | Local node has no capacity for the policy, or policy execution is refused or ends at a CPU/memory/resource limit | `fetch()` rejects with `EGRESS_FAILED: outbound-limit`; no second placement candidate |
 | Caller lease, nesting or subrequest budget exhausted | Existing lease/depth/budget refusal, with no policy execution |
 | Policy returns an ordinary HTTP error response | That response reaches the caller |
@@ -321,6 +322,8 @@ Detailed target diagnostics stay in the platform/operator logs, not the customer
 The customer-facing failure names neither private addresses nor policy credentials. An `[egress]`
 record links the calling source, attachment revision, selected policy version and result without
 logging parameter contents. It distinguishes a policy response from a dispatch failure.
+The attachment revision is the tenant index revision at which that node observed this configuration;
+it may differ between nodes or after a restart for an otherwise identical attachment.
 
 Each outgoing request selects the latest policy revision and active target visible to its node.
 Already admitted requests keep their selected version through body completion, including WebSockets;
