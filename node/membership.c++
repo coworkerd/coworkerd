@@ -82,6 +82,7 @@ public:
     state.leaseStatus = "static";
     for (const auto& [id, peer] : peers) state.members[id] = {id, peer, "static", 0};
     state.members[serverId] = {serverId, address, state.epoch, nowUnixMs()};
+    publishExecutionIncarnation(state.epoch);
   }
 
   const MembershipView& view() const override { return state; }
@@ -563,6 +564,7 @@ private:
     state.heldEpochs.insert(state.epoch);
     ++state.registrations;
     state.storeClient = store.stats().json();
+    publishExecutionIncarnation(state.epoch);
     std::cout << "[membership] registered node=" << serverId << " epoch=" << epoch << " address=" << config.advertisedAddress
               << " ttl-seconds=" << config.ttlSeconds << " attempts=" << attempt << std::endl;
   }

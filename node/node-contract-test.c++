@@ -9,6 +9,7 @@
 #include "execution-grant.h"
 #include "execution-completions.h"
 #include "execution-progress.h"
+#include "membership.h"
 #include <type_traits>
 #include "ingress-routing.h"
 #include "desired-state.h"
@@ -174,6 +175,68 @@ void admissionFinishOrder() {
     KJ_REQUIRE(order == expected && credits.activeTotal() == 1 && credits.total() == 1,
         "duplicate completion must not repeat effects or return another operation's credit");
   }
+}
+
+void executionIncarnationPublication() {
+  struct Owner final: Membership {
+    MembershipView state;
+    const MembershipView& view() const override { return state; }
+    kj::Promise<void> start() override { return kj::READY_NOW; }
+    kj::Promise<void> run() override { return kj::NEVER_DONE; }
+    kj::Promise<void> stop() override { return kj::READY_NOW; }
+    kj::Promise<void> announceDraining() override { return kj::READY_NOW; }
+    void adopt(std::string epoch) { state.epoch = epoch; publishExecutionIncarnation(std::move(epoch)); }
+  };
+  auto epoch = [](size_t n) { return std::to_string(n) + ":" + std::string(n % 2 ? 256 : 32, 'a' + n % 26); };
+  auto owner = std::make_shared<Owner>();
+  std::weak_ptr<Owner> weakOwner = owner;
+  auto reader = owner->executionIncarnation();
+  KJ_REQUIRE(reader->read().empty());
+  owner->adopt(epoch(0));
+  const auto registered = reader->read();
+  std::barrier phases(5);
+  std::latch ownerGone(1);
+  std::vector<std::thread> transports;
+  for (size_t i = 0; i < 4; ++i) {
+    ExecutionGrant grant("call", i + 1, 80, "process", 9, "hash", "{}", false);
+    grant.nodeIncarnation = reader;
+    transports.emplace_back([&, grant = std::move(grant)] {
+      for (size_t n = 0; n < 128; ++n) {
+        phases.arrive_and_wait();
+        const auto current = grant.nodeIncarnation->read();
+        KJ_REQUIRE(current == epoch(n));
+        if (n != 0) KJ_REQUIRE(current != registered, "an old registration must fail the fresh epoch comparison");
+        phases.arrive_and_wait();
+      }
+      phases.arrive_and_wait();
+      // Concurrent publications need no consumer turn, and a reader must never
+      // combine a prefix/suffix from two different membership epochs.
+      for (size_t n = 0; n < 2048; ++n) {
+        const auto current = grant.nodeIncarnation->read();
+        const auto revision = std::stoull(current.substr(0, current.find(':')));
+        KJ_REQUIRE(current == epoch(revision));
+      }
+      phases.arrive_and_wait();
+      ownerGone.wait();
+      KJ_REQUIRE(weakOwner.expired() && grant.nodeIncarnation->read().empty());
+      KJ_REQUIRE(registered == epoch(0), "retained registration bytes are owned, not a view into publication storage");
+    });
+  }
+  for (size_t n = 0; n < 128; ++n) {
+    owner->adopt(epoch(n));
+    KJ_REQUIRE(owner->view().epoch == reader->read());
+    phases.arrive_and_wait(); phases.arrive_and_wait();
+  }
+  phases.arrive_and_wait();
+  for (size_t n = 128; n < 640; ++n) owner->adopt(epoch(n));
+  phases.arrive_and_wait();
+  owner.reset();
+  ownerGone.count_down();
+  for (auto& transport: transports) transport.join();
+  Owner successor;
+  successor.adopt(epoch(640));
+  KJ_REQUIRE(successor.executionIncarnation() != reader && reader->read().empty());
+  KJ_REQUIRE(successor.executionIncarnation()->read() == epoch(640));
 }
 
 void executionClientState() {
@@ -3134,6 +3197,7 @@ int main(int argc, char* argv[]) {
     for (uint32_t seed : {1, 2, 3, 7, 11, 42, 101, 2026}) ingressRoutingDifferential(seed);
   }
   else if (name == "admission-finish-order") admissionFinishOrder();
+  else if (name == "execution-incarnation-publication") executionIncarnationPublication();
   else if (name == "execution-client-state") executionClientState();
   else if (name == "native-open-reports") nativeOpenReports();
   else if (name == "native-start-reports") nativeStartReports();

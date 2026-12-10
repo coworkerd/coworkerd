@@ -1,6 +1,7 @@
 #pragma once
 
 #include "peer-capabilities.h"
+#include "execution-incarnation.h"
 
 #include "config.h"
 
@@ -11,6 +12,7 @@
 #include <functional>
 #include <array>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -201,7 +203,11 @@ struct MembershipView {
 
 class Membership {
 public:
-  virtual ~Membership() noexcept(false) = default;
+  Membership() = default;
+  Membership(const Membership&) = delete;
+  Membership& operator=(const Membership&) = delete;
+  virtual ~Membership() noexcept(false) { incarnation->clear(); }
+  std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnation() const { return incarnation; }
   virtual const MembershipView& view() const = 0;
   virtual kj::Promise<void> start() = 0;
   virtual kj::Promise<void> run() = 0;
@@ -237,6 +243,11 @@ public:
   // objectStore: called synchronously, from the membership's own tasks, when the current epoch stops being held
   // (`lost`: it expired, or another process took the id) and whenever one of its heartbeats settles (a WAIT is decided).
   virtual void onLease(std::function<void(uint64_t epoch, bool lost)> callback) {}
+protected:
+  void publishExecutionIncarnation(std::string epoch) { incarnation->publish(std::move(epoch)); }
+private:
+  const std::shared_ptr<ExecutionIncarnationPublication> incarnation =
+      std::make_shared<ExecutionIncarnationPublication>();
 };
 
 kj::Own<Membership> newMembership(

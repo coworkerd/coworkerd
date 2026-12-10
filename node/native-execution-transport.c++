@@ -131,7 +131,7 @@ void NativeExecutionTransport::rememberSharedRoute(std::string key, uint64_t ses
 
 kj::Promise<std::shared_ptr<NativeRpcSession>> NativeExecutionTransport::findSharedSession(
     std::string key, kj::String route, uint64_t generation, uint64_t fencedSession) {
-  auto incarnation = executionIncarnation();
+  auto incarnation = executionIncarnation->read();
   if (incarnation.empty() || isRetiring()) co_return std::shared_ptr<NativeRpcSession>{};
   key = incarnation + "\n" + key;
   if (auto found = sharedSessionRoutes.find(key); found != sharedSessionRoutes.end() && found->second.session != fencedSession) {
@@ -181,7 +181,7 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> NativeExecutionTransport::findSha
     }
   });
   auto socket = co_await pending->result.addBranch();
-  if (isRetiring() || executionIncarnation() != incarnation) co_return ExecutionSession{};
+  if (isRetiring() || executionIncarnation->read() != incarnation) co_return ExecutionSession{};
   co_return socket;
 }
 
@@ -223,7 +223,7 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> NativeExecutionTransport::registe
     const auto excludedIncarnation = excluded == 0 ? 0 : fenced->second.endpoint.executionIncarnation;
     auto confirmed = co_await timer->timeoutAt(limit, socket->registerExecution(
         options, destination->identity.c_str(), requested, route, threadedDurable, excluded, excludedIncarnation));
-    if (confirmed == kj::none || isRetiring() || executionIncarnation() != requested.nodeIncarnation)
+    if (confirmed == kj::none || isRetiring() || executionIncarnation->read() != requested.nodeIncarnation)
       co_return std::shared_ptr<NativeRpcSession>{};
     auto& registration = KJ_ASSERT_NONNULL(confirmed);
     endpoint = std::move(registration.endpoint);
@@ -764,7 +764,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         // the owner. Reuse the live lease in the same process and membership
         // generation with a fresh connection and wire attempt.
         if (denial.reason == Reason::FENCED && !reselected &&
-            maySubmit() && executionIncarnation() == endpoint.nodeIncarnation) {
+            maySubmit() && executionIncarnation->read() == endpoint.nodeIncarnation) {
           if (!threadedDurable) {
             connection.reset();
             shared.reset();
@@ -773,7 +773,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
           auto next = co_await findShared(endpoint.sessionIncarnation);
           if (isRetiring()) refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
           if (next && maySubmit() &&
-              executionIncarnation() == endpoint.nodeIncarnation) {
+              executionIncarnation->read() == endpoint.nodeIncarnation) {
             shared = std::move(next);
             connection = shared;
             reselected = true;

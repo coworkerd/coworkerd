@@ -2,6 +2,7 @@
 
 #include "execution-budget-returns.h"
 #include "execution-destination.h"
+#include "execution-incarnation.h"
 #include "native-start-reports.h"
 #include <cstdint>
 #include <string>
@@ -22,6 +23,7 @@ struct ExecutionGrant {
   std::string descriptor;
   bool threadedSql;
   std::shared_ptr<const ExecutionDestination> destination;
+  std::shared_ptr<const ExecutionIncarnationPublication> nodeIncarnation;
   // Ordinary grants reserve this return before any transport can open.
   std::optional<ExecutionBudgetReturns::Token> budgetReturn;
   std::optional<NativeStartReports::Sender> nativeStart;

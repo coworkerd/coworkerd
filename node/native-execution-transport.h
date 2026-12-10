@@ -3,6 +3,7 @@
 #include "execution-event.h"
 #include "execution-budget-returns.h"
 #include "execution-destination.h"
+#include "execution-incarnation.h"
 #include "native-execution-state.h"
 #include "native-rpc-session.h"
 #include <list>
@@ -33,7 +34,7 @@ public:
   // Zero is the existing control transport. Accepting loops use distinct owners
   // in the existing registration key without changing the node incarnation.
   uint64_t nodeOwner = 0;
-  std::function<std::string()> executionIncarnation;
+  std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnation;
   kj::Promise<kj::Own<kj::AsyncIoStream>> connectNative(kj::Own<InvocationSocketCredit> credit) {
     traceSharedTransport("connect");
     auto socket = co_await address->connect();

@@ -3380,6 +3380,7 @@ private:
         process->processId, process->generation, version->definitionHash,
         std::string(descriptor.cStr(), descriptor.size()), threadedSql);
     grant.destination = process->executionDestination();
+    grant.nodeIncarnation = runtime.executionIncarnationPublication();
     grant.budgetReturn = std::move(budgetReturn);
     grant.nativeStart = std::move(nativeStart);
     grant.clientState = process->executionClientState();
@@ -12247,7 +12248,7 @@ int run(Launch launch) {
       stackDirectory.string(), bindingSocketAddress, sourceSocketAddress, *io.provider, io.unixEventPort,
       *headerTable, suspects, serverConfig.memoryBudgetBytes);
   runtime.setHostCheckOomGuard([&hostCheck]() { return hostCheck.takeOomExposure(); });
-  runtime.setExecutionIncarnationProvider([&membership] { return membership->view().epoch; });
+  runtime.setExecutionIncarnation(membership->executionIncarnation());
   if (egressOn) runtime.enableEgress("unix:" + egressSocket);
   // The heartbeats announce the durable processes: a node without one is no Durable Object shard's default owner.
   membership->setDurableProcesses(runtime.durableProcesses());

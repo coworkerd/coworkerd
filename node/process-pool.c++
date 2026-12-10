@@ -1514,7 +1514,7 @@ public:
   // size a new generation's process-wide WebAssembly memory cap.
   ProcessPool::WorkerLimitsView workerLimits;
   std::function<void()> rootMaintenance;
-  std::function<std::string()> executionIncarnation;
+  std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnation;
   double nextRootMaintenance = 0;
   BinarySignature configuredBinary;
   uint64_t binaryChecks = 0, binaryChanges = 0, binaryChangedAtUnixMs = 0;
@@ -2767,7 +2767,7 @@ public:
         r->address = co_await provider.getNetwork().parseAddress(destination->address.c_str());
         r->destination = destination;
         r->threadedDurable = p->durable;
-        KJ_REQUIRE(bool(executionIncarnation), "native execution requires the node incarnation provider");
+        KJ_REQUIRE(executionIncarnation != nullptr, "native execution requires the published node incarnation");
         r->nativeSockets = ordinaryBudget;
         r->sharedMemory = sharedMemory;
         r->executionIncarnation = executionIncarnation;
@@ -3851,8 +3851,13 @@ void ProcessPool::setWorkerLimits(WorkerLimitsView view) { impl->workerLimits = 
 void ProcessPool::setRootMaintenance(std::function<void()> maintain) {
   impl->rootMaintenance = std::move(maintain);
 }
-void ProcessPool::setExecutionIncarnationProvider(std::function<std::string()> incarnation) {
+void ProcessPool::setExecutionIncarnation(std::shared_ptr<const ExecutionIncarnationPublication> incarnation) {
+  KJ_REQUIRE(impl->executionIncarnation == nullptr && incarnation != nullptr,
+      "node incarnation publication must be installed once before native transport startup");
   impl->executionIncarnation = std::move(incarnation);
+}
+std::shared_ptr<const ExecutionIncarnationPublication> ProcessPool::executionIncarnationPublication() const {
+  return impl->executionIncarnation;
 }
 void ProcessPool::setHostCheckOomGuard(std::function<bool()> guard) { impl->hostCheckOomGuard = std::move(guard); }
 WorkerLimits ProcessPool::effectiveLimits(const std::string& workerId, bool durable) const { return impl->limitsOf(workerId, durable); }
@@ -4027,6 +4032,8 @@ void ProcessPool::validateExecutionGrant(const std::shared_ptr<ProcessCall>& cal
       "execution grant does not match its control-loop operation");
   KJ_REQUIRE(grant.destinationMatches() && grant.destination == call->executionDestination(),
       "execution grant names another native destination");
+  KJ_REQUIRE(grant.nodeIncarnation != nullptr && grant.nodeIncarnation == impl->executionIncarnation,
+      "execution grant names another node incarnation publication");
 }
 void ProcessPool::trackExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant) {
   validateExecutionGrant(call, grant);
