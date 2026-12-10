@@ -9,6 +9,7 @@ import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementHopLimit, ingressPlacementSaturation, ingressPlacementAllBusy,
   ingressPlacementUnrelatedStreams, placementHoldBudget, placementHoldWorker,
   placementHopDescriptorLimit, placementStreamWorker } from './ingress-placement.mjs';
+import { preparationAbandonment, preparationAbandonmentWorker } from './preparation-abandonment.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
 import { statelessCpuGrowth } from './stateless-cpu-growth.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
@@ -187,6 +188,10 @@ function defaultSuites() {
     { selected: [['egress-shared-resources', cluster => egressLimits(cluster, true)]],
       options: { configureNode: configureEgressLimits,
         nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
+    { selected: [['preparation-abandonment', preparationAbandonment]], options: {
+      singleNode: true, platformFixture: () => [],
+      nodeEnvironment: () => ({ COWORKERD_TEST_ABANDON_PREPARATION: preparationAbandonmentWorker }),
+    } },
     { selected: [['dispatch-generation', dispatchGeneration]], options: {
       singleNode: true, platformFixture: () => [],
       nodeEnvironment: () => ({ COWORKERD_TEST_DISPATCH_GENERATION: dispatchGenerationWorker }),

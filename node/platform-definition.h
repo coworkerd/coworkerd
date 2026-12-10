@@ -28,6 +28,7 @@ struct PlatformDefinitions {
   std::map<std::pair<std::string, std::string>, PlatformClassRef> fixtureClasses;
   std::string failChildOpenForTest;
   std::string dispatchGenerationWorkerForTest;
+  std::string abandonPreparationWorkerForTest;
 };
 
 PlatformDefinitions loadPlatformDefinitions();

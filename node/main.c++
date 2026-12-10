@@ -1203,6 +1203,41 @@ private:
 };
 
 class ServerCore final {
+  // Control-owned preparation. Only grant is transferable: process, slot,
+  // capabilities, timing, and the rollback authority stay on this owner.
+  struct PreparedExecution {
+    ServerCore* owner;
+    std::weak_ptr<int> lifetime;
+    coworkerd::ExecutionGrant grant;
+    std::shared_ptr<coworkerd::ProcessCall> process;
+    std::shared_ptr<AdmissionSlot> slot;
+    kj::Maybe<capnp::Capability::Client> durableBudget;
+    bool threadedDurable;
+    double started;
+    SharedPathTiming timing;
+    std::function<void(bool)> deferredDecision;
+
+    PreparedExecution(ServerCore& owner, coworkerd::ExecutionGrant grant,
+        std::shared_ptr<coworkerd::ProcessCall> process, std::shared_ptr<AdmissionSlot> slot,
+        kj::Maybe<capnp::Capability::Client> durableBudget, bool threadedDurable,
+        double started, SharedPathTiming timing, std::function<void(bool)> deferredDecision)
+        : owner(&owner), lifetime(owner.executionLifetime), grant(std::move(grant)),
+          process(std::move(process)), slot(std::move(slot)), durableBudget(kj::mv(durableBudget)),
+          threadedDurable(threadedDurable), started(started), timing(std::move(timing)),
+          deferredDecision(std::move(deferredDecision)) {}
+    PreparedExecution(PreparedExecution&& other) noexcept
+        : owner(std::exchange(other.owner, nullptr)), lifetime(std::move(other.lifetime)),
+          grant(std::move(other.grant)), process(std::move(other.process)), slot(std::move(other.slot)),
+          durableBudget(kj::mv(other.durableBudget)), threadedDurable(other.threadedDurable),
+          started(other.started), timing(std::move(other.timing)), deferredDecision(std::move(other.deferredDecision)) {}
+    PreparedExecution(const PreparedExecution&) = delete;
+    PreparedExecution& operator=(const PreparedExecution&) = delete;
+    ~PreparedExecution() noexcept(false) {
+      if (owner != nullptr && !lifetime.expired()) owner->cancelPreparedExecution(*this);
+    }
+  };
+  using ExecutionPreparation = kj::OneOf<PreparedExecution, OpenEvent>;
+
 public:
   static constexpr size_t MAX_EXECUTION_RECORDS = 1024;
   static constexpr uint64_t LEASE_REAPER_INTERVAL_MS = 100;
@@ -2551,6 +2586,30 @@ public:
   OpenEvent open(std::shared_ptr<const VersionDefinition> version, std::string kind,
       SharedVersionPins pins, double deadline = 0, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
       std::shared_ptr<coworkerd::RequestLease> requestLease = {}) {
+    const bool abandonForTest = !abandonedPreparationForTest && kind == "ingress" &&
+        version->workerId == platformDefinitions.abandonPreparationWorkerForTest;
+    auto preparation = prepareRoot(std::move(version), std::move(kind), std::move(pins),
+        deadline, std::move(slot), check, std::move(requestLease));
+    if (abandonForTest) {
+      abandonedPreparationForTest = true;
+      // Only the fixture executable installs this target. Destroy a real
+      // preparation after reservation but before any native open is issued.
+      throw ProcessUnavailable{false, "execution preparation abandoned before submission"};
+    }
+    return startExecutionPreparation(kj::mv(preparation));
+  }
+
+  OpenEvent startExecutionPreparation(ExecutionPreparation preparation) {
+    if (preparation.is<OpenEvent>()) return kj::mv(preparation.get<OpenEvent>());
+    return startPreparedExecution(kj::mv(preparation.get<PreparedExecution>()));
+  }
+
+  // This performs the control-plane part of a root dispatch without opening a
+  // native socket or constructing a native capability. It remains control-owned
+  // until its owned grant and reserved returns are delivered to a transport.
+  ExecutionPreparation prepareRoot(std::shared_ptr<const VersionDefinition> version, std::string kind,
+      SharedVersionPins pins, double deadline = 0, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
+      std::shared_ptr<coworkerd::RequestLease> requestLease = {}) {
     auto process = selectProcess(version->workerId);
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
@@ -2573,7 +2632,7 @@ public:
     InvocationLeaseState lease{id, budget, 0, expires, pins, serverConfig.serverId};
     lease.requestLease = std::move(requestLease);
     leases.add(id, std::move(lease));
-    return execute(std::move(version), sequence, id, id, std::move(kind), {}, 0, 0,
+    return prepareExecution(std::move(version), sequence, id, id, std::move(kind), {}, 0, 0,
         budget.subrequestLimit, 0, expires, pins, std::move(slot), std::move(process), serverConfig.serverId,
         check.coldLoaded);
   }
@@ -3042,7 +3101,64 @@ public:
   }
 
 private:
+
+  void cancelPreparedExecution(PreparedExecution& prepared) {
+    // No transport has consumed this preparation. Unlike a dropped native
+    // reply, abandonment here is positive proof that nothing was submitted.
+    prepared.process->preExecutionRefusal = coworkerd::PreExecutionRefusal::UNAVAILABLE;
+    if (prepared.slot && !prepared.slot->decided) {
+      prepared.slot->rejectionCode = "PROCESS_UNAVAILABLE";
+      prepared.slot->rejectionReason = "execution preparation abandoned before submission";
+      prepared.slot->decide(false);
+    }
+    if (prepared.deferredDecision) prepared.deferredDecision(false);
+    leases.discard(prepared.grant.invocationId, InvocationLeaseGeneration(prepared.grant.leaseGeneration));
+  }
+
+  OpenEvent startPreparedExecution(PreparedExecution prepared) {
+    KJ_REQUIRE(prepared.owner == this, "execution preparation belongs to another control owner");
+    const auto invocationId = prepared.grant.invocationId;
+    const auto generation = InvocationLeaseGeneration(prepared.grant.leaseGeneration);
+    KJ_ON_SCOPE_FAILURE(leases.discard(invocationId, generation));
+    // After handing the grant to transport, its receipt protocol owns the
+    // execution decision. The preparation destructor must not invent a refusal.
+    prepared.owner = nullptr;
+    if (prepared.deferredDecision) prepared.deferredDecision(true);
+    auto process = std::move(prepared.process);
+    auto slot = std::move(prepared.slot);
+    auto timing = std::move(prepared.timing);
+    const auto started = prepared.started;
+    auto opened = runtime.open(process, std::move(prepared.grant),
+        slot ? slot->nativeProps : NativeProps(), kj::mv(prepared.durableBudget),
+        slot ? slot->requestLease : nullptr, prepared.threadedDurable ? slot : nullptr);
+    opened.dispatcher = rpc::EventDispatcher::Client(
+        kj::heap<RpcDescriptorDispatcher>(kj::mv(opened.dispatcher), slot));
+    pathMark(timing, "open-runtime-send");
+    phaseTiming("open-runtime-send", started, process);
+    opened.ready = kj::mv(opened.ready).then([started, process, timing] {
+      pathMark(timing, "open-runtime-response"); phaseTiming("open-runtime-response", started, process);
+    });
+    if (slot) opened.dispatcher = trackAdmission(std::move(opened.dispatcher), std::move(slot), factory, headers,
+        localDispatchers);
+    return opened;
+  }
+
   OpenEvent execute(
+      std::shared_ptr<const VersionDefinition> version,
+      uint64_t sequence, std::string invocationId, std::string treeId, std::string kind,
+      std::string parentInvocationId, uint64_t callSequence, uint64_t orderSequence,
+      uint32_t subrequestLimit, uint16_t depth, double expiresAtMonotonicMs,
+      SharedVersionPins pins, std::shared_ptr<AdmissionSlot> slot, std::shared_ptr<coworkerd::ProcessCall> process,
+      std::string ingressServerId = {}, bool coldLoaded = false, const DurableTarget* durable = nullptr,
+      const coworkerd::RootDispatch* root = nullptr) {
+    auto prepared = prepareExecution(std::move(version), sequence, std::move(invocationId), std::move(treeId),
+        std::move(kind), std::move(parentInvocationId), callSequence, orderSequence, subrequestLimit, depth,
+        expiresAtMonotonicMs, std::move(pins), std::move(slot), std::move(process),
+        std::move(ingressServerId), coldLoaded, durable, root);
+    return startExecutionPreparation(kj::mv(prepared));
+  }
+
+  ExecutionPreparation prepareExecution(
       std::shared_ptr<const VersionDefinition> version,
       uint64_t sequence,
       std::string invocationId,
@@ -3170,12 +3286,15 @@ private:
       }
       if (usage) usage->request(coworkerd::tenantOf(version->workerId));
     };
+    std::function<void(bool)> deferredDecision;
     if (slot && (durable == nullptr || threadedDurable)) {
       slot->executionDecision = std::move(decision);
       if (!threadedDurable) pendingDispatchDecisions[invocationId] = {generation, slot,
           coworkerd::nodeCompatibilityEnabled(version->compatibilityDate, version->compatibilityFlags)};
     } else {
-      decision(true);
+      // Preparation alone is not execution. Paths without an admission slot
+      // settle this decision when started, or reject it on abandonment.
+      deferredDecision = std::move(decision);
     }
     std::cout << "[server] execute target=" << version->key()
               << " kind=" << executions.back()->kind
@@ -3232,19 +3351,8 @@ private:
         std::string(descriptor.cStr(), descriptor.size()), threadedSql);
     grant.destination = process->executionDestination();
     grant.budgetReturn = std::move(budgetReturn);
-    auto opened = runtime.open(process, std::move(grant),
-        slot ? slot->nativeProps : NativeProps(), kj::mv(token),
-        slot ? slot->requestLease : nullptr, threadedDurable ? slot : nullptr);
-    opened.dispatcher = rpc::EventDispatcher::Client(
-        kj::heap<RpcDescriptorDispatcher>(kj::mv(opened.dispatcher), slot));
-    pathMark(timing, "open-runtime-send");
-    phaseTiming("open-runtime-send", started, process);
-    opened.ready = kj::mv(opened.ready).then([started, process, timing] {
-      pathMark(timing, "open-runtime-response"); phaseTiming("open-runtime-response", started, process);
-    });
-    if (slot) opened.dispatcher = trackAdmission(std::move(opened.dispatcher), std::move(slot), factory, headers,
-        localDispatchers);
-    return opened;
+    return PreparedExecution(*this, std::move(grant), std::move(process), std::move(slot),
+        kj::mv(token), threadedDurable, started, std::move(timing), std::move(deferredDecision));
   }
 
   // The fixture defers a real node decision before sending anything to the
@@ -4136,6 +4244,7 @@ private:
   uint64_t logEventsOverBudget = 0;
   uint64_t leaseReaperRuns = 0;
   uint64_t sourceFetches = 0;
+  bool abandonedPreparationForTest = false;
   uint64_t nextSequence = 1;
   uint64_t nextDebitSequence = 1;
   uint64_t budgetRejections = 0;
