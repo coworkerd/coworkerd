@@ -548,6 +548,7 @@ struct AdmissionSlot {
   std::shared_ptr<coworkerd::ProcessCall> process;
   std::shared_ptr<coworkerd::RequestLease> requestLease;
   bool closeLeaseOnFinish = false;
+  bool outboundPolicy = false;
   SharedPathTiming timing;
   std::string entrypoint;
   // An ingress root's (here or forwarded from another ingress), and that ingress: its response may become a WebSocket
@@ -1302,6 +1303,85 @@ public:
     }
     return coworkerd::EgressDebit::charged;
   }
+  struct OutboundContext {
+    std::shared_ptr<const coworkerd::OutboundPolicyAttachment> attachment;
+    std::shared_ptr<const coworkerd::OutboundPolicyInvocation> role;
+    bool privateNetwork = false;
+  };
+  OutboundContext outboundContext(const coworkerd::EgressInvocation& invocation) const {
+    const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
+    const auto* record = tenants ? tenants->tenant(tenant) : nullptr;
+    OutboundContext result;
+    result.privateNetwork = record && record->privateNetwork;
+    const auto* lease = leases.find(invocation.invocationId);
+    if (lease && lease->matchesExecution(invocation.execution) &&
+        lease->hasActiveBudget(monotonicTimeMs()) &&
+        (!lease->requestLease || !lease->requestLease->isClosed())) result.role = lease->outboundPolicy;
+    if (!result.role && tenants) result.attachment = tenants->outbound(tenant);
+    return result;
+  }
+
+  struct OutboundSelection {
+    std::shared_ptr<const VersionDefinition> version;
+    ChildAllocation allocation;
+  };
+  OutboundSelection allocateOutbound(const coworkerd::EgressInvocation& invocation,
+      std::shared_ptr<const coworkerd::OutboundPolicyAttachment> attachment,
+      std::shared_ptr<coworkerd::OutboundEgressOperation> operation, double deadline) {
+    auto unavailable = [](const char* reason) -> void {
+      kj::throwFatalException(coworkerd::tagRpcError(KJ_EXCEPTION(FAILED, reason), "OUTBOUND_UNAVAILABLE"));
+    };
+    const auto now = monotonicTimeMs();
+    const auto* parent = leases.find(invocation.invocationId);
+    if (!parent || !parent->matchesExecution(invocation.execution) || !parent->hasActiveBudget(now) ||
+        (parent->requestLease && parent->requestLease->isClosed())) unavailable("the outbound caller has ended");
+    if (parent->depth >= MAX_BINDING_DEPTH) {
+      kj::throwFatalException(coworkerd::tagRpcError(
+          KJ_EXCEPTION(FAILED, "outbound policy exceeds the invocation depth"), "OUTBOUND_LIMIT"));
+    }
+    const auto* target = desiredState.state().worker(attachment->config.worker);
+    if (!target || !target->valid || !target->version || !target->closure ||
+        !tenantUnavailable(coworkerd::tenantOf(attachment->config.worker)).empty())
+      unavailable("the active outbound policy is unavailable");
+    if (coworkerd::outboundBindingCollision(attachment->environmentNames, *target->version))
+      unavailable("the active outbound policy bindings conflict with its parameters");
+    // A policy begins a fresh version-pinned subtree. The caller already paid
+    // its fetch debit, so this allocation never debits the parent again.
+    auto version = target->version;
+    auto pins = target->closure;
+    const auto depth = static_cast<uint16_t>(parent->depth + 1);
+    const auto parentRequest = parent->requestLease;
+    const auto ingress = parent->ingressServerId;
+    deadline = std::min(deadline, parent->childDeadline(now, leaseConfig.ttlMs));
+    auto allocation = allocateRoot(std::move(pins), deadline);
+    allocation.ingressRoot = false;
+    allocation.parentInvocationId = invocation.invocationId;
+    allocation.depth = depth;
+    allocation.ingressServerId = ingress;
+    allocation.entrypoint = attachment->config.entrypoint;
+    allocation.outboundPolicy = std::make_shared<const coworkerd::OutboundPolicyInvocation>(
+        coworkerd::OutboundPolicyInvocation{std::move(attachment),
+          {coworkerd::tenantOf(invocation.execution.worker), invocation.execution.worker, invocation.execution.version},
+          std::move(operation)});
+    auto childRequest = std::make_shared<coworkerd::RequestLease>(timer);
+    if (parentRequest) {
+      std::weak_ptr<coworkerd::RequestLease> weak = childRequest;
+      auto closing = parentRequest->whenClosing().then([parentRequest, weak] {
+        if (auto child = weak.lock()) child->abandon(
+            static_cast<int64_t>(std::min(30'000.0, parentRequest->remainingMs())) * kj::MILLISECONDS);
+      });
+      auto closed = parentRequest->whenClosed().then([weak] {
+        if (auto child = weak.lock()) child->close();
+      });
+      childRequest->watchCaller(kj::joinPromises(kj::arr(kj::mv(closing), kj::mv(closed))));
+    } else {
+      // Fixed actor event contexts cannot buy a fresh lifetime.
+      childRequest->startFixed(static_cast<int64_t>(std::max(0.0, deadline - now)) * kj::MILLISECONDS);
+    }
+    allocation.requestLease = std::move(childRequest);
+    return {std::move(version), std::move(allocation)};
+  }
+
   // Each tenant this node knows of: its record's status and log quota, its Workers here (valid of all), whether it
   // is a suspect and which quarantine process is its shard, and the limits its Workers name (their own, else the
   // tenant's default, else this node's).
@@ -3077,6 +3157,7 @@ private:
     if (slot) {
       slot->leaseGeneration = generation;
       slot->requestLease = lease->requestLease;
+      slot->outboundPolicy = lease->outboundPolicy != nullptr;
     }
     if (timing) { timing->invocationId = invocationId; timing->treeId = treeId; timing->target = version->key(); }
     pathMark(timing, "open-execution");
@@ -6021,6 +6102,7 @@ private:
     const bool sqlReset = slot->threadedSql && isQueuedSqlReset(platformCode, failure);
     if (platformCode == "NOT_SUPPORTED" || platformCode == "PROCESS_MEMORY_PRESSURE" ||
         platformCode == "DO_CODE_UPDATED" || sqlReset ||
+        (slot->outboundPolicy && platformCode == "OUTBOUND_UNAVAILABLE") ||
         (slot->threadedSql && platformCode == "SQL_LIMIT_EXCEEDED")) code = platformCode;
     const bool unsupported = code == "NOT_SUPPORTED";
     slot->report(unsupported ? 501 : 503, code.empty() ? "RESULT_UNCERTAIN" : code);

@@ -28,7 +28,17 @@ struct InvocationExecutionSource {
   bool operator==(const InvocationExecutionSource&) const = default;
 };
 
-struct OutboundEgressOperation;
+// A reservation can be shared by the original policy request and its first
+// physical connection. It releases one slot when both have finished.
+struct OutboundEgressCredit {
+  virtual ~OutboundEgressCredit() = default;
+};
+
+struct OutboundEgressOperation {
+  OutboundRequestSource source;
+  std::weak_ptr<OutboundEgressCredit> reservation;
+  bool firstConnectionTaken = false;
+};
 
 // Presence on a node-owned invocation lease is the outbound role. The env
 // descriptor carries values only; ordinary child allocations start without it.
