@@ -3201,6 +3201,7 @@ private:
     const auto generation = lease->generation;
     KJ_ON_SCOPE_FAILURE(leases.discard(invocationId, generation));
     std::optional<coworkerd::ExecutionBudgetReturns::Token> budgetReturn;
+    std::optional<coworkerd::NativeStartReports::Sender> nativeStart;
     if (durable == nullptr) {
       budgetReturn = executionBudgetReturns.reserve(invocationId, sequence,
           static_cast<uint64_t>(generation), process->generation);
@@ -3248,6 +3249,13 @@ private:
     process->invocationId = invocationId; process->treeId = treeId;
     process->invocationSequence = sequence;
     process->invocationDeadlineMonotonicMs = expiresAtMonotonicMs;
+    if (durable == nullptr) {
+      nativeStart = runtime.reserveNativeStart(process, static_cast<uint64_t>(generation));
+      if (!nativeStart) {
+        if (slot) slot->notExecuted = true;
+        throw ProcessUnavailable{false, {}, false, true};
+      }
+    }
     if (slot) { slot->process = process; slot->ingressNodeId = ingressServerId; }
     if (executions.size() == MAX_EXECUTION_RECORDS) {
       executions.pop_front();
@@ -3373,6 +3381,7 @@ private:
         std::string(descriptor.cStr(), descriptor.size()), threadedSql);
     grant.destination = process->executionDestination();
     grant.budgetReturn = std::move(budgetReturn);
+    grant.nativeStart = std::move(nativeStart);
     return PreparedExecution(*this, std::move(grant), std::move(process), std::move(slot),
         kj::mv(token), threadedDurable, started, std::move(timing), std::move(deferredDecision));
   }

@@ -175,6 +175,91 @@ void admissionFinishOrder() {
   }
 }
 
+void nativeStartReports() {
+  constexpr size_t count = 4;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(NativeStartReports::RECORD_BYTES * count);
+  NativeStartReports reports(memory);
+  std::vector<ExecutionGrant> grants;
+  std::vector<ExecutionReturnId> ids;
+  for (size_t i = 0; i < count; ++i) {
+    auto sender = reports.reserve(i + 1, 80 + i, 9);
+    KJ_REQUIRE(sender.has_value()); ids.push_back(sender->identity());
+    ExecutionGrant grant("call", i + 1, 80 + i, "process", 9, "hash", "{}", false);
+    grant.nativeStart = std::move(sender);
+    grants.push_back(std::move(grant));
+  }
+  KJ_REQUIRE(!reports.reserve(99, 1, 9).has_value());
+  const auto full = memory->snapshot();
+  std::latch submitted(count), admit(1), admitted(count), finish(1);
+  std::vector<std::thread> owners;
+  for (auto& grant: grants) owners.emplace_back([&, grant = std::move(grant)]() mutable {
+    auto source = std::move(*grant.nativeStart).activate();
+    KJ_REQUIRE(source->submitted() && !source->submitted());
+    submitted.count_down(); admit.wait();
+    auto receiptCallback = source;
+    KJ_REQUIRE(receiptCallback->admitted() && !receiptCallback->admitted());
+    source.reset(); // Another callback still owns the right to report.
+    admitted.count_down(); finish.wait();
+  });
+  submitted.wait();
+  std::set<uint64_t> seen;
+  while (auto update = reports.take()) {
+    KJ_REQUIRE(update->report.submitted && !update->report.admitted && !update->terminal);
+    KJ_REQUIRE(update->revision == 1 && update->id == ids.at(update->id.invocationSequence - 1));
+    seen.insert(update->id.ticket);
+  }
+  KJ_REQUIRE(seen.size() == count && reports.size() == count && memory->snapshot() == full);
+  admit.count_down(); admitted.wait(); seen.clear();
+  while (auto update = reports.take()) {
+    KJ_REQUIRE(update->report.submitted && update->report.admitted && !update->terminal);
+    KJ_REQUIRE(update->revision == 2 && update->id == ids.at(update->id.invocationSequence - 1));
+    seen.insert(update->id.ticket);
+  }
+  KJ_REQUIRE(seen.size() == count && reports.size() == count && memory->snapshot() == full);
+  finish.count_down();
+  for (auto& owner: owners) owner.join();
+  seen.clear();
+  while (auto update = reports.take()) {
+    KJ_REQUIRE(update->report.submitted && update->report.admitted && update->terminal && update->revision == 3);
+    seen.insert(update->id.ticket);
+  }
+  KJ_REQUIRE(seen.size() == count && reports.size() == 0 && memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+
+  // An unactivated or overwritten grant must release its exact record without
+  // inventing a submission. A slow consumer can still see all phases at once.
+  auto abandoned = reports.reserve(100, 91, 10);
+  auto replacement = reports.reserve(101, 92, 11);
+  const auto oldId = abandoned->identity(), newId = replacement->identity();
+  *abandoned = std::move(*replacement);
+  auto terminal = reports.take();
+  KJ_REQUIRE(terminal.has_value() && terminal->id == oldId && terminal->terminal &&
+      !terminal->report.submitted && !terminal->report.admitted);
+  {
+    auto source = std::move(*abandoned).activate();
+    source->submitted(); source->admitted();
+  }
+  terminal = reports.take();
+  KJ_REQUIRE(terminal.has_value() && terminal->id == newId && terminal->terminal &&
+      terminal->report.submitted && terminal->report.admitted && terminal->revision == 3);
+  KJ_REQUIRE(reports.size() == 0 && memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+  KJ_REQUIRE(!reports.reserve(102, 93, 11, UINT64_MAX).has_value());
+
+  // Shutdown may destroy CONTROL before the transport drops its last source.
+  std::optional<NativeStartReports::Sender> survivor;
+  {
+    NativeStartReports gone(memory);
+    survivor = gone.reserve(103, 94, 12);
+    KJ_REQUIRE(survivor.has_value());
+  }
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == NativeStartReports::RECORD_BYTES);
+  std::thread late([sender = std::move(*survivor)]() mutable {
+    auto source = std::move(sender).activate();
+    source->submitted(); source->admitted();
+  });
+  late.join();
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+}
+
 void executionProgressSnapshots() {
   struct Report { uint64_t phases = 0; double responseEndedAt = 0; };
   using Queue = ExecutionProgress<Report>;
@@ -2927,6 +3012,7 @@ int main(int argc, char* argv[]) {
     for (uint32_t seed : {1, 2, 3, 7, 11, 42, 101, 2026}) ingressRoutingDifferential(seed);
   }
   else if (name == "admission-finish-order") admissionFinishOrder();
+  else if (name == "native-start-reports") nativeStartReports();
   else if (name == "execution-progress-snapshots") executionProgressSnapshots();
   else if (name == "execution-completion-reservations") executionCompletionReservations();
   else if (name == "execution-budget-return-lifecycle") executionBudgetReturnLifecycle();

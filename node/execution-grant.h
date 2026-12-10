@@ -2,6 +2,7 @@
 
 #include "execution-budget-returns.h"
 #include "execution-destination.h"
+#include "native-start-reports.h"
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -23,6 +24,7 @@ struct ExecutionGrant {
   std::shared_ptr<const ExecutionDestination> destination;
   // Ordinary grants reserve this return before any transport can open.
   std::optional<ExecutionBudgetReturns::Token> budgetReturn;
+  std::optional<NativeStartReports::Sender> nativeStart;
 
   ExecutionGrant(std::string invocationId, uint64_t invocationSequence, uint64_t leaseGeneration,
       std::string processId, uint64_t processGeneration, std::string definitionHash,

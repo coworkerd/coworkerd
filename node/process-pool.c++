@@ -1344,6 +1344,46 @@ template <typename T> const char* processClass(const T& p) { return p.durable ? 
 template <typename T> uint32_t processClassCode(const T& p) { return p.durable ? 2 : p.quarantine ? 1 : 0; }
 
 
+// This receiver and its weak ProcessCalls remain on CONTROL. Transport sources
+// know only their reserved identities/values, not this map or its callbacks.
+class ControlNativeStarts {
+  struct Pending {
+    ExecutionReturnId id;
+    std::weak_ptr<ProcessCall> call;
+    NativeStartReport applied;
+  };
+public:
+  explicit ControlNativeStarts(std::shared_ptr<NativeExecutionByteBudget> memory): reports(std::move(memory)) {}
+  std::optional<NativeStartReports::Sender> reserve(const std::shared_ptr<ProcessCall>& call, uint64_t lease) {
+    auto sender = reports.reserve(call->invocationSequence, lease, call->generation, sizeof(Pending) + 256);
+    if (!sender) return {};
+    const auto id = sender->identity();
+    // If allocation throws, sender destruction still queues a terminal record;
+    // drain discards the unbound report and releases its reservation.
+    pending.emplace(id.ticket, Pending{id, call, {}});
+    return sender;
+  }
+  void drain() {
+    while (auto update = reports.take()) {
+      auto found = pending.find(update->id.ticket);
+      if (found == pending.end()) continue;
+      KJ_ASSERT(found->second.id == update->id);
+      const auto previous = found->second.applied;
+      auto call = found->second.call.lock();
+      found->second.applied = update->report;
+      if (update->terminal) pending.erase(found);
+      if (!call) continue;
+      KJ_ASSERT(call->invocationSequence == update->id.invocationSequence &&
+          call->generation == update->id.processGeneration);
+      if (update->report.submitted && !previous.submitted) call->noteNativeSubmitted();
+      if (update->report.admitted && !previous.admitted) call->noteNativeAdmitted();
+    }
+  }
+private:
+  NativeStartReports reports;
+  std::map<uint64_t, Pending> pending;
+};
+
 class ProcessPool::Impl final: public kj::TaskSet::ErrorHandler {
 public:
   struct Slot {
@@ -1403,6 +1443,7 @@ public:
   ProcessPoolConfig config;
   std::shared_ptr<InvocationSocketBudget> ordinaryBudget;
   std::shared_ptr<NativeExecutionByteBudget> sharedMemory;
+  std::shared_ptr<ControlNativeStarts> nativeStarts;
   std::string directory, runDirectory, bindingAddress, sourceAddress;
   std::string egressAddress;  // empty while tenant Workers have no network
   kj::AsyncIoProvider& provider;
@@ -1559,6 +1600,7 @@ public:
         // of that share for its other allocations during the session transition.
         sharedMemory(std::make_shared<NativeExecutionByteBudget>(
             MemoryWatermark::nodeMemory(configuredNodeMemory).first / 10)),
+        nativeStarts(std::make_shared<ControlNativeStarts>(sharedMemory)),
         directory(std::move(directory)), runDirectory(this->directory + "/run"), bindingAddress(std::move(bindingAddress)),
         sourceAddress(std::move(sourceAddress)), provider(provider), eventPort(eventPort), headers(headers), suspects(suspects) {
     if (auto* text = std::getenv("COWORKERD_MEMORY_LIMIT_MIB")) {
@@ -2767,9 +2809,12 @@ public:
   }
   void maybeMaintainRoots() {
     const auto now = mono();
-    if (!rootMaintenance || now < nextRootMaintenance) return;
+    if (now < nextRootMaintenance) return;
     nextRootMaintenance = now + 100;
-    rootMaintenance();
+    // In particular consume terminal reports from grants abandoned before open,
+    // even when no subsequent request or state query arrives.
+    nativeStarts->drain();
+    if (rootMaintenance) rootMaintenance();
   }
   // Applies the generation's newly read limit events to the counters.
   void applyEvents(Slot& s, ProcessGeneration& p) {
@@ -3979,12 +4024,25 @@ void ProcessPool::trackExecution(const std::shared_ptr<ProcessCall>& call, const
   beginExecutionTracking(call, grant.definitionHash);
   call->trackedLeaseGeneration = grant.leaseGeneration;
 }
+std::optional<NativeStartReports::Sender> ProcessPool::reserveNativeStart(
+    const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration) {
+  KJ_REQUIRE(call != nullptr && !call->finished && !call->executionTracked,
+      "native start reports must be reserved during preparation");
+  return impl->nativeStarts->reserve(call, leaseGeneration);
+}
 OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
   validateExecutionGrant(call, grant);
   KJ_REQUIRE(call->executionTracked && call->trackedLeaseGeneration == grant.leaseGeneration,
       "execution grant has no matching tracked lease");
+  std::shared_ptr<NativeStartReports::Source> nativeStart;
+  if (grant.nativeStart) {
+    const auto id = grant.nativeStart->identity();
+    KJ_REQUIRE(id.invocationSequence == grant.invocationSequence && id.leaseGeneration == grant.leaseGeneration &&
+        id.processGeneration == grant.processGeneration, "execution grant has another operation's start reports");
+    nativeStart = std::move(*grant.nativeStart).activate();
+  }
   if (grant.budgetReturn) {
     const auto id = grant.budgetReturn->identity();
     KJ_REQUIRE(id.invocationSequence == grant.invocationSequence && id.leaseGeneration == grant.leaseGeneration &&
@@ -3995,7 +4053,7 @@ OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionG
   // Move the grant payload through to the async send's coroutine frame.
   return openOwned(std::move(call), std::move(grant.descriptor),
       std::move(nativeProps), kj::mv(budgetLifetime), grant.threadedSql,
-      std::move(requestLease), std::move(pendingDurableAdmission));
+      std::move(requestLease), std::move(pendingDurableAdmission), std::move(nativeStart));
 }
 OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, kj::StringPtr descriptor, const std::string& hash,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
@@ -4026,20 +4084,32 @@ void ProcessPool::beginExecutionTracking(const std::shared_ptr<ProcessCall>& cal
 OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string descriptor,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
     kj::Maybe<capnp::Capability::Client> budgetLifetime, bool threadedSql,
-    std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
+    std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission,
+    std::shared_ptr<NativeStartReports::Source> nativeStart) {
   KJ_REQUIRE(call->executionTracked && !call->finished && !call->nativeOpened,
       "native open must consume a live tracked operation exactly once");
   call->nativeOpened = true;
   auto p = call->process;
+  auto receiver = impl->nativeStarts;
+  // The legacy adapter still runs on CONTROL and consumes immediately, keeping
+  // submission/refusal/pressure ordering unchanged. A future accepting adapter
+  // may capture only nativeStart; this receiver must never cross that boundary.
+  std::function<void()> submitted = nativeStart
+      ? std::function<void()>([nativeStart, receiver] { nativeStart->submitted(); receiver->drain(); })
+      : std::function<void()>([call] { call->noteNativeSubmitted(); });
+  std::function<void()> admitted = nativeStart
+      ? std::function<void()>([nativeStart, receiver] { nativeStart->admitted(); receiver->drain(); })
+      : std::function<void()>([call] { call->noteNativeAdmitted(); });
   auto operation = std::make_shared<NativeExecutionState>(call->invocationId, call->generation,
       call->nativeOutcomes, call->ordinaryCpuHeadroom,
       std::shared_ptr<NativeExecutionLifetime>(call, &call->nativeLifetime),
-      [call] { call->noteNativeAdmitted(); });
+      std::move(admitted));
   // Aliased storage preserves the old call lifetime through receipt/lease work,
   // and cancellation still observes upgrades after the send coroutine returns.
   // There is no reverse reference from ProcessCall to the transport state.
   // From this send onward, a lost connection or a dead child is never retried.
-  auto result = p->runtime->open(std::move(descriptor), std::move(nativeProps), kj::mv(budgetLifetime), [call] { call->noteNativeSubmitted(); }, [call](PreExecutionRefusal reason, kj::StringPtr message) {
+  auto result = p->runtime->open(std::move(descriptor), std::move(nativeProps), kj::mv(budgetLifetime), std::move(submitted), [call, receiver](PreExecutionRefusal reason, kj::StringPtr message) {
+    receiver->drain();
     call->noteNativeRefused(reason, message);
   }, threadedSql, std::move(requestLease), std::move(operation), std::move(pendingDurableAdmission));
   result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_([call](kj::Exception&& error) -> kj::Promise<void> {

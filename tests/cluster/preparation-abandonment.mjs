@@ -56,5 +56,8 @@ export async function preparationAbandonment(cluster, tracked = false) {
     assert.equal(rows[1].dispatched, true);
     assert.ok(rows[1].openAttempts.some(attempt => attempt.outcome === 'prepared'));
     assert.equal(state.placement.inFlight.total, 0);
+    assert.equal(state.processes.nativeExecutionMemory.attemptBytes,
+      baseline.processes.nativeExecutionMemory.attemptBytes,
+      'successful execution also releases its terminal notification reservation');
   });
 }
