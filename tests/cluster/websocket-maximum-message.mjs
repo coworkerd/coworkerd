@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { waitForDurableMembership } from './cases.mjs';
 import { eventually } from './cluster.mjs';
@@ -77,8 +76,29 @@ export async function webSocketMaximumMessage(cluster, route) {
   await setParkedHomeHold(url, true, cluster.signal);
   url.protocol = 'ws:';
   const socket = new WebSocket(url, { handshakeTimeout: 10000, perMessageDeflate: false });
-  const next = event => once(socket, event,
-    { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(15000)]) });
+  const next = event => new Promise((resolve, reject) => {
+    // Keep the timeout referenced: a premature socket close must fail the
+    // suite, even if it removed the process's last active network handle.
+    const timer = setTimeout(() => finish(new Error(`waiting for WebSocket ${event}`)), 15000);
+    const done = (...args) => finish(null, args);
+    const failed = error => finish(error);
+    const aborted = () => finish(cluster.signal.reason);
+    const closed = (code, reason) => finish(new Error(`WebSocket closed before ${event}: ${code} ${reason}`));
+    function finish(error, value) {
+      clearTimeout(timer);
+      socket.off(event, done);
+      socket.off('error', failed);
+      socket.off('close', closed);
+      cluster.signal.removeEventListener('abort', aborted);
+      if (error) reject(error);
+      else resolve(value);
+    }
+    socket.once(event, done);
+    socket.once('error', failed);
+    if (event !== 'close') socket.once('close', closed);
+    cluster.signal.addEventListener('abort', aborted, { once: true });
+    if (cluster.signal.aborted) aborted();
+  });
   socket.on('error', () => {});
   let received = 0;
   socket.on('message', () => ++received);
