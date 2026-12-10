@@ -270,11 +270,18 @@ const lifetimeCaller = `import { DurableObject } from 'cloudflare:workers';
     }
     async webSocketMessage(socket, message) {
       const started = Date.now();
+      console.log('outbound-lifetime-message-started');
       try {
         const response = await fetch('http://unresolved.invalid/stream');
+        console.log('outbound-lifetime-stream-headers:' + response.status);
         const text = await response.text();
+        console.log('outbound-lifetime-stream-complete:' + text.length);
         socket.send(JSON.stringify({length: text.length, elapsed: Date.now() - started, message, actor: this.actor}));
-      } catch (error) { socket.send(JSON.stringify({error: error.message})); }
+        console.log('outbound-lifetime-reply-sent');
+      } catch (error) {
+        console.log('outbound-lifetime-message-error:' + error.message);
+        socket.send(JSON.stringify({error: error.message}));
+      }
     }
     webSocketClose(socket, code, reason) { socket.close(code, reason); }
   }
@@ -299,7 +306,9 @@ export async function outboundWorkerLifetime(cluster) {
   const node = cluster.nodes[0];
   const signal = AbortSignal.any([cluster.signal, AbortSignal.timeout(120_000)]);
   const sockets = [];
-  const next = (socket, event) => once(socket, event, {signal});
+  const next = (socket, event, stage = event) => once(socket, event, {signal}).catch(error => {
+    throw new Error(`outbound lifetime ${stage}: ${error.message}`, {cause: error});
+  });
   const open = async path => {
     const url = new URL(`/${customer.name}/caller/${path}`, cluster.urls[node]);
     url.protocol = 'ws:';
@@ -316,7 +325,7 @@ export async function outboundWorkerLifetime(cluster) {
     const event = await open('stream-event');
     const echo = async (socket, text) => {
       assert.equal(socket.readyState, WebSocket.OPEN, `the ${text} echo still has an open socket`);
-      const message = next(socket, 'message');
+      const message = next(socket, 'message', `${text} echo`);
       socket.send(text);
       assert.equal((await message)[0].toString(), 'policy:' + text);
     };
@@ -327,7 +336,7 @@ export async function outboundWorkerLifetime(cluster) {
       assert.equal(states.reduce((sum, state) => sum + state.webSockets.parked, 0), 1);
     });
     const started = performance.now();
-    const streamed = next(event, 'message');
+    const streamed = next(event, 'message', 'hibernated stream reply');
     streamed.catch(() => {});
     event.send('read-stream');
     await delay(35_000, undefined, {signal});
@@ -407,7 +416,7 @@ export async function outboundWorkerResources(cluster) {
     await cluster.deploy(customer, 'caller', `export default {fetch(request) {
       return fetch('http://unresolved.invalid/' + new URL(request.url).pathname.split('/').at(-1));
     }};`);
-    await patchTenant(cluster, platform, {privateNetwork: true});
+    await patchTenant(cluster, platform, {egress: {privateNetwork: true}});
     await patchTenant(cluster, customer, {outbound: {worker: `${platform.name}/policy`}});
     const node = cluster.nodes[0];
     const path = `/${customer.name}/caller`;
