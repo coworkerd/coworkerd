@@ -177,6 +177,12 @@ add_executable(coworkerd-platform-definition-test EXCLUDE_FROM_ALL
   node/platform-definition-test.c++ node/platform-definition.c++ node/platform-fixture.c++)
 target_link_libraries(coworkerd-platform-definition-test PRIVATE common)
 add_test(NAME node-platform-definition COMMAND coworkerd-platform-definition-test)
+add_executable(coworkerd-http-relay-test EXCLUDE_FROM_ALL node/http-relay-test.c++)
+target_link_libraries(coworkerd-http-relay-test PRIVATE common)
+foreach(case known unknown duplex-cancel)
+  add_test(NAME node-http-relay-${case} COMMAND coworkerd-http-relay-test ${case})
+  set_tests_properties(node-http-relay-${case} PROPERTIES TIMEOUT 10)
+endforeach()
 
 add_library(coworkerd-control
   apiserver/deployment-tool.c++
@@ -457,7 +463,7 @@ endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
-    coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test
+    coworkerd-http-relay-test coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-native-rpc-session-test
   USES_TERMINAL)
 

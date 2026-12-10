@@ -5,6 +5,7 @@
 #include "admission-finish.h"
 #include "event-loop.h"
 #include "forwarding-loop.h"
+#include "http-relay.h"
 #include "request-counters.h"
 #include "rpc-clock.h"
 #include "tenant-line.h"
@@ -10298,7 +10299,25 @@ public:
       workerService = factory.capnpToKj(getHttp.getHttp());
     }
     if (webSocket) opened.dispatcher = nullptr;
-    if (!webSocket) server.recordHttpForward(direct);
+    if (!webSocket) {
+      server.recordHttpForward(direct);
+      co_await coworkerd::relayHttp(tasks,
+          kj::mv(workerService).attach(kj::mv(getHttp), kj::mv(opened.ready)), method,
+          kj::mv(url), kj::mv(headers), requestBody, response, coworkerd::HttpRelayHooks{
+        .headers = [timing](uint) { pathMark(timing, "response-headers"); },
+        .complete = [requestLease] {
+          const auto completedAt = wallTimeMsForTest();
+          requestLease->beginDrain();
+          return completedAt;
+        },
+        .lateFailure = [this, target = std::move(target)](const kj::Exception& error, uint64_t completedAt) {
+          server.lateBackendFailure(target, error, completedAt);
+        },
+      });
+      pathMark(timing, "response-end");
+      if (timing) timing->emit();
+      co_return;
+    }
     auto exchange = kj::heap<Exchange>(server, response, method, timing, std::move(target),
         std::move(requestLease), std::move(webSocket), localUpgrade);
     auto& ref = *exchange;
