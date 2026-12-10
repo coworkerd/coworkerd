@@ -11,5 +11,5 @@ with a migration message. The old allow/deny/internal lists and per-tenant rate 
 Node defaults, unconditional destination refusals, DNS-pinned address checks and per-tenant usage counters
 remain. Upgrade all control-plane writers before using the new fields, and do not serve a mixed old/new
 node fleet with attachments. Direct upgrades require a maintenance window. The
-[installation guide](../guide/install.md#11-outgoing-requests-egress) and
+[installation guide](../guide/install.md#11-egress-tenant-code-reaching-the-network) and
 [outbound policy example](../../examples/outbound-policy/README.md) describe setup and rollback.

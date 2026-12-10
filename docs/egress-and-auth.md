@@ -96,7 +96,6 @@ Secrets' values are sealed before they are stored: AES-256-GCM under the cluster
 - **mTLS between nodes and a procedure for a node to join**: today a node is a member when it holds the cluster key and an object storage identity of its own.
 - **Secrets per node**: every node holds the secrets key and opens every tenant's secrets, whatever Workers it runs.
 - **TLS to object storage**, between the control plane and the nodes, and for `/v1` itself, which is plain HTTP unless something in front of the control plane terminates TLS.
-- **Per-tenant egress rules from the control plane**: the rules are part of each node's configuration.
 
 ## 9. RPC trust boundary
 
@@ -106,9 +105,8 @@ Application arguments and return values are serialized by the calling isolate an
 
 ## 10. Tenant outbound Workers
 
-This section is the design proposed for [#415](https://github.com/coworkerd/coworkerd/issues/415).
-It is not implemented yet; sections 2 and 3 describe the running system. The change replaces
-node-local tenant lists with an administrator-selected Worker, while retaining the node's
+This section describes tenant outbound Workers ([#415](https://github.com/coworkerd/coworkerd/issues/415)).
+An administrator-selected Worker replaces node-local tenant lists, while retaining the node's
 unconditional destination refusals, resolution pinning and resource accounting.
 
 ### Tenant record and publication
@@ -374,51 +372,35 @@ message directing the operator to outbound Workers and `egress.privateNetwork`. 
 
 Migration deploys the policy Worker and its secrets, translates each tenant's allow/deny decisions
 into its code/parameters, grants private access to the policy tenant where required, and attaches it
-to customer tenants. The guide must explain that a host-name allowlist in policy code is not a
+to customer tenants. A host-name allowlist in policy code is not a
 replacement for DNS-pinned address classification at the node. The old per-tenant rate overrides
 have no direct replacement in this change; retain the cluster limits or implement application policy.
 
 An old node ignores the new tenant-record fields. An old control plane also decodes them leniently
 and drops them when it next rewrites the record. Migration therefore upgrades **all control-plane
 writers first**, with tenant mutations paused during their replacement; no old writer may remain
-or be brought back after the new fields are used. Then upgrade nodes while retaining the old lists,
-withdraw all old serving nodes, deploy the policies and set grants/attachments, and verify every
-node's observed revision. Only then remove the node lists with the final implementation step.
-The final release's node rejects any remaining `egress.tenants` key; deployments upgrading straight
-from the old release withdraw old nodes and translate configuration during that maintenance window.
+or be brought back after the new fields are used. During a maintenance window, withdraw the old
+serving nodes, translate their configuration and remove the `egress.tenants` key. Start the new
+nodes, deploy the policies, set grants/attachments and verify every node's observed revision
+before returning customer traffic. The new node rejects any remaining `egress.tenants` key,
+including an empty list; it cannot be started with the old lists as a transitional fallback.
 
 A rollback pauses tenant mutations, removes the new fields through the new control plane, restores
 the old node rules, and only then returns old control-plane writers and old nodes to service. A
 mixed old/new serving fleet cannot enforce attachments safely. The release procedure describes this
 breaking transition, rather than claiming rolling compatibility from tolerant record decoding.
 
-### Implementation and acceptance
+### Integration and acceptance
 
-The design lands first. Implementation is split in this order; the kernel work is opened early
-and all its changes are validated and published in **one** kernel archive:
+The tenant API, node routing and pinned kernel form one runtime feature. Enabling the attachment
+API requires the matching runtime; an older kernel does not support the trusted outbound role or
+actor-owned operation descriptors. The legacy-list removal depends on that integration and needs
+no further kernel archive. There is no legacy per-tenant list fallback in this source tree.
 
-1. Product record/API/CLI PR: codec bounds, administrator writes, tenant response projection and
-   active-target collision checks. It preserves the old node lists. The runtime cannot claim support
-   yet: this PR is reviewed first but is not merged as a standalone attachment-writing API. It
-   joins the routing/pin integration in step 3, so `main` cannot accept an attachment and ignore it.
-2. Kernel PR, with the corresponding product routing PR reviewed alongside it: invocation-scoped
-   outbound role, trusted source/operation descriptor, environment overlay, ordinary and event-associated
-   Durable Object dispatch, accounting and cancellation. Product routing requires this kernel; its
-   interim between-events case rejects as specified above. The new field must not be activated on
-   an old runtime. Old lists remain for tenants without an attachment during this transition.
-3. Add the explicit native actor-owned mark and per-operation roots to that **same open kernel PR**,
-   with product-side validation, connection-owned revocation and background cases in the routing PR. This is a second
-   implementation step, not a second kernel publication. Complete the paired local gate and publish
-   one archive; land the product record/API/CLI, routing and pin together through the usual
-   publication process. The record tests themselves do not need the new kernel; enabling the API does.
-4. Final product PR: remove `egress.tenants[]` and all its parsing/enforcement/overrides, add the
-   startup migration error, and complete the example and control-plane/install/compatibility/error
-   guides and release notes. It depends on the already pinned kernel; it needs no new archive.
-   The feature is complete only after this step. `main` always has the old lists or the working
-   replacement, and the final source retains no legacy per-tenant list fallback.
-
-Each PR includes its focused tests. No record-only or interim routing state is advertised as the
-finished feature, and the unsupported between-events path is never silently sent directly.
+The [example](../examples/outbound-policy/README.md) and
+[installation guide](guide/install.md#11-egress-tenant-code-reaching-the-network) show the public
+commands and the coordinated fleet migration. Historical implementation ordering remains in #415;
+it is not an alternative upgrade procedure.
 
 Tests use local fixture services and cover:
 
