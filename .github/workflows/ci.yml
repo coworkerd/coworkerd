@@ -169,12 +169,12 @@ jobs:
     name: Cluster integration tests (shard ${{ matrix.shard }})
     needs: linux-build-and-unit-tests
     runs-on: ubuntu-24.04
-    # The longest shard takes 16 minutes on a usual runner and has taken 20. Leave room for a slow one.
+    # The longest shard takes about 20 minutes on a usual runner. Add a shard, not minutes, when it nears the limit.
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - *checkout
       - *setup-node

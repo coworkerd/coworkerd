@@ -83,7 +83,7 @@ after GitHub creates the draft, inspect the draft before retrying.
 
 The `CI` workflow runs on every pull request and on pushes to `main`, on GitHub-hosted Ubuntu 24.04 x86_64
 and macOS 26 arm64 runners. The required **`Build and unit tests (linux-x86_64)`** check waits for
-the Linux build, unit tests and all four [cluster integration shards](tests/cluster/README.md).
+the Linux build, unit tests and every [cluster integration shard](tests/cluster/README.md).
 **`Build and unit tests (macos-arm64)`** reports the macOS job independently.
 Both runners build the daemons with `scripts/build.sh` and run the `check` target. The Ubuntu runner also builds the
 Linux launcher. Build dependencies come from Ubuntu or the macOS runner image, with the pinned Cap'n Proto source
