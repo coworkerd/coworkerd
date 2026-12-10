@@ -360,6 +360,85 @@ void nativeOpenReports() {
   KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
 }
 
+void nativeRefusalReports() {
+  constexpr char memoryReason[] = "ordinary admission resource unavailable: memory";
+  const std::array<std::string, 8> reasons = {
+    memoryReason, "ordinary admission resource unavailable: descriptors",
+    "copy-lease-timeout", "request ended before native execution submission",
+    "shared execution generation is retiring", "node native open memory", "",
+    std::string(NativeStartReport::REFUSAL_TEXT_BYTES - 1, 'x')
+  };
+  constexpr size_t count = 32;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(NativeStartReports::RECORD_BYTES * count);
+  NativeStartReports reports(memory);
+  std::vector<NativeStartReports::Sender> senders;
+  std::vector<ExecutionReturnId> ids;
+  for (size_t i = 0; i < count; ++i) {
+    auto sender = reports.reserve(i + 1, 100 + i, 9);
+    KJ_REQUIRE(sender.has_value()); ids.push_back(sender->identity());
+    senders.push_back(std::move(*sender));
+  }
+  KJ_REQUIRE(!reports.reserve(90, 90, 9).has_value());
+  const auto full = memory->snapshot();
+  std::latch published(4), release(1);
+  std::vector<std::thread> owners;
+  for (size_t loop = 0; loop < 4; ++loop) owners.emplace_back([&, loop] {
+    std::vector<std::shared_ptr<NativeStartReports::Source>> sources;
+    for (size_t i = loop; i < count; i += 4) {
+      auto source = std::move(senders[i]).activate();
+      // Exercise a refusal before sending and a confirmed rejection after Open.
+      if (i % 2) source->submitted();
+      std::string message = reasons[i % reasons.size()];
+      auto reason = i % 3 == 0 ? PreExecutionRefusal::CAPACITY
+          : i % 3 == 1 ? PreExecutionRefusal::UNAVAILABLE : PreExecutionRefusal::LEASE_EXPIRED;
+      KJ_REQUIRE(source->refused(reason, message.c_str()));
+      KJ_REQUIRE(!source->refused(reason, message.c_str()));
+      message.assign(message.size(), '?'); // No borrowed exception/message storage.
+      sources.push_back(std::move(source));
+    }
+    published.count_down(); release.wait();
+  });
+  published.wait();
+  KJ_REQUIRE(memory->snapshot() == full && reports.size() == count);
+  std::set<uint64_t> seen;
+  while (auto update = reports.take()) {
+    const auto i = update->id.invocationSequence - 1;
+    KJ_REQUIRE(update->id == ids[i] && !update->terminal && seen.insert(update->id.ticket).second);
+    KJ_REQUIRE(update->report.submitted == bool(i % 2) && !update->report.admitted);
+    KJ_REQUIRE(update->report.refusalMessage() == reasons[i % reasons.size()].c_str());
+    KJ_REQUIRE(update->report.refusalText[update->report.refusalSize] == 0);
+    KJ_REQUIRE(update->report.refusal == (i % 3 == 0 ? PreExecutionRefusal::CAPACITY
+        : i % 3 == 1 ? PreExecutionRefusal::UNAVAILABLE : PreExecutionRefusal::LEASE_EXPIRED));
+  }
+  KJ_REQUIRE(seen.size() == count && memory->snapshot() == full);
+  release.count_down();
+  for (auto& owner: owners) owner.join();
+  seen.clear();
+  while (auto update = reports.take()) {
+    const auto i = update->id.invocationSequence - 1;
+    KJ_REQUIRE(update->terminal && update->id == ids[i] && seen.insert(update->id.ticket).second);
+    KJ_REQUIRE(update->report.refusalMessage() == reasons[i % reasons.size()].c_str());
+  }
+  KJ_REQUIRE(seen.size() == count && reports.size() == 0);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+
+  auto sender = reports.reserve(1, 101, 10);
+  KJ_REQUIRE(sender.has_value() && sender->identity() != ids[0]);
+  auto source = std::move(*sender).activate();
+  const auto oversized = std::string(NativeStartReport::REFUSAL_TEXT_BYTES, 'x');
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    source->refused(PreExecutionRefusal::CAPACITY, oversized.c_str());
+  }) != kj::none);
+  KJ_REQUIRE(!reports.take().has_value(), "an oversized local reason must not publish truncated text");
+  KJ_REQUIRE(source->refused(PreExecutionRefusal::CAPACITY, memoryReason));
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { source->refused(PreExecutionRefusal::UNAVAILABLE, "changed"); }) != kj::none);
+  source.reset();
+  auto final = reports.take();
+  KJ_REQUIRE(final.has_value() && final->terminal && !final->report.submitted && !final->report.admitted);
+  KJ_REQUIRE(final->report.refusalMessage() == memoryReason);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+}
+
 void nativeStartReports() {
   constexpr size_t count = 4;
   auto memory = std::make_shared<NativeExecutionByteBudget>(NativeStartReports::RECORD_BYTES * count);
@@ -3201,6 +3280,7 @@ int main(int argc, char* argv[]) {
   else if (name == "execution-client-state") executionClientState();
   else if (name == "native-open-reports") nativeOpenReports();
   else if (name == "native-start-reports") nativeStartReports();
+  else if (name == "native-refusal-reports") nativeRefusalReports();
   else if (name == "execution-progress-snapshots") executionProgressSnapshots();
   else if (name == "execution-completion-reservations") executionCompletionReservations();
   else if (name == "execution-budget-return-lifecycle") executionBudgetReturnLifecycle();

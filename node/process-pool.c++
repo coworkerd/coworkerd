@@ -1352,7 +1352,7 @@ class ControlNativeStarts {
     ExecutionReturnId id;
     std::weak_ptr<ProcessCall> call;
     std::weak_ptr<NativeInvocationOutcomes> outcomes;
-    bool submitted = false, admitted = false;
+    bool submitted = false, admitted = false, refused = false;
   };
 public:
   explicit ControlNativeStarts(std::shared_ptr<NativeExecutionByteBudget> memory): reports(std::move(memory)) {}
@@ -1371,10 +1371,12 @@ public:
       if (found == pending.end()) continue;
       KJ_ASSERT(found->second.id == update->id);
       const bool submitted = found->second.submitted, admitted = found->second.admitted;
+      const bool refused = found->second.refused;
       auto call = found->second.call.lock();
       auto outcomes = found->second.outcomes.lock();
       found->second.submitted = update->report.submitted;
       found->second.admitted = update->report.admitted;
+      found->second.refused = update->report.refusal != PreExecutionRefusal::NONE;
       if (update->terminal) pending.erase(found);
       // Execution diagnostics can outlive ProcessCall (for example, a receipt
       // arriving after its caller timed out). Never overwrite response-owned
@@ -1386,6 +1388,8 @@ public:
           call->generation == update->id.processGeneration);
       if (update->report.submitted && !submitted) call->noteNativeSubmitted();
       if (update->report.admitted && !admitted) call->noteNativeAdmitted();
+      if (update->report.refusal != PreExecutionRefusal::NONE && !refused)
+        call->noteNativeRefused(update->report.refusal, update->report.refusalMessage());
     }
   }
 private:
@@ -4147,10 +4151,17 @@ OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string 
   // still observe its published upgrade after this coroutine returns. Durable
   // SQL and load adapters keep their original local lifetime storage.
   // From this send onward, a lost connection or a dead child is never retried.
-  auto result = p->runtime->open(std::move(descriptor), std::move(nativeProps), kj::mv(budgetLifetime), std::move(submitted), [call, receiver](PreExecutionRefusal reason, kj::StringPtr message) {
-    receiver->drain();
-    call->noteNativeRefused(reason, message);
-  }, threadedSql, std::move(requestLease), std::move(operation), std::move(pendingDurableAdmission));
+  std::function<void(PreExecutionRefusal, kj::StringPtr)> refused = nativeStart
+      ? std::function<void(PreExecutionRefusal, kj::StringPtr)>(
+          [nativeStart, receiver](PreExecutionRefusal reason, kj::StringPtr message) {
+        nativeStart->refused(reason, message);
+        receiver->drain();
+      })
+      : std::function<void(PreExecutionRefusal, kj::StringPtr)>(
+          [call](PreExecutionRefusal reason, kj::StringPtr message) { call->noteNativeRefused(reason, message); });
+  auto result = p->runtime->open(std::move(descriptor), std::move(nativeProps), kj::mv(budgetLifetime),
+      std::move(submitted), std::move(refused), threadedSql, std::move(requestLease),
+      std::move(operation), std::move(pendingDurableAdmission));
   result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_([call](kj::Exception&& error) -> kj::Promise<void> {
     return call->rejectAfterCrash(kj::mv(error));
   }).attach(std::shared_ptr<ProcessCall>(call));

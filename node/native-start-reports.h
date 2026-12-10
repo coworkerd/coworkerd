@@ -2,6 +2,9 @@
 
 #include "execution-progress.h"
 #include "native-execution-state.h"
+#include "invocation-contract.h"
+#include <algorithm>
+#include <array>
 
 namespace coworkerd {
 
@@ -10,6 +13,15 @@ struct NativeStartReport {
   bool admitted = false;
   bool hasOutcomes = false;
   NativeOpenSnapshot outcomes;
+  PreExecutionRefusal refusal = PreExecutionRefusal::NONE;
+  // Only locally generated refusal reasons enter this channel, never arbitrary
+  // exception text from an application. Reserve their storage before handoff so
+  // even a full memory budget cannot prevent the refusal from reaching CONTROL.
+  // A reason is copied in full or rejected as an invariant violation, never cut.
+  static constexpr size_t REFUSAL_TEXT_BYTES = 256;
+  std::array<char, REFUSAL_TEXT_BYTES> refusalText{};
+  uint16_t refusalSize = 0;
+  kj::StringPtr refusalMessage() const { return kj::StringPtr(refusalText.data(), refusalSize); }
 };
 
 // Reports native submission/acceptance/receipts, not HTTP admission, response completion,
@@ -35,7 +47,8 @@ public:
     }
     bool admitted() {
       if (report.admitted) return false;
-      KJ_REQUIRE(report.submitted, "native acceptance precedes submission");
+      KJ_REQUIRE(report.submitted && report.refusal == PreExecutionRefusal::NONE,
+          "native acceptance precedes submission or follows refusal");
       report.admitted = true;
       return queue->publish(id, ++revision, report);
     }
@@ -43,6 +56,20 @@ public:
       KJ_REQUIRE(snapshot.openCount <= snapshot.opens.size());
       report.outcomes = snapshot;
       report.hasOutcomes = true;
+      return queue->publish(id, ++revision, report);
+    }
+    bool refused(PreExecutionRefusal reason, kj::StringPtr message) {
+      KJ_REQUIRE(reason != PreExecutionRefusal::NONE && message.size() < report.refusalText.size(),
+          "invalid local native refusal report");
+      if (report.refusal != PreExecutionRefusal::NONE) {
+        KJ_REQUIRE(report.refusal == reason && report.refusalMessage() == message,
+            "native refusal changed after publication");
+        return false;
+      }
+      KJ_REQUIRE(!report.admitted, "accepted native execution cannot report a pre-execution refusal");
+      std::copy(message.begin(), message.end(), report.refusalText.begin());
+      report.refusalSize = message.size();
+      report.refusal = reason;
       return queue->publish(id, ++revision, report);
     }
     ExecutionReturnId identity() const { return id; }
