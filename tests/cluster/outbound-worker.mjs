@@ -544,6 +544,7 @@ export async function outboundWorkerColdCancel(cluster) {
 const actorPolicy = `export default {async fetch(request, env) {
   const path = new URL(request.url).pathname;
   console.log('outbound-actor-policy:' + path);
+  if (path === '/probe-independent') await scheduler.wait(3000);
   if (path === '/pending') {
     await scheduler.wait(60_000);
     return new Response('unexpected completion');
@@ -605,7 +606,16 @@ export class Background extends DurableObject {
     const path = new URL(request.url).pathname.split('/').at(-1);
     if (path === 'reset') this.ctx.abort('reset outbound actor fixture');
     this.mode = path;
-    if (path === 'interval') {
+    if (path === 'unrelated') {
+      this.unrelated = true;
+      console.log('outbound-actor-unrelated-started:' + this.instance);
+      await scheduler.wait(60_000);
+    } else if (path === 'independent') {
+      setTimeout(async () => {
+        while (!this.unrelated) await scheduler.wait(5);
+        await this.probe('independent');
+      }, 50);
+    } else if (path === 'interval') {
       const timer = setInterval(() => { clearInterval(timer); this.probe('interval'); }, 1500);
     } else if (path === 'socket-message') {
       const response = await fetch('http://unresolved.invalid/socket', {headers: {Upgrade: 'websocket'}});
@@ -627,8 +637,8 @@ export default {fetch(request, env) {
   return env.BACKGROUND.getByName(url.searchParams.get('object') ?? 'default').fetch(request);
 }};`;
 
-// The observations use logs and node state, so no polling request can lend a
-// live event to the between-events operations under test.
+// Observations use logs and node state. The deliberate unrelated request below
+// must neither own the background operation nor end it when its client leaves.
 export async function outboundWorkerActor(cluster) {
   const platform = await cluster.tenant('outbound-actor-policy');
   const customer = await cluster.tenant('outbound-actor-source');
@@ -664,8 +674,46 @@ export async function outboundWorkerActor(cluster) {
       source: {tenant: customer.name, worker: `${customer.name}/caller`, version: 'v1'}});
     await released();
   }
+  const independent = json(await call('independent'), 200, 'start independent background work');
+  const disconnected = new AbortController();
+  const unrelated = fetch(cluster.urls[node] +
+    `/${customer.name}/caller/unrelated?object=independent`, {
+      signal: AbortSignal.any([disconnected.signal, cluster.signal]),
+    }).then(() => { throw new Error('unrelated handler unexpectedly returned'); }, error => error);
+  try {
+    await eventually('background fetch enters its policy while the unrelated request is running', async () => {
+      const logs = await workerLogs(cluster);
+      assert.ok(logs.includes('outbound-actor-unrelated-started:' + independent.instance));
+      assert.ok(logs.includes('outbound-actor-policy:/probe-independent'));
+      assert.ok(!logs.includes('"kind":"independent"'), 'policy is still pending before disconnect');
+    }, {timeout: 4000, interval: 50});
+    disconnected.abort();
+    await unrelated;
+    const result = await eventually('unrelated client cancellation does not end the background fetch', async () => {
+      const prefix = 'outbound-actor-result:';
+      const found = (await workerLogs(cluster)).split('\n').filter(line => line.startsWith(prefix))
+        .map(line => JSON.parse(line.slice(prefix.length)))
+        .find(row => row.kind === 'independent' && row.instance === independent.instance);
+      assert.ok(found);
+      return found;
+    }, {timeout: 6000, interval: 100});
+    assert.equal(result.error, undefined, JSON.stringify(result));
+    assert.deepEqual(result.result, {path: '/probe-independent',
+      source: {tenant: customer.name, worker: `${customer.name}/caller`, version: 'v1'}});
+    await released();
+  } finally {
+    disconnected.abort();
+    await unrelated;
+    assert.equal((await call('reset', 'independent')).status, 503);
+  }
   for (const kind of ['pending', 'body', 'socket-hold']) {
+    const previous = new Set((await cluster.state(node)).executions.map(row => row.invocationId));
     const {instance} = json(await call(kind), 200, `start retained ${kind}`);
+    const admitted = await cluster.state(node);
+    const event = admitted.executions.find(row => !previous.has(row.invocationId) &&
+      row.kind === 'durable' && row.target === `${customer.name}/caller@v1`);
+    assert.ok(event, 'the creating durable event is identified');
+    const before = admitted.leases.find(row => row.invocationId === event.invocationId);
     const rootId = await eventually(`actor ${kind} operation is open before reset`, async () => {
       const logs = await workerLogs(cluster);
       assert.ok(logs.includes(kind === 'pending' ? 'outbound-actor-policy:/pending' :
@@ -680,7 +728,13 @@ export async function outboundWorkerActor(cluster) {
       assert.ok(root, 'the operation retains its source root');
       assert.equal(root.depth, 0);
       assert.equal(root.subrequestLimit, 3, 'the source Worker supplies the fresh root budget');
-      assert.equal(root.remainingSubrequests, 2, 'one fetch consumes exactly one source debit');
+      const governing = state.leases.find(row => row.invocationId === event.invocationId);
+      assert.ok(governing || !before, 'retained work keeps its governing budget visible');
+      const eventDebit = before && governing ? before.remainingSubrequests - governing.remainingSubrequests : 0;
+      const rootDebit = root.subrequestLimit - root.remainingSubrequests;
+      assert.equal(eventDebit + rootDebit, 1, 'the event or fresh root pays exactly once');
+      console.log('outbound-actor-debit:' + JSON.stringify({kind, root: root.invocationId,
+        governing: event.invocationId, eventDebit, rootDebit}));
       return root.invocationId;
     }, {timeout: 4000, interval: 50});
     const reset = await call('reset', kind);
