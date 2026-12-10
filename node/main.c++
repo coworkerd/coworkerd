@@ -5464,7 +5464,7 @@ public:
     }
     if (handoffHeader.size() != 0) publicHeaders.addPtrPtr(MANAGED_SOCKET_HEADER, handoffHeader);
     auto ingress = inner.acceptWebSocket(publicHeaders);
-    process->upgradedToWebSocket = true;
+    process->setWebSocketUpgraded(true);
     started = true;
     if (handoff.ready != nullptr && (localIngressAt || forwardedRoot())) {
       auto& home = kj::downcast<WebSocketRelay>(*handoff.ready);
@@ -5628,7 +5628,7 @@ private:
   void noteHandoff(std::string_view disposition) {
     // Once its response bridge is retired, normal request-lease drain rules
     // apply to legitimate background work in the former ordinary invocation.
-    slot->process->upgradedToWebSocket = false;
+    slot->process->setWebSocketUpgraded(false);
     localHandoffCommitted = true;
     slot->server->webSockets().recordHandoffDisposition(disposition);
   }

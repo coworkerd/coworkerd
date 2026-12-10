@@ -134,6 +134,7 @@ add_library(coworkerd-node OBJECT
   node/main.c++
   node/forwarding-loop.c++
   node/process-pool.c++
+  node/native-execution-transport.c++
   node/secret-dictionary.c++
   node/async-log.c++
   node/memory-watermark.c++

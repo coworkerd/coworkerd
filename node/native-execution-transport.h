@@ -1,0 +1,136 @@
+#pragma once
+
+#include "execution-event.h"
+#include "native-execution-state.h"
+#include "native-rpc-session.h"
+#include <list>
+#include <map>
+
+namespace coworkerd {
+
+class RequestLease;
+struct DurableBudgetRegistry;
+
+// All KJ objects, callbacks, and mutable state belong to the constructing loop.
+// Only the synchronized socket/byte budgets may be shared with another loop.
+// Process lifetime/admission stays in its adapter, outside this transport.
+class NativeExecutionTransport final: private kj::TaskSet::ErrorHandler,
+    public std::enable_shared_from_this<NativeExecutionTransport> {
+public:
+  NativeExecutionTransport(): tasks(*this) {}
+  bool threadedDurable = false;
+  kj::TaskSet* deferredDeletes = nullptr;
+  std::shared_ptr<DurableBudgetRegistry> durableBudgets;
+  kj::Timer* timer = nullptr;
+  std::shared_ptr<InvocationSocketBudget> nativeSockets;
+  std::shared_ptr<NativeExecutionByteBudget> sharedMemory;
+  std::string processIdentity;
+  // Zero is the existing control transport. Accepting loops use distinct owners
+  // in the existing registration key without changing the node incarnation.
+  uint64_t nodeOwner = 0;
+  std::function<std::string()> executionIncarnation;
+  kj::Promise<kj::Own<kj::AsyncIoStream>> connectNative(kj::Own<InvocationSocketCredit> credit) {
+    traceSharedTransport("connect");
+    auto socket = co_await address->connect();
+    if (credit.get() != nullptr) socket = kj::mv(socket).attach(kj::mv(credit));
+    co_return kj::mv(socket);
+  }
+  void beginSharedDrain() {
+    // The successor is already the placement target. Retain these references
+    // until the child fences each session and receives its observer response.
+    sharedRetiring = true;
+  }
+  bool awaitingSharedDrain() const { return !sharedExecutions.empty(); }
+  void retireSharedSessions() {
+    sharedRetiring = true;
+    sharedSessionRoutes.clear();
+    sharedExecutions.clear();
+  }
+  void addSharedWriteBytes(uint64_t& queued, uint64_t& active) {
+    for (const auto& [id, execution]: sharedExecutions) {
+      queued += execution.socket->queuedWriteBytes();
+      active += execution.socket->activeWriteBytes();
+    }
+  }
+  kj::Promise<v1::rpc::EventDispatcher::Client> openThreaded(std::string ownedDescriptor,
+      std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
+      std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
+      kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
+      bool threadedSql, std::shared_ptr<RequestLease> lease,
+      std::shared_ptr<NativeExecutionState> operation);
+  kj::Own<kj::NetworkAddress> address;
+  OpenEvent open(std::string descriptor, std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
+      kj::Maybe<capnp::Capability::Client> budgetLifetime, std::function<void()> onDispatched,
+      std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused, bool threadedSql,
+      std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionState> operation,
+      std::shared_ptr<void> pendingDurableAdmission) {
+    auto ready = kj::newPromiseAndFulfiller<void>();
+    auto refusal = threadedDurable ? kj::newPromiseAndFulfiller<PreExecutionRefusal>()
+        : kj::PromiseFulfillerPair<PreExecutionRefusal>{PreExecutionRefusal::NONE, {}};
+    v1::rpc::EventDispatcher::Client dispatcher(openThreaded(std::move(descriptor), std::move(nativeProps),
+        kj::mv(budgetLifetime), std::move(onDispatched), std::move(onRefused), kj::mv(ready.fulfiller),
+        kj::mv(refusal.fulfiller), threadedSql, std::move(lease), std::move(operation)));
+    if (pendingDurableAdmission) {
+      // The application can drop its dispatcher before the child's cancel or
+      // refusal arrives. Keep the charged preparation and its decision alive
+      // through the receipt, then leave the prepared event to its own owner.
+      auto observed = kj::mv(refusal.promise).fork();
+      tasks.add(observed.addBranch().ignoreResult()
+          .attach(kj::cp(dispatcher), std::move(pendingDurableAdmission)).catch_([](kj::Exception&&) {}));
+      refusal.promise = observed.addBranch();
+    }
+    return {kj::mv(dispatcher), kj::mv(ready.promise), kj::mv(refusal.promise)};
+  }
+private:
+  void traceSharedTransport(const char* phase) const {
+    if (traceNativeSessions()) {
+      fprintf(stderr, "[native-shared-transport-test] %s %s\n", threadedDurable ? "durable" : "ordinary", phase);
+    }
+  }
+  bool sharedRetiring = false;
+  using ExecutionSession = std::shared_ptr<NativeRpcSession>;
+  kj::Promise<ExecutionSession> findSharedSession(std::string key, kj::String route,
+      uint64_t generation, uint64_t fencedSession = 0);
+  kj::Promise<ExecutionSession> registerSharedSession(std::string key, kj::String route,
+      std::string incarnation, uint64_t generation, uint64_t fencedSession);
+  void rememberSharedRoute(std::string key, uint64_t session);
+  void forgetSharedRoute(std::string_view route, uint64_t session);
+  void forgetSharedExecution(uint64_t session, const std::weak_ptr<NativeRpcSession>& expected);
+  using SharedRoutes = std::list<std::string>;
+  struct SharedExecution {
+    NativeExecutionEndpoint endpoint;
+    std::shared_ptr<NativeRpcSession> socket;
+    SharedRoutes routes;
+    size_t routeBytes = 0;
+  };
+  struct SharedRoute {
+    uint64_t session;
+    SharedRoutes::iterator recent;
+  };
+  static constexpr size_t SHARED_ROUTE_BYTES_PER_SESSION = 16 * 1024;
+  // Include both index and LRU list nodes in the estimate, including allocator
+  // overhead. The string backing each index key is owned by the live session.
+  static constexpr size_t SHARED_ROUTE_OVERHEAD = 128;
+  static size_t sharedRouteBytes(const std::string& key) {
+    return key.capacity() + 1 + SHARED_ROUTE_OVERHEAD;
+  }
+  std::map<uint64_t, SharedExecution> sharedExecutions;
+  std::map<std::string_view, SharedRoute, std::less<>> sharedSessionRoutes;
+  struct PendingRegistration {
+    kj::PromiseFulfillerPair<ExecutionSession> signal = kj::newPromiseAndFulfiller<ExecutionSession>();
+    kj::ForkedPromise<ExecutionSession> result = signal.promise.fork();
+    kj::Own<NativeExecutionByteCredit> bytes;
+    kj::Canceler registration;
+    size_t waiters = 0;
+  };
+  // A fence must never join a registration that can still name that session.
+  std::map<std::pair<std::string, uint64_t>, std::shared_ptr<PendingRegistration>> pendingSharedSessions;
+  void taskFailed(kj::Exception&&) override {}
+  static bool traceNativeSessions() {
+    static const bool enabled = std::getenv("COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST") != nullptr;
+    return enabled;
+  }
+  kj::TaskSet tasks;
+};
+
+}  // namespace coworkerd

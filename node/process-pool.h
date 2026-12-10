@@ -8,6 +8,8 @@
 #include "config.h"
 #include "invocation-contract.h"
 #include "execution-grant.h"
+#include "execution-event.h"
+#include "native-execution-state.h"
 #include "egress.h"
 #include "suspects.h"
 #include "tenancy.h"
@@ -26,34 +28,10 @@
 
 namespace coworkerd {
 
-struct OpenEvent {
-  v1::rpc::EventDispatcher::Client dispatcher;
-  kj::Promise<void> ready;
-  // The threaded durable child can confirm a refusal before issuing the event dispatcher.
-  kj::Promise<PreExecutionRefusal> preExecutionRefusal = PreExecutionRefusal::NONE;
-};
-
 struct ProcessGeneration;
 struct DurableAttemptMemoryRefused {};
 class ProcessPool;
 class RequestLease;
-
-struct NativeOpenAttempt {
-  enum class Outcome { QUEUED, NOT_SENT, PENDING_RECEIPT, REFUSED, PREPARED, UNCERTAIN };
-  Outcome outcome = Outcome::QUEUED;
-  v1::rpc::NativeExecutionRefusal refusal = v1::rpc::NativeExecutionRefusal::UNSPECIFIED;
-  uint64_t owner = 0, ownerIncarnation = 0, session = 0, sequence = 0;
-  uint64_t reservedOpenBytes = 0;
-};
-
-struct NativeInvocationOutcomes {
-  // A matching FENCED receipt permits one more open in this generation.
-  // A retiring generation's replacement has its own execution record.
-  std::array<NativeOpenAttempt, 2> opens;
-  size_t openCount = 0;
-  unsigned httpStatus = 0;
-  bool resultUncertain = false;
-};
 
 class ProcessCall final {
 public:
@@ -63,8 +41,6 @@ public:
   // Exceptional completion only: capture a dying generation before its calls are released.
   void snapshotAfterFailure() noexcept;
   void sqlClientDisconnected() noexcept;
-  bool sqlClientGone = false;
-  std::function<void()> closeSqlInput;
   kj::Promise<void> rejectAfterCrash(kj::Exception&& error);
   kj::Promise<void> onExit();
   bool threadedDurableTestRole() const;
@@ -82,7 +58,7 @@ public:
   uint64_t startedAtUnixMs = 0;
   bool dispatched = false;
   PreExecutionRefusal preExecutionRefusal = PreExecutionRefusal::NONE;
-  bool upgradedToWebSocket = false;
+  void setWebSocketUpgraded(bool upgraded);
   std::function<void(PreExecutionRefusal, kj::StringPtr)> onNativeRefused;
   std::shared_ptr<NativeInvocationOutcomes> nativeOutcomes;
   bool ordinaryCpuHeadroom = true;
@@ -94,6 +70,7 @@ private:
   kj::Own<NativeExecutionByteCredit> memory;
   bool finished = false;
   bool durableResponseComplete = false;
+  NativeExecutionLifetime nativeLifetime;
 };
 
 // The Server and its workerd processes talk only over descriptors the Server creates. Each
