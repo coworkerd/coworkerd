@@ -8,7 +8,7 @@ import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAd
   webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
-import { outboundWorker, outboundWorkerLifetime, outboundWorkerHeldSocket, outboundWorkerOptions, outboundWorkerResources, outboundResourceOptions, outboundWorkerColdCancel, outboundWorkerActor } from './outbound-worker.mjs';
+import { outboundWorker, outboundWorkerLifetime, outboundWorkerHeldSocket, outboundWorkerHeaders, outboundWorkerOptions, outboundWorkerResources, outboundResourceOptions, outboundWorkerColdCancel, outboundWorkerActor } from './outbound-worker.mjs';
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementHopLimit, ingressPlacementSaturation, ingressPlacementAllBusy,
   ingressPlacementUnrelatedStreams, placementHoldBudget, placementHoldWorker,
   placementHopDescriptorLimit, placementStreamWorker } from './ingress-placement.mjs';
@@ -424,7 +424,7 @@ async function main(args) {
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
     `Cases: ${[...names, 'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
       'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting',
-      'live-request-lease-capacity', 'durable-background-lifetime', 'outbound-worker', 'outbound-worker-lifetime', 'outbound-worker-held-socket', 'outbound-worker-resources', 'outbound-worker-cold-cancel', 'outbound-worker-actor', 'outbound-worker-measure', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
+      'live-request-lease-capacity', 'durable-background-lifetime', 'outbound-worker', 'outbound-worker-lifetime', 'outbound-worker-held-socket', 'outbound-worker-headers', 'outbound-worker-resources', 'outbound-worker-cold-cancel', 'outbound-worker-actor', 'outbound-worker-measure', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
   ].join('\n');
   if (args[0] === '--help' && args.length === 1) return console.log(help);
   const invalid = () => {
@@ -451,6 +451,11 @@ async function main(args) {
     suites = [{ selected: [[selection, {'outbound-worker': outboundWorker,
       'outbound-worker-lifetime': outboundWorkerLifetime, 'outbound-worker-held-socket': outboundWorkerHeldSocket}[selection]]],
       options: outboundWorkerOptions }];
+  } else if (args.length === 2 && !list && selection === 'outbound-worker-headers') {
+    suites = [{selected: [[selection, outboundWorkerHeaders]], options: {
+      singleNode: true, nodeEnvironment: {COWORKERD_LEASE_TTL_MS: '1000'},
+      configureNode: () => ({processPool: {count: 1}, egress: {defaultPolicy: 'deny', timeoutMs: 10_000}}),
+    }}];
   } else if (args.length === 2 && !list && selection === 'outbound-worker-resources') {
     suites = [{ selected: [[selection, outboundWorkerResources]], options: outboundResourceOptions }];
   } else if (args.length === 2 && !list && selection === 'outbound-worker-measure') {

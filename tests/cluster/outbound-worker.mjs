@@ -430,9 +430,59 @@ export async function outboundWorkerHeldSocket(cluster) {
         assert.equal(state.processes.invocationDescriptors.egressUpstream, 0);
         assert.equal(state.processes.nativeExecutionMemory.egressBytes, 0);
         assert.ok(!state.leases.some(row => row.held));
+        for (const child of state.processes.entries) assert.equal(child.admissionInFlight, 0);
       }
     }, {timeout: 40_000});
   } finally {for (const socket of sockets) socket.terminate();}
+}
+
+export async function outboundWorkerHeaders(cluster) {
+  const platform = await cluster.tenant('outbound-headers-policy');
+  const customer = await cluster.tenant('outbound-headers-source');
+  await cluster.deploy(platform, 'policy', `export default {async fetch() {
+    await scheduler.wait(2500); return new Response('slow policy headers');
+  }};`);
+  await cluster.deploy(customer, 'caller', `import {DurableObject} from 'cloudflare:workers';
+    async function probe() {
+      const started = Date.now();
+      try {const response = await fetch('http://unresolved.invalid/');
+        return {status: response.status, body: await response.text(), elapsed: Date.now() - started};
+      } catch (error) {return {error: error.message};}
+    }
+    export class Source extends DurableObject {
+      result = null;
+      fetch(request) {
+        if (new URL(request.url).pathname.endsWith('/start')) {
+          setTimeout(async () => {this.result = await probe();}, 0);
+          return new Response('started');
+        }
+        return Response.json(this.result);
+      }
+    }
+    export default {async fetch(request, env) {
+      if (new URL(request.url).pathname.endsWith('/ordinary')) return Response.json(await probe());
+      return env.SOURCE.getByName('headers').fetch(request);
+    }};`, {wrangler: {
+    durable_objects: {bindings: [{name: 'SOURCE', class_name: 'Source'}]},
+    migrations: [{tag: 'v1', new_sqlite_classes: ['Source']}],
+  }});
+  await patchTenant(cluster, customer, {outbound: {worker: `${platform.name}/policy`}});
+  const node = cluster.nodes[0];
+  assert.equal((await cluster.state(node)).leaseTtlMs, 1000);
+  const path = `/${customer.name}/caller`;
+  const check = body => {
+    assert.equal(body.error, undefined, JSON.stringify(body));
+    assert.equal(body.status, 200);
+    assert.equal(body.body, 'slow policy headers');
+    assert.ok(body.elapsed >= 2500, JSON.stringify(body));
+  };
+  check(json(await request(cluster.urls[node], path + '/ordinary', {timeout: 10_000}), 200));
+  assert.deepEqual(await request(cluster.urls[node], path + '/start'), {status: 200, text: 'started'});
+  await eventually('actor-owned policy headers outlive the preparation deadline', async () => {
+    const result = json(await request(cluster.urls[node], path + '/result'), 200);
+    assert.ok(result);
+    check(result);
+  }, {timeout: 10_000});
 }
 
 export const outboundResourceOptions = {
