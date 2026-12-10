@@ -8,6 +8,7 @@
 #include "admission-finish.h"
 #include "execution-grant.h"
 #include "execution-completions.h"
+#include "execution-progress.h"
 #include <type_traits>
 #include "ingress-routing.h"
 #include "desired-state.h"
@@ -172,6 +173,91 @@ void admissionFinishOrder() {
     KJ_REQUIRE(order == expected && credits.activeTotal() == 1 && credits.total() == 1,
         "duplicate completion must not repeat effects or return another operation's credit");
   }
+}
+
+void executionProgressSnapshots() {
+  struct Report { uint64_t phases = 0; double responseEndedAt = 0; };
+  using Queue = ExecutionProgress<Report>;
+  constexpr size_t count = 32;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(Queue::RECORD_BYTES * count);
+  Queue queue(memory);
+  std::vector<ExecutionReturnId> ids;
+  for (size_t i = 0; i < count; ++i) {
+    auto id = queue.reserve(i + 1, 81, 9);
+    KJ_REQUIRE(id.has_value()); ids.push_back(*id);
+  }
+  KJ_REQUIRE(!queue.reserve(99, 81, 9).has_value());
+  const auto full = memory->snapshot();
+  std::latch start(4);
+  std::vector<std::thread> producers;
+  for (size_t loop = 0; loop < 4; ++loop) producers.emplace_back([&, loop] {
+    start.arrive_and_wait();
+    for (size_t i = loop; i < count; i += 4) {
+      for (uint64_t phase = 1; phase <= 16; ++phase) {
+        KJ_REQUIRE(queue.publish(ids[i], phase, {(1ull << phase) - 1, 1000.5}));
+        KJ_REQUIRE(!queue.publish(ids[i], phase, {0, 0}));
+      }
+    }
+  });
+  // Full byte budget and paused consumer: every producer must still finish.
+  for (auto& producer: producers) producer.join();
+  KJ_REQUIRE(queue.size() == count && memory->snapshot() == full);
+  std::set<uint64_t> consumed;
+  while (auto update = queue.take()) {
+    KJ_REQUIRE(consumed.insert(update->id.ticket).second);
+    KJ_REQUIRE(update->revision == 16 && update->report.phases == 65535 &&
+        update->report.responseEndedAt == 1000.5 && !update->terminal);
+  }
+  KJ_REQUIRE(consumed.size() == count && queue.size() == count && memory->snapshot() == full);
+  KJ_REQUIRE(!queue.reserve(99, 81, 9).has_value() && !queue.withdraw(ids[0]));
+
+  // Consume while four producers advance independently. Each operation's
+  // observed revisions increase; coalescing never resets an earlier phase or
+  // moves the actual response-end timestamp to the delayed consumer's clock.
+  producers.clear();
+  for (size_t loop = 0; loop < 4; ++loop) producers.emplace_back([&, loop] {
+    for (uint64_t phase = 17; phase <= 32; ++phase) {
+      for (size_t i = loop; i < count; i += 4)
+        KJ_REQUIRE(queue.publish(ids[i], phase, {(1ull << phase) - 1, 1000.5}, phase == 32));
+      std::this_thread::yield();
+    }
+  });
+  std::vector<uint64_t> last(count, 16);
+  consumed.clear();
+  while (consumed.size() != count) {
+    auto update = queue.take();
+    if (!update) { std::this_thread::yield(); continue; }
+    const auto i = update->id.invocationSequence - 1;
+    KJ_REQUIRE(update->id == ids[i] && update->revision > last[i]);
+    last[i] = update->revision;
+    KJ_REQUIRE(update->report.phases == (1ull << update->revision) - 1 &&
+        update->report.responseEndedAt == 1000.5);
+    if (update->terminal) {
+      KJ_REQUIRE(update->revision == 32 && consumed.insert(update->id.ticket).second);
+      KJ_REQUIRE(!queue.publish(update->id, 33, {}, true));
+    }
+  }
+  for (auto& producer: producers) producer.join();
+  KJ_REQUIRE(queue.size() == 0 && !queue.take().has_value());
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+
+  auto next = queue.reserve(1, 82, 10);
+  KJ_REQUIRE(next.has_value() && next->ticket != ids[0].ticket);
+  auto wrong = *next; --wrong.leaseGeneration;
+  KJ_REQUIRE(!queue.publish(wrong, 1, {}) && !queue.withdraw(wrong));
+  wrong = *next; --wrong.processGeneration;
+  KJ_REQUIRE(!queue.publish(wrong, 1, {}));
+  wrong = *next; ++wrong.invocationSequence;
+  KJ_REQUIRE(!queue.publish(wrong, 1, {}));
+  KJ_REQUIRE(!queue.publish(ids[0], 100, {}) && !queue.publish(*next, 0, {}));
+  KJ_REQUIRE(queue.publish(*next, 1, {1, 9}, true));
+  KJ_REQUIRE(!queue.publish(*next, 2, {3, 10}) && !queue.withdraw(*next));
+  auto terminal = queue.take();
+  KJ_REQUIRE(terminal.has_value() && terminal->terminal && terminal->report.phases == 1);
+  auto unused = queue.reserve(2, 82, 10, 64);
+  KJ_REQUIRE(unused.has_value() && queue.withdraw(*unused));
+  KJ_REQUIRE(!queue.reserve(3, 82, 10, UINT64_MAX).has_value());
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
 }
 
 void executionCompletionReservations() {
@@ -2841,6 +2927,7 @@ int main(int argc, char* argv[]) {
     for (uint32_t seed : {1, 2, 3, 7, 11, 42, 101, 2026}) ingressRoutingDifferential(seed);
   }
   else if (name == "admission-finish-order") admissionFinishOrder();
+  else if (name == "execution-progress-snapshots") executionProgressSnapshots();
   else if (name == "execution-completion-reservations") executionCompletionReservations();
   else if (name == "execution-budget-return-lifecycle") executionBudgetReturnLifecycle();
   else if (name == "execution-destination-retirement") executionDestinationRetirement();
