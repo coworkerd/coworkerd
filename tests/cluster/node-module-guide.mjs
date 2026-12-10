@@ -21,6 +21,7 @@ export async function nodeModuleGuide(cluster) {
   for (const registry of ['legacy', 'new']) {
     const source = `
       import { builtinModules, createRequire } from 'node:module';
+      import { spawn } from 'node:child_process';
       import * as buffer from 'node:buffer';
       import * as stream from 'node:stream';
       const require = createRequire(import.meta.url ?? 'file:///bundle/index.js');
@@ -35,8 +36,12 @@ export async function nodeModuleGuide(cluster) {
             try { await import(name); imported.push(name); }
             catch (error) { refused.push({ name, message: String(error) }); }
           }
+          let childProcessError = null;
+          try { spawn('coworkerd-module-guide-unused'); }
+          catch (error) { childProcessError = { code: error.code, message: error.message }; }
           return Response.json({
             registry: ${JSON.stringify(registry)}, inventory, imported, refused,
+            childProcessError,
             metaUrl: import.meta.url ?? null,
             requireDefault: require('node:buffer') === buffer.default && require('node:stream') === stream.default,
             requireNamespace: require('node:buffer') === buffer || require('node:stream') === stream,
@@ -65,6 +70,10 @@ export async function nodeModuleGuide(cluster) {
         `${node}/${registry}: guide differs from runtime; refusals=${JSON.stringify(answer.refused)}`);
       assert.equal(answer.requireDefault, true, `${node}/${registry}: require returns CommonJS defaults`);
       assert.equal(answer.requireNamespace, false, `${node}/${registry}: require does not return ESM namespaces`);
+      assert.deepEqual(answer.childProcessError, {
+        code: 'ERR_METHOD_NOT_IMPLEMENTED',
+        message: 'The child_process.spawn method is not implemented',
+      }, `${node}/${registry}: child_process imports but spawn throws synchronously`);
       if (registry === 'legacy') assert.equal(answer.metaUrl, null);
       else assert.match(answer.metaUrl, /^file:\/\/\/bundle\/[^/]+\.js$/);
     }

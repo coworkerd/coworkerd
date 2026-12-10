@@ -66,7 +66,8 @@ imports in one Worker, deployed successively on the legacy and new registries. I
 documented names and the runtime's `module.builtinModules`, plus the known mandatory-prefix names
 that inventory omits, so a missing documented import and an importable builtin missing from the
 guide both fail. It also checks `import.meta.url` and the
-CommonJS default exports returned by `createRequire()` through every ingress.
+CommonJS default exports returned by `createRequire()` through every ingress, and the documented
+synchronous error from `child_process.spawn()`.
 
 ### Maximum WebSocket messages
 
