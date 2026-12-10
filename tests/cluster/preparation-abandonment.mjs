@@ -3,7 +3,7 @@ import { eventually, request } from './cluster.mjs';
 
 export const preparationAbandonmentWorker = 'preparation-abandonment/worker';
 
-export async function preparationAbandonment(cluster) {
+export async function preparationAbandonment(cluster, tracked = false) {
   const [node] = cluster.nodes;
   const tenant = await cluster.tenant('preparation-abandonment');
   await cluster.deploy(tenant, 'worker', `
@@ -28,6 +28,16 @@ export async function preparationAbandonment(cluster) {
     assert.equal(rows[0].openAttempts, undefined, 'no native open was issued');
     assert.equal(state.leases.some(lease => lease.invocationId === rows[0].invocationId), false);
     assert.equal(state.placement.inFlight.total, 0);
+    if (tracked) {
+      const process = state.processes.entries.find(row => row.processId === rows[0].processId);
+      const before = baseline.processes.entries.find(row => row.processId === rows[0].processId);
+      assert.ok(process && before);
+      assert.equal(process.generation, before.generation, 'rollback does not replace the generation');
+      assert.equal(process.inFlight, 0, 'tracked call returned its process slot');
+      assert.equal(process.dispatchedCount, before.dispatchedCount, 'no submitted call was added');
+      assert.equal(process.openContexts, before.openContexts, 'abandoned tracked context was removed');
+    }
+
     assert.equal(state.processes.nativeExecutionMemory.attemptBytes,
       baseline.processes.nativeExecutionMemory.attemptBytes, 'reserved return credit is consumed and released');
     return rows[0];

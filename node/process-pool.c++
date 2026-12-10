@@ -1243,6 +1243,18 @@ void ProcessCall::setWebSocketUpgraded(bool upgraded) {
 void ProcessCall::noteNativeAdmitted() const {
   if (!process->durable) process->rssWarning.admitted();
 }
+void ProcessCall::noteNativeSubmitted() {
+  KJ_REQUIRE(executionTracked, "native submission has no control record");
+  dispatched = true;
+}
+void ProcessCall::noteNativeRefused(PreExecutionRefusal reason, kj::StringPtr message) {
+  KJ_REQUIRE(executionTracked, "native refusal has no control record");
+  preExecutionRefusal = reason;
+  if (reason == PreExecutionRefusal::CAPACITY && message == ORDINARY_PROCESS_MEMORY_REFUSAL)
+    process->rssWarning.memoryRefused();
+  if (threadedDurableRole()) dispatched = false;
+  if (onNativeRefused) onNativeRefused(reason, message);
+}
 void ProcessCall::sqlClientDisconnected() noexcept {
   nativeLifetime.sqlClientDisconnected();
 }
@@ -1303,7 +1315,8 @@ void ProcessCall::finish() {
     pending->second->resolve(dispatched);
     preparedCpuUsage.erase(pending);
   }
-  process->calls.erase(invocationId);
+  if (auto found = process->calls.find(invocationId);
+      found != process->calls.end() && found->second == this) process->calls.erase(found);
 }
 kj::Promise<void> ProcessCall::onExit() {
   return KJ_ASSERT_NONNULL(process->exitSignal).addBranch().then([]() -> kj::Promise<void> {
@@ -3954,13 +3967,24 @@ std::vector<SecretDictionary::Residents> ProcessPool::residentPlans() const {
   });
   return result;
 }
-OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
-    std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
-    std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
+void ProcessPool::validateExecutionGrant(const std::shared_ptr<ProcessCall>& call,
+    const ExecutionGrant& grant) const {
   KJ_REQUIRE(call != nullptr && grant.matches(call->invocationId, call->invocationSequence, call->processId, call->generation),
       "execution grant does not match its control-loop operation");
   KJ_REQUIRE(grant.destinationMatches() && grant.destination == call->executionDestination(),
       "execution grant names another native destination");
+}
+void ProcessPool::trackExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant) {
+  validateExecutionGrant(call, grant);
+  beginExecutionTracking(call, grant.definitionHash);
+  call->trackedLeaseGeneration = grant.leaseGeneration;
+}
+OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
+    std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
+    std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
+  validateExecutionGrant(call, grant);
+  KJ_REQUIRE(call->executionTracked && call->trackedLeaseGeneration == grant.leaseGeneration,
+      "execution grant has no matching tracked lease");
   if (grant.budgetReturn) {
     const auto id = grant.budgetReturn->identity();
     KJ_REQUIRE(id.invocationSequence == grant.invocationSequence && id.leaseGeneration == grant.leaseGeneration &&
@@ -3970,24 +3994,27 @@ OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, ExecutionGrant gr
   }
   // Move the grant payload through to the async send's coroutine frame.
   return openOwned(std::move(call), std::move(grant.descriptor),
-      grant.definitionHash, std::move(nativeProps), kj::mv(budgetLifetime), grant.threadedSql,
+      std::move(nativeProps), kj::mv(budgetLifetime), grant.threadedSql,
       std::move(requestLease), std::move(pendingDurableAdmission));
 }
 OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, kj::StringPtr descriptor, const std::string& hash,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     bool threadedSql, std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
-  return openOwned(std::move(call), std::string(descriptor.cStr(), descriptor.size()), hash,
+  beginExecutionTracking(call, hash);
+  return openOwned(std::move(call), std::string(descriptor.cStr(), descriptor.size()),
       std::move(nativeProps), kj::mv(budgetLifetime), threadedSql,
       std::move(requestLease), std::move(pendingDurableAdmission));
 }
-OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string descriptor,
-    const std::string& hash, std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
-    kj::Maybe<capnp::Capability::Client> budgetLifetime, bool threadedSql,
-    std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
+void ProcessPool::beginExecutionTracking(const std::shared_ptr<ProcessCall>& call, const std::string& hash) {
+  KJ_REQUIRE(call != nullptr && !call->finished && !call->executionTracked,
+      "execution control record already tracked or finished");
   auto p = call->process;
+  KJ_REQUIRE(p->calls.emplace(call->invocationId, call.get()).second,
+      "another execution control record has this invocation ID");
+  call->executionTracked = true;
   call->startedAtMonotonicMs = mono(); call->startedAtUnixMs = wall();
-  p->calls.emplace(call->invocationId, call.get()); p->heat.touch(hash, mono());
   ++p->dispatched;
+  p->heat.touch(hash, mono());
   // Object contexts outlive replies. Their instance labels and observed background
   // activity let rotation wait for remaining work without waiting for idle actors.
   if (p->contextsVisible && !p->durable) {
@@ -3995,6 +4022,15 @@ OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string 
         ? impl->suspects.probationTicket(tenantOf(call->workerId)) : 0;
     p->openContexts[call->invocationId] = {call->workerId, call->versionId, 0, ticket};
   }
+}
+OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string descriptor,
+    std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
+    kj::Maybe<capnp::Capability::Client> budgetLifetime, bool threadedSql,
+    std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
+  KJ_REQUIRE(call->executionTracked && !call->finished && !call->nativeOpened,
+      "native open must consume a live tracked operation exactly once");
+  call->nativeOpened = true;
+  auto p = call->process;
   auto operation = std::make_shared<NativeExecutionState>(call->invocationId, call->generation,
       call->nativeOutcomes, call->ordinaryCpuHeadroom,
       std::shared_ptr<NativeExecutionLifetime>(call, &call->nativeLifetime),
@@ -4003,12 +4039,8 @@ OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string 
   // and cancellation still observes upgrades after the send coroutine returns.
   // There is no reverse reference from ProcessCall to the transport state.
   // From this send onward, a lost connection or a dead child is never retried.
-  auto result = p->runtime->open(std::move(descriptor), std::move(nativeProps), kj::mv(budgetLifetime), [call] { call->dispatched = true; }, [call](PreExecutionRefusal reason, kj::StringPtr message) {
-    call->preExecutionRefusal = reason;
-    if (reason == PreExecutionRefusal::CAPACITY && message == ORDINARY_PROCESS_MEMORY_REFUSAL)
-      call->process->rssWarning.memoryRefused();
-    if (call->threadedDurableRole()) call->dispatched = false;
-    if (call->onNativeRefused) call->onNativeRefused(reason, message);
+  auto result = p->runtime->open(std::move(descriptor), std::move(nativeProps), kj::mv(budgetLifetime), [call] { call->noteNativeSubmitted(); }, [call](PreExecutionRefusal reason, kj::StringPtr message) {
+    call->noteNativeRefused(reason, message);
   }, threadedSql, std::move(requestLease), std::move(operation), std::move(pendingDurableAdmission));
   result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_([call](kj::Exception&& error) -> kj::Promise<void> {
     return call->rejectAfterCrash(kj::mv(error));

@@ -1210,6 +1210,7 @@ class ServerCore final {
     ServerCore* owner;
     std::weak_ptr<int> lifetime;
     coworkerd::ExecutionGrant grant;
+    const uint64_t leaseGeneration;
     std::shared_ptr<coworkerd::ProcessCall> process;
     std::shared_ptr<AdmissionSlot> slot;
     kj::Maybe<capnp::Capability::Client> durableBudget;
@@ -1223,12 +1224,13 @@ class ServerCore final {
         kj::Maybe<capnp::Capability::Client> durableBudget, bool threadedDurable,
         double started, SharedPathTiming timing, std::function<void(bool)> deferredDecision)
         : owner(&owner), lifetime(owner.executionLifetime), grant(std::move(grant)),
+          leaseGeneration(this->grant.leaseGeneration),
           process(std::move(process)), slot(std::move(slot)), durableBudget(kj::mv(durableBudget)),
           threadedDurable(threadedDurable), started(started), timing(std::move(timing)),
           deferredDecision(std::move(deferredDecision)) {}
     PreparedExecution(PreparedExecution&& other) noexcept
         : owner(std::exchange(other.owner, nullptr)), lifetime(std::move(other.lifetime)),
-          grant(std::move(other.grant)), process(std::move(other.process)), slot(std::move(other.slot)),
+          grant(std::move(other.grant)), leaseGeneration(other.leaseGeneration), process(std::move(other.process)), slot(std::move(other.slot)),
           durableBudget(kj::mv(other.durableBudget)), threadedDurable(other.threadedDurable),
           started(other.started), timing(std::move(other.timing)), deferredDecision(std::move(other.deferredDecision)) {}
     PreparedExecution(const PreparedExecution&) = delete;
@@ -3113,13 +3115,22 @@ private:
       prepared.slot->decide(false);
     }
     if (prepared.deferredDecision) prepared.deferredDecision(false);
-    leases.discard(prepared.grant.invocationId, InvocationLeaseGeneration(prepared.grant.leaseGeneration));
+    leases.discard(prepared.process->invocationId, InvocationLeaseGeneration(prepared.leaseGeneration));
   }
 
   OpenEvent startPreparedExecution(PreparedExecution prepared) {
     KJ_REQUIRE(prepared.owner == this, "execution preparation belongs to another control owner");
-    const auto invocationId = prepared.grant.invocationId;
-    const auto generation = InvocationLeaseGeneration(prepared.grant.leaseGeneration);
+    const auto invocationId = prepared.process->invocationId;
+    const auto generation = InvocationLeaseGeneration(prepared.leaseGeneration);
+    runtime.trackExecution(prepared.process, prepared.grant);
+    if (!abandonedTrackedPreparationForTest && prepared.process->workerId ==
+        platformDefinitions.abandonTrackedPreparationWorkerForTest) {
+      abandonedTrackedPreparationForTest = true;
+      // Model a grant leaving control, then cancellation before transport open.
+      // The control rollback must retain identity independently of the grant.
+      auto withdrawnGrant = std::move(prepared.grant);
+      throw ProcessUnavailable{false, "tracked execution abandoned before submission"};
+    }
     KJ_ON_SCOPE_FAILURE(leases.discard(invocationId, generation));
     // After handing the grant to transport, its receipt protocol owns the
     // execution decision. The preparation destructor must not invent a refusal.
@@ -3129,7 +3140,7 @@ private:
     auto slot = std::move(prepared.slot);
     auto timing = std::move(prepared.timing);
     const auto started = prepared.started;
-    auto opened = runtime.open(process, std::move(prepared.grant),
+    auto opened = runtime.openTracked(process, std::move(prepared.grant),
         slot ? slot->nativeProps : NativeProps(), kj::mv(prepared.durableBudget),
         slot ? slot->requestLease : nullptr, prepared.threadedDurable ? slot : nullptr);
     opened.dispatcher = rpc::EventDispatcher::Client(
@@ -4245,7 +4256,7 @@ private:
   uint64_t logEventsOverBudget = 0;
   uint64_t leaseReaperRuns = 0;
   uint64_t sourceFetches = 0;
-  bool abandonedPreparationForTest = false;
+  bool abandonedPreparationForTest = false, abandonedTrackedPreparationForTest = false;
   uint64_t nextSequence = 1;
   uint64_t nextDebitSequence = 1;
   uint64_t budgetRejections = 0;

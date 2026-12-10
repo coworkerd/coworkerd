@@ -49,6 +49,8 @@ public:
   bool memoryLimitExceeded() const;
   bool processMemoryPressure() const;
   void noteNativeAdmitted() const;
+  void noteNativeSubmitted();
+  void noteNativeRefused(PreExecutionRefusal reason, kj::StringPtr message);
   std::shared_ptr<const ExecutionDestination> executionDestination() const;
   const std::string processId;
   const uint64_t generation;
@@ -70,6 +72,8 @@ private:
   std::shared_ptr<ProcessGeneration> process;
   kj::Own<NativeExecutionByteCredit> memory;
   bool finished = false;
+  bool executionTracked = false, nativeOpened = false;
+  uint64_t trackedLeaseGeneration = 0;
   bool durableResponseComplete = false;
   NativeExecutionLifetime nativeLifetime;
 };
@@ -164,7 +168,10 @@ public:
   std::vector<SecretDictionary::Residents> residentPlans() const;
   // The quarantine process a tenant's trials and (when it is a suspect) calls go to first; "" without one.
   std::string quarantineShard(const std::string& tenant) const;
-  OpenEvent open(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
+  // Control-only accounting before an owned grant leaves this owner. This does
+  // not create a socket/capability or mark an attempt as submitted.
+  void trackExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant);
+  OpenEvent openTracked(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps = {},
       kj::Maybe<capnp::Capability::Client> budgetLifetime = kj::none,
       std::shared_ptr<RequestLease> requestLease = {}, std::shared_ptr<void> pendingDurableAdmission = {});
@@ -217,8 +224,10 @@ public:
   kj::Promise<std::string> closeAll();
   Killed killAll(const std::string& reason);
 private:
+  void beginExecutionTracking(const std::shared_ptr<ProcessCall>& call, const std::string& definitionHash);
+  void validateExecutionGrant(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant) const;
   OpenEvent openOwned(std::shared_ptr<ProcessCall> call, std::string descriptor,
-      const std::string& definitionHash, std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
+      std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
       kj::Maybe<capnp::Capability::Client> budgetLifetime, bool threadedSql,
       std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission);
 

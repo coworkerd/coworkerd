@@ -29,6 +29,7 @@ struct PlatformDefinitions {
   std::string failChildOpenForTest;
   std::string dispatchGenerationWorkerForTest;
   std::string abandonPreparationWorkerForTest;
+  std::string abandonTrackedPreparationWorkerForTest;
 };
 
 PlatformDefinitions loadPlatformDefinitions();

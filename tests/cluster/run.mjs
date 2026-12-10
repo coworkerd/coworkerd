@@ -192,6 +192,11 @@ function defaultSuites() {
       singleNode: true, platformFixture: () => [],
       nodeEnvironment: () => ({ COWORKERD_TEST_ABANDON_PREPARATION: preparationAbandonmentWorker }),
     } },
+    { selected: [['tracked-preparation-abandonment', cluster => preparationAbandonment(cluster, true)]], options: {
+      singleNode: true, platformFixture: () => [],
+      configureNode: () => ({ loadCheck: false }),
+      nodeEnvironment: () => ({ COWORKERD_TEST_ABANDON_TRACKED_PREPARATION: preparationAbandonmentWorker }),
+    } },
     { selected: [['dispatch-generation', dispatchGeneration]], options: {
       singleNode: true, platformFixture: () => [],
       nodeEnvironment: () => ({ COWORKERD_TEST_DISPATCH_GENERATION: dispatchGenerationWorker }),
