@@ -25,6 +25,7 @@ import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connec
   from './live-request-lease.mjs';
 import { liveRequestCapacity } from './live-request-load.mjs';
 import { localWebSocketClose } from './local-websocket-close.mjs';
+import {heldSocketBindings} from './held-socket-bindings.mjs';
 import { webSocketMaximumMessage } from './websocket-maximum-message.mjs';
 import { cpuLimitOptimizedLoops, memoryLimitObject, memoryLimitResizable, memoryLimitWorker }
   from './memory-limit.mjs';
@@ -184,6 +185,9 @@ function defaultSuites() {
       },
     })),
     { selected: [['egress-limits', egressLimits]], options: { configureNode: configureEgressLimits } },
+    {selected: [['held-socket-bindings', heldSocketBindings]], options: {
+      singleNode: true, configureNode: () => ({processPool: {count: 1}}),
+    }},
     { selected: [['egress-shared-resources', cluster => egressLimits(cluster, true)]],
       options: { configureNode: configureEgressLimits,
         nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
