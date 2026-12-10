@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "invocation-contract.h"
 #include "outbound-policy.h"
 
 #include <kj/async-io.h>
