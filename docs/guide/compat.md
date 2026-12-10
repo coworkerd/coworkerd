@@ -79,6 +79,43 @@ These references do not establish what a Cloudflare rollback does to the CPU set
 | `d1_databases` | A database is one Durable Object of the platform's own SQL Worker class: `cowctl d1 create <name>`, then `d1_databases = [{ binding = "DB", database_name = "<name>" }]`. `env.DB` is D1's API over D1's own protocol -- `prepare().bind().run()`, `all()`, `first(column?)`, `raw({columnNames})`, `batch()`, `exec()`, D1's `meta` and its error prefixes -- and `POST /v1/tenants/{t}/databases/{d}/query` is the same protocol over HTTP ([databases](databases.md)). A `database_id` is accepted and ignored: a database is named within its tenant. `cowctl d1 migrations create/list/apply` runs top-level SQL files, one file and ledger row per transaction; `migrations_dir`/`migrations_table` are supported, while migration commands reject `migrations_pattern` and subdirectory layouts. `cowctl d1 execute --file` imports UTF-8 SQL through atomic chunks, with confirmed byte offsets and no replay after an uncertain reply. BLOB parameters accept ArrayBuffer/views/byte arrays and return number arrays; malformed arrays/objects are refused with D1_TYPE_ERROR. Bound binary values stored as text by 0.5.0–0.5.6 are not automatically repaired. One database holds at most 10 GiB | Restore to a point in time, read replicas, the Sessions API |
 | Throwing after `passThroughOnException` | The request is sent on to its own URL through the node's egress (a refusal there answers `500`; with egress off the policy point refuses it, `EGRESS_DENIED: egress-off`, and the request answers `500` as well) | Falls back to the origin |
 
+### Node.js modules
+
+With `nodejs_compat` and `compatibility_date = "2026-11-17"`, the following imports load on both
+the legacy and new module registries. The cluster test checks this list against the runtime's
+own builtin inventory. Compatibility dates and flags can change which modules are available.
+
+```text
+node:_http_agent node:_http_client node:_http_common node:_http_incoming node:_http_outgoing node:_http_server
+node:_stream_duplex node:_stream_passthrough node:_stream_readable node:_stream_transform node:_stream_wrap node:_stream_writable
+node:_tls_common node:_tls_wrap node:assert node:assert/strict node:async_hooks node:buffer node:child_process node:cluster
+node:console node:constants node:crypto node:dgram node:diagnostics_channel node:dns node:dns/promises node:domain
+node:events node:fs node:fs/promises node:http node:http2 node:https node:inspector node:inspector/promises node:module
+node:net node:os node:path node:path/posix node:path/win32 node:perf_hooks node:process node:punycode node:querystring
+node:readline node:readline/promises node:repl node:sqlite node:stream node:stream/consumers node:stream/promises node:stream/web
+node:string_decoder node:sys node:test node:timers node:timers/promises node:tls node:trace_events node:tty node:url
+node:util node:util/types node:v8 node:vm node:wasi node:worker_threads node:zlib
+```
+
+An import that loads does not mean every exported operation works. For example, importing
+`node:child_process` does not let a Worker start host processes: `spawn()` throws synchronously
+with code `ERR_METHOD_NOT_IMPLEMENTED` and message `The child_process.spawn method is not implemented`.
+The runtime's
+`module.builtinModules` inventory alone does not establish that each entry imports.
+
+On the legacy registry, `import.meta.url` is absent. On the new registry it is `file:///bundle/`
+followed by the module's name. `createRequire()` returns a builtin's CommonJS default export,
+not its ES module namespace; this is checked for `node:buffer` and `node:stream` on both registries.
+Use `node:` imports in bundles, and give `createRequire()` an explicit file URL fallback when
+the same code must work on either registry:
+
+```js
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url ?? 'file:///bundle/index.js');
+const { Buffer } = require('node:buffer');
+```
+
 ## 4. Projects that were verified
 
 Of the 41 official templates (`cloudflare/templates`, pinned commit `dfdf1409`), 3 convert directly with their configuration as it is, and 11 in total after running the template's own build first;
