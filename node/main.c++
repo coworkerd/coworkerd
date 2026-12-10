@@ -4,6 +4,7 @@
 #include "admission-credits.h"
 #include "event-loop.h"
 #include "forwarding-loop.h"
+#include "request-counters.h"
 #include "rpc-clock.h"
 #include "tenant-line.h"
 #include "trial-verdict.h"
@@ -2017,11 +2018,10 @@ public:
     observeLocalRefusal(refusal, source);
   }
 
-  void observeLocalRefusal(const InvocationRejection& refusal, const std::string& source) {
-    observeCounter("refusal", source, refusal.code);
-    std::cout << "[refusal-count] {\"nodeId\":\"" << serverConfig.serverId
-              << "\",\"source\":\"" << source << "\",\"code\":\"" << refusal.code
-              << "\",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
+  void observeLocalRefusal(const InvocationRejection& refusal, const std::string& source,
+      uint64_t count = 1) {
+    counters.refuse(std::cout, serverConfig.serverId, source, refusal.code,
+        monotonicTimeMs(), wallTimeMsForTest(), count);
   }
 
   InvocationRejection processRefusal(const ProcessUnavailable& error, bool root = false) {
@@ -3363,7 +3363,7 @@ public:
       secretDictionary.collect(now, runtime.residentPlans());
     }
     pruneLogEvents();
-    pruneCounterEvents(monotonicTimeMs());
+    counters.prune(monotonicTimeMs());
     std::erase_if(lastExecution, [&](const auto& entry) { return monotonicTimeMs() - entry.second > serverConfig.idleMs; });
     if (leaseReaperRuns % 50 == 0) {
       const auto stale = 2 * loadCheckFreshMs();
@@ -3673,13 +3673,12 @@ public:
 
   std::string retainedMemoryJson() const {
     coworkerd::MemoryContainers out;
-    uint64_t logObjectBytes = 0, logEventBytes = 0, counterEventBytes = 0;
+    uint64_t logObjectBytes = 0, logEventBytes = 0;
     for (const auto& [key, value] : logObjects) logObjectBytes += key.size() + value.first.size();
     for (const auto& [key, value] : logEvents) logEventBytes += key.size();
-    for (const auto& [when, key] : counterEvents) counterEventBytes += key.size();
     out.count("logObjects", logObjects.size(), logObjectBytes);  // Expire after ten quiet minutes, except live invocation leases.
     out.count("logEvents", logEvents.size(), logEventBytes);  // The same ten-minute quiet expiry; checked each second.
-    out.count("counterEvents", counterEvents.size(), counterEventBytes);  // Only the last 60 seconds; reaped even when idle.
+    out.count("counterEvents", counters.eventCount(), counters.eventKeyBytes());  // Only the last 60 seconds; reaped even when idle.
     out.count("executions", executions.size());  // Latest MAX_EXECUTION_RECORDS (1024) executions.
     out.count("debits", debits.size());  // Latest MAX_EXECUTION_RECORDS (1024) debits.
     out.count("decisionTimes", decisionTimes.size());  // Latest MAX_EXECUTION_RECORDS (1024) placement timings.
@@ -3690,7 +3689,7 @@ public:
     out.count("loadConfirmed", loadConfirmed.size());  // Old process/version confirmations reaped every 50 reaper runs.
     out.count("objects", objects.size());  // Recent object activity; objectBegin prunes quiet, inactive entries after ten minutes.
     out.count("lastExecution", lastExecution.size());  // Process/version execution times expire after idleMs.
-    out.count("counterTotals", counterTotals.size());  // One lifetime total per category/target/code, not per invocation.
+    out.count("counterTotals", counters.totals().size());  // One lifetime total per category/target/code, not per invocation.
     out.count("coldStarts", coldStarts.size());  // Lifetime totals per process/version identity.
     out.count("databaseVersions", databaseVersions.size());  // One synthetic database version per seen tenant.
     out.count("assetStats", assetStats.size());  // Lifetime counters per seen Worker identity.
@@ -4084,35 +4083,13 @@ private:
   std::map<std::string, uint64_t> trialFailures;
   std::deque<std::string> recentTrials;
   uint32_t proxyingIngress = 0;
-  std::map<std::string, uint64_t> coldStarts, counterTotals;
+  std::map<std::string, uint64_t> coldStarts;
   std::map<std::string, std::map<std::string, uint64_t>> decisionsByKind;
-  std::deque<std::pair<double, std::string>> counterEvents;
-  void pruneCounterEvents(double now) {
-    while (!counterEvents.empty() && counterEvents.front().first <= now - 60000) counterEvents.pop_front();
-  }
+  coworkerd::RequestCounters counters;
   void observeCounter(const std::string& category, const std::string& target, const std::string& code) {
-    const auto now = monotonicTimeMs();
-    pruneCounterEvents(now);
-    auto key = category + "|" + target + "|" + code;
-    ++counterTotals[key]; counterEvents.emplace_back(now, std::move(key));
+    counters.observe(category, target, code, monotonicTimeMs());
   }
-  std::string countersJson() const {
-    std::map<std::string, uint64_t> window;
-    auto now = monotonicTimeMs();
-    for (const auto& [when, key] : counterEvents) if (when > now - 60000) ++window[key];
-    std::ostringstream out;
-    auto write = [&](const auto& values) {
-      out << '{'; size_t index = 0;
-      for (const auto& [key, count] : values) {
-        if (index++) out << ',';
-        out << "\"" << jsonEscape(key) << "\":" << count;
-      }
-      out << '}';
-    };
-    out << "{\"windowMs\":60000,\"total\":"; write(counterTotals);
-    out << ",\"window60s\":"; write(window); out << '}';
-    return out.str();
-  }
+  std::string countersJson() const { return counters.json(monotonicTimeMs()); }
   std::map<std::string, double> lastExecution;
   std::map<std::string, uint64_t> placementDecisions, placementReroutes, placementRejections, placementRejectionReasons;
   std::deque<double> decisionTimes;
@@ -10788,7 +10765,7 @@ public:
 
   void observeForwardingRefusals(uint64_t count) override {
     InvocationRejection refusal{503, "OVERLOADED", ""};
-    while (count-- > 0) server.observeLocalRefusal(refusal, "localIngress");
+    server.observeLocalRefusal(refusal, "localIngress", count);
   }
 
   kj::Promise<void> requestSelected(std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
