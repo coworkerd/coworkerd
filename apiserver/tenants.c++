@@ -147,19 +147,34 @@ std::optional<ApiAnswer> applyTenantFields(TenantRecord& tenant, capnp::JsonValu
   return std::nullopt;
 }
 
-std::optional<ApiAnswer> outboundConflict(const ManifestStore& state, const TenantRecord& tenant) {
-  if (!tenant.outbound) return std::nullopt;
+kj::Promise<std::optional<ApiAnswer>> outboundConflict(ManifestStore& state, const TenantRecord& tenant) {
+  if (!tenant.outbound) co_return std::nullopt;
   const auto& policy = *tenant.outbound;
-  const auto* manifest = state.tenant(tenantOf(policy.worker));
-  if (!manifest) return std::nullopt;
-  auto worker = manifest->workers.find(workerNameOf(policy.worker));
-  if (worker == manifest->workers.end() || !worker->second.active) return std::nullopt;
-  auto target = state.definition(worker->second.active->definitionHash);
-  if (!target) return ApiAnswer::error(503, "STORAGE_UNAVAILABLE",
-      "the active outbound Worker's definition is not available for parameter validation");
-  if (auto name = outboundBindingCollision(policy, *target)) return ApiAnswer::error(409, "CONFLICT",
-      "outbound environment key collides with a target binding: " + *name);
-  return std::nullopt;
+  const auto active = [&]() -> std::optional<ManifestPointer> {
+    const auto* manifest = state.tenant(tenantOf(policy.worker));
+    if (!manifest) return std::nullopt;
+    auto worker = manifest->workers.find(workerNameOf(policy.worker));
+    if (worker == manifest->workers.end()) return std::nullopt;
+    return worker->second.active;
+  };
+  // Definitions are loaded lazily. Do not confuse a cold cache with a missing
+  // definition, or retain a manifest reference across the storage read.
+  for (uint attempt = 0; attempt < 8; ++attempt) {
+    auto selected = active();
+    if (!selected) co_return std::nullopt;
+    co_await state.fetchDefinitions({selected->definitionHash});
+    auto current = active();
+    if (!current || current->definitionHash != selected->definitionHash ||
+        current->versionId != selected->versionId) continue;
+    auto target = state.definition(selected->definitionHash);
+    if (!target || target->workerId != policy.worker || target->versionId != selected->versionId)
+      co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE",
+          "the active outbound Worker's definition is not available for parameter validation");
+    if (auto name = outboundBindingCollision(policy, *target)) co_return ApiAnswer::error(409, "CONFLICT",
+        "outbound environment key collides with a target binding: " + *name);
+    co_return std::nullopt;
+  }
+  co_return ApiAnswer::error(409, "CONFLICT", "the outbound Worker's active version changed during validation");
 }
 
 std::string tenantAnswer(const TenantRecord& tenant, const std::string& extra = {}) {
@@ -229,7 +244,7 @@ kj::Promise<ApiAnswer> createTenant(ManifestStore& state, std::string text) {
         refuseWith(refused, ApiAnswer::error(409, "CONFLICT", "tenant " + tenant.name + " already exists"));
       if (next.record && next.record->status == "deleting" && state.index().tenants.contains(tenant.name))
         refuseWith(refused, ApiAnswer::error(409, "CONFLICT", "tenant " + tenant.name + " is being deleted"));
-      if (auto problem = outboundConflict(state, tenant)) refuseWith(refused, *problem);
+      if (auto problem = co_await outboundConflict(state, tenant)) refuseWith(refused, *problem);
       // Hostnames are unique across tenants (the other tenants as the mirror holds them).
       for (const auto& [other, record] : recordsOf(state)) {
         if (other == tenant.name) continue;
@@ -270,7 +285,7 @@ kj::Promise<ApiAnswer> updateTenant(ManifestStore& state, std::string tenantName
       const auto previous = tenant.hostnames;
       bool hostnamesChanged = false;
       if (auto problem = applyTenantFields(tenant, body->json, false, hostnamesChanged)) refuseWith(refused, *problem);
-      if (auto problem = outboundConflict(state, tenant)) refuseWith(refused, *problem);
+      if (auto problem = co_await outboundConflict(state, tenant)) refuseWith(refused, *problem);
       if (hostnamesChanged) {
         for (const auto& [other, record] : recordsOf(state)) {
           if (other == tenantName) continue;

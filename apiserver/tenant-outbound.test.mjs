@@ -16,6 +16,7 @@ test('outbound tenant records persist, validate and expose only authorized confi
     { timeout: 30000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'coworkerd-tenant-outbound-'));
   const objects = new Map();
+  const reads = [];
   let child, closed, logs = '';
   const reply = (response, status, body = '') => response.writeHead(status, {
     'content-length': Buffer.byteLength(body),
@@ -42,6 +43,7 @@ test('outbound tenant records persist, validate and expose only authorized confi
       return response.end();
     }
     if (request.method === 'DELETE') { objects.delete(key); return reply(response, 204); }
+    reads.push(key);
     return objects.has(key) ? reply(response, 200, objects.get(key)) : reply(response, 404);
   });
   t.after(async () => {
@@ -113,8 +115,22 @@ test('outbound tenant records persist, validate and expose only authorized confi
   };
   const ok = answer => { assert.equal(answer.status, 200, JSON.stringify(answer)); return answer.body; };
   const policy = { worker: 'platform/policy', entrypoint: 'Policy', params: { privateConfiguration: ['api.example'] } };
+  const targetEntry = [...objects].find(([key, bytes]) =>
+    key.startsWith('definitions/') && JSON.parse(bytes).workerId === 'platform/policy');
+  assert.ok(targetEntry, 'the tool stored the active policy definition');
+  const [targetKey, targetBytes] = targetEntry;
+  for (const broken of [undefined, Buffer.from('{}')]) {
+    if (broken) objects.set(targetKey, broken); else objects.delete(targetKey);
+    const refused = await request('tenants', 'POST', { name: 'missing-definition', outbound: policy });
+    assert.equal(refused.status, 503, JSON.stringify(refused));
+    assert.equal(refused.body.code, 'STORAGE_UNAVAILABLE');
+    assert.equal((await request('tenants/missing-definition')).status, 404);
+  }
+  objects.set(targetKey, targetBytes);
   const created = ok(await request('tenants', 'POST', { name: 'customer', outbound: policy,
     egress: { privateNetwork: true } }));
+  assert.ok(reads.filter(key => key === targetKey).length >= 3,
+    'missing, corrupt and restored definitions were each read before accepting a record');
   assert.deepEqual(created.tenant.outbound, policy);
   assert.deepEqual(created.tenant.egress, { privateNetwork: true });
   const admin = ok(await request('tenants/customer')).tenant;
