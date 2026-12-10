@@ -41,6 +41,7 @@
 #include "host-check.h"
 #include "memory-observation.h"
 #include "egress.h"
+#include "egress-lease.h"
 #include "json.h"
 #include "peer-auth.h"
 #include "peer-liveness.h"
@@ -1300,28 +1301,11 @@ public:
       // The operation's root records its one debit when the policy is selected.
       return coworkerd::EgressDebit::charged;
     }
-    auto* lease = leases.find(invocation.invocationId);
-    if (lease && !lease->matchesExecution(invocation.execution)) {
-      return coworkerd::EgressDebit::unknownSource;
-    }
-    if (!lease || !lease->hasActiveBudget(monotonicTimeMs()) ||
-        (attached && !lease->live(monotonicTimeMs())) ||
-        (lease->requestLease && lease->requestLease->isClosed())) {
-      // An event still governing actor work may expire. Only the kernel's
-      // explicit actor-owned mark can create a root after an event has ended.
-      if (!invocation.durable || attached) {
-        ++expiredLeaseRejections;
-        return coworkerd::EgressDebit::expired;
-      }
-      return coworkerd::EgressDebit::charged;
-    }
-    if (tenants && tenants->outboundUnavailable(coworkerd::tenantOf(invocation.execution.worker)))
-      return coworkerd::EgressDebit::outboundUnavailable;
-    if (lease->budget.debit(false) == coworkerd::BudgetDebit::subrequestsExhausted) {
-      ++budgetRejections;
-      return coworkerd::EgressDebit::exhausted;
-    }
-    return coworkerd::EgressDebit::charged;
+    const auto result = coworkerd::debitEgressEvent(invocation, leases.find(invocation.invocationId),
+        attached, tenants && tenants->outboundUnavailable(tenant), monotonicTimeMs());
+    if (result == coworkerd::EgressDebit::expired) ++expiredLeaseRejections;
+    if (result == coworkerd::EgressDebit::exhausted) ++budgetRejections;
+    return result;
   }
   struct OutboundContext {
     std::shared_ptr<const coworkerd::OutboundPolicyAttachment> attachment;

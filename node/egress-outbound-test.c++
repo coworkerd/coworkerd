@@ -1,4 +1,5 @@
 #include "egress.h"
+#include "egress-lease.h"
 #include "rpc-error.h"
 
 #include <kj/debug.h>
@@ -299,6 +300,49 @@ void privateGrant(bool enabled) {
   KJ_REQUIRE(response.error == (enabled ? "EGRESS_FAILED: connect" : "EGRESS_DENIED: default-deny"));
 }
 
+void expiredEvent() {
+  auto io = kj::setupAsyncIo();
+  NoNetwork network;
+  kj::HttpHeaderTable table;
+  EgressConfig config;
+  config.systemTrustStore = false;
+  const auto pins = std::make_shared<const VersionPins>();
+  InvocationLeaseState lease{"tree", {3, 1}, 2, 100, pins, "fixture"};
+  lease.executionSource = InvocationExecutionSource{"customer/api", "v2", "copy", 1};
+  lease.budgetHeld = true;
+  unsigned policySelections = 0;
+  EgressService service(config, "fixture", network, io.provider->getTimer(), table,
+      [] { return std::vector<std::string>{}; },
+      [](const std::string& token) -> std::optional<EgressSource> {
+        if (token == "fixture") return EgressSource{"copy", 1, true};
+        return std::nullopt;
+      }, [&](const EgressInvocation& invocation) {
+        KJ_REQUIRE(lease.hasActiveBudget(100) && !lease.live(100));
+        return debitEgressEvent(invocation, &lease, true, false, 100);
+      }, {}, {}, {}, [&](const EgressInvocation&) -> EgressRoute {
+        ++policySelections;
+        KJ_FAIL_REQUIRE("an expired event cannot select a policy or create an actor root");
+      });
+  kj::NullStream body;
+  Capture response;
+  service.request(kj::HttpMethod::GET, "http://unresolved.invalid/", sourceHeaders(table, false),
+      body, response).wait(io.waitScope);
+  KJ_REQUIRE(response.error == "LEASE_EXPIRED", response.error.c_str());
+  KJ_REQUIRE(policySelections == 0 && network.resolutions == 0 && network.connections == 0);
+  KJ_REQUIRE(lease.budget.remaining == 3, "refusal neither refreshes nor spends the retained budget");
+  const EgressInvocation event{*lease.executionSource, "ordinary", true, false};
+  KJ_REQUIRE(debitEgressEvent(event, &lease, true, false, 99) == EgressDebit::charged);
+  KJ_REQUIRE(lease.budget.remaining == 2);
+  KJ_REQUIRE(debitEgressEvent(event, &lease, false, false, 100) == EgressDebit::charged,
+      "direct durable egress keeps its existing expired-event behavior");
+  KJ_REQUIRE(lease.budget.remaining == 1);
+  lease.requestLease = std::make_shared<RequestLease>(io.provider->getTimer());
+  lease.requestLease->close();
+  KJ_REQUIRE(debitEgressEvent(event, &lease, true, false, 99) == EgressDebit::expired);
+  KJ_REQUIRE(lease.budget.remaining == 1);
+  KJ_REQUIRE(debitEgressEvent(event, nullptr, true, false, 99) == EgressDebit::expired);
+}
+
 void sourceOwnership() {
   auto io = kj::setupAsyncIo();
   NoNetwork network;
@@ -345,6 +389,7 @@ int main(int argc, char** argv) {
   if (mode == "reservation" || mode == "background-reservation") reservation(mode == "background-reservation");
   else if (mode == "private-grant" || mode == "without-private-grant") privateGrant(mode == "private-grant");
   else if (mode == "source-ownership") sourceOwnership();
+  else if (mode == "expired-event") expiredEvent();
   else if (mode.ends_with("-wire")) intercept(mode.substr(0, mode.size() - 5), true);
   else intercept(mode);
 }
