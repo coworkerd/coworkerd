@@ -49,6 +49,7 @@ public:
   bool memoryLimitExceeded() const;
   bool processMemoryPressure() const;
   void noteNativeAdmitted() const;
+  std::shared_ptr<const ExecutionDestination> executionDestination() const;
   const std::string processId;
   const uint64_t generation;
   std::string invocationId, treeId, workerId, versionId;

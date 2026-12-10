@@ -2,6 +2,7 @@
 
 #include "execution-event.h"
 #include "execution-budget-returns.h"
+#include "execution-destination.h"
 #include "native-execution-state.h"
 #include "native-rpc-session.h"
 #include <list>
@@ -16,7 +17,7 @@ class RequestLease;
 struct DurableBudgetRegistry;
 
 // All KJ objects, callbacks, and mutable state belong to the constructing loop.
-// Only the synchronized socket/byte budgets may be shared with another loop.
+// Only the synchronized budgets and published destination may be shared.
 // Process lifetime/admission stays in its adapter, outside this transport.
 class NativeExecutionTransport final: private kj::TaskSet::ErrorHandler,
     public std::enable_shared_from_this<NativeExecutionTransport> {
@@ -28,7 +29,7 @@ public:
   kj::Timer* timer = nullptr;
   std::shared_ptr<InvocationSocketBudget> nativeSockets;
   std::shared_ptr<NativeExecutionByteBudget> sharedMemory;
-  std::string processIdentity;
+  std::shared_ptr<const ExecutionDestination> destination;
   // Zero is the existing control transport. Accepting loops use distinct owners
   // in the existing registration key without changing the node incarnation.
   uint64_t nodeOwner = 0;
@@ -39,14 +40,10 @@ public:
     if (credit.get() != nullptr) socket = kj::mv(socket).attach(kj::mv(credit));
     co_return kj::mv(socket);
   }
-  void beginSharedDrain() {
-    // The successor is already the placement target. Retain these references
-    // until the child fences each session and receives its observer response.
-    sharedRetiring = true;
-  }
   bool awaitingSharedDrain() const { return !sharedExecutions.empty(); }
   void retireSharedSessions() {
-    sharedRetiring = true;
+    // The control owner already retired the shared destination. This only
+    // releases this loop's references, after its session drain or forced close.
     sharedSessionRoutes.clear();
     sharedExecutions.clear();
   }
@@ -91,7 +88,7 @@ private:
       fprintf(stderr, "[native-shared-transport-test] %s %s\n", threadedDurable ? "durable" : "ordinary", phase);
     }
   }
-  bool sharedRetiring = false;
+  bool isRetiring() const { return destination->isRetired(); }
   using ExecutionSession = std::shared_ptr<NativeRpcSession>;
   kj::Promise<ExecutionSession> findSharedSession(std::string key, kj::String route,
       uint64_t generation, uint64_t fencedSession = 0);

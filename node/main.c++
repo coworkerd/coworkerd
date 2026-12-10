@@ -3230,6 +3230,7 @@ private:
     coworkerd::ExecutionGrant grant(invocationId, sequence, static_cast<uint64_t>(generation),
         process->processId, process->generation, version->definitionHash,
         std::string(descriptor.cStr(), descriptor.size()), threadedSql);
+    grant.destination = process->executionDestination();
     grant.budgetReturn = std::move(budgetReturn);
     auto opened = runtime.open(process, std::move(grant),
         slot ? slot->nativeProps : NativeProps(), kj::mv(token),

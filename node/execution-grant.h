@@ -1,6 +1,7 @@
 #pragma once
 
 #include "execution-budget-returns.h"
+#include "execution-destination.h"
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -19,6 +20,7 @@ struct ExecutionGrant {
   std::string definitionHash;
   std::string descriptor;
   bool threadedSql;
+  std::shared_ptr<const ExecutionDestination> destination;
   // Ordinary grants reserve this return before any transport can open.
   std::optional<ExecutionBudgetReturns::Token> budgetReturn;
 
@@ -37,6 +39,10 @@ struct ExecutionGrant {
       const std::string& process, uint64_t generation) const {
     return invocationId == invocation && invocationSequence == sequence &&
         processId == process && processGeneration == generation;
+  }
+
+  bool destinationMatches() const {
+    return destination && destination->processId == processId && destination->generation == processGeneration;
   }
 };
 

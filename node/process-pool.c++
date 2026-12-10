@@ -961,12 +961,15 @@ struct ProcessGeneration {
   std::map<int, uint64_t> observedCalls;
   std::map<int, std::set<std::string>> observedThreads;
   uint64_t syscallNotifications = 0, syscallInterrupted = 0;
+  std::shared_ptr<ExecutionDestination> destination;
+  void retireExecution() { if (destination) destination->retire(); }
   std::shared_ptr<NativeExecutionTransport> runtime;
   kj::Own<kj::NetworkAddress> probeAddress;
   kj::Own<kj::HttpClient> probeClient;
   kj::Own<kj::PromiseFulfiller<void>> exited;
   kj::Maybe<kj::ForkedPromise<void>> exitSignal;
   ~ProcessGeneration() {
+    retireExecution();
     if (parentWrite >= 0) ::close(parentWrite);
     closeEvents();
     if (eventDigest) EVP_MD_CTX_free(eventDigest);
@@ -1231,6 +1234,9 @@ ProcessCall::ProcessCall(std::shared_ptr<ProcessGeneration> process,
   ++this->process->inFlight;
 }
 ProcessCall::~ProcessCall() { finish(); }
+std::shared_ptr<const ExecutionDestination> ProcessCall::executionDestination() const {
+  return process->destination;
+}
 void ProcessCall::setWebSocketUpgraded(bool upgraded) {
   nativeLifetime.upgradedToWebSocket = upgraded;
 }
@@ -1622,7 +1628,10 @@ public:
   ~Impl() noexcept(false) {
     stopping = true;
     // SIGKILL is deterministic even when a child is stuck in native or tenant code.
-    for (auto& s : slots) eachGeneration(s, [](const auto& p) { if (p->pid > 0) kill(p->pid, SIGKILL); });
+    for (auto& s : slots) eachGeneration(s, [](const auto& p) {
+      p->retireExecution();
+      if (p->pid > 0) kill(p->pid, SIGKILL);
+    });
     for (auto& s : slots) eachGeneration(s, [](const auto& p) {
       if (p->pid == 0) return;
       int status;
@@ -2690,16 +2699,20 @@ public:
         }
         auto r = std::make_shared<NativeExecutionTransport>();
         r->timer = &provider.getTimer();
-        r->address = co_await provider.getNetwork().parseAddress(text.c_str());
+        auto destination = std::make_shared<ExecutionDestination>(p->id, p->generation, text);
+        r->address = co_await provider.getNetwork().parseAddress(destination->address.c_str());
+        r->destination = destination;
         r->threadedDurable = p->durable;
         KJ_REQUIRE(bool(executionIncarnation), "native execution requires the node incarnation provider");
         r->nativeSockets = ordinaryBudget;
         r->sharedMemory = sharedMemory;
-        r->processIdentity = p->id + ":" + std::to_string(p->generation);
         r->executionIncarnation = executionIncarnation;
         r->durableBudgets = p->durableBudgets;
         r->deferredDeletes = &tasks;
-        if (p->pid == 0) co_return;
+        // parseAddress yielded: an aborted rotation or shutdown must not
+        // publish a fresh accepting destination after retiring this process.
+        if (p->pid == 0 || p->retiring || p->closing || p->state == "killed") co_return;
+        p->destination = std::move(destination);
         p->runtime = r;
         p->state = "ready"; p->readyAt = mono(); p->readyAtUnixMs = wall(); p->nextProbeAt = mono();
         event(*p, "ready"); co_return;
@@ -2925,6 +2938,7 @@ public:
         << (offender == "null" ? "undetermined" : "confirmed") << "\"}";
     if (kills.size() == 32) kills.pop_front();
     kills.push_back(out.str()); std::cout << "[process-kill] " << out.str() << std::endl;
+    p.retireExecution();
     p.state = "killed"; p.lastReason = reason;
     kill(p.pid, SIGKILL); event(p, "kill", reason);
   }
@@ -2954,6 +2968,7 @@ public:
   void reap(Slot& s, const std::shared_ptr<ProcessGeneration>& p) {
     int status; auto exited = waitpid(p->pid, &status, WNOHANG);
     if (exited != p->pid) return;
+    p->retireExecution();
     // The child can write nothing more: read its event pipe to the end before the pid is cleared.
     applyEvents(s, *p);
     finishEvents(*p);
@@ -3231,6 +3246,7 @@ public:
     r.finishedAt = now; r.finishedAtUnixMs = wall();
     if (s.incoming) {
       s.incoming->retiring = true;
+      s.incoming->retireExecution();
       if (s.incoming->runtime != nullptr) s.incoming->runtime->retireSharedSessions();
       s.retiring.push_back(s.incoming);
       s.incoming = nullptr;
@@ -3312,8 +3328,9 @@ public:
       r.contextsAtSwitch = old->openContexts.size();
       r.backgroundAtSwitch = old->backgroundContexts();
       old->retiring = true;
+      old->retireExecution();
       if (old->runtime != nullptr) {
-        old->runtime->beginSharedDrain();
+        // Keep this loop's session references until the child's fence is acknowledged.
         if (!requestExecutionDrain(*old)) {
           KJ_LOG(WARNING, "could not start native execution drain", old->id.c_str(), old->generation);
           old->runtime->retireSharedSessions();
@@ -3360,6 +3377,7 @@ public:
   }
 
   void closeConnections(ProcessGeneration& p) {
+    p.retireExecution();
     p.runtime.reset();
     p.probeClient = nullptr;
     p.probeAddress = nullptr;
@@ -3941,6 +3959,8 @@ OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, ExecutionGrant gr
     std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
   KJ_REQUIRE(call != nullptr && grant.matches(call->invocationId, call->invocationSequence, call->processId, call->generation),
       "execution grant does not match its control-loop operation");
+  KJ_REQUIRE(grant.destinationMatches() && grant.destination == call->executionDestination(),
+      "execution grant names another native destination");
   if (grant.budgetReturn) {
     const auto id = grant.budgetReturn->identity();
     KJ_REQUIRE(id.invocationSequence == grant.invocationSequence && id.leaseGeneration == grant.leaseGeneration &&

@@ -337,6 +337,57 @@ void executionBudgetReturnLifecycle() {
   KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
 }
 
+void executionDestinationRetirement() {
+  auto memory = std::make_shared<NativeExecutionByteBudget>(64 * 1024);
+  ExecutionBudgetReturns returns(memory);
+  auto original = std::make_shared<ExecutionDestination>("process", 9, "unix:/run/process-9.sock");
+  auto successor = std::make_shared<ExecutionDestination>("process", 10, "unix:/run/process-10.sock");
+  std::weak_ptr<const ExecutionDestination> observed = original;
+  std::latch holding(4), inspect(1);
+  std::vector<std::thread> readers;
+  for (size_t lane = 0; lane < 4; ++lane) {
+    ExecutionGrant grant("invocation-" + std::to_string(lane), lane + 1, lane + 11,
+        "process", 9, "hash", "{}", false);
+    grant.destination = original;
+    grant.budgetReturn = returns.reserve(grant.invocationId, lane + 1, lane + 11, 9);
+    KJ_REQUIRE(grant.destinationMatches() && grant.budgetReturn.has_value());
+    readers.emplace_back([&holding, &inspect, grant = std::move(grant)]() mutable {
+      KJ_REQUIRE(!grant.destination->isRetired());
+      holding.count_down();
+      // Exercise concurrent publication, not merely a read after thread join.
+      while (!grant.destination->isRetired()) std::this_thread::yield();
+      inspect.wait();
+      KJ_REQUIRE(grant.destinationMatches());
+      KJ_REQUIRE(grant.destination->address == "unix:/run/process-9.sock");
+      KJ_REQUIRE(grant.destination->identity == "process:9");
+      // A grant rejected before opening returns its reserved budget once even
+      // when the control process owner is already gone. No control callback.
+      KJ_REQUIRE(grant.budgetReturn->release() && !grant.budgetReturn->release());
+    });
+  }
+  holding.wait();
+  original->retire();
+  original->retire();
+  original.reset();
+  KJ_REQUIRE(!observed.expired() && !successor->isRetired());
+  inspect.count_down();
+  for (auto& reader: readers) reader.join();
+  KJ_REQUIRE(observed.expired() && !successor->isRetired());
+  size_t count = 0;
+  while (auto returned = returns.take()) {
+    KJ_REQUIRE(returned->id.processGeneration == 9);
+    KJ_REQUIRE(returned->id.invocationSequence + 10 == returned->id.leaseGeneration);
+    ++count;
+  }
+  KJ_REQUIRE(count == 4 && returns.size() == 0);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+  ExecutionGrant stale("old", 1, 1, "process", 9, "hash", "{}", false);
+  stale.destination = successor;
+  KJ_REQUIRE(!stale.destinationMatches());
+  stale.destination = std::make_shared<ExecutionDestination>("other", 9, "unix:/run/other.sock");
+  KJ_REQUIRE(!stale.destinationMatches());
+}
+
 void executionGrantOwnership() {
   static_assert(!std::is_copy_constructible_v<ExecutionGrant>);
   static_assert(std::is_nothrow_move_constructible_v<ExecutionGrant>);
@@ -2792,6 +2843,7 @@ int main(int argc, char* argv[]) {
   else if (name == "admission-finish-order") admissionFinishOrder();
   else if (name == "execution-completion-reservations") executionCompletionReservations();
   else if (name == "execution-budget-return-lifecycle") executionBudgetReturnLifecycle();
+  else if (name == "execution-destination-retirement") executionDestinationRetirement();
   else if (name == "execution-grant-ownership") executionGrantOwnership();
   else if (name == "admission-credit-lifetime") admissionCreditLifetime();
   else if (name == "peer-half-close") { peerHalfClose(); httpReadBeforeFin(); }
