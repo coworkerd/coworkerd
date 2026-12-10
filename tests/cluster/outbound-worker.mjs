@@ -429,7 +429,7 @@ export async function outboundWorkerHeldSocket(cluster) {
         assert.equal(state.egress.tenants[customer.name]?.inFlight ?? 0, 0);
         assert.equal(state.processes.invocationDescriptors.egressUpstream, 0);
         assert.equal(state.processes.nativeExecutionMemory.egressBytes, 0);
-        assert.ok(!state.leases.some(row => row.held));
+        assert.equal(state.leases.length, 0, 'all request and socket leases were released');
         for (const child of state.processes.entries) assert.equal(child.admissionInFlight, 0);
       }
     }, {timeout: 40_000});
