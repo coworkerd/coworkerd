@@ -120,11 +120,13 @@ export async function webSocketMaximumMessage(cluster, route) {
   try {
     await next('open');
     assert.equal((await cluster.state(home)).webSockets.parked, 0, 'the active home is held');
+    console.log(`Maximum-message ${route}: text and binary to active home`);
     await bothKinds();
     await setParkedHomeHold(url, false, cluster.signal);
     await eventually('the same socket is parked at its home', async () => {
       assert.equal((await cluster.state(home)).webSockets.parked, 1);
     });
+    console.log(`Maximum-message ${route}: text and binary after parking`);
     await bothKinds();
     const closed = next('close');
     socket.close(1000, 'maximum messages delivered');
