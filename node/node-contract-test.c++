@@ -2531,10 +2531,11 @@ void outboundAttachmentLifetime() {
   record.quotas.workers += 1;
   view.update({{"customer", record}}, 2, true);
   KJ_REQUIRE(view.outbound("customer") == first, "unchanged parameters share one parsed snapshot");
+  KJ_REQUIRE(first->revision == 1);
   record.outbound->params = R"({"replacement":"two"})";
   view.update({{"customer", record}}, 3, true);
   auto second = view.outbound("customer");
-  KJ_REQUIRE(second != nullptr && second != first);
+  KJ_REQUIRE(second != nullptr && second != first && second->revision == 3);
   KJ_REQUIRE(first->config.params == R"({"customer":"one"})", "in-flight calls retain their attachment");
   VersionDefinition activated;
   activated.variables.push_back({"replacement", "text", "new binding"});
@@ -2548,13 +2549,21 @@ void outboundAttachmentLifetime() {
   record.outbound = first->config;
   record.status = "deleting";
   view.update({{"customer", record}}, 5, true);
-  KJ_REQUIRE(view.outbound("customer") == nullptr);
+  KJ_REQUIRE(view.outbound("customer") != nullptr, "retained work keeps its policy during deletion");
   record.status = "active";
   view.update({{"customer", record}}, 6, true);
   KJ_REQUIRE(view.outbound("customer") != nullptr);
   view.update({}, 7, true);
-  KJ_REQUIRE(view.outbound("customer") == nullptr);
-  view.update({{"customer", record}}, 8, false);
+  KJ_REQUIRE(view.outbound("customer") == nullptr && view.outboundUnavailable("customer"),
+      "removing a record cannot send retained work directly to the network");
+  KJ_REQUIRE(view.removedFromCatalog("customer"));
+  view.update({{"customer", std::nullopt}}, 8, true);
+  KJ_REQUIRE(view.outboundUnavailable("customer"), "a missing record is not an explicit policy clear");
+  record.outbound.reset();
+  view.update({{"customer", record}}, 9, true);
+  KJ_REQUIRE(!view.outboundUnavailable("customer"), "an explicit record clear is observable");
+  record.outbound = first->config;
+  view.update({{"customer", record}}, 10, false);
   KJ_REQUIRE(view.outbound("customer") == nullptr, "file backends never attach policies");
 }
 

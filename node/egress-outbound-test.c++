@@ -43,10 +43,13 @@ class Capture final: public kj::HttpService::Response {
   };
 public:
   uint status = 0;
-  std::string bytes, error;
+  std::string bytes, error, contentLength;
+  kj::Maybe<uint64_t> announced;
   kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr, const kj::HttpHeaders& headers,
-      kj::Maybe<uint64_t>) override {
+      kj::Maybe<uint64_t> length) override {
     this->status = status;
+    announced = length;
+    KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::CONTENT_LENGTH)) contentLength = value.cStr();
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
       if (name == "x-coworkerd-egress-error") error = value.cStr();
     });
@@ -99,6 +102,10 @@ void intercept(const std::string& mode) {
         EgressRoute route;
         route.policy = [&](std::shared_ptr<OutboundEgressOperation>, double) -> kj::Own<kj::HttpService> {
           ++calls;
+          if (mode == "timeout") kj::throwFatalException(tagRpcError(
+              KJ_EXCEPTION(OVERLOADED, "fixture header deadline"), "OUTBOUND_TIMEOUT"));
+          if (mode == "depth") kj::throwFatalException(tagRpcError(
+              KJ_EXCEPTION(FAILED, "fixture depth exhaustion"), "BINDING_HOP_LIMIT"));
           if (mode == "unavailable") kj::throwFatalException(tagRpcError(
               KJ_EXCEPTION(FAILED, "native configuration refusal"), "OUTBOUND_UNAVAILABLE"));
           return kj::heap<Policy>([&](const kj::HttpHeaders& incoming, kj::HttpService::Response& response)
@@ -110,6 +117,13 @@ void intercept(const std::string& mode) {
             if (mode == "thrown") KJ_FAIL_REQUIRE("OUTBOUND_UNAVAILABLE");
             kj::HttpHeaders headers(table);
             headers.addPtrPtr("x-coworkerd-egress-error", "EGRESS_FAILED: fabricated");
+            if (mode == "head" || mode == "not-modified" || mode == "no-content") {
+              const auto status = mode == "head" ? 200u : mode == "not-modified" ? 304u : 204u;
+              const auto length = mode == "no-content" ? 0u : 15u;
+              if (length) headers.set(kj::HttpHeaderId::CONTENT_LENGTH, "15");
+              auto output = response.send(status, "Bodyless", headers, uint64_t(length));
+              co_return;
+            }
             auto output = response.send(503, "Service Unavailable", headers, kj::none);
             co_await output->write("policy response"_kj.asBytes());
             if (mode == "stalled") co_await kj::Promise<void>(kj::NEVER_DONE);
@@ -122,7 +136,8 @@ void intercept(const std::string& mode) {
   Capture response;
   bool failed = false;
   try {
-    service.request(kj::HttpMethod::GET, "http://unresolved.invalid/", headers, body, response).wait(io.waitScope);
+    service.request(mode == "head" ? kj::HttpMethod::HEAD : kj::HttpMethod::GET,
+        "http://unresolved.invalid/", headers, body, response).wait(io.waitScope);
   } catch (const kj::Exception&) { failed = true; }
   KJ_REQUIRE(service.json().find("\"lookups\":0") != std::string::npos);
   KJ_REQUIRE(service.egressBytes("customer") == 0);
@@ -140,6 +155,14 @@ void intercept(const std::string& mode) {
       KJ_REQUIRE(!failed && response.error == "EGRESS_FAILED: outbound-error");
     } else if (mode == "stalled") {
       KJ_REQUIRE(failed && cancelled && response.bytes == "policy response");
+    } else if (mode == "timeout") {
+      KJ_REQUIRE(!failed && response.error == "EGRESS_FAILED: timeout");
+    } else if (mode == "depth") {
+      KJ_REQUIRE(!failed && response.status == 508 && response.error.starts_with("BINDING_HOP_LIMIT:"));
+    } else if (mode == "head" || mode == "not-modified" || mode == "no-content") {
+      KJ_REQUIRE(!failed && response.error.empty() && response.bytes.empty());
+      KJ_REQUIRE(response.status == (mode == "head" ? 200u : mode == "not-modified" ? 304u : 204u));
+      if (mode != "no-content") KJ_REQUIRE(response.contentLength == "15" && response.announced.orDefault(0) == 15);
     }
     KJ_REQUIRE(service.json().find("\"inFlight\":0") != std::string::npos);
   }

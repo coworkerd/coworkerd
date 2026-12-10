@@ -14,6 +14,7 @@ namespace coworkerd {
 struct OutboundPolicyAttachment {
   TenantOutbound config;
   std::set<std::string> environmentNames;
+  uint64_t revision = 0;
 };
 
 struct OutboundRequestSource {

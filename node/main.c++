@@ -1292,11 +1292,16 @@ public:
       // An attached actor needs a registered event or background ownership
       // context. A missing event never falls through to direct networking.
       const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
-      if (tenants && tenants->outbound(tenant)) return coworkerd::EgressDebit::outboundUnavailable;
-      if (invocation.durable) return coworkerd::EgressDebit::charged;
-      ++expiredLeaseRejections;
-      return coworkerd::EgressDebit::expired;
+      if (!invocation.durable) {
+        ++expiredLeaseRejections;
+        return coworkerd::EgressDebit::expired;
+      }
+      if (tenants && (tenants->outbound(tenant) || tenants->outboundUnavailable(tenant)))
+        return coworkerd::EgressDebit::outboundUnavailable;
+      return coworkerd::EgressDebit::charged;
     }
+    if (tenants && tenants->outboundUnavailable(coworkerd::tenantOf(invocation.execution.worker)))
+      return coworkerd::EgressDebit::outboundUnavailable;
     if (lease->budget.debit(false) == coworkerd::BudgetDebit::subrequestsExhausted) {
       ++budgetRejections;
       return coworkerd::EgressDebit::exhausted;
@@ -1337,7 +1342,7 @@ public:
         (parent->requestLease && parent->requestLease->isClosed())) unavailable("the outbound caller has ended");
     if (parent->depth >= MAX_BINDING_DEPTH) {
       kj::throwFatalException(coworkerd::tagRpcError(
-          KJ_EXCEPTION(FAILED, "outbound policy exceeds the invocation depth"), "OUTBOUND_LIMIT"));
+          KJ_EXCEPTION(FAILED, "outbound policy exceeds the invocation depth"), "BINDING_HOP_LIMIT"));
     }
     const auto* target = desiredState.state().worker(attachment->config.worker);
     if (!target || !target->valid || !target->version || !target->closure ||
@@ -1374,10 +1379,9 @@ public:
         if (auto child = weak.lock()) child->close();
       });
       childRequest->watchCaller(kj::joinPromises(kj::arr(kj::mv(closing), kj::mv(closed))));
-    } else {
-      // Fixed actor event contexts cannot buy a fresh lifetime.
-      childRequest->startFixed(static_cast<int64_t>(std::max(0.0, deadline - now)) * kj::MILLISECONDS);
     }
+    // A fixed event's deadline bounds admission and response headers. Once
+    // answered, this operation's body or socket owns the child request lease.
     allocation.requestLease = std::move(childRequest);
     return {std::move(version), std::move(allocation)};
   }
@@ -8489,7 +8493,7 @@ public:
     auto headerLimit = server.clock().afterDelay(remaining).then([&tracked]() -> kj::Promise<void> {
       if (tracked.started) return kj::NEVER_DONE;
       return coworkerd::tagRpcError(KJ_EXCEPTION(OVERLOADED, "outbound policy response headers timed out"),
-          "OUTBOUND_UNAVAILABLE");
+          "OUTBOUND_TIMEOUT");
     });
     auto ended = lease->whenClosed().then([]() -> kj::Promise<void> {
       return coworkerd::tagRpcError(KJ_EXCEPTION(DISCONNECTED, "outbound invocation lifetime ended"),

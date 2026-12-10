@@ -35,13 +35,15 @@ void TenantView::update(const std::map<std::string, std::optional<TenantRecord>>
     if (!next.contains(name))
       std::cout << "[tenant] {\"event\":\"removed\",\"tenant\":\"" << name << "\",\"revision\":" << at << "}" << std::endl;
   std::map<std::string, std::shared_ptr<const OutboundPolicyAttachment>> attachments;
+  if (!records) requiredOutbound.clear();
   if (records) for (const auto& [name, record] : next) {
-    if (record.status != "active" || !record.outbound) continue;
+    if (!record.outbound) { requiredOutbound.erase(name); continue; }
+    requiredOutbound.insert(name);
     auto before = outboundPolicies.find(name);
     if (before != outboundPolicies.end() && before->second->config == *record.outbound)
       attachments.emplace(name, before->second);
     else attachments.emplace(name, std::make_shared<const OutboundPolicyAttachment>(
-        OutboundPolicyAttachment{*record.outbound, outboundEnvironmentNames(*record.outbound)}));
+        OutboundPolicyAttachment{*record.outbound, outboundEnvironmentNames(*record.outbound), at}));
   }
   outboundPolicies = std::move(attachments);
   tenants = std::move(next);

@@ -801,14 +801,15 @@ struct EgressService::Impl {
   // a direct response, including when a policy stops producing data.
   class PolicyResponse final: public kj::HttpService::Response {
   public:
-    PolicyResponse(Impl& owner, kj::HttpService::Response& inner, Exchange& exchange, Counts& counts)
-        : owner(owner), inner(inner), exchange(exchange), counts(counts) {}
+    PolicyResponse(Impl& owner, kj::HttpService::Response& inner, Exchange& exchange, Counts& counts, kj::HttpMethod method)
+        : owner(owner), inner(inner), exchange(exchange), counts(counts), method(method) {}
     kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
         kj::Maybe<uint64_t> length) override {
       mark(status);
       auto clean = filtered(headers);
       auto output = inner.send(status, text, clean, length);
-      auto pipe = kj::newOneWayPipe(length);
+      const bool noBody = method == kj::HttpMethod::HEAD || status == 204 || status == 304;
+      auto pipe = kj::newOneWayPipe(noBody ? kj::Maybe<uint64_t>(uint64_t{0}) : length);
       transfer = copy(kj::mv(pipe.in), kj::mv(output))
           .then([this] { completion.fulfiller->fulfill(); }, [this](kj::Exception&& error) {
             completion.fulfiller->reject(kj::mv(error));
@@ -853,6 +854,7 @@ struct EgressService::Impl {
     kj::HttpService::Response& inner;
     Exchange& exchange;
     Counts& counts;
+    kj::HttpMethod method;
     kj::PromiseFulfillerPair<void> completion = kj::newPromiseAndFulfiller<void>();
     kj::Promise<void> transfer = kj::READY_NOW;
   };
@@ -960,7 +962,7 @@ struct EgressService::Impl {
       auto operation = std::make_shared<OutboundEgressOperation>();
       operation->source = {ex.tenant, ex.workerId, ex.versionId};
       operation->reservation = reservation;
-      PolicyResponse tracked(*this, response, ex, counts);
+      PolicyResponse tracked(*this, response, ex, counts, method);
       std::string failed;
       uint status = 502;
       try {
@@ -976,11 +978,13 @@ struct EgressService::Impl {
       } catch (const kj::Exception& error) {
         if (tracked.started) throw;
         const auto code = rpcFailureCode(error);
-        failed = code == "OUTBOUND_LIMIT" ? "outbound-limit" :
-            code == "OUTBOUND_UNAVAILABLE" || error.getType() == kj::Exception::Type::OVERLOADED ?
-                "outbound-unavailable" : "outbound-error";
-        status = failed == "outbound-limit" ? 429 : failed == "outbound-unavailable" ? 503 : 502;
+        failed = code == "BINDING_HOP_LIMIT" ? "depth" : code == "OUTBOUND_LIMIT" ? "outbound-limit" :
+            code == "OUTBOUND_TIMEOUT" || error.getType() == kj::Exception::Type::OVERLOADED ? "timeout" :
+            code == "OUTBOUND_UNAVAILABLE" ? "outbound-unavailable" : "outbound-error";
+        status = failed == "depth" ? 508 : failed == "outbound-limit" ? 429 : failed == "outbound-unavailable" ? 503 : 502;
       }
+      if (failed == "depth") co_return co_await refuse(response, ex, &counts, "BINDING_HOP_LIMIT",
+          "more than 8 nested calls to a Worker in one tree", status);
       co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", failed, status);
     }
     // Only physical network requests resolve and check the destination. A
