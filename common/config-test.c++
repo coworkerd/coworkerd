@@ -190,11 +190,19 @@ void egressConfiguration(Fixture& fixture) {
   KJ_REQUIRE(defaults.concurrency == 0 && defaults.requestsPerSecond == 0);
   const auto disabled = fixture.load(R"({"egress":{"concurrency":0,"requestsPerSecond":0}})").egress;
   KJ_REQUIRE(disabled.concurrency == 0 && disabled.requestsPerSecond == 0);
-  const auto explicitLimits = fixture.load(R"({"egress":{"concurrency":32,"requestsPerSecond":100,
-    "tenants":[{"tenant":"shop","concurrency":64,"requestsPerSecond":200}]}})").egress;
+  const auto explicitLimits = fixture.load(R"({"egress":{"concurrency":32,"requestsPerSecond":100}})").egress;
   KJ_REQUIRE(explicitLimits.concurrency == 32 && explicitLimits.requestsPerSecond == 100);
-  const auto& shop = explicitLimits.tenants.at("shop");
-  KJ_REQUIRE(shop.concurrency == 64 && shop.requestsPerSecond == 200);
+  for (const auto* legacy : {"[]", "null", "{}", "false", "0", "\"\"",
+      R"([{"tenant":"shop","allow":["api.example.com"]}])",
+      R"([{"tenant":"shop","concurrency":64,"requestsPerSecond":200}])"}) {
+    std::string reason;
+    try { fixture.load(std::string("{\"egress\":{\"tenants\":") + legacy + "}}"); }
+    catch (const kj::Exception& error) { reason = error.getDescription().cStr(); }
+    KJ_REQUIRE(reason.find("egress.tenants was removed") != std::string::npos &&
+        reason.find("outbound Workers") != std::string::npos &&
+        reason.find("egress.privateNetwork") != std::string::npos,
+        "even an empty legacy key must give the migration diagnostic", legacy, reason.c_str());
+  }
   std::string refusal;
   try { fixture.load(R"({"egress":{"timeoutMs":0}})"); }
   catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
