@@ -81,6 +81,11 @@ still needs room under the tenant's `maxWorkerCpuMs`, which defaults to 30,000 m
 
 ### Per-object admission mailbox
 
+This section records the original per-call transport. The current shared session counts descriptors
+and queue metadata against its byte allowance and reserves WebSocket payloads separately; it does
+not use the historical 512-event count gate below. See the
+[current admission guide](guide/durable-objects.md#threaded-object-admission).
+
 The threaded durable child keeps one FIFO of waiting events per root object tree, shared by the
 root and its facets for events admitted through the child. A tree can hold **512 waiting events**
 (`mailboxDepth`) and **2 MiB of declared waiting bytes** (`mailboxBytes`). Waiting events remain

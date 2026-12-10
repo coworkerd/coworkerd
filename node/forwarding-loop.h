@@ -2,6 +2,8 @@
 
 #include "config.h"
 #include "native-resource-plan.h"
+#include "selected-ingress.h"
+#include <capnp/compat/http-over-capnp.h>
 
 #include <capnp/rpc-twoparty.h>
 #include <kj/async-io.h>
@@ -22,20 +24,26 @@ kj::Own<kj::ConnectionReceiver> newInvocationListener(kj::Own<kj::ConnectionRece
 // its listener and one end of a private control channel before accepting.
 class ForwardingLoops {
 public:
-  ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, capnp::Capability::Client gateway,
+  ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, SelectedIngressOwner& gateway,
+      capnp::HttpOverCapnpFactory& factory, const IngressRoutingPublication& routing,
       const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive,
-      std::shared_ptr<InvocationSocketBudget> sockets);
+      std::shared_ptr<InvocationSocketBudget> sockets,
+      std::shared_ptr<NativeExecutionByteBudget> memory);
   ~ForwardingLoops() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);
 
   uint16_t port() const { return boundPort; }
-  kj::Promise<void> run();
+  kj::Promise<void> run(kj::Timer& timer);
   void beginDrain();
   void stopAccepting();
   kj::Promise<void> drain();
 
 private:
   class Loop;
+  void collectRefusals();
+  kj::Promise<void> observeRefusals(kj::Timer& timer);
+  SelectedIngressOwner& gateway;
+  std::shared_ptr<SelectedIngressMailbox> mailbox;
   capnp::TwoPartyServer owner;
   uint16_t boundPort = 0;
   std::atomic<bool> draining{false};

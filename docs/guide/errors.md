@@ -196,7 +196,7 @@ Every `/v1/` request needs `Authorization: Bearer <credential>`: the **admin cre
 | `TOP_LEVEL_AWAIT` | A top-level `await` that never completes (workerd refuses it while loading) |
 | `ENTRYPOINT_MISSING` | No default export (when the Worker has routes, or no named entrypoint serves `fetch`), or a default export without `fetch` |
 | `COMPATIBILITY_FLAG` | Imports `node:*` with Node compatibility disabled; enable `nodejs_compat` |
-| `UNSUPPORTED_NODE_MODULE` | Node compatibility is enabled (by `nodejs_compat`, `nodejs_compat_v2` or the compatibility date), but the runtime does not provide the named `node:*` module with this version's compatibility settings |
+| `UNSUPPORTED_NODE_MODULE` | Node compatibility is enabled (by `nodejs_compat`, `nodejs_compat_v2` or the compatibility date), but the runtime does not provide the named `node:*` module with this version's compatibility settings. See the [Node module list](compat.md#nodejs-modules) |
 | `INVALID_MODULE` | A WebAssembly or data module cannot be compiled or decoded |
 | `LIMIT_EXCEEDED` | Exceeds the CPU or memory budget while loading (`message` says which): the limits named by this activation, otherwise the current Worker limits, then the tenant default and node setting for unset fields. Set limits on the activating upload or `:activate` within tenant ceilings; a failed trial preserves the previous version and limits |
 | `TIMEOUT` | Loading takes more than 5 seconds |

@@ -4,6 +4,7 @@
 #include "admission-credits.h"
 #include "event-loop.h"
 #include "forwarding-loop.h"
+#include "request-counters.h"
 #include "rpc-clock.h"
 #include "tenant-line.h"
 #include "trial-verdict.h"
@@ -527,29 +528,7 @@ constexpr uint16_t MAX_DURABLE_HOPS = 8;
 constexpr uint16_t MAX_BINDING_DEPTH = 8;
 enum class SubrequestKind { worker, object, d1 };
 
-struct InvocationRejection {
-  uint status = 503;
-  std::string code;
-  std::string reason;
-  uint32_t inFlight = 0;
-  uint32_t limit = 0;
-  uint32_t avoidMs = 0;
-  std::string category;  // LOAD_FAILED: package-unavailable, evaluation, limit, secret-missing
-  bool notExecuted = false, retryable = false;
-
-  std::string json() const {
-    std::ostringstream out;
-    out << "{\"code\":\"" << jsonEscape(code) << "\",\"reason\":\"" << jsonEscape(cleanReason(reason))
-        << "\",\"inFlight\":" << inFlight
-        << ",\"limit\":" << limit << ",\"avoidMs\":" << avoidMs << ",\"status\":" << status;
-    if (!category.empty()) out << ",\"category\":\"" << jsonEscape(category) << "\"";
-    if (code == "LOAD_FAILED" && status == 409 && category == "limit")
-      out << ",\"dispatched\":false,\"retryable\":false";
-    else if (notExecuted) out << ",\"dispatched\":false,\"retryable\":" << (retryable ? "true" : "false");
-    out << "}";
-    return out.str();
-  }
-};
+using coworkerd::InvocationRejection;
 
 // A load failure is the version's own and the same everywhere -- except a code package
 // this Server could not get or verify, which another Server (another cache) may have.
@@ -1420,6 +1399,14 @@ public:
     return selection;
   }
 
+  void noteSelectedRoute(const coworkerd::DeploymentState::Selection& selection) {
+    if (selection.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED) ++routeRejections[selection.kind];
+  }
+  std::pair<std::string, std::string> selectedIngressRefusal(
+      const coworkerd::DeploymentState::Selection& selected) const {
+    return coworkerd::selectedIngressRefusal(desiredState.state(), tenants, selected);
+  }
+
   std::shared_ptr<const VersionDefinition> exact(const std::string& key, const std::string& hash = {}) const {
     return desiredState.exact(key, hash);
   }
@@ -2031,11 +2018,10 @@ public:
     observeLocalRefusal(refusal, source);
   }
 
-  void observeLocalRefusal(const InvocationRejection& refusal, const std::string& source) {
-    observeCounter("refusal", source, refusal.code);
-    std::cout << "[refusal-count] {\"nodeId\":\"" << serverConfig.serverId
-              << "\",\"source\":\"" << source << "\",\"code\":\"" << refusal.code
-              << "\",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
+  void observeLocalRefusal(const InvocationRejection& refusal, const std::string& source,
+      uint64_t count = 1) {
+    counters.refuse(std::cout, serverConfig.serverId, source, refusal.code,
+        monotonicTimeMs(), wallTimeMsForTest(), count);
   }
 
   InvocationRejection processRefusal(const ProcessUnavailable& error, bool root = false) {
@@ -3377,7 +3363,7 @@ public:
       secretDictionary.collect(now, runtime.residentPlans());
     }
     pruneLogEvents();
-    pruneCounterEvents(monotonicTimeMs());
+    counters.prune(monotonicTimeMs());
     std::erase_if(lastExecution, [&](const auto& entry) { return monotonicTimeMs() - entry.second > serverConfig.idleMs; });
     if (leaseReaperRuns % 50 == 0) {
       const auto stale = 2 * loadCheckFreshMs();
@@ -3687,13 +3673,12 @@ public:
 
   std::string retainedMemoryJson() const {
     coworkerd::MemoryContainers out;
-    uint64_t logObjectBytes = 0, logEventBytes = 0, counterEventBytes = 0;
+    uint64_t logObjectBytes = 0, logEventBytes = 0;
     for (const auto& [key, value] : logObjects) logObjectBytes += key.size() + value.first.size();
     for (const auto& [key, value] : logEvents) logEventBytes += key.size();
-    for (const auto& [when, key] : counterEvents) counterEventBytes += key.size();
     out.count("logObjects", logObjects.size(), logObjectBytes);  // Expire after ten quiet minutes, except live invocation leases.
     out.count("logEvents", logEvents.size(), logEventBytes);  // The same ten-minute quiet expiry; checked each second.
-    out.count("counterEvents", counterEvents.size(), counterEventBytes);  // Only the last 60 seconds; reaped even when idle.
+    out.count("counterEvents", counters.eventCount(), counters.eventKeyBytes());  // Only the last 60 seconds; reaped even when idle.
     out.count("executions", executions.size());  // Latest MAX_EXECUTION_RECORDS (1024) executions.
     out.count("debits", debits.size());  // Latest MAX_EXECUTION_RECORDS (1024) debits.
     out.count("decisionTimes", decisionTimes.size());  // Latest MAX_EXECUTION_RECORDS (1024) placement timings.
@@ -3704,7 +3689,7 @@ public:
     out.count("loadConfirmed", loadConfirmed.size());  // Old process/version confirmations reaped every 50 reaper runs.
     out.count("objects", objects.size());  // Recent object activity; objectBegin prunes quiet, inactive entries after ten minutes.
     out.count("lastExecution", lastExecution.size());  // Process/version execution times expire after idleMs.
-    out.count("counterTotals", counterTotals.size());  // One lifetime total per category/target/code, not per invocation.
+    out.count("counterTotals", counters.totals().size());  // One lifetime total per category/target/code, not per invocation.
     out.count("coldStarts", coldStarts.size());  // Lifetime totals per process/version identity.
     out.count("databaseVersions", databaseVersions.size());  // One synthetic database version per seen tenant.
     out.count("assetStats", assetStats.size());  // Lifetime counters per seen Worker identity.
@@ -4098,35 +4083,13 @@ private:
   std::map<std::string, uint64_t> trialFailures;
   std::deque<std::string> recentTrials;
   uint32_t proxyingIngress = 0;
-  std::map<std::string, uint64_t> coldStarts, counterTotals;
+  std::map<std::string, uint64_t> coldStarts;
   std::map<std::string, std::map<std::string, uint64_t>> decisionsByKind;
-  std::deque<std::pair<double, std::string>> counterEvents;
-  void pruneCounterEvents(double now) {
-    while (!counterEvents.empty() && counterEvents.front().first <= now - 60000) counterEvents.pop_front();
-  }
+  coworkerd::RequestCounters counters;
   void observeCounter(const std::string& category, const std::string& target, const std::string& code) {
-    const auto now = monotonicTimeMs();
-    pruneCounterEvents(now);
-    auto key = category + "|" + target + "|" + code;
-    ++counterTotals[key]; counterEvents.emplace_back(now, std::move(key));
+    counters.observe(category, target, code, monotonicTimeMs());
   }
-  std::string countersJson() const {
-    std::map<std::string, uint64_t> window;
-    auto now = monotonicTimeMs();
-    for (const auto& [when, key] : counterEvents) if (when > now - 60000) ++window[key];
-    std::ostringstream out;
-    auto write = [&](const auto& values) {
-      out << '{'; size_t index = 0;
-      for (const auto& [key, count] : values) {
-        if (index++) out << ',';
-        out << "\"" << jsonEscape(key) << "\":" << count;
-      }
-      out << '}';
-    };
-    out << "{\"windowMs\":60000,\"total\":"; write(counterTotals);
-    out << ",\"window60s\":"; write(window); out << '}';
-    return out.str();
-  }
+  std::string countersJson() const { return counters.json(monotonicTimeMs()); }
   std::map<std::string, double> lastExecution;
   std::map<std::string, uint64_t> placementDecisions, placementReroutes, placementRejections, placementRejectionReasons;
   std::deque<double> decisionTimes;
@@ -4391,27 +4354,8 @@ const char* statusText(uint status) {
   }
 }
 
-// A Host header's host (RFC 3986 section 3.2.2): an IP literal keeps its brackets ([::1]:8080 is [::1]), a name or an
-// IPv4 address ends at the port's ':'.
-std::string hostWithoutPort(const std::string& host) {
-  if (host.starts_with('[')) {
-    const auto close = host.find(']');
-    return close == std::string::npos ? host : host.substr(0, close + 1);
-  }
-  const auto colon = host.find(':');
-  return colon == std::string::npos ? host : host.substr(0, colon);
-}
-
 std::string refusalBody(const InvocationRejection& refusal, double deadline, bool d1Error) {
-  auto body = refusal.json();
-  body.pop_back();
-  // Native D1 carries the error text into the exception's message and cause.
-  const auto error = d1Error ? refusal.code + ": " + cleanReason(refusal.reason) :
-      (refusal.code == "RESULT_UNCERTAIN" || refusal.code == "PROCESS_MEMORY_PRESSURE") ?
-          "execution result uncertain" : "execution rejected before start";
-  body += ",\"error\":\"" + jsonEscape(error) + "\",\"observedAtUnixMs\":" +
-      std::to_string(wallTimeMsForTest()) + ",\"expiresAtMonotonicMs\":" + std::to_string(deadline) + "}";
-  return body;
+  return coworkerd::invocationRefusalBody(refusal, deadline, cleanReason(refusal.reason), d1Error);
 }
 
 rpc::EventDispatcher::Client rejectedDispatcher(capnp::HttpOverCapnpFactory& factory,
@@ -10794,7 +10738,7 @@ private:
   }
 };
 
-class GatewayService final: public kj::HttpService, public kj::HttpServerCallbacks {
+class GatewayService final: public coworkerd::SelectedIngressOwner, public kj::HttpServerCallbacks {
 public:
   GatewayService(
       ServerCore& server,
@@ -10816,9 +10760,20 @@ public:
       const kj::HttpHeaders& headers,
       kj::AsyncInputStream& requestBody,
       Response& response) override {
+    return requestSelected({}, method, url, headers, requestBody, response);
+  }
+
+  void observeForwardingRefusals(uint64_t count) override {
+    InvocationRejection refusal{503, "OVERLOADED", ""};
+    server.observeLocalRefusal(refusal, "localIngress", count);
+  }
+
+  kj::Promise<void> requestSelected(std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
+      kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& requestBody, Response& response) override {
     auto tracked = kj::heap<TrackingHttpResponse>(response);
     auto request = kj::evalNow([&]() {
-      return routeRequest(method, url, headers, requestBody, *tracked);
+      return routeRequest(method, url, headers, requestBody, *tracked, std::move(selected));
     });
     // A request (not a management endpoint) still in flight at the drain deadline is cut.
     if (!std::string_view(url.cStr()).starts_with("/__coworkerd/")) request = request.exclusiveJoin(server.ingressCutoff());
@@ -10843,7 +10798,7 @@ private:
       kj::StringPtr url,
       const kj::HttpHeaders& headers,
       kj::AsyncInputStream& requestBody,
-      Response& response) {
+      Response& response, std::shared_ptr<const coworkerd::SelectedIngressRequest> prepared) {
     // The management endpoints: with a token set, nothing under /__coworkerd/ but ready and
     // probe runs without it.
     if (auto refused = server.managementRefusal(url, headers); !refused.empty()) {
@@ -10997,17 +10952,17 @@ private:
     server.ingressBegin();
     KJ_DEFER(server.ingressEnd());
     auto timing = pathTiming("ingress");
-    auto hostHeader = headers.get(kj::HttpHeaderId::HOST);
-    std::string host = "localhost";
-    KJ_IF_SOME(value, hostHeader) {
-      host = value.cStr();
+    std::string host = prepared ? prepared->host : "localhost";
+    if (!prepared) {
+      KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::HOST)) { host = value.cStr(); }
+      host = coworkerd::ingressHost(std::move(host));
     }
-    host = hostWithoutPort(host);
-    std::string path = url.cStr();
-    auto query = path.find('?');
-    if (query != std::string::npos) path.resize(query);
+    const auto path = prepared ? prepared->path : coworkerd::ingressPath(url.cStr());
     const auto deadline = server.rootDeadline();
-    auto selected = server.route(host, path);
+    auto selected = prepared ? prepared->selection : server.route(host, path);
+    if (prepared) {
+      server.noteSelectedRoute(selected);
+    }
     if (selected.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED) {
       // Nothing executed: no route, a broken route, or a Worker whose
       // deployment state is invalid at this revision.
@@ -11021,6 +10976,15 @@ private:
       server.observeLocalRefusal(failure, "localIngress");
       co_return co_await sendText(response, failure.status, statusText(failure.status),
           rejectionJson(code, reason, deadline), "application/json");
+    }
+    // A retained route pins a version, not permission to run a deleted Worker.
+    if (prepared) {
+      if (auto unavailable = server.selectedIngressRefusal(selected); !unavailable.first.empty()) {
+        auto failure = server.refusal(unavailable.first, unavailable.second, 503, true);
+        server.observeLocalRefusal(failure, "localIngress");
+        co_return co_await sendText(response, 503, "Service Unavailable",
+            rejectionJson(failure.code, failure.reason, deadline), "application/json");
+      }
     }
     // A tenant being deleted, or one whose record is gone: nothing of it starts here any more.
     if (const auto unavailable = server.tenantUnavailable(coworkerd::tenantOf(selected.version->workerId)); !unavailable.empty()) {
@@ -11036,9 +11000,9 @@ private:
       requestBytes += name.size() + value.size() + 64;
     });
     const bool descriptorPressure = server.requestDescriptorsOverBudget();
-    auto requestMemory = descriptorPressure ? kj::Own<coworkerd::NativeExecutionByteCredit>()
-                                            : server.reserveRequestMemory(true, requestBytes);
-    if (requestMemory.get() == nullptr) {
+    auto requestMemory = (prepared || descriptorPressure) ? kj::Own<coworkerd::NativeExecutionByteCredit>()
+                                                         : server.reserveRequestMemory(true, requestBytes);
+    if (descriptorPressure || (!prepared && requestMemory.get() == nullptr)) {
       auto refused = server.nodeResourceRefusal(
           descriptorPressure ? "node descriptors" : "node ingress memory", true);
       server.observeLocalRefusal(refused, "localIngress");
@@ -12405,9 +12369,10 @@ int run(Launch launch) {
   durableLog.start().wait(waitScope);
 
   if (forwardingCount != 0) {
-    auto owner = httpOverCapnpFactory.kjToCapnp(kj::Own<kj::HttpService>(&gateway, kj::NullDisposer::instance));
-    forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, kj::mv(owner),
-        launch.listenAddress, forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets);
+    forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
+        httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
+        launch.listenAddress, forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
+        runtime.invocationMemoryBudget());
   }
   std::cout << "[server] ready http=" << launch.listenAddress
             << " binding-rpc=" << bindingSocketAddress
@@ -12418,7 +12383,7 @@ int run(Launch launch) {
 
   auto ingress = [&]() -> kj::Promise<void> {
     if (forwarding) {
-      return forwarding->run()
+      return forwarding->run(timer)
           .exclusiveJoin(drain.started().then([&]() -> kj::Promise<void> {
         forwarding->beginDrain();
         return kj::NEVER_DONE;

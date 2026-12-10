@@ -382,7 +382,7 @@ foreach(case fenced full cut-short limit corrupt fenced-reconnect full-reconnect
     reacquired unreachable)
   add_test(NAME durable-refused-owner-${case} COMMAND coworkerd-durable-channel-test refused-owner ${case})
 endforeach()
-foreach(case native-config cpu-affinity-and-process-heat deadlines event-loop shutdown-signals once-per-turn memory-events durable-not-sent tenant-line-truncation trial-verdicts leases tree-lease budget identity placement cpu-saturation package module-types cache
+foreach(case request-counters native-config cpu-affinity-and-process-heat deadlines event-loop shutdown-signals once-per-turn memory-events durable-not-sent tenant-line-truncation trial-verdicts leases tree-lease budget identity placement cpu-saturation package module-types cache
     cache-unavailable cache-deadline cache-capacity cache-single-flight cpu-culprit-current-behavior memory-culprit rejected-manifest manifest-write-outcomes)
   add_test(NAME node-${case} COMMAND coworkerd-node-contract-test ${case})
 endforeach()
@@ -399,7 +399,7 @@ add_test(NAME node-ingress-routing-store-publication COMMAND coworkerd-node-cont
 add_test(NAME node-ingress-routing-incremental-reader COMMAND coworkerd-node-contract-test ingress-routing-incremental-reader)
 set_tests_properties(node-ingress-routing-incremental-reader PROPERTIES TIMEOUT 60)
 add_test(NAME node-ingress-routing-differential COMMAND coworkerd-node-contract-test ingress-routing-differential)
-add_executable(coworkerd-forwarding-loop-test EXCLUDE_FROM_ALL node/forwarding-loop-test.c++ node/forwarding-loop.c++)
+add_executable(coworkerd-forwarding-loop-test EXCLUDE_FROM_ALL node/forwarding-loop-test.c++ node/forwarding-loop.c++ node/tenants.c++)
 target_link_libraries(coworkerd-forwarding-loop-test PRIVATE common)
 function(add_forwarding_loop_case label count)
   add_test(NAME node-forwarding-loop-${label} COMMAND "${CMAKE_COMMAND}"
@@ -609,7 +609,7 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
 else()
   message(STATUS "Kernel tests omitted (no COWORKERD_TEST_WORKERD): node-log-redaction, node-child-memory, node-threaded-durable-launch, node-threaded-durable-rpc-events, node-threaded-durable-rpc-output-gate, node-threaded-durable-rpc-cpu, node-threaded-durable-http-isolation, node-threaded-durable-http-output-gate, node-threaded-durable-http-memory, node-threaded-durable-http-overlap, node-threaded-durable-group-refusal, node-threaded-durable-http, node-threaded-durable-placement, node-threaded-durable-queues, node-threaded-durable-fd-limit and node-threaded-durable-memory-reservation (Linux only)")
 endif()
-foreach(case export import migrations project-config wrangler-environment deployment-outcome)
+foreach(case export import migrations project-config wrangler-environment deployment-outcome version-deletion)
   add_test(NAME cli-${case} COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/cli/test/${case}.test.mjs")
 endforeach()
 add_test(NAME node-error-contract COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/node/error-contract.test.mjs")

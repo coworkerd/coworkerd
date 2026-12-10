@@ -1368,3 +1368,11 @@ struct BindingDescriptor {
     database @5 :Text;
   }
 }
+
+# Node-internal only: on a private socket pair between a forwarding loop and
+# its control owner. The ticket names an owned record in that node, never a
+# version or authorization supplied by a public HTTP client.
+interface SelectedIngress {
+  take @0 (ticket :UInt64) -> (http :HttpService);
+  control @1 () -> (http :HttpService);
+}

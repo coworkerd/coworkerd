@@ -42,15 +42,15 @@ node tests/cluster/run.mjs --help
 ```
 
 The runner reports every case, its elapsed time, and the total with cluster setup and teardown. A failed case,
-setup or teardown exits nonzero. Linux pull-request CI runs four shards on separate Ubuntu runners,
+setup or teardown exits nonzero. Linux pull-request CI runs six shards on separate Ubuntu runners,
 using the same daemons and verified kernel from the Linux build. Each shard runs its assigned projects
 sequentially. Cases that share a Compose project stay in their original order on the same shard.
-The required Linux check passes when the Linux build, unit tests and all four shards pass.
+The required Linux check passes when the Linux build, unit tests and every shard pass.
 
 ```sh
 node tests/cluster/run.mjs --list
-node tests/cluster/run.mjs --list --shard 1/4
-bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" --shard 1/4
+node tests/cluster/run.mjs --list --shard 1/6
+bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$kernel" --shard 1/6
 ```
 
 Each case that holds peer acknowledgements starts a fresh Compose project. Durable slots run the threaded server in every project.
@@ -58,6 +58,31 @@ Set `COWORKERD_CLUSTER_BIN_DIR` to use daemons and a launcher from a different b
 For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally loaded release image and
 `COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
 from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
+
+### Node.js module guide
+
+`node-module-guide` reads the builtin import list from the compatibility guide and compares it with
+imports in one Worker, deployed successively on the legacy and new registries. It tries both the
+documented names and the runtime's `module.builtinModules`, plus the known mandatory-prefix names
+that inventory omits, so a missing documented import and an importable builtin missing from the
+guide both fail. It also checks `import.meta.url` and the
+CommonJS default exports returned by `createRequire()` through every ingress, and the documented
+synchronous error from `child_process.spawn()`.
+
+### Maximum WebSocket messages
+
+`websocket-maximum-message-local`, `websocket-maximum-message-forwarded`,
+`websocket-maximum-message-home-peer` and `websocket-maximum-message-two-peers` check
+32 MiB text and binary deliveries to an active Durable Object and again after its socket parks.
+The tests verify the actual ordinary and Durable execution nodes, every text chunk, the binary
+SHA-256, normal closing, and released frame reservations. Each case sends four messages with
+one outstanding at a time; it is a functional delivery check, not a throughput measurement.
+
+Each node has a two-CPU quota and a 4 GiB container memory bound. The message, isolate, mailbox and node frame
+limits keep their defaults. The node derives each child memory allowance from its container
+budget and process count; the test reports that allowance. A smaller node can refuse a legal-size
+message when its process auxiliary-memory reservation has insufficient headroom. The 4 GiB
+test bound is not a minimum system requirement or a promise of delivery under memory pressure.
 
 ### Busy WebSocket handoff
 
@@ -445,13 +470,18 @@ added connection for the daemon and ordinary workerd process on each measured no
 
 ### Threaded WebSocket message memory
 
-Run the two fixed local checks on a Linux Docker engine with cgroup v2. The first measures a
-bounded workload and the second checks the default home mailbox's current behavior.
+Run the fixed local checks with cgroup v2. The first measures a bounded workload. The second
+checks that a 3 MiB payload reaches the handler with the default descriptor mailbox and frame
+budget; the payload is not part of the mailbox's 2 MiB descriptor allowance.
 
 ```sh
 node tests/cluster/websocket-frame-memory.mjs "$kernel"
 node tests/cluster/websocket-frame-memory.mjs "$kernel" --default-mailbox
+node tests/cluster/websocket-frame-memory.mjs "$kernel" --maximum-message
 ```
+
+The maximum-message mode uses the same eight connections and four pairs, with 32 MiB messages,
+the default 128 MiB frame reservation and a 4 GiB node cgroup. All modes keep the mailbox default.
 
 The measurement opens eight hibernatable connections from one tenant on `node-1`. The fixture
 sends one 512 KiB binary message per connection, two at a time, with a 2 MiB node reservation
@@ -470,7 +500,8 @@ file cache and other cgroup charges. It is measured separately from process RSS,
 resident shared pages. The client, control plane, storage and other containers are outside these
 readings. The reservation accounts for message bytes after the managed relay receives them.
 
-Three fresh ARM64 Docker Desktop runs on an Apple M4 used Linux 6.12.76, the release daemon from
+The following are historical 0.6.0 readings, before shared native sessions. Three fresh ARM64
+Docker Desktop runs on an Apple M4 used Linux 6.12.76, the release daemon from
 `4b8aa8f` and the verified `ad2ece2dcdd8` kernel series. All values are MiB.
 
 | Run | Daemon, parked baseline | Daemon, first fragments | Daemon, reservation held | Daemon, gate release to acknowledgements | Daemon, drained | Daemon, sampled peak | Container peak |
@@ -488,9 +519,10 @@ home admission and was refused with `1013 Durable Object socket wake refused`. T
 overload counter increased by one, the node frame-budget refusal count stayed at zero, and the
 reservation returned to zero. Daemon RSS went from 29.84 to 32.42 MiB and the container peaked at
 53.13 MiB. A separate 32 MiB pilot through the Worker's forwarded upgrade hit a Cap’n Proto traversal
-limit in ordinary workerd before the managed handoff. These observations cover the fixed local
-workloads above. Maximum-size delivery with default settings remains an acceptance item for
-[#61](https://github.com/coworkerd/coworkerd/issues/61).
+limit in ordinary workerd before the managed handoff. These observations apply to that historical
+pair, not the current shared-session mailbox. The current `--default-mailbox` check expects delivery
+of the 3 MiB message, and the [maximum-message cases](#maximum-websocket-messages) check 32 MiB
+text and binary delivery separately.
 
 The [database home benchmark](../../docs/database-home-benchmark.md) compares the published Object and native
 kernels through stateless Worker bindings. Its driver starts a single-node cluster for each side and records
