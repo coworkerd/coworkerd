@@ -1283,23 +1283,21 @@ public:
       tenant && tenant->defaultLimits.d1Queries ? tenant->defaultLimits.d1Queries : coworkerd::DEFAULT_D1_QUERY_LIMIT,
     };
   }
-  coworkerd::EgressDebit chargeEgress(const coworkerd::EgressInvocation& invocation) {
+  coworkerd::EgressCharge chargeEgress(const coworkerd::EgressInvocation& invocation) {
     const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
     const bool attached = tenants && (tenants->outbound(tenant) || tenants->outboundUnavailable(tenant));
     if (invocation.actorOwned) {
-      if (!invocation.durable || !invocation.invocationId.empty()) return coworkerd::EgressDebit::unknownSource;
-      if (!attached) return coworkerd::EgressDebit::charged;
-      if (!tenantUnavailable(tenant).empty() || tenants->outboundUnavailable(tenant))
-        return coworkerd::EgressDebit::outboundUnavailable;
-      auto source = desiredState.state().definition(
-          invocation.execution.worker + "@" + invocation.execution.version);
-      if (!source) return coworkerd::EgressDebit::outboundUnavailable;
-      if (invocationBudget(*source).remaining == 0) {
-        ++budgetRejections;
-        return coworkerd::EgressDebit::exhausted;
+      std::optional<coworkerd::InvocationBudget> rootBudget;
+      if (attached) {
+        auto source = desiredState.state().definition(
+            invocation.execution.worker + "@" + invocation.execution.version);
+        if (source) rootBudget = invocationBudget(*source);
       }
-      // The operation's root records its one debit when the policy is selected.
-      return coworkerd::EgressDebit::charged;
+      auto result = coworkerd::debitEgressActor(invocation, leases.find(invocation.invocationId),
+          attached, !tenantUnavailable(tenant).empty() || (tenants && tenants->outboundUnavailable(tenant)),
+          monotonicTimeMs(), rootBudget);
+      if (result.result == coworkerd::EgressDebit::exhausted) ++budgetRejections;
+      return result;
     }
     const auto result = coworkerd::debitEgressEvent(invocation, leases.find(invocation.invocationId),
         attached, tenants && tenants->outboundUnavailable(tenant), monotonicTimeMs());
@@ -1337,7 +1335,8 @@ public:
   };
   OutboundSelection allocateOutbound(const coworkerd::EgressInvocation& invocation,
       std::shared_ptr<const coworkerd::OutboundPolicyAttachment> attachment,
-      std::shared_ptr<coworkerd::OutboundEgressOperation> operation, double deadline) {
+      std::shared_ptr<coworkerd::OutboundEgressOperation> operation, double deadline,
+      const coworkerd::EgressCharge& charged) {
     auto unavailable = [](const char* reason) -> void {
       kj::throwFatalException(coworkerd::tagRpcError(KJ_EXCEPTION(FAILED, reason), "OUTBOUND_UNAVAILABLE"));
     };
@@ -1345,15 +1344,15 @@ public:
     auto parentId = invocation.invocationId;
     std::shared_ptr<OutboundActorRoot> actorRoot;
     if (invocation.actorOwned) {
-      if (!invocation.durable || !parentId.empty()) unavailable("invalid actor-owned outbound source");
+      if (!invocation.durable || !charged.actorBudget) unavailable("invalid actor-owned outbound source");
       const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
       if (!tenantUnavailable(tenant).empty()) unavailable("the outbound source tenant is unavailable");
       auto source = desiredState.state().definition(
           invocation.execution.worker + "@" + invocation.execution.version);
       if (!source) unavailable("the outbound source version is unavailable");
-      auto budget = invocationBudget(*source);
-      KJ_REQUIRE(budget.debit(false) == coworkerd::BudgetDebit::charged,
-          "the actor operation was admitted without a subrequest budget");
+      // Do not inspect or debit the named event again: it may have ended since
+      // admission, and it never owns or cancels this actor operation.
+      auto budget = *charged.actorBudget;
       auto reserved = reserve(true, invocation.execution.worker);
       if (reserved.refused) kj::throwFatalException(coworkerd::tagRpcError(
           KJ_EXCEPTION(OVERLOADED, reserved.refused->reason.c_str()), "OUTBOUND_LIMIT"));
@@ -12521,8 +12520,9 @@ int run(Launch launch) {
           route.policyWorker = context.attachment->config.worker;
           route.attachmentRevision = context.attachment->revision;
           route.policy = [&server, &httpOverCapnpFactory, invocation, attachment = context.attachment](
-              std::shared_ptr<coworkerd::OutboundEgressOperation> operation, double deadline) -> coworkerd::EgressPolicyDispatch {
-            auto selected = server.allocateOutbound(invocation, attachment, std::move(operation), deadline);
+              std::shared_ptr<coworkerd::OutboundEgressOperation> operation, double deadline,
+              const coworkerd::EgressCharge& charged) -> coworkerd::EgressPolicyDispatch {
+            auto selected = server.allocateOutbound(invocation, attachment, std::move(operation), deadline, charged);
             auto version = selected.version->versionId;
             return {kj::heap<OutboundPolicyHttpService>(server, httpOverCapnpFactory, std::move(selected)), std::move(version)};
           };

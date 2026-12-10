@@ -20,4 +20,19 @@ inline EgressDebit debitEgressEvent(const EgressInvocation& invocation, Invocati
       ? EgressDebit::exhausted : EgressDebit::charged;
 }
 
+// Answered-event work belongs to the actor, but a live governing event still
+// pays for its fetch. The returned root budget is immutable admission evidence.
+inline EgressCharge debitEgressActor(const EgressInvocation& invocation, InvocationLeaseState* lease,
+    bool attached, bool unavailable, double now, std::optional<InvocationBudget> rootBudget) {
+  if (!invocation.actorOwned || !invocation.durable ||
+      (lease && !lease->matchesExecution(invocation.execution))) return EgressDebit::unknownSource;
+  if (unavailable || (attached && !rootBudget)) return EgressDebit::outboundUnavailable;
+  if (lease && lease->live(now) && (!lease->requestLease || !lease->requestLease->isClosed())) {
+    if (lease->budget.debit(false) == BudgetDebit::subrequestsExhausted) return EgressDebit::exhausted;
+  } else if (attached && rootBudget->debit(false) == BudgetDebit::subrequestsExhausted) {
+    return EgressDebit::exhausted;
+  }
+  return {EgressDebit::charged, attached ? rootBudget : std::nullopt};
+}
+
 }  // namespace coworkerd

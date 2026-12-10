@@ -191,28 +191,32 @@ The policy itself has no second placement candidate: insufficient local capacity
 `EGRESS_FAILED: outbound-limit`. Its Service Bindings retain normal placement. The cost is one
 loaded copy of the policy on each node that runs a tenant to which it is attached.
 
-Durable Object outgoing work belongs to the event selected by the kernel at the time the
-operation starts:
+Durable Object outgoing ownership and budget accounting are separate:
 
-1. If its governing event is still running, it retains that event's depth, budget and deadline.
-   Expiration or cancellation while the handler is still running refuses the outgoing operation;
-   it does not create a new root.
-2. If that event has ended and a newer event of the object is running, it uses the newer event.
-3. If no event is running, the object owns the operation. This includes constructor-created
-   work, intervals created by completed requests, and later messages on an outgoing WebSocket.
-   Whether the creating event completed successfully or its client disconnected does not change
-   this rule.
+1. The kernel names the event governing the work in its async context, if that incoming request
+   still exists. It marks the operation `actorOwned` when that event has been answered, or when
+   there is no governing event. It never selects a newer, unrelated event. An HTTP/RPC result,
+   alarm result, or socket handler returning its promise answers the event for this purpose.
+2. Without the mark, the operation belongs to the named event, with its depth, budget and deadline.
+   An expired or closed lease refuses the operation when a policy is attached.
+3. With the mark, the object owns the operation, including constructor work, intervals and later
+   socket callbacks. An attached operation gets a new source root at depth zero and an independent
+   admission deadline, so its policy starts at depth one. If the named event's lease is still live,
+   that event pays the fetch debit and its exhausted budget refuses the operation. Otherwise the
+   fresh root's normal source-Worker budget pays one debit. The node records this choice once at
+   debit; an event ending before allocation cannot switch the payer or cancel the operation.
+   Without an attachment, a live named lease pays in the same way; with no live lease, direct
+   egress proceeds without an invocation debit, as before.
+4. A missing or expired lease without the native mark never authorizes a new root.
 
-The kernel derives this choice from native event lifetime and carries it in its private source
-header. The node validates the process token, generation and durable-process identity; a missing
-or expired invocation lease alone never authorizes actor ownership. Application request fields
-cannot select the kind. This ownership choice does not change the runtime's CPU attribution.
-Without an attachment, existing direct-egress behavior remains unchanged.
+The node validates the private source header's process token, generation and durable-process
+identity. The event ID and actor-owned mark may appear together. Application request fields cannot
+select the kind. This ownership choice does not change the runtime's CPU attribution. An unrelated
+request polling the same object cannot give the background call its deadline or cancel it when
+that request's client disconnects.
 
-Each actor-owned outgoing operation gets a new source root at depth zero, so the policy starts
-at depth one. The root uses the source Worker's normal subrequest budget and pays exactly one
-fetch debit. It charges the ordinary source invocation/admission metadata, source-tenant egress
-slot and request-start token. Its admission deadline is
+Each attached actor-owned operation charges the ordinary source invocation/admission metadata,
+source-tenant egress slot and request-start token. Its admission deadline is
 `now + min(leaseConfig.ttlMs, egress.timeoutMs)` (30 seconds at the defaults), including policy
 selection and response headers, without renewal by retries or descendants. The policy still
 gets its own normal invocation budget and a fresh version-pinned routing subtree.
@@ -426,8 +430,9 @@ Tests use local fixture services and cover:
   on the admitting node, local capacity refusal never tries a peer, and the policy's Service Bindings
   retain their normal placement. Include request/depth accounting and bounded streaming/cancellation.
 - Durable Object background work, owner replacement and activation during an already admitted stream.
-  A running event whose lease expired is refused; once its event ends, later work follows the newest
-  running event or the explicit actor-owned rule above. A missing lease alone never authorizes a root.
+  An unanswered event whose lease expired is refused. Answered-event work has actor ownership,
+  retains the live governing event's debit, and ignores newer unrelated requests. A missing lease
+  alone never authorizes a root.
 - Startup rejects the removed node configuration, and the example and migration instructions are
   exercised with the public API and `cowctl` commands.
 - Report outgoing-request latency and CPU with no attachment versus an attached policy that only

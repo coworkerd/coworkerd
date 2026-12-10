@@ -109,7 +109,7 @@ void intercept(const std::string& mode, bool wire = false) {
         EgressRoute route;
         route.policyWorker = "platform/policy";
         route.attachmentRevision = 37;
-        route.policy = [&](std::shared_ptr<OutboundEgressOperation>, double) -> EgressPolicyDispatch {
+        route.policy = [&](std::shared_ptr<OutboundEgressOperation>, double, const EgressCharge&) -> EgressPolicyDispatch {
           ++calls;
           if (mode == "timeout") kj::throwFatalException(tagRpcError(
               KJ_EXCEPTION(OVERLOADED, "fixture header deadline"), "OUTBOUND_TIMEOUT"));
@@ -249,7 +249,7 @@ void reservation(bool background) {
           route.privateNetwork = true;
           return route;
         }
-        route.policy = [&](std::shared_ptr<OutboundEgressOperation> value, double) -> EgressPolicyDispatch {
+        route.policy = [&](std::shared_ptr<OutboundEgressOperation> value, double, const EgressCharge&) -> EgressPolicyDispatch {
           operation = std::move(value);
           return {kj::heap<Policy>([&](const kj::HttpHeaders&, kj::HttpService::Response& response) -> kj::Promise<void> {
             if (!background) co_await physical();
@@ -322,7 +322,7 @@ void expiredEvent() {
       }, {}, {}, {}, [&](const EgressInvocation&) -> EgressRoute {
         EgressRoute route;
         route.policyWorker = "platform/policy";
-        route.policy = [&](std::shared_ptr<OutboundEgressOperation>, double) -> EgressPolicyDispatch {
+        route.policy = [&](std::shared_ptr<OutboundEgressOperation>, double, const EgressCharge&) -> EgressPolicyDispatch {
           ++policySelections;
           KJ_FAIL_REQUIRE("an expired event cannot select a policy or create an actor root");
         };
@@ -349,6 +349,78 @@ void expiredEvent() {
   KJ_REQUIRE(debitEgressEvent(event, nullptr, true, false, 99) == EgressDebit::expired);
 }
 
+void actorBudget() {
+  auto io = kj::setupAsyncIo();
+  NoNetwork network;
+  kj::HttpHeaderTable table;
+  EgressConfig config;
+  config.systemTrustStore = false;
+  for (bool attached : {false, true}) {
+    for (const std::string kind : {"live", "exhausted", "expired", "missing", "closed", "mismatch"}) {
+      InvocationLeaseState lease{"event-tree", InvocationBudget{3, 0}, 7,
+          kind == "expired" ? 100.0 : 101.0, {}, "fixture"};
+      lease.executionSource = InvocationExecutionSource{"customer/actor", "v1", "copy", 1};
+      lease.budgetHeld = true;
+      if (kind == "exhausted") lease.budget.remaining = 0;
+      if (kind == "mismatch") lease.executionSource->version = "other";
+      if (kind == "closed") {
+        lease.requestLease = std::make_shared<RequestLease>(io.provider->getTimer());
+        lease.requestLease->close();
+      }
+      unsigned policies = 0;
+      std::optional<EgressCharge> admission;
+      EgressService service(config, "fixture", network, io.provider->getTimer(), table,
+          [] { return std::vector<std::string>{}; },
+          [](const std::string& token) -> std::optional<EgressSource> {
+            if (token == "fixture") return EgressSource{"copy", 1, true};
+            return std::nullopt;
+          }, [&](const EgressInvocation& invocation) {
+            admission = debitEgressActor(invocation, kind == "missing" ? nullptr : &lease,
+                attached, false, 100, attached ? std::optional(InvocationBudget{3, 0}) : std::nullopt);
+            // End the event between debit and dispatch. Its payer must not change.
+            lease.expiresAtMonotonicMs = 99;
+            return *admission;
+          }, {}, {}, {}, [&](const EgressInvocation&) {
+            EgressRoute route;
+            if (attached) {
+              route.policy = [&](std::shared_ptr<OutboundEgressOperation>, double, const EgressCharge& charged) {
+                ++policies;
+                KJ_REQUIRE(charged.actorBudget.has_value());
+                KJ_REQUIRE(charged.actorBudget->remaining == (kind == "live" ? 3 : 2));
+                return EgressPolicyDispatch{kj::heap<Policy>([&](const kj::HttpHeaders&, kj::HttpService::Response& response) {
+                  auto output = response.send(200, "OK", kj::HttpHeaders(table), uint64_t{0});
+                  return kj::Promise<void>(kj::READY_NOW).attach(kj::mv(output));
+                }), "v1"};
+              };
+            }
+            return route;
+          });
+      kj::HttpHeaders headers(table);
+      headers.add("x-coworkerd-egress-source", kj::str(
+          "fixture {\"workerId\":\"customer/actor\",\"versionId\":\"v1\",\"invocationId\":\"",
+          kind == "missing" ? "" : "event", "\",\"actorOwned\":true}"));
+      kj::NullStream body;
+      Capture response;
+      service.request(kj::HttpMethod::GET, "http://127.0.0.1/", headers, body, response).wait(io.waitScope);
+      KJ_REQUIRE(admission.has_value());
+      if (kind == "exhausted") {
+        KJ_REQUIRE(response.status == 429 && admission->result == EgressDebit::exhausted);
+        KJ_REQUIRE(lease.budget.remaining == 0 && policies == 0);
+      } else if (kind == "mismatch") {
+        KJ_REQUIRE(response.status == 403 && admission->result == EgressDebit::unknownSource);
+        KJ_REQUIRE(lease.budget.remaining == 3 && policies == 0);
+      } else {
+        KJ_REQUIRE(admission->result == EgressDebit::charged);
+        KJ_REQUIRE(lease.budget.remaining == (kind == "live" ? 2 : 3));
+        KJ_REQUIRE(response.status == (attached ? 200 : 403));
+        KJ_REQUIRE(policies == (attached ? 1 : 0));
+        KJ_REQUIRE(admission->actorBudget.has_value() == attached);
+      }
+      KJ_REQUIRE(network.resolutions == 0 && network.connections == 0);
+    }
+  }
+}
+
 void sourceOwnership() {
   auto io = kj::setupAsyncIo();
   NoNetwork network;
@@ -360,7 +432,7 @@ void sourceOwnership() {
   for (const auto& test : {
       Case{true, "\"invocationId\":\"\",\"actorOwned\":true", true},
       Case{false, "\"invocationId\":\"\",\"actorOwned\":true", false},
-      Case{true, "\"invocationId\":\"event\",\"actorOwned\":true", false},
+      Case{true, "\"invocationId\":\"event\",\"actorOwned\":true", true},
       Case{true, "\"invocationId\":\"event\",\"actorOwned\":false", true},
       Case{false, "\"invocationId\":\"event\",\"actorOwned\":false", true},
       Case{true, "\"invocationId\":\"event\"", true},
@@ -396,6 +468,7 @@ int main(int argc, char** argv) {
   else if (mode == "private-grant" || mode == "without-private-grant") privateGrant(mode == "private-grant");
   else if (mode == "source-ownership") sourceOwnership();
   else if (mode == "expired-event") expiredEvent();
+  else if (mode == "actor-budget") actorBudget();
   else if (mode.ends_with("-wire")) intercept(mode.substr(0, mode.size() - 5), true);
   else intercept(mode);
 }
