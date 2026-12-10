@@ -18,8 +18,10 @@ a Worker's full name is `tenant/Worker`, so two tenants can each have a Worker c
 
 ## 1. Start the cluster (well under a minute)
 
+The commands below use the ARM64 package. For AMD64, replace `arm64` with `amd64` in the filenames and directory name. On Linux, you can use `sha256sum -c --ignore-missing SHA256SUMS` instead of `shasum`.
+
 ```bash
-shasum -a 256 -c --ignore-missing SHA256SUMS        # on Linux: sha256sum -c --ignore-missing SHA256SUMS
+shasum -a 256 -c --ignore-missing SHA256SUMS
 tar -xzf coworkerd-0.6.3-linux-arm64.tar.gz
 docker load -i coworkerd-0.6.3-linux-arm64-image.tar.gz
 cd coworkerd-0.6.3-linux-arm64
@@ -54,8 +56,10 @@ Tenant names and Worker names are lowercase letters, digits and `-`, start with 
 
 ## 3. Deploy the first Worker
 
+Copy the bundled example as below, or change into your own wrangler project directory before running `cowctl init`.
+
 ```bash
-cp -R "$COWORKERD_PACKAGE/examples/hello-world" ~/hello-world     # or go into your own wrangler project's directory
+cp -R "$COWORKERD_PACKAGE/examples/hello-world" ~/hello-world
 cd ~/hello-world
 cowctl init --tenant acme
 cowctl deploy
@@ -87,9 +91,11 @@ With more nodes, any ingress can receive a request. The normal stateless warm/ho
 
 ## 4. Logs
 
+`cowctl logs` prints the current logs. `cowctl logs --follow` keeps printing new entries; press Ctrl-C to end it before continuing.
+
 ```bash
 cowctl logs
-cowctl logs --follow          # keeps printing; Ctrl-C ends it
+cowctl logs --follow
 ```
 
 ```text
@@ -106,11 +112,13 @@ all tenants' lines on a node together are kept up to 64 MiB, past which the olde
 ```bash
 sed -i.orig 's/Hello from Coworkerd!/Hello again!/' src/index.js && rm src/index.js.orig
 cowctl deploy
-curl http://127.0.0.1:18080/acme/hello-world          # Hello again!
+curl http://127.0.0.1:18080/acme/hello-world
 cowctl versions
 cowctl rollback v1
-curl http://127.0.0.1:18080/acme/hello-world          # Hello from Coworkerd!
+curl http://127.0.0.1:18080/acme/hello-world
 ```
+
+The first request above returns `Hello again!`; the request after the rollback returns `Hello from Coworkerd!`.
 
 Each `deploy` is a new version (`v1`, `v2`, ...; `--version` names it yourself), and old versions are kept (the number of versions kept per Worker is a tenant quota; when it is full, delete old ones first with the API's `DELETE /v1/tenants/{t}/workers/{w}/versions/{v}`: `cowctl` has no command for it);
 `rollback <version>` makes it the active version again (again trial-loading first). `deploy --no-activate` only uploads, without switching and without a trial load (the version is trial-loaded when it is activated) and without a route (it refuses `--route`); switch to it later with `rollback`.
@@ -130,10 +138,10 @@ The `package` hashes identify the bundled files. The shown values are examples; 
 ```bash
 printf 'my-first-secret' | cowctl secret put API_KEY
 cowctl deploy --secret API_KEY
-curl http://127.0.0.1:18080/acme/hello-world/secret   # API_KEY has 15 characters
+curl http://127.0.0.1:18080/acme/hello-world/secret
 ```
 
-The deploy uses the edited source from step 5, so the Worker's root path serves `Hello again!` again. The rollback changed the active version, while the edited local file stayed in place.
+The `/secret` request returns `API_KEY has 15 characters`. The deploy uses the edited source from step 5, so the Worker's root path serves `Hello again!` again. The rollback changed the active version, while the edited local file stayed in place.
 
 A secret's value is read only from standard input (run directly in a terminal, it prompts for it without echoing) or from `--from-file`, with trailing whitespace removed; the secret-management responses show only its name, its length and when it was set. Worker code receives the plaintext and can print it in application logs; do not log secret values.
 In the cluster it is stored sealed with the cluster's secrets key: the control plane seals it, and opens it only to check that it opens, each time it evaluates or lists the tenant's Workers (a deployment, a rollback, `versions`, `secret list`); the nodes open it to hand it to the Worker.
@@ -159,12 +167,14 @@ cp -R "$COWORKERD_PACKAGE/examples/hello-world" ~/hello-world-beta
 cd ~/hello-world-beta
 cowctl init --tenant beta --token-file ~/.cowctl/beta-token
 cowctl deploy
-curl http://127.0.0.1:18080/beta/hello-world          # Hello from Coworkerd!
-curl http://127.0.0.1:18080/acme/hello-world          # Hello again! (from step 6)
-curl http://127.0.0.1:18080/acme/hello-world/secret   # API_KEY has 15 characters
+curl http://127.0.0.1:18080/beta/hello-world
+curl http://127.0.0.1:18080/acme/hello-world
+curl http://127.0.0.1:18080/acme/hello-world/secret
 cd ~/hello-world
-cowctl versions --tenant beta                          # acme's credential: FORBIDDEN
+cowctl versions --tenant beta
 ```
+
+The three requests above return `Hello from Coworkerd!` for beta, `Hello again!` for acme (from step 6), and `API_KEY has 15 characters` for acme's secret endpoint. The final `versions --tenant beta` command uses acme's credential and is expected to fail with `FORBIDDEN`.
 
 The two tenants each have a `hello-world` with the same name, without affecting each other: routes, versions, secrets, logs and usage are each their own. A tenant credential acts only on its own tenant;
 touching another tenant gets `403 FORBIDDEN`.
@@ -220,9 +230,11 @@ each example's own `README.md` gives these commands for it.
 
 ## 11. Cleaning up
 
+Check the control plane, desired-state revisions and nodes with `cowctl status`. The Compose command then stops the cluster and deletes all its data.
+
 ```bash
-cowctl status                                                       # the control plane, the desired state's revisions, the nodes
-(cd "$COWORKERD_PACKAGE/docker" && docker compose --profile cluster down -v)   # stop and delete all data
+cowctl status
+(cd "$COWORKERD_PACKAGE/docker" && docker compose --profile cluster down -v)
 ```
 
 ```text
