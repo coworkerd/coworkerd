@@ -156,11 +156,25 @@ export async function outboundWorker(cluster) {
     assert.equal(ordinary.source.tenant, platform.name);
     assert.equal(ordinary.source.worker, `${platform.name}/${op === 'binding' ? 'helper' : 'policy'}`);
   }
+  const policyTerminations = async () => {
+    const counts = {cpu: 0, memory: 0};
+    for (const current of cluster.nodes) {
+      const {processes} = await cluster.state(current);
+      assert.ok(Array.isArray(processes.workerCpuStats));
+      assert.ok(Array.isArray(processes.workerMemoryStats));
+      for (const [kind, rows] of [['cpu', processes.workerCpuStats], ['memory', processes.workerMemoryStats]]) {
+        counts[kind] += rows.find(row => row.workerId === `${platform.name}/policy`)?.terminatedRequests ?? 0;
+      }
+    }
+    return counts;
+  };
+  const beforeCpu = await policyTerminations();
   assert.equal((await call(node, first, 'cpu')).error, 'EGRESS_FAILED: outbound-limit');
   const childLogs = await workerLogs(cluster);
-  const cpuLogs = childLogs + await cluster.compose(['logs', '--no-color', '--no-log-prefix', ...cluster.nodes]);
   assert.ok(childLogs.includes('outbound-policy-cpu-started'), 'the limited policy entered its handler');
-  assert.ok(cpuLogs.includes('CPU_LIMIT_EXCEEDED'), 'the native CPU limit was observed');
+  await eventually('the policy has exactly one native CPU termination and no memory termination', async () => {
+    assert.deepEqual(await policyTerminations(), {cpu: beforeCpu.cpu + 1, memory: beforeCpu.memory});
+  });
   await cluster.deploy(platform, 'policy', policySource('v2'), {version: 'v2', wrangler});
   // The deployment command waits for activation. Wait for the selected version
   // to appear before making the assertions about the next customer fetch.
