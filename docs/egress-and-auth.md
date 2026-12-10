@@ -129,9 +129,12 @@ For `PATCH /v1/tenants/{t}`, omission preserves the current value; `outbound: nu
 attachment; an object replaces the whole attachment, including its parameters. An `egress`
 object changes only the fields it names; `privateNetwork` must be boolean. `egress: null` is
 invalid. Tenant credentials cannot write either field: the existing administrator check on
-create/PATCH remains before mutation. GET and list responses include the effective values.
-Parameters are configuration visible through the tenant record, not a secret store; credentials
-belong in the outbound Worker's own secret bindings.
+create/PATCH remains before mutation. Administrator GET/list responses include the full effective
+values. A tenant credential reading its own record sees `outbound: { "attached": true }` (or
+`{ "attached": false }`) and `egress: { "privateNetwork": false }`, with the effective grant value.
+It never receives `worker`, `entrypoint` or `params`. This is an authorization-specific response
+projection, not the stored record or an accepted write shape. Credentials still belong in the
+outbound Worker's own secret bindings, rather than its administrator-readable parameters.
 
 The fields live in `TenantRecord` inside the existing tenant manifest. The conditional manifest
 write and tenant-index revision publish them together. Nodes obtain them through `TenantView`;
@@ -140,7 +143,11 @@ malformed attached policy must not decode as an absent policy. The legacy file b
 has no tenant records, uses the node's default policy and cannot attach an outbound Worker.
 
 The API validates the reference's shape but does not require an active version at write time.
-A platform can attach a policy before deploying it; calls remain closed until it is available.
+If an active version exists, it also checks parameter names against that version's variables,
+secrets and bindings; a collision rejects the write with `409 CONFLICT` naming the key, before
+changing the record. A platform can attach a policy before deploying it; calls remain closed
+until it is available. Selection repeats the collision check because a later activation can
+change the target's bindings.
 Deleting or deactivating the target leaves the attachment in place and makes calls fail closed.
 Tenant deletion follows the existing rule that deleting tenants start no work.
 
@@ -176,15 +183,43 @@ An outbound dispatch uses a new routing subtree with the selected policy version
 Service Binding dependency closure. Its initial depth is the caller's depth plus one and its
 lifetime is bounded by the caller and the egress deadline. This permits selection of the current
 policy without mutating the caller's existing version-pin table. All subsequent dispatches in
-that subtree follow the ordinary pin checks. Cancellation of the outgoing request cancels the
-policy execution and releases its routing, body and admission credits.
+that subtree follow the ordinary pin checks. Cancellation withdraws pending dispatch or begins
+the existing bounded drain for an admitted policy; completion releases its routing, body and
+admission credits. Descendants cannot extend the original cancellation deadline.
 
-For Durable Object work between incoming events, the implementation must provide an actor-owned,
-bounded execution context tied to its owner generation. The present `fromDurableProcess` fallback
-in `chargeEgress()` is not enough authority to create a new invocation with a depth and deadline.
-An expired ordinary invocation stays rejected; a missing durable execution context fails closed.
-This requires a kernel/product protocol change, with tests for event completion, retained I/O,
-owner replacement and cancellation.
+Durable Object work still associated with an incoming event retains that event's depth, budget
+and lifetime, including its asynchronous continuations. An expired event is not promoted to a
+new root. Truly actor-owned work between events needs a separate protocol, delivered after the
+ordinary/event-associated path:
+
+- On actor activation, the kernel registers a revocable actor context with the owning node over
+  its authenticated process channel. Its identity includes the Worker/version, object/home,
+  owner epoch, process generation and actor incarnation. The native actor lifetime owns it;
+  application fields and a stale invocation ID cannot select it.
+- Each outgoing operation started from that context asks the node for one new root lease, at
+  depth zero, so its policy starts at depth one. The root has the source Worker's normal
+  subrequest budget and pays the outgoing request's one debit. The admission deadline is
+  `now + min(leaseConfig.ttlMs, egress.timeoutMs)` (30 seconds at the defaults), including policy
+  selection and response headers. It is not refreshed by retries or descendants.
+- Before admission, the node verifies the live process token and generation, registered actor
+  incarnation and current owner epoch, active tenant, explicit actor-owned operation kind,
+  depth/budget and deadline, then reserves the ordinary egress and invocation resources. The
+  operation kind is attached by the kernel to actor work when that work is created; a missing
+  or expired event lease does not manufacture it. The existing `fromDurableProcess` fallback
+  in `chargeEgress()` is insufficient and cannot admit a policy dispatch.
+- After headers, the operation's specific body or WebSocket retains the root `RequestLease`,
+  rather than granting an actor an indefinitely reusable invocation. Body reads keep the
+  existing egress timeout; a live WebSocket has the existing no-message-timeout behavior.
+  Completion or cancellation ends that operation's lease; any policy cleanup has at most the
+  existing 30-second drain interval, without renewal. Actor shutdown/reset, owner replacement,
+  process death or loss of the owning channel revokes the context and all its operations.
+  The node charges each retained lease, descriptor and byte; no unowned or unbounded task queue
+  is introduced.
+
+Until that second step is present, a between-events fetch with an attachment rejects with
+`EGRESS_FAILED: outbound-unavailable`. It never takes the direct-egress fallback. This boundary
+is tested explicitly; ordinary expired leases also remain rejected. The completed feature tests
+event completion, retained I/O, stale actor incarnations, owner replacement and cancellation.
 
 ### Parameters and the Worker environment
 
@@ -197,8 +232,9 @@ The node also supplies `env.COWORKERD_OUTBOUND_SOURCE`:
 
 The source describes the immediate calling Worker, including a Durable Object's owning Worker.
 The reserved key cannot appear in `params`. Parameter names must not collide with the target's
-configured variables, secrets or bindings; a collision discovered when selecting a version fails
-before the handler starts. A later target deployment is checked again.
+configured variables, secrets or bindings. The API checks a currently active target on write
+(`409 CONFLICT` with the key), and selection checks again before the handler starts. A later
+target deployment is checked again.
 
 These values must be an invocation-owned environment overlay. The kernel constructs a fresh JSON
 copy for the handler's `env` argument, or the named `WorkerEntrypoint` instance's `this.env`, while
@@ -233,13 +269,26 @@ CPU, memory and subrequest limits, and its CPU/request usage belongs to its own 
 fetches consume its own subrequest budget. Each policy dispatch adds one nesting level, including
 when the policy uses no network.
 
-Node-wide `egress.concurrency` and `egress.requestsPerSecond` remain per-tenant/node limits. The
-incoming customer request holds its egress slot through the returned body or WebSocket; a policy's
-network fetch holds a slot for the policy tenant. These are distinct operations, including when the
-two tenants are the same, and limits never turn into an unbounded queue. Parameters, routing state
-and streaming buffers count against existing node/child resource budgets. Network bytes are metered
-once, at the actual policy-point connection, to the tenant making that connection; the internal
-customer-to-policy transfer is not a second set of network egress bytes.
+Node-configured `egress.concurrency` and `egress.requestsPerSecond` remain per-tenant/node limits.
+A connection made in the outbound role is counted on the **source tenant**, not the policy tenant,
+for both limits and for `egressBytes`. The customer's original request holds one slot through its
+returned body or WebSocket and consumes one request-start token. Its first policy connection uses
+that existing reservation; it does not charge either limit twice. Every additional connection
+started by that policy operation needs another source-tenant request-start token and a further
+source-tenant slot until that connection ends. A policy that returns without connecting still
+made one customer request, but generates no network bytes.
+
+The admission node owns these reservations. The outbound descriptor carries a node-owned,
+operation-scoped accounting capability, so a policy placed on another node can claim the first
+reservation once and request further credits from the same owner. A tenant name in a header is
+not a credit. Losing that owner closes the operation; it cannot fall back to an unaccounted fetch.
+The network node still charges its own physical descriptor/byte budgets and applies the policy
+Worker's network permissions. It meters actual body/WebSocket bytes once to the source tenant;
+the internal customer-to-policy transfer is not counted again. The authenticated source and credit
+owner travel with retained policy I/O, but are not inherited by an ordinary Service Binding callee.
+Parameters, routing state, credits and streaming buffers also count against node/child budgets.
+Limits never turn into an unbounded queue. Thus customers do not collapse into the policy tenant's
+egress limit, while the policy's CPU, invocation count and own subrequest budget remain its own.
 
 The policy receives the original request URL, method, headers and streaming body, after removal of
 private transport headers. Its delivered Request has `redirect: "manual"`, as an incoming fetch event
@@ -285,8 +334,9 @@ the example can read `env.params_object` and return `fetch(request)`. Difference
 - Cloudflare attaches an outbound Worker through a dispatch namespace and supplies values from
   `dispatcher.get()`. Coworkerd attaches it to a tenant and supplies administrator-stored JSON;
   dispatch namespaces and caller-selected outbound arguments are not added here.
-- Cloudflare's current documentation excludes requests originating from Durable Objects.
-  Coworkerd deliberately includes their global fetches, as required by this design.
+- Cloudflare's exclusion list says: "From Durable Objects." This quotes that list without
+  inferring additional rules about its channels. Coworkerd's explicit rule is that a Durable
+  Object's global `fetch()` goes through its tenant's policy; calls to a Durable Object do not.
 - The source metadata key and private-network grant are Coworkerd interfaces. Cloudflare does
   not promise this metadata object. Parameter availability is the entrypoint scope described above.
 - Only bindings Coworkerd already supports keep their own channels. This change does not add
@@ -303,23 +353,54 @@ to customer tenants. The guide must explain that a host-name allowlist in policy
 replacement for DNS-pinned address classification at the node. The old per-tenant rate overrides
 have no direct replacement in this change; retain the cluster limits or implement application policy.
 
-Old binaries ignore new tenant-record fields, so a mixed old/new serving fleet cannot enforce this
-policy safely. The initial migration requires withdrawing old nodes before enabling attachments;
-a rollback must also remove the new policy configuration and restore the previous node rules before
-old nodes serve. The release procedure must make this breaking transition explicit rather than
-claim rolling compatibility from the record decoder's tolerance of unknown fields.
+An old node ignores the new tenant-record fields. An old control plane also decodes them leniently
+and drops them when it next rewrites the record. Migration therefore upgrades **all control-plane
+writers first**, with tenant mutations paused during their replacement; no old writer may remain
+or be brought back after the new fields are used. Then upgrade nodes while retaining the old lists,
+withdraw all old serving nodes, deploy the policies and set grants/attachments, and verify every
+node's observed revision. Only then remove the node lists with the final implementation step.
+The final release's node rejects any remaining `egress.tenants` key; deployments upgrading straight
+from the old release withdraw old nodes and translate configuration during that maintenance window.
+
+A rollback pauses tenant mutations, removes the new fields through the new control plane, restores
+the old node rules, and only then returns old control-plane writers and old nodes to service. A
+mixed old/new serving fleet cannot enforce attachments safely. The release procedure describes this
+breaking transition, rather than claiming rolling compatibility from tolerant record decoding.
 
 ### Implementation and acceptance
 
-The design lands before executable changes. Delivery then covers the common tenant codec and API/CLI,
-node policy selection/admission, the kernel's trusted execution context and environment overlay,
-removal of the old lists, the example, and the control-plane/install/compatibility/error documentation.
-The product and kernel changes travel as a reviewed pair through the normal kernel publication gate.
+The design lands first. Implementation is split in this order; the kernel work is opened early
+and all its changes are validated and published in **one** kernel archive:
+
+1. Product record/API/CLI PR: codec bounds, administrator writes, tenant response projection and
+   active-target collision checks. It preserves the old node lists. The runtime cannot claim support
+   yet: this PR is reviewed first but is not merged as a standalone attachment-writing API. It
+   joins the routing/pin integration in step 3, so `main` cannot accept an attachment and ignore it.
+2. Kernel PR, with the corresponding product routing PR reviewed alongside it: invocation-scoped
+   outbound role, trusted source/credit descriptor, environment overlay, ordinary and event-associated
+   Durable Object dispatch, accounting and cancellation. Product routing requires this kernel; its
+   interim between-events case rejects as specified above. The new field must not be activated on
+   an old runtime. Old lists remain for tenants without an attachment during this transition.
+3. Add the actor registration and per-operation context to that **same open kernel PR**, with its
+   product-side validation, revocation and background cases in the routing PR. This is a second
+   implementation step, not a second kernel publication. Complete the paired local gate and publish
+   one archive; land the product record/API/CLI, routing and pin together through the usual
+   publication process. The record tests themselves do not need the new kernel; enabling the API does.
+4. Final product PR: remove `egress.tenants[]` and all its parsing/enforcement/overrides, add the
+   startup migration error, and complete the example and control-plane/install/compatibility/error
+   guides and release notes. It depends on the already pinned kernel; it needs no new archive.
+   The feature is complete only after this step. `main` always has the old lists or the working
+   replacement, and the final source retains no legacy per-tenant list fallback.
+
+Each PR includes its focused tests. No record-only or interim routing state is advertised as the
+finished feature, and the unsupported between-events path is never silently sent directly.
 
 Tests use local fixture services and cover:
 
-- Record create/read/update/clear/omit behavior, malformed data and administrator-only writes.
-  Codec and authorization mutations must make their corresponding tests fail.
+- Record create/read/update/clear/omit behavior, malformed data, administrator-only writes, tenant
+  response projection and parameter collisions at write and selection. Codec and authorization
+  mutations must make their corresponding tests fail. An old writer's destructive re-encoding is
+  covered by the upgrade procedure's precondition.
 - One policy shared by two tenants and overlapping calls with different source identities/parameters,
   including named and default entrypoints, both module registries and retained asynchronous work.
 - The example allows a private fixture for its attached customer while an unattached customer is
@@ -330,7 +411,14 @@ Tests use local fixture services and cover:
 - Outbound role is limited to the admitted invocation; ordinary routes and Service Binding callees
   use their normal policies. Caller fields supplied as application data cannot replace trusted source
   fields. Mutations removing the closed-failure and source-selection checks fail the relevant tests.
-- Request/subrequest/depth accounting, bounded streaming, cancellation, Durable Object background
-  work, owner replacement and activation during an already admitted stream.
+- Source-tenant byte/concurrency/rate accounting with two customers sharing a policy and with policy
+  fan-out; the first connection uses the caller's credit once, extra connections consume extra credits,
+  and the policy retains its own CPU/request/subrequest accounting. Include remote placement and
+  accounting-owner loss, plus request/depth accounting and bounded streaming/cancellation.
+- Durable Object background work, the interim closed failure, owner replacement and activation during
+  an already admitted stream; no stale event continuation receives a new root or renewed deadline.
 - Startup rejects the removed node configuration, and the example and migration instructions are
   exercised with the public API and `cowctl` commands.
+- Report outgoing-request latency and CPU with no attachment versus an attached policy that only
+  forwards, using the same fixture, source pair and limits. This is a reading in the implementation
+  PR, with workload and sampling conditions stated; there is no performance acceptance threshold.
