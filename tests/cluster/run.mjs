@@ -6,7 +6,7 @@ import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAd
   webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
-import { outboundWorker, outboundWorkerLifetime, outboundWorkerOptions } from './outbound-worker.mjs';
+import { outboundWorker, outboundWorkerLifetime, outboundWorkerOptions, outboundWorkerResources, outboundResourceOptions } from './outbound-worker.mjs';
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementHopLimit, ingressPlacementSaturation, ingressPlacementAllBusy,
   ingressPlacementUnrelatedStreams, placementHoldBudget, placementHoldWorker,
   placementHopDescriptorLimit, placementStreamWorker } from './ingress-placement.mjs';
@@ -422,7 +422,7 @@ async function main(args) {
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
     `Cases: ${[...names, 'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
       'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting',
-      'live-request-lease-capacity', 'outbound-worker', 'outbound-worker-lifetime', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
+      'live-request-lease-capacity', 'outbound-worker', 'outbound-worker-lifetime', 'outbound-worker-resources', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
   ].join('\n');
   if (args[0] === '--help' && args.length === 1) return console.log(help);
   const invalid = () => {
@@ -446,6 +446,8 @@ async function main(args) {
   } else if (args.length === 2 && !list && ['outbound-worker', 'outbound-worker-lifetime'].includes(selection)) {
     suites = [{ selected: [[selection, selection === 'outbound-worker' ? outboundWorker : outboundWorkerLifetime]],
       options: outboundWorkerOptions }];
+  } else if (args.length === 2 && !list && selection === 'outbound-worker-resources') {
+    suites = [{ selected: [[selection, outboundWorkerResources]], options: outboundResourceOptions }];
   } else if (args.length === 2 && !list && selection === 'websocket-admission-accounting') {
     suites = [{ selected: [[selection, webSocketAdmissionAccounting]], options: webSocketAdmissionOptions }];
   } else if (args.length === 2 && !list && selection === 'live-request-lease-capacity') {
