@@ -460,14 +460,20 @@ added connection for the daemon and ordinary workerd process on each measured no
 
 ### Threaded WebSocket message memory
 
-Run the two fixed local checks with cgroup v2. The first measures a bounded workload. The second
+Run the fixed local checks with cgroup v2. The first measures a bounded workload. The second
 checks that a 3 MiB payload reaches the handler with the default descriptor mailbox and frame
 budget; the payload is not part of the mailbox's 2 MiB descriptor allowance.
 
 ```sh
 node tests/cluster/websocket-frame-memory.mjs "$kernel"
 node tests/cluster/websocket-frame-memory.mjs "$kernel" --default-mailbox
+node tests/cluster/websocket-frame-memory.mjs "$kernel" --maximum-message
 ```
+
+The maximum-message mode uses the same eight connections and four pairs, with 32 MiB messages,
+the default 128 MiB frame reservation and a 4 GiB node cgroup. All modes keep the mailbox default.
+The [shared-session acceptance record](../../docs/websocket-frame-delivery.md) includes the current
+measurements and the separate low-capacity refusal; the historical readings below remain unchanged.
 
 The measurement opens eight hibernatable connections from one tenant on `node-1`. The fixture
 sends one 512 KiB binary message per connection, two at a time, with a 2 MiB node reservation
