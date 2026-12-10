@@ -90,6 +90,59 @@ async function moduleRegistrySelection(cluster) {
   }
 }
 
+// A deployed Worker with nodejs_compat reads its own modules as read-only files under /bundle
+// on both module registries, cannot modify /bundle, and keeps /tmp writable.
+async function bundleFs(cluster) {
+  const tenant = await cluster.tenant('bundle-fs-test');
+  const noteText = 'deployed-bundle-note\nsecond-line';
+  const binaryBytes = Buffer.from([0x00, 0x11, 0x7f, 0x80, 0xfe, 0xff]);
+  const source = `import fs from 'node:fs';
+export default {
+  fetch() {
+    const catchCode = (fn) => { try { fn(); return 'ok'; } catch (e) { return e.code || e.message; } };
+    fs.writeFileSync('/tmp/bundle-fs-scratch.txt', 'tmp-ok');
+    const tmp = fs.readFileSync('/tmp/bundle-fs-scratch.txt', 'utf8');
+    fs.unlinkSync('/tmp/bundle-fs-scratch.txt');
+    return Response.json({
+      esmHasMarker: fs.readFileSync('/bundle/index.js', 'utf8').includes('bundle-fs-scratch'),
+      note: fs.readFileSync('/bundle/sub/note.txt', 'utf8'),
+      bin: Array.from(fs.readFileSync('/bundle/sub/raw.bin')),
+      writeErr: catchCode(() => fs.writeFileSync('/bundle/new.txt', 'x')),
+      unlinkErr: catchCode(() => fs.unlinkSync('/bundle/sub/note.txt')),
+      tmp,
+      tmpGone: !fs.existsSync('/tmp/bundle-fs-scratch.txt'),
+    });
+  },
+};
+`;
+  const files = {
+    'sub/note.txt': noteText,
+    'sub/raw.bin': binaryBytes,
+  };
+  const selections = [
+    ['legacy', { compatibility_date: '2026-11-16', compatibility_flags: ['nodejs_compat'], no_bundle: true, find_additional_modules: true }],
+    ['current', { compatibility_date: '2026-11-17', compatibility_flags: ['nodejs_compat'], no_bundle: true, find_additional_modules: true }],
+  ];
+  for (const [name, wrangler] of selections) {
+    await cluster.deploy(tenant, name, source, { wrangler, files });
+    await eventually(`${name} reads /bundle on all three ingresses`, async () => {
+      const observed = await Promise.all(
+        cluster.nodes.map(node => request(cluster.urls[node], `/${tenant.name}/${name}`)));
+      for (const answer of observed) {
+        assert.equal(answer.status, 200, JSON.stringify(answer));
+        const body = JSON.parse(answer.text);
+        assert.equal(body.esmHasMarker, true, answer.text);
+        assert.equal(body.note, noteText, answer.text);
+        assert.deepEqual(body.bin, Array.from(binaryBytes), answer.text);
+        assert.notEqual(body.writeErr, 'ok', answer.text);
+        assert.notEqual(body.unlinkErr, 'ok', answer.text);
+        assert.equal(body.tmp, 'tmp-ok', answer.text);
+        assert.equal(body.tmpGone, true, answer.text);
+      }
+    });
+  }
+}
+
 async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
   const [node, otherNode] = cluster.nodes;
   const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
@@ -6158,7 +6211,7 @@ export const cases = { 'version-provenance': versionProvenance, deployment, 'tri
   'version-upload-limits': versionUploadLimits, 'version-activation-concurrency': versionActivationConcurrency,
   'node-module-verdicts': nodeModuleVerdicts,
   'node-module-guide': nodeModuleGuide,
-  'module-registry-selection': moduleRegistrySelection, 'sql-atomicity': sqlAtomicity,
+  'module-registry-selection': moduleRegistrySelection, 'bundle-fs': bundleFs, 'sql-atomicity': sqlAtomicity,
   'invocation-budgets': invocationBudgets, 'd1-invocation-budgets': d1InvocationBudgets, 'cpu-isolation': cpuIsolation,
   'process-replacement': processReplacement, 'log-quota': logQuota,
   'durable-takeover': durableTakeover };
