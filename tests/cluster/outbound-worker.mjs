@@ -540,3 +540,141 @@ export async function outboundWorkerColdCancel(cluster) {
     await Promise.allSettled([pending]);
   }
 }
+
+const actorPolicy = `export default {async fetch(request, env) {
+  const path = new URL(request.url).pathname;
+  console.log('outbound-actor-policy:' + path);
+  if (path === '/pending') {
+    await scheduler.wait(60_000);
+    return new Response('unexpected completion');
+  }
+  if (path === '/body') return new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode('started')); },
+    async pull(controller) { await scheduler.wait(60_000); controller.close(); },
+  }));
+  if (path === '/socket' || path === '/socket-hold') {
+    const [client, socket] = Object.values(new WebSocketPair());
+    socket.accept();
+    if (path === '/socket') setTimeout(() => socket.send('later'), 1500);
+    socket.addEventListener('close', event => {
+      console.log('outbound-actor-policy-socket-closed:' + path);
+      if (event.code !== 1006) socket.close(event.code, event.reason);
+    });
+    return new Response(null, {status: 101, webSocket: client});
+  }
+  return Response.json({source: env.COWORKERD_OUTBOUND_SOURCE, path});
+}};`;
+
+const actorCaller = `import { DurableObject } from 'cloudflare:workers';
+export class Background extends DurableObject {
+  instance = crypto.randomUUID();
+  mode = '';
+  constructor(ctx, env) {
+    super(ctx, env);
+    setTimeout(() => {
+      if (this.mode === 'constructor') this.probe('constructor');
+    }, 1500);
+  }
+  async probe(kind) {
+    try {
+      const result = await (await fetch('http://unresolved.invalid/probe-' + kind)).json();
+      console.log('outbound-actor-result:' + JSON.stringify({kind, instance: this.instance, result}));
+    } catch (error) {
+      console.log('outbound-actor-result:' + JSON.stringify({kind, instance: this.instance, error: error.message}));
+    }
+  }
+  async hold(kind) {
+    try {
+      const response = await fetch('http://unresolved.invalid/' + kind,
+        kind.startsWith('socket') ? {headers: {Upgrade: 'websocket'}} : {});
+      if (response.webSocket) {
+        this.socket = response.webSocket;
+        this.socket.accept();
+        console.log('outbound-actor-held:' + kind + ':' + this.instance);
+      } else {
+        this.reader = response.body.getReader();
+        await this.reader.read();
+        console.log('outbound-actor-held:' + kind + ':' + this.instance);
+        await this.reader.read();
+      }
+    } catch (error) {
+      console.log('outbound-actor-hold-error:' + kind + ':' + error.message);
+    }
+  }
+  async fetch(request) {
+    const path = new URL(request.url).pathname.split('/').at(-1);
+    if (path === 'reset') this.ctx.abort('reset outbound actor fixture');
+    this.mode = path;
+    if (path === 'interval') {
+      const timer = setInterval(() => { clearInterval(timer); this.probe('interval'); }, 1500);
+    } else if (path === 'socket-message') {
+      const response = await fetch('http://unresolved.invalid/socket', {headers: {Upgrade: 'websocket'}});
+      if (!response.webSocket) throw new Error('policy did not upgrade');
+      this.socket = response.webSocket;
+      this.socket.accept();
+      this.socket.addEventListener('message', async event => {
+        await this.probe('socket-message');
+        this.socket.close(1000, 'done');
+      });
+    } else if (['pending', 'body', 'socket-hold'].includes(path)) {
+      setTimeout(() => this.hold(path), 1500);
+    }
+    return Response.json({instance: this.instance});
+  }
+}
+export default {fetch(request, env) {
+  const url = new URL(request.url);
+  return env.BACKGROUND.getByName(url.searchParams.get('object') ?? 'default').fetch(request);
+}};`;
+
+// The observations use logs and node state, so no polling request can lend a
+// live event to the between-events operations under test.
+export async function outboundWorkerActor(cluster) {
+  const platform = await cluster.tenant('outbound-actor-policy');
+  const customer = await cluster.tenant('outbound-actor-source');
+  await cluster.deploy(platform, 'policy', actorPolicy);
+  await cluster.deploy(customer, 'caller', actorCaller, {wrangler: {
+    durable_objects: {bindings: [{name: 'BACKGROUND', class_name: 'Background'}]},
+    migrations: [{tag: 'v1', new_sqlite_classes: ['Background']}],
+  }});
+  await patchTenant(cluster, customer, {outbound: {worker: `${platform.name}/policy`}});
+  const node = cluster.nodes[0];
+  const call = (kind, object = kind) => request(cluster.urls[node],
+    `/${customer.name}/caller/${kind}?object=${object}`, {timeout: 10_000});
+  const released = () => eventually('actor operation resources return', async () => {
+    const state = await cluster.state(node);
+    assert.equal(state.egress.tenants[customer.name]?.inFlight ?? 0, 0);
+    assert.equal(state.processes.invocationDescriptors.egressUpstream, 0);
+    assert.equal(state.processes.nativeExecutionMemory.egressBytes, 0);
+  }, {timeout: 40_000});
+  for (const kind of ['constructor', 'interval', 'socket-message']) {
+    const {instance} = json(await call(kind), 200, `start ${kind}`);
+    const result = await eventually(`${kind} fetch completes after its creating request`, async () => {
+      const lines = (await workerLogs(cluster)).split('\n');
+      const prefix = 'outbound-actor-result:';
+      const found = lines.filter(line => line.startsWith(prefix))
+        .map(line => JSON.parse(line.slice(prefix.length)))
+        .find(row => row.kind === kind && row.instance === instance);
+      assert.ok(found);
+      return found;
+    }, {timeout: 10_000});
+    assert.equal(result.error, undefined, JSON.stringify(result));
+    assert.deepEqual(result.result, {path: `/probe-${kind}`,
+      source: {tenant: customer.name, worker: `${customer.name}/caller`, version: 'v1'}});
+    await released();
+  }
+  for (const kind of ['pending', 'body', 'socket-hold']) {
+    const {instance} = json(await call(kind), 200, `start retained ${kind}`);
+    await eventually(`actor ${kind} operation is open before reset`, async () => {
+      const logs = await workerLogs(cluster);
+      assert.ok(logs.includes(kind === 'pending' ? 'outbound-actor-policy:/pending' :
+        `outbound-actor-held:${kind}:${instance}`));
+      assert.equal((await cluster.state(node)).egress.tenants[customer.name].inFlight, 1);
+    }, {timeout: 4000, interval: 50});
+    const reset = await call('reset', kind);
+    assert.equal(reset.status, 503, JSON.stringify(reset));
+    await released();
+    const replacement = json(await call('identity', kind), 200, `replacement after ${kind} reset`);
+    assert.notEqual(replacement.instance, instance, 'reset replaces the actor that owned the operation');
+  }
+}
