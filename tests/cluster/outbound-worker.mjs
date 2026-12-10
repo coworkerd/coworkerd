@@ -315,6 +315,7 @@ export async function outboundWorkerLifetime(cluster) {
     const actor = await open('actor');
     const event = await open('stream-event');
     const echo = async (socket, text) => {
+      assert.equal(socket.readyState, WebSocket.OPEN, `the ${text} echo still has an open socket`);
       const message = next(socket, 'message');
       socket.send(text);
       assert.equal((await message)[0].toString(), 'policy:' + text);

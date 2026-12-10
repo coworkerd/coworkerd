@@ -8485,7 +8485,7 @@ public:
     auto opened = co_await server.clock().timeoutAfter(remaining, kj::mv(opening));
     auto http = opened.dispatcher.getHttpServiceRequest().send();
     auto service = factory.capnpToKj(http.getHttp());
-    PolicyResponse tracked(response, outcome);
+    PolicyResponse tracked(response, outcome, lease);
     auto call = service->request(method, url, headers, body, tracked).catch_(
         [result = outcome](kj::Exception&& error) -> kj::Promise<void> {
       const auto code = result->code.empty() ? rpcFailureCode(error) : result->code;
@@ -8519,7 +8519,9 @@ private:
   }
   class PolicyResponse final: public Response {
   public:
-    PolicyResponse(Response& inner, std::shared_ptr<Outcome> outcome): inner(inner), outcome(std::move(outcome)) {}
+    PolicyResponse(Response& inner, std::shared_ptr<Outcome> outcome,
+        std::shared_ptr<coworkerd::RequestLease> lease)
+        : inner(inner), outcome(std::move(outcome)), lease(std::move(lease)) {}
     kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
         kj::Maybe<uint64_t> length) override {
       check();
@@ -8535,9 +8537,15 @@ private:
       if (!outcome->code.empty()) kj::throwFatalException(coworkerd::tagRpcError(
           KJ_EXCEPTION(FAILED, "outbound policy execution failed"), mappedCode(outcome->code)));
       started = true;
+      // The accepted body/socket now owns this operation. In particular, the
+      // ingress starts its ordinary request drain at a WebSocket upgrade;
+      // that deadline must not close the independently retained connection.
+      // Transport cancellation still abandons the operation in request().
+      lease->stopWatchingCaller();
     }
     Response& inner;
     std::shared_ptr<Outcome> outcome;
+    std::shared_ptr<coworkerd::RequestLease> lease;
   };
 
   kj::Promise<OpenEvent> open() {

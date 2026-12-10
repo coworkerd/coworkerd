@@ -754,6 +754,33 @@ void liveRequestLease() {
   KJ_REQUIRE(alarm.remainingMs() == 900'000, "an alarm has a fixed wall limit");
   alarm.close();
   KJ_REQUIRE(alarm.whenClosing().poll(waitScope) && alarm.whenClosed().poll(waitScope));
+
+  {
+    const auto now = clock.now();
+    RequestLease caller(clock), answered(clock);
+    answered.watchCaller(caller.whenClosed().then([&]() { answered.close(); }));
+    auto retained = answered.whenClosed();
+    answered.stopWatchingCaller();
+    caller.beginDrain();
+    clock.advanceTo(now + 35 * kj::SECONDS);
+    KJ_REQUIRE(!retained.poll(waitScope) && caller.isClosed() && std::isinf(answered.remainingMs()),
+        "an answered transport outlives the incoming request's drain");
+    answered.abandon();
+    clock.advanceTo(now + 65 * kj::SECONDS);
+    KJ_REQUIRE(retained.poll(waitScope) && answered.isClosed(),
+        "the transport's cancellation still ends its own bounded drain");
+  }
+  {
+    const auto now = clock.now();
+    RequestLease alreadyDraining(clock);
+    alreadyDraining.watchCaller(kj::NEVER_DONE);
+    alreadyDraining.abandon(5 * kj::SECONDS);
+    auto ended = alreadyDraining.whenClosed();
+    alreadyDraining.stopWatchingCaller();
+    clock.advanceTo(now + 5 * kj::SECONDS);
+    KJ_REQUIRE(ended.poll(waitScope) && alreadyDraining.wasAbandoned(),
+        "response ownership cannot renew a cancellation deadline incurred before headers");
+  }
 }
 
 void invocationLeaseLifecycle() {
