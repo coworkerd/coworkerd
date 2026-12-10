@@ -2,6 +2,7 @@
 
 #include "coworkerd.capnp.h"
 #include "native-resource-plan.h"
+#include "native-session-idle.h"
 #include "native-js-value.h"
 #include "rpc-clock.h"
 #include "rpc-error.h"
@@ -91,6 +92,35 @@ class NativeRpcSession final: public std::enable_shared_from_this<NativeRpcSessi
 public:
   ~NativeRpcSession() { writes.sample = kj::none; }
 
+  // A transport-local use pins both the socket and its explicit activity.
+  // Copies represent independent waiters; no ownership heuristic is used.
+  class Use {
+  public:
+    Use() = default;
+    Use(const Use& other): Use(other.session) {}
+    Use(Use&&) = default;
+    Use& operator=(Use other) { session.swap(other.session); return *this; }
+    ~Use() { reset(); }
+    explicit operator bool() const { return session != nullptr; }
+    NativeRpcSession* operator->() const { return session.get(); }
+    std::weak_ptr<NativeRpcSession> weak() const { return session; }
+    void reset() {
+      auto previous = std::move(session);
+      if (previous) previous->idleState.release();
+    }
+  private:
+    friend class NativeRpcSession;
+    explicit Use(std::shared_ptr<NativeRpcSession> session): session(std::move(session)) {
+      if (this->session) this->session->idleState.acquire();
+    }
+    std::shared_ptr<NativeRpcSession> session;
+  };
+  Use use() { return Use(shared_from_this()); }
+  void enableIdleCache(std::shared_ptr<NativeSessionIdleBudget> budget, std::function<void()> evict) {
+    idleState.enable(std::move(budget), std::move(evict));
+  }
+  void disableIdleCache() { idleState.disable(); }
+
   class PreparedOpen {
   public:
     PreparedOpen(PreparedOpen&&) = default;
@@ -100,17 +130,17 @@ public:
     // Destroying an unsent open drops its payload and capabilities without issuing a sequence.
     kj::Promise<NativeExecutionOpenResult> send(
         kj::FunctionParam<void(const NativeExecutionAttempt&)> registerAttempt) {
-      KJ_REQUIRE(session != nullptr, "native execution open already submitted");
+      KJ_REQUIRE(bool(session), "native execution open already submitted");
       return session->submitOpen(*this, registerAttempt);
     }
 
   private:
     friend class NativeRpcSession;
-    PreparedOpen(std::shared_ptr<NativeRpcSession> session, ExecutionOpenRequest request,
+    PreparedOpen(Use session, ExecutionOpenRequest request,
         kj::Own<capnp::MembranePolicy> values)
         : session(std::move(session)), request(kj::mv(request)), values(kj::mv(values)) {}
 
-    std::shared_ptr<NativeRpcSession> session;
+    Use session;
     ExecutionOpenRequest request;
     kj::Own<capnp::MembranePolicy> values;
   };
@@ -155,7 +185,7 @@ public:
         requested.sessionIncarnation == 0 &&
         requested.executionOwner == 0 && requested.executionIncarnation == 0,
         "invalid native execution registration");
-    auto self = shared_from_this();
+    auto self = use();
     registering = true;
     KJ_DEFER({
       registering = false;
@@ -265,11 +295,11 @@ public:
     KJ_IF_SOME(control, lease) { request.setLease(kj::mv(control)); }
     request.setOrdinaryCpuHeadroom(ordinaryCpuHeadroom);
     request.setOrdinaryReselected(ordinaryReselected);
-    return PreparedOpen(shared_from_this(), kj::mv(request), kj::mv(values));
+    return PreparedOpen(use(), kj::mv(request), kj::mv(values));
   }
 
   v1::rpc::EventDispatcher::Client retainInvocation(v1::rpc::EventDispatcher::Client dispatcher) {
-    return capnp::membrane(kj::mv(dispatcher), kj::refcounted<InvocationLifetime>(shared_from_this()));
+    return capnp::membrane(kj::mv(dispatcher), kj::refcounted<InvocationLifetime>(use()));
   }
 
   void enableBulkTransfer(std::shared_ptr<NativeExecutionByteBudget> memory) {
@@ -354,7 +384,7 @@ public:
         attempt.sequence > 0 && attempt.sequence <= execution->lastSequence, "cannot cancel a different session");
     auto request = bootstrap.castAs<v1::rpc::NativeExecutionSession>().cancelRequest();
     attempt.write(request.initAttempt());
-    return request.send().then([self = shared_from_this(), attempt = kj::mv(attempt)](auto response) {
+    return request.send().then([self = use(), attempt = kj::mv(attempt)](auto response) {
       KJ_REQUIRE(attempt.matches(response.getAttempt()), "native cancellation reply names a different attempt");
       using Disposition = v1::rpc::NativeExecutionCancelDisposition;
       const auto disposition = response.getDisposition();
@@ -499,7 +529,7 @@ private:
 
   class InvocationLifetime final: public capnp::MembranePolicy, public kj::Refcounted {
   public:
-    explicit InvocationLifetime(std::shared_ptr<NativeRpcSession> session): session(std::move(session)) {}
+    explicit InvocationLifetime(Use session): session(std::move(session)) {}
     kj::Maybe<capnp::Capability::Client> inboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
       return kj::none;
     }
@@ -508,7 +538,7 @@ private:
     }
     kj::Own<capnp::MembranePolicy> addRef() override { return kj::addRef(*this); }
   private:
-    std::shared_ptr<NativeRpcSession> session;
+    Use session;
   };
 
   struct ExecutionState {
@@ -525,6 +555,7 @@ private:
         std::make_shared<NativeExecutionByteBudget>(OPEN_WRITE_LIMIT);
   };
 
+  NativeSessionIdleState idleState;
   kj::Own<kj::AsyncIoStream> socket;
   RpcWriteObservation writes;
   std::vector<std::pair<kj::Own<NativeExecutionByteCredit>, kj::Own<NativeExecutionByteCredit>>> failedOpens;

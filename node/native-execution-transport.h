@@ -45,6 +45,7 @@ public:
   void retireSharedSessions() {
     // The control owner already retired the shared destination. This only
     // releases this loop's references, after its session drain or forced close.
+    for (auto& [id, execution]: sharedExecutions) execution.socket->disableIdleCache();
     sharedSessionRoutes.clear();
     sharedExecutions.clear();
   }
@@ -90,7 +91,7 @@ private:
     }
   }
   bool isRetiring() const { return destination->isRetired(); }
-  using ExecutionSession = std::shared_ptr<NativeRpcSession>;
+  using ExecutionSession = NativeRpcSession::Use;
   kj::Promise<ExecutionSession> findSharedSession(std::string key, kj::String route,
       uint64_t generation, uint64_t fencedSession = 0);
   kj::Promise<ExecutionSession> registerSharedSession(std::string key, kj::String route,

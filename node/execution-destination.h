@@ -1,5 +1,6 @@
 #pragma once
 
+#include "native-session-idle.h"
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -20,6 +21,7 @@ public:
   const uint64_t generation;
   const std::string address;
   const std::string identity;
+  const std::shared_ptr<NativeSessionIdleBudget> idleSessions = std::make_shared<NativeSessionIdleBudget>();
 
   // Called by the control owner before rotation, death, or teardown. Retirement
   // is irreversible. Existing submitted work still uses its receipt protocol;

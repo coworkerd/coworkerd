@@ -58,18 +58,18 @@ capnp::Capability::Client newExecutionBudgetToken(ExecutionBudgetReturns::Token 
 // Durable objects report drain independently over the generation's parent socket.
 class ThreadedBudgetLifetime final: public v1::rpc::InvocationBudgetLifetime::Server {
 public:
-  ThreadedBudgetLifetime(std::shared_ptr<NativeRpcSession> connection, capnp::Capability::Client token)
+  ThreadedBudgetLifetime(NativeRpcSession::Use connection, capnp::Capability::Client token)
       : connection(std::move(connection)), token(kj::mv(token)) {}
 private:
-  std::shared_ptr<NativeRpcSession> connection;
+  NativeRpcSession::Use connection;
   capnp::Capability::Client token;
 };
 
 class NativeLeaseControl final: public v1::rpc::NativeLeaseControl::Server {
 public:
   NativeLeaseControl(std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionState> operation,
-      kj::Own<kj::PromiseFulfiller<void>> released)
-      : lease(std::move(lease)), operation(std::move(operation)), released(kj::mv(released)) {}
+      kj::Own<kj::PromiseFulfiller<void>> released, NativeRpcSession::Use session)
+      : session(std::move(session)), lease(std::move(lease)), operation(std::move(operation)), released(kj::mv(released)) {}
   ~NativeLeaseControl() noexcept(false) {
     if (released->isWaiting()) released->fulfill();
   }
@@ -80,6 +80,7 @@ public:
     });
   }
 private:
+  NativeRpcSession::Use session;
   std::shared_ptr<RequestLease> lease;
   std::shared_ptr<NativeExecutionState> operation;
   kj::Own<kj::PromiseFulfiller<void>> released;
@@ -129,17 +130,17 @@ void NativeExecutionTransport::rememberSharedRoute(std::string key, uint64_t ses
   rollback.cancel();
 }
 
-kj::Promise<std::shared_ptr<NativeRpcSession>> NativeExecutionTransport::findSharedSession(
+kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::findSharedSession(
     std::string key, kj::String route, uint64_t generation, uint64_t fencedSession) {
   auto incarnation = executionIncarnation->read();
-  if (incarnation.empty() || isRetiring()) co_return std::shared_ptr<NativeRpcSession>{};
+  if (incarnation.empty() || isRetiring()) co_return ExecutionSession{};
   key = incarnation + "\n" + key;
   if (auto found = sharedSessionRoutes.find(key); found != sharedSessionRoutes.end() && found->second.session != fencedSession) {
     auto& execution = sharedExecutions.at(found->second.session);
     if (!execution.socket->isDraining()) {
       auto& routes = execution.routes;
       routes.splice(routes.begin(), routes, found->second.recent);
-      co_return execution.socket;
+      co_return execution.socket->use();
     }
     if (threadedDurable) co_return ExecutionSession{};
   }
@@ -185,12 +186,13 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> NativeExecutionTransport::findSha
   co_return socket;
 }
 
-kj::Promise<std::shared_ptr<NativeRpcSession>> NativeExecutionTransport::registerSharedSession(
+kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::registerSharedSession(
     std::string key, kj::String route, std::string incarnation, uint64_t generation, uint64_t fencedSession) {
   auto credit = kj::heap<InvocationSocketCredit>(nativeSockets, InvocationSocket::NATIVE);
   if (!credit->isAcquired())
     kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(OVERLOADED, "node descriptors"), NATIVE_NODE_CAPACITY));
   auto socket = NativeRpcSession::create(*deferredDeletes);
+  auto registrationUse = socket->use();
   NativeExecutionEndpoint endpoint{};
   try {
     if (threadedDurable) {
@@ -224,20 +226,20 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> NativeExecutionTransport::registe
     auto confirmed = co_await timer->timeoutAt(limit, socket->registerExecution(
         options, destination->identity.c_str(), requested, route, threadedDurable, excluded, excludedIncarnation));
     if (confirmed == kj::none || isRetiring() || executionIncarnation->read() != requested.nodeIncarnation)
-      co_return std::shared_ptr<NativeRpcSession>{};
+      co_return ExecutionSession{};
     auto& registration = KJ_ASSERT_NONNULL(confirmed);
     endpoint = std::move(registration.endpoint);
     // Durable registration binds the exact route again, even if the owner
     // keeps its session. Ordinary registration must replace the fenced copy.
     if (!threadedDurable && endpoint.sessionIncarnation == fencedSession)
-      co_return std::shared_ptr<NativeRpcSession>{};
+      co_return ExecutionSession{};
     if (registration.reuseRegisteredSession) {
       auto existing = sharedExecutions.find(endpoint.sessionIncarnation);
       if (existing == sharedExecutions.end() || existing->second.endpoint != endpoint ||
           existing->second.socket->isDraining())
-        co_return std::shared_ptr<NativeRpcSession>{};
+        co_return ExecutionSession{};
       rememberSharedRoute(std::move(key), endpoint.sessionIncarnation);
-      co_return existing->second.socket;
+      co_return existing->second.socket->use();
     }
   } catch (const kj::Exception& error) {
     const auto code = rpcFailureCode(error);
@@ -245,13 +247,18 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> NativeExecutionTransport::registe
         code == NATIVE_REGISTRATION_UNAVAILABLE || code == NATIVE_REGISTRATION_UNCERTAIN) throw;
     if (descriptorLimitError(error))
       kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(OVERLOADED, "node descriptors"), NATIVE_NODE_CAPACITY));
-    co_return std::shared_ptr<NativeRpcSession>{};
+    co_return ExecutionSession{};
   }
   const auto id = endpoint.sessionIncarnation;
   socket->enableBulkTransfer(sharedMemory);
   KJ_REQUIRE(sharedExecutions.emplace(id, SharedExecution{std::move(endpoint), socket, {}}).second,
       "duplicate live native execution session");
   std::weak_ptr<NativeRpcSession> expected = socket;
+  if (!threadedDurable) {
+    socket->enableIdleCache(destination->idleSessions, [owner = weak_from_this(), id, expected] {
+      if (auto transport = owner.lock()) transport->forgetSharedExecution(id, expected);
+    });
+  }
   tasks.add(socket->onDisconnect().then([this, id, expected] {
     if (durableBudgets) durableBudgets->cancelSessionSql(id);
     forgetSharedExecution(id, expected);
@@ -277,13 +284,14 @@ kj::Promise<std::shared_ptr<NativeRpcSession>> NativeExecutionTransport::registe
         .exclusiveJoin(socket->onDisconnect()).catch_([](kj::Exception&&) {}));
   }
   rememberSharedRoute(std::move(key), id);
-  co_return socket;
+  co_return std::move(registrationUse);
 }
 
 void NativeExecutionTransport::forgetSharedExecution(uint64_t id, const std::weak_ptr<NativeRpcSession>& expected) {
   auto at = sharedExecutions.find(id);
   if (at == sharedExecutions.end() || at->second.socket != expected.lock()) return;
   while (!at->second.routes.empty()) forgetSharedRoute(at->second.routes.back(), id);
+  at->second.socket->disableIdleCache();
   sharedExecutions.erase(at);
 }
 
@@ -361,7 +369,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       const auto id = json::field(root.asReader(), "invocationId");
       if (id.isString()) invocation = kj::str(id.getString());
     }
-    std::shared_ptr<NativeRpcSession> shared;
+    ExecutionSession shared;
     std::string sharedKey;
     kj::String sharedRoute;
     kj::Own<NativeExecutionByteCredit> waitingBytes;
@@ -553,7 +561,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       if (lease && !threadedDurable) {
         auto release = kj::newPromiseAndFulfiller<void>();
         nativeLease = v1::rpc::NativeLeaseControl::Client(
-            kj::heap<NativeLeaseControl>(lease, operation, kj::mv(release.fulfiller)));
+            kj::heap<NativeLeaseControl>(lease, operation, kj::mv(release.fulfiller), connection));
         ordinaryLeaseReleased = kj::mv(release.promise);
       }
       NativeExecutionEndpoint endpoint{};
@@ -593,7 +601,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
           auto identified = std::make_shared<NativeExecutionAttempt>(
               NativeExecutionAttempt{endpoint, kj::str(attempt.invocationId), sequence});
           operation->lifetime->closeSqlInput = [runtime = weak_from_this(), ticket = budgetTicket, identified,
-              session = std::weak_ptr<NativeRpcSession>(connection)] {
+              session = connection.weak()] {
             auto owner = runtime.lock();
             if (!owner || !owner->durableBudgets->cancelSql(ticket)) return;
             if (auto pending = session.lock()) {
@@ -647,7 +655,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
               kj::mv(ordinaryLeaseReleased).then([] { return false; }));
         }
         auto cancel = kj::mv(shouldCancel).then(
-            [session = std::weak_ptr<NativeRpcSession>(connection),
+            [session = connection.weak(),
             attempt = NativeExecutionAttempt{endpoint, kj::str(invocationId.getString()), sequence},
             weak = std::weak_ptr<NativeExecutionLifetime>(operation->lifetime)](bool ended) mutable -> kj::Promise<void> {
           if (!ended) return kj::READY_NOW;

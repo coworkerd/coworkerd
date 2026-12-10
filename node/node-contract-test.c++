@@ -360,6 +360,62 @@ void nativeOpenReports() {
   KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
 }
 
+void nativeSessionIdleBudget() {
+  // Four independently owned caches share one generation's 32 slots. All
+  // sessions are active first; returning 128 concurrently must evict 96 only.
+  auto generation = std::make_shared<ExecutionDestination>("ordinary", 7, "unix:old");
+  auto successor = std::make_shared<ExecutionDestination>("ordinary", 8, "unix:new");
+  auto budget = generation->idleSessions;
+  std::barrier phases(4);
+  std::atomic<uint32_t> evictions{0};
+  std::vector<std::thread> owners;
+  for (unsigned owner = 0; owner < 4; ++owner) owners.emplace_back([&] {
+    for (unsigned round = 0; round < 20; ++round) {
+      std::array<NativeSessionIdleState, 32> sessions;
+      const auto thread = std::this_thread::get_id();
+      for (auto& session: sessions) {
+        session.acquire();
+        session.enable(budget, [&, thread] {
+          KJ_REQUIRE(std::this_thread::get_id() == thread, "eviction left its socket owner");
+          evictions.fetch_add(1, std::memory_order_relaxed);
+        });
+        session.acquire();  // A retained export outlives the initial caller.
+        session.release();
+      }
+      phases.arrive_and_wait();
+      KJ_REQUIRE(budget->used() == 0, "busy RPC or exported lifetime became idle");
+      phases.arrive_and_wait();
+      for (auto& session: sessions) session.release();
+      phases.arrive_and_wait();
+      KJ_REQUIRE(budget->used() == 32 && evictions.load() == (round + 1) * 96,
+          "idle limit must cover the generation, not each dialing owner");
+      KJ_REQUIRE(successor->idleSessions->used() == 0, "old generation charged successor");
+      phases.arrive_and_wait();
+      for (auto& session: sessions) session.acquire();
+      phases.arrive_and_wait();
+      KJ_REQUIRE(budget->used() == 0, "reuse must release the idle slot before becoming busy");
+      phases.arrive_and_wait();
+      for (auto& session: sessions) {
+        session.disable();  // Retirement removes cache ownership, not active users.
+        KJ_REQUIRE(session.activeUses() == 1);
+        session.release();
+      }
+      phases.arrive_and_wait();
+      KJ_REQUIRE(budget->used() == 0 && evictions.load() == (round + 1) * 96);
+      phases.arrive_and_wait();
+    }
+  });
+  for (auto& owner: owners) owner.join();
+  {
+    NativeSessionIdleState idle;
+    idle.acquire();
+    idle.enable(budget, [] { KJ_FAIL_REQUIRE("empty generation rejected an idle session"); });
+    idle.release();
+    KJ_REQUIRE(budget->used() == 1);
+  }
+  KJ_REQUIRE(budget->used() == 0, "teardown retained an idle permit");
+}
+
 void requestReleaseReports() {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
@@ -3428,6 +3484,7 @@ int main(int argc, char* argv[]) {
   else if (name == "native-start-reports") nativeStartReports();
   else if (name == "native-refusal-reports") nativeRefusalReports();
   else if (name == "response-end-reports") responseEndReports();
+  else if (name == "native-session-idle-budget") nativeSessionIdleBudget();
   else if (name == "request-release-reports") requestReleaseReports();
   else if (name == "execution-progress-snapshots") executionProgressSnapshots();
   else if (name == "execution-completion-reservations") executionCompletionReservations();
