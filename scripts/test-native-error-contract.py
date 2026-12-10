@@ -11,11 +11,18 @@ assert receipt['passed'] and not receipt['mutation']
 for relative,digest in receipt['sources'].items():
  assert hashlib.sha256((args.native_source/relative).read_bytes()).hexdigest()==digest,relative
 table={}
-for line in args.errors.read_text().split('## 2.',1)[0].splitlines():
+# Native dispatch refusals belong to the ingress table. The later Durable Object
+# table can reuse a code (for example OVERLOADED) with SQL transaction semantics.
+guide=args.errors.read_text()
+start=guide.index('## 1. When calling a Worker')
+end=guide.index('**Durable Object calls**:',start)
+for line in guide[start:end].splitlines():
  if not line.startswith('| '):continue
  columns=[part.strip() for part in line.strip('|').split('|')]
  if len(columns)<5 or not columns[0].isdigit():continue
- for code in re.findall(r'`([A-Z][A-Z_]+)`',columns[1]):table[code]={'status':int(columns[0]),'executed':columns[3]}
+ for code in re.findall(r'`([A-Z][A-Z_]+)`',columns[1]):
+  assert code not in table,('Duplicate ingress error code',code)
+  table[code]={'status':int(columns[0]),'executed':columns[3]}
 log=args.log.read_text();codes=set(re.findall(r'^NATIVE_ERROR_CODE ([A-Z_]+)$',log,re.M))
 statuses={code:int(status) for status,code in re.findall(r'^NATIVE_ERROR_STATUS ([0-9]+) ([A-Z_]+)$',log,re.M)}
 assert codes=={'CPU_LIMIT_EXCEEDED','MEMORY_LIMIT_EXCEEDED','PROCESS_MEMORY_PRESSURE'}
