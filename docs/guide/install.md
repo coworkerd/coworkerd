@@ -627,7 +627,6 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `usage.flushIntervalMs` / `usage.retentionHours` / `usage.sampleIntervalMs` | `60000` / `744` / `1000` | Per-tenant usage: how often the hours whose counts changed are written to the object store (the interval is a scheduling delay, not a hard bound on lost usage; a startup read failure defers that hour's writes until its existing counts can be read), how long the hourly objects are kept (by their node, and by the control plane for every node; `0`: never deleted), the sampling interval of isolate time |
 | `egress.mode` | `on` | Outgoing requests of tenant code (section 11): `on` goes through this node's egress service; `off` refuses every outgoing request at the policy point (`EGRESS_DENIED: egress-off`). The environment variable `COWORKERD_EGRESS_MODE` overrides it |
 | `egress.defaultPolicy` / `egress.publicPorts` | `public` / `[80, 443]` | What a tenant may reach of the public addresses its own `allow` rules do not name: `public`, these ports of them; `deny`, none. The environment variable `COWORKERD_EGRESS_DEFAULT_POLICY` overrides it |
-| `egress.tenants[]` | none | Each tenant's rules: `tenant` (the tenant name), `allow`, `deny`, `allowInternal` (internal destinations the administrator allows), `concurrency`, `requestsPerSecond` (section 11) |
 | `egress.clusterAddresses` | none | Cluster addresses the node cannot see itself (load balancers, the nodes' other networks): `HOST[:PORT]`, an address or a CIDR; like object storage, the members and the control planes that announce themselves, tenants may not reach them |
 | `egress.timeoutMs` / `concurrency` / `requestsPerSecond` | `30000` / `0` / `0` | The timeout of each outgoing request, and the per-tenant limits on outgoing concurrency and request starts per second on each node. Each limit is off at `0` |
 | `egress.dnsCacheMs` / `caFile` / `systemTrustStore` | `10000` / none / `true` | How long a resolution result may be reused at most (`0`: resolve every time); extra PEM certificates trusted for HTTPS destinations; whether the system's root certificates are trusted |
@@ -1080,32 +1079,55 @@ The egress service strips connection headers and `x-coworkerd-egress*`, sets `Ho
 all of this node's interface addresses, the advertised address of every node in the membership table, the object storage endpoint, the addresses every control plane announces to the nodes, and those listed in `egress.clusterAddresses` (load balancers and others the node cannot see itself),
 on any port. When nodes have several networks (for example a public address and an internal one), write all the networks the cluster's nodes are on into `egress.clusterAddresses` (CIDR), because the membership table has only each node's advertised address.
 
-**The default policy** (`egress.defaultPolicy`): `public` (the default) allows the ports `egress.publicPorts` names (80 and 443 by default) of the public addresses no `allow` rule of the tenant names, and refuses internal ones; `deny` allows nothing except what the tenant's rules allow.
-**Each tenant's rules** (`egress.tenants`, in the node configuration):
+**The default policy** (`egress.defaultPolicy`) applies to physical network requests. `public` allows
+public addresses on `egress.publicPorts` (80 and 443 by default); `deny` allows none. An administrator-set
+`egress.privateNetwork` grant in the tenant record also allows private destinations and other public ports,
+but never the unconditional refusals above.
 
-```json
-"egress": {
-  "defaultPolicy": "public",
-  "clusterAddresses": ["10.0.0.0/24", "apiserver.internal:8940"],
-  "tenants": [
-    { "tenant": "shop", "allow": ["api.stripe.com", "*.amazonaws.com:443", "203.0.113.0/24:8443"], "deny": ["*.example.net"],
-      "allowInternal": ["db.internal:5432"], "concurrency": 64, "requestsPerSecond": 200 }
-  ]
-}
+**Tenant outbound Workers** are attached through the administrator API or CLI, not the node configuration.
+The selected Worker can answer a request without network access, refuse it with an ordinary HTTP response,
+or forward it through the node's physical destination checks. The attachment applies to ordinary Workers'
+and Durable Objects' global `fetch()`, including WebSockets. Service Bindings and other existing binding
+channels retain their own dispatch. The [outbound policy example](../../examples/outbound-policy/README.md)
+contains a deployable exact-origin policy and parameter file.
+
+```sh
+cowctl tenant update customer --outbound-worker platform/outbound-policy --outbound-params-file params.json
+cowctl tenant get customer
 ```
 
-Each entry is a name (`api.example.com`), a wildcard (`*.example.com`), an address or a CIDR (`203.0.113.7`, `198.51.100.0/24`, `[2001:db8::/32]`), optionally with `:port`
-(none means any port). `deny` is looked at first; `allow` can only open public addresses; `allowInternal` is the administrator's permission for internal destinations (the platform's own database, its authentication service), which the tenant should not be able to change.
-`tenant` is the tenant name (the first part of the Worker's full name `tenant/Worker`): all Workers of one tenant share these rules, limits and accounting.
+These commands require the administrator credential. Parameters replace the entire attachment and become
+that policy call's environment values; repeat `--outbound-worker` when replacing them. Tenant credentials
+can see whether an attachment exists but cannot change it or inspect its parameters. Use
+`--private-network` on the **policy tenant** only when its controlled Workers need the extra network grant.
+Clearing the attachment with `--no-outbound` restores direct node policy; it does not disable all egress.
+An unavailable attached Worker fails closed instead of falling back to direct networking.
+
+**Migration from node lists.** A configuration containing `egress.tenants` is rejected, even when its value
+is an empty list or null. Translate allow/deny decisions into the outbound policy's code/parameters,
+move its secrets to the policy Worker, set the required grants and attachments, and remove the legacy key.
+The old per-tenant concurrency/rate overrides have no direct replacement: keep the node-wide limits or
+implement application policy. The diagnostic names the replacement rather than silently dropping rules.
+
+Upgrade every control-plane writer first, with tenant mutations paused during replacement. Old writers
+silently drop these new record fields when rewriting a tenant, and old nodes ignore attachments. For an
+upgrade straight from the old release, use a maintenance window: withdraw old serving nodes, translate the
+configuration and records, and do not resume customer work until every new node has observed the required
+tenant revision. A mixed old/new serving fleet cannot enforce the policy safely. Rollback also pauses
+mutations: remove the new fields using the new control plane, restore the old node rules, then restore old
+writers/nodes. See [the migration and compatibility contract](../egress-and-auth.md#10-tenant-outbound-workers).
+
+A hostname allowlist in Worker code is not a replacement for DNS-pinned address classification. With a
+private-network grant, an allowed name may resolve to a private address. Keep `clusterAddresses` complete
+and use an external network boundary if the application requires narrower address guarantees.
 
 **Names are resolved on the node**: **every** address a resolution yields has to pass the check, and connections go only to the checked addresses; a result is reused for at most `egress.dnsCacheMs` (10 seconds by default; the system resolver
 reports no TTL, so this is the bound), so after a name is pointed at an internal address the next resolution is refused, and requests within the reuse period still go only to the addresses checked back then.
 
 Each node can limit a tenant's outgoing requests in flight (`egress.concurrency`) and request starts per second
 (`egress.requestsPerSecond`, a token bucket). Both default to `0`. Set either to a positive value to enable
-that limit on its own. A positive value in `egress.tenants[]` overrides the corresponding node setting for
-that tenant. An omitted or zero tenant value inherits it. Keep explicit values of `32` and `100` to retain
-the previous defaults.
+that limit on its own. Each tenant has its own counters under those node-wide values; no per-tenant
+configuration override remains. Keep explicit values of `32` and `100` to retain the previous defaults.
 Exceeding a limit returns `EGRESS_DENIED: concurrency-limit` or `EGRESS_DENIED: rate-limit` for that tenant.
 Each request has a timeout (`egress.timeoutMs`, until the response headers arrive and between body reads).
 The bytes of request and response bodies (for WebSocket, the bytes of the messages) count into the tenant's usage: the state endpoint's `egress.tenants.<tenant>` has `requestBytes`, `responseBytes` and their sum

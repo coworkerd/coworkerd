@@ -21,7 +21,7 @@ The file becomes per-call `env.ALLOWED_ORIGINS`; it is not a global environment 
 The runtime also supplies trusted `env.COWORKERD_OUTBOUND_SOURCE` metadata. Parameters must
 not use that reserved name or collide with the policy Worker's bindings or secrets.
 
-The node's direct defaults still apply to the policy's own network request. Public HTTP(S)
+The node's direct defaults still apply to the policy's own network request. With `defaultPolicy: public`, public HTTP(S)
 on the configured public ports needs no private grant. To reach an approved internal service,
 the administrator grants the **policy tenant** private access:
 

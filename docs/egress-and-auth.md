@@ -1,6 +1,6 @@
 # Egress and authentication
 
-This document is for operators and security reviewers. It describes how tenant code reaches the network -- through one policy point per node, with built-in refusals, pinned resolution, per-tenant rules, limits and metering -- and how the components authenticate each other: the signed peer connection, an object storage identity for every node and one for the control plane, the secrets key, the management token and the `/v1` credentials. The last section lists what is not done yet. The configuration keys and their defaults are in the [installation guide](guide/install.md), section 5, and its sections 11 and 12 describe egress and the cluster key; the errors tenant code sees are in [error codes](guide/errors.md), section 5.
+This document is for operators and security reviewers. It describes how tenant code reaches the network -- through one policy point per node, with built-in refusals, pinned resolution, tenant outbound Workers, limits and metering -- and how the components authenticate each other: the signed peer connection, an object storage identity for every node and one for the control plane, the secrets key, the management token and the `/v1` credentials. Section 10 describes tenant outbound Workers and migration. The configuration keys and their defaults are in the [installation guide](guide/install.md), section 5, and its sections 11 and 12 describe egress and the cluster key; the errors tenant code sees are in [error codes](guide/errors.md), section 5.
 
 ## 1. What has to hold
 
@@ -27,11 +27,19 @@ The threaded kernel binds an isolate's global outbound to the Worker's full name
 
 **The cluster's own addresses** are every interface address of the node, its listen, peer and advertised addresses, every member's advertised address, the object storage endpoint, the addresses every control plane announces to the nodes (`POST /__coworkerd/control-plane`, every 10 s, forgotten after 10 minutes without an announcement), and `egress.clusterAddresses` -- addresses, CIDRs or names, for the control plane, load balancers and networks a node cannot see by itself. The set is rebuilt every 5 seconds and whenever the membership changes, in the background: the names in it are resolved in parallel, each for at most 2 s, and a tenant's request is checked against the set as it stands, never waiting for a rebuild.
 
-**Private networks** (RFC 1918, 100.64.0.0/10, 198.18.0.0/15, IPv6 ULA and site-local) are refused unless the administrator lists the destination in the tenant's `allowInternal`: the platform's own database or services, a decision tenants cannot make. An address of the local-use NAT64 prefix is judged by the IPv4 addresses it can carry, so an `allowInternal` entry that covers the prefix opens only those that are private ones, never a loopback, metadata, cluster or reserved one; one that carries no IPv4 address at all is reserved.
+**Private networks** (RFC 1918, 100.64.0.0/10, 198.18.0.0/15, IPv6 ULA and site-local)
+require the administrator-set tenant record `egress.privateNetwork: true`. A grant also permits public
+addresses on other ports regardless of the direct default policy. It never opens the unconditional
+refusals above, including IPv4 addresses carried inside IPv6. Without a grant, `defaultPolicy: public`
+allows only `publicPorts` of public addresses; `deny` allows no physical destination.
 
-**The rules**, per address: the tenant's `deny` first; then a private address needs `allowInternal`; a public address passes when `allow` names it -- `allowInternal` opens internal destinations only --; otherwise the default policy decides -- `public` (the default) allows the ports in `egress.publicPorts` (80 and 443), `deny` nothing. An entry is a name, a wildcard name, an address or a CIDR, with an optional port. A name matches a URL that names that host, and a URL that is an IP address through the addresses the name resolves to (a wildcard through the names below it this node resolved within `egress.dnsCacheMs`); an address or a CIDR matches each resolved address both as it is and as the IPv4 address it carries, so a `deny` entry for an IPv4 address also stops that address in its IPv4-mapped, NAT64 or 6to4 form. Rules and limits are per tenant (`egress.tenants[]`, in the node's configuration), shared by all its Workers.
+**Tenant policies** are outbound Workers attached through the administrator API. The policy can answer,
+refuse, transform or forward a request. Its own network fetch uses the policy tenant's grant and the
+node's built-in checks. Customer rate/concurrency and byte accounting stay attributed to the customer.
+There are no node-configured tenant allow/deny lists or per-tenant rate overrides. See section 10 and
+[the runnable example](../examples/outbound-policy/README.md).
 
-**Resolution and pinning.** The node resolves names itself and checks **every** address of the answer; it connects only to checked addresses, never resolving the name again for the connection. A resolution is reused for at most `egress.dnsCacheMs` (10 s) -- a fixed bound, since the system resolver reports no TTL -- so a name later pointed at a private address is refused at the next resolution. At most 16 resolutions run at once; one whose request's deadline passed holds its place until the resolver answers. The node follows no redirect: tenant code's `fetch` follows each hop as a new request through the policy point, checked again.
+**Resolution and pinning.** The node resolves names itself and checks **every** address of the answer; it connects only to checked addresses, never resolving the name again for the connection. A resolution is reused for at most `egress.dnsCacheMs` (10 s) -- a fixed bound, since the system resolver reports no TTL -- so a name later pointed at an ungranted private address is refused at the next resolution. At most 16 resolutions run at once; one whose request's deadline passed holds its place until the resolver answers. The node follows no redirect: tenant code's `fetch` follows each hop as a new request through the policy point, checked again.
 
 **Protocols.** HTTP and HTTPS, each request on a connection of its own, and WebSocket, relayed message by message. The node verifies HTTPS destinations against the system's root certificates (unless `egress.systemTrustStore` is false) and the PEM file `egress.caFile`.
 
@@ -40,7 +48,7 @@ The threaded kernel binds an isolate's global outbound to the Worker's full name
 - `egress.concurrency` limits requests in flight per tenant and node. A request counts as in flight until its body or WebSocket session ends.
   `egress.requestsPerSecond` limits request starts per tenant and node with a token bucket. Both are off at their default of `0`.
   A positive value enables that limit independently and exceeding it returns `EGRESS_DENIED: concurrency-limit` or `EGRESS_DENIED: rate-limit`.
-  In `egress.tenants[]`, a positive value overrides the corresponding node setting, while an omitted or zero value inherits it.
+  The node settings apply independently to every tenant; there are no per-tenant configuration overrides.
 - `egress.timeoutMs` (30 s) bounds resolution, connecting, TLS and the response headers together, and then each read of either body; WebSocket messages have no timeout.
 - The bytes of request and response bodies, and of WebSocket messages, count into the tenant's usage as egress bytes.
 - Every request has an `[egress]` line in the node's log -- tenant, Worker, host, port, address, result, rule, status, bytes, duration -- outside the tenant's log; refusals for concurrency and rate are logged at most once per second per tenant, while the counters miss none.
@@ -96,7 +104,7 @@ Service Binding and Durable Object method calls use workerd's `jsRpcSession()`. 
 
 Application arguments and return values are serialized by the calling isolate and decoded by the target isolate; nodes do not deserialize them as application data. Returned capabilities are held only for the tree's lease. The peer HMAC authenticates the session, not each argument, and all nodes share that key: this boundary trusts the nodes. A tenant controls neither the bound target nor the envelope used to attribute its call. See [compatibility](compatibility.md), section 7, for limits and failure shapes.
 
-## 10. Proposed tenant outbound Workers
+## 10. Tenant outbound Workers
 
 This section is the design proposed for [#415](https://github.com/coworkerd/coworkerd/issues/415).
 It is not implemented yet; sections 2 and 3 describe the running system. The change replaces
