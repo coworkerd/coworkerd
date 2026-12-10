@@ -2,6 +2,7 @@
 #include "invocation-leases.h"
 #include "websocket-handoff-progress.h"
 #include "admission-credits.h"
+#include "admission-finish.h"
 #include "event-loop.h"
 #include "forwarding-loop.h"
 #include "rpc-clock.h"
@@ -3210,8 +3211,11 @@ private:
       if (!lifetime.expired() && leases.releaseBudget(invocationId, generation, monotonicTimeMs())) ++expiredLeases;
     }));
     leases.holdBudget(invocationId, generation);
-    auto opened = runtime.open(process, descriptor, version->definitionHash,
-        slot ? slot->nativeProps : NativeProps(), kj::mv(token), threadedSql,
+    coworkerd::ExecutionGrant grant(invocationId, sequence, static_cast<uint64_t>(generation),
+        process->processId, process->generation, version->definitionHash,
+        std::string(descriptor.cStr(), descriptor.size()), threadedSql);
+    auto opened = runtime.open(process, std::move(grant),
+        slot ? slot->nativeProps : NativeProps(), kj::mv(token),
         slot ? slot->requestLease : nullptr, threadedDurable ? slot : nullptr);
     opened.dispatcher = rpc::EventDispatcher::Client(
         kj::heap<RpcDescriptorDispatcher>(kj::mv(opened.dispatcher), slot));
@@ -4216,15 +4220,7 @@ void AdmissionSlot::beginObjectActivity(std::string key, uint16_t hops) {
 }
 
 void AdmissionSlot::finish() {
-  decide(!process || process->dispatched);
-  if (closeLeaseOnFinish && requestLease) requestLease->close();
-  if (process) process->finish();
-  auto activity = std::exchange(objectActivity, {});
-  // Object activity stays with the transport and ends on teardown.
-  if (activity && durableLog)
-    durableLog->objectRequestFinished(durableObject, process->processId, process->generation);
-  credit.release();
-  if (activity) server->objectEnd(activity->key, activity->hops);
+  coworkerd::finishAdmissionSlot(*this);
 }
 
 class LeaseRejectionHttpService final: public kj::HttpService {
