@@ -388,6 +388,7 @@ foreach(case native-config cpu-affinity-and-process-heat deadlines event-loop sh
 endforeach()
 add_test(NAME node-durable-home-plan COMMAND coworkerd-node-contract-test durable-home-plan)
 add_test(NAME node-durable-admission-budget COMMAND coworkerd-node-contract-test durable-admission-budget)
+add_test(NAME node-alarm-answer-classification COMMAND coworkerd-node-contract-test alarm-answer-classification)
 add_test(NAME node-ordinary-resource-admission COMMAND coworkerd-node-contract-test ordinary-resource-admission)
 add_test(NAME node-process-rss-warning COMMAND coworkerd-node-contract-test process-rss-warning)
 add_test(NAME node-ingress-descriptor-plan COMMAND coworkerd-node-contract-test ingress-descriptor-plan)

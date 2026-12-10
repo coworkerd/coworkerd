@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A Durable Object alarm whose Worker cannot be loaded (`LOAD_FAILED` with category `evaluation` or `limit`) is a
+  failed attempt, retried with backoff; when the retries are spent, a clear request that fails is sent again after
+  the last backoff step (64 seconds). `package-unavailable` is retried without counting.
+
 ## 0.6.3 (2026-12-10)
 
 In 0.6.3 a Worker's memory limit and CPU limit also end optimized loops, the memory limit counts buffers as they
