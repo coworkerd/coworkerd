@@ -320,8 +320,13 @@ void expiredEvent() {
         KJ_REQUIRE(lease.hasActiveBudget(100) && !lease.live(100));
         return debitEgressEvent(invocation, &lease, true, false, 100);
       }, {}, {}, {}, [&](const EgressInvocation&) -> EgressRoute {
-        ++policySelections;
-        KJ_FAIL_REQUIRE("an expired event cannot select a policy or create an actor root");
+        EgressRoute route;
+        route.policyWorker = "platform/policy";
+        route.policy = [&](std::shared_ptr<OutboundEgressOperation>, double) -> EgressPolicyDispatch {
+          ++policySelections;
+          KJ_FAIL_REQUIRE("an expired event cannot select a policy or create an actor root");
+        };
+        return route;
       });
   kj::NullStream body;
   Capture response;
