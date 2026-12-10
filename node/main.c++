@@ -1420,6 +1420,14 @@ public:
     return selection;
   }
 
+  void noteSelectedRoute(const coworkerd::DeploymentState::Selection& selection) {
+    if (selection.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED) ++routeRejections[selection.kind];
+  }
+  std::pair<std::string, std::string> selectedIngressRefusal(
+      const coworkerd::DeploymentState::Selection& selected) const {
+    return coworkerd::selectedIngressRefusal(desiredState.state(), tenants, selected);
+  }
+
   std::shared_ptr<const VersionDefinition> exact(const std::string& key, const std::string& hash = {}) const {
     return desiredState.exact(key, hash);
   }
@@ -10793,7 +10801,7 @@ private:
   }
 };
 
-class GatewayService final: public kj::HttpService, public kj::HttpServerCallbacks {
+class GatewayService final: public coworkerd::SelectedIngressOwner, public kj::HttpServerCallbacks {
 public:
   GatewayService(
       ServerCore& server,
@@ -10815,9 +10823,15 @@ public:
       const kj::HttpHeaders& headers,
       kj::AsyncInputStream& requestBody,
       Response& response) override {
+    return requestSelected({}, method, url, headers, requestBody, response);
+  }
+
+  kj::Promise<void> requestSelected(std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
+      kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& requestBody, Response& response) override {
     auto tracked = kj::heap<TrackingHttpResponse>(response);
     auto request = kj::evalNow([&]() {
-      return routeRequest(method, url, headers, requestBody, *tracked);
+      return routeRequest(method, url, headers, requestBody, *tracked, std::move(selected));
     });
     // A request (not a management endpoint) still in flight at the drain deadline is cut.
     if (!std::string_view(url.cStr()).starts_with("/__coworkerd/")) request = request.exclusiveJoin(server.ingressCutoff());
@@ -10842,7 +10856,7 @@ private:
       kj::StringPtr url,
       const kj::HttpHeaders& headers,
       kj::AsyncInputStream& requestBody,
-      Response& response) {
+      Response& response, std::shared_ptr<const coworkerd::SelectedIngressRequest> prepared) {
     // The management endpoints: with a token set, nothing under /__coworkerd/ but ready and
     // probe runs without it.
     if (auto refused = server.managementRefusal(url, headers); !refused.empty()) {
@@ -11006,7 +11020,11 @@ private:
     auto query = path.find('?');
     if (query != std::string::npos) path.resize(query);
     const auto deadline = server.rootDeadline();
-    auto selected = server.route(host, path);
+    auto selected = prepared ? prepared->selection : server.route(host, path);
+    if (prepared) {
+      KJ_REQUIRE(prepared->host == host && prepared->path == path, "selected ingress target changed");
+      server.noteSelectedRoute(selected);
+    }
     if (selected.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED) {
       // Nothing executed: no route, a broken route, or a Worker whose
       // deployment state is invalid at this revision.
@@ -11020,6 +11038,15 @@ private:
       server.observeLocalRefusal(failure, "localIngress");
       co_return co_await sendText(response, failure.status, statusText(failure.status),
           rejectionJson(code, reason, deadline), "application/json");
+    }
+    // A retained route pins a version, not permission to run a deleted Worker.
+    if (prepared) {
+      if (auto unavailable = server.selectedIngressRefusal(selected); !unavailable.first.empty()) {
+        auto failure = server.refusal(unavailable.first, unavailable.second, 503, true);
+        server.observeLocalRefusal(failure, "localIngress");
+        co_return co_await sendText(response, 503, "Service Unavailable",
+            rejectionJson(failure.code, failure.reason, deadline), "application/json");
+      }
     }
     // A tenant being deleted, or one whose record is gone: nothing of it starts here any more.
     if (const auto unavailable = server.tenantUnavailable(coworkerd::tenantOf(selected.version->workerId)); !unavailable.empty()) {
@@ -11035,9 +11062,9 @@ private:
       requestBytes += name.size() + value.size() + 64;
     });
     const bool descriptorPressure = server.requestDescriptorsOverBudget();
-    auto requestMemory = descriptorPressure ? kj::Own<coworkerd::NativeExecutionByteCredit>()
-                                            : server.reserveRequestMemory(true, requestBytes);
-    if (requestMemory.get() == nullptr) {
+    auto requestMemory = (prepared || descriptorPressure) ? kj::Own<coworkerd::NativeExecutionByteCredit>()
+                                                         : server.reserveRequestMemory(true, requestBytes);
+    if (descriptorPressure || (!prepared && requestMemory.get() == nullptr)) {
       auto refused = server.nodeResourceRefusal(
           descriptorPressure ? "node descriptors" : "node ingress memory", true);
       server.observeLocalRefusal(refused, "localIngress");
@@ -12404,9 +12431,10 @@ int run(Launch launch) {
   durableLog.start().wait(waitScope);
 
   if (forwardingCount != 0) {
-    auto owner = httpOverCapnpFactory.kjToCapnp(kj::Own<kj::HttpService>(&gateway, kj::NullDisposer::instance));
-    forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, kj::mv(owner),
-        launch.listenAddress, forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets);
+    forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
+        httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
+        launch.listenAddress, forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
+        runtime.invocationMemoryBudget());
   }
   std::cout << "[server] ready http=" << launch.listenAddress
             << " binding-rpc=" << bindingSocketAddress

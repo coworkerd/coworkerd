@@ -398,7 +398,7 @@ add_test(NAME node-ingress-routing-store-publication COMMAND coworkerd-node-cont
 add_test(NAME node-ingress-routing-incremental-reader COMMAND coworkerd-node-contract-test ingress-routing-incremental-reader)
 set_tests_properties(node-ingress-routing-incremental-reader PROPERTIES TIMEOUT 60)
 add_test(NAME node-ingress-routing-differential COMMAND coworkerd-node-contract-test ingress-routing-differential)
-add_executable(coworkerd-forwarding-loop-test EXCLUDE_FROM_ALL node/forwarding-loop-test.c++ node/forwarding-loop.c++)
+add_executable(coworkerd-forwarding-loop-test EXCLUDE_FROM_ALL node/forwarding-loop-test.c++ node/forwarding-loop.c++ node/tenants.c++)
 target_link_libraries(coworkerd-forwarding-loop-test PRIVATE common)
 function(add_forwarding_loop_case label count)
   add_test(NAME node-forwarding-loop-${label} COMMAND "${CMAKE_COMMAND}"

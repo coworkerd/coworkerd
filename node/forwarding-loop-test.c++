@@ -5,6 +5,12 @@
 #include <openssl/rand.h>
 
 #include <set>
+#include <barrier>
+#include <future>
+#include <poll.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <string>
 #include <thread>
 
@@ -16,7 +22,7 @@ public:
   }
 };
 
-class OwnerService final: public kj::HttpService {
+class OwnerService final: public coworkerd::SelectedIngressOwner {
 public:
   explicit OwnerService(const kj::HttpHeaderTable& table): table(table) {}
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders&,
@@ -52,6 +58,25 @@ public:
     if (method != kj::HttpMethod::HEAD) co_await output->write(body.asBytes());
   }
 
+  kj::Promise<void> requestSelected(std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
+      kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& body, Response& response) override {
+    KJ_REQUIRE(selected != nullptr && std::this_thread::get_id() == owner);
+    if (beforeConsume) beforeConsume(*selected);
+    if (deployment != nullptr) {
+      const auto refusal = coworkerd::selectedIngressRefusal(*deployment, tenants, selected->selection);
+      if (!refusal.first.empty()) {
+        kj::HttpHeaders out(table);
+        auto stream = response.send(503, "Service Unavailable", out, refusal.first.size());
+        co_await stream->write(kj::StringPtr(refusal.first.c_str()).asBytes());
+        co_return;
+      }
+    }
+    co_await request(method, url, headers, body, response);
+  }
+  std::function<void(const coworkerd::SelectedIngressRequest&)> beforeConsume;
+  const coworkerd::DeploymentState* deployment = nullptr;
+  const coworkerd::TenantView* tenants = nullptr;
   unsigned cancelled = 0;
   unsigned settledSockets = 0;
   kj::Own<kj::PromiseFulfiller<void>> lateFailure;
@@ -74,6 +99,106 @@ void checkLateFailure(kj::NetworkAddress& address, const kj::HttpHeaderTable& ta
   KJ_REQUIRE(kj::runCatchingExceptions([&] { response.body->readAllText(64).wait(waitScope); }) != kj::none);
 }
 
+void mailboxLifetime() {
+  using namespace coworkerd;
+  DeploymentInput input;
+  auto deployment = DeploymentState::fromInput(input, 1, 1);
+  IngressRoutingPublication publication;
+  publication.publish(IngressRoutingView(deployment, nullptr));
+  auto budget = std::make_shared<NativeExecutionByteBudget>(4096);
+  SelectedIngressMailbox mailbox;
+  std::barrier start(8), held(8);
+  std::atomic<unsigned> accepted{0};
+  std::vector<std::thread> threads;
+  for (unsigned i = 0; i < 8; ++i) threads.emplace_back([&] {
+    IngressRoutingPublication::Reader reader(publication);
+    start.arrive_and_wait();
+    auto request = selectIngressRequest(reader, budget, "localhost", "/", 4096);
+    uint64_t id = 0;
+    if (request) { ++accepted; id = mailbox.put(request); }
+    held.arrive_and_wait();
+    if (request) {
+      KJ_REQUIRE(mailbox.take(id) == request);
+      KJ_REQUIRE(mailbox.take(id) == nullptr, "a ticket cannot dispatch twice");
+      mailbox.cancel(id);
+    }
+  });
+  for (auto& thread : threads) thread.join();
+  KJ_REQUIRE(accepted == 1 && mailbox.size() == 0);
+  KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+  IngressRoutingPublication::Reader reader(publication);
+  auto request = selectIngressRequest(reader, budget, "localhost", "/", 4096);
+  auto cancelled = mailbox.put(request);
+  request.reset();
+  KJ_REQUIRE(mailbox.take(cancelled) == nullptr, "a cancelled sender retains no request");
+  KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+}
+
+void stalledControl(unsigned count) {
+  using namespace coworkerd;
+  auto io = kj::setupAsyncIo();
+  capnp::ByteStreamFactory bytes;
+  kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+  auto table = builder.build();
+  OwnerService owner(*table);
+  DeploymentInput input;
+  auto version = std::make_shared<VersionDefinition>();
+  version->workerId = "alpha/held"; version->versionId = "one";
+  version->mainModule = "index.js"; version->compatibilityDate = "2026-01-01";
+  version->contentHash = deploymentSha256(version->key());
+  version->definitionHash = deploymentSha256(definitionEncoding(*version));
+  input.versions.emplace(version->key(), version);
+  input.active.emplace(version->workerId, versionPin(*version));
+  input.routes.push_back({"localhost", "/", version->workerId});
+  auto deployment = DeploymentState::fromInput(input, 1, 1);
+  IngressRoutingPublication routing;
+  routing.publish(IngressRoutingView(deployment, nullptr));
+  IngressRoutingPublication::Reader reader(routing);
+  KJ_REQUIRE(reader.get()->select("localhost", "/plain").kind == DeploymentState::Selection::Kind::SELECTED);
+  auto sockets = std::make_shared<InvocationSocketBudget>(64, 0);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(8192);
+  ForwardingLoops loops(*io.lowLevelProvider, owner, factory, routing,
+      "127.0.0.1:0", count, {}, sockets, memory);
+  auto running = loops.run().eagerlyEvaluate(nullptr);
+  std::promise<unsigned> refused;
+  auto seen = refused.get_future();
+  std::thread client([&] {
+    std::vector<kj::OwnFd> connections;
+    std::vector<pollfd> waiting;
+    try {
+      for (unsigned i = 0; i < 8; ++i) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        KJ_REQUIRE(fd >= 0);
+        kj::OwnFd owned(fd);
+        sockaddr_in target{}; target.sin_family = AF_INET;
+        target.sin_port = htons(loops.port()); target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        KJ_REQUIRE(connect(fd, reinterpret_cast<sockaddr*>(&target), sizeof(target)) == 0);
+        const std::string text = "GET /plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        KJ_REQUIRE(send(fd, text.data(), text.size(), 0) == text.size());
+        connections.push_back(kj::mv(owned)); waiting.push_back({fd, POLLIN, 0});
+      }
+      KJ_REQUIRE(poll(waiting.data(), waiting.size(), 5000) > 0);
+      unsigned count = 0;
+      for (const auto& fd : waiting) if (fd.revents & POLLIN) {
+        char reply[2048]; auto size = recv(fd.fd, reply, sizeof(reply), 0);
+        KJ_REQUIRE(size > 0 && std::string_view(reply, size).starts_with("HTTP/1.1 503"));
+        ++count;
+      }
+      refused.set_value(count);
+    } catch (...) { refused.set_exception(std::current_exception()); }
+  });
+  // No KJ wait here: the control owner cannot consume any selected request.
+  const bool ready = seen.wait_for(std::chrono::seconds(8)) == std::future_status::ready;
+  client.join();
+  KJ_REQUIRE(ready && seen.get() > 0, "a stalled owner must not prevent bounded ingress refusal");
+  const auto peak = memory->peak()[static_cast<size_t>(NativeExecutionBytes::INGRESS)];
+  KJ_REQUIRE(peak >= 4096 && peak <= memory->limit);
+  loops.beginDrain(); loops.stopAccepting(); loops.drain().wait(io.waitScope);
+  KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{},
+      "cancellation and drain must return all pending selection credits");
+}
+
 void test(unsigned count) {
   auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
@@ -86,9 +211,26 @@ void test(unsigned count) {
   auto table = builder.build();
   OwnerService owner(*table);
   auto sockets = std::make_shared<coworkerd::InvocationSocketBudget>(8, 2);
-  coworkerd::ForwardingLoops forwarding(*io.lowLevelProvider,
-      factory.kjToCapnp(kj::Own<kj::HttpService>(&owner, kj::NullDisposer::instance)),
-      "127.0.0.1:0", count, {}, sockets);
+  coworkerd::DeploymentInput input;
+  auto version = std::make_shared<coworkerd::VersionDefinition>();
+  version->workerId = "alpha/root"; version->versionId = "one";
+  version->mainModule = "index.js"; version->compatibilityDate = "2026-01-01";
+  version->contentHash = coworkerd::deploymentSha256(version->key());
+  version->definitionHash = coworkerd::deploymentSha256(coworkerd::definitionEncoding(*version));
+  input.versions.emplace(version->key(), version);
+  input.active.emplace(version->workerId, coworkerd::versionPin(*version));
+  input.routes.push_back({"localhost", "/", version->workerId});
+  auto deployment = coworkerd::DeploymentState::fromInput(input, 1, 1);
+  coworkerd::TenantView tenants;
+  coworkerd::TenantRecord tenant;
+  tenant.name = "alpha";
+  tenants.update({{"alpha", tenant}}, 1, true);
+  coworkerd::IngressRoutingPublication routing;
+  routing.publish(coworkerd::IngressRoutingView(deployment, &tenants));
+  owner.deployment = &deployment; owner.tenants = &tenants;
+  auto memory = std::make_shared<coworkerd::NativeExecutionByteBudget>(1024 * 1024);
+  coworkerd::ForwardingLoops forwarding(*io.lowLevelProvider, owner, factory, routing,
+      "127.0.0.1:0", count, {}, sockets, memory);
   KJ_REQUIRE(forwarding.port() != 0);
   auto address = network.parseAddress("127.0.0.1", forwarding.port()).wait(io.waitScope);
   auto loopFailure = forwarding.run().eagerlyEvaluate(nullptr);
@@ -154,6 +296,64 @@ void test(unsigned count) {
 
   checkLateFailure(*address, *table, headers, io.waitScope, owner);
 
+  // The callback is on the control owner, after the other loop selected and
+  // retained its version. Change live authority before the owner consumes it.
+  uint64_t revision = 1;
+  auto refusedAfterSelection = [&](bool deleteWorker) {
+    bool observed = false;
+    owner.beforeConsume = [&](const coworkerd::SelectedIngressRequest& selected) {
+      KJ_REQUIRE(selected.selection.version->key() == version->key());
+      observed = true;
+      if (deleteWorker) {
+        deployment.apply({{coworkerd::deploymentActiveKey(version->workerId), std::nullopt}}, false, ++revision);
+      } else {
+        tenant.status = "deleting";
+        tenants.update({{"alpha", tenant}}, ++revision, true);
+      }
+    };
+    auto socket = address->connect().wait(io.waitScope);
+    auto client = kj::newHttpClient(*table, *socket);
+    auto response = client->request(kj::HttpMethod::GET, "/plain", headers).response.wait(io.waitScope);
+    KJ_REQUIRE(observed && response.statusCode == 503, observed, response.statusCode, deleteWorker);
+    KJ_REQUIRE(response.body->readAllText(128).wait(io.waitScope) ==
+        (deleteWorker ? "WORKER_INVALID" : "TENANT_UNAVAILABLE"));
+    owner.beforeConsume = {};
+    deployment = coworkerd::DeploymentState::fromInput(input, ++revision, 1);
+    tenant.status = "active";
+    tenants.update({{"alpha", tenant}}, ++revision, true);
+  };
+  refusedAfterSelection(true);
+  refusedAfterSelection(false);
+
+  auto nextVersion = std::make_shared<coworkerd::VersionDefinition>(*version);
+  nextVersion->versionId = "two";
+  nextVersion->definitionHash = coworkerd::deploymentSha256(coworkerd::definitionEncoding(*nextVersion));
+  unsigned publications = 0;
+  owner.beforeConsume = [&](const coworkerd::SelectedIngressRequest& selected) {
+    if (publications++ == 0) {
+      input.versions.emplace(nextVersion->key(), nextVersion);
+      input.active[version->workerId] = coworkerd::versionPin(*nextVersion);
+      deployment = coworkerd::DeploymentState::fromInput(input, ++revision, 1);
+      routing.publish(coworkerd::IngressRoutingView(deployment, &tenants));
+      KJ_REQUIRE(selected.selection.version->key() == version->key());
+      KJ_REQUIRE(selected.selection.pins->at(version->workerId).versionId == "one");
+    } else {
+      KJ_REQUIRE(selected.selection.version->key() == nextVersion->key());
+      KJ_REQUIRE(selected.selection.pins->at(version->workerId).versionId == "two");
+    }
+  };
+  for (unsigned i = 0; i < 2; ++i) {
+    auto socket = address->connect().wait(io.waitScope);
+    auto client = kj::newHttpClient(*table, *socket);
+    auto response = client->request(kj::HttpMethod::GET, "/plain", headers).response.wait(io.waitScope);
+    KJ_REQUIRE(response.statusCode == 200);
+    KJ_REQUIRE(response.body->readAllText(64).wait(io.waitScope) == "ready");
+  }
+  KJ_REQUIRE(publications == 2);
+  owner.beforeConsume = {};
+
+
+
   auto idle = address->connect().wait(io.waitScope);
   auto client = kj::newHttpClient(*table, *idle);
   auto response = client->request(kj::HttpMethod::GET, "/plain", headers).response.wait(io.waitScope);
@@ -186,5 +386,7 @@ int main(int argc, char** argv) {
   KJ_REQUIRE(argc == 2);
   const auto count = kj::StringPtr(argv[1]).parseAs<unsigned>();
   KJ_REQUIRE(count == 1 || count == 2 || count == 4);
+  mailboxLifetime();
   test(count);
+  stalledControl(count);
 }
