@@ -216,10 +216,14 @@ request polling the same object cannot give the background call its deadline or 
 that request's client disconnects.
 
 Each attached actor-owned operation charges the ordinary source invocation/admission metadata,
-source-tenant egress slot and request-start token. Its admission deadline is
-`now + min(leaseConfig.ttlMs, egress.timeoutMs)` (30 seconds at the defaults), including policy
-selection and response headers, without renewal by retries or descendants. The policy still
-gets its own normal invocation budget and a fresh version-pinned routing subtree.
+source-tenant egress slot and request-start token. Preparation and dispatch are bounded by
+`now + min(leaseConfig.ttlMs, egress.timeoutMs)` (30 seconds at the defaults). Response headers
+have the full `egress.timeoutMs` counted from the operation's start, for both event-owned and
+actor-owned work. A fixed event's own deadline still bounds its work. Neither retries nor
+descendants renew these deadlines. An ordinary Worker's open WebSocket retains its active
+budget between messages; a new outbound operation receives a fresh preparation deadline even
+after the previous message's deadline. The policy still gets its own normal invocation budget
+and a fresh version-pinned routing subtree.
 
 The authenticated operation connection owns the root; there is no separate actor-registration
 protocol. After headers, that operation's body or WebSocket retains its lease and charged

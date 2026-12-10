@@ -5,19 +5,37 @@
 
 namespace coworkerd {
 
-// An event can retain its budget record after its deadline. That retention
-// never authorizes a new policy invocation under an expired event.
+// A durable event can retain its budget record after its deadline without
+// authorizing another policy invocation. An ordinary held socket stays active.
 inline EgressDebit debitEgressEvent(const EgressInvocation& invocation, InvocationLeaseState* lease,
     bool attached, bool unavailable, double now) {
   if (invocation.actorOwned || (lease && !lease->matchesExecution(invocation.execution)))
     return EgressDebit::unknownSource;
-  if (!lease || !lease->hasActiveBudget(now) || (attached && !lease->live(now)) ||
+  if (!lease || !lease->hasActiveBudget(now) || (attached && invocation.durable && !lease->live(now)) ||
       (lease->requestLease && lease->requestLease->isClosed())) {
     return invocation.durable && !attached ? EgressDebit::charged : EgressDebit::expired;
   }
   if (unavailable) return EgressDebit::outboundUnavailable;
   return lease->budget.debit(false) == BudgetDebit::subrequestsExhausted
       ? EgressDebit::exhausted : EgressDebit::charged;
+}
+
+struct OutboundDeadlines {
+  double preparation;
+  double headers;
+};
+
+inline OutboundDeadlines outboundDeadlines(const EgressInvocation& invocation,
+    const InvocationLeaseState& parent, double now, double preparationLimitMs, double egressDeadline) {
+  auto headers = egressDeadline;
+  // An actor operation and an ordinary held socket have their own operation
+  // lifetime. A fixed event or draining request still bounds event-owned work.
+  if (!invocation.actorOwned && (invocation.durable || !parent.held)) {
+    const auto callerDeadline = parent.requestLease
+        ? now + parent.requestLease->remainingMs() : parent.expiresAtMonotonicMs;
+    headers = std::min(headers, callerDeadline);
+  }
+  return {std::min(headers, now + preparationLimitMs), headers};
 }
 
 // Answered-event work belongs to the actor, but a live governing event still

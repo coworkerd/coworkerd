@@ -1333,6 +1333,7 @@ public:
     std::shared_ptr<const VersionDefinition> version;
     ChildAllocation allocation;
     std::shared_ptr<OutboundActorRoot> actorRoot;
+    double headerDeadline;
   };
   OutboundSelection allocateOutbound(const coworkerd::EgressInvocation& invocation,
       std::shared_ptr<const coworkerd::OutboundPolicyAttachment> attachment,
@@ -1342,6 +1343,7 @@ public:
       kj::throwFatalException(coworkerd::tagRpcError(KJ_EXCEPTION(FAILED, reason), "OUTBOUND_UNAVAILABLE"));
     };
     const auto now = monotonicTimeMs();
+    const auto egressDeadline = deadline;
     auto parentId = invocation.invocationId;
     std::shared_ptr<OutboundActorRoot> actorRoot;
     if (invocation.actorOwned) {
@@ -1393,7 +1395,8 @@ public:
     const auto depth = static_cast<uint16_t>(parent->depth + 1);
     const auto parentRequest = invocation.actorOwned ? nullptr : parent->requestLease;
     const auto ingress = parent->ingressServerId;
-    deadline = std::min(deadline, parent->childDeadline(now, leaseConfig.ttlMs));
+    const auto deadlines = coworkerd::outboundDeadlines(invocation, *parent, now, leaseConfig.ttlMs, egressDeadline);
+    deadline = deadlines.preparation;
     auto allocation = allocateRoot(std::move(pins), deadline);
     allocation.ingressRoot = false;
     allocation.parentInvocationId = parentId;
@@ -1419,7 +1422,7 @@ public:
     // A fixed event's deadline bounds admission and response headers. Once
     // answered, this operation's body or socket owns the child request lease.
     allocation.requestLease = std::move(childRequest);
-    return {std::move(version), std::move(allocation), std::move(actorRoot)};
+    return {std::move(version), std::move(allocation), std::move(actorRoot), deadlines.headers};
   }
 
   // Each tenant this node knows of: its record's status and log quota, its Workers here (valid of all), whether it
@@ -8524,7 +8527,7 @@ public:
     });
     // This timer stops constraining the exchange once response headers arrive;
     // the body and WebSocket retain their own invocation lease.
-    remaining = static_cast<int64_t>(std::max(0.0, deadline - monotonicTimeMs())) * kj::MILLISECONDS;
+    remaining = static_cast<int64_t>(std::max(0.0, selected.headerDeadline - monotonicTimeMs())) * kj::MILLISECONDS;
     auto headerLimit = server.clock().afterDelay(remaining).then([&tracked]() -> kj::Promise<void> {
       if (tracked.started) return kj::NEVER_DONE;
       return coworkerd::tagRpcError(KJ_EXCEPTION(OVERLOADED, "outbound policy response headers timed out"),

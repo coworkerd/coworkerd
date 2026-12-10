@@ -349,6 +349,60 @@ void expiredEvent() {
   KJ_REQUIRE(debitEgressEvent(event, nullptr, true, false, 99) == EgressDebit::expired);
 }
 
+void heldSocket() {
+  auto io = kj::setupAsyncIo();
+  InvocationLeases leases;
+  InvocationLeaseState original{"tree", {3, 1}, 2, 30'000, {}, "fixture"};
+  original.executionSource = InvocationExecutionSource{"customer/api", "v2", "copy", 1};
+  original.requestLease = std::make_shared<RequestLease>(io.provider->getTimer());
+  const auto generation = leases.add("socket", std::move(original));
+  leases.holdSocket("socket", generation, 30'000);
+  auto* lease = leases.find("socket");
+  const EgressInvocation event{*lease->executionSource, "socket", false, false};
+  KJ_REQUIRE(lease->held && !lease->requestLease && !lease->live(40'000));
+  for (bool attached : {false, true}) {
+    KJ_REQUIRE(debitEgressEvent(event, lease, attached, false, 40'000) == EgressDebit::charged);
+  }
+  KJ_REQUIRE(lease->budget.remaining == 1);
+  const auto limits = outboundDeadlines(event, *lease, 40'000, 30'000, 100'000);
+  KJ_REQUIRE(limits.preparation == 70'000 && limits.headers == 100'000);
+  leases.releaseSocket("socket", generation);
+  KJ_REQUIRE(debitEgressEvent(event, lease, true, false, 40'000) == EgressDebit::expired);
+  KJ_REQUIRE(lease->budget.remaining == 1);
+  KJ_REQUIRE(leases.expire(40'000) == 1 && leases.find("socket") == nullptr);
+}
+
+void deadlines() {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  InvocationLeaseState lease{"tree", {3, 0}, 0, 30'000, {}, "fixture"};
+  lease.requestLease = std::make_shared<RequestLease>(timer);
+  EgressInvocation event{{"customer/api", "v1", "copy", 1}, "event", false, false};
+  auto limits = outboundDeadlines(event, lease, 0, 30'000, 120'000);
+  KJ_REQUIRE(limits.preparation == 30'000 && limits.headers == 120'000);
+  timer.advanceTo(timer.now() + 40 * kj::SECONDS);
+  KJ_REQUIRE(!lease.requestLease->isClosed() && limits.headers > 40'000,
+      "a live request's response-header budget outlasts preparation");
+  event.durable = true;
+  event.actorOwned = true;
+  limits = outboundDeadlines(event, lease, 40'000, 30'000, 160'000);
+  KJ_REQUIRE(limits.preparation == 70'000 && limits.headers == 160'000);
+  event.actorOwned = false;
+  lease.requestLease->startFixed(10 * kj::SECONDS);
+  limits = outboundDeadlines(event, lease, 40'000, 30'000, 160'000);
+  KJ_REQUIRE(limits.preparation == 50'000 && limits.headers == 50'000,
+      "the event's own remaining deadline bounds both phases");
+  lease.requestLease.reset();
+  lease.expiresAtMonotonicMs = 45'000;
+  limits = outboundDeadlines(event, lease, 40'000, 30'000, 160'000);
+  KJ_REQUIRE(limits.preparation == 45'000 && limits.headers == 45'000);
+  event.actorOwned = true;
+  limits = outboundDeadlines(event, lease, 40'000, 30'000, 41'000);
+  KJ_REQUIRE(limits.preparation == 41'000 && limits.headers == 41'000,
+      "preparation never extends the original egress deadline");
+}
+
 void actorBudget() {
   auto io = kj::setupAsyncIo();
   NoNetwork network;
@@ -471,6 +525,8 @@ int main(int argc, char** argv) {
   else if (mode == "source-ownership") sourceOwnership();
   else if (mode == "expired-event") expiredEvent();
   else if (mode == "actor-budget") actorBudget();
+  else if (mode == "held-socket") heldSocket();
+  else if (mode == "deadlines") deadlines();
   else if (mode.ends_with("-wire")) intercept(mode.substr(0, mode.size() - 5), true);
   else intercept(mode);
 }

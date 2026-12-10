@@ -367,6 +367,74 @@ export async function outboundWorkerLifetime(cluster) {
 }
 
 
+// One message, no renewal traffic: both continuations outlive the message lease.
+export async function outboundWorkerHeldSocket(cluster) {
+  const platform = await cluster.tenant('outbound-held-policy');
+  const customer = await cluster.tenant('outbound-held-source');
+  await cluster.deploy(platform, 'policy', `export default {fetch(request) {
+    return new Response('policy:' + new URL(request.url).pathname.slice(1));
+  }};`);
+  await cluster.deploy(customer, 'caller', `export default {fetch(request) {
+    const mode = new URL(request.url).pathname.split('/').pop();
+    const [client, socket] = Object.values(new WebSocketPair());
+    socket.accept();
+    let messages = 0;
+    const reply = async started => {
+      try {
+        const response = await fetch('http://unresolved.invalid/' + mode);
+        socket.send(JSON.stringify({mode, messages, status: response.status,
+          body: await response.text(), elapsed: Date.now() - started}));
+      } catch (error) {socket.send(JSON.stringify({mode, error: error.message}));}
+    };
+    socket.addEventListener('message', async () => {
+      ++messages;
+      const started = Date.now();
+      if (mode === 'timer') setTimeout(() => reply(started), 40_000);
+      else {await scheduler.wait(40_000); await reply(started);}
+    });
+    socket.addEventListener('close', event => socket.close(event.code, event.reason));
+    return new Response(null, {status: 101, webSocket: client});
+  }};`);
+  await patchTenant(cluster, customer, {outbound: {worker: `${platform.name}/policy`}});
+  const {WebSocket} = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
+  const signal = AbortSignal.any([cluster.signal, AbortSignal.timeout(100_000)]);
+  const sockets = [];
+  try {
+    await Promise.all(['handler', 'timer'].map(async mode => {
+      const url = new URL(`/${customer.name}/caller/${mode}`, cluster.urls[cluster.nodes[0]]);
+      url.protocol = 'ws:';
+      const socket = new WebSocket(url);
+      sockets.push(socket);
+      socket.on('error', () => {});
+      await once(socket, 'open', {signal});
+      const reply = once(socket, 'message', {signal});
+      socket.send('only-message');
+      const body = JSON.parse((await reply)[0].toString());
+      assert.equal(body.error, undefined, JSON.stringify(body));
+      assert.equal(body.mode, mode);
+      assert.equal(body.messages, 1);
+      assert.equal(body.status, 200);
+      assert.equal(body.body, 'policy:' + mode);
+      assert.ok(body.elapsed >= 40_000, JSON.stringify(body));
+      assert.equal(socket.readyState, WebSocket.OPEN);
+    }));
+    for (const socket of sockets) {
+      const closed = once(socket, 'close', {signal});
+      socket.close(1000, 'done');
+      assert.equal((await closed)[0], 1000);
+    }
+    await eventually('held ordinary sockets return policy and invocation slots', async () => {
+      for (const node of cluster.nodes) {
+        const state = await cluster.state(node);
+        assert.equal(state.egress.tenants[customer.name]?.inFlight ?? 0, 0);
+        assert.equal(state.processes.invocationDescriptors.egressUpstream, 0);
+        assert.equal(state.processes.nativeExecutionMemory.egressBytes, 0);
+        assert.ok(!state.leases.some(row => row.held));
+      }
+    }, {timeout: 40_000});
+  } finally {for (const socket of sockets) socket.terminate();}
+}
+
 export const outboundResourceOptions = {
   configureNode: () => ({
     processPool: {count: 1},
