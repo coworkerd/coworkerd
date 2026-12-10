@@ -460,8 +460,9 @@ added connection for the daemon and ordinary workerd process on each measured no
 
 ### Threaded WebSocket message memory
 
-Run the two fixed local checks on a Linux Docker engine with cgroup v2. The first measures a
-bounded workload and the second checks the default home mailbox's current behavior.
+Run the two fixed local checks with cgroup v2. The first measures a bounded workload. The second
+checks that a 3 MiB payload reaches the handler with the default descriptor mailbox and frame
+budget; the payload is not part of the mailbox's 2 MiB descriptor allowance.
 
 ```sh
 node tests/cluster/websocket-frame-memory.mjs "$kernel"
@@ -485,7 +486,8 @@ file cache and other cgroup charges. It is measured separately from process RSS,
 resident shared pages. The client, control plane, storage and other containers are outside these
 readings. The reservation accounts for message bytes after the managed relay receives them.
 
-Three fresh ARM64 Docker Desktop runs on an Apple M4 used Linux 6.12.76, the release daemon from
+The following are historical 0.6.0 readings, before shared native sessions. Three fresh ARM64
+Docker Desktop runs on an Apple M4 used Linux 6.12.76, the release daemon from
 `4b8aa8f` and the verified `ad2ece2dcdd8` kernel series. All values are MiB.
 
 | Run | Daemon, parked baseline | Daemon, first fragments | Daemon, reservation held | Daemon, gate release to acknowledgements | Daemon, drained | Daemon, sampled peak | Container peak |
@@ -503,9 +505,10 @@ home admission and was refused with `1013 Durable Object socket wake refused`. T
 overload counter increased by one, the node frame-budget refusal count stayed at zero, and the
 reservation returned to zero. Daemon RSS went from 29.84 to 32.42 MiB and the container peaked at
 53.13 MiB. A separate 32 MiB pilot through the Worker's forwarded upgrade hit a Cap’n Proto traversal
-limit in ordinary workerd before the managed handoff. These observations cover the fixed local
-workloads above. Maximum-size delivery with default settings remains an acceptance item for
-[#61](https://github.com/coworkerd/coworkerd/issues/61).
+limit in ordinary workerd before the managed handoff. These observations apply to that historical
+pair, not the current shared-session mailbox. The current `--default-mailbox` check expects delivery
+of the 3 MiB message, and the [maximum-message cases](#maximum-websocket-messages) check 32 MiB
+text and binary delivery separately.
 
 The [database home benchmark](../../docs/database-home-benchmark.md) compares the published Object and native
 kernels through stateless Worker bindings. Its driver starts a single-node cluster for each side and records

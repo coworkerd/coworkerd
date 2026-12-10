@@ -127,9 +127,11 @@ Use `ctx.getWebSockets(tag?)`, `ctx.getTags(ws)` and `ctx.setWebSocketAutoRespon
 
 Inbound upgrades use the [WebSocket ceiling shared by all tenants on the ingress node](install.md#inbound-websocket-capacity). Compression is disabled. CPU is charged as message handlers execute.
 
-With the default [home mailbox](#threaded-object-admission), an incoming message over 2 MiB that reaches
-home admission is refused and the socket closes with `1013`. The mailbox's remaining capacity can also
-refuse a smaller message. See [#61](https://github.com/coworkerd/coworkerd/issues/61).
+Text and binary messages may contain up to **32 MiB (33,554,432 bytes)**. Delivery needs headroom in
+both the node and the home process. The [home mailbox](#threaded-object-admission) counts the event's
+descriptor and queue metadata, not its message payload. If the home cannot reserve the resources
+needed for delivery, the socket closes with `1013` and reason `Durable Object socket wake refused`.
+The per-message maximum does not reserve that capacity for every connection.
 
 An eligible tree retires after about ten seconds from its last event or the end of its last blocker. An otherwise idle tree with a standard `ws.accept()` connection has a deadline between 70 and 140 seconds. An I/O or wait-until operation can protect the tree for up to 15 minutes from that operation's start. The home checks for queued and live requests before retiring a tree and closes its idle standard sockets on retirement.
 
@@ -150,6 +152,14 @@ and automatic replies do not draw from the budget. The budget covers the handoff
 relay buffering before the managed relay receives the message, protocol overhead, and memory in workerd
 are outside this accounting. Node state reports the limit, current reservations and cumulative refusals
 under `webSockets.homeFrames`.
+
+The home process separately reserves memory before reading the message body. Its native transport
+and admission metadata share one eighth of `processPool.threadedMemoryBytes`; receiving a 32 MiB
+message currently reserves 64 MiB plus 16 KiB there. That process allowance scales with the node's
+memory budget and process count by default. A small node, or other work using the same allowance,
+can therefore refuse a message that fits the node's frame budget. The
+[maximum-message tests](../../tests/cluster/README.md#maximum-websocket-messages) state their
+node capacity explicitly.
 
 Parking and adoption calls each have a five-second response bound. After a lost reply the home gives the node another five seconds to confirm the transfer. A pending write can defer parking for five seconds from the first refusal it causes. If the write still blocks parking, the node closes that connection.
 
@@ -254,17 +264,16 @@ A write past the object or tenant cap is refused at confirmation with `413 DO_OB
 
 ### Threaded object admission
 
-Each object's mailbox has a **2 MiB (2,097,152 bytes)** budget. Admission on the
-per-call transport also has a depth bound of **512 queued events** per object.
+Each object's mailbox has a **2 MiB (2,097,152 bytes)** budget on the shared session.
 The root and its facets share the applicable bounds. Each queued event keeps its
 request deadline. The home frees an entry when it begins delivery,
 or when the queued event expires or is canceled. Events already delivered, including events suspended
 at an `await`, are outside the waiting count.
 
-The byte bound covers encoded invocation descriptors and any
-node-delivered WebSocket message payloads. On a shared session it also charges the stored event
-and its index entry. HTTP bodies stream separately. A large descriptor or
-message can fill the byte allowance with fewer events. The child can also refuse while the mailbox
+The byte bound covers encoded invocation descriptors, the stored event and its index entry.
+HTTP and node-delivered WebSocket bodies stream separately; WebSocket payloads use the
+frame and native transport budgets described above. A large descriptor can fill the byte
+allowance with fewer events. The child can also refuse while the mailbox
 has room if it cannot reserve memory or descriptors from the shared budget, it cannot place a cold
 tree, or the assigned home is resetting. Node admission limits can refuse a call before it reaches
 the child.
