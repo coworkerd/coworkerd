@@ -37,10 +37,12 @@ std::string string(Json::Reader object, const char* name) {
   return value.getString().cStr();
 }
 template <typename F>
-auto decoded(const std::string& bytes, F&& read) {
+auto decoded(const std::string& bytes, F&& read, unsigned maxDepth = 64) {
   capnp::MallocMessageBuilder message;
   auto json = message.initRoot<Json>();
-  capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), json);
+  capnp::JsonCodec codec;
+  codec.setMaxNestingDepth(maxDepth);
+  codec.decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), json);
   KJ_REQUIRE(json.isObject(), "expected a JSON object");
   return read(json.asReader());
 }
@@ -173,12 +175,103 @@ bool hostnameValid(const std::string& host) {
   return true;
 }
 
+namespace {
+void checkOutboundParams(Json::Reader value, unsigned depth) {
+  switch (value.which()) {
+    case Json::NULL_:
+    case Json::BOOLEAN:
+    case Json::STRING:
+      return;
+    case Json::NUMBER:
+      KJ_REQUIRE(std::isfinite(value.getNumber()), "outbound.params requires finite JSON numbers");
+      return;
+    case Json::ARRAY:
+      KJ_REQUIRE(depth <= MAX_OUTBOUND_PARAMS_DEPTH, "outbound.params exceeds 64 nesting levels");
+      for (auto item : value.getArray()) checkOutboundParams(item, depth + 1);
+      return;
+    case Json::OBJECT: {
+      KJ_REQUIRE(depth <= MAX_OUTBOUND_PARAMS_DEPTH, "outbound.params exceeds 64 nesting levels");
+      std::set<std::string> names;
+      for (auto entry : value.getObject()) {
+        const auto key = entry.getName();
+        const std::string name(key.begin(), key.size());
+        KJ_REQUIRE(names.insert(name).second, "duplicate outbound.params key", name.c_str());
+        if (depth == 1) KJ_REQUIRE(name != OUTBOUND_SOURCE_BINDING, "reserved outbound.params key", name.c_str());
+        checkOutboundParams(entry.getValue(), depth + 1);
+      }
+      return;
+    }
+    case Json::CALL:
+    case Json::RAW:
+      KJ_FAIL_REQUIRE("outbound.params requires JSON values");
+  }
+  KJ_UNREACHABLE;
+}
+}  // namespace
+
+std::optional<TenantOutbound> readTenantOutbound(Json::Reader value) {
+  if (value.isNull()) return std::nullopt;
+  KJ_REQUIRE(value.isObject(), "outbound must be an object or null");
+  TenantOutbound outbound;
+  std::set<std::string> names;
+  for (auto entry : value.getObject()) {
+    const auto key = entry.getName();
+    const std::string name(key.begin(), key.size());
+    KJ_REQUIRE(names.insert(name).second, "duplicate outbound field", name.c_str());
+    auto field = entry.getValue();
+    if (name == "worker") {
+      KJ_REQUIRE(field.isString(), "outbound.worker must name a Worker");
+      const auto worker = field.getString();
+      outbound.worker.assign(worker.begin(), worker.size());
+      KJ_REQUIRE(workerFullName(outbound.worker), "outbound.worker must be a full tenant/worker name");
+    } else if (name == "entrypoint") {
+      KJ_REQUIRE(field.isString(), "outbound.entrypoint must be a nonempty export name");
+      const auto entrypoint = field.getString();
+      outbound.entrypoint.assign(entrypoint.begin(), entrypoint.size());
+      KJ_REQUIRE(!outbound.entrypoint.empty() && outbound.entrypoint.find('\0') == std::string::npos,
+          "outbound.entrypoint must be a nonempty export name");
+    } else if (name == "params") {
+      KJ_REQUIRE(field.isObject(), "outbound.params must be a JSON object");
+      checkOutboundParams(field, 1);
+      outbound.params = encodeCompact(field);
+      KJ_REQUIRE(outbound.params.size() <= MAX_OUTBOUND_PARAMS_BYTES,
+          "outbound.params exceeds 64 KiB of serialized UTF-8 JSON");
+    } else {
+      KJ_FAIL_REQUIRE("unknown outbound field", name.c_str());
+    }
+  }
+  KJ_REQUIRE(!outbound.worker.empty(), "outbound.worker is required");
+  return outbound;
+}
+
+std::string tenantOutboundJson(const TenantOutbound& outbound) {
+  auto result = "{\"worker\":" + quote(outbound.worker);
+  if (!outbound.entrypoint.empty()) result += ",\"entrypoint\":" + quote(outbound.entrypoint);
+  return result + ",\"params\":" + outbound.params + '}';
+}
+
+void applyTenantEgress(TenantRecord& tenant, Json::Reader object) {
+  KJ_REQUIRE(object.isObject(), "egress must be an object");
+  bool seen = false;
+  auto privateNetwork = tenant.privateNetwork;
+  for (auto entry : object.getObject()) {
+    KJ_REQUIRE(entry.getName() == "privateNetwork", "unknown tenant egress field", entry.getName());
+    KJ_REQUIRE(!seen, "duplicate egress.privateNetwork");
+    seen = true;
+    KJ_REQUIRE(entry.getValue().isBoolean(), "egress.privateNetwork must be boolean");
+    privateNetwork = entry.getValue().getBoolean();
+  }
+  tenant.privateNetwork = privateNetwork;
+}
+
 std::string tenantRecordJson(const TenantRecord& tenant) {
   std::string out = "{\"name\":" + quote(tenant.name) + ",\"status\":" + quote(tenant.status) +
       ",\"createdAtUnixMs\":" + std::to_string(tenant.createdAtUnixMs) + ",\"updatedAtUnixMs\":" +
       std::to_string(tenant.updatedAtUnixMs) + ",\"hostnames\":[";
   for (size_t i = 0; i < tenant.hostnames.size(); ++i) out += (i ? "," : "") + quote(tenant.hostnames[i]);
   out += "],\"quotas\":" + tenantQuotasJson(tenant.quotas) + ",\"defaultLimits\":" + workerLimitsJson(tenant.defaultLimits);
+  out += ",\"outbound\":" + (tenant.outbound ? tenantOutboundJson(*tenant.outbound) : "null");
+  out += std::string(",\"egress\":{\"privateNetwork\":") + (tenant.privateNetwork ? "true}" : "false}");
   if (tenant.deletion != "null" && !tenant.deletion.empty()) out += ",\"deletion\":" + tenant.deletion;
   return out + '}';
 }
@@ -214,8 +307,17 @@ TenantRecord decodeTenantRecord(const std::string& bytes) {
     }
     auto deletion = field(json, "deletion");
     if (deletion.isObject()) tenant.deletion = capnp::JsonCodec().encodeRaw(deletion).cStr();
+    std::set<std::string> policyFields;
+    for (auto entry : json.getObject()) {
+      if (entry.getName() == "outbound" || entry.getName() == "egress") {
+        KJ_REQUIRE(policyFields.insert(entry.getName().cStr()).second,
+            "duplicate tenant policy field", entry.getName());
+        if (entry.getName() == "outbound") tenant.outbound = readTenantOutbound(entry.getValue());
+        else applyTenantEgress(tenant, entry.getValue());
+      }
+    }
     return tenant;
-  });
+  }, TENANT_POLICY_JSON_DEPTH);
 }
 
 std::string credentialRecordJson(const CredentialRecord& record) {

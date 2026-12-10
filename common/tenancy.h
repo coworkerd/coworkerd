@@ -3,6 +3,7 @@
 #include "json.h"
 
 #include <cstdint>
+#include <cstddef>
 #include <map>
 #include <optional>
 #include <string>
@@ -68,6 +69,21 @@ std::string tenantQuotasJson(const TenantQuotas& quotas);
 // Sets the fields an object names; an unknown name or a value that is not a positive integer throws with the name.
 void applyTenantQuotas(TenantQuotas& quotas, json::Json::Reader object);
 
+// Administrator-owned policy attachment. Parameters are an owned JSON object,
+// independent of the decoder's message and of every invocation's environment.
+struct TenantOutbound {
+  std::string worker, entrypoint;
+  std::string params = "{}";
+  bool operator==(const TenantOutbound&) const = default;
+};
+inline constexpr size_t MAX_OUTBOUND_PARAMS_BYTES = 64 * 1024;
+inline constexpr unsigned MAX_OUTBOUND_PARAMS_DEPTH = 64;
+// The record/manifest envelopes sit outside the parameter object's own bound.
+inline constexpr unsigned TENANT_POLICY_JSON_DEPTH = MAX_OUTBOUND_PARAMS_DEPTH + 8;
+inline constexpr const char* OUTBOUND_SOURCE_BINDING = "COWORKERD_OUTBOUND_SOURCE";
+std::optional<TenantOutbound> readTenantOutbound(json::Json::Reader value);
+std::string tenantOutboundJson(const TenantOutbound& outbound);
+
 struct TenantRecord {
   std::string name, status = "active";  // "active" or "deleting"
   uint64_t createdAtUnixMs = 0, updatedAtUnixMs = 0;
@@ -75,7 +91,11 @@ struct TenantRecord {
   TenantQuotas quotas;
   WorkerLimits defaultLimits;
   std::string deletion = "null";  // the deletion's progress (a JSON object) while deleting
+  std::optional<TenantOutbound> outbound;
+  bool privateNetwork = false;
 };
+// Applies only named fields; null and unknown fields are invalid.
+void applyTenantEgress(TenantRecord& tenant, json::Json::Reader object);
 // Empty when allowed, otherwise the same named quota refusal for PATCH and activation.
 std::string workerLimitsRefusal(const TenantRecord& tenant, const WorkerLimits& limits);
 std::string tenantRecordJson(const TenantRecord& tenant);

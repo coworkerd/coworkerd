@@ -430,6 +430,11 @@ foreach(case reuse broken retry-rules backoff backoff-safety backoff-deadline sl
 endforeach()
 add_executable(coworkerd-config-test EXCLUDE_FROM_ALL common/config-test.c++)
 target_link_libraries(coworkerd-config-test PRIVATE common)
+add_executable(coworkerd-tenancy-test EXCLUDE_FROM_ALL common/tenancy-test.c++)
+target_link_libraries(coworkerd-tenancy-test PRIVATE common)
+foreach(case records fields bounds)
+  add_test(NAME tenant-outbound-${case} COMMAND coworkerd-tenancy-test ${case})
+endforeach()
 add_test(NAME node-config-idle COMMAND coworkerd-config-test idle)
 add_test(NAME node-config-call-admission COMMAND coworkerd-config-test admission)
 add_test(NAME node-config-placement COMMAND coworkerd-config-test placement)
@@ -454,7 +459,7 @@ endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
-    coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test
+    coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-native-rpc-session-test
   USES_TERMINAL)
 
