@@ -163,7 +163,8 @@ After that validation:
 
 1. `egress.mode: off` refuses the request without invoking a policy.
 2. For a normal invocation with an attachment, the node snapshots the current tenant record,
-   resolves the outbound Worker's active version and dispatches its fetch entrypoint. It does
+   resolves the outbound Worker's active version and dispatches its fetch entrypoint on this
+   admitting node, never on a peer. It does
    not resolve or connect to the requested destination first: the policy may return a response
    without making a network request.
 3. For an invocation admitted specifically as an outbound Worker, its own global `fetch()` goes
@@ -175,7 +176,7 @@ After that validation:
 
 The new dispatch operation is an internal node interface, not a public HTTP endpoint. Its
 outbound marker, caller identity, selected policy revision and parameters are node-owned
-admission data, carried with the existing trusted execution descriptor and peer routing.
+admission data, carried with the existing trusted execution descriptor to the local child.
 No caller-supplied `cf`, `ctx.props`, request header or request body supplies these fields.
 The kernel carries that marker only for the admitted outbound invocation and its retained I/O.
 
@@ -186,6 +187,9 @@ policy without mutating the caller's existing version-pin table. All subsequent 
 that subtree follow the ordinary pin checks. Cancellation withdraws pending dispatch or begins
 the existing bounded drain for an admitted policy; completion releases its routing, body and
 admission credits. Descendants cannot extend the original cancellation deadline.
+The policy itself has no second placement candidate: insufficient local capacity returns
+`EGRESS_FAILED: outbound-limit`. Its Service Bindings retain normal placement. The cost is one
+loaded copy of the policy on each node that runs a tenant to which it is attached.
 
 Durable Object work still associated with an incoming event retains that event's depth, budget
 and lifetime, including its asynchronous continuations. An expired event is not promoted to a
@@ -278,14 +282,14 @@ started by that policy operation needs another source-tenant request-start token
 source-tenant slot until that connection ends. A policy that returns without connecting still
 made one customer request, but generates no network bytes.
 
-The admission node owns these reservations. The outbound descriptor carries a node-owned,
-operation-scoped accounting capability, so a policy placed on another node can claim the first
-reservation once and request further credits from the same owner. A tenant name in a header is
-not a credit. Losing that owner closes the operation; it cannot fall back to an unaccounted fetch.
-The network node still charges its own physical descriptor/byte budgets and applies the policy
-Worker's network permissions. It meters actual body/WebSocket bytes once to the source tenant;
-the internal customer-to-policy transfer is not counted again. The authenticated source and credit
-owner travel with retained policy I/O, but are not inherited by an ordinary Service Binding callee.
+The admitting node runs the policy and owns its source-tenant slots, request-start tokens and byte
+counters as ordinary local state. A node-owned operation record makes the first reservation's use
+single-use and accounts for further connections; there is no cross-node credit protocol. A tenant
+name in a header cannot select that record. The same node charges its physical descriptor/byte
+budgets and applies the policy Worker's network permissions. It meters actual body/WebSocket bytes
+once to the source tenant; the internal customer-to-policy transfer is not counted again. The
+authenticated source and operation record remain attached to retained policy I/O, but are not
+inherited by an ordinary Service Binding callee. Losing the node ends the operation as usual.
 Parameters, routing state, credits and streaming buffers also count against node/child budgets.
 Limits never turn into an unbounded queue. Thus customers do not collapse into the policy tenant's
 egress limit, while the policy's CPU, invocation count and own subrequest budget remain its own.
@@ -308,7 +312,7 @@ A configured policy never falls back to a direct connection. Proposed stable cal
 | --- | --- |
 | No active target, deleted target, missing entrypoint or load failure | `fetch()` rejects with `EGRESS_FAILED: outbound-unavailable` |
 | Handler throws or cannot produce a response | `fetch()` rejects with `EGRESS_FAILED: outbound-error` |
-| Policy execution is refused or ends at a CPU/memory/resource limit | `fetch()` rejects with `EGRESS_FAILED: outbound-limit` |
+| Local node has no capacity for the policy, or policy execution is refused or ends at a CPU/memory/resource limit | `fetch()` rejects with `EGRESS_FAILED: outbound-limit`; no second placement candidate |
 | Caller lease, nesting or subrequest budget exhausted | Existing lease/depth/budget refusal, with no policy execution |
 | Policy returns an ordinary HTTP error response | That response reaches the caller |
 | Body/session fails after response headers | The body/session fails; no replay or alternate destination |
@@ -377,7 +381,7 @@ and all its changes are validated and published in **one** kernel archive:
    yet: this PR is reviewed first but is not merged as a standalone attachment-writing API. It
    joins the routing/pin integration in step 3, so `main` cannot accept an attachment and ignore it.
 2. Kernel PR, with the corresponding product routing PR reviewed alongside it: invocation-scoped
-   outbound role, trusted source/credit descriptor, environment overlay, ordinary and event-associated
+   outbound role, trusted source/operation descriptor, environment overlay, ordinary and event-associated
    Durable Object dispatch, accounting and cancellation. Product routing requires this kernel; its
    interim between-events case rejects as specified above. The new field must not be activated on
    an old runtime. Old lists remain for tenants without an attachment during this transition.
@@ -413,8 +417,9 @@ Tests use local fixture services and cover:
   fields. Mutations removing the closed-failure and source-selection checks fail the relevant tests.
 - Source-tenant byte/concurrency/rate accounting with two customers sharing a policy and with policy
   fan-out; the first connection uses the caller's credit once, extra connections consume extra credits,
-  and the policy retains its own CPU/request/subrequest accounting. Include remote placement and
-  accounting-owner loss, plus request/depth accounting and bounded streaming/cancellation.
+  and the policy retains its own CPU/request/subrequest accounting. Assert that policy dispatch stays
+  on the admitting node, local capacity refusal never tries a peer, and the policy's Service Bindings
+  retain their normal placement. Include request/depth accounting and bounded streaming/cancellation.
 - Durable Object background work, the interim closed failure, owner replacement and activation during
   an already admitted stream; no stale event continuation receives a new root or renewed deadline.
 - Startup rejects the removed node configuration, and the example and migration instructions are
