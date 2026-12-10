@@ -1,0 +1,101 @@
+{
+  "originalRunExit": 1,
+  "originalGuard": "ordinary dispatch equals client warm+timed calls; omitted internal load probes",
+  "audit": "post-run reconciliation; does not change original run exit",
+  "counts": {
+    "type": "dispatch-counts",
+    "ordinary": 112188,
+    "durable": 36209,
+    "ordinaryRequests": 112185,
+    "durableRequests": 36209
+  },
+  "beforeLoadCheck": {
+    "enabled": true,
+    "freshMs": 30000,
+    "checks": 1,
+    "coldLoads": 1,
+    "confirmed": 2
+  },
+  "afterLoadCheck": {
+    "enabled": true,
+    "freshMs": 30000,
+    "checks": 4,
+    "coldLoads": 1,
+    "confirmed": 1
+  },
+  "loadProbeRecords": [
+    {
+      "nodeId": "node-1",
+      "invocationId": "node-1.1-load-1",
+      "forInvocationId": "node-1.1-invocation-1",
+      "target": "do-cpu/probe@v1",
+      "definitionHash": "744d812c7cf8b432bf07c12ccd7c692c882548a7232d9068c6ae9cf7c1f1365c",
+      "entrypoint": "default",
+      "processId": "p0",
+      "processGeneration": 1,
+      "ok": true,
+      "code": null,
+      "category": null,
+      "detail": null,
+      "reasonBytes": 0,
+      "coldLoad": true,
+      "elapsedMs": 13.225916862487793,
+      "observedAtUnixMs": 1796876244504
+    },
+    {
+      "nodeId": "node-1",
+      "invocationId": "node-1.1-load-2",
+      "forInvocationId": "node-1.1-invocation-45165",
+      "target": "do-cpu/probe@v1",
+      "definitionHash": "744d812c7cf8b432bf07c12ccd7c692c882548a7232d9068c6ae9cf7c1f1365c",
+      "entrypoint": "default",
+      "processId": "p0",
+      "processGeneration": 1,
+      "ok": true,
+      "code": null,
+      "category": null,
+      "detail": null,
+      "reasonBytes": 0,
+      "coldLoad": false,
+      "elapsedMs": 0.35204195976257324,
+      "observedAtUnixMs": 1796876274525
+    },
+    {
+      "nodeId": "node-1",
+      "invocationId": "node-1.1-load-3",
+      "forInvocationId": "node-1.1-invocation-104318",
+      "target": "do-cpu/probe@v1",
+      "definitionHash": "744d812c7cf8b432bf07c12ccd7c692c882548a7232d9068c6ae9cf7c1f1365c",
+      "entrypoint": "default",
+      "processId": "p0",
+      "processGeneration": 1,
+      "ok": true,
+      "code": null,
+      "category": null,
+      "detail": null,
+      "reasonBytes": 0,
+      "coldLoad": false,
+      "elapsedMs": 7.310791969299316,
+      "observedAtUnixMs": 1796876304540
+    },
+    {
+      "nodeId": "node-1",
+      "invocationId": "node-1.1-load-4",
+      "forInvocationId": "node-1.1-invocation-146561",
+      "target": "do-cpu/probe@v1",
+      "definitionHash": "744d812c7cf8b432bf07c12ccd7c692c882548a7232d9068c6ae9cf7c1f1365c",
+      "entrypoint": "default",
+      "processId": "p0",
+      "processGeneration": 1,
+      "ok": true,
+      "code": null,
+      "category": null,
+      "detail": null,
+      "reasonBytes": 0,
+      "coldLoad": false,
+      "elapsedMs": 1.9775419235229492,
+      "observedAtUnixMs": 1796876334544
+    }
+  ],
+  "diagnosticLogSha256": "9d8a5911e9fd95c7524155d585d98ea05421a617cfe51cc990ba5a4d888fcade"
+}

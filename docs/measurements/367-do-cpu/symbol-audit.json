@@ -1,0 +1,16 @@
+{
+  "plain": {
+    "samples": 3249,
+    "sampleMultisetSha256": "e339d9d48390e707d7b4c92cef510d9c6b28671b2185180162852c02d2a389e3",
+    "orderIdentical": false,
+    "originalSha256": "1ff66723d85f431469fdc0a09f8300ae7baf4135bd405450e84ff8081790c7cc",
+    "correctedSha256": "98d576c49823815b9a1bba3a99ea2c0fd60a08cba482b79ccdab159d1419bd76"
+  },
+  "rpc": {
+    "samples": 3121,
+    "sampleMultisetSha256": "3cb7f4a5ec7f867534451410eca02860c31b05a28afe35e4d3096c408a739fcd",
+    "orderIdentical": false,
+    "originalSha256": "785fd24b1991df5d6aa8b2f393346d9cbca9226698e786f596b10a439c212427",
+    "correctedSha256": "91818a4b32d93224f92b143aae6931be03cf3bd42491fe0c30099da5c7bc5c35"
+  }
+}

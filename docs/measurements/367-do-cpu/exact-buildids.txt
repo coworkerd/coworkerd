@@ -1,0 +1,6 @@
+e16b62c645be12dd65834d2546c689fcf300c227 /opt/coworkerd/bin/coworkerd
+414887e87b0f41e359412be9d078a7b2 /opt/coworkerd/bin/coworkerd-threaded
+5f3926d9963ff284b8173bf3601bbb00c3abad16 /usr/lib/aarch64-linux-gnu/libc.so.6
+fc8ad6b0a70df52df71d7f5197623957a25a14e8 /usr/lib/aarch64-linux-gnu/libcrypto.so.3
+524ecf1cd0f388db5317b0ec58c3b30e6f789944 /usr/lib/aarch64-linux-gnu/libm.so.6
+42f7f063581c06d0944bac51464a918ebb9a54d8 /usr/lib/aarch64-linux-gnu/libstdc++.so.6.0.33

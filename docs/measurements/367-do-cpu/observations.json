@@ -1,0 +1,1832 @@
+{
+  "shortPilot": {
+    "idle-before": {
+      "options": {
+        "mode": "idle",
+        "pids": {
+          "node": 7,
+          "ordinary-p0": 43,
+          "quarantine-q0": 45,
+          "quarantine-q1": 46,
+          "durable-d0": 82
+        },
+        "count": 1000,
+        "idleMs": 3000
+      },
+      "hz": 100,
+      "before": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126168803",
+            "user": 21,
+            "system": 13,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 43,
+            "start": "126168921",
+            "user": 1,
+            "system": 0,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126168921",
+            "user": 0,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 46,
+            "start": "126168921",
+            "user": 0,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 82,
+            "start": "126168921",
+            "user": 1,
+            "system": 1,
+            "threads": 22
+          }
+        },
+        "at": 138.399375
+      },
+      "after": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126168803",
+            "user": 23,
+            "system": 15,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 43,
+            "start": "126168921",
+            "user": 2,
+            "system": 0,
+            "threads": 20
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126168921",
+            "user": 0,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 46,
+            "start": "126168921",
+            "user": 0,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 82,
+            "start": "126168921",
+            "user": 1,
+            "system": 1,
+            "threads": 22
+          }
+        },
+        "at": 3198.148793
+      },
+      "cpu": {
+        "node": {
+          "userMs": 20,
+          "systemMs": 20,
+          "totalMs": 40
+        },
+        "ordinary-p0": {
+          "userMs": 10,
+          "systemMs": 0,
+          "totalMs": 10
+        },
+        "quarantine-q0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "quarantine-q1": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "durable-d0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        }
+      },
+      "count": 0,
+      "requestMs": 3006.373876,
+      "cpuWindowMs": 3059.749418,
+      "newConnections": 0,
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "cgroupBefore": "usage_usec 531290\nuser_usec 320292\nsystem_usec 210998\nnice_usec 0\nnr_periods 63\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cgroupAfter": "usage_usec 610285\nuser_usec 367843\nsystem_usec 242442\nnice_usec 0\nnr_periods 99\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0"
+    },
+    "1-plain": {
+      "options": {
+        "mode": "plain",
+        "pids": {
+          "node": 7,
+          "ordinary-p0": 43,
+          "quarantine-q0": 45,
+          "quarantine-q1": 46,
+          "durable-d0": 82
+        },
+        "count": 1000
+      },
+      "hz": 100,
+      "before": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126168803",
+            "user": 27,
+            "system": 16,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 43,
+            "start": "126168921",
+            "user": 4,
+            "system": 2,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126168921",
+            "user": 0,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 46,
+            "start": "126168921",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 82,
+            "start": "126168921",
+            "user": 1,
+            "system": 1,
+            "threads": 22
+          }
+        },
+        "at": 234.117041
+      },
+      "after": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126168803",
+            "user": 44,
+            "system": 20,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 43,
+            "start": "126168921",
+            "user": 19,
+            "system": 6,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126168921",
+            "user": 0,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 46,
+            "start": "126168921",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 82,
+            "start": "126168921",
+            "user": 1,
+            "system": 1,
+            "threads": 22
+          }
+        },
+        "at": 654.310625
+      },
+      "cpu": {
+        "node": {
+          "userMs": 170,
+          "systemMs": 40,
+          "totalMs": 210
+        },
+        "ordinary-p0": {
+          "userMs": 150,
+          "systemMs": 40,
+          "totalMs": 190
+        },
+        "quarantine-q0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "quarantine-q1": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "durable-d0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        }
+      },
+      "count": 1000,
+      "requestMs": 368.48191700000007,
+      "cpuWindowMs": 420.193584,
+      "newConnections": 0,
+      "p50": 0.347458999999958,
+      "p95": 0.43266700000003766,
+      "p99": 0.506917000000044,
+      "cgroupBefore": "usage_usec 617404\nuser_usec 374425\nsystem_usec 242978\nnice_usec 0\nnr_periods 99\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cgroupAfter": "usage_usec 1136127\nuser_usec 789126\nsystem_usec 347001\nnice_usec 0\nnr_periods 110\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0"
+    },
+    "2-rpc": {
+      "options": {
+        "mode": "rpc",
+        "pids": {
+          "node": 7,
+          "ordinary-p0": 43,
+          "quarantine-q0": 45,
+          "quarantine-q1": 46,
+          "durable-d0": 82
+        },
+        "count": 1000
+      },
+      "hz": 100,
+      "before": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126168803",
+            "user": 56,
+            "system": 23,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 43,
+            "start": "126168921",
+            "user": 24,
+            "system": 8,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126168921",
+            "user": 0,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 46,
+            "start": "126168921",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 82,
+            "start": "126168921",
+            "user": 7,
+            "system": 3,
+            "threads": 22
+          }
+        },
+        "at": 403.162333
+      },
+      "after": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126168803",
+            "user": 106,
+            "system": 42,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 43,
+            "start": "126168921",
+            "user": 51,
+            "system": 17,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126168921",
+            "user": 0,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 46,
+            "start": "126168921",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 82,
+            "start": "126168921",
+            "user": 32,
+            "system": 13,
+            "threads": 22
+          }
+        },
+        "at": 1793.045084
+      },
+      "cpu": {
+        "node": {
+          "userMs": 500,
+          "systemMs": 190,
+          "totalMs": 690
+        },
+        "ordinary-p0": {
+          "userMs": 270,
+          "systemMs": 90,
+          "totalMs": 360
+        },
+        "quarantine-q0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "quarantine-q1": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "durable-d0": {
+          "userMs": 250,
+          "systemMs": 100,
+          "totalMs": 350
+        }
+      },
+      "count": 1000,
+      "requestMs": 1336.924709,
+      "cpuWindowMs": 1389.882751,
+      "newConnections": 0,
+      "p50": 1.2606250000001182,
+      "p95": 1.6893330000000333,
+      "p99": 2.43033400000013,
+      "cgroupBefore": "usage_usec 1142526\nuser_usec 794276\nsystem_usec 348249\nnice_usec 0\nnr_periods 111\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cgroupAfter": "usage_usec 2854081\nuser_usec 2060053\nsystem_usec 794027\nnice_usec 0\nnr_periods 132\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0"
+    },
+    "3-rpc": {
+      "options": {
+        "mode": "rpc",
+        "pids": {
+          "node": 7,
+          "ordinary-p0": 43,
+          "quarantine-q0": 45,
+          "quarantine-q1": 46,
+          "durable-d0": 82
+        },
+        "count": 1000
+      },
+      "hz": 100,
+      "before": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126168803",
+            "user": 121,
+            "system": 47,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 43,
+            "start": "126168921",
+            "user": 60,
+            "system": 18,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126168921",
+            "user": 0,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 46,
+            "start": "126168921",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 82,
+            "start": "126168921",
+            "user": 40,
+            "system": 17,
+            "threads": 22
+          }
+        },
+        "at": 546.652042
+      },
+      "after": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126168803",
+            "user": 178,
+            "system": 64,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 43,
+            "start": "126168921",
+            "user": 89,
+            "system": 27,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126168921",
+            "user": 0,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 46,
+            "start": "126168921",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 82,
+            "start": "126168921",
+            "user": 66,
+            "system": 29,
+            "threads": 22
+          }
+        },
+        "at": 2033.526334
+      },
+      "cpu": {
+        "node": {
+          "userMs": 570,
+          "systemMs": 170,
+          "totalMs": 740
+        },
+        "ordinary-p0": {
+          "userMs": 290,
+          "systemMs": 90,
+          "totalMs": 380
+        },
+        "quarantine-q0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "quarantine-q1": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "durable-d0": {
+          "userMs": 260,
+          "systemMs": 120,
+          "totalMs": 380
+        }
+      },
+      "count": 1000,
+      "requestMs": 1435.283501,
+      "cpuWindowMs": 1486.874292,
+      "newConnections": 0,
+      "p50": 1.2719580000000406,
+      "p95": 2.445124999999962,
+      "p99": 3.959041999999954,
+      "cgroupBefore": "usage_usec 2861119\nuser_usec 2065588\nsystem_usec 795530\nnice_usec 0\nnr_periods 133\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cgroupAfter": "usage_usec 4826161\nuser_usec 3530311\nsystem_usec 1295850\nnice_usec 0\nnr_periods 157\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0"
+    },
+    "4-plain": {
+      "options": {
+        "mode": "plain",
+        "pids": {
+          "node": 7,
+          "ordinary-p0": 43,
+          "quarantine-q0": 45,
+          "quarantine-q1": 46,
+          "durable-d0": 82
+        },
+        "count": 1000
+      },
+      "hz": 100,
+      "before": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126168803",
+            "user": 182,
+            "system": 66,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 43,
+            "start": "126168921",
+            "user": 93,
+            "system": 28,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126168921",
+            "user": 0,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 46,
+            "start": "126168921",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 82,
+            "start": "126168921",
+            "user": 66,
+            "system": 29,
+            "threads": 22
+          }
+        },
+        "at": 245.558584
+      },
+      "after": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126168803",
+            "user": 198,
+            "system": 71,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 43,
+            "start": "126168921",
+            "user": 107,
+            "system": 32,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126168921",
+            "user": 0,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 46,
+            "start": "126168921",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 82,
+            "start": "126168921",
+            "user": 66,
+            "system": 29,
+            "threads": 22
+          }
+        },
+        "at": 664.520417
+      },
+      "cpu": {
+        "node": {
+          "userMs": 160,
+          "systemMs": 50,
+          "totalMs": 210
+        },
+        "ordinary-p0": {
+          "userMs": 140,
+          "systemMs": 40,
+          "totalMs": 180
+        },
+        "quarantine-q0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "quarantine-q1": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "durable-d0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        }
+      },
+      "count": 1000,
+      "requestMs": 367.1095,
+      "cpuWindowMs": 418.96183299999996,
+      "newConnections": 0,
+      "p50": 0.3505000000000109,
+      "p95": 0.4248340000000326,
+      "p99": 0.4792500000000075,
+      "cgroupBefore": "usage_usec 4832463\nuser_usec 3534172\nsystem_usec 1298290\nnice_usec 0\nnr_periods 158\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cgroupAfter": "usage_usec 5348403\nuser_usec 3923298\nsystem_usec 1425105\nnice_usec 0\nnr_periods 168\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0"
+    },
+    "idle-after": {
+      "options": {
+        "mode": "idle",
+        "pids": {
+          "node": 7,
+          "ordinary-p0": 43,
+          "quarantine-q0": 45,
+          "quarantine-q1": 46,
+          "durable-d0": 82
+        },
+        "count": 1000,
+        "idleMs": 3000
+      },
+      "hz": 100,
+      "before": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126168803",
+            "user": 199,
+            "system": 72,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 43,
+            "start": "126168921",
+            "user": 107,
+            "system": 32,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126168921",
+            "user": 0,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 46,
+            "start": "126168921",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 82,
+            "start": "126168921",
+            "user": 66,
+            "system": 29,
+            "threads": 22
+          }
+        },
+        "at": 134.448167
+      },
+      "after": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126168803",
+            "user": 201,
+            "system": 73,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 43,
+            "start": "126168921",
+            "user": 107,
+            "system": 32,
+            "threads": 20
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126168921",
+            "user": 0,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 46,
+            "start": "126168921",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 82,
+            "start": "126168921",
+            "user": 66,
+            "system": 29,
+            "threads": 22
+          }
+        },
+        "at": 3188.40871
+      },
+      "cpu": {
+        "node": {
+          "userMs": 20,
+          "systemMs": 10,
+          "totalMs": 30
+        },
+        "ordinary-p0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "quarantine-q0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "quarantine-q1": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "durable-d0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        }
+      },
+      "count": 0,
+      "requestMs": 3001.854543,
+      "cpuWindowMs": 3053.960543,
+      "newConnections": 0,
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "cgroupBefore": "usage_usec 5355171\nuser_usec 3928639\nsystem_usec 1426531\nnice_usec 0\nnr_periods 168\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cgroupAfter": "usage_usec 5442257\nuser_usec 3988692\nsystem_usec 1453564\nnice_usec 0\nnr_periods 204\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0"
+    }
+  },
+  "longRun": {
+    "idle-before": {
+      "options": {
+        "mode": "idle",
+        "pids": {
+          "node": 7,
+          "ordinary-p0": 44,
+          "quarantine-q0": 45,
+          "quarantine-q1": 59,
+          "durable-d0": 83
+        },
+        "count": 10000,
+        "idleMs": 3000
+      },
+      "hz": 100,
+      "before": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 20,
+            "system": 15,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 1,
+            "system": 1,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 0,
+            "system": 0,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 0,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 1,
+            "system": 0,
+            "threads": 22
+          }
+        },
+        "at": 144.39125
+      },
+      "after": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 22,
+            "system": 17,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 0,
+            "system": 0,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 1,
+            "system": 0,
+            "threads": 22
+          }
+        },
+        "at": 3201.97071
+      },
+      "cpu": {
+        "node": {
+          "userMs": 20,
+          "systemMs": 20,
+          "totalMs": 40
+        },
+        "ordinary-p0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "quarantine-q0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "quarantine-q1": {
+          "userMs": 10,
+          "systemMs": 0,
+          "totalMs": 10
+        },
+        "durable-d0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        }
+      },
+      "count": 0,
+      "requestMs": 3006.755335,
+      "cpuWindowMs": 3057.57946,
+      "newConnections": 0,
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "cgroupBefore": "usage_usec 530557\nuser_usec 296056\nsystem_usec 234500\nnice_usec 0\nnr_periods 64\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cgroupAfter": "usage_usec 623666\nuser_usec 358152\nsystem_usec 265513\nnice_usec 0\nnr_periods 100\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0"
+    },
+    "1-plain": {
+      "options": {
+        "mode": "plain",
+        "pids": {
+          "node": 7,
+          "ordinary-p0": 44,
+          "quarantine-q0": 45,
+          "quarantine-q1": 59,
+          "durable-d0": 83
+        },
+        "count": 10000
+      },
+      "hz": 100,
+      "before": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 26,
+            "system": 18,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 5,
+            "system": 2,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 0,
+            "system": 0,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 1,
+            "system": 0,
+            "threads": 22
+          }
+        },
+        "at": 222.003917
+      },
+      "after": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 183,
+            "system": 59,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 145,
+            "system": 38,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 0,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 2,
+            "system": 1,
+            "threads": 22
+          }
+        },
+        "at": 3928.765752
+      },
+      "cpu": {
+        "node": {
+          "userMs": 1570,
+          "systemMs": 410,
+          "totalMs": 1980
+        },
+        "ordinary-p0": {
+          "userMs": 1400,
+          "systemMs": 360,
+          "totalMs": 1760
+        },
+        "quarantine-q0": {
+          "userMs": 0,
+          "systemMs": 10,
+          "totalMs": 10
+        },
+        "quarantine-q1": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "durable-d0": {
+          "userMs": 10,
+          "systemMs": 10,
+          "totalMs": 20
+        }
+      },
+      "count": 10000,
+      "requestMs": 3655.989835,
+      "cpuWindowMs": 3706.761835,
+      "newConnections": 0,
+      "p50": 0.33312499999999545,
+      "p95": 0.42075000000022555,
+      "p99": 0.7868330000000014,
+      "cgroupBefore": "usage_usec 630026\nuser_usec 364410\nsystem_usec 265615\nnice_usec 0\nnr_periods 100\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cgroupAfter": "usage_usec 4555262\nuser_usec 3488416\nsystem_usec 1066845\nnice_usec 0\nnr_periods 144\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0"
+    },
+    "2-rpc": {
+      "options": {
+        "mode": "rpc",
+        "pids": {
+          "node": 7,
+          "ordinary-p0": 44,
+          "quarantine-q0": 45,
+          "quarantine-q1": 59,
+          "durable-d0": 83
+        },
+        "count": 10000
+      },
+      "hz": 100,
+      "before": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 196,
+            "system": 63,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 152,
+            "system": 39,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 0,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 8,
+            "system": 3,
+            "threads": 22
+          }
+        },
+        "at": 469.039833
+      },
+      "after": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 657,
+            "system": 220,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 393,
+            "system": 110,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 1,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 233,
+            "system": 100,
+            "threads": 22
+          }
+        },
+        "at": 12244.000963
+      },
+      "cpu": {
+        "node": {
+          "userMs": 4610,
+          "systemMs": 1570,
+          "totalMs": 6180
+        },
+        "ordinary-p0": {
+          "userMs": 2410,
+          "systemMs": 710,
+          "totalMs": 3120
+        },
+        "quarantine-q0": {
+          "userMs": 10,
+          "systemMs": 0,
+          "totalMs": 10
+        },
+        "quarantine-q1": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "durable-d0": {
+          "userMs": 2250,
+          "systemMs": 970,
+          "totalMs": 3220
+        }
+      },
+      "count": 10000,
+      "requestMs": 11723.860839,
+      "cpuWindowMs": 11774.96113,
+      "newConnections": 0,
+      "p50": 1.0971250000002328,
+      "p95": 1.3655409999998938,
+      "p99": 2.721708000000035,
+      "cgroupBefore": "usage_usec 4561251\nuser_usec 3493196\nsystem_usec 1068055\nnice_usec 0\nnr_periods 144\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cgroupAfter": "usage_usec 17583340\nuser_usec 13132095\nsystem_usec 4451244\nnice_usec 0\nnr_periods 270\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0"
+    },
+    "3-rpc": {
+      "options": {
+        "mode": "rpc",
+        "pids": {
+          "node": 7,
+          "ordinary-p0": 44,
+          "quarantine-q0": 45,
+          "quarantine-q1": 59,
+          "durable-d0": 83
+        },
+        "count": 10000
+      },
+      "hz": 100,
+      "before": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 670,
+            "system": 223,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 399,
+            "system": 111,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 1,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 1,
+            "system": 1,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 239,
+            "system": 102,
+            "threads": 22
+          }
+        },
+        "at": 411.914917
+      },
+      "after": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 1160,
+            "system": 397,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 653,
+            "system": 191,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 1,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 1,
+            "system": 2,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 478,
+            "system": 208,
+            "threads": 22
+          }
+        },
+        "at": 13014.157673
+      },
+      "cpu": {
+        "node": {
+          "userMs": 4900,
+          "systemMs": 1740,
+          "totalMs": 6640
+        },
+        "ordinary-p0": {
+          "userMs": 2540,
+          "systemMs": 800,
+          "totalMs": 3340
+        },
+        "quarantine-q0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "quarantine-q1": {
+          "userMs": 0,
+          "systemMs": 10,
+          "totalMs": 10
+        },
+        "durable-d0": {
+          "userMs": 2390,
+          "systemMs": 1060,
+          "totalMs": 3450
+        }
+      },
+      "count": 10000,
+      "requestMs": 12551.560881,
+      "cpuWindowMs": 12602.242756,
+      "newConnections": 0,
+      "p50": 1.1525830000000497,
+      "p95": 1.4022500000000946,
+      "p99": 2.922125000000051,
+      "cgroupBefore": "usage_usec 17599887\nuser_usec 13147492\nsystem_usec 4452394\nnice_usec 0\nnr_periods 271\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cgroupAfter": "usage_usec 31477280\nuser_usec 23335273\nsystem_usec 8142007\nnice_usec 0\nnr_periods 406\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0"
+    },
+    "4-plain": {
+      "options": {
+        "mode": "plain",
+        "pids": {
+          "node": 7,
+          "ordinary-p0": 44,
+          "quarantine-q0": 45,
+          "quarantine-q1": 59,
+          "durable-d0": 83
+        },
+        "count": 10000
+      },
+      "hz": 100,
+      "before": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 1165,
+            "system": 398,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 656,
+            "system": 192,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 1,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 1,
+            "system": 2,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 478,
+            "system": 208,
+            "threads": 22
+          }
+        },
+        "at": 225.688292
+      },
+      "after": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 1334,
+            "system": 450,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 815,
+            "system": 229,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 2,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 1,
+            "system": 2,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 478,
+            "system": 208,
+            "threads": 22
+          }
+        },
+        "at": 4294.752544
+      },
+      "cpu": {
+        "node": {
+          "userMs": 1690,
+          "systemMs": 520,
+          "totalMs": 2210
+        },
+        "ordinary-p0": {
+          "userMs": 1590,
+          "systemMs": 370,
+          "totalMs": 1960
+        },
+        "quarantine-q0": {
+          "userMs": 10,
+          "systemMs": 0,
+          "totalMs": 10
+        },
+        "quarantine-q1": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "durable-d0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        }
+      },
+      "count": 10000,
+      "requestMs": 4015.27021,
+      "cpuWindowMs": 4069.064252,
+      "newConnections": 0,
+      "p50": 0.35579200000006495,
+      "p95": 0.5565420000000358,
+      "p99": 1.0052499999999895,
+      "cgroupBefore": "usage_usec 31483386\nuser_usec 23340119\nsystem_usec 8143267\nnice_usec 0\nnr_periods 406\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cgroupAfter": "usage_usec 35852286\nuser_usec 26773312\nsystem_usec 9078974\nnice_usec 0\nnr_periods 453\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0"
+    },
+    "idle-after": {
+      "options": {
+        "mode": "idle",
+        "pids": {
+          "node": 7,
+          "ordinary-p0": 44,
+          "quarantine-q0": 45,
+          "quarantine-q1": 59,
+          "durable-d0": 83
+        },
+        "count": 10000,
+        "idleMs": 3000
+      },
+      "hz": 100,
+      "before": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 1336,
+            "system": 450,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 815,
+            "system": 229,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 2,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 1,
+            "system": 2,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 478,
+            "system": 208,
+            "threads": 22
+          }
+        },
+        "at": 127.103
+      },
+      "after": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 1341,
+            "system": 451,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 815,
+            "system": 230,
+            "threads": 20
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 2,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 1,
+            "system": 3,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 478,
+            "system": 208,
+            "threads": 22
+          }
+        },
+        "at": 3187.267751
+      },
+      "cpu": {
+        "node": {
+          "userMs": 50,
+          "systemMs": 10,
+          "totalMs": 60
+        },
+        "ordinary-p0": {
+          "userMs": 0,
+          "systemMs": 10,
+          "totalMs": 10
+        },
+        "quarantine-q0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "quarantine-q1": {
+          "userMs": 0,
+          "systemMs": 10,
+          "totalMs": 10
+        },
+        "durable-d0": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        }
+      },
+      "count": 0,
+      "requestMs": 3006.79921,
+      "cpuWindowMs": 3060.164751,
+      "newConnections": 0,
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "cgroupBefore": "usage_usec 35863439\nuser_usec 26781393\nsystem_usec 9082045\nnice_usec 0\nnr_periods 455\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cgroupAfter": "usage_usec 35990688\nuser_usec 26879851\nsystem_usec 9110836\nnice_usec 0\nnr_periods 490\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0"
+    },
+    "profile-plain": {
+      "options": {
+        "mode": "plain",
+        "pids": {
+          "node": 7,
+          "ordinary-p0": 44,
+          "quarantine-q0": 45,
+          "quarantine-q1": 59,
+          "durable-d0": 83
+        },
+        "count": 10000,
+        "durationMs": 20000
+      },
+      "hz": 100,
+      "before": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 1352,
+            "system": 454,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 823,
+            "system": 231,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 2,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 2,
+            "system": 3,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 482,
+            "system": 208,
+            "threads": 22
+          }
+        },
+        "at": 409.955
+      },
+      "after": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 2202,
+            "system": 743,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 1591,
+            "system": 445,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 3,
+            "system": 1,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 2,
+            "system": 3,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 483,
+            "system": 209,
+            "threads": 22
+          }
+        },
+        "at": 20462.737842
+      },
+      "cpu": {
+        "node": {
+          "userMs": 8500,
+          "systemMs": 2890,
+          "totalMs": 11390
+        },
+        "ordinary-p0": {
+          "userMs": 7680,
+          "systemMs": 2140,
+          "totalMs": 9820
+        },
+        "quarantine-q0": {
+          "userMs": 10,
+          "systemMs": 0,
+          "totalMs": 10
+        },
+        "quarantine-q1": {
+          "userMs": 0,
+          "systemMs": 0,
+          "totalMs": 0
+        },
+        "durable-d0": {
+          "userMs": 10,
+          "systemMs": 10,
+          "totalMs": 20
+        }
+      },
+      "count": 55376,
+      "requestMs": 20000.385509,
+      "cpuWindowMs": 20052.782841999997,
+      "newConnections": 0,
+      "p50": 0.34187499999825377,
+      "p95": 0.3944580000024871,
+      "p99": 0.5078750000002401,
+      "cgroupBefore": "usage_usec 36020317\nuser_usec 26903923\nsystem_usec 9116394\nnice_usec 0\nnr_periods 501\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cgroupAfter": "usage_usec 57878978\nuser_usec 43574024\nsystem_usec 14304953\nnice_usec 0\nnr_periods 712\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0"
+    },
+    "profile-rpc": {
+      "options": {
+        "mode": "rpc",
+        "pids": {
+          "node": 7,
+          "ordinary-p0": 44,
+          "quarantine-q0": 45,
+          "quarantine-q1": 59,
+          "durable-d0": 83
+        },
+        "count": 10000,
+        "durationMs": 20000
+      },
+      "hz": 100,
+      "before": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 2227,
+            "system": 750,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 1597,
+            "system": 448,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 3,
+            "system": 2,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 3,
+            "system": 3,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 489,
+            "system": 212,
+            "threads": 22
+          }
+        },
+        "at": 435.586375
+      },
+      "after": {
+        "processes": {
+          "node": {
+            "pid": 7,
+            "start": "126182807",
+            "user": 2981,
+            "system": 1065,
+            "threads": 6
+          },
+          "ordinary-p0": {
+            "pid": 44,
+            "start": "126182929",
+            "user": 1999,
+            "system": 575,
+            "threads": 21
+          },
+          "quarantine-q0": {
+            "pid": 45,
+            "start": "126182929",
+            "user": 4,
+            "system": 2,
+            "threads": 19
+          },
+          "quarantine-q1": {
+            "pid": 59,
+            "start": "126182929",
+            "user": 3,
+            "system": 4,
+            "threads": 20
+          },
+          "durable-d0": {
+            "pid": 83,
+            "start": "126182929",
+            "user": 874,
+            "system": 402,
+            "threads": 22
+          }
+        },
+        "at": 20487.972801
+      },
+      "cpu": {
+        "node": {
+          "userMs": 7540,
+          "systemMs": 3150,
+          "totalMs": 10690
+        },
+        "ordinary-p0": {
+          "userMs": 4020,
+          "systemMs": 1270,
+          "totalMs": 5290
+        },
+        "quarantine-q0": {
+          "userMs": 10,
+          "systemMs": 0,
+          "totalMs": 10
+        },
+        "quarantine-q1": {
+          "userMs": 0,
+          "systemMs": 10,
+          "totalMs": 10
+        },
+        "durable-d0": {
+          "userMs": 3850,
+          "systemMs": 1900,
+          "totalMs": 5750
+        }
+      },
+      "count": 15609,
+      "requestMs": 20000.296217,
+      "cpuWindowMs": 20052.386426,
+      "newConnections": 0,
+      "p50": 1.232625000000553,
+      "p95": 1.435207999999875,
+      "p99": 2.39712499999996,
+      "cgroupBefore": "usage_usec 58106548\nuser_usec 43748608\nsystem_usec 14357940\nnice_usec 0\nnr_periods 768\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cgroupAfter": "usage_usec 80408726\nuser_usec 59569440\nsystem_usec 20839285\nnice_usec 0\nnr_periods 977\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0"
+    }
+  }
+}

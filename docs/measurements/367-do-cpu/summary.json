@@ -1,0 +1,175 @@
+{
+  "originalRunExit": 1,
+  "postRunProbeReconciliation": true,
+  "pooledRawCpuMsPerReply": {
+    "plain": {
+      "node": 0.2095,
+      "ordinary-p0": 0.186,
+      "quarantine-q0": 0.001,
+      "quarantine-q1": 0.0,
+      "durable-d0": 0.001
+    },
+    "rpc": {
+      "node": 0.641,
+      "ordinary-p0": 0.323,
+      "quarantine-q0": 0.0005,
+      "quarantine-q1": 0.0005,
+      "durable-d0": 0.3335
+    }
+  },
+  "profiles": {
+    "plain": {
+      "node": {
+        "pid": 7,
+        "tids": [
+          7,
+          25
+        ],
+        "samples": 1704,
+        "samplePeriodMs": 8562.813,
+        "unknownLeafSamples": 654,
+        "noNamedFrameSamples": 566,
+        "inclusiveSampleCounts": {
+          "capnp": 642,
+          "json": 180,
+          "allocation": 179,
+          "http": 201,
+          "binding": 0,
+          "refresh": 3,
+          "waitpid": 3,
+          "clock": 24
+        }
+      },
+      "ordinary": {
+        "pid": 44,
+        "tids": [
+          234,
+          1052
+        ],
+        "samples": 1538,
+        "samplePeriodMs": 7728.64225,
+        "unknownLeafSamples": 289,
+        "noNamedFrameSamples": 191,
+        "inclusiveSampleCounts": {
+          "capnp": 889,
+          "json": 346,
+          "allocation": 193,
+          "http": 626,
+          "binding": 0,
+          "refresh": 0,
+          "waitpid": 0,
+          "clock": 25
+        }
+      },
+      "durable": {
+        "pid": 83,
+        "tids": [
+          83,
+          119,
+          239
+        ],
+        "samples": 6,
+        "samplePeriodMs": 30.15075,
+        "unknownLeafSamples": 1,
+        "noNamedFrameSamples": 1,
+        "inclusiveSampleCounts": {
+          "capnp": 0,
+          "json": 0,
+          "allocation": 1,
+          "http": 0,
+          "binding": 0,
+          "refresh": 0,
+          "waitpid": 0,
+          "clock": 0
+        }
+      },
+      "outside-selected-roles:1197": {
+        "pid": 1197,
+        "tids": [
+          1197
+        ],
+        "samples": 1,
+        "samplePeriodMs": 5.025125,
+        "unknownLeafSamples": 1,
+        "noNamedFrameSamples": 0,
+        "inclusiveSampleCounts": {
+          "capnp": 0,
+          "json": 0,
+          "allocation": 0,
+          "http": 0,
+          "binding": 0,
+          "refresh": 0,
+          "waitpid": 0,
+          "clock": 0
+        }
+      }
+    },
+    "rpc": {
+      "node": {
+        "pid": 7,
+        "tids": [
+          7,
+          25
+        ],
+        "samples": 1586,
+        "samplePeriodMs": 7969.84825,
+        "unknownLeafSamples": 602,
+        "noNamedFrameSamples": 524,
+        "inclusiveSampleCounts": {
+          "capnp": 616,
+          "json": 182,
+          "allocation": 138,
+          "http": 112,
+          "binding": 51,
+          "refresh": 3,
+          "waitpid": 2,
+          "clock": 17
+        }
+      },
+      "ordinary": {
+        "pid": 44,
+        "tids": [
+          234,
+          1464
+        ],
+        "samples": 801,
+        "samplePeriodMs": 4025.125125,
+        "unknownLeafSamples": 161,
+        "noNamedFrameSamples": 99,
+        "inclusiveSampleCounts": {
+          "capnp": 462,
+          "json": 129,
+          "allocation": 69,
+          "http": 250,
+          "binding": 42,
+          "refresh": 0,
+          "waitpid": 0,
+          "clock": 16
+        }
+      },
+      "durable": {
+        "pid": 83,
+        "tids": [
+          83,
+          123,
+          239,
+          240
+        ],
+        "samples": 734,
+        "samplePeriodMs": 3688.44175,
+        "unknownLeafSamples": 196,
+        "noNamedFrameSamples": 138,
+        "inclusiveSampleCounts": {
+          "capnp": 509,
+          "json": 64,
+          "allocation": 76,
+          "http": 0,
+          "binding": 0,
+          "refresh": 0,
+          "waitpid": 0,
+          "clock": 17
+        }
+      }
+    }
+  }
+}

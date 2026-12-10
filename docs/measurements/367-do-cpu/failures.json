@@ -1,0 +1,35 @@
+[
+  {
+    "run": "initial pilot",
+    "exit": 1,
+    "stage": "before measured window",
+    "error": "EACCES: permission denied, open '/proc/7/root/sys/fs/cgroup/cpu.stat'",
+    "resolution": "Read cgroup counters from inside node container outside timed window; no runtime change."
+  },
+  {
+    "run": "long run",
+    "exit": 1,
+    "error": "112188 !== 112185",
+    "resolution": "Original guard omitted three successful identified internal load checks; post-run audit retained separately."
+  },
+  {
+    "stage": "initial offline symbolization",
+    "error": "Application binary symbols unresolved",
+    "resolution": "Exact verified package binaries and image shared libraries exported into symfs."
+  },
+  {
+    "stage": "offline inline expansion",
+    "error": "Stopped deliberately during expensive addr2line expansion; partial text retained locally",
+    "resolution": "Rerendered same raw samples using --no-inline, full result retained. No measurement repeated."
+  },
+  {
+    "stage": "offline shared-library symbols",
+    "error": "Recorded libc/OpenSSL build IDs were from profiler namespace, not measured image",
+    "resolution": "perf inject --known-build-ids using libraries from exact published image, then --symfs. Original samples retained; every SAMPLE record byte verified as an equal multiset."
+  },
+  {
+    "stage": "offline sample-integrity check",
+    "error": "First sequence-equality check failed because perf inject chronologically reorders records",
+    "resolution": "Complete SAMPLE-record multiset equality passed, retaining every timestamp, IP, period, register and stack byte."
+  }
+]

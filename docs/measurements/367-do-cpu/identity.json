@@ -1,0 +1,92 @@
+{
+  "release": {
+    "version": "0.6.3",
+    "architecture": "arm64",
+    "source": "4cf4e78ca9e2",
+    "glibc": {
+      "bin/coworkerd": "2.38",
+      "bin/coworkerd-apiserver": "2.38",
+      "bin/coworkerd-launcher": "2.38",
+      "bin/coworkerd-threaded": "2.27",
+      "maximum": "2.38"
+    },
+    "workerd": {
+      "threadedSha256": "c2225cf128fb4c04093ab2df6044755a8dab6f3daf4557ea4f376244b7a55fea",
+      "releaseTag": "kernel-2c077b9d888b-run-48318232436-1",
+      "archiveAsset": "coworkerd-kernel-linux-arm64.tar.gz",
+      "archiveSha256": "689d2bf15fca744cac587c2b632627d0d14092a173cc4ed0daa6f8dab179d72d",
+      "workerdCommit": "2c077b9d888ba28e628ce6764d8336e651879ffc",
+      "workerdTree": "2b430323e3161c0978301d42e399129761ac85a5"
+    },
+    "binaries": {
+      "bin/coworkerd": "d3fed3e1dbf301b24e85b4373c9465bcf30097d6dffaea124df61883f34d3860",
+      "bin/coworkerd-apiserver": "473b51abe766aa69409b6759932f9cf0241f7fb577504e9f3c1b2140c98b621d",
+      "bin/coworkerd-launcher": "dc9e747deb0d69ee090989a20d05eb5da66073ee992b041e72ad71f3e199af92",
+      "bin/coworkerd-threaded": "c2225cf128fb4c04093ab2df6044755a8dab6f3daf4557ea4f376244b7a55fea",
+      "bin/cowctl": "49cf807f48a8c3769d6178b9e6c9e19a69085250c9326892d8a22651b6a450be",
+      "lib/cowctl/bin/cowctl.mjs": "7b6dc719e66e092222b6c6524a4163d7faaee5946264c17e733bb74ba0ea160c",
+      "lib/cowctl/adapter.mjs": "aebeb1b015763a6f577d9d663cb8cd0cd19c581aedfd42e8a4bf5a1adf2bba2e",
+      "lib/cowctl/package-lock.json": "fcb906f9a562416449c8fd2da5fb07975ae87309b8fda0605930ecaee8b2ae49"
+    },
+    "syscalls": {
+      "workerdSha256": "c2225cf128fb4c04093ab2df6044755a8dab6f3daf4557ea4f376244b7a55fea",
+      "architecture": "aarch64",
+      "generatedAt": "2026-12-09T14:53:18Z",
+      "profiles": [
+        {
+          "run": "node-1-coworkerd-threaded",
+          "sha256": "8c7650b0ecdae9cb1e06515c86b61178fca06c4556bc3cabd9c02f8eaa2a96d8"
+        },
+        {
+          "run": "node-2-coworkerd-threaded",
+          "sha256": "40123d85ca3a5aa2d458ba3cf2bd5b2f442f35eef303ca831b098d35d0a8e38d"
+        },
+        {
+          "run": "node-3-coworkerd-threaded",
+          "sha256": "7c3212625460c98f36ba5160e38d05818b4253a85f6f178803215ae3428096ea"
+        }
+      ],
+      "startup": {
+        "file": "bin/coworkerd-syscalls-startup.txt",
+        "calls": 63,
+        "sha256": "52ab2fa8da4cc1b67c7aa78b416612571e5f1ecd0f0e4b5f3a4698318991fb0c"
+      },
+      "steady": {
+        "file": "bin/coworkerd-syscalls-steady.txt",
+        "calls": 55,
+        "sha256": "21ee3eadfb7c6248f8cbdf6cc981adaee2f6317ba82547dd1edbfd5b156b0ced"
+      },
+      "record": {
+        "file": "bin/coworkerd-syscalls.json",
+        "sha256": "2befc7ba8871e02f61081bc5938125b8e5ff7bf05ba9ee6cb5c8de3bd22943b4"
+      }
+    },
+    "package": {
+      "file": "coworkerd-0.6.3-linux-arm64.tar.gz",
+      "bytes": 70763156,
+      "sha256": "501581eb55efc93993620769842b462bf323d54a6afa56d61a6918883e18652c"
+    },
+    "image": {
+      "tag": "coworkerd:0.6.3",
+      "id": "sha256:c8affc37b884d37d2abdd11c8d60060f24cd1bf9704acf983b15bd393c7b9dc7",
+      "base": "Dockerfile default",
+      "file": "coworkerd-0.6.3-linux-arm64-image.tar.gz",
+      "bytes": 85765762,
+      "sha256": "911fec5a3774de93d06810dcf0589ae73982c18c172208457f9d2aff0111b2c1"
+    },
+    "buildSeconds": 164
+  },
+  "imageManifest": {
+    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+    "digest": "sha256:7f9beb54f13f185a497552522275855729cefac402cdc97f65b6894c018d9839",
+    "size": 1164,
+    "annotations": {
+      "io.containerd.image.name": "docker.io/library/coworkerd:0.6.3",
+      "org.opencontainers.image.ref.name": "0.6.3"
+    }
+  },
+  "loadedId": "sha256:7f9beb54f13f185a497552522275855729cefac402cdc97f65b6894c018d9839",
+  "rootfsVerified": true,
+  "allBinaryHashesMatch": true,
+  "harnessHead": "e9a95a54f1f95b48ea6aaa6d406dddcdcad0a548"
+}
