@@ -905,9 +905,9 @@ struct EgressService::Impl {
           capnp::JsonCodec().decodeRaw(kj::arrayPtr(text.data(), text.size()), json);
           if (json.isObject()) for (auto field : json.getObject()) {
             if (field.getName() == "actorOwned") {
-              validOwnership = validOwnership && !ownershipSeen && field.getValue().isBool();
+              validOwnership = validOwnership && !ownershipSeen && field.getValue().isBoolean();
               ownershipSeen = true;
-              if (validOwnership) invocation.actorOwned = field.getValue().getBool();
+              if (validOwnership) invocation.actorOwned = field.getValue().getBoolean();
               continue;
             }
             if (!field.getValue().isString()) continue;
