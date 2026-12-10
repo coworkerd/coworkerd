@@ -1242,6 +1242,9 @@ class ServerCore final {
   using ExecutionPreparation = kj::OneOf<PreparedExecution, OpenEvent>;
 
 public:
+  // A control-owner handle. This includes admission/capabilities and must never
+  // be delivered to a forwarding loop; only its owned grant may cross.
+  using RootPreparation = ExecutionPreparation;
   static constexpr size_t MAX_EXECUTION_RECORDS = 1024;
   static constexpr uint64_t LEASE_REAPER_INTERVAL_MS = 100;
 
@@ -2589,6 +2592,13 @@ public:
   OpenEvent open(std::shared_ptr<const VersionDefinition> version, std::string kind,
       SharedVersionPins pins, double deadline = 0, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
       std::shared_ptr<coworkerd::RequestLease> requestLease = {}) {
+    return startExecutionPreparation(prepareRequest(std::move(version), std::move(kind), std::move(pins),
+        deadline, std::move(slot), check, std::move(requestLease)));
+  }
+
+  RootPreparation prepareRequest(std::shared_ptr<const VersionDefinition> version, std::string kind,
+      SharedVersionPins pins, double deadline = 0, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
+      std::shared_ptr<coworkerd::RequestLease> requestLease = {}) {
     const bool abandonForTest = !abandonedPreparationForTest && kind == "ingress" &&
         version->workerId == platformDefinitions.abandonPreparationWorkerForTest;
     auto preparation = prepareRoot(std::move(version), std::move(kind), std::move(pins),
@@ -2599,7 +2609,7 @@ public:
       // preparation after reservation but before any native open is issued.
       throw ProcessUnavailable{false, "execution preparation abandoned before submission"};
     }
-    return startExecutionPreparation(kj::mv(preparation));
+    return kj::mv(preparation);
   }
 
   OpenEvent startExecutionPreparation(ExecutionPreparation preparation) {
@@ -10953,6 +10963,72 @@ public:
   }
 
 private:
+  struct LocalRootFailure { uint status; std::string body; };
+  struct LocalRootExecution {
+    ServerCore::RootPreparation preparation;
+    std::shared_ptr<AdmissionSlot> slot;
+    std::string targetKey;
+  };
+  using LocalRootPreparation = kj::OneOf<LocalRootFailure, LocalRootExecution>;
+
+  LocalRootFailure localFailure(const InvocationRejection& failure, double deadline) {
+    return {failure.status, refusalBody(failure, deadline)};
+  }
+
+  // Control-only local preparation, after live route/tenant, resource, asset,
+  // upgrade and placement checks in routeRequest. No client body or response
+  // enters this coroutine and it does not open the native execution transport.
+  // Re-admission after each asynchronous preparation retains the same slot.
+  kj::Promise<LocalRootPreparation> prepareLocalRoot(coworkerd::DeploymentState::Selection selected,
+      double deadline, std::shared_ptr<coworkerd::RequestLease> requestLease, SharedPathTiming timing) {
+    auto admitted = co_await server.admit(selected.version->workerId, true, deadline);
+    pathMark(timing, "admission-end");
+    if (admitted.refused) co_return localFailure(*admitted.refused, deadline);
+    auto slot = std::move(admitted.slot);
+    slot->timing = timing;
+    pathMark(timing, "code-start");
+    std::string unavailable;
+    unavailable = co_await server.ensureCode(*selected.version, deadline);
+    pathMark(timing, "code-end");
+    if (!unavailable.empty()) {
+      server.rejectVersionUnavailable(unavailable);
+      server.observeLocalRefusal(server.refusal("VERSION_UNAVAILABLE", unavailable, 409, true), "localIngress");
+      co_return LocalRootFailure{409, rejectionJson("VERSION_UNAVAILABLE", unavailable, deadline)};
+    }
+    if (remainingLeaseMs(deadline) == 0) {
+      auto failure = server.refusal("LEASE_EXPIRED", "lease expired before root execution", 410, true);
+      server.observeLocalRefusal(failure, "localIngress");
+      co_return localFailure(failure, deadline);
+    }
+    if (auto missing = server.secretRefusal(*selected.version, true)) {
+      server.observeLocalRefusal(*missing, "localIngress");
+      co_return LocalRootFailure{missing->status, rejectionJson(missing->code, missing->reason, deadline)};
+    }
+    auto current = co_await server.admit(selected.version->workerId, true,
+        deadline, true, false, nullptr, slot);
+    if (current.refused) co_return localFailure(*current.refused, deadline);
+    auto check = co_await server.loadCheck(selected.version, "", deadline, true);
+    if (check.refusal) {
+      server.observeLocalRefusal(*check.refusal, "localIngress");
+      if (check.refusal->code == "LOAD_FAILED")
+        server.loadFailed(*selected.version, *check.refusal, server.placementConfig().serverId, "ingress", false);
+      co_return localFailure(*check.refusal, deadline);
+    }
+    current = co_await server.admit(selected.version->workerId, true,
+        deadline, true, false, nullptr, slot);
+    if (current.refused) co_return localFailure(*current.refused, deadline);
+    try {
+      auto targetKey = selected.version->key();
+      auto execution = server.prepareRequest(std::move(selected.version), "ingress", std::move(selected.pins),
+          deadline, slot, check, std::move(requestLease));
+      co_return LocalRootExecution{kj::mv(execution), std::move(slot), std::move(targetKey)};
+    } catch (const ProcessUnavailable& error) {
+      auto failure = server.processRefusal(error, true);
+      server.observeLocalRefusal(failure, "localIngress");
+      co_return localFailure(failure, deadline);
+    }
+  }
+
   kj::Promise<void> routeRequest(
       kj::HttpMethod method,
       kj::StringPtr url,
@@ -11222,54 +11298,18 @@ private:
           timing, selected.version->key(),
           std::move(webSocket));
     }
-    auto admitted = co_await server.admit(selected.version->workerId, true, deadline);
-    pathMark(timing, "admission-end");
-    if (admitted.refused) co_return co_await sendText(response, admitted.refused->status, statusText(admitted.refused->status), refusalBody(*admitted.refused, deadline),
-        "application/json");
-    auto slot = std::move(admitted.slot);
-    slot->timing = timing;
-    pathMark(timing, "code-start");
-    std::string unavailable;
-    unavailable = co_await server.ensureCode(*selected.version, deadline);
-    pathMark(timing, "code-end");
-    if (!unavailable.empty()) {
-      server.rejectVersionUnavailable(unavailable);
-      server.observeLocalRefusal(server.refusal("VERSION_UNAVAILABLE", unavailable, 409, true), "localIngress");
-      co_return co_await sendText(response, 409, "Conflict",
-          rejectionJson("VERSION_UNAVAILABLE", unavailable, deadline), "application/json");
+    auto preparedLocal = co_await prepareLocalRoot(std::move(selected), deadline, requestLease, timing);
+    if (preparedLocal.is<LocalRootFailure>()) {
+      auto& failure = preparedLocal.get<LocalRootFailure>();
+      co_return co_await sendText(response, failure.status, statusText(failure.status),
+          std::move(failure.body), "application/json");
     }
-    if (remainingLeaseMs(deadline) == 0) {
-      auto failure = server.refusal("LEASE_EXPIRED", "lease expired before root execution", 410, true);
-      server.observeLocalRefusal(failure, "localIngress");
-      co_return co_await sendText(response, 410, "Gone", refusalBody(failure, deadline), "application/json");
-    }
-    if (auto missing = server.secretRefusal(*selected.version, true)) {
-      server.observeLocalRefusal(*missing, "localIngress");
-      co_return co_await sendText(response, missing->status, statusText(missing->status),
-          rejectionJson(missing->code, missing->reason, deadline), "application/json");
-    }
-    auto current = co_await server.admit(selected.version->workerId, true,
-        deadline, true, false, nullptr, slot);
-    if (current.refused) co_return co_await sendText(response, current.refused->status, statusText(current.refused->status),
-        refusalBody(*current.refused, deadline), "application/json");
-    auto check = co_await server.loadCheck(selected.version, "", deadline, true);
-    if (check.refusal) {
-      server.observeLocalRefusal(*check.refusal, "localIngress");
-      if (check.refusal->code == "LOAD_FAILED")
-        server.loadFailed(*selected.version, *check.refusal, server.placementConfig().serverId, "ingress", false);
-      co_return co_await sendText(response, check.refusal->status, statusText(check.refusal->status),
-          refusalBody(*check.refusal, deadline), "application/json");
-    }
-    current = co_await server.admit(selected.version->workerId, true,
-        deadline, true, false, nullptr, slot);
-    if (current.refused) co_return co_await sendText(response, current.refused->status, statusText(current.refused->status),
-        refusalBody(*current.refused, deadline), "application/json");
+    auto& local = preparedLocal.get<LocalRootExecution>();
     std::optional<InvocationRejection> processFailure;
     try {
-    auto targetKey = selected.version->key();
-    auto opening = slot;
-    auto opened = server.open(std::move(selected.version), "ingress", std::move(selected.pins), deadline,
-        std::move(slot), check, requestLease);
+    auto opening = local.slot;
+    auto targetKey = std::move(local.targetKey);
+    auto opened = server.startExecutionPreparation(kj::mv(local.preparation));
     try {
       co_await kj::mv(opened.ready);
     } catch (const kj::Exception& error) {
