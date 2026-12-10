@@ -248,9 +248,92 @@ void executionCompletionReservations() {
   });
   for (auto& loop : loops) loop.join();
   KJ_REQUIRE(accepted.load() == 1);
+  KJ_REQUIRE(!queue.withdraw(*next), "a published completion must survive a withdrawal");
   auto result = queue.take();
   KJ_REQUIRE(result.has_value() && result->id == *next);
   KJ_REQUIRE(!queue.take().has_value() && queue.size() == 0);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+  auto unissued = queue.reserve(77, 82, 10, 64);
+  KJ_REQUIRE(unissued.has_value());
+  auto wrong = *unissued; ++wrong.leaseGeneration;
+  KJ_REQUIRE(!queue.withdraw(wrong) && queue.withdraw(*unissued));
+  KJ_REQUIRE(queue.size() == 0 && !queue.publish(*unissued, {}));
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+  KJ_REQUIRE(!queue.reserve(78, 82, 10, UINT64_MAX));
+
+}
+
+void executionBudgetReturnLifecycle() {
+  static_assert(!std::is_copy_constructible_v<ExecutionBudgetReturns::Token>);
+  static_assert(std::is_nothrow_move_constructible_v<ExecutionBudgetReturns::Token>);
+  constexpr size_t count = 32;
+  const std::string name = "returned-invocation";
+  const auto charge = ExecutionBudgetReturns::RECORD_BYTES + name.size() + 3;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(charge * count);
+  ExecutionBudgetReturns returns(memory);
+  InvocationLeases leases;
+  std::vector<ExecutionGrant> grants;
+  std::vector<InvocationLeaseGeneration> generations;
+  for (size_t i = 0; i < count; ++i) {
+    const auto invocation = name + (i < 10 ? "0" : "") + std::to_string(i);
+    auto generation = leases.add(invocation, InvocationLeaseState{invocation, {4, 2}, 0, 100, nullptr, "ingress"});
+    leases.holdBudget(invocation, generation);
+    generations.push_back(generation);
+    auto token = returns.reserve(invocation, i + 1, static_cast<uint64_t>(generation), 9);
+    KJ_REQUIRE(token.has_value());
+    grants.emplace_back(invocation, i + 1, static_cast<uint64_t>(generation), "process", 9, "hash", "{}", false);
+    grants.back().budgetReturn = std::move(token);
+  }
+  KJ_REQUIRE(!returns.reserve(name + "99", 99, 99, 9));
+  const auto full = memory->snapshot();
+  KJ_REQUIRE(full[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == memory->limit);
+  std::vector<std::thread> producers;
+  std::latch start(4);
+  // Destroy complete owned grants on four producer threads while control does
+  // not consume. No callback or lease object accompanies the granted sender.
+  for (size_t lane = 0; lane < 4; ++lane) {
+    std::vector<ExecutionGrant> batch;
+    for (size_t i = lane; i < count; i += 4) batch.push_back(std::move(grants[i]));
+    producers.emplace_back([&start, batch = std::move(batch)]() mutable {
+      start.arrive_and_wait();
+      batch.clear();
+    });
+  }
+  for (auto& producer : producers) producer.join();
+  KJ_REQUIRE(memory->snapshot() == full && returns.size() == count);
+  for (size_t i = 0; i < count; ++i) KJ_REQUIRE(leases.find(name + (i < 10 ? "0" : "") + std::to_string(i))->budgetHeld);
+  // The original lease expires, is replaced, and then its queued old return
+  // arrives. Identity matching must leave the replacement's budget untouched.
+  leases.discard(name + "00", generations[0]);
+  auto replacement = leases.add(name + "00", InvocationLeaseState{name, {4, 2}, 0, 100, nullptr, "ingress"});
+  leases.holdBudget(name + "00", replacement);
+  size_t settled = 0;
+  while (auto returned = returns.take()) {
+    KJ_REQUIRE(returned->id.processGeneration == 9);
+    const auto index = returned->id.invocationSequence - 1;
+    const auto expired = leases.releaseBudget(returned->invocation,
+        InvocationLeaseGeneration(returned->id.leaseGeneration), 200);
+    KJ_REQUIRE(expired == (index != 0));
+    ++settled;
+  }
+  KJ_REQUIRE(settled == count && returns.size() == 0);
+  KJ_REQUIRE(leases.find(name + "00")->budgetHeld && leases.find(name + "00")->generation == replacement);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+
+  // Explicit release plus destruction cannot publish twice. A token also
+  // remains safe if shutdown destroys the control receiver before transport.
+  {
+    auto token = returns.reserve(name, 40, 42, 10);
+    KJ_REQUIRE(token.has_value() && token->release() && !token->release());
+  }
+  KJ_REQUIRE(returns.take().has_value() && !returns.take().has_value());
+  std::optional<ExecutionBudgetReturns::Token> late;
+  {
+    ExecutionBudgetReturns owner(memory);
+    late = owner.reserve(name, 41, 43, 10);
+    KJ_REQUIRE(late.has_value());
+  }
+  late.reset();
   KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
 }
 
@@ -2708,6 +2791,7 @@ int main(int argc, char* argv[]) {
   }
   else if (name == "admission-finish-order") admissionFinishOrder();
   else if (name == "execution-completion-reservations") executionCompletionReservations();
+  else if (name == "execution-budget-return-lifecycle") executionBudgetReturnLifecycle();
   else if (name == "execution-grant-ownership") executionGrantOwnership();
   else if (name == "admission-credit-lifetime") admissionCreditLifetime();
   else if (name == "peer-half-close") { peerHalfClose(); httpReadBeforeFin(); }

@@ -41,6 +41,19 @@ std::string escape(const std::string& value) {
 }
 }  // namespace
 
+namespace {
+class ReturnedBudgetLifetime final: public v1::rpc::InvocationBudgetLifetime::Server {
+public:
+  explicit ReturnedBudgetLifetime(ExecutionBudgetReturns::Token token): token(std::move(token)) {}
+private:
+  ExecutionBudgetReturns::Token token;
+};
+}  // namespace
+
+capnp::Capability::Client newExecutionBudgetToken(ExecutionBudgetReturns::Token token) {
+  return kj::heap<ReturnedBudgetLifetime>(std::move(token));
+}
+
 // An ordinary invocation's RPC export keeps its connection alive through its existing drain.
 // Durable objects report drain independently over the generation's parent socket.
 class ThreadedBudgetLifetime final: public v1::rpc::InvocationBudgetLifetime::Server {

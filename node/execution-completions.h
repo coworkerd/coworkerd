@@ -40,8 +40,9 @@ public:
   ExecutionCompletions(const ExecutionCompletions&) = delete;
   ExecutionCompletions& operator=(const ExecutionCompletions&) = delete;
 
-  std::optional<ExecutionReturnId> reserve(uint64_t sequence, uint64_t lease, uint64_t generation) {
-    auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::ATTEMPT, RECORD_BYTES);
+  std::optional<ExecutionReturnId> reserve(uint64_t sequence, uint64_t lease, uint64_t generation, uint64_t ownerBytes = 0) {
+    if (ownerBytes > UINT64_MAX - RECORD_BYTES) return {};
+    auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::ATTEMPT, RECORD_BYTES + ownerBytes);
     if (!credit->isAcquired()) return {};
     auto entry = std::make_unique<Entry>();
     entry->credit = std::move(credit);
@@ -51,6 +52,20 @@ public:
     const auto id = entry->id;
     pending.emplace(id.ticket, std::move(entry));
     return id;
+  }
+
+  // Roll back an issuance that failed before its sender escaped. Never discard
+  // a published result: a consumer must still account for that operation.
+  bool withdraw(ExecutionReturnId id) {
+    std::unique_ptr<Entry> entry;
+    {
+      std::lock_guard lock(mutex);
+      const auto found = pending.find(id.ticket);
+      if (found == pending.end() || found->second->id != id || found->second->ready) return false;
+      entry = std::move(found->second);
+      pending.erase(found);
+    }
+    return true;
   }
 
   // A duplicate/stale report cannot replace a result or settle a new operation.

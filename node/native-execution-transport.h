@@ -1,12 +1,16 @@
 #pragma once
 
 #include "execution-event.h"
+#include "execution-budget-returns.h"
 #include "native-execution-state.h"
 #include "native-rpc-session.h"
 #include <list>
 #include <map>
 
 namespace coworkerd {
+
+// Construct the capability on its transport loop, never on another owner.
+capnp::Capability::Client newExecutionBudgetToken(ExecutionBudgetReturns::Token token);
 
 class RequestLease;
 struct DurableBudgetRegistry;

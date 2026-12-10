@@ -306,6 +306,7 @@ struct ProcessUnavailable {
   bool quarantine = false;
   std::string reason;
   bool secretDictionary = false;
+  bool completionMemory = false;
 };
 // A trial probe that was never sent (TrialService::probe()).
 constexpr kj::Exception::DetailTypeId TRIAL_NOT_SENT_DETAIL = 0x6f1c2e94a7d35b08ull;
@@ -2026,6 +2027,7 @@ public:
   }
 
   InvocationRejection processRefusal(const ProcessUnavailable& error, bool root = false) {
+    if (error.completionMemory) return nodeResourceRefusal("node completion memory", root);
     auto value = refusal(error.quarantine ? "QUARANTINE_UNAVAILABLE" : "PROCESS_UNAVAILABLE", !error.reason.empty() ? error.reason :
         error.quarantine ? "no ready quarantine process before dispatch" : "no ready workerd process before dispatch", 503, root);
     value.notExecuted = value.retryable = true;
@@ -3060,6 +3062,16 @@ private:
     KJ_ASSERT(lease != nullptr, "execution requires a published invocation lease");
     const auto generation = lease->generation;
     KJ_ON_SCOPE_FAILURE(leases.discard(invocationId, generation));
+    std::optional<coworkerd::ExecutionBudgetReturns::Token> budgetReturn;
+    if (durable == nullptr) {
+      budgetReturn = executionBudgetReturns.reserve(invocationId, sequence,
+          static_cast<uint64_t>(generation), process->generation);
+      if (!budgetReturn) {
+        if (slot) slot->notExecuted = true;
+        throw ProcessUnavailable{false, {}, false, true};
+      }
+    }
+
     if (!parentInvocationId.empty() && version->workerId == platformDefinitions.failChildOpenForTest) {
       KJ_FAIL_REQUIRE("child-open fixture stopped dispatch");
     }
@@ -3206,14 +3218,19 @@ private:
     const bool threadedSql = durable && durable->sqlDeadline && durable->platformClass && process->threadedDurableRole();
     if (!durable) process->ordinaryCpuHeadroom = !nodeCpu.full(monotonicTimeMs());
     if (slot) slot->threadedSql = threadedSql;
-    auto token = capnp::Capability::Client(kj::heap<InvocationBudgetLifetime>(
-        [this, lifetime = std::weak_ptr<int>(executionLifetime), invocationId, generation] {
-      if (!lifetime.expired() && leases.releaseBudget(invocationId, generation, monotonicTimeMs())) ++expiredLeases;
-    }));
+    kj::Maybe<capnp::Capability::Client> token;
+    if (durable != nullptr) {
+      // Durable parent-channel accounting stays on its existing control owner.
+      token = capnp::Capability::Client(kj::heap<InvocationBudgetLifetime>(
+          [this, lifetime = std::weak_ptr<int>(executionLifetime), invocationId, generation] {
+        if (!lifetime.expired() && leases.releaseBudget(invocationId, generation, monotonicTimeMs())) ++expiredLeases;
+      }));
+    }
     leases.holdBudget(invocationId, generation);
     coworkerd::ExecutionGrant grant(invocationId, sequence, static_cast<uint64_t>(generation),
         process->processId, process->generation, version->definitionHash,
         std::string(descriptor.cStr(), descriptor.size()), threadedSql);
+    grant.budgetReturn = std::move(budgetReturn);
     auto opened = runtime.open(process, std::move(grant),
         slot ? slot->nativeProps : NativeProps(), kj::mv(token),
         slot ? slot->requestLease : nullptr, threadedDurable ? slot : nullptr);
@@ -3999,6 +4016,12 @@ private:
   }
 
   void expireLeases(double nowMonotonicMs) {
+    // Native callbacks publish bounded values only. This is the sole lease
+    // consumer, on control, including while no new requests are arriving.
+    while (auto returned = executionBudgetReturns.take()) {
+      if (leases.releaseBudget(returned->invocation,
+          InvocationLeaseGeneration(returned->id.leaseGeneration), nowMonotonicMs)) ++expiredLeases;
+    }
     expiredLeases += leases.expire(nowMonotonicMs);
   }
 
@@ -4030,6 +4053,7 @@ private:
   std::shared_ptr<int> executionLifetime = std::make_shared<int>(0);
   std::deque<std::shared_ptr<DebitRecord>> debits;
   coworkerd::InvocationLeases leases;
+  coworkerd::ExecutionBudgetReturns executionBudgetReturns{runtime.invocationMemoryBudget()};
   std::map<std::string, uint64_t> nextArrivalOrder;
   LeaseConfig leaseConfig;
   ServerConfig serverConfig;

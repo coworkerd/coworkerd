@@ -3941,6 +3941,13 @@ OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, ExecutionGrant gr
     std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
   KJ_REQUIRE(call != nullptr && grant.matches(call->invocationId, call->invocationSequence, call->processId, call->generation),
       "execution grant does not match its control-loop operation");
+  if (grant.budgetReturn) {
+    const auto id = grant.budgetReturn->identity();
+    KJ_REQUIRE(id.invocationSequence == grant.invocationSequence && id.leaseGeneration == grant.leaseGeneration &&
+        id.processGeneration == grant.processGeneration, "execution grant has another operation's budget return");
+    KJ_REQUIRE(budgetLifetime == kj::none, "ordinary grant has two budget return owners");
+    budgetLifetime = newExecutionBudgetToken(std::move(*grant.budgetReturn));
+  }
   // Move the grant payload through to the async send's coroutine frame.
   return openOwned(std::move(call), std::move(grant.descriptor),
       grant.definitionHash, std::move(nativeProps), kj::mv(budgetLifetime), grant.threadedSql,
