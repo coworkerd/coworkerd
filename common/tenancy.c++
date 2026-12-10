@@ -250,7 +250,7 @@ std::string tenantOutboundJson(const TenantOutbound& outbound) {
   return result + ",\"params\":" + outbound.params + '}';
 }
 
-std::optional<std::string> outboundBindingCollision(const TenantOutbound& outbound, const VersionDefinition& target) {
+std::set<std::string> outboundEnvironmentNames(const TenantOutbound& outbound) {
   std::set<std::string> overlay{OUTBOUND_SOURCE_BINDING};
   decoded(outbound.params, [&](Json::Reader params) {
     for (auto entry : params.getObject()) {
@@ -259,6 +259,14 @@ std::optional<std::string> outboundBindingCollision(const TenantOutbound& outbou
     }
     return true;
   }, TENANT_POLICY_JSON_DEPTH);
+  return overlay;
+}
+
+std::optional<std::string> outboundBindingCollision(const TenantOutbound& outbound, const VersionDefinition& target) {
+  return outboundBindingCollision(outboundEnvironmentNames(outbound), target);
+}
+
+std::optional<std::string> outboundBindingCollision(const std::set<std::string>& overlay, const VersionDefinition& target) {
   for (const auto& variable : target.variables) if (overlay.contains(variable.name)) return variable.name;
   for (const auto& secret : target.secrets) if (overlay.contains(secret)) return secret;
   for (const auto& binding : target.bindings) if (overlay.contains(binding.name)) return binding.name;

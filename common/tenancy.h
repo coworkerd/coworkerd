@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -84,8 +85,11 @@ inline constexpr const char* OUTBOUND_SOURCE_BINDING = "COWORKERD_OUTBOUND_SOURC
 std::optional<TenantOutbound> readTenantOutbound(json::Json::Reader value);
 std::string tenantOutboundJson(const TenantOutbound& outbound);
 struct VersionDefinition;
+std::set<std::string> outboundEnvironmentNames(const TenantOutbound& outbound);
 // A parameter or the trusted source overlay would hide this target binding.
 std::optional<std::string> outboundBindingCollision(const TenantOutbound& outbound, const VersionDefinition& target);
+std::optional<std::string> outboundBindingCollision(const std::set<std::string>& environmentNames,
+    const VersionDefinition& target);
 
 struct TenantRecord {
   std::string name, status = "active";  // "active" or "deleting"

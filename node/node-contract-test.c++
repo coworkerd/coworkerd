@@ -2478,6 +2478,46 @@ void requestCounters() {
   KJ_REQUIRE(counters.totals().at(key) == 1000001 && counters.json(63000).find("\"window60s\":{}") != std::string::npos);
 }
 
+void outboundAttachmentLifetime() {
+  TenantView view;
+  TenantRecord record;
+  record.name = "customer";
+  record.outbound = TenantOutbound{"platform/policy", "Policy", R"({"customer":"one"})"};
+  view.update({{"customer", record}}, 1, true);
+  auto first = view.outbound("customer");
+  KJ_REQUIRE(first != nullptr);
+  KJ_REQUIRE(first->environmentNames == std::set<std::string>({"customer", OUTBOUND_SOURCE_BINDING}));
+  KJ_REQUIRE(view.outbound("another") == nullptr);
+  record.quotas.workers += 1;
+  view.update({{"customer", record}}, 2, true);
+  KJ_REQUIRE(view.outbound("customer") == first, "unchanged parameters share one parsed snapshot");
+  record.outbound->params = R"({"replacement":"two"})";
+  view.update({{"customer", record}}, 3, true);
+  auto second = view.outbound("customer");
+  KJ_REQUIRE(second != nullptr && second != first);
+  KJ_REQUIRE(first->config.params == R"({"customer":"one"})", "in-flight calls retain their attachment");
+  VersionDefinition activated;
+  activated.variables.push_back({"replacement", "text", "new binding"});
+  KJ_REQUIRE(!outboundBindingCollision(first->environmentNames, activated));
+  KJ_REQUIRE(outboundBindingCollision(second->environmentNames, activated).value() == "replacement",
+      "cached parameter names are compared with the selected active version");
+  record.outbound.reset();
+  view.update({{"customer", record}}, 4, true);
+  KJ_REQUIRE(view.outbound("customer") == nullptr);
+  KJ_REQUIRE(second->config.params == R"({"replacement":"two"})");
+  record.outbound = first->config;
+  record.status = "deleting";
+  view.update({{"customer", record}}, 5, true);
+  KJ_REQUIRE(view.outbound("customer") == nullptr);
+  record.status = "active";
+  view.update({{"customer", record}}, 6, true);
+  KJ_REQUIRE(view.outbound("customer") != nullptr);
+  view.update({}, 7, true);
+  KJ_REQUIRE(view.outbound("customer") == nullptr);
+  view.update({{"customer", record}}, 8, false);
+  KJ_REQUIRE(view.outbound("customer") == nullptr, "file backends never attach policies");
+}
+
 }  // namespace
 }  // namespace coworkerd
 
@@ -2485,7 +2525,8 @@ int main(int argc, char* argv[]) {
   using namespace coworkerd;
   KJ_REQUIRE(argc == 2);
   const std::string_view name(argv[1]);
-  if (name == "request-counters") requestCounters();
+  if (name == "outbound-attachment-lifetime") outboundAttachmentLifetime();
+  else if (name == "request-counters") requestCounters();
   else if (name == "native-config") nativeConfig();
   else if (name == "durable-home-plan") durableHomePlan();
   else if (name == "durable-admission-budget") durableAdmissionBudget();

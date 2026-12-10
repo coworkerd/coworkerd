@@ -420,6 +420,7 @@ struct ChildAllocation {
   NativeProps nativeProps;
   std::shared_ptr<coworkerd::RequestLease> requestLease;
   bool webSocketUpgrade = false;
+  std::shared_ptr<const coworkerd::OutboundPolicyInvocation> outboundPolicy;
 };
 
 // A request to a Durable Object (docs/compatibility.md, section 7): the object's namespace, id and class, and how many
@@ -2912,6 +2913,7 @@ public:
       allocation.ingressServerId,
     };
     lease.requestLease = allocation.requestLease;
+    lease.outboundPolicy = std::move(allocation.outboundPolicy);
     leases.add(invocationId, std::move(lease));
     return execute(
         std::move(version),
@@ -3832,6 +3834,19 @@ private:
     descriptor.setDefinitionHash(version.definitionHash.c_str());
     descriptor.setFormat(version.format.c_str());
     descriptor.setEntrypoint(entrypoint.c_str());
+    if (const auto* owned = leases.find(invocationId); owned && owned->outboundPolicy) {
+      KJ_REQUIRE(!trial && !loadCheck && durable == nullptr,
+          "outbound policy values belong to a stateless fetch invocation");
+      const auto& call = *owned->outboundPolicy;
+      KJ_REQUIRE(call.attachment && call.attachment->config.worker == version.workerId,
+          "outbound policy descriptor names a different Worker");
+      auto policy = descriptor.initOutboundPolicy();
+      policy.setParamsJson(call.attachment->config.params.c_str());
+      auto source = policy.initSource();
+      source.setTenant(call.source.tenant.c_str());
+      source.setWorker(call.source.worker.c_str());
+      source.setVersion(call.source.version.c_str());
+    }
     auto flags = descriptor.initCompatibilityFlags(version.compatibilityFlags.size());
     for (size_t i = 0; i < version.compatibilityFlags.size(); ++i) flags.set(i, version.compatibilityFlags[i].c_str());
     auto variables = descriptor.initVariables(version.variables.size());
