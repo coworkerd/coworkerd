@@ -3382,6 +3382,7 @@ private:
     grant.destination = process->executionDestination();
     grant.budgetReturn = std::move(budgetReturn);
     grant.nativeStart = std::move(nativeStart);
+    grant.clientState = process->executionClientState();
     return PreparedExecution(*this, std::move(grant), std::move(process), std::move(slot),
         kj::mv(token), threadedDurable, started, std::move(timing), std::move(deferredDecision));
   }

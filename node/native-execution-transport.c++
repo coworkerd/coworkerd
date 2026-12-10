@@ -75,7 +75,7 @@ public:
   }
   kj::Promise<void> whenEnded(WhenEndedContext) override {
     return lease->whenClosed().then([operation = operation]() -> kj::Promise<void> {
-      if (operation->lifetime->upgradedToWebSocket) return kj::NEVER_DONE;
+      if (operation->lifetime->isWebSocketUpgraded()) return kj::NEVER_DONE;
       return kj::READY_NOW;
     });
   }
@@ -652,7 +652,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
             weak = std::weak_ptr<NativeExecutionLifetime>(operation->lifetime)](bool ended) mutable -> kj::Promise<void> {
           if (!ended) return kj::READY_NOW;
           auto active = session.lock();
-          if (auto state = weak.lock(); state && state->upgradedToWebSocket) return kj::READY_NOW;
+          if (auto state = weak.lock(); state && state->isWebSocketUpgraded()) return kj::READY_NOW;
           if (active) return active->cancelAttempt(kj::mv(attempt)).ignoreResult();
           return kj::READY_NOW;
         });

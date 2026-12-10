@@ -52,6 +52,7 @@ public:
   void noteNativeSubmitted();
   void noteNativeRefused(PreExecutionRefusal reason, kj::StringPtr message);
   std::shared_ptr<const ExecutionDestination> executionDestination() const;
+  std::shared_ptr<const ExecutionClientState> executionClientState() const { return clientState; }
   const std::string processId;
   const uint64_t generation;
   std::string invocationId, treeId, workerId, versionId;
@@ -76,6 +77,7 @@ private:
   uint64_t trackedLeaseGeneration = 0;
   bool durableResponseComplete = false;
   NativeExecutionLifetime nativeLifetime;
+  std::shared_ptr<ExecutionClientState> clientState;
 };
 
 // The Server and its workerd processes talk only over descriptors the Server creates. Each
@@ -232,7 +234,8 @@ private:
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
       kj::Maybe<capnp::Capability::Client> budgetLifetime, bool threadedSql,
       std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission,
-      std::shared_ptr<NativeStartReports::Source> nativeStart = {});
+      std::shared_ptr<NativeStartReports::Source> nativeStart = {},
+      std::shared_ptr<const ExecutionClientState> clientState = {});
 
   std::shared_ptr<ProcessGeneration> ordinaryProcess(const std::string& worker, bool quarantine) const;
   std::shared_ptr<ProcessCall> admitDurableAttempt(std::shared_ptr<ProcessGeneration> process);

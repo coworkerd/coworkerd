@@ -34,6 +34,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <barrier>
 #include <capnp/compat/json.h>
 #include <capnp/message.h>
 #include <chrono>
@@ -173,6 +174,63 @@ void admissionFinishOrder() {
     KJ_REQUIRE(order == expected && credits.activeTotal() == 1 && credits.total() == 1,
         "duplicate completion must not repeat effects or return another operation's credit");
   }
+}
+
+void executionClientState() {
+  constexpr size_t readers = 4, transitions = 128;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(2 * ExecutionClientState::recordBytes());
+  const ExecutionReturnId id{1, 7, 80, 9}, nextId{2, 8, 81, 10};
+  struct Control { std::shared_ptr<ExecutionClientState> state; };
+  auto control = std::make_shared<Control>(Control{ExecutionClientState::reserve(memory, id)});
+  std::weak_ptr<Control> weakControl = control;
+  std::weak_ptr<const ExecutionClientState> weakState = control->state;
+  auto successor = ExecutionClientState::reserve(memory, nextId);
+  KJ_REQUIRE(control->state != nullptr && successor != nullptr && !successor->isWebSocketUpgraded());
+  KJ_REQUIRE(ExecutionClientState::reserve(memory, {3, 9, 82, 11}) == nullptr);
+  std::barrier phases(readers + 1);
+  std::latch controlGone(1);
+  std::vector<std::thread> loops;
+  for (size_t i = 0; i < readers; ++i) {
+    ExecutionGrant grant("call", 7, 80, "process", 9, "hash", "{}", false);
+    grant.clientState = control->state;
+    loops.emplace_back([&, grant = std::move(grant)]() mutable {
+      KJ_REQUIRE(grant.clientState->identity() == id && grant.clientState->identity() != nextId);
+      NativeExecutionLifetime local(std::move(grant.clientState));
+      for (size_t n = 0; n < transitions; ++n) {
+        phases.arrive_and_wait();
+        KJ_REQUIRE(local.isWebSocketUpgraded() == bool(n % 2));
+        phases.arrive_and_wait();
+      }
+      controlGone.wait();
+      KJ_REQUIRE(weakControl.expired() && local.isWebSocketUpgraded(),
+          "transport state must survive without retaining the control owner");
+    });
+  }
+  for (size_t n = 0; n < transitions; ++n) {
+    control->state->setWebSocketUpgraded(n % 2);
+    phases.arrive_and_wait(); phases.arrive_and_wait();
+    KJ_REQUIRE(!successor->isWebSocketUpgraded(), "another grant must not inherit an old upgrade");
+  }
+  control.reset();
+  KJ_REQUIRE(weakControl.expired() && !weakState.expired());
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] ==
+      2 * ExecutionClientState::recordBytes(), "readers must keep their own state charged");
+  controlGone.count_down();
+  for (auto& loop: loops) loop.join();
+  KJ_REQUIRE(weakState.expired());
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] ==
+      ExecutionClientState::recordBytes());
+  successor.reset();
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+
+  NativeExecutionLifetime durable;
+  durable.upgradedToWebSocket = true;
+  KJ_REQUIRE(durable.isWebSocketUpgraded());
+  durable.upgradedToWebSocket = false;
+  bool canceled = false;
+  durable.closeSqlInput = [&] { canceled = true; };
+  durable.sqlClientDisconnected();
+  KJ_REQUIRE(!durable.isWebSocketUpgraded() && durable.sqlClientGone && canceled);
 }
 
 void nativeOpenReports() {
@@ -3076,6 +3134,7 @@ int main(int argc, char* argv[]) {
     for (uint32_t seed : {1, 2, 3, 7, 11, 42, 101, 2026}) ingressRoutingDifferential(seed);
   }
   else if (name == "admission-finish-order") admissionFinishOrder();
+  else if (name == "execution-client-state") executionClientState();
   else if (name == "native-open-reports") nativeOpenReports();
   else if (name == "native-start-reports") nativeStartReports();
   else if (name == "execution-progress-snapshots") executionProgressSnapshots();

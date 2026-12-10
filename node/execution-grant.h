@@ -25,6 +25,7 @@ struct ExecutionGrant {
   // Ordinary grants reserve this return before any transport can open.
   std::optional<ExecutionBudgetReturns::Token> budgetReturn;
   std::optional<NativeStartReports::Sender> nativeStart;
+  std::shared_ptr<const ExecutionClientState> clientState;
 
   ExecutionGrant(std::string invocationId, uint64_t invocationSequence, uint64_t leaseGeneration,
       std::string processId, uint64_t processGeneration, std::string definitionHash,

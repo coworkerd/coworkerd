@@ -1,6 +1,7 @@
 #pragma once
 
 #include "coworkerd.capnp.h"
+#include "execution-client-state.h"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -33,9 +34,15 @@ struct NativeInvocationOutcomes: NativeOpenSnapshot {
 };
 
 // Owned by one event loop, including when a prepared send has returned but
-// cancellation is still waiting. The control adapter aliases its ProcessCall's
-// storage; an accepting loop owns its own instance. Neither crosses threads.
+// cancellation is still waiting. Ordinary transport owns an independent
+// instance and reads the synchronized client state. Durable/load adapters
+// retain their control-local storage; SQL callbacks never cross owners.
 struct NativeExecutionLifetime {
+  explicit NativeExecutionLifetime(std::shared_ptr<const ExecutionClientState> clientState = {})
+      : clientState(std::move(clientState)) {}
+  bool isWebSocketUpgraded() const {
+    return clientState ? clientState->isWebSocketUpgraded() : upgradedToWebSocket;
+  }
   bool upgradedToWebSocket = false;
   bool sqlClientGone = false;
   std::function<void()> closeSqlInput;
@@ -44,6 +51,8 @@ struct NativeExecutionLifetime {
     sqlClientGone = true;
     if (closeSqlInput) closeSqlInput();
   }
+private:
+  const std::shared_ptr<const ExecutionClientState> clientState;
 };
 
 // Mutable state belongs to the loop that owns the native RPC session. This is
