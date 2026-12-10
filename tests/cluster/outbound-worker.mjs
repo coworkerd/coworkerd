@@ -634,6 +634,7 @@ export async function outboundWorkerActor(cluster) {
   const customer = await cluster.tenant('outbound-actor-source');
   await cluster.deploy(platform, 'policy', actorPolicy);
   await cluster.deploy(customer, 'caller', actorCaller, {wrangler: {
+    limits: {subrequests: 3},
     durable_objects: {bindings: [{name: 'BACKGROUND', class_name: 'Background'}]},
     migrations: [{tag: 'v1', new_sqlite_classes: ['Background']}],
   }});
@@ -665,15 +666,28 @@ export async function outboundWorkerActor(cluster) {
   }
   for (const kind of ['pending', 'body', 'socket-hold']) {
     const {instance} = json(await call(kind), 200, `start retained ${kind}`);
-    await eventually(`actor ${kind} operation is open before reset`, async () => {
+    const rootId = await eventually(`actor ${kind} operation is open before reset`, async () => {
       const logs = await workerLogs(cluster);
       assert.ok(logs.includes(kind === 'pending' ? 'outbound-actor-policy:/pending' :
         `outbound-actor-held:${kind}:${instance}`));
-      assert.equal((await cluster.state(node)).egress.tenants[customer.name].inFlight, 1);
+      const state = await cluster.state(node);
+      assert.equal(state.egress.tenants[customer.name].inFlight, 1);
+      const policy = state.executions.filter(row => row.kind === 'outboundPolicy' &&
+        row.target === `${platform.name}/policy@v1`).at(-1);
+      assert.ok(policy);
+      assert.equal(policy.depth, 1, 'an actor operation starts the policy at depth one');
+      const root = state.leases.find(row => row.invocationId === policy.parentInvocationId);
+      assert.ok(root, 'the operation retains its source root');
+      assert.equal(root.depth, 0);
+      assert.equal(root.subrequestLimit, 3, 'the source Worker supplies the fresh root budget');
+      assert.equal(root.remainingSubrequests, 2, 'one fetch consumes exactly one source debit');
+      return root.invocationId;
     }, {timeout: 4000, interval: 50});
     const reset = await call('reset', kind);
     assert.equal(reset.status, 503, JSON.stringify(reset));
     await released();
+    assert.ok(!(await cluster.state(node)).leases.some(row => row.invocationId === rootId),
+      'reset releases the source root as well as the egress reservation');
     const replacement = json(await call('identity', kind), 200, `replacement after ${kind} reset`);
     assert.notEqual(replacement.instance, instance, 'reset replaces the actor that owned the operation');
   }
