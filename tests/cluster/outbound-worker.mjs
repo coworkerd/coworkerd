@@ -679,7 +679,7 @@ export async function outboundWorkerActor(cluster) {
   const unrelated = fetch(cluster.urls[node] +
     `/${customer.name}/caller/unrelated?object=independent`, {
       signal: AbortSignal.any([disconnected.signal, cluster.signal]),
-    }).then(() => { throw new Error('unrelated handler unexpectedly returned'); }, error => error);
+    }).then(response => ({status: response.status}), error => ({error}));
   try {
     await eventually('background fetch enters its policy while the unrelated request is running', async () => {
       const logs = await workerLogs(cluster);
@@ -688,7 +688,7 @@ export async function outboundWorkerActor(cluster) {
       assert.ok(!logs.includes('"kind":"independent"'), 'policy is still pending before disconnect');
     }, {timeout: 4000, interval: 50});
     disconnected.abort();
-    await unrelated;
+    assert.equal((await unrelated).error?.name, 'AbortError', 'the unrelated client disconnected before a response');
     const result = await eventually('unrelated client cancellation does not end the background fetch', async () => {
       const prefix = 'outbound-actor-result:';
       const found = (await workerLogs(cluster)).split('\n').filter(line => line.startsWith(prefix))
