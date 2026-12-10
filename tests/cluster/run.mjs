@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {outboundWorkerMeasure, outboundMeasureOptions} from './outbound-worker-measure.mjs';
 import {durableBackgroundLifetime, durableBackgroundOptions} from './durable-background-lifetime.mjs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -423,7 +424,7 @@ async function main(args) {
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
     `Cases: ${[...names, 'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
       'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting',
-      'live-request-lease-capacity', 'durable-background-lifetime', 'outbound-worker', 'outbound-worker-lifetime', 'outbound-worker-resources', 'outbound-worker-cold-cancel', 'outbound-worker-actor', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
+      'live-request-lease-capacity', 'durable-background-lifetime', 'outbound-worker', 'outbound-worker-lifetime', 'outbound-worker-resources', 'outbound-worker-cold-cancel', 'outbound-worker-actor', 'outbound-worker-measure', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
   ].join('\n');
   if (args[0] === '--help' && args.length === 1) return console.log(help);
   const invalid = () => {
@@ -451,6 +452,8 @@ async function main(args) {
       options: outboundWorkerOptions }];
   } else if (args.length === 2 && !list && selection === 'outbound-worker-resources') {
     suites = [{ selected: [[selection, outboundWorkerResources]], options: outboundResourceOptions }];
+  } else if (args.length === 2 && !list && selection === 'outbound-worker-measure') {
+    suites = [{selected: [[selection, outboundWorkerMeasure]], options: outboundMeasureOptions}];
   } else if (args.length === 2 && !list && selection === 'outbound-worker-actor') {
     suites = [{ selected: [[selection, outboundWorkerActor]], options: {
       singleNode: true, configureNode: () => ({processPool: {count: 1},
