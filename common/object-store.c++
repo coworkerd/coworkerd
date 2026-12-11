@@ -368,6 +368,7 @@ ObjectStore::ObjectStore(ObjectStoreConfig config, kj::Network& network, kj::Tim
   hashHeader = builder.add("x-amz-content-sha256");
   authorizationHeader = builder.add("authorization");
   ifNoneMatchHeader = builder.add("If-None-Match");
+  ifMatchHeader = builder.add("If-Match");
   etagHeader = builder.add("ETag");
   lastModifiedHeader = builder.add("Last-Modified");
   table = builder.build();
@@ -584,6 +585,7 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
   kj::HttpHeaders headers(*table);
   headers.setPtr(kj::HttpHeaderId::HOST, host.c_str());
   if (call.ifNoneMatch) headers.setPtr(ifNoneMatchHeader, "*");
+  if (!call.ifMatch.empty()) headers.setPtr(ifMatchHeader, call.ifMatch.c_str());
   if (!call.ifNoneMatchTag.empty()) headers.setPtr(ifNoneMatchHeader, call.ifNoneMatchTag.c_str());
   std::string timestamp, authorization;
   // The query in canonical order (names and values encoded, sorted by name): the signature covers it.
@@ -611,7 +613,8 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
     timestamp = formatted;
     const auto day = timestamp.substr(0, 8);
     const auto scope = day + '/' + settings.region + "/s3/aws4_request";
-    const std::string signedHeaders = read ? "host" : "host;x-amz-content-sha256;x-amz-date";
+    const std::string signedHeaders = read ? "host" : call.ifMatch.empty()
+        ? "host;x-amz-content-sha256;x-amz-date" : "host;if-match;x-amz-content-sha256;x-amz-date";
     if (read) {
       parameters.emplace_back("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
       parameters.emplace_back("X-Amz-Credential", encode(settings.accessKey + '/' + scope));
@@ -623,7 +626,8 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
     const auto canonical = read
         ? std::string(kj::str(method).cStr()) + '\n' + path + '\n' + query + "\nhost:" + host + "\n\nhost\nUNSIGNED-PAYLOAD"
         : std::string(kj::str(method).cStr()) + '\n' + path + '\n' + query + '\n' +
-          "host:" + host + "\nx-amz-content-sha256:" + payloadHash + "\nx-amz-date:" + timestamp +
+          "host:" + host + "\n" + (call.ifMatch.empty() ? std::string() : "if-match:" + call.ifMatch + "\n") +
+          "x-amz-content-sha256:" + payloadHash + "\nx-amz-date:" + timestamp +
           "\n\n" + signedHeaders + '\n' + payloadHash;
     const auto stringToSign = "AWS4-HMAC-SHA256\n" + timestamp + '\n' + scope + '\n' + objectSha256(canonical);
     auto signingKey = hmac(hmac(hmac(hmac("AWS4" + settings.secretKey, day), settings.region), "s3"), "aws4_request");
@@ -709,7 +713,8 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
           statistics.readTimeouts, "write");
     }
     request.body = nullptr;
-    auto response = co_await within(timer, deadline, call.ifNoneMatch ? settings.createTimeoutMs : settings.readTimeoutMs,
+    const auto answerTimeout = call.ifNoneMatch || !call.ifMatch.empty() ? settings.createTimeoutMs : settings.readTimeoutMs;
+    auto response = co_await within(timer, deadline, answerTimeout,
         kj::mv(request.response), statistics.readTimeouts, "answer");
     result.status = response.statusCode;
     uint64_t date = 0, lastModified = 0;
@@ -803,6 +808,26 @@ kj::Promise<ObjectResponse> ObjectStore::put(std::string key, std::string bytes,
 }
 kj::Promise<ObjectResponse> ObjectStore::get(std::string key) {
   return request(kj::HttpMethod::GET, std::move(key));
+}
+
+kj::Promise<bool> ObjectStore::putIfMatch(std::string key, std::string bytes, std::string etag) {
+  KJ_REQUIRE(settings.backend == "s3", "the object directory backend keeps no cluster state");
+  KJ_REQUIRE(safeKey(key) && !key.empty() && etag.size() >= 3 && etag.front() == '"' && etag.back() == '"' &&
+      std::all_of(etag.begin() + 1, etag.end() - 1, [](unsigned char c) {
+        return c > 32 && c < 127 && c != '"' && c != ',';
+      }), "conditional replacement requires a strong ETag from the store");
+  Call call{kj::HttpMethod::PUT, std::move(key), std::move(bytes), true};
+  call.ifMatch = std::move(etag);
+  ++statistics.requests;
+  try {
+    auto response = co_await exchange(call, recoveryDeadline(true));
+    if (response.status == 200) co_return true;
+    if (response.status == 412 || response.status == 409) co_return false;
+    failHttp("conditional PUT failed: ", response);
+  } catch (const kj::Exception& error) {
+    ++statistics.failures;
+    kj::throwFatalException(sanitized(error));
+  }
 }
 
 bool ObjectStore::strongETag(std::string_view tag) {

@@ -28,7 +28,7 @@ inline kj::Promise<ObjectResponse> readStartupDurableRoot(
     }
     if (response) {
       if (response->status == 200 || response->status == 404) {
-        KJ_REQUIRE(response->status == 200 && response->bytes == DO_ROOT_FORMAT_BYTES, incompatibleDurableRoot().c_str());
+        KJ_REQUIRE(response->status == 200 && parseDurableRootFormat(response->bytes) != DurableRootFormat::UNKNOWN, incompatibleDurableRoot().c_str());
         co_return std::move(*response);
       }
       lastFailure = "HTTP " + std::to_string(response->status);
@@ -46,6 +46,8 @@ public:
       : store(store), timer(timer), bytes(std::move(startup.bytes)), tag(std::move(startup.etag)) {
     requireStorage(startup.status == 200, incompatibleDurableRoot());
   }
+
+  DurableRootFormat formatAtStart() const { return parseDurableRootFormat(bytes); }
 
   void ensureCurrent() const { if (fenced) failStorage(incompatibleDurableRoot()); }
 

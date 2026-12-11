@@ -61,6 +61,7 @@ public:
         "deployment timeouts must be positive");
   }
   kj::Promise<void> start() override {
+    if (started) co_return;
     try {
       co_await timer.timeoutAfter(settings.startupTimeoutMs * kj::MILLISECONDS, startRetry());
     } catch (const kj::Exception& error) {
@@ -83,6 +84,9 @@ public:
     co_await pollShared();
   }
   std::optional<ObjectResponse> startupRootFormat() const override { return rootAtStart; }
+  DurableRootFormat durableRootFormatAtStart() const override {
+    return rootAtStart ? parseDurableRootFormat(rootAtStart->bytes) : DurableRootFormat::UNKNOWN;
+  }
   void reload() override { KJ_FAIL_REQUIRE("reload is only available for the file backend"); }
   const DeploymentState& state() const override { return current; }
   std::shared_ptr<const VersionDefinition> find(const VersionPin& pin, std::string& reason) const override {
@@ -184,7 +188,8 @@ public:
   std::string json(bool full) const override {
     std::ostringstream out;
     out << "{\"backend\":\"objectStore\",\"revision\":\"" << current.revision()
-        << "\",\"generation\":" << current.generation();
+        << "\",\"generation\":" << current.generation()
+        << ",\"durableRootFormatAtStart\":" << uint32_t(durableRootFormatAtStart());
     if (full) {
       out << ",\"activeVersions\":" << activeVersionsJson(current, false, STATUS_ACTIVE_LIMIT)
           << ",\"activeVersionDetails\":" << activeVersionsJson(current, true, STATUS_ACTIVE_LIMIT)
@@ -467,6 +472,7 @@ private:
     return out + "]";
   }
 
+
   kj::Promise<void> startRetry() {
     const auto begin = std::chrono::steady_clock::now();
     // The cluster's marker: a bucket without it is not a cluster's, and serving it as an empty cluster would be wrong.
@@ -482,7 +488,8 @@ private:
         }
         requireStorage(marker.status == 200, "object store read failed: HTTP " + std::to_string(marker.status));
         const auto rootFormat = co_await storage.get(DO_ROOT_FORMAT_KEY);
-        if (rootFormat.status == 404 || (rootFormat.status == 200 && rootFormat.bytes != DO_ROOT_FORMAT_BYTES)) {
+        if (rootFormat.status == 404 || (rootFormat.status == 200 &&
+            parseDurableRootFormat(rootFormat.bytes) == DurableRootFormat::UNKNOWN)) {
           refusal = incompatibleDurableRoot();
           KJ_FAIL_REQUIRE(refusal.c_str());
         }

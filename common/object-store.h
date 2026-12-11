@@ -185,6 +185,9 @@ public:
   // resent after a 503.
   kj::Promise<ObjectResponse> put(std::string key, std::string bytes, ObjectStoreLane lane = ObjectStoreLane::SHARED);
   kj::Promise<ObjectResponse> get(std::string key);
+  // A single PUT conditional on the exact opaque ETag of a preceding GET.
+  // Returns false for a failed precondition. Read back after an ambiguous response.
+  kj::Promise<bool> putIfMatch(std::string key, std::string bytes, std::string etag);
   // A conditional GET uses one previously observed strong entity tag.
   kj::Promise<ObjectResponse> getIfChanged(std::string key, std::string etag);
   static bool strongETag(std::string_view tag);
@@ -229,6 +232,7 @@ private:
     // SHA-256 of the exact bytes when the producer already computed it off the event loop.
     std::string payloadSha256;
     ObjectStoreLane lane = ObjectStoreLane::SHARED;
+    std::string ifMatch = {};
     std::string ifNoneMatchTag;
   };
   // A kept-alive connection: only its stream. Each request makes an HTTP client on it and destroys it after the whole
@@ -254,8 +258,7 @@ private:
   kj::HttpHeaderId dateHeader;
   kj::HttpHeaderId hashHeader;
   kj::HttpHeaderId authorizationHeader;
-  kj::HttpHeaderId ifNoneMatchHeader;
-  kj::HttpHeaderId etagHeader;
+  kj::HttpHeaderId ifNoneMatchHeader, ifMatchHeader, etagHeader;
   kj::HttpHeaderId lastModifiedHeader;
   // After `table`: the kept clients read their answers' headers with it.
   Lane lanes[2];
