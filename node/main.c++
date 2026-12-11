@@ -2813,6 +2813,14 @@ public:
   OpenEvent openDurable(std::shared_ptr<const VersionDefinition> version, const DurableTarget& target,
       std::optional<ChildAllocation> allocation, std::shared_ptr<AdmissionSlot> slot,
       coworkerd::DurableLog& durableLog, const coworkerd::ProcessCall* retired = nullptr) {
+    return startExecutionPreparation(prepareDurable(std::move(version), target, std::move(allocation),
+        std::move(slot), durableLog, retired));
+  }
+
+  RootPreparation prepareDurable(std::shared_ptr<const VersionDefinition> version, const DurableTarget& target,
+      std::optional<ChildAllocation> allocation, std::shared_ptr<AdmissionSlot> slot,
+      coworkerd::DurableLog& durableLog, const coworkerd::ProcessCall* retired = nullptr,
+      bool receivingOwner = false) {
     std::shared_ptr<coworkerd::ProcessCall> process;
     if (!retired) process = runtime.selectDurable(target.key());
     else if (runtime.durableProcessFor(target.key()) == retired->processId) process = runtime.selectReplacement(*retired);
@@ -2905,10 +2913,10 @@ public:
           allocation->expiresAtMonotonicMs, allocation->pins, allocation->ingressServerId};
       lease.requestLease = allocation->requestLease;
       leases.add(id, std::move(lease));
-      return execute(std::move(version), sequence, std::move(id), allocation->treeId, "durable", allocation->parentInvocationId,
+      return prepareExecution(std::move(version), sequence, std::move(id), allocation->treeId, "durable", allocation->parentInvocationId,
           allocation->callSequence, allocation->orderSequence, budget.subrequestLimit, allocation->depth,
           allocation->expiresAtMonotonicMs, allocation->pins, std::move(slot), std::move(process), allocation->ingressServerId, false, &target,
-          &*root);
+          &*root, receivingOwner);
     }
     auto tree = retired ? retired->treeId : coworkerd::invocationName(serverConfig.serverId, epoch(), "-tree-", nextTreeSequence++);
     const auto expires = retired ? retired->invocationDeadlineMonotonicMs : nowMonotonicMs + static_cast<double>(
@@ -2921,9 +2929,9 @@ public:
       if (slot) slot->closeLeaseOnFinish = true;
     }
     leases.add(id, std::move(lease));
-    return execute(std::move(version), sequence, std::move(id), tree, "durable", {}, 0, 0, budget.subrequestLimit,
+    return prepareExecution(std::move(version), sequence, std::move(id), tree, "durable", {}, 0, 0, budget.subrequestLimit,
         0, expires, pins, std::move(slot), std::move(process), serverConfig.serverId, false, &target,
-        &*root);
+        &*root, receivingOwner);
   }
 
   ChildAllocation allocateChild(
@@ -3309,7 +3317,9 @@ private:
       double expiresAtMonotonicMs,
       SharedVersionPins pins, std::shared_ptr<AdmissionSlot> slot, std::shared_ptr<coworkerd::ProcessCall> process,
       std::string ingressServerId = {}, bool coldLoaded = false, const DurableTarget* durable = nullptr,
-      const coworkerd::RootDispatch* root = nullptr) {
+      const coworkerd::RootDispatch* root = nullptr, bool receivingOwner = false) {
+    KJ_REQUIRE(!receivingOwner || (durable != nullptr && slot && process->threadedDurableRole()),
+        "receiving-owner durable preparation requires its tracked object slot");
 
     auto* lease = leases.find(invocationId);
     KJ_ASSERT(lease != nullptr, "execution requires a published invocation lease");
@@ -3317,7 +3327,7 @@ private:
     KJ_ON_SCOPE_FAILURE(leases.discard(invocationId, generation));
     std::optional<coworkerd::ExecutionBudgetReturns::Token> budgetReturn;
     std::optional<coworkerd::NativeStartReports::Sender> nativeStart;
-    if (durable == nullptr) {
+    if (durable == nullptr || receivingOwner) {
       budgetReturn = executionBudgetReturns.reserve(invocationId, sequence,
           static_cast<uint64_t>(generation), process->generation);
       if (!budgetReturn) {
@@ -3368,7 +3378,7 @@ private:
     process->invocationSequence = sequence;
     process->invocationDeadlineMonotonicMs = expiresAtMonotonicMs;
     process->nativeOutcomes = std::make_shared<coworkerd::NativeInvocationOutcomes>();
-    if (durable == nullptr) {
+    if (durable == nullptr || receivingOwner) {
       nativeStart = runtime.reserveNativeStart(process, static_cast<uint64_t>(generation));
       if (!nativeStart) {
         if (slot) slot->notExecuted = true;
@@ -3486,8 +3496,8 @@ private:
     if (!durable) process->ordinaryCpuHeadroom = !nodeCpu.full(monotonicTimeMs());
     if (slot) slot->threadedSql = threadedSql;
     kj::Maybe<capnp::Capability::Client> token;
-    if (durable != nullptr) {
-      // Durable parent-channel accounting stays on its existing control owner.
+    if (durable != nullptr && !receivingOwner) {
+      // Compatibility transports keep their existing CONTROL-owned capability.
       token = capnp::Capability::Client(kj::heap<InvocationBudgetLifetime>(
           [this, lifetime = std::weak_ptr<int>(executionLifetime), invocationId, generation] {
         if (!lifetime.expired() && leases.releaseBudget(invocationId, generation, monotonicTimeMs())) ++expiredLeases;
