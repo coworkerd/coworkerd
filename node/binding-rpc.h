@@ -24,7 +24,7 @@ namespace rpc = v1::rpc;
 // call. The name of the one method a session takes is the only text of our own on the way in.
 inline constexpr uint64_t JS_RPC_TARGET_TYPE_ID = 0xa1a96525142a9d98ull;
 // The method name that asks the dispatcher's top-level RPC target for its selected entrypoint or actor.
-inline constexpr kj::StringPtr JS_RPC_BIND_METHOD = "coworkerd-bind";
+inline const kj::StringPtr JS_RPC_BIND_METHOD = "coworkerd-bind";
 
 // One call's parameters copied into another request, except the method it names: a serialized JavaScript value is
 // copied as the pointer it is, so nothing of it is decoded here.
