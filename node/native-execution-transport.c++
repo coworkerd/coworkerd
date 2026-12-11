@@ -899,6 +899,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       co_return kj::mv(prepared.dispatcher);
     }
   } catch (const kj::Exception& error) {
+    if (!everSubmitted) operation->noteNeverSent();
     if (refused.get() != nullptr && refused->isWaiting()) refused->fulfill(PreExecutionRefusal::NONE);
     if (ready->isWaiting()) ready->reject(error.clone());
     throw;

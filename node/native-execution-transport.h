@@ -30,7 +30,8 @@ public:
   std::unique_ptr<NativeExecutionByteCredit> ownerMemory;
   bool threadedDurable = false;
   kj::TaskSet* deferredDeletes = nullptr;
-  // CONTROL drops these admissions before destroying the server and DurableLog.
+  // The owning loop clears these unacknowledged durable opens before stopping.
+  // CONTROL and receiving owners both supply their own task set.
   kj::TaskSet* pendingAdmissions = nullptr;
   std::shared_ptr<DurableBudgetRegistry> durableBudgets;
   std::shared_ptr<DurableParentControl> durableControl;
@@ -112,9 +113,8 @@ public:
       // refusal arrives. Keep the charged preparation and its decision alive
       // through the receipt, then leave the prepared event to its own owner.
       auto observed = kj::mv(refusal.promise).fork();
-      KJ_REQUIRE(!pendingDurableAdmission || pendingAdmissions != nullptr);
-      auto& receiptTasks = pendingAdmissions != nullptr ? *pendingAdmissions : tasks;
-      receiptTasks.add(observed.addBranch().ignoreResult()
+      KJ_REQUIRE(pendingAdmissions != nullptr);
+      pendingAdmissions->add(observed.addBranch().ignoreResult()
           .attach(kj::cp(dispatcher), std::move(pendingDurableAdmission)).catch_([](kj::Exception&&) {}));
       refusal.promise = observed.addBranch();
     }

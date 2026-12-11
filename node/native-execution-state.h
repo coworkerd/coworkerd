@@ -72,7 +72,8 @@ struct NativeExecutionState {
       std::function<void()> neverSent = {})
       : invocationId(std::move(invocationId)), generation(generation), nativeOutcomes(std::move(outcomes)),
         ordinaryCpuHeadroom(ordinaryCpuHeadroom), lifetime(std::move(lifetime)),
-        admitted(std::move(admitted)), outcomesChanged(std::move(outcomesChanged)), neverSent(std::move(neverSent)) {}
+        admitted(std::move(admitted)), outcomesChanged(std::move(outcomesChanged)),
+        neverSent(std::move(neverSent)) {}
 
   const std::string invocationId;
   const uint64_t generation;
