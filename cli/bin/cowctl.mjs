@@ -77,6 +77,9 @@ usage: cowctl <command> [options]              (in the project's directory)
   tenant list | get <name> | delete <name> [--yes]
   tenant update <name> [--hostname HOST]... [--no-hostnames] [--quota NAME=N]... [--default-cpu-ms N] [--default-memory-mib N]
                        [--default-subrequests N] [--default-d1-queries N]
+     create/update also take --outbound-worker TENANT/WORKER [--outbound-entrypoint NAME]
+                       [--outbound-params-file FILE], or --no-outbound;
+                       --private-network or --no-private-network changes the tenant's network grant
   credential create [--description TEXT] [--expires-in 30d]
                               a credential of the tenant (printed once; give it to the tenant)
   credential list | revoke <keyId>   (a tenant revokes its own credentials too)
@@ -1060,6 +1063,28 @@ function quotaFields(list = []) {
 }
 function tenantBody(options, creating) {
   const body = {};
+  const policyOptions = ["outbound-worker", "outbound-entrypoint", "outbound-params-file"];
+  if (options["no-outbound"] && policyOptions.some(name => options[name] !== undefined))
+    throw usage("--no-outbound cannot be combined with outbound Worker options");
+  if ((options["outbound-entrypoint"] !== undefined || options["outbound-params-file"] !== undefined) &&
+      options["outbound-worker"] === undefined)
+    throw usage("--outbound-entrypoint and --outbound-params-file require --outbound-worker; the whole attachment is replaced");
+  if (options["outbound-worker"] !== undefined) {
+    body.outbound = { worker: options["outbound-worker"] };
+    if (options["outbound-entrypoint"] !== undefined) body.outbound.entrypoint = options["outbound-entrypoint"];
+    if (options["outbound-params-file"] !== undefined) {
+      let params;
+      try { params = JSON.parse(readFileSync(resolve(options["outbound-params-file"]), "utf8")); }
+      catch { throw usage("--outbound-params-file must name a readable JSON object file"); }
+      if (params === null || Array.isArray(params) || typeof params !== "object")
+        throw usage("--outbound-params-file must contain a JSON object");
+      body.outbound.params = params;
+    }
+  } else if (options["no-outbound"]) body.outbound = null;
+  if (options["private-network"] && options["no-private-network"])
+    throw usage("choose either --private-network or --no-private-network");
+  if (options["private-network"] || options["no-private-network"])
+    body.egress = { privateNetwork: !!options["private-network"] };
   if (options["no-hostnames"]) body.hostnames = [];
   if (options.hostname) body.hostnames = options.hostname;
   const quotas = quotaFields(options.quota);
@@ -1070,7 +1095,8 @@ function tenantBody(options, creating) {
     if (!/^[0-9]+$/.test(options[flag])) throw usage(`--${flag} takes a number`);
     (body.defaultLimits ??= {})[name] = Number(options[flag]);
   }
-  if (!creating && !Object.keys(body).length) throw usage("tenant update takes --hostname, --no-hostnames, --quota or --default-*");
+  if (!creating && !Object.keys(body).length)
+    throw usage("tenant update takes hostname, quota, default limit, outbound Worker or network grant options");
   return body;
 }
 function printTenant(tenant, extra = {}) {
@@ -1080,6 +1106,12 @@ function printTenant(tenant, extra = {}) {
   console.log(`  quotas: ${quotas}`);
   const limits = Object.entries(tenant.defaultLimits ?? {}).map(([k, v]) => `${k} ${v}`).join(", ");
   console.log(`  default limits: ${limits || "the nodes' own"}`);
+  if ("outbound" in tenant) {
+    const policy = tenant.outbound;
+    console.log(`  outbound: ${policy?.worker ? policy.worker + (policy.entrypoint ? ` (${policy.entrypoint})` : "") :
+      policy?.attached ? "attached (configuration visible to the administrator)" : "none"}`);
+  }
+  if (tenant.egress) console.log(`  private network: ${tenant.egress.privateNetwork ? "allowed" : "not granted"}`);
   if (extra.counts) console.log(`  holds: ${extra.counts.workers} Workers, ${extra.counts.versions} versions, ${extra.counts.secrets} secrets`);
   if (extra.usageLast24h) console.log(`  last 24 h: ${usageText(extra.usageLast24h)}`);
   if (tenant.deletion) console.log(`  deletion: ${JSON.stringify(tenant.deletion)}`);
@@ -1087,7 +1119,9 @@ function printTenant(tenant, extra = {}) {
 async function tenant(args) {
   const [operation, ...rest] = args;
   const spec = { hostname: "list", quota: "list", "default-cpu-ms": "value", "default-memory-mib": "value",
-    "default-subrequests": "value", "default-d1-queries": "value", "no-hostnames": "flag", json: "flag", yes: "flag" };
+    "default-subrequests": "value", "default-d1-queries": "value", "no-hostnames": "flag", json: "flag", yes: "flag",
+    "outbound-worker": "value", "outbound-entrypoint": "value", "outbound-params-file": "value", "no-outbound": "flag",
+    "private-network": "flag", "no-private-network": "flag" };
   if (!["create", "list", "get", "update", "delete"].includes(operation)) throw usage("tenant create|list|get|update|delete");
   const { options, positional } = parse(rest, spec);
   const config = loadConfig();

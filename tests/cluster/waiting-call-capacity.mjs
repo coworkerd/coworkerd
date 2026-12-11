@@ -57,8 +57,7 @@ const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-waiting-call
   nodeComposeResources: nodeResources,
   configureNode: () => ({
     ingressPlacement: true,
-    egress: { defaultPolicy: 'deny', clusterAddresses: ['apiserver:8940'],
-      tenants: [{ tenant: 'waiting-capacity', allowInternal: ['waiting-origin:8080'] }] },
+    egress: { defaultPolicy: 'deny', clusterAddresses: ['apiserver:8940'] },
   }),
 });
 const [node] = cluster.nodes;
@@ -210,6 +209,7 @@ async function run() {
     started.push(name);
   }
   const tenant = await cluster.tenant(tenantName);
+  await cluster.grantPrivateNetwork(tenant);
   await cluster.deploy(tenant, 'wait', `export default { async fetch(request) {
     const id = new URL(request.url).searchParams.get('call');
     if (id !== 'warm' && !/^\\d{1,2}-\\d{1,5}$/.test(id ?? '')) return new Response(null, { status: 404 });
@@ -246,14 +246,13 @@ async function run() {
   assert.equal(ordinary.sandbox.ordinaryServer, 'threaded');
   assert.equal(ordinary.binarySha256, hashes.threaded);
   const { egress } = initial;
-  const tenantEgress = egress.tenantPolicies.find(policy => policy.tenant === tenantName);
   const settleMs = initial.processes.configuration.ordinaryCopyLingerMs + 1000;
   assert.ok(Number.isInteger(settleMs), 'use the ordinary copy runtime');
   await record({ type: 'effective', image, nodeVersion: client.nodeVersion, waitMs, settleMs,
     placement: { ingressPlacement: initial.placement.ingressPlacement },
     ordinaryBudget: ordinary.lifecycle?.resourceBudget,
-    egress: { concurrency: tenantEgress.concurrency || egress.concurrency,
-      requestsPerSecond: tenantEgress.requestsPerSecond || egress.requestsPerSecond, timeoutMs: egress.timeoutMs,
+    egress: { concurrency: egress.concurrency,
+      requestsPerSecond: egress.requestsPerSecond, timeoutMs: egress.timeoutMs,
       defaultPolicy: egress.defaultPolicy },
     pool: initial.processes.configuration, sandbox: ordinary.sandbox });
 

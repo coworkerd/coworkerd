@@ -30,6 +30,9 @@ public:
   }
   bool wasAbandoned() const { return abandoned; }
   void watchCaller(kj::Promise<void> watch) { caller = kj::mv(watch).eagerlyEvaluate(nullptr); }
+  // An answered operation can be owned by its body or socket instead of the
+  // incoming request. This cancels only the watch, never an existing deadline.
+  void stopWatchingCaller() { caller = kj::READY_NOW; }
 
   void abandon(kj::Duration remaining = REQUEST_DRAIN_LIMIT) {
     if (closed || draining || abandoned) return;

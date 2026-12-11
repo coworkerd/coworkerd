@@ -17,7 +17,6 @@ export function configureLocalHttpRelay() {
     egress: {
       defaultPolicy: 'deny',
       clusterAddresses: ['apiserver:8940'],
-      tenants: [{ tenant: tenantName, allowInternal: [origin] }],
     },
   };
 }
@@ -159,6 +158,7 @@ async function withLocalHttpRelay(cluster, run) {
       assert.equal(await control('/pending'), '');
     });
     const tenant = await cluster.tenant(tenantName);
+    await cluster.grantPrivateNetwork(tenant);
     await cluster.deploy(tenant, 'probe', `export default { async fetch(request, env, ctx) {
       const route = new URL(request.url).pathname.split('/').at(-1);
       const wait = id => fetch('http://${origin}/wait/' + id, { signal: request.signal });

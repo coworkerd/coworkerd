@@ -298,15 +298,17 @@ An attempted fetch that reaches the node's egress service and gets `EGRESS_DENIE
 | --- | --- | --- |
 | `EGRESS_DENIED: cluster` | The destination is one of the cluster's own addresses: a node, a peer, object storage, the control plane (it registers its addresses in object storage; others in `egress.clusterAddresses`), on any port | Cannot be allowed |
 | `EGRESS_DENIED: loopback`, `link-local`, `metadata`, `unspecified`, `reserved` | Loopback, link-local, the clouds' metadata addresses (169.254.169.254 and others), `0.0.0.0`, reserved and multicast addresses | Cannot be allowed |
-| `EGRESS_DENIED: private-network` | An internal address (RFC 1918, 100.64/10, 198.18/15, IPv6 ULA `fc00::/7` and site-local `fec0::/10`; the clouds' metadata addresses among them, such as 100.100.100.200 and fd00:ec2::254, are `metadata`, which nothing opens) | The platform's own internal services are allowed by the administrator per tenant (`allowInternal`) |
-| `EGRESS_DENIED: port` | The default policy `public` allows only ports 80 and 443 of public addresses | The administrator writes a rule with the port into the tenant's `allow` |
-| `EGRESS_DENIED: default-deny` | The cluster's default policy is `deny`, and the tenant's `allow` does not have this destination | The administrator allows it |
+| `EGRESS_DENIED: private-network` | An internal address (RFC 1918, 100.64/10, 198.18/15, IPv6 ULA `fc00::/7` and site-local `fec0::/10`; the clouds' metadata addresses among them, such as 100.100.100.200 and fd00:ec2::254, are `metadata`, which nothing opens) | The administrator sets `egress.privateNetwork` on the tenant record; for a forwarding policy, grant it to the controlled policy tenant |
+| `EGRESS_DENIED: port` | The default policy `public` allows only ports 80 and 443 of public addresses | Use the configured public ports, or an administrator-approved policy tenant with a private-network grant |
+| `EGRESS_DENIED: default-deny` | The direct default policy is `deny` and the sending tenant has no private-network grant | The administrator allows it |
 | `EGRESS_DENIED: egress-off` | The node runs with `egress.mode` `off`: tenant code has no outgoing network | The administrator turns egress on |
-| `EGRESS_DENIED: tenant-deny` | The tenant's `deny` rules | -- |
 | `EGRESS_DENIED: concurrency-limit`, `rate-limit` | This tenant reached its configured limit on outgoing requests in flight or request starts per second on this node. Both limits default to off | Retry a little later, or ask the administrator to raise the limit |
 | `EGRESS_DENIED: scheme`, `url` | A destination the policy point cannot take: not `http`/`https`, or an invalid URL, such as one without a host. A scheme other than `http`/`https` usually never reaches the node -- `fetch` throws `TypeError: Fetch API cannot load` itself --, and a user name and password in the URL are dropped by `fetch`, so the request goes out without them | -- |
 | `EGRESS_FAILED: dns` | The node cannot resolve this name | Check the name |
 | `EGRESS_FAILED: connect`, `tls`, `timeout`, `protocol` | Cannot connect, the TLS handshake or the certificate check failed, a timeout (30 seconds by default), the other side's answer is not valid HTTP | Check the destination; certificates are verified by the node against the system's root certificates |
+| `EGRESS_FAILED: outbound-unavailable` | The configured outbound Worker cannot be selected or admitted | Restore its active version, bindings, secrets and tenant availability; it never falls back to direct egress |
+| `EGRESS_FAILED: outbound-limit` | The policy or its local admission reached a resource limit | Check policy CPU/memory/budget and the admitting node's capacity |
+| `EGRESS_FAILED: outbound-error` | The policy handler failed | Check the policy Worker's logs; an ordinary HTTP 403 returned by the policy remains a response |
 | `SUBREQUEST_BUDGET_EXHAUSTED: ...` | The caller has no subrequests left | Make fewer subrequests in this invocation |
 | `LEASE_EXPIRED: ...` | The outgoing fetch has no live calling invocation | Make the call while the invocation is live |
 
