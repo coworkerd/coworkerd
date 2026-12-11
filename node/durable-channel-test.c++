@@ -1054,6 +1054,48 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(KJ_ASSERT_NONNULL(failed).getDescription().contains("a local record cannot be decoded"));
   }
 
+  // The release of the shards rests on the log having stopped: its answer comes after it, or "no answer" does in time.
+  static void boundedStop() {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-bounded-stop-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+    ObjectStoreConfig store;
+    store.backend = "directory";
+    store.directory = std::filesystem::path(temp) / "store";
+    store.endpoint = "unused";
+    MembershipView membership;
+    const auto port = [&](const char* node) {
+      auto made = kj::heap<DurableLogPort>(DurableLog::Settings{node, "instance", std::filesystem::path(temp) / node, {}},
+          store, io.provider->getNetwork(), clock, *io.lowLevelProvider, membership, std::shared_ptr<NodeLease>(),
+          DurableLog::Hooks{}, DurableLogPort::Events{[](uint64_t) {}, [](const std::string&, uint32_t, uint64_t) {}});
+      made->start(1).wait(io.waitScope);
+      return made;
+    };
+    {
+      auto quiet = port("quiet");
+      auto stop = quiet->stop(monotonicTimeMs());
+      KJ_REQUIRE(!quiet->log().stopped, "the log learns of it in a turn of its own");
+      KJ_REQUIRE(stop.wait(io.waitScope) && quiet->log().stopped);
+    }
+    auto busy = port("busy");
+    busy->log().sealing = true;  // A segment that is being put on the store and does not come back.
+    auto stop = busy->stop(monotonicTimeMs() + 1000);
+    KJ_REQUIRE(!stop.poll(io.waitScope) && busy->log().stopped, "from here on nothing is confirmed");
+    const auto advance = [&](uint32_t ms) { clock.advanceTo(clock.now() + ms * kj::MILLISECONDS); io.waitScope.poll(); };
+    advance(10000);
+    KJ_REQUIRE(!stop.poll(io.waitScope), "the flush has its time after the sealing's");
+    advance(1001);
+    KJ_REQUIRE(!stop.wait(io.waitScope), "there is no answer, and that is the answer");
+    busy->log().sealing = false;
+    // The log's own stop was not given up with the question.
+    advance(1);
+    auto& ended = KJ_ASSERT_NONNULL(busy->stopping);
+    ended.addBranch().wait(io.waitScope);
+    KJ_REQUIRE(busy->log().sealDrainDeadlineMs > 0);
+  }
+
   // The lease of a membership epoch, by the tracker alone. TTL 5 s, interval 1 s.
   static void leaseTracker() {
     using V = LeaseTracker::Verdict;
@@ -6435,6 +6477,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "alarm-hooks") coworkerd::DurableLogChannelTest::alarmHooks();
   else if (mode == "shard-leaves") coworkerd::DurableLogChannelTest::shardLeaves();
   else if (mode == "epoch-command") coworkerd::DurableLogChannelTest::epochCommand();
+  else if (mode == "bounded-stop") coworkerd::DurableLogChannelTest::boundedStop();
   else if (mode == "publish-gate") coworkerd::DurableLogChannelTest::publishGate();
   else if (mode == "recovery-admission") coworkerd::DurableLogChannelTest::recoveryAdmission();
   else if (mode == "recovery-local-tail-slice") coworkerd::DurableLogChannelTest::recoveryLocalTailSlice();

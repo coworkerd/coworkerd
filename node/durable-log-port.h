@@ -33,6 +33,12 @@ public:
   kj::Promise<void> start(uint64_t nodeEpoch);
   // The log's own tasks. Ends only when the log cannot go on, and the node must then end too.
   kj::Promise<void> run();
+  // Ends the confirming: once the log runs this, it takes and confirms nothing. Then it puts what it holds into
+  // segments until `sealUntilMs`, on the clock of monotonicTimeMs(), and flushes its files. False: it has not answered
+  // FLUSH_LIMIT_MS after that, so nobody may rely on its having stopped. It goes on with it all the same.
+  kj::Promise<bool> stop(double sealUntilMs);
+  // A flush has no limit of its own. It is given as long as the drain gives the sealing and the release markers.
+  static constexpr double FLUSH_LIMIT_MS = 10000;
   // The node has registered a newer epoch. The log learns of it in the order of what it is told: after the shards that
   // went with the epoch before, and before anything is asked under this one.
   void setNodeEpoch(uint64_t epoch);
@@ -46,14 +52,17 @@ public:
   void leaseSettled() { heartbeatSettled.raise(); }
 
 private:
+  friend struct DurableLogChannelTest;
   void taskFailed(kj::Exception&& error) override;
 
   const std::string nodeId;
+  kj::Timer& timer;
   std::shared_ptr<LoopMailbox> toControl, toLog;
   Events events;
   DurableLog durableLog;
   // What the commands started on the log's side.
   kj::TaskSet commands;
+  kj::Maybe<kj::ForkedPromise<void>> stopping;
   MailboxSignal heartbeatSettled;
   // Why the log cannot go on.
   kj::PromiseFulfillerPair<void> failed = kj::newPromiseAndFulfiller<void>();

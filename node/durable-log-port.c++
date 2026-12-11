@@ -9,7 +9,7 @@ namespace coworkerd {
 DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Network& network,
     kj::Timer& timer, kj::LowLevelAsyncIoProvider& lowLevel, const MembershipView& membership,
     std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooks, Events eventsParam)
-    : nodeId(settings.nodeId),
+    : nodeId(settings.nodeId), timer(timer),
       toControl(std::make_shared<LoopMailbox>(timer, static_cast<kj::TaskSet::ErrorHandler&>(*this))),
       toLog(std::make_shared<LoopMailbox>(timer, static_cast<kj::TaskSet::ErrorHandler&>(*this))),
       events(std::move(eventsParam)),
@@ -37,6 +37,15 @@ kj::Promise<void> DurableLogPort::start(uint64_t nodeEpoch) {
 }
 
 kj::Promise<void> DurableLogPort::run() { return durableLog.run().exclusiveJoin(kj::mv(failed.promise)); }
+
+kj::Promise<bool> DurableLogPort::stop(double sealUntilMs) {
+  const auto limit = std::max(0.0, sealUntilMs - monotonicTimeMs()) + FLUSH_LIMIT_MS;
+  return askThrough<void>(toLog, toControl, [this, sealUntilMs]() {
+    auto& stop = stopping.emplace(durableLog.stop(sealUntilMs).fork());
+    commands.add(stop.addBranch());  // A failure is reported also when nobody waits for the answer any more.
+    return stop.addBranch();
+  }).then([]() { return true; }).exclusiveJoin(timer.afterDelay(uint64_t(limit) * kj::MILLISECONDS).then([]() { return false; }));
+}
 
 void DurableLogPort::setNodeEpoch(uint64_t epoch) {
   toLog->send([this, epoch]() {

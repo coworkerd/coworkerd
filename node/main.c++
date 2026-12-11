@@ -12121,7 +12121,7 @@ class DrainController final: private kj::TaskSet::ErrorHandler {
 public:
   // `drainConnections` closes the ingress's idle connections and resolves once none is open.
   DrainController(ServerCore& server, coworkerd::ProcessPool& runtime, coworkerd::Membership& membership,
-      coworkerd::DurableShards& shards, coworkerd::DurableLog& durableLog, coworkerd::AlarmSchedule& alarmSchedule,
+      coworkerd::DurableShards& shards, coworkerd::DurableLogPort& durableLog, coworkerd::AlarmSchedule& alarmSchedule,
       kj::Timer& timer, uint32_t announceDelayMs, std::function<kj::Promise<void>()> drainConnections)
       : server(server), runtime(runtime), membership(membership), shards(shards), durableLog(durableLog),
         alarmSchedule(alarmSchedule), timer(timer),
@@ -12239,7 +12239,10 @@ private:
       alarmSchedule.stop();
       // The records the peers hold go into a segment before the shards are let go, so the next owner finds the
       // whole history on the object store, and the files stay usable for this node's next start.
-      co_await durableLog.stop(std::max(deadline, monotonicTimeMs()) + 10000);
+      // A marker says that nothing is confirmed here any more, so without the log's answer none is written: the shards
+      // then fall to others when this node has left the membership.
+      const bool stopped = co_await durableLog.stop(std::max(deadline, monotonicTimeMs()) + 10000);
+      KJ_REQUIRE(stopped, "the Durable Object log has not stopped in time; no shard is released");
       // The markers are written even when the requests ran to the deadline: each is bounded by the store's timeouts.
       auto released = co_await shards.releaseAll(std::max(deadline, monotonicTimeMs()) + 10000);
       std::ostringstream record;
@@ -12345,7 +12348,7 @@ private:
   coworkerd::ProcessPool& runtime;
   coworkerd::Membership& membership;
   coworkerd::DurableShards& shards;
-  coworkerd::DurableLog& durableLog;
+  coworkerd::DurableLogPort& durableLog;
   coworkerd::AlarmSchedule& alarmSchedule;
   kj::Timer& timer;
   const uint32_t timeoutMs, announceDelayMs;
@@ -13311,7 +13314,7 @@ int run(Launch launch) {
     server.setServerBinary(self.string(), sha256Hex(readFile(proc ? fs::path("/proc/self/exe") : self)));
   }
   std::unique_ptr<coworkerd::ForwardingLoops> forwarding;
-  DrainController drain(server, runtime, *membership, shards, durableLog, alarmSchedule, timer,
+  DrainController drain(server, runtime, *membership, shards, logPort, alarmSchedule, timer,
       server.placementConfig().drainAnnounceDelayMsForTest,
       [&]() { return forwarding ? forwarding->drain() : httpServer.drain(); });
   // Another process holds this node's id: it writes the node's usage objects from now on, this one none (not even the

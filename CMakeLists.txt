@@ -330,6 +330,7 @@ add_test(NAME durable-threaded-alarms COMMAND coworkerd-durable-channel-test thr
 add_test(NAME durable-alarm-hooks COMMAND coworkerd-durable-channel-test alarm-hooks)
 add_test(NAME durable-shard-leaves COMMAND coworkerd-durable-channel-test shard-leaves)
 add_test(NAME durable-epoch-command COMMAND coworkerd-durable-channel-test epoch-command)
+add_test(NAME durable-bounded-stop COMMAND coworkerd-durable-channel-test bounded-stop)
 add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)
