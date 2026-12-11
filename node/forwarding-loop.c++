@@ -2,6 +2,7 @@
 #include "event-loop.h"
 #include "rpc-clock.h"
 #include "binding-rpc.h"
+#include "binding-memory.h"
 #include "ingress-execution-control.h"
 #include "ingress-execution-http.h"
 #include "native-execution-owner.h"
@@ -452,8 +453,8 @@ class LoopBindingBootstrap;
 class LoopRpcTarget final: public v1::rpc::JsRpcTarget::Server {
 public:
   LoopRpcTarget(LoopBindingBootstrap& bootstrap, BindingPreparationOwner::Props props,
-      kj::Own<kj::PromiseFulfiller<void>> done)
-      : bootstrap(bootstrap), props(std::move(props)), done(kj::mv(done)) {}
+      kj::Own<kj::PromiseFulfiller<void>> done, std::shared_ptr<NativeExecutionByteCredit> memory)
+      : bootstrap(bootstrap), props(std::move(props)), done(kj::mv(done)), memory(std::move(memory)) {}
   ~LoopRpcTarget() noexcept(false) { if (done.get() != nullptr) done->fulfill(); }
   DispatchCallResult dispatchCall(uint64_t interfaceId, uint16_t methodId,
       capnp::CallContext<capnp::AnyPointer, capnp::AnyPointer> context) override {
@@ -465,16 +466,18 @@ private:
   LoopBindingBootstrap& bootstrap;
   BindingPreparationOwner::Props props;
   kj::Own<kj::PromiseFulfiller<void>> done;
+  std::shared_ptr<NativeExecutionByteCredit> memory;
   bool used = false;
 };
 class LoopRpcDispatcher final: public v1::rpc::EventDispatcher::Server {
 public:
-  LoopRpcDispatcher(LoopBindingBootstrap& bootstrap, BindingPreparationOwner::Props props)
-      : bootstrap(bootstrap), props(std::move(props)) {}
+  LoopRpcDispatcher(LoopBindingBootstrap& bootstrap, BindingPreparationOwner::Props props,
+      std::shared_ptr<NativeExecutionByteCredit> memory)
+      : bootstrap(bootstrap), props(std::move(props)), memory(std::move(memory)) {}
   kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override {
     KJ_REQUIRE(!used, "Binding RPC session already consumed"); used = true;
     auto done = kj::newPromiseAndFulfiller<void>();
-    context.getResults().setTopLevel(kj::heap<LoopRpcTarget>(bootstrap, std::move(props), kj::mv(done.fulfiller)));
+    context.getResults().setTopLevel(kj::heap<LoopRpcTarget>(bootstrap, std::move(props), kj::mv(done.fulfiller), std::move(memory)));
     context.getResults().setSession(done.promise.then([] { return v1::rpc::JsRpcSession::Client(nullptr); },
         [](kj::Exception&&) { return v1::rpc::JsRpcSession::Client(nullptr); }));
     return kj::READY_NOW;
@@ -482,6 +485,7 @@ public:
 private:
   LoopBindingBootstrap& bootstrap;
   BindingPreparationOwner::Props props;
+  std::shared_ptr<NativeExecutionByteCredit> memory;
   bool used = false;
 };
 
@@ -496,8 +500,9 @@ public:
         native(native), factory(factory), timer(timer), background(background) {}
   kj::Promise<void> startEvent(StartEventContext context) override {
     const auto metadata = context.getParams().getCfBlobJson();
+    KJ_REQUIRE(metadata.size() <= 65536, "Binding descriptor exceeds metadata limit");
     if (metadata.size() == 0) {
-      context.getResults().setDispatcher(kj::heap<LoopRpcDispatcher>(*this, BindingPreparationOwner::Props{}));
+      context.getResults().setDispatcher(kj::heap<LoopRpcDispatcher>(*this, BindingPreparationOwner::Props{}, reserveBindingMemory(memory)));
     } else {
       context.getResults().setDispatcher(co_await prepare(std::string(metadata.cStr(), metadata.size()), {}));
     }
@@ -505,13 +510,10 @@ public:
   kj::Promise<void> startNativeEvent(StartNativeEventContext context) override {
     auto params = context.getParams();
     auto metadata = params.getCfBlobJson();
-    BindingPreparationOwner::Props props;
-    if (!params.getCoworkerdProps().isNull()) {
-      props = std::make_shared<capnp::MallocMessageBuilder>();
-      props->initRoot<capnp::AnyPointer>().set(params.getCoworkerdProps());
-    }
+    KJ_REQUIRE(metadata.size() <= 65536, "Binding descriptor exceeds metadata limit");
+    auto props = copyBindingProps(params.getCoworkerdProps(), memory);
     if (metadata.size() == 0) {
-      context.getResults().setDispatcher(kj::heap<LoopRpcDispatcher>(*this, std::move(props)));
+      context.getResults().setDispatcher(kj::heap<LoopRpcDispatcher>(*this, std::move(props), reserveBindingMemory(memory)));
     } else {
       context.getResults().setDispatcher(co_await prepare(std::string(metadata.cStr(), metadata.size()), std::move(props)));
     }
@@ -522,6 +524,7 @@ public:
   }
   kj::Promise<capnp::Capability::Client> openRpcTarget(kj::StringPtr envelope,
       BindingPreparationOwner::Props props, kj::Own<kj::PromiseFulfiller<void>> done) {
+    KJ_REQUIRE(envelope.size() <= 65536, "Binding descriptor exceeds metadata limit");
     std::shared_ptr<AcceptingIngressAttempt> attempt;
     auto dispatcher = co_await prepare(std::string(envelope.cStr(), envelope.size()), std::move(props), &attempt);
     if (attempt) co_return co_await attempt->rpcTarget(kj::mv(done));
@@ -638,10 +641,7 @@ public:
     ControlIngressAttemptOpener opener(kj::cp(transport), selected, factory, memory);
     auto props = [&]() -> kj::Promise<BindingPreparationOwner::Props> {
       auto response = co_await transport.fallbackPropsRequest().send();
-      if (response.getProps().isNull()) co_return BindingPreparationOwner::Props{};
-      auto result = std::make_shared<capnp::MallocMessageBuilder>();
-      result->initRoot<capnp::AnyPointer>().set(response.getProps());
-      co_return result;
+      co_return copyBindingProps(response.getProps(), memory);
     };
     context.getResults().setDispatcher(co_await bindingOwner->prepareBinding(selected, opener, props));
   }
