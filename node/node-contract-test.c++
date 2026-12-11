@@ -80,18 +80,13 @@ namespace {
 // the same finish routine as AdmissionSlot and real admission/lease lifetimes.
 void admissionFinishOrder() {
   struct Process {
-    std::string processId = "process";
-    uint64_t generation = 19;
     bool dispatched = false, finished = false;
     std::function<void()> observe;
     void finish() { if (!finished) { observe(); finished = true; } }
   };
-  struct Durable {
+  struct Hold {
     std::function<void()> observe;
-    void objectRequestFinished(const std::string& object, const std::string& process, uint64_t generation) {
-      KJ_REQUIRE(object == "object" && process == "process" && generation == 19);
-      observe();
-    }
+    void finish() { if (auto held = std::exchange(observe, {})) held(); }
   };
   struct Server {
     std::function<void()> observe;
@@ -107,16 +102,15 @@ void admissionFinishOrder() {
     bool closeLeaseOnFinish = true, decided = false;
     struct Activity { std::string key; uint16_t hops; };
     std::optional<Activity> objectActivity;
-    std::string durableObject = "object";
-    Durable* durableLog = nullptr;
+    Hold objectHold;
     Server* server = nullptr;
     std::function<void(bool)> decision;
     void decide(bool executed) { if (!std::exchange(decided, true)) decision(executed); }
   };
   auto io = kj::setupAsyncIo();
-  // Ordinary pending/sent, durable pending/sent, and no-process teardown;
-  // root/nested reservations; early durable admission return; shared leases.
-  for (bool root : {false, true}) for (int path : {0, 1, 2, 3, 4})
+  // Ordinary pending/sent, durable pending/sent, no-process teardown, and an object reserved for a request that was
+  // never sent; root/nested reservations; early durable admission return; shared leases.
+  for (bool root : {false, true}) for (int path : {0, 1, 2, 3, 4, 5})
       for (bool closeLease : {false, true}) {
     AdmissionCredits credits;
     auto other = credits.reserve(!root);  // Never release another operation.
@@ -142,13 +136,14 @@ void admissionFinishOrder() {
       KJ_REQUIRE(!durable || slot.objectActivity.has_value());
       order.push_back("process");
     };
-    Durable log{[&] {
+    const auto held = [&] {
       KJ_REQUIRE(slot.process->finished && slot.requestLease->isClosed() == closeLease);
       KJ_REQUIRE(!slot.objectActivity.has_value(), "detach object activity before its callback");
       KJ_REQUIRE(credits.activeTotal() == 2 && credits.total() == admissionBefore,
           "durable notification must precede credit return");
       order.push_back("durable");
-    }};
+    };
+    if (durable || path == 5) slot.objectHold.observe = held;
     Server server{[&] {
       KJ_REQUIRE(slot.process->finished && order.back() == "durable");
       KJ_REQUIRE(credits.activeTotal() == 1 && credits.total() == 1,
@@ -157,12 +152,12 @@ void admissionFinishOrder() {
     }};
     if (durable) {
       slot.objectActivity.emplace(Slot::Activity{"object-key", 3});
-      slot.durableLog = &log;
       slot.server = &server;
     }
     finishAdmissionSlot(slot);
     const std::vector<std::string> expected = durable
         ? std::vector<std::string>{"decision", "process", "durable", "object"}
+        : path == 5 ? std::vector<std::string>{"decision", "process", "durable"}
         : path == 4 ? std::vector<std::string>{"decision"}
                     : std::vector<std::string>{"decision", "process"};
     KJ_REQUIRE(order == expected && credits.activeTotal() == 1 && credits.total() == 1);

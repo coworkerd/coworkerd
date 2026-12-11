@@ -2733,7 +2733,7 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
             ",\"objectId\":" + quote(object->objectId) + ",\"dataEpoch\":\"" + std::to_string(object->dataEpoch) +
             "\",\"uniqueKey\":" + quote(object->uniqueKey) + ",\"storageId\":" + quote(object->storageId) +
             ",\"reportedStorageId\":" + quote(storageId) + ",\"facetId\":" + std::to_string(facetId));
-      object->dispatchPending = false;
+      object->dispatchPending = Object::DispatchPending::NO;
       auto& facet = object->facets[facetId];
       facet.open = true;facet.processId = channel.processId;
       scheduleIdleCheckpoint(*object);
@@ -6142,19 +6142,15 @@ kj::Promise<void> DurableLog::dropColdFiles(uint64_t reservedBytes) {
 
 // ---- Opening an object: its files are brought up to date with its replicated history first ----
 
-DurableLog::ObjectReady DurableLog::checkObjectDispatch(
-    const ObjectIdentity& identity, const std::string& processId, uint64_t generation,
-    std::string_view definition) {
-  if (!enabled()) return {};
+DurableLog::ObjectReady DurableLog::prepareObjectDispatch(
+    Object* object, const ObjectIdentity& identity, const std::string& target, std::string_view definition) {
   if ((startupAttempted && !startupReady) || epochChanging || recoveryWriteFailed)
     return {false, 503, "STORAGE_UNAVAILABLE", "the node's recovery log is not ready"};
-  auto* object = objectOf(durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch));
   if (ownerFenced(identity.namespaceId, identity.shard, identity.shardEpoch) ||
       (object != nullptr && (object->shardEpoch != identity.shardEpoch || object->state == ObjectState::GONE)))
     return {false, 409, "DO_SHARD_EPOCH_MISMATCH", "the object's shard ownership changed before dispatch"};
   if (object == nullptr || object->state != ObjectState::LOCAL)
     return {false, 503, "DO_RECOVERING", "the object needs recovery before dispatch"};
-  const auto target = processId + "-" + std::to_string(generation);
   const auto selectedChannel = channels.find(target);
   if (selectedChannel == channels.end() || !selectedChannel->second.open ||
       selectedChannel->second.pid == 0) {
@@ -6178,7 +6174,8 @@ DurableLog::ObjectReady DurableLog::checkObjectDispatch(
       if (auto open = old->second.openFacets.find(object->objectName + "/0"); open != old->second.openFacets.end())
         askClose(old->second, open->second.id);
       const bool closeUnacknowledged =
-          !old->second.open || hasLiveOpenFacets(*object) || object->dispatchPending;
+          !old->second.open || hasLiveOpenFacets(*object) ||
+          object->dispatchPending != Object::DispatchPending::NO;
       if (closeUnacknowledged || hasLiveHolders(*object)) {
         if (object->definitionDrainDeadline == kj::none) {
           auto deadline = timer.now() + settings.config.versionDrainTimeoutMs * kj::MILLISECONDS;
@@ -6198,6 +6195,50 @@ DurableLog::ObjectReady DurableLog::checkObjectDispatch(
     return {false, 503, "STORAGE_UNAVAILABLE", *error};
   if (!definition.empty()) object->threadedDefinition.assign(definition);
   return {};
+}
+
+DurableLog::ObjectReservation DurableLog::reserveObject(
+    const ObjectIdentity& identity, const std::string& processId, uint64_t generation,
+    std::string_view definition) {
+  if (!enabled()) return {};
+  auto name = durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch);
+  auto target = processId + "-" + std::to_string(generation);
+  auto* object = objectOf(name);
+  ObjectReservation reservation{prepareObjectDispatch(object, identity, target, definition), {}};
+  if (!reservation.ready) return reservation;
+  auto& holder = object->holders[target];
+  ++holder.requests;
+  ++holder.unsentRequests;
+  object->dispatchedChannel = target;
+  if (!hasLiveOpenFacets(*object) && object->dispatchPending == Object::DispatchPending::NO)
+    object->dispatchPending = Object::DispatchPending::HELD;
+  reservation.hold = ObjectHold(*this, kj::mv(name), kj::mv(target));
+  return reservation;
+}
+
+DurableLog::ObjectHold::ObjectHold(DurableLog& log, std::string objectName, std::string channel)
+    : log(&log), objectName(kj::mv(objectName)), channel(kj::mv(channel)) {}
+
+DurableLog::ObjectHold::ObjectHold(ObjectHold&& other) noexcept
+    : log(std::exchange(other.log, nullptr)), objectName(kj::mv(other.objectName)), channel(kj::mv(other.channel)),
+      unsent(other.unsent) {}
+
+DurableLog::ObjectHold& DurableLog::ObjectHold::operator=(ObjectHold&& other) noexcept {
+  if (this == &other) return *this;
+  finish();
+  log = std::exchange(other.log, nullptr);
+  objectName = kj::mv(other.objectName);
+  channel = kj::mv(other.channel);
+  unsent = other.unsent;
+  return *this;
+}
+
+void DurableLog::ObjectHold::sent() {
+  if (log != nullptr && std::exchange(unsent, false)) log->objectHoldSent(objectName, channel);
+}
+
+void DurableLog::ObjectHold::finish() {
+  if (auto* held = std::exchange(log, nullptr)) held->objectHoldFinished(objectName, channel, unsent);
 }
 
 std::vector<std::string> DurableLog::drainThreadedNamespaces(const std::vector<std::string>& namespaces) {
@@ -6221,18 +6262,35 @@ std::vector<std::string> DurableLog::drainThreadedNamespaces(const std::vector<s
   return drained;
 }
 
-void DurableLog::objectDispatched(const ObjectIdentity& identity, const std::string& processId, uint64_t generation) {
-  if (auto* object = objectOf(durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch))) {
-    object->lastAccessMs = monotonicTimeMs();
-    scheduleIdleCheckpoint(*object);
-    ++object->holders[processId + "-" + std::to_string(generation)].requests;
-    object->dispatchedChannel = processId + "-" + std::to_string(generation);
-    if (!hasLiveOpenFacets(*object)) object->dispatchPending = true;
-  }
+void DurableLog::objectHoldSent(const std::string& objectName, const std::string& channel) {
+  auto* object = objectOf(objectName);
+  if (object == nullptr) return;
+  object->lastAccessMs = monotonicTimeMs();
+  scheduleIdleCheckpoint(*object);
+  if (auto holder = object->holders.find(channel); holder != object->holders.end() && holder->second.unsentRequests != 0)
+    --holder->second.unsentRequests;
+  // The generation ended in the meantime and the object has gone on to another one.
+  if (object->dispatchedChannel != channel) return;
+  object->sentChannel = channel;
+  if (object->dispatchPending == Object::DispatchPending::HELD)
+    object->dispatchPending = Object::DispatchPending::SENT;
 }
 
-void DurableLog::objectRequestFinished(const ObjectIdentity& identity, const std::string& processId, uint64_t generation) {
-  finishObjectHolder(identity, processId, generation, false);
+void DurableLog::objectHoldFinished(const std::string& objectName, const std::string& channel, bool unsent) {
+  auto* object = objectOf(objectName);
+  if (object == nullptr) return;
+  auto holder = object->holders.find(channel);
+  if (holder == object->holders.end()) return;
+  if (unsent && holder->second.unsentRequests != 0) --holder->second.unsentRequests;
+  const bool othersUnsent = holder->second.unsentRequests != 0;
+  finishObjectHolder(*object, channel, false);
+  // What is left was registered by requests that were sent, or by nobody. A request that was sent keeps the binding
+  // after its end: its open can still be on the way, and an open without the binding ends the channel.
+  if (!unsent || othersUnsent || object->dispatchedChannel != channel) return;
+  if (object->dispatchPending == Object::DispatchPending::HELD)
+    object->dispatchPending = Object::DispatchPending::NO;
+  if (object->sentChannel != channel) object->dispatchedChannel.clear();
+  if (object->dispatchPending == Object::DispatchPending::NO) maybeCloseMarker(*object);
 }
 
 void DurableLog::objectConnectionOpened(const ObjectIdentity& identity, const std::string& processId, uint64_t generation) {
@@ -6241,18 +6299,16 @@ void DurableLog::objectConnectionOpened(const ObjectIdentity& identity, const st
 }
 
 void DurableLog::objectConnectionClosed(const ObjectIdentity& identity, const std::string& processId, uint64_t generation) {
-  finishObjectHolder(identity, processId, generation, true);
+  if (auto* object = objectOf(durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch)))
+    finishObjectHolder(*object, processId + "-" + std::to_string(generation), true);
 }
 
-void DurableLog::finishObjectHolder(
-    const ObjectIdentity& identity, const std::string& processId, uint64_t generation, bool connection) {
-  auto* object = objectOf(durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch));
-  if (object == nullptr) return;
-  auto holder = object->holders.find(processId + "-" + std::to_string(generation));
-  if (holder == object->holders.end()) return;
+void DurableLog::finishObjectHolder(Object& object, const std::string& channel, bool connection) {
+  auto holder = object.holders.find(channel);
+  if (holder == object.holders.end()) return;
   auto& count = connection ? holder->second.connections : holder->second.requests;
   if (count != 0) --count;
-  if (holder->second.requests == 0 && holder->second.connections == 0) object->holders.erase(holder);
+  if (holder->second.requests == 0 && holder->second.connections == 0) object.holders.erase(holder);
 }
 
 kj::Promise<DurableLog::ObjectReady> DurableLog::openObject(ObjectIdentity identity, bool prepareDispatch,
@@ -6660,7 +6716,8 @@ kj::Promise<bool> DurableLog::closeThreadedObject(const std::string& objectName)
     auto owner = channels.find(processId);
     if (owner == channels.end()) co_return true;  // the pool reaped the generation
     if (!owner->second.open) co_return false;  // EOF alone cannot prove the child closed SQLite
-    if (!hasLiveOpenFacets(*current) && !hasLiveHolders(*current) && !current->dispatchPending) {
+    if (!hasLiveOpenFacets(*current) && !hasLiveHolders(*current) &&
+        current->dispatchPending == Object::DispatchPending::NO) {
       log("object-closed", "\"object\":" + quote(objectName) + ",\"processId\":" + quote(processId) +
           ",\"openId\":\"" + std::to_string(openId) + "\"");
       co_return true;
@@ -6731,7 +6788,7 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
     const bool threadedChannelLost = dispatched != channels.end() &&
         !dispatched->second.open;
     const bool closeLive = threadedChannelLost || hasLiveOpenFacets(*object) ||
-        (hasLiveDispatch(*object) && object->dispatchPending) || hasLiveHolders(*object);
+        (hasLiveDispatch(*object) && object->dispatchPending != Object::DispatchPending::NO) || hasLiveHolders(*object);
     object->rebuildGeneration = {nodeEpoch, ++recoverySerial};
     KJ_REQUIRE(appendRecovery({recoveryEvent(RecoveryKind::REBUILD_BEGIN, *object, object->rebuildGeneration)}, false),
         "the rebuild begin marker could not be written");
@@ -9329,7 +9386,7 @@ std::optional<std::string> DurableLog::prepareOpen(Object& object, const std::st
   if (dispatched && object.cacheOpen) return std::nullopt;
   if (!dispatched) {
     object.dispatchedChannel.clear();
-    object.dispatchPending = false;
+    object.dispatchPending = Object::DispatchPending::NO;
     for (const auto& [facetId, facet] : object.facets)
       if (!facet.deleted && !facet.loggedCheckpointCovered) {
         if (facet.loggedNodeEpoch == nodeEpoch && facet.loggedSeq > appendedSeq)

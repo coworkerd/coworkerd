@@ -2045,24 +2045,31 @@ struct DurableLogChannelTest {
     channel.draining = false;
     const DurableLog::ObjectIdentity identity{ns, id, "tenant", 1, 1, 0};
     object.shardEpoch = 1;
-    KJ_REQUIRE(log.checkObjectDispatch(identity, "d0", 7, "old-definition").ready);
-    log.objectDispatched(identity, "d0", 7);
+    const auto send = [&](std::string_view definition) {
+      auto reserved = log.reserveObject(identity, "d0", 7, definition);
+      KJ_REQUIRE(reserved.ready);
+      reserved.hold.sent();
+      return kj::mv(reserved.hold);
+    };
+    auto call = send("old-definition");
     open(25);
     expectReply(7, 25, 0);
-    KJ_REQUIRE(log.checkObjectDispatch(identity, "d0", 7, "new-definition").code == "DO_VERSION_DRAINING");
+    KJ_REQUIRE(log.reserveObject(identity, "d0", 7, "new-definition").code == "DO_VERSION_DRAINING");
     expectReply(6, 25);
     close(25, 16384);
-    KJ_REQUIRE(log.checkObjectDispatch(identity, "d0", 7, "new-definition").code == "DO_VERSION_DRAINING",
+    KJ_REQUIRE(log.reserveObject(identity, "d0", 7, "new-definition").code == "DO_VERSION_DRAINING",
         "the live call keeps its old definition even after SQLite close");
-    log.objectRequestFinished(identity, "d0", 7);
+    call.finish();
     const auto stored = object.storageId;
-    KJ_REQUIRE(log.checkObjectDispatch(identity, "d0", 7, "new-definition").ready &&
+    auto replacing = log.reserveObject(identity, "d0", 7, "new-definition");
+    KJ_REQUIRE(replacing.ready &&
         object.threadedDefinition == "new-definition" && object.storageId == stored);
     clock.advanceTo(clock.now() + kj::MILLISECONDS);
-    log.objectDispatched(identity, "d0", 7);
+    call = kj::mv(replacing.hold);
+    call.sent();
     open(24);
     expectReply(7, 24, 0);
-    KJ_REQUIRE(log.checkObjectDispatch(identity, "d0", 7, "third-definition").code == "DO_VERSION_DRAINING");
+    KJ_REQUIRE(log.reserveObject(identity, "d0", 7, "third-definition").code == "DO_VERSION_DRAINING");
     expectReply(6, 24);
     const auto forcedAt = clock.now() + 30 * kj::SECONDS;
     clock.advanceTo(forcedAt - kj::MILLISECONDS);
@@ -2071,22 +2078,21 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(!child->tryRead(&unexpected, 1, 1).poll(io.waitScope),
           "a completed drain must not close the replacement, and its own drain must wait for the deadline");
     }
-    KJ_REQUIRE(log.checkObjectDispatch(identity, "d0", 7, "third-definition").code == "DO_VERSION_DRAINING");
+    KJ_REQUIRE(log.reserveObject(identity, "d0", 7, "third-definition").code == "DO_VERSION_DRAINING");
     clock.advanceTo(forcedAt);
     expectReply(8, 24);
-    KJ_REQUIRE(!log.checkObjectDispatch(identity, "d0", 7, "third-definition").generationMustClose,
+    KJ_REQUIRE(!log.reserveObject(identity, "d0", 7, "third-definition").generationMustClose,
         "an unacknowledged close can still finish within the confirmation interval");
     clock.advanceTo(forcedAt + 5 * kj::SECONDS);
-    KJ_REQUIRE(log.checkObjectDispatch(identity, "d0", 7, "third-definition").generationMustClose,
+    KJ_REQUIRE(log.reserveObject(identity, "d0", 7, "third-definition").generationMustClose,
         "lack of a close acknowledgement enables the generation fallback");
     close(24, 16384);
-    const auto acknowledged = log.checkObjectDispatch(identity, "d0", 7, "third-definition");
+    const auto acknowledged = log.reserveObject(identity, "d0", 7, "third-definition");
     KJ_REQUIRE(acknowledged.code == "DO_VERSION_DRAINING" && !acknowledged.generationMustClose,
         "an acknowledged close does not replace the process while the last call unwinds");
-    log.objectRequestFinished(identity, "d0", 7);
-    KJ_REQUIRE(log.checkObjectDispatch(identity, "d0", 7, "third-definition").ready);
-    log.objectDispatched(identity, "d0", 7);
-    KJ_REQUIRE(log.checkObjectDispatch(identity, "d0", 7, "fourth-definition").code == "DO_VERSION_DRAINING");
+    call.finish();
+    call = send("third-definition");
+    KJ_REQUIRE(log.reserveObject(identity, "d0", 7, "fourth-definition").code == "DO_VERSION_DRAINING");
     clock.advanceTo(clock.now() + 30 * kj::SECONDS);
     {
       kj::byte unexpected;
@@ -2113,9 +2119,8 @@ struct DurableLogChannelTest {
     reportReset(28);
     KJ_REQUIRE(resetReports == 1, "only the latest open can report an actor reset");
     close(28, 16384);
-    log.objectRequestFinished(identity, "d0", 7);
-    KJ_REQUIRE(log.checkObjectDispatch(identity, "d0", 7, "fourth-definition").ready);
-    log.objectDispatched(identity, "d0", 7);
+    call.finish();
+    call = send("fourth-definition");
     bool namespaceActive = true;
     log.setNamespaceHook([&](const std::string&) { return namespaceActive; });
     open(26);
@@ -2124,7 +2129,7 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(log.drainThreadedNamespaces({ns}).empty());
     expectReply(6, 26);
     close(26, 16384);
-    log.objectRequestFinished(identity, "d0", 7);
+    call.finish();
     open(27);  // A descriptor sent just before the deletion reached the child late.
     expectReply(7, 27, 1);
     expectReply(6, 27);
@@ -2182,9 +2187,9 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(replacement >= 0);
     KJ_DEFER(::close(replacement));
     log.onMessage(log.channels.at("d0-8"), hello(8));
-    KJ_REQUIRE(log.checkObjectDispatch(identity, "d0", 8).code == "DO_UNAVAILABLE");
+    KJ_REQUIRE(log.reserveObject(identity, "d0", 8).code == "DO_UNAVAILABLE");
     log.closeChannel("d0-7");  // Called by the process pool after reaping the generation.
-    KJ_REQUIRE(log.checkObjectDispatch(identity, "d0", 8).ready,
+    KJ_REQUIRE(log.reserveObject(identity, "d0", 8).ready,
         "generation exit can release the old image without a CLOSED record");
   }
 

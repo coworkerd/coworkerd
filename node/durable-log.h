@@ -487,13 +487,38 @@ public:
   // Before a request reaches a durable process: the object's files are brought up to date with its replicated
   // history when this node has not served it at this data epoch (a shard taken over, or a repair), and the answer
   // says what to tell the caller when they cannot be.
-  // A dispatch caller may defer the open marker to checkObjectDispatch(), after catalog/admission checks.
+  // A dispatch caller may defer the open marker to reserveObject(), after catalog/admission checks.
   kj::Promise<ObjectReady> openObject(ObjectIdentity identity, bool prepareDispatch = true,
       bool background = false, bool waitForRebuild = true);
   kj::Promise<void> waitForAlarmRebuild(const ObjectIdentity&);
   kj::Promise<void> waitForAlarmRebuild(const std::string& ns, const std::string& object);
-  // After selecting a durable generation, before any request is sent or accounted for.
-  ObjectReady checkObjectDispatch(const ObjectIdentity& identity, const std::string& processId,
+  // One request's place in the registration of its object. While it exists the object stays with the generation it
+  // was reserved for. It belongs to the event loop of this log: sent() and the end of the hold are calls into the log.
+  class ObjectHold {
+  public:
+    ObjectHold() = default;
+    ObjectHold(ObjectHold&& other) noexcept;
+    ObjectHold& operator=(ObjectHold&& other) noexcept;
+    ~ObjectHold() { finish(); }
+    KJ_DISALLOW_COPY(ObjectHold);
+    // The request was sent, or it is not certain that it was not: the process may open the object's files for it.
+    void sent();
+    // Ends the hold. One that was never sent takes its registration back, so that the object is bound to nothing that
+    // a process has not received. Nothing happens the second time, or for an empty hold.
+    void finish();
+
+  private:
+    friend class DurableLog;
+    ObjectHold(DurableLog& log, std::string objectName, std::string channel);
+    DurableLog* log = nullptr;
+    std::string objectName, channel;
+    bool unsent = true;
+  };
+  // A refusal (`ready` is false) comes with an empty hold, and so does the answer of a log that is off.
+  struct ObjectReservation: ObjectReady { ObjectHold hold; };
+  // After selecting a durable generation, before the request is sent: the check and the registration are one step, so
+  // that another request cannot prepare these files for another generation in between.
+  ObjectReservation reserveObject(const ObjectIdentity& identity, const std::string& processId,
       uint64_t generation, std::string_view definition = {});
   uint64_t sqlWalFrameLimitBytes(const RootStorageRef& storage) const;
   struct SocketTransition {
@@ -509,9 +534,6 @@ public:
   std::optional<SocketOpenAuthority> authorizeSocketOpen(const ObjectIdentity&, uint64_t generation,
       uint64_t openId);
   std::vector<std::string> drainThreadedNamespaces(const std::vector<std::string>& namespaces);
-  // Called synchronously after dispatch, before another request can prepare these files again.
-  void objectDispatched(const ObjectIdentity& identity, const std::string& processId, uint64_t generation);
-  void objectRequestFinished(const ObjectIdentity& identity, const std::string& processId, uint64_t generation);
   void objectConnectionOpened(const ObjectIdentity& identity, const std::string& processId, uint64_t generation);
   void objectConnectionClosed(const ObjectIdentity& identity, const std::string& processId, uint64_t generation);
   // The shard is this node's no longer (released, lost or dropped): its objects' records stop going out.
@@ -637,11 +659,16 @@ private:
     uint64_t openEpoch = 0, openGeneration = 0, positionNodeEpoch = 0;
     // Memory only: the last process generation given these files, including before FROM_OPEN arrives.
     std::string dispatchedChannel;
+    // The last generation a request was sent to. It differs from dispatchedChannel while only holds that were not sent
+    // name that generation.
+    std::string sentChannel;
     std::string threadedDefinition;
     kj::Maybe<kj::TimePoint> definitionDrainDeadline;
-    struct Holders { uint64_t requests = 0, connections = 0; };
+    struct Holders { uint64_t requests = 0, connections = 0, unsentRequests = 0; };
     std::map<std::string, Holders> holders;
-    bool dispatchPending = false;
+    // Whether the generation may still open the files: for a hold that was not sent yet, or for a request that was sent.
+    enum class DispatchPending { NO, HELD, SENT };
+    DispatchPending dispatchPending = DispatchPending::NO;
     bool cacheOpen = false, recoveryPublished = false;
     uint64_t rebuilds = 0, repairs = 0;
     double lastRebuildMs = 0;
@@ -1177,7 +1204,11 @@ private:
   bool hasLiveOpenFacets(const Object& object) const;
   bool channelHasOpenObject(const Channel& channel, const Object& object) const;
   bool hasLiveHolders(const Object& object) const;
-  void finishObjectHolder(const ObjectIdentity& identity, const std::string& processId, uint64_t generation, bool connection);
+  ObjectReady prepareObjectDispatch(Object* object, const ObjectIdentity& identity, const std::string& target,
+      std::string_view definition);
+  void objectHoldSent(const std::string& objectName, const std::string& channel);
+  void objectHoldFinished(const std::string& objectName, const std::string& channel, bool unsent);
+  static void finishObjectHolder(Object& object, const std::string& channel, bool connection);
   bool hasLiveDispatch(const Object& object) const;
   void channelEnded(Channel& channel, const std::string& reason);
   void maybeCloseMarker(Object& object);
