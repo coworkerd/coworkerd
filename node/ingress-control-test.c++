@@ -345,12 +345,23 @@ void rpcCallReports(bool releaseWhileHeld) {
   owner->rpcEvent(Rpc::RpcEvent::CALL);
   pumpUntil([&] { return state.updates == 1; });
   KJ_REQUIRE(state.calls == 1 && state.starts == 1);
+  auto oneReportTask = [&] {
+    // TaskSet exposes one trace line per queued promise. Count the sender's
+    // retained work too: a receiver snapshot can miss messages still queued
+    // behind a blocked socket, even after pumping the event loop.
+    const auto pending = background.trace();
+    KJ_REQUIRE(pending.size() > 0 && std::string(pending.cStr()).find('\n') == std::string::npos,
+        "unacknowledged RPC counts must retain only one background task");
+  };
+  oneReportTask();
   for (unsigned i = 0; i < 10000; ++i) owner->rpcEvent(Rpc::RpcEvent::CALL);
+  oneReportTask();
   timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
   KJ_REQUIRE(state.updates == 1 && state.outstanding == 1,
       "unacknowledged RPC counts must occupy only one CONTROL request");
   for (unsigned i = 0; i < 10000; ++i)
     owner->rpcEvent(Rpc::RpcEvent::FAILED, i % 2 ? "LEASE_EXPIRED" : "DO_CODE_UPDATED");
+  oneReportTask();
   KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::BINDING)] > 0,
       "queued failure codes must be charged before their RPC allocation");
   if (releaseWhileHeld) owner->rpcEvent(Rpc::RpcEvent::RELEASED);

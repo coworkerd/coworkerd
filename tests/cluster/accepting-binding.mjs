@@ -347,7 +347,8 @@ export async function acceptingBindingTreeLease(cluster, loops = 2) {
   assert.equal(await response.text(), 'started\n["done"]');
   assert.ok(performance.now() - start >= 5000);
   const state = await cluster.state(node);
-  const child = state.executions.filter(row => row.sequence > before && row.target === tenant.name + '/child@v1');
+  const child = state.executions.filter(row => row.sequence > before && row.kind === 'binding' &&
+    row.target === tenant.name + '/child@v1');
   assert.equal(child.length, 2, JSON.stringify(child));
   for (const row of child) {
     assert.equal(row.openAttempts?.length, 1, JSON.stringify(row));
