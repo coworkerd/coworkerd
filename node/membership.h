@@ -193,6 +193,9 @@ struct MembershipView {
   // one; the other members' objects read (each when its ETag changed) and how many GETs that took.
   uint64_t suspectsWritten = 0, suspectsRemoved = 0, suspectsWriteFailures = 0, suspectsReads = 0, suspectsReadFailures = 0;
   bool suspectsObject = false;
+  // This node's state summary object (members/<nodeId>/<epoch>.summary): writes, failures and whether the current epoch has one.
+  uint64_t summariesWritten = 0, summaryWriteFailures = 0;
+  bool summaryObject = false;
   // The node's create-if-absent measurement at startup: "pending", "true", "false" or "failed: ...", and its record.
   std::string conditionalPutAtomic = "pending";
   std::string conditionalPutProbe = "null";
@@ -228,6 +231,11 @@ public:
   // holds, never for an expired epoch (it throws then, as when the store did not take it). The other backends keep
   // nothing.
   virtual kj::Promise<void> writeSuspects(std::string bytes) { return kj::READY_NOW; }
+  // objectStore: this node's bounded state summary (members/<nodeId>/<epoch>.summary) on ObjectStoreLane::SHARED,
+  // under the same epoch/stop/identity guards as writeSuspects().
+  virtual kj::Promise<void> writeSummary(std::string bytes) { return kj::READY_NOW; }
+  // objectStore: called when this process adopts a new membership epoch.
+  virtual void onEpochChange(std::function<void()> callback) {}
   // objectStore: every live member's suspects object whose ETag changed since this membership last read it, once per
   // listing cycle, and at the start this node's own of its earlier epochs before they are removed. (nullptr: none.)
   using SuspectsCallback = std::function<bool(const std::string& nodeId, const std::string& epoch, const std::string& bytes)>;

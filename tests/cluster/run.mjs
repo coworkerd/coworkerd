@@ -9,6 +9,7 @@ import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAd
   webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { configureControlPlaneAddresses, controlPlaneAddresses } from './control-plane-addresses.mjs';
+import { configureNodeStateSummary, nodeStateSummary } from './node-state-summary.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
 import {outboundWorkerExample, outboundExampleOptions} from './outbound-worker-example.mjs';
 import { outboundWorker, outboundWorkerLifetime, outboundWorkerHeldSocket, outboundWorkerHeaders, outboundWorkerOptions, outboundWorkerResources, outboundResourceOptions, outboundWorkerColdCancel, outboundWorkerActor } from './outbound-worker.mjs';
@@ -304,6 +305,12 @@ function defaultSuites() {
       publishPeerPorts: true,
       membership: { ttlSeconds: 15, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 1000 },
       configureNode: configureControlPlaneAddresses,
+    } },
+    { selected: [['node-state-summary', nodeStateSummary]], options: {
+      trialOnlyProxy: true,
+      membership: { ttlSeconds: 4, heartbeatIntervalMs: 1000, livenessGraceMs: 2500, listIntervalMs: 1000 },
+      apiserverMembership: { ttlSeconds: 4, heartbeatIntervalMs: 1000, livenessGraceMs: 2500 },
+      configureNode: configureNodeStateSummary,
     } },
     { selected: [['dispatch-generation', dispatchGeneration]], options: {
       singleNode: true, platformFixture: () => [],

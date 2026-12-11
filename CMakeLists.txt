@@ -458,7 +458,8 @@ endforeach()
 add_executable(coworkerd-object-store-test EXCLUDE_FROM_ALL common/object-store-test.c++)
 target_link_libraries(coworkerd-object-store-test PRIVATE common)
 foreach(case reuse broken retry-rules backoff backoff-safety backoff-deadline slow-upload legacy-budgets
-    delete-replacement timeout create-failure limits heartbeat extra-answer control-plane-addresses)
+    delete-replacement timeout create-failure limits heartbeat extra-answer control-plane-addresses
+    node-summary summary-publisher)
   add_test(NAME object-store-${case} COMMAND coworkerd-object-store-test ${case})
   set_tests_properties(object-store-${case} PROPERTIES TIMEOUT 60)
 endforeach()
@@ -527,6 +528,9 @@ set_tests_properties(apiserver-deployment-outcome PROPERTIES TIMEOUT 65)
 add_test(NAME apiserver-control-plane-registration COMMAND "${COWORKERD_TEST_NODE}"
   "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/control-plane-registration.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
 set_tests_properties(apiserver-control-plane-registration PROPERTIES TIMEOUT 45)
+add_test(NAME apiserver-node-state-summary COMMAND "${COWORKERD_TEST_NODE}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/node-state-summary.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
+set_tests_properties(apiserver-node-state-summary PROPERTIES TIMEOUT 45)
 add_test(NAME apiserver-tenant-outbound COMMAND "${COWORKERD_TEST_NODE}"
   "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/tenant-outbound.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
 set_tests_properties(apiserver-tenant-outbound PROPERTIES TIMEOUT 40)
@@ -553,6 +557,10 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
       "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/control-plane-registration.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>"
       "$<TARGET_FILE:coworkerd>" "${COWORKERD_TEST_THREADED_PATH}")
     set_tests_properties(node-control-plane-addresses PROPERTIES TIMEOUT 45)
+    add_test(NAME node-state-summary COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/node-state-summary.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>"
+      "$<TARGET_FILE:coworkerd>" "${COWORKERD_TEST_THREADED_PATH}")
+    set_tests_properties(node-state-summary PROPERTIES TIMEOUT 45)
     add_test(NAME node-threaded-durable-storage-lifecycle COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-storage-lifecycle.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}")
@@ -669,7 +677,7 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
 else()
   message(STATUS "Kernel tests omitted (no COWORKERD_TEST_WORKERD): node-log-redaction, node-child-memory, node-threaded-durable-launch, node-threaded-durable-rpc-events, node-threaded-durable-rpc-output-gate, node-threaded-durable-rpc-cpu, node-threaded-durable-http-isolation, node-threaded-durable-http-output-gate, node-threaded-durable-http-memory, node-threaded-durable-http-overlap, node-threaded-durable-group-refusal, node-threaded-durable-http, node-threaded-durable-placement, node-threaded-durable-queues, node-threaded-durable-fd-limit and node-threaded-durable-memory-reservation (Linux only)")
 endif()
-foreach(case export import migrations project-config wrangler-environment deployment-outcome version-deletion tenant-outbound)
+foreach(case export import migrations project-config wrangler-environment deployment-outcome version-deletion tenant-outbound status-nodes)
   add_test(NAME cli-${case} COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/cli/test/${case}.test.mjs")
 endforeach()
 add_test(NAME node-error-contract COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/node/error-contract.test.mjs")

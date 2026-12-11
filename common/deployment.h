@@ -344,6 +344,7 @@ public:
   const std::map<std::string, std::set<std::string>>& routesByWorker() const { return workerRoutes; }
   std::shared_ptr<const VersionDefinition> definition(const std::string& label) const;
   size_t validCount() const { return validWorkers; }
+  size_t invalidWorkerCount() const { return invalidWorkers.size(); }
   size_t effectiveRouteCount() const { return effectiveRoutes; }
   size_t maxClosureSize() const { return closureSizes.empty() ? 0 : closureSizes.rbegin()->first; }
   // First invalid Worker or route; empty when the whole state is usable. With a tenant, only that tenant's

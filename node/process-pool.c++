@@ -1561,6 +1561,7 @@ public:
   ProcessPool::WorkerLimitsView workerLimits;
   std::function<void()> rootMaintenance;
   std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnation;
+  std::function<void()> summaryChangeCallback;
   double nextRootMaintenance = 0;
   BinarySignature configuredBinary;
   uint64_t binaryChecks = 0, binaryChanges = 0, binaryChangedAtUnixMs = 0;
@@ -1800,6 +1801,7 @@ public:
         << "\",\"generation\":" << p.generation << ",\"pid\":" << p.pid
         << ",\"observedAtUnixMs\":" << wall() << ",\"observedAtMonotonicMs\":" << std::setprecision(17)
         << mono() << ",\"reason\":\"" << escape(reason) << "\"}" << std::endl;
+    if (summaryChangeCallback) summaryChangeCallback();
   }
   // ---- The sandbox ----
   // The launcher file's digest as last seen on disk (the pinned one while the file is unchanged).
@@ -3123,6 +3125,7 @@ public:
     auto reason = p->lastReason.empty() ? p->exitStatus : p->lastReason;
     event(*p, "exit", reason);
     p->pid = 0; p->state = "exited"; p->lastReason = reason;
+    if (summaryChangeCallback) summaryChangeCallback();
     if (p->durable && durableChannelClose) durableChannelClose(p->id + "-" + std::to_string(p->generation));
     p->exitedAt = mono(); p->exitedAtUnixMs = wall();
     p->exited->fulfill();
@@ -4378,6 +4381,81 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"shuttingDown\":" << (impl->shuttingDown ? "true" : "false") << ",\"closing\":" << (impl->closingAll ? "true" : "false")
       << "}";
   co_return std::move(out).str();
+}
+
+void ProcessPool::onSummaryChange(std::function<void()> callback) {
+  impl->summaryChangeCallback = std::move(callback);
+}
+
+std::string ProcessPool::summaryFingerprint() const {
+  std::ostringstream out;
+  out << impl->config.count << ':' << impl->config.quarantineProcesses << ':' << impl->config.cpuLimitMs << ':'
+      << impl->config.memoryLimitMiB << '|' << impl->sandbox.mode << ':' << (impl->sandbox.active ? 1 : 0) << ':'
+      << impl->sandbox.reason << '|';
+  for (const auto& s : impl->slots) {
+    auto p = s.current;
+    out << s.id << ':' << processClass(s) << ':' << (p ? p->generation : s.generation) << ':'
+        << (p ? p->pid : 0) << ':' << (p ? p->state : "starting") << ':' << s.restarts << ':' << s.rotations << ':'
+        << (p ? p->spawnedAtUnixMs : 0) << ':' << (p ? impl->hasher.lookup(p->binary) : "") << ';';
+  }
+  return out.str();
+}
+
+kj::Promise<ProcessPool::SummarySnapshot> ProcessPool::summarySnapshot() const {
+  std::vector<int> pids;
+  pids.reserve(impl->slots.size());
+  for (const auto& s : impl->slots) {
+    if (s.current && s.current->pid > 0) pids.push_back(s.current->pid);
+  }
+  std::map<int, uint64_t> rss;
+  if (!pids.empty()) {
+    rss = co_await backgroundValue([pids = std::move(pids)]() {
+      std::map<int, uint64_t> sampled;
+      for (int pid : pids) sampled.emplace(pid, MemoryWatermark::residentBytes(pid));
+      return sampled;
+    });
+  }
+  auto residentBytes = [&](int pid) -> uint64_t {
+    if (pid <= 0) return 0;
+    if (auto found = rss.find(pid); found != rss.end()) return found->second;
+    return MemoryWatermark::residentBytes(pid);
+  };
+
+  SummarySnapshot snapshot;
+  std::ostringstream conf;
+  conf << "{\"count\":" << impl->config.count
+       << ",\"quarantineProcesses\":" << impl->config.quarantineProcesses
+       << ",\"cpuLimitMs\":" << impl->config.cpuLimitMs
+       << ",\"memoryLimitMiB\":" << impl->config.memoryLimitMiB << "}";
+  snapshot.configurationJson = conf.str();
+
+  std::ostringstream sb;
+  sb << "{\"mode\":\"" << escape(impl->sandbox.mode)
+     << "\",\"active\":" << (impl->sandbox.active ? "true" : "false")
+     << ",\"reason\":\"" << escape(impl->sandbox.reason) << "\"}";
+  snapshot.sandboxJson = sb.str();
+  snapshot.rotationJson = "{}";
+
+  std::ostringstream procs;
+  procs << "[";
+  for (size_t i = 0; i < impl->slots.size(); ++i) {
+    if (i) procs << ',';
+    const auto& s = impl->slots[i];
+    auto p = s.current;
+    procs << "{\"processId\":\"" << s.id << "\",\"processClass\":\"" << processClass(s)
+          << "\",\"generation\":" << (p ? p->generation : s.generation)
+          << ",\"pid\":" << (p ? p->pid : 0)
+          << ",\"state\":\"" << (p ? p->state : "starting")
+          << "\",\"residentBytes\":" << residentBytes(p ? p->pid : 0)
+          << ",\"inFlight\":" << (p ? p->inFlight : 0)
+          << ",\"restartCount\":" << s.restarts
+          << ",\"rotationCount\":" << s.rotations
+          << ",\"spawnedAtUnixMs\":" << (p ? p->spawnedAtUnixMs : 0)
+          << ",\"binarySha256\":\"" << (p ? impl->hasher.lookup(p->binary) : "") << "\"}";
+  }
+  procs << "]";
+  snapshot.processesJson = procs.str();
+  co_return snapshot;
 }
 
 std::string ProcessPool::culpritRecordsJson() const {

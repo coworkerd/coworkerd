@@ -62,6 +62,7 @@ export class Cluster {
     budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
     databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false, ordinaryJoinGateNode, ordinaryTestBinary,
     composeOverlay, useComposeNodeConfig = false, daemonSampleFixture = false, fourNodes = false,
+    trialOnlyProxy = false, apiserverMembership,
   } = {}) {
     this.directory = directory;
     this.kernel = kernel;
@@ -113,6 +114,8 @@ export class Cluster {
     this.launcherSandbox = launcherSandbox;
     this.composeOverlay = composeOverlay;
     this.useComposeNodeConfig = useComposeNodeConfig;
+    this.trialOnlyProxy = trialOnlyProxy;
+    this.apiserverMembership = apiserverMembership;
   }
 
   async command(program, args, { cwd = this.directory, token, env, cleanup = false, timeout = 60000,
@@ -225,6 +228,36 @@ export class Cluster {
         ],
       };
     }
+    if (this.trialOnlyProxy) {
+      overrides['trial-only-proxy'] = {
+        image: 'node:22-trixie', command: ['node', '/proxy.mjs'],
+        networks: ['frontend', 'backend'],
+        ports: ['127.0.0.1:0:18000'],
+        volumes: [
+          { type: 'bind', source: join(root, 'tests/cluster/trial-only-proxy.mjs'), target: '/proxy.mjs', read_only: true },
+        ],
+      };
+    }
+    if (this.apiserverMembership) {
+      const apiConfig = join(this.directory, 'apiserver.json');
+      const apiTarget = '/tmp/cluster-test-apiserver.json';
+      await writeFile(apiConfig, JSON.stringify({
+        secrets: { keyFile: '/var/lib/coworkerd-secrets/secrets-key.json' },
+        storage: {
+          endpoint: 'http://storage:8333',
+          bucket: 'coworkerd',
+          region: 'us-east-1',
+          credentialsFile: '/var/lib/coworkerd-secrets/deploy.json',
+          max503Retries: 0,
+        },
+        membership: this.apiserverMembership,
+        control: { listenAddress: '0.0.0.0:8940', temporaryDirectory: '/tmp' },
+      }));
+      overrides.apiserver = {
+        environment: { COWORKERD_CONFIG: apiTarget },
+        volumes: [{ type: 'bind', source: apiConfig, target: apiTarget, read_only: true }],
+      };
+    }
     for (const node of this.nodes) {
       const peer = `${node}-peer:8934`;
       const secrets = '/var/lib/coworkerd-secrets';
@@ -232,7 +265,8 @@ export class Cluster {
       const target = '/tmp/cluster-test-node.json';
       if (!this.useComposeNodeConfig) await writeFile(config, JSON.stringify({
         nodeId: node, stackDirectory: '/var/lib/coworkerd', listenAddress: '0.0.0.0:8930',
-        advertisedAddress: this.recoveryRelayGate ? `recovery-relay:${18001 + nodes.indexOf(node)}` : peer,
+        advertisedAddress: this.recoveryRelayGate ? `recovery-relay:${18001 + nodes.indexOf(node)}`
+          : this.trialOnlyProxy ? `trial-only-proxy:${18001 + nodes.indexOf(node)}` : peer,
         peerListenAddress: this.publishPeerPorts ? '0.0.0.0:8934' : peer,
         secrets: { keyFile: `${secrets}/secrets-key.json` },
         peerAuth: { keyFile: `${secrets}/cluster-key.json` },

@@ -967,6 +967,19 @@ async function databaseMigrations(args) {
   } catch (error) { if (error instanceof Failure) throw error; throw new Failure(error.message); }
 }
 
+function formatAge(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return null;
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)} s`;
+  const minutes = Math.floor(seconds / 60);
+  const remS = Math.round(seconds % 60);
+  if (minutes < 60) return remS ? `${minutes}m ${remS}s` : `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const remM = minutes % 60;
+  return remM ? `${hours}h ${remM}m` : `${hours}h`;
+}
+
 async function status(args) {
   const { options, positional } = parse(args, { json: "flag" });
   if (positional.length) throw usage("status takes no arguments");
@@ -978,12 +991,24 @@ async function status(args) {
     (answer.caller?.admin ? "" : `; tenant ${answer.caller?.tenant}`));
   if (!answer.nodes.length) console.log("no node has registered");
   for (const m of answer.nodes) {
-    if (!m.reachable) { console.log(`${m.nodeId}  ${m.state}  unreachable${m.address ? ` at ${m.address}` : ""}${m.problem ? `: ${m.problem}` : ""}`); continue; }
-    if (!m.processes) { console.log(`${m.nodeId}  ${m.state}  coworkerd ${m.version?.server ?? "?"}`); continue; }
+    const age = formatAge(m.summaryAgeMs);
+    const ageText = age ? ` (summary ${age} old)` : "";
+    if (!m.reachable) {
+      console.log(`${m.nodeId}  ${m.state}  unreachable${m.address ? ` at ${m.address}` : ""}${m.problem ? `: ${m.problem}` : ""}`);
+      if (!m.version && !m.processes) continue;
+      if (!m.processes) { console.log(`  last known${ageText}: coworkerd ${m.version?.server ?? "?"}`); continue; }
+      const processes = (m.processes ?? []).map(p => `${p.processId} ${p.state ?? "?"} (pid ${p.pid}, generation ${p.generation})`);
+      const deployment = m.deployment ?? {};
+      console.log(`  last known${ageText}: coworkerd ${m.version?.server ?? "?"}${m.drain?.draining ? " (draining)" : ""}  ` +
+        `${deployment.validWorkerCount ?? "?"}/${deployment.workerCount ?? "?"} Workers valid at revision ${deployment.revision ?? "?"}`);
+      console.log(`  processes: ${processes.join(", ") || "none"}`);
+      continue;
+    }
+    if (!m.processes) { console.log(`${m.nodeId}  ${m.state}  coworkerd ${m.version?.server ?? "?"}${ageText}`); continue; }
     const processes = (m.processes ?? []).map(p => `${p.processId} ${p.state ?? "?"} (pid ${p.pid}, generation ${p.generation})`);
     const deployment = m.deployment ?? {};
     console.log(`${m.nodeId}  ${m.state}${m.drain?.draining ? " (draining)" : ""}  coworkerd ${m.version?.server ?? "?"}  ` +
-      `${deployment.validWorkerCount ?? "?"}/${deployment.workerCount ?? "?"} Workers valid at revision ${deployment.revision ?? "?"}`);
+      `${deployment.validWorkerCount ?? "?"}/${deployment.workerCount ?? "?"} Workers valid at revision ${deployment.revision ?? "?"}${ageText}`);
     console.log(`  processes: ${processes.join(", ") || "none"}`);
   }
 }
@@ -1216,12 +1241,25 @@ async function node(args) {
   if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
   if (!answer.nodes.length) console.log("no node has registered");
   for (const m of answer.nodes) {
-    if (!m.reachable) { console.log(`${m.nodeId}  ${m.state}  unreachable at ${m.address}: ${m.problem}`); continue; }
+    const age = formatAge(m.summaryAgeMs);
+    const ageText = age ? ` (summary ${age} old)` : "";
+    if (!m.reachable) {
+      console.log(`${m.nodeId}  ${m.state}  unreachable${m.address ? ` at ${m.address}` : ""}${m.problem ? `: ${m.problem}` : ""}`);
+      if (!m.version && !m.processes) continue;
+      const c = m.configuration ?? {};
+      console.log(`  last known${ageText}: coworkerd ${m.version?.server ?? "?"}  ${c.count ?? "?"} processes + ${c.quarantineProcesses ?? "?"} quarantine, ` +
+        `limits ${c.cpuLimitMs ?? "?"} ms / ${c.memoryLimitMiB ?? "?"} MiB, sandbox ${m.sandbox?.mode ?? "?"}${m.sandbox?.active ? " (on)" : ""}`);
+      for (const p of m.processes ?? []) console.log(`  ${p.processId} ${p.processClass} ${p.state} pid ${p.pid} generation ${p.generation} rotations ${p.rotationCount ?? 0}`);
+      if (m.suspects === null) console.log("  suspects: unavailable");
+      else for (const s of m.suspects ?? []) console.log(`  suspect: tenant ${s.tenant} (${s.workerId}) until ${new Date(s.expiresAtUnixMs).toISOString()}`);
+      continue;
+    }
     const c = m.configuration ?? {};
     console.log(`${m.nodeId}  ${m.state}  coworkerd ${m.version?.server ?? "?"}  ${c.count ?? "?"} processes + ${c.quarantineProcesses ?? "?"} quarantine, ` +
-      `limits ${c.cpuLimitMs ?? "?"} ms / ${c.memoryLimitMiB ?? "?"} MiB, sandbox ${m.sandbox?.mode ?? "?"}${m.sandbox?.active ? " (on)" : ""}`);
+      `limits ${c.cpuLimitMs ?? "?"} ms / ${c.memoryLimitMiB ?? "?"} MiB, sandbox ${m.sandbox?.mode ?? "?"}${m.sandbox?.active ? " (on)" : ""}${ageText}`);
     for (const p of m.processes ?? []) console.log(`  ${p.processId} ${p.processClass} ${p.state} pid ${p.pid} generation ${p.generation} rotations ${p.rotationCount ?? 0}`);
-    for (const s of m.suspects ?? []) console.log(`  suspect: tenant ${s.tenant} (${s.workerId}) until ${new Date(s.expiresAtUnixMs).toISOString()}`);
+    if (m.suspects === null) console.log("  suspects: unavailable");
+    else for (const s of m.suspects ?? []) console.log(`  suspect: tenant ${s.tenant} (${s.workerId}) until ${new Date(s.expiresAtUnixMs).toISOString()}`);
   }
 }
 function usageText(row) {
