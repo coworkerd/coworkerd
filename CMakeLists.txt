@@ -685,6 +685,8 @@ foreach(case export import migrations project-config wrangler-environment deploy
   add_test(NAME cli-${case} COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/cli/test/${case}.test.mjs")
 endforeach()
 add_test(NAME node-error-contract COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/node/error-contract.test.mjs")
+add_test(NAME accepting-http-cpu-profile COMMAND "${COWORKERD_TEST_NODE}" --test
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster/main-thread-profile/accepting-perf.test.mjs")
 add_test(NAME node-compact-invocation-json COMMAND coworkerd-node-contract-test compact-invocation-json)
 
 add_executable(coworkerd-bench-http-forwarder EXCLUDE_FROM_ALL
