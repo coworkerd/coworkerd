@@ -380,7 +380,7 @@ public:
   }
   kj::Promise<void> fallbackProps(FallbackPropsContext context) override {
     auto props = attempt->fallbackProps();
-    if (props) context.getResults().setProps(props->getRoot<capnp::AnyPointer>().asReader());
+    if (props) context.getResults().getProps().set(props->getRoot<capnp::AnyPointer>().asReader());
     return kj::READY_NOW;
   }
 private:
@@ -439,7 +439,7 @@ public:
     if (metadata.size() == 0) {
       auto control = gateway.bindingBootstrapRequest().send();
       auto request = control.getBootstrap().startNativeEventRequest();
-      request.setCfBlobJson(metadata); request.setCoworkerdProps(params.getCoworkerdProps());
+      request.setCfBlobJson(metadata); request.getCoworkerdProps().set(params.getCoworkerdProps());
       auto response = co_await request.send();
       context.getResults().setDispatcher(response.getDispatcher());
     } else {
@@ -457,7 +457,7 @@ private:
     auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::INGRESS, 4096 + metadata.size());
     auto receiver = ExecutionGrantHandoff::reserve(memory);
     auto reservation = IngressExecutionHttp::tryReserve(memory);
-    KJ_REQUIRE(credit->isAcquired() && receiver && reservation, "node Binding preparation memory");
+    KJ_REQUIRE(credit->isAcquired() && receiver.has_value() && reservation != nullptr, "node Binding preparation memory");
     auto selected = std::make_shared<SelectedIngressRequest>();
     selected->memory = std::move(credit);
     selected->binding = std::move(metadata);
@@ -469,7 +469,8 @@ private:
     auto request = gateway.bindingRequest();
     request.setTicket(ticket); request.setTransport(kj::heap<AcceptingIngressTransport>(attempt));
     auto response = co_await request.send();
-    if (attempt->hasAccepted()) co_return kj::heap<BindingHttpDispatcher>(std::move(attempt), factory);
+    if (attempt->hasAccepted()) co_return v1::rpc::EventDispatcher::Client(
+        kj::heap<BindingHttpDispatcher>(std::move(attempt), factory));
     co_return response.getDispatcher();
   }
   v1::rpc::SelectedIngress::Client gateway;
@@ -526,7 +527,7 @@ public:
   kj::Promise<void> binding(BindingContext context) override {
     KJ_REQUIRE(bindingOwner != nullptr && context.getParams().hasTransport(), "Binding preparation requires its owners");
     auto selected = mailbox->take(context.getParams().getTicket());
-    KJ_REQUIRE(selected && selected->binding && selected->grantReturn && selected->grantReturn->isWaiting(),
+    KJ_REQUIRE(selected != nullptr && selected->binding.has_value() && selected->grantReturn.has_value() && selected->grantReturn->isWaiting(),
         "Binding preparation cancelled or missing metadata");
     auto transport = context.getParams().getTransport();
     ControlIngressAttemptOpener opener(kj::cp(transport), selected, factory, memory);

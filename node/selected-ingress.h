@@ -7,6 +7,7 @@
 #include "ingress-execution-control.h"
 
 #include <kj/compat/http.h>
+#include <capnp/message.h>
 #include <map>
 #include <mutex>
 #include <optional>

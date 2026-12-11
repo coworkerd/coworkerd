@@ -10148,11 +10148,11 @@ public:
   kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       coworkerd::IngressAttemptOpener& opener, coworkerd::BindingPreparationOwner::FallbackProps fallbackProps) {
-    KJ_REQUIRE(selected->binding && selected->binding->size() <= 65536, "invalid owned Binding descriptor");
+    KJ_REQUIRE(selected->binding.has_value() && selected->binding->size() <= 65536, "invalid owned Binding descriptor");
     capnp::MallocMessageBuilder message;
     auto descriptor = message.initRoot<rpc::BindingDescriptor>();
     capnp::JsonCodec json; json.setRejectUnknownFields(true);
-    json.decode(selected->binding->c_str(), descriptor);
+    json.decode(kj::StringPtr(selected->binding->c_str()), descriptor);
     const auto target = std::string(descriptor.getWorkerId().cStr()) + "@" + descriptor.getVersionId().cStr();
     auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
         -> kj::Promise<OpenEvent> {
