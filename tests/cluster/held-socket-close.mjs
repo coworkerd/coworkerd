@@ -14,6 +14,7 @@ export async function heldSocketClose(cluster) {
     import {WorkerEntrypoint} from 'cloudflare:workers';
     export default class extends WorkerEntrypoint {
       fetch(request) {
+        console.log('binding-stream-started');
         const env = this.env;
         return new Response(new ReadableStream({
           start(controller) {controller.enqueue(new TextEncoder().encode('binding-started'));},
@@ -33,6 +34,7 @@ export async function heldSocketClose(cluster) {
     import {DurableObject} from 'cloudflare:workers';
     export class Target extends DurableObject {
       fetch(request) {
+        console.log('durable-stream-started');
         return new Response(new ReadableStream({
           start(controller) {controller.enqueue(new TextEncoder().encode('durable-started'));},
           pull() {return new Promise(() => {});},
@@ -45,13 +47,21 @@ export async function heldSocketClose(cluster) {
       const [client, server] = Object.values(new WebSocketPair());
       server.accept();
       server.addEventListener('message', async () => {
+        console.log('close-fixture-message');
         const calls = await Promise.all([
-          env.SERVICE.fetch('https://service.test/pending'),
-          env.OBJECT.getByName('pending').fetch('https://object.test/pending'),
+          env.SERVICE.fetch('https://service.test/pending').then(response => {
+            console.log('binding-response-headers:' + response.status);
+            return response;
+          }),
+          env.OBJECT.getByName('pending').fetch('https://object.test/pending').then(response => {
+            console.log('durable-response-headers:' + response.status);
+            return response;
+          }),
         ]);
         const readers = calls.map(response => response.body.getReader());
         const chunks = await Promise.all(readers.map(async reader => {
           const first = await reader.read();
+          console.log('close-fixture-first-chunk:' + first.value?.byteLength);
           return new TextDecoder().decode(first.value);
         }));
         server.send(JSON.stringify({root: request.cf.invocationId,
@@ -74,9 +84,11 @@ export async function heldSocketClose(cluster) {
   let ready;
   try {
     await once(socket, 'open', {signal});
+    console.log('Held socket close phase: open');
     const message = once(socket, 'message', {signal});
     socket.send('pending');
     ready = JSON.parse((await message)[0].data);
+    console.log('Held socket close phase: ready ' + JSON.stringify(ready));
     assert.deepEqual(ready.chunks, ['binding-started', 'durable-started']);
     assert.equal(new Set(ready.children).size, 2);
     assert.ok(ready.root && ready.children.every(Boolean));
@@ -85,10 +97,21 @@ export async function heldSocketClose(cluster) {
       assert.ok(ready.children.every(id => state.leases.some(lease => lease.invocationId === id)));
       assert.equal(state.processes.entries.reduce((sum, entry) => sum + entry.admissionInFlight, 0), 2);
     }, {timeout: 5000});
+  } catch (error) {
+    try {
+      const state = await cluster.state(node);
+      console.log('Held socket close failure state ' + JSON.stringify({
+        leases: state.leases, inFlight: state.placement.inFlight,
+        processes: state.processes.entries.map(({processId, admissionInFlight}) => ({processId, admissionInFlight})),
+      }));
+    } catch (diagnostic) {console.log('Held socket close state unavailable: ' + diagnostic.message);}
+    throw error;
   } finally {
+    console.log('Held socket close phase: closing');
     const closed = once(socket, 'close', {signal: AbortSignal.timeout(10_000)});
     socket.close(1000, 'cancel pending calls');
     await closed;
+    console.log('Held socket close phase: closed');
   }
   const closedAt = performance.now();
   await eventually('closing cancels both calls and returns all leases and admission', async () => {
