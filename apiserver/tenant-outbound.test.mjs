@@ -95,6 +95,12 @@ test('outbound tenant records persist, validate and expose only authorized confi
   await execute(binary, ['tool', 'apply', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd',
     '--tenant', 'platform', '--manifest', manifest, '--no-trial'],
     { env, timeout: 5000, killSignal: 'SIGKILL' });
+  // The operations tool also serves tenants without an administrator record.
+  // Seed that record before starting the API so its activation route can run.
+  const platformKey = [...objects.keys()].filter(key => /^tenants\/platform\/manifest\/\d+$/.test(key)).sort().at(-1);
+  const platformManifest = JSON.parse(objects.get(platformKey));
+  platformManifest.record = {name: 'platform', status: 'active'};
+  objects.set(platformKey, Buffer.from(JSON.stringify(platformManifest)));
   objects.set(`members/fixture/${'1'.padStart(20, '0')}`, Buffer.from(JSON.stringify({
     nodeId: 'fixture', epoch: '1', instance: 'fixture-instance', state: 'active',
     address: `127.0.0.1:${store.address().port}`, startedAtUnixMs: Date.now(), writtenAtUnixMs: Date.now(),
