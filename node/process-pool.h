@@ -51,6 +51,7 @@ public:
   void noteNativeAdmitted() const;
   void noteNativeSubmitted();
   void noteNativeRefused(PreExecutionRefusal reason, kj::StringPtr message);
+  bool hasExecutionTracking() const { return executionTracked; }
   std::shared_ptr<const ExecutionDestination> executionDestination() const;
   std::shared_ptr<const ExecutionClientState> executionClientState() const { return clientState; }
   const std::string processId;
