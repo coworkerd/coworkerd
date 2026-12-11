@@ -14,6 +14,7 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
       toLog(std::make_shared<LoopMailbox>(timer, static_cast<kj::TaskSet::ErrorHandler&>(*this))),
       events(std::move(eventsParam)),
       durableLog(std::move(settings), store, network, timer, lowLevel, membership, std::move(hooks)),
+      commands(*this),
       heartbeatSettled(toLog, [this]() { durableLog.leaseSettled(); }) {
   durableLog.setLease(std::move(lease), [this](uint64_t epoch) {
     toControl->send([this, epoch]() { events.leaseEnded(epoch); });
@@ -26,6 +27,23 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
 DurableLogPort::~DurableLogPort() noexcept(false) {
   toLog->close();
   toControl->close();
+}
+
+kj::Promise<void> DurableLogPort::start(uint64_t nodeEpoch) {
+  return askThrough<void>(toLog, toControl, [this, nodeEpoch]() -> kj::Promise<void> {
+    co_await durableLog.setNodeEpoch(nodeEpoch);
+    co_await durableLog.start();
+  });
+}
+
+kj::Promise<void> DurableLogPort::run() { return durableLog.run().exclusiveJoin(kj::mv(failed.promise)); }
+
+void DurableLogPort::setNodeEpoch(uint64_t epoch) {
+  toLog->send([this, epoch]() {
+    commands.add(durableLog.setNodeEpoch(epoch).catch_([this](kj::Exception&& error) {
+      toControl->send([this, error = kj::mv(error)]() mutable { failed.fulfiller->reject(kj::mv(error)); });
+    }));
+  });
 }
 
 void DurableLogPort::shardGone(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,

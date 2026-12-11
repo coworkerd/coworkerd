@@ -1016,6 +1016,44 @@ struct DurableLogChannelTest {
     }
   }
 
+  // The log learns of a newer epoch of the node as a command. What is asked after it waits until the log writes under
+  // the newest one, an epoch that was passed by leaves no file, and a change that fails ends the log and not only itself.
+  static void epochCommand() {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-epoch-command-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    ObjectStoreConfig store;
+    store.backend = "directory";
+    store.directory = std::filesystem::path(temp) / "store";
+    store.endpoint = "unused";
+    MembershipView membership;
+    DurableLogPort port({"node", "instance", temp, {}}, store, io.provider->getNetwork(), io.provider->getTimer(),
+        *io.lowLevelProvider, membership, {}, {}, {[](uint64_t) {}, [](const std::string&, uint32_t, uint64_t) {}});
+    auto& log = port.log();
+    port.start(1).wait(io.waitScope);
+    KJ_REQUIRE(log.nodeEpoch == 1);
+    std::vector<uint64_t> written;
+    log.setNodeEpochHook([&](uint64_t epoch) { written.push_back(epoch); });
+    auto running = port.run().eagerlyEvaluate(nullptr);
+
+    for (uint64_t epoch: {2, 3, 4}) port.setNodeEpoch(epoch);
+    KJ_REQUIRE(log.registeredEpoch == 1, "the log learns of it in a turn of its own");
+    while (log.registeredEpoch != 4) io.waitScope.poll(1);
+    KJ_REQUIRE(log.nodeEpoch == 1 && log.epochChanging, "the log is still changing to the first of them");
+    const std::string ns(64, 'a');
+    auto opening = log.openObject({ns, std::string(64, '1'), "", 1, 1, 0}, false)
+        .then([&](DurableLog::ObjectReady) { return log.nodeEpoch; });
+    KJ_REQUIRE(opening.wait(io.waitScope) == 4, "an object opened after the command is opened under the newest epoch");
+    KJ_REQUIRE(written == std::vector<uint64_t>({1, 2, 4}) && !std::filesystem::exists(log.logDirectory() / (std::string(19, '0') + "3.log")));
+
+    KJ_REQUIRE(!running.poll(io.waitScope));
+    log.records.emplace(1, std::make_shared<const std::string>("not a record"));
+    port.setNodeEpoch(5);
+    const auto failed = kj::runCatchingExceptions([&] { running.wait(io.waitScope); });
+    KJ_REQUIRE(KJ_ASSERT_NONNULL(failed).getDescription().contains("a local record cannot be decoded"));
+  }
+
   // The lease of a membership epoch, by the tracker alone. TTL 5 s, interval 1 s.
   static void leaseTracker() {
     using V = LeaseTracker::Verdict;
@@ -6396,6 +6434,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "threaded-alarms") coworkerd::DurableLogChannelTest::threadedAlarms();
   else if (mode == "alarm-hooks") coworkerd::DurableLogChannelTest::alarmHooks();
   else if (mode == "shard-leaves") coworkerd::DurableLogChannelTest::shardLeaves();
+  else if (mode == "epoch-command") coworkerd::DurableLogChannelTest::epochCommand();
   else if (mode == "publish-gate") coworkerd::DurableLogChannelTest::publishGate();
   else if (mode == "recovery-admission") coworkerd::DurableLogChannelTest::recoveryAdmission();
   else if (mode == "recovery-local-tail-slice") coworkerd::DurableLogChannelTest::recoveryLocalTailSlice();

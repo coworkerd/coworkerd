@@ -28,6 +28,15 @@ public:
   // What is not yet behind this boundary.
   DurableLog& log() { return durableLog; }
 
+  // Reads this node's own log and judges its files, before anything is served. The epoch is the one the node is
+  // registered with.
+  kj::Promise<void> start(uint64_t nodeEpoch);
+  // The log's own tasks. Ends only when the log cannot go on, and the node must then end too.
+  kj::Promise<void> run();
+  // The node has registered a newer epoch. The log learns of it in the order of what it is told: after the shards that
+  // went with the epoch before, and before anything is asked under this one.
+  void setNodeEpoch(uint64_t epoch);
+
   // The node holds the shard no longer; `shardEpoch` is the epoch that ended (DurableLog::shardGone). Before anybody
   // else can see it, the log has to refuse already: by the lease, by its own fence or because it has stopped.
   void shardGone(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, const std::string& reason,
@@ -43,7 +52,11 @@ private:
   std::shared_ptr<LoopMailbox> toControl, toLog;
   Events events;
   DurableLog durableLog;
+  // What the commands started on the log's side.
+  kj::TaskSet commands;
   MailboxSignal heartbeatSettled;
+  // Why the log cannot go on.
+  kj::PromiseFulfillerPair<void> failed = kj::newPromiseAndFulfiller<void>();
 };
 
 }  // namespace coworkerd

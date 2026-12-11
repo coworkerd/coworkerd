@@ -1409,9 +1409,10 @@ std::filesystem::path DurableLog::databasePath(const RootStorageRef& ref, uint32
 }
 
 kj::Promise<void> DurableLog::setNodeEpoch(uint64_t epoch) {
-  const auto membershipEpoch = membership.epoch;
+  registeredEpoch = epoch;
   while (epochChanging) co_await epochChange->addBranch();
-  if (epoch == nodeEpoch || stopped || membershipEpoch != membership.epoch) co_return;
+  // A still newer one may have come while the last rotation ran: this one is then skipped.
+  if (epoch == nodeEpoch || stopped || registeredEpoch != epoch) co_return;
   epochChanging = true;
   epochChange.emplace(rotateNodeEpoch(epoch).fork());
   // A caller can disconnect while the old descriptor is draining or the new
@@ -6270,9 +6271,9 @@ kj::Promise<DurableLog::ObjectReady> DurableLog::openObject(ObjectIdentity ident
     co_return ObjectReady{false, 503, "STORAGE_UNAVAILABLE", "the recovery log failed; this process must restart"};
   if (ownerFenced(identity.namespaceId, identity.shard, identity.shardEpoch))
     co_return ObjectReady{false, 409, "DO_SHARD_EPOCH_MISMATCH", "the owner epoch was fenced"};
-  while (!membership.epoch.empty() && (epochChanging || nodeEpoch != decimal(membership.epoch))) {
+  while (registeredEpoch && (epochChanging || nodeEpoch != registeredEpoch)) {
     if (stopped) co_return ObjectReady{false, 503, "STORAGE_UNAVAILABLE", "the node is draining"};
-    co_await setNodeEpoch(decimal(membership.epoch));
+    co_await setNodeEpoch(registeredEpoch);
   }
   if (recoveryWriteFailed)
     co_return ObjectReady{false, 503, "STORAGE_UNAVAILABLE", "the recovery log failed; this process must restart"};
@@ -10011,12 +10012,12 @@ kj::Promise<DurableTailAnswer> DurableLog::readSelectedTailPage(
     peerRecoveryStaging = disk.holderPermit;
   }
   const auto epoch = nodeEpoch;
-  const auto memberEpoch = membership.epoch;
+  const auto registered = registeredEpoch;
   const auto shardEpoch = knownEpoch(ask.namespaceId, ask.shard);
   const auto source = std::to_string(ask.ownerNodeEpoch);
   const auto held = membership.heldEpochs.contains(source);
   auto current = [&] {
-    return !stopped && !epochChanging && nodeEpoch == epoch && membership.epoch == memberEpoch &&
+    return !stopped && !epochChanging && nodeEpoch == epoch && registeredEpoch == registered &&
         knownEpoch(ask.namespaceId, ask.shard) == shardEpoch && membership.heldEpochs.contains(source) == held;
   };
   kj::Maybe<kj::Own<RecoveryGate::Permit>> permit;

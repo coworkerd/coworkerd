@@ -357,7 +357,8 @@ public:
       kj::LowLevelAsyncIoProvider& lowLevel, const MembershipView& membership, Hooks hooks);
   ~DurableLog() noexcept(false);
 
-  // The node's membership epoch, as its records carry it; set at registration and at every new epoch.
+  // The node's membership epoch, as its records carry it; set at registration and at every new epoch. Once it is
+  // called no object opens under an earlier one. Resolves when the log writes under it, or under a still newer one.
   kj::Promise<void> setNodeEpoch(uint64_t nodeEpoch);
   void setRootGuard(DurableRootGuard& guard) { rootGuard = &guard; }
   void setQuotaHook(std::function<uint64_t(const std::string& tenant)> hook) {
@@ -1233,7 +1234,8 @@ private:
   const MembershipView& membership;
   Hooks hooks;
 
-  uint64_t nodeEpoch = 0;
+  // The epoch the log writes under, and the newest one it was told of, which it is changing to when they differ.
+  uint64_t nodeEpoch = 0, registeredEpoch = 0;
   uint64_t nextSeq = 0;             // the node sequence of the next record
   uint64_t sealedSeq = 0;           // every record up to here is in a segment
   uint64_t segmentNumber = 0;

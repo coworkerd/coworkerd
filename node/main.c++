@@ -12402,19 +12402,6 @@ kj::Promise<void> watchShardOwnership(ServerCore& server, coworkerd::ProcessPool
   }
 }
 
-// The records of this node's Durable Object log carry its membership epoch, so the log follows a re-registration.
-kj::Promise<void> watchDurableEpoch(coworkerd::DurableLog& durableLog, coworkerd::Membership& membership,
-    kj::Timer& timer) {
-  std::string epoch = membership.view().epoch;
-  while (true) {
-    co_await timer.afterDelay(200 * kj::MILLISECONDS);
-    const auto& current = membership.view().epoch;
-    if (current == epoch) continue;
-    epoch = current;
-    co_await durableLog.setNodeEpoch(std::strtoull(epoch.c_str(), nullptr, 10));
-  }
-}
-
 kj::Promise<void> sampleNodeCpu(ServerCore& server, kj::Timer& timer) {
   while (true) {
     server.sampleNodeCpu();
@@ -13340,11 +13327,17 @@ int run(Launch launch) {
     durableLog.setRootGuard(*rootGuard);
   }
 
-  // This machine's Durable Object files are judged and this node's own log read before anything is served.
-  durableLog.setNodeEpoch(std::strtoull(membership->view().epoch.c_str(), nullptr, 10)).wait(waitScope);
-  durableLog.start().wait(waitScope);
-
   std::optional<coworkerd::NodeSummaryPublisher> summaryPublisher;
+  // The records of this node's Durable Object log carry its membership epoch, so the log follows a re-registration.
+  const auto nodeEpoch = [&membership]() { return std::strtoull(membership->view().epoch.c_str(), nullptr, 10); };
+  membership->onEpochChange([&logPort, &summaryPublisher, nodeEpoch]() {
+    logPort.setNodeEpoch(nodeEpoch());
+    if (summaryPublisher) summaryPublisher->notify();
+  });
+  KJ_DEFER(membership->onEpochChange({}));
+  // This machine's Durable Object files are judged and this node's own log read before anything is served.
+  logPort.start(nodeEpoch()).wait(waitScope);
+
   if (membership->view().backend == "objectStore") {
     coworkerd::NodeSummaryPublisherHooks hooks{
         []() { return monotonicTimeMs(); },
@@ -13363,7 +13356,6 @@ int run(Launch launch) {
     desiredState->onApplied(notifySummary);
     runtime.onSummaryChange(notifySummary);
     server.onSummaryChange(notifySummary);
-    membership->onEpochChange(notifySummary);
     server.addStateSection("stateSummary", [&summaryPublisher]() { return summaryPublisher->json(); });
     // Publish an initial summary before printing ready so newly started nodes already appear reachable in /v1/status.
     try { summaryPublisher->publishOnce().wait(waitScope); } catch (...) {}
@@ -13372,7 +13364,6 @@ int run(Launch launch) {
     desiredState->onApplied({});
     runtime.onSummaryChange({});
     server.onSummaryChange({});
-    membership->onEpochChange({});
   });
 
   if (forwardingCount != 0) {
@@ -13419,10 +13410,9 @@ int run(Launch launch) {
       .exclusiveJoin(rootGuard ? rootGuard->watch(server.placementConfig().membership.heartbeatIntervalMs)
                                : kj::Promise<void>(kj::NEVER_DONE))
       .exclusiveJoin(watchShardOwnership(server, runtime, shards, *membership, timer, leaseDroppedShards))
-      .exclusiveJoin(durableLog.run())
+      .exclusiveJoin(logPort.run())
       .exclusiveJoin(alarmSchedule.run())
       .exclusiveJoin(coworkerd::eventLoopTrace::runTimer(timer))
-      .exclusiveJoin(watchDurableEpoch(durableLog, *membership, timer))
       // A draining Server applies no further deployment change: the desired state's poll stops at the announcement.
       .exclusiveJoin(desiredState->run().exclusiveJoin(drain.started())
           .then([]() -> kj::Promise<void> { return kj::NEVER_DONE; }))
