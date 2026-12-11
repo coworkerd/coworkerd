@@ -1544,7 +1544,8 @@ async function durableHomeReuse(cluster) {
   void holdFirst.catch(() => {});
   void holdSecond.catch(() => {});
   const onlyProtectedSession = async () => {
-    const child = await snapshot();
+    const observed = await cluster.state(owner);
+    const child = observed.processes.entries.find(entry => entry.processClass === 'durable');
     assert.equal(child.pid, initial.pid);
     assert.equal(child.generation, initial.generation);
     const { durableAdmission: state } = child.lifecycle;
@@ -1552,7 +1553,7 @@ async function durableHomeReuse(cluster) {
     assert.equal(state.waiting, 0);
     assert.equal(state.homeSessions, 0);
     assert.equal(state.homeSettlingClaims, 0);
-    return state;
+    return {state, executions: observed.executions};
   };
   try {
     await eventually('both homes have a running event and an idle sibling', async () => {
@@ -1597,10 +1598,35 @@ async function durableHomeReuse(cluster) {
     const retained = await read(second, 'b');
     assert.deepEqual(retained, roots.get('home-second-b'), 'the other home was preserved');
     await eventually('one retirement returned both roots on the same child', async () => {
-      const state = await onlyProtectedSession();
+      const {state, executions} = await onlyProtectedSession();
       assert.equal(state.residentRoots, 3, 'the publication includes the newcomer and both protected roots');
       assert.equal(state.workerThreads, 2);
-      assert.equal(state.nativeSocketReservedDescriptors, 2);
+      // The retired home's sockets must all be gone. Each surviving home may
+      // have one session per receiving owner; derive those exact identities
+      // independently from successful native receipts, not the socket counter.
+      const sessions = new Map();
+      const homes = new Set();
+      const loops = Number(cluster.nodeEnvironment?.(owner)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+      for (const tenant of [second, third]) {
+        const rows = executions.filter(row => row.kind === 'durable' &&
+          row.target === `${tenant.name}/worker@v1` && row.dispatched);
+        assert.ok(rows.length > 0);
+        const tenantHomes = new Set();
+        for (const row of rows) {
+          assert.equal(row.openAttempts.length, 1);
+          const open = row.openAttempts[0];
+          assert.equal(open.outcome, 'prepared');
+          assert.ok(loops ? open.nodeOwner >= 1 && open.nodeOwner <= loops : open.nodeOwner === 0);
+          const home = `${open.owner}:${open.ownerIncarnation}`;
+          tenantHomes.add(home); homes.add(home);
+          const key = `${open.nodeOwner}:${home}`;
+          if (sessions.has(key)) assert.equal(open.session, sessions.get(key), 'one cached session per receiving owner and home');
+          else sessions.set(key, open.session);
+        }
+        assert.equal(tenantHomes.size, 1, 'both roots retain the same home');
+      }
+      assert.equal(homes.size, 2);
+      assert.equal(state.nativeSocketReservedDescriptors, sessions.size);
       assert.equal(state.homeRetirements, 1);
       assert.equal(state.admissionRetirements, 2);
     }, { interval: 25 });
