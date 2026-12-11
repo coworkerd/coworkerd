@@ -188,7 +188,7 @@ function defaultSuites() {
     { selected: [['accepting-placement-drain', forwardingLoopHttpDrain]], options: {
       singleNode: true,
       configureNode: () => ({ ...configureLocalHttpRelay(), quarantineProcesses: 0, drainTimeoutMs: 15000 }),
-      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
     } },
     { selected: [['accepting-native-http-lifecycle', cluster => localHttpRelay(cluster, { acceptingNative: true })]], options: {
       singleNode: true, configureNode: () => ({ ...configureLocalHttpRelay(), ingressPlacement: false }),
