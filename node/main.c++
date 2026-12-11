@@ -2236,11 +2236,16 @@ public:
     return value;
   }
 
-  void observeRefusal(const InvocationRejection& refusal, const std::string& source = "localBinding") {
-    ++placementRejections[refusal.code];
-    if (refusal.code == "QUARANTINE_UNAVAILABLE") decision("quarantineUnavailable", source == "localIngress" || source == "peerIngress");
-    ++placementRejectionReasons[cleanReason(refusal.reason)];
-    observeLocalRefusal(refusal, source);
+  void observeRefusal(const InvocationRejection& refusal, const std::string& source = "localBinding",
+      uint64_t count = 1) {
+    placementRejections[refusal.code] += count;
+    if (refusal.code == "QUARANTINE_UNAVAILABLE") {
+      for (uint64_t i = 0; i < count; ++i) {
+        decision("quarantineUnavailable", source == "localIngress" || source == "peerIngress");
+      }
+    }
+    placementRejectionReasons[cleanReason(refusal.reason)] += count;
+    observeLocalRefusal(refusal, source, count);
   }
 
   void observeLocalRefusal(const InvocationRejection& refusal, const std::string& source,
@@ -4888,13 +4893,16 @@ rpc::EventDispatcher::Client rejectedDispatcher(capnp::HttpOverCapnpFactory& fac
       factory, headers, refusal.status, statusText(refusal.status), refusalBody(refusal, deadline, d1Error), refusal.code));
 }
 
-void writeRefusal(rpc::InvocationOpenResult::Builder result, const InvocationRejection& value) {
-  auto refusal = result.initRejected();
+void writeRejection(rpc::InvocationRejection::Builder refusal, const InvocationRejection& value) {
   refusal.setCode(value.code.c_str()); refusal.setReason(cleanReason(value.reason).c_str());
   refusal.setInFlight(value.inFlight);
   refusal.setLimit(value.limit); refusal.setAvoidMs(value.avoidMs); refusal.setStatus(value.status);
   refusal.setNotExecuted(value.notExecuted); refusal.setRetryable(value.retryable);
   if (!value.category.empty()) refusal.setCategory(value.category.c_str());
+}
+
+void writeRefusal(rpc::InvocationOpenResult::Builder result, const InvocationRejection& value) {
+  writeRejection(result.initRejected(), value);
 }
 
 InvocationRejection readRefusal(rpc::InvocationRejection::Reader value) {
@@ -11709,6 +11717,17 @@ public:
     server.observeLocalRefusal(refusal, "localIngress", count);
   }
 
+  void observePeerForwardingRefusals(uint64_t ingressCount, uint64_t bindingCount) override {
+    if (ingressCount != 0) {
+      server.observeRefusal(server.nodeResourceRefusal("node peer invocation memory", true),
+          "peerIngress", ingressCount);
+    }
+    if (bindingCount != 0) {
+      server.observeRefusal(server.nodeResourceRefusal("node peer invocation memory", false),
+          "peerBinding", bindingCount);
+    }
+  }
+
   kj::Promise<void> requestSelected(std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& requestBody, Response& response) override {
@@ -13055,16 +13074,14 @@ class PeerExecutionControlServer final: public rpc::PeerExecutionControl::Server
 public:
   PeerExecutionControlServer(ServerCore& server, const kj::HttpHeaderTable& headers,
       capnp::HttpOverCapnpFactory& factory, std::shared_ptr<AdmissionSlot> slot,
-      std::shared_ptr<coworkerd::RequestLease> controlLease,
       std::string treeId, std::string parentInvocationId, std::string targetKey, bool ingressRoot,
       std::unique_ptr<coworkerd::NativeExecutionByteCredit> memory)
       : memory(std::move(memory)), server(server), headers(headers), factory(factory),
-        slot(std::move(slot)), controlLease(std::move(controlLease)), treeId(std::move(treeId)),
+        slot(std::move(slot)), treeId(std::move(treeId)),
         parentInvocationId(std::move(parentInvocationId)), targetKey(std::move(targetKey)),
         ingressRoot(ingressRoot) {}
 
   ~PeerExecutionControlServer() noexcept(false) {
-    if (controlLease) controlLease->close();
     server.drainExecutionReports();
   }
 
@@ -13075,7 +13092,6 @@ public:
   }
 
   kj::Promise<void> cancelBeforeOpen(CancelBeforeOpenContext context) override {
-    server.drainExecutionReports();
     auto currentSlot = std::move(slot);
     if (currentSlot) {
       currentSlot->notExecuted = true;
@@ -13083,7 +13099,7 @@ public:
       currentSlot->rejectionReason = "the direct caller is gone";
       currentSlot->decide(false);
     }
-    if (controlLease) controlLease->close();
+    server.drainExecutionReports();
     server.rejectExpiredLease("the direct caller is gone");
     auto refusal = server.refusal("LEASE_EXPIRED", "the direct caller is gone", 410, ingressRoot);
     server.observeRefusal(refusal, ingressRoot ? "peerIngress" : "peerBinding");
@@ -13149,22 +13165,6 @@ public:
         headers, result.status, statusText(result.status), rejectionJson(result.code, result.reason, 0))));
   }
 
-  kj::Promise<void> callerLeaseDrain(CallerLeaseDrainContext context) override {
-    if (controlLease) {
-      const auto remaining = context.getParams().getRemainingMs();
-      KJ_REQUIRE(std::isfinite(remaining) && remaining >= 0 && remaining <= 30000, "invalid caller drain time");
-      const auto duration = static_cast<int64_t>(remaining * 1000000) * kj::NANOSECONDS;
-      if (context.getParams().getAbandoned()) controlLease->abandon(duration);
-      else controlLease->beginDrain(duration);
-    }
-    return kj::READY_NOW;
-  }
-
-  kj::Promise<void> callerLeaseEnd(CallerLeaseEndContext) override {
-    if (controlLease) controlLease->close();
-    return kj::READY_NOW;
-  }
-
 private:
   static kj::Exception::Type failureType(rpc::IngressExecutionControl::FailureType type) {
     switch (type) {
@@ -13183,17 +13183,6 @@ private:
     if (text.size() > coworkerd::INGRESS_FAILURE_BYTES) return "execution failure detail exceeded metadata limit";
     return std::string(text.cStr(), text.size());
   }
-  static void writeRejection(rpc::InvocationRejection::Builder builder, const InvocationRejection& refusal) {
-    builder.setCode(refusal.code.c_str());
-    builder.setReason(refusal.reason.c_str());
-    builder.setInFlight(refusal.inFlight);
-    builder.setLimit(refusal.limit);
-    builder.setAvoidMs(refusal.avoidMs);
-    builder.setStatus(refusal.status);
-    if (!refusal.category.empty()) builder.setCategory(refusal.category.c_str());
-    builder.setNotExecuted(refusal.notExecuted);
-    builder.setRetryable(refusal.retryable);
-  }
   static std::string limitCode(const AdmissionSlot& currentSlot) {
     if (currentSlot.process->processMemoryPressure()) return "PROCESS_MEMORY_PRESSURE";
     if (currentSlot.process->memoryLimitExceeded()) return "MEMORY_LIMIT_EXCEEDED";
@@ -13206,7 +13195,6 @@ private:
   const kj::HttpHeaderTable& headers;
   capnp::HttpOverCapnpFactory& factory;
   std::shared_ptr<AdmissionSlot> slot;
-  std::shared_ptr<coworkerd::RequestLease> controlLease;
   std::string treeId, parentInvocationId, targetKey;
   bool ingressRoot = false;
   bool watchStarted = false;
@@ -13360,6 +13348,9 @@ public:
         {},
         req->webSocketUpgrade,
     };
+    if (context.getParams().hasCallerLease()) {
+      invocation.requestLease = watchCallerLease(server.clock(), context.getParams().getCallerLease());
+    }
 
     auto reject = [&](InvocationRejection refusal) {
       server.observeRefusal(refusal, req->ingressRoot ? "peerIngress" : "peerBinding");
@@ -13369,21 +13360,12 @@ public:
                 << "\",\"nodeId\":\"" << server.placementConfig().serverId << "\",\"observedAtUnixMs\":"
                 << wallTimeMsForTest() << ",\"failure\":" << refusal.json() << "}" << std::endl;
       results.setOutcome(Outcome::REJECTED);
-      auto builder = results.initRejection();
-      builder.setCode(refusal.code.c_str());
-      builder.setReason(refusal.reason.c_str());
-      builder.setInFlight(refusal.inFlight);
-      builder.setLimit(refusal.limit);
-      builder.setAvoidMs(refusal.avoidMs);
-      builder.setStatus(refusal.status);
-      if (!refusal.category.empty()) builder.setCategory(refusal.category.c_str());
-      builder.setNotExecuted(refusal.notExecuted);
-      builder.setRetryable(refusal.retryable);
+      writeRejection(results.initRejection(), refusal);
     };
 
     auto admitted = co_await admitRemoteInvocation(
         server, invocation, req->destinationEpoch, req->remainingMs, /*handleRelayHere=*/false,
-        [&]() { return !req->grantReturn.isWaiting(); });
+        [&]() { return !req->grantReturn.isWaiting() || requestLeaseEnded(invocation.requestLease); });
     if (admitted.outcome == RemoteInvocationAdmission::Outcome::REJECTED) {
       reject(*admitted.rejection);
       co_return;
@@ -13397,15 +13379,16 @@ public:
     auto credit = std::make_unique<coworkerd::NativeExecutionByteCredit>(
         memory, coworkerd::NativeExecutionBytes::INGRESS, coworkerd::INGRESS_CONTROL_BYTES);
     if (!credit->isAcquired()) {
+      server.observeRefusal(server.nodeResourceRefusal("node peer preparation memory", req->ingressRoot),
+          req->ingressRoot ? "peerIngress" : "peerBinding");
       results.setOutcome(Outcome::CAPACITY);
       co_return;
     }
-    auto controlLease = req->hasCallerLease ? std::make_shared<coworkerd::RequestLease>(server.clock()) : nullptr;
     try {
       auto targetKey = admitted.version->key();
       auto prepared = server.prepareForwarded(std::move(admitted.version), req->treeId, req->parentInvocationId,
           req->depth, req->expiresAtMonotonicMs, req->callSequence, req->orderSequence,
-          pins, slot, req->ingressRoot, req->ingressServerId, admitted.check, controlLease);
+          pins, slot, req->ingressRoot, req->ingressServerId, admitted.check, invocation.requestLease);
       auto grant = server.releasePeerExecution(prepared);
       if (!grant) {
         // Non-transferable preparations stay on CONTROL via legacyPeer with the
@@ -13415,7 +13398,7 @@ public:
         co_return;
       }
       auto control = rpc::PeerExecutionControl::Client(kj::heap<PeerExecutionControlServer>(
-          server, headerTable, factory, slot, std::move(controlLease),
+          server, headerTable, factory, slot,
           req->treeId, req->parentInvocationId, std::move(targetKey), req->ingressRoot, std::move(credit)));
       const auto published = req->grantReturn.publish(std::move(*grant));
       if (published == coworkerd::ExecutionGrantHandoff::Published::ACCEPTED) {
@@ -13423,15 +13406,29 @@ public:
         results.setControl(kj::mv(control));
         co_return;
       }
+      if (published == coworkerd::ExecutionGrantHandoff::Published::CANCELLED) {
+        slot->notExecuted = true;
+        slot->rejectionCode = "LEASE_EXPIRED";
+        slot->rejectionReason = "the direct caller is gone";
+        slot->decide(false);
+      } else if (published == coworkerd::ExecutionGrantHandoff::Published::NO_MEMORY) {
+        slot->notExecuted = true;
+        slot->rejectionCode = "OVERLOADED";
+        slot->rejectionReason = "node peer preparation memory";
+        slot->decide(false);
+      }
       grant.reset();
       server.drainExecutionReports();
       switch (published) {
         case coworkerd::ExecutionGrantHandoff::Published::ACCEPTED:
           KJ_UNREACHABLE;
         case coworkerd::ExecutionGrantHandoff::Published::NO_MEMORY:
+          server.observeRefusal(server.nodeResourceRefusal("node peer preparation memory", req->ingressRoot),
+              req->ingressRoot ? "peerIngress" : "peerBinding");
           results.setOutcome(Outcome::CAPACITY);
           co_return;
         case coworkerd::ExecutionGrantHandoff::Published::CANCELLED:
+          server.rejectExpiredLease("the direct caller is gone");
           reject(server.refusal("LEASE_EXPIRED", "the direct caller is gone", 410, req->ingressRoot));
           co_return;
         case coworkerd::ExecutionGrantHandoff::Published::ALREADY_SETTLED:

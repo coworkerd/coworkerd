@@ -143,7 +143,6 @@ struct PeerInvocationRequest {
   std::string entrypoint;
   bool preferIdle = false;
   bool webSocketUpgrade = false;
-  bool hasCallerLease = false;
   ExecutionGrantHandoff::Sender grantReturn;
   std::unique_ptr<NativeExecutionByteCredit> memory;
 };

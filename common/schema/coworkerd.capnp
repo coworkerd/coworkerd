@@ -1416,10 +1416,8 @@ interface PeerExecutionControl {
   runtimeFailure @2 (responseStatus :UInt16, type :IngressExecutionControl.FailureType,
                      detail :Text, code :Text)
       -> (http :HttpService);
-  callerLeaseDrain @3 (remainingMs :Float64, abandoned :Bool) -> ();
-  callerLeaseEnd @4 () -> ();
-  finishHttp @5 () -> ();
-  cancelBeforeOpen @6 () -> (rejection :InvocationRejection);
+  finishHttp @3 () -> ();
+  cancelBeforeOpen @4 () -> (rejection :InvocationRejection);
 }
 
 # Node-internal only: on a private socket pair between a non-control loop and
@@ -1434,7 +1432,7 @@ interface PeerControl {
           responseHeaders :List(PeerHeader), fence :PeerSessionFence);
   managementHttp @3 () -> (http :HttpService);
   legacyPeer @4 (authenticated :Bool, capabilities :UInt64) -> (peer :PeerServer);
-  preparePeerInvocation @5 (ticket :UInt64)
+  preparePeerInvocation @5 (ticket :UInt64, callerLease :CallerLease)
       -> (outcome :PeerPreparationOutcome, rejection :InvocationRejection,
           control :PeerExecutionControl) $Cxx.allowCancellation;
   enum PeerPreparationOutcome {

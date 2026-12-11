@@ -89,7 +89,7 @@ struct InvocationSocketBudget {
   const uint64_t acceptedStreamReserve;
 private:
   uint64_t acceptedFromReserveLocked() const {
-    return std::min(acceptedStreamReserve, counts[1] + counts[2] + counts[3]);
+    return std::min(acceptedStreamReserve, counts[1] + counts[2] + counts[3] + counts[5] + counts[6]);
   }
   uint64_t remainingLocked(uint64_t acceptedFromReserve) const {
     return remainingBudget(limit, usedLocked(acceptedFromReserve));

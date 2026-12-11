@@ -224,6 +224,10 @@ public:
   }
   // Called only on the control owner, including the final drain flush.
   virtual void observeForwardingRefusals(uint64_t count) = 0;
+  virtual void observePeerForwardingRefusals(uint64_t ingressCount, uint64_t bindingCount) {
+    (void)ingressCount;
+    (void)bindingCount;
+  }
   virtual kj::Promise<void> requestSelected(std::shared_ptr<const SelectedIngressRequest> selected,
       kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) = 0;
