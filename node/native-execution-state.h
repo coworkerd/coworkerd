@@ -80,6 +80,7 @@ struct NativeExecutionState {
   const bool ordinaryCpuHeadroom;
   const std::shared_ptr<NativeExecutionLifetime> lifetime;
   void noteNativeAdmitted() const { if (admitted) admitted(); }
+  // The open ended before any of it was submitted to the process.
   void noteNeverSent() const { if (neverSent) neverSent(); }
   // Receipt observation may outlive the waiting request/operation. Retain only
   // owner-local diagnostic storage and its value publisher, not lifecycle state
