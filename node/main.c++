@@ -1771,9 +1771,9 @@ public:
         coworkerd::InvocationLeases::SocketMessage::RENEWED)
       ++renewedLeases;
   }
-  // Closing the connection ends its Binding call tree, including pending calls.
-  void releaseLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
-    leases.releaseSocket(invocationId, generation);
+  // A connection ends like HTTP: registered work has one bounded drain.
+  void releaseLease(const std::string& invocationId, InvocationLeaseGeneration generation, bool abandoned) {
+    leases.releaseSocket(invocationId, generation, monotonicTimeMs(), abandoned);
   }
   bool holdsSocketLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
     const auto* lease = leases.find(invocationId);
@@ -4533,7 +4533,7 @@ public:
   struct Hooks {
     std::function<void()> message;           // each message toward the Worker
     std::function<std::string()> limitCode;  // the code a limit ended the request with, "" when none did
-    std::function<void()> ended;
+    std::function<void(bool)> ended;         // true when the client transport was lost without a close frame
     bool propagateAbruptClose = false;
   };
   WebSocketRelay(WebSocketRegistry& registry, kj::Timer& timer, WebSocketRegistry::Role role, Identity identity,
@@ -4568,7 +4568,7 @@ public:
         if (alsoIngress) log("close", WebSocketRegistry::Role::INGRESS);
       }
     }
-    if (hooks.ended) hooks.ended();
+    if (hooks.ended) hooks.ended(!outerClosed && (outerBroken || cause == "ingress-lost"));
     if (managedInput && managedInput->local && managedInput->local->committed) {
       managedInput->local->closedFulfiller->fulfill();
     }
@@ -5508,7 +5508,9 @@ public:
       if (process->cpuLimitExceeded()) return "CPU_LIMIT_EXCEEDED";
       return {};
     };
-    hooks.ended = [&server, invocation, leaseGeneration]() { server.releaseLease(invocation, leaseGeneration); };
+    hooks.ended = [&server, invocation, leaseGeneration](bool abandoned) {
+      server.releaseLease(invocation, leaseGeneration, abandoned);
+    };
     hooks.propagateAbruptClose = true;
     slot->report(101, "");
     auto pipe = kj::newWebSocketPipe();
