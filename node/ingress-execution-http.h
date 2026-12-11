@@ -4,6 +4,7 @@
 #include "execution-http.h"
 #include "rpc-error.h"
 #include <chrono>
+#include <map>
 
 namespace coworkerd {
 
@@ -16,7 +17,8 @@ public:
   class Reservation {
     friend class IngressExecutionHttp;
     explicit Reservation(std::shared_ptr<NativeExecutionByteBudget> memory)
-        : credit(std::move(memory), NativeExecutionBytes::INGRESS, CLIENT_BYTES) {}
+        : budget(memory), credit(std::move(memory), NativeExecutionBytes::INGRESS, CLIENT_BYTES) {}
+    std::shared_ptr<NativeExecutionByteBudget> budget;
     NativeExecutionByteCredit credit;
   };
   static std::unique_ptr<Reservation> tryReserve(std::shared_ptr<NativeExecutionByteBudget> memory) {
@@ -65,21 +67,33 @@ public:
   }
   void rpcEvent(v1::rpc::IngressExecutionControl::RpcEvent event, const std::string& code = {}) {
     using Event = v1::rpc::IngressExecutionControl::RpcEvent;
-    if (event == Event::CALL || event == Event::RELEASED) {
+    if (event == Event::CALL || event == Event::RELEASED || event == Event::FAILED) {
       KJ_REQUIRE(!rpcReleased, "RPC observation after release");
       if (event == Event::CALL) {
         KJ_REQUIRE(rpcCalls != UINT64_MAX, "RPC call counter overflow");
         ++rpcCalls;
-      } else rpcReleased = true;
+      } else if (event == Event::RELEASED) rpcReleased = true;
+      else {
+        KJ_REQUIRE(code.size() <= 128, "RPC failure code exceeds metadata limit");
+        auto found = rpcFailures.find(code);
+        if (found == rpcFailures.end()) {
+          // Retain this charge through the acknowledgement, including the map,
+          // encoded request and CONTROL's transient copy of the code.
+          auto credit = std::make_unique<NativeExecutionByteCredit>(memory->budget,
+              NativeExecutionBytes::BINDING, 512 + code.size());
+          KJ_REQUIRE(credit->isAcquired(), "node RPC failure observation memory");
+          found = rpcFailures.emplace(code, FailureCount{0, std::move(credit)}).first;
+        }
+        KJ_REQUIRE(found->second.count != UINT64_MAX, "RPC failure count overflow");
+        ++found->second.count;
+      }
       if (!rpcReporting && !rpcReportFailed) {
         rpcReporting = true;
         background.add(flushRpcCalls().attach(shared_from_this()));
       }
       return;
     }
-    auto request = control.rpcEventRequest();
-    request.setEvent(event); request.setCode(code.c_str());
-    background.add(request.send().ignoreResult().attach(shared_from_this()));
+    KJ_FAIL_REQUIRE("unexpected RPC observation");
   }
 
   // An open refusal is interpreted by CONTROL, never turned into a retry here.
@@ -143,11 +157,17 @@ private:
     for (;;) {
       const auto count = rpcCalls;
       const bool released = rpcReleased;
+      auto failures = std::exchange(rpcFailures, {});
       auto request = control.rpcEventRequest();
       request.setEvent(released ? Event::RELEASED : Event::CALL);
       request.setCalls(count);
+      auto encoded = request.initFailures(failures.size());
+      size_t index = 0;
+      for (const auto& [code, failure]: failures) {
+        encoded[index].setCode(code.c_str()); encoded[index].setCount(failure.count); ++index;
+      }
       co_await request.send();
-      if (released || (count == rpcCalls && !rpcReleased)) co_return;
+      if (released || (count == rpcCalls && !rpcReleased && rpcFailures.empty())) co_return;
     }
   }
   class Service final: public kj::HttpService {
@@ -238,6 +258,11 @@ private:
   kj::ForkedPromise<void> exit;
   uint64_t completedAt = 0;
   uint64_t rpcCalls = 0;
+  struct FailureCount {
+    uint64_t count;
+    std::unique_ptr<NativeExecutionByteCredit> credit;
+  };
+  std::map<std::string, FailureCount> rpcFailures;
   bool rpcReleased = false, rpcReporting = false, rpcReportFailed = false;
   bool openingWatched = false, wrapped = false, classified = false, completed = false, upgradeWithdrawn = false;
 };

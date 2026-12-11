@@ -224,12 +224,13 @@ export async function acceptingBindingUpgrade(cluster) {
         const reader = response.body.getReader();
         const first = await reader.read();
         assert.equal(first.done, false);
+        assert.deepEqual(JSON.parse(new TextDecoder().decode(first.value)), { status: 201, text: 'plain-body' });
         let finished = false;
         const tail = reader.read().then(value => { finished = true; return value; });
         await eventually('ordinary DO upgrade releases admission while its parent still streams', async () => {
           const state = await cluster.state(node);
           const child = state.executions.find(row => row.sequence > before && row.kind === 'durable');
-          assert.ok(child && child.httpStatus === 201, JSON.stringify(child));
+          assert.ok(child && child.dispatched && child.openAttempts?.[0]?.outcome === 'prepared', JSON.stringify(child));
           const durable = state.processes.entries.filter(entry => entry.processClass === 'durable');
           assert.equal(durable.length, 1);
           assert.equal(durable[0].admissionInFlight, 0, JSON.stringify(durable[0]));

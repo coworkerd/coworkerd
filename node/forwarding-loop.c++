@@ -257,7 +257,12 @@ public:
       case Event::FAILED: event = ExecutionRpcEvent::FAILED; break;
       default: KJ_FAIL_REQUIRE("unknown RPC observation");
     }
+    auto failures = params.getFailures();
+    for (auto failure: failures) {
+      KJ_REQUIRE(failure.getCode().size() <= 128 && failure.getCount() > 0, "invalid RPC failure count");
+    }
     policy->rpcEvent(event, failureCode(params.getCode()), params.getCalls());
+    for (auto failure: failures) policy->rpcFailure(failureCode(failure.getCode()), failure.getCount());
     return kj::READY_NOW;
   }
   kj::Promise<void> lateFailure(LateFailureContext context) override {

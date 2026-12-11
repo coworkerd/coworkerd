@@ -49,6 +49,9 @@ public:
   virtual void rpcEvent(ExecutionRpcEvent, const std::string&, uint64_t) {
     KJ_FAIL_REQUIRE("this preparation does not support JS RPC");
   }
+  virtual void rpcFailure(const std::string&, uint64_t) {
+    KJ_FAIL_REQUIRE("this preparation does not support JS RPC failures");
+  }
 };
 
 // Includes bounded failure text and the RPC server/control-block overhead.

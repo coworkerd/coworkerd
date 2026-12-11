@@ -1742,7 +1742,7 @@ public:
     rpcCalls += count;
     if (durableObject) rpcDurableCalls += count;
   }
-  void observeRpcFailure(const std::string& code) { ++rpcFailures[code]; }
+  void observeRpcFailure(const std::string& code, uint64_t count = 1) { rpcFailures[code] += count; }
   // A capability the node proxies for a caller: the target's entrypoint, and everything reached through it, which
   // the same membrane wraps. Held until the caller has let go of all of them.
   void observeRpcProxied() { ++rpcProxied; ++rpcHeld; }
@@ -10013,6 +10013,10 @@ public:
       case Event::FAILED:
         KJ_REQUIRE(rpcStarted); server.observeRpcFailure(code); break;
     }
+  }
+  void rpcFailure(const std::string& code, uint64_t count) override {
+    KJ_REQUIRE(rpcStarted);
+    server.observeRpcFailure(code, count);
   }
   kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure value) override {
     server.drainExecutionReports();

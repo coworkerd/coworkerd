@@ -1376,7 +1376,8 @@ interface IngressExecutionControl {
       -> (http :HttpService);
   responseDone @2 (observedAtNanos :Int64, completedAtUnixMs :UInt64) -> (accepted :Bool);
   lateFailure @3 (type :FailureType, detail :Text, completedAtUnixMs :UInt64, code :Text) -> (accepted :Bool);
-  rpcEvent @4 (event :RpcEvent, code :Text, calls :UInt64) -> ();
+  rpcEvent @4 (event :RpcEvent, code :Text, calls :UInt64, failures :List(RpcFailureCount)) -> ();
+  struct RpcFailureCount { code @0 :Text; count @1 :UInt64; }
   # Temporary Binding upgrade adapter; #438 removes it when the socket
   # registry moves. Reuses the prepared native HTTP capability, never opens.
   handoffUpgrade @5 (http :HttpService) -> (http :HttpService);
