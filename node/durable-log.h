@@ -354,8 +354,11 @@ public:
         appendPeerJournal;
   };
   DurableLog(Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
-      kj::LowLevelAsyncIoProvider& lowLevel, const MembershipView& membership, Hooks hooks);
+      kj::LowLevelAsyncIoProvider& lowLevel, MemberTable membership, Hooks hooks);
   ~DurableLog() noexcept(false);
+
+  // The members as the node knows them now. A pass that waits for something must not keep a reference into the old ones.
+  void setMembers(MemberTable members) { membership = std::move(members); }
 
   // The node's membership epoch, as its records carry it; set at registration and at every new epoch. Once it is
   // called no object opens under an earlier one. Resolves when the log writes under it, or under a still newer one.
@@ -1231,7 +1234,7 @@ private:
   kj::Network& network;
   kj::Timer& timer;
   kj::LowLevelAsyncIoProvider& lowLevel;
-  const MembershipView& membership;
+  MemberTable membership;
   Hooks hooks;
 
   // The epoch the log writes under, and the newest one it was told of, which it is changing to when they differ.

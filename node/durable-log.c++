@@ -1326,13 +1326,13 @@ private:
 };
 
 DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeConfig, kj::Network& networkParam,
-    kj::Timer& timerParam, kj::LowLevelAsyncIoProvider& lowLevelParam, const MembershipView& membershipParam,
+    kj::Timer& timerParam, kj::LowLevelAsyncIoProvider& lowLevelParam, MemberTable membershipParam,
     Hooks hooksParam)
     : settings(std::move(settingsParam)),
       network(networkParam),
       timer(timerParam),
       lowLevel(lowLevelParam),
-      membership(membershipParam),
+      membership(std::move(membershipParam)),
       hooks(std::move(hooksParam)) {
   settings.config.validate();
   if (const auto* v = std::getenv("COWORKERD_SLOW_FLUSH_FOR_TEST"); v != nullptr && *v != '\0') slowFlushForTest = v;

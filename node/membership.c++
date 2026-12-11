@@ -154,6 +154,7 @@ public:
 
   void onSuspects(SuspectsCallback callback) override { suspectsCallback = std::move(callback); }
   void ownSuspects(std::function<std::string()> callback) override { ownSuspectsCallback = std::move(callback); }
+  void onMembers(std::function<void()> callback) override { membersCallback = std::move(callback); }
   void onEpochChange(std::function<void()> callback) override { epochCallback = std::move(callback); }
 
   void setDurableProcesses(uint32_t count) override { state.durableProcesses = count; }
@@ -339,7 +340,7 @@ private:
   kj::Maybe<kj::Promise<void>> cadence;
   bool serving = false;
   std::function<void(std::string)> identityCallback;
-  std::function<void()> epochCallback;
+  std::function<void()> membersCallback, epochCallback;
   SuspectsCallback suspectsCallback;
   std::function<std::string()> ownSuspectsCallback;
   // (node, epoch) -> the ETag of its suspects object as this membership last read it.
@@ -593,6 +594,7 @@ private:
     publishExecutionIncarnation(state.epoch);
     std::cout << "[membership] registered node=" << serverId << " epoch=" << epoch << " address=" << config.advertisedAddress
               << " ttl-seconds=" << config.ttlSeconds << " attempts=" << attempt << std::endl;
+    if (membersCallback) membersCallback();
     if (epochCallback) epochCallback();
   }
 
@@ -848,6 +850,7 @@ private:
     state.members.swap(next);
     for (const auto& [id, member] : next) state.rememberForRecovery(member);
     for (const auto& [id, member] : state.members) state.rememberForRecovery(member);
+    if (membersCallback) membersCallback();
     // Control-plane address registrations ride the same members/ listing, read after the new member table is in place
     // so slow registration GETs never delay placement or takeover updates. During startup, a failed registration GET
     // (other than 404 or a malformed body) fails the start attempt so start() retries within its timeout.

@@ -142,18 +142,27 @@ private:
   double (*clock)();
 };
 
-// All access takes place on the Server's KJ event loop. Request handling only
-// reads this local view; it never waits for the authority.
-struct MembershipView {
-  std::string backend;
-  std::string epoch;
+// What the durable log knows of the membership. It gets a copy of its own whenever something of it changed (onMembers).
+struct MemberTable {
   // Only successfully held identities from this Membership instance belong here.
   // Re-registration retains them; a new Server process starts with an empty set.
   // (objectStore: an epoch that expired by this node's own clock stays held -- its stateless calls are served -- and is
   // never renewed: re-registration takes a new one.)
   std::set<std::string> heldEpochs;
+  uint32_t grantedTtlSeconds = 0, livenessGraceMs = 0, listIntervalMs = 0;
+  std::map<std::string, Member> members;
+  // Recovery may need a process that is no longer a live member. This is an address
+  // cache, never an authority for placement or a proof that a missing process died.
+  std::map<std::string, Member> recoveryMembers;
+  bool recoveryHistoryIncomplete = false;
+};
+
+// All access takes place on the Server's KJ event loop. Request handling only
+// reads this local view; it never waits for the authority.
+struct MembershipView: MemberTable {
+  std::string backend;
+  std::string epoch;
   std::string leaseStatus = "starting";
-  uint32_t grantedTtlSeconds = 0;
   bool leaseConnected = false;
   bool watchConnected = false;
   uint64_t registrations = 0;
@@ -169,11 +178,6 @@ struct MembershipView {
   std::string revokeStatus = "none";
   uint64_t revokedAtUnixMs = 0;
   uint64_t memberChanges = 0;
-  std::map<std::string, Member> members;
-  // Recovery may need a process that is no longer a live member. This is an address
-  // cache, never an authority for placement or a proof that a missing process died.
-  std::map<std::string, Member> recoveryMembers;
-  bool recoveryHistoryIncomplete = false;
   void rememberForRecovery(const Member& member);
   // Member keys whose value cannot be read (skipped: the other members are applied as usual), and how many
   // such values were skipped since this process started.
@@ -185,7 +189,7 @@ struct MembershipView {
 
   // ---- objectStore (the json() of the other backends leaves these out) ----
   std::string storeEndpoint, bucket, instance;
-  uint32_t heartbeatIntervalMs = 0, listIntervalMs = 0, livenessGraceMs = 0, clockSkewToleranceMs = 0, createSettleMs = 0;
+  uint32_t heartbeatIntervalMs = 0, clockSkewToleranceMs = 0, createSettleMs = 0;
   uint64_t heartbeatsWritten = 0, heartbeatFailures = 0, lists = 0, listFailures = 0, addressReads = 0;
   uint64_t lastHeartbeatAtUnixMs = 0, lastListAtUnixMs = 0, lastListMembers = 0, ignoredKeys = 0;
   // The Date of the store's answer to the last listing that applied (the store's clock): what the member table knows is
@@ -273,6 +277,8 @@ public:
   // objectStore: this node's bounded state summary (members/<nodeId>/<epoch>.summary) on ObjectStoreLane::SHARED,
   // under the same epoch/stop/identity guards as writeSuspects().
   virtual kj::Promise<void> writeSummary(std::string bytes) { return kj::READY_NOW; }
+  // objectStore: called when something of the MemberTable changed; before onEpochChange for what a new epoch changes.
+  virtual void onMembers(std::function<void()> callback) {}
   // objectStore: called when this process adopts a new membership epoch.
   virtual void onEpochChange(std::function<void()> callback) {}
   // objectStore: every live member's suspects object whose ETag changed since this membership last read it, once per

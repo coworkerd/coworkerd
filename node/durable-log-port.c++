@@ -15,7 +15,8 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
       events(std::move(eventsParam)),
       durableLog(std::move(settings), store, network, timer, lowLevel, membership, std::move(hooks)),
       commands(*this),
-      heartbeatSettled(toLog, [this]() { durableLog.leaseSettled(); }) {
+      heartbeatSettled(toLog, [this]() { durableLog.leaseSettled(); }),
+      table(toLog, [this](MemberTable&& members) { durableLog.setMembers(std::move(members)); }) {
   durableLog.setLease(std::move(lease), [this](uint64_t epoch) {
     toControl->send([this, epoch]() { events.leaseEnded(epoch); });
   });

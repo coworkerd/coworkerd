@@ -142,6 +142,25 @@ private:
   std::shared_ptr<State> state;
 };
 
+// The newest value of something that one side has and the other works with. One that was not delivered yet is replaced.
+// It is delivered before everything that is sent after set(): a question that relies on it finds it there.
+template <typename T>
+class MailboxValue {
+public:
+  MailboxValue(std::shared_ptr<LoopMailbox> mailbox, kj::Function<void(T&&)> func)
+      : value(std::make_shared<T>()),
+        signal(kj::mv(mailbox), [value = value, func = kj::mv(func)]() mutable { func(kj::mv(*value)); }) {}
+
+  void set(T next) {
+    *value = kj::mv(next);
+    signal.raise();
+  }
+
+private:
+  std::shared_ptr<T> value;
+  MailboxSignal signal;
+};
+
 // One question that was asked, shared by both sides. Each field belongs to one of them.
 template <typename T>
 struct MailboxQuestion {

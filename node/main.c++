@@ -13331,13 +13331,14 @@ int run(Launch launch) {
   }
 
   std::optional<coworkerd::NodeSummaryPublisher> summaryPublisher;
-  // The records of this node's Durable Object log carry its membership epoch, so the log follows a re-registration.
+  // The log works with a copy of the member table. Its records carry the node's epoch, so it follows a re-registration.
+  membership->onMembers([&logPort, &membership]() { logPort.setMembers(membership->view()); });
   const auto nodeEpoch = [&membership]() { return std::strtoull(membership->view().epoch.c_str(), nullptr, 10); };
   membership->onEpochChange([&logPort, &summaryPublisher, nodeEpoch]() {
     logPort.setNodeEpoch(nodeEpoch());
     if (summaryPublisher) summaryPublisher->notify();
   });
-  KJ_DEFER(membership->onEpochChange({}));
+  KJ_DEFER(membership->onMembers({}); membership->onEpochChange({}));
   // This machine's Durable Object files are judged and this node's own log read before anything is served.
   logPort.start(nodeEpoch()).wait(waitScope);
 

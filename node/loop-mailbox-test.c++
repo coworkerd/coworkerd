@@ -86,6 +86,21 @@ void signal() {
   KJ_REQUIRE(runs == 2);
 }
 
+void value() {
+  Fixture f;
+  std::vector<std::string> seen;
+  MailboxValue<std::string> cell(f.there, [&](std::string&& text) { seen.push_back(kj::mv(text)); });
+  cell.set("first");
+  f.there->send([&]() { seen.push_back("between"); });
+  cell.set("second");
+  f.there->send([&]() { seen.push_back("after"); });
+  f.io.waitScope.poll();
+  KJ_REQUIRE(seen == std::vector<std::string>({"second", "between", "after"}), "what is sent after a value finds it");
+  cell.set("third");
+  f.io.waitScope.poll();
+  KJ_REQUIRE(seen.back() == "third" && seen.size() == 4);
+}
+
 void question() {
   Fixture f;
   std::vector<std::string> released;
@@ -172,6 +187,7 @@ int main(int argc, char** argv) {
     else if (label == "turns") turns();
     else if (label == "closed") closed();
     else if (label == "signal") signal();
+    else if (label == "value") value();
     else if (label == "question") question();
     else if (label == "question-closed") questionClosed();
     else KJ_FAIL_REQUIRE("unknown mailbox test case", argv[1]);

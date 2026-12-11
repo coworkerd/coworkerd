@@ -43,6 +43,9 @@ public:
   // went with the epoch before, and before anything is asked under this one.
   void setNodeEpoch(uint64_t epoch);
 
+  // The members changed (Membership::onMembers).
+  void setMembers(const MemberTable& members) { table.set(members); }
+
   // The node holds the shard no longer; `shardEpoch` is the epoch that ended (DurableLog::shardGone). Before anybody
   // else can see it, the log has to refuse already: by the lease, by its own fence or because it has stopped.
   void shardGone(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, const std::string& reason,
@@ -64,6 +67,7 @@ private:
   kj::TaskSet commands;
   kj::Maybe<kj::ForkedPromise<void>> stopping;
   MailboxSignal heartbeatSettled;
+  MailboxValue<MemberTable> table;
   // Why the log cannot go on.
   kj::PromiseFulfillerPair<void> failed = kj::newPromiseAndFulfiller<void>();
 };
