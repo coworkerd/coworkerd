@@ -118,22 +118,22 @@ private:
 
 class NativeLeaseControl final: public v1::rpc::NativeLeaseControl::Server {
 public:
-  NativeLeaseControl(std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionState> operation,
+  NativeLeaseControl(std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionLifetime> lifetime,
       kj::Own<kj::PromiseFulfiller<void>> released, NativeRpcSession::Use session)
-      : session(std::move(session)), lease(std::move(lease)), operation(std::move(operation)), released(kj::mv(released)) {}
+      : session(std::move(session)), lease(std::move(lease)), lifetime(std::move(lifetime)), released(kj::mv(released)) {}
   ~NativeLeaseControl() noexcept(false) {
     if (released->isWaiting()) released->fulfill();
   }
   kj::Promise<void> whenEnded(WhenEndedContext) override {
-    return lease->whenClosed().then([operation = operation]() -> kj::Promise<void> {
-      if (operation->lifetime->isWebSocketUpgraded()) return kj::NEVER_DONE;
+    return lease->whenClosed().then([lifetime = lifetime]() -> kj::Promise<void> {
+      if (lifetime->isWebSocketUpgraded()) return kj::NEVER_DONE;
       return kj::READY_NOW;
     });
   }
 private:
   NativeRpcSession::Use session;
   std::shared_ptr<RequestLease> lease;
-  std::shared_ptr<NativeExecutionState> operation;
+  std::shared_ptr<NativeExecutionLifetime> lifetime;
   kj::Own<kj::PromiseFulfiller<void>> released;
 };
 
@@ -619,7 +619,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       if (lease && !threadedDurable) {
         auto release = kj::newPromiseAndFulfiller<void>();
         nativeLease = v1::rpc::NativeLeaseControl::Client(
-            kj::heap<NativeLeaseControl>(lease, operation, kj::mv(release.fulfiller), connection));
+            kj::heap<NativeLeaseControl>(lease, operation->lifetime, kj::mv(release.fulfiller), connection));
         ordinaryLeaseReleased = kj::mv(release.promise);
       }
       NativeExecutionEndpoint endpoint{};
