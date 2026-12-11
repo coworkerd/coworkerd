@@ -37,7 +37,8 @@ inline constexpr DurableHomePlan planDurableHomes(uint64_t processMemory,
 // Reserve only fixed process infrastructure. Actual execution sockets are
 // charged to the invocation descriptor budget when they are created.
 inline constexpr uint64_t poolDescriptors(uint64_t ordinaryGenerations, uint64_t durableGenerations) {
-  return 256 + (ordinaryGenerations + durableGenerations) * 128;
+  // Each durable parent writer also has a two-descriptor cross-owner wake pipe.
+  return 256 + (ordinaryGenerations + durableGenerations) * 128 + durableGenerations * 2;
 }
 
 inline constexpr uint64_t invocationSocketLimit(uint64_t softLimit, uint64_t fixed) {

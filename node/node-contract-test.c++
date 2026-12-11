@@ -1674,7 +1674,7 @@ void durableHomePlan() {
 
 void durableAdmissionBudget() {
   const auto descriptors = poolDescriptors(0, 1);
-  KJ_REQUIRE(descriptors == 256 + 128);
+  KJ_REQUIRE(descriptors == 256 + 128 + 2);
   const auto hardLimit = descriptors + OTHER_INGRESS_DESCRIPTORS + DESCRIPTORS_PER_WEBSOCKET;
   KJ_REQUIRE(planIngressDescriptors(0, hardLimit - 1, descriptors, 1).webSockets == 0);
   const auto minimal = planIngressDescriptors(0, hardLimit, descriptors, 1);
@@ -2631,7 +2631,7 @@ void ordinaryResourceAdmission() {
   KJ_REQUIRE(!descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "socket()", strerror(EAGAIN))));
 
   constexpr auto fixed = poolDescriptors(4, 1) + OTHER_INGRESS_DESCRIPTORS;
-  KJ_REQUIRE(invocationSocketLimit(65536, fixed) == 64384);
+  KJ_REQUIRE(invocationSocketLimit(65536, fixed) == 64382);
   InvocationSocketBudget sockets(3);
   KJ_REQUIRE(sockets.open(InvocationSocket::INGRESS));
   KJ_REQUIRE(sockets.open(InvocationSocket::BINDING));
