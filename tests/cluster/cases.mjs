@@ -1839,7 +1839,15 @@ async function durableProcessSelectionRefusal(cluster) {
     const snapshot = await cluster.state(owner);
     assertDurableResourceAdmission(snapshot);
     const { processes } = snapshot;
-    assert.equal(processes.nativeExecutionMemory.attemptBytes, retained * 4096);
+    const memory = processes.nativeExecutionMemory;
+    const loops = Number(cluster.nodeEnvironment?.(owner)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+    assert.equal(memory.durableAttemptRecordBytes, 4096);
+    assert.ok(Number.isSafeInteger(memory.mailboxAttemptRecordBytes) && memory.mailboxAttemptRecordBytes > 0);
+    // A retained receiving HTTP service also keeps its prepaid native reports,
+    // CONTROL report owner and synchronized client state. Count their declared
+    // charges exactly; CONTROL's legacy durable service retains only the call.
+    const bytesPerAttempt = memory.durableAttemptRecordBytes + (loops ? memory.mailboxAttemptRecordBytes : 0);
+    assert.equal(memory.attemptBytes, retained * bytesPerAttempt);
     const durable = processes.entries.find(entry => entry.processClass === 'durable');
     const ordinary = processes.entries.find(entry => entry.processClass === 'ordinary');
     assert.equal(durable.state, 'ready');

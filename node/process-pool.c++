@@ -1357,12 +1357,16 @@ template <typename T> uint32_t processClassCode(const T& p) { return p.durable ?
 
 // This receiver and its weak ProcessCalls remain on CONTROL. Transport sources
 // know only their reserved identities/values, not this map or its callbacks.
+constexpr uint64_t DURABLE_ATTEMPT_RECORD_BYTES = 4096;
+
 class ControlNativeStarts {
   using Owner = ControlNativeExecution<ProcessCall>;
 public:
+  static constexpr uint64_t OWNER_BYTES = sizeof(Owner) + 256;
+  static constexpr uint64_t RECORD_BYTES = NativeStartReports::RECORD_BYTES + OWNER_BYTES;
   explicit ControlNativeStarts(std::shared_ptr<NativeExecutionByteBudget> memory): reports(std::move(memory)) {}
   std::optional<NativeStartReports::Sender> reserve(const std::shared_ptr<ProcessCall>& call, uint64_t lease) {
-    auto sender = reports.reserve(call->invocationSequence, lease, call->generation, sizeof(Owner) + 256);
+    auto sender = reports.reserve(call->invocationSequence, lease, call->generation, OWNER_BYTES);
     if (!sender) return {};
     const auto id = sender->identity();
     pending.emplace(id.ticket, std::make_shared<Owner>(id, call));
@@ -3795,9 +3799,8 @@ std::shared_ptr<ProcessCall> ProcessPool::admitDurableAttempt(std::shared_ptr<Pr
   // Holds the call record, identity strings and associated map entries until the
   // last reference to the call is released. Pending registration and wire
   // envelopes have their own charges.
-  constexpr uint64_t ATTEMPT_BYTES = 4096;
   auto memory = kj::heap<NativeExecutionByteCredit>(
-      impl->sharedMemory, NativeExecutionBytes::ATTEMPT, ATTEMPT_BYTES);
+      impl->sharedMemory, NativeExecutionBytes::ATTEMPT, DURABLE_ATTEMPT_RECORD_BYTES);
   if (!memory->isAcquired()) throw DurableAttemptMemoryRefused{};
   auto call = std::shared_ptr<ProcessCall>(new ProcessCall(std::move(process), kj::mv(memory)));
   ++impl->durableDispatches;
@@ -4353,6 +4356,9 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"sessionBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::SESSION)]
       << ",\"openBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::OPEN)]
       << ",\"attemptBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)]
+      << ",\"durableAttemptRecordBytes\":" << DURABLE_ATTEMPT_RECORD_BYTES
+      << ",\"mailboxAttemptRecordBytes\":" <<
+          ControlNativeStarts::RECORD_BYTES + ExecutionClientState::recordBytes()
       << ",\"bulkSendBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::BULK_SEND)]
       << ",\"bulkReceiveBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::BULK_RECEIVE)]
       << ",\"ingressBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::INGRESS)]
