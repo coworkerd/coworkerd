@@ -3266,14 +3266,14 @@ void DurableLog::takeRecord(Channel& channel, LogRecord&& record, uint64_t reque
   }
   // A record of an epoch whose lease is gone is refused before it enters the log (one that waits for a heartbeat
   // in flight is taken; its confirmation waits). The same reading times the confirmation.
-  const auto takenAtMs = leaseClockMs();
-  if (const auto lease = leaseOf(takenAtMs);
-      lease.verdict == LeaseTracker::Verdict::EXPIRED || lease.verdict == LeaseTracker::Verdict::NOT_HELD) {
+  const auto judgment = judgeLease();
+  if (judgment.verdict == LeaseTracker::Verdict::EXPIRED || judgment.verdict == LeaseTracker::Verdict::NOT_HELD) {
     ++leaseRefusals;
     if (request) answer(channel, request, ACK_UNAVAILABLE);
-    loseLease(lease);
+    loseLease(judgment);
     return;
   }
+  const auto takenAtMs = judgment.atMs;
   record.nodeSeq = nextSeq + 1;
   record.nodeEpoch = nodeEpoch;
   record.shard = object->shard;
@@ -3876,15 +3876,14 @@ void DurableLog::checkConfirmations() {
   // The lease, judged by a reading of its clock taken just before each answer -- after the local flush above, with
   // nothing that waits between it and the answer. A peer's acknowledgement never overrides it. Waiting for a heartbeat
   // in flight leaves the records unconfirmed until it settles or its end passes; a lost lease refuses them all.
-  LeaseTracker::Judgment lease{LeaseTracker::Verdict::HELD, 0, ""};
+  NodeLease::Judgment judgment{{LeaseTracker::Verdict::HELD, 0, ""}};
   for (auto sequence : done) {
     auto found = inFlight.find(sequence);
     if (found == inFlight.end()) continue;
-    const auto now = leaseClockMs();
-    lease = leaseOf(now);
-    if (lease.verdict != LeaseTracker::Verdict::HELD) break;
+    judgment = judgeLease();
+    if (judgment.verdict != LeaseTracker::Verdict::HELD) break;
     const auto& flight = found->second;
-    const auto took = now - flight.sentAtMs;
+    const auto took = judgment.atMs - flight.sentAtMs;
     // A multipart request is answered once, by its final record, after marking
     // the entire transaction confirmed in the same lease-checked turn.
     const auto group = flight.part ? multipart.find(sequence) : multipart.end();
@@ -3905,25 +3904,24 @@ void DurableLog::checkConfirmations() {
     }
     if (channel != channels.end()) answer(channel->second, request, ACK_OK);
   }
-  if (lease.verdict == LeaseTracker::Verdict::WAIT) {
+  if (judgment.verdict == LeaseTracker::Verdict::WAIT) {
     ++leaseWaits;
-    wakeForLease(lease.untilMs);
-  } else if (lease.verdict != LeaseTracker::Verdict::HELD) {
-    loseLease(lease);
+    wakeForLease(judgment.untilMs);
+  } else if (judgment.verdict != LeaseTracker::Verdict::HELD) {
+    loseLease(judgment);
   }
 }
 
-LeaseTracker::Judgment DurableLog::leaseOf(double nowMs) {
-  if (!leaseCheck) return {LeaseTracker::Verdict::HELD, 0, ""};
-  return leaseCheck(nodeEpoch, nowMs);
+NodeLease::Judgment DurableLog::judgeLease() const {
+  if (lease) return lease->judge(nodeEpoch);
+  return {{LeaseTracker::Verdict::HELD, 0, ""}, leaseClockMs()};
 }
 
 // Every record still waiting is refused (ACK_UNAVAILABLE, the write's STORAGE_UNAVAILABLE) and excluded the way any
-// unconfirmed write is; confirmed records and the peers' valid tails stay. Then, once, the node stops holding its
-// shards -- only when the expired epoch is the membership's current one: an older epoch's shards were given up when it
-// expired, and the shards a newer epoch took before this log followed it (setNodeEpoch) are that epoch's. A current
-// epoch not held yet (NOT_HELD) gives up nothing here; the membership's expiry check decides it.
-void DurableLog::loseLease(const LeaseTracker::Judgment& judgment) {
+// unconfirmed write is; confirmed records and the peers' valid tails stay. Then, once, the membership learns that the
+// lease of this epoch ended. Whether that gives up any shard is its decision: an older epoch's went when that epoch
+// expired. A current epoch not held yet (NOT_HELD) is not announced; the membership's expiry check decides it.
+void DurableLog::loseLease(const NodeLease::Judgment& judgment) {
   const bool first = leaseLostEpoch != nodeEpoch;
   if (judgment.verdict == LeaseTracker::Verdict::EXPIRED) leaseLostEpoch = nodeEpoch;
   std::set<std::string> names;
@@ -3940,9 +3938,7 @@ void DurableLog::loseLease(const LeaseTracker::Judgment& judgment) {
   }
   for (const auto& name : names)
     if (auto* object = objectOf(name)) isolateObjectPending(*object, "the node's membership lease ended before confirmation");
-  if (first && judgment.verdict == LeaseTracker::Verdict::EXPIRED && std::to_string(nodeEpoch) == membership.epoch &&
-      leaseLostHook)
-    leaseLostHook(judgment.reason);
+  if (first && judgment.verdict == LeaseTracker::Verdict::EXPIRED && leaseEnded) leaseEnded(nodeEpoch);
 }
 
 // A WAIT is judged again when a heartbeat settles (leaseSettled) and at the earliest end it named.
@@ -6098,6 +6094,8 @@ DurableLog::ObjectReady DurableLog::prepareObjectDispatch(
     Object* object, const ObjectIdentity& identity, const std::string& target, std::string_view definition) {
   if ((startupAttempted && !startupReady) || epochChanging || recoveryWriteFailed)
     return {false, 503, "STORAGE_UNAVAILABLE", "the node's recovery log is not ready"};
+  if (judgeLease().verdict == LeaseTracker::Verdict::EXPIRED)
+    return {false, 503, "DO_OWNER_EXPIRED", "this node's membership expired: it holds no shard until it registers again"};
   if (ownerFenced(identity.namespaceId, identity.shard, identity.shardEpoch) ||
       (object != nullptr && (object->shardEpoch != identity.shardEpoch || object->state == ObjectState::GONE)))
     return {false, 409, "DO_SHARD_EPOCH_MISMATCH", "the object's shard ownership changed before dispatch"};

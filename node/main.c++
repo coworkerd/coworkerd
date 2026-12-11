@@ -27,6 +27,7 @@
 #include "support.h"
 #include "membership.h"
 #include "durable-log.h"
+#include "durable-log-port.h"
 #include "alarm-schedule.h"
 #include "durable-tail-rpc.h"
 #include "durable-transaction.h"
@@ -13061,13 +13062,13 @@ int run(Launch launch) {
   // The objects' data: every commit's frames go to this node's replicator, which has K peers confirm them, puts them
   // on the object store as segments, and rebuilds an object from that history when this node takes its shard over
   // (node/durable-log.h).
-  coworkerd::DurableLog durableLog({server.placementConfig().serverId, membership->view().instance, launch.stackDirectory,
+  coworkerd::DurableLogPort logPort({server.placementConfig().serverId, membership->view().instance, launch.stackDirectory,
       server.placementConfig().durableLog,
       membership->view().backend == "objectStore" && runtime.durableProcesses() > 0,
       uint32_t(uint64_t(server.placementConfig().membership.ttlSeconds) * 1000 +
           server.placementConfig().membership.livenessGraceMs), server.placementConfig().peerTimeoutMs},
       server.placementConfig().desiredState.objectStore, io.provider->getNetwork(), timer, *io.lowLevelProvider,
-      membership->view(),
+      membership->view(), membership->lease(),
       {[&peerForwarder, &membership](std::string nodeId, uint64_t ownerEpoch, uint64_t firstSeq) {
          return peerForwarder.openDurableLog(std::move(nodeId),
              ownerEpoch, membership->view().instance, firstSeq);
@@ -13082,7 +13083,9 @@ int run(Launch launch) {
                    << jsonEscape(server.placementConfig().serverId) << "\",\"processesReset\":" << killed
                    << ",\"reason\":\"" << jsonEscape(reason) << "\"}" << std::endl;
          co_return;
-       }});
+       }},
+      {[&membership](uint64_t epoch) { membership->leaseEnded(epoch); }});
+  auto& durableLog = logPort.log();
   // The alarms of the objects whose shards this node holds (node/alarm-schedule.h).
   coworkerd::AlarmSchedule alarmSchedule({server.placementConfig().serverId, launch.stackDirectory,
       server.placementConfig().durableLog, durableLog.enabled()}, server.placementConfig().desiredState.objectStore,
@@ -13119,20 +13122,17 @@ int run(Launch launch) {
     server.webSockets().goAwayShard(namespaceId, shard);
     durableLog.shardGone(namespaceId, shard, reason, alarmSchedule.shardGone(namespaceId, shard));
   });
-  // The lease of this node's epoch is judged next to every confirmation (node/durable-log.h). Once it ends --
-  // judged there, at a heartbeat or by the membership's expiry check -- the shards are given up at once, synchronously,
-  // after the refused records were answered; watchShardOwnership then closes their objects' facets.
+  // The lease of this node's epoch ended -- found next to a confirmation (Events::leaseEnded), at a heartbeat or by the
+  // membership's own check. It was closed first, so nothing is confirmed under that epoch any more. The shards are
+  // given up here, in one turn; watchShardOwnership then closes their objects' facets.
   uint32_t leaseDroppedShards = 0;
   auto loseShards = [&shards, &membership, &leaseDroppedShards]() {
     if (shards.heldCount() == 0) return;
     leaseDroppedShards += shards.dropAll(membership->view().identityTaken ? "identity-taken" : "membership-expired");
   };
-  durableLog.setLeaseHooks(
-      [&membership](uint64_t epoch, double nowMs) { return membership->checkLease(epoch, nowMs); },
-      [loseShards](std::string) { loseShards(); });
-  membership->onLease([&durableLog, loseShards](uint64_t, bool lost) {
+  membership->onLease([&logPort, loseShards](uint64_t, bool lost) {
     if (lost) loseShards();
-    else durableLog.leaseSettled();
+    else logPort.leaseSettled();
   });
   // A shard taken: the alarms its objects had scheduled are read from their hints, so the node that lost it does not
   // take its objects' alarms with it (node/alarm-schedule.h).

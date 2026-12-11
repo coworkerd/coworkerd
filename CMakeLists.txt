@@ -143,6 +143,7 @@ add_library(coworkerd-node OBJECT
   node/membership.c++
   node/durable-shards.c++
   node/durable-log.c++
+  node/durable-log-port.c++
   node/durable-tail-rpc.c++
   node/peer-journal.c++
   node/peer-journal-worker.c++
@@ -232,6 +233,7 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   ${DURABLE_TAIL_TEST_HEADERS}
   node/memory-watermark.c++
   node/durable-log.c++
+  node/durable-log-port.c++
   node/durable-tail-rpc.c++
   node/peer-journal.c++
   node/peer-journal-worker.c++
@@ -384,7 +386,8 @@ add_test(NAME durable-restored-tail-negative-controls COMMAND coworkerd-durable-
 # Freed memory is overwritten, so that a load touching its destroyed cache fails this test instead of passing by luck.
 set_tests_properties(durable-segment-cache PROPERTIES ENVIRONMENT "MALLOC_PERTURB_=165")
 add_test(NAME durable-lease-tracker COMMAND coworkerd-durable-channel-test lease-tracker)
-foreach(case held expired stale-timer slow-flush rotate completion-error wait wait-expired old-epoch not-held)
+foreach(case held expired stale-timer slow-flush closed-elsewhere rotate completion-error wait wait-expired old-epoch
+    not-held)
   add_test(NAME durable-lease-${case} COMMAND coworkerd-durable-channel-test lease-confirm ${case})
 endforeach()
 foreach(case raise unverified old-ask coalesce outage)
@@ -476,7 +479,8 @@ endforeach()
 add_executable(coworkerd-membership-test EXCLUDE_FROM_ALL node/membership-test.c++ node/membership.c++)
 target_include_directories(coworkerd-membership-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
 target_link_libraries(coworkerd-membership-test PRIVATE common)
-foreach(case control-plane-member-order control-plane-startup-retry)
+foreach(case control-plane-member-order control-plane-startup-retry lease-ended-event lease-closed-before-removal
+    lease-judged-by-two-threads)
   add_test(NAME node-membership-${case} COMMAND coworkerd-membership-test ${case})
   set_tests_properties(node-membership-${case} PROPERTIES TIMEOUT 30)
 endforeach()

@@ -378,15 +378,13 @@ public:
       const std::string&, uint32_t, uint64_t, uint64_t)> hook) {
     predecessorEpochHook = std::move(hook);
   }
-  // The membership lease of this log's epoch. `check` judges it at a reading of
-  // the lease clock: every record is judged as it is taken and again just before its confirmation is answered, after
-  // any local flush, with nothing that waits in between. `lost` is called, synchronously and after the refused records
-  // were answered and excluded, when the lease is lost: the node stops holding its shards at once. Without the hooks
-  // (tests that build the log alone) the lease is held.
-  void setLeaseHooks(std::function<LeaseTracker::Judgment(uint64_t epoch, double nowMs)> check,
-      std::function<void(std::string reason)> lost) {
-    leaseCheck = std::move(check);
-    leaseLostHook = std::move(lost);
+  // The membership lease of this log's epoch. Every record is judged as it is taken and again just before its
+  // confirmation is answered, after any local flush, with nothing that waits in between. `ended` is called once for an
+  // epoch whose lease ended, after the refused records were answered and excluded; it must not call the log back. None
+  // (the file membership, and tests that build the log alone): the lease is held.
+  void setLease(std::shared_ptr<NodeLease> nodeLease, std::function<void(uint64_t epoch)> ended) {
+    lease = std::move(nodeLease);
+    leaseEnded = std::move(ended);
   }
   // A heartbeat of the current epoch settled: confirmations that waited for it are judged again.
   void leaseSettled();
@@ -970,8 +968,8 @@ private:
   uint32_t peerCount() const;
   void onPeerAck(const std::string& nodeId, uint64_t accepted);
   void checkConfirmations();
-  LeaseTracker::Judgment leaseOf(double nowMs);
-  void loseLease(const LeaseTracker::Judgment& judgment);
+  NodeLease::Judgment judgeLease() const;
+  void loseLease(const NodeLease::Judgment& judgment);
   void wakeForLease(double untilMs);
   // COWORKERD_SLOW_FLUSH_FOR_TEST names a file; a confirmation flush that finds it sleeps the milliseconds it holds,
   // once, and removes it. Without the variable nothing is read.
@@ -1360,8 +1358,8 @@ private:
   std::function<void(const ObjectIdentity&, std::string_view)> actorResetHook;
   std::function<void(const ObjectIdentity&, uint32_t)> facetDeletedHook;
   uint64_t ownerFenceEvents = 0;
-  std::function<LeaseTracker::Judgment(uint64_t epoch, double nowMs)> leaseCheck;
-  std::function<void(std::string reason)> leaseLostHook;
+  std::shared_ptr<NodeLease> lease;
+  std::function<void(uint64_t epoch)> leaseEnded;
   // The log epoch whose lease was lost (its records are refused), and the pending wake of a WAIT.
   uint64_t leaseLostEpoch = 0, leaseWakeGeneration = 0;
   double leaseWakeAtMs = 0;

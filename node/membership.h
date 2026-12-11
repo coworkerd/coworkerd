@@ -5,6 +5,7 @@
 
 #include "config.h"
 #include "object-state.h"
+#include "support.h"
 
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
@@ -14,6 +15,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -101,6 +103,43 @@ private:
   double okSentMs = 0, okSlotMs = 0, lastNowMs = 0, lastSentSlotMs = -1;
   const char* reason = "";
   std::map<uint64_t, Pending> pending;
+};
+
+// The lease of this process's epochs as both sides of a confirmation use it: the membership renews and closes it, the
+// durable log judges it beside each confirmation. Every call takes the lock and reads the lease clock inside it. A
+// reading taken before the lock could be older than the one the last caller judged by, and the tracker would take that
+// for a clock that went back. Under the lock there is the reading, the comparison and nothing that can wait or write.
+//
+// A closed epoch is never held again. So a judgment is either earlier than the closing or EXPIRED, and whatever shows
+// the loss to other nodes has to come after the closing.
+class NodeLease {
+public:
+  NodeLease(double ttlMs, double intervalMs, double (*clock)() = leaseClockMs): tracker(ttlMs, intervalMs), clock(clock) {}
+  KJ_DISALLOW_COPY_AND_MOVE(NodeLease);
+
+  struct Judgment: LeaseTracker::Judgment {
+    double atMs = 0;  // the reading it was judged by
+  };
+  Judgment judge(uint64_t epoch);
+  void close(uint64_t epoch, const char* reason);
+
+  void begin(uint64_t epoch);
+  // A heartbeat goes out now, for the slot LeaseTracker::slotFor names. Its id, or 0: the epoch is closed.
+  uint64_t sent(uint64_t epoch, bool onCadence, double lateMs, double sinceRenewedSlotMs);
+  bool settled(uint64_t id, bool ok);
+  void forget(uint64_t id);
+
+  struct Summary {
+    bool closed = false;
+    const char* reason = "";
+    uint64_t closings = 0, lateSuccesses = 0;
+  };
+  Summary summary(uint64_t epoch) const;
+
+private:
+  mutable std::mutex mutex;
+  LeaseTracker tracker;
+  double (*clock)();
 };
 
 // All access takes place on the Server's KJ event loop. Request handling only
@@ -245,12 +284,11 @@ public:
   // objectStore: the durable processes this node runs, announced in its heartbeats (set before start()).
   virtual void setDurableProcesses(uint32_t count) {}
   virtual void setPeerCapabilities(PeerCapabilities capabilities) {}
-  // The lease of `epoch` at `nowMs` on the lease clock (LeaseTracker::judge; an EXPIRED current epoch is fenced and
-  // marked selfExpired). It calls nothing back, so a caller in the middle of its own work may use it. The file
-  // membership has no lease: HELD.
-  virtual LeaseTracker::Judgment checkLease(uint64_t epoch, double nowMs) {
-    return {LeaseTracker::Verdict::HELD, 0, ""};
-  }
+  // The lease the durable log judges its confirmations by. The file membership has none: its epoch is always held.
+  virtual std::shared_ptr<NodeLease> lease() { return nullptr; }
+  // The durable log found the lease of `epoch` ended, which closed it. Marks the epoch expired and calls onLease, as
+  // the membership's own check does, and does nothing when the epoch is no longer the current one or is marked already.
+  virtual void leaseEnded(uint64_t epoch) {}
   // objectStore: called synchronously, from the membership's own tasks, when the current epoch stops being held
   // (`lost`: it expired, or another process took the id) and whenever one of its heartbeats settles (a WAIT is decided).
   virtual void onLease(std::function<void(uint64_t epoch, bool lost)> callback) {}

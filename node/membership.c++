@@ -112,7 +112,8 @@ public:
       : config(std::move(config)), serverId(std::move(serverId)), store(storeConfig, network, timer), timer(timer),
         startedAtUnixMs(nowUnixMs()), lastHeartbeatOk(timer.now()), lastHeartbeatOkDue(timer.now()), lastListOk(timer.now()),
         startupDeadline(timer.now()),
-        lease(double(uint64_t(this->config.ttlSeconds) * 1000), double(this->config.heartbeatIntervalMs)) {
+        nodeLease(std::make_shared<NodeLease>(double(uint64_t(this->config.ttlSeconds) * 1000),
+            double(this->config.heartbeatIntervalMs))) {
     std::array<unsigned char, 16> random;
     KJ_REQUIRE(RAND_bytes(random.data(), random.size()) == 1, "cannot name this membership's instance");
     for (auto byte : random) { instance += "0123456789abcdef"[byte >> 4]; instance += "0123456789abcdef"[byte & 15]; }
@@ -137,12 +138,13 @@ public:
 
   void onLease(std::function<void(uint64_t epoch, bool lost)> callback) override { leaseCallback = std::move(callback); }
 
-  // Judged by the caller's reading of the lease clock; an expired current epoch is fenced and marked, nothing is
-  // called back (the caller is in the middle of its own work: it acts on the verdict itself).
-  LeaseTracker::Judgment checkLease(uint64_t number, double nowMs) override {
-    auto judgment = lease.judge(number, nowMs);
-    if (judgment.verdict == LeaseTracker::Verdict::EXPIRED && number == epoch) markExpired();
-    return judgment;
+  std::shared_ptr<NodeLease> lease() override { return nodeLease; }
+
+  void leaseEnded(uint64_t number) override {
+    if (number != epoch || stopping || state.selfExpired || state.identityTaken || !nodeLease->summary(number).closed)
+      return;
+    markExpired();
+    if (leaseCallback) leaseCallback(epoch, true);
   }
 
   void onIdentityTaken(std::function<void(std::string)> callback) override {
@@ -241,6 +243,8 @@ public:
     // Heartbeats and registration end before the objects go: once removed, they never come back from this process.
     stopping = true;
     state.leaseStatus = "stopping";
+    // Closed before the heartbeat goes: nothing is confirmed under this epoch once others can see that it ended.
+    nodeLease->close(epoch, "the membership stopped");
     for (auto until = timer.now() + boundMs() * kj::MILLISECONDS; writing > 0 && timer.now() < until;)
       co_await timer.afterDelay(10 * kj::MILLISECONDS);
     if (state.identityTaken) {
@@ -345,7 +349,7 @@ private:
   PeerCapabilities peerCapabilities = 0;
   // (node, epoch) -> its heartbeat's record, read once for its address.
   std::map<std::pair<std::string, uint64_t>, MemberRecord> addresses;
-  LeaseTracker lease;
+  std::shared_ptr<NodeLease> nodeLease;
   std::function<void(uint64_t epoch, bool lost)> leaseCallback;
   kj::TaskSet tasks{*this};
 
@@ -444,7 +448,7 @@ private:
     state.identityTaken = true;
     state.identityTakenReason = reason;
     state.leaseStatus = "identity-taken";
-    lease.fence(epoch, "another process holds this node's id");
+    nodeLease->close(epoch, "another process holds this node's id");
     noteLease();
     std::cout << "[membership] {\"event\":\"identity-taken\",\"nodeId\":" << quote(serverId) << ",\"epoch\":\"" << epoch
               << "\",\"instance\":" << quote(instance) << ",\"reason\":" << quote(reason) << ",\"observedAtUnixMs\":" << nowUnixMs()
@@ -578,7 +582,7 @@ private:
     KJ_REQUIRE(!stopping, "membership stopped during registration");
     epoch = number;
     state.epoch = std::to_string(number);
-    lease.begin(number);
+    nodeLease->begin(number);
     noteLease();
     // Beside the epochs this process held before: a stateless call addressed to an expired one is still served (an
     // expired epoch is never renewed; re-registration takes a new one).
@@ -594,27 +598,25 @@ private:
 
   // `due`: the heartbeat's time on the cadence (start()'s and a re-registration's first heartbeat: when it is sent).
   // On the lease clock the heartbeat goes out now, for its slot: as far before now as the event loop's clock says it
-  // is late (the loop's clock was just read when the cadence's timer fired). A fenced epoch sends none.
+  // is late (the loop's clock was just read when the cadence's timer fired). A closed epoch sends none.
   kj::Promise<void> writeHeartbeat(kj::Maybe<kj::TimePoint> due = kj::none) {
     KJ_REQUIRE(epoch && !state.identityTaken && !stopping, "no epoch to write a heartbeat for");
     auto record = recordOf(state.draining ? "draining" : "active");
     const auto sent = timer.now();
     const auto slot = due.orDefault(sent);
-    const auto leaseSent = leaseClockMs();
     // On the cadence: as far from the renewing heartbeat's slot as the event loop's cadence puts it (an exact multiple
     // of the interval), not a fresh reading -- the slot on the TTL is then exactly D + T.
     bool onCadence = false;
     KJ_IF_SOME(given, due) { onCadence = given >= lastHeartbeatOkDue; }
     const auto lateMs = slot < sent ? double((sent - slot) / kj::MICROSECONDS) / 1000 : 0.;
-    const auto leaseSlot = lease.slotFor(onCadence, leaseSent, lateMs,
+    const auto beatId = nodeLease->sent(epoch, onCadence, lateMs,
         onCadence ? double((slot - lastHeartbeatOkDue) / kj::MICROSECONDS) / 1000 : 0.);
-    const auto beatId = lease.sent(epoch, leaseSent, leaseSlot);
     KJ_REQUIRE(beatId != 0, "the epoch's lease is fenced: no heartbeat goes out for it", epoch);
     const auto number = ++heartbeatsSent;
     ++writing;
     KJ_DEFER(--writing);
     bool settled = false;
-    KJ_DEFER(if (!settled) lease.forget(beatId));
+    KJ_DEFER(if (!settled) nodeLease->forget(beatId));
     const auto putStarted = kj::systemPreciseMonotonicClock().now();
     try {
       co_await bounded(store.put(memberHeartbeatKey(serverId, epoch), memberRecordJson(record), ObjectStoreLane::HEARTBEAT));
@@ -622,7 +624,7 @@ private:
       heartbeatPutTook(putStarted);
       state.storeClient = store.stats().json();
       settled = true;
-      lease.settled(beatId, false, leaseClockMs());
+      nodeLease->settled(beatId, false);
       ++state.heartbeatFailures;
       if (number > heartbeatsSettled) { heartbeatsSettled = number; state.leaseConnected = false; }
       // It may be the heartbeat the epoch's expiry waited for: judged now, not at the next check.
@@ -634,11 +636,11 @@ private:
     heartbeatPutTook(putStarted);
     settled = true;
     // Handled after its end, or for an epoch that changed or was fenced meanwhile, a success renews nothing.
-    if (lease.settled(beatId, true, leaseClockMs())) {
+    if (nodeLease->settled(beatId, true)) {
       // Two may be in flight (heartbeats()): one that finishes after a later one moves nothing back.
       if (sent > lastHeartbeatOk) lastHeartbeatOk = sent;
       if (slot > lastHeartbeatOkDue) lastHeartbeatOkDue = slot;
-    } else {
+    } else if (!stopping) {
       std::cout << "[membership] {\"event\":\"late-heartbeat\",\"nodeId\":" << quote(serverId) << ",\"epoch\":\"" << epoch
                 << "\",\"reason\":\"its success was handled after its end or after the epoch was fenced: the lease is not "
                    "renewed by it\",\"observedAtUnixMs\":" << nowUnixMs() << "}" << std::endl;
@@ -956,17 +958,18 @@ private:
   // epoch (its first success came too late) expires it as well: a new one is registered.
   void expireIfDue() {
     if (!serving || stopping || state.identityTaken || state.selfExpired || !epoch) return;
-    const auto judgment = lease.judge(epoch, leaseClockMs());
+    const auto judgment = nodeLease->judge(epoch);
     if (judgment.verdict == LeaseTracker::Verdict::HELD || judgment.verdict == LeaseTracker::Verdict::WAIT) return;
-    lease.fence(epoch, judgment.reason);
+    nodeLease->close(epoch, judgment.reason);
     markExpired();
     if (leaseCallback) leaseCallback(epoch, true);
   }
 
   void noteLease() {
-    state.leaseFenceReason = lease.fenced(epoch) && epoch ? lease.fenceReason() : "";
-    state.leaseFences = lease.fences;
-    state.lateHeartbeats = lease.lateSuccesses;
+    const auto summary = nodeLease->summary(epoch);
+    state.leaseFenceReason = summary.closed && epoch ? summary.reason : "";
+    state.leaseFences = summary.closings;
+    state.lateHeartbeats = summary.lateSuccesses;
   }
 
   // The current epoch's lease is fenced: marked once (the others drop this node once its heartbeat is TTL + grace old).
@@ -1092,6 +1095,43 @@ LeaseTracker::Judgment LeaseTracker::judge(uint64_t epoch, double nowMs) {
   if (!held) return {Verdict::NOT_HELD, 0, "no heartbeat of the epoch has renewed its lease yet"};
   fence(epoch, "the lease expired");
   return {Verdict::EXPIRED, 0, reason};
+}
+
+NodeLease::Judgment NodeLease::judge(uint64_t epoch) {
+  std::lock_guard lock(mutex);
+  const auto now = clock();
+  return {tracker.judge(epoch, now), now};
+}
+
+void NodeLease::close(uint64_t epoch, const char* reason) {
+  std::lock_guard lock(mutex);
+  tracker.fence(epoch, reason);
+}
+
+void NodeLease::begin(uint64_t epoch) {
+  std::lock_guard lock(mutex);
+  tracker.begin(epoch);
+}
+
+uint64_t NodeLease::sent(uint64_t epoch, bool onCadence, double lateMs, double sinceRenewedSlotMs) {
+  std::lock_guard lock(mutex);
+  const auto now = clock();
+  return tracker.sent(epoch, now, tracker.slotFor(onCadence, now, lateMs, sinceRenewedSlotMs));
+}
+
+bool NodeLease::settled(uint64_t id, bool ok) {
+  std::lock_guard lock(mutex);
+  return tracker.settled(id, ok, clock());
+}
+
+void NodeLease::forget(uint64_t id) {
+  std::lock_guard lock(mutex);
+  tracker.forget(id);
+}
+
+NodeLease::Summary NodeLease::summary(uint64_t epoch) const {
+  std::lock_guard lock(mutex);
+  return {tracker.fenced(epoch), tracker.fenceReason(), tracker.fences, tracker.lateSuccesses};
 }
 
 void MembershipView::rememberForRecovery(const Member& member) {

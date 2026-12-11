@@ -1061,8 +1061,19 @@ struct DurableLogChannelTest {
     }
   }
 
-  // The confirmation path of the real log, with the lease hook a test controls. The log has no peers, so each
-  // record is confirmed by the local flush (the path that can block on a slow disk).
+  // The lease clock of a test: the real one, moved ahead by as much as the test wants. `read`, if set, runs inside
+  // each reading, which is inside the lease's lock.
+  struct LeaseTestClock {
+    static inline double ahead = 0, last = 0;
+    static inline std::function<void()> read;
+    static double now() {
+      if (read) read();
+      return last = leaseClockMs() + ahead;
+    }
+  };
+
+  // The confirmation path of the real log, with the real lease on a clock that a test moves. The log has no peers, so
+  // each record is confirmed by the local flush (the path that can block on a slow disk).
   static void leaseConfirm(const char* scenario) {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-lease-test-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -1083,25 +1094,33 @@ struct DurableLogChannelTest {
     log.settings.config.peers = 0;
     log.setNodeEpoch(1).wait(io.waitScope);
     KJ_REQUIRE(!log.logAppendFailed, "the test log could not be opened");
-    // The real tracker, on the real lease clock, with a TTL the scenario sets (wide margins: a busy machine must not
-    // make the setup itself outlive a lease that should still hold).
-    const double ttl = name == "expired" || name == "stale-timer" ? 300 : name == "slow-flush" ? 2000 : 60000;
-    LeaseTracker tracker(ttl, 1000);
-    tracker.begin(name == "old-epoch" ? 2 : 1);
+    using Clock = LeaseTestClock;
+    const double ttl = 60000, interval = 1000;
+    // Past the TTL and past the end of the last heartbeat that could still have renewed the lease.
+    const double ended = ttl + 2 * interval;
+    auto lease = std::make_shared<NodeLease>(ttl, interval, &Clock::now);
+    const uint64_t current = name == "old-epoch" ? 2 : 1;
+    lease->begin(current);
     const auto start = leaseClockMs();
-    if (name != "not-held") KJ_REQUIRE(tracker.settled(tracker.sent(tracker.epoch(), start, start), true, leaseClockMs()));
-    std::optional<LeaseTracker::Judgment> forced;
+    if (name != "not-held") KJ_REQUIRE(lease->settled(lease->sent(current, false, 0, 0), true));
+    // The last heartbeat within the TTL is in flight, and the TTL is over: the lease waits for it.
+    uint64_t beat = 0;
+    const auto waitForHeartbeat = [&]() {
+      Clock::ahead = ttl + interval / 2;
+      beat = lease->sent(current, true, 0, ttl);
+      KJ_REQUIRE(beat != 0 && lease->judge(current).verdict == LeaseTracker::Verdict::WAIT);
+    };
     uint32_t lost = 0;
-    double judgedAt = 0;
+    uint64_t lostEpoch = 0;
     bool throwAfterAppend = name == "completion-error";
-    log.setLeaseHooks([&](uint64_t epoch, double now) {
-          judgedAt = now;
-          if (throwAfterAppend && log.appendedSeq == 1) {
-            throwAfterAppend = false;
-            KJ_FAIL_REQUIRE("fixture failed the first post-append lease check");
-          }
-          return forced ? *forced : tracker.judge(epoch, now);
-        }, [&](std::string) { ++lost; });
+    Clock::read = [&]() {
+      if (throwAfterAppend && log.appendedSeq == 1) {
+        throwAfterAppend = false;
+        KJ_FAIL_REQUIRE("fixture failed the first post-append lease check");
+      }
+    };
+    KJ_DEFER(Clock::read = {});
+    log.setLease(lease, [&](uint64_t epoch) { ++lost; lostEpoch = epoch; });
     const int peer = log.openChannel("d0", 1);
     KJ_REQUIRE(peer >= 0);
     auto& channel = log.channels.at("d0");
@@ -1144,40 +1163,49 @@ struct DurableLogChannelTest {
       return acks;
     };
     const auto confirmed = [&]() { return log.confirmations; };
+    // What a reservation of the object says. The channel of this log has no process, so it is never granted.
+    const auto reserved = [&]() {
+      return log.reserveObject({ns, id, "", 1, 1, object.shard}, "d0", 1).code;
+    };
     if (name == "held") {
       take(41);
       KJ_REQUIRE(answers().at(41) == 0 && confirmed() == 1 && lost == 0, "a held lease confirms");
+      KJ_REQUIRE(reserved() == "STORAGE_UNAVAILABLE", "a held lease lets a reservation pass on to the process");
     } else if (name == "expired" || name == "stale-timer") {
       // The lease ends by the lease clock while the event loop's timer still reads its origin.
-      ::usleep(600000);
+      Clock::ahead = ended;
       KJ_REQUIRE(clock.now() == kj::origin<kj::TimePoint>());
       const auto before = log.nextSeq;
       take(42);
       KJ_REQUIRE(answers().at(42) == 1 && confirmed() == 0 && log.nextSeq == before && lost == 1,
           "an expired lease refuses the record before it enters the log");
-      KJ_REQUIRE(tracker.fenced(1) && log.leaseRefusals == 1);
+      KJ_REQUIRE(lease->summary(1).closed && log.leaseRefusals == 1 && lostEpoch == 1);
+      KJ_REQUIRE(reserved() == "DO_OWNER_EXPIRED", "no request may be sent under a lease that ended");
       if (name == "stale-timer") {
         // Case 5: what was judged is a fresh reading of the lease clock, past the TTL, not the event loop's time.
-        KJ_REQUIRE(judgedAt - start >= 600 && std::abs(leaseClockMs() - judgedAt) < 5000 &&
-            clock.now() == kj::origin<kj::TimePoint>(), judgedAt - start);
+        KJ_REQUIRE(Clock::last - start >= ended && std::abs(leaseClockMs() + Clock::ahead - Clock::last) < 5000 &&
+            clock.now() == kj::origin<kj::TimePoint>(), Clock::last - start);
       }
-      // Fenced: later records of the epoch are refused as well, and the hook is not called again for it.
+      // Closed: later records of the epoch are refused as well, and its end is not announced again.
       take(43);
       KJ_REQUIRE(answers().at(43) == 1 && confirmed() == 0 && lost == 1);
-    } else if (name == "slow-flush") {
-      // Case 2: the local flush itself takes longer than what is left of the lease. Taken while held; judged again
-      // after the flush, the confirmation is refused (a check only before the flush would have confirmed it).
+    } else if (name == "slow-flush" || name == "closed-elsewhere") {
+      // Case 2: the lease ends during the local flush. Taken while held; judged again after the flush, the
+      // confirmation is refused (a check only before the flush would have confirmed it). "closed-elsewhere": by the
+      // clock it would still be held, but the membership closed it meanwhile and this log has not heard of that.
       const auto trigger = std::filesystem::path(temp) / "slow-flush";
-      { std::ofstream out(trigger); out << "4000"; }
+      { std::ofstream out(trigger); out << "300"; }
       log.slowFlushForTest = trigger.string();
       take(44);
       auto flushed = log.waitForLogWrites();
       io.provider->getTimer().afterDelay(20 * kj::MILLISECONDS).wait(io.waitScope);
       KJ_REQUIRE(!flushed.poll(io.waitScope) && log.inFlight.contains(1) && confirmed() == 0,
           "the main loop's timer runs while the output gate waits for the log worker");
+      if (name == "slow-flush") Clock::ahead = ended;
+      else lease->close(1, "the membership gave the epoch up");
       flushed.wait(io.waitScope);
       KJ_REQUIRE(!std::filesystem::exists(trigger), "the slow flush did not run");
-      KJ_REQUIRE(answers().at(44) == 1 && confirmed() == 0 && lost == 1 && tracker.fenced(1),
+      KJ_REQUIRE(answers().at(44) == 1 && confirmed() == 0 && lost == 1 && lease->summary(1).closed,
           "a lease that ended during the local flush must refuse the confirmation");
       KJ_REQUIRE(log.isolated.size() == 1 && log.inFlight.empty(), "the refused record is excluded like any other");
     } else if (name == "completion-error") {
@@ -1207,37 +1235,38 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(log.earlierExcluded.at(1).size() == 2 && log.predecessorLogs.at(1).complete);
     } else if (name == "wait") {
       // A heartbeat in flight keeps the answer back; nothing is confirmed until it settles.
-      forced = LeaseTracker::Judgment{LeaseTracker::Verdict::WAIT, leaseClockMs() + 30000, "in flight"};
+      waitForHeartbeat();
       take(45);
       take(0);  // an internal record (request 0) is held back by the same rule
       KJ_REQUIRE(!answers().contains(45) && confirmed() == 0 && log.inFlight.size() == 2 && log.leaseWaits >= 1);
       bool scheduled = false;
       KJ_IF_SOME(wake, clock.nextEvent()) { scheduled = wake > clock.now(); }
       KJ_REQUIRE(scheduled, "a WAIT schedules its own judgment at the heartbeat's end");
-      forced = LeaseTracker::Judgment{LeaseTracker::Verdict::HELD, 0, ""};
+      KJ_REQUIRE(lease->settled(beat, true));
       log.leaseSettled();
       KJ_REQUIRE(answers().at(45) == 0 && confirmed() == 2 && log.inFlight.empty() && lost == 0);
     } else if (name == "wait-expired") {
-      forced = LeaseTracker::Judgment{LeaseTracker::Verdict::WAIT, leaseClockMs() + 30000, "in flight"};
+      waitForHeartbeat();
       take(46);
       take(0);
       KJ_REQUIRE(!answers().contains(46) && confirmed() == 0);
-      forced = LeaseTracker::Judgment{LeaseTracker::Verdict::EXPIRED, 0, "the lease expired"};
+      lease->settled(beat, false);
       log.leaseSettled();
       KJ_REQUIRE(answers().at(46) == 1 && confirmed() == 0 && log.inFlight.empty() && log.isolated.size() == 2 &&
           lost == 1, "a WAIT that ends in expiry refuses every record that waited, internal ones included");
     } else if (name == "old-epoch") {
       // Report problem B: after the membership expired epoch 1 and registered 2 (and may already hold shards for it),
-      // a write still judged under 1 is refused, but gives up nothing: epoch 1's shards went when it expired.
+      // a write still judged under 1 is refused. What the log announces names epoch 1, whose shards went when it
+      // expired; the membership does nothing for it (membership-test.c++, lease-ended-event).
       take(47);
-      KJ_REQUIRE(answers().at(47) == 1 && confirmed() == 0 && lost == 0 && !tracker.fenced(2), "an older epoch's refusal "
-          "must not give up the shards of the membership's current epoch");
+      KJ_REQUIRE(answers().at(47) == 1 && confirmed() == 0 && lost == 1 && lostEpoch == 1 && !lease->summary(2).closed,
+          "an older epoch's refusal must not touch the membership's current epoch");
     } else if (name == "not-held") {
       // Report problem F: a current epoch whose first heartbeat has not renewed it yet refuses the write and gives up
       // nothing (the membership's own expiry check decides that epoch).
       take(48);
       take(49);
-      KJ_REQUIRE(answers().at(48) == 1 && answers().at(49) == 1 && confirmed() == 0 && lost == 0 && !tracker.fenced(1));
+      KJ_REQUIRE(answers().at(48) == 1 && answers().at(49) == 1 && confirmed() == 0 && lost == 0 && !lease->summary(1).closed);
     } else {
       KJ_FAIL_REQUIRE("unknown lease scenario", scenario);
     }
