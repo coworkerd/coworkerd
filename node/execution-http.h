@@ -13,25 +13,43 @@ namespace coworkerd {
 class ExecutionHttpService final: public kj::HttpService {
 public:
   ExecutionHttpService(kj::Own<kj::HttpService> inner, ExecutionHttpCallbacks events,
-      std::shared_ptr<RequestLease> lease)
-      : inner(kj::mv(inner)), events(std::move(events)), lease(std::move(lease)) {}
+      std::shared_ptr<RequestLease> lease, std::function<void()> sqlCanceled = {})
+      : inner(kj::mv(inner)), events(std::move(events)), lease(std::move(lease)),
+        sqlCanceled(std::move(sqlCanceled)) {}
+  ~ExecutionHttpService() noexcept(false) { if (!used && sqlCanceled) sqlCanceled(); }
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url,
       const kj::HttpHeaders& headers, kj::AsyncInputStream& body, Response& response) override {
     KJ_REQUIRE(!used, "execution HTTP service already consumed");
     used = true;
     KJ_DEFER(if (events.requestFinished) events.requestFinished());
+    bool answered = false;
+    KJ_DEFER(if (!answered && sqlCanceled) sqlCanceled());
     KJ_REQUIRE(!headers.isWebSocket(), "ordinary execution HTTP does not accept upgrades");
     ReportedResponse reported(response, events);
-    auto request = inner->request(method, url, headers, body, reported);
+    SqlBody sqlBody(body);
+    auto request = inner->request(method, url, headers, sqlCanceled ? sqlBody : body, reported);
     if (lease) request = kj::mv(request).exclusiveJoin(lease->whenClosed().then([]() -> kj::Promise<void> {
       return KJ_EXCEPTION(DISCONNECTED, "caller lease ended during execution");
     }));
     // Do not convert arbitrary failures into a platform result here. The caller
     // retains the CONTROL classification/response policy and observes failures.
     co_await kj::mv(request);
+    answered = true;
     if (reported.status != 0 && events.outcome) events.outcome(reported.status, "");
   }
 private:
+  // Avoid shortening the SQL upload pipe past the response classifier. A
+  // queued native refusal must arrive as that response, not as an upload error.
+  class SqlBody final: public kj::AsyncInputStream {
+  public:
+    explicit SqlBody(kj::AsyncInputStream& inner): inner(inner) {}
+    kj::Promise<size_t> tryRead(void* out, size_t min, size_t max) override {
+      return inner.tryRead(out, min, max);
+    }
+    kj::Maybe<uint64_t> tryGetLength() override { return inner.tryGetLength(); }
+  private:
+    kj::AsyncInputStream& inner;
+  };
   class ReportedResponse final: public Response {
   public:
     ReportedResponse(Response& downstream, ExecutionHttpCallbacks& events)
@@ -54,6 +72,7 @@ private:
   kj::Own<kj::HttpService> inner;
   ExecutionHttpCallbacks events;
   std::shared_ptr<RequestLease> lease;
+  std::function<void()> sqlCanceled;
   bool used = false;
 };
 
@@ -81,7 +100,8 @@ inline kj::Promise<void> relayExecutionHttp(kj::TaskSet& background,
   // CONTROL's compatibility adapter already installed its own HTTP observer.
   // Only a directly consumed grant needs this transport-local observer.
   if (opened.httpEvents.requestFinished) {
-    service = kj::heap<ExecutionHttpService>(kj::mv(service), std::move(opened.httpEvents), lease);
+    service = kj::heap<ExecutionHttpService>(kj::mv(service), std::move(opened.httpEvents), lease,
+        std::move(opened.sqlClientDisconnected));
   }
   co_await relayHttp(background, kj::mv(service).attach(kj::mv(opened.ready)), method,
       kj::mv(url), kj::mv(headers), input, response, std::move(hooks));

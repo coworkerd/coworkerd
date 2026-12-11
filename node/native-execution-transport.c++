@@ -93,6 +93,7 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
   auto result = open(std::move(grant.descriptor), std::move(localProps),
       kj::mv(budget), std::move(submitted), std::move(refused),
       grant.threadedSql, localLease, std::move(operation), {}, std::move(transferred));
+  if (sqlLifetime) result.sqlClientDisconnected = [sqlLifetime] { sqlLifetime->sqlClientDisconnected(); };
   result.httpEvents.responseStarted = [source, flush] { source->httpResponseStarted(); flush(); };
   result.httpEvents.requestFinished = [source, flush] { source->httpRequestFinished(); flush(); };
   result.httpEvents.outcome = [source, flush](uint status, kj::StringPtr code) {
@@ -105,8 +106,7 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
       localLease->beginDrainAt(kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS);
       flush();
     };
-    result.requestReleased = [source, flush, localLease, reportLease, sqlLifetime](int64_t at) {
-      if (sqlLifetime) sqlLifetime->sqlClientDisconnected();
+    result.requestReleased = [source, flush, localLease, reportLease](int64_t at) {
       if (reportLease) source->requestReleased(at);
       localLease->abandonAt(kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS);
       flush();

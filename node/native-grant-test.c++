@@ -143,6 +143,9 @@ struct ChildState {
   unsigned registrations = 0, opens = 0, calls = 0;
   bool durable = false;
   uint64_t budgetTicket = 0;
+  bool holdOpen = false, failOpen = false;
+  unsigned cancels = 0;
+  kj::Own<kj::PromiseFulfiller<void>> openGate;
   bool staleReuse = false;
   bool holdRegistration = false;
   kj::Own<kj::PromiseFulfiller<void>> registrationGate;
@@ -204,6 +207,11 @@ public:
     KJ_REQUIRE(params.getAttempt().getInvocationId() == "grant-test" && params.getAttempt().getSequence() == 1);
     ++state.opens;
     if (!state.durable) { state.budget = params.getBudgetLifetime(); state.lease = params.getLease(); }
+    if (state.holdOpen) {
+      auto gate = kj::newPromiseAndFulfiller<void>(); state.openGate = kj::mv(gate.fulfiller);
+      co_await gate.promise;
+    }
+    if (state.failOpen) throw KJ_EXCEPTION(DISCONNECTED, "held open reply lost");
     auto result = context.getResults().initResult();
     result.setAttempt(params.getAttempt());
     auto prepared = result.initPrepared();
@@ -212,6 +220,14 @@ public:
         kj::refcounted<native::ValueMembrane>(state.bulk));
     prepared.setDispatcher(kj::mv(dispatcher));
     prepared.setBudgetAccepted(true);
+    co_return;
+  }
+  kj::Promise<void> cancel(CancelContext context) override {
+    ++state.cancels;
+    auto actual = context.getParams().getAttempt();
+    KJ_REQUIRE(NativeExecutionEndpoint::read(actual.getEndpoint()) == endpoint && actual.getSequence() == 1);
+    context.getResults().setAttempt(actual);
+    context.getResults().setDisposition(rpc::NativeExecutionCancelDisposition::UNKNOWN);
     return kj::READY_NOW;
   }
   kj::Promise<void> observeDrain(ObserveDrainContext) override { return kj::NEVER_DONE; }
@@ -527,6 +543,68 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
   KJ_REQUIRE(std::ranges::all_of(memory->snapshot(), [](uint64_t bytes) { return bytes == 0; }) && sockets->snapshot().owned(InvocationSocket::NATIVE) == 0,
       "owner teardown must return all grant, invocation and socket credits");
 }
+void durableSqlGrant(unsigned mode) {
+  auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
+  Errors errors; kj::TaskSet deletes(errors);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
+  auto sockets = std::make_shared<InvocationSocketBudget>(64);
+  NativeStartReports reports(memory); ExecutionBudgetReturns budgets(memory);
+  auto parent = std::make_shared<DurableParentControl>();
+  {
+    auto epoch = std::make_shared<ExecutionIncarnationPublication>(); epoch->publish("epoch");
+    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+    auto destination = std::make_shared<ExecutionDestination>("ordinary", 9,
+        "127.0.0.1:" + std::to_string(listener->getPort()), parent);
+    NativeExecutionOwner owner(io.provider->getNetwork(), timer, deletes, 2, sockets, memory);
+    auto transport = owner.get(destination, epoch).wait(io.waitScope);
+    ChildState child; child.durable = true; child.holdOpen = true; child.failOpen = mode == 2;
+    auto serving = serve(*listener, child, 2).eagerlyEvaluate(nullptr);
+    {
+      const std::string descriptor = R"({"invocationId":"grant-test","durableTestRoute":{"namespaceId":"ns","objectId":"object","dataEpoch":1,"shardEpoch":1,"openId":1,"definition":"hash"}})";
+      ExecutionGrant grant("grant-test", 7, 80, "ordinary", 9, "hash", descriptor, true);
+      grant.reportRequestLease = false; grant.destination = destination; grant.nodeIncarnation = epoch;
+      grant.nativeStart = reports.reserve(7, 80, 9);
+      grant.clientState = ExecutionClientState::reserve(memory, grant.nativeStart->identity());
+      grant.budgetReturn = budgets.reserve("grant-test", 7, 80, 9);
+      auto opened = transport->openGranted(std::move(grant), {}, std::make_shared<RequestLease>(timer));
+      auto ready = kj::mv(opened.ready).eagerlyEvaluate(nullptr);
+      auto until = timer.now() + 3 * kj::SECONDS;
+      while (child.openGate.get() == nullptr && timer.now() < until) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(child.openGate.get() != nullptr && child.opens == 1 && child.budgetTicket != 0);
+      if (mode == 0) {
+        opened.sqlClientDisconnected();
+        while (child.cancels == 0 && timer.now() < until) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+        KJ_REQUIRE(child.cancels > 0 && !parent->takeSql(), "pre-ACK cancellation stays on the original session");
+      }
+      child.openGate->fulfill();
+      auto error = kj::runCatchingExceptions([&] {
+        timer.timeoutAfter(3 * kj::SECONDS, kj::mv(ready)).wait(io.waitScope);
+      });
+      if (mode != 1) KJ_REQUIRE(error != kj::none);
+      else {
+        KJ_REQUIRE(error == kj::none && child.cancels == 0);
+        opened.sqlClientDisconnected();
+      }
+      if (mode < 2) {
+        auto frame = parent->takeSql();
+        KJ_REQUIRE(frame != nullptr && frame->ticket == child.budgetTicket && !parent->takeSql(),
+            "ACK reaches prepaid cancellation exactly once on the parent channel");
+        if (mode == 1) KJ_REQUIRE(child.cancels == 0, "post-ACK cancel uses only the parent channel");
+      }
+      KJ_REQUIRE(!budgets.take(), "neither cancellation nor lost reply proves child budget release");
+    }
+    destination->retire();
+    transport.reset();
+  }
+  timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
+  KJ_REQUIRE(!budgets.take(), "owner teardown cannot refund an uncertain parent ticket");
+  parent->disconnect();
+  auto returned = budgets.take(); KJ_REQUIRE(returned.has_value() && !budgets.take());
+  while (reports.take()) {}
+  KJ_REQUIRE(reports.size() == 0 && memory->snapshot() == NativeExecutionByteBudget::Totals{} &&
+      sockets->snapshot().owned(InvocationSocket::NATIVE) == 0);
+}
+
 void bindingDrainDuringOpen() {
   auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
   Errors errors; kj::TaskSet deletes(errors);
@@ -636,6 +714,9 @@ void evictedRegistration() {
 }  // namespace
 int main(int argc, char** argv) {
   if (argc == 2 && kj::StringPtr(argv[1]) == "binding-drain") { bindingDrainDuringOpen(); return 0; }
+  if (argc == 2 && kj::StringPtr(argv[1]) == "durable-sql") {
+    durableSqlGrant(0); durableSqlGrant(1); durableSqlGrant(2); return 0;
+  }
   if (argc == 2 && kj::StringPtr(argv[1]) == "durable") {
     runGrant(1, false, false, false, true, true);
     runGrant(2, false, true, false, true, true);

@@ -321,6 +321,7 @@ public:
   ~AcceptingIngressAttempt() noexcept(false) { releaseRequest(); }
   void releaseRequest() {
     withdrawn = true;
+    if (auto cancel = std::exchange(opened.sqlClientDisconnected, {})) cancel();
     auto callback = std::exchange(release, {});
     if (callback) callback((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
     if (opened.httpEvents.requestFinished) opened.httpEvents.requestFinished();
@@ -356,6 +357,7 @@ public:
       // End this candidate's owner-local lease even for an uncertain open,
       // without publishing a release of the shared ingress root lease.
       lease->abandonAt(timer.now());
+      if (opened.sqlClientDisconnected) opened.sqlClientDisconnected();
       if (opened.httpEvents.requestFinished) opened.httpEvents.requestFinished();
       opened = OpenEvent{nullptr, kj::READY_NOW};
       delivery.reset(); policy.reset(); lease.reset();

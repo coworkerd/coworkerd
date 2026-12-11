@@ -214,6 +214,18 @@ void executionLifecycle(kj::WaitScope& wait) {
       KJ_REQUIRE(starts == 0 && finishes == 1 && outcomes == 0 && responses == 0 && releases == 1);
     }
   }
+  // SQL cancellation follows backend failure/cancel, not a completed response.
+  for (bool cancel: {false, true}) {
+    State state; kj::HttpHeaderTable table;
+    unsigned canceled = 0;
+    coworkerd::ExecutionHttpService service(kj::heap<Backend>(state, cancel ? Backend::UNKNOWN : Backend::DUPLEX),
+        {}, {}, [&] { ++canceled; });
+    Input input("sql"); Response response(state);
+    auto request = service.request(kj::HttpMethod::POST, "http://test/", kj::HttpHeaders(table), input, response);
+    if (cancel) { KJ_REQUIRE(!request.poll(wait)); request = nullptr; }
+    else request.wait(wait);
+    KJ_REQUIRE(canceled == (cancel ? 1 : 0));
+  }
   // One grant authorizes one HTTP operation, even when its first request has
   // completed and the caller still retains the service capability.
   State state;
