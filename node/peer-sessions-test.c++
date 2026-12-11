@@ -1386,7 +1386,8 @@ void testPurposeAndBudget() {
           openAuth, factory, *headerTable, legacyHooks, peerMailbox));
     };
     coworkerd::ForwardingLoops hostLoops(*io.lowLevelProvider, ingressOwner, factory, routing,
-        "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(hostCfg));
+        "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+        std::vector<std::string>{}, std::move(hostCfg));
     KJ_REQUIRE(hostLoops.peerPort() != 0, "hostname peerListenAddress must resolve and bind");
     const auto hostPeerAddr = "localhost:" + std::to_string(hostLoops.peerPort());
     auto netAddr = io.provider->getNetwork().parseAddress(hostPeerAddr.c_str()).wait(io.waitScope);
@@ -2408,7 +2409,8 @@ void testLeaseAndJsRpc() {
         budgetReturns, watchControlCallerLease, obs));
   };
   coworkerd::ForwardingLoops receiver(*io.lowLevelProvider, recvIngressOwner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(recvPeerCfg));
+      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+        std::vector<std::string>{}, std::move(recvPeerCfg));
   auto runningReceiver = receiver.run(timer).eagerlyEvaluate([](kj::Exception&&) {});
   const auto recvPeerAddr = "127.0.0.1:" + std::to_string(receiver.peerPort());
 
@@ -2817,7 +2819,8 @@ void testLeaseAndJsRpc() {
           openAuth, factory, *headerTable, senderLegacyHooks, senderPeerMailbox));
     };
     coworkerd::ForwardingLoops sender(*io.lowLevelProvider, senderOwner, factory, routing,
-        "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(senderCfg));
+        "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+        std::vector<std::string>{}, std::move(senderCfg));
     const auto senderIngressAddr = "127.0.0.1:" + std::to_string(sender.port());
     auto netAddr = io.provider->getNetwork().parseAddress(senderIngressAddr.c_str()).wait(io.waitScope);
 
