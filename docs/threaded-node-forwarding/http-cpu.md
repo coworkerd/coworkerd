@@ -67,9 +67,35 @@ step-5 profiling must be assessed separately from this one-warm-Worker diagnosti
 
 ## Several-Worker follow-up
 
-The follow-up uses the merged HTTP candidate and that checkout's kernel pin, and is reported
-separately when validated. `tests/cluster/measure-accepting-http.mjs` runs eight warm Workers
-across four ordinary processes at loops 0/2/4, with a four-CPU node-container quota, external
-load client, reversed second round and full retained-thread details. It records unmatched
-thread identities and unattributed process ticks so short-lived threads are not hidden.
-Until its raw results are consumed, no several-Worker throughput or bottleneck claim is made.
+Tested source: `7dda5fe0cce0a0480b6536a1cc951f89a012cbdf`, merged with main `24d9c041`;
+kernel `25f2d07f690cd95bb4ebdbefe4d54463d5f1bbda`.
+Node SHA256: `8ffa15fdcac3f387583823f1e25ca26582b21335c4e743e3c235d9599bdd1a27`.
+
+Eight warm Workers, four provisioned ordinary processes, 32 keep-alive clients, eight seconds
+of warmup and ten seconds of measurement per cell; two reversed-order rounds. The four-CPU
+node-container quota includes its workerd children. The external load client is outside that
+quota. All six windows completed without warmup or measurement errors, and without new
+measurement-window client connections. Three ordinary processes carried measurable load;
+the fourth stayed essentially idle. This is not an assertion of even four-process placement.
+
+| Loops | Requests/s | CONTROL core % | CONTROL us/request | Node us/request | All workerd us/request | Busiest retained workerd thread % | P99 range ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 3969 | 99.6 | 250.9 | 251.0 | 213.6 | 10.6–10.7 | 12.23–12.31 |
+| 2 | 5896 | 63.6 | 107.9 | 314.6 | 265.8 | 20.1–20.4 | 8.46–8.46 |
+| 4 | 6220 | 70.1 | 112.7 | 349.0 | 272.0 | 22.3–22.8 | 15.21–17.39 |
+
+Workerd totals sum only `worker0`–`worker3`, excluding both node and load-client CPU.
+The baseline CONTROL thread was near one full core; the observed workerd threads were well
+below one core. Two loops moved work off CONTROL and increased throughput, but still
+increased total node CPU per request. Four loops gained less throughput and worsened p99.
+Its cgroup was throttled in 158/185 and 155/184 periods across the recorded warmup-plus-
+measurement intervals, with 4.45s and 3.23s accumulated throttled time. Zero/two-loop cells
+recorded no cgroup throttling. Thus the four-loop result is quota-constrained evidence; it
+does not establish the unconstrained scaling limit or a single-Worker bottleneck.
+
+Full retained-thread identities, unmatched samples, client CPU and cgroup counters are in
+the adjacent `http-multi-worker-cpu-round*-loops*.jsonl` files. No unmatched endpoint thread
+identities were observed in these six windows; signed residual process ticks still reflect
+non-atomic `/proc` sampling and tick granularity. Threads born and gone entirely between
+samples cannot be reconstructed. These are local diagnostic windows, not final performance
+acceptance, stack-profile attribution, or evidence to enable the default.
