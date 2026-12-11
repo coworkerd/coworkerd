@@ -501,16 +501,20 @@ public:
   ObjectReservation reserveObject(const ObjectIdentity& identity, const std::string& processId,
       uint64_t generation, std::string_view definition = {});
   uint64_t sqlWalFrameLimitBytes(const RootStorageRef& storage) const;
-  struct SocketTransition {
-    uint64_t attempt = 0;
-    bool accepted = false;
+  // What became of the process's attempts to give the node an object's sockets and to take them back. It lasts as long
+  // as the object's files stay open. Only the socket control reads and writes it, never the log.
+  struct SocketTransitions {
+    struct Attempt {
+      uint64_t attempt = 0;
+      bool accepted = false;
+    };
+    Attempt park, adopt;
   };
   struct SocketOpenAuthority {
     std::string process;
-    SocketTransition& park;
-    SocketTransition& adopt;
+    std::shared_ptr<SocketTransitions> transitions;
   };
-  // The authority belongs to the WAL registration. Use it without yielding to the event loop.
+  // Nothing if `openId` is not the object's present open in a process that still takes work.
   std::optional<SocketOpenAuthority> authorizeSocketOpen(const ObjectIdentity&, uint64_t generation,
       uint64_t openId);
   std::vector<std::string> drainThreadedNamespaces(const std::vector<std::string>& namespaces);
@@ -678,7 +682,7 @@ private:
       std::pair<uint64_t, uint64_t> position;
       uint64_t id = 0;
       bool codeUpdateAsked = false;
-      SocketTransition socketPark, socketAdopt;
+      std::shared_ptr<SocketTransitions> sockets;  // from the first question about them
     };
     std::string processId;
     kj::Own<kj::AsyncIoStream> stream;

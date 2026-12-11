@@ -235,6 +235,14 @@ kj::Promise<DurableTailReply> DurableLogPort::answerTail(DurableTailAsk ask, std
   });
 }
 
+kj::Promise<std::optional<DurableLog::SocketOpenAuthority>> DurableLogPort::authorizeSocketOpen(
+    DurableLog::ObjectIdentity object, uint64_t generation, uint64_t openId) {
+  using Authority = std::optional<DurableLog::SocketOpenAuthority>;
+  return askThrough<Authority>(toLog, toControl, [this, object = std::move(object), generation, openId]() {
+    return durableLog.authorizeSocketOpen(object, generation, openId);
+  });
+}
+
 void DurableLogPort::channelOpened(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd) {
   toLog->send([this, processId, generation, nodeEnd = kj::mv(nodeEnd)]() mutable {
     durableLog.openChannel(processId, generation, kj::mv(nodeEnd));

@@ -8969,9 +8969,9 @@ class DurableDispatch final {
 public:
   static constexpr double DURABLE_WAIT_MS = 5000;
   DurableDispatch(ServerCore& server, PeerForwarder& peerForwarder, coworkerd::DurableShards& shards,
-      coworkerd::DurableLog& durableLog, coworkerd::AlarmSchedule& alarmSchedule, capnp::HttpOverCapnpFactory& factory,
+      coworkerd::DurableLogPort& logPort, coworkerd::AlarmSchedule& alarmSchedule, capnp::HttpOverCapnpFactory& factory,
       const kj::HttpHeaderTable& headerTable, kj::Timer& timer)
-      : server(server), peerForwarder(peerForwarder), shards(shards), durableLog(durableLog),
+      : server(server), peerForwarder(peerForwarder), shards(shards), logPort(logPort), durableLog(logPort.log()),
         alarmSchedule(alarmSchedule), factory(factory), headerTable(headerTable), timer(timer) {}
 
   struct Request {
@@ -9089,18 +9089,24 @@ public:
     coworkerd::DurableLog::ObjectIdentity object;
     coworkerd::DurableLog::SocketOpenAuthority authority;
   };
-  std::optional<SocketOpen> authorizeSocketOpen(rpc::ThreadedSocketOpen::Reader open) {
+  // To be used in the turn in which the answer arrives.
+  kj::Promise<std::optional<SocketOpen>> authorizeSocketOpen(rpc::ThreadedSocketOpen::Reader open) {
     const std::string ns = open.getNamespaceId().cStr();
     const std::string id = open.getObjectId().cStr();
-    auto owner = server.namespaceOwner(ns);
-    if (!owner || !owner->active() || owner->isDatabase()) return std::nullopt;
-    const auto shard = coworkerd::durableShardOf(id, owner->shards);
-    if (shards.heldShardEpoch(ns, shard) != open.getShardEpoch()) return std::nullopt;
-    coworkerd::DurableLog::ObjectIdentity object{ns, id, owner->tenant, open.getDataEpoch(),
-        open.getShardEpoch(), shard};
-    auto authority = durableLog.authorizeSocketOpen(object, open.getGeneration(), open.getWalOpenId());
-    if (!authority) return std::nullopt;
-    return SocketOpen{std::move(object), std::move(*authority)};
+    const auto shardEpoch = open.getShardEpoch();
+    const auto held = [&]() -> std::optional<coworkerd::DurableLog::ObjectIdentity> {
+      const auto owner = server.namespaceOwner(ns);
+      if (!owner || !owner->active() || owner->isDatabase()) return std::nullopt;
+      const auto shard = coworkerd::durableShardOf(id, owner->shards);
+      if (shards.heldShardEpoch(ns, shard) != shardEpoch) return std::nullopt;
+      return coworkerd::DurableLog::ObjectIdentity{ns, id, owner->tenant, open.getDataEpoch(), shardEpoch, shard};
+    };
+    auto object = held();
+    if (!object) co_return std::nullopt;
+    auto authority = co_await logPort.authorizeSocketOpen(*object, open.getGeneration(), open.getWalOpenId());
+    // The shard can have left in the meantime.
+    if (!authority || !held()) co_return std::nullopt;
+    co_return SocketOpen{std::move(*object), std::move(*authority)};
   }
 
   // A request another node sent here (PeerServer.openObjectInvocation), expecting this node to hold the object's shard at
@@ -9425,6 +9431,7 @@ private:
   ServerCore& server;
   PeerForwarder& peerForwarder;
   coworkerd::DurableShards& shards;
+  coworkerd::DurableLogPort& logPort;
   coworkerd::DurableLog& durableLog;
   coworkerd::AlarmSchedule& alarmSchedule;
   capnp::HttpOverCapnpFactory& factory;
@@ -9855,10 +9862,10 @@ public:
     }
     const auto params = context.getParams();
     const auto open = params.getOpen();
-    const auto current = durable.authorizeSocketOpen(open);
+    const auto current = co_await durable.authorizeSocketOpen(open);
     const auto attempt = params.getAttempt();
     if (!current || attempt == 0) co_return;
-    auto& park = current->authority.park;
+    auto& park = current->authority.transitions->park;
     if (attempt <= park.attempt) {
       context.getResults().setAccepted(park.attempt == attempt && park.accepted);
       co_return;
@@ -9927,21 +9934,20 @@ public:
 
   kj::Promise<void> resolvePark(ResolveParkContext context) override {
     const auto params = context.getParams();
-    const auto current = durable.authorizeSocketOpen(params.getOpen());
+    const auto current = co_await durable.authorizeSocketOpen(params.getOpen());
     const auto attempt = params.getAttempt();
     if (current && attempt != 0) {
       // A timed-out RPC can still be outstanding. Either report its commit or
       // fence it here before the actor accepts another event.
-      auto& park = current->authority.park;
+      auto& park = current->authority.transitions->park;
       if (park.attempt < attempt) park = {attempt, false};
       context.getResults().setAccepted(park.attempt == attempt && park.accepted);
     }
-    return kj::READY_NOW;
   }
 
   kj::Promise<void> closeAborted(CloseAbortedContext context) override {
     const auto params = context.getParams();
-    if (const auto current = durable.authorizeSocketOpen(params.getOpen())) {
+    if (const auto current = co_await durable.authorizeSocketOpen(params.getOpen())) {
       for (const auto id : params.getSocketIds()) {
         auto* relay = find(id);
         if (relay && relay->facetId() != 0 && relay->belongsTo(current->object)) {
@@ -9949,7 +9955,6 @@ public:
         }
       }
     }
-    return kj::READY_NOW;
   }
 
   kj::Promise<void> adopt(AdoptContext context) override {
@@ -9960,10 +9965,10 @@ public:
       co_await waitForSocketTestGate(server.clock(), fs::path(test) / "hold-socket-adopt");
     }
     const auto open = params.getOpen();
-    const auto current = durable.authorizeSocketOpen(open);
+    const auto current = co_await durable.authorizeSocketOpen(open);
     const auto attempt = params.getAttempt();
     if (!current || attempt == 0) co_return;
-    auto& adoption = current->authority.adopt;
+    auto& adoption = current->authority.transitions->adopt;
     if (resolving && adoption.attempt < attempt) adoption = {attempt, false};
     if (adoption.attempt > attempt || (adoption.attempt == attempt && !adoption.accepted)) co_return;
     const auto invocation = open.getInvocationId();
@@ -13096,7 +13101,7 @@ int run(Launch launch) {
     auto owner = server.namespaceOwner(namespaceId);
     alarmSchedule.shardTaken(namespaceId, shard, shardEpoch, owner ? owner->tenant : std::string());
   });
-  DurableDispatch durable(server, peerForwarder, shards, durableLog, alarmSchedule, httpOverCapnpFactory, *headerTable, timer);
+  DurableDispatch durable(server, peerForwarder, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable, timer);
   KJ_DEFER(runtime.dropPendingAdmissions());
   KJ_DEFER(server.webSockets().stopManagedTransports());
   server.setDurableSocketDispatch([&durable, &server, &httpOverCapnpFactory, &headerTable](DurableSocketEvent event) {

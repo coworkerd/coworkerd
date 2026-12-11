@@ -6628,8 +6628,9 @@ std::optional<DurableLog::SocketOpenAuthority> DurableLog::authorizeSocketOpen(
   auto registration = channel->second.openFacets.find(key + "/0");
   if (registration == channel->second.openFacets.end() || registration->second.id != openId)
     return std::nullopt;
-  return SocketOpenAuthority{channel->first.substr(0, channel->first.rfind('-')),
-      registration->second.socketPark, registration->second.socketAdopt};
+  auto& transitions = registration->second.sockets;
+  if (!transitions) transitions = std::make_shared<SocketTransitions>();
+  return SocketOpenAuthority{channel->first.substr(0, channel->first.rfind('-')), transitions};
 }
 
 void DurableLog::askClose(Channel& channel, uint64_t openId) {

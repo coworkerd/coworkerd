@@ -93,6 +93,11 @@ public:
   kj::Promise<void> dropIncoming(uint64_t stream, bool persistent, std::vector<uint64_t> sequences);
   kj::Promise<DurableTailReply> answerTail(DurableTailAsk ask, std::string destinationEpoch);
 
+  // ---- The objects ----
+  // The answers come in the order of the questions. Each is to be used in the turn in which it arrives.
+  kj::Promise<std::optional<DurableLog::SocketOpenAuthority>> authorizeSocketOpen(DurableLog::ObjectIdentity object,
+      uint64_t generation, uint64_t openId);
+
   // ---- The durable processes (DurableLog) ----
   // Told in the turn in which the process is started, before anything is asked about it.
   void channelOpened(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd);
