@@ -338,6 +338,9 @@ export class Cluster {
     this.started = true;
     // The time limit of the start covers the containers, not the download of their images.
     await this.compose(['pull', '--quiet', '--policy', 'missing'], { timeout: 600000 });
+    // Many cases start a client or an origin of their own from this image, some between two timed steps.
+    await this.command('docker', ['image', 'inspect', '--format', '{{.Id}}', 'node:22-trixie'])
+      .catch(() => this.command('docker', ['pull', '--quiet', 'node:22-trixie'], { timeout: 600000 }));
     this.startedAt = Date.now();
     await this.compose(['up', '-d', '--wait', '--wait-timeout', '120'], { timeout: 180000 });
     await Promise.all([...this.nodes, 'apiserver'].map(service => this.refreshUrl(service)));
