@@ -137,6 +137,7 @@ public:
     auto lease = current(id, generation);
     if (lease == leases.end()) return SocketMessage::STALE;
     auto& state = lease->second;
+    if (state.requestLease && state.requestLease->isClosed()) return SocketMessage::STALE;
     state.budget.refill();
     auto result = SocketMessage::ACCEPTED;
     if (deadline > state.expiresAtMonotonicMs) {

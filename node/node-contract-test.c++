@@ -1017,6 +1017,10 @@ void invocationLeaseGeneration(const std::string_view which) {
 
   if (which == "socket") {
     leases.releaseSocket(key, current);
+    KJ_REQUIRE(leases.receiveSocketMessage(key, current, 300, [] {
+      KJ_FAIL_REQUIRE("a closed socket must not start another log event");
+    }) == InvocationLeases::SocketMessage::STALE);
+    KJ_REQUIRE(leases.find(key)->budget.remaining == 3 && !leases.find(key)->live(100));
     KJ_REQUIRE(leases.releaseBudget(key, current, 150));
   } else {
     currentRequest->close();
