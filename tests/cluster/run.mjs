@@ -205,6 +205,14 @@ function defaultSuites() {
       nodeEnvironment: node => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
         COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: node === 'node-1' || node === 'node-2' ? 950 : 949 }),
     } },
+    { selected: [['accepting-peer-partition', peerPartitionRequestLease]], options: {
+      configureNode: requestLeaseNode,
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+    } },
+    { selected: [['accepting-durable-peer-ack', durableGatedCases['durable-peer-ack'].test]], options: {
+      holdPeerAcks: true,
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+    } },
     ...[0, 1, 2, 4].map(loops => ({
       selected: [[`accepting-control-stall-${loops}`, cluster => acceptingControlStall(cluster, loops)]],
       options: {

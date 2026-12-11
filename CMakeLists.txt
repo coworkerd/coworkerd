@@ -433,6 +433,13 @@ endfunction()
 add_forwarding_loop_case(one 1)
 add_forwarding_loop_case(two 2)
 add_forwarding_loop_case(four 4)
+add_executable(coworkerd-peer-sessions-test EXCLUDE_FROM_ALL
+  node/peer-sessions-test.c++ node/forwarding-loop.c++ node/native-execution-transport.c++ node/peer-auth.c++ node/tenants.c++)
+target_link_libraries(coworkerd-peer-sessions-test PRIVATE common)
+foreach(case nonce-replay key-retirement peer-replacement loss-and-avoidance purpose-and-budget ingress-peer-forward)
+  add_test(NAME node-peer-sessions-${case} COMMAND coworkerd-peer-sessions-test ${case})
+  set_tests_properties(node-peer-sessions-${case} PROPERTIES TIMEOUT 30)
+endforeach()
 add_executable(coworkerd-egress-outbound-test EXCLUDE_FROM_ALL
   node/egress-outbound-test.c++ node/egress.c++)
 target_link_libraries(coworkerd-egress-outbound-test PRIVATE common kj-tls-local)
@@ -502,7 +509,7 @@ add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-egress-outbound-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
     coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
-    coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-ingress-control-test coworkerd-native-rpc-session-test coworkerd-native-grant-test
+    coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-ingress-control-test coworkerd-peer-sessions-test coworkerd-native-rpc-session-test coworkerd-native-grant-test
   USES_TERMINAL)
 
 # The CLI tests use the Wrangler and Miniflare versions pinned in cli/package-lock.json.

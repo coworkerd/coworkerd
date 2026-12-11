@@ -4281,6 +4281,8 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"binding\":" << socketBudget.owned(InvocationSocket::BINDING)
       << ",\"egressClient\":" << socketBudget.owned(InvocationSocket::EGRESS_CLIENT)
       << ",\"egressUpstream\":" << socketBudget.owned(InvocationSocket::EGRESS_UPSTREAM)
+      << ",\"peerInbound\":" << socketBudget.owned(InvocationSocket::PEER_INBOUND)
+      << ",\"peerOutbound\":" << socketBudget.owned(InvocationSocket::PEER_OUTBOUND)
       << ",\"remaining\":" << socketBudget.remaining << "},\"nativeExecutionMemory\":{\"limit\":"
       << impl->sharedMemory->limit
       << ",\"registrationBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::REGISTRATION)]

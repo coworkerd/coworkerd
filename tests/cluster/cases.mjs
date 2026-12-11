@@ -263,8 +263,9 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
       const accepted = descriptors.ingress + descriptors.binding + descriptors.egressClient;
       const fromReserve = Math.min(accepted, descriptors.acceptedStreamReserve);
       assert.equal(descriptors.acceptedFromReserve, fromReserve);
+      const peerSockets = (descriptors.peerInbound ?? 0) + (descriptors.peerOutbound ?? 0);
       assert.equal(descriptors.remaining, Math.max(0,
-        descriptors.limit - descriptors.native - accepted + fromReserve - descriptors.egressUpstream));
+        descriptors.limit - descriptors.native - accepted + fromReserve - descriptors.egressUpstream - peerSockets));
       return descriptors;
     });
     if (handshakesOnly) console.log('Before upgrades', await descriptorState(0));

@@ -44,12 +44,14 @@ inline constexpr uint64_t invocationSocketLimit(uint64_t softLimit, uint64_t fix
   return remainingBudget(softLimit, fixed);
 }
 
-// Native channels and accepted streams share a process descriptor budget.
-// The forwarding loops can own accepted streams on their own threads.
-enum class InvocationSocket : uint8_t { NATIVE, INGRESS, BINDING, EGRESS_CLIENT, EGRESS_UPSTREAM };
+// Native channels, peer sessions, and accepted streams share a process descriptor budget.
+// Forwarding loops and purpose owners can own streams on their own threads.
+enum class InvocationSocket : uint8_t {
+  NATIVE, INGRESS, BINDING, EGRESS_CLIENT, EGRESS_UPSTREAM, PEER_INBOUND, PEER_OUTBOUND
+};
 struct InvocationSocketBudget {
   struct Snapshot {
-    std::array<uint64_t, 5> counts;
+    std::array<uint64_t, 7> counts;
     uint64_t remaining;
     uint64_t acceptedFromReserve;
     uint64_t owned(InvocationSocket kind) const { return counts[static_cast<uint8_t>(kind)]; }
@@ -67,7 +69,10 @@ struct InvocationSocketBudget {
     std::lock_guard lock(mutex);
     if ((kind == InvocationSocket::NATIVE || kind == InvocationSocket::EGRESS_UPSTREAM) &&
         remainingLocked(acceptedFromReserveLocked()) == 0) return false;
-    // Accepted streams already own their descriptors.
+    // Accepted streams already own their descriptors, and peer sessions are
+    // bounded separately by loop/peer ceilings so a locally saturated ingress
+    // can still forward or collect capacity refusals from peers while reducing
+    // remaining capacity for tenant work.
     ++counts[static_cast<uint8_t>(kind)];
     return true;
   }
@@ -90,10 +95,10 @@ private:
     return remainingBudget(limit, usedLocked(acceptedFromReserve));
   }
   uint64_t usedLocked(uint64_t acceptedFromReserve) const {
-    return counts[0] + counts[1] + counts[2] + counts[3] + counts[4] - acceptedFromReserve;
+    return counts[0] + counts[1] + counts[2] + counts[3] + counts[4] + counts[5] + counts[6] - acceptedFromReserve;
   }
   mutable std::mutex mutex;
-  std::array<uint64_t, 5> counts{};
+  std::array<uint64_t, 7> counts{};
 };
 
 class InvocationSocketCredit {
