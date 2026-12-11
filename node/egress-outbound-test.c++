@@ -350,26 +350,54 @@ void expiredEvent() {
 }
 
 void heldSocket() {
-  auto io = kj::setupAsyncIo();
-  InvocationLeases leases;
-  InvocationLeaseState original{"tree", {3, 1}, 2, 30'000, {}, "fixture"};
-  original.executionSource = InvocationExecutionSource{"customer/api", "v2", "copy", 1};
-  original.requestLease = std::make_shared<RequestLease>(io.provider->getTimer());
-  const auto generation = leases.add("socket", std::move(original));
-  leases.holdSocket("socket", generation, 30'000);
-  auto* lease = leases.find("socket");
-  const EgressInvocation event{*lease->executionSource, "socket", false, false};
-  KJ_REQUIRE(lease->held && !lease->requestLease && !lease->live(40'000));
-  for (bool attached : {false, true}) {
-    KJ_REQUIRE(debitEgressEvent(event, lease, attached, false, 40'000) == EgressDebit::charged);
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  for (const bool abandoned: {false, true}) {
+    InvocationLeases leases;
+    InvocationLeaseState original{"tree", {5, 1}, 2, 30'000, {}, "fixture"};
+    original.executionSource = InvocationExecutionSource{"customer/api", "v2", "copy", 1};
+    auto http = std::make_shared<RequestLease>(timer);
+    original.requestLease = http;
+    const auto generation = leases.add("socket", std::move(original));
+    leases.holdBudget("socket", generation);
+    auto connection = std::make_shared<RequestLease>(timer);
+    leases.holdSocket("socket", generation, 30'000, connection);
+    auto* lease = leases.find("socket");
+    const EgressInvocation event{*lease->executionSource, "socket", false, false};
+    http->beginDrain();
+    timer.advanceTo(timer.now() + 40 * kj::SECONDS);
+    KJ_REQUIRE(http->whenClosed().poll(wait));
+    KJ_REQUIRE(lease->held && lease->requestLease == connection && lease->live(40'000));
+    for (bool attached : {false, true}) {
+      KJ_REQUIRE(debitEgressEvent(event, lease, attached, false, 40'000) == EgressDebit::charged);
+    }
+    KJ_REQUIRE(lease->budget.remaining == 3);
+    const auto limits = outboundDeadlines(event, *lease, 40'000, 30'000, 100'000);
+    KJ_REQUIRE(limits.preparation == 70'000 && limits.headers == 100'000);
+
+    leases.releaseSocket("socket", generation, 40'000, abandoned);
+    KJ_REQUIRE(!lease->held && lease->socketDraining && connection->wasAbandoned() == abandoned);
+    for (bool attached : {false, true}) {
+      KJ_REQUIRE(debitEgressEvent(event, lease, attached, false, 40'000) == EgressDebit::charged);
+    }
+    KJ_REQUIRE(lease->budget.remaining == 1, "drain uses the remaining event budget without refilling it");
+    const auto draining = outboundDeadlines(event, *lease, 40'000, 30'000, 100'000);
+    KJ_REQUIRE(draining.preparation == 70'000 && draining.headers == 70'000);
+    timer.advanceTo(timer.now() + 29 * kj::SECONDS);
+    leases.releaseSocket("socket", generation, 69'000, !abandoned);
+    const auto repeated = outboundDeadlines(event, *lease, 69'000, 30'000, 100'000);
+    KJ_REQUIRE(repeated.preparation == 70'000 && repeated.headers == 70'000);
+    KJ_REQUIRE(leases.expire(69'999) == 0);
+    timer.advanceTo(timer.now() + kj::SECONDS);
+    KJ_REQUIRE(connection->whenClosed().poll(wait));
+    for (bool attached : {false, true}) {
+      KJ_REQUIRE(debitEgressEvent(event, lease, attached, false, 70'000) == EgressDebit::expired);
+    }
+    KJ_REQUIRE(lease->budget.remaining == 1, "expired calls do not spend or restore budget");
+    KJ_REQUIRE(leases.expire(70'000) == 1 && leases.find("socket") == nullptr);
+    KJ_REQUIRE(!leases.releaseBudget("socket", generation, 70'000));
   }
-  KJ_REQUIRE(lease->budget.remaining == 1);
-  const auto limits = outboundDeadlines(event, *lease, 40'000, 30'000, 100'000);
-  KJ_REQUIRE(limits.preparation == 70'000 && limits.headers == 100'000);
-  leases.releaseSocket("socket", generation);
-  KJ_REQUIRE(debitEgressEvent(event, lease, true, false, 40'000) == EgressDebit::expired);
-  KJ_REQUIRE(lease->budget.remaining == 1);
-  KJ_REQUIRE(leases.expire(40'000) == 1 && leases.find("socket") == nullptr);
 }
 
 void deadlines() {
