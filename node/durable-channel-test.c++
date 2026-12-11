@@ -3523,6 +3523,10 @@ struct DurableLogChannelTest {
     MembershipView membership;
     DurableLogPort port(DurableLog::Settings{"node", "instance", temp, {}}, config, io.provider->getNetwork(),
         io.provider->getTimer(), *io.lowLevelProvider, membership, std::shared_ptr<NodeLease>(), DurableLog::Hooks{});
+    uint32_t rootChanges = 0;
+    port.listen({.rootChanged = [&] { ++rootChanges; }});
+    store.objects[DO_ROOT_FORMAT_KEY] = DO_ROOT_FORMAT_BYTES;
+    port.guardRoot({.status = 200, .bytes = DO_ROOT_FORMAT_BYTES});
     auto& log = port.log();
     log.setNodeEpoch(1).wait(io.waitScope);
     log.diskLimitBytes = 64 << 20;
@@ -3598,6 +3602,15 @@ struct DurableLogChannelTest {
       refused(ns, "destination namespace is already in the catalog");
     }
     during(late, [&] { port.setNodeEpoch(2); });
+    owner.nodeEpoch = 2;
+    for (char name : {'7', '8'}) {
+      // Another format of the store: nothing of this node's is published there, and the node is told once.
+      KJ_REQUIRE(rootChanges == (name == '7' ? 0 : 1));
+      store.objects[DO_ROOT_FORMAT_KEY] = DO_ROOT_MULTIPART_BYTES;
+      start(std::string(64, name)).wait(io.waitScope);
+      refused(std::string(64, name), DO_ROOT_FORMAT_KEY);
+      KJ_REQUIRE(rootChanges == 1);
+    }
   }
 
   // The restored holder's reseal picks and builds its segments as it did on the event loop, byte for byte. The
@@ -4344,7 +4357,7 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(log.reusedPredecessorEpochs == 1, shard, held, source);
     }
     // The same read protects both recovery-only publication and snapshot replacement.
-    log.setRootGuard(guard);
+    log.guardRoot(guard.accepted(), [] {});
     auto& object = log.objects[durableHostName(reusedNs, reused.objectId, 2)];
     log.locate(object, reusedNs, reused.objectId, 2);
     object.shardEpoch = 2;

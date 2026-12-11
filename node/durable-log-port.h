@@ -36,6 +36,8 @@ public:
     std::function<void(uint64_t epoch)> epochWritten = [](uint64_t) {};
     // At most one of these waits for each object at one ownership of it. It may name a shard that has left since.
     std::function<void(const ObjectNews&)> objectChanged = [](const ObjectNews&) {};
+    // The store's format marker is not the one that was accepted (guardRoot()).
+    std::function<void()> rootChanged = []() {};
   };
 
   DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
@@ -48,8 +50,13 @@ public:
   // Called once, before start().
   void listen(Events newEvents) { events = std::move(newEvents); }
 
+  // The store's format marker as the node accepted it. The log guards its manifests with a guard of its own.
+  void guardRoot(ObjectResponse accepted);
+
   // What is not yet behind this boundary.
   DurableLog& log() { return durableLog; }
+  // Whether the node keeps a log at all. It follows from the settings.
+  bool enabled() const { return durableLog.enabled(); }
 
   // Reads this node's own log and judges its files, before anything is served. The epoch is the one the node is
   // registered with.

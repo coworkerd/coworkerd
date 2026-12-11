@@ -4929,7 +4929,7 @@ kj::Promise<bool> DurableLog::writeManifest(Object& object, bool withSnapshot,
   for (uint32_t attempt = 1; attempt <= MANIFEST_ATTEMPTS; ++attempt) {
     auto previous = co_await readManifest(object.namespaceId, object.objectId);
     if (!validImage()) co_return false;
-    if ((withSnapshot || expectedRevision.has_value()) && rootGuard) {
+    if ((withSnapshot || expectedRevision.has_value()) && rootGuard.get() != nullptr) {
       co_await rootGuard->check();
       rootGuard->ensureCurrent();
       if (!validImage()) co_return false;
@@ -9188,6 +9188,12 @@ uint64_t DurableLog::knownEpoch(const std::string& namespaceId, uint32_t shard) 
 bool DurableLog::ownsShard(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, uint64_t epoch) const {
   return nodeEpoch == epoch && registeredEpoch == epoch && !recoveryWriteFailed &&
       knownEpoch(namespaceId, shard) == shardEpoch;  // a later one when it is fenced
+}
+
+void DurableLog::guardRoot(ObjectResponse accepted, std::function<void()> changed) {
+  if (!enabled()) return;
+  rootGuard = kj::heap<DurableRootGuard>(*store, timer, std::move(accepted));
+  rootGuard->onFence = [changed = std::move(changed)](std::string) { changed(); };
 }
 
 void DurableLog::shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,

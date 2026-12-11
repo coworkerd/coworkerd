@@ -366,7 +366,9 @@ public:
   // The node's membership epoch, as its records carry it; set at registration and at every new epoch. Once it is
   // called no object opens under an earlier one. Resolves when the log writes under it, or under a still newer one.
   kj::Promise<void> setNodeEpoch(uint64_t nodeEpoch);
-  void setRootGuard(DurableRootGuard& guard) { rootGuard = &guard; }
+  // The store's format marker as the node accepted it. It is read again before each manifest that a takeover or a
+  // recovery writes; once it is another one none is written any more, and `changed` is called.
+  void guardRoot(ObjectResponse accepted, std::function<void()> changed);
   // What the log needs of the desired state this node has applied. The maps are shared and never change. Without one
   // (tests that build the log alone) every namespace is active, and no tenant has a quota.
   struct Catalog {
@@ -608,7 +610,6 @@ public:
       uint64_t bytes, std::string staging, std::function<void()> check);
 
 private:
-  DurableRootGuard* rootGuard = nullptr;
   // One database of one object as this node's log knows it.
   struct Facet {
     uint32_t facetId = 0, parentFacetId = 0;
@@ -1275,6 +1276,7 @@ private:
 
   Settings settings;
   std::optional<ObjectStore> store;
+  kj::Own<DurableRootGuard> rootGuard;
   // The store's configuration, for the clients of worker threads.
   ObjectStoreConfig workerStoreConfig;
   bool persistingSeals = false, cleaningEpoch = false;

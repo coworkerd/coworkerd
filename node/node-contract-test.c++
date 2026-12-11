@@ -3478,6 +3478,17 @@ void runtimeRootFormat() {
   service.marker = DO_ROOT_FORMAT_BYTES;
   const auto reads = service.reads;
   KJ_REQUIRE(refused(guard.check()) && fences == 1 && service.reads == reads);
+  guard.fence();
+  KJ_REQUIRE(fences == 1, "the change is reported once");
+
+  // A second guard of the same marker compares with the same bytes. It need not find the change itself.
+  DurableRootGuard second(store, timer, guard.accepted());
+  uint secondFences = 0;
+  second.onFence = [&](std::string) { ++secondFences; };
+  second.check().wait(io.waitScope);
+  second.fence();
+  const auto settled = service.reads;
+  KJ_REQUIRE(secondFences == 1 && fences == 1 && refused(second.check()) && service.reads == settled);
 }
 
 void rejectedManifest() {

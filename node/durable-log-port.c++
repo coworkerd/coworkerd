@@ -128,6 +128,12 @@ DurableLogPort::ObjectNews& DurableLogPort::newsOf(const DurableLog::ObjectIdent
   return entry->second;
 }
 
+void DurableLogPort::guardRoot(ObjectResponse accepted) {
+  toLog->send([this, accepted = std::move(accepted)]() mutable {
+    durableLog.guardRoot(std::move(accepted), [this]() { toControl->send([this]() { events.rootChanged(); }); });
+  });
+}
+
 kj::Promise<void> DurableLogPort::start(uint64_t nodeEpoch) {
   return askThrough<void>(toLog, toControl, [this, nodeEpoch]() -> kj::Promise<void> {
     co_await durableLog.setNodeEpoch(nodeEpoch);

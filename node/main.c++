@@ -13095,14 +13095,13 @@ int run(Launch launch) {
        [&peerForwarder](coworkerd::DurableTailTarget target, coworkerd::DurableTailRound round) {
          return peerForwarder.connectDurableTail(std::move(target), round);
        }});
-  auto& durableLog = logPort.log();
   shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
       std::shared_ptr<const coworkerd::ObjectResponse> predecessor) {
     logPort.shardEpochLearned(namespaceId, shard, shardEpoch, std::move(predecessor));
   });
   // The alarms of the objects whose shards this node holds (node/alarm-schedule.h).
   coworkerd::AlarmSchedule alarmSchedule({server.placementConfig().serverId, launch.stackDirectory,
-      server.placementConfig().durableLog, durableLog.enabled()}, server.placementConfig().desiredState.objectStore,
+      server.placementConfig().durableLog, logPort.enabled()}, server.placementConfig().desiredState.objectStore,
       io.provider->getNetwork(), timer, membership->view(),
       {[&shards](const std::string& namespaceId, uint32_t shard) { return shards.knownShardEpoch(namespaceId, shard); }, {}});
   logPort.listen({
@@ -13122,9 +13121,10 @@ int run(Launch launch) {
         }
         if (news.alarmAtUnixMs) alarmSchedule.alarmReported(news.object, 0, *news.alarmAtUnixMs);
         if (news.local) alarmSchedule.objectLocal(news.object, *news.local);
-      }});
+      },
+      .rootChanged = [&rootGuard]() { if (rootGuard) rootGuard->fence(); }});
   kj::Maybe<coworkerd::ProcessPool::DurableChannel> durableChannel;
-  if (durableLog.enabled()) {
+  if (logPort.enabled()) {
     durableChannel = coworkerd::ProcessPool::DurableChannel{
       .opened = [&logPort](const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd) {
         logPort.channelOpened(processId, generation, kj::mv(nodeEnd));
@@ -13353,7 +13353,7 @@ int run(Launch launch) {
   if (rootGuard) {
     rootGuard->onFence = [&drain](std::string reason) { drain.rootFormatChanged(std::move(reason)); };
     shards.setRootGuard(*rootGuard);
-    durableLog.setRootGuard(*rootGuard);
+    logPort.guardRoot(rootGuard->accepted());
   }
 
   std::optional<coworkerd::NodeSummaryPublisher> summaryPublisher;
