@@ -1,4 +1,6 @@
 #include "binding-rpc.h"
+#include "binding-memory.h"
+#include <algorithm>
 #include <kj/async-io.h>
 
 namespace {
@@ -93,5 +95,27 @@ void retainedCapability(bool revoke) {
   KJ_REQUIRE(released == 1 && sessionDestroyed == 1 && counted >= 2,
       "last capability release must settle its membrane and native session exactly once");
 }
+void propsReservation() {
+  auto memory = std::make_shared<coworkerd::NativeExecutionByteBudget>(65536);
+  std::shared_ptr<capnp::MallocMessageBuilder> copied;
+  {
+    capnp::MallocMessageBuilder source;
+    auto bytes = source.initRoot<capnp::AnyPointer>().initAs<capnp::Data>(16384);
+    std::fill(bytes.begin(), bytes.end(), 0x5a);
+    auto small = std::make_shared<coworkerd::NativeExecutionByteBudget>(4096);
+    auto error = kj::runCatchingExceptions([&] {
+      (void)coworkerd::copyBindingProps(source.getRoot<capnp::AnyPointer>().asReader(), small);
+    });
+    KJ_REQUIRE(error != kj::none && small->snapshot() == coworkerd::NativeExecutionByteBudget::Totals{},
+        "failed props reservation must retain neither bytes nor capabilities");
+    copied = coworkerd::copyBindingProps(source.getRoot<capnp::AnyPointer>().asReader(), memory);
+  }
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(coworkerd::NativeExecutionBytes::INGRESS)] >= 16384);
+  auto bytes = copied->getRoot<capnp::AnyPointer>().getAs<capnp::Data>();
+  KJ_REQUIRE(bytes.size() == 16384 && std::all_of(bytes.begin(), bytes.end(), [](auto byte) { return byte == 0x5a; }));
+  copied.reset();
+  KJ_REQUIRE(memory->snapshot() == coworkerd::NativeExecutionByteBudget::Totals{},
+      "props message lifetime must return its byte reservation exactly once");
+}
 }  // namespace
-int main() { retainedCapability(false); retainedCapability(true); }
+int main() { propsReservation(); retainedCapability(false); retainedCapability(true); }
