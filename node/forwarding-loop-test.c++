@@ -599,7 +599,7 @@ void bindingPreparationRpc() {
         grant.reportRequestLease = false;
         grant.nativeStart = starts.reserve(sequence, 11, 17);
         grant.budgetReturn = budgets.reserve("binding", sequence, 11, 17);
-        KJ_REQUIRE(grant.nativeStart && grant.budgetReturn);
+        KJ_REQUIRE(grant.nativeStart.has_value() && grant.budgetReturn.has_value());
         class Policy final: public IngressExecutionPolicy {
         public:
           explicit Policy(State& state): state(state) { ++state.created; }
