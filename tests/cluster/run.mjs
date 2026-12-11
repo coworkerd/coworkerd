@@ -189,6 +189,16 @@ function defaultSuites() {
     })),
     { selected: [['egress-limits', egressLimits]], options: { configureNode: configureEgressLimits } },
     { selected: [['outbound-worker-example', outboundWorkerExample]], options: outboundExampleOptions },
+    {selected: [
+      ['outbound-worker', outboundWorker],
+      ['outbound-worker-lifetime', outboundWorkerLifetime],
+      ['outbound-worker-held-socket', outboundWorkerHeldSocket],
+    ], options: outboundWorkerOptions},
+    {selected: [['outbound-worker-actor', outboundWorkerActor]], options: {
+      singleNode: true, configureNode: () => ({processPool: {count: 1},
+        egress: {defaultPolicy: 'deny', timeoutMs: 5000, concurrency: 8}}),
+    }},
+    {selected: [['durable-background-lifetime', durableBackgroundLifetime]], options: durableBackgroundOptions},
     { selected: [['egress-shared-resources', cluster => egressLimits(cluster, true)]],
       options: { configureNode: configureEgressLimits,
         nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
@@ -426,7 +436,7 @@ async function main(args) {
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
     `Cases: ${[...names, 'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
       'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting',
-      'live-request-lease-capacity', 'durable-background-lifetime', 'outbound-worker', 'outbound-worker-lifetime', 'outbound-worker-held-socket', 'outbound-worker-headers', 'outbound-worker-resources', 'outbound-worker-cold-cancel', 'outbound-worker-actor', 'outbound-worker-measure', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
+      'live-request-lease-capacity', 'outbound-worker-headers', 'outbound-worker-resources', 'outbound-worker-cold-cancel', 'outbound-worker-measure', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
   ].join('\n');
   if (args[0] === '--help' && args.length === 1) return console.log(help);
   const invalid = () => {
@@ -447,12 +457,6 @@ async function main(args) {
   } else if (args.length === 2 && !list && names.includes(selection)) {
     const suite = suites.find(({ selected }) => selected.some(([name]) => name === selection));
     suites = [{ ...suite, selected: suite.selected.filter(([name]) => name === selection) }];
-  } else if (args.length === 2 && !list && selection === 'durable-background-lifetime') {
-    suites = [{selected: [[selection, durableBackgroundLifetime]], options: durableBackgroundOptions}];
-  } else if (args.length === 2 && !list && ['outbound-worker', 'outbound-worker-lifetime', 'outbound-worker-held-socket'].includes(selection)) {
-    suites = [{ selected: [[selection, {'outbound-worker': outboundWorker,
-      'outbound-worker-lifetime': outboundWorkerLifetime, 'outbound-worker-held-socket': outboundWorkerHeldSocket}[selection]]],
-      options: outboundWorkerOptions }];
   } else if (args.length === 2 && !list && selection === 'outbound-worker-headers') {
     suites = [{selected: [[selection, outboundWorkerHeaders]], options: {
       singleNode: true, nodeEnvironment: () => ({COWORKERD_LEASE_TTL_MS: '1000'}),
@@ -462,11 +466,6 @@ async function main(args) {
     suites = [{ selected: [[selection, outboundWorkerResources]], options: outboundResourceOptions }];
   } else if (args.length === 2 && !list && selection === 'outbound-worker-measure') {
     suites = [{selected: [[selection, outboundWorkerMeasure]], options: outboundMeasureOptions}];
-  } else if (args.length === 2 && !list && selection === 'outbound-worker-actor') {
-    suites = [{ selected: [[selection, outboundWorkerActor]], options: {
-      singleNode: true, configureNode: () => ({processPool: {count: 1},
-        egress: {defaultPolicy: 'deny', timeoutMs: 5000, concurrency: 8}}),
-    }}];
   } else if (args.length === 2 && !list && selection === 'outbound-worker-cold-cancel') {
     const testBinary = process.env.COWORKERD_CLUSTER_ORDINARY_TEST_BINARY;
     if (!testBinary) throw new Error(`${selection} requires COWORKERD_CLUSTER_ORDINARY_TEST_BINARY`);
