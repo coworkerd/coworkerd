@@ -1,3 +1,4 @@
+#include "control-native-execution.h"
 #include "native-session-idle.h"
 #include "bundle-cache.h"
 #include "request-counters.h"
@@ -386,6 +387,109 @@ void nativeSessionIdleBudget() {
   NativeSessionIdleState control;
   for (unsigned i = 0; i < 100; ++i) { control.acquire(); control.release(); }
   KJ_REQUIRE(control.activeUses() == 0);  // No optional cache: no artificial cap.
+}
+
+// The real CONTROL owner, exercised without a child process. The fake call
+// records only ProcessCall's accounting effects; all ordering lives in owner.
+void controlExecutionEntrances(bool mailbox) {
+  struct Call {
+    uint64_t invocationSequence = 7, generation = 9;
+    bool tracked = true;
+    unsigned submitted = 0, admitted = 0, refused = 0, discarded = 0;
+    PreExecutionRefusal reason = PreExecutionRefusal::NONE;
+    std::string reasonText;
+    std::shared_ptr<NativeInvocationOutcomes> nativeOutcomes = std::make_shared<NativeInvocationOutcomes>();
+    bool hasExecutionTracking() const { return tracked; }
+    void discardUntrackedPreparation() { ++discarded; }
+    void noteNativeSubmitted() { KJ_REQUIRE(tracked); ++submitted; }
+    void noteNativeAdmitted() { KJ_REQUIRE(tracked && submitted == 1); ++admitted; }
+    void noteNativeRefused(PreExecutionRefusal value, kj::StringPtr message) {
+      KJ_REQUIRE(tracked); ++refused; reason = value; reasonText.assign(message.begin(), message.size());
+    }
+  };
+  auto io = kj::setupAsyncIo();
+  auto memory = std::make_shared<NativeExecutionByteBudget>(1 << 20);
+  NativeStartReports reports(memory);
+  for (unsigned scenario = 0; scenario < 6; ++scenario) {
+    auto call = std::make_shared<Call>();
+    if (scenario == 0) { call->tracked = false; call->reason = PreExecutionRefusal::UNAVAILABLE; }
+    auto diagnostics = call->nativeOutcomes;
+    std::shared_ptr<NativeStartReports::Source> source;
+    ExecutionReturnId id{0, 7, 80, 9};
+    if (mailbox) {
+      auto sender = reports.reserve(7, 80, 9); KJ_REQUIRE(sender.has_value());
+      id = sender->identity(); source = std::move(*sender).activate();
+    }
+    auto owner = std::make_shared<ControlNativeExecution<Call>>(id, call);
+    auto lease = std::make_shared<RequestLease>(io.provider->getTimer());
+    owner->bindRequestLease(lease);
+    unsigned starts = 0, finishes = 0;
+    std::optional<bool> decided;
+    owner->bindHttp({[&] { ++starts; if (!decided) decided = true; },
+        [&] { ++finishes; if (!decided) decided = false; }, {}});
+    auto consume = [&] { while (auto update = reports.take()) owner->consume(update->report, update->terminal); };
+    auto close = [&] { if (mailbox) { source.reset(); consume(); } else owner->close(); };
+    auto submit = [&] { if (mailbox) source->submitted(); else owner->submitted(); };
+    auto admit = [&] { if (mailbox) source->admitted(); else owner->admitted(); };
+    auto finish = [&] { if (mailbox) source->httpRequestFinished(); else owner->httpRequestFinished(); };
+    auto start = [&] { if (mailbox) source->httpResponseStarted(); else owner->httpResponseStarted(); };
+    if (scenario < 2) {
+      close(); owner->close();
+      KJ_REQUIRE(call->submitted == 0 && call->admitted == 0);
+      KJ_REQUIRE(call->discarded == (scenario == 0) && call->refused == (scenario == 1));
+      KJ_REQUIRE(call->reason == (scenario == 0 ? PreExecutionRefusal::UNAVAILABLE : PreExecutionRefusal::CAPACITY));
+    } else if (scenario == 2) {
+      auto text = std::string(NativeStartReport::REFUSAL_TEXT_BYTES - 1, 'x');
+      auto oversized = text + 'x';
+      KJ_REQUIRE(kj::runCatchingExceptions([&] {
+        if (mailbox) source->refused(PreExecutionRefusal::LEASE_EXPIRED, oversized.c_str());
+        else owner->refused(PreExecutionRefusal::LEASE_EXPIRED, oversized.c_str());
+      }) != kj::none);
+      if (mailbox) {
+        source->refused(PreExecutionRefusal::LEASE_EXPIRED, text.c_str());
+        source->refused(PreExecutionRefusal::LEASE_EXPIRED, text.c_str());
+      } else {
+        owner->refused(PreExecutionRefusal::LEASE_EXPIRED, text.c_str());
+        owner->refused(PreExecutionRefusal::LEASE_EXPIRED, text.c_str());
+      }
+      finish(); close();
+      KJ_REQUIRE(call->refused == 1 && call->reason == PreExecutionRefusal::LEASE_EXPIRED && !*decided);
+      KJ_REQUIRE(call->reasonText == text, "the full bounded refusal survives either entrance");
+    } else {
+      submit(); submit(); admit(); admit();
+      if (scenario == 3) { start(); finish(); }
+      else { finish(); start(); }
+      finish();
+      if (mailbox) { source->httpOutcome(503, "RESULT_UNCERTAIN"); source->httpOutcome(200, ""); }
+      else { owner->httpOutcome(503, "RESULT_UNCERTAIN"); owner->httpOutcome(200, ""); }
+      consume();
+      KJ_REQUIRE(call->submitted == 1 && call->admitted == 1 && call->refused == 0);
+      KJ_REQUIRE(finishes == 1 && decided == (scenario == 3));
+      KJ_REQUIRE(diagnostics->httpStatus == 503 && diagnostics->resultUncertain);
+      // Late receipt and tree-lease facts remain useful after ProcessCall dies.
+      call.reset();
+      const auto now = (io.provider->getTimer().now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS;
+      NativeOpenSnapshot receipt; receipt.openCount = 1;
+      receipt.opens[0].outcome = NativeOpenAttempt::Outcome::PREPARED;
+      if (mailbox) {
+        source->outcomes(receipt);
+        if (scenario == 5) source->requestReleased(now);
+        source->responseEnded(now); source->requestReleased(now);
+      } else {
+        static_cast<NativeOpenSnapshot&>(*diagnostics) = receipt;
+        if (scenario == 5) owner->requestReleased(now);
+        owner->responseEnded(now); owner->requestReleased(now);
+      }
+      close();
+      KJ_REQUIRE(diagnostics->openCount == 1 && diagnostics->httpStatus == 503 && diagnostics->resultUncertain);
+      KJ_REQUIRE(lease->wasAbandoned() == (scenario == 5));
+    }
+    KJ_REQUIRE(reports.size() == 0);
+    if (!mailbox) {
+      KJ_REQUIRE(std::ranges::all_of(memory->snapshot(), [](auto n) { return n == 0; }),
+          "direct entry must reserve no report storage");
+    }
+  }
 }
 
 void executionHttpReports() {
@@ -3822,6 +3926,8 @@ int main(int argc, char* argv[]) {
   else if (name == "execution-incarnation-publication") executionIncarnationPublication();
   else if (name == "execution-client-state") executionClientState();
   else if (name == "native-open-reports") nativeOpenReports();
+  else if (name == "control-execution-direct") controlExecutionEntrances(false);
+  else if (name == "control-execution-mailbox") controlExecutionEntrances(true);
   else if (name == "native-start-reports") nativeStartReports();
   else if (name == "native-refusal-reports") nativeRefusalReports();
   else if (name == "response-end-reports") responseEndReports();

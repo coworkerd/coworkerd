@@ -42,6 +42,7 @@ public:
     // Failure consumes the grant too: reserved returns must settle even if the
     // receiver disappeared during preparation. Destruction is outside the lock.
     Published publish(ExecutionGrant grant) const {
+      KJ_REQUIRE(!grant.direct, "CONTROL-local execution cannot cross owners");
       auto shared = state.lock();
       if (!shared) return Published::CANCELLED;
       uint64_t bytes = sizeof(Delivery) + 256;

@@ -57,7 +57,7 @@ capnp::Capability::Client newExecutionBudgetToken(ExecutionBudgetReturns::Token 
 OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
     std::shared_ptr<capnp::MallocMessageBuilder> localProps,
     std::shared_ptr<RequestLease> localLease, std::function<void()> afterReport) {
-  KJ_REQUIRE(!threadedDurable && !grant.threadedSql && grant.nativeStart && grant.budgetReturn,
+  KJ_REQUIRE(!threadedDurable && !grant.threadedSql && !grant.direct && grant.nativeStart && grant.budgetReturn,
       "ordinary native transport requires reserved start and budget returns");
   KJ_REQUIRE(grant.destinationMatches() && grant.destination == destination &&
       grant.nodeIncarnation != nullptr && grant.nodeIncarnation == executionIncarnation,
