@@ -1499,7 +1499,8 @@ private:
   std::map<std::pair<std::string, std::string>, ManifestGate> manifestGates;
   bool healingManifest(const Object& object) const;
 
-  // Rebuild slots must outlive the coroutine guards in rebuilding.
+  // What the guards of the coroutines in `rebuilding` use must outlive them.
+  std::set<std::shared_ptr<double>> recoveryLoopObservers;
   uint32_t activeRebuilds = 0;
   uint32_t activeBackgroundRebuilds = 0;
   size_t rebuildMetadataLimit = REBUILD_METADATA_LIMIT;
@@ -1555,7 +1556,6 @@ private:
   kj::Canceler uploadRetryCanceler;
   double confirmMsTotal = 0, lastSegmentAtMs = 0, lastUploadAtMs = 0, lastRebuildMs = 0;
   double lastRebuildLoopDelayMs = 0;
-  std::set<std::shared_ptr<double>> recoveryLoopObservers;
   bool measuringRecovery = false;
   std::vector<double> confirmSamples;
   std::string lastUploadError, lastManifestError, lastRebuildError, startupNote;
