@@ -7,8 +7,20 @@
 #include <kj/compat/http.h>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace coworkerd {
+
+// Owned request metadata for CONTROL preparation. The body, response and KJ
+// header table stay on the accepting loop; no borrowed StringPtr crosses it.
+struct IngressHttpMetadata {
+  kj::HttpMethod method;
+  std::string url;
+  std::vector<std::pair<std::string, std::string>> headers;
+};
 
 inline std::string ingressHost(std::string host) {
   if (host.starts_with('[')) {
@@ -26,6 +38,7 @@ struct SelectedIngressRequest {
   std::string host, path;
   DeploymentState::Selection selection;
   std::unique_ptr<NativeExecutionByteCredit> memory;
+  std::optional<IngressHttpMetadata> http;
 };
 
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
@@ -38,6 +51,41 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
   KJ_REQUIRE(view != nullptr, "ingress routing requires a published view");
   return std::make_shared<const SelectedIngressRequest>(SelectedIngressRequest{
       host, path, view->select(host, path), std::move(credit)});
+}
+
+inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
+    IngressRoutingPublication::Reader& reader, std::shared_ptr<NativeExecutionByteBudget> budget,
+    kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers) {
+  std::string host = "localhost";
+  KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::HOST)) { host = value.cStr(); }
+  host = ingressHost(std::move(host));
+  auto path = ingressPath(url.cStr());
+  uint64_t bytes = 4096;
+  const auto add = [&](uint64_t value) {
+    KJ_REQUIRE(value <= UINT64_MAX - bytes, "ingress metadata size overflow");
+    bytes += value;
+  };
+  add(url.size()); add(host.size()); add(path.size());
+  size_t headerCount = 0;
+  headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+    // Cover owned string objects, their allocations and vector storage in
+    // addition to the byte payload; reserve the vector once after admission.
+    add(name.size()); add(value.size()); add(256);
+    ++headerCount;
+  });
+  auto credit = std::make_unique<NativeExecutionByteCredit>(budget, NativeExecutionBytes::INGRESS, bytes);
+  if (!credit->isAcquired()) return {};
+  const auto* view = reader.get();
+  KJ_REQUIRE(view != nullptr, "ingress routing requires a published view");
+  auto selection = view->select(host, path);
+  IngressHttpMetadata metadata{method, std::string(url.cStr(), url.size()), {}};
+  metadata.headers.reserve(headerCount);
+  headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+    metadata.headers.emplace_back(std::string(name.cStr(), name.size()),
+        std::string(value.cStr(), value.size()));
+  });
+  return std::make_shared<const SelectedIngressRequest>(SelectedIngressRequest{
+      std::move(host), std::move(path), std::move(selection), std::move(credit), std::move(metadata)});
 }
 
 // A ticket is consumed at most once. The sender owns the record while waiting;

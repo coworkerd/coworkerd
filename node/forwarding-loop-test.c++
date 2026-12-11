@@ -69,6 +69,8 @@ public:
       kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
     KJ_REQUIRE(selected != nullptr && std::this_thread::get_id() == owner);
+    KJ_REQUIRE(selected->http.has_value() && selected->http->method == method &&
+        selected->http->url == url.cStr(), "real listener carries owned request metadata");
     if (beforeConsume) beforeConsume(*selected);
     if (deployment != nullptr) {
       const auto refusal = coworkerd::selectedIngressRefusal(*deployment, tenants, selected->selection);
@@ -104,6 +106,43 @@ void checkLateFailure(kj::NetworkAddress& address, const kj::HttpHeaderTable& ta
   owner.lateFailure->fulfill();
   // The listener handles and logs the late error before closing the incomplete response.
   KJ_REQUIRE(kj::runCatchingExceptions([&] { response.body->readAllText(64).wait(waitScope); }) != kj::none);
+}
+
+void metadataOwnership() {
+  using namespace coworkerd;
+  IngressRoutingPublication publication;
+  publication.publish(IngressRoutingView(DeploymentState::fromInput({}, 1, 1), nullptr));
+  IngressRoutingPublication::Reader reader(publication);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(64 * 1024);
+  std::shared_ptr<const SelectedIngressRequest> selected;
+  {
+    kj::HttpHeaderTable::Builder builder;
+    auto fixture = builder.add("X-Fixture"); auto table = builder.build();
+    kj::HttpHeaders headers(*table);
+    auto host = kj::str("[::1]:8080"); auto value = kj::str("metadata-value");
+    auto url = kj::str("/ready?query=value");
+    headers.setPtr(kj::HttpHeaderId::HOST, host);
+    headers.setPtr(fixture, value);
+    auto tiny = std::make_shared<NativeExecutionByteBudget>(4096);
+    KJ_REQUIRE(!selectIngressRequest(reader, tiny, kj::HttpMethod::POST, url, headers));
+    KJ_REQUIRE(tiny->snapshot() == NativeExecutionByteBudget::Totals{});
+    selected = selectIngressRequest(reader, memory, kj::HttpMethod::POST, url, headers);
+    KJ_REQUIRE(selected != nullptr);
+    host[0] = 'x'; value[0] = 'x'; url[0] = 'x';
+  }
+  std::thread consumer([selected] {
+    KJ_REQUIRE(selected->host == "[::1]" && selected->path == "/ready");
+    KJ_REQUIRE(selected->http.has_value() && selected->http->method == kj::HttpMethod::POST &&
+        selected->http->url == "/ready?query=value");
+    bool host = false, fixture = false;
+    for (const auto& [name, value]: selected->http->headers) {
+      if (name == "Host") host = value == "[::1]:8080";
+      if (name == "X-Fixture") fixture = value == "metadata-value";
+    }
+    KJ_REQUIRE(host && fixture, "metadata cannot borrow the producer's destroyed header table/strings");
+  });
+  consumer.join(); selected.reset();
+  KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
 }
 
 void mailboxLifetime() {
@@ -436,6 +475,7 @@ int main(int argc, char** argv) {
   const auto count = kj::StringPtr(argv[1]).parseAs<unsigned>();
   KJ_REQUIRE(count == 1 || count == 2 || count == 4);
   mailboxLifetime();
+  metadataOwnership();
   test(count);
   stalledControl(count);
   stalledControl(count, true);

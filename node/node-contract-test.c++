@@ -7,6 +7,7 @@
 #include "admission-credits.h"
 #include "admission-finish.h"
 #include "execution-grant.h"
+#include "execution-grant-handoff.h"
 #include "execution-completions.h"
 #include "execution-progress.h"
 #include "membership.h"
@@ -1113,6 +1114,101 @@ void executionDestinationRetirement() {
   KJ_REQUIRE(!stale.destinationMatches());
   stale.destination = std::make_shared<ExecutionDestination>("other", 9, "unix:/run/other.sock");
   KJ_REQUIRE(!stale.destinationMatches());
+}
+
+void executionGrantHandoff() {
+  using Handoff = ExecutionGrantHandoff;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(16 * 1024 * 1024);
+  NativeStartReports starts(memory);
+  ExecutionBudgetReturns budgets(memory);
+  uint64_t sequence = 0;
+  auto grant = [&] {
+    const auto id = ++sequence;
+    ExecutionGrant value(std::to_string(id), id, 3, "process", 9, "hash", "{}", false);
+    value.nativeStart = starts.reserve(id, 3, 9);
+    value.budgetReturn = budgets.reserve(value.invocationId, id, 3, 9);
+    KJ_REQUIRE(value.nativeStart.has_value() && value.budgetReturn.has_value());
+    return value;
+  };
+  auto settled = [&](unsigned count, unsigned pending = 0) {
+    unsigned returned = 0, terminal = 0;
+    while (budgets.take()) ++returned;
+    while (auto event = starts.take()) {
+      KJ_REQUIRE(event->terminal && !event->report.submitted && !event->report.admitted,
+          "abandonment cannot submit native execution");
+      ++terminal;
+    }
+    KJ_REQUIRE(returned == count && terminal == count && starts.size() == pending && budgets.size() == pending,
+        returned, terminal, count, pending, starts.size(), budgets.size());
+  };
+  {
+    auto receiver = Handoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+    auto sender = receiver->sender();
+    KJ_REQUIRE(!receiver->take(), "pending take must not consume a future delivery");
+    KJ_REQUIRE(sender.publish(grant()) == Handoff::Published::ACCEPTED);
+    KJ_REQUIRE(sender.publish(grant()) == Handoff::Published::ALREADY_SETTLED);
+    settled(1, 1); // The accepted first grant is still waiting for its consumer.
+    auto result = receiver->take(); KJ_REQUIRE(result.has_value() && result->grant.invocationSequence == 1);
+    KJ_REQUIRE(!receiver->take(), "one grant cannot reach two consumers");
+    receiver->cancel(); receiver.reset();
+    KJ_REQUIRE(!budgets.take(), "receiver cancellation cannot revoke a taken grant");
+    result.reset(); settled(1);
+    KJ_REQUIRE(sender.publish(grant()) == Handoff::Published::CANCELLED); settled(1);
+  }
+  for (bool before: {true, false}) {
+    auto receiver = Handoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+    auto sender = receiver->sender();
+    if (before) receiver->cancel();
+    KJ_REQUIRE(sender.publish(grant()) ==
+        (before ? Handoff::Published::CANCELLED : Handoff::Published::ACCEPTED));
+    receiver.reset(); settled(1);
+  }
+  {
+    auto receiver = Handoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+    auto sender = receiver->sender();
+    auto first = grant(), second = grant();
+    std::barrier start(2);
+    std::atomic<unsigned> accepted{0};
+    auto publish = [&](ExecutionGrant value) {
+      start.arrive_and_wait();
+      const auto result = sender.publish(std::move(value));
+      KJ_REQUIRE(result == Handoff::Published::ACCEPTED || result == Handoff::Published::ALREADY_SETTLED);
+      if (result == Handoff::Published::ACCEPTED) ++accepted;
+    };
+    std::thread a(publish, std::move(first)), b(publish, std::move(second));
+    a.join(); b.join(); KJ_REQUIRE(accepted == 1); settled(1, 1);
+    std::barrier take(2); std::atomic<unsigned> consumed{0};
+    auto consume = [&] {
+      take.arrive_and_wait();
+      if (auto result = receiver->take()) ++consumed;
+    };
+    std::thread x(consume), y(consume); x.join(); y.join();
+    KJ_REQUIRE(consumed == 1); receiver.reset(); settled(1);
+  }
+  // Race publisher/cancellation after preparation, without a model or event
+  // loop involved. Every reservation must settle exactly once without Open.
+  for (unsigned i = 0; i < 128; ++i) {
+    auto receiver = Handoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+    auto sender = receiver->sender(); auto value = grant();
+    std::barrier start(2);
+    std::thread publisher([&start, sender, value = std::move(value)]() mutable {
+      start.arrive_and_wait();
+      const auto result = sender.publish(std::move(value));
+      KJ_REQUIRE(result == Handoff::Published::ACCEPTED || result == Handoff::Published::CANCELLED);
+    });
+    start.arrive_and_wait(); receiver->cancel(); publisher.join();
+    KJ_REQUIRE(!receiver->take()); receiver.reset(); settled(1);
+  }
+  {
+    auto tiny = std::make_shared<NativeExecutionByteBudget>(Handoff::RECORD_BYTES);
+    auto receiver = Handoff::reserve(tiny); KJ_REQUIRE(receiver.has_value());
+    KJ_REQUIRE(!Handoff::reserve(tiny), "reserve before retaining handoff state");
+    auto sender = receiver->sender();
+    KJ_REQUIRE(sender.publish(grant()) == Handoff::Published::NO_MEMORY);
+    KJ_REQUIRE(!receiver->take()); settled(1); receiver.reset();
+    KJ_REQUIRE(tiny->snapshot() == NativeExecutionByteBudget::Totals{});
+  }
+  KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
 }
 
 void executionGrantOwnership() {
@@ -3582,6 +3678,7 @@ int main(int argc, char* argv[]) {
   else if (name == "execution-budget-return-lifecycle") executionBudgetReturnLifecycle();
   else if (name == "execution-destination-retirement") executionDestinationRetirement();
   else if (name == "execution-grant-ownership") executionGrantOwnership();
+  else if (name == "execution-grant-handoff") executionGrantHandoff();
   else if (name == "admission-credit-lifetime") admissionCreditLifetime();
   else if (name == "peer-half-close") { peerHalfClose(); httpReadBeforeFin(); }
   else if (name == "peer-session-liveness") peerSessionLiveness();

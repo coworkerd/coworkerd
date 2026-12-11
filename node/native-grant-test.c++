@@ -2,6 +2,7 @@
 #include "native-execution-owner.h"
 #include "request-lease.h"
 #include "execution-http.h"
+#include "execution-grant-handoff.h"
 #include <capnp/compat/http-over-capnp.h>
 #include <cstring>
 #include <capnp/compat/json.h>
@@ -293,7 +294,9 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
   ExecutionBudgetReturns budgets(memory);
   auto epoch = std::make_shared<ExecutionIncarnationPublication>(); epoch->publish("epoch");
   std::promise<std::string> address;
-  std::promise<ExecutionGrant> deliver;
+  auto receiver = ExecutionGrantHandoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+  auto sender = receiver->sender();
+  std::promise<void> deliver;
   std::promise<int64_t> observed;
   std::promise<void> release;
   const auto control = std::this_thread::get_id();
@@ -308,7 +311,10 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
       {
         auto listener = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
         address.set_value("127.0.0.1:" + std::to_string(listener->getPort()));
-        auto grant = deliver.get_future().get();
+        deliver.get_future().get();
+        auto delivery = receiver->take(); KJ_REQUIRE(delivery.has_value());
+        KJ_REQUIRE(!receiver->take(), "native grant can be consumed only once");
+        auto grant = std::move(delivery->grant);
         NativeExecutionOwner runtimes(network, timer, deletes, owner, sockets, memory);
         auto transport = runtimes.get(grant.destination, grant.nodeIncarnation).wait(io.waitScope);
         if (!retire) {
@@ -414,7 +420,8 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
   grant.ordinaryCpuHeadroom = owner == 1; grant.destination = destination; grant.nodeIncarnation = epoch;
   grant.nativeStart = std::move(start); grant.clientState = client;
   grant.budgetReturn = budgets.reserve("grant-test", 7, 80, 9); KJ_REQUIRE(grant.budgetReturn.has_value());
-  deliver.set_value(std::move(grant));
+  KJ_REQUIRE(sender.publish(std::move(grant)) == ExecutionGrantHandoff::Published::ACCEPTED);
+  deliver.set_value();
   (void)observed.get_future().get();
   auto report = reports.take(); KJ_REQUIRE(report.has_value() && report->id == id && !report->terminal);
   if (retire) {
@@ -437,6 +444,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
   auto returned = budgets.take();
   KJ_REQUIRE(returned.has_value() && returned->invocation == "grant-test" && !budgets.take());
   client.reset();
+  receiver.reset();
   KJ_REQUIRE(std::ranges::all_of(memory->snapshot(), [](uint64_t bytes) { return bytes == 0; }) && sockets->snapshot().owned(InvocationSocket::NATIVE) == 0,
       "owner teardown must return all grant, invocation and socket credits");
 }

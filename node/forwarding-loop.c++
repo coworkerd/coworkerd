@@ -168,6 +168,10 @@ public:
       const kj::HttpHeaders& headers, kj::AsyncInputStream& body, Response& response) override {
     KJ_REQUIRE(!used, "selected ingress request already consumed");
     used = true;
+    if (selected->http) {
+      KJ_REQUIRE(selected->http->method == method && selected->http->url == url.cStr(),
+          "selected ingress metadata changed after selection");
+    }
     return owner.requestSelected(std::move(selected), method, url, headers, body, response);
   }
 private:
@@ -219,16 +223,8 @@ public:
     if (std::string_view(url.cStr(), url.size()).starts_with("/__coworkerd/")) {
       co_return co_await owner->request(method, url, headers, body, traced);
     }
-    std::string host = "localhost";
-    KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::HOST)) { host = value.cStr(); }
-    host = ingressHost(std::move(host));
-    auto path = ingressPath(url.cStr());
-    uint64_t bytes = 4096 + url.size() + host.size() + path.size();
-    headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-      bytes += name.size() + value.size() + 64;
-    });
     const bool descriptors = sockets->acceptedOverBudget();
-    auto selected = descriptors ? nullptr : selectIngressRequest(reader, memory, host, path, bytes);
+    auto selected = descriptors ? nullptr : selectIngressRequest(reader, memory, method, url, headers);
     if (!selected) {
       auto refused = headers.cloneShallow();
       refused.clear();
