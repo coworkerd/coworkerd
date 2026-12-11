@@ -424,6 +424,7 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
     const ordinary = readyOrdinary(state);
     assert.ok(ordinary?.contextsCompleted > 0);
     assert.ok(ordinary.lifecycle.copyOwners.every(owner => owner.inFlight === 0));
+    assert.equal(state.processes.nativeExecutionMemory.attemptBytes, 0);
     return { contexts: ordinary.openContexts, completed: ordinary.contextsCompleted,
       attemptBytes: state.processes.nativeExecutionMemory.attemptBytes };
   });

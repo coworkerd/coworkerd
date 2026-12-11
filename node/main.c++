@@ -2780,6 +2780,8 @@ public:
       std::shared_ptr<coworkerd::RequestLease> requestLease = {}) {
     const bool abandonForTest = !abandonedPreparationForTest && kind == "ingress" &&
         version->workerId == platformDefinitions.abandonPreparationWorkerForTest;
+    // Exclude already queued terminal reports from this fixture's baseline.
+    if (abandonForTest) runtime.drainExecutionReports();
     const auto reportsBefore = abandonForTest ? runtime.pendingExecutionReports() : 0;
     const auto attemptBytesBefore = abandonForTest ? runtime.invocationMemoryBudget()->snapshot()[
         static_cast<size_t>(coworkerd::NativeExecutionBytes::ATTEMPT)] : 0;
