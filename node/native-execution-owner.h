@@ -1,0 +1,94 @@
+#pragma once
+
+#include "native-execution-transport.h"
+#include <kj/async-io.h>
+
+namespace coworkerd {
+
+// Construct on an accepting event loop. KJ networks, parse promises, transports
+// and their caches never cross owners. CONTROL publishes only destination and
+// incarnation values. Zero remains reserved for the existing CONTROL adapter.
+class NativeExecutionOwner final {
+  struct Entry {
+    std::shared_ptr<NativeExecutionTransport> transport;
+    kj::Maybe<kj::ForkedPromise<void>> parsed;
+    bool failed = false;
+  };
+  using Key = std::pair<std::shared_ptr<const ExecutionDestination>,
+      std::shared_ptr<const ExecutionIncarnationPublication>>;
+public:
+  static constexpr uint64_t ENTRY_BYTES = 4096;
+  NativeExecutionOwner(kj::Network& network, kj::Timer& timer, kj::TaskSet& deferredDeletes,
+      uint64_t owner, std::shared_ptr<InvocationSocketBudget> sockets,
+      std::shared_ptr<NativeExecutionByteBudget> memory)
+      : network(network), timer(timer), deferredDeletes(deferredDeletes), owner(owner),
+        sockets(std::move(sockets)), memory(std::move(memory)) {
+    KJ_REQUIRE(owner != 0, "accepting execution owner must not alias CONTROL");
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(NativeExecutionOwner);
+
+  kj::Promise<std::shared_ptr<NativeExecutionTransport>> get(
+      std::shared_ptr<const ExecutionDestination> destination,
+      std::shared_ptr<const ExecutionIncarnationPublication> incarnation) {
+    KJ_REQUIRE(destination != nullptr && incarnation != nullptr);
+    collectRetired();
+    const Key key{destination, incarnation};
+    auto found = entries.find(key);
+    std::shared_ptr<Entry> entry;
+    if (found != entries.end()) {
+      entry = found->second;
+    } else {
+      // The accounting belongs to the runtime, not its cache entry: an in-flight
+      // operation may still retain an old generation after it leaves this map.
+      auto credit = std::make_unique<NativeExecutionByteCredit>(memory,
+          NativeExecutionBytes::SESSION, ENTRY_BYTES + destination->address.size());
+      KJ_REQUIRE(credit->isAcquired(), "node native owner memory");
+      auto transport = std::make_shared<NativeExecutionTransport>();
+      transport->ownerMemory = std::move(credit);
+      transport->destination = destination;
+      transport->executionIncarnation = std::move(incarnation);
+      transport->nodeOwner = owner;
+      transport->nativeSockets = sockets;
+      transport->sharedMemory = memory;
+      transport->timer = &timer;
+      transport->deferredDeletes = &deferredDeletes;
+      entry = std::make_shared<Entry>();
+      entry->transport = transport;
+      // No callback borrows this registry. A waiter can finish after its cache
+      // entry is evicted; it must still name the original, possibly retired,
+      // destination, never substitute the successor's address or generation.
+      auto parsed = network.parseAddress(destination->address.c_str()).then(
+          [transport](kj::Own<kj::NetworkAddress> address) -> kj::Promise<void> {
+        transport->address = kj::mv(address);
+        return kj::READY_NOW;
+      },
+          [weak = std::weak_ptr<Entry>(entry)](kj::Exception&& error) -> kj::Promise<void> {
+        if (auto entry = weak.lock()) entry->failed = true;
+        return kj::mv(error);
+      });
+      entry->parsed = kj::mv(parsed).fork();
+      if (!destination->isRetired()) entries.emplace(key, entry);
+    }
+    return KJ_ASSERT_NONNULL(entry->parsed).addBranch().then(
+        [transport = entry->transport] { return transport; });
+  }
+
+  // Dropping this owner's cache reference is not a forced session close. Busy
+  // RPCs/receipts retain their transport and keep their original outcome rules.
+  void collectRetired() {
+    std::erase_if(entries, [](const auto& pair) {
+      return pair.second->failed || pair.first.first->isRetired();
+    });
+  }
+  size_t size() const { return entries.size(); }
+private:
+  kj::Network& network;
+  kj::Timer& timer;
+  kj::TaskSet& deferredDeletes;
+  const uint64_t owner;
+  const std::shared_ptr<InvocationSocketBudget> sockets;
+  const std::shared_ptr<NativeExecutionByteBudget> memory;
+  std::map<Key, std::shared_ptr<Entry>> entries;
+};
+
+}  // namespace coworkerd

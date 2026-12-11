@@ -25,6 +25,9 @@ class NativeExecutionTransport final: private kj::TaskSet::ErrorHandler,
     public std::enable_shared_from_this<NativeExecutionTransport> {
 public:
   NativeExecutionTransport(): tasks(*this) {}
+  // Optional accepting-owner registry charge, retained through active uses
+  // even after retirement removes the registry's reference to this transport.
+  std::unique_ptr<NativeExecutionByteCredit> ownerMemory;
   bool threadedDurable = false;
   kj::TaskSet* deferredDeletes = nullptr;
   std::shared_ptr<DurableBudgetRegistry> durableBudgets;

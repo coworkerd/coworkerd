@@ -1,4 +1,5 @@
 #include "native-execution-transport.h"
+#include "native-execution-owner.h"
 #include "request-lease.h"
 #include <capnp/compat/json.h>
 #include <algorithm>
@@ -12,6 +13,126 @@ namespace rpc = coworkerd::v1::rpc;
 class Errors final: public kj::TaskSet::ErrorHandler {
   void taskFailed(kj::Exception&& error) override { kj::throwRecoverableException(kj::mv(error)); }
 };
+class GatedNetwork final: public kj::Network {
+public:
+  explicit GatedNetwork(kj::Network& inner): inner(inner) {}
+  kj::Promise<kj::Own<kj::NetworkAddress>> parseAddress(kj::StringPtr address, uint portHint) override {
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    gates.push_back(kj::mv(gate.fulfiller));
+    return gate.promise.then([this, address = kj::str(address), portHint] {
+      return inner.parseAddress(address, portHint);
+    });
+  }
+  kj::Own<kj::NetworkAddress> getSockaddr(const void* addr, uint len) override {
+    return inner.getSockaddr(addr, len);
+  }
+  kj::Own<kj::Network> restrictPeers(kj::ArrayPtr<const kj::StringPtr> allow,
+      kj::ArrayPtr<const kj::StringPtr> deny) override { return inner.restrictPeers(allow, deny); }
+  void complete(size_t i) { gates.at(i)->fulfill(); }
+  void fail(size_t i) { gates.at(i)->reject(KJ_EXCEPTION(FAILED, "test address resolution failed")); }
+  size_t calls() const { return gates.size(); }
+private:
+  kj::Network& inner;
+  std::vector<kj::Own<kj::PromiseFulfiller<void>>> gates;
+};
+
+void ownerCaches(unsigned count) {
+  auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
+  auto sockets = std::make_shared<InvocationSocketBudget>(64);
+  auto epoch = std::make_shared<ExecutionIncarnationPublication>(); epoch->publish("owner-cache-test");
+  auto old = std::make_shared<ExecutionDestination>("ordinary", 9, "127.0.0.1:9");
+  auto next = std::make_shared<ExecutionDestination>("ordinary", 10, "127.0.0.1:10");
+  // Published identity values are shared by 1/2/4 real loops. Every registry
+  // constructs its own promises, address and transport; no socket is dialed.
+  std::vector<std::future<void>> owners;
+  for (unsigned i = 0; i < count; ++i) owners.push_back(std::async(std::launch::async, [&, i] {
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    Errors errors; kj::TaskSet deletes(errors);
+    GatedNetwork network(io.provider->getNetwork());
+    {
+      NativeExecutionOwner runtimes(network, timer, deletes, i + 1, sockets, memory);
+      {
+        auto abandoned = runtimes.get(old, epoch);
+        // Cancelling one requester must not cancel another or start a second
+        // resolution for the same exact destination publication.
+      }
+      auto first = runtimes.get(old, epoch), other = runtimes.get(old, epoch);
+      KJ_REQUIRE(network.calls() == 1 && runtimes.size() == 1);
+      network.complete(0);
+      auto transport = first.wait(io.waitScope);
+      KJ_REQUIRE(other.wait(io.waitScope) == transport && transport->nodeOwner == i + 1 &&
+          transport->destination == old && transport->address.get() != nullptr);
+      auto successor = runtimes.get(next, epoch);
+      KJ_REQUIRE(network.calls() == 2);
+      network.complete(1);
+      auto replacement = successor.wait(io.waitScope);
+      KJ_REQUIRE(replacement != transport && replacement->destination == next && transport->destination == old);
+
+      auto distinct = std::make_shared<ExecutionDestination>("ordinary", 10, "127.0.0.1:11");
+      auto failing = runtimes.get(distinct, epoch);
+      network.fail(2);
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { failing.wait(io.waitScope); }) != kj::none);
+      auto retry = runtimes.get(distinct, epoch);
+      KJ_REQUIRE(network.calls() == 4, "a failed address lookup must be replaceable");
+      network.complete(3);
+      auto retried = retry.wait(io.waitScope);
+      KJ_REQUIRE(retried != replacement && retried->destination == distinct,
+          "equal labels must not alias different published destinations");
+
+      auto retiring = std::make_shared<ExecutionDestination>("other", 20, "127.0.0.1:12");
+      auto waiting = runtimes.get(retiring, epoch);
+      retiring->retire(); runtimes.collectRetired();
+      network.complete(4);
+      auto retired = waiting.wait(io.waitScope);
+      KJ_REQUIRE(retired->destination == retiring && retired->destination->isRetired(),
+          "retirement during address resolution cannot redirect the waiter");
+    }
+    timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
+  }));
+  for (auto& owner: owners) owner.get();
+  KJ_REQUIRE(std::ranges::all_of(memory->snapshot(), [](uint64_t bytes) { return bytes == 0; }));
+  KJ_REQUIRE(sockets->snapshot().owned(InvocationSocket::NATIVE) == 0);
+}
+
+void ownerCacheBudget() {
+  auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
+  Errors errors; kj::TaskSet deletes(errors);
+  auto epoch = std::make_shared<ExecutionIncarnationPublication>(); epoch->publish("budget-test");
+  auto old = std::make_shared<ExecutionDestination>("ordinary", 9, "127.0.0.1:9");
+  auto next = std::make_shared<ExecutionDestination>("ordinary", 10, "127.0.0.1:9");
+  auto memory = std::make_shared<NativeExecutionByteBudget>(NativeExecutionOwner::ENTRY_BYTES + old->address.size());
+  auto sockets = std::make_shared<InvocationSocketBudget>(64);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    NativeExecutionOwner invalid(io.provider->getNetwork(), timer, deletes, 0, sockets, memory);
+  }) != kj::none);
+  {
+    NativeExecutionOwner runtimes(io.provider->getNetwork(), timer, deletes, 1, sockets, memory);
+    auto transport = runtimes.get(old, epoch).wait(io.waitScope);
+    old->retire(); runtimes.collectRetired();
+    KJ_REQUIRE(runtimes.size() == 0);
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { runtimes.get(next, epoch).wait(io.waitScope); }) != kj::none,
+        "eviction cannot refund memory retained by a live runtime");
+    transport.reset();
+    auto replacement = runtimes.get(next, epoch).wait(io.waitScope);
+    KJ_REQUIRE(replacement->destination == next);
+  }
+  timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
+  KJ_REQUIRE(std::ranges::all_of(memory->snapshot(), [](uint64_t bytes) { return bytes == 0; }));
+  {
+    GatedNetwork network(io.provider->getNetwork());
+    kj::Promise<std::shared_ptr<NativeExecutionTransport>> pending = kj::NEVER_DONE;
+    {
+      NativeExecutionOwner transient(network, timer, deletes, 2, sockets, memory);
+      pending = transient.get(next, epoch);
+    }
+    network.complete(0);
+    auto result = pending.wait(io.waitScope);
+    KJ_REQUIRE(result->destination == next && result->nodeOwner == 2,
+        "an outstanding resolution must not borrow its destroyed cache");
+  }
+  KJ_REQUIRE(std::ranges::all_of(memory->snapshot(), [](uint64_t bytes) { return bytes == 0; }));
+}
 struct ChildState {
   unsigned registrations = 0, opens = 0, calls = 0;
   capnp::Capability::Client budget = nullptr;
@@ -101,12 +222,9 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false) {
         auto listener = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
         address.set_value("127.0.0.1:" + std::to_string(listener->getPort()));
         auto grant = deliver.get_future().get();
-        auto transport = std::make_shared<NativeExecutionTransport>();
-        transport->destination = grant.destination;
-        transport->executionIncarnation = grant.nodeIncarnation;
-        transport->nativeSockets = sockets; transport->sharedMemory = memory;
-        transport->timer = &timer; transport->deferredDeletes = &deletes; transport->nodeOwner = owner;
-        transport->address = network.parseAddress(grant.destination->address.c_str()).wait(io.waitScope);
+        NativeExecutionOwner runtimes(network, timer, deletes, owner, sockets, memory);
+        auto transport = runtimes.get(grant.destination, grant.nodeIncarnation).wait(io.waitScope);
+        if (!retire) KJ_REQUIRE(runtimes.get(grant.destination, grant.nodeIncarnation).wait(io.waitScope) == transport);
         ChildState child;
         auto serving = serve(*listener, child, owner).eagerlyEvaluate(nullptr);
         auto lease = std::make_shared<RequestLease>(timer);
@@ -195,4 +313,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false) {
       "owner teardown must return all grant, invocation and socket credits");
 }
 }  // namespace
-int main() { runGrant(1, false); runGrant(2, false, true); runGrant(3, true); }
+int main() {
+  ownerCaches(1); ownerCaches(2); ownerCaches(4); ownerCacheBudget();
+  runGrant(1, false); runGrant(2, false, true); runGrant(3, true);
+}
