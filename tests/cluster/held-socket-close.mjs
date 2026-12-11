@@ -17,8 +17,11 @@ export async function heldSocketClose(cluster) {
         console.log('binding-stream-started');
         const env = this.env;
         return new Response(new ReadableStream({
-          start(controller) {controller.enqueue(new TextEncoder().encode('binding-started'));},
-          pull() {return new Promise(() => {});},
+          async start(controller) {
+            controller.enqueue(new TextEncoder().encode('binding-started'));
+            await scheduler.wait(60_000);
+            controller.close();
+          },
           async cancel() {
             console.log('binding-stream-canceled');
             try {
@@ -36,8 +39,11 @@ export async function heldSocketClose(cluster) {
       fetch(request) {
         console.log('durable-stream-started');
         return new Response(new ReadableStream({
-          start(controller) {controller.enqueue(new TextEncoder().encode('durable-started'));},
-          pull() {return new Promise(() => {});},
+          async start(controller) {
+            controller.enqueue(new TextEncoder().encode('durable-started'));
+            await scheduler.wait(60_000);
+            controller.close();
+          },
           cancel() {console.log('durable-stream-canceled');},
         }), {headers: {'x-child-invocation': request.cf.invocationId}});
       }
@@ -59,9 +65,9 @@ export async function heldSocketClose(cluster) {
           }),
         ]);
         const readers = calls.map(response => response.body.getReader());
-        const chunks = await Promise.all(readers.map(async reader => {
+        const chunks = await Promise.all(readers.map(async (reader, index) => {
           const first = await reader.read();
-          console.log('close-fixture-first-chunk:' + first.value?.byteLength);
+          console.log('close-fixture-first-chunk:' + index + ':' + first.value?.byteLength);
           return new TextDecoder().decode(first.value);
         }));
         server.send(JSON.stringify({root: request.cf.invocationId,
