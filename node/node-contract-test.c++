@@ -891,18 +891,20 @@ void executionCompletionReservations() {
   const auto full = memory->snapshot();
   KJ_REQUIRE(full[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == memory->limit);
   std::latch start(4);
+  std::atomic<unsigned> duplicateCompletions{0};
   std::vector<std::thread> loops;
   for (size_t loop = 0; loop < 4; ++loop) loops.emplace_back([&, loop] {
     start.arrive_and_wait();
     for (size_t i = loop; i < count; i += 4) {
       const Report report{static_cast<Report::Kind>(i % 4), i % 4 == 0 ? 200u : 0u};
       KJ_REQUIRE(queue.publish(ids[i], report));
-      KJ_REQUIRE(!queue.publish(ids[i], {Report::FINISHED, 599}));
+      if (queue.publish(ids[i], {Report::FINISHED, 599})) ++duplicateCompletions;
     }
   });
   // Do not pump the control consumer until every producer has finished. A full
   // mailbox cannot park a producer waiting for the consumer to make room.
   for (auto& loop : loops) loop.join();
+  KJ_REQUIRE(duplicateCompletions.load() == 0, "duplicate completions cannot replace the first report");
   KJ_REQUIRE(memory->snapshot() == full && queue.size() == count);
   KJ_REQUIRE(admission.total() == count && admission.activeTotal() == count);
   std::set<uint64_t> settled;
