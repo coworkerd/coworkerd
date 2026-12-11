@@ -370,6 +370,75 @@ void bindingMemoryRefusals() {
   KJ_REQUIRE(observed.opens == 0 && observed.failures == 1 && errors.count == 0);
   KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{}, "denied Binding returns every reservation");
 }
+void fallbackPropsMemoryRefusals() {
+  class RemoteCandidate final: public BindingPreparationOwner, public SelectedIngressOwner {
+  public:
+    unsigned prepared = 0, dispatched = 0, classified = 0;
+    bool consumeFailure = false;
+    kj::Promise<v1::rpc::EventDispatcher::Client> prepareBinding(
+        std::shared_ptr<const SelectedIngressRequest>, IngressAttemptOpener&, FallbackProps props) override {
+      ++prepared;
+      // A candidate on another node needs CONTROL's owned props before it can
+      // forward. Exercise both propagation and the dispatcher's classification.
+      try { auto owned = co_await props(); ++dispatched; }
+      catch (const kj::Exception& error) {
+        KJ_REQUIRE(rpcFailureCode(error) == "OVERLOADED",
+            "fallback props memory denial must cross the coroutine boundary with its code");
+        ++classified;
+        if (!consumeFailure) throw;
+      }
+      co_return v1::rpc::EventDispatcher::Client(nullptr);
+    }
+    void observeRpcFailure(const std::string&) override {}
+    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+        kj::AsyncInputStream&, Response&) override { KJ_FAIL_REQUIRE("unused ingress"); }
+  } owner;
+  class Transport final: public v1::rpc::IngressExecutionTransport::Server {
+  public:
+    kj::Promise<void> openAttempt(OpenAttemptContext) override { KJ_FAIL_REQUIRE("must not open a refused event"); }
+    kj::Promise<void> fallbackProps(FallbackPropsContext context) override {
+      context.getResults().getProps().initAs<capnp::Data>(16384);
+      return kj::READY_NOW;
+    }
+  };
+  auto io = kj::setupAsyncIo();
+  capnp::ByteStreamFactory bytes; kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+  auto headers = builder.build();
+  auto memory = std::make_shared<NativeExecutionByteBudget>(4096 + ExecutionGrantHandoff::RECORD_BYTES);
+  auto mailbox = std::make_shared<SelectedIngressMailbox>();
+  capnp::TwoPartyServer server(newSelectedIngressGateway(owner, factory, mailbox, memory, &owner));
+  auto pipe = io.provider->newTwoWayPipe(); server.accept(kj::mv(pipe.ends[0]));
+  capnp::TwoPartyClient client(*pipe.ends[1]);
+  auto gateway = client.bootstrap().castAs<v1::rpc::SelectedIngress>();
+  for (bool rpc: {false, true}) for (bool classified: {false, true}) {
+    owner.consumeFailure = classified;
+    auto selected = std::make_shared<SelectedIngressRequest>();
+    selected->binding = "remote-candidate"; selected->bindingRpc = rpc;
+    selected->memory = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::BINDING, 4096);
+    auto receiver = ExecutionGrantHandoff::reserve(memory);
+    KJ_REQUIRE(selected->memory->isAcquired() && receiver.has_value());
+    selected->grantReturn = receiver->sender();
+    auto request = gateway.bindingRequest(); request.setTicket(mailbox->put(selected));
+    request.setTransport(kj::heap<Transport>());
+    if (rpc) {
+      auto error = kj::runCatchingExceptions([&] { request.send().wait(io.waitScope); });
+      KJ_REQUIRE(error != kj::none && rpcFailureCode(KJ_ASSERT_NONNULL(error)) == "OVERLOADED");
+    } else {
+      auto result = request.send().wait(io.waitScope);
+      auto http = result.getDispatcher().getHttpServiceRequest().send();
+      auto service = factory.capnpToKj(http.getHttp());
+      HttpState state; TestResponse response(state); kj::NullStream input;
+      service->request(kj::HttpMethod::GET, "https://remote/", kj::HttpHeaders(*headers), input, response)
+          .wait(io.waitScope);
+      KJ_REQUIRE(state.status == 503 && state.bytes.find("\"code\":\"OVERLOADED\"") != std::string::npos &&
+          state.bytes.find("\"dispatched\":false") != std::string::npos,
+          "a remote candidate's props refusal must remain HTTP OVERLOADED");
+    }
+    KJ_REQUIRE(owner.dispatched == 0 && !receiver->take() && mailbox->size() == 0);
+  }
+  KJ_REQUIRE(owner.prepared == 4 && owner.classified == 4 && memory->snapshot() == NativeExecutionByteBudget::Totals{});
+}
 void rpcCallReports(bool releaseWhileHeld) {
   struct Observations {
     unsigned starts = 0, updates = 0, releases = 0, outstanding = 0, peak = 0;
@@ -579,7 +648,9 @@ void runHttp(unsigned mode, const std::string& code = "OUTBOUND_UNAVAILABLE") {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc > 1 && kj::StringPtr(argv[1]) == "binding-memory") { bindingMemoryRefusals(); return 0; }
+  if (argc > 1 && kj::StringPtr(argv[1]) == "binding-memory") {
+    bindingMemoryRefusals(); fallbackPropsMemoryRefusals(); return 0;
+  }
   if (argc > 1 && kj::StringPtr(argv[1]) == "rpc-counts") {
     rpcCallReports(false); rpcCallReports(true); return 0;
   }

@@ -745,11 +745,23 @@ public:
         "Binding preparation cancelled or missing metadata");
     auto transport = context.getParams().getTransport();
     ControlIngressAttemptOpener opener(kj::cp(transport), selected, factory, memory);
+    std::optional<BindingMemoryRefused> memoryFailure;
     auto props = [&]() -> kj::Promise<BindingPreparationOwner::Props> {
       auto response = co_await transport.fallbackPropsRequest().send();
-      co_return copyBindingProps(response.getProps(), memory);
+      try { co_return copyBindingProps(response.getProps(), memory); }
+      catch (const BindingMemoryRefused& error) {
+        memoryFailure = error;
+        kj::throwFatalException(error.rpcError());
+      }
     };
-    context.getResults().setDispatcher(co_await bindingOwner->prepareBinding(selected, opener, props));
+    v1::rpc::EventDispatcher::Client dispatcher = nullptr;
+    try { dispatcher = co_await bindingOwner->prepareBinding(selected, opener, props); }
+    catch (const kj::Exception&) { if (!memoryFailure) throw; }
+    if (memoryFailure) {
+      if (selected->bindingRpc) kj::throwFatalException(memoryFailure->rpcError());
+      dispatcher = kj::heap<BindingMemoryRefusalDispatcher>(factory, *memoryFailure);
+    }
+    context.getResults().setDispatcher(kj::mv(dispatcher));
   }
   kj::Promise<void> prepare(PrepareContext context) override {
     using Result = v1::rpc::SelectedIngress::Preparation;
