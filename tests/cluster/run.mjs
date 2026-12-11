@@ -35,6 +35,7 @@ import { durableWebSocketAdmission, forwardedWebSocketAdmission, webSocketResour
 import { forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle, parkedWebSocketBusyHandoff }
   from './parked-websocket.mjs';
 import { acceptingNativeHttp } from './accepting-native-http.mjs';
+import { acceptingNativeExit } from './accepting-native-exit.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
@@ -177,6 +178,17 @@ function defaultSuites() {
       configureNode: () => ({ ingressPlacement: true, peerTimeoutMs: 1200, placement: { homeProbability: 1 } }),
       nodeEnvironment: node => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
         COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: node === 'node-1' || node === 'node-2' ? 950 : 949 }),
+    } },
+    { selected: [['accepting-placement-exit', acceptingNativeExit]], options: {
+      singleNode: true,
+      configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,
+        processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+    } },
+    { selected: [['accepting-placement-drain', forwardingLoopHttpDrain]], options: {
+      singleNode: true,
+      configureNode: () => ({ ...configureLocalHttpRelay(), quarantineProcesses: 0, drainTimeoutMs: 15000 }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
     { selected: [['accepting-native-http-lifecycle', cluster => localHttpRelay(cluster, { acceptingNative: true })]], options: {
       singleNode: true, configureNode: () => ({ ...configureLocalHttpRelay(), ingressPlacement: false }),
