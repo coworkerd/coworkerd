@@ -2703,15 +2703,15 @@ void ingressDescriptorPlan() {
     uint64_t effectiveSoft;
   };
   for (const auto& row : {
-      Case{"low inherited soft", 1024, 524288, 0, 261566, 261566, 524287},
-      Case{"service soft limit", 65536, 65536, 0, 32190, 32190, 65536},
+      Case{"low inherited soft", 1024, 524288, 0, 261565, 261565, 524287},
+      Case{"service soft limit", 65536, 65536, 0, 32189, 32189, 65536},
       Case{"unlimited", UINT64_MAX, UINT64_MAX, 0, UINT32_MAX, UINT32_MAX, UINT64_MAX},
-      Case{"default clamped by hard limit", 1024, 1158, 0, 1, 1, 1157},
-      Case{"one configured slot", 1024, 1158, 5, 1, 1, 1157},
-      Case{"zero configured slots", 1024, 1156, 5, 0, 0, 1024},
-      Case{"above hard limit", 1024, 65536, 40000, 32190, 32190, 65535},
-      Case{"large override", 1024, 65536, 20000, 32190, 20000, 41155},
-      Case{"small override", 1024, 524288, 2, 261566, 2, 1159},
+      Case{"default clamped by hard limit", 1024, 1160, 0, 1, 1, 1159},
+      Case{"one configured slot", 1024, 1160, 5, 1, 1, 1159},
+      Case{"zero configured slots", 1024, 1158, 5, 0, 0, 1024},
+      Case{"above hard limit", 1024, 65536, 40000, 32189, 32189, 65535},
+      Case{"large override", 1024, 65536, 20000, 32189, 20000, 41157},
+      Case{"small override", 1024, 524288, 2, 261565, 2, 1161},
   }) {
     const auto plan = planIngressDescriptors(row.soft, row.hard, pool, row.configured);
     KJ_REQUIRE(plan.descriptorWebSockets == row.descriptorSockets && plan.webSockets == row.sockets &&
