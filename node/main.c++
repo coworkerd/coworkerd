@@ -12169,7 +12169,7 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
       << "],\"timeoutMs\":" << c.egress.timeoutMs << ",\"concurrency\":" << c.egress.concurrency
       << ",\"requestsPerSecond\":" << c.egress.requestsPerSecond << ",\"dnsCacheMs\":" << c.egress.dnsCacheMs
       << ",\"caFile\":" << q(c.egress.caFile) << ",\"systemTrustStore\":" << b(c.egress.systemTrustStore)
-      << ",\"clusterAddresses\":" << c.egress.clusterAddresses.size() << ",\"tenants\":" << c.egress.tenants.size()
+      << ",\"clusterAddresses\":" << c.egress.clusterAddresses.size()
       << "},\"peerAuth\":{\"keyFile\":" << q(c.peerAuth.keyFile) << ",\"windowMs\":" << c.peerAuth.windowMs
       << "},\"forTest\":{\"clockOffsetMs\":" << c.clockOffsetMsForTest << ",\"disableAlreadyPlaced\":" << b(c.disableAlreadyPlacedForTest)
       << ",\"versionResolution\":" << q(d.versionResolutionForTest) << ",\"deploymentApplyDelayMs\":" << d.deploymentApplyDelayMsForTest
@@ -12783,8 +12783,8 @@ int runSelfCheck(const std::vector<std::string>& args) {
     KJ_REQUIRE(c.egress.mode == "on" || c.egress.mode == "off", "egress.mode must be on or off");
     KJ_REQUIRE(c.egress.defaultPolicy == "public" || c.egress.defaultPolicy == "deny", "egress.defaultPolicy must be public or deny");
     coworkerd::EgressService::check(c.egress);
-    report("egress", true, ",\"mode\":\"" + jsonEscape(c.egress.mode) + "\",\"defaultPolicy\":\"" + jsonEscape(c.egress.defaultPolicy) +
-        "\",\"tenants\":" + std::to_string(c.egress.tenants.size()));
+    report("egress", true, ",\"mode\":\"" + jsonEscape(c.egress.mode) + "\",\"defaultPolicy\":\"" +
+        jsonEscape(c.egress.defaultPolicy) + "\"");
   } catch (const kj::Exception& error) {
     report("egress", false, ",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
   }

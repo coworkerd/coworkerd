@@ -42,7 +42,6 @@ const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-waiting-rout
     processPool: undefined,
     ...(slow && { egress: {
       clusterAddresses: ['apiserver:8940'],
-      tenants: [{ tenant: tenantName, allowInternal: [originAlias + ':8080'] }],
     } }),
   }),
 });
@@ -425,6 +424,7 @@ try {
     await eventually('private upstream ready', () => upstream('snapshot'));
   }
   const tenant = await cluster.tenant(tenantName);
+  if (slow) await cluster.grantPrivateNetwork(tenant);
   const name = workerName();
   await cluster.deploy(tenant, name, worker, durable ? bindings : {});
   await cluster.deploy(tenant, 'probe', handlers + 'export default { fetch(req) { return serve(req, "probe"); } };');
@@ -551,6 +551,7 @@ try {
     replies: replies.map(({ id, status }) => ({ id, status })) });
   await sample('drained', 0, 1, mayReplace);
 } catch (error) {
+  await cluster.diagnostics(`waiting-${route}`, error);
   await record('failure', { error: String(error), offered, unexpected, probeCloses, replies });
   try {
     const failure = await Promise.all((forwarded ? [ingress, execution] : [ingress])

@@ -174,7 +174,7 @@ std::vector<Address> judged(const Address& address) {
 }
 
 // The class of an address (as judged()): "" for a public one; "private-network" for an internal one, which only a
-// tenant's allowInternal opens; any other name is a denial nothing opens (docs/egress-and-auth.md, section 3).
+// tenant's private-network grant opens; any other name is a denial nothing opens (docs/egress-and-auth.md, section 3).
 std::string classify(const Address& address, const Cluster& cluster) {
   if (cluster.contains(address)) return "cluster";
   static const std::vector<std::pair<Range, const char*>> V4 = {
@@ -189,7 +189,7 @@ std::string classify(const Address& address, const Cluster& cluster) {
     {range("203.0.113.0/24"), "reserved"}, {range("192.88.99.0/24"), "reserved"}, {range("224.0.0.0/4"), "reserved"},
     {range("240.0.0.0/4"), "reserved"},
   };
-  // The clouds' IPv6 metadata services sit in the unique-local range, which allowInternal could otherwise open: Amazon
+  // The clouds' IPv6 metadata services sit in the unique-local range, which a private-network grant could otherwise open: Amazon
   // EC2's instance metadata, DNS and time services, Compute Engine's, Akamai's (Linode) and Oracle Cloud's metadata.
   static const std::vector<std::pair<Range, const char*>> V6 = {
     {range("fd00:ec2::254/128"), "metadata"}, {range("fd00:ec2::253/128"), "metadata"}, {range("fd00:ec2::123/128"), "metadata"},
@@ -234,84 +234,6 @@ std::optional<uint16_t> parsePort(const std::string& text) {
   if (value < 1 || value > 65535) return std::nullopt;
   return static_cast<uint16_t>(value);
 }
-
-struct Rule {
-  enum class Kind { NAME, SUFFIX, RANGE } kind = Kind::NAME;
-  std::string name;  // NAME: the host; SUFFIX: ".example.com"
-  Range addresses;
-  uint16_t port = 0;  // 0: any port
-  std::string text;
-  bool matchesName(const std::string& host, uint16_t requested) const {
-    if (port != 0 && port != requested) return false;
-    if (kind == Kind::NAME) return host == name;
-    if (kind == Kind::SUFFIX) return host.size() > name.size() && host.ends_with(name);
-    return false;
-  }
-  bool matchesAddress(const Address& address, uint16_t requested) const {
-    if (port != 0 && port != requested) return false;
-    return kind == Kind::RANGE && addresses.contains(address);
-  }
-};
-// A name (api.example.com), a wildcard (*.example.com), an address or CIDR (203.0.113.7, 198.51.100.0/24,
-// [2001:db8::/32]), each with an optional :PORT.
-Rule parseRule(const std::string& raw, const char* list) {
-  Rule rule;
-  rule.text = raw;
-  std::string text = lower(raw);
-  auto bad = [&]() { KJ_FAIL_REQUIRE("invalid egress rule (HOST[:PORT], *.DOMAIN[:PORT], ADDRESS[/BITS][:PORT], [IPV6[/BITS]][:PORT])",
-      list, raw.c_str()); };
-  std::string host = text, port;
-  if (text.starts_with('[')) {
-    const auto close = text.find(']');
-    if (close == std::string::npos) bad();
-    host = text.substr(1, close - 1);
-    const auto rest = text.substr(close + 1);
-    if (!rest.empty()) {
-      if (rest.front() != ':') bad();
-      port = rest.substr(1);
-    }
-    auto value = parseRange(host);
-    if (!value || !value->base.v6) bad();
-    rule.kind = Rule::Kind::RANGE;
-    rule.addresses = *value;
-  } else {
-    // At most one colon outside brackets: HOST:PORT (an IPv6 address needs its brackets).
-    const auto colon = text.find(':');
-    if (colon != std::string::npos) {
-      if (text.find(':', colon + 1) != std::string::npos) bad();
-      host = text.substr(0, colon);
-      port = text.substr(colon + 1);
-    }
-    if (auto value = parseRange(host)) {
-      rule.kind = Rule::Kind::RANGE;
-      rule.addresses = *value;
-    } else if (host.starts_with("*.")) {
-      rule.kind = Rule::Kind::SUFFIX;
-      rule.name = host.substr(1);
-      if (!validHost(rule.name.substr(1))) bad();
-    } else {
-      rule.kind = Rule::Kind::NAME;
-      rule.name = host;
-      if (!validHost(host)) bad();
-    }
-  }
-  if (!port.empty()) {
-    auto value = parsePort(port);
-    if (!value) bad();
-    rule.port = *value;
-  }
-  return rule;
-}
-std::vector<Rule> parseRules(const std::vector<std::string>& texts, const char* list) {
-  std::vector<Rule> rules;
-  for (const auto& text : texts) rules.push_back(parseRule(text, list));
-  return rules;
-}
-
-struct TenantRules {
-  std::vector<Rule> allow, deny, allowInternal;
-  uint32_t concurrency = 0, requestsPerSecond = 0;
-};
 
 // ---- The destination of a request -----------------------------------------------------------------------------
 struct Destination {
@@ -439,14 +361,6 @@ struct EgressService::Impl {
       : config(config), serverId(std::move(serverId)), network(network), timer(timer), headerTable(headerTable),
         clusterEndpoints(std::move(clusterEndpoints)), source(std::move(source)), charge(std::move(charge)),
         metered(std::move(metered)), memory(std::move(memory)), sockets(std::move(sockets)), route(std::move(route)) {
-    for (const auto& [tenant, policy] : config.tenants) {
-      auto& rules = tenants[tenant];
-      rules.allow = parseRules(policy.allow, "allow");
-      rules.deny = parseRules(policy.deny, "deny");
-      rules.allowInternal = parseRules(policy.allowInternal, "allowInternal");
-      rules.concurrency = policy.concurrency;
-      rules.requestsPerSecond = policy.requestsPerSecond;
-    }
     for (const auto& text : config.clusterAddresses) {
       // An address or CIDR here is denied as written; a name is resolved at every refresh.
       if (auto value = parseRange(text)) staticCluster.ranges.push_back(*value);
@@ -614,10 +528,10 @@ struct EgressService::Impl {
   }
 
   // ---- Limits ----
-  std::string limit(Counts& counts, const TenantRules* rules, bool consumeStart = true) {
-    const uint32_t concurrency = rules && rules->concurrency ? rules->concurrency : config.concurrency;
+  std::string limit(Counts& counts, bool consumeStart = true) {
+    const uint32_t concurrency = config.concurrency;
     if (concurrency > 0 && counts.inFlight >= concurrency) return "concurrency-limit";
-    const uint32_t perSecond = rules && rules->requestsPerSecond ? rules->requestsPerSecond : config.requestsPerSecond;
+    const uint32_t perSecond = config.requestsPerSecond;
     if (perSecond == 0 || !consumeStart) return "";
     const double now = monotonicTimeMs();
     if (counts.tokens < 0) counts.tokens = perSecond;
@@ -629,39 +543,20 @@ struct EgressService::Impl {
   }
 
   // ---- The policy ----
-  // "" when every address may be reached on this port; else the first rule that refuses. Each address is judged as
-  // the IPv4 addresses it carries (judged()), each of which must pass: the tenant's deny first, then the built-in
-  // classes, then allowInternal for a private network, and allow or the default policy for a public address --
-  // allowInternal is the administrator's permission for internal destinations only. A rule written as an address or
-  // CIDR matches the address as given or as judged; a name or wildcard rule matches a request naming a host by that
-  // name, and an IP-literal URL by the addresses the rule stands for (`named`, ruleAddresses()).
-  std::string decide(const TenantRules* rules, const Destination& d, const std::vector<Address>& addresses,
-      const std::map<const Rule*, std::vector<Address>>& named = {}, bool privateNetwork = false) const {
-    static const TenantRules NONE;
-    const auto& r = rules ? *rules : NONE;
-    auto matches = [&](const Rule& rule, const Address& given, const Address& address) {
-      if (rule.port != 0 && rule.port != d.port) return false;
-      if (rule.kind == Rule::Kind::RANGE) return rule.addresses.contains(given) || rule.addresses.contains(address);
-      if (!d.literal) return rule.matchesName(d.host, d.port);
-      auto found = named.find(&rule);
-      return found != named.end() &&
-          std::any_of(found->second.begin(), found->second.end(), [&](const Address& a) { return a == given || a == address; });
-    };
-    auto any = [&](const std::vector<Rule>& list, const Address& given, const Address& address) {
-      return std::any_of(list.begin(), list.end(), [&](const Rule& rule) { return matches(rule, given, address); });
-    };
+  // Every resolved and embedded address must pass the built-in classification.
+  // A tenant's explicit private-network grant never opens the unconditional denials.
+  std::string decide(const Destination& d, const std::vector<Address>& addresses,
+      bool privateNetwork = false) const {
     for (const auto& given : addresses) {
       if (cluster.contains(given)) return "cluster";
       for (const auto& address : judged(given)) {
-        if (any(r.deny, given, address)) return "tenant-deny";
         const auto builtIn = classify(address, cluster);
         if (builtIn == "private-network") {
-          if (privateNetwork || any(r.allowInternal, given, address)) continue;
+          if (privateNetwork) continue;
           return builtIn;
         }
         if (!builtIn.empty()) return builtIn;
         if (privateNetwork) continue;
-        if (any(r.allow, given, address)) continue;
         if (config.defaultPolicy == "public") {
           if (std::find(config.publicPorts.begin(), config.publicPorts.end(), d.port) != config.publicPorts.end()) continue;
           return "port";
@@ -670,32 +565,6 @@ struct EgressService::Impl {
       }
     }
     return "";
-  }
-
-  // For an IP-literal URL, the addresses each name and wildcard rule of the tenant stands for: a name's own resolution
-  // (one that does not resolve stands for none), and for a wildcard the addresses of the names below it that this node
-  // resolved within egress.dnsCacheMs -- a domain's names cannot be listed, only the ones seen.
-  kj::Promise<std::map<const Rule*, std::vector<Address>>> ruleAddresses(const TenantRules& rules, kj::TimePoint deadline) {
-    std::map<const Rule*, std::vector<Address>> out;
-    std::vector<const Rule*> names;
-    const double now = monotonicTimeMs();
-    for (const auto* list : {&rules.deny, &rules.allow, &rules.allowInternal}) {
-      for (const auto& rule : *list) {
-        if (rule.kind == Rule::Kind::NAME) names.push_back(&rule);
-        if (rule.kind != Rule::Kind::SUFFIX) continue;
-        auto& addresses = out[&rule];
-        for (const auto& [host, entry] : dnsCache)
-          if (entry.second > now && host.size() > rule.name.size() && host.ends_with(rule.name))
-            addresses.insert(addresses.end(), entry.first.begin(), entry.first.end());
-      }
-    }
-    kj::Vector<kj::Promise<void>> lookups;
-    for (const auto* rule : names) {
-      lookups.add(timer.timeoutAt(deadline, resolve(rule->name)).then(
-          [&out, rule](std::vector<Address> addresses) { out[rule] = std::move(addresses); }, [](kj::Exception&&) {}));
-    }
-    co_await kj::joinPromises(lookups.releaseAsArray());
-    co_return out;
   }
 
   // ---- One exchange ----
@@ -938,7 +807,6 @@ struct EgressService::Impl {
       co_return co_await refuse(response, ex, nullptr, "EGRESS_DENIED", "mode-off", 403);
     }
     auto plan = route ? route(invocation) : EgressRoute{};
-    const auto policyTenant = ex.tenant;
     if (plan.operation) ex.tenant = plan.operation->source.tenant;
     auto& ledger = tenantCounts[ex.tenant];
     if (!ledger) ledger = std::make_shared<Counts>();
@@ -987,15 +855,6 @@ struct EgressService::Impl {
       case EgressDebit::expired:
         co_return co_await refuse(response, ex, &counts, "LEASE_EXPIRED", "the calling invocation has ended", 410);
     }
-    const TenantRules* rules = nullptr;
-    const bool attachedOperation = bool(plan.policy) || plan.operation != nullptr;
-    if (!attachedOperation && !plan.privateNetwork) {
-      if (auto found = tenants.find(policyTenant); found != tenants.end()) rules = &found->second;
-    }
-    const TenantRules* accountingRules = nullptr;
-    if (!attachedOperation) {
-      if (auto found = tenants.find(ex.tenant); found != tenants.end()) accountingRules = &found->second;
-    }
     const auto deadline = timer.now() + config.timeoutMs * kj::MILLISECONDS;
     std::shared_ptr<OutboundEgressCredit> reservation;
     bool reuseStart = false;
@@ -1005,7 +864,7 @@ struct EgressService::Impl {
       reservation = plan.operation->reservation.lock();
     }
     if (!reservation) {
-      if (auto refused = limit(counts, accountingRules, !reuseStart); !refused.empty())
+      if (auto refused = limit(counts, !reuseStart); !refused.empty())
         co_return co_await refuse(response, ex, &counts, "EGRESS_DENIED", refused, 429);
       reservation = std::make_shared<CountsCredit>(ledger);
     }
@@ -1059,11 +918,6 @@ struct EgressService::Impl {
     ex.host = d.host;
     ex.port = d.port;
     ex.websocket = headers.isWebSocket();
-    // A rule on the name refuses before anything is resolved.
-    if (rules && !d.literal) {
-      for (const auto& rule : rules->deny)
-        if (rule.matchesName(d.host, d.port)) co_return co_await refuse(response, ex, &counts, "EGRESS_DENIED", "tenant-deny", 403);
-    }
     std::vector<Address> addresses;
     if (d.literal) addresses = {*d.literal};
     else {
@@ -1075,11 +929,8 @@ struct EgressService::Impl {
       }
       if (!failed.empty()) co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", failed, 502);
     }
-    // An IP-literal URL meets the tenant's name and wildcard rules through the addresses they stand for.
-    std::map<const Rule*, std::vector<Address>> named;
-    if (rules && d.literal) named = co_await ruleAddresses(*rules, deadline);
     // Every address the name has now is checked; the connection goes only to these.
-    if (auto refused = decide(rules, d, addresses, named, plan.privateNetwork); !refused.empty()) {
+    if (auto refused = decide(d, addresses, plan.privateNetwork); !refused.empty()) {
       ex.address = addresses.front().text();
       co_return co_await refuse(response, ex, &counts, "EGRESS_DENIED", refused, 403);
     }
@@ -1244,17 +1095,11 @@ struct EgressService::Impl {
     out << "],\"timeoutMs\":" << config.timeoutMs << ",\"concurrency\":" << config.concurrency
         << ",\"requestsPerSecond\":" << config.requestsPerSecond << ",\"dnsCacheMs\":" << config.dnsCacheMs
         << ",\"caFile\":\"" << jsonEscape(config.caFile) << "\",\"trustedCertificates\":" << certificates.size()
-        << ",\"systemTrustStore\":" << (config.systemTrustStore ? "true" : "false") << ",\"tenantPolicies\":[";
-    size_t index = 0;
-    for (const auto& [tenant, rules] : tenants) {
-      out << (index++ ? "," : "") << "{\"tenant\":\"" << jsonEscape(tenant) << "\",\"allow\":" << rules.allow.size()
-          << ",\"deny\":" << rules.deny.size() << ",\"allowInternal\":" << rules.allowInternal.size()
-          << ",\"concurrency\":" << rules.concurrency << ",\"requestsPerSecond\":" << rules.requestsPerSecond << "}";
-    }
-    out << "],\"cluster\":{\"refreshes\":" << clusterRefreshes << ",\"backgroundRefreshes\":" << backgroundRefreshes
+        << ",\"systemTrustStore\":" << (config.systemTrustStore ? "true" : "false");
+    out << ",\"cluster\":{\"refreshes\":" << clusterRefreshes << ",\"backgroundRefreshes\":" << backgroundRefreshes
         << ",\"refreshedAtUnixMs\":" << clusterRefreshedAtUnixMs
         << ",\"names\":" << clusterNames.size() << ",\"ranges\":" << cluster.ranges.size() << ",\"addresses\":[";
-    index = 0;
+    size_t index = 0;
     for (const auto& address : cluster.addresses) {
       if (index == 64) { out << ",\"...\""; break; }
       out << (index++ ? "," : "") << "\"" << address.text() << "\"";
@@ -1291,7 +1136,6 @@ struct EgressService::Impl {
   std::shared_ptr<NativeExecutionByteBudget> memory;
   std::shared_ptr<InvocationSocketBudget> sockets;
   std::function<EgressRoute(const EgressInvocation&)> route;
-  std::map<std::string, TenantRules> tenants;
   std::vector<kj::TlsCertificate> certificates;
   kj::Own<kj::TlsContext> tls;
   RandomBytes entropy;
@@ -1350,11 +1194,6 @@ uint64_t EgressService::egressBytes(const std::string& tenant) const {
 }
 
 void EgressService::check(const EgressConfig& config) {
-  for (const auto& [tenant, policy] : config.tenants) {
-    parseRules(policy.allow, "allow");
-    parseRules(policy.deny, "deny");
-    parseRules(policy.allowInternal, "allowInternal");
-  }
   for (const auto& text : config.clusterAddresses) {
     if (parseRange(text)) continue;
     auto [host, port] = Impl::splitHostPort(text);

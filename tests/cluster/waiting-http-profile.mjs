@@ -34,7 +34,6 @@ const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-http-wait-')
     durableObjects: { processes: 0 },
     egress: {
       timeoutMs: 90_000, defaultPolicy: 'deny', clusterAddresses: ['apiserver:8940'],
-      tenants: [{ tenant: tenantName, allowInternal: [origin] }],
     },
   }),
   ...(profile && {
@@ -165,6 +164,7 @@ try {
     await eventually('private upstream is ready', async () => assert.equal(await originCommand('/count'), '0'));
   }
   const tenant = await cluster.tenant(tenantName);
+  await cluster.grantPrivateNetwork(tenant);
   await cluster.deploy(tenant, 'probe', `export default { fetch(request) {
     const path = new URL(request.url).pathname.split('/').at(-1);
     if (path === 'ready') return new Response(request.cf.nodeId);
