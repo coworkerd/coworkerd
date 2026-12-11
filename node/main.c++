@@ -1724,7 +1724,7 @@ public:
   // The version pins of a live parent lease. An ASSETS Binding call runs no child
   // invocation: it takes no subrequest budget, but the lease it was granted under
   // must still be live, as for any Binding call.
-  // `deadline`: the lease's own (a WebSocket connection's lease is renewed past the one presented).
+  // `deadline`: a fresh preparation bound, within the live caller's remaining time.
   SharedVersionPins livePins(const std::string& treeId, const std::string& parentInvocationId,
       double presentedExpiresAtMonotonicMs, double* deadline = nullptr) {
     const auto nowMonotonicMs = monotonicTimeMs();
@@ -1888,11 +1888,12 @@ public:
     return out.str();
   }
   void observeRpcProxied(uint64_t capabilities) { rpcProxied += capabilities; }
-  // The executing node holds the lease while the connection is open. Each message renews the deadline and refills
-  // both balances to the invocation's own limits. Binding calls charge the current balance when callbacks for
-  // different messages overlap. They present the deadline the runtime was given at the start (presents()).
+  // The execution relay owns the connection lease. Each message refills both
+  // balances; overlapping callbacks charge the current balance. Every Binding
+  // call has a fresh preparation bound and presents the original descriptor.
   void holdLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
-    leases.holdSocket(invocationId, generation, monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs));
+    leases.holdSocket(invocationId, generation, monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs),
+        std::make_shared<coworkerd::RequestLease>(timer));
   }
   void receiveSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation) {
     const auto deadline = monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs);
@@ -1900,9 +1901,9 @@ public:
         coworkerd::InvocationLeases::SocketMessage::RENEWED)
       ++renewedLeases;
   }
-  // The connection ended: its lease expires as any other from here on.
-  void releaseLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
-    leases.releaseSocket(invocationId, generation);
+  // A connection ends like HTTP: registered work has one bounded drain.
+  void releaseLease(const std::string& invocationId, InvocationLeaseGeneration generation, bool abandoned) {
+    leases.releaseSocket(invocationId, generation, monotonicTimeMs(), abandoned);
   }
   bool holdsSocketLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
     const auto* lease = leases.find(invocationId);
@@ -4679,7 +4680,7 @@ public:
   struct Hooks {
     std::function<void()> message;           // each message toward the Worker
     std::function<std::string()> limitCode;  // the code a limit ended the request with, "" when none did
-    std::function<void()> ended;
+    std::function<void(bool)> ended;         // true when the client transport was lost without a close frame
     bool propagateAbruptClose = false;
   };
   WebSocketRelay(WebSocketRegistry& registry, kj::Timer& timer, WebSocketRegistry::Role role, Identity identity,
@@ -4714,7 +4715,7 @@ public:
         if (alsoIngress) log("close", WebSocketRegistry::Role::INGRESS);
       }
     }
-    if (hooks.ended) hooks.ended();
+    if (hooks.ended) hooks.ended(!outerClosed && (outerBroken || cause == "ingress-lost"));
     if (managedInput && managedInput->local && managedInput->local->committed) {
       managedInput->local->closedFulfiller->fulfill();
     }
@@ -5654,7 +5655,9 @@ public:
       if (process->cpuLimitExceeded()) return "CPU_LIMIT_EXCEEDED";
       return {};
     };
-    hooks.ended = [&server, invocation, leaseGeneration]() { server.releaseLease(invocation, leaseGeneration); };
+    hooks.ended = [&server, invocation, leaseGeneration](bool abandoned) {
+      server.releaseLease(invocation, leaseGeneration, abandoned);
+    };
     hooks.propagateAbruptClose = true;
     slot->report(101, "");
     auto pipe = kj::newWebSocketPipe();
