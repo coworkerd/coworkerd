@@ -9098,12 +9098,11 @@ bool DurableLog::ownerFenced(const std::string& namespaceId, uint32_t shard, uin
 }
 
 uint64_t DurableLog::knownEpoch(const std::string& namespaceId, uint32_t shard) const {
-  uint64_t known = hooks.knownShardEpoch ? hooks.knownShardEpoch(namespaceId, shard) : 0;
-  if (!ownerFenceThrough.empty()) {
-    if (const auto found = ownerFenceThrough.find({namespaceId, shard}); found != ownerFenceThrough.end())
-      known = std::max(known, found->second + 1);
-  }
-  return known;
+  const std::pair key{namespaceId, shard};
+  const auto learned = learnedShardEpochs.find(key);
+  const auto fence = ownerFenceThrough.find(key);
+  return std::max(learned == learnedShardEpochs.end() ? 0 : learned->second,
+      fence == ownerFenceThrough.end() ? 0 : fence->second + 1);
 }
 
 uint32_t DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through,

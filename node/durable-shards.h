@@ -130,8 +130,7 @@ public:
   kj::Promise<Released> releaseAll(double deadlineMonotonicMs);
 
   // What this node knows of a shard's current epoch -- from what it holds, its cache or the hint it last read, never
-  // a read of its own; 0 when it knows nothing. The records it takes as another node's peer are judged by it: an
-  // owner whose epoch is older than this has been fenced (node/durable-log.h).
+  // a read of its own; 0 when it knows nothing.
   uint64_t knownShardEpoch(const std::string& namespaceId, uint32_t shard) const;
   void fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through);
   void setRootGuard(DurableRootGuard& guard) { rootGuard = &guard; }
@@ -141,6 +140,10 @@ public:
   using ShardGone = std::function<void(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
       const std::string& reason)>;
   void onShardGone(ShardGone callback) { shardGone = std::move(callback); }
+  // Called whenever this node learns from the store at which epoch a shard is owned, by another node or by itself.
+  void onEpochLearned(std::function<void(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch)> callback) {
+    epochLearned = std::move(callback);
+  }
   // This node has taken a shard (an epoch of its own): the replicator reads the alarm hints of its objects, so the
   // alarms the node before it had scheduled go on being fired here (node/durable-log.h).
   void onShardTaken(std::function<void(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
@@ -205,6 +208,7 @@ private:
   kj::Promise<ShardRoute> acquire(std::string namespaceId, uint32_t shard, Latest latest, std::string reason, bool repairHint = true);
   kj::Promise<ShardRoute> acquireNow(std::string namespaceId, uint32_t shard, Latest latest, std::string reason, bool repairHint = true);
   kj::Promise<ShardRoute> waitForAtomic();
+  void remember(const Key& key, const Latest& latest);
   void writeHint(const std::string& namespaceId, uint32_t shard, const ShardEpoch& record, bool released);
   ShardRoute forwardTo(const ShardEpoch& record, const std::string& source);
   kj::Promise<void> refreshRestartForward(std::string namespaceId, uint32_t shard, std::string nodeId, uint64_t nodeEpoch);
@@ -234,6 +238,7 @@ private:
   std::set<Key> refreshingRestarts;
   std::map<std::string, uint64_t> takeovers, refusals, forwards;
   ShardGone shardGone;
+  std::function<void(const std::string&, uint32_t, uint64_t)> epochLearned;
   std::function<void(const std::string&, uint32_t, uint64_t, const std::string&)> shardTaken;
   uint64_t acquireAttempts = 0, acquireConflicts = 0, acquireFailures = 0, acquiredAfterReadBack = 0;
   uint64_t releases = 0, releaseFailures = 0, dropped = 0, drops = 0;

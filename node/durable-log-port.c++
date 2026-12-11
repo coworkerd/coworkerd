@@ -57,6 +57,12 @@ void DurableLogPort::setNodeEpoch(uint64_t epoch) {
   });
 }
 
+void DurableLogPort::shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch) {
+  toLog->send([this, namespaceId, shard, shardEpoch]() {
+    durableLog.shardEpochLearned(namespaceId, shard, shardEpoch);
+  });
+}
+
 void DurableLogPort::shardGone(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
     const std::string& reason, uint32_t droppedAlarms) {
   toLog->send([this, namespaceId, shard, shardEpoch, reason, droppedAlarms]() {

@@ -13059,7 +13059,6 @@ int run(Launch launch) {
              ownerEpoch, membership->view().instance, firstSeq);
        },
        {},
-       [&shards](const std::string& namespaceId, uint32_t shard) { return shards.knownShardEpoch(namespaceId, shard); },
        [&runtime, &server](std::string reason) -> kj::Promise<void> {
          // Recovery can replace the image only after the pool has reaped the generations
          // whose SQLite handles could still be live.
@@ -13074,6 +13073,9 @@ int run(Launch launch) {
          shards.fenceOwner(namespaceId, shard, through);
        }});
   auto& durableLog = logPort.log();
+  shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch) {
+    logPort.shardEpochLearned(namespaceId, shard, shardEpoch);
+  });
   // The alarms of the objects whose shards this node holds (node/alarm-schedule.h).
   coworkerd::AlarmSchedule alarmSchedule({server.placementConfig().serverId, launch.stackDirectory,
       server.placementConfig().durableLog, durableLog.enabled()}, server.placementConfig().desiredState.objectStore,

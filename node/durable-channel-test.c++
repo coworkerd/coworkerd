@@ -951,6 +951,9 @@ struct DurableLogChannelTest {
       gone.emplace_back(shard, shardEpoch, reason);
       port.shardGone(ns, shard, shardEpoch, reason, schedule.shardGone(ns, shard));
     });
+    shards->onEpochLearned([&](const std::string& ns, uint32_t shard, uint64_t shardEpoch) {
+      port.shardEpochLearned(ns, shard, shardEpoch);
+    });
     const auto settle = [&] { io.waitScope.poll(); };
 
     const std::string ns(64, 'a');
@@ -1013,6 +1016,26 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(shards->releaseAll(0).wait(io.waitScope).failed == 1);
       KJ_REQUIRE(gone == std::vector<Gone>({{4, 1, "released-deadline"}}) && schedule.alarms.empty());
       KJ_REQUIRE(!store.objects.contains(shardReleasedKey(ns, 4, 1)));
+    }
+    { // What the node learns of a shard's owner, the log knows after it and does not forget.
+      MembershipView others;
+      others.epoch = "12";
+      others.conditionalPutAtomic = "true";
+      DurableShards other({"other"}, config, io.provider->getNetwork(), timer, others, [] { return false; });
+      KJ_REQUIRE(other.accept(ns, 5, 0, "node").wait(io.waitScope).epoch == 1);
+      Member member;
+      member.id = "other"; member.epoch = "12"; member.durableProcesses = 1;
+      membership.members["other"] = member;
+      KJ_REQUIRE(shards->route(ns, 5).wait(io.waitScope).kind == ShardRoute::Kind::FORWARD);
+      settle();
+      KJ_REQUIRE(log.knownEpoch(ns, 4) == 2 && log.knownEpoch(ns, 5) == 1 && log.knownEpoch(ns, 6) == 0,
+          "the epoch at which this node gave shard 4 up is over");
+      shards->dropAll("dropped");
+      log.shardEpochLearned(ns, 5, 3);
+      log.shardEpochLearned(ns, 5, 2);
+      KJ_REQUIRE(shards->knownShardEpoch(ns, 5) == 0 && log.knownEpoch(ns, 5) == 3);
+      log.fenceOwner(ns, 5, 3, "test", false);
+      KJ_REQUIRE(log.knownEpoch(ns, 5) == 4);
     }
   }
 
@@ -1787,12 +1810,7 @@ struct DurableLogChannelTest {
     peer.settings.config.peerBufferBytes = 32768;
     std::deque<FakeSink::Call> calls;
     uint32_t opened = 0;
-    std::map<uint32_t, uint64_t> knownFor;  // the shards' view of this node ("fenced-known", "reacquired")
     DurableLog::Hooks hooks;
-    hooks.knownShardEpoch = [&](const std::string&, uint32_t shard) {
-      const auto found = knownFor.find(shard);
-      return found == knownFor.end() ? uint64_t(0) : found->second;
-    };
     hooks.openStream = [&](std::string, uint64_t ownerEpoch, uint64_t firstSeq)
         -> kj::Promise<kj::Own<DurableLog::PeerSink>> {
       ++opened;
@@ -1920,14 +1938,14 @@ struct DurableLogChannelTest {
       // gives the shard up at once: record 2 fails now (not at confirmTimeoutMs), a later write to that object is
       // refused at once, the other shards are untouched. "fenced-unshown": the store does not show it -- nothing is
       // given up, until a background read finds it. "full-keeps": a full buffer gives nothing up and reads nothing,
-      // the next epoch shown or not. "fenced-known": this node's shards' view already has epoch 2 -- given up with no
+      // the next epoch shown or not. "fenced-known": this node has learned of epoch 2 already -- given up with no
       // read, epoch 1 only. "reacquired": this node holds the shard again at epoch 2 when the peer's refusal of
       // record 2 (epoch 1) comes back -- epoch 1 is fenced (record 2 fails), epoch 2 is not: the object, now at
       // epoch 2, takes writes.
-      if (name == "fenced-known") knownFor[4] = 2;
+      if (name == "fenced-known") log.shardEpochLearned(ns, 4, 2);
       if (name == "reacquired") {
         log.objects.at(hosts[1]).shardEpoch = 2;
-        knownFor[4] = 2;
+        log.shardEpochLearned(ns, 4, 2);
       }
       calls[0].fulfiller->fulfill({1, ""});
       calls[1].fulfiller->fulfill({1, name == "full-keeps" ?
@@ -5946,16 +5964,13 @@ struct DurableLogChannelTest {
     store.endpoint = "unused";
     MembershipView membership;
     membership.heldEpochs.insert("9");
-    uint64_t known = 1;
-    DurableLog::Hooks hooks;
-    hooks.knownShardEpoch = [&](const std::string&, uint32_t) { return known; };
     DurableLog::Settings settings{"peer", "receiver", temp, {}};
     settings.config.peerBufferBytes = 6u << 20;
     const auto limit = settings.config.peerBufferBytes;
     const auto file = std::filesystem::path(temp) / "journal";
     PeerJournalFile writer(file, limit);
     DurableLog log(std::move(settings), store, io.provider->getNetwork(), timer,
-        *io.lowLevelProvider, membership, std::move(hooks));
+        *io.lowLevelProvider, membership, {});
     log.nodeEpoch = 9;
     auto framed = [&](uint64_t sequence) {
       LogRecord record;
@@ -6018,13 +6033,14 @@ struct DurableLogChannelTest {
 
     auto fourth = log.appendPersistentIncoming(stream, framed(4), false, 0);
     KJ_REQUIRE(!fourth.poll(io.waitScope) && submitted.back() == 4);
-    known = 2;
+    log.shardEpochLearned(std::string(64, 'a'), 0, 2);
+    log.shardEpochLearned(std::string(64, 'a'), 0, 1);
     fencedWrite.fulfiller->fulfill();
     const auto fenced = fourth.wait(io.waitScope);
     KJ_REQUIRE(fenced.accepted == 2 && fenced.refusal.starts_with("fenced:") && log.incoming.at(stream).uncredited.contains(4));
     const auto fenceRetry = log.appendPersistentIncoming(stream, framed(4), false, 0).wait(io.waitScope);
     KJ_REQUIRE(fenceRetry.accepted == 2 && fenceRetry.refusal.starts_with("fenced:") && submitted.size() == 4);
-    known = 1;
+    log.learnedShardEpochs.clear();
     auto fifth = log.appendPersistentIncoming(stream, framed(5), false, 0);
     KJ_REQUIRE(!fifth.poll(io.waitScope) && submitted.back() == 5);
     const auto oldStream = stream;
@@ -6120,12 +6136,12 @@ struct DurableLogChannelTest {
 
     KJ_REQUIRE(forward(atCapacity.front()).wait(io.waitScope).refusal.empty());
     auto beforeFence = forward(atCapacity.back());
-    known = 2;
+    log.shardEpochLearned(std::string(64, 'a'), 0, 2);
     const auto fencedDuplicate = beforeFence.wait(io.waitScope);
     KJ_REQUIRE(fencedDuplicate.accepted == 0 && fencedDuplicate.refusal.starts_with("fenced:"));
     KJ_REQUIRE(log.incomingBytes == limit && log.pendingPeerAppendBytes == 0 && log.pendingPeerAppendCalls == 0);
 
-    known = 1;
+    log.learnedShardEpochs.clear();
     KJ_REQUIRE(forward(atCapacity.front()).wait(io.waitScope).refusal.empty());
     auto beforeTrim = forward(atCapacity.back());
     log.trimIncoming(stream, last.nodeSeq);

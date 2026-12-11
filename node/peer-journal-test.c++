@@ -2608,10 +2608,10 @@ void runProtectedPeerControlTests() {
     store.endpoint = "unused";
     DurableLog::Hooks hooks;
     hooks.peerJournal = worker;
-    hooks.knownShardEpoch = [](const std::string&, uint32_t shard) -> uint64_t { return shard == 1 ? 2 : 1; };
     DurableLog log({"receiver", "instance", stack, {}}, store, io.provider->getNetwork(), timer,
         *io.lowLevelProvider, membership, std::move(hooks));
     log.setNodeEpoch(SOURCE.receiverEpoch).wait(io.waitScope);
+    log.shardEpochLearned(std::string(64, 'a'), 1, 2);
     run(log, *worker, log.membership);
     return path;
   };

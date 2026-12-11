@@ -334,13 +334,11 @@ public:
     uint32_t tailWaitMs = 25000, peerTimeoutMs = 2000;
   };
   // `openStream` opens a log stream to one peer; `fetchTail` asks a node for what it holds of a previous owner's log
-  // for a shard; `knownShardEpoch` is this node's view of who owns a shard, for the fencing of the records it takes
-  // as a peer (0: it does not know); `closeObjects` closes every object of this node's durable processes, which is
-  // how an object whose write was not confirmed stops being served before its files are thrown away.
+  // for a shard; `closeObjects` closes every object of this node's durable processes, which is how an object whose
+  // write was not confirmed stops being served before its files are thrown away.
   struct Hooks {
     std::function<kj::Promise<kj::Own<PeerSink>>(std::string nodeId, uint64_t ownerEpoch, uint64_t firstSeq)> openStream;
     std::function<kj::Promise<DurableTailAnswer>(std::string nodeId, DurableTailAsk ask)> fetchTail;
-    std::function<uint64_t(const std::string& namespaceId, uint32_t shard)> knownShardEpoch;
     std::function<kj::Promise<void>(std::string reason)> closeObjects;
     std::function<kj::Promise<std::shared_ptr<DurableTailConnection>>(DurableTailTarget, DurableTailRound)> connectTail;
     // The shipping startup leaves this empty until recovery and durable
@@ -374,6 +372,11 @@ public:
     uint64_t quotaBytes(const std::string& tenant) const;
   };
   void setCatalog(Catalog applied) { catalog = std::move(applied); }
+  // The shard is owned at this epoch, by whichever node. As a peer the log refuses the records of every earlier one.
+  void shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch) {
+    auto& known = learnedShardEpochs[{namespaceId, shard}];
+    known = std::max(known, shardEpoch);
+  }
   // The membership epoch this node's records carry: the present one at once, if there is one, and then every other.
   void setNodeEpochHook(std::function<void(uint64_t nodeEpoch)> hook) {
     nodeEpochHook = std::move(hook);
@@ -1001,7 +1004,8 @@ private:
       Object* recoveryTarget = nullptr);
   void isolateObjectPending(Object& object, const std::string& reason);
   void markRepair(Object& object, const std::string& reason);
-  // The newest epoch of the shard this node knows: the shards' view (hooks.knownShardEpoch) and this log's own fence.
+  // The newest epoch of the shard this node knows: what the shards learned, and this log's own fence. An epoch never
+  // goes back, so what was once learned stays.
   uint64_t knownEpoch(const std::string& namespaceId, uint32_t shard) const;
   // Nothing of the shard's epochs up to `through` is confirmed from here on. Returns how many objects that covers.
   uint32_t fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through,
@@ -1363,7 +1367,7 @@ private:
   std::map<std::string, Object> objects;         // objectName -> object
   // A complete remote owner proof freezes every earlier ownership in this
   // process. Keep the boundary even when no object of an epoch is resident.
-  std::map<std::pair<std::string, uint32_t>, uint64_t> ownerFenceThrough;
+  std::map<std::pair<std::string, uint32_t>, uint64_t> ownerFenceThrough, learnedShardEpochs;
   std::function<void(const std::string&, uint32_t, uint64_t)> ownerFenceHook;
   std::function<void(const ObjectIdentity&, uint32_t, uint64_t)> alarmReportedHook;
   std::function<void(uint64_t)> nodeEpochHook;

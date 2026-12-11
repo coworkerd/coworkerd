@@ -557,7 +557,7 @@ kj::Promise<ShardRoute> DurableShards::decide(std::string namespaceId, uint32_t 
     if (forwardedHere)
       co_return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "the shard is held by node " + record.nodeId + " at epoch " +
           std::to_string(record.epoch));
-    cache[{namespaceId, shard}] = {record, false, latest.source, timer.now()};
+    remember({namespaceId, shard}, latest);
     co_return forwardTo(record, latest.source);
   }
   co_return co_await takeOrForward(namespaceId, shard, std::move(latest), "timeout", record.nodeId, designated, forwardedHere, backgroundWaitedMs);
@@ -586,7 +586,7 @@ kj::Promise<ShardRoute> DurableShards::takeOrForward(std::string namespaceId, ui
       auto owner = ownerOf(*latest.record);
       if (owner == Owner::GONE) owner = co_await probeOwner(*latest.record);
       if (owner == Owner::ALIVE || owner == Owner::DRAINING) {
-        cache[{namespaceId, shard}] = {*latest.record, false, latest.source, timer.now()};
+        remember({namespaceId, shard}, latest);
         co_return forwardTo(*latest.record, latest.source);
       }
       if (owner == Owner::SELF) reason = "restart";
@@ -679,6 +679,7 @@ kj::Promise<ShardRoute> DurableShards::acquireNow(std::string namespaceId, uint3
       held[key] = {record.epoch, record.dataEpoch, record.nodeEpoch, record.acquiredAtUnixMs, reason,
         std::move(latest.evidence)};
       cache.erase(key);
+      if (epochLearned) epochLearned(namespaceId, shard, record.epoch);
       ++takeovers[reason];
       if (created.readBack) ++acquiredAfterReadBack;
       std::ostringstream fields;
@@ -707,7 +708,7 @@ kj::Promise<ShardRoute> DurableShards::acquireNow(std::string namespaceId, uint3
       auto owner = ownerOf(*latest.record);
       if (owner == Owner::GONE) owner = co_await probeOwner(*latest.record);
       if (owner == Owner::ALIVE || owner == Owner::DRAINING) {
-        cache[key] = {*latest.record, false, latest.source, timer.now()};
+        remember(key, latest);
         co_return forwardTo(*latest.record, latest.source);
       }
     }
@@ -755,7 +756,7 @@ kj::Promise<void> DurableShards::refreshRestartForward(
     auto latest = co_await readLatest(namespaceId, shard, false);
     if (latest.record && !latest.released && latest.record->nodeId == nodeId &&
         latest.record->nodeEpoch >= nodeEpoch) {
-      cache[key] = {*latest.record, false, latest.source, timer.now()};
+      remember(key, latest);
       co_return;
     }
     if (latest.record && latest.record->nodeId != nodeId) { cache.erase(key); co_return; }
@@ -774,6 +775,11 @@ std::shared_ptr<const ObjectResponse> DurableShards::heldPredecessor(const std::
   if (found == held.end() || found->second.epoch != heldEpoch || heldEpoch <= 1 || sourceEpoch != heldEpoch - 1)
     return {};
   return found->second.predecessor;
+}
+
+void DurableShards::remember(const Key& key, const Latest& latest) {
+  cache[key] = {*latest.record, false, latest.source, timer.now()};
+  if (epochLearned) epochLearned(key.first, key.second, latest.record->epoch);
 }
 
 uint64_t DurableShards::knownShardEpoch(const std::string& namespaceId, uint32_t shard) const {
