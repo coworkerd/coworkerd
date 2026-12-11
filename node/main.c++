@@ -12425,6 +12425,7 @@ int run(Launch launch) {
     durableLog.shardTaken(namespaceId, shard, shardEpoch, owner ? owner->tenant : std::string());
   });
   DurableDispatch durable(server, peerForwarder, shards, durableLog, httpOverCapnpFactory, *headerTable, timer);
+  KJ_DEFER(runtime.dropPendingAdmissions());
   KJ_DEFER(server.webSockets().stopManagedTransports());
   server.setDurableSocketDispatch([&durable, &server, &httpOverCapnpFactory, &headerTable](DurableSocketEvent event) {
     return deliverDurableSocket(durable, server, httpOverCapnpFactory, *headerTable, std::move(event));

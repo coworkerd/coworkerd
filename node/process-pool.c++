@@ -430,6 +430,8 @@ public:
   RuntimeConnection(): tasks(*this) {}
   bool threadedDurable = false;
   kj::TaskSet* deferredDeletes = nullptr;
+  // The admissions of the durable opens without a receipt (ProcessPool::dropPendingAdmissions).
+  kj::TaskSet* pendingAdmissions = nullptr;
   std::shared_ptr<DurableBudgetRegistry> durableBudgets;
   kj::Timer* timer = nullptr;
   std::shared_ptr<InvocationSocketBudget> nativeSockets;
@@ -482,7 +484,7 @@ public:
       // refusal arrives. Keep the charged preparation and its decision alive
       // through the receipt, then leave the prepared event to its own owner.
       auto observed = kj::mv(refusal.promise).fork();
-      tasks.add(observed.addBranch().ignoreResult()
+      pendingAdmissions->add(observed.addBranch().ignoreResult()
           .attach(kj::cp(dispatcher), std::move(pendingDurableAdmission)).catch_([](kj::Exception&&) {}));
       refusal.promise = observed.addBranch();
     }
@@ -2486,6 +2488,7 @@ public:
   } sandbox;
   std::deque<std::string> recentLaunchFailures;
   kj::TaskSet tasks{*this};
+  kj::TaskSet pendingAdmissions{*this};
   bool stopping = false;
   // Server exit: no rotation starts once shutting down; nothing is started,
   // restarted or rotated once closing.
@@ -3665,6 +3668,7 @@ public:
         r->executionIncarnation = executionIncarnation;
         r->durableBudgets = p->durableBudgets;
         r->deferredDeletes = &tasks;
+        r->pendingAdmissions = &pendingAdmissions;
         if (p->pid == 0) co_return;
         p->runtime = r;
         p->state = "ready"; p->readyAt = mono(); p->readyAtUnixMs = wall(); p->nextProbeAt = mono();
@@ -4549,6 +4553,7 @@ ProcessPool::ProcessPool(ProcessPoolConfig config,
     : impl(std::make_unique<Impl>(std::move(config), std::move(directory),
         std::move(bindingAddress), std::move(sourceAddress), provider, eventPort, headers, suspects, configuredNodeMemory)) {}
 ProcessPool::~ProcessPool() noexcept(false) = default;
+void ProcessPool::dropPendingAdmissions() { impl->pendingAdmissions.clear(); }
 kj::Promise<void> ProcessPool::run() {
   impl->tasks.add(impl->watchProcessRss());
   if (impl->config.durableProcesses > 0 && !impl->config.threadedDurableTestStorage) impl->tasks.add(impl->watchUnconfirmedCloses());
