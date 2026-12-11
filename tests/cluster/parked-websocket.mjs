@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { waitForDurableMembership } from './cases.mjs';
 import { eventually, json, request } from './cluster.mjs';
 
+const connectionSignal = cluster => AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]);
+
 export const parkedWorkerOptions = { wrangler: {
   migrations: [{ tag: 'v1', new_sqlite_classes: ['Receiver'] }],
   durable_objects: { bindings: [{ name: 'RECEIVER', class_name: 'Receiver' }] },
@@ -403,11 +405,12 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
   const path = `/${tenant.name}/${name}`;
   const { namespaceId, shards } = await cluster.api(`${tenant.path}/workers/${name}/namespaces/Receiver`,
     { token: tenant.token });
-  const object = Array.from({ length: 64 }, (_, index) => 'object-' + index).find(candidate => {
+  const objects = Array.from({ length: 64 }, (_, index) => 'object-' + index).filter(candidate => {
     const id = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('name').update(candidate).digest();
     return placedOnHome(`${namespaceId}/${id.readBigUInt64BE() % BigInt(shards)}`);
-  });
-  assert.ok(object);
+  }).slice(0, 3);
+  assert.equal(objects.length, 3);
+  const object = objects[0];
   await eventually('the ordinary Worker has an execution peer', async () => {
     const [placement] = json(await request(cluster.urls[ingress],
       '/__coworkerd/placement?workers=' + tenant.name + '/' + name, { token: cluster.management }), 200, 'placement');
@@ -430,6 +433,7 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
   const ackGate = cluster.durableLifecycleGate && join(cluster.durableLifecycleGate, 'hold-socket-handoff-ack');
   if (ackGate) await writeFile(ackGate, '');
   const socket = new WebSocket(url, { handshakeTimeout: 10000, perMessageDeflate: false });
+  const additional = [];
   const next = event => once(socket, event,
     { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]) });
   socket.on('error', () => {});
@@ -481,6 +485,27 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
           ['websocket-workerd-handoff-disconnected', 'websocket-workerd-complete'].includes(row.stage)));
       return back;
     });
+    // Keep several independent parked relays alive together. No ordinary
+    // report reservation may accumulate per socket on their execution peer.
+    for (const object of objects.slice(1)) {
+      const otherUrl = new URL(url);
+      otherUrl.searchParams.set('name', object);
+      const other = new WebSocket(otherUrl, { handshakeTimeout: 10000, perMessageDeflate: false });
+      additional.push(other);
+      other.on('error', () => {});
+      await once(other, 'open', { signal: connectionSignal(cluster) });
+    }
+    await eventually('all parked peer sockets release their ordinary report reservations', async () => {
+      const [front, back] = await Promise.all([cluster.state(ingress), cluster.state(home)]);
+      assert.equal(front.webSockets.ingress.open, objects.length);
+      assert.equal(back.webSockets.execution.open, objects.length);
+      assert.equal(back.webSockets.handoffDispositions['forwarded-committed'], objects.length);
+      assert.equal(back.processes.nativeExecutionMemory.attemptBytes, 0);
+      const ordinary = readyOrdinary(back);
+      assert.equal(ordinary.openContexts, warmed.contexts);
+      assert.equal(ordinary.contextsCompleted, warmed.completed + objects.length);
+      assert.ok(ordinary.lifecycle.copyOwners.every(owner => owner.inFlight === 0));
+    });
     const ordinary = readyOrdinary(states);
     const rotation = await request(cluster.urls[home], '/__coworkerd/rotate?process=' + ordinary.processId,
       { method: 'POST', token: cluster.management });
@@ -492,6 +517,14 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
     socket.close(1000, 'forwarded-close');
     const [code, reason] = await closed;
     assert.deepEqual([code, reason.toString()], [1000, 'forwarded-close']);
+    for (const other of additional) {
+      const echoed = once(other, 'message', { signal: connectionSignal(cluster) });
+      other.send('survives ordinary rotation');
+      assert.equal(JSON.parse((await echoed)[0].toString()).data, 'survives ordinary rotation');
+      const closed = once(other, 'close', { signal: connectionSignal(cluster) });
+      other.close(1000, 'forwarded-close');
+      assert.equal((await closed)[0], 1000);
+    }
     await eventually('the ingress place and both relays are released', async () => {
       const [front, back] = await Promise.all([cluster.state(ingress), cluster.state(home)]);
       assert.equal(front.webSockets.inUse, 0);
@@ -501,6 +534,7 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
   } finally {
     if (ackGate) await rm(ackGate, { force: true });
     socket.terminate();
+    for (const other of additional) other.terminate();
   }
 
   if (ackGate) {
@@ -514,7 +548,7 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
       await nextDropped('open');
       await eventually('the forwarded socket commits and parks on its surviving execution peer', async () => {
         const state = await cluster.state(home);
-        assert.equal(state.webSockets.handoffDispositions['forwarded-committed'], 2);
+        assert.equal(state.webSockets.handoffDispositions['forwarded-committed'], objects.length + 1);
         assert.equal(state.webSockets.parked, 1);
         assert.equal(state.webSockets.execution.open, 1);
       });

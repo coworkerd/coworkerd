@@ -1248,6 +1248,12 @@ void ProcessCall::noteNativeSubmitted() {
   KJ_REQUIRE(executionTracked, "native submission has no control record");
   dispatched = true;
 }
+void ProcessCall::discardUntrackedPreparation() {
+  KJ_REQUIRE(!executionTracked && !nativeOpened, "cannot discard a tracked execution preparation");
+  // No transport owns this state after its terminal report. The slot may
+  // still retain the call, but cancellation must return its reservation now.
+  clientState.reset();
+}
 void ProcessCall::noteNativeRefused(PreExecutionRefusal reason, kj::StringPtr message) {
   KJ_REQUIRE(executionTracked, "native refusal has no control record");
   preExecutionRefusal = reason;
@@ -1421,6 +1427,7 @@ public:
         KJ_ASSERT(update->terminal && !update->report.submitted && !update->report.admitted &&
             update->report.refusal == PreExecutionRefusal::NONE,
             "untracked preparation published native execution facts");
+        call->discardUntrackedPreparation();
       }
       if (call && call->hasExecutionTracking()) {
         KJ_ASSERT(call->invocationSequence == update->id.invocationSequence &&
@@ -1442,6 +1449,7 @@ public:
       }
     }
   }
+  size_t size() const { return pending.size(); }
 private:
   NativeStartReports reports;
   std::map<uint64_t, Pending> pending;
@@ -4110,6 +4118,7 @@ std::optional<NativeStartReports::Sender> ProcessPool::reserveNativeStart(
   return sender;
 }
 void ProcessPool::drainExecutionReports() { impl->nativeStarts->drain(); }
+size_t ProcessPool::pendingExecutionReports() const { return impl->nativeStarts->size(); }
 void ProcessPool::bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks) {
   impl->nativeStarts->bindHttp(id, std::move(callbacks));
 }
