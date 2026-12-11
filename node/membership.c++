@@ -191,7 +191,7 @@ public:
           cadence = heartbeats();
         }
         co_await removeOldObjects();
-        co_await listMembers();
+        co_await listMembers(true);
         state.leaseStatus = "active";
         co_return;
       } catch (const kj::Exception& error) {
@@ -714,8 +714,9 @@ private:
     co_return record;
   }
 
-  // One listing of members/: the member table, this id's newer epochs, this epoch's own heartbeat, the clock.
-  kj::Promise<void> listMembers() {
+  // One listing of members/: the member table, this id's newer epochs, this epoch's own heartbeat, the clock,
+  // and (after publishing the new member table) control-plane address registrations.
+  kj::Promise<void> listMembers(bool starting = false) {
     auto [listing, sample] = co_await timedList(MEMBERS_PREFIX);
     // The recovery anchor: once this node could not list the store for longer than the TTL, the staleness that
     // built up while it was blind is not counted -- an outage of the whole cluster stopped the others' heartbeats too.
@@ -814,8 +815,16 @@ private:
       co_await readSuspects(id, number, listed.suspectsEtag);
     }
     std::erase_if(suspectsEtags, [&](const auto& entry) { return !seen.contains(entry.first); });
-    // Control-plane address registrations ride the same members/ listing.
-    co_await state.controlPlanes.apply(listing, monotonicTimeMs(),
+    if (epoch && !state.identityTaken) next[serverId] = selfMember();
+    state.lastListMembers = next.size();
+    logMemberChanges(serverId, state.members, next, state.lists, state);
+    state.members.swap(next);
+    for (const auto& [id, member] : next) state.rememberForRecovery(member);
+    for (const auto& [id, member] : state.members) state.rememberForRecovery(member);
+    // Control-plane address registrations ride the same members/ listing, read after the new member table is in place
+    // so slow registration GETs never delay placement or takeover updates. During startup, a failed registration GET
+    // (other than 404 or a malformed body) fails the start attempt so start() retries within its timeout.
+    const uint64_t cpReadFailures = co_await state.controlPlanes.apply(listing, monotonicTimeMs(),
         [this](const std::string& key) -> kj::Promise<ControlPlaneFetchResult> {
           ControlPlaneFetchResult result;
           try {
@@ -830,12 +839,10 @@ private:
           }
           co_return result;
         });
-    if (epoch && !state.identityTaken) next[serverId] = selfMember();
-    state.lastListMembers = next.size();
-    logMemberChanges(serverId, state.members, next, state.lists, state);
-    state.members.swap(next);
-    for (const auto& [id, member] : next) state.rememberForRecovery(member);
-    for (const auto& [id, member] : state.members) state.rememberForRecovery(member);
+    if (starting && cpReadFailures > 0) {
+      state.controlPlanes.noteListingFailure();
+      KJ_FAIL_REQUIRE("failed to read control plane registration during startup", cpReadFailures);
+    }
   }
 
   // The heartbeats of an epoch go out on a fixed cadence: one every interval from its first, whether the one before has

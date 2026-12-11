@@ -428,6 +428,13 @@ foreach(case reuse broken retry-rules backoff backoff-safety backoff-deadline sl
   add_test(NAME object-store-${case} COMMAND coworkerd-object-store-test ${case})
   set_tests_properties(object-store-${case} PROPERTIES TIMEOUT 60)
 endforeach()
+add_executable(coworkerd-membership-test EXCLUDE_FROM_ALL node/membership-test.c++ node/membership.c++)
+target_include_directories(coworkerd-membership-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
+target_link_libraries(coworkerd-membership-test PRIVATE common)
+foreach(case control-plane-member-order control-plane-startup-retry)
+  add_test(NAME node-membership-${case} COMMAND coworkerd-membership-test ${case})
+  set_tests_properties(node-membership-${case} PROPERTIES TIMEOUT 30)
+endforeach()
 add_executable(coworkerd-config-test EXCLUDE_FROM_ALL common/config-test.c++)
 target_link_libraries(coworkerd-config-test PRIVATE common)
 add_test(NAME node-config-idle COMMAND coworkerd-config-test idle)
@@ -454,7 +461,7 @@ endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
-    coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test
+    coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-native-rpc-session-test
   USES_TERMINAL)
 

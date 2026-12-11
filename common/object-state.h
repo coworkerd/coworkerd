@@ -224,7 +224,9 @@ public:
         (nowMonotonicMs - *listingsSucceededSinceMs >= static_cast<double>(dropGraceMs));
   }
 
-  kj::Promise<void> apply(const ObjectListing& listing, double nowMonotonicMs,
+  // Applies one members/ listing. Returns the number of non-404 GET read failures in this cycle (malformed bodies and
+  // 404s do not count as read failures).
+  kj::Promise<uint64_t> apply(const ObjectListing& listing, double nowMonotonicMs,
       std::function<kj::Promise<ControlPlaneFetchResult>(const std::string& key)> fetch);
 
   std::vector<std::string> endpoints() const;

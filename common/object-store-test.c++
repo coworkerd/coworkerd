@@ -1024,7 +1024,7 @@ void heartbeat() {
 
 void controlPlaneAddresses() {
   auto io = kj::setupAsyncIo();
-  auto run = [&](kj::Promise<void> p) { p.wait(io.waitScope); };
+  auto run = [&](kj::Promise<uint64_t> p) { return p.wait(io.waitScope); };
 
   // Key parsing and member listing separation: control-plane keys are single-segment under members/ and do not count
   // as ignored member keys.
@@ -1162,15 +1162,15 @@ void controlPlaneAddresses() {
       if (failGet) return ControlPlaneFetchResult{false, false, {}, "HTTP 503"};
       return fetcher(key);
     };
-    run(dir.apply(makeListing(tBack + 40'000, {
+    KJ_REQUIRE(run(dir.apply(makeListing(tBack + 40'000, {
       {controlPlaneRegistrationKey("cp-live"), tBack + 39'000, "\"e-live-2\"", 40, 0},
-    }), 975'000.0, flakyFetch));
+    }), 975'000.0, flakyFetch)) == 1);
     KJ_REQUIRE(dir.readFailuresCount() == 1 && dir.entries().size() == 1);
     KJ_REQUIRE(hasEndpoint(dir.endpoints(), "10.0.0.10") && !hasEndpoint(dir.endpoints(), "10.0.0.99"));
     failGet = false;
-    run(dir.apply(makeListing(tBack + 50'000, {
+    KJ_REQUIRE(run(dir.apply(makeListing(tBack + 50'000, {
       {controlPlaneRegistrationKey("cp-live"), tBack + 49'000, "\"e-live-2\"", 40, 0},
-    }), 985'000.0, flakyFetch));
+    }), 985'000.0, flakyFetch)) == 0);
     KJ_REQUIRE(hasEndpoint(dir.endpoints(), "10.0.0.99") && !hasEndpoint(dir.endpoints(), "10.0.0.10"));
   }
 

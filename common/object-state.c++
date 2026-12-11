@@ -369,7 +369,7 @@ std::optional<ControlPlaneRecord> parseControlPlaneRecord(const std::string& byt
   }
 }
 
-kj::Promise<void> ControlPlaneDirectory::apply(const ObjectListing& listing, double nowMonotonicMs,
+kj::Promise<uint64_t> ControlPlaneDirectory::apply(const ObjectListing& listing, double nowMonotonicMs,
     std::function<kj::Promise<ControlPlaneFetchResult>(const std::string& key)> fetch) {
   if (!listingsSucceededSinceMs) listingsSucceededSinceMs = nowMonotonicMs;
   const bool dropExpired = canDropExpired(nowMonotonicMs);
@@ -394,6 +394,7 @@ kj::Promise<void> ControlPlaneDirectory::apply(const ObjectListing& listing, dou
     return a.item.key < b.item.key;
   });
   std::map<std::string, ControlPlaneEntry> next;
+  uint64_t cycleReadFailures = 0;
   for (const auto& candidate : candidates) {
     if (next.size() >= maxInstances) break;
     const auto& item = candidate.item;
@@ -416,6 +417,7 @@ kj::Promise<void> ControlPlaneDirectory::apply(const ObjectListing& listing, dou
     if (!fetched.ok) {
       if (!fetched.notFound) {
         ++readFailures;
+        ++cycleReadFailures;
         if (existing != current.end()) {
           auto kept = existing->second;
           kept.lastModifiedUnixMs = item.lastModifiedUnixMs;
@@ -443,6 +445,7 @@ kj::Promise<void> ControlPlaneDirectory::apply(const ObjectListing& listing, dou
         item.lastModifiedUnixMs, candidate.ageMs, nowMonotonicMs});
   }
   current.swap(next);
+  co_return cycleReadFailures;
 }
 
 std::vector<std::string> ControlPlaneDirectory::endpoints() const {
