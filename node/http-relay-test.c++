@@ -215,11 +215,12 @@ void executionLifecycle(kj::WaitScope& wait) {
     }
   }
   // SQL cancellation follows backend failure/cancel, not a completed response.
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>() + 100 * kj::SECONDS);
   for (bool cancel: {false, true}) {
     State state; kj::HttpHeaderTable table;
     unsigned canceled = 0;
     coworkerd::ExecutionHttpService service(kj::heap<Backend>(state, cancel ? Backend::UNKNOWN : Backend::DUPLEX),
-        {}, {}, [&] { ++canceled; });
+        {}, timer, {}, [&] { ++canceled; });
     Input input("sql"); Response response(state);
     auto request = service.request(kj::HttpMethod::POST, "http://test/", kj::HttpHeaders(table), input, response);
     if (cancel) { KJ_REQUIRE(!request.poll(wait)); request = nullptr; }
@@ -232,7 +233,7 @@ void executionLifecycle(kj::WaitScope& wait) {
   kj::HttpHeaderTable table;
   unsigned starts = 0, finishes = 0;
   coworkerd::ExecutionHttpService service(kj::heap<Backend>(state, Backend::DUPLEX),
-      {[&] { ++starts; }, [&] { ++finishes; }, {}}, {});
+      {[&] { ++starts; }, [&] { ++finishes; }, {}}, timer, {});
   Input input("once"); Response client(state);
   service.request(kj::HttpMethod::POST, "http://test/", kj::HttpHeaders(table), input, client).wait(wait);
   Input second("twice");

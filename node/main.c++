@@ -6292,27 +6292,17 @@ public:
       kj::AsyncInputStream& body, Response& response) override {
     const bool upgrade = method == kj::HttpMethod::GET && requestHeaders.isWebSocket();
     auto finish = kj::defer([this, slot = slot, upgrade] {
-      if (!upgrade && httpEvents.requestFinished) {
-        httpEvents.requestFinished();
-        return;
-      }
       if (slot->durable && slot->server != nullptr) {
-        if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
-          const auto gate = fs::path(test) / "hold-durable-http-release";
-          std::error_code error;
-          if (fs::exists(gate, error)) {
-            auto& timer = slot->server->clock();
-            // Keep the one-shot transport alive when the caller drops the HTTP
-            // request after the last byte or cancels a partial response.
-            std::cout << "[durable-http-test] release held" << std::endl;
-            timer.timeoutAfter(10 * kj::SECONDS, waitForSocketTestGate(timer, gate))
-                .attach(kj::mv(inner), kj::defer([slot] { slot->finish(); }))
-                .detach([](kj::Exception&&) {});
-            return;
-          }
+        if (auto gate = coworkerd::durableHttpReleaseGateForTest()) {
+          coworkerd::holdDurableHttpReleaseForTest(slot->server->clock(), std::move(*gate), kj::mv(inner),
+              [slot, completed = !upgrade ? httpEvents.requestFinished : std::function<void()>()] {
+            if (completed) completed(); else slot->finish();
+          });
+          return;
         }
       }
-      slot->finish();
+      if (!upgrade && httpEvents.requestFinished) httpEvents.requestFinished();
+      else slot->finish();
     });
     if (slot->peerIngressUpgrade.value_or(false) && !upgrade) {
       auto refused = slot->server->refusal("WEBSOCKET_UPGRADE_MISMATCH",

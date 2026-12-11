@@ -13,6 +13,7 @@ struct ExecutionHttpCallbacks {
   std::function<void()> responseStarted;
   std::function<void()> requestFinished;
   std::function<void(uint, kj::StringPtr)> outcome;
+  bool durable = false;
 };
 
 // HTTP transport release is NOT invocation-budget release or waitUntil end.

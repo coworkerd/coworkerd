@@ -97,6 +97,7 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
   if (sqlLifetime) result.sqlClientDisconnected = [sqlLifetime] { sqlLifetime->sqlClientDisconnected(); };
   result.httpEvents.responseStarted = [source, flush] { source->httpResponseStarted(); flush(); };
   result.httpEvents.requestFinished = [source, flush] { source->httpRequestFinished(); flush(); };
+  result.httpEvents.durable = threadedDurable;
   result.httpEvents.outcome = [source, flush](uint status, kj::StringPtr code) {
     source->httpOutcome(status, code); flush();
   };

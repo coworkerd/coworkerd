@@ -114,7 +114,7 @@ public:
     // refusal response must not be reported as headers produced by workerd,
     // and waiting for CONTROL must not retain an already-finished native call.
     if (opened.httpEvents.requestFinished) {
-      service = kj::heap<ExecutionHttpService>(kj::mv(service), std::move(opened.httpEvents), std::move(lease),
+      service = kj::heap<ExecutionHttpService>(kj::mv(service), std::move(opened.httpEvents), timer, std::move(lease),
           std::move(opened.sqlClientDisconnected));
       opened.httpEvents = {};
     }
