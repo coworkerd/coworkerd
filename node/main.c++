@@ -78,6 +78,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <thread>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -2618,6 +2619,17 @@ public:
     return startPreparedExecution(kj::mv(preparation.get<PreparedExecution>()));
   }
 
+  // Only this owned result may leave CONTROL. The preparation still contains
+  // control-only state and must be destroyed here. Refusal/fixture adapters and
+  // calls carrying native capabilities are not transferable through this API.
+  std::optional<coworkerd::ExecutionGrant> releaseIngressExecution(RootPreparation& preparation) {
+    if (!preparation.is<PreparedExecution>()) return {};
+    auto& prepared = preparation.get<PreparedExecution>();
+    KJ_REQUIRE(prepared.owner == this, "ingress preparation was already released or has another owner");
+    if (!transferableIngress(prepared)) return {};
+    return releasePreparedIngress(prepared);
+  }
+
   // This performs the control-plane part of a root dispatch without opening a
   // native socket or constructing a native capability. It remains control-owned
   // until its owned grant and reserved returns are delivered to a transport.
@@ -3129,42 +3141,85 @@ private:
     leases.discard(prepared.process->invocationId, InvocationLeaseGeneration(prepared.leaseGeneration));
   }
 
-  OpenEvent startPreparedExecution(PreparedExecution prepared) {
+  bool transferableIngress(const PreparedExecution& prepared) const {
+    return prepared.owner == this && prepared.grant.nativeStart.has_value() &&
+        prepared.slot && prepared.slot->root && !prepared.slot->durable &&
+        !prepared.slot->threadedSql && !prepared.slot->nativeProps &&
+        !prepared.threadedDurable && prepared.durableBudget == kj::none;
+  }
+
+  void trackPreparedExecution(PreparedExecution& prepared) {
     KJ_REQUIRE(prepared.owner == this, "execution preparation belongs to another control owner");
-    const auto invocationId = prepared.process->invocationId;
-    const auto generation = InvocationLeaseGeneration(prepared.leaseGeneration);
     runtime.trackExecution(prepared.process, prepared.grant);
     if (!abandonedTrackedPreparationForTest && prepared.process->workerId ==
         platformDefinitions.abandonTrackedPreparationWorkerForTest) {
       abandonedTrackedPreparationForTest = true;
-      // Model a grant leaving control, then cancellation before transport open.
-      // The control rollback must retain identity independently of the grant.
       auto withdrawnGrant = std::move(prepared.grant);
       throw ProcessUnavailable{false, "tracked execution abandoned before submission"};
     }
-    KJ_ON_SCOPE_FAILURE(leases.discard(invocationId, generation));
-    // After handing the grant to transport, its receipt protocol owns the
-    // execution decision. The preparation destructor must not invent a refusal.
+  }
+
+  void bindPreparedHttp(PreparedExecution& prepared) {
+    auto slot = prepared.slot;
+    KJ_REQUIRE(slot != nullptr && slot->root && !slot->durable && !slot->threadedSql);
+    runtime.bindExecutionHttp(prepared.grant.nativeStart->identity(), {
+      [slot] { slot->decide(true); },
+      [slot] { slot->finish(); },
+      {} // Weak diagnostics consume status without retaining the control slot.
+    });
+  }
+
+  coworkerd::ExecutionGrant releasePreparedIngress(PreparedExecution& prepared) {
+    KJ_REQUIRE(transferableIngress(prepared), "ingress preparation is not transferable");
+    trackPreparedExecution(prepared);
+    bindPreparedHttp(prepared);
+    runtime.claimTrackedExecution(prepared.process, prepared.grant, prepared.slot->requestLease);
+    // All CONTROL registration is complete before handing over the owned value.
+    // Sender/token destruction returns an abandoned transfer through its exact
+    // reserved channels. No ProcessCall, AdmissionSlot or KJ capability moves.
     prepared.owner = nullptr;
     if (prepared.deferredDecision) prepared.deferredDecision(true);
+    return std::move(prepared.grant);
+  }
+
+  OpenEvent startPreparedExecution(PreparedExecution prepared) {
+    const auto invocationId = prepared.process->invocationId;
+    const auto generation = InvocationLeaseGeneration(prepared.leaseGeneration);
+    const bool transfer = transferableIngress(prepared);
+    // The legacy adapters retain their existing rollback. Released ingress
+    // grants settle by reserved returns even when no transport consumes them.
+    KJ_ON_SCOPE_FAILURE(if (!transfer) leases.discard(invocationId, generation));
+    const bool reportHttp = prepared.grant.nativeStart.has_value() && prepared.slot &&
+        prepared.slot->root && !prepared.slot->durable;
+    auto grant = [&] {
+      if (transfer) return releasePreparedIngress(prepared);
+      trackPreparedExecution(prepared);
+      prepared.owner = nullptr;
+      if (prepared.deferredDecision) prepared.deferredDecision(true);
+      if (reportHttp) bindPreparedHttp(prepared);
+      return std::move(prepared.grant);
+    }();
+    if (transfer && !abandonedReleasedPreparationForTest && prepared.process->workerId ==
+        platformDefinitions.abandonReleasedPreparationWorkerForTest) {
+      abandonedReleasedPreparationForTest = true;
+      // Test executable only: cancel after CONTROL has disarmed its rollback.
+      // The other thread has no control object and issues no native open.
+      auto duplicateClaim = kj::runCatchingExceptions([&] {
+        runtime.claimTrackedExecution(prepared.process, grant, prepared.slot->requestLease);
+      });
+      KJ_REQUIRE(duplicateClaim != kj::none, "released execution cannot be claimed twice");
+      std::thread([owned = std::move(grant)] {}).join();
+      throw ProcessUnavailable{false, "released execution abandoned before submission"};
+    }
     auto process = std::move(prepared.process);
     auto slot = std::move(prepared.slot);
     auto timing = std::move(prepared.timing);
     const auto started = prepared.started;
-    // This handoff increment covers ordinary ingress roots. Nested RPC and
-    // Durable Object adapters keep their existing admission ownership.
-    const bool reportHttp = prepared.grant.nativeStart.has_value() && slot && slot->root && !slot->durable;
-    if (reportHttp) {
-      KJ_ASSERT(!slot->durable && !slot->threadedSql);
-      runtime.bindExecutionHttp(prepared.grant.nativeStart->identity(), {
-        [slot] { slot->decide(true); },
-        [slot] { slot->finish(); },
-        {} // Ordinary HTTP diagnostics return to the receiver's weak outcomes record.
-      });
-    }
-    auto opened = runtime.openTracked(process, std::move(prepared.grant),
-        slot ? slot->nativeProps : NativeProps(), kj::mv(prepared.durableBudget),
-        slot ? slot->requestLease : nullptr, prepared.threadedDurable ? slot : nullptr);
+    auto opened = transfer
+        ? runtime.openClaimedExecution(process, std::move(grant), {}, slot->requestLease)
+        : runtime.openTracked(process, std::move(grant),
+            slot ? slot->nativeProps : NativeProps(), kj::mv(prepared.durableBudget),
+            slot ? slot->requestLease : nullptr, prepared.threadedDurable ? slot : nullptr);
     opened.dispatcher = rpc::EventDispatcher::Client(
         kj::heap<RpcDescriptorDispatcher>(kj::mv(opened.dispatcher), slot));
     pathMark(timing, "open-runtime-send");
@@ -4291,7 +4346,8 @@ private:
   uint64_t logEventsOverBudget = 0;
   uint64_t leaseReaperRuns = 0;
   uint64_t sourceFetches = 0;
-  bool abandonedPreparationForTest = false, abandonedTrackedPreparationForTest = false;
+  bool abandonedPreparationForTest = false, abandonedTrackedPreparationForTest = false,
+      abandonedReleasedPreparationForTest = false;
   uint64_t nextSequence = 1;
   uint64_t nextDebitSequence = 1;
   uint64_t budgetRejections = 0;

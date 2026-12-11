@@ -12,6 +12,7 @@ int main() {
   setenv("COWORKERD_TEST_DISPATCH_GENERATION", "alpha/test", 1);
   setenv("COWORKERD_TEST_ABANDON_PREPARATION", "alpha/test", 1);
   setenv("COWORKERD_TEST_ABANDON_TRACKED_PREPARATION", "alpha/test", 1);
+  setenv("COWORKERD_TEST_ABANDON_RELEASED_PREPARATION", "alpha/test", 1);
   const auto installed = loadPlatformDefinitions();
   KJ_REQUIRE(installed.dispatchGenerationWorkerForTest.empty(),
       "the release executable ignores the dispatch-generation fixture");
@@ -19,6 +20,8 @@ int main() {
       "the release executable ignores the preparation-abandonment fixture");
   KJ_REQUIRE(installed.abandonTrackedPreparationWorkerForTest.empty(),
       "the release executable ignores the tracked-preparation fixture");
+  KJ_REQUIRE(installed.abandonReleasedPreparationWorkerForTest.empty(),
+      "the release executable ignores the released-preparation fixture");
   KJ_REQUIRE(!installed.fixture && installed.fixtureClasses.empty(),
       "the release executable ignores platform fixture settings");
 

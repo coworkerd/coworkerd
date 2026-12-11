@@ -4098,6 +4098,34 @@ std::optional<NativeStartReports::Sender> ProcessPool::reserveNativeStart(
 void ProcessPool::bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks) {
   impl->nativeStarts->bindHttp(id, std::move(callbacks));
 }
+void ProcessPool::claimTrackedExecution(const std::shared_ptr<ProcessCall>& call,
+    const ExecutionGrant& grant, std::shared_ptr<RequestLease> requestLease) {
+  validateExecutionGrant(call, grant);
+  KJ_REQUIRE(grant.nativeStart.has_value() && grant.budgetReturn.has_value() && call->executionTracked &&
+      call->trackedLeaseGeneration == grant.leaseGeneration && !call->finished &&
+      !call->nativeOpened && !call->threadedDurableRole(),
+      "ordinary native grant must claim a live tracked operation exactly once");
+  KJ_REQUIRE(grant.clientState == call->clientState && call->nativeOutcomes &&
+      call->nativeOutcomes->openCount == 0, "ordinary grant has another or already opened control record");
+  impl->nativeStarts->bindRequestLease(grant.nativeStart->identity(), std::move(requestLease));
+  call->nativeOpened = true;
+}
+OpenEvent ProcessPool::openClaimedExecution(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
+    std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, std::shared_ptr<RequestLease> requestLease) {
+  validateExecutionGrant(call, grant);
+  KJ_REQUIRE(grant.nativeStart.has_value() && call->executionTracked && call->nativeOpened &&
+      call->trackedLeaseGeneration == grant.leaseGeneration && !call->finished,
+      "ordinary native grant has no live control claim");
+  auto receiver = impl->nativeStarts;
+  auto result = call->process->runtime->openGranted(std::move(grant), std::move(nativeProps),
+      std::move(requestLease), [receiver] { receiver->drain(); });
+  // This adapter alone borrows the CONTROL ProcessCall. A different transport
+  // owner consumes only the grant with NativeExecutionTransport::openGranted.
+  result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_(
+      [call](kj::Exception&& error) -> kj::Promise<void> { return call->rejectAfterCrash(kj::mv(error)); })
+      .attach(std::shared_ptr<ProcessCall>(call));
+  return result;
+}
 OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
@@ -4105,21 +4133,11 @@ OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionG
   KJ_REQUIRE(call->executionTracked && call->trackedLeaseGeneration == grant.leaseGeneration,
       "execution grant has no matching tracked lease");
   if (grant.nativeStart) {
-    KJ_REQUIRE(!call->finished && !call->nativeOpened && !call->threadedDurableRole() &&
-        budgetLifetime == kj::none && !pendingDurableAdmission,
-        "ordinary native grant must consume a live tracked operation exactly once");
-    KJ_REQUIRE(grant.clientState == call->clientState && call->nativeOutcomes &&
-        call->nativeOutcomes->openCount == 0, "ordinary grant has another or already opened control record");
-    auto receiver = impl->nativeStarts;
-    receiver->bindRequestLease(grant.nativeStart->identity(), requestLease);
-    call->nativeOpened = true;
-    auto result = call->process->runtime->openGranted(std::move(grant), std::move(nativeProps),
-        std::move(requestLease), [receiver] { receiver->drain(); });
-    // Crash classification and ProcessCall lifetime stay outside the transport.
-    result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_(
-        [call](kj::Exception&& error) -> kj::Promise<void> { return call->rejectAfterCrash(kj::mv(error)); })
-        .attach(std::shared_ptr<ProcessCall>(call));
-    return result;
+    KJ_REQUIRE(budgetLifetime == kj::none && !pendingDurableAdmission,
+        "ordinary grant cannot carry a control-owned durable admission");
+    claimTrackedExecution(call, grant, requestLease);
+    return openClaimedExecution(std::move(call), std::move(grant),
+        std::move(nativeProps), std::move(requestLease));
   }
   KJ_REQUIRE(!grant.budgetReturn, "durable grant cannot carry an ordinary budget return");
   return openOwned(std::move(call), std::move(grant.descriptor),

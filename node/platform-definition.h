@@ -30,6 +30,7 @@ struct PlatformDefinitions {
   std::string dispatchGenerationWorkerForTest;
   std::string abandonPreparationWorkerForTest;
   std::string abandonTrackedPreparationWorkerForTest;
+  std::string abandonReleasedPreparationWorkerForTest;
 };
 
 PlatformDefinitions loadPlatformDefinitions();

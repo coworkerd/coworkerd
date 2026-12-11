@@ -66,6 +66,10 @@ PlatformDefinitions loadPlatformDefinitions() {
     KJ_REQUIRE(workerFullName(worker), "invalid worker for the tracked-preparation fixture");
     result.abandonTrackedPreparationWorkerForTest = worker;
   }
+  if (const auto* worker = std::getenv("COWORKERD_TEST_ABANDON_RELEASED_PREPARATION")) {
+    KJ_REQUIRE(workerFullName(worker), "invalid worker for the released-preparation fixture");
+    result.abandonReleasedPreparationWorkerForTest = worker;
+  }
   const char* fixturePath = std::getenv("COWORKERD_PLATFORM_FIXTURE");
   if (fixturePath == nullptr) return result;
   const std::filesystem::path file(fixturePath);

@@ -73,6 +73,8 @@ private:
   std::shared_ptr<ProcessGeneration> process;
   kj::Own<NativeExecutionByteCredit> memory;
   bool finished = false;
+  // nativeOpened reserves the one transport consumer; submission is a separate
+  // receipt fact, including when a claimed grant is abandoned before any open.
   bool executionTracked = false, nativeOpened = false;
   uint64_t trackedLeaseGeneration = 0;
   bool durableResponseComplete = false;
@@ -177,6 +179,14 @@ public:
   std::optional<NativeStartReports::Sender> reserveNativeStart(
       const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration);
   void bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks);
+  // Final CONTROL-side claim before the grant leaves. Binds the lease once;
+  // it neither creates a capability nor submits a native attempt.
+  void claimTrackedExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant,
+      std::shared_ptr<RequestLease> requestLease);
+  // Existing CONTROL-local consumer after the same claim used by handoff.
+  OpenEvent openClaimedExecution(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
+      std::shared_ptr<capnp::MallocMessageBuilder> nativeProps = {},
+      std::shared_ptr<RequestLease> requestLease = {});
   OpenEvent openTracked(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps = {},
       kj::Maybe<capnp::Capability::Client> budgetLifetime = kj::none,
