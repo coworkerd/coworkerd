@@ -120,13 +120,21 @@ export async function heldSocketClose(cluster) {
     console.log('Held socket close phase: closed');
   }
   const closedAt = performance.now();
+  let remaining;
+  try {
   await eventually('closing cancels both calls and returns all leases and admission', async () => {
     const state = await cluster.state(node);
-    assert.equal(state.leases.length, 0);
-    for (const entry of state.processes.entries) assert.equal(entry.admissionInFlight, 0);
-    assert.equal(state.placement.inFlight.roots, 0);
-    assert.equal(state.placement.inFlight.nested, 0);
+    remaining = {leases: state.leases, inFlight: state.placement.inFlight,
+      processes: state.processes.entries.map(({processId, admissionInFlight}) => ({processId, admissionInFlight}))};
+    assert.equal(state.leases.length, 0, 'all invocation leases returned');
+    for (const entry of state.processes.entries) assert.equal(entry.admissionInFlight, 0, entry.processId + ' admission');
+    assert.equal(state.placement.inFlight.roots, 0, 'root calls returned');
+    assert.equal(state.placement.inFlight.nested, 0, 'nested calls returned');
   }, {timeout: 5000, interval: 50});
+  } catch (error) {
+    console.log('Held socket post-close state ' + JSON.stringify(remaining));
+    throw error;
+  }
   const countersReturnedMs = performance.now() - closedAt;
   const lines = async worker => (await cluster.api(`${tenant.path}/workers/${worker}/logs`, {token: tenant.token})).lines;
   const probe = await eventually('the canceled child attempts and is refused new work in the closed tree', async () => {
