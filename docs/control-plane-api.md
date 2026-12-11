@@ -82,7 +82,7 @@ activations; attaching a target with no active version is allowed and leaves out
 On creation, omission means no policy and no private-network grant. On PATCH, omitted fields stay;
 an `outbound` object replaces the entire attachment, and `outbound: null` removes it. An `egress`
 object changes only named fields; `egress: null` is invalid. The grant does not override the node's
-unconditional destination refusals. See [egress and authentication](egress-and-auth.md#10-proposed-tenant-outbound-workers)
+unconditional destination refusals. See [egress and authentication](egress-and-auth.md#10-tenant-outbound-workers)
 for routing, accounting, failure and migration rules.
 
 Administrator responses contain the full attachment. A tenant credential reading its own record

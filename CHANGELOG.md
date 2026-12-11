@@ -7,6 +7,13 @@
   WebSocket upgrades and other compatibility paths keep their existing owner.
   The default loop setting is unchanged. Part of [#95](https://github.com/coworkerd/coworkerd/issues/95).
 
+- Administrators can attach an outbound Worker and per-call parameters to a tenant. Ordinary and
+  Durable Object global fetches use that policy, with closed failures, customer resource accounting
+  and independent body/socket lifetimes. Node `egress.tenants` lists and per-tenant rate overrides
+  are removed; even an empty legacy key requires explicit migration. Private-network grants are
+  administrator-controlled tenant records. See the installation guide and outbound-policy example.
+  [#415](https://github.com/coworkerd/coworkerd/issues/415)
+
 - A Durable Object's background work is no longer cut off 35 seconds after its event. A quiet
   object's WebSocket message handler, `waitUntil` work and timers can continue until completion
   or object lifecycle cancellation, under the existing pending-operation retirement rules.

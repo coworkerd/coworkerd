@@ -753,10 +753,9 @@ struct ServerConfig {
   struct EgressConfig {
     # on: tenant Workers' fetch() goes through the egress service. off: tenant Workers have no network.
     mode @0 :Text = "on";
-    # The destinations a tenant reaches without a rule of its own. public: public addresses on publicPorts. deny:
-    # nothing; each tenant's allow list opens what it needs. Neither ever reaches the built-in denials: loopback,
-    # link-local, cloud metadata, unspecified and reserved addresses, the cluster's own addresses (its nodes,
-    # the object store, clusterAddresses) -- and internal (private) addresses only through a tenant's allowInternal.
+    # Default direct-egress destinations: public addresses on publicPorts, or none with deny.
+    # Tenant records can attach an outbound Worker and grant privateNetwork access.
+    # Neither opens loopback, link-local, metadata, unspecified/reserved or cluster addresses.
     defaultPolicy @1 :Text = "public";
     publicPorts @2 :List(UInt16) = [80, 443];
     # Each request: until the destination's response headers arrive, and then between two reads of either body.
@@ -773,21 +772,6 @@ struct ServerConfig {
     # The cluster's addresses the node cannot see on its own (the control plane, a load balancer): HOST[:PORT],
     # an address or a CIDR. Denied like the object store and the members' addresses, whatever the port.
     clusterAddresses @9 :List(Text);
-    # Each tenant's rules, by its name (until the tenant records carry them). Entries: a name (api.example.com), a wildcard
-    # (*.example.com), an address or CIDR (203.0.113.7, 198.51.100.0/24, [2001:db8::/32]), each with an optional
-    # :PORT. deny comes first; allow opens public destinations (any port unless one is named); allowInternal, the
-    # administrator's exception, also opens internal (private-network) ones.
-    tenants @10 :List(EgressTenant);
-
-    struct EgressTenant {
-      tenant @0 :Text;
-      allow @1 :List(Text);
-      deny @2 :List(Text);
-      allowInternal @3 :List(Text);
-      # 0: the cluster's value.
-      concurrency @4 :UInt32;
-      requestsPerSecond @5 :UInt32;
-    }
   }
 
   struct PeerAuthConfig {
