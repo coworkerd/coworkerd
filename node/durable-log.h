@@ -529,11 +529,8 @@ public:
       uint32_t droppedAlarms);
 
   // ---- Durable Object storage per tenant (the durableObjectBytes quota) ----
-  // What this node's objects of the tenant hold, and what the cluster holds as the nodes last published it.
-  uint64_t tenantBytesHere(const std::string& tenant) const;
+  // What the tenant's objects hold in the whole cluster, as the nodes last published it.
   uint64_t tenantBytes(const std::string& tenant) const;
-  // The tenant's namespaces this node owns shards of, with their objects and bytes (the /v1 namespace view).
-  std::string namespacesJson(const std::string& tenant) const;
 
   // ---- As a peer ----
   // A log stream another node opens here: "" and a stream id, or the refusal.
@@ -556,9 +553,6 @@ public:
   kj::Promise<void> dropPersistentIncoming(uint64_t streamId, size_t positions,
       kj::FunctionParam<uint64_t(size_t)> readPosition);
   bool persistentPeerControlsEnabled() const;
-  void closeIncoming(uint64_t streamId);
-  // Serve buffered tail data without disk I/O. The remote RPC can also page the owner WAL.
-  DurableTailAnswer tailFor(const DurableTailAsk& ask, bool remote = true);
   kj::Promise<DurableTailAnswer> readRemoteTail(DurableTailAsk ask);
   // A node may serialize one disk-backed holder reply into the transport at
   // a time. The returned reservation is independent of disk read staging.
@@ -568,9 +562,6 @@ public:
   // absent). Nothing this node holds is dropped; appends of older epochs are refused from then on. A number the store
   // does not show raises nothing; an older one lowers nothing. In memory only: a restart forgets it.
   kj::Promise<void> raisePeerFence(DurableTailAsk ask);
-  // The floor of one shard raised to `epoch` once the object store shows that epoch (shared with raisePeerFence:
-  // one read at a time per epoch, failures kept and read again in the background). `reason` names what asked.
-  kj::Promise<void> raiseFloor(std::string namespaceId, uint32_t shard, uint64_t epoch, std::string reason);
   static constexpr uint32_t FULL_RETRY_FIRST_MS = 100, FULL_RETRIES = 5;
   // A check of a shard epoch that failed is read again in the background, OWNER_REREAD_MS doubled each time, at
   // most this many times, while the epoch is still not known.
@@ -610,6 +601,15 @@ public:
       uint64_t bytes, std::string staging, std::function<void()> check);
 
 private:
+  // What this node's own objects of the tenant hold.
+  uint64_t tenantBytesHere(const std::string& tenant) const;
+  // Only the tests call these two: the end of a stream, and a tail from the buffers alone, without disk I/O.
+  void closeIncoming(uint64_t streamId);
+  DurableTailAnswer tailFor(const DurableTailAsk& ask, bool remote = true);
+  // The floor of one shard raised to `epoch` once the object store shows that epoch (shared with raisePeerFence:
+  // one read at a time per epoch, failures kept and read again in the background). `reason` names what asked.
+  kj::Promise<void> raiseFloor(std::string namespaceId, uint32_t shard, uint64_t epoch, std::string reason);
+
   // One database of one object as this node's log knows it.
   struct Facet {
     uint32_t facetId = 0, parentFacetId = 0;
@@ -922,6 +922,8 @@ private:
   friend struct DurableLogChannelTest;
   friend struct DurableTailTest;
   friend void runPeerJournalCreditTests();
+  friend void runPeerJournalReceiverEpochTests();
+  friend void runProtectedPeerControlTests();
   kj::Promise<void> readChannel(Channel& channel);
   void closeChannel(const std::string& processId);
   void channelRequestEnded(const std::string& processId);

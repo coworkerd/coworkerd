@@ -1,6 +1,6 @@
 # The durable log on an event loop of its own
 
-This is the design for issue #436, step 4 of [threaded node forwarding](threaded-node-forwarding.md). Nothing in it is built yet. It says what moves, how the two sides talk to each other, and at which point each race between them is decided.
+This is the design for issue #436, step 4 of [threaded node forwarding](threaded-node-forwarding.md). Numbers 1 and 2 of section 6 are built: the alarm schedule has an owner of its own, and whatever passes between the log and the rest of the node goes through a mailbox. Both sides still run on one event loop. The document says what moves, how the two sides talk to each other, and at which point each race between them is decided.
 
 References such as `durable-log.c++:3930` mean a file in `node/` and a line at commit `d1c6b74e`. They are the evidence for this design and will not be kept up to date; the last pull request of section 6 replaces this document by a description without them.
 
@@ -121,11 +121,11 @@ Five public methods have no caller outside the class: `tenantBytesHere`, `namesp
 | lease check | `main.c++:12412`; `durable-log.c++:3317`, `:3931` | **yes**: it decides | twice for each record | the lock around the lease (3.1) |
 | lease lost | `main.c++:12413`; `durable-log.c++:3991` | **yes**: the shards are dropped inside the call, and the log is called back | once for each lost epoch | event |
 | `ownerFenceHook` | `main.c++:12375`; `durable-log.c++:9634` | yes | each shard found lost | event |
-| `knownShardEpoch` | `main.c++:12362`; `durable-log.c++:9598`, `:9639` | yes | each append and tail request of a peer | published value, plus the log's own fences |
+| `knownShardEpoch` | `main.c++:12362`; `durable-log.c++:9598`, `:9639` | yes | each append and tail request of a peer | command "the shard is owned at epoch e", plus the log's own fences |
 | `namespaceActive` | `main.c++:12451`; `durable-log.c++:2774`, `:9467` | yes | each open of an object's files | published value |
 | `tenantQuotaBytes` | `main.c++:12448`; `durable-log.c++:3298`, `:11295` | yes | each record | published value |
 | membership, by reference | `main.c++:12356`; for example `durable-log.c++:3446`, `:3517`, `:6269`, `:7609`, `:7687`, `:10034` | yes | each record, each receipt, each recovery | published value: members, epochs held, members kept for recovery |
-| `predecessorEpochHook` | `main.c++:12378`; `durable-log.c++:7337` | yes | each recovery | the value travels with the question *open* |
+| `predecessorEpochHook` | `main.c++:12378`; `durable-log.c++:7337` | yes | each recovery | the value travels with the command "the shard is owned at epoch e" |
 | `closeObjects` | `main.c++:12363`; `durable-log.c++:6744` | no; it waits | a rebuild that finds the object in use | question to the control loop |
 | `actorResetHook`, `facetDeletedHook` | `main.c++:12381`, `:12387`; `durable-log.c++:2946`, `:3382` | no | each reset; each deleted facet | events |
 | the eight alarm hooks | `main.c++:12430-12446`; `durable-log.c++:1375`, `:1398-1406`, `:8888-8921`, `:9099` | mixed | each alarm | go with the alarm schedule |
@@ -195,7 +195,7 @@ For (b): a peer refuses an append as fenced and the store confirms it (`:3714-37
 - `shardTaken` has no part in this. It only reads alarm hints (`durable-log.c++:9230-9234`).
 - The commands and questions of the control loop arrive in the order it sent them. "Shards gone through e", "the node's epoch is n + 1", "open this object at e + 1" can therefore not overtake each other. A value that is replaced instead of queued (section 4) has no such order, so none of these three may become one. A published value is written before the question that relies on it is sent, and is therefore seen by it.
 
-`knownShardEpoch` becomes a published value and may lag. This is safe, because for a peer's append it is only the faster of two sources. The floor that counts is raised after reading the epoch's object from the store and before a tail is answered (`durable-log.c++:10660-10672`, `durable-tail-rpc.c++:30-33`), on the log loop, in one place with the appends it must refuse.
+`knownShardEpoch` becomes such a command too, "the shard is owned at epoch e", and may lag. This is safe, because for a peer's append it is only the faster of two sources. The floor that counts is raised after reading the epoch's object from the store and before a tail is answered (`durable-log.c++:10660-10672`, `durable-tail-rpc.c++:30-33`), on the log loop, in one place with the appends it must refuse.
 
 ### 3.3 Answers that age
 
@@ -227,7 +227,7 @@ The registration reaches the log before the request can reach the process. This 
 
 **Open** keeps its meaning. The loop that follows `membership.epoch` inside it (`durable-log.c++:6269-6272`) becomes a comparison with the node epoch in the question: the log waits for the command that brings a newer epoch, and refuses a question of an older one.
 
-**Sockets.** `authorizeSocketOpen` returns references into the registration, to be used "without yielding" (`durable-log.h:508`). What they point to, the last attempt to park and to adopt (`:499-507`), is used only by the socket code (`main.c++:9589-9650`, `:9663-9665`, `:9694-9696`). It will live there, kept for the object's current process generation and open id. The question returns only whether this open is the current one. Answers arrive in the order asked, so two attempts cannot change places. An open that ended after the answer does no harm: the socket then belongs to a generation that no longer matches, and its relay refuses.
+**Sockets.** `authorizeSocketOpen` returns references into the registration, to be used "without yielding" (`durable-log.h:508`). What they point to, the last attempt to park and to adopt (`:499-507`), is used only by the socket code (`main.c++:9589-9650`, `:9663-9665`, `:9694-9696`). It is kept with the registration, because it lasts as long as the open does, but only the socket code reads and writes it. The question returns whether this open is the current one, and with it this record of the attempts. Answers arrive in the order asked, so two attempts cannot change places. An open that ended after the answer does no harm: the socket then belongs to a generation that no longer matches, and its relay refuses.
 
 ### 3.4 The end of a process
 

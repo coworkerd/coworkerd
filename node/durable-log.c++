@@ -9070,35 +9070,6 @@ uint64_t DurableLog::tenantBytes(const std::string& tenant) const {
   return bytes;
 }
 
-std::string DurableLog::namespacesJson(const std::string& tenant) const {
-  std::map<std::string, std::pair<uint64_t, uint64_t>> byNamespace;  // objects, bytes
-  std::map<std::string, std::set<uint32_t>> shardsOf;
-  for (const auto& [name, object] : objects) {
-    if (!tenant.empty() && object.tenant != tenant) continue;
-    if (object.state == ObjectState::GONE) continue;
-    auto& entry = byNamespace[object.namespaceId];
-    ++entry.first;
-    entry.second += object.bytes;
-    shardsOf[object.namespaceId].insert(object.shard);
-  }
-  std::ostringstream out;
-  out << "{\"atUnixMs\":" << realClockUnixMs() << ",\"namespaces\":[";
-  bool first = true;
-  for (const auto& [namespaceId, entry] : byNamespace) {
-    out << (first ? "" : ",") << "{\"namespaceId\":" << quote(namespaceId) << ",\"objects\":" << entry.first
-        << ",\"bytes\":\"" << entry.second << "\",\"shards\":[";
-    bool firstShard = true;
-    for (const auto shard : shardsOf[namespaceId]) {
-      out << (firstShard ? "" : ",") << shard;
-      firstShard = false;
-    }
-    out << "]}";
-    first = false;
-  }
-  out << "]}";
-  return out.str();
-}
-
 kj::Promise<void> DurableLog::usageLoop() {
   for (;;) {
     try {
