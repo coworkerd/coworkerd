@@ -74,7 +74,11 @@ cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_CXX_FLAGS='-fsanitize=thread -fno-omit-frame-pointer' \
   -DCMAKE_CXX_FLAGS_RELWITHDEBINFO='-O1 -g -DNDEBUG' \
   -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCOWORKERD_TEST_WORKERD=
-cmake --build "$build" --target coworkerd-node-contract-test coworkerd-forwarding-loop-test coworkerd-durable-channel-test
+cmake --build "$build" --target coworkerd-node-contract-test coworkerd-forwarding-loop-test coworkerd-loop-mailbox-test \
+  coworkerd-durable-channel-test
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^node-(ingress-routing-|forwarding-loop-)'
 ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fail:20 \
   -R '^durable-(peer-journal(-controls|-worker|-credit|-epoch)?|persistent-peer-append(-queue-limit)?|protected-peer-controls)$'
+# The durable log on its thread, with the control loop's end of it.
+ctest --test-dir "$build" --no-tests=error --output-on-failure -R \
+  '^(node-loop-mailbox-.*|durable-(shard-leaves|epoch-command|bounded-stop|process-end|seed-boundary|object-(news|boundary)|peer-(boundary|limits)|log-(ends-in-flight|cannot-go-on|stands-still|loop-trace)))$'
