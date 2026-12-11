@@ -14,6 +14,8 @@ public:
   struct Events {
     // The log found the lease of `epoch` ended and has refused every record that waited under it.
     std::function<void(uint64_t epoch)> leaseEnded;
+    // The log learned that another node owns the shard. Nothing of its epochs up to `through` is confirmed any more.
+    std::function<void(const std::string& namespaceId, uint32_t shard, uint64_t through)> shardLost;
   };
 
   DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
@@ -25,6 +27,11 @@ public:
 
   // What is not yet behind this boundary.
   DurableLog& log() { return durableLog; }
+
+  // The node holds the shard no longer; `shardEpoch` is the epoch that ended (DurableLog::shardGone). Before anybody
+  // else can see it, the log has to refuse already: by the lease, by its own fence or because it has stopped.
+  void shardGone(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, const std::string& reason,
+      uint32_t droppedAlarms);
 
   // A heartbeat of the current epoch settled: confirmations that waited for it are judged again.
   void leaseSettled() { heartbeatSettled.raise(); }

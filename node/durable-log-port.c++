@@ -18,11 +18,21 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
   durableLog.setLease(std::move(lease), [this](uint64_t epoch) {
     toControl->send([this, epoch]() { events.leaseEnded(epoch); });
   });
+  durableLog.setOwnerFenceHook([this](const std::string& namespaceId, uint32_t shard, uint64_t through) {
+    toControl->send([this, namespaceId, shard, through]() { events.shardLost(namespaceId, shard, through); });
+  });
 }
 
 DurableLogPort::~DurableLogPort() noexcept(false) {
   toLog->close();
   toControl->close();
+}
+
+void DurableLogPort::shardGone(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+    const std::string& reason, uint32_t droppedAlarms) {
+  toLog->send([this, namespaceId, shard, shardEpoch, reason, droppedAlarms]() {
+    durableLog.shardGone(namespaceId, shard, shardEpoch, reason, droppedAlarms);
+  });
 }
 
 void DurableLogPort::taskFailed(kj::Exception&& error) {

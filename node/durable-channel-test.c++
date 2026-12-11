@@ -1,4 +1,5 @@
 #include "durable-log.h"
+#include "durable-log-port.h"
 #include "alarm-schedule.h"
 #include "durable-root-guard.h"
 #include "peer-auth.h"
@@ -933,26 +934,29 @@ struct DurableLogChannelTest {
     MembershipView membership;
     membership.epoch = "9";
     membership.conditionalPutAtomic = "true";
-    DurableLog log({"node", "instance", temp, {}}, config, io.provider->getNetwork(), timer, *io.lowLevelProvider,
-        membership, {});
+    std::unique_ptr<DurableShards> shards;
+    DurableLogPort port({"node", "instance", temp, {}}, config, io.provider->getNetwork(), timer, *io.lowLevelProvider,
+        membership, {}, {}, {[](uint64_t) {}, [&](const std::string& ns, uint32_t shard, uint64_t through) {
+          shards->fenceOwner(ns, shard, through);
+        }});
+    auto& log = port.log();
     log.setNodeEpoch(9).wait(io.waitScope);
     AlarmSchedule schedule({.config = {}, .objectStore = false}, {}, io.provider->getNetwork(), timer, membership, log, {});
-    DurableShards shards({"node"}, config, io.provider->getNetwork(), timer, membership, [] { return false; });
+    shards = std::make_unique<DurableShards>(DurableShards::Settings{"node"}, config,
+        io.provider->getNetwork(), timer, membership, [] { return false; });
 
     using Gone = std::tuple<uint32_t, uint64_t, std::string>;
     std::vector<Gone> gone;
-    shards.onShardGone([&](const std::string& ns, uint32_t shard, uint64_t shardEpoch, const std::string& reason) {
+    shards->onShardGone([&](const std::string& ns, uint32_t shard, uint64_t shardEpoch, const std::string& reason) {
       gone.emplace_back(shard, shardEpoch, reason);
-      log.shardGone(ns, shard, shardEpoch, reason, schedule.shardGone(ns, shard));
+      port.shardGone(ns, shard, shardEpoch, reason, schedule.shardGone(ns, shard));
     });
-    log.setOwnerFenceHook([&](const std::string& ns, uint32_t shard, uint64_t through) {
-      shards.fenceOwner(ns, shard, through);
-    });
+    const auto settle = [&] { io.waitScope.poll(); };
 
     const std::string ns(64, 'a');
     // The node takes the shard and serves one object of it, which has an alarm.
     const auto take = [&](uint32_t shard) -> DurableLog::Object& {
-      const auto route = shards.accept(ns, shard, 0, "peer").wait(io.waitScope);
+      const auto route = shards->accept(ns, shard, 0, "peer").wait(io.waitScope);
       KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 1, route.code.c_str(), route.reason.c_str());
       char id[65];
       snprintf(id, sizeof(id), "%064x", shard + 1);
@@ -971,37 +975,42 @@ struct DurableLogChannelTest {
       auto& object = take(0);
       KJ_REQUIRE(schedule.alarms.size() == 1);
       log.fenceOwner(ns, 0, 1, "another node owns the shard", true);
-      KJ_REQUIRE(gone == std::vector<Gone>({{0, 1, "fenced"}}) && !shards.holds(ns, 0));
+      KJ_REQUIRE(gone.empty() && shards->holds(ns, 0), "the rest of the node learns of it in a later turn");
+      KJ_REQUIRE(object.state == DurableLog::ObjectState::GONE && log.ownerFenced(ns, 0, 1), "the log refuses at once");
+      settle();
+      KJ_REQUIRE(gone == std::vector<Gone>({{0, 1, "fenced"}}) && !shards->holds(ns, 0));
       KJ_REQUIRE(schedule.alarms.empty(), "the alarms of the shard are the new owner's");
-      KJ_REQUIRE(object.state == DurableLog::ObjectState::GONE && log.ownerFenced(ns, 0, 1));
       KJ_REQUIRE(!log.ownerFenced(ns, 0, 2), "the node may take the shard again");
       log.fenceOwner(ns, 0, 1, "another node owns the shard", true);
+      settle();
       KJ_REQUIRE(gone.size() == 1);
     }
     { // The word about an epoch arrives when the node serves the object at the next one already.
       gone.clear();
       auto& object = take(1);
       object.shardEpoch = 2;
-      log.shardGone(ns, 1, 1, "late", 0);
+      port.shardGone(ns, 1, 1, "late", 0);
+      settle();
       KJ_REQUIRE(object.state == DurableLog::ObjectState::LOCAL && log.ownerFenced(ns, 1, 1) && !log.ownerFenced(ns, 1, 2));
-      shards.fenceOwner(ns, 1, 0);
-      KJ_REQUIRE(gone.empty() && shards.holds(ns, 1) && schedule.alarms.size() == 1);
+      shards->fenceOwner(ns, 1, 0);
+      KJ_REQUIRE(gone.empty() && shards->holds(ns, 1) && schedule.alarms.size() == 1);
     }
     { // The membership is lost: every shard goes, nothing is written.
       auto& object = take(2);
-      KJ_REQUIRE(shards.dropAll("dropped") == 2);
+      KJ_REQUIRE(shards->dropAll("dropped") == 2);
       KJ_REQUIRE(gone == std::vector<Gone>({{1, 1, "dropped"}, {2, 1, "dropped"}}));
+      settle();
       KJ_REQUIRE(object.state == DurableLog::ObjectState::GONE && schedule.alarms.empty());
     }
     { // The node drains.
       gone.clear();
       take(3);
-      KJ_REQUIRE(shards.releaseAll(1e18).wait(io.waitScope).written == 1);
+      KJ_REQUIRE(shards->releaseAll(1e18).wait(io.waitScope).written == 1);
       KJ_REQUIRE(gone == std::vector<Gone>({{3, 1, "released"}}) && schedule.alarms.empty());
       KJ_REQUIRE(store.objects.contains(shardReleasedKey(ns, 3, 1)));
       gone.clear();
       take(4);
-      KJ_REQUIRE(shards.releaseAll(0).wait(io.waitScope).failed == 1);
+      KJ_REQUIRE(shards->releaseAll(0).wait(io.waitScope).failed == 1);
       KJ_REQUIRE(gone == std::vector<Gone>({{4, 1, "released-deadline"}}) && schedule.alarms.empty());
       KJ_REQUIRE(!store.objects.contains(shardReleasedKey(ns, 4, 1)));
     }

@@ -13084,7 +13084,10 @@ int run(Launch launch) {
                    << ",\"reason\":\"" << jsonEscape(reason) << "\"}" << std::endl;
          co_return;
        }},
-      {[&membership](uint64_t epoch) { membership->leaseEnded(epoch); }});
+      {[&membership](uint64_t epoch) { membership->leaseEnded(epoch); },
+       [&shards](const std::string& namespaceId, uint32_t shard, uint64_t through) {
+         shards.fenceOwner(namespaceId, shard, through);
+       }});
   auto& durableLog = logPort.log();
   // The alarms of the objects whose shards this node holds (node/alarm-schedule.h).
   coworkerd::AlarmSchedule alarmSchedule({server.placementConfig().serverId, launch.stackDirectory,
@@ -13093,9 +13096,6 @@ int run(Launch launch) {
       {[&shards](const std::string& namespaceId, uint32_t shard) { return shards.knownShardEpoch(namespaceId, shard); }, {}});
   durableLog.setTailConnectHook([&peerForwarder](coworkerd::DurableTailTarget target, coworkerd::DurableTailRound round) {
     return peerForwarder.connectDurableTail(std::move(target), round);
-  });
-  durableLog.setOwnerFenceHook([&shards](const std::string& namespaceId, uint32_t shard, uint64_t through) {
-    shards.fenceOwner(namespaceId, shard, through);
   });
   durableLog.setPredecessorEpochHook([&shards](const std::string& ns, uint32_t shard, uint64_t held, uint64_t source) {
     return shards.heldPredecessor(ns, shard, held, source);
@@ -13118,10 +13118,10 @@ int run(Launch launch) {
       [&durableLog](const std::string& processId) { durableLog.closeChannel(processId); },
       [&durableLog](const std::string& processId) { return durableLog.drainChannel(processId); },
       server.placementConfig().durableLog);
-  shards.onShardGone([&server, &durableLog, &alarmSchedule](const std::string& namespaceId, uint32_t shard,
+  shards.onShardGone([&server, &logPort, &alarmSchedule](const std::string& namespaceId, uint32_t shard,
                          uint64_t shardEpoch, const std::string& reason) {
     server.webSockets().goAwayShard(namespaceId, shard);
-    durableLog.shardGone(namespaceId, shard, shardEpoch, reason, alarmSchedule.shardGone(namespaceId, shard));
+    logPort.shardGone(namespaceId, shard, shardEpoch, reason, alarmSchedule.shardGone(namespaceId, shard));
   });
   // The lease of this node's epoch ended -- found next to a confirmation (Events::leaseEnded), at a heartbeat or by the
   // membership's own check. It was closed first, so nothing is confirmed under that epoch any more. The shards are
