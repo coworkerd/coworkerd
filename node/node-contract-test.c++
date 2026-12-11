@@ -878,6 +878,33 @@ void liveRequestLease() {
   KJ_REQUIRE(alarm.remainingMs() == 900'000, "an alarm has a fixed wall limit");
   alarm.close();
   KJ_REQUIRE(alarm.whenClosing().poll(waitScope) && alarm.whenClosed().poll(waitScope));
+
+  {
+    const auto now = clock.now();
+    RequestLease caller(clock), answered(clock);
+    answered.watchCaller(caller.whenClosed().then([&]() { answered.close(); }));
+    auto retained = answered.whenClosed();
+    answered.stopWatchingCaller();
+    caller.beginDrain();
+    clock.advanceTo(now + 35 * kj::SECONDS);
+    KJ_REQUIRE(!retained.poll(waitScope) && caller.isClosed() && std::isinf(answered.remainingMs()),
+        "an answered transport outlives the incoming request's drain");
+    answered.abandon();
+    clock.advanceTo(now + 65 * kj::SECONDS);
+    KJ_REQUIRE(retained.poll(waitScope) && answered.isClosed(),
+        "the transport's cancellation still ends its own bounded drain");
+  }
+  {
+    const auto now = clock.now();
+    RequestLease alreadyDraining(clock);
+    alreadyDraining.watchCaller(kj::NEVER_DONE);
+    alreadyDraining.abandon(5 * kj::SECONDS);
+    auto ended = alreadyDraining.whenClosed();
+    alreadyDraining.stopWatchingCaller();
+    clock.advanceTo(now + 5 * kj::SECONDS);
+    KJ_REQUIRE(ended.poll(waitScope) && alreadyDraining.wasAbandoned(),
+        "response ownership cannot renew a cancellation deadline incurred before headers");
+  }
 }
 
 void invocationLeaseLifecycle() {
@@ -2602,6 +2629,95 @@ void requestCounters() {
   KJ_REQUIRE(counters.totals().at(key) == 1000001 && counters.json(63000).find("\"window60s\":{}") != std::string::npos);
 }
 
+void outboundInvocationIdentity() {
+  InvocationLeases leases;
+  const auto pins = std::make_shared<const VersionPins>();
+  const InvocationExecutionSource policySource{"platform/policy", "v1", "copy-1", 7};
+  auto attachment = std::make_shared<const OutboundPolicyAttachment>(
+      OutboundPolicyAttachment{TenantOutbound{"platform/policy", "", "{}"}, {OUTBOUND_SOURCE_BINDING}});
+  auto role = std::make_shared<const OutboundPolicyInvocation>(
+      OutboundPolicyInvocation{attachment, {"customer", "customer/api", "v2"}, {}});
+  auto make = [&] {
+    InvocationLeaseState lease{"tree", {4, 2}, 1, 100, pins, "ingress"};
+    lease.executionSource = policySource;
+    return lease;
+  };
+  auto policy = make();
+  policy.outboundPolicy = role;
+  const auto policyGeneration = leases.add("policy", std::move(policy));
+  leases.add("ordinary", make());
+  auto* current = leases.find("policy");
+  KJ_REQUIRE(current->matchesExecution(policySource) && current->outboundPolicy == role);
+  KJ_REQUIRE(leases.find("ordinary")->matchesExecution(policySource));
+  KJ_REQUIRE(!leases.find("ordinary")->outboundPolicy,
+      "another call of the same Worker and process has no outbound role");
+  for (const auto& changed : {
+      InvocationExecutionSource{"customer/api", "v1", "copy-1", 7},
+      InvocationExecutionSource{"platform/policy", "v2", "copy-1", 7},
+      InvocationExecutionSource{"platform/policy", "v1", "copy-2", 7},
+      InvocationExecutionSource{"platform/policy", "v1", "copy-1", 8}}) {
+    KJ_REQUIRE(!current->matchesExecution(changed));
+  }
+  leases.holdBudget("policy", policyGeneration);
+  leases.expire(100);
+  KJ_REQUIRE(leases.find("policy")->outboundPolicy == role,
+      "waitUntil retains its own role while the native event holds the budget");
+  KJ_REQUIRE(leases.find("ordinary") == nullptr);
+  leases.releaseBudget("policy", policyGeneration, 100);
+  KJ_REQUIRE(leases.find("policy") == nullptr);
+  leases.add("policy", make());
+  KJ_REQUIRE(!leases.find("policy")->outboundPolicy, "a new publication never recovers an old role");
+}
+
+void outboundAttachmentLifetime() {
+  TenantView view;
+  TenantRecord record;
+  record.name = "customer";
+  record.outbound = TenantOutbound{"platform/policy", "Policy", R"({"customer":"one"})"};
+  view.update({{"customer", record}}, 1, true);
+  auto first = view.outbound("customer");
+  KJ_REQUIRE(first != nullptr);
+  KJ_REQUIRE(first->environmentNames == std::set<std::string>({"customer", OUTBOUND_SOURCE_BINDING}));
+  KJ_REQUIRE(view.outbound("another") == nullptr);
+  record.quotas.workers += 1;
+  view.update({{"customer", record}}, 2, true);
+  KJ_REQUIRE(view.outbound("customer") == first, "unchanged parameters share one parsed snapshot");
+  KJ_REQUIRE(first->revision == 1);
+  record.outbound->params = R"({"replacement":"two"})";
+  view.update({{"customer", record}}, 3, true);
+  auto second = view.outbound("customer");
+  KJ_REQUIRE(second != nullptr && second != first && second->revision == 3);
+  KJ_REQUIRE(first->config.params == R"({"customer":"one"})", "in-flight calls retain their attachment");
+  VersionDefinition activated;
+  activated.variables.push_back({"replacement", "text", "new binding"});
+  KJ_REQUIRE(!outboundBindingCollision(first->environmentNames, activated));
+  KJ_REQUIRE(outboundBindingCollision(second->environmentNames, activated).value() == "replacement",
+      "cached parameter names are compared with the selected active version");
+  record.outbound.reset();
+  view.update({{"customer", record}}, 4, true);
+  KJ_REQUIRE(view.outbound("customer") == nullptr);
+  KJ_REQUIRE(second->config.params == R"({"replacement":"two"})");
+  record.outbound = first->config;
+  record.status = "deleting";
+  view.update({{"customer", record}}, 5, true);
+  KJ_REQUIRE(view.outbound("customer") != nullptr, "retained work keeps its policy during deletion");
+  record.status = "active";
+  view.update({{"customer", record}}, 6, true);
+  KJ_REQUIRE(view.outbound("customer") != nullptr);
+  view.update({}, 7, true);
+  KJ_REQUIRE(view.outbound("customer") == nullptr && view.outboundUnavailable("customer"),
+      "removing a record cannot send retained work directly to the network");
+  KJ_REQUIRE(view.removedFromCatalog("customer"));
+  view.update({{"customer", std::nullopt}}, 8, true);
+  KJ_REQUIRE(view.outboundUnavailable("customer"), "a missing record is not an explicit policy clear");
+  record.outbound.reset();
+  view.update({{"customer", record}}, 9, true);
+  KJ_REQUIRE(!view.outboundUnavailable("customer"), "an explicit record clear is observable");
+  record.outbound = first->config;
+  view.update({{"customer", record}}, 10, false);
+  KJ_REQUIRE(view.outbound("customer") == nullptr, "file backends never attach policies");
+}
+
 }  // namespace
 }  // namespace coworkerd
 
@@ -2609,7 +2725,9 @@ int main(int argc, char* argv[]) {
   using namespace coworkerd;
   KJ_REQUIRE(argc == 2);
   const std::string_view name(argv[1]);
-  if (name == "request-counters") requestCounters();
+  if (name == "outbound-attachment-lifetime") outboundAttachmentLifetime();
+  else if (name == "outbound-invocation-identity") outboundInvocationIdentity();
+  else if (name == "request-counters") requestCounters();
   else if (name == "native-config") nativeConfig();
   else if (name == "durable-home-plan") durableHomePlan();
   else if (name == "durable-admission-budget") durableAdmissionBudget();

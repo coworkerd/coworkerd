@@ -1,6 +1,8 @@
 #pragma once
 
 #include "config.h"
+#include "invocation-contract.h"
+#include "outbound-policy.h"
 
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
@@ -34,7 +36,37 @@ struct EgressSource {
   bool durable = false;
 };
 
-enum class EgressDebit { charged, exhausted, expired };
+struct EgressInvocation {
+  InvocationExecutionSource execution;
+  std::string invocationId;
+  bool durable = false;
+  bool actorOwned = false;
+};
+
+enum class EgressDebit { charged, exhausted, expired, unknownSource, outboundUnavailable };
+
+// The actor root's budget is selected and charged at admission, independently
+// of whether the governing event ends before the policy is allocated.
+struct EgressCharge {
+  EgressCharge(EgressDebit result, std::optional<InvocationBudget> actorBudget = std::nullopt)
+      : result(result), actorBudget(std::move(actorBudget)) {}
+  EgressDebit result;
+  std::optional<InvocationBudget> actorBudget;
+};
+
+struct EgressPolicyDispatch {
+  kj::Own<kj::HttpService> service;
+  std::string version;
+};
+
+struct EgressRoute {
+  bool privateNetwork = false;
+  std::shared_ptr<OutboundEgressOperation> operation;
+  std::string policyWorker;
+  uint64_t attachmentRevision = 0;
+  std::function<EgressPolicyDispatch(std::shared_ptr<OutboundEgressOperation>, double deadline,
+      const EgressCharge&)> policy;
+};
 
 class NativeExecutionByteBudget;
 struct InvocationSocketBudget;
@@ -48,10 +80,11 @@ public:
   EgressService(const EgressConfig& config, std::string serverId, kj::Network& network, kj::Timer& timer,
       const kj::HttpHeaderTable& headerTable, std::function<std::vector<std::string>()> clusterEndpoints,
       std::function<std::optional<EgressSource>(const std::string&)> source,
-      std::function<EgressDebit(const std::string& invocationId, bool fromDurableProcess)> charge,
+      std::function<EgressCharge(const EgressInvocation&)> charge,
       std::function<void(const std::string& tenant, uint64_t bytes)> metered = {},
       std::shared_ptr<NativeExecutionByteBudget> memory = {},
-      std::shared_ptr<InvocationSocketBudget> sockets = {});
+      std::shared_ptr<InvocationSocketBudget> sockets = {},
+      std::function<EgressRoute(const EgressInvocation&)> route = {});
   ~EgressService() noexcept(false);
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,

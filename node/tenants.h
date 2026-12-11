@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "outbound-policy.h"
 #include "tenancy.h"
 
 #include <functional>
@@ -28,6 +29,10 @@ public:
   // without records.
   void update(const std::map<std::string, std::optional<TenantRecord>>& tenants, uint64_t revision, bool records);
   const TenantRecord* tenant(const std::string& name) const;
+  std::shared_ptr<const OutboundPolicyAttachment> outbound(const std::string& name) const;
+  bool outboundUnavailable(const std::string& name) const {
+    return requiredOutbound.contains(name) && !outboundPolicies.contains(name);
+  }
   bool deleting(const std::string& name) const;
   uint64_t epoch() const { return epochValue; }
   bool removedFromCatalog(const std::string& name) const { return removedTenants.contains(name); }
@@ -41,13 +46,14 @@ public:
 private:
   bool hasRecords = false;
   std::map<std::string, TenantRecord> tenants;
+  std::map<std::string, std::shared_ptr<const OutboundPolicyAttachment>> outboundPolicies;
   std::shared_ptr<const HostOwners> owners = std::make_shared<const HostOwners>();
   uint64_t sharedHostnames = 0;
   std::map<std::string, std::pair<uint64_t, uint64_t>> quotas;  // tenant -> (lines per second, buffer bytes) handed over
   std::function<void(const std::string&, uint64_t, uint64_t)> quota;
   uint64_t revision = 0, withoutRecord = 0;
   uint64_t epochValue = 0;
-  std::set<std::string> catalogTenants, removedTenants;
+  std::set<std::string> catalogTenants, removedTenants, requiredOutbound;
 };
 
 }  // namespace coworkerd

@@ -191,39 +191,49 @@ The policy itself has no second placement candidate: insufficient local capacity
 `EGRESS_FAILED: outbound-limit`. Its Service Bindings retain normal placement. The cost is one
 loaded copy of the policy on each node that runs a tenant to which it is attached.
 
-Durable Object work still associated with an incoming event retains that event's depth, budget
-and lifetime, including its asynchronous continuations. An expired event is not promoted to a
-new root. Truly actor-owned work between events needs a separate protocol, delivered after the
-ordinary/event-associated path:
+Durable Object outgoing ownership and budget accounting are separate:
 
-- On actor activation, the kernel registers a revocable actor context with the owning node over
-  its authenticated process channel. Its identity includes the Worker/version, object/home,
-  owner epoch, process generation and actor incarnation. The native actor lifetime owns it;
-  application fields and a stale invocation ID cannot select it.
-- Each outgoing operation started from that context asks the node for one new root lease, at
-  depth zero, so its policy starts at depth one. The root has the source Worker's normal
-  subrequest budget and pays the outgoing request's one debit. The admission deadline is
-  `now + min(leaseConfig.ttlMs, egress.timeoutMs)` (30 seconds at the defaults), including policy
-  selection and response headers. It is not refreshed by retries or descendants.
-- Before admission, the node verifies the live process token and generation, registered actor
-  incarnation and current owner epoch, active tenant, explicit actor-owned operation kind,
-  depth/budget and deadline, then reserves the ordinary egress and invocation resources. The
-  operation kind is attached by the kernel to actor work when that work is created; a missing
-  or expired event lease does not manufacture it. The existing `fromDurableProcess` fallback
-  in `chargeEgress()` is insufficient and cannot admit a policy dispatch.
-- After headers, the operation's specific body or WebSocket retains the root `RequestLease`,
-  rather than granting an actor an indefinitely reusable invocation. Body reads keep the
-  existing egress timeout; a live WebSocket has the existing no-message-timeout behavior.
-  Completion or cancellation ends that operation's lease; any policy cleanup has at most the
-  existing 30-second drain interval, without renewal. Actor shutdown/reset, owner replacement,
-  process death or loss of the owning channel revokes the context and all its operations.
-  The node charges each retained lease, descriptor and byte; no unowned or unbounded task queue
-  is introduced.
+1. The kernel names the event governing the work in its async context, if that incoming request
+   still exists. It marks the operation `actorOwned` when that event has been answered, or when
+   there is no governing event. It never selects a newer, unrelated event. An HTTP/RPC result,
+   alarm result, or socket handler returning its promise answers the event for this purpose.
+2. Without the mark, the operation belongs to the named event, with its depth, budget and deadline.
+   An expired or closed lease refuses the operation when a policy is attached.
+3. With the mark, the object owns the operation, including constructor work, intervals and later
+   socket callbacks. An attached operation gets a new source root at depth zero and an independent
+   admission deadline, so its policy starts at depth one. If the named event's lease is still live,
+   that event pays the fetch debit and its exhausted budget refuses the operation. Otherwise the
+   fresh root's normal source-Worker budget pays one debit. The node records this choice once at
+   debit; an event ending before allocation cannot switch the payer or cancel the operation.
+   Without an attachment, a live named lease pays in the same way; with no live lease, direct
+   egress proceeds without an invocation debit, as before.
+4. A missing or expired lease without the native mark never authorizes a new root.
 
-Until that second step is present, a between-events fetch with an attachment rejects with
-`EGRESS_FAILED: outbound-unavailable`. It never takes the direct-egress fallback. This boundary
-is tested explicitly; ordinary expired leases also remain rejected. The completed feature tests
-event completion, retained I/O, stale actor incarnations, owner replacement and cancellation.
+The node validates the private source header's process token, generation and durable-process
+identity. The event ID and actor-owned mark may appear together. Application request fields cannot
+select the kind. This ownership choice does not change the runtime's CPU attribution. An unrelated
+request polling the same object cannot give the background call its deadline or cancel it when
+that request's client disconnects.
+
+Each attached actor-owned operation charges the ordinary source invocation/admission metadata,
+source-tenant egress slot and request-start token. Preparation and dispatch are bounded by
+`now + min(leaseConfig.ttlMs, egress.timeoutMs)` (30 seconds at the defaults). Response headers
+have the full `egress.timeoutMs` counted from the operation's start, for both event-owned and
+actor-owned work. A fixed event's own deadline still bounds its work. Neither retries nor
+descendants renew these deadlines. An ordinary Worker's open WebSocket retains its active
+budget between messages; a new outbound operation receives a fresh preparation deadline even
+after the previous message's deadline. The policy still gets its own normal invocation budget
+and a fresh version-pinned routing subtree.
+
+The authenticated operation connection owns the root; there is no separate actor-registration
+protocol. After headers, that operation's body or WebSocket retains its lease and charged
+resources. Body reads retain the existing egress timeout, and an open WebSocket has no message
+timeout. Completion or cancellation releases the source root and reservation; policy cleanup
+has at most the existing 30-second drain, without renewal. Actor reset/shutdown and owner
+replacement cancel its retained I/O and close these connections. Process death or connection
+loss likewise ends the operation at the node, before headers, during a body or during a
+WebSocket. The node accounts for retained descriptors and bytes, and no actor receives an
+indefinitely reusable root or unbounded operation queue.
 
 ### Parameters and the Worker environment
 
@@ -388,8 +398,8 @@ and all its changes are validated and published in **one** kernel archive:
    Durable Object dispatch, accounting and cancellation. Product routing requires this kernel; its
    interim between-events case rejects as specified above. The new field must not be activated on
    an old runtime. Old lists remain for tenants without an attachment during this transition.
-3. Add the actor registration and per-operation context to that **same open kernel PR**, with its
-   product-side validation, revocation and background cases in the routing PR. This is a second
+3. Add the explicit native actor-owned mark and per-operation roots to that **same open kernel PR**,
+   with product-side validation, connection-owned revocation and background cases in the routing PR. This is a second
    implementation step, not a second kernel publication. Complete the paired local gate and publish
    one archive; land the product record/API/CLI, routing and pin together through the usual
    publication process. The record tests themselves do not need the new kernel; enabling the API does.
@@ -423,8 +433,10 @@ Tests use local fixture services and cover:
   and the policy retains its own CPU/request/subrequest accounting. Assert that policy dispatch stays
   on the admitting node, local capacity refusal never tries a peer, and the policy's Service Bindings
   retain their normal placement. Include request/depth accounting and bounded streaming/cancellation.
-- Durable Object background work, the interim closed failure, owner replacement and activation during
-  an already admitted stream; no stale event continuation receives a new root or renewed deadline.
+- Durable Object background work, owner replacement and activation during an already admitted stream.
+  An unanswered event whose lease expired is refused. Answered-event work has actor ownership,
+  retains the live governing event's debit, and ignores newer unrelated requests. A missing lease
+  alone never authorizes a root.
 - Startup rejects the removed node configuration, and the example and migration instructions are
   exercised with the public API and `cowctl` commands.
 - Report outgoing-request latency and CPU with no attachment versus an attached policy that only
