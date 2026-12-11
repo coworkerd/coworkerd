@@ -111,20 +111,24 @@ test('outbound tenant records persist, validate and expose only authorized confi
   await writeFile(config, JSON.stringify({ storage: { endpoint, bucket: 'coworkerd', max503Retries: 0 },
     secrets: { keyFile }, control: { listenAddress: '127.0.0.1:0', adminCredential: 'fixture-admin-token',
       pollIntervalMs: 3600000 } }));
-  child = spawn(binary, ['--config', config], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  closed = once(child, 'close');
-  void closed.catch(() => {});
-  child.stderr.on('data', data => { logs += data; });
-  const port = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`control plane not ready: ${logs}`)), 5000);
-    child.stdout.on('data', data => {
-      logs += data;
-      const match = logs.match(/\[control\] ready http=127\.0\.0\.1:(\d+)/);
-      if (match) { clearTimeout(timer); resolve(Number(match[1])); }
+  const start = () => {
+    logs = '';
+    child = spawn(binary, ['--config', config], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    closed = once(child, 'close');
+    void closed.catch(() => {});
+    child.stderr.on('data', data => { logs += data; });
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`control plane not ready: ${logs}`)), 5000);
+      child.stdout.on('data', data => {
+        logs += data;
+        const match = logs.match(/\[control\] ready http=127\.0\.0\.1:(\d+)/);
+        if (match) { clearTimeout(timer); resolve(Number(match[1])); }
+      });
+      child.once('error', error => { clearTimeout(timer); reject(error); });
+      child.once('exit', () => { clearTimeout(timer); reject(new Error(`control plane exited: ${logs}`)); });
     });
-    child.once('error', error => { clearTimeout(timer); reject(error); });
-    child.once('exit', () => { clearTimeout(timer); reject(new Error(`control plane exited: ${logs}`)); });
-  });
+  };
+  let port = await start();
   const request = async (path, method = 'GET', body, credential = 'fixture-admin-token') => {
     const response = await fetch(`http://127.0.0.1:${port}/v1/${path}`, {
       method, body: body === undefined ? undefined : JSON.stringify(body),
@@ -202,6 +206,13 @@ test('outbound tenant records persist, validate and expose only authorized confi
     key.startsWith('definitions/') && JSON.parse(bytes).workerId === 'platform/policy' &&
     JSON.parse(bytes).versionId === 'v2');
   objects.delete(activeKey);
+  // Activation has already cached the immutable definition. Start a fresh API
+  // process to exercise unavailable storage, rather than expecting deletion to
+  // invalidate a valid cached definition.
+  child.kill('SIGTERM');
+  const kill = setTimeout(() => child.kill('SIGKILL'), 1000);
+  try { await closed; } finally { clearTimeout(kill); }
+  port = await start();
   const beforeMissing = policyReads();
   const changedWithoutPolicy = ok(await request('tenants/customer', 'PATCH', {quotas: {workers: 21}})).tenant;
   assert.equal(changedWithoutPolicy.quotas.workers, 21);
