@@ -3502,6 +3502,104 @@ struct DurableLogChannelTest {
     }
   }
 
+  // A database is seeded on the log's side, from what the log knows. A seed ends with the shard that it was asked under.
+  static void seedBoundary() {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-seed-boundary-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    kj::HttpHeaderTable::Builder builder;
+    auto ifNoneMatch = builder.add("If-None-Match");
+    auto table = builder.build();
+    HeldStore store(*table, ifNoneMatch);
+    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+    kj::HttpServer server(io.provider->getTimer(), *table, store);
+    auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
+    ObjectStoreConfig config;
+    config.bucket = "b";
+    config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
+    config.accessKey = "test-only";
+    config.secretKey = "test-only";
+    MembershipView membership;
+    DurableLogPort port(DurableLog::Settings{"node", "instance", temp, {}}, config, io.provider->getNetwork(),
+        io.provider->getTimer(), *io.lowLevelProvider, membership, std::shared_ptr<NodeLease>(), DurableLog::Hooks{});
+    auto& log = port.log();
+    log.setNodeEpoch(1).wait(io.waitScope);
+    log.diskLimitBytes = 64 << 20;
+
+    const std::string source(64, '1');
+    const auto root = [](const std::string& ns) { return durableObjectIdFromName(ns, DATABASE_OBJECT_NAME); };
+    const auto manifestKey = [&](const std::string& ns) { return objectManifestKey(ns, root(ns), 1); };
+    { // The database that is copied.
+      const auto storage = makeRootStorageRef(source, root(source), 1);
+      const auto path = storage.databasePath(temp, 0, "", "first");
+      std::filesystem::create_directories(path.parent_path());
+      std::ofstream(path, std::ios::binary) << std::string(8192, 'a') << std::string(4096, 'b');
+      log.publishSeed(storage, "tenant", 1, 12288, "first", {}).wait(io.waitScope);
+      KJ_REQUIRE(log.objects.empty(), "only the store has it");
+    }
+    const auto frozen = objectSha256(store.objects.at(manifestKey(source)));
+    ShardRoute owner;
+    owner.kind = ShardRoute::Kind::LOCAL;
+    owner.nodeEpoch = owner.epoch = owner.dataEpoch = 1;
+    const auto start = [&](const std::string& ns) {
+      port.shardEpochLearned(ns, 0, 1, {});
+      return port.startSeed(DatabaseSeedInput::parse(
+          DatabaseSeedInput{source, root(source), frozen, 1, ns, root(ns), "tenant"}.json()), owner);
+    };
+    const auto end = [&](const std::string& ns) {
+      for (int i = 0; i < 2000; ++i) {
+        auto progress = port.seedProgress(ns).wait(io.waitScope);
+        if (progress.find("\"finished\":true") != std::string::npos) return progress;
+        io.provider->getTimer().afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      KJ_FAIL_REQUIRE("the seed did not end");
+    };
+    const auto contains = [](const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; };
+
+    const std::string copy(64, '2');
+    KJ_REQUIRE(port.seedProgress(copy).wait(io.waitScope) == "{\"known\":false}");
+    KJ_REQUIRE(contains(start(copy).wait(io.waitScope), "\"known\":true"));
+    auto result = end(copy);
+    KJ_REQUIRE(contains(result, "\"phase\":\"completed\"") && contains(result, "\"bytes\":\"12288\""), result.c_str());
+    const auto copied = parseObjectManifest(store.objects.at(manifestKey(copy))),
+        original = parseObjectManifest(store.objects.at(manifestKey(source)));
+    KJ_REQUIRE(copied->facets.at(0).sha256 == original->facets.at(0).sha256 && copied->namespaceId == copy);
+    KJ_REQUIRE(log.objects.empty() && log.seedReservedBytes == 0, "a seed leaves nothing on this node");
+
+    KJ_REQUIRE(log.ownsShard(copy, 0, 1, 1) && !log.ownsShard(copy, 0, 2, 1) && !log.ownsShard(copy, 1, 1, 1));
+    log.registeredEpoch = 2;
+    KJ_REQUIRE(!log.ownsShard(copy, 0, 1, 1) && !log.ownsShard(copy, 0, 1, 2), "the log does not write under it yet");
+    log.registeredEpoch = 1;
+
+    const auto refused = [&](const std::string& ns, std::string_view reason) {
+      const auto result = end(ns);
+      KJ_REQUIRE(contains(result, "\"phase\":\"failed\"") && contains(result, reason), result.c_str());
+      KJ_REQUIRE(!store.objects.contains(manifestKey(ns)) && log.objects.empty() && log.seedReservedBytes == 0);
+    };
+    // Something happens while the seed waits for its first object.
+    const auto during = [&](const std::string& ns, auto happens) {
+      auto read = kj::newPromiseAndFulfiller<void>();
+      store.reads.emplace(manifestKey(source), read.promise.fork());
+      start(ns).wait(io.waitScope);
+      happens();
+      read.fulfiller->fulfill();
+      const auto release = kj::defer([&]() { store.reads.clear(); });
+      refused(ns, "destination ownership changed during database seed");
+    };
+    const std::string gone(64, '3'), taken(64, '4'), late(64, '6');
+    during(gone, [&] { port.shardGone(gone, 0, 1, "test", 0); });
+    during(taken, [&] { port.shardEpochLearned(taken, 0, 2, {}); });
+    { // The namespace is in the catalog, so the database may be in use.
+      const std::string ns(64, '5');
+      port.setCatalog({std::make_shared<const DeploymentState::NamespaceOwners>(DeploymentState::NamespaceOwners{
+          {ns, {.tenant = "tenant", .className = "Room", .status = "deleting"}}}), {}});
+      start(ns).wait(io.waitScope);
+      refused(ns, "destination namespace is already in the catalog");
+    }
+    during(late, [&] { port.setNodeEpoch(2); });
+  }
+
   // The restored holder's reseal picks and builds its segments as it did on the event loop, byte for byte. The
   // reference is the 42af4392 selection, which encoded every record on the loop; it runs on a copy of what is left
   // before each segment, then selectEarlier (sizes computed, records copied in slices) and buildEarlierSegment run on
@@ -7141,6 +7239,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "bounded-stop") coworkerd::DurableLogChannelTest::boundedStop();
   else if (mode == "object-news") coworkerd::DurableLogChannelTest::objectNews();
   else if (mode == "object-boundary") coworkerd::DurableLogChannelTest::objectBoundary();
+  else if (mode == "seed-boundary") coworkerd::DurableLogChannelTest::seedBoundary();
   else if (mode == "publish-gate") coworkerd::DurableLogChannelTest::publishGate();
   else if (mode == "recovery-admission") coworkerd::DurableLogChannelTest::recoveryAdmission();
   else if (mode == "recovery-local-tail-slice") coworkerd::DurableLogChannelTest::recoveryLocalTailSlice();

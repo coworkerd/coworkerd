@@ -63,7 +63,7 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
       toControl(std::make_shared<LoopMailbox>(timer, static_cast<kj::TaskSet::ErrorHandler&>(*this))),
       toLog(std::make_shared<LoopMailbox>(timer, static_cast<kj::TaskSet::ErrorHandler&>(*this))),
       durableLog(std::move(settings), store, network, timer, lowLevel, membership, asked(std::move(hooks))),
-      commands(*this),
+      seeds(durableLog, timer), commands(*this),
       heartbeatSettled(toLog, [this]() { durableLog.leaseSettled(); }),
       table(toLog, [this](MemberTable&& members) { durableLog.setMembers(std::move(members)); }),
       catalog(toLog, [this](DurableLog::Catalog&& applied) { durableLog.setCatalog(std::move(applied)); }) {
@@ -304,6 +304,18 @@ kj::Promise<std::optional<DurableLog::SocketOpenAuthority>> DurableLogPort::auth
 kj::Promise<std::vector<std::string>> DurableLogPort::closeNamespaces(std::vector<std::string> namespaces) {
   return askThrough<std::vector<std::string>>(toLog, toControl, [this, namespaces = std::move(namespaces)]() {
     return durableLog.drainThreadedNamespaces(namespaces);
+  });
+}
+
+kj::Promise<std::string> DurableLogPort::startSeed(DatabaseSeedInput input, ShardRoute owner) {
+  return askThrough<std::string>(toLog, toControl, [this, input = std::move(input), owner = std::move(owner)]() mutable {
+    return seeds.start(std::move(input), owner);
+  });
+}
+
+kj::Promise<std::string> DurableLogPort::seedProgress(std::string namespaceId) {
+  return askThrough<std::string>(toLog, toControl, [this, namespaceId = std::move(namespaceId)]() mutable {
+    return seeds.progress(std::move(namespaceId));
   });
 }
 

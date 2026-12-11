@@ -1,5 +1,6 @@
 #pragma once
 
+#include "database-seed.h"
 #include "durable-log.h"
 #include "durable-tail-rpc.h"
 #include "loop-mailbox.h"
@@ -147,6 +148,11 @@ public:
   // While the catalog that was set before the question does not name them as active, nothing more is written there.
   kj::Promise<std::vector<std::string>> closeNamespaces(std::vector<std::string> namespaces);
 
+  // ---- The seed of a database (DatabaseSeed) ----
+  // Either answer says how far it is, as JSON.
+  kj::Promise<std::string> startSeed(DatabaseSeedInput input, ShardRoute owner);
+  kj::Promise<std::string> seedProgress(std::string namespaceId);
+
   // ---- The durable processes (DurableLog) ----
   // Told in the turn in which the process is started, before anything is asked about it.
   void channelOpened(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd);
@@ -178,6 +184,7 @@ private:
   // By namespace, object, data epoch and shard epoch.
   std::map<std::tuple<std::string, std::string, uint64_t, uint64_t>, ObjectNews> news;
   DurableLog durableLog;
+  DatabaseSeed seeds;
   struct HeldAcks {
     kj::ForkedPromise<void> last = nullptr;
     std::shared_ptr<size_t> pending = std::make_shared<size_t>(0);

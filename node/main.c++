@@ -13290,9 +13290,7 @@ int run(Launch launch) {
       },
       workerLogs, [&server, &peerForwarder]() { return server.stateJson(peerForwarder.stateJson(), peerForwarder.avoidanceJson(), peerForwarder.connectBudgetJson()); },
       peerAuth);
-  coworkerd::DatabaseSeed databaseSeed(durableLog, shards,
-      [&server](const std::string& ns) { return server.namespaceOwner(ns).has_value(); });
-  coworkerd::DatabaseSeedService seedPeer(peerRpc, databaseSeed, io.provider->getNetwork(), timer, *headerTable,
+  coworkerd::DatabaseSeedService seedPeer(peerRpc, logPort, shards, membership->view(), io.provider->getNetwork(), timer, *headerTable,
       [&server](kj::StringPtr path, const kj::HttpHeaders& headers) {
         return server.managementTokenSet() && server.managementRefusal(path, headers).empty();
       });

@@ -8821,6 +8821,43 @@ bool DurableLog::channelHasOpenObject(const Channel& channel, const Object& obje
   return false;
 }
 
+kj::Promise<uint64_t> DurableLog::makeRoom(uint64_t bytes) {
+  co_await dropColdFiles(bytes);
+  co_return diskUsedBytes;
+}
+
+kj::Own<void> DurableLog::reserveRoom(uint64_t bytes) {
+  seedReservedBytes = bytes;
+  return kj::heap(kj::defer([this]() { seedReservedBytes = 0; }));
+}
+
+kj::Promise<void> DurableLog::replaySeed(RootStorageRef destination, std::string historyName,
+    const ObjectManifest& source, std::string staging, std::vector<TransactionRecord> history,
+    std::function<void()> check, std::function<void(double)> observeFsync) {
+  return replayToAsync(std::move(destination), std::move(historyName), source.shardEpoch, std::move(staging),
+      std::move(history), source.facets, source.snapshotShardEpoch, {source.isolated.begin(), source.isolated.end()},
+      {}, std::move(check), std::move(observeFsync)).ignoreResult();
+}
+
+kj::Promise<void> DurableLog::publishSeed(const RootStorageRef& destination, std::string tenant, uint64_t shardEpoch,
+    uint64_t bytes, std::string staging, std::function<void()> check) {
+  const auto objectName = durableHostName(destination.namespaceId, destination.objectId, destination.dataEpoch);
+  KJ_REQUIRE(!objects.contains(objectName), "destination already has local object state");
+  Object object; static_cast<RootStorageRef&>(object) = destination; object.objectName = objectName; object.tenant = tenant;
+  object.shardEpoch = shardEpoch; object.shard = 0; object.state = ObjectState::REBUILDING; object.snapshotVersion = 1; object.recoveryManifestRevision = 0;
+  Facet facet; facet.facetId = 0; facet.databaseBytes = bytes; object.facets.emplace(0, facet); object.bytes = bytes;
+  KJ_REQUIRE(!settings.config.objectBytes || bytes <= settings.config.objectBytes, "seed image exceeds object byte limit");
+  const auto quota = catalog.quotaBytes(tenant);
+  KJ_REQUIRE(!quota || bytes + tenantBytes(tenant) <= quota, "seed image exceeds tenant byte quota");
+  objects.emplace(objectName, std::move(object));
+  auto release = kj::defer([&]() {
+    auto found = objects.find(objectName);
+    if (found != objects.end() && !hasLiveHolders(found->second) && !hasLiveOpenFacets(found->second) &&
+        found->second.state != ObjectState::LOCAL) objects.erase(found);
+  });
+  co_await forceRecoverySnapshot(objectName, false, false, std::move(staging), std::move(check));
+}
+
 bool DurableLog::hasLiveOpenFacets(const Object& object) const {
   for (const auto& [id, channel] : channels)
     if (channel.open && channelHasOpenObject(channel, object)) return true;
@@ -9003,6 +9040,10 @@ bool DurableLog::Catalog::active(const std::string& namespaceId) const {
   return found != namespaces->end() && found->second.active();
 }
 
+bool DurableLog::namespaceRegistered(const std::string& namespaceId) const {
+  return catalog.namespaces && catalog.namespaces->contains(namespaceId);
+}
+
 uint64_t DurableLog::Catalog::quotaBytes(const std::string& tenant) const {
   if (!storageQuotas) return 0;
   const auto found = storageQuotas->find(tenant);
@@ -9142,6 +9183,11 @@ uint64_t DurableLog::knownEpoch(const std::string& namespaceId, uint32_t shard) 
   const auto fence = ownerFenceThrough.find(key);
   return std::max(learned == learnedShardEpochs.end() ? 0 : learned->second,
       fence == ownerFenceThrough.end() ? 0 : fence->second + 1);
+}
+
+bool DurableLog::ownsShard(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, uint64_t epoch) const {
+  return nodeEpoch == epoch && registeredEpoch == epoch && !recoveryWriteFailed &&
+      knownEpoch(namespaceId, shard) == shardEpoch;  // a later one when it is fenced
 }
 
 void DurableLog::shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,

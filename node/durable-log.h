@@ -586,9 +586,29 @@ public:
   std::string memoryJson(size_t reportedAlarms, size_t scheduledAlarms) const;
   bool enabled() const { return settings.objectStore && store.has_value(); }
 
+  // ---- What the seed of a database needs (DatabaseSeed), on the event loop of this log ----
+  // Whether this node may write for the shard that it took at this epoch, as far as the log knows.
+  bool ownsShard(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, uint64_t nodeEpoch) const;
+  // Whether a class or a database of the applied catalog has the namespace, deleted or not.
+  bool namespaceRegistered(const std::string& namespaceId) const;
+  const std::filesystem::path& directory() const { return settings.stackDirectory; }
+  kj::Promise<ObjectResponse> readStore(std::string key) { return store->get(std::move(key)); }
+  uint64_t diskLimit() const { return diskLimitBytes; }
+  // Drops cold files until `bytes` fit under the disk limit, if that is possible. What the disk still holds.
+  kj::Promise<uint64_t> makeRoom(uint64_t bytes);
+  // Cold files are dropped until `bytes` fit, whenever the disk is looked at and until the answer is dropped.
+  kj::Own<void> reserveRoom(uint64_t bytes);
+  // Writes the records of another object's history into the staging file of `destination`.
+  kj::Promise<void> replaySeed(RootStorageRef destination, std::string historyName, const ObjectManifest& source,
+      std::string staging, std::vector<TransactionRecord> history, std::function<void()> check,
+      std::function<void(double)> observeFsync);
+  // Publishes the staging file of `bytes` as the first manifest of an object that this node does not have. `check`
+  // runs around each write to the store.
+  kj::Promise<void> publishSeed(const RootStorageRef& destination, std::string tenant, uint64_t shardEpoch,
+      uint64_t bytes, std::string staging, std::function<void()> check);
+
 private:
   DurableRootGuard* rootGuard = nullptr;
-  friend class DatabaseSeed;
   // One database of one object as this node's log knows it.
   struct Facet {
     uint32_t facetId = 0, parentFacetId = 0;
