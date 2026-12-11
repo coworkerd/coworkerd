@@ -1088,11 +1088,11 @@ but never the unconditional refusals above.
 The selected Worker can answer a request without network access, refuse it with an ordinary HTTP response,
 or forward it through the node's physical destination checks. The attachment applies to ordinary Workers'
 and Durable Objects' global `fetch()`, including WebSockets. Service Bindings and other existing binding
-channels retain their own dispatch. The [outbound policy example](../../examples/outbound-policy/README.md)
+channels retain their own dispatch. The [outbound policy example](../../examples/outbound-allowlist/README.md)
 contains a deployable exact-origin policy and parameter file.
 
 ```sh
-cowctl tenant update customer --outbound-worker platform/outbound-policy --outbound-params-file params.json
+cowctl tenant update customer --outbound-worker platform/outbound-allowlist --outbound-params-file params.json
 cowctl tenant get customer
 ```
 

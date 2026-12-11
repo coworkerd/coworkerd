@@ -55,7 +55,7 @@ export async function outboundWorkerExample(cluster) {
     platform.token = (await cluster.api(`${platform.path}/credentials`, {method: 'POST', body: {}})).credential;
     const customer = await cluster.tenant('example-customer');
     const direct = await cluster.tenant('example-direct');
-    const example = new URL('../../examples/outbound-policy/', import.meta.url);
+    const example = new URL('../../examples/outbound-allowlist/', import.meta.url);
     const source = await readFile(new URL('src/index.mjs', example), 'utf8');
     const wrangler = JSON.parse(await readFile(new URL('wrangler.jsonc', example), 'utf8'));
     await cluster.deploy(platform, wrangler.name, source, {wrangler: {...wrangler, main: 'index.js'}});

@@ -37,7 +37,7 @@ allows only `publicPorts` of public addresses; `deny` allows no physical destina
 refuse, transform or forward a request. Its own network fetch uses the policy tenant's grant and the
 node's built-in checks. Customer rate/concurrency and byte accounting stay attributed to the customer.
 There are no node-configured tenant allow/deny lists or per-tenant rate overrides. See section 10 and
-[the runnable example](../examples/outbound-policy/README.md).
+[the runnable example](../examples/outbound-allowlist/README.md).
 
 **Resolution and pinning.** The node resolves names itself and checks **every** address of the answer; it connects only to checked addresses, never resolving the name again for the connection. A resolution is reused for at most `egress.dnsCacheMs` (10 s) -- a fixed bound, since the system resolver reports no TTL -- so a name later pointed at an ungranted private address is refused at the next resolution. At most 16 resolutions run at once; one whose request's deadline passed holds its place until the resolver answers. The node follows no redirect: tenant code's `fetch` follows each hop as a new request through the policy point, checked again.
 
@@ -397,7 +397,7 @@ API requires the matching runtime; an older kernel does not support the trusted 
 actor-owned operation descriptors. The legacy-list removal depends on that integration and needs
 no further kernel archive. There is no legacy per-tenant list fallback in this source tree.
 
-The [example](../examples/outbound-policy/README.md) and
+The [example](../examples/outbound-allowlist/README.md) and
 [installation guide](guide/install.md#11-egress-tenant-code-reaching-the-network) show the public
 commands and the coordinated fleet migration. Historical implementation ordering remains in #415;
 it is not an alternative upgrade procedure.

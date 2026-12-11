@@ -10,7 +10,7 @@ With the administrator credential configured as in the installation guide, run f
 cowctl tenant create platform
 cowctl init --tenant platform
 cowctl deploy
-cowctl tenant update customer --outbound-worker platform/outbound-policy --outbound-params-file params.json
+cowctl tenant update customer --outbound-worker platform/outbound-allowlist --outbound-params-file params.json
 cowctl tenant get customer
 ```
 
