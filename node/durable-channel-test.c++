@@ -751,12 +751,12 @@ struct DurableLogChannelTest {
 
     complete(AlarmOutcome::NOT_DUE, wall + 50);
     KJ_REQUIRE(log.alarms.at(key).atUnixMs == wall + 50);
-    KJ_REQUIRE(log.objects.at(name).alarms.at(0) == wall + 50);
+    KJ_REQUIRE(log.reportedAlarms.at(name) == wall + 50);
     wall += 50;
     flush();
     KJ_REQUIRE(attempts.back().alarm.atUnixMs == wall);
     complete(AlarmOutcome::NOT_DUE);
-    KJ_REQUIRE(!log.alarms.contains(key) && log.objects.at(name).alarms.at(0) == 0);
+    KJ_REQUIRE(!log.alarms.contains(key) && !log.reportedAlarms.contains(name));
     log.alarmReported(name, 0, wall);
     flush();
     const auto beforeStop = attempts.size();

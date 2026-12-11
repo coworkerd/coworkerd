@@ -490,8 +490,8 @@ public:
   // A dispatch caller may defer the open marker to checkObjectDispatch(), after catalog/admission checks.
   kj::Promise<ObjectReady> openObject(ObjectIdentity identity, bool prepareDispatch = true,
       bool background = false, bool waitForRebuild = true);
+  // Done when the rebuild of the object that is under way has ended, and at once when there is none.
   kj::Promise<void> waitForAlarmRebuild(const ObjectIdentity&);
-  kj::Promise<void> waitForAlarmRebuild(const std::string& ns, const std::string& object);
   // After selecting a durable generation, before any request is sent or accounted for.
   ObjectReady checkObjectDispatch(const ObjectIdentity& identity, const std::string& processId,
       uint64_t generation, std::string_view definition = {});
@@ -520,6 +520,8 @@ public:
   // scheduled go on being fired here. Each one is checked against the object's own database when it fires.
   void shardTaken(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, const std::string& tenant);
   bool alarmFireIsCurrent(const DurableAlarm& alarm) const;
+  // The object whose alarm is being fired is about to be opened here at this data epoch, which a hint does not name.
+  void alarmOpening(const ObjectIdentity& identity);
 
   // ---- Durable Object storage per tenant (the durableObjectBytes quota) ----
   // What this node's objects of the tenant hold, and what the cluster holds as the nodes last published it.
@@ -654,8 +656,6 @@ private:
     std::map<std::pair<uint64_t, uint64_t>, RetainedTail> recoveryTails;
     std::optional<uint64_t> recoveryManifestRevision;
     bool recoveryRevisionChanged = false;
-    // What each of its databases holds as its alarm (0: none), as the durable process reports it.
-    std::map<uint32_t, uint64_t> alarms;
   };
   // One alarm this node has to fire, with its retries. Cloudflare's backoff: the first retry two seconds later,
   // doubling, a quarter of jitter, and once the counted retries run out the delay doubles to about seventeen
@@ -926,6 +926,8 @@ private:
 
   // ---- the log ----
   Object* objectOf(const std::string& objectName);
+  // The object's files are here and serve this epoch of its shard.
+  bool objectLocal(const std::string& objectName, uint64_t shardEpoch) const;
   class FileWorker;
   class RebuildFileWorkers;
   struct OwnerWalPart {
@@ -1139,6 +1141,9 @@ private:
 
   // ---- alarms ----
   void alarmReported(const std::string& objectName, uint32_t facetId, uint64_t atUnixMs);
+  void alarmReported(const ObjectIdentity& object, uint32_t facetId, uint64_t atUnixMs);
+  uint32_t alarmShardGone(const std::string& namespaceId, uint32_t shard);
+  std::string alarmsJson() const;
   void writeAlarmHint(std::string namespaceId, std::string objectId, uint32_t shard, uint64_t atUnixMs,
       uint32_t facetId, uint64_t shardEpoch, std::string tenant);
   kj::Promise<void> readAlarmHints(std::string namespaceId, uint32_t shard, uint64_t shardEpoch, std::string tenant);
@@ -1419,6 +1424,8 @@ private:
   std::function<void(const ObjectIdentity&, uint32_t)> facetDeletedHook;
   uint64_t ownerFenceEvents = 0;
   std::map<std::string, AlarmState> alarms;      // "<objectName>/<facetId>" -> the alarm to fire
+  // objectName -> the alarm the object's database holds, as its durable process last reported it; none: no entry.
+  std::map<std::string, uint64_t> reportedAlarms;
   std::set<std::string> activeThreadedAlarms;     // held even if the running handler deletes its schedule
   using AlarmOrder = std::tuple<uint64_t, uint64_t, std::string>; // eligible time, due time, key
   struct AlarmBucket {

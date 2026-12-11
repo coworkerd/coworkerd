@@ -1370,8 +1370,7 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
     alarmPublication = std::make_unique<AlarmPublication>(*store, timer, this->settings.nodeId,
         [this](const std::string& ns, uint32_t shard, uint64_t epoch, uint64_t memberEpoch) {
           if (stopped || memberEpoch != nodeEpoch || membership.selfExpired || membership.identityTaken) return false;
-          auto fence = ownerFenceThrough.find({ns, shard});
-          if (epoch && fence != ownerFenceThrough.end() && fence->second >= epoch) return false;
+          if (ownerFenced(ns, shard, epoch)) return false;
           if (epoch && alarmHeld && alarmHeld(ns, shard) != epoch) return false;
           const auto known = hooks.knownShardEpoch ? hooks.knownShardEpoch(ns, shard) : 0;
           return !epoch || !known || known == epoch;
@@ -2972,6 +2971,11 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
 DurableLog::Object* DurableLog::objectOf(const std::string& objectName) {
   auto found = objects.find(objectName);
   return found == objects.end() ? nullptr : &found->second;
+}
+
+bool DurableLog::objectLocal(const std::string& objectName, uint64_t shardEpoch) const {
+  auto object = objects.find(objectName);
+  return object != objects.end() && object->second.state == ObjectState::LOCAL && object->second.shardEpoch == shardEpoch;
 }
 
 kj::Promise<void> DurableLog::waitForLogWrites() {
@@ -6273,10 +6277,6 @@ kj::Promise<DurableLog::ObjectReady> DurableLog::openObject(ObjectIdentity ident
   if (recoveryWriteFailed)
     co_return ObjectReady{false, 503, "STORAGE_UNAVAILABLE", "the recovery log failed; this process must restart"};
   const auto objectName = durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch);
-  if (background) {
-    auto alarm = alarms.find(identity.namespaceId + "/" + identity.objectId + "/0");
-    if (alarm != alarms.end()) { alarm->second.objectName = objectName;alarm->second.dataEpoch = identity.dataEpoch; }
-  }
   if (rebuilding.contains(objectName) && settledRebuilds.erase(objectName)) {
     forgetSettledRebuild(objectName);
   }
@@ -6412,11 +6412,6 @@ kj::Promise<void> DurableLog::waitForAlarmRebuild(const ObjectIdentity& identity
   const auto name = durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch);
   auto it = rebuilding.find(name);
   if (it == rebuilding.end()) return kj::READY_NOW;
-  return it->second.addBranch();
-}
-kj::Promise<void> DurableLog::waitForAlarmRebuild(const std::string& ns, const std::string& object) {
-  auto current = alarms.find(ns + "/" + object + "/0");if (current == alarms.end()) return kj::READY_NOW;
-  auto it = rebuilding.find(current->second.objectName);if (it == rebuilding.end()) return kj::READY_NOW;
   return it->second.addBranch();
 }
 void DurableLog::promoteRebuild(const std::string& name) {
@@ -8735,17 +8730,24 @@ void DurableLog::alarmReported(const std::string& objectName, uint32_t facetId, 
     log("alarm-unknown", "\"object\":" + quote(objectName) + ",\"facet\":" + std::to_string(facetId));
     return;
   }
-  const auto key = object->namespaceId + "/" + object->objectId + "/" + std::to_string(facetId);
-  const auto found = object->alarms.find(facetId);
-  const uint64_t previous = found == object->alarms.end() ? 0 : found->second;
-  object->alarms[facetId] = atUnixMs;
+  alarmReported({object->namespaceId, object->objectId, object->tenant, object->dataEpoch, object->shardEpoch,
+      object->shard}, facetId, atUnixMs);
+}
+
+void DurableLog::alarmReported(const ObjectIdentity& object, uint32_t facetId, uint64_t atUnixMs) {
+  const auto objectName = durableHostName(object.namespaceId, object.objectId, object.dataEpoch);
+  const auto key = object.namespaceId + "/" + object.objectId + "/" + std::to_string(facetId);
+  const auto found = reportedAlarms.find(objectName);
+  const uint64_t previous = found == reportedAlarms.end() ? 0 : found->second;
+  if (atUnixMs) reportedAlarms[objectName] = atUnixMs;
+  else if (previous) reportedAlarms.erase(found);
   if (atUnixMs == 0) {
     if (previous) ++alarmsCleared;
     const bool had = eraseAlarm(key);
     if (previous || had) {
-      log("alarm-cleared", "\"object\":" + quote(object->objectName) + ",\"facet\":" + std::to_string(facetId) +
+      log("alarm-cleared", "\"object\":" + quote(objectName) + ",\"facet\":" + std::to_string(facetId) +
               ",\"was\":" + std::to_string(previous));
-      writeAlarmHint(object->namespaceId, object->objectId, object->shard, 0, facetId, object->shardEpoch, object->tenant);
+      writeAlarmHint(object.namespaceId, object.objectId, object.shard, 0, facetId, object.shardEpoch, object.tenant);
     }
     return;
   }
@@ -8753,14 +8755,14 @@ void DurableLog::alarmReported(const std::string& objectName, uint32_t facetId, 
   unindexAlarm(key, state);
   if (state.atUnixMs != atUnixMs) state.dueObserved = false;
   const bool fresh = state.atUnixMs != atUnixMs || state.fromHint;
-  state.objectName = object->objectName;
-  state.namespaceId = object->namespaceId;
-  state.objectId = object->objectId;
-  state.tenant = object->tenant;
-  state.shard = object->shard;
+  state.objectName = objectName;
+  state.namespaceId = object.namespaceId;
+  state.objectId = object.objectId;
+  state.tenant = object.tenant;
+  state.shard = object.shard;
   state.facetId = facetId;
-  state.dataEpoch = object->dataEpoch;
-  state.shardEpoch = object->shardEpoch;
+  state.dataEpoch = object.dataEpoch;
+  state.shardEpoch = object.shardEpoch;
   state.atUnixMs = atUnixMs;
   state.fromHint = false;
   if (fresh) {
@@ -8773,9 +8775,9 @@ void DurableLog::alarmReported(const std::string& objectName, uint32_t facetId, 
     state.retries = 0;
     state.clearing = false;
     state.notBeforeMs = 0;
-    log("alarm-set", "\"object\":" + quote(object->objectName) + ",\"facet\":" + std::to_string(facetId) +
+    log("alarm-set", "\"object\":" + quote(objectName) + ",\"facet\":" + std::to_string(facetId) +
             ",\"atUnixMs\":" + std::to_string(atUnixMs));
-    writeAlarmHint(object->namespaceId, object->objectId, object->shard, atUnixMs, facetId, object->shardEpoch, object->tenant);
+    writeAlarmHint(object.namespaceId, object.objectId, object.shard, atUnixMs, facetId, object.shardEpoch, object.tenant);
   }
   indexAlarm(key, state);
 }
@@ -8913,8 +8915,13 @@ bool DurableLog::eraseAlarm(const std::string& key) {
 }
 bool DurableLog::alarmLocallyReady(const AlarmState& state) const {
   if (state.objectName.empty()) return false;
-  auto object = objects.find(state.objectName);
-  return object != objects.end() && object->second.state == ObjectState::LOCAL && object->second.shardEpoch == state.shardEpoch;
+  return objectLocal(state.objectName, state.shardEpoch);
+}
+void DurableLog::alarmOpening(const ObjectIdentity& identity) {
+  auto alarm = alarms.find(identity.namespaceId + "/" + identity.objectId + "/0");
+  if (alarm == alarms.end()) return;
+  alarm->second.objectName = durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch);
+  alarm->second.dataEpoch = identity.dataEpoch;
 }
 void DurableLog::probeAlarmNamespace(const std::string& ns) {
   auto it = alarmPausedNamespaces.find(ns);if (it == alarmPausedNamespaces.end()) return;
@@ -9148,8 +9155,9 @@ kj::Promise<void> DurableLog::fireAlarm(std::string key, uint64_t token) {
     }
     case AlarmOutcome::NOT_DUE: {
       log("alarm-not-due", fields + ",\"holds\":" + std::to_string(result.atUnixMs));
-      if (auto* object = objectOf(durableHostName(ask.namespaceId, ask.objectId, ask.dataEpoch))) {
-        alarmReported(object->objectName, ask.facetId, result.atUnixMs);
+      if (ask.dataEpoch) {
+        alarmReported({ask.namespaceId, ask.objectId, ask.tenant, ask.dataEpoch, ask.shardEpoch, ask.shard},
+            ask.facetId, result.atUnixMs);
         co_return;
       }
       state.fromHint = false;
@@ -9189,8 +9197,9 @@ kj::Promise<void> DurableLog::fireAlarm(std::string key, uint64_t token) {
       co_return;
     }
     case AlarmOutcome::CLEARED:
-      if (auto* object = objectOf(durableHostName(ask.namespaceId, ask.objectId, ask.dataEpoch))) {
-        alarmReported(object->objectName, ask.facetId, 0);
+      if (ask.dataEpoch) {
+        alarmReported({ask.namespaceId, ask.objectId, ask.tenant, ask.dataEpoch, ask.shardEpoch, ask.shard},
+            ask.facetId, 0);
       } else {
         eraseAlarm(key);
         writeAlarmHint(ask.namespaceId, ask.objectId, ask.shard, 0, ask.facetId, ask.shardEpoch, ask.tenant);
@@ -9231,6 +9240,22 @@ void DurableLog::shardTaken(const std::string& namespaceId, uint32_t shard, uint
     const std::string& tenant) {
   if (!enabled()) return;
   tasks.add(readAlarmHints(namespaceId, shard, shardEpoch, tenant));
+}
+
+uint32_t DurableLog::alarmShardGone(const std::string& namespaceId, uint32_t shard) {
+  if (alarmPublication) alarmPublication->gone(namespaceId, shard);
+  uint32_t droppedAlarms = 0;
+  for (auto it = alarms.begin(); it != alarms.end();) {
+    if (it->second.namespaceId == namespaceId && it->second.shard == shard) {
+      unindexAlarm(it->first, it->second);
+      it = alarms.erase(it);
+      ++droppedAlarms;
+    } else {
+      ++it;
+    }
+  }
+  alarmsDropped += droppedAlarms;
+  return droppedAlarms;
 }
 
 // ---- What this machine's files are at, so the same boot reuses them ----
@@ -9635,7 +9660,7 @@ void DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, uint
 }
 
 void DurableLog::shardGone(const std::string& namespaceId, uint32_t shard, const std::string& reason) {
-  if (alarmPublication) alarmPublication->gone(namespaceId, shard);
+  const auto droppedAlarms = alarmShardGone(namespaceId, shard);
   uint64_t through = hooks.knownShardEpoch ? hooks.knownShardEpoch(namespaceId, shard) : 0;
   for (const auto& [name, object] : objects)
     if (object.namespaceId == namespaceId && object.shard == shard) through = std::max(through, object.shardEpoch);
@@ -9650,17 +9675,6 @@ void DurableLog::shardGone(const std::string& namespaceId, uint32_t shard, const
       canceler->second->cancel("the shard was lost during object recovery");
     ++count;
   }
-  uint32_t droppedAlarms = 0;
-  for (auto it = alarms.begin(); it != alarms.end();) {
-    if (it->second.namespaceId == namespaceId && it->second.shard == shard) {
-      unindexAlarm(it->first, it->second);
-      it = alarms.erase(it);
-      ++droppedAlarms;
-    } else {
-      ++it;
-    }
-  }
-  alarmsDropped += droppedAlarms;
   if (count || droppedAlarms)
     log("shard-gone", "\"namespaceId\":" + quote(namespaceId) + ",\"shard\":" + std::to_string(shard) +
             ",\"objects\":" + std::to_string(count) + ",\"alarms\":" + std::to_string(droppedAlarms) +
@@ -11035,6 +11049,59 @@ std::string DurableLog::recoverySchedulerJson(double now) const {
   return out.str();
 }
 
+std::string DurableLog::alarmsJson() const {
+  std::ostringstream out;
+  double alarmTickP99Us = 0;uint64_t tickSeen = 0;
+  for (size_t i = 0;i < alarmTickUs.size();++i) {
+    tickSeen += alarmTickUs[i];
+    if (tickSeen && tickSeen >= (alarmTickSamples * 99 + 99) / 100) {
+      alarmTickP99Us = i == 1023 ? alarmTickMaxNs / 1000.0 : i + 1;break;
+    }
+  }
+  out << "{\"scheduled\":" << alarms.size() << ",\"set\":" << alarmsSet << ",\"cleared\":"
+      << alarmsCleared << ",\"fired\":" << alarmsFired << ",\"failed\":" << alarmFailures << ",\"retries\":"
+      << alarmRetries
+      << ",\"inFlight\":" << activeAlarmFires << ",\"peakInFlight\":" << peakAlarmFires
+      << ",\"capacityDeferred\":" << alarmDeferred << ",\"inactiveDropped\":" << alarmInactive
+      << ",\"dispatchAttempts\":" << alarmAttempts << ",\"schedulingThreadCpuNs\":" << alarmPumpCpuNs
+      << ",\"waitingRebuilds\":" << alarmRebuildWaiting << ",\"peakWaitingRebuilds\":" << peakAlarmRebuildWaiting
+      << ",\"rebuildWaitLimit\":" << ALARM_REBUILD_WAIT_LIMIT << ",\"preparationPending\":" << alarmPreparationCount
+      << ",\"activePreparations\":" << activeAlarmPreparations
+      << ",\"pausedNamespaces\":" << alarmPausedNamespaces.size() << ",\"readyBuckets\":" << alarmReadyBucketCount
+      << ",\"tickSamples\":" << alarmTickSamples << ",\"tickP99Us\":" << alarmTickP99Us
+      << ",\"tickMaxUs\":" << alarmTickMaxNs / 1000.0 << ",\"tickThreadCpuNs\":" << alarmTickCpuNs
+      << ",\"loopMaxLagMs\":" << alarmLoopMaxLagMs
+      << ",\"notDue\":" << alarmsNotDue << ",\"adopted\":" << alarmsAdopted << ",\"dropped\":"
+      << alarmsDropped << ",\"hintWrites\":" << (alarmHintWrites + (alarmPublication ? alarmPublication->hintWrites : 0)) << ",\"hintFailures\":" << (alarmHintFailures + (alarmPublication ? alarmPublication->hintFailures : 0))
+      << (alarmPublication ? "," + alarmPublication->json() : "")
+      << (alarmDiscovery ? ",\"discovery\":" + alarmDiscovery->json() : "")
+      << ",\"processInFlight\":[";
+  bool first = true;
+  for (const auto& [process, counts]: alarmProcessFires) {
+    if (!first) out << ",";first = false;
+    out << "{\"process\":" << quote(process) << ",\"inFlight\":" << counts.first << ",\"peakInFlight\":" << counts.second << "}";
+  }
+  out << "],\"next\":[";
+  first = true;
+  {
+    std::vector<const AlarmState*> soonest;
+    for (const auto& [key, state] : alarms) soonest.push_back(&state);
+    std::sort(soonest.begin(), soonest.end(),
+        [](const AlarmState* a, const AlarmState* b) { return a->atUnixMs < b->atUnixMs; });
+    if (soonest.size() > 16) soonest.resize(16);
+    for (const auto* state : soonest) {
+      if (!first) out << ",";
+      first = false;
+      out << "{\"namespaceId\":" << quote(state->namespaceId.substr(0, 12)) << ",\"objectId\":"
+          << quote(state->objectId.substr(0, 12)) << ",\"facet\":" << state->facetId << ",\"shard\":"
+          << state->shard << ",\"atUnixMs\":" << state->atUnixMs << ",\"retries\":" << state->retries
+          << ",\"fromHint\":" << (state->fromHint ? "true" : "false") << "}";
+    }
+  }
+  out << "]}";
+  return out.str();
+}
+
 std::string DurableLog::json() const {
   std::ostringstream out;
   uint64_t earlierRecords = 0;
@@ -11053,13 +11120,6 @@ std::string DurableLog::json() const {
   const auto waitingRebuilds = std::count_if(rebuildRuns.begin(), rebuildRuns.end(), [](const auto& entry) {
     return entry.second->parkedAtMs != 0 && entry.second->phase != RebuildPhase::RESUMING;
   });
-  double alarmTickP99Us = 0;uint64_t tickSeen = 0;
-  for (size_t i = 0;i < alarmTickUs.size();++i) {
-    tickSeen += alarmTickUs[i];
-    if (tickSeen && tickSeen >= (alarmTickSamples * 99 + 99) / 100) {
-      alarmTickP99Us = i == 1023 ? alarmTickMaxNs / 1000.0 : i + 1;break;
-    }
-  }
   uint32_t local = 0, rebuildingNow = 0, repairing = 0, openCaches = 0;
   uint64_t activeRequests = 0, activeConnections = 0;
   for (const auto& [name, object] : objects) {
@@ -11206,48 +11266,8 @@ std::string DurableLog::json() const {
       << ",\"localLogEmptyClosures\":" << localLogEmptyClosures
       << ",\"ownerLogUnavailable\":" << ownerLogUnavailableRecoveries
       << ",\"recordLimitRefusals\":" << recordLimitRefusals
-      << ",\"objectFailures\":" << objectFailures << "},\"alarms\":{\"scheduled\":" << alarms.size() << ",\"set\":" << alarmsSet << ",\"cleared\":"
-      << alarmsCleared << ",\"fired\":" << alarmsFired << ",\"failed\":" << alarmFailures << ",\"retries\":"
-      << alarmRetries
-      << ",\"inFlight\":" << activeAlarmFires << ",\"peakInFlight\":" << peakAlarmFires
-      << ",\"capacityDeferred\":" << alarmDeferred << ",\"inactiveDropped\":" << alarmInactive
-      << ",\"dispatchAttempts\":" << alarmAttempts << ",\"schedulingThreadCpuNs\":" << alarmPumpCpuNs
-      << ",\"waitingRebuilds\":" << alarmRebuildWaiting << ",\"peakWaitingRebuilds\":" << peakAlarmRebuildWaiting
-      << ",\"rebuildWaitLimit\":" << ALARM_REBUILD_WAIT_LIMIT << ",\"preparationPending\":" << alarmPreparationCount
-      << ",\"activePreparations\":" << activeAlarmPreparations
-      << ",\"pausedNamespaces\":" << alarmPausedNamespaces.size() << ",\"readyBuckets\":" << alarmReadyBucketCount
-      << ",\"tickSamples\":" << alarmTickSamples << ",\"tickP99Us\":" << alarmTickP99Us
-      << ",\"tickMaxUs\":" << alarmTickMaxNs / 1000.0 << ",\"tickThreadCpuNs\":" << alarmTickCpuNs
-      << ",\"loopMaxLagMs\":" << alarmLoopMaxLagMs
-      << ",\"notDue\":" << alarmsNotDue << ",\"adopted\":" << alarmsAdopted << ",\"dropped\":"
-      << alarmsDropped << ",\"hintWrites\":" << (alarmHintWrites + (alarmPublication ? alarmPublication->hintWrites : 0)) << ",\"hintFailures\":" << (alarmHintFailures + (alarmPublication ? alarmPublication->hintFailures : 0))
-      << (alarmPublication ? "," + alarmPublication->json() : "")
-      << (alarmDiscovery ? ",\"discovery\":" + alarmDiscovery->json() : "")
-      << ",\"processInFlight\":[";
-  first = true;
-  for (const auto& [process, counts]: alarmProcessFires) {
-    if (!first) out << ",";first = false;
-    out << "{\"process\":" << quote(process) << ",\"inFlight\":" << counts.first << ",\"peakInFlight\":" << counts.second << "}";
-  }
-  out << "],\"next\":[";
-  first = true;
-  {
-    std::vector<const AlarmState*> soonest;
-    for (const auto& [key, state] : alarms) soonest.push_back(&state);
-    std::sort(soonest.begin(), soonest.end(),
-        [](const AlarmState* a, const AlarmState* b) { return a->atUnixMs < b->atUnixMs; });
-    if (soonest.size() > 16) soonest.resize(16);
-    for (const auto* state : soonest) {
-      if (!first) out << ",";
-      first = false;
-      out << "{\"namespaceId\":" << quote(state->namespaceId.substr(0, 12)) << ",\"objectId\":"
-          << quote(state->objectId.substr(0, 12)) << ",\"facet\":" << state->facetId << ",\"shard\":"
-          << state->shard << ",\"atUnixMs\":" << state->atUnixMs << ",\"retries\":" << state->retries
-          << ",\"fromHint\":" << (state->fromHint ? "true" : "false") << "}";
-    }
-  }
+      << ",\"objectFailures\":" << objectFailures << "},\"alarms\":" << alarmsJson() << ",\"namespaces\":[";
   // The namespaces this node owns shards of: how many objects it holds of each, their bytes and the shards.
-  out << "]},\"namespaces\":[";
   first = true;
   {
     std::map<std::string, std::tuple<std::string, uint64_t, uint64_t>> byNamespace;  // tenant, objects, bytes
@@ -11352,15 +11372,15 @@ std::string DurableLog::memoryJson() const {
   out.count("incomingIsolated", dropped);  // DROP exclusions live with the stream; do not count toward held bytes.
   out.count("incomingFragments", incoming.size(), fragmentBytes);  // Cleared when the last fragment arrives or stream retires.
   out.count("objects", objects.size());  // Known object metadata retained for this daemon lifetime; disk cache eviction does not erase it.
-  uint64_t facets = 0, objectSegments = 0, snapshotFacets = 0, objectAlarms = 0;
+  uint64_t facets = 0, objectSegments = 0, snapshotFacets = 0;
   for (const auto& [name, o] : objects) {
     facets += o.facets.size(); objectSegments += o.segments.size();
-    snapshotFacets += o.snapshotFacets.size(); objectAlarms += o.alarms.size();
+    snapshotFacets += o.snapshotFacets.size();
   }
   out.count("objectFacets", facets);  // Per known object's databases; removed with the object/facet.
   out.count("objectSegments", objectSegments);  // Pending segment references, cleared when manifest is written.
   out.count("snapshotFacets", snapshotFacets);  // Latest snapshot's facets, replaced by the next snapshot.
-  out.count("objectAlarms", objectAlarms);  // Per facet's latest reported alarm; removed with facet/object.
+  out.count("objectAlarms", reportedAlarms.size());  // Objects whose latest report was an alarm; removed when it is cleared.
   out.count("alarms", alarms.size());  // Removed when cleared/fired or ownership is lost; one per scheduled facet.
   uint64_t inboxBytes = 0, queued = 0, queuedBytes = 0;
   for (const auto& [id, c] : channels) inboxBytes += c.inbox.size();

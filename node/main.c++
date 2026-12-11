@@ -9268,6 +9268,7 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
     co_return coworkerd::AlarmResult{coworkerd::AlarmOutcome::UNAVAILABLE, 0, "the alarm is no longer held locally"};
   coworkerd::DurableLog::ObjectIdentity identity{alarm.namespaceId, alarm.objectId, owner->tenant,
       route.dataEpoch, route.epoch, alarm.shard};
+  durableLog.alarmOpening(identity);
   auto ready = co_await durableLog.openObject(identity, false, true, false);
   if (!ready.ready) {
     if (ready.code == "DO_ALARM_REBUILDING") {
@@ -9312,7 +9313,7 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
   if (outcome == "failed") co_return coworkerd::AlarmResult{coworkerd::AlarmOutcome::FAILED, 0, reason};
   if (code == "DO_ALARM_REBUILDING") {
     coworkerd::AlarmResult result{coworkerd::AlarmOutcome::REBUILDING};
-    result.resume = durableLog.waitForAlarmRebuild(alarm.namespaceId, alarm.objectId);co_return kj::mv(result);
+    result.resume = durableLog.waitForAlarmRebuild(identity);co_return kj::mv(result);
   }
   if (alarmCapacityRefusal(code, reason)) co_return capacityResult(code, reason);
   if (coworkerd::alarmAnswerFailed(answer.status, code, category))
