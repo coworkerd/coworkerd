@@ -4,6 +4,8 @@
 #include "http-relay.h"
 #include "request-lease.h"
 
+#include <memory>
+
 namespace coworkerd {
 
 // Entirely local to the native transport owner. These publishers contain only
