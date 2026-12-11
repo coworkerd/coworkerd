@@ -427,6 +427,9 @@ struct ChildAllocation {
   std::shared_ptr<coworkerd::RequestLease> requestLease;
   bool webSocketUpgrade = false;
   std::shared_ptr<const coworkerd::OutboundPolicyInvocation> outboundPolicy;
+  // CONTROL-only fallback: props stay on the accepting loop for a local grant.
+  // Fetch them only if an existing remote/compatibility adapter needs them.
+  std::function<kj::Promise<NativeProps>()> fallbackProps;
 };
 
 // A request to a Durable Object (docs/compatibility.md, section 7): the object's namespace, id and class, and how many
@@ -2807,6 +2810,17 @@ public:
     return releasePreparedIngress(prepared);
   }
 
+  std::optional<coworkerd::ExecutionGrant> releaseBindingExecution(RootPreparation& preparation) {
+    if (!preparation.is<PreparedExecution>()) return {};
+    auto& prepared = preparation.get<PreparedExecution>();
+    KJ_REQUIRE(prepared.owner == this, "binding preparation was already released or has another owner");
+    if (!transferableOrdinary(prepared) || prepared.slot->root) return {};
+    auto grant = releasePreparedIngress(prepared);
+    // A subcall owns its transport lease, not the parent's request deadline.
+    grant.reportRequestLease = false;
+    return grant;
+  }
+
   // This performs the control-plane part of a root dispatch without opening a
   // native socket or constructing a native capability. It remains control-owned
   // until its owned grant and reserved returns are delivered to a transport.
@@ -3327,11 +3341,14 @@ private:
     leases.discard(prepared.process->invocationId, InvocationLeaseGeneration(prepared.leaseGeneration));
   }
 
-  bool transferableIngress(const PreparedExecution& prepared) const {
+  bool transferableOrdinary(const PreparedExecution& prepared) const {
     return prepared.owner == this && prepared.grant.nativeStart.has_value() &&
-        prepared.slot && prepared.slot->root && !prepared.slot->durable &&
-        !prepared.slot->threadedSql && !prepared.slot->nativeProps &&
-        !prepared.threadedDurable && prepared.durableBudget == kj::none;
+        prepared.slot && !prepared.slot->durable && !prepared.slot->threadedSql &&
+        !prepared.slot->nativeProps && !prepared.threadedDurable && prepared.durableBudget == kj::none;
+  }
+
+  bool transferableIngress(const PreparedExecution& prepared) const {
+    return transferableOrdinary(prepared) && prepared.slot->root;
   }
 
   void trackPreparedExecution(PreparedExecution& prepared) {
@@ -3347,7 +3364,7 @@ private:
 
   void bindPreparedHttp(PreparedExecution& prepared) {
     auto slot = prepared.slot;
-    KJ_REQUIRE(slot != nullptr && slot->root && !slot->durable && !slot->threadedSql);
+    KJ_REQUIRE(slot != nullptr && !slot->durable && !slot->threadedSql);
     runtime.bindExecutionHttp(prepared.grant.nativeStart->identity(), {
       [slot] { slot->decide(true); },
       [slot] { slot->finish(); },
@@ -3356,7 +3373,7 @@ private:
   }
 
   coworkerd::ExecutionGrant releasePreparedIngress(PreparedExecution& prepared) {
-    KJ_REQUIRE(transferableIngress(prepared), "ingress preparation is not transferable");
+    KJ_REQUIRE(transferableOrdinary(prepared), "ordinary preparation is not transferable");
     trackPreparedExecution(prepared);
     bindPreparedHttp(prepared);
     runtime.claimTrackedExecution(prepared.process, prepared.grant, prepared.slot->requestLease);
@@ -7522,8 +7539,10 @@ public:
             co_return InvocationAttempt{nullptr, server.refusal("LEASE_EXPIRED", "lease expired before execution", 410), true};
           }
           try {
+            auto localAllocation = allocation;
+            if (localOpen) localAllocation.nativeProps.reset();
             auto preparation = server.prepareAllocated(version, allocation.ingressRoot ? "ingress" : "binding",
-                allocation, slot, check, retired.get());
+                std::move(localAllocation), slot, check, retired.get());
             auto opened = localOpen ? co_await localOpen(kj::mv(preparation), slot)
                 : server.startExecutionPreparation(kj::mv(preparation));
             // Commit placement only after the native admission decision.
@@ -7582,7 +7601,13 @@ public:
       InvocationAttempt result;
       const auto startedAt = wallTimeMsForTest();
       if (id == config.serverId) result = co_await attemptHere(preferIdle);
-      else result = co_await tryOpen(id, invocationFor(hops, preferIdle));
+      else {
+        if (allocation.fallbackProps) {
+          allocation.nativeProps = co_await allocation.fallbackProps();
+          allocation.fallbackProps = {};
+        }
+        result = co_await tryOpen(id, invocationFor(hops, preferIdle));
+      }
       server.observeAttempt(id, allocation.ingressRoot, result.failure);
       if (id == config.serverId && result.failure && result.retryable)
       {
@@ -8621,13 +8646,16 @@ public:
     kj::Promise<void> ready = kj::READY_NOW;  // the opened event, for a local execution
   };
 
+  using LocalOpen = std::function<kj::Promise<OpenEvent>(
+      ServerCore::RootPreparation, std::shared_ptr<AdmissionSlot>)>;
+
   kj::Promise<Dispatched> dispatch(std::shared_ptr<const VersionDefinition> version, ChildAllocation allocation,
-      std::string workerId) {
+      std::string workerId, LocalOpen localOpen = {}) {
     const auto expiresAtMonotonicMs = allocation.expiresAtMonotonicMs;
     auto timing = allocation.timing;
     try {
       if (!server.placementConfig().hasPlacement(workerId)) {
-        co_return Dispatched{co_await peerForwarder.place(std::move(version), std::move(allocation))};
+        co_return Dispatched{co_await peerForwarder.place(std::move(version), std::move(allocation), nullptr, nullptr, std::move(localOpen))};
       }
       server.decision("staticOverride");
       auto targetServerId = server.targetServer(workerId);
@@ -8635,6 +8663,7 @@ public:
         auto placementHops = server.placementConfig().initialPlacementHops;
         KJ_REQUIRE(placementHops > 0, "placement hops exhausted before first forward");
         server.recordForward(*version, allocation, targetServerId);
+        if (allocation.fallbackProps) allocation.nativeProps = co_await allocation.fallbackProps();
         RemoteInvocationData invocation{
           workerId,
           allocation.pins->at(workerId).versionId,
@@ -8706,8 +8735,11 @@ public:
         server.observeStaticAttempt(targetServerId, refusal);
         co_return Dispatched{rejectedDispatcher(factory, headerTable, refusal, expiresAtMonotonicMs)};
       }
-      auto opened = server.executeAllocated(std::move(version), "binding", std::move(allocation), slot, check);
+      OpenEvent opened{nullptr, kj::READY_NOW};
       try {
+        auto preparation = server.prepareAllocated(std::move(version), "binding", std::move(allocation), slot, check);
+        opened = localOpen ? co_await localOpen(kj::mv(preparation), slot)
+            : server.startExecutionPreparation(kj::mv(preparation));
         co_await kj::mv(opened.ready);
       } catch (const kj::Exception& error) {
         auto refusal = server.ordinaryOpenFailure(*slot, error);
