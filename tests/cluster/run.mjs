@@ -182,13 +182,21 @@ function defaultSuites() {
       singleNode: true, configureNode: configureLocalHttpRelay,
     } },
     { selected: [['accepting-binding-durable', acceptingDurableBinding],
-      ['accepting-binding-upgrade', acceptingBindingUpgrade],
-      ['accepting-binding-tree-lease', acceptingBindingTreeLease]], options: {
+      ['accepting-binding-upgrade', acceptingBindingUpgrade]], options: {
       singleNode: true, holdPeerAcks: false,
       configureNode: () => ({ ingressPlacement: false, placement: { subcalls: 'local' },
         processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
+    ...[0, 2].map(loops => ({
+      selected: [[loops ? 'accepting-binding-tree-lease' : 'control-binding-tree-lease',
+        cluster => acceptingBindingTreeLease(cluster, loops)]], options: {
+        singleNode: true, holdPeerAcks: false,
+        configureNode: () => ({ ingressPlacement: false, placement: { subcalls: 'local' },
+          processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),
+      },
+    })),
     ...[false, true].map(rpc => ({
       selected: [[`accepting-binding-${rpc ? 'rpc' : 'http'}`, cluster => acceptingBinding(cluster, rpc)]],
       options: {

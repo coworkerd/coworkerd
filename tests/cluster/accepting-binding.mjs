@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { eventually } from './cluster.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
 
 // Observe actual native preparation receipts for the child, not just the
 // ingress header. Two sequential calls also catch a child ending its parent
@@ -262,9 +263,9 @@ export async function acceptingBindingUpgrade(cluster) {
 }
 
 
-// The child's response ends immediately. Its waitUntil still needs the live
-// ingress tree after 30 seconds, while that ingress is streaming to the client.
-export async function acceptingBindingTreeLease(cluster) {
+// Compare the shared lease with CONTROL while preserving the kernel's separate
+// 30-second ceiling after each child's own response.
+export async function acceptingBindingTreeLease(cluster, loops = 2) {
   const node = cluster.nodes[0];
   const tenant = await cluster.tenant('accepting-binding-tree-lease');
   await cluster.deploy(tenant, 'child', `
@@ -272,17 +273,33 @@ export async function acceptingBindingTreeLease(cluster) {
     export class Ledger extends DurableObject {
       async fetch(request) {
         if (request.method === 'PUT') {
-          await this.ctx.storage.put('done', true);
+          await this.ctx.storage.put(new URL(request.url).pathname.slice(1) || 'done', Date.now());
           return new Response(null, { status: 204 });
         }
         return Response.json(Array.from((await this.ctx.storage.list()).keys()));
       }
     }
-    export default { fetch(request, env, ctx) {
+    export default { async fetch(request, env, ctx) {
+      const path = new URL(request.url).pathname;
       const ledger = env.LEDGER.getByName('tree');
-      if (new URL(request.url).pathname === '/check') return ledger.fetch('https://ledger.test/');
+      if (path === '/check') return ledger.fetch('https://ledger.test/');
+      if (path.startsWith('/pending')) {
+        const markers = env.LEDGER.getByName('pending');
+        if (path === '/pending-markers') return markers.fetch('https://ledger.test/');
+        const record = async name => {
+          const answer = await markers.fetch('https://ledger.test/' + name, { method: 'PUT' });
+          if (answer.status !== 204) throw new Error('pending marker was refused');
+        };
+        await record('registered');
+        ctx.waitUntil((async () => {
+          await scheduler.wait(32000); await record('within');
+          await scheduler.wait(6000); await record('after-tree');
+        })());
+        await scheduler.wait(12000); await record('answered');
+        return new Response('late-child-response');
+      }
       ctx.waitUntil((async () => {
-        await scheduler.wait(32000);
+        await scheduler.wait(2000);
         const answer = await ledger.fetch('https://ledger.test/', { method: 'PUT' });
         if (answer.status !== 204) throw new Error('background marker was refused');
       })());
@@ -290,14 +307,26 @@ export async function acceptingBindingTreeLease(cluster) {
     } };
   `, { wrangler: { durable_objects: { bindings: [{ name: 'LEDGER', class_name: 'Ledger' }] },
     migrations: [{ tag: 'v1', new_sqlite_classes: ['Ledger'] }] } });
-  await cluster.deploy(tenant, 'parent', `export default { async fetch(request, env) {
+  await cluster.deploy(tenant, 'parent', `export default { async fetch(request, env, ctx) {
+    const path = new URL(request.url).pathname;
     if (new URL(request.url).pathname.endsWith('/ready')) return new Response('ready');
+    if (path.endsWith('/markers')) return env.CHILD.fetch('https://child.test/pending-markers');
+    if (path.endsWith('/leave')) {
+      const child = env.CHILD.fetch('https://child.test/pending').then(answer => answer.text());
+      ctx.waitUntil(child.then(() => {}));
+      return new Response(new ReadableStream({ async start(controller) {
+        controller.enqueue(new TextEncoder().encode('started'));
+        const text = await child;
+        controller.enqueue(new TextEncoder().encode(text));
+        controller.close();
+      } }));
+    }
     const answer = await env.CHILD.fetch('https://child.test/start');
     if (await answer.text() !== 'child-response') throw new Error('child did not answer');
     return new Response(new ReadableStream({ async start(controller) {
       const encoder = new TextEncoder();
       controller.enqueue(encoder.encode('started\\n'));
-      await scheduler.wait(35000);
+      await scheduler.wait(5000);
       const markers = await env.CHILD.fetch('https://child.test/check');
       controller.enqueue(encoder.encode(await markers.text()));
       controller.close();
@@ -312,16 +341,45 @@ export async function acceptingBindingTreeLease(cluster) {
   const response = await fetch(url, { headers: { connection: 'close' },
     signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(45000)]) });
   assert.equal(response.status, 200);
-  const loop = Number(response.headers.get('x-coworkerd-forwarding-loop'));
-  assert.ok(loop === 0 || loop === 1);
+  const owner = loops ? Number(response.headers.get('x-coworkerd-forwarding-loop')) + 1 : 0;
+  if (loops) assert.ok(owner === 1 || owner === 2);
+  else assert.equal(response.headers.get('x-coworkerd-forwarding-loop'), null);
   assert.equal(await response.text(), 'started\n["done"]');
-  assert.ok(performance.now() - start >= 35000);
+  assert.ok(performance.now() - start >= 5000);
   const state = await cluster.state(node);
   const child = state.executions.filter(row => row.sequence > before && row.target === tenant.name + '/child@v1');
   assert.equal(child.length, 2, JSON.stringify(child));
   for (const row of child) {
     assert.equal(row.openAttempts?.length, 1, JSON.stringify(row));
-    assert.equal(row.openAttempts[0].nodeOwner, loop + 1, JSON.stringify(row));
+    assert.equal(row.openAttempts[0].nodeOwner, owner, JSON.stringify(row));
     assert.equal(row.openAttempts[0].outcome, 'prepared', JSON.stringify(row));
   }
+  const controller = new AbortController();
+  const leaving = await fetch(url + '/leave', {
+    signal: AbortSignal.any([controller.signal, cluster.signal]), headers: { connection: 'close' },
+  });
+  assert.equal(leaving.status, 200);
+  const reader = leaving.body.getReader();
+  assert.equal(new TextDecoder().decode((await reader.read()).value), 'started');
+  const markers = async () => {
+    const response = await fetch(url + '/markers', { signal: cluster.signal });
+    assert.equal(response.status, 200); return response.json();
+  };
+  await eventually('the pending child registered its background work', async () => {
+    assert.deepEqual(await markers(), ['registered']);
+  }, { timeout: 5000, interval: 100 });
+  const registered = performance.now();
+  await delay(4000, undefined, { signal: cluster.signal });
+  controller.abort();
+  await reader.cancel().catch(() => {});
+  await eventually('child background work finishes inside the tree drain', async () => {
+    assert.deepEqual(await markers(), ['answered', 'registered', 'within']);
+  }, { timeout: 31000, interval: 200 });
+  const wait = registered + 42000 - performance.now();
+  if (wait > 0) await delay(wait, undefined, { signal: cluster.signal });
+  assert.deepEqual(await markers(), ['answered', 'registered', 'within'],
+    'the shared tree end cancels work that would still fit the child response ceiling');
+  console.log(JSON.stringify({ forwardingLoops: loops, insideOwnCeiling: 'completed',
+    clientDeparture: 'within marker completed; after-tree marker absent' }));
+
 }
