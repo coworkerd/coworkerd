@@ -38,6 +38,7 @@ public:
   // Zero is the existing control transport. Accepting loops use distinct owners
   // in the existing registration key without changing the node incarnation.
   uint64_t nodeOwner = 0;
+  std::shared_ptr<NativeSessionIdleBudget> idleSessions;
   std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnation;
   kj::Promise<kj::Own<kj::AsyncIoStream>> connectNative(kj::Own<InvocationSocketCredit> credit) {
     traceSharedTransport("connect");
@@ -122,7 +123,7 @@ private:
   kj::Promise<ExecutionSession> findSharedSession(std::string key, kj::String route,
       uint64_t generation, uint64_t fencedSession = 0);
   kj::Promise<ExecutionSession> registerSharedSession(std::string key, kj::String route,
-      std::string incarnation, uint64_t generation, uint64_t fencedSession);
+      std::string incarnation, uint64_t generation, uint64_t fencedSession, bool reuseRegistered = true);
   void rememberSharedRoute(std::string key, uint64_t session);
   void forgetSharedRoute(std::string_view route, uint64_t session);
   void forgetSharedExecution(uint64_t session, const std::weak_ptr<NativeRpcSession>& expected);

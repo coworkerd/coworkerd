@@ -2,6 +2,7 @@
 
 #include "ingress-execution-control.h"
 #include "execution-http.h"
+#include "rpc-error.h"
 #include <chrono>
 
 namespace coworkerd {
@@ -85,6 +86,7 @@ public:
       KJ_REQUIRE(self->completed && at == self->completedAt);
       auto request = self->control.lateFailureRequest();
       request.setType(failureType(error.getType()));
+      request.setCode(rpcFailureCode(error).c_str());
       request.setDetail(boundedDetail(error)); request.setCompletedAtUnixMs(at);
       self->background.add(request.send().ignoreResult().attach(self));
     };
@@ -157,7 +159,8 @@ private:
     classified = true;
     auto request = control.failureRequest();
     request.setOpening(opening); request.setResponseStatus(status);
-    request.setType(failureType(error.getType())); request.setDetail(boundedDetail(error));
+    request.setType(failureType(error.getType()));
+    request.setCode(rpcFailureCode(error).c_str()); request.setDetail(boundedDetail(error));
     auto result = co_await request.send();
     KJ_REQUIRE(status == 0 || !result.hasHttp(), "CONTROL cannot replace a started response");
     if (!completed && result.hasHttp()) {

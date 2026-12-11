@@ -209,7 +209,7 @@ public:
     KJ_REQUIRE(!input.getOpening() || status == 0, "open failure cannot follow response headers");
     failed = true;
     auto resolution = co_await policy->failure({input.getOpening(), status,
-        failureType(input.getType()), failureDetail(input.getDetail())});
+        failureType(input.getType()), failureDetail(input.getDetail()), failureCode(input.getCode())});
     KJ_REQUIRE(status == 0 || resolution.refusal.get() == nullptr, "cannot replace an already started response");
     if (completed) co_return; // A delayed classification cannot reopen a completed response.
     if (resolution.refusal.get() != nullptr) {
@@ -232,7 +232,7 @@ public:
     KJ_REQUIRE(completed && input.getCompletedAtUnixMs() == completedAt,
         "late failure must name the completed response");
     lateReported = true;
-    policy->lateFailure({false, 0, failureType(input.getType()), failureDetail(input.getDetail())}, completedAt);
+    policy->lateFailure({false, 0, failureType(input.getType()), failureDetail(input.getDetail()), failureCode(input.getCode())}, completedAt);
     context.getResults().setAccepted(true);
     return kj::READY_NOW;
   }
@@ -245,6 +245,10 @@ private:
       case v1::rpc::IngressExecutionControl::FailureType::UNIMPLEMENTED: return kj::Exception::Type::UNIMPLEMENTED;
     }
     KJ_FAIL_REQUIRE("unknown execution failure type");
+  }
+  static std::string failureCode(kj::StringPtr code) {
+    KJ_REQUIRE(code.size() <= 128, "execution failure code exceeds metadata limit");
+    return std::string(code.cStr(), code.size());
   }
   static std::string failureDetail(kj::StringPtr text) {
     // Do not truncate unredacted text: a partial secret could evade CONTROL's
@@ -462,20 +466,28 @@ private:
   std::shared_ptr<NativeExecutionByteBudget> memory;
 };
 
-class ForwardingService final: public kj::HttpService, public kj::HttpServerCallbacks {
+class ForwardingService final: public kj::HttpService, public kj::HttpServerCallbacks, public kj::HttpServerErrorHandler {
 public:
   ForwardingService(v1::rpc::SelectedIngress::Client gateway, capnp::HttpOverCapnpFactory& factory,
       const IngressRoutingPublication& routing, std::shared_ptr<SelectedIngressMailbox> mailbox,
       std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory,
       const std::atomic<bool>& draining, std::atomic<uint64_t>& refusals, kj::HttpHeaderId loopHeader, unsigned loop,
-      bool preparesNative, NativeExecutionOwner& native, kj::Timer& timer, kj::TaskSet& background)
+      bool preparesNative, NativeExecutionOwner& native, kj::Timer& timer, kj::TaskSet& background,
+      const kj::HttpHeaderTable& errorHeaders)
       : gateway(kj::mv(gateway)), factory(factory), reader(routing), mailbox(std::move(mailbox)),
         sockets(std::move(sockets)), memory(std::move(memory)),
         owner(factory.capnpToKj(this->gateway.controlRequest().send().getHttp())),
         draining(draining), refusals(refusals), loopHeader(loopHeader), loopId(kj::str(loop)),
-        preparesNative(preparesNative), native(native), timer(timer), background(background) {}
+        preparesNative(preparesNative), native(native), timer(timer), background(background), errorHeaders(errorHeaders) {}
 
   bool shouldClose() override { return draining.load(std::memory_order_acquire); }
+  kj::Promise<void> handleApplicationError(kj::Exception error,
+      kj::Maybe<kj::HttpService::Response&> response) override {
+    KJ_IF_SOME(out, response) {
+      return out.sendError(500, "Coworkerd execution failed", errorHeaders);
+    }
+    return kj::mv(error);
+  }
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
@@ -636,6 +648,7 @@ private:
   NativeExecutionOwner& native;
   kj::Timer& timer;
   kj::TaskSet& background;
+  const kj::HttpHeaderTable& errorHeaders;
 };
 
 std::array<kj::OwnFd, 2> ownerChannel() {
@@ -681,7 +694,7 @@ public:
   Loop(kj::OwnFd socket, kj::OwnFd channel, unsigned id, ServerConfig::TcpKeepalive keepalive,
       const std::atomic<bool>& draining, std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, const IngressRoutingPublication& routing,
-      std::shared_ptr<SelectedIngressMailbox> mailbox, bool preparesNative) {
+      std::shared_ptr<SelectedIngressMailbox> mailbox, bool preparesNative, unsigned loopCount) {
     auto exit = kj::newPromiseAndCrossThreadFulfiller<void>();
     auto drained = kj::newPromiseAndCrossThreadFulfiller<void>();
     exited = kj::mv(exit.promise);
@@ -689,7 +702,7 @@ public:
     auto handoff = std::make_unique<Handoff>(Handoff{
         kj::mv(socket), kj::mv(channel), {}, kj::mv(exit.fulfiller), kj::mv(drained.fulfiller)});
     auto ready = handoff->started.get_future();
-    thread = std::thread([this, handoff = std::move(handoff), id, keepalive, preparesNative, &draining, &routing, sockets = std::move(sockets), memory = std::move(memory), mailbox = std::move(mailbox)] {
+    thread = std::thread([this, handoff = std::move(handoff), id, keepalive, preparesNative, loopCount, &draining, &routing, sockets = std::move(sockets), memory = std::move(memory), mailbox = std::move(mailbox)] {
       ForwardingLogCallback logCallback;
       bool startedServing = false;
       try {
@@ -706,7 +719,6 @@ public:
             io.lowLevelProvider->wrapListenSocketFd(kj::mv(handoff->socket)), keepalive, timer,
             sockets, InvocationSocket::INGRESS);
         auto control = io.lowLevelProvider->wrapSocketFd(kj::mv(handoff->channel));
-        capnp::TwoPartyClient client(*control);
         capnp::ByteStreamFactory bytes;
         kj::HttpHeaderTable::Builder builder;
         auto loopHeader = builder.add("X-Coworkerd-Forwarding-Loop");
@@ -716,13 +728,14 @@ public:
           void taskFailed(kj::Exception&&) override { KJ_LOG(ERROR, "ingress execution task failed"); }
         } errors;
         kj::TaskSet deletes(errors);
-        NativeExecutionOwner native(io.provider->getNetwork(), timer, deletes, id + 1, sockets, memory);
+        NativeExecutionOwner native(io.provider->getNetwork(), timer, deletes, id + 1, sockets, memory, loopCount);
+        capnp::TwoPartyClient client(*control);
         kj::TaskSet background(errors);
         ForwardingService service(client.bootstrap().castAs<v1::rpc::SelectedIngress>(), factory,
             routing, mailbox, sockets, memory, draining, refusals, loopHeader, id,
-            preparesNative, native, timer, background);
+            preparesNative, native, timer, background, *headers);
         kj::HttpServer server(timer, *headers, service,
-            {.callbacks = service, .cancelHttpOnClientDisconnect = true});
+            {.errorHandler = service, .callbacks = service, .cancelHttpOnClientDisconnect = true});
 
         auto close = kj::newPromiseAndCrossThreadFulfiller<void>();
         auto drain = kj::newPromiseAndCrossThreadFulfiller<void>();
@@ -790,7 +803,7 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
     auto channel = ownerChannel();
     owner.accept(provider.wrapSocketFd(kj::mv(channel[0])));
     loops.push_back(std::make_unique<Loop>(
-        kj::mv(listeners.sockets[i]), kj::mv(channel[1]), i, keepalive, draining, sockets, memory, routing, mailbox, gateway.usesNativeIngressPreparation()));
+        kj::mv(listeners.sockets[i]), kj::mv(channel[1]), i, keepalive, draining, sockets, memory, routing, mailbox, gateway.usesNativeIngressPreparation(), count));
   }
 }
 

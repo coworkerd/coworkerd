@@ -50,7 +50,21 @@ A loop selector and a local table lookup avoid the normal parent authorization r
 
 ### Connection and descriptor budget at sixteen loops
 
-The default process shape is one ordinary, two quarantine and one durable generation. Reserve one extra ordinary generation for rotation. Keep the existing **32 idle node-to-process connections per generation**, leased across loop-local pools. Sixteen loops start with two idle connections each per generation and can redistribute credits by closing and replenishing idle connections. There are up to 64 distinct loop/generation pools and 128 idle transports in steady state, or 80 pools and 160 idle transports with the spare. Each process can have 32 accepted idle ends. Active invocations and their callbacks use generation-wide slot budgets. The native Binding selector adds a listener per loop, without a separate persistent callback connection per loop/generation. Reserving the old 32 independently on each loop would instead give 512 idle connections per generation and 2,560 across the five reserved generations, adding 2,400 daemon descriptors and up to 480 more in a child. Use the shared idle credits. [Current process pool](../node/process-pool.c++) · [Current descriptor plan](../node/eager-call-admission.h)
+Native sessions are per Worker copy, not a fixed pool of 32 per process generation.
+With forwarding disabled, the existing CONTROL dialing loop keeps at most one registered
+session per copy until the process closes it; no new idle cap is imposed. With forwarding
+enabled, each accepting loop owns one least-recently-used idle cache across its generation
+transports. Its share is `floor(invocationDescriptorLimit / (2 * forwardingLoopCount))`;
+all accepting loops together reserve at most half that descriptor budget for idle native
+sessions. Reusing a session removes it from the idle LRU, and only a final use release
+returns it at the most-recent end. Active/exported sessions are never eviction candidates.
+Physical descriptors remain charged until owner-local destruction; all dialing still obeys
+the existing shared descriptor budget. The split is conservative and does not borrow idle
+capacity from other loops. A process may temporarily name a cached session whose close it
+has not yet observed: registration then retries once with session reuse disabled, before
+any invocation submission. Generation retirement still fences all sessions belonging to it.
+The native Binding selector adds a listener per loop, not a persistent callback connection
+per loop/generation.
 
 For each remote peer, reserve sixteen outgoing and up to sixteen incoming active sessions. Each dialing loop may have one old and one new session during rotation. Inbound limits apply across accepting loops since several dials can land on the same acceptor. Bound old-session drain before opening a third generation. That makes **32 sessions per peer steady, 64 reserved**, including the bounded replacement. For a three-node cluster this is 64 steady and 128 reserved descriptors per node. A durability stream uses the designated forwarding session. Allocate a pre-authentication credit from the declared capacity for `P` remote peers before accepting. After authentication, charge the session to its peer's allotment or refuse it and return the credit. The global cap includes pending handshakes. The signed CONNECT nonce check is at session setup. Standalone peer HTTP requests retain their own authentication rules. The storage replication target of two peers is separate from the number of live peers in the topology.
 
@@ -228,9 +242,9 @@ and trials continue through their existing entry point without an invocation lea
 This preparatory step keeps every socket and all mutable attachments on the control loop:
 `ProcessCall`, `AdmissionSlot`, request leases, native properties and budget capabilities
 are not grant fields. Descriptor encoding also remains on control. The subsequent transport
-move must reserve completion/cancellation capacity when issuing a grant, keep the shared
-32-idle-connection limit per generation across loops, and handle retire/cancel/drain before
-open. No transport migration or control-loop performance improvement is claimed here.
+move must reserve completion/cancellation capacity when issuing a grant, bound accepting-loop
+idle sessions by the descriptor budget with LRU eviction, and handle retire/cancel/drain before
+open. The default CONTROL path keeps its existing per-copy session reuse without an artificial cap. No transport migration or control-loop performance improvement is claimed here.
 
 `node-admission-finish-order` runs the production finish routine with real admission
 reservations and request leases. Observers check decision-before-close, closed lease before

@@ -238,7 +238,7 @@ kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::findSharedSession(
 }
 
 kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::registerSharedSession(
-    std::string key, kj::String route, std::string incarnation, uint64_t generation, uint64_t fencedSession) {
+    std::string key, kj::String route, std::string incarnation, uint64_t generation, uint64_t fencedSession, bool reuseRegistered) {
   auto credit = kj::heap<InvocationSocketCredit>(nativeSockets, InvocationSocket::NATIVE);
   if (!credit->isAcquired())
     kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(OVERLOADED, "node descriptors"), NATIVE_NODE_CAPACITY));
@@ -275,7 +275,7 @@ kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::registerSharedSessi
         ? fenced->second.endpoint.executionOwner : 0;
     const auto excludedIncarnation = excluded == 0 ? 0 : fenced->second.endpoint.executionIncarnation;
     auto confirmed = co_await timer->timeoutAt(limit, socket->registerExecution(
-        options, destination->identity.c_str(), requested, route, threadedDurable, excluded, excludedIncarnation));
+        options, destination->identity.c_str(), requested, route, threadedDurable, excluded, excludedIncarnation, reuseRegistered));
     if (confirmed == kj::none || isRetiring() || executionIncarnation->read() != requested.nodeIncarnation)
       co_return ExecutionSession{};
     auto& registration = KJ_ASSERT_NONNULL(confirmed);
@@ -287,8 +287,14 @@ kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::registerSharedSessi
     if (registration.reuseRegisteredSession) {
       auto existing = sharedExecutions.find(endpoint.sessionIncarnation);
       if (existing == sharedExecutions.end() || existing->second.endpoint != endpoint ||
-          existing->second.socket->isDraining())
-        co_return ExecutionSession{};
+          existing->second.socket->isDraining()) {
+        // The process can still name a session evicted on this loop before it
+        // observes the old stream's end. Re-register once without reuse; no
+        // invocation has been submitted by either registration.
+        if (!reuseRegistered) co_return ExecutionSession{};
+        co_return co_await registerSharedSession(std::move(key), kj::mv(route),
+            requested.nodeIncarnation, generation, fencedSession, false);
+      }
       rememberSharedRoute(std::move(key), endpoint.sessionIncarnation);
       co_return existing->second.socket->use();
     }
@@ -305,8 +311,8 @@ kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::registerSharedSessi
   KJ_REQUIRE(sharedExecutions.emplace(id, SharedExecution{std::move(endpoint), socket, {}}).second,
       "duplicate live native execution session");
   std::weak_ptr<NativeRpcSession> expected = socket;
-  if (!threadedDurable) {
-    socket->enableIdleCache(destination->idleSessions, [owner = weak_from_this(), id, expected] {
+  if (!threadedDurable && idleSessions) {
+    socket->enableIdleCache(idleSessions, [owner = weak_from_this(), id, expected] {
       if (auto transport = owner.lock()) transport->forgetSharedExecution(id, expected);
     });
   }

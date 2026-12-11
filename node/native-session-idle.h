@@ -1,41 +1,35 @@
 #pragma once
 
-#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <iterator>
+#include <list>
 #include <memory>
 #include <utility>
 #include <kj/debug.h>
 
 namespace coworkerd {
 
-// One pool per process generation, shared by all its dialing owners. Only the
-// count crosses threads; eviction and RPC teardown stay on the session owner.
+class NativeSessionIdleState;
+// A dialing loop owns this LRU across all its generation caches. Its descriptor
+// share is fixed when the loop starts; callbacks never run on a foreign owner.
 class NativeSessionIdleBudget final {
 public:
-  static constexpr uint32_t LIMIT = 32;
-  bool acquire() noexcept {
-    auto count = idle.load(std::memory_order_relaxed);
-    while (count < LIMIT) {
-      if (idle.compare_exchange_weak(count, count + 1, std::memory_order_acq_rel)) return true;
-    }
-    return false;
-  }
-  void release() noexcept { idle.fetch_sub(1, std::memory_order_acq_rel); }
-  uint32_t used() const noexcept { return idle.load(std::memory_order_acquire); }
+  explicit NativeSessionIdleBudget(uint64_t limit): limit(limit) {}
+  uint64_t used() const { return idle.size(); }
 private:
-  std::atomic<uint32_t> idle{0};
+  friend class NativeSessionIdleState;
+  void park(NativeSessionIdleState& state);
+  const uint64_t limit;
+  std::list<NativeSessionIdleState*> idle;
 };
 
-// All methods belong to one event loop. Uses count pending callers/questions,
-// invocation membranes and exported lifetime capabilities, not shared_ptrs.
 class NativeSessionIdleState final {
 public:
   NativeSessionIdleState() = default;
   ~NativeSessionIdleState() { disable(); }
   NativeSessionIdleState(const NativeSessionIdleState&) = delete;
   NativeSessionIdleState& operator=(const NativeSessionIdleState&) = delete;
-
   void enable(std::shared_ptr<NativeSessionIdleBudget> budget, std::function<void()> evict) {
     KJ_REQUIRE(!this->budget && uses > 0 && budget && evict,
         "idle caching requires a live registration use");
@@ -50,14 +44,8 @@ public:
   void release() {
     KJ_REQUIRE(uses > 0, "native session use released twice");
     if (--uses != 0 || !budget) return;
-    idle = budget->acquire();
-    if (!idle) {
-      auto notify = std::move(evict);
-      budget.reset();
-      // The callback can erase the cache entry. The releasing use still pins
-      // the session until this method returns, including during RPC callbacks.
-      notify();
-    }
+    auto cache = budget;  // Eviction can release the last session's reference.
+    cache->park(*this);
   }
   void disable() {
     releaseIdle();
@@ -66,13 +54,30 @@ public:
   }
   uint64_t activeUses() const { return uses; }
 private:
+  friend class NativeSessionIdleBudget;
   void releaseIdle() {
-    if (idle) { idle = false; budget->release(); }
+    if (idle) { budget->idle.erase(position); idle = false; }
+  }
+  void evictIdle() {
+    KJ_REQUIRE(idle && uses == 0);
+    releaseIdle();
+    auto notify = std::move(evict);
+    budget.reset();
+    notify();  // Can destroy this state; do not access it afterward.
   }
   uint64_t uses = 0;
   bool idle = false;
+  std::list<NativeSessionIdleState*>::iterator position;
   std::shared_ptr<NativeSessionIdleBudget> budget;
   std::function<void()> evict;
 };
+
+inline void NativeSessionIdleBudget::park(NativeSessionIdleState& state) {
+  KJ_REQUIRE(!state.idle && state.uses == 0);
+  idle.push_back(&state);
+  state.position = std::prev(idle.end());
+  state.idle = true;
+  while (idle.size() > limit) idle.front()->evictIdle();
+}
 
 }  // namespace coworkerd

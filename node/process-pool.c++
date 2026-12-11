@@ -1421,6 +1421,8 @@ public:
         if (update->report.admitted && !admitted) call->noteNativeAdmitted();
         if (update->report.refusal != PreExecutionRefusal::NONE && !refused)
           call->noteNativeRefused(update->report.refusal, update->report.refusalMessage());
+        else if (update->terminal && !update->report.submitted && !refused)
+          call->noteNativeRefused(PreExecutionRefusal::CAPACITY, "node execution preparation capacity");
       }
       // Apply submission/refusal before releasing admission, including when a
       // slow CONTROL consumes all facts together. These callbacks never leave
@@ -3077,6 +3079,7 @@ public:
   // Observes the exit of any generation of the slot. Only the current generation is restarted;
   // a generation the rotation closed itself leaves the slot's exit record untouched.
   void reap(Slot& s, const std::shared_ptr<ProcessGeneration>& p) {
+    nativeStarts->drain();
     int status; auto exited = waitpid(p->pid, &status, WNOHANG);
     if (exited != p->pid) return;
     p->retireExecution();

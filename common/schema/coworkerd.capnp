@@ -1372,10 +1372,10 @@ struct BindingDescriptor {
 interface IngressExecutionControl {
   # Bound to one CONTROL preparation. No request/response body is transported.
   watchExit @0 () -> () $Cxx.allowCancellation;
-  failure @1 (opening :Bool, responseStatus :UInt16, type :FailureType, detail :Text)
+  failure @1 (opening :Bool, responseStatus :UInt16, type :FailureType, detail :Text, code :Text)
       -> (http :HttpService);
   responseDone @2 (observedAtNanos :Int64, completedAtUnixMs :UInt64) -> (accepted :Bool);
-  lateFailure @3 (type :FailureType, detail :Text, completedAtUnixMs :UInt64) -> (accepted :Bool);
+  lateFailure @3 (type :FailureType, detail :Text, completedAtUnixMs :UInt64, code :Text) -> (accepted :Bool);
   enum FailureType {
     failed @0;
     overloaded @1;

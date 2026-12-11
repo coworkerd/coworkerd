@@ -764,6 +764,18 @@ void test(unsigned count) {
   headers.setPtr(kj::HttpHeaderId::HOST, "localhost");
   std::set<unsigned> seen;
   {
+    owner.prepareNative = [](auto) -> kj::Promise<std::optional<coworkerd::PreparedIngressResult>> {
+      return KJ_EXCEPTION(FAILED, "private fixture detail");
+    };
+    auto socket = address->connect().wait(io.waitScope);
+    auto client = kj::newHttpClient(*table, *socket);
+    auto result = client->request(kj::HttpMethod::GET, "/prepare-fails", headers).response.wait(io.waitScope);
+    auto text = result.body->readAllText(1024).wait(io.waitScope);
+    KJ_REQUIRE(result.statusCode == 500 && text == "Coworkerd execution failed",
+        "escaping preparation errors must use the fixed public response");
+    owner.prepareNative = {};
+  }
+  {
     // Exercise the real listener's native branch without launching a kernel:
     // invalid local port syntax fails before a native connection/submission.
     // CONTROL must see the unused grant returns before classifying that error.
@@ -1002,6 +1014,52 @@ void test(unsigned count) {
   KJ_REQUIRE(kj::runCatchingExceptions([&] { address->connect().wait(io.waitScope); }) != kj::none,
       "draining must close all public listeners");
   KJ_REQUIRE(!loopFailure.poll(io.waitScope), "the loops should stay available to drain until shutdown");
+  {
+    // A native registration is still awaiting its peer while the CONTROL RPC
+    // client exports the attempt. Loop shutdown must release those exports
+    // before the native registry and deferred-delete task set are destroyed.
+    coworkerd::NativeStartReports starts(memory);
+    coworkerd::ExecutionBudgetReturns budgets(memory);
+    auto nativeListener = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+    class PendingPolicy final: public coworkerd::IngressExecutionPolicy {
+    public:
+      kj::Promise<void> watchExit() override { return kj::NEVER_DONE; }
+      kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure) override {
+        return coworkerd::IngressFailureResolution{};
+      }
+      void responseDone(int64_t, uint64_t) override {}
+      void lateFailure(coworkerd::IngressExecutionFailure, uint64_t) override {}
+    };
+    owner.prepareAttempts = [&](auto, coworkerd::IngressAttemptOpener& opener)
+        -> kj::Promise<std::optional<coworkerd::PreparedIngressResult>> {
+      const auto descriptor = kj::str("{\"workerId\":\"alpha/root\",\"versionId\":\"one\","
+          "\"definitionHash\":\"hash\",\"invocationId\":\"stop-fixture\",\"rootSelection\":{},"
+          "\"rootPlan\":{\"versionFingerprint\":\"revision\"},\"lease\":{\"expiresAtMonotonicMs\":",
+          coworkerd::monotonicTimeMs() + 30000, "}}");
+      coworkerd::ExecutionGrant grant("stop-fixture", 1, 2, "fixture", 3, "hash", descriptor.cStr(), false);
+      grant.nativeStart = starts.reserve(1, 2, 3);
+      grant.budgetReturn = budgets.reserve("stop-fixture", 1, 2, 3);
+      grant.clientState = coworkerd::ExecutionClientState::reserve(memory, grant.nativeStart->identity());
+      grant.destination = std::make_shared<coworkerd::ExecutionDestination>("fixture", 3,
+          "127.0.0.1:" + std::to_string(nativeListener->getPort()));
+      auto epoch = std::make_shared<coworkerd::ExecutionIncarnationPublication>(); epoch->publish("fixture");
+      grant.nodeIncarnation = epoch;
+      co_await opener.open({std::move(grant), kj::heap<PendingPolicy>()});
+      co_return std::nullopt;
+    };
+    auto stopping = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, owner, factory,
+        routing, "127.0.0.1:0", count, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory);
+    auto endpoint = network.parseAddress("127.0.0.1", stopping->port()).wait(io.waitScope);
+    auto socket = endpoint->connect().wait(io.waitScope);
+    auto client = kj::newHttpClient(*table, *socket);
+    auto pending = client->request(kj::HttpMethod::GET, "/stop-opening", headers).response;
+    auto peer = timer.timeoutAfter(3 * kj::SECONDS, nativeListener->accept()).wait(io.waitScope);
+    stopping.reset();
+    KJ_REQUIRE(kj::runCatchingExceptions([&] {
+      timer.timeoutAfter(3 * kj::SECONDS, kj::mv(pending)).wait(io.waitScope);
+    }) != kj::none);
+    owner.prepareAttempts = {};
+  }
 }
 }  // namespace
 

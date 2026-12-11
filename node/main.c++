@@ -2091,8 +2091,8 @@ public:
   // At the deadline, the ingress requests still in flight are cut (the ones executing here
   // are lost with their processes first): RESULT_UNCERTAIN, counted apart.
   kj::Promise<void> ingressCutoff() { return cutoff.addBranch(); }
-  void cutIngress() { if (cutoffFulfiller) cutoffFulfiller->reject(KJ_EXCEPTION(DISCONNECTED, DRAIN_CUT)); }
-  static bool drainCut(const kj::Exception& error) { return error.getDescription().startsWith(DRAIN_CUT); }
+  void cutIngress() { if (cutoffFulfiller) cutoffFulfiller->reject(coworkerd::tagRpcError(KJ_EXCEPTION(DISCONNECTED, DRAIN_CUT), "INGRESS_DRAIN_CUT")); }
+  static bool drainCut(const kj::Exception& error) { return rpcFailureCode(error) == "INGRESS_DRAIN_CUT" || error.getDescription().startsWith(DRAIN_CUT); }
   void countCutIngress() { ++drain.cutIngress; }
   // GET /__coworkerd/drain?wait=1 answers once the lease is revoked, just before the exit.
   kj::Promise<std::string> waitForDrainEnd() {
@@ -4683,6 +4683,23 @@ bool isQueuedSqlReset(std::string_view code, std::string_view reason) {
   return code == "DO_UNAVAILABLE" && reason.find("durable object reset is") != std::string_view::npos;
 }
 
+struct ExecutionFailureResponse {
+  uint status;
+  std::string code, reason;
+};
+ExecutionFailureResponse executionFailureResponse(std::string code, const std::string& platform,
+    const std::string& detail, bool sql, bool outbound) {
+  const bool reset = sql && isQueuedSqlReset(platform, detail);
+  if (platform == "NOT_SUPPORTED" || platform == "PROCESS_MEMORY_PRESSURE" ||
+      platform == "DO_CODE_UPDATED" || reset || (outbound && platform == "OUTBOUND_UNAVAILABLE") ||
+      (sql && platform == "SQL_LIMIT_EXCEEDED")) code = platform;
+  if (code.empty()) code = "RESULT_UNCERTAIN";
+  auto reason = code == "DO_CODE_UPDATED" ? "Durable Object reset because its code was updated" :
+      code == "SQL_LIMIT_EXCEEDED" ? coworkerd::SQL_DEADLINE_REASON :
+      reset ? coworkerd::SQL_RESET_REASON : detail;
+  return {code == "NOT_SUPPORTED" ? 501u : 503u, std::move(code), std::move(reason)};
+}
+
 std::string rejectionJson(
     const std::string& code, const std::string& reason, double expiresAtMonotonicMs) {
   std::ostringstream body;
@@ -6398,20 +6415,11 @@ private:
   // A failure before the response started: the code the call's limits or its process say.
   kj::Promise<void> refuse(kj::HttpService::Response& tracked, const std::string& failure,
       const std::string& platformCode = "") {
-    auto code = limitCode();
-    const bool sqlReset = slot->threadedSql && isQueuedSqlReset(platformCode, failure);
-    if (platformCode == "NOT_SUPPORTED" || platformCode == "PROCESS_MEMORY_PRESSURE" ||
-        platformCode == "DO_CODE_UPDATED" || sqlReset ||
-        (slot->outboundPolicy && platformCode == "OUTBOUND_UNAVAILABLE") ||
-        (slot->threadedSql && platformCode == "SQL_LIMIT_EXCEEDED")) code = platformCode;
-    const bool unsupported = code == "NOT_SUPPORTED";
-    report(unsupported ? 501 : 503, code.empty() ? "RESULT_UNCERTAIN" : code);
-    const auto reason = code == "DO_CODE_UPDATED" ? "Durable Object reset because its code was updated" :
-        code == "SQL_LIMIT_EXCEEDED" ? coworkerd::SQL_DEADLINE_REASON :
-        sqlReset ? coworkerd::SQL_RESET_REASON : failure;
-    auto rejection = kj::heap<LeaseRejectionHttpService>(headers, unsupported ? 501 : 503,
-        unsupported ? "Not Implemented" : "Service Unavailable",
-        rejectionJson(code.empty() ? "RESULT_UNCERTAIN" : code, reason, 0));
+    auto result = executionFailureResponse(limitCode(), platformCode, failure,
+        slot->threadedSql, slot->outboundPolicy);
+    report(result.status, result.code);
+    auto rejection = kj::heap<LeaseRejectionHttpService>(headers, result.status,
+        statusText(result.status), rejectionJson(result.code, result.reason, 0));
     co_await rejection->respond(tracked);
   }
   // The limit that ended the call, if one did ("" otherwise).
@@ -11360,7 +11368,8 @@ public:
   }
   kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure value) override {
     server.drainExecutionReports();
-    auto error = kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str()));
+    auto error = coworkerd::tagRpcError(
+        kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str())), value.code.c_str());
     if (ServerCore::drainCut(error)) {
       server.countCutIngress();
       if (value.responseStatus != 0) co_return coworkerd::IngressFailureResolution{};
@@ -11382,14 +11391,10 @@ public:
       slot->report(value.responseStatus, code);
       co_return coworkerd::IngressFailureResolution{};
     }
-    const auto platform = rpcFailureCode(error);
-    if (platform == "NOT_SUPPORTED" || platform == "PROCESS_MEMORY_PRESSURE" || platform == "DO_CODE_UPDATED")
-      code = platform;
-    if (code.empty()) code = "RESULT_UNCERTAIN";
-    const auto status = code == "NOT_SUPPORTED" ? 501u : 503u;
-    slot->report(status, code);
-    co_return refusal(status, code, code == "DO_CODE_UPDATED"
-        ? "Durable Object reset because its code was updated" : value.detail);
+    auto result = executionFailureResponse(std::move(code), rpcFailureCode(error), value.detail,
+        slot->threadedSql, slot->outboundPolicy);
+    slot->report(result.status, result.code);
+    co_return refusal(result.status, result.code, result.reason);
   }
   void responseDone(int64_t, uint64_t) override {
     // Native reports retain the exact response-end/release timestamps and
@@ -11401,7 +11406,8 @@ public:
     if (life->timing) life->timing->emit();
   }
   void lateFailure(coworkerd::IngressExecutionFailure value, uint64_t completedAt) override {
-    auto error = kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str()));
+    auto error = coworkerd::tagRpcError(
+        kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str())), value.code.c_str());
     server.lateBackendFailure(target, error, completedAt);
   }
 private:

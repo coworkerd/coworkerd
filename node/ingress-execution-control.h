@@ -16,6 +16,7 @@ struct IngressExecutionFailure {
   uint16_t responseStatus;
   kj::Exception::Type type;
   std::string detail;
+  std::string code;
 };
 
 struct IngressFailureResolution {

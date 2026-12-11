@@ -1,3 +1,4 @@
+import { nativeSessionWorkingSet } from './native-session-working-set.mjs';
 import assert from 'node:assert/strict';
 import {outboundWorkerMeasure, outboundMeasureOptions} from './outbound-worker-measure.mjs';
 import {durableBackgroundLifetime, durableBackgroundOptions} from './durable-background-lifetime.mjs';
@@ -155,6 +156,11 @@ function defaultSuites() {
       // A loop that its limit fails to end grows the node's memory: the container stops it at 4 GiB.
       nodeComposeResources: { mem_limit: '4g', memswap_limit: '4g' },
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
+    } },
+    { selected: [['native-session-working-set', nativeSessionWorkingSet]], options: {
+      singleNode: true,
+      configureNode: () => ({ ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '0', COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
     } },
     { selected: [['local-http-relay', localHttpRelay]], options: {
       singleNode: true, configureNode: configureLocalHttpRelay,

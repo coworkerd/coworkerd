@@ -140,6 +140,7 @@ void ownerCacheBudget() {
 }
 struct ChildState {
   unsigned registrations = 0, opens = 0, calls = 0;
+  bool staleReuse = false;
   capnp::Capability::Client budget = nullptr;
   rpc::NativeLeaseControl::Client lease = nullptr;
   capnp::HttpOverCapnpFactory* factory = nullptr;
@@ -228,11 +229,23 @@ kj::Promise<void> serve(kj::ConnectionReceiver& listener, ChildState& state, uin
   auto endpoint = NativeExecutionEndpoint::read(offer.getEndpoint());
   KJ_REQUIRE(endpoint.nodeOwner == owner && endpoint.nodeIncarnation == "epoch" && endpoint.processGeneration == 9);
   endpoint.executionOwner = 3; endpoint.executionIncarnation = 4; endpoint.sessionIncarnation = 5;
+  const bool stale = state.staleReuse && state.registrations == 2;
+  if (state.staleReuse) {
+    KJ_REQUIRE(offer.getReuseRegisteredSession() == (state.registrations != 3));
+    if (state.registrations == 3) endpoint.sessionIncarnation = 6;
+  }
   capnp::MallocMessageBuilder reply;
   endpoint.write(reply.initRoot<rpc::NativeExecutionEndpoint>());
-  const kj::byte accepted = 'A';
+  const kj::byte accepted = stale ? 'H' : 'A';
   co_await stream->write(kj::arrayPtr(&accepted, 1));
   co_await capnp::writeMessage(*stream, reply);
+  if (stale) {
+    // The child registry has not consumed the old close yet. Accept the single
+    // fresh registration after replying with the stale session identity.
+    stream = nullptr;
+    co_await serve(listener, state, owner);
+    co_return;
+  }
   if (state.factory) state.bulk = std::make_shared<native::BulkTransport>(stream->getFd(),
       [](size_t bytes, bool) -> kj::Own<void> { return kj::heap<size_t>(bytes); });
   CoarseTwoPartyServer server(rpc::NativeExecutionSession::Client(kj::heap<Child>(state, endpoint)));
@@ -484,8 +497,57 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
   KJ_REQUIRE(std::ranges::all_of(memory->snapshot(), [](uint64_t bytes) { return bytes == 0; }) && sockets->snapshot().owned(InvocationSocket::NATIVE) == 0,
       "owner teardown must return all grant, invocation and socket credits");
 }
+void evictedRegistration() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  Errors errors; kj::TaskSet deletes(errors), children(errors);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
+  auto sockets = std::make_shared<InvocationSocketBudget>(64);
+  auto epoch = std::make_shared<ExecutionIncarnationPublication>(); epoch->publish("epoch");
+  auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+  auto destination = std::make_shared<ExecutionDestination>("ordinary", 9,
+      "127.0.0.1:" + std::to_string(listener->getPort()));
+  NativeStartReports reports(memory); ExecutionBudgetReturns budgets(memory);
+  ChildState child; child.staleReuse = true;
+
+  auto transport = std::make_shared<NativeExecutionTransport>();
+  transport->destination = destination; transport->executionIncarnation = epoch;
+  transport->nodeOwner = 1; transport->nativeSockets = sockets; transport->sharedMemory = memory;
+  transport->timer = &timer; transport->deferredDeletes = &deletes;
+  transport->address = io.provider->getNetwork().parseAddress(destination->address.c_str()).wait(io.waitScope);
+  transport->idleSessions = std::make_shared<NativeSessionIdleBudget>(0);
+  for (unsigned i = 0; i < 2; ++i) {
+    children.add(serve(*listener, child, 1));
+    auto start = reports.reserve(7 + i, 80 + i, 9); KJ_REQUIRE(start.has_value());
+    auto client = ExecutionClientState::reserve(memory, start->identity());
+    const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const auto descriptor = "{\"workerId\":\"tenant/app\",\"versionId\":\"v1\",\"definitionHash\":\"hash\","
+        "\"invocationId\":\"grant-test\",\"rootSelection\":{},\"rootPlan\":{\"versionFingerprint\":\"revision\"},"
+        "\"lease\":{\"expiresAtMonotonicMs\":" + std::to_string(ms + 30000) + "}}";
+    {
+      ExecutionGrant grant("grant-test", 7 + i, 80 + i, "ordinary", 9, "hash", descriptor, false);
+      grant.ordinaryCpuHeadroom = true; grant.destination = destination; grant.nodeIncarnation = epoch;
+      grant.nativeStart = std::move(start); grant.clientState = client;
+      grant.budgetReturn = budgets.reserve("grant-test", 7 + i, 80 + i, 9);
+      auto opened = transport->openGranted(std::move(grant), {}, std::make_shared<RequestLease>(timer));
+      timer.timeoutAfter(3 * kj::SECONDS, kj::mv(opened.ready)).wait(io.waitScope);
+    }
+    child.budget = nullptr; child.lease = nullptr;
+    auto end = timer.now() + 3 * kj::SECONDS;
+    while (transport->awaitingSharedDrain() && timer.now() < end)
+      timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+    KJ_REQUIRE(!transport->awaitingSharedDrain(), "idle session must actually be evicted");
+    while (reports.take()) {} while (budgets.take()) {}
+  }
+  KJ_REQUIRE(child.registrations == 3 && child.opens == 2,
+      "a stale reuse answer needs one fresh registration and exactly one open per request");
+  transport.reset();
+  timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
+}
+
 }  // namespace
 int main() {
+  evictedRegistration();
   ownerCaches(1); ownerCaches(2); ownerCaches(4); ownerCacheBudget();
   runGrant(1, false); runGrant(2, false, true); runGrant(3, true);
   runGrant(1, false, false, true); runGrant(2, false, false, true); runGrant(4, false, false, true);

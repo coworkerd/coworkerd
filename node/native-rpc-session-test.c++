@@ -235,31 +235,25 @@ void exerciseIdleEviction() {
   auto io = kj::setupAsyncIo();
   TaskErrors errors;
   kj::TaskSet deferredDeletes(errors);
-  auto budget = std::make_shared<coworkerd::NativeSessionIdleBudget>();
-  std::array<coworkerd::NativeSessionIdleState, 32> otherOwners;
-  for (auto& idle: otherOwners) {
-    idle.acquire();
-    idle.enable(budget, [] { KJ_FAIL_REQUIRE("first32 sessions must fit"); });
-    idle.release();
-  }
+  auto budget = std::make_shared<coworkerd::NativeSessionIdleBudget>(1);
+  auto oldest = coworkerd::NativeRpcSession::create(deferredDeletes);
   auto cached = coworkerd::NativeRpcSession::create(deferredDeletes);
-  auto weak = std::weak_ptr(cached);
+  bool oldEvicted = false, newEvicted = false;
+  auto oldUse = oldest->use();
+  oldest->enableIdleCache(budget, [&] { oldEvicted = true; oldest.reset(); });
+  oldUse.reset();
   auto caller = cached->use();
-  bool evicted = false;
-  cached->enableIdleCache(budget, [&] { evicted = true; cached.reset(); });
+  cached->enableIdleCache(budget, [&] { newEvicted = true; cached.reset(); });
   uint dispatches = 0;
   auto dispatcher = cached->retainInvocation(kj::heap<Dispatcher>(dispatches));
   caller.reset();
-  KJ_REQUIRE(!evicted && budget->used() == 32,
-      "full idle cache must not evict a retained invocation");
+  KJ_REQUIRE(!oldEvicted && !newEvicted && budget->used() == 1);
   dispatcher.getHttpServiceRequest().send().wait(io.waitScope);
-  KJ_REQUIRE(dispatches == 1 && !evicted);
   dispatcher = nullptr;
-  KJ_REQUIRE(evicted && !cached && weak.expired(),
-      "final invocation release must remove excess idle session on its owner");
+  KJ_REQUIRE(dispatches == 1 && oldEvicted && !newEvicted && cached,
+      "returning a hot session evicts the oldest idle session, not itself");
+  cached->disableIdleCache(); cached.reset();
   deferredDeletes.onEmpty().wait(io.waitScope);
-  KJ_REQUIRE(budget->used() == 32);
-  for (auto& idle: otherOwners) idle.disable();
   KJ_REQUIRE(budget->used() == 0);
 }
 
@@ -288,7 +282,7 @@ void exerciseExecutionReceipts() {
   const auto& result = KJ_REQUIRE_NONNULL(registration);
   KJ_REQUIRE(result.endpoint == endpoint && !result.reuseRegisteredSession);
 
-  auto idleBudget = std::make_shared<coworkerd::NativeSessionIdleBudget>();
+  auto idleBudget = std::make_shared<coworkerd::NativeSessionIdleBudget>(32);
   {
     auto registering = session->use();
     session->enableIdleCache(idleBudget, [] { KJ_FAIL_REQUIRE("single session exhausted idle cache"); });

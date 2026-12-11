@@ -20,9 +20,11 @@ public:
   static constexpr uint64_t ENTRY_BYTES = 4096;
   NativeExecutionOwner(kj::Network& network, kj::Timer& timer, kj::TaskSet& deferredDeletes,
       uint64_t owner, std::shared_ptr<InvocationSocketBudget> sockets,
-      std::shared_ptr<NativeExecutionByteBudget> memory)
+      std::shared_ptr<NativeExecutionByteBudget> memory, unsigned loopCount = 1)
       : network(network), timer(timer), deferredDeletes(deferredDeletes), owner(owner),
         sockets(std::move(sockets)), memory(std::move(memory)) {
+    KJ_REQUIRE(loopCount > 0);
+    idleSessions = std::make_shared<NativeSessionIdleBudget>(this->sockets->limit / (2ull * loopCount));
     KJ_REQUIRE(owner != 0, "accepting execution owner must not alias CONTROL");
   }
   KJ_DISALLOW_COPY_AND_MOVE(NativeExecutionOwner);
@@ -49,6 +51,7 @@ public:
       transport->executionIncarnation = std::move(incarnation);
       transport->nodeOwner = owner;
       transport->nativeSockets = sockets;
+      transport->idleSessions = idleSessions;
       transport->sharedMemory = memory;
       transport->timer = &timer;
       transport->deferredDeletes = &deferredDeletes;
@@ -89,6 +92,7 @@ private:
   const uint64_t owner;
   const std::shared_ptr<InvocationSocketBudget> sockets;
   const std::shared_ptr<NativeExecutionByteBudget> memory;
+  std::shared_ptr<NativeSessionIdleBudget> idleSessions;
   std::map<Key, std::shared_ptr<Entry>> entries;
 };
 

@@ -180,7 +180,7 @@ public:
   // The owner acknowledges its identity before either party sends RPC traffic.
   kj::Promise<kj::Maybe<NativeExecutionRegistrationResult>> registerExecution(capnp::ReaderOptions options,
       kj::StringPtr processIdentity, NativeExecutionEndpoint requested, kj::StringPtr route, bool durable,
-      uint64_t excludedOrdinaryOwner = 0, uint64_t excludedOrdinaryIncarnation = 0) {
+      uint64_t excludedOrdinaryOwner = 0, uint64_t excludedOrdinaryIncarnation = 0, bool reuseRegistered = true) {
     KJ_REQUIRE(rpc.get() == nullptr && !registering && requested.processGeneration != 0 &&
         !requested.nodeIncarnation.empty() && requested.nodeIncarnation.size() <= 64 &&
         requested.sessionIncarnation == 0 &&
@@ -204,7 +204,7 @@ public:
       offer.setExcludedOrdinaryOwner(excludedOrdinaryOwner);
       offer.setExcludedOrdinaryIncarnation(excludedOrdinaryIncarnation);
     }
-    offer.setReuseRegisteredSession(true);
+    offer.setReuseRegisteredSession(reuseRegistered);
     auto preface = kj::str("S", capnp::JsonCodec().encode(offer.asReader()), "\n");
     KJ_REQUIRE(preface.size() <= 4096, "native execution registration exceeds the preface limit");
     co_await stream().write(preface.asBytes());

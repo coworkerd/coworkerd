@@ -88,7 +88,7 @@ void run(unsigned mode) {
     };
     auto failure = [&](bool opening, uint16_t status, kj::StringPtr detail) {
       auto request = rpc.failureRequest(); request.setOpening(opening); request.setResponseStatus(status);
-      request.setType(Rpc::FailureType::DISCONNECTED); request.setDetail(detail); return request.send();
+      request.setType(Rpc::FailureType::DISCONNECTED); request.setDetail(detail); request.setCode("PROCESS_MEMORY_PRESSURE"); return request.send();
     };
     auto done = [&] {
       auto request = rpc.responseDoneRequest(); request.setObservedAtNanos(1234567); request.setCompletedAtUnixMs(8123);
@@ -96,7 +96,7 @@ void run(unsigned mode) {
     };
     auto late = [&](uint64_t at) {
       auto request = rpc.lateFailureRequest(); request.setCompletedAtUnixMs(at);
-      request.setType(Rpc::FailureType::FAILED); request.setDetail("late result"); return request.send();
+      request.setType(Rpc::FailureType::FAILED); request.setDetail("late result"); request.setCode("DO_CODE_UPDATED"); return request.send();
     };
     if (mode == 0 || mode == 1) {
       auto watched = rpc.watchExitRequest().send(); pumpUntil([&] { return state.watched == 1; });
@@ -106,7 +106,8 @@ void run(unsigned mode) {
       auto result = failure(mode == 0, mode == 0 ? 0 : 200, "native transport ended").wait(io.waitScope);
       KJ_REQUIRE(state.watchEnded == 1 && state.failures == 1 && state.failure->opening == (mode == 0) &&
           state.failure->responseStatus == (mode == 0 ? 0 : 200) &&
-          state.failure->type == kj::Exception::Type::DISCONNECTED && state.failure->detail == "native transport ended");
+          state.failure->type == kj::Exception::Type::DISCONNECTED && state.failure->detail == "native transport ended" &&
+          state.failure->code == "PROCESS_MEMORY_PRESSURE");
       KJ_REQUIRE(result.hasHttp() == (mode == 0), "started responses cannot receive a replacement body");
       if (mode == 0) {
         class Response final: public kj::HttpService::Response {
@@ -134,7 +135,7 @@ void run(unsigned mode) {
       KJ_REQUIRE(!done().wait(io.waitScope).getAccepted() && state.completed == 1 && state.at == 1234567);
       KJ_REQUIRE(kj::runCatchingExceptions([&] { late(8124).wait(io.waitScope); }) != kj::none);
       KJ_REQUIRE(late(8123).wait(io.waitScope).getAccepted() && !late(8123).wait(io.waitScope).getAccepted());
-      KJ_REQUIRE(state.late == 1 && state.failure->detail == "late result");
+      KJ_REQUIRE(state.late == 1 && state.failure->detail == "late result" && state.failure->code == "DO_CODE_UPDATED");
       KJ_REQUIRE(kj::runCatchingExceptions([&] { failure(false, 0, "after response").wait(io.waitScope); }) != kj::none);
       KJ_REQUIRE(state.failures == 0);
     } else if (mode == 3) {
@@ -165,14 +166,14 @@ struct HttpState {
 };
 class TestBackend final: public kj::HttpService {
 public:
-  TestBackend(HttpState& state, unsigned mode): state(state), mode(mode) {}
+  TestBackend(HttpState& state, unsigned mode, const std::string& code): state(state), mode(mode), code(code) {}
   kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders& headers,
       kj::AsyncInputStream&, Response& response) override {
     ++state.calls; KJ_DEFER(++state.ended);
-    if (mode == 1) KJ_FAIL_REQUIRE("fixture failed before headers");
+    if (mode == 1) throw tagRpcError(KJ_EXCEPTION(FAILED, "fixture failed before headers"), code.c_str());
     if (mode == 7) {
       const std::string text(INGRESS_FAILURE_BYTES + 1, 'x');
-      throw KJ_EXCEPTION(FAILED, text.c_str());
+      throw tagRpcError(KJ_EXCEPTION(FAILED, text.c_str()), code.c_str());
     }
     if (mode != 4 && mode != 5) {
       auto output = response.send(200, "OK", headers, uint64_t(mode == 2 ? 4 : 3));
@@ -185,6 +186,7 @@ public:
 private:
   HttpState& state;
   unsigned mode;
+  const std::string& code;
 };
 class TestResponse final: public kj::HttpService::Response {
 public:
@@ -219,7 +221,7 @@ public:
   unsigned count = 0;
   std::string detail;
 };
-void runHttp(unsigned mode) {
+void runHttp(unsigned mode, const std::string& code = "OUTBOUND_UNAVAILABLE") {
   auto memory = std::make_shared<NativeExecutionByteBudget>(
       INGRESS_CONTROL_BYTES + IngressExecutionHttp::CLIENT_BYTES);
   State state; state.chargedMemory = memory;
@@ -259,7 +261,7 @@ void runHttp(unsigned mode) {
       OpenEvent opened{nullptr, kj::READY_NOW};
       opened.httpEvents.responseStarted = [&] { ++http.nativeStarted; };
       opened.httpEvents.requestFinished = [&] { ++http.nativeFinished; };
-      auto service = owner->wrapNative(kj::heap<TestBackend>(http, mode), opened, {});
+      auto service = owner->wrapNative(kj::heap<TestBackend>(http, mode, code), opened, {});
       KJ_REQUIRE(!opened.httpEvents.requestFinished, "native accounting must have a single owner");
       auto relay = relayHttp(background, kj::mv(service), kj::HttpMethod::GET,
           kj::str("http://fixture/"), kj::HttpHeaders(*headers), input, response, owner->hooks()).eagerlyEvaluate(nullptr);
@@ -280,16 +282,17 @@ void runHttp(unsigned mode) {
           pumpUntil([&] { return http.gate.get() != nullptr && state.completed == 1; });
           KJ_REQUIRE(http.bytes == "abc" && http.closed == 1 && !background.isEmpty() && http.ended == 0,
               "response completion must release the writer before backend completion");
-          if (mode == 3) http.gate->reject(KJ_EXCEPTION(FAILED, "fixture late failure"));
+          if (mode == 3) http.gate->reject(tagRpcError(KJ_EXCEPTION(FAILED, "fixture late failure"), code.c_str()));
           else http.gate->fulfill();
         } else {
           KJ_REQUIRE(http.responses == 1 && http.status == 503 && http.bytes == "refused");
-          KJ_REQUIRE(state.failures == 1 && !state.failure->opening);
+          KJ_REQUIRE(state.failures == 1 && !state.failure->opening && state.failure->code == (mode == 4 ? "EXECUTION_FAILED" : code));
           if (mode == 7) { KJ_REQUIRE(state.failure->detail == "execution failure detail exceeded metadata limit"); }
         }
         timer.timeoutAfter(3 * kj::SECONDS, background.onEmpty()).wait(io.waitScope);
         KJ_REQUIRE(state.completed == 1 && state.at >= 0 && state.wall != 0);
         KJ_REQUIRE(state.late == (mode == 3 ? 1 : 0));
+        if (mode == 3) { KJ_REQUIRE(state.failure->code == code); }
         if (mode == 0 || mode == 3) { KJ_REQUIRE(state.failures == 0); }
         KJ_REQUIRE(http.calls == 1 && http.ended == 1);
       }
@@ -308,6 +311,9 @@ void runHttp(unsigned mode) {
 int main(int argc, char**) {
   if (argc > 1) {
     for (unsigned mode = 0; mode < 8; ++mode) runHttp(mode);
+    for (const auto* code: {"NOT_SUPPORTED", "DO_CODE_UPDATED", "PROCESS_MEMORY_PRESSURE", "INGRESS_DRAIN_CUT"}) {
+      runHttp(1, code); runHttp(3, code);
+    }
     return 0;
   }
   for (unsigned mode = 0; mode < 6; ++mode) run(mode);
