@@ -19,6 +19,7 @@
 #include <kj/debug.h>
 #include <kj/io.h>
 #include <openssl/evp.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
@@ -2471,11 +2472,19 @@ void DurableLog::closeChannel(const std::string& processId) {
   // The coroutine borrows this Channel and its stream. Cancel it before the map entry is destroyed.
   channel.reader = nullptr;
   if (!channel.failed && channel.stream.get() != nullptr) {  // none: a test has cut the channel
-    // Not until the end of the stream: somebody else may have inherited the process's end and hold it open.
+    // All that the process wrote is in the socket by now. Not until the end of the stream: somebody else may have
+    // inherited the process's end, hold it open and even go on writing.
     const int fd = KJ_ASSERT_NONNULL(channel.stream->getFd());
+    int left = 0;
+    KJ_SYSCALL(::ioctl(fd, FIONREAD, &left));
     char bytes[65536];
-    for (ssize_t read; (read = ::recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT)) > 0 || (read < 0 && errno == EINTR);)
-      if (read > 0) channel.inbox.append(bytes, size_t(read));
+    while (left > 0) {
+      const auto read = ::recv(fd, bytes, std::min(size_t(left), sizeof(bytes)), MSG_DONTWAIT);
+      if (read < 0 && errno == EINTR) continue;
+      if (read <= 0) break;
+      channel.inbox.append(bytes, size_t(read));
+      left -= int(read);
+    }
   }
   channelEnded(channel, "the durable process was closed");
   auto ended = channels.extract(found);

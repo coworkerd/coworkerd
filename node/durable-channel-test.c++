@@ -86,6 +86,13 @@ extern "C" int __wrap_fsync(int fd) {
   if (result == 0 && observeFsync) observeFsync(fd);
   return result;
 }
+static std::function<void()> observeRecv;
+extern "C" ssize_t __real_recv(int fd, void* buffer, size_t size, int flags);
+extern "C" ssize_t __wrap_recv(int fd, void* buffer, size_t size, int flags) {
+  const auto result = __real_recv(fd, buffer, size, flags);
+  if (result > 0 && observeRecv) observeRecv();
+  return result;
+}
 #endif
 
 namespace coworkerd {
@@ -2858,6 +2865,26 @@ struct DurableLogChannelTest {
       log.processEnded(next).wait(io.waitScope);
       KJ_REQUIRE(!facet.open && facet.databaseBytes == 16384 + steps, steps, facet.databaseBytes);
     }
+
+#ifdef __linux__
+    // Somebody who has inherited the process's end writes to it whenever the log has read from it.
+    KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
+    process = kj::OwnFd(ends[1]);
+    KJ_SYSCALL(::setsockopt(process.get(), SOL_SOCKET, SO_SNDBUF, &sendBuffer, sizeof sendBuffer));
+    log.openChannel("d0-inherited", 23, kj::OwnFd(ends[0]));
+    log.channels.at("d0-inherited").pid = 321;
+    written.clear();
+    while (written.size() <= 65536) closed(1, 4096);
+    const auto write = [&] {
+      KJ_REQUIRE(::send(process.get(), written.data(), written.size(), MSG_DONTWAIT) == ssize_t(written.size()));
+    };
+    write();
+    uint32_t reads = 0;
+    observeRecv = [&] { if (++reads < 1000) write(); };
+    log.processEnded("d0-inherited").wait(io.waitScope);
+    observeRecv = nullptr;
+    KJ_REQUIRE(reads == 2 && !log.channels.contains("d0-inherited"), "the log read more than the process can have written", reads);
+#endif
 
     // The cluster tests cut a channel: its socket is gone before its process is.
     KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
