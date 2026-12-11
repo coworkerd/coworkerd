@@ -8,7 +8,6 @@ export function configureControlPlaneAddresses() {
     egress: {
       defaultPolicy: 'deny',
       clusterAddresses: [],
-      tenants: [{ tenant: tenantName, allowInternal: ['apiserver:8940'] }],
     },
     durableObjects: { processes: 0, peers: 0 },
   };
@@ -39,8 +38,9 @@ export async function controlPlaneAddresses(cluster) {
   });
   assert.equal(postAnswer.status, 404, `expected 404 for removed endpoint, got ${postAnswer.status}: ${postAnswer.text}`);
 
-  // Even with clusterAddresses empty and allowInternal naming apiserver:8940, tenant code must be refused as cluster.
+  // Even with clusterAddresses empty and egress.privateNetwork granted, tenant code must be refused as cluster.
   const tenant = await cluster.tenant(tenantName);
+  await cluster.grantPrivateNetwork(tenant);
   await cluster.deploy(tenant, 'probe', `export default { async fetch(request) {
     try {
       const response = await fetch('http://apiserver:8940/v1/status');
