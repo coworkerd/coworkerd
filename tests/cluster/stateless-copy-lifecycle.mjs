@@ -66,7 +66,8 @@ export async function statelessColdWait(cluster) {
     return { pid: child.pid, generation: child.generation, copyOwners, copyThreads,
       descriptors: resourceBudget.descriptors, attempts };
   };
-  // Each cold call has its own Open and shares the owner's one native socket.
+  const loops = Number(cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+  // Each receiving node owner has one native session to the same bootstrapping copy.
   const waitForColdCalls = (count, inFlight, initial) => eventually(
     `${count} prepared Opens and ${inFlight} active calls on one bootstrapping owner`, async () => {
       const current = await snapshot();
@@ -75,18 +76,31 @@ export async function statelessColdWait(cluster) {
       assert.equal(current.copyOwners.length, 1, details);
       assert.equal(current.copyOwners[0].ready, false, details);
       assert.equal(current.copyOwners[0].inFlight, inFlight, details);
-      assert.equal(current.descriptors, 7, details);
       assert.equal(current.attempts.length, count, details);
       const opens = current.attempts.map(row => {
         assert.equal(row.openAttempts?.length, 1, details);
         assert.equal(row.openAttempts[0].outcome, 'prepared', details);
         return row.openAttempts[0];
-      }).sort((a, b) => a.sequence - b.sequence);
+      });
       const [firstOpen] = opens;
-      for (const [index, open] of opens.entries()) {
-        assert.deepEqual([open.owner, open.ownerIncarnation, open.session, open.sequence],
-          [firstOpen.owner, firstOpen.ownerIncarnation, firstOpen.session, firstOpen.sequence + index], details);
+      const sessions = new Map();
+      for (const open of opens) {
+        assert.ok(Number.isInteger(open.nodeOwner) &&
+          (loops ? open.nodeOwner >= 1 && open.nodeOwner <= loops : open.nodeOwner === 0), details);
+        assert.deepEqual([open.owner, open.ownerIncarnation],
+          [firstOpen.owner, firstOpen.ownerIncarnation], details);
+        const session = sessions.get(open.nodeOwner) ?? { id: open.session, sequences: [] };
+        assert.equal(open.session, session.id, details);
+        session.sequences.push(open.sequence);
+        sessions.set(open.nodeOwner, session);
       }
+      assert.equal(new Set([...sessions.values()].map(session => session.id)).size, sessions.size, details);
+      for (const session of sessions.values()) {
+        assert.deepEqual(session.sequences.sort((a, b) => a - b),
+          Array.from({ length: session.sequences.length }, (_, index) => index + 1), details);
+      }
+      // Six fixed copy-owner descriptors, plus one socket per exact receiving-owner session.
+      assert.equal(current.descriptors, 6 + sessions.size, details);
       if (initial) {
         assert.deepEqual([current.pid, current.generation], [initial.pid, initial.generation], details);
         assert.deepEqual(firstOpen, initial.attempts[0].openAttempts[0], details);
@@ -117,8 +131,12 @@ export async function statelessColdWait(cluster) {
     assert.deepEqual(replies.map(reply => reply.status), [200, 200]);
     assert.deepEqual(replies.map(reply => reply.text).sort(), ['1', '2']);
     assert.deepEqual(await call(), { status: 200, text: '3' });
-    const { owner, session } = initial.attempts[0].openAttempts[0];
-    console.log(JSON.stringify({event: 'ordinary-cold-owner-wait', owner, session, descriptors: remaining.descriptors,
+    const { owner } = initial.attempts[0].openAttempts[0];
+    const sessions = [...new Map(remaining.attempts.map(row => {
+      const {nodeOwner, session} = row.openAttempts[0];
+      return [nodeOwner, {nodeOwner, session}];
+    })).values()];
+    console.log(JSON.stringify({event: 'ordinary-cold-owner-wait', owner, sessions, descriptors: remaining.descriptors,
       generation: remaining.generation, prepared: remaining.attempts.length, survivors: replies.map(reply => reply.text)}));
   } finally {
     await rm(gate, { force: true });
