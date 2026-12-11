@@ -43,6 +43,18 @@ public:
     return kj::mv(ready).exclusiveJoin(exit.addBranch());
   }
 
+  kj::Promise<void> whenExited() { return exit.addBranch(); }
+  kj::Promise<void> startRpc() {
+    auto request = control.rpcEventRequest();
+    request.setEvent(v1::rpc::IngressExecutionControl::RpcEvent::STARTED);
+    return request.send().ignoreResult();
+  }
+  void rpcEvent(v1::rpc::IngressExecutionControl::RpcEvent event, const std::string& code = {}) {
+    auto request = control.rpcEventRequest();
+    request.setEvent(event); request.setCode(code.c_str());
+    background.add(request.send().ignoreResult().attach(shared_from_this()));
+  }
+
   // An open refusal is interpreted by CONTROL, never turned into a retry here.
   kj::Promise<IngressFailureResolution> openingFailure(const kj::Exception& error) {
     return classify(true, 0, error);

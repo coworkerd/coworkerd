@@ -195,5 +195,22 @@ private:
   std::function<void()> accepted;
 };
 
+// A prepared compatibility target: wrapping it never allocates a second call.
+class PreparedRpcDispatcher final: public rpc::EventDispatcher::Server {
+public:
+  PreparedRpcDispatcher(capnp::Capability::Client target, rpc::JsRpcSession::Client session)
+      : target(kj::mv(target)), session(kj::mv(session)) {}
+  kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override {
+    KJ_REQUIRE(!used, "prepared RPC session already consumed"); used = true;
+    context.getResults().setTopLevel(target.castAs<rpc::JsRpcTarget>());
+    context.getResults().setSession(kj::mv(session));
+    return kj::READY_NOW;
+  }
+private:
+  capnp::Capability::Client target;
+  rpc::JsRpcSession::Client session;
+  bool used = false;
+};
+
 }  // namespace binding_rpc
 }  // namespace coworkerd

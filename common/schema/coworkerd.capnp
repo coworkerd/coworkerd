@@ -1376,6 +1376,13 @@ interface IngressExecutionControl {
       -> (http :HttpService);
   responseDone @2 (observedAtNanos :Int64, completedAtUnixMs :UInt64) -> (accepted :Bool);
   lateFailure @3 (type :FailureType, detail :Text, completedAtUnixMs :UInt64, code :Text) -> (accepted :Bool);
+  rpcEvent @4 (event :RpcEvent, code :Text) -> ();
+  enum RpcEvent {
+    started @0;
+    call @1;
+    released @2;
+    failed @3;
+  }
   enum FailureType {
     failed @0;
     overloaded @1;
@@ -1404,6 +1411,7 @@ interface SelectedIngress {
   prepare @2 (ticket :UInt64, transport :IngressExecutionTransport) -> (result :Preparation, http :HttpService, control :IngressExecutionControl) $Cxx.allowCancellation;
   binding @3 (ticket :UInt64, transport :IngressExecutionTransport) -> (dispatcher :EventDispatcher) $Cxx.allowCancellation;
   bindingBootstrap @4 () -> (bootstrap :ThreadedBootstrap);
+  bindingFailure @5 (code :Text) -> ();
   enum Preparation {
     compatibility @0;
     native @1;

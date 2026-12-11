@@ -9907,7 +9907,27 @@ public:
       std::shared_ptr<AdmissionSlot> slot, std::string target)
       : server(server), headers(headers), slot(std::move(slot)), target(std::move(target)) {}
   kj::Promise<void> watchExit() override {
-    return slot->process->onExit().exclusiveJoin(server.whenLeaseExpires(slot->deadline, slot->requestLease));
+    return slot->process->onExit().exclusiveJoin(server.whenLeaseExpires(slot->deadline, slot->requestLease))
+        .catch_([this](kj::Exception&& error) -> kj::Promise<void> {
+      ended = error.clone();
+      if (rpcStarted && rpcFailureCode(error) == "LEASE_EXPIRED") server.observeRpcFailure("LEASE_EXPIRED");
+      return kj::mv(error);
+    });
+  }
+  void rpcEvent(coworkerd::ExecutionRpcEvent event, const std::string& code) override {
+    using Event = coworkerd::ExecutionRpcEvent;
+    switch (event) {
+      case Event::STARTED:
+        KJ_REQUIRE(!rpcStarted && !rpcReleased, "RPC session was already started");
+        KJ_IF_SOME(error, ended) { kj::throwFatalException(error.clone()); }
+        rpcStarted = true; server.observeRpcSession(false); server.observeRpcProxied(); break;
+      case Event::CALL:
+        KJ_REQUIRE(rpcStarted && !rpcReleased); server.observeRpcCall(false); break;
+      case Event::RELEASED:
+        KJ_REQUIRE(rpcStarted && !rpcReleased); rpcReleased = true; server.observeRpcReleased(); break;
+      case Event::FAILED:
+        KJ_REQUIRE(rpcStarted); server.observeRpcFailure(code); break;
+    }
   }
   kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure value) override {
     server.drainExecutionReports();
@@ -9950,6 +9970,8 @@ private:
   const kj::HttpHeaderTable& headers;
   std::shared_ptr<AdmissionSlot> slot;
   std::string target;
+  kj::Maybe<kj::Exception> ended;
+  bool rpcStarted = false, rpcReleased = false;
 };
 
 class BindingBootstrap final: public rpc::ThreadedBootstrap::Server {
@@ -9976,6 +9998,8 @@ public:
     capnp::JsonCodec json; json.setRejectUnknownFields(true);
     json.decode(kj::StringPtr(selected->binding->c_str()), descriptor);
     const auto target = std::string(descriptor.getWorkerId().cStr()) + "@" + descriptor.getVersionId().cStr();
+    const auto startedAt = monotonicTimeMs();
+    bool nativeOpened = false;
     auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
         -> kj::Promise<OpenEvent> {
       auto grant = server.releaseBindingExecution(preparation);
@@ -9991,14 +10015,27 @@ public:
         server.drainExecutionReports();
         co_return co_await kj::Promise<OpenEvent>(error.clone());
       }
+      nativeOpened = true;
       co_return OpenEvent{nullptr, kj::READY_NOW};
     };
     BindingDispatch::Dispatched result;
     if (server.perCallForTest()) {
       auto props = co_await fallbackProps();
-      co_await openBinding(descriptor.asReader(), pathTiming("binding"), result, true, std::move(props));
+      co_await openBinding(descriptor.asReader(), pathTiming("binding"), result, !selected->bindingRpc, std::move(props));
     } else {
-      co_await openBinding(descriptor.asReader(), pathTiming("binding"), result, true, {}, localOpen, std::move(fallbackProps));
+      co_await openBinding(descriptor.asReader(), pathTiming("binding"), result, !selected->bindingRpc, {}, localOpen, std::move(fallbackProps));
+    }
+    if (selected->bindingRpc) {
+      if (nativeOpened) {
+        recordRpcBinding(descriptor.asReader(), startedAt, descriptor.getExpiresAtMonotonicMs());
+      } else {
+        auto done = kj::newPromiseAndFulfiller<void>();
+        auto target = co_await finishRpcTarget(descriptor.asReader(), std::move(result), kj::mv(done.fulfiller), startedAt);
+        auto session = done.promise.then([] { return rpc::JsRpcSession::Client(nullptr); },
+            [](kj::Exception&&) { return rpc::JsRpcSession::Client(nullptr); });
+        co_return rpc::EventDispatcher::Client(kj::heap<coworkerd::binding_rpc::PreparedRpcDispatcher>(
+            kj::mv(target), rpc::JsRpcSession::Client(kj::mv(session))));
+      }
     }
     co_return kj::mv(result.dispatcher);
   }
@@ -10323,17 +10360,37 @@ public:
     capnp::JsonCodec json;
     json.setRejectUnknownFields(true);
     json.decode(envelope, descriptor);
-    // An object's call to an object starts a call tree of its own, so its envelope names no deadline: the capability
-    // then lives as long as a root's lease, which is what the request path gives such a tree (DurableDispatch).
-    const double presented = descriptor.getExpiresAtMonotonicMs();
-    const double deadline = presented > 0 ? presented : server.rootDeadline();
-    const bool durableCall = descriptor.hasDurableObject();
     const auto startedAt = monotonicTimeMs();
     BindingDispatch::Dispatched out;
     co_await openBinding(descriptor.asReader(), std::move(timing), out, false, std::move(nativeProps));
+    co_return co_await finishRpcTarget(descriptor.asReader(), std::move(out), kj::mv(done), startedAt);
+  }
+
+  kj::Promise<capnp::Capability::Client> finishRpcTarget(rpc::BindingDescriptor::Reader descriptor,
+      BindingDispatch::Dispatched out, kj::Own<kj::PromiseFulfiller<void>> done, double startedAt) {
+    const double presented = descriptor.getExpiresAtMonotonicMs();
+    const double deadline = presented > 0 ? presented : server.rootDeadline();
+    const bool durableCall = descriptor.hasDurableObject();
     auto started = out.dispatcher.jsRpcSessionRequest(capnp::MessageSize{4, 0}).send();
     server.observeRpcSession(durableCall);
     server.observeRpcProxied();
+    recordRpcBinding(descriptor, startedAt, deadline);
+    // The lease: a capability the target returned is the caller's for as long as the call tree lives, and no longer.
+    // The lease running out is a failure of this call tree's capabilities, counted once under its own code.
+    auto revoked = server.whenLeaseExpires(deadline, server.requestLeaseFor(descriptor.getParentInvocationId().cStr()))
+        .catch_([&server = server](kj::Exception&& error) -> kj::Promise<void> {
+      server.observeRpcFailure(rpcFailureCode(error));
+      return kj::Promise<void>(kj::mv(error));
+    });
+    co_return capnp::membrane(capnp::Capability::Client(started.getTopLevel()),
+        kj::refcounted<LeaseMembrane>(kj::mv(revoked), [&server = server, durableCall]() {
+          server.observeRpcCall(durableCall);
+        }, started.getSession(), kj::mv(out.ready), kj::mv(done), [&server = server]() { server.observeRpcReleased(); },
+        [&server = server](const std::string& code) { server.observeRpcFailure(code); }));
+  }
+
+  void recordRpcBinding(rpc::BindingDescriptor::Reader descriptor, double startedAt, double deadline) {
+    const bool durableCall = descriptor.hasDurableObject();
     // One [rpc] line per method call of a Binding, in the shape of a [do] line: who called, what it is addressed to
     // and how long the target's own capability took to come back.
     std::cout << std::setprecision(17) << "[rpc] {\"nodeId\":\"" << jsonEscape(server.placementConfig().serverId)
@@ -10348,18 +10405,6 @@ public:
               << "\",\"elapsedMs\":" << monotonicTimeMs() - startedAt
               << ",\"expiresAtMonotonicMs\":" << deadline
               << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
-    // The lease: a capability the target returned is the caller's for as long as the call tree lives, and no longer.
-    // The lease running out is a failure of this call tree's capabilities, counted once under its own code.
-    auto revoked = server.whenLeaseExpires(deadline, server.requestLeaseFor(descriptor.getParentInvocationId().cStr()))
-        .catch_([&server = server](kj::Exception&& error) -> kj::Promise<void> {
-      server.observeRpcFailure(rpcFailureCode(error));
-      return kj::Promise<void>(kj::mv(error));
-    });
-    co_return capnp::membrane(capnp::Capability::Client(started.getTopLevel()),
-        kj::refcounted<LeaseMembrane>(kj::mv(revoked), [&server = server, durableCall]() {
-          server.observeRpcCall(durableCall);
-        }, started.getSession(), kj::mv(out.ready), kj::mv(done), [&server = server]() { server.observeRpcReleased(); },
-        [&server = server](const std::string& code) { server.observeRpcFailure(code); }));
   }
 
 
@@ -10422,6 +10467,7 @@ public:
         }()), rpcServer(kj::cp(bootstrap)) {}
 
   rpc::ThreadedBootstrap::Client compatibility() override { return kj::cp(bootstrap); }
+  void observeRpcFailure(const std::string& code) override { preparation->observeRpcFailure(code); }
   kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       coworkerd::IngressAttemptOpener& opener, FallbackProps props) override {

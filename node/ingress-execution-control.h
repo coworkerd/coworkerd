@@ -11,6 +11,8 @@
 
 namespace coworkerd {
 
+enum class ExecutionRpcEvent { STARTED, CALL, RELEASED, FAILED };
+
 struct IngressExecutionFailure {
   bool opening;
   uint16_t responseStatus;
@@ -36,6 +38,9 @@ public:
   virtual kj::Promise<IngressFailureResolution> failure(IngressExecutionFailure value) = 0;
   virtual void responseDone(int64_t observedAtNanos, uint64_t completedAtUnixMs) = 0;
   virtual void lateFailure(IngressExecutionFailure value, uint64_t completedAtUnixMs) = 0;
+  virtual void rpcEvent(ExecutionRpcEvent, const std::string&) {
+    KJ_FAIL_REQUIRE("this preparation does not support JS RPC");
+  }
 };
 
 // Includes bounded failure text and the RPC server/control-block overhead.

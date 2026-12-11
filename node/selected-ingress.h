@@ -84,6 +84,7 @@ struct SelectedIngressRequest {
   std::shared_ptr<IngressAttemptMailbox> attempts = std::make_shared<IngressAttemptMailbox>();
   // Binding descriptors are owned metadata; native props stay on their loop.
   std::optional<std::string> binding;
+  bool bindingRpc = false;
 };
 
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
@@ -195,6 +196,7 @@ public:
   using FallbackProps = std::function<kj::Promise<Props>()>;
   virtual ~BindingPreparationOwner() noexcept(false) = default;
   virtual v1::rpc::ThreadedBootstrap::Client compatibility() = 0;
+  virtual void observeRpcFailure(const std::string&) = 0;
   virtual kj::Promise<v1::rpc::EventDispatcher::Client> prepareBinding(
       std::shared_ptr<const SelectedIngressRequest>, IngressAttemptOpener&, FallbackProps) = 0;
 };
