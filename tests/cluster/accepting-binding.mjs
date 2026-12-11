@@ -160,6 +160,7 @@ export async function acceptingBindingUpgrade(cluster) {
     import { DurableObject } from 'cloudflare:workers';
     export class Socket extends DurableObject {
       fetch(request) {
+        if (new URL(request.url).pathname === '/plain-object') return new Response('plain-body', { status: 201 });
         const [client, server] = Object.values(new WebSocketPair());
         if (new URL(request.url).pathname === '/hibernate') this.ctx.acceptWebSocket(server);
         else {
@@ -176,7 +177,15 @@ export async function acceptingBindingUpgrade(cluster) {
       if (mode === 'ready') return new Response('ready');
       const target = mode === 'service' || mode === 'plain' ? env.CHILD : env.OBJECT.getByName(mode);
       const answer = await target.fetch('https://upgrade.test/' + mode, { headers: { Upgrade: 'websocket' } });
-      if (mode === 'plain') return Response.json({ status: answer.status, text: await answer.text() });
+      if (mode === 'plain' || mode === 'plain-object') {
+        const text = JSON.stringify({ status: answer.status, text: await answer.text() });
+        if (mode === 'plain') return new Response(text);
+        return new Response(new ReadableStream({ async start(controller) {
+          controller.enqueue(new TextEncoder().encode(text));
+          await scheduler.wait(5000);
+          controller.close();
+        } }));
+      }
       const socket = answer.webSocket;
       socket.accept();
       let timeout;
@@ -200,17 +209,36 @@ export async function acceptingBindingUpgrade(cluster) {
     const reply = await fetch(url + '/ready', { signal: cluster.signal });
     assert.equal(reply.status, 200); assert.equal(await reply.text(), 'ready');
   });
-  for (const mode of ['service', 'object', 'hibernate', 'plain']) {
+  for (const mode of ['service', 'object', 'hibernate', 'plain', 'plain-object']) {
+    const ordinary = mode.startsWith('plain');
     const seen = new Set();
     for (let round = 0; round < 32 && seen.size < 2; ++round) {
       const before = (await cluster.state(node)).executions.reduce((n, row) => Math.max(n, row.sequence), 0);
       const response = await fetch(url + '/' + mode, { headers: { connection: 'close' },
         signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(15000)]) });
-      assert.equal(response.status, 200, await response.clone().text());
+      assert.equal(response.status, 200);
       const loop = Number(response.headers.get('x-coworkerd-forwarding-loop'));
       assert.ok(loop === 0 || loop === 1);
-      assert.deepEqual(await response.json(), { status: mode === 'plain' ? 201 : 101,
-        text: mode === 'plain' ? 'plain-body' : mode + ':one-message' });
+      let answer;
+      if (mode === 'plain-object') {
+        const reader = response.body.getReader();
+        const first = await reader.read();
+        assert.equal(first.done, false);
+        let finished = false;
+        const tail = reader.read().then(value => { finished = true; return value; });
+        await eventually('ordinary DO upgrade releases admission while its parent still streams', async () => {
+          const state = await cluster.state(node);
+          const child = state.executions.find(row => row.sequence > before && row.kind === 'durable');
+          assert.ok(child && child.httpStatus === 201, JSON.stringify(child));
+          for (const entry of state.processes.entries.filter(entry => entry.durable))
+            assert.equal(entry.admissionInFlight, 0, JSON.stringify(entry));
+          assert.equal(finished, false, 'the parent response must remain open during the admission check');
+        }, { timeout: 3000, interval: 50 });
+        assert.equal((await tail).done, true);
+        answer = JSON.parse(new TextDecoder().decode(first.value));
+      } else answer = await response.json();
+      assert.deepEqual(answer, { status: ordinary ? 201 : 101,
+        text: ordinary ? 'plain-body' : mode + ':one-message' });
       await eventually('the upgrade reuses one prepared Binding execution', async () => {
         const state = await cluster.state(node);
         const parent = state.executions.find(row => row.sequence > before && row.kind === 'ingress');
@@ -222,11 +250,76 @@ export async function acceptingBindingUpgrade(cluster) {
         assert.equal(row.openAttempts[0].outcome, 'prepared', JSON.stringify(row));
         assert.equal(row.openAttempts[0].nodeOwner, loop + 1, JSON.stringify(row));
         assert.equal(row.dispatched, true, JSON.stringify(row));
-        assert.equal(row.httpStatus, mode === 'plain' ? 201 : 101, JSON.stringify(row));
+        assert.equal(row.httpStatus, ordinary ? 201 : 101, JSON.stringify(row));
         for (const entry of state.processes.entries) assert.equal(entry.admissionInFlight, 0);
       });
       seen.add(loop);
     }
     assert.equal(seen.size, 2, `${mode} upgrade receiving owners: ${[...seen]}`);
+  }
+}
+
+
+// The child's response ends immediately. Its waitUntil still needs the live
+// ingress tree after 30 seconds, while that ingress is streaming to the client.
+export async function acceptingBindingTreeLease(cluster) {
+  const node = cluster.nodes[0];
+  const tenant = await cluster.tenant('accepting-binding-tree-lease');
+  await cluster.deploy(tenant, 'child', `
+    import { DurableObject } from 'cloudflare:workers';
+    export class Ledger extends DurableObject {
+      async fetch(request) {
+        if (request.method === 'PUT') {
+          await this.ctx.storage.put('done', true);
+          return new Response(null, { status: 204 });
+        }
+        return Response.json(Array.from((await this.ctx.storage.list()).keys()));
+      }
+    }
+    export default { fetch(request, env, ctx) {
+      const ledger = env.LEDGER.getByName('tree');
+      if (new URL(request.url).pathname === '/check') return ledger.fetch('https://ledger.test/');
+      ctx.waitUntil((async () => {
+        await scheduler.wait(32000);
+        const answer = await ledger.fetch('https://ledger.test/', { method: 'PUT' });
+        if (answer.status !== 204) throw new Error('background marker was refused');
+      })());
+      return new Response('child-response');
+    } };
+  `, { wrangler: { durable_objects: { bindings: [{ name: 'LEDGER', class_name: 'Ledger' }] },
+    migrations: [{ tag: 'v1', new_sqlite_classes: ['Ledger'] }] } });
+  await cluster.deploy(tenant, 'parent', `export default { async fetch(request, env) {
+    if (new URL(request.url).pathname.endsWith('/ready')) return new Response('ready');
+    const answer = await env.CHILD.fetch('https://child.test/start');
+    if (await answer.text() !== 'child-response') throw new Error('child did not answer');
+    return new Response(new ReadableStream({ async start(controller) {
+      const encoder = new TextEncoder();
+      controller.enqueue(encoder.encode('started\\n'));
+      await scheduler.wait(35000);
+      const markers = await env.CHILD.fetch('https://child.test/check');
+      controller.enqueue(encoder.encode(await markers.text()));
+      controller.close();
+    } }));
+  } };`, { wrangler: { services: [{ binding: 'CHILD', service: 'child' }] } });
+  const url = cluster.urls[node] + '/' + tenant.name + '/parent';
+  await eventually('tree-lease parent is published', async () => {
+    assert.equal(await (await fetch(url + '/ready', { signal: cluster.signal })).text(), 'ready');
+  });
+  const before = (await cluster.state(node)).executions.reduce((n, row) => Math.max(n, row.sequence), 0);
+  const start = performance.now();
+  const response = await fetch(url, { headers: { connection: 'close' },
+    signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(45000)]) });
+  assert.equal(response.status, 200);
+  const loop = Number(response.headers.get('x-coworkerd-forwarding-loop'));
+  assert.ok(loop === 0 || loop === 1);
+  assert.equal(await response.text(), 'started\n["done"]');
+  assert.ok(performance.now() - start >= 35000);
+  const state = await cluster.state(node);
+  const child = state.executions.filter(row => row.sequence > before && row.target === tenant.name + '/child@v1');
+  assert.equal(child.length, 2, JSON.stringify(child));
+  for (const row of child) {
+    assert.equal(row.openAttempts?.length, 1, JSON.stringify(row));
+    assert.equal(row.openAttempts[0].nodeOwner, loop + 1, JSON.stringify(row));
+    assert.equal(row.openAttempts[0].outcome, 'prepared', JSON.stringify(row));
   }
 }

@@ -766,7 +766,7 @@ void evictedRegistration() {
 int main(int argc, char** argv) {
   if (argc == 2 && kj::StringPtr(argv[1]) == "binding-drain") { bindingDrainDuringOpen(); return 0; }
   if (argc == 2 && kj::StringPtr(argv[1]) == "durable-sql") {
-    durableSqlGrant(0); durableSqlGrant(1); durableSqlGrant(2); durableSqlGrant(3); durableSqlGrant(4); return 0;
+    durableSqlGrant(0); durableSqlGrant(1); durableSqlGrant(2); durableSqlGrant(3); durableSqlGrant(4); durableSqlGrant(5); return 0;
   }
   if (argc == 2 && kj::StringPtr(argv[1]) == "durable") {
     runGrant(1, false, false, false, true, true);
