@@ -2461,11 +2461,19 @@ struct DurableLogChannelTest {
     close(28, 16384);
     call.finish();
     call = send("fourth-definition");
-    bool namespaceActive = true;
-    log.setNamespaceHook([&](const std::string&) { return namespaceActive; });
+    const auto applied = [&](const char* status) {
+      log.setCatalog({std::make_shared<const DeploymentState::NamespaceOwners>(DeploymentState::NamespaceOwners{
+          {ns, {.tenant = "tenant", .className = "Root", .status = status}}}),
+          std::make_shared<const TenantView::StorageQuotas>(TenantView::StorageQuotas{{"small", 4096}})});
+    };
+    KJ_REQUIRE(log.catalog.active(ns) && log.catalog.quotaBytes("small") == 0, "without a catalog nothing is refused");
+    applied("active");
+    KJ_REQUIRE(log.catalog.active(ns) && !log.catalog.active(std::string(64, 'f')));
+    KJ_REQUIRE(log.catalog.quotaBytes("small") == 4096 &&
+        log.catalog.quotaBytes("other") == TenantQuotas{}.durableObjectBytes);
     open(26);
     expectReply(7, 26, 0);
-    namespaceActive = false;
+    applied("deleting");
     KJ_REQUIRE(log.drainThreadedNamespaces({ns}).empty());
     expectReply(6, 26);
     close(26, 16384);
@@ -2475,7 +2483,7 @@ struct DurableLogChannelTest {
     expectReply(6, 27);
     close(27, 16384);
     KJ_REQUIRE(log.drainThreadedNamespaces({ns}) == std::vector<std::string>{ns});
-    namespaceActive = true;
+    log.setCatalog({});
 
     open(29, 1);
     std::string broken(1, '\x03');

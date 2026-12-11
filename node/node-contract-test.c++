@@ -2235,8 +2235,15 @@ void ingressRoutingPublication() {
     // Release the reader even if reload throws. It acquired the old view
     // before this write and retains it until after the next view is acquired.
     auto unblock = kj::defer([&] { published.count_down(); });
+    uint32_t applied = 0;
+    deployment->onApplied([&]() {
+      ++applied;
+      KJ_REQUIRE(deployment->state().worker(child)->version->versionId == "v2");
+    });
     writeManifest("v2");
     deployment->reload();
+    KJ_REQUIRE(applied == 1);
+    deployment->onApplied({});
   }
   reader.join();
   KJ_REQUIRE(oldSelection.kind == Kind::SELECTED && oldSelection.pins->at(child).versionId == "v1",
@@ -3739,6 +3746,38 @@ void outboundInvocationIdentity() {
   KJ_REQUIRE(!leases.find("policy")->outboundPolicy, "a new publication never recovers an old role");
 }
 
+// What the durable log is handed of the desired state: maps that stay as they are while the node goes on.
+void publishedCatalog() {
+  TenantView view;
+  TenantRecord small, plain;
+  small.name = "small";
+  small.quotas.durableObjectBytes = 4096;
+  plain.name = "plain";
+  KJ_REQUIRE(view.storageQuotas()->empty());
+  view.update({{"small", small}, {"plain", plain}, {"bare", std::nullopt}}, 1, true);
+  const auto quotas = view.storageQuotas();
+  KJ_REQUIRE(*quotas == TenantView::StorageQuotas({{"small", 4096}, {"plain", TenantQuotas{}.durableObjectBytes}}));
+  small.status = "deleting";
+  view.update({{"small", small}, {"plain", plain}}, 2, true);
+  KJ_REQUIRE(view.storageQuotas() == quotas, "nothing of it changed");
+  view.update({{"plain", plain}}, 3, true);
+  KJ_REQUIRE(!view.storageQuotas()->contains("small") && quotas->at("small") == 4096);
+
+  DeploymentState state;
+  const std::string id(64, 'a');
+  const auto namespaces = [&](const char* status) {
+    state.apply({{deploymentNamespacesKey("customer/app"), namespacesStateJson({{"Room", {id, status, 8}}})}}, false,
+        state.revision() + 1);
+  };
+  KJ_REQUIRE(state.namespaceOwners()->empty() && !state.namespaceOwner(id));
+  namespaces("active");
+  const auto owners = state.namespaceOwners();
+  KJ_REQUIRE(owners == state.namespaceOwners() && owners->at(id).active() && owners->at(id).tenant == "customer" &&
+      owners->at(id).shards == 8 && state.namespaceOwner(id)->className == "Room");
+  namespaces("deleting");
+  KJ_REQUIRE(!state.namespaceOwner(id)->active() && !state.namespaceOwners()->at(id).active() && owners->at(id).active());
+}
+
 void outboundAttachmentLifetime() {
   TenantView view;
   TenantRecord record;
@@ -3796,6 +3835,7 @@ int main(int argc, char* argv[]) {
   KJ_REQUIRE(argc == 2);
   const std::string_view name(argv[1]);
   if (name == "outbound-attachment-lifetime") outboundAttachmentLifetime();
+  else if (name == "published-catalog") publishedCatalog();
   else if (name == "outbound-invocation-identity") outboundInvocationIdentity();
   else if (name == "request-counters") requestCounters();
   else if (name == "native-config") nativeConfig();

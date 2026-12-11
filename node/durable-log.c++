@@ -2720,7 +2720,7 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
           markRepair(*object, reason);
         }
       }
-      const bool fenced = (hooks.namespaceActive && !hooks.namespaceActive(object->namespaceId)) ||
+      const bool fenced = !catalog.active(object->namespaceId) ||
           (facetId == 0 && object->definitionDrainDeadline != kj::none);
       const bool authorized = object->state == ObjectState::LOCAL && !fenced && !epochChanging;
       std::string opened;
@@ -3248,8 +3248,8 @@ void DurableLog::takeRecord(Channel& channel, LogRecord&& record, uint64_t reque
   // The tenant's durableObjectBytes quota: only the write is refused, and only while the tenant is over it. What the
   // tenant holds is what the nodes published of their own objects (every hour), so this is approximate by design --
   // it bounds the storage, it does not account for it.
-  if (hooks.tenantQuotaBytes && !object->tenant.empty()) {
-    const auto quota = hooks.tenantQuotaBytes(object->tenant);
+  if (!object->tenant.empty()) {
+    const auto quota = catalog.quotaBytes(object->tenant);
     if (quota && tenantBytes(object->tenant) > quota && !nonGrowing) {
       ++quotaRefusals;
       log("quota-exceeded", "\"tenant\":" + quote(object->tenant) + ",\"bytes\":\"" +
@@ -8958,16 +8958,23 @@ kj::Promise<void> DurableLog::readPositions(bool slice) {
 
 
 // ---- Durable Object storage per tenant (the durableObjectBytes quota) ----
-// Whether a namespace still counts: a deleted class's or a deleted database's objects are not served any more.
-bool DurableLog::namespaceCounts(const std::string& namespaceId) const {
-  return !hooks.namespaceActive || hooks.namespaceActive(namespaceId);
+bool DurableLog::Catalog::active(const std::string& namespaceId) const {
+  if (!namespaces) return true;
+  const auto found = namespaces->find(namespaceId);
+  return found != namespaces->end() && found->second.active();
+}
+
+uint64_t DurableLog::Catalog::quotaBytes(const std::string& tenant) const {
+  if (!storageQuotas) return 0;
+  const auto found = storageQuotas->find(tenant);
+  return found != storageQuotas->end() ? found->second : TenantQuotas{}.durableObjectBytes;
 }
 
 uint64_t DurableLog::tenantBytesHere(const std::string& tenant) const {
   uint64_t bytes = 0;
   for (const auto& [name, object] : objects) {
     if (object.tenant != tenant || object.state == ObjectState::GONE) continue;
-    if (!namespaceCounts(object.namespaceId)) continue;
+    if (!catalog.active(object.namespaceId)) continue;
     bytes += object.bytes;
   }
   return bytes;
@@ -9030,7 +9037,7 @@ kj::Promise<void> DurableLog::publishUsage() {
   std::map<std::string, uint64_t> mine;
   for (const auto& [name, object] : objects) {
     if (object.tenant.empty() || object.state == ObjectState::GONE) continue;
-    if (!namespaceCounts(object.namespaceId)) continue;
+    if (!catalog.active(object.namespaceId)) continue;
     mine[object.tenant] += object.bytes;
   }
   build.finish(objects.size());
@@ -10682,7 +10689,7 @@ std::string DurableLog::json(const std::string& alarms) const {
     std::map<std::string, std::tuple<std::string, uint64_t, uint64_t>> byNamespace;  // tenant, objects, bytes
     std::map<std::string, std::set<uint32_t>> shardsOf;
     for (const auto& [name, object] : objects) {
-      if (object.state == ObjectState::GONE || !namespaceCounts(object.namespaceId)) continue;
+      if (object.state == ObjectState::GONE || !catalog.active(object.namespaceId)) continue;
       auto& entry = byNamespace[object.namespaceId];
       if (std::get<0>(entry).empty()) std::get<0>(entry) = object.tenant;
       ++std::get<1>(entry);
@@ -10721,7 +10728,7 @@ std::string DurableLog::json(const std::string& alarms) const {
       first = false;
       out << "{\"tenant\":" << quote(tenant) << ",\"bytesHere\":\"" << tenantBytesHere(tenant)
           << "\",\"bytes\":\"" << tenantBytes(tenant) << "\",\"quotaBytes\":\""
-          << (hooks.tenantQuotaBytes ? hooks.tenantQuotaBytes(tenant) : 0) << "\"}";
+          << catalog.quotaBytes(tenant) << "\"}";
     }
   }
   out << "]},\"settings\":{\"confirmTimeoutMs\":" << settings.config.confirmTimeoutMs << ",\"recoverTimeoutMs\":"

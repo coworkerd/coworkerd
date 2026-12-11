@@ -2923,11 +2923,6 @@ public:
       return std::nullopt;
     return owner;
   }
-  // The tenant's quotas as its record holds them (the defaults when it has none).
-  coworkerd::TenantQuotas tenantQuotas(const std::string& tenant) const {
-    const auto* record = tenants ? tenants->tenant(tenant) : nullptr;
-    return record ? record->quotas : coworkerd::TenantQuotas{};
-  }
   // How many shards the class's namespace has (fixed when it was made).
   uint32_t durableShardCount(const std::string& workerId, const std::string& className) const {
     const auto* space = desiredState.state().durableNamespace(workerId, className);
@@ -13150,19 +13145,21 @@ int run(Launch launch) {
   }, [&server](const std::string& ns, uint32_t shard) {
     const auto owner = server.namespaceOwner(ns);return owner && owner->active() && shard < owner->shards;
   }, [&shards](const std::string& ns, uint32_t shard) { return shards.heldShardEpoch(ns, shard); });
-  // Firing an alarm is a request to the object, so it needs the dispatcher; the quota is the tenant's record.
+  // Firing an alarm is a request to the object, so it needs the dispatcher.
   alarmSchedule.setAlarmSchedulingHooks([&server](const std::string& ns) { return alarmNamespaceStatus(server, ns); },
       [&server](const coworkerd::DurableAlarm& alarm) { return server.durableProcessFor(alarm.namespaceId + "/" + alarm.objectId); });
   alarmSchedule.setAlarmHook([&durable, &server, &shards, &durableLog, &alarmSchedule, &httpOverCapnpFactory, &headerTable](coworkerd::DurableAlarm alarm) {
     return fireDurableAlarm(durable, server, shards, durableLog, alarmSchedule, httpOverCapnpFactory, *headerTable, std::move(alarm));
   });
-  durableLog.setQuotaHook([&server](const std::string& tenant) {
-    return server.tenantQuotas(tenant).durableObjectBytes;
-  });
-  durableLog.setNamespaceHook([&server](const std::string& namespaceId) {
-    auto owner = server.namespaceOwner(namespaceId);
-    return owner && owner->active();
-  });
+  // The log judges opens and writes by the namespaces and quotas published here.
+  auto publishCatalog = [&logPort, &desiredState, &tenantView,
+      published = std::optional<std::pair<uint64_t, uint64_t>>()]() mutable {
+    const std::pair current{desiredState->state().namespaceEpoch(), tenantView.epoch()};
+    if (published == current) return;
+    logPort.setCatalog({desiredState->state().namespaceOwners(), tenantView.storageQuotas()});
+    published = current;
+  };
+  publishCatalog();
   server.addStateSection("durableShards", [&shards]() { return shards.json(); });
   server.addStateSection("durableLog", [&durableLog, &alarmSchedule]() { return durableLog.json(alarmSchedule.json()); });
   // Control-plane addresses read alongside members/ in the object store, beside the members' and this node's own.
@@ -13237,9 +13234,11 @@ int run(Launch launch) {
   runtime.setRetiring([&server](const std::string& processId, uint64_t generation) {
     return server.webSockets().goAwayGeneration(processId, generation, "rotation");
   });
-  runtime.setRootMaintenance([&server, &durableLog]() {
+  runtime.setRootMaintenance([&server, &durableLog, &publishCatalog]() {
     auto pending = server.rootMaintenanceRequest();
     if (pending && !pending->empty()) {
+      // The answer relies on the log refusing every further open of these.
+      publishCatalog();
       server.webSockets().goAwayNamespaces(*pending);
       server.rootsMaintained(durableLog.drainThreadedNamespaces(*pending));
     }
@@ -13331,6 +13330,11 @@ int run(Launch launch) {
   }
 
   std::optional<coworkerd::NodeSummaryPublisher> summaryPublisher;
+  desiredState->onApplied([&publishCatalog, &summaryPublisher]() {
+    publishCatalog();
+    if (summaryPublisher) summaryPublisher->notify();
+  });
+  KJ_DEFER(desiredState->onApplied({}));
   // The log works with a copy of the member table. Its records carry the node's epoch, so it follows a re-registration.
   membership->onMembers([&logPort, &membership]() { logPort.setMembers(membership->view()); });
   const auto nodeEpoch = [&membership]() { return std::strtoull(membership->view().epoch.c_str(), nullptr, 10); };
@@ -13357,7 +13361,6 @@ int run(Launch launch) {
     };
     summaryPublisher.emplace(timer, std::move(hooks));
     auto notifySummary = [&summaryPublisher]() { summaryPublisher->notify(); };
-    desiredState->onApplied(notifySummary);
     runtime.onSummaryChange(notifySummary);
     server.onSummaryChange(notifySummary);
     server.addStateSection("stateSummary", [&summaryPublisher]() { return summaryPublisher->json(); });
@@ -13365,7 +13368,6 @@ int run(Launch launch) {
     try { summaryPublisher->publishOnce().wait(waitScope); } catch (...) {}
   }
   KJ_DEFER(if (summaryPublisher) {
-    desiredState->onApplied({});
     runtime.onSummaryChange({});
     server.onSummaryChange({});
   });

@@ -46,6 +46,9 @@ public:
   // The members changed (Membership::onMembers).
   void setMembers(const MemberTable& members) { table.set(members); }
 
+  // The node has applied another state of the catalog. What is asked after this is judged by it.
+  void setCatalog(DurableLog::Catalog applied) { catalog.set(std::move(applied)); }
+
   // The node holds the shard no longer; `shardEpoch` is the epoch that ended (DurableLog::shardGone). Before anybody
   // else can see it, the log has to refuse already: by the lease, by its own fence or because it has stopped.
   void shardGone(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, const std::string& reason,
@@ -68,6 +71,7 @@ private:
   kj::Maybe<kj::ForkedPromise<void>> stopping;
   MailboxSignal heartbeatSettled;
   MailboxValue<MemberTable> table;
+  MailboxValue<DurableLog::Catalog> catalog;
   // Why the log cannot go on.
   kj::PromiseFulfillerPair<void> failed = kj::newPromiseAndFulfiller<void>();
 };

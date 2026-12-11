@@ -459,6 +459,7 @@ foreach(case response unavailable thrown off stalled reservation background-rese
   set_tests_properties(node-outbound-egress-${case} PROPERTIES TIMEOUT 10)
 endforeach()
 add_test(NAME node-outbound-attachment-lifetime COMMAND coworkerd-node-contract-test outbound-attachment-lifetime)
+add_test(NAME node-published-catalog COMMAND coworkerd-node-contract-test published-catalog)
 add_test(NAME node-outbound-invocation-identity COMMAND coworkerd-node-contract-test outbound-invocation-identity)
 add_test(NAME node-admission-credit-lifetime COMMAND coworkerd-node-contract-test admission-credit-lifetime)
 add_test(NAME node-peer-half-close COMMAND coworkerd-node-contract-test peer-half-close)

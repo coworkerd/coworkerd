@@ -2,11 +2,13 @@
 
 #include "config.h"
 #include "coworkerd.capnp.h"
+#include "deployment.h"
 #include "membership.h"
 #include "object-store.h"
 #include "peer-journal.h"
 #include "recovery-gate.h"
 #include "root-objects.h"
+#include "tenants.h"
 
 #include <kj/async-io.h>
 #include <kj/refcount.h>
@@ -340,11 +342,6 @@ public:
     std::function<kj::Promise<DurableTailAnswer>(std::string nodeId, DurableTailAsk ask)> fetchTail;
     std::function<uint64_t(const std::string& namespaceId, uint32_t shard)> knownShardEpoch;
     std::function<kj::Promise<void>(std::string reason)> closeObjects;
-    // The tenant's durableObjectBytes quota (0: none), as this node's deployment state holds it.
-    std::function<uint64_t(const std::string& tenant)> tenantQuotaBytes;
-    // Whether the namespace is still a tenant's active one: a deleted class's or a deleted database's objects are
-    // not served and stop counting against the tenant's storage.
-    std::function<bool(const std::string& namespaceId)> namespaceActive;
     std::function<kj::Promise<std::shared_ptr<DurableTailConnection>>(DurableTailTarget, DurableTailRound)> connectTail;
     // The shipping startup leaves this empty until recovery and durable
     // retirement are available. File operations then go through the worker.
@@ -364,12 +361,19 @@ public:
   // called no object opens under an earlier one. Resolves when the log writes under it, or under a still newer one.
   kj::Promise<void> setNodeEpoch(uint64_t nodeEpoch);
   void setRootGuard(DurableRootGuard& guard) { rootGuard = &guard; }
-  void setQuotaHook(std::function<uint64_t(const std::string& tenant)> hook) {
-    hooks.tenantQuotaBytes = std::move(hook);
-  }
-  void setNamespaceHook(std::function<bool(const std::string& namespaceId)> hook) {
-    hooks.namespaceActive = std::move(hook);
-  }
+  // What the log needs of the desired state this node has applied. The maps are shared and never change. Without one
+  // (tests that build the log alone) every namespace is active, and no tenant has a quota.
+  struct Catalog {
+    std::shared_ptr<const DeploymentState::NamespaceOwners> namespaces;
+    std::shared_ptr<const TenantView::StorageQuotas> storageQuotas;
+
+    // Whether the namespace is still a tenant's active one: a deleted class's or a deleted database's objects are
+    // not served and stop counting against the tenant's storage.
+    bool active(const std::string& namespaceId) const;
+    // The tenant's durableObjectBytes quota (0: none).
+    uint64_t quotaBytes(const std::string& tenant) const;
+  };
+  void setCatalog(Catalog applied) { catalog = std::move(applied); }
   // The membership epoch this node's records carry: the present one at once, if there is one, and then every other.
   void setNodeEpochHook(std::function<void(uint64_t nodeEpoch)> hook) {
     nodeEpochHook = std::move(hook);
@@ -1106,7 +1110,6 @@ private:
 
   // The object's size from its databases, and the single-object limit judged on it.
   void sized(Object& object);
-  bool namespaceCounts(const std::string& namespaceId) const;
 
   void alarmReported(const std::string& objectName, uint32_t facetId, uint64_t atUnixMs);
 
@@ -1235,6 +1238,7 @@ private:
   kj::Timer& timer;
   kj::LowLevelAsyncIoProvider& lowLevel;
   MemberTable membership;
+  Catalog catalog;
   Hooks hooks;
 
   // The epoch the log writes under, and the newest one it was told of, which it is changing to when they differ.

@@ -230,7 +230,7 @@ kj::Promise<void> DatabaseSeed::run(std::shared_ptr<Job> job) {
     object.shardEpoch = job->owner.epoch; object.shard = 0; object.state = DurableLog::ObjectState::REBUILDING; object.snapshotVersion = 1; object.recoveryManifestRevision = 0;
     DurableLog::Facet facet; facet.facetId = 0; facet.databaseBytes = expected.bytes; object.facets.emplace(0, facet); object.bytes = expected.bytes;
     KJ_REQUIRE(!log.settings.config.objectBytes || expected.bytes <= log.settings.config.objectBytes, "seed image exceeds object byte limit");
-    const auto quota = log.hooks.tenantQuotaBytes ? log.hooks.tenantQuotaBytes(input.tenant) : 0;
+    const auto quota = log.catalog.quotaBytes(input.tenant);
     KJ_REQUIRE(!quota || expected.bytes + log.tenantBytes(input.tenant) <= quota, "seed image exceeds tenant byte quota");
     log.objects.emplace(objectName, std::move(object));
     auto release = kj::defer([&]() {
