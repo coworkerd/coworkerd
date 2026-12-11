@@ -1884,13 +1884,7 @@ public:
     auto proc = co_await runtime.summarySnapshot();
     const auto& ds = desiredState.state();
     const auto& mv = membership.view();
-    std::ostringstream fp;
-    fp << serverBinarySha256 << '|'
-       << ds.revision() << ':' << ds.generation() << ':' << ds.workers().size() << ':'
-       << ds.validCount() << ':' << ds.invalidWorkerCount() << ':' << ds.routes().size() << ':'
-       << ds.effectiveRouteCount() << ':' << (desiredState.watchConnected() ? 1 : 0) << '|'
-       << (drain.draining ? 1 : 0) << ':' << drain.phase << '|'
-       << proc.fingerprint;
+    std::string fp = summaryFingerprint();
     std::ostringstream body;
     body << "{\"nodeId\":\"" << jsonEscape(serverConfig.serverId)
          << "\",\"epoch\":\"" << jsonEscape(mv.epoch)
@@ -1915,7 +1909,7 @@ public:
          << ",\"sandbox\":" << proc.sandboxJson
          << ",\"rotation\":" << proc.rotationJson
          << "}";
-    co_return coworkerd::BuiltNodeSummary{fp.str(), body.str()};
+    co_return coworkerd::BuiltNodeSummary{std::move(fp), body.str()};
   }
   // POST /__coworkerd/drain: the same as the first SIGTERM.
   void requestDrain(const std::string& trigger) { if (drainRequested) drainRequested(trigger); }

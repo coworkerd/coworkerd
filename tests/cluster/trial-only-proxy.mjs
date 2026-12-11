@@ -15,7 +15,7 @@ const stats = {
 for (const { port, host, targetPort } of targets) {
   const server = createServer((req, res) => {
     const pathname = (req.url ?? '').split('?')[0];
-    if (req.method !== 'POST' || pathname !== '/__coworkerd/trial') {
+    if (req.method !== 'POST' || pathname !== '/__coworkerd/trial-load') {
       ++stats.blockedRequests;
       stats.blocked.push({ target: host, method: req.method, url: req.url });
       res.writeHead(403, { 'content-type': 'application/json' });

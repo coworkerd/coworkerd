@@ -517,13 +517,19 @@ std::string renderNodeSummaryJson(const EvaluatedMember& evaluated, bool detail,
       out += ",\"sandbox\":" + pickJsonFields(json::field(reader, "sandbox"), {"mode", "active", "reason"});
       out += ",\"rotation\":" + pickJsonFields(json::field(reader, "rotation"),
           {"maxAgeMs", "maxRequests", "residentBytes", "pending", "completed"});
-      out += ",\"suspects\":[";
-      size_t suspectIndex = 0;
-      for (const auto& entry : evaluated.suspects) {
-        if (nowUnixMs > 0 && entry.expiresAtUnixMs <= nowUnixMs) continue;
-        out += std::string(suspectIndex++ ? "," : "") + entry.json();
+      out += ",\"suspects\":";
+      if (!evaluated.suspects) {
+        out += "null";
+      } else {
+        out += "[";
+        size_t suspectIndex = 0;
+        for (const auto& entry : *evaluated.suspects) {
+          if (nowUnixMs > 0 && entry.expiresAtUnixMs <= nowUnixMs) continue;
+          out += std::string(suspectIndex++ ? "," : "") + entry.json();
+        }
+        out += "]";
       }
-      out += "],\"usage\":null,\"tenants\":null";
+      out += ",\"usage\":null,\"tenants\":null";
     }
   } catch (const kj::Exception& error) {
     if (!tenantView && evaluated.problem.empty()) {
@@ -534,34 +540,66 @@ std::string renderNodeSummaryJson(const EvaluatedMember& evaluated, bool detail,
 }
 
 namespace {
+struct CachedSummarySnapshot {
+  std::string etag;
+  std::string rawJson;
+  uint64_t summaryUnixMs = 0;
+  uint64_t ageAtListMs = 0;
+  double listedAtMonotonicMs = 0;
+};
+
+struct CachedSuspectsSnapshot {
+  std::string etag;
+  std::vector<MemberSuspectEntry> entries;
+};
+
 struct MemberFetch {
   LiveMember live;
   ListedEpoch listedEpoch;
   std::optional<MemberRecord> record;
   bool fetchedRecord = false;
+  bool recordNotFound = false;
+  std::string recordProblem;
+  std::optional<CachedSummarySnapshot> cachedSummary;
   bool fetchedSummary = false;
   ObjectFetchResult summaryResult;
+  std::optional<CachedSuspectsSnapshot> cachedSuspects;
   bool fetchedSuspects = false;
   ObjectFetchResult suspectsResult;
 };
 
 kj::Promise<MemberFetch> fetchMemberObjects(LiveMember item, ListedEpoch listedEpoch,
-    std::optional<MemberRecord> cachedRecord, bool needSummary, bool needSuspects,
+    std::optional<MemberRecord> cachedRecord,
+    std::optional<CachedSummarySnapshot> cachedSummary, bool needSummary,
+    std::optional<CachedSuspectsSnapshot> cachedSuspects, bool needSuspects,
     std::function<kj::Promise<ObjectFetchResult>(std::string)> fetch) {
-  MemberFetch out{std::move(item), std::move(listedEpoch), std::move(cachedRecord)};
+  MemberFetch out{std::move(item), std::move(listedEpoch), std::move(cachedRecord),
+      false, false, {}, std::move(cachedSummary), false, {}, std::move(cachedSuspects), false, {}};
   if (!out.record) {
     out.fetchedRecord = true;
     auto response = co_await fetch(memberHeartbeatKey(out.live.id, out.live.epoch));
+    if (response.notFound) {
+      out.recordNotFound = true;
+      co_return out;
+    }
     if (response.ok) {
-      auto parsed = parseMemberRecord(response.bytes);
+      std::string parseError;
+      auto parsed = parseMemberRecord(response.bytes, &parseError);
       if (parsed && parsed->nodeId == out.live.id && parsed->epoch == out.live.epoch &&
           !parsed->address.empty() && parsed->address.find(':') != std::string::npos &&
           parsed->address.find("://") == std::string::npos) {
         out.record = std::move(parsed);
+      } else {
+        out.recordProblem = "member heartbeat is invalid: " +
+            (parseError.empty() ? std::string("mismatched nodeId, epoch, or address") : parseError);
+        co_return out;
       }
+    } else {
+      out.recordProblem = "member heartbeat could not be read: " +
+          (response.error.empty() ? std::string("unknown error") : response.error);
+      co_return out;
     }
   }
-  if (!out.record) co_return out;
   if (needSummary) {
     out.fetchedSummary = true;
     out.summaryResult = co_await fetch(memberSummaryKey(out.live.id, out.live.epoch));
@@ -590,7 +628,8 @@ kj::Promise<ObjectFetchResult> fetchStoreObject(ObjectStore& store, std::string 
 
 kj::Promise<std::vector<EvaluatedMember>> MemberStateDirectory::apply(const ObjectListing& listing, double nowMonotonicMs,
     uint64_t nowUnixMs, std::function<kj::Promise<ObjectFetchResult>(std::string key)> fetch,
-    std::function<bool(const std::string& nodeId)> filter) {
+    std::function<bool(const std::string& nodeId)> filter, uint64_t refreshSeq) {
+  const uint64_t seq = refreshSeq ? refreshSeq : ++nextRefreshSeq;
   auto nodes = readMemberListing(listing);
   auto live = liveMembers(nodes, ttlSeconds, graceMs);
   kj::Vector<kj::Promise<MemberFetch>> pending;
@@ -600,34 +639,55 @@ kj::Promise<std::vector<EvaluatedMember>> MemberStateDirectory::apply(const Obje
     const std::pair<std::string, uint64_t> key{item.id, item.epoch};
     std::optional<MemberRecord> cachedRecord;
     if (auto found = memberRecords.find(key); found != memberRecords.end()) cachedRecord = found->second;
+    std::optional<CachedSummarySnapshot> cachedSummary;
     bool needSummary = false;
     if (listedEpoch.summary) {
-      auto found = summaryCache.find(key);
-      needSummary = (found == summaryCache.end() || listedEpoch.summaryEtag.empty() ||
-          found->second.etag != listedEpoch.summaryEtag);
+      if (auto found = summaryCache.find(key); found != summaryCache.end()) {
+        cachedSummary = CachedSummarySnapshot{found->second.etag, found->second.rawJson,
+            found->second.summaryUnixMs, found->second.ageAtListMs, found->second.listedAtMonotonicMs};
+      }
+      needSummary = (!cachedSummary || listedEpoch.summaryEtag.empty() ||
+          cachedSummary->etag != listedEpoch.summaryEtag);
     }
+    std::optional<CachedSuspectsSnapshot> cachedSuspects;
     bool needSuspects = false;
     if (listedEpoch.suspects) {
-      auto found = suspectsCache.find(key);
-      needSuspects = (found == suspectsCache.end() || listedEpoch.suspectsEtag.empty() ||
-          found->second.etag != listedEpoch.suspectsEtag);
+      if (auto found = suspectsCache.find(key); found != suspectsCache.end()) {
+        cachedSuspects = CachedSuspectsSnapshot{found->second.etag, found->second.entries};
+      }
+      needSuspects = (!cachedSuspects || listedEpoch.suspectsEtag.empty() ||
+          cachedSuspects->etag != listedEpoch.suspectsEtag);
     }
-    pending.add(fetchMemberObjects(item, listedEpoch, std::move(cachedRecord), needSummary, needSuspects, fetch));
+    pending.add(fetchMemberObjects(item, listedEpoch, std::move(cachedRecord),
+        std::move(cachedSummary), needSummary, std::move(cachedSuspects), needSuspects, fetch));
   }
   auto results = co_await kj::joinPromises(pending.releaseAsArray());
 
+  // If a newer refresh already committed while this call was suspended, keep the newer caches and member view.
+  if (seq < appliedRefreshSeq) {
+    co_return evaluate(nowMonotonicMs, nowUnixMs);
+  }
+  appliedRefreshSeq = seq;
   storeUnavailableSinceUnixMs.reset();
   lastStoreError.clear();
   std::set<std::pair<std::string, uint64_t>> seen;
   std::vector<TrackedMember> next;
   for (auto& fetched : results) {
-    if (!fetched.record) continue;
+    if (fetched.recordNotFound) continue;
     const std::pair<std::string, uint64_t> key{fetched.live.id, fetched.live.epoch};
     seen.insert(key);
-    if (fetched.fetchedRecord) memberRecords[key] = *fetched.record;
-
     TrackedMember tracked;
     tracked.listedAtMonotonicMs = nowMonotonicMs;
+    if (!fetched.record) {
+      tracked.member = StoreMember{fetched.live.id, {}, fetched.live.draining ? "draining" : "active",
+          fetched.live.epoch, 0, fetched.live.heartbeatUnixMs, fetched.live.ageMs};
+      tracked.summaryCurrent = false;
+      tracked.summaryProblem = fetched.recordProblem;
+      next.push_back(std::move(tracked));
+      continue;
+    }
+    memberRecords[key] = *fetched.record;
+
     tracked.member = StoreMember{fetched.live.id, fetched.record->address,
         fetched.live.draining ? "draining" : "active", fetched.live.epoch, fetched.record->startedAtUnixMs,
         fetched.live.heartbeatUnixMs, fetched.live.ageMs};
@@ -646,12 +706,11 @@ kj::Promise<std::vector<EvaluatedMember>> MemberStateDirectory::apply(const Obje
       tracked.member.summaryAgeMs = static_cast<int64_t>(ageMs);
       tracked.member.summaryEtag = listed.summaryEtag;
 
-      if (!fetched.fetchedSummary) {
-        auto& cached = summaryCache.at(key);
-        cached.summaryUnixMs = listed.summaryUnixMs;
-        cached.ageAtListMs = ageMs;
-        cached.listedAtMonotonicMs = nowMonotonicMs;
-        tracked.summary = cached;
+      if (!fetched.fetchedSummary && fetched.cachedSummary) {
+        CachedSummary cached{fetched.cachedSummary->etag, std::move(fetched.cachedSummary->rawJson),
+            listed.summaryUnixMs, ageMs, nowMonotonicMs};
+        summaryCache[key] = cached;
+        tracked.summary = std::move(cached);
         tracked.summaryCurrent = true;
       } else {
         ++summaryReads;
@@ -667,7 +726,13 @@ kj::Promise<std::vector<EvaluatedMember>> MemberStateDirectory::apply(const Obje
             ++summaryReadFailures;
             tracked.summaryCurrent = false;
             tracked.summaryProblem = "node summary is malformed: " + parseError;
-            if (auto prior = summaryCache.find(key); prior != summaryCache.end()) tracked.summary = prior->second;
+            if (fetched.cachedSummary) {
+              CachedSummary fallback{fetched.cachedSummary->etag, fetched.cachedSummary->rawJson,
+                  fetched.cachedSummary->summaryUnixMs, fetched.cachedSummary->ageAtListMs,
+                  fetched.cachedSummary->listedAtMonotonicMs};
+              summaryCache[key] = fallback;
+              tracked.summary = std::move(fallback);
+            }
           }
         } else if (fetched.summaryResult.notFound) {
           summaryCache.erase(key);
@@ -680,31 +745,46 @@ kj::Promise<std::vector<EvaluatedMember>> MemberStateDirectory::apply(const Obje
           tracked.summaryCurrent = false;
           tracked.summaryProblem = "node summary could not be read: " +
               (fetched.summaryResult.error.empty() ? std::string("unknown error") : fetched.summaryResult.error);
-          if (auto prior = summaryCache.find(key); prior != summaryCache.end()) tracked.summary = prior->second;
+          if (fetched.cachedSummary) {
+            CachedSummary fallback{fetched.cachedSummary->etag, fetched.cachedSummary->rawJson,
+                fetched.cachedSummary->summaryUnixMs, fetched.cachedSummary->ageAtListMs,
+                fetched.cachedSummary->listedAtMonotonicMs};
+            summaryCache[key] = fallback;
+            tracked.summary = std::move(fallback);
+          }
         }
       }
     }
 
     if (!listed.suspects) {
       suspectsCache.erase(key);
+      tracked.suspects = std::vector<MemberSuspectEntry>{};
     } else {
       tracked.member.hasSuspects = true;
       tracked.member.suspectsEtag = listed.suspectsEtag;
-      if (!fetched.fetchedSuspects) {
-        tracked.suspects = suspectsCache.at(key).entries;
+      if (!fetched.fetchedSuspects && fetched.cachedSuspects) {
+        suspectsCache[key] = {fetched.cachedSuspects->etag, fetched.cachedSuspects->entries};
+        tracked.suspects = std::move(fetched.cachedSuspects->entries);
       } else {
         ++suspectsReads;
         if (fetched.suspectsResult.ok) {
           if (auto parsed = parseMemberSuspects(fetched.suspectsResult.bytes, fetched.live.id)) {
             suspectsCache[key] = {listed.suspectsEtag, *parsed};
             tracked.suspects = std::move(*parsed);
-          } else if (auto prior = suspectsCache.find(key); prior != suspectsCache.end()) {
-            tracked.suspects = prior->second.entries;
+          } else if (fetched.cachedSuspects) {
+            suspectsCache[key] = {fetched.cachedSuspects->etag, fetched.cachedSuspects->entries};
+            tracked.suspects = std::move(fetched.cachedSuspects->entries);
+          } else {
+            tracked.suspects = std::nullopt;
           }
         } else if (fetched.suspectsResult.notFound) {
           suspectsCache.erase(key);
-        } else if (auto prior = suspectsCache.find(key); prior != suspectsCache.end()) {
-          tracked.suspects = prior->second.entries;
+          tracked.suspects = std::vector<MemberSuspectEntry>{};
+        } else if (fetched.cachedSuspects) {
+          suspectsCache[key] = {fetched.cachedSuspects->etag, fetched.cachedSuspects->entries};
+          tracked.suspects = std::move(fetched.cachedSuspects->entries);
+        } else {
+          tracked.suspects = std::nullopt;
         }
       }
     }
@@ -721,6 +801,7 @@ kj::Promise<std::vector<EvaluatedMember>> MemberStateDirectory::apply(const Obje
 
 kj::Promise<std::vector<EvaluatedMember>> MemberStateDirectory::refresh(ObjectStore& store, double nowMonotonicMs,
     uint64_t nowUnixMs, std::function<bool(const std::string& nodeId)> filter) {
+  const uint64_t seq = ++nextRefreshSeq;
   ObjectListing listing;
   std::optional<std::string> failure;
   try {
@@ -729,17 +810,21 @@ kj::Promise<std::vector<EvaluatedMember>> MemberStateDirectory::refresh(ObjectSt
     failure = error.getDescription().cStr();
   }
   if (failure) {
-    if (auto cached = noteListingFailure(nowMonotonicMs, nowUnixMs, cleanReason(*failure))) co_return *cached;
+    if (auto cached = noteListingFailure(nowMonotonicMs, nowUnixMs, cleanReason(*failure), seq)) co_return *cached;
     failStorage("object store request failed: the members cannot be listed (" + *failure + ")");
   }
   auto fetch = [&store](std::string key) -> kj::Promise<ObjectFetchResult> {
     return fetchStoreObject(store, std::move(key));
   };
-  co_return co_await apply(listing, nowMonotonicMs, nowUnixMs, std::move(fetch), std::move(filter));
+  co_return co_await apply(listing, nowMonotonicMs, nowUnixMs, std::move(fetch), std::move(filter), seq);
 }
 
 std::optional<std::vector<EvaluatedMember>> MemberStateDirectory::noteListingFailure(double nowMonotonicMs,
-    uint64_t nowUnixMs, std::string error) {
+    uint64_t nowUnixMs, std::string error, uint64_t refreshSeq) {
+  if (refreshSeq != 0 && refreshSeq < appliedRefreshSeq) {
+    if (!lastMembers) return std::nullopt;
+    return evaluate(nowMonotonicMs, nowUnixMs);
+  }
   if (!storeUnavailableSinceUnixMs) storeUnavailableSinceUnixMs = nowUnixMs;
   lastStoreError = std::move(error);
   if (!lastMembers) return std::nullopt;
@@ -764,8 +849,12 @@ std::vector<EvaluatedMember> MemberStateDirectory::evaluate(double nowMonotonicM
       eval.summaryAgeMs = tracked.summary->ageAtListMs + summaryElapsedMs;
       eval.summaryJson = tracked.summary->rawJson;
     }
-    for (const auto& entry : tracked.suspects) {
-      if (nowUnixMs == 0 || entry.expiresAtUnixMs > nowUnixMs) eval.suspects.push_back(entry);
+    if (tracked.suspects) {
+      std::vector<MemberSuspectEntry> filtered;
+      for (const auto& entry : *tracked.suspects) {
+        if (nowUnixMs == 0 || entry.expiresAtUnixMs > nowUnixMs) filtered.push_back(entry);
+      }
+      eval.suspects = std::move(filtered);
     }
     if (storeUnavailableSinceUnixMs && eval.heartbeatAgeMs > limitMs) {
       eval.reachable = false;
@@ -839,6 +928,24 @@ double NodeSummaryPublisher::nextWakeDelayMs() const {
   return std::max(1.0, delay);
 }
 
+void NodeSummaryPublisher::recordFailure(const std::string& currentEpoch, std::string fingerprint,
+    const std::string& reason, bool writeAttempted) {
+  const double failedAt = hooks.nowMonotonicMs();
+  ++writeFailures;
+  ++consecutiveFailures;
+  lastError = cleanReason(reason);
+  lastFailedEpoch = currentEpoch;
+  lastFailedFingerprint = std::move(fingerprint);
+  if (writeAttempted) {
+    unknownOutcomePending = true;
+    unknownOutcomeEpoch = currentEpoch;
+    confirmAfterMs.reset();
+  }
+  const uint32_t shift = std::min<uint32_t>(consecutiveFailures - 1, 4);
+  const uint32_t backoff = std::min<uint32_t>(config.retryMaxMs, config.retryBaseMs << shift);
+  retryAfterMs = failedAt + static_cast<double>(backoff);
+}
+
 kj::Promise<bool> NodeSummaryPublisher::publishOnce() {
   if (inFlight || !hooks.isLive || !hooks.isLive()) co_return false;
   const auto currentEpoch = hooks.epoch();
@@ -846,30 +953,22 @@ kj::Promise<bool> NodeSummaryPublisher::publishOnce() {
   inFlight = true;
   KJ_DEFER(inFlight = false);
   const double writeStartedAt = hooks.nowMonotonicMs();
+  const auto startFingerprint = hooks.structuralFingerprint();
   BuiltNodeSummary built;
   try {
     built = co_await hooks.buildSummary();
   } catch (const kj::Exception& error) {
-    ++writeFailures;
-    lastError = cleanReason(error.getDescription().cStr());
+    recordFailure(currentEpoch, startFingerprint, error.getDescription().cStr(), /*writeAttempted=*/false);
+    co_return false;
+  } catch (const std::exception& error) {
+    recordFailure(currentEpoch, startFingerprint, error.what(), /*writeAttempted=*/false);
     co_return false;
   }
   if (!hooks.isLive() || hooks.epoch() != currentEpoch) co_return false;
   try {
     co_await hooks.writeSummary(std::move(built.body));
   } catch (const kj::Exception& error) {
-    const double failedAt = hooks.nowMonotonicMs();
-    ++writeFailures;
-    ++consecutiveFailures;
-    lastError = cleanReason(error.getDescription().cStr());
-    lastFailedEpoch = currentEpoch;
-    lastFailedFingerprint = std::move(built.fingerprint);
-    unknownOutcomePending = true;
-    unknownOutcomeEpoch = currentEpoch;
-    confirmAfterMs.reset();
-    const uint32_t shift = std::min<uint32_t>(consecutiveFailures - 1, 4);
-    const uint32_t backoff = std::min<uint32_t>(config.retryMaxMs, config.retryBaseMs << shift);
-    retryAfterMs = failedAt + static_cast<double>(backoff);
+    recordFailure(currentEpoch, std::move(built.fingerprint), error.getDescription().cStr(), /*writeAttempted=*/true);
     co_return false;
   }
   const double finishedAt = hooks.nowMonotonicMs();

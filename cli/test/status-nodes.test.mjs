@@ -63,7 +63,7 @@ test('cowctl status and node list print summary ages and last known fields when 
         configuration: { count: 2, quarantineProcesses: 1, cpuLimitMs: 30000, memoryLimitMiB: 256 },
         sandbox: { mode: 'off', active: false, reason: 'disabled' },
         rotation: {},
-        suspects: [],
+        suspects: null,
         usage: null,
         tenants: null,
       },
@@ -110,6 +110,7 @@ test('cowctl status and node list print summary ages and last known fields when 
 
   const nodeOut = (await runCowctl(['node', 'list'], { cwd: dir, token: 'admin-token' })).stdout;
   assert.match(nodeOut, /node-1\s+active\s+coworkerd 0\.6\.4.*\(summary 4\.3 s old\)/);
+  assert.match(nodeOut, /suspects: unavailable/);
   assert.match(nodeOut, /node-2\s+active\s+unreachable at 10\.0\.0\.2:8934: object store could not be read since 2026-12-11T04:15:00Z/);
   assert.match(nodeOut, /last known \(summary 35 s old\): coworkerd 0\.6\.4\s+2 processes \+ 1 quarantine/);
   assert.match(nodeOut, /suspect: tenant acme \(acme\/bad\)/);

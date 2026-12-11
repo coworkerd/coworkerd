@@ -5162,7 +5162,6 @@ kj::Promise<ProcessPool::SummarySnapshot> ProcessPool::summarySnapshot() const {
   };
 
   SummarySnapshot snapshot;
-  snapshot.fingerprint = summaryFingerprint();
   std::ostringstream conf;
   conf << "{\"count\":" << impl->config.count
        << ",\"quarantineProcesses\":" << impl->config.quarantineProcesses

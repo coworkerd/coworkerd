@@ -200,7 +200,6 @@ public:
   // Lightweight bounded summary for members/<nodeId>/<epoch>.summary: structural fingerprint (synchronous, excluding
   // moving residentBytes / inFlight) and off-loop RSS snapshot of slot processes plus configuration, sandbox, rotation.
   struct SummarySnapshot {
-    std::string fingerprint;
     std::string processesJson;
     std::string configurationJson;
     std::string sandboxJson;

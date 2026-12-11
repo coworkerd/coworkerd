@@ -103,7 +103,7 @@ constexpr uint64_t CONTROL_PLANE_PRUNE_AGE_MS = 24ULL * 60 * 60 * 1000;
 constexpr size_t CONTROL_PLANE_MAX_INSTANCES = 16;
 constexpr size_t CONTROL_PLANE_MAX_ADDRESSES = 64;
 constexpr size_t NODE_SUMMARY_MAX_BYTES = 256 * 1024;
-constexpr size_t NODE_SUMMARY_MAX_PROCESSES = 256;
+constexpr size_t NODE_SUMMARY_MAX_PROCESSES = 256 + 256 + 64;  // max ordinary (256) + quarantine (256) + durable (64)
 constexpr uint32_t NODE_SUMMARY_REFRESH_MS = 30 * 1000;
 std::string memberPrefix(const std::string& nodeId);  // members/<nodeId>/
 std::string memberEpochsPrefix(const std::string& nodeId);  // members/<nodeId>/epochs (a revision sequence)
@@ -207,7 +207,7 @@ struct EvaluatedMember {
   uint64_t heartbeatAgeMs = 0;
   std::optional<uint64_t> summaryAgeMs;
   std::optional<std::string> summaryJson;  // Last known valid summary JSON, retained alongside reachable: false during outages
-  std::vector<MemberSuspectEntry> suspects;
+  std::optional<std::vector<MemberSuspectEntry>> suspects;  // nullopt when listed suspects could not be read/parsed and nothing is cached
   std::string problem;
 };
 
@@ -230,7 +230,8 @@ public:
 
   kj::Promise<std::vector<EvaluatedMember>> apply(const ObjectListing& listing, double nowMonotonicMs, uint64_t nowUnixMs,
       std::function<kj::Promise<ObjectFetchResult>(std::string key)> fetch,
-      std::function<bool(const std::string& nodeId)> filter = {});
+      std::function<bool(const std::string& nodeId)> filter = {},
+      uint64_t refreshSeq = 0);
 
   kj::Promise<std::vector<EvaluatedMember>> refresh(ObjectStore& store, double nowMonotonicMs, uint64_t nowUnixMs,
       std::function<bool(const std::string& nodeId)> filter = {});
@@ -238,7 +239,7 @@ public:
   // Records a members/ listing failure (store outage) and returns the last known members evaluated at nowMonotonicMs,
   // or std::nullopt if no listing has ever succeeded yet.
   std::optional<std::vector<EvaluatedMember>> noteListingFailure(double nowMonotonicMs, uint64_t nowUnixMs,
-      std::string error);
+      std::string error, uint64_t refreshSeq = 0);
 
   std::vector<EvaluatedMember> evaluate(double nowMonotonicMs, uint64_t nowUnixMs) const;
   bool hasListing() const { return lastMembers.has_value(); }
@@ -267,10 +268,11 @@ private:
     std::optional<CachedSummary> summary;
     bool summaryCurrent = false;
     std::string summaryProblem;
-    std::vector<MemberSuspectEntry> suspects;
+    std::optional<std::vector<MemberSuspectEntry>> suspects;
   };
 
   uint32_t ttlSeconds, graceMs;
+  uint64_t nextRefreshSeq = 0, appliedRefreshSeq = 0;
   StoreMemberCache memberRecords;
   std::map<std::pair<std::string, uint64_t>, CachedSummary> summaryCache;
   std::map<std::pair<std::string, uint64_t>, CachedSuspects> suspectsCache;
@@ -332,6 +334,8 @@ public:
 
 private:
   bool shouldWrite(double now, const std::string& currentEpoch, const std::string& currentFingerprint) const;
+  void recordFailure(const std::string& currentEpoch, std::string fingerprint, const std::string& reason,
+      bool writeAttempted);
 
   kj::Timer& timer;
   NodeSummaryPublisherHooks hooks;

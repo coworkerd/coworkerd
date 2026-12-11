@@ -1245,7 +1245,9 @@ void nodeSummary() {
         ",\"sandbox\":{\"mode\":\"off\",\"active\":false,\"reason\":\"disabled\"},\"rotation\":{}}";
   };
 
-  // Validation rejects wrong nodeId, wrong epoch, missing fields, and oversized payloads.
+  // Validation rejects wrong nodeId, wrong epoch, missing fields, and oversized payloads,
+  // and accepts the largest permitted process configuration (256 ordinary + 256 quarantine + 64 durable = 576)
+  // while fitting inside NODE_SUMMARY_MAX_BYTES.
   {
     std::string err;
     KJ_REQUIRE(validateNodeSummaryJson(makeSummary("node-1", 1, 5, 1024), "node-1", 1, &err));
@@ -1253,6 +1255,39 @@ void nodeSummary() {
     KJ_REQUIRE(!validateNodeSummaryJson(makeSummary("node-1", 2, 5, 1024), "node-1", 1, &err));
     KJ_REQUIRE(!validateNodeSummaryJson("{malformed", "node-1", 1, &err));
     KJ_REQUIRE(!validateNodeSummaryJson(std::string(NODE_SUMMARY_MAX_BYTES + 1, ' '), "node-1", 1, &err));
+
+    auto buildLargeSummary = [](size_t ordinary, size_t quarantine, size_t durable) {
+      const std::string sha(64, 'a');
+      std::string out = "{\"nodeId\":\"node-1\",\"epoch\":\"1\",\"instance\":\"inst-node-1\","
+          "\"version\":{\"server\":\"0.6.4\",\"source\":\"test\",\"workerdCommit\":\"0123456789abcdef0123456789abcdef01234567\","
+          "\"workerdUpstream\":null,\"patchSeriesSha256\":null}"
+          ",\"storage\":{\"appliedTenantsRevision\":\"999999\"}"
+          ",\"server\":{\"binarySha256\":\"" + sha + "\",\"pid\":4194304,\"startedAtUnixMs\":1700000000000}"
+          ",\"drain\":{\"draining\":false,\"phase\":\"none\"}"
+          ",\"deployment\":{\"revision\":\"999999\",\"generation\":1234,\"workerCount\":1000,"
+          "\"validWorkerCount\":1000,\"invalidWorkerCount\":0,\"routeCount\":1000,\"effectiveRouteCount\":1000,\"watchConnected\":true}"
+          ",\"processes\":[";
+      size_t idx = 0;
+      auto append = [&](const std::string& id, const char* cls) {
+        if (idx++) out += ',';
+        out += "{\"processId\":\"" + id + "\",\"processClass\":\"" + cls +
+            "\",\"generation\":12345,\"pid\":4194304,\"state\":\"ready\",\"residentBytes\":1073741824,"
+            "\"inFlight\":10000,\"restartCount\":999,\"rotationCount\":999,\"spawnedAtUnixMs\":1700000000100,"
+            "\"binarySha256\":\"" + sha + "\"}";
+      };
+      for (size_t i = 0; i < ordinary; ++i) append("p" + std::to_string(i), "ordinary");
+      for (size_t i = 0; i < quarantine; ++i) append("q" + std::to_string(i), "quarantine");
+      for (size_t i = 0; i < durable; ++i) append("d" + std::to_string(i), "durable");
+      out += "],\"configuration\":{\"count\":256,\"quarantineProcesses\":256,\"cpuLimitMs\":30000,\"memoryLimitMiB\":512}"
+          ",\"sandbox\":{\"mode\":\"required\",\"active\":true,\"reason\":\"seccomp+landlock\"}"
+          ",\"rotation\":{\"maxAgeMs\":3600000,\"maxRequests\":100000,\"residentBytes\":1073741824,\"pending\":[],\"completed\":[]}}";
+      return out;
+    };
+    const auto maxSummary = buildLargeSummary(256, 256, 64);
+    KJ_REQUIRE(maxSummary.size() <= NODE_SUMMARY_MAX_BYTES, maxSummary.size(), NODE_SUMMARY_MAX_BYTES);
+    KJ_REQUIRE(validateNodeSummaryJson(maxSummary, "node-1", 1, &err), err.c_str());
+    const auto overMaxSummary = buildLargeSummary(256, 256, 65);
+    KJ_REQUIRE(!validateNodeSummaryJson(overMaxSummary, "node-1", 1, &err));
   }
 
   // Suspects parser validates sourceNodeId and preserves fields rendered by /v1/nodes.
@@ -1319,7 +1354,7 @@ void nodeSummary() {
   KJ_REQUIRE(eval1.size() == 2);
   KJ_REQUIRE(eval1[0].member.id == "node-1" && eval1[0].reachable);
   KJ_REQUIRE(eval1[0].heartbeatAgeMs == 2000 && eval1[0].summaryAgeMs == 4000);
-  KJ_REQUIRE(eval1[0].suspects.size() == 1);
+  KJ_REQUIRE(eval1[0].suspects.has_value() && eval1[0].suspects->size() == 1);
   KJ_REQUIRE(eval1[1].member.id == "node-2" && !eval1[1].reachable);
   KJ_REQUIRE(!eval1[1].summaryAgeMs.has_value() && !eval1[1].summaryJson.has_value());
   KJ_REQUIRE(eval1[1].problem.find("missing") != std::string::npos, eval1[1].problem.c_str());
@@ -1404,6 +1439,165 @@ void nodeSummary() {
   KJ_REQUIRE(recovered[0].reachable && recovered[0].summaryAgeMs == 1000 && recovered[0].problem.empty());
   const auto recoveredJson = renderNodeSummaryJson(recovered[0], false, false, t0 + 45'000);
   KJ_REQUIRE(recoveredJson.find("\"appliedTenantsRevision\":\"9\"") != std::string::npos);
+
+  // Item 1: Heartbeat GET failure or invalid heartbeat keeps the listed member with reachable: false and problem;
+  // only a 404 skips a member. Three non-404 members (one failing GET, one invalid) + one 404 -> three answered.
+  {
+    MemberStateDirectory hbDir(/*ttlSeconds=*/15, /*graceMs=*/10000);
+    ObjectListing listing;
+    listing.dateUnixMs = t0;
+    listing.objects = {
+      {memberHeartbeatKey("node-1", 1), t0 - 1000, "\"hb1\"", 100, t0},
+      {memberSummaryKey("node-1", 1), t0 - 1000, "\"s1\"", 400, t0},
+      {memberHeartbeatKey("node-2", 1), t0 - 1000, "\"hb2\"", 100, t0},
+      {memberHeartbeatKey("node-3", 1), t0 - 1000, "\"hb3\"", 100, t0},
+      {memberHeartbeatKey("node-4", 1), t0 - 1000, "\"hb4\"", 100, t0},
+    };
+    auto hbFetch = [&](std::string key) -> kj::Promise<ObjectFetchResult> {
+      if (key == memberHeartbeatKey("node-1", 1)) return ObjectFetchResult{true, false, memberRecordJson(hb1), {}};
+      if (key == memberSummaryKey("node-1", 1)) return ObjectFetchResult{true, false, makeSummary("node-1", 1, 3, 1000), {}};
+      if (key == memberHeartbeatKey("node-2", 1)) return ObjectFetchResult{false, false, {}, "HTTP 503"};
+      if (key == memberHeartbeatKey("node-3", 1)) return ObjectFetchResult{true, false, "{not-valid-heartbeat", {}};
+      if (key == memberHeartbeatKey("node-4", 1)) return ObjectFetchResult{false, true, {}, "HTTP 404"};
+      return ObjectFetchResult{false, true, {}, "HTTP 404"};
+    };
+    auto out = hbDir.apply(listing, 1000.0, t0, hbFetch).wait(io.waitScope);
+    KJ_REQUIRE(out.size() == 3, out.size());
+    KJ_REQUIRE(out[0].member.id == "node-1" && out[0].reachable);
+    KJ_REQUIRE(out[1].member.id == "node-2" && !out[1].reachable);
+    KJ_REQUIRE(out[1].problem.find("could not be read") != std::string::npos, out[1].problem.c_str());
+    KJ_REQUIRE(out[2].member.id == "node-3" && !out[2].reachable);
+    KJ_REQUIRE(out[2].problem.find("invalid") != std::string::npos, out[2].problem.c_str());
+    const auto rendered2 = renderNodeSummaryJson(out[1], false, false, t0);
+    KJ_REQUIRE(rendered2.find("\"nodeId\":\"node-2\"") != std::string::npos);
+    KJ_REQUIRE(rendered2.find("\"reachable\":false") != std::string::npos);
+    KJ_REQUIRE(rendered2.find("HTTP 503") != std::string::npos);
+  }
+
+  // Item 6: A listed .suspects object that cannot be read or parsed with nothing cached answers null (not []).
+  {
+    MemberStateDirectory susDir(/*ttlSeconds=*/15, /*graceMs=*/10000);
+    ObjectListing listing;
+    listing.dateUnixMs = t0;
+    listing.objects = {
+      {memberHeartbeatKey("node-1", 1), t0 - 1000, "\"hb1\"", 100, t0},
+      {memberSummaryKey("node-1", 1), t0 - 1000, "\"s1\"", 400, t0},
+      {memberSuspectsKey("node-1", 1), t0 - 1000, "\"sus-bad\"", 100, t0},
+    };
+    ObjectFetchResult susResp{false, false, {}, "HTTP 503"};
+    auto susFetch = [&](std::string key) -> kj::Promise<ObjectFetchResult> {
+      if (key == memberHeartbeatKey("node-1", 1)) return ObjectFetchResult{true, false, memberRecordJson(hb1), {}};
+      if (key == memberSummaryKey("node-1", 1)) return ObjectFetchResult{true, false, makeSummary("node-1", 1, 3, 1000), {}};
+      if (key == memberSuspectsKey("node-1", 1)) return susResp;
+      return ObjectFetchResult{false, true, {}, "HTTP 404"};
+    };
+    auto outErr = susDir.apply(listing, 1000.0, t0, susFetch).wait(io.waitScope);
+    KJ_REQUIRE(outErr.size() == 1 && !outErr[0].suspects.has_value());
+    KJ_REQUIRE(renderNodeSummaryJson(outErr[0], true, false, t0).find("\"suspects\":null") != std::string::npos);
+
+    susResp = ObjectFetchResult{true, false, "{not-valid-json", {}};
+    auto outBad = susDir.apply(listing, 2000.0, t0 + 1000, susFetch).wait(io.waitScope);
+    KJ_REQUIRE(outBad.size() == 1 && !outBad[0].suspects.has_value());
+    KJ_REQUIRE(renderNodeSummaryJson(outBad[0], true, false, t0 + 1000).find("\"suspects\":null") != std::string::npos);
+
+    // Once a valid suspects object is cached, a later unreadable ETag keeps the cached entry.
+    susResp = ObjectFetchResult{true, false, store[memberSuspectsKey("node-1", 1)], {}};
+    auto outOk = susDir.apply(listing, 3000.0, t0 + 2000, susFetch).wait(io.waitScope);
+    KJ_REQUIRE(outOk[0].suspects.has_value() && outOk[0].suspects->size() == 1);
+    listing.objects[2].etag = "\"sus-bad-2\"";
+    susResp = ObjectFetchResult{false, false, {}, "HTTP 503"};
+    auto outFallback = susDir.apply(listing, 4000.0, t0 + 3000, susFetch).wait(io.waitScope);
+    KJ_REQUIRE(outFallback[0].suspects.has_value() && outFallback[0].suspects->size() == 1);
+  }
+
+  // Item 2: Overlapping apply() calls finishing in reverse order (and with cache erasure in between)
+  // neither throw nor let the older listing overwrite newer caches or lastMembers.
+  {
+    MemberStateDirectory concDir(/*ttlSeconds=*/15, /*graceMs=*/10000);
+    MemberRecord hb3{"node-3", "10.0.0.3:8934", "active", "inst-node-3", 1, 1'700'000'000'000, 1'700'000'008'000, 1, 0};
+    auto makeConcListing = [&](bool includeNode1, std::string sum2Etag, bool includeNode3 = false, std::string sum3Etag = "\"s3\"") {
+      ObjectListing listing;
+      listing.dateUnixMs = t0;
+      if (includeNode1) {
+        listing.objects.push_back({memberHeartbeatKey("node-1", 1), t0 - 1000, "\"hb1\"", 100, t0});
+        listing.objects.push_back({memberSummaryKey("node-1", 1), t0 - 1000, "\"s1\"", 400, t0});
+        listing.objects.push_back({memberSuspectsKey("node-1", 1), t0 - 1000, "\"sus1\"", 200, t0});
+      }
+      listing.objects.push_back({memberHeartbeatKey("node-2", 1), t0 - 1000, "\"hb2\"", 100, t0});
+      listing.objects.push_back({memberSummaryKey("node-2", 1), t0 - 1000, std::move(sum2Etag), 400, t0});
+      if (includeNode3) {
+        listing.objects.push_back({memberHeartbeatKey("node-3", 1), t0 - 1000, "\"hb3\"", 100, t0});
+        listing.objects.push_back({memberSummaryKey("node-3", 1), t0 - 1000, std::move(sum3Etag), 400, t0});
+      }
+      return listing;
+    };
+
+    // Seed both node-1 (with summary + suspects) and node-2.
+    auto seedFetch = [&](std::string key) -> kj::Promise<ObjectFetchResult> {
+      if (key == memberHeartbeatKey("node-1", 1)) return ObjectFetchResult{true, false, memberRecordJson(hb1), {}};
+      if (key == memberSummaryKey("node-1", 1)) return ObjectFetchResult{true, false, makeSummary("node-1", 1, 1, 1000), {}};
+      if (key == memberSuspectsKey("node-1", 1)) return ObjectFetchResult{true, false, store[memberSuspectsKey("node-1", 1)], {}};
+      if (key == memberHeartbeatKey("node-2", 1)) return ObjectFetchResult{true, false, memberRecordJson(hb2), {}};
+      if (key == memberSummaryKey("node-2", 1)) return ObjectFetchResult{true, false, makeSummary("node-2", 1, 10, 1000), {}};
+      return ObjectFetchResult{false, true, {}, "HTTP 404"};
+    };
+    auto seeded = concDir.apply(makeConcListing(true, "\"s2-v10\""), 1000.0, t0, seedFetch).wait(io.waitScope);
+    KJ_REQUIRE(seeded.size() == 2);
+
+    // Reverse order: older apply1 keeps node-1 as a cache hit and suspends fetching node-2's summary;
+    // newer apply2 removes node-1 (erasing its cache entries) and finishes first with node-2 rev 20.
+    auto holdOlder = kj::newPromiseAndFulfiller<ObjectFetchResult>();
+    auto fetchOlder = [&](std::string key) -> kj::Promise<ObjectFetchResult> {
+      if (key == memberSummaryKey("node-2", 1)) return kj::mv(holdOlder.promise);
+      KJ_FAIL_REQUIRE("older apply should hit cache for node-1 and node-2 heartbeat", key.c_str());
+    };
+    auto fetchNewer = [&](std::string key) -> kj::Promise<ObjectFetchResult> {
+      if (key == memberSummaryKey("node-2", 1)) return ObjectFetchResult{true, false, makeSummary("node-2", 1, 20, 2000), {}};
+      return ObjectFetchResult{false, true, {}, "HTTP 404"};
+    };
+    auto olderPromise = concDir.apply(makeConcListing(true, "\"s2-v15\""), 2000.0, t0 + 1000, fetchOlder);
+    auto newerOut = concDir.apply(makeConcListing(false, "\"s2-v20\""), 3000.0, t0 + 2000, fetchNewer).wait(io.waitScope);
+    KJ_REQUIRE(newerOut.size() == 1 && newerOut[0].member.id == "node-2");
+    KJ_REQUIRE(newerOut[0].summaryJson->find("\"appliedTenantsRevision\":\"20\"") != std::string::npos);
+
+    // Now finish older apply1 after apply2 already committed and erased node-1 from caches!
+    holdOlder.fulfiller->fulfill(ObjectFetchResult{true, false, makeSummary("node-2", 1, 15, 1500), {}});
+    auto olderOut = olderPromise.wait(io.waitScope);
+    KJ_REQUIRE(olderOut.size() == 1 && olderOut[0].member.id == "node-2");
+    auto current = concDir.evaluate(3500.0, t0 + 2500);
+    KJ_REQUIRE(current.size() == 1 && current[0].member.id == "node-2");
+    KJ_REQUIRE(current[0].summaryJson->find("\"appliedTenantsRevision\":\"20\"") != std::string::npos);
+
+    // Forward order with cache erasure in between: applyA erases node-2 while applyB already snapshotted node-2's
+    // cached summary, then applyB commits after applyA without throwing and restores node-2 cleanly.
+    auto holdA = kj::newPromiseAndFulfiller<ObjectFetchResult>();
+    auto holdB = kj::newPromiseAndFulfiller<ObjectFetchResult>();
+    auto fetchA = [&](std::string key) -> kj::Promise<ObjectFetchResult> {
+      if (key == memberHeartbeatKey("node-3", 1)) return ObjectFetchResult{true, false, memberRecordJson(hb3), {}};
+      if (key == memberSummaryKey("node-3", 1)) return kj::mv(holdA.promise);
+      return ObjectFetchResult{false, true, {}, "HTTP 404"};
+    };
+    auto fetchB = [&](std::string key) -> kj::Promise<ObjectFetchResult> {
+      if (key == memberHeartbeatKey("node-3", 1)) return ObjectFetchResult{true, false, memberRecordJson(hb3), {}};
+      if (key == memberSummaryKey("node-3", 1)) return kj::mv(holdB.promise);
+      KJ_FAIL_REQUIRE("newer applyB should hit snapshotted cache for node-2", key.c_str());
+    };
+    ObjectListing onlyNode3;
+    onlyNode3.dateUnixMs = t0;
+    onlyNode3.objects = {
+      {memberHeartbeatKey("node-3", 1), t0 - 1000, "\"hb3\"", 100, t0},
+      {memberSummaryKey("node-3", 1), t0 - 1000, "\"s3-a\"", 400, t0},
+    };
+    auto promA = concDir.apply(onlyNode3, 4000.0, t0 + 3000, fetchA);
+    auto promB = concDir.apply(makeConcListing(false, "\"s2-v20\"", true, "\"s3-b\""), 5000.0, t0 + 4000, fetchB);
+    holdA.fulfiller->fulfill(ObjectFetchResult{true, false, makeSummary("node-3", 1, 30, 1000), {}});
+    auto outA = promA.wait(io.waitScope);
+    KJ_REQUIRE(outA.size() == 1 && outA[0].member.id == "node-3");  // node-2 was erased from caches here
+    holdB.fulfiller->fulfill(ObjectFetchResult{true, false, makeSummary("node-3", 1, 31, 1000), {}});
+    auto outB = promB.wait(io.waitScope);
+    KJ_REQUIRE(outB.size() == 2 && outB[0].member.id == "node-2" && outB[1].member.id == "node-3");
+    KJ_REQUIRE(outB[0].reachable && outB[0].summaryJson->find("\"appliedTenantsRevision\":\"20\"") != std::string::npos);
+  }
 }
 
 void summaryPublisher() {
@@ -1573,6 +1767,70 @@ void summaryPublisher() {
   while (publisher.writesCount() < 9) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
   KJ_REQUIRE(publisher.lastWrittenEpoch() == "2");
   KJ_REQUIRE(storedBody.find("\"epoch\":\"2\"") != std::string::npos && storedBody.find("\"rev\":10") != std::string::npos);
+
+  // 6. Item 3: A persistent failure in buildSummary() uses the same exponential backoff as writeSummary()
+  //    rather than spinning in run(), and does not flag an unknown PUT outcome.
+  {
+    double buildMono = 1000.0;
+    uint32_t buildAttempts = 0;
+    uint32_t writeAttempts = 0;
+    bool failBuild = true;
+    NodeSummaryPublisherConfig bcfg;
+    bcfg.refreshIntervalMs = 30'000;
+    bcfg.checkIntervalMs = 15;
+    bcfg.retryBaseMs = 100;
+    bcfg.retryMaxMs = 400;
+    bcfg.unknownOutcomeRewriteMs = 1500;
+    NodeSummaryPublisher buildPub(timer, {
+        [&]() { return buildMono; },
+        [&]() { return unixNow; },
+        []() { return true; },
+        []() { return std::string("1"); },
+        []() { return std::string("fp-1"); },
+        [&]() -> kj::Promise<BuiltNodeSummary> {
+          return kj::evalLater([&]() -> BuiltNodeSummary {
+            ++buildAttempts;
+            if (failBuild) KJ_FAIL_REQUIRE("simulated buildSummary failure");
+            return BuiltNodeSummary{"fp-1", "{\"ok\":true}"};
+          });
+        },
+        [&](std::string) -> kj::Promise<void> {
+          ++writeAttempts;
+          return kj::READY_NOW;
+        },
+    }, bcfg);
+
+    auto buildLoop = buildPub.run();
+    while (buildAttempts < 1) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+    // Let run() tick multiple check intervals while within the first 100 ms backoff: must stay at 1 attempt.
+    timer.afterDelay(60 * kj::MILLISECONDS).wait(io.waitScope);
+    KJ_REQUIRE(buildAttempts == 1, buildAttempts);
+    KJ_REQUIRE(buildPub.writeFailuresCount() == 1);
+    KJ_REQUIRE(!buildPub.hasUnknownOutcomePending());
+
+    // Advance past 100 ms first backoff -> second attempt runs, then backs off for 200 ms.
+    buildMono += 105.0;
+    buildPub.notify();
+    while (buildAttempts < 2) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+    buildMono += 150.0;  // still below 200 ms second backoff
+    buildPub.notify();
+    timer.afterDelay(45 * kj::MILLISECONDS).wait(io.waitScope);
+    KJ_REQUIRE(buildAttempts == 2, buildAttempts);
+
+    // Advance past 200 ms second backoff -> third attempt runs, then backs off for 400 ms.
+    buildMono += 60.0;
+    buildPub.notify();
+    while (buildAttempts < 3) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+    KJ_REQUIRE(buildPub.writeFailuresCount() == 3 && writeAttempts == 0);
+    KJ_REQUIRE(!buildPub.hasUnknownOutcomePending());
+
+    // Recover after the 400 ms backoff -> build succeeds and writes once.
+    failBuild = false;
+    buildMono += 405.0;
+    buildPub.notify();
+    while (writeAttempts < 1) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+    KJ_REQUIRE(buildAttempts == 4 && writeAttempts == 1 && buildPub.writesCount() == 1);
+  }
 }
 
 }  // namespace
