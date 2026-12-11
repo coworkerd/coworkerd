@@ -77,13 +77,19 @@ function workerResponses() {
   for (const code of [brokenRoute, brokenWorker]) add(invalidStatus, code);
 
   const dispatch = section(node, 'class AdmissionHttpService final', 'struct InvocationAttempt');
+  // Ordinary ingress outcomes now return through the owner-local publisher;
+  // other adapters still report directly. Check both branches pass the same
+  // status/code through unchanged before reading the response producer below.
+  const reporter = section(dispatch, '  void report(uint status, const std::string& code)',
+    '  kj::Promise<void> refuseBeforeDispatch');
+  evidence(reporter, /if \(httpEvents\.outcome\) httpEvents\.outcome\(status, code\.c_str\(\)\);\s*else slot->report\(status, code\);/);
   let uncertain;
   const limitSection = section(dispatch, 'std::string limitCode() const', 'kj::Own<kj::HttpService> inner');
   const limits = [...limitSection.matchAll(/process->([a-zA-Z]+)\(\)\) return "([A-Z_]+)";/g)];
   assert.ok(limits.length >= 2, 'CPU and memory limit producers');
   if (dispatch.includes('const bool unsupported =')) {
     const [, unsupported, specialStatus, normalStatus, reportedUncertain] = evidence(dispatch,
-      /const bool unsupported = code == "([A-Z_]+)";\s*slot->report\(unsupported \? (\d{3}) : (\d{3}), code.empty\(\) \? "([A-Z_]+)" : code\);/);
+      /const bool unsupported = code == "([A-Z_]+)";\s*report\(unsupported \? (\d{3}) : (\d{3}), code.empty\(\) \? "([A-Z_]+)" : code\);/);
     uncertain = reportedUncertain;
     add(specialStatus, unsupported, 'Partly executed');
     add(normalStatus, uncertain, 'Result uncertain');
