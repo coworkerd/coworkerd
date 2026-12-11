@@ -92,7 +92,8 @@ Tenant credentials cannot create tenants or patch these fields.
 
 `cowctl tenant create|update` accepts `--outbound-worker TENANT/WORKER`, with optional
 `--outbound-entrypoint NAME` and `--outbound-params-file FILE` (a JSON object file). Supply the Worker
-again when replacing parameters; use `--no-outbound` to clear it. `--private-network` and
+again when replacing parameters. `cowctl tenant update --outbound-worker X` without
+`--outbound-params-file` clears the stored parameters. Use `--no-outbound` to clear the attachment. `--private-network` and
 `--no-private-network` set or clear the grant. `cowctl tenant get T --json` shows the response allowed
 by its credential. Store credentials used by the policy in that Worker's secret bindings.
 

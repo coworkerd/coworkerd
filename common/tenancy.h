@@ -109,6 +109,8 @@ std::string tenantRecordJson(const TenantRecord& tenant);
 // Tenant-credential response only: shows attachment presence, not its configuration.
 std::string tenantRecordPublicJson(const TenantRecord& tenant);
 // Lenient: fields a later version adds are ignored; a record without a valid name throws.
+// Exception: unknown fields inside outbound or egress refuse the record. A later version must not
+// write new fields there until every node can read them.
 TenantRecord decodeTenantRecord(const std::string& bytes);
 // A hostname a tenant may own: lowercase DNS labels of [a-z0-9-] (1 to 63 each), at most 253 characters, at least
 // two labels. "*" (the default host of path routes) is nobody's.
