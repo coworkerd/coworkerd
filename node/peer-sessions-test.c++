@@ -1147,11 +1147,11 @@ void testPurposeAndBudget() {
     auto p4 = capped->tryAcquirePending();
     KJ_REQUIRE(p4 != nullptr && capped->snapshot().activeSessions == 1 && capped->snapshot().pendingHandshakes == 2);
 
-    // Verify PEER_INBOUND and PEER_OUTBOUND share acceptedStreamReserve with
-    // accepted streams, reduce remaining once the reserve is full (blocking
-    // oversubscription of tenant NATIVE/EGRESS_UPSTREAM), and still allow
-    // bounded peer dials when remaining == 0.
-    auto sockBudget = std::make_shared<coworkerd::InvocationSocketBudget>(2, 1);
+    // Verify PEER_INBOUND and PEER_OUTBOUND use their own peerSessionReserve
+    // (never stealing acceptedFromReserve), reduce remaining once the peer
+    // reserve is full (blocking oversubscription of tenant NATIVE/EGRESS_UPSTREAM),
+    // and still allow bounded peer dials when remaining == 0.
+    auto sockBudget = std::make_shared<coworkerd::InvocationSocketBudget>(2, 1, 1);
     coworkerd::InvocationSocketCredit in1(sockBudget, coworkerd::InvocationSocket::PEER_INBOUND);
     coworkerd::InvocationSocketCredit out1(sockBudget, coworkerd::InvocationSocket::PEER_OUTBOUND);
     coworkerd::InvocationSocketCredit out2(sockBudget, coworkerd::InvocationSocket::PEER_OUTBOUND);
@@ -1161,7 +1161,8 @@ void testPurposeAndBudget() {
     KJ_REQUIRE(in1.isAcquired() && out1.isAcquired() && out2.isAcquired() &&
         !native1.isAcquired() && !upstream1.isAcquired() && out3.isAcquired());
     KJ_REQUIRE(sockBudget->snapshot().remaining == 0);
-    KJ_REQUIRE(sockBudget->snapshot().acceptedFromReserve == 1);
+    KJ_REQUIRE(sockBudget->snapshot().acceptedFromReserve == 0);
+    KJ_REQUIRE(sockBudget->snapshot().peerFromReserve == 1);
     KJ_REQUIRE(sockBudget->snapshot().owned(coworkerd::InvocationSocket::PEER_INBOUND) == 1);
     KJ_REQUIRE(sockBudget->snapshot().owned(coworkerd::InvocationSocket::PEER_OUTBOUND) == 3);
   }
@@ -1423,26 +1424,77 @@ void testPurposeAndBudget() {
     silent1 = nullptr;
   }
 
-  // Step 5 (Shard 6 regression): PEER_INBOUND / PEER_OUTBOUND share
-  // acceptedStreamReserve with accepted streams so normal peer mesh sockets do
-  // not push a saturated tenant descriptor budget over limit.
+  // Step 5 (Part of #439): Dedicated OTHER_PEER_SESSION_DESCRIPTORS reserve:
+  // with the peer reserve in use up to its end (64) and the tenant budget full,
+  // the first 32 accepted streams still pass without tripping acceptedOverBudget;
+  // peer sessions beyond the reserve reduce remaining.
   {
-    auto budget = std::make_shared<coworkerd::InvocationSocketBudget>(3, 4);
+    auto budget = std::make_shared<coworkerd::InvocationSocketBudget>(
+        3, coworkerd::OTHER_ACCEPTED_STREAM_DESCRIPTORS, coworkerd::OTHER_PEER_SESSION_DESCRIPTORS);
     coworkerd::InvocationSocketCredit native1(budget, coworkerd::InvocationSocket::NATIVE);
     coworkerd::InvocationSocketCredit egress1(budget, coworkerd::InvocationSocket::EGRESS_UPSTREAM);
     coworkerd::InvocationSocketCredit egress2(budget, coworkerd::InvocationSocket::EGRESS_UPSTREAM);
     KJ_REQUIRE(native1.isAcquired() && egress1.isAcquired() && egress2.isAcquired());
     KJ_REQUIRE(budget->snapshot().remaining == 0 && !budget->acceptedOverBudget());
-    coworkerd::InvocationSocketCredit peerIn(budget, coworkerd::InvocationSocket::PEER_INBOUND);
-    coworkerd::InvocationSocketCredit peerOut(budget, coworkerd::InvocationSocket::PEER_OUTBOUND);
-    KJ_REQUIRE(peerIn.isAcquired() && peerOut.isAcquired());
-    KJ_REQUIRE(budget->snapshot().remaining == 0 && !budget->acceptedOverBudget(),
-        "peer sockets within acceptedStreamReserve must not trip acceptedOverBudget");
-    coworkerd::InvocationSocketCredit ing1(budget, coworkerd::InvocationSocket::INGRESS);
-    coworkerd::InvocationSocketCredit ing2(budget, coworkerd::InvocationSocket::INGRESS);
-    coworkerd::InvocationSocketCredit ing3(budget, coworkerd::InvocationSocket::INGRESS);
-    KJ_REQUIRE(budget->acceptedOverBudget(),
-        "accepted + peer streams exceeding acceptedStreamReserve must trip acceptedOverBudget");
+
+    // Fill the entire 64-descriptor peer reserve (32 inbound + 32 outbound).
+    std::vector<std::unique_ptr<coworkerd::InvocationSocketCredit>> peerHold;
+    for (uint64_t i = 0; i < coworkerd::OTHER_PEER_SESSION_DESCRIPTORS / 2; ++i) {
+      peerHold.push_back(std::make_unique<coworkerd::InvocationSocketCredit>(
+          budget, coworkerd::InvocationSocket::PEER_INBOUND));
+      peerHold.push_back(std::make_unique<coworkerd::InvocationSocketCredit>(
+          budget, coworkerd::InvocationSocket::PEER_OUTBOUND));
+      KJ_REQUIRE(peerHold.back()->isAcquired());
+    }
+    auto snap = budget->snapshot();
+    KJ_REQUIRE(snap.peerFromReserve == coworkerd::OTHER_PEER_SESSION_DESCRIPTORS);
+    KJ_REQUIRE(snap.acceptedFromReserve == 0 && snap.remaining == 0 && !budget->acceptedOverBudget());
+
+    // With peer reserve full and tenant budget full, all 32 accepted streams still pass.
+    std::vector<std::unique_ptr<coworkerd::InvocationSocketCredit>> acceptedHold;
+    for (uint64_t i = 0; i < coworkerd::OTHER_ACCEPTED_STREAM_DESCRIPTORS; ++i) {
+      acceptedHold.push_back(std::make_unique<coworkerd::InvocationSocketCredit>(
+          budget, coworkerd::InvocationSocket::INGRESS));
+      KJ_REQUIRE(acceptedHold.back()->isAcquired());
+      KJ_REQUIRE(!budget->acceptedOverBudget(),
+          "first 32 accepted streams must pass even when peer reserve and tenant budget are full");
+    }
+    snap = budget->snapshot();
+    KJ_REQUIRE(snap.acceptedFromReserve == coworkerd::OTHER_ACCEPTED_STREAM_DESCRIPTORS &&
+        snap.peerFromReserve == coworkerd::OTHER_PEER_SESSION_DESCRIPTORS &&
+        snap.remaining == 0 && !budget->acceptedOverBudget());
+
+    // A 33rd accepted stream exceeds acceptedStreamReserve and trips acceptedOverBudget.
+    {
+      coworkerd::InvocationSocketCredit extraAccepted(budget, coworkerd::InvocationSocket::INGRESS);
+      KJ_REQUIRE(budget->acceptedOverBudget());
+    }
+    KJ_REQUIRE(!budget->acceptedOverBudget());
+
+    // A 65th peer session beyond the 64 peer reserve spills into the budget and trips acceptedOverBudget.
+    {
+      coworkerd::InvocationSocketCredit extraPeer(budget, coworkerd::InvocationSocket::PEER_OUTBOUND);
+      KJ_REQUIRE(extraPeer.isAcquired() && budget->acceptedOverBudget());
+    }
+    acceptedHold.clear();
+    peerHold.clear();
+
+    // Verify peer sessions beyond the 64 reserve reduce remaining on a non-full budget.
+    auto budget2 = std::make_shared<coworkerd::InvocationSocketBudget>(
+        5, coworkerd::OTHER_ACCEPTED_STREAM_DESCRIPTORS, coworkerd::OTHER_PEER_SESSION_DESCRIPTORS);
+    std::vector<std::unique_ptr<coworkerd::InvocationSocketCredit>> peers2;
+    for (uint64_t i = 0; i < coworkerd::OTHER_PEER_SESSION_DESCRIPTORS; ++i) {
+      peers2.push_back(std::make_unique<coworkerd::InvocationSocketCredit>(
+          budget2, i % 2 == 0 ? coworkerd::InvocationSocket::PEER_INBOUND
+                              : coworkerd::InvocationSocket::PEER_OUTBOUND));
+    }
+    KJ_REQUIRE(budget2->snapshot().peerFromReserve == coworkerd::OTHER_PEER_SESSION_DESCRIPTORS &&
+        budget2->snapshot().remaining == 5);
+    coworkerd::InvocationSocketCredit overflow1(budget2, coworkerd::InvocationSocket::PEER_INBOUND);
+    coworkerd::InvocationSocketCredit overflow2(budget2, coworkerd::InvocationSocket::PEER_OUTBOUND);
+    KJ_REQUIRE(budget2->snapshot().peerFromReserve == coworkerd::OTHER_PEER_SESSION_DESCRIPTORS &&
+        budget2->snapshot().remaining == 3,
+        "peer sessions beyond the peer reserve must reduce remaining");
   }
 
   std::cout << "[pass] purpose-and-budget" << std::endl;

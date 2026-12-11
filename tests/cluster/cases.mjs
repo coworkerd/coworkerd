@@ -259,13 +259,16 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
       assert.equal(state.webSockets.inUse, places);
       if (native !== undefined) assert.equal(descriptors.native, native);
       assert.equal(descriptors.acceptedStreamReserve, 32);
+      assert.equal(descriptors.peerSessionReserve, 64);
       assert.ok(descriptors.ingress >= places + 1, 'ingress includes both upgrades and this state request');
       const accepted = descriptors.ingress + descriptors.binding + descriptors.egressClient;
       const fromReserve = Math.min(accepted, descriptors.acceptedStreamReserve);
       assert.equal(descriptors.acceptedFromReserve, fromReserve);
       const peerSockets = (descriptors.peerInbound ?? 0) + (descriptors.peerOutbound ?? 0);
+      const peerFromReserve = Math.min(peerSockets, descriptors.peerSessionReserve);
+      assert.equal(descriptors.peerFromReserve, peerFromReserve);
       assert.equal(descriptors.remaining, Math.max(0,
-        descriptors.limit - descriptors.native - accepted + fromReserve - descriptors.egressUpstream - peerSockets));
+        descriptors.limit - descriptors.native - accepted + fromReserve - descriptors.egressUpstream - peerSockets + peerFromReserve));
       return descriptors;
     });
     if (handshakesOnly) console.log('Before upgrades', await descriptorState(0));

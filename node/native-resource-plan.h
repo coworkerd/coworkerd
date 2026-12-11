@@ -54,31 +54,35 @@ struct InvocationSocketBudget {
     std::array<uint64_t, 7> counts;
     uint64_t remaining;
     uint64_t acceptedFromReserve;
+    uint64_t peerFromReserve;
     uint64_t owned(InvocationSocket kind) const { return counts[static_cast<uint8_t>(kind)]; }
   };
 
-  explicit InvocationSocketBudget(uint64_t limit, uint64_t acceptedStreamReserve = 0)
-      : limit(limit), acceptedStreamReserve(acceptedStreamReserve) {}
+  explicit InvocationSocketBudget(uint64_t limit, uint64_t acceptedStreamReserve = 0,
+      uint64_t peerSessionReserve = 0)
+      : limit(limit), acceptedStreamReserve(acceptedStreamReserve),
+        peerSessionReserve(peerSessionReserve) {}
 
   Snapshot snapshot() const {
     std::lock_guard lock(mutex);
     const auto accepted = acceptedFromReserveLocked();
-    return {counts, remainingLocked(accepted), accepted};
+    const auto peer = peerFromReserveLocked();
+    return {counts, remainingLocked(accepted, peer), accepted, peer};
   }
   bool open(InvocationSocket kind) {
     std::lock_guard lock(mutex);
     if ((kind == InvocationSocket::NATIVE || kind == InvocationSocket::EGRESS_UPSTREAM) &&
-        remainingLocked(acceptedFromReserveLocked()) == 0) return false;
+        remainingLocked(acceptedFromReserveLocked(), peerFromReserveLocked()) == 0) return false;
     // Accepted streams already own their descriptors, and peer sessions are
     // bounded separately by loop/peer ceilings so a locally saturated ingress
     // can still forward or collect capacity refusals from peers while reducing
-    // remaining capacity for tenant work.
+    // remaining capacity for tenant work once beyond the peer reserve.
     ++counts[static_cast<uint8_t>(kind)];
     return true;
   }
   bool acceptedOverBudget() const {
     std::lock_guard lock(mutex);
-    return usedLocked(acceptedFromReserveLocked()) > limit;
+    return usedLocked(acceptedFromReserveLocked(), peerFromReserveLocked()) > limit;
   }
   void close(InvocationSocket kind) {
     std::lock_guard lock(mutex);
@@ -87,15 +91,20 @@ struct InvocationSocketBudget {
 
   const uint64_t limit;
   const uint64_t acceptedStreamReserve;
+  const uint64_t peerSessionReserve;
 private:
   uint64_t acceptedFromReserveLocked() const {
-    return std::min(acceptedStreamReserve, counts[1] + counts[2] + counts[3] + counts[5] + counts[6]);
+    return std::min(acceptedStreamReserve, counts[1] + counts[2] + counts[3]);
   }
-  uint64_t remainingLocked(uint64_t acceptedFromReserve) const {
-    return remainingBudget(limit, usedLocked(acceptedFromReserve));
+  uint64_t peerFromReserveLocked() const {
+    return std::min(peerSessionReserve, counts[5] + counts[6]);
   }
-  uint64_t usedLocked(uint64_t acceptedFromReserve) const {
-    return counts[0] + counts[1] + counts[2] + counts[3] + counts[4] + counts[5] + counts[6] - acceptedFromReserve;
+  uint64_t remainingLocked(uint64_t acceptedFromReserve, uint64_t peerFromReserve) const {
+    return remainingBudget(limit, usedLocked(acceptedFromReserve, peerFromReserve));
+  }
+  uint64_t usedLocked(uint64_t acceptedFromReserve, uint64_t peerFromReserve) const {
+    return counts[0] + counts[1] + counts[2] + counts[3] + counts[4] + counts[5] + counts[6] -
+        acceptedFromReserve - peerFromReserve;
   }
   mutable std::mutex mutex;
   std::array<uint64_t, 7> counts{};
