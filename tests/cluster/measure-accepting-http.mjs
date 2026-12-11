@@ -5,6 +5,8 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:net';
 import { recordNodePerf } from './main-thread-profile/accepting-perf.mjs';
 const [repo, kernel, binaries, output, loopArg, roundArg, workerArg = "8"] = process.argv.slice(2);
 const loops = loopArg === 'unset' ? null : Number(loopArg), round = Number(roundArg), workers = Number(workerArg);
@@ -12,6 +14,8 @@ const clientsToRun = (process.env.COWORKERD_CPU_CLIENTS ?? '32').split(',').map(
 const warmMs = Number(process.env.COWORKERD_CPU_WARM_MS ?? 8000);
 const measureMs = Number(process.env.COWORKERD_CPU_MEASURE_MS ?? 10000);
 const perfImage = process.env.COWORKERD_CPU_PERF_IMAGE;
+const interferenceMode = process.env.COWORKERD_CPU_INTERFERENCE_MODE ?? 'strict';
+assert.ok(['strict', 'paired'].includes(interferenceMode));
 const buildRecord = process.env.COWORKERD_CPU_BUILD_RECORD
   ? JSON.parse(await readFile(process.env.COWORKERD_CPU_BUILD_RECORD, 'utf8')) : null;
 const binarySha256 = createHash('sha256').update(await readFile(join(binaries, 'coworkerd'))).digest('hex');
@@ -32,6 +36,36 @@ const cluster = new Cluster(directory, kernel, abort.signal, {
     processPool: { count: workers === 1 ? 1 : 4 }, durableObjects: { processes: 0 } }),
   nodeEnvironment: () => loops === null ? {} : { COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) },
 });
+// Optional setup-only tunnel for a VM whose published ports are not reachable
+// from its host. The measured client always uses the container network below.
+const setupTunnels = [];
+if (process.env.COWORKERD_CPU_SETUP_SSH) {
+  const ssh = JSON.parse(process.env.COWORKERD_CPU_SETUP_SSH);
+  const refreshUrl = cluster.refreshUrl.bind(cluster);
+  cluster.refreshUrl = async service => {
+    await refreshUrl(service);
+    const remotePort = new URL(cluster.urls[service]).port;
+    const children = new Set();
+    const server = createServer(socket => {
+      const child = spawn('ssh', ['-T', '-i', ssh.identityFile, '-p', String(ssh.port),
+        '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'LogLevel=ERROR',
+        '-o', 'StrictHostKeyChecking=accept-new',
+        '-o', 'UserKnownHostsFile=' + join(directory, 'known_hosts'),
+        '-W', '127.0.0.1:' + remotePort, ssh.user + '@127.0.0.1'], { stdio: ['pipe', 'pipe', 'pipe'] });
+      children.add(child);
+      child.stderr.resume();
+      socket.pipe(child.stdin); child.stdout.pipe(socket);
+      socket.on('error', () => child.kill());
+      socket.on('close', () => child.kill());
+      child.stdin.on('error', () => socket.destroy());
+      child.on('error', () => socket.destroy());
+      child.on('exit', () => { children.delete(child); socket.destroy(); });
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    setupTunnels.push(() => { for (const child of children) child.kill(); server.close(); });
+    cluster.urls[service] = 'http://127.0.0.1:' + server.address().port;
+  };
+}
 const record = row => appendFile(output, JSON.stringify({ loops, round, workers, ...row }) + '\n');
 // An idle development container may intentionally keep PID 1 alive. Optional
 // shared-host validation uses actual cgroup CPU rather than its running flag.
@@ -74,12 +108,16 @@ try {
     binarySha256, buildRecord,
     kernelSha256: createHash('sha256').update(await readFile(join(kernel, 'coworkerd-threaded'))).digest('hex'),
     clientSha256: createHash('sha256').update(await readFile(source)).digest('hex'),
-    warmMs, measureMs, perfImage: perfImage ?? null,
+    warmMs, measureMs, perfImage: perfImage ?? null, interferenceMode,
+    setupTransport: process.env.COWORKERD_CPU_SETUP_SSH ? 'ssh-to-local-vm' : 'published-ports',
     platform: await cluster.compose(['exec', '-T', node, 'uname', '-smr']),
     nodeCpuMax: await cluster.compose(['exec', '-T', node, 'cat', '/sys/fs/cgroup/cpu.max']),
     threads: await cluster.compose(['exec', '-T', node, '/bin/sh', '-c',
       'for t in /proc/"$1"/task/*; do printf "%s " "${t##*/}"; cat "$t/comm"; done', 'sh', String(pids.node)]) });
   for (const clients of clientsToRun) {
+    const deadline = Number(process.env.COWORKERD_CPU_DEADLINE_MS ?? Infinity);
+    assert.ok(Date.now() + warmMs + measureMs + 15000 < deadline,
+      'insufficient time left in the authorized measurement window');
     const args = { operation: 'worker-only', clients, targets, ids: targets.map(() => 0),
       warmMs, measureMs, pids, clockWindow: true, threadDetails: true };
     const quotaBefore = await cluster.compose(['exec', '-T', node, 'cat', '/sys/fs/cgroup/cpu.stat']);
@@ -98,8 +136,11 @@ try {
         const cpuMs = sameContainers ? Object.keys(outsideBefore)
           .reduce((sum, id) => sum + outsideAfter[id] - outsideBefore[id], 0) / 1000 : null;
         const accepted = sameContainers && cpuMs >= 0 && cpuMs / elapsedMs <= 0.005;
-        result.externalActivity = { containers: Object.keys(outsideBefore).length, sameContainers, cpuMs, elapsedMs, accepted };
-        if (!accepted) {
+        const pairedOnly = interferenceMode === 'paired' && sameContainers && cpuMs >= 0 && !accepted;
+        result.externalActivity = { containers: Object.keys(outsideBefore).length, sameContainers,
+          cpuMs, elapsedMs, averageCores: cpuMs === null ? null : cpuMs / elapsedMs,
+          accepted, pairedOnly };
+        if (!accepted && !pairedOnly) {
           await record({ type: 'contaminated-window', ...result });
           throw new Error('external container activity invalidated the CPU window');
         }
@@ -119,4 +160,7 @@ try {
 } catch (error) {
   await cluster.diagnostics('cpu-profile', error);
   throw error;
-} finally { await cluster.close(); }
+} finally {
+  for (const close of setupTunnels) close();
+  await cluster.close();
+}

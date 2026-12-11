@@ -34,6 +34,24 @@ core over that observation. A rejected window is recorded as
 `contaminated-window`, not a successful measurement. This guard does not detect
 non-container host work; retain the host CPU/pressure observations too.
 
+If a quiet window is unavailable and a relative comparison under concurrent
+load is explicitly intended, set `COWORKERD_CPU_INTERFERENCE_MODE=paired`
+together with the guard. The harness still rejects a changing container set,
+but preserves busy windows with `externalActivity.accepted=false` and
+`pairedOnly=true`. Alternate baseline/candidate and candidate/baseline in the
+same time period, retain each window's measured external CPU, and compare
+matched loads. These are not quiet-host capacity results. The observation
+includes driver startup and warm-up, not only its timed request interval.
+`COWORKERD_CPU_DEADLINE_MS` can prevent starting a driver window too close to
+an absolute epoch-millisecond deadline.
+
+For a local Podman VM whose published ports are unreachable from the host,
+`COWORKERD_CPU_SETUP_SSH` may contain a JSON object with `port`, `user` and
+`identityFile` for that VM's SSH listener on loopback. This creates temporary
+setup/status connections through SSH; the measured driver still connects
+directly over the container network. Keep that host-specific value private.
+The identity record distinguishes this setup transport from published ports.
+
 ```sh
 # Positional arguments: fixture checkout, kernel directory, binary directory,
 # output JSONL, loop setting (unset/0/1/2/4), round, Worker count (1/8).
