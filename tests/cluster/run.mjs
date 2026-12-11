@@ -327,6 +327,12 @@ function defaultSuites() {
       configureNode: () => ({ loadCheck: false, ingressPlacement: false }),
       nodeEnvironment: () => ({ COWORKERD_TEST_ABANDON_RELEASED_PREPARATION: preparationAbandonmentWorker }),
     } },
+    { selected: [['accepting-released-preparation-abandonment', cluster => preparationAbandonment(cluster, true)]], options: {
+      singleNode: true, platformFixture: () => [],
+      configureNode: () => ({ loadCheck: false, ingressPlacement: false }),
+      nodeEnvironment: () => ({ COWORKERD_TEST_ABANDON_RELEASED_PREPARATION: preparationAbandonmentWorker,
+        COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+    } },
     { selected: [['control-plane-addresses', controlPlaneAddresses]], options: {
       publishPeerPorts: true,
       membership: { ttlSeconds: 15, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 1000 },

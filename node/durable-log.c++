@@ -1326,13 +1326,13 @@ private:
 };
 
 DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeConfig, kj::Network& networkParam,
-    kj::Timer& timerParam, kj::LowLevelAsyncIoProvider& lowLevelParam, const MembershipView& membershipParam,
+    kj::Timer& timerParam, kj::LowLevelAsyncIoProvider& lowLevelParam, MemberTable membershipParam,
     Hooks hooksParam)
     : settings(std::move(settingsParam)),
       network(networkParam),
       timer(timerParam),
       lowLevel(lowLevelParam),
-      membership(membershipParam),
+      membership(std::move(membershipParam)),
       hooks(std::move(hooksParam)) {
   settings.config.validate();
   if (const auto* v = std::getenv("COWORKERD_SLOW_FLUSH_FOR_TEST"); v != nullptr && *v != '\0') slowFlushForTest = v;
@@ -1361,6 +1361,7 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
 
 DurableLog::~DurableLog() noexcept(false) {
   stopped = true;
+  *present = nullptr;
   if (rebuildFileWorkers) rebuildFileWorkers->stop();
   segmentCache.reset();
   if (recoveryFd >= 0) ::close(recoveryFd);
@@ -1409,9 +1410,10 @@ std::filesystem::path DurableLog::databasePath(const RootStorageRef& ref, uint32
 }
 
 kj::Promise<void> DurableLog::setNodeEpoch(uint64_t epoch) {
-  const auto membershipEpoch = membership.epoch;
+  registeredEpoch = epoch;
   while (epochChanging) co_await epochChange->addBranch();
-  if (epoch == nodeEpoch || stopped || membershipEpoch != membership.epoch) co_return;
+  // A still newer one may have come while the last rotation ran: this one is then skipped.
+  if (epoch == nodeEpoch || stopped || registeredEpoch != epoch) co_return;
   epochChanging = true;
   epochChange.emplace(rotateNodeEpoch(epoch).fork());
   // A caller can disconnect while the old descriptor is draining or the new
@@ -2433,56 +2435,69 @@ kj::Promise<void> DurableLog::stop(double deadlineMonotonicMs) {
 
 // ---- The channel to a durable process ----
 
-int DurableLog::openChannel(const std::string& processId, uint64_t threadedGeneration) {
+void DurableLog::openChannel(const std::string& processId, uint64_t threadedGeneration, kj::OwnFd nodeEnd) {
   KJ_REQUIRE(threadedGeneration > 0, "the WAL channel requires a process generation");
-  if (!enabled()) return -1;
-  int fds[2];
-  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
-    log("channel-failed", "\"processId\":" + quote(processId) + ",\"errno\":" + std::to_string(errno));
-    return -1;
-  }
-  closeChannel(processId);
+  KJ_REQUIRE(!channels.contains(processId), "a generation of a process has one WAL channel");
   auto& channel = channels[processId];
   channel.processId = processId;
   channel.threadedGeneration = threadedGeneration;
-  ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-  channel.stream = lowLevel.wrapSocketFd(fds[0], kj::LowLevelAsyncIoProvider::TAKE_OWNERSHIP |
-          kj::LowLevelAsyncIoProvider::ALREADY_CLOEXEC);
+  channel.stream = lowLevel.wrapSocketFd(kj::mv(nodeEnd), kj::LowLevelAsyncIoProvider::ALREADY_CLOEXEC);
   channel.open = true;
   channel.writeChain = kj::READY_NOW;
   channel.reader = readChannel(channel).eagerlyEvaluate([this, processId](kj::Exception&& error) {
     auto found = channels.find(processId);
     if (found != channels.end()) {
       // A failing frame handler is not retried on the close path.
+      found->second.failed = true;
       found->second.inbox.clear();
       channelEnded(found->second, "the durable channel failed");
     }
     log("channel-ended", "\"processId\":" + quote(processId) + ",\"reason\":" +
             quote(std::string(error.getDescription().cStr())));
   });
-  return fds[1];
+}
+
+kj::Promise<void> DurableLog::processEnded(const std::string& processId) {
+  // A read that has just finished took its bytes from the socket, and the reader gets them before the queue is empty.
+  return kj::evalLast([this, processId]() { closeChannel(processId); });
 }
 
 void DurableLog::closeChannel(const std::string& processId) {
   auto found = channels.find(processId);
   if (found == channels.end()) return;
-  // The coroutine borrows this Channel and its stream. Cancel it before the
-  // map entry is destroyed or the same process id gets a replacement channel.
-  found->second.reader = nullptr;
-  channelEnded(found->second, "the durable process was closed");
-  channels.erase(found);
+  auto& channel = found->second;
+  // The coroutine borrows this Channel and its stream. Cancel it before the map entry is destroyed.
+  channel.reader = nullptr;
+  if (!channel.failed && channel.stream.get() != nullptr) {  // none: a test has cut the channel
+    // Not until the end of the stream: somebody else may have inherited the process's end and hold it open.
+    const int fd = KJ_ASSERT_NONNULL(channel.stream->getFd());
+    char bytes[65536];
+    for (ssize_t read; (read = ::recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT)) > 0 || (read < 0 && errno == EINTR);)
+      if (read > 0) channel.inbox.append(bytes, size_t(read));
+  }
+  channelEnded(channel, "the durable process was closed");
+  auto ended = channels.extract(found);
+  for (auto& waiter : ended.mapped().drainWaiters) waiter->fulfill();
 }
 
-bool DurableLog::drainChannel(const std::string& processId) {
+kj::Promise<void> DurableLog::drainChannel(const std::string& processId) {
   const auto found = channels.find(processId);
-  if (found == channels.end()) return true;
+  if (found == channels.end()) return kj::READY_NOW;
   auto& channel = found->second;
-  if (!channel.open) return false;
-  channel.draining = true;
-  for (const auto& [key, registration] : channel.openFacets) {
-    if (key.ends_with("/0")) askClose(channel, registration.id);
+  if (!std::exchange(channel.draining, true)) {
+    for (const auto& [key, registration] : channel.openFacets)
+      if (key.ends_with("/0")) askClose(channel, registration.id);
   }
-  return channel.openFacets.empty();
+  auto drained = kj::newPromiseAndFulfiller<void>();
+  channel.drainWaiters.push_back(kj::mv(drained.fulfiller));
+  checkDrained(channel);
+  return kj::mv(drained.promise);
+}
+
+void DurableLog::checkDrained(Channel& channel) {
+  // A channel that broke says nothing about the files any more. The end of the process answers then.
+  if (!channel.draining || !channel.open || !channel.openFacets.empty() || channel.requests != 0) return;
+  for (auto& waiter : std::exchange(channel.drainWaiters, {})) waiter->fulfill();
 }
 
 kj::Promise<void> DurableLog::readChannel(Channel& channel) {
@@ -2719,7 +2734,7 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
           markRepair(*object, reason);
         }
       }
-      const bool fenced = (hooks.namespaceActive && !hooks.namespaceActive(object->namespaceId)) ||
+      const bool fenced = !catalog.active(object->namespaceId) ||
           (facetId == 0 && object->definitionDrainDeadline != kj::none);
       const bool authorized = object->state == ObjectState::LOCAL && !fenced && !epochChanging;
       std::string opened;
@@ -2734,6 +2749,8 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
         } else {
           askClose(channel, openId);
         }
+      } else if (channel.draining && facetId == 0) {
+        askClose(channel, openId);
       }
       return;
     }
@@ -2843,6 +2860,7 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
         const auto generation = association->second.position;
         channel.openFacets.erase(association);
         channel.closeAsked.erase(openId);
+        checkDrained(channel);
         auto& facet = object->facets[facetId];
         if (generation != std::make_pair(object->openEpoch, object->openGeneration) ||
             facet.processId != channel.processId || facet.openEpoch != generation.first ||
@@ -2891,8 +2909,7 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
           !isCurrentOpen(objectName + "/0")) return;
       const auto* object = objectOf(objectName);
       if (object == nullptr || object->dispatchedChannel != channel.processId || !actorResetHook) return;
-      actorResetHook({object->namespaceId, object->objectId, object->tenant, object->dataEpoch,
-          object->shardEpoch, object->shard}, code);
+      actorResetHook(identityOf(*object), code);
       return;
     }
     case FROM_GAVE_UP: {
@@ -2922,9 +2939,13 @@ DurableLog::Object* DurableLog::objectOf(const std::string& objectName) {
   return found == objects.end() ? nullptr : &found->second;
 }
 
-bool DurableLog::objectLocal(const std::string& objectName, uint64_t shardEpoch) const {
-  auto object = objects.find(objectName);
-  return object != objects.end() && object->second.state == ObjectState::LOCAL && object->second.shardEpoch == shardEpoch;
+DurableLog::ObjectIdentity DurableLog::identityOf(const Object& object) {
+  return {object.namespaceId, object.objectId, object.tenant, object.dataEpoch, object.shardEpoch, object.shard};
+}
+
+void DurableLog::setState(Object& object, ObjectState state) {
+  const bool wasLocal = std::exchange(object.state, state) == ObjectState::LOCAL;
+  if (wasLocal != (state == ObjectState::LOCAL) && objectLocalHook) objectLocalHook(identityOf(object), !wasLocal);
 }
 
 kj::Promise<void> DurableLog::waitForLogWrites() {
@@ -3247,8 +3268,8 @@ void DurableLog::takeRecord(Channel& channel, LogRecord&& record, uint64_t reque
   // The tenant's durableObjectBytes quota: only the write is refused, and only while the tenant is over it. What the
   // tenant holds is what the nodes published of their own objects (every hour), so this is approximate by design --
   // it bounds the storage, it does not account for it.
-  if (hooks.tenantQuotaBytes && !object->tenant.empty()) {
-    const auto quota = hooks.tenantQuotaBytes(object->tenant);
+  if (!object->tenant.empty()) {
+    const auto quota = catalog.quotaBytes(object->tenant);
     if (quota && tenantBytes(object->tenant) > quota && !nonGrowing) {
       ++quotaRefusals;
       log("quota-exceeded", "\"tenant\":" + quote(object->tenant) + ",\"bytes\":\"" +
@@ -3266,14 +3287,14 @@ void DurableLog::takeRecord(Channel& channel, LogRecord&& record, uint64_t reque
   }
   // A record of an epoch whose lease is gone is refused before it enters the log (one that waits for a heartbeat
   // in flight is taken; its confirmation waits). The same reading times the confirmation.
-  const auto takenAtMs = leaseClockMs();
-  if (const auto lease = leaseOf(takenAtMs);
-      lease.verdict == LeaseTracker::Verdict::EXPIRED || lease.verdict == LeaseTracker::Verdict::NOT_HELD) {
+  const auto judgment = judgeLease();
+  if (judgment.verdict == LeaseTracker::Verdict::EXPIRED || judgment.verdict == LeaseTracker::Verdict::NOT_HELD) {
     ++leaseRefusals;
     if (request) answer(channel, request, ACK_UNAVAILABLE);
-    loseLease(lease);
+    loseLease(judgment);
     return;
   }
+  const auto takenAtMs = judgment.atMs;
   record.nodeSeq = nextSeq + 1;
   record.nodeEpoch = nodeEpoch;
   record.shard = object->shard;
@@ -3331,10 +3352,7 @@ void DurableLog::takeRecord(Channel& channel, LogRecord&& record, uint64_t reque
   }
   facet.lastSeq = record.nodeSeq;
   facet.deleted = record.kind == LogRecordKind::DELETED;
-  if (facet.deleted && facetDeletedHook) {
-    facetDeletedHook({object->namespaceId, object->objectId, object->tenant, object->dataEpoch,
-        object->shardEpoch, object->shard}, record.facetId);
-  }
+  if (facet.deleted && facetDeletedHook) facetDeletedHook(identityOf(*object), record.facetId);
   ++recordsTaken;
   bytesTaken += encoded.size();
   recordBytes += encoded.size();
@@ -3876,15 +3894,14 @@ void DurableLog::checkConfirmations() {
   // The lease, judged by a reading of its clock taken just before each answer -- after the local flush above, with
   // nothing that waits between it and the answer. A peer's acknowledgement never overrides it. Waiting for a heartbeat
   // in flight leaves the records unconfirmed until it settles or its end passes; a lost lease refuses them all.
-  LeaseTracker::Judgment lease{LeaseTracker::Verdict::HELD, 0, ""};
+  NodeLease::Judgment judgment{{LeaseTracker::Verdict::HELD, 0, ""}};
   for (auto sequence : done) {
     auto found = inFlight.find(sequence);
     if (found == inFlight.end()) continue;
-    const auto now = leaseClockMs();
-    lease = leaseOf(now);
-    if (lease.verdict != LeaseTracker::Verdict::HELD) break;
+    judgment = judgeLease();
+    if (judgment.verdict != LeaseTracker::Verdict::HELD) break;
     const auto& flight = found->second;
-    const auto took = now - flight.sentAtMs;
+    const auto took = judgment.atMs - flight.sentAtMs;
     // A multipart request is answered once, by its final record, after marking
     // the entire transaction confirmed in the same lease-checked turn.
     const auto group = flight.part ? multipart.find(sequence) : multipart.end();
@@ -3905,25 +3922,24 @@ void DurableLog::checkConfirmations() {
     }
     if (channel != channels.end()) answer(channel->second, request, ACK_OK);
   }
-  if (lease.verdict == LeaseTracker::Verdict::WAIT) {
+  if (judgment.verdict == LeaseTracker::Verdict::WAIT) {
     ++leaseWaits;
-    wakeForLease(lease.untilMs);
-  } else if (lease.verdict != LeaseTracker::Verdict::HELD) {
-    loseLease(lease);
+    wakeForLease(judgment.untilMs);
+  } else if (judgment.verdict != LeaseTracker::Verdict::HELD) {
+    loseLease(judgment);
   }
 }
 
-LeaseTracker::Judgment DurableLog::leaseOf(double nowMs) {
-  if (!leaseCheck) return {LeaseTracker::Verdict::HELD, 0, ""};
-  return leaseCheck(nodeEpoch, nowMs);
+NodeLease::Judgment DurableLog::judgeLease() const {
+  if (lease) return lease->judge(nodeEpoch);
+  return {{LeaseTracker::Verdict::HELD, 0, ""}, leaseClockMs()};
 }
 
 // Every record still waiting is refused (ACK_UNAVAILABLE, the write's STORAGE_UNAVAILABLE) and excluded the way any
-// unconfirmed write is; confirmed records and the peers' valid tails stay. Then, once, the node stops holding its
-// shards -- only when the expired epoch is the membership's current one: an older epoch's shards were given up when it
-// expired, and the shards a newer epoch took before this log followed it (setNodeEpoch) are that epoch's. A current
-// epoch not held yet (NOT_HELD) gives up nothing here; the membership's expiry check decides it.
-void DurableLog::loseLease(const LeaseTracker::Judgment& judgment) {
+// unconfirmed write is; confirmed records and the peers' valid tails stay. Then, once, the membership learns that the
+// lease of this epoch ended. Whether that gives up any shard is its decision: an older epoch's went when that epoch
+// expired. A current epoch not held yet (NOT_HELD) is not announced; the membership's expiry check decides it.
+void DurableLog::loseLease(const NodeLease::Judgment& judgment) {
   const bool first = leaseLostEpoch != nodeEpoch;
   if (judgment.verdict == LeaseTracker::Verdict::EXPIRED) leaseLostEpoch = nodeEpoch;
   std::set<std::string> names;
@@ -3940,9 +3956,7 @@ void DurableLog::loseLease(const LeaseTracker::Judgment& judgment) {
   }
   for (const auto& name : names)
     if (auto* object = objectOf(name)) isolateObjectPending(*object, "the node's membership lease ended before confirmation");
-  if (first && judgment.verdict == LeaseTracker::Verdict::EXPIRED && std::to_string(nodeEpoch) == membership.epoch &&
-      leaseLostHook)
-    leaseLostHook(judgment.reason);
+  if (first && judgment.verdict == LeaseTracker::Verdict::EXPIRED && leaseEnded) leaseEnded(nodeEpoch);
 }
 
 // A WAIT is judged again when a heartbeat settles (leaseSettled) and at the earliest end it named.
@@ -4087,7 +4101,7 @@ void DurableLog::markRepair(Object& object, const std::string& reason) {
   beginRepair(object);
   if (object.state == ObjectState::REPAIR) return;
   ++object.snapshotVersion;
-  object.state = ObjectState::REPAIR;
+  setState(object, ObjectState::REPAIR);
   isolateObjectPending(object, reason);
   object.repairReason = reason;
   ++repairs;
@@ -4915,7 +4929,7 @@ kj::Promise<bool> DurableLog::writeManifest(Object& object, bool withSnapshot,
   for (uint32_t attempt = 1; attempt <= MANIFEST_ATTEMPTS; ++attempt) {
     auto previous = co_await readManifest(object.namespaceId, object.objectId);
     if (!validImage()) co_return false;
-    if ((withSnapshot || expectedRevision.has_value()) && rootGuard) {
+    if ((withSnapshot || expectedRevision.has_value()) && rootGuard.get() != nullptr) {
       co_await rootGuard->check();
       rootGuard->ensureCurrent();
       if (!validImage()) co_return false;
@@ -6073,7 +6087,7 @@ kj::Promise<void> DurableLog::dropColdFiles(uint64_t reservedBytes) {
     }
     std::filesystem::remove(object->facetIndexPath(settings.stackDirectory), code);
     ++object->snapshotVersion;
-    object->state = ObjectState::UNKNOWN;
+    setState(*object, ObjectState::UNKNOWN);
     object->facets.clear();
     accountCacheSize(*object);
     total -= std::min<uint64_t>(total, freed);
@@ -6096,22 +6110,32 @@ kj::Promise<void> DurableLog::dropColdFiles(uint64_t reservedBytes) {
 
 DurableLog::ObjectReady DurableLog::prepareObjectDispatch(
     Object* object, const ObjectIdentity& identity, const std::string& target, std::string_view definition) {
-  if ((startupAttempted && !startupReady) || epochChanging || recoveryWriteFailed)
-    return {false, 503, "STORAGE_UNAVAILABLE", "the node's recovery log is not ready"};
+  const auto notReady = [](std::string code, std::string reason) {
+    ObjectReady result{false, 503, std::move(code), std::move(reason)};
+    result.notReady = true;
+    return result;
+  };
+  if (recoveryWriteFailed) return {false, 503, "STORAGE_UNAVAILABLE", "the node's recovery log is not ready"};
+  if ((startupAttempted && !startupReady) || epochChanging)
+    return notReady("STORAGE_UNAVAILABLE", "the node's recovery log is not ready");
+  if (judgeLease().verdict == LeaseTracker::Verdict::EXPIRED)
+    return {false, 503, "DO_OWNER_EXPIRED", "this node's membership expired: it holds no shard until it registers again"};
   if (ownerFenced(identity.namespaceId, identity.shard, identity.shardEpoch) ||
       (object != nullptr && (object->shardEpoch != identity.shardEpoch || object->state == ObjectState::GONE)))
     return {false, 409, "DO_SHARD_EPOCH_MISMATCH", "the object's shard ownership changed before dispatch"};
   if (object == nullptr || object->state != ObjectState::LOCAL)
-    return {false, 503, "DO_RECOVERING", "the object needs recovery before dispatch"};
+    return notReady("DO_RECOVERING", "the object needs recovery before dispatch");
   const auto selectedChannel = channels.find(target);
-  if (selectedChannel == channels.end() || !selectedChannel->second.open ||
-      selectedChannel->second.pid == 0) {
+  // A process that has just been started: its first message is still to be read.
+  if (selectedChannel != channels.end() && selectedChannel->second.open && selectedChannel->second.pid == 0)
+    return notReady("DO_UNAVAILABLE", "the selected durable generation has not introduced itself yet");
+  if (selectedChannel == channels.end() || !selectedChannel->second.open) {
     ObjectReady result{false, 503, "STORAGE_UNAVAILABLE", "the selected durable generation has no replication channel"};
     result.channelMissing = true;
     return result;
   }
   if (selectedChannel->second.draining)
-    return {false, 503, "DO_UNAVAILABLE", "the selected durable generation is draining"};
+    return notReady("DO_UNAVAILABLE", "the selected durable generation is draining");
   for (const auto& [id, channel] : channels) {
     if (id == target) continue;
     if (object->dispatchedChannel == id)
@@ -6162,8 +6186,10 @@ DurableLog::ObjectReservation DurableLog::reserveObject(
   scheduleIdleCheckpoint(*object);
   const bool closed = !hasLiveOpenFacets(*object);
   auto bound = target;
+  auto& channel = channels.at(target);
   auto& holder = object->holders[target];
   ++holder.requests;
+  ++channel.requests;
   if (object->dispatchedChannel != bound) {
     object->dispatchedChannel.swap(bound);
     object->dispatchSent = false;
@@ -6192,12 +6218,13 @@ DurableLog::ObjectHold& DurableLog::ObjectHold::operator=(ObjectHold&& other) no
 void DurableLog::ObjectHold::sent() { unsent = false; }
 
 void DurableLog::ObjectHold::neverSent() {
-  if (auto* held = std::exchange(log, nullptr)) held->objectNeverSent(objectName, channel, expectedOpen);
+  if (const auto held = std::exchange(log, nullptr); held && *held)
+    (*held)->objectNeverSent(objectName, channel, expectedOpen);
 }
 
 void DurableLog::ObjectHold::finish() {
   if (unsent) return neverSent();
-  if (auto* held = std::exchange(log, nullptr)) held->objectRequestFinished(objectName, channel);
+  if (const auto held = std::exchange(log, nullptr); held && *held) (*held)->objectRequestFinished(objectName, channel);
 }
 
 std::vector<std::string> DurableLog::drainThreadedNamespaces(const std::vector<std::string>& namespaces) {
@@ -6223,6 +6250,7 @@ std::vector<std::string> DurableLog::drainThreadedNamespaces(const std::vector<s
 
 void DurableLog::objectNeverSent(
     const std::string& objectName, const std::string& channel, std::optional<uint64_t> expectedOpen) {
+  channelRequestEnded(channel);
   auto* object = objectOf(objectName);
   if (object == nullptr) return;
   finishObjectHolder(*object, channel, false);
@@ -6235,6 +6263,7 @@ void DurableLog::objectNeverSent(
 }
 
 void DurableLog::objectRequestFinished(const std::string& objectName, const std::string& channel) {
+  channelRequestEnded(channel);
   auto* object = objectOf(objectName);
   if (object == nullptr) return;
   finishObjectHolder(*object, channel, false);
@@ -6243,14 +6272,23 @@ void DurableLog::objectRequestFinished(const std::string& objectName, const std:
   if (object->dispatchedChannel == channel) object->dispatchSent = true;
 }
 
-void DurableLog::objectConnectionOpened(const ObjectIdentity& identity, const std::string& processId, uint64_t generation) {
-  if (auto* object = objectOf(durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch)))
-    ++object->holders[processId + "-" + std::to_string(generation)].connections;
+kj::Own<void> DurableLog::holdConnection(const ObjectIdentity& identity, const std::string& processId, uint64_t generation) {
+  auto name = durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch);
+  auto channel = processId + "-" + std::to_string(generation);
+  auto* object = objectOf(name);
+  if (object == nullptr) return {};
+  ++object->holders[channel].connections;
+  return kj::heap(kj::defer([log = present, name = std::move(name), channel = std::move(channel)]() {
+    if (*log == nullptr) return;
+    if (auto* object = (*log)->objectOf(name)) (*log)->finishObjectHolder(*object, channel, true);
+  }));
 }
 
-void DurableLog::objectConnectionClosed(const ObjectIdentity& identity, const std::string& processId, uint64_t generation) {
-  if (auto* object = objectOf(durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch)))
-    finishObjectHolder(*object, processId + "-" + std::to_string(generation), true);
+void DurableLog::channelRequestEnded(const std::string& processId) {
+  const auto found = channels.find(processId);
+  if (found == channels.end()) return;
+  if (found->second.requests != 0) --found->second.requests;
+  checkDrained(found->second);
 }
 
 void DurableLog::finishObjectHolder(Object& object, const std::string& channel, bool connection) {
@@ -6272,9 +6310,9 @@ kj::Promise<DurableLog::ObjectReady> DurableLog::openObject(ObjectIdentity ident
     co_return ObjectReady{false, 503, "STORAGE_UNAVAILABLE", "the recovery log failed; this process must restart"};
   if (ownerFenced(identity.namespaceId, identity.shard, identity.shardEpoch))
     co_return ObjectReady{false, 409, "DO_SHARD_EPOCH_MISMATCH", "the owner epoch was fenced"};
-  while (!membership.epoch.empty() && (epochChanging || nodeEpoch != decimal(membership.epoch))) {
+  while (registeredEpoch && (epochChanging || nodeEpoch != registeredEpoch)) {
     if (stopped) co_return ObjectReady{false, 503, "STORAGE_UNAVAILABLE", "the node is draining"};
-    co_await setNodeEpoch(decimal(membership.epoch));
+    co_await setNodeEpoch(registeredEpoch);
   }
   if (recoveryWriteFailed)
     co_return ObjectReady{false, 503, "STORAGE_UNAVAILABLE", "the recovery log failed; this process must restart"};
@@ -6602,8 +6640,9 @@ std::optional<DurableLog::SocketOpenAuthority> DurableLog::authorizeSocketOpen(
   auto registration = channel->second.openFacets.find(key + "/0");
   if (registration == channel->second.openFacets.end() || registration->second.id != openId)
     return std::nullopt;
-  return SocketOpenAuthority{channel->first.substr(0, channel->first.rfind('-')),
-      registration->second.socketPark, registration->second.socketAdopt};
+  auto& transitions = registration->second.sockets;
+  if (!transitions) transitions = std::make_shared<SocketTransitions>();
+  return SocketOpenAuthority{channel->first.substr(0, channel->first.rfind('-')), transitions};
 }
 
 void DurableLog::askClose(Channel& channel, uint64_t openId) {
@@ -6734,7 +6773,7 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
     KJ_REQUIRE(appendRecovery({recoveryEvent(RecoveryKind::REBUILD_BEGIN, *object, object->rebuildGeneration)}, false),
         "the rebuild begin marker could not be written");
     ++object->snapshotVersion;
-    object->state = ObjectState::REBUILDING;
+    setState(*object, ObjectState::REBUILDING);
     log("rebuild-started", "\"object\":" + quote(objectName) + ",\"reason\":" + quote(reason) + ",\"repair\":" +
             (repair ? "true" : "false"));
     if (closeLive && !(co_await closeThreadedObject(objectName)) && hooks.closeObjects) {
@@ -7112,7 +7151,7 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
     check();
     if (written) ++positionWrites;
   }
-  object->state = ObjectState::LOCAL;
+  setState(*object, ObjectState::LOCAL);
   object->recoveryStartedMs = 0;
   object->recoveryTails.clear();
   object->recoveryManifestRevision.reset();
@@ -7331,12 +7370,10 @@ kj::Promise<ObjectResponse> DurableLog::readRecoveryMetadata(std::string key, ui
 
 kj::Promise<std::shared_ptr<const ObjectResponse>> DurableLog::readSourceEpoch(const ObjectIdentity& identity,
     uint64_t epoch, bool preparingLocally) {
-  if (predecessorEpochHook) {
-    auto response = predecessorEpochHook(identity.namespaceId, identity.shard, identity.shardEpoch, epoch);
-    if (response) {
-      ++reusedPredecessorEpochs;
-      return kj::mv(response);
-    }
+  if (const auto held = predecessorEpochs.find({identity.namespaceId, identity.shard});
+      held != predecessorEpochs.end() && held->second.heldEpoch == identity.shardEpoch && epoch + 1 == identity.shardEpoch) {
+    ++reusedPredecessorEpochs;
+    return held->second.response;
   }
   return readRecoveryEpoch(shardEpochKey(identity.namespaceId, identity.shard, epoch), preparingLocally);
 }
@@ -7713,13 +7750,6 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
           }
           auto permit = co_await withinRetry(tailPages.acquire(probe.target.key()));
           checkIdentity();
-          if (connection && connection->usable && !connection->usable()) {
-            if (!round.final) KJ_FAIL_REQUIRE("the tail connection failed earlier in this round");
-            // A different object's failure says nothing about this object's
-            // history. Return the page slot and join a replacement connection.
-            connection.reset();
-            continue;
-          }
           KJ_REQUIRE(bool(connection) || bool(hooks.fetchTail), "tail transport is not installed");
           transferAt = timer.now();
           if (owner && run.owner == probe.target.nodeId) run.probeAtMs = monotonicTimeMs();
@@ -7731,6 +7761,14 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
             if (connection && connection->failed && error.getType() == kj::Exception::Type::DISCONNECTED)
               connection->failed();
             throw;
+          }
+          if (answer.sessionGone) {
+            --tailFetches;
+            if (!round.final) KJ_FAIL_REQUIRE("the tail connection failed earlier in this round");
+            // A different object's failure says nothing about this object's
+            // history. Return the page slot and join a replacement connection.
+            connection.reset();
+            continue;
           }
           transferring += timer.now() - transferAt;
         }
@@ -8726,8 +8764,8 @@ void DurableLog::alarmReported(const std::string& objectName, uint32_t facetId, 
     log("alarm-unknown", "\"object\":" + quote(objectName) + ",\"facet\":" + std::to_string(facetId));
     return;
   }
-  if (alarmReportedHook) alarmReportedHook({object->namespaceId, object->objectId, object->tenant, object->dataEpoch,
-      object->shardEpoch, object->shard}, facetId, atUnixMs);
+  if (alarmReportedHook) alarmReportedHook(identityOf(*object), atUnixMs);
+  if (objectLocalHook) objectLocalHook(identityOf(*object), object->state == ObjectState::LOCAL);
 }
 
 // ---- What this machine's files are at, so the same boot reuses them ----
@@ -8781,6 +8819,43 @@ bool DurableLog::channelHasOpenObject(const Channel& channel, const Object& obje
       it != channel.openFacets.end() && it->first.starts_with(prefix); ++it)
     if (it->second.position == generation) return true;
   return false;
+}
+
+kj::Promise<uint64_t> DurableLog::makeRoom(uint64_t bytes) {
+  co_await dropColdFiles(bytes);
+  co_return diskUsedBytes;
+}
+
+kj::Own<void> DurableLog::reserveRoom(uint64_t bytes) {
+  seedReservedBytes = bytes;
+  return kj::heap(kj::defer([this]() { seedReservedBytes = 0; }));
+}
+
+kj::Promise<void> DurableLog::replaySeed(RootStorageRef destination, std::string historyName,
+    const ObjectManifest& source, std::string staging, std::vector<TransactionRecord> history,
+    std::function<void()> check, std::function<void(double)> observeFsync) {
+  return replayToAsync(std::move(destination), std::move(historyName), source.shardEpoch, std::move(staging),
+      std::move(history), source.facets, source.snapshotShardEpoch, {source.isolated.begin(), source.isolated.end()},
+      {}, std::move(check), std::move(observeFsync)).ignoreResult();
+}
+
+kj::Promise<void> DurableLog::publishSeed(const RootStorageRef& destination, std::string tenant, uint64_t shardEpoch,
+    uint64_t bytes, std::string staging, std::function<void()> check) {
+  const auto objectName = durableHostName(destination.namespaceId, destination.objectId, destination.dataEpoch);
+  KJ_REQUIRE(!objects.contains(objectName), "destination already has local object state");
+  Object object; static_cast<RootStorageRef&>(object) = destination; object.objectName = objectName; object.tenant = tenant;
+  object.shardEpoch = shardEpoch; object.shard = 0; object.state = ObjectState::REBUILDING; object.snapshotVersion = 1; object.recoveryManifestRevision = 0;
+  Facet facet; facet.facetId = 0; facet.databaseBytes = bytes; object.facets.emplace(0, facet); object.bytes = bytes;
+  KJ_REQUIRE(!settings.config.objectBytes || bytes <= settings.config.objectBytes, "seed image exceeds object byte limit");
+  const auto quota = catalog.quotaBytes(tenant);
+  KJ_REQUIRE(!quota || bytes + tenantBytes(tenant) <= quota, "seed image exceeds tenant byte quota");
+  objects.emplace(objectName, std::move(object));
+  auto release = kj::defer([&]() {
+    auto found = objects.find(objectName);
+    if (found != objects.end() && !hasLiveHolders(found->second) && !hasLiveOpenFacets(found->second) &&
+        found->second.state != ObjectState::LOCAL) objects.erase(found);
+  });
+  co_await forceRecoverySnapshot(objectName, false, false, std::move(staging), std::move(check));
 }
 
 bool DurableLog::hasLiveOpenFacets(const Object& object) const {
@@ -8959,16 +9034,27 @@ kj::Promise<void> DurableLog::readPositions(bool slice) {
 
 
 // ---- Durable Object storage per tenant (the durableObjectBytes quota) ----
-// Whether a namespace still counts: a deleted class's or a deleted database's objects are not served any more.
-bool DurableLog::namespaceCounts(const std::string& namespaceId) const {
-  return !hooks.namespaceActive || hooks.namespaceActive(namespaceId);
+bool DurableLog::Catalog::active(const std::string& namespaceId) const {
+  if (!namespaces) return true;
+  const auto found = namespaces->find(namespaceId);
+  return found != namespaces->end() && found->second.active();
+}
+
+bool DurableLog::namespaceRegistered(const std::string& namespaceId) const {
+  return catalog.namespaces && catalog.namespaces->contains(namespaceId);
+}
+
+uint64_t DurableLog::Catalog::quotaBytes(const std::string& tenant) const {
+  if (!storageQuotas) return 0;
+  const auto found = storageQuotas->find(tenant);
+  return found != storageQuotas->end() ? found->second : TenantQuotas{}.durableObjectBytes;
 }
 
 uint64_t DurableLog::tenantBytesHere(const std::string& tenant) const {
   uint64_t bytes = 0;
   for (const auto& [name, object] : objects) {
     if (object.tenant != tenant || object.state == ObjectState::GONE) continue;
-    if (!namespaceCounts(object.namespaceId)) continue;
+    if (!catalog.active(object.namespaceId)) continue;
     bytes += object.bytes;
   }
   return bytes;
@@ -8982,35 +9068,6 @@ uint64_t DurableLog::tenantBytes(const std::string& tenant) const {
     if (found != tenants.end()) bytes += found->second;
   }
   return bytes;
-}
-
-std::string DurableLog::namespacesJson(const std::string& tenant) const {
-  std::map<std::string, std::pair<uint64_t, uint64_t>> byNamespace;  // objects, bytes
-  std::map<std::string, std::set<uint32_t>> shardsOf;
-  for (const auto& [name, object] : objects) {
-    if (!tenant.empty() && object.tenant != tenant) continue;
-    if (object.state == ObjectState::GONE) continue;
-    auto& entry = byNamespace[object.namespaceId];
-    ++entry.first;
-    entry.second += object.bytes;
-    shardsOf[object.namespaceId].insert(object.shard);
-  }
-  std::ostringstream out;
-  out << "{\"atUnixMs\":" << realClockUnixMs() << ",\"namespaces\":[";
-  bool first = true;
-  for (const auto& [namespaceId, entry] : byNamespace) {
-    out << (first ? "" : ",") << "{\"namespaceId\":" << quote(namespaceId) << ",\"objects\":" << entry.first
-        << ",\"bytes\":\"" << entry.second << "\",\"shards\":[";
-    bool firstShard = true;
-    for (const auto shard : shardsOf[namespaceId]) {
-      out << (firstShard ? "" : ",") << shard;
-      firstShard = false;
-    }
-    out << "]}";
-    first = false;
-  }
-  out << "]}";
-  return out.str();
 }
 
 kj::Promise<void> DurableLog::usageLoop() {
@@ -9031,7 +9088,7 @@ kj::Promise<void> DurableLog::publishUsage() {
   std::map<std::string, uint64_t> mine;
   for (const auto& [name, object] : objects) {
     if (object.tenant.empty() || object.state == ObjectState::GONE) continue;
-    if (!namespaceCounts(object.namespaceId)) continue;
+    if (!catalog.active(object.namespaceId)) continue;
     mine[object.tenant] += object.bytes;
   }
   build.finish(objects.size());
@@ -9092,17 +9149,37 @@ bool DurableLog::ownerFenced(const std::string& namespaceId, uint32_t shard, uin
 }
 
 uint64_t DurableLog::knownEpoch(const std::string& namespaceId, uint32_t shard) const {
-  uint64_t known = hooks.knownShardEpoch ? hooks.knownShardEpoch(namespaceId, shard) : 0;
-  if (!ownerFenceThrough.empty()) {
-    if (const auto found = ownerFenceThrough.find({namespaceId, shard}); found != ownerFenceThrough.end())
-      known = std::max(known, found->second + 1);
-  }
-  return known;
+  const std::pair key{namespaceId, shard};
+  const auto learned = learnedShardEpochs.find(key);
+  const auto fence = ownerFenceThrough.find(key);
+  return std::max(learned == learnedShardEpochs.end() ? 0 : learned->second,
+      fence == ownerFenceThrough.end() ? 0 : fence->second + 1);
 }
 
-void DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through,
+bool DurableLog::ownsShard(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, uint64_t epoch) const {
+  return nodeEpoch == epoch && registeredEpoch == epoch && !recoveryWriteFailed &&
+      knownEpoch(namespaceId, shard) == shardEpoch;  // a later one when it is fenced
+}
+
+void DurableLog::guardRoot(ObjectResponse accepted, std::function<void()> changed) {
+  if (!enabled()) return;
+  rootGuard = kj::heap<DurableRootGuard>(*store, timer, std::move(accepted));
+  rootGuard->onFence = [changed = std::move(changed)](std::string) { changed(); };
+}
+
+void DurableLog::shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+    std::shared_ptr<const ObjectResponse> predecessor) {
+  const std::pair key{namespaceId, shard};
+  auto& known = learnedShardEpochs[key];
+  known = std::max(known, shardEpoch);
+  if (predecessor) predecessorEpochs[key] = {shardEpoch, std::move(predecessor)};
+}
+
+uint32_t DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through,
     const std::string& reason, bool notifyShard) {
-  if (!through) return;
+  if (!through) return 0;
+  if (const auto held = predecessorEpochs.find({namespaceId, shard});
+      held != predecessorEpochs.end() && held->second.heldEpoch <= through) predecessorEpochs.erase(held);
   auto& boundary = ownerFenceThrough[{namespaceId, shard}];
   if (through > boundary) {
     boundary = through;
@@ -9120,8 +9197,10 @@ void DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, uint
       lostShardChecks.erase(watched);
     }
   }
+  uint32_t covered = 0;
   for (auto& [name, object] : objects) {
     if (object.namespaceId != namespaceId || object.shard != shard || object.shardEpoch > boundary) continue;
+    ++covered;
     isolateObjectPending(object, reason);
     markObjectGone(object);
     ++object.snapshotVersion;
@@ -9129,24 +9208,13 @@ void DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, uint
       canceler->second->cancel("the recovery owner epoch was fenced");
   }
   if (notifyShard && ownerFenceHook) ownerFenceHook(namespaceId, shard, boundary);
+  return covered;
 }
 
-void DurableLog::shardGone(const std::string& namespaceId, uint32_t shard, const std::string& reason,
-    uint32_t droppedAlarms) {
-  uint64_t through = hooks.knownShardEpoch ? hooks.knownShardEpoch(namespaceId, shard) : 0;
-  for (const auto& [name, object] : objects)
-    if (object.namespaceId == namespaceId && object.shard == shard) through = std::max(through, object.shardEpoch);
-  // DurableShards is already dropping its holdings. Do not mutate that map
-  // through the proof callback while it is iterating over the same holdings.
-  fenceOwner(namespaceId, shard, through, reason, false);
-  uint32_t count = 0;
-  for (auto& [name, object] : objects) {
-    if (object.namespaceId != namespaceId || object.shard != shard) continue;
-    markObjectGone(object);
-    if (auto canceler = rebuildCancelers.find(name); canceler != rebuildCancelers.end())
-      canceler->second->cancel("the shard was lost during object recovery");
-    ++count;
-  }
+void DurableLog::shardGone(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+    const std::string& reason, uint32_t droppedAlarms) {
+  // DurableShards has given the shard up itself: the loss is not reported back to it.
+  const auto count = fenceOwner(namespaceId, shard, shardEpoch, reason, false);
   if (count || droppedAlarms)
     log("shard-gone", "\"namespaceId\":" + quote(namespaceId) + ",\"shard\":" + std::to_string(shard) +
             ",\"objects\":" + std::to_string(count) + ",\"alarms\":" + std::to_string(droppedAlarms) +
@@ -10022,12 +10090,12 @@ kj::Promise<DurableTailAnswer> DurableLog::readSelectedTailPage(
     peerRecoveryStaging = disk.holderPermit;
   }
   const auto epoch = nodeEpoch;
-  const auto memberEpoch = membership.epoch;
+  const auto registered = registeredEpoch;
   const auto shardEpoch = knownEpoch(ask.namespaceId, ask.shard);
   const auto source = std::to_string(ask.ownerNodeEpoch);
   const auto held = membership.heldEpochs.contains(source);
   auto current = [&] {
-    return !stopped && !epochChanging && nodeEpoch == epoch && membership.epoch == memberEpoch &&
+    return !stopped && !epochChanging && nodeEpoch == epoch && registeredEpoch == registered &&
         knownEpoch(ask.namespaceId, ask.shard) == shardEpoch && membership.heldEpochs.contains(source) == held;
   };
   kj::Maybe<kj::Own<RecoveryGate::Permit>> permit;
@@ -10692,7 +10760,7 @@ std::string DurableLog::json(const std::string& alarms) const {
     std::map<std::string, std::tuple<std::string, uint64_t, uint64_t>> byNamespace;  // tenant, objects, bytes
     std::map<std::string, std::set<uint32_t>> shardsOf;
     for (const auto& [name, object] : objects) {
-      if (object.state == ObjectState::GONE || !namespaceCounts(object.namespaceId)) continue;
+      if (object.state == ObjectState::GONE || !catalog.active(object.namespaceId)) continue;
       auto& entry = byNamespace[object.namespaceId];
       if (std::get<0>(entry).empty()) std::get<0>(entry) = object.tenant;
       ++std::get<1>(entry);
@@ -10731,7 +10799,7 @@ std::string DurableLog::json(const std::string& alarms) const {
       first = false;
       out << "{\"tenant\":" << quote(tenant) << ",\"bytesHere\":\"" << tenantBytesHere(tenant)
           << "\",\"bytes\":\"" << tenantBytes(tenant) << "\",\"quotaBytes\":\""
-          << (hooks.tenantQuotaBytes ? hooks.tenantQuotaBytes(tenant) : 0) << "\"}";
+          << catalog.quotaBytes(tenant) << "\"}";
     }
   }
   out << "]},\"settings\":{\"confirmTimeoutMs\":" << settings.config.confirmTimeoutMs << ",\"recoverTimeoutMs\":"

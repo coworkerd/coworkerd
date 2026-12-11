@@ -81,8 +81,9 @@ public:
   }
   // Consumes only the owned grant. Props, lease, and report observer
   // are constructed on THIS transport owner, never transferred from CONTROL.
-  // The legacy CONTROL adapter supplies an immediate local report drain; an
-  // accepting owner leaves that observer empty and uses the reserved channel.
+  // A mailbox grant consumed by CONTROL supplies an immediate report drain;
+  // an accepting owner uses the reserved channel. Direct CONTROL execution
+  // calls open() with its accounting owner and reserves neither channel.
   OpenEvent openGranted(ExecutionGrant grant,
       std::shared_ptr<capnp::MallocMessageBuilder> localProps = {},
       std::shared_ptr<RequestLease> localLease = {}, std::function<void()> afterReport = {});

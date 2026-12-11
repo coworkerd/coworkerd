@@ -1604,24 +1604,30 @@ const DurableObjectNamespace* DeploymentState::database(const std::string& tenan
   return found == all->end() ? nullptr : &found->second;
 }
 
-std::optional<DeploymentState::NamespaceOwner> DeploymentState::namespaceOwner(const std::string& namespaceId) const {
+std::shared_ptr<const DeploymentState::NamespaceOwners> DeploymentState::namespaceOwners() const {
   if (!namespaceOwnerIndex) {
-    namespaceOwnerIndex.emplace();
+    auto owners = std::make_shared<NamespaceOwners>();
     for (const auto& [workerId, spaces] : namespaceMap) {
       for (const auto& [className, space] : spaces) {
-        namespaceOwnerIndex->emplace(space.id,
+        owners->emplace(space.id,
             NamespaceOwner{tenantOf(workerId), workerId, className, {}, space.status, space.shards});
       }
     }
     for (const auto& [tenant, names] : databaseMap) {
       for (const auto& [name, space] : names) {
-        namespaceOwnerIndex->emplace(space.id,
+        owners->emplace(space.id,
             NamespaceOwner{tenant, {}, DATABASE_CLASS_NAME, name, space.status, space.shards});
       }
     }
+    namespaceOwnerIndex = std::move(owners);
   }
-  auto found = namespaceOwnerIndex->find(namespaceId);
-  return found == namespaceOwnerIndex->end() ? std::nullopt : std::optional(found->second);
+  return namespaceOwnerIndex;
+}
+
+std::optional<DeploymentState::NamespaceOwner> DeploymentState::namespaceOwner(const std::string& namespaceId) const {
+  const auto& owners = *namespaceOwners();
+  auto found = owners.find(namespaceId);
+  return found == owners.end() ? std::nullopt : std::optional(found->second);
 }
 
 const SecretValue* DeploymentState::secret(const std::string& workerId, const std::string& name) const {

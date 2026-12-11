@@ -10,9 +10,12 @@
 
 namespace coworkerd {
 
+class ProcessCall;
+template <typename Call> class ControlNativeExecution;
+
 // An owned dispatch value, not the control loop's admission or lease owner.
-// No ProcessCall, KJ capability/promise, or borrowed descriptor crosses this
-// boundary. The first consumer is still the existing control-loop transport.
+// Transferable grants contain no ProcessCall, KJ capability/promise or borrowed
+// descriptor. The direct alternative stays on CONTROL and is rejected by handoff.
 struct ExecutionGrant {
   std::string invocationId;
   uint64_t invocationSequence;
@@ -32,6 +35,9 @@ struct ExecutionGrant {
   std::optional<ExecutionBudgetReturns::Token> budgetReturn;
   std::optional<NativeStartReports::Sender> nativeStart;
   std::shared_ptr<const ExecutionClientState> clientState;
+  // CONTROL-only alternative. A grant with this handle must never leave its
+  // owner; transferable grants still contain only the reserved mailbox path.
+  std::shared_ptr<ControlNativeExecution<ProcessCall>> direct;
 
   ExecutionGrant(std::string invocationId, uint64_t invocationSequence, uint64_t leaseGeneration,
       std::string processId, uint64_t processGeneration, std::string definitionHash,
@@ -51,7 +57,7 @@ struct ExecutionGrant {
   }
 
   bool destinationMatches() const {
-    return destination && destination->processId == processId && destination->generation == processGeneration;
+    return destination && (direct || destination->processId == processId) && destination->generation == processGeneration;
   }
 };
 

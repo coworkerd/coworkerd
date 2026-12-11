@@ -84,6 +84,7 @@ private:
   bool durableResponseComplete = false;
   NativeExecutionLifetime nativeLifetime;
   std::shared_ptr<ExecutionClientState> clientState;
+  std::weak_ptr<ControlNativeExecution<ProcessCall>> direct;
 };
 
 // The Server and its workerd processes talk only over descriptors the Server creates. Each
@@ -128,7 +129,8 @@ public:
   };
   void setWorkerLimits(WorkerLimitsView view);
   // Poll namespace removals from the node's catalog on the supervisor cadence.
-  void setRootMaintenance(std::function<void()> maintain);
+  // Called again only after its answer.
+  void setRootMaintenance(std::function<kj::Promise<void>()> maintain);
   void setExecutionIncarnation(std::shared_ptr<const ExecutionIncarnationPublication> incarnation);
   std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnationPublication() const;
   // cgroup OOM counters have no victim identity: helper exposure makes a new
@@ -152,6 +154,8 @@ public:
   bool durableAvailable(const std::string& objectKey);
   std::shared_ptr<ProcessCall> selectDurable(const std::string& objectKey);
   std::shared_ptr<ProcessCall> selectReplacement(const ProcessCall& retired);
+  // Whether the generation that was selected for this call is still the one that takes calls.
+  bool takesCalls(const ProcessCall& call);
   // The calls in flight on the durable processes (every live generation).
   uint32_t durableInFlight();
   // The node no longer owns the objects its durable processes run (its membership expired): each live durable generation
@@ -163,13 +167,17 @@ public:
   // shards go: no durable generation starts from then on. Resolves with the record once they exited.
   kj::Promise<std::string> closeDurable(double deadlineMonotonicMs);
   // The Durable Object log channel (node/durable-log.h): a durable process inherits one end of a socket under
-  // descriptor 9 and ships its objects' WAL frames over it. `open` gives the descriptor the child is to inherit
-  // (-1: this node ships nothing), `close` is called when a generation is gone, and the settings the processes read
-  // come from the same block.
-  void setDurableChannel(std::function<int(const std::string&, uint64_t)> open,
-      std::function<void(const std::string&)> close,
-      std::function<bool(const std::string&)> drain,
-      const DurableLogConfig& settings);
+  // descriptor 9 and ships its objects' WAL frames over it. The settings the processes read come from the same block.
+  struct DurableChannel {
+    // A generation was started, and this is the node's end of its socket.
+    std::function<void(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd)> opened;
+    // The generation has exited. Resolves when the log has handled everything that it wrote; only then is the exit
+    // told to anybody who waits for it.
+    std::function<kj::Promise<void>(const std::string& processId)> ended;
+    // Asked once for a generation that is to end: resolves when it holds no files any more.
+    std::function<kj::Promise<void>(const std::string& processId)> drain;
+  };
+  void setDurableChannel(kj::Maybe<DurableChannel> channel, const DurableLogConfig& settings);
   // Usage: the CPU nanoseconds of each tenant's executions since the last call (from the `completed` rows),
   // and how many isolates of each tenant are resident now (the lifecycle snapshots).
   std::map<std::string, uint64_t> takeCpuUsage();
@@ -182,10 +190,14 @@ public:
   std::string quarantineShard(const std::string& tenant) const;
   // Control-only accounting before an owned grant leaves this owner. This does
   // not create a socket/capability or mark an attempt as submitted.
-  void trackExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant);
+  void trackExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant,
+      const std::string* localDefinition = nullptr);
   std::optional<NativeStartReports::Sender> reserveNativeStart(
       const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration);
-  void bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks, bool awaitReceipt = false);
+  std::shared_ptr<ControlNativeExecution<ProcessCall>> prepareDirectExecution(
+      const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration);
+  void bindExecutionHttp(const ExecutionGrant& grant, ExecutionHttpCallbacks callbacks, bool awaitReceipt = false);
+  void cancelDirectExecution(std::shared_ptr<ControlNativeExecution<ProcessCall>> owner) noexcept;
   // CONTROL-only hold settlement. The callback stays here; the grant carries
   // its existing reserved terminal publisher. True means positive non-send.
   void bindExecutionTerminal(ExecutionReturnId id, std::function<void(bool)> callback);
@@ -198,7 +210,7 @@ public:
   // it neither creates a capability nor submits a native attempt.
   void claimTrackedExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant,
       std::shared_ptr<RequestLease> requestLease);
-  // Existing CONTROL-local consumer after the same claim used by handoff.
+  // CONTROL fallback for a mailbox grant after the same claim used by handoff.
   OpenEvent openClaimedExecution(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps = {},
       std::shared_ptr<RequestLease> requestLease = {});

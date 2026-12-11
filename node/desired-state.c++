@@ -79,7 +79,9 @@ public:
     publishIngressRouting(*current);
     std::cout << "[deployment] file generation=" << current->generation()
               << " definitions=" << current->definitions().size() << std::endl;
+    if (appliedCallback) appliedCallback();
   }
+  void onApplied(std::function<void()> callback) override { appliedCallback = std::move(callback); }
   const DeploymentState& state() const override { return *current; }
   std::shared_ptr<const VersionDefinition> find(const VersionPin& value, std::string& reason) const override {
     return index.find(value, reason);
@@ -126,6 +128,7 @@ private:
   DesiredStateConfig settings;
   std::filesystem::path manifest;
   const bool disposableDurableNamespaces;
+  std::function<void()> appliedCallback;
   DefinitionIndex index;
   std::map<std::string, std::string> fingerprints;
   std::unique_ptr<DeploymentState> current;

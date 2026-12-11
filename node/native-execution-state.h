@@ -37,9 +37,9 @@ struct NativeInvocationOutcomes: NativeOpenSnapshot {
 };
 
 // Owned by one event loop, including when a prepared send has returned but
-// cancellation is still waiting. Ordinary transport owns an independent
-// instance and reads the synchronized client state. Durable/load adapters
-// retain their control-local storage; SQL callbacks never cross owners.
+// cancellation is still waiting. A foreign ordinary transport reads synchronized
+// client state; CONTROL ordinary execution shares its accounting owner's local
+// flags. Durable/load adapters retain their storage; SQL callbacks never cross owners.
 struct NativeExecutionLifetime {
   explicit NativeExecutionLifetime(std::shared_ptr<const ExecutionClientState> clientState = {})
       : clientState(std::move(clientState)) {}
@@ -59,9 +59,9 @@ private:
 };
 
 // Mutable state belongs to the loop that owns the native RPC session. This is
-// not a grant and must not be shared across loops. Ordinary execution supplies
-// a separate diagnostic copy and publishes bounded snapshots; the durable/load
-// adapter still supplies its original control-local outcomes. Lifecycle flags
+// not a grant and must not be shared across loops. Foreign ordinary execution
+// supplies a separate diagnostic copy and publishes bounded snapshots; CONTROL
+// execution supplies its original outcomes. Lifecycle flags
 // and callbacks also remain local to their constructing owner.
 // In particular the native send does not borrow a ProcessCall to read flags.
 struct NativeExecutionState {
@@ -80,6 +80,10 @@ struct NativeExecutionState {
   const std::shared_ptr<NativeInvocationOutcomes> nativeOutcomes;
   const bool ordinaryCpuHeadroom;
   const std::shared_ptr<NativeExecutionLifetime> lifetime;
+  // Only CONTROL adapters install this. true is an explicit coroutine
+  // completion/error boundary; false is frame cancellation and may only enqueue
+  // cleanup with an error handler, never invoke admission callbacks inline.
+  std::function<void(bool)> openFinished;
   void noteNativeAdmitted() const { if (admitted) admitted(); }
   // The open ended before any of it was submitted to the process.
   void noteNeverSent() const { if (neverSent) neverSent(); }

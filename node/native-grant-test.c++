@@ -6,6 +6,7 @@
 #include "ingress-execution-http.h"
 #include "execution-grant-handoff.h"
 #include "durable-parent-control.h"
+#include "rpc-error.h"
 #include <capnp/compat/http-over-capnp.h>
 #include <cstring>
 #include <capnp/compat/json.h>
@@ -150,6 +151,7 @@ struct ChildState {
   bool staleReuse = false;
   bool holdRegistration = false;
   kj::Own<kj::PromiseFulfiller<void>> registrationGate;
+  bool refuseFreshRegistration = false;
   capnp::Capability::Client budget = nullptr;
   rpc::NativeLeaseControl::Client lease = nullptr;
   capnp::HttpOverCapnpFactory* factory = nullptr;
@@ -266,14 +268,21 @@ kj::Promise<void> serve(kj::ConnectionReceiver& listener, ChildState& state, uin
     auto gate = kj::newPromiseAndFulfiller<void>(); state.registrationGate = kj::mv(gate.fulfiller);
     co_await gate.promise;
   }
+  if (state.refuseFreshRegistration && state.registrations == 3) {
+    // Match serveExecutionSocket when the registry has not consumed the old
+    // session end: a no-reuse registration cannot replace that live entry.
+    const kj::byte unavailable[] = {'U', static_cast<kj::byte>(rpc::NativeRegistrationUnavailableCause::UNSPECIFIED)};
+    co_await stream->write(kj::arrayPtr(unavailable, 2));
+    co_return;
+  }
   capnp::MallocMessageBuilder reply;
   endpoint.write(reply.initRoot<rpc::NativeExecutionEndpoint>());
   const kj::byte accepted = stale ? 'H' : 'A';
   co_await stream->write(kj::arrayPtr(&accepted, 1));
   co_await capnp::writeMessage(*stream, reply);
   if (stale) {
-    // The child registry has not consumed the old close yet. Accept the single
-    // fresh registration after replying with the stale session identity.
+    // The child registry has not consumed the old close yet. The single fresh
+    // retry either sees that end or receives the real unavailable reply.
     stream = nullptr;
     co_await serve(listener, state, owner);
     co_return;
@@ -367,6 +376,8 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
   std::promise<uint64_t> parentTicket;
   auto parent = durable ? std::make_shared<DurableParentControl>() : nullptr;
   std::promise<void> release;
+  std::promise<void> eventReleased;
+  std::promise<void> releaseChild;
   const auto control = std::this_thread::get_id();
   auto worker = std::async(std::launch::async, [&] {
     try {
@@ -472,6 +483,10 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
           observed.set_value((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
           release.get_future().get();
         }
+        eventReleased.set_value();
+        auto childMayRelease = releaseChild.get_future();
+        while (childMayRelease.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+          timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
         // The child's budget/lease exports survive the caller's dispatcher.
         auto retained = std::weak_ptr<NativeExecutionTransport>(transport);
         transport.reset();
@@ -494,12 +509,14 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
       auto error = std::current_exception();
       try { address.set_exception(error); } catch (...) {}
       try { observed.set_exception(error); } catch (...) {}
+      try { eventReleased.set_exception(error); } catch (...) {}
       throw;
     }
   });
   auto unblock = kj::defer([&] {
     try { deliver.set_exception(std::make_exception_ptr(std::runtime_error("control test ended"))); } catch (...) {}
     try { release.set_value(); } catch (...) {}
+    try { releaseChild.set_value(); } catch (...) {}
   });
   auto destination = std::make_shared<ExecutionDestination>("ordinary", 9, address.get_future().get(), parent);
   if (retire) destination->retire();
@@ -519,7 +536,8 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
   KJ_REQUIRE(receiver->sender().publish(std::move(grant)) == ExecutionGrantHandoff::Published::ACCEPTED);
   deliver.set_value();
   (void)observed.get_future().get();
-  auto report = reports.take(); KJ_REQUIRE(report.has_value() && report->id == id && !report->terminal);
+  auto report = reports.take(); KJ_REQUIRE(report.has_value() && report->id == id);
+  bool terminal = report->terminal;
   if (retire) {
     KJ_REQUIRE(!report->report.submitted && report->report.refusal == PreExecutionRefusal::RETIRING);
   } else {
@@ -541,19 +559,28 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
     KJ_REQUIRE(!budgets.take(), "HTTP response completion cannot return the retained child budget");
   }
   if (!retire) destination->retire();
-  release.set_value(); worker.get();
+  release.set_value();
+  eventReleased.get_future().get();
+  const auto eventEnd = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (!terminal && std::chrono::steady_clock::now() < eventEnd) {
+    while (auto next = reports.take()) {
+      KJ_REQUIRE(next->id == id); terminal |= next->terminal;
+      if (next->terminal) KJ_REQUIRE(next->report.provesNeverSent() == retire,
+          "only an unused grant can undo the object's dispatch expectation");
+    }
+    if (!terminal) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  KJ_REQUIRE(terminal && reports.size() == 0,
+      "the last event returns its report while the child still holds its request lease");
+  if (!retire) {
+    KJ_REQUIRE(!budgets.take(), "report completion cannot release the child's retained budget");
+  }
+  releaseChild.set_value(); worker.get();
   if (durable && !retire) {
     KJ_REQUIRE(!budgets.take(), "dropping the receiving transport cannot return a durable parent ticket");
     const auto ticket = parentTicket.get_future().get();
     KJ_REQUIRE(ticket != 0); parent->finish(ticket); parent->finish(ticket);
   }
-  bool terminal = false;
-  while (auto next = reports.take()) {
-    KJ_REQUIRE(next->id == id); terminal |= next->terminal;
-    if (next->terminal) KJ_REQUIRE(next->report.provesNeverSent() == retire,
-        "only an unused grant can undo the object's dispatch expectation");
-  }
-  KJ_REQUIRE(terminal && reports.size() == 0);
   auto returned = budgets.take();
   KJ_REQUIRE(returned.has_value() && returned->invocation == "grant-test" && !budgets.take());
   client.reset();
@@ -714,7 +741,7 @@ void bindingDrainDuringOpen() {
       "a drained Binding open returns every reservation exactly once");
 }
 
-void evictedRegistration() {
+void evictedRegistration(bool refuseFresh) {
   auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
   Errors errors; kj::TaskSet deletes(errors), children(errors);
@@ -725,7 +752,7 @@ void evictedRegistration() {
   auto destination = std::make_shared<ExecutionDestination>("ordinary", 9,
       "127.0.0.1:" + std::to_string(listener->getPort()));
   NativeStartReports reports(memory); ExecutionBudgetReturns budgets(memory);
-  ChildState child; child.staleReuse = true;
+  ChildState child; child.staleReuse = true; child.refuseFreshRegistration = refuseFresh;
 
   auto transport = std::make_shared<NativeExecutionTransport>();
   transport->destination = destination; transport->executionIncarnation = epoch;
@@ -736,6 +763,7 @@ void evictedRegistration() {
   for (unsigned i = 0; i < 2; ++i) {
     children.add(serve(*listener, child, 1));
     auto start = reports.reserve(7 + i, 80 + i, 9); KJ_REQUIRE(start.has_value());
+    const auto id = start->identity();
     auto client = ExecutionClientState::reserve(memory, start->identity());
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
     const auto descriptor = "{\"workerId\":\"tenant/app\",\"versionId\":\"v1\",\"definitionHash\":\"hash\","
@@ -747,7 +775,23 @@ void evictedRegistration() {
       grant.nativeStart = std::move(start); grant.clientState = client;
       grant.budgetReturn = budgets.reserve("grant-test", 7 + i, 80 + i, 9);
       auto opened = transport->openGranted(std::move(grant), {}, std::make_shared<RequestLease>(timer));
-      timer.timeoutAfter(3 * kj::SECONDS, kj::mv(opened.ready)).wait(io.waitScope);
+      bool unavailable = false;
+      try { timer.timeoutAfter(3 * kj::SECONDS, kj::mv(opened.ready)).wait(io.waitScope); }
+      catch (const kj::Exception& error) {
+        KJ_REQUIRE(refuseFresh && i == 1 && rpcFailureCode(error) == "PROCESS_UNAVAILABLE",
+            "the registration refusal must remain a safe caller-visible failure", error);
+        unavailable = true;
+      }
+      KJ_REQUIRE(unavailable == (refuseFresh && i == 1));
+      if (unavailable) {
+        auto report = reports.take();
+        KJ_REQUIRE(report.has_value() && report->id == id && !report->report.submitted &&
+            !report->report.admitted && report->report.refusal == PreExecutionRefusal::UNAVAILABLE);
+        KJ_REQUIRE(report->report.hasOutcomes && report->report.outcomes.openCount == 1 &&
+            report->report.outcomes.opens[0].outcome == NativeOpenAttempt::Outcome::NOT_SENT &&
+            report->report.outcomes.opens[0].refusal == rpc::NativeExecutionRefusal::UNAVAILABLE,
+            "a refused fresh registration must not become an uncertain native open");
+      }
     }
     child.budget = nullptr; child.lease = nullptr;
     auto end = timer.now() + 3 * kj::SECONDS;
@@ -756,8 +800,8 @@ void evictedRegistration() {
     KJ_REQUIRE(!transport->awaitingSharedDrain(), "idle session must actually be evicted");
     while (reports.take()) {} while (budgets.take()) {}
   }
-  KJ_REQUIRE(child.registrations == 3 && child.opens == 2,
-      "a stale reuse answer needs one fresh registration and exactly one open per request");
+  KJ_REQUIRE(child.registrations == 3 && child.opens == (refuseFresh ? 1 : 2),
+      "a stale reuse answer permits exactly one fresh retry and no open for a refused registration");
   transport.reset();
   timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
 }
@@ -774,7 +818,7 @@ int main(int argc, char** argv) {
     runGrant(3, true, false, false, true, true); return 0;
   }
   KJ_REQUIRE(argc == 1);
-  evictedRegistration();
+  evictedRegistration(false); evictedRegistration(true);
   ownerCaches(1); ownerCaches(2); ownerCaches(4); ownerCacheBudget();
   runGrant(1, false); runGrant(2, false, true); runGrant(3, true);
   runGrant(1, false, false, false, true); runGrant(2, false, true, false, true);

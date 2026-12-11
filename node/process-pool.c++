@@ -1,3 +1,4 @@
+#include "control-native-execution.h"
 #include "process-culprit.h"
 #include "process-pool.h"
 #include "native-resource-plan.h"
@@ -968,6 +969,8 @@ struct ProcessGeneration {
   kj::Own<kj::HttpClient> probeClient;
   kj::Own<kj::PromiseFulfiller<void>> exited;
   kj::Maybe<kj::ForkedPromise<void>> exitSignal;
+  bool logged = false;  // the durable log reads this generation's channel
+  bool storageDrainAsked = false, storageDrained = false;
   ~ProcessGeneration() {
     retireExecution();
     if (parentWrite >= 0) ::close(parentWrite);
@@ -1239,6 +1242,7 @@ std::shared_ptr<const ExecutionDestination> ProcessCall::executionDestination() 
 }
 void ProcessCall::setWebSocketUpgraded(bool upgraded) {
   if (clientState) clientState->setWebSocketUpgraded(upgraded);
+  else if (auto local = direct.lock()) local->lifetime.upgradedToWebSocket = upgraded;
   else nativeLifetime.upgradedToWebSocket = upgraded;
 }
 void ProcessCall::noteNativeAdmitted() const {
@@ -1354,136 +1358,55 @@ template <typename T> uint32_t processClassCode(const T& p) { return p.durable ?
 // This receiver and its weak ProcessCalls remain on CONTROL. Transport sources
 // know only their reserved identities/values, not this map or its callbacks.
 class ControlNativeStarts {
-  struct Pending {
-    ExecutionReturnId id;
-    std::weak_ptr<ProcessCall> call;
-    std::weak_ptr<NativeInvocationOutcomes> outcomes;
-    bool submitted = false, admitted = false, refused = false;
-    RequestLeaseEvents leaseEvents;
-    std::shared_ptr<RequestLease> requestLease;
-    ExecutionHttpEvents httpEvents;
-    ExecutionHttpCallbacks httpCallbacks;
-    bool httpBound = false, awaitReceipt = false;
-    std::function<void(bool)> terminal;
-  };
+  using Owner = ControlNativeExecution<ProcessCall>;
 public:
   explicit ControlNativeStarts(std::shared_ptr<NativeExecutionByteBudget> memory): reports(std::move(memory)) {}
   std::optional<NativeStartReports::Sender> reserve(const std::shared_ptr<ProcessCall>& call, uint64_t lease) {
-    auto sender = reports.reserve(call->invocationSequence, lease, call->generation, sizeof(Pending) + 256);
+    auto sender = reports.reserve(call->invocationSequence, lease, call->generation, sizeof(Owner) + 256);
     if (!sender) return {};
     const auto id = sender->identity();
-    // If allocation throws, sender destruction still queues a terminal record;
-    // drain discards the unbound report and releases its reservation.
-    pending.emplace(id.ticket, Pending{id, call, call->nativeOutcomes});
+    pending.emplace(id.ticket, std::make_shared<Owner>(id, call));
     return sender;
   }
-  void bindRequestLease(ExecutionReturnId id, std::shared_ptr<RequestLease> lease) {
+  std::shared_ptr<Owner> find(ExecutionReturnId id) {
     auto found = pending.find(id.ticket);
-    KJ_REQUIRE(found != pending.end() && found->second.id == id && !found->second.requestLease,
-        "request lease must bind to its reserved operation before native open");
-    found->second.requestLease = std::move(lease);
+    KJ_REQUIRE(found != pending.end() && found->second->id == id,
+        "native callback must bind to its reserved operation");
+    return found->second;
+  }
+  void bindRequestLease(ExecutionReturnId id, std::shared_ptr<RequestLease> lease) {
+    find(id)->bindRequestLease(std::move(lease));
   }
   void bindHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks, bool awaitReceipt) {
-    auto found = pending.find(id.ticket);
-    KJ_REQUIRE(found != pending.end() && found->second.id == id && !found->second.httpBound,
-        "HTTP admission must bind once to its exact reserved execution");
-    found->second.httpBound = true;
-    found->second.awaitReceipt = awaitReceipt;
-    found->second.httpCallbacks = std::move(callbacks);
+    find(id)->bindHttp(std::move(callbacks), awaitReceipt);
   }
   void bindTerminal(ExecutionReturnId id, std::function<void(bool)> callback) {
-    auto found = pending.find(id.ticket);
-    KJ_REQUIRE(found != pending.end() && found->second.id == id && !found->second.terminal,
-        "terminal settlement must bind once to its exact reserved execution");
-    found->second.terminal = std::move(callback);
+    find(id)->bindTerminal(std::move(callback));
   }
   void drain() {
     while (auto update = reports.take()) {
       auto found = pending.find(update->id.ticket);
       if (found == pending.end()) continue;
-      KJ_ASSERT(found->second.id == update->id);
-      const bool submitted = found->second.submitted, admitted = found->second.admitted;
-      const bool refused = found->second.refused;
-      const auto priorLeaseEvents = found->second.leaseEvents;
-      const auto priorHttpEvents = found->second.httpEvents;
-      auto httpEvents = update->report.httpEvents;
-      // A cancelled durable caller cannot decide execution before its receipt.
-      // The receiving transport retains that observation independently.
-      if (found->second.awaitReceipt && !update->terminal && !update->report.admitted &&
-          update->report.refusal == PreExecutionRefusal::NONE) httpEvents.requestFinished = false;
-      auto httpCallbacks = found->second.httpCallbacks;
-      auto requestLease = found->second.requestLease;
-      auto call = found->second.call.lock();
-      auto outcomes = found->second.outcomes.lock();
-      auto terminal = update->report.settlesDispatchHold(update->terminal)
-          ? std::move(found->second.terminal) : std::function<void(bool)>();
-      found->second.submitted = update->report.submitted;
-      found->second.admitted = update->report.admitted;
-      found->second.refused = update->report.refusal != PreExecutionRefusal::NONE;
-      found->second.leaseEvents = update->report.leaseEvents;
-      found->second.httpEvents = httpEvents;
-      // After HTTP release there can still be a child-held budget or a late
-      // receipt. Neither needs to pin the CONTROL admission slot/ProcessCall.
-      // Retain only the weak diagnostics above for subsequent HTTP outcomes.
-      if (httpEvents.requestFinished) found->second.httpCallbacks = {};
+      auto owner = found->second;
+      KJ_ASSERT(owner->id == update->id);
       if (update->terminal) pending.erase(found);
-      // Execution diagnostics can outlive ProcessCall (for example, a receipt
-      // arriving after its caller timed out). Never overwrite response-owned
-      // httpStatus/resultUncertain with transport defaults or a delayed reply.
-      if (outcomes && update->report.hasOutcomes)
-        static_cast<NativeOpenSnapshot&>(*outcomes) = update->report.outcomes;
-      // The tree lease can outlive its ProcessCall. Preserve the producer's
-      // deadline even if CONTROL did not consume until after call destruction.
-      if (requestLease) update->report.leaseEvents.apply(*requestLease, priorLeaseEvents);
-      // A preparation may be withdrawn before trackExecution(), including a
-      // reservation whose later allocation failed. Its terminal report only
-      // releases reserved storage; it is not a native execution refusal.
-      if (call && !call->hasExecutionTracking()) {
-        KJ_ASSERT(update->terminal && !update->report.submitted && !update->report.admitted &&
-            update->report.refusal == PreExecutionRefusal::NONE,
-            "untracked preparation published native execution facts");
-        call->discardUntrackedPreparation();
-      }
-      if (call && call->hasExecutionTracking()) {
-        KJ_ASSERT(call->invocationSequence == update->id.invocationSequence &&
-            call->generation == update->id.processGeneration);
-        if (update->report.submitted && !submitted) call->noteNativeSubmitted();
-        if (update->report.admitted && !admitted) call->noteNativeAdmitted();
-        if (update->report.refusal != PreExecutionRefusal::NONE && !refused)
-          call->noteNativeRefused(update->report.refusal, update->report.refusalMessage());
-        else if (update->terminal && !update->report.submitted && !refused)
-          call->noteNativeRefused(PreExecutionRefusal::CAPACITY, "node execution preparation capacity");
-      }
-      // Apply submission/refusal before releasing admission, including when a
-      // slow CONTROL consumes all facts together. These callbacks never leave
-      // CONTROL; the transport holds only the precharged value publisher.
-      if (terminal) terminal(update->terminal && update->report.provesNeverSent());
-      httpEvents.apply(priorHttpEvents, httpCallbacks);
-      if (outcomes && outcomes->httpStatus == 0 && update->report.httpEvents.status != 0) {
-        outcomes->httpStatus = update->report.httpEvents.status;
-        outcomes->resultUncertain = update->report.httpEvents.platformCode() == "RESULT_UNCERTAIN";
-      }
+      owner->consume(update->report, update->terminal);
     }
   }
   void detachHttp(ExecutionReturnId id) {
-    auto found = pending.find(id.ticket);
-    KJ_REQUIRE(found != pending.end() && found->second.id == id, "unknown execution HTTP handoff");
-    auto& value = found->second;
-    value.httpCallbacks = {}; value.terminal = {}; value.requestLease = {};
-    value.call.reset(); value.outcomes.reset();
+    find(id)->detachHttp();
   }
   void dropAdmissions() {
     // Forwarding owners may release their final source after server teardown.
     // Drop CONTROL callbacks/holds while the server and its log still exist.
     for (auto& [id, value]: pending) {
-      value.httpCallbacks = {};
-      value.terminal = {};
+      value->dropAdmissions();
     }
   }
   size_t size() const { return pending.size(); }
 private:
   NativeStartReports reports;
-  std::map<uint64_t, Pending> pending;
+  std::map<uint64_t, std::shared_ptr<Owner>> pending;
 };
 
 class ProcessPool::Impl final: public kj::TaskSet::ErrorHandler {
@@ -1554,9 +1477,9 @@ public:
   Suspects& suspects;
   uint64_t quarantineDispatches = 0, trialDispatches = 0, durableDispatches = 0;
   // The Durable Object log channel of each durable generation (node/durable-log.h).
-  std::function<int(const std::string&, uint64_t)> durableChannelOpen;
-  std::function<void(const std::string&)> durableChannelClose;
-  std::function<bool(const std::string&)> durableChannelDrain;
+  kj::Maybe<ProcessPool::DurableChannel> durableChannel;
+  // The generations that have exited while the durable log still handles what they wrote. Their exit signals wait for it.
+  std::vector<std::shared_ptr<ProcessGeneration>> ending;
   DurableLogConfig durableLog;
   std::shared_ptr<TenantCpu> cpuUsage = std::make_shared<TenantCpu>();
   std::vector<Slot> slots;
@@ -1606,7 +1529,8 @@ public:
   // process writes -- each row carries the limit it was measured against -- and the largest memory limit to
   // size a new generation's process-wide WebAssembly memory cap.
   ProcessPool::WorkerLimitsView workerLimits;
-  std::function<void()> rootMaintenance;
+  std::function<kj::Promise<void>()> rootMaintenance;
+  bool maintainingRoots = false;
   std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnation;
   std::function<void()> summaryChangeCallback;
   double nextRootMaintenance = 0;
@@ -1685,6 +1609,7 @@ public:
   std::deque<std::string> recentLaunchFailures;
   kj::TaskSet tasks{*this};
   kj::TaskSet pendingAdmissions{*this};
+  std::shared_ptr<int> directCloseLifetime = std::make_shared<int>(0);
   bool stopping = false;
   // Server exit: no rotation starts once shutting down; nothing is started,
   // restarted or rotated once closing.
@@ -1795,6 +1720,7 @@ public:
         << ",\"ignored\":{\"processPool.basePort\":" << this->config.basePort << "}}" << std::endl;
   }
   ~Impl() noexcept(false) {
+    directCloseLifetime.reset();
     stopping = true;
     // SIGKILL is deterministic even when a child is stuck in native or tenant code.
     for (auto& s : slots) eachGeneration(s, [](const auto& p) {
@@ -2428,12 +2354,14 @@ public:
     // The Durable Object log channel: the node keeps its own end and reads the frames the process ships.
     int durableLogFd = -1;
     auto closeDurableLog = kj::defer([&durableLogFd] { if (durableLogFd >= 0) ::close(durableLogFd); });
-    if (p->durable && !p->durableTestStorage && durableChannelOpen) {
-      durableLogFd = raised(durableChannelOpen(p->id + "-" + std::to_string(p->generation),
-          p->generation));
-      if (durableLogFd >= 0) {
-        inherit<DURABLE_LOG_FD>(actions, durableLogFd);
-      }
+    kj::OwnFd durableLogNodeEnd;
+    if (p->durable && !p->durableTestStorage && durableChannel != kj::none) {
+      int ends[2];
+      KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
+      durableLogNodeEnd = kj::OwnFd(ends[0]);
+      durableLogFd = raised(ends[1]);
+      for (int fd : {ends[0], durableLogFd}) KJ_SYSCALL(::fcntl(fd, F_SETFD, FD_CLOEXEC));
+      inherit<DURABLE_LOG_FD>(actions, durableLogFd);
     }
     // The workerd file this generation runs, opened by the Server itself: the generation's identity is
     // this descriptor's (no /proc/<pid>/exe, whose path differs in the launcher's mount namespace), and the
@@ -2599,6 +2527,13 @@ public:
     auto error = posix_spawn(&p->pid, file.c_str(), &actions, &attr, argv.data(), childEnv.data());
     if (error != 0) ::unlink(p->socketPath.c_str());
     KJ_REQUIRE(error == 0, "cannot spawn workerd", error);
+    // Not before: a generation that did not start has no channel that anybody would have to end.
+    KJ_IF_SOME(channel, durableChannel) {
+      if (durableLogFd >= 0) {
+        channel.opened(durableChannelId(*p), p->generation, kj::mv(durableLogNodeEnd));
+        p->logged = true;
+      }
+    }
     sandbox.thpResetViaLauncher = thpResetViaLauncher;
     p->spawnPid = p->pid;
     p->nextEventSync = mono() + LIMIT_EVENT_SYNC_MS;
@@ -2928,7 +2863,9 @@ public:
     // In particular consume terminal reports from grants abandoned before open,
     // even when no subsequent request or state query arrives.
     nativeStarts->drain();
-    if (rootMaintenance) rootMaintenance();
+    if (!rootMaintenance || maintainingRoots) return;
+    maintainingRoots = true;
+    tasks.add(rootMaintenance().attach(kj::defer([this]() { maintainingRoots = false; })));
   }
   // Applies the generation's newly read limit events to the counters.
   void applyEvents(Slot& s, ProcessGeneration& p) {
@@ -3138,9 +3075,9 @@ public:
   // Observes the exit of any generation of the slot. Only the current generation is restarted;
   // a generation the rotation closed itself leaves the slot's exit record untouched.
   void reap(Slot& s, const std::shared_ptr<ProcessGeneration>& p) {
-    nativeStarts->drain();
     int status; auto exited = waitpid(p->pid, &status, WNOHANG);
     if (exited != p->pid) return;
+    nativeStarts->drain();
     p->retireExecution();
     // The child can write nothing more: read its event pipe to the end before the pid is cleared.
     applyEvents(s, *p);
@@ -3183,9 +3120,19 @@ public:
     event(*p, "exit", reason);
     p->pid = 0; p->state = "exited"; p->lastReason = reason;
     if (summaryChangeCallback) summaryChangeCallback();
-    if (p->durable && durableChannelClose) durableChannelClose(p->id + "-" + std::to_string(p->generation));
     p->exitedAt = mono(); p->exitedAtUnixMs = wall();
-    p->exited->fulfill();
+    if (p->logged) {
+      ending.push_back(p);
+      tasks.add(KJ_ASSERT_NONNULL(durableChannel).ended(durableChannelId(*p)).then([this, p]() {
+        std::erase(ending, p);
+        p->exited->fulfill();
+      }, [this, p](kj::Exception&& error) {
+        std::erase(ending, p);
+        p->exited->reject(kj::mv(error));
+      }));
+    } else {
+      p->exited->fulfill();
+    }
     if (rotation && rotation->old == p) {
       // The last resident set workerd published before the exit (workerd exits without tearing
       // isolates down, so the generation's lifecycle record ends here).
@@ -3409,9 +3356,18 @@ public:
   // after the termination grace (closeAll(), closeDurable()); resolves with the record once all exited.
   kj::Promise<std::string> closeGenerations(std::function<bool(const Slot&)> which, double deadline = 0);
 
-  bool durableStorageDrained(const ProcessGeneration& process) {
-    return !process.durable || process.durableTestStorage || !durableChannelDrain ||
-        durableChannelDrain(process.id + "-" + std::to_string(process.generation));
+  static std::string durableChannelId(const ProcessGeneration& process) {
+    return process.id + "-" + std::to_string(process.generation);
+  }
+  bool durableStorageDrained(const std::shared_ptr<ProcessGeneration>& process) {
+    if (!process->logged) return true;
+    if (!std::exchange(process->storageDrainAsked, true)) {
+      // Without an answer the generation ends at the limit of its drain.
+      tasks.add(KJ_ASSERT_NONNULL(durableChannel).drain(durableChannelId(*process)).then([process]() {
+        process->storageDrained = true;
+      }));
+    }
+    return process->storageDrained;
   }
   void abortRotation(double now, const std::string& why = "the Server is shutting down") {
     auto& r = *rotation;
@@ -3574,7 +3530,7 @@ public:
         finish(now, "completed");
         return;
       }
-      if (drained(r, now) && durableStorageDrained(*r.old)) {
+      if (drained(r, now) && durableStorageDrained(r.old)) {
         r.drainOutcome = r.old->contextsVisible ? "drained" : "waited";
         r.drainedAt = now; r.drainedAtUnixMs = wall();
         r.old->closing = true; r.old->plannedExit = true;
@@ -3873,6 +3829,12 @@ std::shared_ptr<ProcessCall> ProcessPool::selectReplacement(const ProcessCall& r
   }
   return {};
 }
+bool ProcessPool::takesCalls(const ProcessCall& call) {
+  impl->refresh();
+  for (const auto& slot: impl->slots)
+    if (slot.current == call.process) return slot.current && impl->readyForDispatch(*slot.current);
+  return false;
+}
 uint32_t ProcessPool::durableInFlight() {
   impl->refresh();
   uint32_t calls = 0;
@@ -3906,17 +3868,14 @@ kj::Promise<uint32_t> ProcessPool::resetDurableAndWait(const std::string& reason
       if (generation->pid != 0) exits.add(KJ_ASSERT_NONNULL(generation->exitSignal).addBranch());
     });
   }
+  for (const auto& generation : impl->ending) exits.add(KJ_ASSERT_NONNULL(generation->exitSignal).addBranch());
   const auto killed = resetDurable(reason);
   co_await impl->provider.getTimer().timeoutAfter(timeout, kj::joinPromises(exits.releaseAsArray()));
   co_return killed;
 }
 
-void ProcessPool::setDurableChannel(std::function<int(const std::string&, uint64_t)> open,
-    std::function<void(const std::string&)> close, std::function<bool(const std::string&)> drain,
-    const DurableLogConfig& settings) {
-  impl->durableChannelOpen = std::move(open);
-  impl->durableChannelClose = std::move(close);
-  impl->durableChannelDrain = std::move(drain);
+void ProcessPool::setDurableChannel(kj::Maybe<DurableChannel> channel, const DurableLogConfig& settings) {
+  impl->durableChannel = kj::mv(channel);
   impl->durableLog = settings;
 }
 void ProcessPool::setRetiring(std::function<uint32_t(const std::string&, uint64_t)> callback) {
@@ -3959,7 +3918,7 @@ std::string ProcessPool::quarantineReadinessJson() const {
 uint32_t ProcessPool::cpuLimitMs() const { return impl->config.cpuLimitMs; }
 uint32_t ProcessPool::memoryLimitMiB() const { return impl->config.memoryLimitMiB; }
 void ProcessPool::setWorkerLimits(WorkerLimitsView view) { impl->workerLimits = std::move(view); }
-void ProcessPool::setRootMaintenance(std::function<void()> maintain) {
+void ProcessPool::setRootMaintenance(std::function<kj::Promise<void>()> maintain) {
   impl->rootMaintenance = std::move(maintain);
 }
 void ProcessPool::setExecutionIncarnation(std::shared_ptr<const ExecutionIncarnationPublication> incarnation) {
@@ -4139,16 +4098,21 @@ std::vector<SecretDictionary::Residents> ProcessPool::residentPlans() const {
 }
 void ProcessPool::validateExecutionGrant(const std::shared_ptr<ProcessCall>& call,
     const ExecutionGrant& grant) const {
-  KJ_REQUIRE(call != nullptr && grant.matches(call->invocationId, call->invocationSequence, call->processId, call->generation),
+  KJ_REQUIRE(call != nullptr && (grant.direct
+      ? grant.direct->matches(call) && grant.invocationSequence == call->invocationSequence &&
+          grant.processGeneration == call->generation && grant.direct->id.leaseGeneration == grant.leaseGeneration
+      : grant.matches(call->invocationId, call->invocationSequence, call->processId, call->generation)),
       "execution grant does not match its control-loop operation");
   KJ_REQUIRE(grant.destinationMatches() && grant.destination == call->executionDestination(),
       "execution grant names another native destination");
   KJ_REQUIRE(grant.nodeIncarnation != nullptr && grant.nodeIncarnation == impl->executionIncarnation,
       "execution grant names another node incarnation publication");
 }
-void ProcessPool::trackExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant) {
+void ProcessPool::trackExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant,
+    const std::string* localDefinition) {
   validateExecutionGrant(call, grant);
-  beginExecutionTracking(call, grant.definitionHash);
+  KJ_REQUIRE(bool(grant.direct) == (localDefinition != nullptr));
+  beginExecutionTracking(call, localDefinition ? *localDefinition : grant.definitionHash);
   call->trackedLeaseGeneration = grant.leaseGeneration;
 }
 std::optional<NativeStartReports::Sender> ProcessPool::reserveNativeStart(
@@ -4164,8 +4128,25 @@ std::optional<NativeStartReports::Sender> ProcessPool::reserveNativeStart(
 }
 void ProcessPool::drainExecutionReports() { impl->nativeStarts->drain(); }
 size_t ProcessPool::pendingExecutionReports() const { return impl->nativeStarts->size(); }
-void ProcessPool::bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks, bool awaitReceipt) {
-  impl->nativeStarts->bindHttp(id, std::move(callbacks), awaitReceipt);
+std::shared_ptr<ControlNativeExecution<ProcessCall>> ProcessPool::prepareDirectExecution(
+    const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration) {
+  KJ_REQUIRE(call != nullptr && !call->finished && !call->executionTracked && call->direct.expired() && !call->clientState);
+  using Owner = ControlNativeExecution<ProcessCall>;
+  auto memory = std::make_unique<NativeExecutionByteCredit>(impl->sharedMemory,
+      NativeExecutionBytes::ATTEMPT, sizeof(Owner) + 64);
+  if (!memory->isAcquired()) return {};
+  auto owner = std::make_shared<Owner>(ExecutionReturnId{0, call->invocationSequence,
+      leaseGeneration, call->generation}, call);
+  owner->memory = std::move(memory);
+  call->direct = owner;
+  return owner;
+}
+void ProcessPool::cancelDirectExecution(std::shared_ptr<ControlNativeExecution<ProcessCall>> owner) noexcept {
+  ControlNativeExecution<ProcessCall>::cancel(impl->tasks, std::move(owner));
+}
+void ProcessPool::bindExecutionHttp(const ExecutionGrant& grant, ExecutionHttpCallbacks callbacks, bool awaitReceipt) {
+  if (grant.direct) grant.direct->bindHttp(std::move(callbacks), awaitReceipt);
+  else impl->nativeStarts->bindHttp(grant.nativeStart->identity(), std::move(callbacks), awaitReceipt);
 }
 void ProcessPool::bindExecutionTerminal(ExecutionReturnId id, std::function<void(bool)> callback) {
   impl->nativeStarts->bindTerminal(id, std::move(callback));
@@ -4203,9 +4184,42 @@ OpenEvent ProcessPool::openClaimedExecution(std::shared_ptr<ProcessCall> call, E
 OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
+  auto direct = grant.direct;
+  KJ_ON_SCOPE_FAILURE(cancelDirectExecution(direct));
   validateExecutionGrant(call, grant);
   KJ_REQUIRE(call->executionTracked && call->trackedLeaseGeneration == grant.leaseGeneration,
       "execution grant has no matching tracked lease");
+  if (grant.direct) {
+    KJ_REQUIRE(!grant.nativeStart && !grant.budgetReturn && !grant.clientState &&
+        !call->threadedDurableRole() && !call->nativeOpened && !call->finished &&
+        grant.direct->matches(call) && budgetLifetime != kj::none && !pendingDurableAdmission,
+        "direct execution must consume its CONTROL-owned preparation once");
+    call->nativeOpened = true;
+    auto owner = std::move(grant.direct);
+    owner->bindRequestLease(requestLease);
+    auto operation = std::make_shared<NativeExecutionState>(call->invocationId, call->generation,
+        call->nativeOutcomes, call->ordinaryCpuHeadroom,
+        std::shared_ptr<NativeExecutionLifetime>(owner, &owner->lifetime),
+        [owner] { owner->admitted(); });
+    operation->openFinished = [owner, tasks = &impl->tasks,
+        live = std::weak_ptr<int>(impl->directCloseLifetime)](bool finished) {
+      if (finished) owner->close();
+      else if (!live.expired()) ControlNativeExecution<ProcessCall>::cancel(*tasks, owner);
+    };
+    auto result = call->process->runtime->open(std::move(grant.descriptor), std::move(nativeProps),
+        kj::mv(budgetLifetime), [owner] { owner->submitted(); },
+        [owner](PreExecutionRefusal reason, kj::StringPtr message) { owner->refused(reason, message); },
+        false, std::move(requestLease), std::move(operation), {});
+    result.httpEvents = {[owner] { owner->httpResponseStarted(); },
+        [owner] { owner->httpRequestFinished(); },
+        [owner](uint status, kj::StringPtr code) { owner->httpOutcome(status, code); }};
+    result.responseCompleted = [owner](int64_t at) { owner->responseEnded(at); };
+    result.requestReleased = [owner](int64_t at) { owner->requestReleased(at); };
+    result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_(
+        [call](kj::Exception&& error) -> kj::Promise<void> { return call->rejectAfterCrash(kj::mv(error)); })
+        .attach(std::shared_ptr<ProcessCall>(call));
+    return result;
+  }
   if (grant.nativeStart) {
     KJ_REQUIRE(budgetLifetime == kj::none && !pendingDurableAdmission,
         "ordinary grant cannot carry a control-owned durable admission");
@@ -4745,13 +4759,13 @@ kj::Promise<std::string> ProcessPool::Impl::closeGenerations(std::function<bool(
   while (true) {
     impl->refresh();
     const auto now = mono();
-    bool exited = true;
+    bool exited = impl->ending.empty();
     for (auto& c : closing) {
       if (c.p->pid == 0) continue;
       exited = false;
       if (c.terminatedAt == 0) {
         if (c.p->probePending) continue;
-        if (now < deadline && !impl->durableStorageDrained(*c.p)) continue;
+        if (now < deadline && !impl->durableStorageDrained(c.p)) continue;
         // A generation that never became ready is still in its startup probe, which owns
         // the probe client: it only gets the signal (its startup then ends with the exit).
         if (c.p->readyAt > 0) impl->closeConnections(*c.p);

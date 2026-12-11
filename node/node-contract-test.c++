@@ -1,3 +1,4 @@
+#include "control-native-execution.h"
 #include "native-session-idle.h"
 #include "bundle-cache.h"
 #include "request-counters.h"
@@ -402,6 +403,220 @@ void nativeSessionIdleBudget() {
   NativeSessionIdleState control;
   for (unsigned i = 0; i < 100; ++i) { control.acquire(); control.release(); }
   KJ_REQUIRE(control.activeUses() == 0);  // No optional cache: no artificial cap.
+}
+
+// The real CONTROL owner, exercised without a child process. The fake call
+// records only ProcessCall's accounting effects; all ordering lives in owner.
+struct ControlExecutionTestCall {
+    uint64_t invocationSequence = 7, generation = 9;
+    bool tracked = true;
+    unsigned submitted = 0, admitted = 0, refused = 0, discarded = 0;
+    PreExecutionRefusal reason = PreExecutionRefusal::NONE;
+    std::string reasonText;
+    std::function<void()> onRefused;
+    std::shared_ptr<NativeInvocationOutcomes> nativeOutcomes = std::make_shared<NativeInvocationOutcomes>();
+    bool hasExecutionTracking() const { return tracked; }
+    void discardUntrackedPreparation() { ++discarded; }
+    void noteNativeSubmitted() { KJ_REQUIRE(tracked); ++submitted; }
+    void noteNativeAdmitted() { KJ_REQUIRE(tracked && submitted == 1); ++admitted; }
+    void noteNativeRefused(PreExecutionRefusal value, kj::StringPtr message) {
+      KJ_REQUIRE(tracked); ++refused; reason = value; reasonText.assign(message.begin(), message.size());
+      if (onRefused) onRefused();
+    }
+};
+// Receiving durable HTTP may finish before its native receipt. Admission and
+// the dispatch hold follow different boundaries; retained RPC values can keep
+// a report source alive after both are settled.
+void controlExecutionDurableReports() {
+  using Call = ControlExecutionTestCall;
+  auto io = kj::setupAsyncIo();
+  auto memory = std::make_shared<NativeExecutionByteBudget>(1 << 20);
+  NativeStartReports reports(memory);
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    auto call = std::make_shared<Call>();
+    auto sender = reports.reserve(7, 80, 9); KJ_REQUIRE(sender.has_value());
+    auto id = sender->identity();
+    auto source = std::move(*sender).activate();
+    auto owner = std::make_shared<ControlNativeExecution<Call>>(id, call);
+    auto lease = std::make_shared<RequestLease>(io.provider->getTimer());
+    owner->bindRequestLease(lease);
+    unsigned finished = 0, settled = 0;
+    std::optional<bool> neverSent;
+    owner->bindHttp({{}, [&] {
+      KJ_REQUIRE(call->admitted + call->refused == 1,
+          "HTTP release cannot precede the native admission decision");
+      ++finished;
+    }, {}}, true);
+    owner->bindTerminal([&](bool unused) { ++settled; neverSent = unused; });
+    auto consume = [&] { while (auto update = reports.take()) owner->consume(update->report, update->terminal); };
+    if (mode != 2) source->submitted();
+    if (mode == 3) owner->detachHttp();
+    if (mode != 2) {
+      source->httpRequestFinished(); consume();
+      KJ_REQUIRE(finished == 0 && settled == 0,
+          "caller teardown alone cannot settle a durable dispatch before its receipt");
+      if (mode == 1) source->refused(PreExecutionRefusal::CAPACITY, "fixture capacity");
+      else source->admitted();
+      consume();
+      if (mode == 0) {
+        KJ_REQUIRE(finished == 1 && settled == 1 && neverSent == false && reports.size() == 1,
+            "admitted bind releases its dispatch hold before a retained RPC value ends");
+      } else if (mode == 1) {
+        KJ_REQUIRE(finished == 1 && settled == 0,
+            "refused admission is released but the dispatch hold still needs terminal proof");
+      } else {
+        const auto at = (io.provider->getTimer().now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS;
+        source->responseEnded(at); source->requestReleased(at); consume();
+        KJ_REQUIRE(finished == 0 && settled == 0 && call->submitted == 0 && call->admitted == 0 &&
+            !lease->wasAbandoned() && std::isinf(lease->remainingMs()),
+            "an HTTP handoff detaches the old owner before late report and lease facts");
+      }
+    }
+    source.reset(); consume();
+    KJ_REQUIRE(reports.size() == 0);
+    if (mode == 3) { KJ_REQUIRE(settled == 0 && finished == 0); }
+    else {
+      KJ_REQUIRE(settled == 1 && neverSent == (mode == 2),
+          "terminal reports settle each hold once and only positive non-send can undo it");
+      KJ_REQUIRE(finished == (mode == 2 ? 0 : 1));
+    }
+    owner.reset();
+    KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
+  }
+}
+
+void controlExecutionEntrances(bool mailbox) {
+  if (mailbox) controlExecutionDurableReports();
+  using Call = ControlExecutionTestCall;
+  auto io = kj::setupAsyncIo();
+  auto memory = std::make_shared<NativeExecutionByteBudget>(1 << 20);
+  NativeStartReports reports(memory);
+  for (unsigned scenario = 0; scenario < 6; ++scenario) {
+    auto call = std::make_shared<Call>();
+    if (scenario == 0) { call->tracked = false; call->reason = PreExecutionRefusal::UNAVAILABLE; }
+    auto diagnostics = call->nativeOutcomes;
+    std::shared_ptr<NativeStartReports::Source> source;
+    ExecutionReturnId id{0, 7, 80, 9};
+    if (mailbox) {
+      auto sender = reports.reserve(7, 80, 9); KJ_REQUIRE(sender.has_value());
+      id = sender->identity(); source = std::move(*sender).activate();
+    }
+    auto owner = std::make_shared<ControlNativeExecution<Call>>(id, call);
+    auto lease = std::make_shared<RequestLease>(io.provider->getTimer());
+    owner->bindRequestLease(lease);
+    unsigned starts = 0, finishes = 0;
+    std::optional<bool> decided;
+    owner->bindHttp({[&] { ++starts; if (!decided) decided = true; },
+        [&] { ++finishes; if (!decided) decided = false; }, {}});
+    auto consume = [&] { while (auto update = reports.take()) owner->consume(update->report, update->terminal); };
+    auto close = [&] { if (mailbox) { source.reset(); consume(); } else owner->close(); };
+    auto submit = [&] { if (mailbox) source->submitted(); else owner->submitted(); };
+    auto admit = [&] { if (mailbox) source->admitted(); else owner->admitted(); };
+    auto finish = [&] { if (mailbox) source->httpRequestFinished(); else owner->httpRequestFinished(); };
+    auto start = [&] { if (mailbox) source->httpResponseStarted(); else owner->httpResponseStarted(); };
+    if (scenario < 2) {
+      close(); owner->close();
+      KJ_REQUIRE(call->submitted == 0 && call->admitted == 0);
+      KJ_REQUIRE(call->discarded == (scenario == 0) && call->refused == (scenario == 1));
+      KJ_REQUIRE(call->reason == (scenario == 0 ? PreExecutionRefusal::UNAVAILABLE : PreExecutionRefusal::CAPACITY));
+    } else if (scenario == 2) {
+      auto text = std::string(NativeStartReport::REFUSAL_TEXT_BYTES - 1, 'x');
+      auto oversized = text + 'x';
+      KJ_REQUIRE(kj::runCatchingExceptions([&] {
+        if (mailbox) source->refused(PreExecutionRefusal::LEASE_EXPIRED, oversized.c_str());
+        else owner->refused(PreExecutionRefusal::LEASE_EXPIRED, oversized.c_str());
+      }) != kj::none);
+      if (mailbox) {
+        source->refused(PreExecutionRefusal::LEASE_EXPIRED, text.c_str());
+        source->refused(PreExecutionRefusal::LEASE_EXPIRED, text.c_str());
+      } else {
+        owner->refused(PreExecutionRefusal::LEASE_EXPIRED, text.c_str());
+        owner->refused(PreExecutionRefusal::LEASE_EXPIRED, text.c_str());
+      }
+      finish(); close();
+      KJ_REQUIRE(call->refused == 1 && call->reason == PreExecutionRefusal::LEASE_EXPIRED && !*decided);
+      KJ_REQUIRE(call->reasonText == text, "the full bounded refusal survives either entrance");
+    } else {
+      submit(); submit(); admit(); admit();
+      if (scenario == 3) { start(); finish(); }
+      else { finish(); start(); }
+      finish();
+      if (mailbox) { source->httpOutcome(503, "RESULT_UNCERTAIN"); source->httpOutcome(200, ""); }
+      else { owner->httpOutcome(503, "RESULT_UNCERTAIN"); owner->httpOutcome(200, ""); }
+      consume();
+      KJ_REQUIRE(call->submitted == 1 && call->admitted == 1 && call->refused == 0);
+      KJ_REQUIRE(finishes == 1 && decided == (scenario == 3));
+      KJ_REQUIRE(diagnostics->httpStatus == 503 && diagnostics->resultUncertain);
+      // Late receipt and tree-lease facts remain useful after ProcessCall dies.
+      call.reset();
+      const auto now = (io.provider->getTimer().now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS;
+      NativeOpenSnapshot receipt; receipt.openCount = 1;
+      receipt.opens[0].outcome = NativeOpenAttempt::Outcome::PREPARED;
+      if (mailbox) {
+        source->outcomes(receipt);
+        if (scenario == 5) source->requestReleased(now);
+        source->responseEnded(now); source->requestReleased(now);
+      } else {
+        static_cast<NativeOpenSnapshot&>(*diagnostics) = receipt;
+        if (scenario == 5) owner->requestReleased(now);
+        owner->responseEnded(now); owner->requestReleased(now);
+      }
+      close();
+      KJ_REQUIRE(diagnostics->openCount == 1 && diagnostics->httpStatus == 503 && diagnostics->resultUncertain);
+      KJ_REQUIRE(lease->wasAbandoned() == (scenario == 5));
+    }
+    KJ_REQUIRE(reports.size() == 0);
+    if (!mailbox) {
+      KJ_REQUIRE(std::ranges::all_of(memory->snapshot(), [](auto n) { return n == 0; }),
+          "direct entry must reserve no report storage");
+    }
+  }
+}
+
+// A cancelled open drops its last owner before submission. Refusal must run in
+// a subsequent CONTROL task, not inside the cancellation/destruction stack.
+void controlExecutionCancellation() {
+  auto io = kj::setupAsyncIo();
+  struct Handler final: kj::TaskSet::ErrorHandler {
+    unsigned errors = 0;
+    void taskFailed(kj::Exception&& error) override {
+      KJ_REQUIRE(error.getDescription().contains("test admission failure"));
+      ++errors;
+    }
+  } handler;
+  kj::TaskSet tasks(handler);
+  using Owner = ControlNativeExecution<ControlExecutionTestCall>;
+  for (bool throws: {false, true}) {
+    auto call = std::make_shared<ControlExecutionTestCall>();
+    auto owner = std::make_shared<Owner>(ExecutionReturnId{0, 7, 80, 9}, call);
+    std::weak_ptr<Owner> weak = owner;
+    bool inCancellation = false;
+    call->onRefused = [&] {
+      KJ_REQUIRE(!inCancellation, "refusal re-entered the cancelling operation");
+      if (throws) KJ_FAIL_REQUIRE("test admission failure");
+    };
+    kj::Promise<void> pending = kj::Promise<void>(kj::NEVER_DONE).attach(
+        kj::defer([&tasks, owner = std::move(owner)] { Owner::cancel(tasks, owner); }));
+    inCancellation = true;
+    pending = nullptr;
+    KJ_REQUIRE(call->refused == 0 && !weak.expired());
+    inCancellation = false;
+    tasks.onEmpty().wait(io.waitScope);
+    KJ_REQUIRE(weak.expired() && call->refused == 1 && call->submitted == 0 && call->admitted == 0);
+    KJ_REQUIRE(call->reason == PreExecutionRefusal::CAPACITY);
+  }
+  KJ_REQUIRE(handler.errors == 1, "callback exception must reach the task handler exactly once");
+  // Shutdown/allocation-failure fallback also cannot leak a callback exception
+  // out of a noexcept owner destructor. The expected diagnostic is on stderr.
+  for (bool standard: {false, true}) {
+    auto call = std::make_shared<ControlExecutionTestCall>();
+    call->onRefused = [standard] {
+      if (standard) throw std::bad_alloc();
+      KJ_FAIL_REQUIRE("test destructor fallback");
+    };
+    { auto owner = std::make_shared<Owner>(ExecutionReturnId{0, 7, 80, 9}, call); }
+    KJ_REQUIRE(call->refused == 1);
+  }
 }
 
 void executionHttpReports() {
@@ -2313,8 +2528,15 @@ void ingressRoutingPublication() {
     // Release the reader even if reload throws. It acquired the old view
     // before this write and retains it until after the next view is acquired.
     auto unblock = kj::defer([&] { published.count_down(); });
+    uint32_t applied = 0;
+    deployment->onApplied([&]() {
+      ++applied;
+      KJ_REQUIRE(deployment->state().worker(child)->version->versionId == "v2");
+    });
     writeManifest("v2");
     deployment->reload();
+    KJ_REQUIRE(applied == 1);
+    deployment->onApplied({});
   }
   reader.join();
   KJ_REQUIRE(oldSelection.kind == Kind::SELECTED && oldSelection.pins->at(child).versionId == "v1",
@@ -3591,6 +3813,17 @@ void runtimeRootFormat() {
   service.marker = DO_ROOT_FORMAT_BYTES;
   const auto reads = service.reads;
   KJ_REQUIRE(refused(guard.check()) && fences == 1 && service.reads == reads);
+  guard.fence();
+  KJ_REQUIRE(fences == 1, "the change is reported once");
+
+  // A second guard of the same marker compares with the same bytes. It need not find the change itself.
+  DurableRootGuard second(store, timer, guard.accepted());
+  uint secondFences = 0;
+  second.onFence = [&](std::string) { ++secondFences; };
+  second.check().wait(io.waitScope);
+  second.fence();
+  const auto settled = service.reads;
+  KJ_REQUIRE(secondFences == 1 && fences == 1 && refused(second.check()) && service.reads == settled);
 }
 
 void rejectedManifest() {
@@ -3859,6 +4092,38 @@ void outboundInvocationIdentity() {
   KJ_REQUIRE(!leases.find("policy")->outboundPolicy, "a new publication never recovers an old role");
 }
 
+// What the durable log is handed of the desired state: maps that stay as they are while the node goes on.
+void publishedCatalog() {
+  TenantView view;
+  TenantRecord small, plain;
+  small.name = "small";
+  small.quotas.durableObjectBytes = 4096;
+  plain.name = "plain";
+  KJ_REQUIRE(view.storageQuotas()->empty());
+  view.update({{"small", small}, {"plain", plain}, {"bare", std::nullopt}}, 1, true);
+  const auto quotas = view.storageQuotas();
+  KJ_REQUIRE(*quotas == TenantView::StorageQuotas({{"small", 4096}, {"plain", TenantQuotas{}.durableObjectBytes}}));
+  small.status = "deleting";
+  view.update({{"small", small}, {"plain", plain}}, 2, true);
+  KJ_REQUIRE(view.storageQuotas() == quotas, "nothing of it changed");
+  view.update({{"plain", plain}}, 3, true);
+  KJ_REQUIRE(!view.storageQuotas()->contains("small") && quotas->at("small") == 4096);
+
+  DeploymentState state;
+  const std::string id(64, 'a');
+  const auto namespaces = [&](const char* status) {
+    state.apply({{deploymentNamespacesKey("customer/app"), namespacesStateJson({{"Room", {id, status, 8}}})}}, false,
+        state.revision() + 1);
+  };
+  KJ_REQUIRE(state.namespaceOwners()->empty() && !state.namespaceOwner(id));
+  namespaces("active");
+  const auto owners = state.namespaceOwners();
+  KJ_REQUIRE(owners == state.namespaceOwners() && owners->at(id).active() && owners->at(id).tenant == "customer" &&
+      owners->at(id).shards == 8 && state.namespaceOwner(id)->className == "Room");
+  namespaces("deleting");
+  KJ_REQUIRE(!state.namespaceOwner(id)->active() && !state.namespaceOwners()->at(id).active() && owners->at(id).active());
+}
+
 void outboundAttachmentLifetime() {
   TenantView view;
   TenantRecord record;
@@ -3916,6 +4181,7 @@ int main(int argc, char* argv[]) {
   KJ_REQUIRE(argc == 2);
   const std::string_view name(argv[1]);
   if (name == "outbound-attachment-lifetime") outboundAttachmentLifetime();
+  else if (name == "published-catalog") publishedCatalog();
   else if (name == "outbound-invocation-identity") outboundInvocationIdentity();
   else if (name == "request-counters") requestCounters();
   else if (name == "native-config") nativeConfig();
@@ -3937,6 +4203,9 @@ int main(int argc, char* argv[]) {
   else if (name == "execution-incarnation-publication") executionIncarnationPublication();
   else if (name == "execution-client-state") executionClientState();
   else if (name == "native-open-reports") nativeOpenReports();
+  else if (name == "control-execution-cancellation") controlExecutionCancellation();
+  else if (name == "control-execution-direct") controlExecutionEntrances(false);
+  else if (name == "control-execution-mailbox") controlExecutionEntrances(true);
   else if (name == "native-start-reports") nativeStartReports();
   else if (name == "native-refusal-reports") nativeRefusalReports();
   else if (name == "response-end-reports") responseEndReports();

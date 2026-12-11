@@ -57,7 +57,7 @@ capnp::Capability::Client newExecutionBudgetToken(ExecutionBudgetReturns::Token 
 OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
     std::shared_ptr<capnp::MallocMessageBuilder> localProps,
     std::shared_ptr<RequestLease> localLease, std::function<void()> afterReport) {
-  KJ_REQUIRE(grant.nativeStart.has_value() && grant.budgetReturn.has_value() &&
+  KJ_REQUIRE(!grant.direct && grant.nativeStart.has_value() && grant.budgetReturn.has_value() &&
       (!grant.threadedSql || threadedDurable),
       "native transport requires reserved start and budget returns");
   KJ_REQUIRE(grant.destinationMatches() && grant.destination == destination &&
@@ -133,22 +133,22 @@ private:
 
 class NativeLeaseControl final: public v1::rpc::NativeLeaseControl::Server {
 public:
-  NativeLeaseControl(std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionState> operation,
+  NativeLeaseControl(std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionLifetime> lifetime,
       kj::Own<kj::PromiseFulfiller<void>> released, NativeRpcSession::Use session)
-      : session(std::move(session)), lease(std::move(lease)), operation(std::move(operation)), released(kj::mv(released)) {}
+      : session(std::move(session)), lease(std::move(lease)), lifetime(std::move(lifetime)), released(kj::mv(released)) {}
   ~NativeLeaseControl() noexcept(false) {
     if (released->isWaiting()) released->fulfill();
   }
   kj::Promise<void> whenEnded(WhenEndedContext) override {
-    return lease->whenClosed().then([operation = operation]() -> kj::Promise<void> {
-      if (operation->lifetime->isWebSocketUpgraded()) return kj::NEVER_DONE;
+    return lease->whenClosed().then([lifetime = lifetime]() -> kj::Promise<void> {
+      if (lifetime->isWebSocketUpgraded()) return kj::NEVER_DONE;
       return kj::READY_NOW;
     });
   }
 private:
   NativeRpcSession::Use session;
   std::shared_ptr<RequestLease> lease;
-  std::shared_ptr<NativeExecutionState> operation;
+  std::shared_ptr<NativeExecutionLifetime> lifetime;
   kj::Own<kj::PromiseFulfiller<void>> released;
 };
 
@@ -391,6 +391,13 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
     kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
     bool threadedSql, std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionState> operation,
     std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget) {
+  auto cancelled = kj::defer([operation] {
+    if (operation->openFinished) operation->openFinished(false);
+  });
+  auto finish = [&] {
+    cancelled.cancel();
+    if (operation->openFinished) operation->openFinished(true);
+  };
   // The coroutine frame owns the payload. The view never outlives this send.
   const kj::StringPtr descriptor(ownedDescriptor.c_str(), ownedDescriptor.size());
   auto lifetime = shared_from_this();
@@ -651,7 +658,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       if (lease && !threadedDurable) {
         auto release = kj::newPromiseAndFulfiller<void>();
         nativeLease = v1::rpc::NativeLeaseControl::Client(
-            kj::heap<NativeLeaseControl>(lease, operation, kj::mv(release.fulfiller), connection));
+            kj::heap<NativeLeaseControl>(lease, operation->lifetime, kj::mv(release.fulfiller), connection));
         ordinaryLeaseReleased = kj::mv(release.promise);
       }
       NativeExecutionEndpoint endpoint{};
@@ -895,11 +902,13 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       traceOpen("prepared");
       operation->noteNativeAdmitted();
       if (refused.get() != nullptr) refused->fulfill(PreExecutionRefusal::NONE);
+      finish();
       ready->fulfill();
       co_return kj::mv(prepared.dispatcher);
     }
   } catch (const kj::Exception& error) {
     if (!everSubmitted) operation->noteNeverSent();
+    finish();
     if (refused.get() != nullptr && refused->isWaiting()) refused->fulfill(PreExecutionRefusal::NONE);
     if (ready->isWaiting()) ready->reject(error.clone());
     throw;

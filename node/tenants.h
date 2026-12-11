@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 
 namespace coworkerd {
 
@@ -41,6 +42,9 @@ public:
   // A hostname that several records list has the empty owner, which matches
   // no route's tenant. An absent key means the hostname is unregistered.
   std::shared_ptr<const HostOwners> hostOwners() const { return owners; }
+  // The durableObjectBytes of every tenant that has a record; any other tenant has the default.
+  using StorageQuotas = std::unordered_map<std::string, uint64_t>;
+  std::shared_ptr<const StorageQuotas> storageQuotas() const { return storage; }
   std::string json() const;
 
 private:
@@ -48,6 +52,7 @@ private:
   std::map<std::string, TenantRecord> tenants;
   std::map<std::string, std::shared_ptr<const OutboundPolicyAttachment>> outboundPolicies;
   std::shared_ptr<const HostOwners> owners = std::make_shared<const HostOwners>();
+  std::shared_ptr<const StorageQuotas> storage = std::make_shared<const StorageQuotas>();
   uint64_t sharedHostnames = 0;
   std::map<std::string, std::pair<uint64_t, uint64_t>> quotas;  // tenant -> (lines per second, buffer bytes) handed over
   std::function<void(const std::string&, uint64_t, uint64_t)> quota;
