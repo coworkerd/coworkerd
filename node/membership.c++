@@ -83,6 +83,7 @@ public:
     for (const auto& [id, peer] : peers) state.members[id] = {id, peer, "static", 0};
     state.members[serverId] = {serverId, address, state.epoch, nowUnixMs()};
     publishExecutionIncarnation(state.epoch);
+    publishMemberDirectory(state);
   }
 
   const MembershipView& view() const override { return state; }
@@ -98,6 +99,7 @@ public:
     for (auto& [id, member] : state.members) if (member.epoch == state.epoch) member.state = "draining";
     state.drainAnnounce = "announced";
     state.drainAnnouncedAtUnixMs = nowUnixMs();
+    publishMemberDirectory(state);
     return kj::READY_NOW;
   }
 
@@ -311,6 +313,7 @@ public:
     state.drainAnnounce = "announced";
     state.drainAnnouncedAtUnixMs = nowUnixMs();
     if (auto self = state.members.find(serverId); self != state.members.end()) self->second.state = "draining";
+    publishMemberDirectory(state);
     std::cout << "[membership] draining announced node=" << serverId << " epoch=" << epoch << std::endl;
   }
 
@@ -599,6 +602,7 @@ private:
     ++state.registrations;
     state.storeClient = store.stats().json();
     publishExecutionIncarnation(state.epoch);
+    publishMemberDirectory(state);
     std::cout << "[membership] registered node=" << serverId << " epoch=" << epoch << " address=" << config.advertisedAddress
               << " ttl-seconds=" << config.ttlSeconds << " attempts=" << attempt << std::endl;
     if (membersCallback) membersCallback();
@@ -857,6 +861,7 @@ private:
     state.members.swap(next);
     for (const auto& [id, member] : next) state.rememberForRecovery(member);
     for (const auto& [id, member] : state.members) state.rememberForRecovery(member);
+    publishMemberDirectory(state);
     if (membersCallback) membersCallback();
     // Control-plane address registrations ride the same members/ listing, read after the new member table is in place
     // so slow registration GETs never delay placement or takeover updates. During startup, a failed registration GET

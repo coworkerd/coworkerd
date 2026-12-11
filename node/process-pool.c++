@@ -1611,7 +1611,7 @@ public:
       Suspects& suspects, uint64_t configuredNodeMemory)
       : config(std::move(config)),
         ordinaryBudget(std::make_shared<InvocationSocketBudget>(this->config.ordinaryNodeDescriptors,
-            OTHER_ACCEPTED_STREAM_DESCRIPTORS)),
+            OTHER_ACCEPTED_STREAM_DESCRIPTORS, OTHER_PEER_SESSION_DESCRIPTORS)),
         // The daemon's memory plan is one fifth of node memory. Leave half
         // of that share for its other allocations during the session transition.
         sharedMemory(std::make_shared<NativeExecutionByteBudget>(
@@ -4312,11 +4312,15 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << "},\"invocationDescriptors\":{\"limit\":" << impl->ordinaryBudget->limit
       << ",\"acceptedStreamReserve\":" << impl->ordinaryBudget->acceptedStreamReserve
       << ",\"acceptedFromReserve\":" << socketBudget.acceptedFromReserve
+      << ",\"peerSessionReserve\":" << impl->ordinaryBudget->peerSessionReserve
+      << ",\"peerFromReserve\":" << socketBudget.peerFromReserve
       << ",\"native\":" << socketBudget.owned(InvocationSocket::NATIVE)
       << ",\"ingress\":" << socketBudget.owned(InvocationSocket::INGRESS)
       << ",\"binding\":" << socketBudget.owned(InvocationSocket::BINDING)
       << ",\"egressClient\":" << socketBudget.owned(InvocationSocket::EGRESS_CLIENT)
       << ",\"egressUpstream\":" << socketBudget.owned(InvocationSocket::EGRESS_UPSTREAM)
+      << ",\"peerInbound\":" << socketBudget.owned(InvocationSocket::PEER_INBOUND)
+      << ",\"peerOutbound\":" << socketBudget.owned(InvocationSocket::PEER_OUTBOUND)
       << ",\"remaining\":" << socketBudget.remaining << "},\"nativeExecutionMemory\":{\"limit\":"
       << impl->sharedMemory->limit
       << ",\"registrationBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::REGISTRATION)]
