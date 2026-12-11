@@ -101,20 +101,17 @@ does not promise recovery of the full 6–11% node CPU difference.
 
 ## Reproduction
 
-The adjacent [`captures.jsonl.gz`](ordinary-http-cpu-attribution/captures.jsonl.gz)
-retains 32 successful windows, identities, per-thread stacks and resource
-observations, plus one rejected interference window. Local image aliases and
-working-tree status have been removed; repeated symbolizer warnings become
-exact counts plus their original diagnostic hash. Transformations, build and
-binary identities, and capture-harness hashes are recorded in
+Raw captures, per-thread stack records and per-window summaries are retained
+locally, outside this PR's current diff. The public report contains aggregate
+results and their limits. Build/binary and capture-harness hashes remain in
 [`builds.json`](ordinary-http-cpu-attribution/builds.json).
 
-Run `python3 docs/threaded-node-forwarding/ordinary-http-cpu-attribution/summarize.py`
-to regenerate [`summary.json`](ordinary-http-cpu-attribution/summary.json).
-It checks response counts, errors, connection reuse, quotas, binary identities,
-and sample-period accounting. The captured harness had uncommitted setup and
-interference changes; use the supplied file hashes rather than treating its
-checkout commit alone as a complete harness identity.
+The optional [`summarize.py`](ordinary-http-cpu-attribution/summarize.py) reads
+a local normalized bundle: `python3 summarize.py /path/to/captures.jsonl.gz`.
+It verifies response counts, errors, connection reuse, quotas, binary
+identities and sample-period accounting. The captured harness had uncommitted
+setup/interference changes; use the supplied file hashes rather than its
+checkout commit alone as the harness identity. Keep collected records local.
 
 Use `tests/cluster/measure-accepting-http.mjs` and the setup, source/SHA checks,
 interference guard and profiling instructions in

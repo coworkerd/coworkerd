@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Recompute CPU/window/profile summaries from the accompanying capture records."""
+"""Recompute CPU/window/profile summaries from a local normalized capture bundle."""
+import argparse
 import collections
 import gzip
 import json
 import re
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
 FOCUS = {
     'reportQueue': r'ControlNativeStarts|NativeStartReports|ExecutionProgress<coworkerd::NativeStartReport',
     'budgetReturns': r'ExecutionBudgetReturns|ExecutionCompletions<coworkerd::ExecutionBudgetReturns',
@@ -21,11 +21,11 @@ def counters(text):
     return {key: int(value) for key, value in (line.split() for line in text.splitlines())}
 
 
-def summarize():
+def summarize(capture_path):
     windows = []
     rejected = []
     kernel_hashes = set()
-    with gzip.open(ROOT / 'captures.jsonl.gz', 'rt') as capture:
+    with gzip.open(capture_path, 'rt') as capture:
         identity = None
         for line in capture:
             row = json.loads(line)
@@ -112,11 +112,13 @@ def summarize():
                 record['symbolizerDiagnostics'] = row['perf']['scriptDiagnostics']
             windows.append(record)
     assert len(kernel_hashes) == 1
-    assert len(windows) == 32 and len(rejected) == 1
     return {'method': 'Per-window values; report tables explicitly use means of the two quiet window values. '
                       'Profile focus buckets are overlapping inclusive sample fractions, not additive function time.',
             'kernelSha256': next(iter(kernel_hashes)), 'windows': windows, 'rejected': rejected}
 
 
 if __name__ == '__main__':
-    print(json.dumps(summarize(), indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('capture', type=Path, help='local normalized JSONL.gz capture bundle')
+    args = parser.parse_args()
+    print(json.dumps(summarize(args.capture), indent=2))
