@@ -65,6 +65,13 @@ struct InvocationLeaseState {
   bool hasActiveBudget(double now) const { return budgetHeld || held || live(now); }
 };
 
+// Shared by CONTROL's Binding admission and its held-arrival contract test.
+// A retained accounting record is not permission for a new child invocation.
+inline bool validBindingParent(const InvocationLeaseState* parent, const std::string& tree,
+    double presentedDeadline, double now) {
+  return parent != nullptr && parent->treeId == tree && parent->live(now) && parent->presents(presentedDeadline);
+}
+
 // One owner on the existing node loop. Fresh protocol operations use the
 // invocation ID. Deferred operations also present the generation they began in.
 class InvocationLeases {

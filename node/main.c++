@@ -2936,9 +2936,7 @@ public:
     // descriptor and RemoteInvocation fields are accepted directly. Crossing a
     // trust-domain boundary requires a new authentication and authorization design.
     auto* parent = leases.find(parentInvocationId);
-    if (!parent || parent->treeId != treeId ||
-        !parent->live(nowMonotonicMs) ||
-        !parent->presents(presentedExpiresAtMonotonicMs)) {
+    if (!coworkerd::validBindingParent(parent, treeId, presentedExpiresAtMonotonicMs, nowMonotonicMs)) {
       if (parent && !parent->live(nowMonotonicMs) &&
           !parent->held && !parent->budgetHeld) {
         leases.discard(parentInvocationId, parent->generation);

@@ -3001,6 +3001,40 @@ void leases() {
   KJ_REQUIRE(presentsLease(deadline, 2000.125, deadline));
   KJ_REQUIRE(!presentsLease(2000.125, 2000.125, deadline));
 }
+void bindingParent() {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  for (unsigned mode: {0u, 1u, 2u, 3u, 4u}) {
+    InvocationLeases leases;
+    auto connection = std::make_shared<RequestLease>(timer);
+    InvocationLeaseState parent{"tree", {4, 2}, 1, 100,
+        std::make_shared<const VersionPins>(), "ingress"};
+    parent.requestLease = connection;
+    const auto generation = leases.add("parent", std::move(parent));
+    leases.holdBudget("parent", generation);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    // Pause the arrival before CONTROL's authoritative lookup. Closing the
+    // request may leave its budget record alive until the child returns it.
+    auto arrival = gate.promise.then([&] {
+      return validBindingParent(leases.find("parent"), mode == 3 ? "other-tree" : "tree",
+          mode == 4 ? 101 : 100, 0);
+    });
+    KJ_REQUIRE(!arrival.poll(waitScope));
+    if (mode == 1) connection->close();
+    if (mode == 2) leases.discard("parent", generation);
+    gate.fulfiller->fulfill();
+    KJ_REQUIRE(arrival.wait(waitScope) == (mode == 0),
+        "ended or mismatched parent must not authorize a held Binding arrival", mode);
+    if (mode == 1) {
+      KJ_REQUIRE(leases.find("parent") != nullptr && leases.find("parent")->budgetHeld &&
+          leases.find("parent")->budget.remaining == 4,
+          "retained accounting must neither reopen authority nor debit a refused child");
+      KJ_REQUIRE(leases.releaseBudget("parent", generation, 0) && !leases.find("parent"));
+    }
+  }
+}
+
 void treeLease() {
   struct Parent { double expiresAtMonotonicMs; std::string ingressServerId; };
   const Parent root{116947232.28310399, "first-ingress"};
@@ -3852,6 +3886,7 @@ int main(int argc, char* argv[]) {
   else if (name == "memory-events") memoryEvents();
   else if (name == "trial-verdicts") trialVerdicts();
   else if (name == "leases") leases();
+  else if (name == "binding-parent") bindingParent();
   else if (name == "tree-lease") treeLease();
   else if (name == "budget") budget();
   else if (name == "identity") identity();
