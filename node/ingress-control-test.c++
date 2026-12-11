@@ -1,4 +1,5 @@
 #include "ingress-execution-control.h"
+#include "binding-upgrade.h"
 #include "ingress-execution-http.h"
 #include <capnp/rpc-twoparty.h>
 #include <kj/async-io.h>
@@ -13,6 +14,9 @@ struct State {
   int64_t at = 0;
   uint64_t wall = 0;
   bool holdFailure = false;
+  unsigned upgrades = 0, upgradeFinishes = 0;
+  std::shared_ptr<const ExecutionClientState> clientState;
+  std::shared_ptr<BindingUpgradeControl> upgrade;
   std::shared_ptr<NativeExecutionByteBudget> chargedMemory;
   std::optional<IngressExecutionFailure> failure;
   kj::Own<kj::PromiseFulfiller<void>> watchGate, failureGate;
@@ -40,6 +44,15 @@ public:
     }
     ++state.destroyed;
   }
+  kj::Own<kj::HttpService> handoffUpgrade(kj::Own<kj::HttpService> native) override {
+    state.check();
+    auto owner = std::make_shared<BindingUpgradeControl>(state.clientState, [this] { ++state.upgradeFinishes; });
+    auto service = kj::heap<BindingUpgradeHttpService>(kj::mv(native), owner);
+    owner->activate();
+    state.upgrade = std::move(owner); ++state.upgrades;
+    return service;
+  }
+  void withdrawUpgrade() override { state.check(); KJ_REQUIRE(state.upgrade != nullptr); state.upgrade->withdraw(); }
   kj::Promise<void> watchExit() override {
     state.check(); ++state.watched;
     auto signal = kj::newPromiseAndFulfiller<void>(); state.watchGate = kj::mv(signal.fulfiller);
@@ -157,6 +170,66 @@ void run(unsigned mode) {
     }
   }
   KJ_REQUIRE(state.destroyed == 1 && memory->snapshot() == NativeExecutionByteBudget::Totals{});
+}
+void runUpgrade(unsigned mode) {
+  auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
+  capnp::ByteStreamFactory bytes; kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+  auto headers = builder.build();
+  auto memory = std::make_shared<NativeExecutionByteBudget>(1 << 20);
+  State state;
+  auto identity = ExecutionClientState::reserve(memory, {1, 1, 1, 1});
+  state.clientState = identity;
+  auto control = newIngressExecutionControl(kj::heap<Policy>(state, *headers), factory, memory);
+  capnp::TwoPartyServer server(kj::mv(*control));
+  auto pipe = io.provider->newTwoWayPipe(); server.accept(kj::mv(pipe.ends[0]));
+  capnp::TwoPartyClient client(*pipe.ends[1]); auto rpc = client.bootstrap().castAs<Rpc>();
+  auto transfer = [&] {
+    auto request = rpc.handoffUpgradeRequest();
+    request.setHttp(factory.kjToCapnp(kj::heap<Refusal>(*headers)));
+    return request.send();
+  };
+  if (mode == 0) {
+    identity->withdrawReceivingHttp();
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { transfer().wait(io.waitScope); }) != kj::none);
+    KJ_REQUIRE(state.upgrades == 0 && state.upgradeFinishes == 0,
+        "a cancelled receiver keeps settlement; CONTROL cannot adopt it");
+    return;
+  }
+  auto pending = transfer();
+  const auto limit = timer.now() + 3 * kj::SECONDS;
+  while (state.upgrades == 0 && timer.now() < limit) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(state.upgrades == 1 && identity->controlOwnsHttp());
+  if (mode == 1) {
+    // CONTROL adopted it, but the receiver has not consumed the response.
+    KJ_REQUIRE(identity->withdrawReceivingHttp() == ExecutionClientState::HttpOwner::CONTROL);
+    rpc.withdrawUpgradeRequest().send().wait(io.waitScope);
+  }
+  auto reply = pending.wait(io.waitScope);
+  auto http = factory.capnpToKj(reply.getHttp());
+  class Response final: public kj::HttpService::Response {
+  public:
+    kj::Own<kj::AsyncOutputStream> send(uint code, kj::StringPtr, const kj::HttpHeaders&, kj::Maybe<uint64_t> size) override {
+      KJ_REQUIRE(code == 503 && size.orDefault(0) == 7); ++responses;
+      return kj::heap<kj::NullStream>();
+    }
+    kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override { KJ_FAIL_REQUIRE("fixture returns non-101"); }
+    unsigned responses = 0;
+  } response;
+  kj::HttpHeaders requestHeaders(*headers); requestHeaders.setPtr(kj::HttpHeaderId::UPGRADE, "websocket");
+  kj::NullStream body;
+  auto error = kj::runCatchingExceptions([&] {
+    http->request(kj::HttpMethod::GET, "/", requestHeaders, body, response).wait(io.waitScope);
+  });
+  KJ_REQUIRE((error != kj::none) == (mode == 1) && response.responses == (mode == 1 ? 0 : 1));
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { transfer().wait(io.waitScope); }) != kj::none,
+      "a prepared HTTP capability cannot be handed over twice");
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { rpc.responseDoneRequest().send().wait(io.waitScope); }) != kj::none,
+      "receiving-owner completion must stop at the ownership handoff");
+  rpc.withdrawUpgradeRequest().send().wait(io.waitScope);
+  rpc.withdrawUpgradeRequest().send().wait(io.waitScope);
+  KJ_REQUIRE(state.upgradeFinishes == 1 && state.completed == 0 && state.upgrades == 1,
+      "upgrade cancellation must finish once on CONTROL");
 }
 struct HttpState {
   unsigned calls = 0, ended = 0, responses = 0, status = 0, closed = 0;
@@ -308,7 +381,10 @@ void runHttp(unsigned mode, const std::string& code = "OUTBOUND_UNAVAILABLE") {
 }
 }  // namespace
 
-int main(int argc, char**) {
+int main(int argc, char** argv) {
+  if (argc > 1 && kj::StringPtr(argv[1]) == "upgrade") {
+    runUpgrade(0); runUpgrade(1); runUpgrade(2); return 0;
+  }
   if (argc > 1) {
     for (unsigned mode = 0; mode < 8; ++mode) runHttp(mode);
     for (const auto* code: {"NOT_SUPPORTED", "DO_CODE_UPDATED", "PROCESS_MEMORY_PRESSURE", "INGRESS_DRAIN_CUT"}) {

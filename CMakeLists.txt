@@ -433,6 +433,7 @@ target_link_libraries(coworkerd-forwarding-loop-test PRIVATE common)
 add_executable(coworkerd-ingress-control-test EXCLUDE_FROM_ALL
   node/ingress-control-test.c++ node/forwarding-loop.c++ node/native-execution-transport.c++ node/tenants.c++)
 target_link_libraries(coworkerd-ingress-control-test PRIVATE common)
+add_test(NAME node-binding-upgrade-handoff COMMAND coworkerd-ingress-control-test upgrade)
 add_test(NAME node-ingress-execution-control COMMAND coworkerd-ingress-control-test)
 add_test(NAME node-ingress-execution-http COMMAND coworkerd-ingress-control-test http)
 set_tests_properties(node-ingress-execution-http PROPERTIES TIMEOUT 30)

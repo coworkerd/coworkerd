@@ -6,6 +6,7 @@
 #include "event-loop.h"
 #include "forwarding-loop.h"
 #include "binding-rpc.h"
+#include "binding-upgrade.h"
 #include "http-relay.h"
 #include "execution-http.h"
 #include "request-counters.h"
@@ -2671,7 +2672,7 @@ public:
 
   void takeBindingHttpOwnership(const std::shared_ptr<AdmissionSlot>& slot) {
     auto state = slot->process->executionClientState();
-    KJ_REQUIRE(state != nullptr && state->handoffHttpToControl(), "Binding HTTP already cancelled or handed off");
+    KJ_REQUIRE(state != nullptr && state->controlOwnsHttp(), "Binding HTTP was not handed off");
     // No await or new allocation between ownership and its CONTROL resources.
     if (slot->pendingObjectHold) {
       slot->objectHold = std::move(*slot->pendingObjectHold);
@@ -9981,36 +9982,6 @@ private:
   DurableDispatch& durable;
 };
 
-// #435 compatibility only: #438 removes this when it moves the socket registry.
-// This wraps the already-open native HTTP capability; it cannot allocate a new
-// invocation or issue another native Open.
-struct BindingUpgradeControl {
-  explicit BindingUpgradeControl(std::shared_ptr<AdmissionSlot> slot): slot(std::move(slot)) {}
-  void withdraw() {
-    if (!active || std::exchange(withdrawn, true)) return;
-    cancel.cancel(KJ_EXCEPTION(DISCONNECTED, "Binding upgrade caller withdrew"));
-    slot->finish();
-  }
-  std::shared_ptr<AdmissionSlot> slot;
-  kj::Canceler cancel;
-  bool active = false, withdrawn = false, started = false;
-};
-class BindingUpgradeHttpService final: public kj::HttpService {
-public:
-  BindingUpgradeHttpService(kj::Own<kj::HttpService> inner, std::shared_ptr<BindingUpgradeControl> control)
-      : inner(kj::mv(inner)), control(std::move(control)) {}
-  ~BindingUpgradeHttpService() noexcept(false) { control->withdraw(); }
-  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-      kj::AsyncInputStream& body, Response& response) override {
-    KJ_REQUIRE(method == kj::HttpMethod::GET && headers.isWebSocket() && control->active &&
-        !control->withdrawn && !std::exchange(control->started, true), "invalid or repeated Binding upgrade");
-    return control->cancel.wrap(inner->request(method, url, headers, body, response));
-  }
-private:
-  kj::Own<kj::HttpService> inner;
-  std::shared_ptr<BindingUpgradeControl> control;
-};
-
 // CONTROL policy for one local Binding candidate. No pointer to this state is
 // carried by the grant or captured by a forwarding-loop callback.
 class LocalBindingExecutionPolicy final: public coworkerd::IngressExecutionPolicy {
@@ -10020,11 +9991,12 @@ public:
       : server(server), headers(headers), slot(std::move(slot)), target(std::move(target)) {}
   kj::Own<kj::HttpService> handoffUpgrade(kj::Own<kj::HttpService> native) override {
     KJ_REQUIRE(!upgrade && !rpcStarted, "Binding execution already consumed");
-    auto owner = std::make_shared<BindingUpgradeControl>(slot);
-    auto service = kj::heap<BindingUpgradeHttpService>(kj::heap<AdmissionHttpService>(
+    auto owner = std::make_shared<coworkerd::BindingUpgradeControl>(slot->process->executionClientState(),
+        [slot = slot] { slot->finish(); });
+    auto service = kj::heap<coworkerd::BindingUpgradeHttpService>(kj::heap<AdmissionHttpService>(
         kj::mv(native), slot, headers, std::nullopt, coworkerd::ExecutionHttpCallbacks{}), owner);
+    owner->activate();
     server.takeBindingHttpOwnership(slot);
-    owner->active = true;
     upgrade = std::move(owner);
     return service;
   }
@@ -10101,7 +10073,7 @@ private:
   std::string target;
   kj::Maybe<kj::Exception> ended;
   bool rpcStarted = false, rpcReleased = false;
-  std::shared_ptr<BindingUpgradeControl> upgrade;
+  std::shared_ptr<coworkerd::BindingUpgradeControl> upgrade;
 };
 
 class BindingBootstrap final: public rpc::ThreadedBootstrap::Server {
