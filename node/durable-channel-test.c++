@@ -3883,7 +3883,13 @@ struct DurableLogChannelTest {
       start(ns).wait(io.waitScope);
       refused(ns, "destination namespace is already in the catalog");
     }
+    // Diagnostic control: hold the existing write-drain boundary so the old
+    // seed fails under registered epoch 2 while the log still writes epoch 1.
+    KJ_REQUIRE(!log.logWriting && log.pendingLogAppends.empty() && !log.logFlushRequested);
+    log.logWriting = true;
+    KJ_DEFER({ log.logWriting = false; log.driveLogWrites(); });
     during(late, [&] { port.setNodeEpoch(2); });
+    KJ_REQUIRE(log.registeredEpoch == 2 && log.nodeEpoch == 1 && log.epochChanging);
     owner.nodeEpoch = 2;
     for (char name : {'7', '8'}) {
       // Another format of the store: nothing of this node's is published there, and the node is told once.
