@@ -3,6 +3,7 @@
 #include "native-resource-plan.h"
 #include <capnp/message.h>
 #include <memory>
+#include <limits>
 
 namespace coworkerd {
 
@@ -20,9 +21,15 @@ inline std::shared_ptr<capnp::MallocMessageBuilder> copyBindingProps(
   if (value.isNull()) return {};
   const auto size = value.targetSize();
   const uint64_t caps = uint64_t(size.capCount) * 64;
-  KJ_REQUIRE(size.wordCount <= (UINT64_MAX - 4096 - caps) / 8, "Binding props size overflow");
-  auto credit = reserveBindingMemory(std::move(memory), 4096 + size.wordCount * 8 + caps);
-  auto result = std::shared_ptr<capnp::MallocMessageBuilder>(new capnp::MallocMessageBuilder,
+  KJ_REQUIRE(size.wordCount < std::numeric_limits<unsigned>::max(), "Binding props size overflow");
+  // Include the root pointer and size the first allocation to the full copy.
+  // The default builder reserves 8 KiB even for tiny props and can leave that
+  // segment unused when the payload is larger than it; neither fits a charge
+  // based only on the serialized payload plus the metadata allowance.
+  const auto words = static_cast<unsigned>(size.wordCount + 1);
+  auto credit = reserveBindingMemory(std::move(memory), 4096 + uint64_t(words) * 8 + caps);
+  auto result = std::shared_ptr<capnp::MallocMessageBuilder>(
+      new capnp::MallocMessageBuilder(words, capnp::AllocationStrategy::FIXED_SIZE),
       [credit = std::move(credit)](capnp::MallocMessageBuilder* message) { delete message; });
   result->initRoot<capnp::AnyPointer>().set(value);
   return result;
