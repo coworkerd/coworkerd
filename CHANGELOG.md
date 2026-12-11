@@ -6,6 +6,12 @@
   background work retains the request lease. Process-exit handling consumes pending
   execution reports after confirming the exit.
 
+- The durable log runs on a thread with an event loop of its own. Reading the durable processes' records, ordering,
+  flushing and confirming them no longer wait for the node's main loop; sessions to peers still run there. A node whose
+  log stands still keeps answering, sends no heartbeat and so gives its shards up, and says so in two `[membership]`
+  lines and at the state endpoint. With `COWORKERD_EVENT_LOOP_TRACE` the log writes a second file, `<path>.durable-log`.
+  Part of [#436](https://github.com/coworkerd/coworkerd/issues/436).
+
 - Opt-in forwarding loops now own eligible ordinary HTTP execution connections and
   upload/response streams. Admission and placement decisions remain on CONTROL;
   WebSocket upgrades and other compatibility paths keep their existing owner.

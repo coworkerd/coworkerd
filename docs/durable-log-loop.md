@@ -1,12 +1,12 @@
 # The durable log on an event loop of its own
 
-This is the design for issue #436, step 4 of [threaded node forwarding](threaded-node-forwarding.md). Numbers 1 and 2 of section 6 are built: the alarm schedule has an owner of its own, and whatever passes between the log and the rest of the node goes through a mailbox. Both sides still run on one event loop. The document says what moves, how the two sides talk to each other, and at which point each race between them is decided.
+This is the design for issue #436, step 4 of [threaded node forwarding](threaded-node-forwarding.md). Numbers 1 to 3 of section 6 are built: the alarm schedule has an owner of its own, the log runs on a thread with an event loop of its own, and whatever passes between it and the rest of the node goes through a mailbox. The sessions to the peers are still on the control loop; that is number 4. The document says what moves, how the two sides talk to each other, and at which point each race between them is decided.
 
-References such as `durable-log.c++:3930` mean a file in `node/` and a line at commit `d1c6b74e`. They are the evidence for this design and will not be kept up to date; the last pull request of section 6 replaces this document by a description without them.
+References such as `durable-log.c++:3930` mean a file in `node/` and a line at commit `d1c6b74e`. They are the evidence for this design and will not be kept up to date, and "today" means that commit; the last pull request of section 6 replaces this document by a description without them.
 
 **Today** one event loop, the *control loop*, does everything described here. `DurableLog` is an object on that loop. It reads what the durable processes write, gives every record its place in the order, appends it, sends it to the peers, and answers the process when the record is held where it has to be. The rest of the node calls it directly and it calls back directly.
 
-**After the change** `DurableLog` will live on a thread with an event loop of its own, the *log loop*. Four decisions carry the design:
+**After the change** `DurableLog` lives on a thread with an event loop of its own, the *log loop*. Four decisions carry the design:
 
 1. **The lease is judged under a short lock, on the log loop.** A confirmation and the loss of the lease are ordered by that lock and by nothing else. The control loop waits for no message before it shows a loss (section 3.1).
 2. **A request gets its place at an object by one question that checks and registers in one step.** Today these are two calls in one turn of one loop (section 3.3).
@@ -39,7 +39,7 @@ Words used below:
 
 **Why the alarm schedule stays.** Firing an alarm is a request, "so only the node can do it" (`durable-log.h:386-388`). The schedule asks for the state of the namespace, the process an alarm goes to, free capacity and the shard's epoch for every alarm it looks at. On the log loop each would be a question, and `alarmFireIsCurrent` would be an answer that ages in front of the process. On the control loop all of them stay what they are: synchronous reads next to their use. From the log the schedule needs two things: the report "this object's alarm is now at time T", which is an event (`durable-log.c++:2929-2938`), and the open of an object in the background, which waits already. A report that arrives late does no harm, because every alarm is checked against the object's own database when it fires (`durable-log.h:519-520`).
 
-**The thread** will be set up as a forwarding loop is (`forwarding-loop.c++:326-363`): a named thread, its own `kj::setupAsyncIo`, the node's event loop settings, and a log callback of its own, because the control loop owns the cache used to remove secrets from log lines.
+**The thread** is set up as a forwarding loop is (`forwarding-loop.c++:326-363`): a named thread, its own `kj::setupAsyncIo`, the node's event loop settings, and a log callback of its own, because the control loop owns the cache used to remove secrets from log lines. The log hands its lines to the control loop, which writes them to the node's one sink. Up to 1 MiB of them waits there; what comes on top is dropped, and a line says how many.
 
 ## 2. The complete boundary
 
@@ -134,7 +134,7 @@ Five public methods have no caller outside the class: `tenantBytesHere`, `namesp
 | `connectTail` and the handle: `page`, `failed`, `usable` | `main.c++:12372`; `durable-log.c++:7713`, `:7729`, `:7733`, `:7718` | `usable` yes | each page of a recovery | the handle becomes an identifier; `usable` a published flag; `page` a question |
 | `fetchTail`, `peerJournal`, `appendPeerJournal` | `main.c++:12361`: left empty | - | tests only | unchanged |
 
-**Process-wide state.** Log lines go to `std::cout` from both threads (`durable-log.c++:1427`) and will go through the node's one sink. `MemoryWatermark::noteDaemonAppend` (`durable-log.c++:3361`) is an atomic store and stays. The event loop trace has one writer (`event-loop-trace.h:80-85`) and gets one buffer for each thread.
+**Process-wide state.** Log lines go to `std::cout` from both threads (`durable-log.c++:1427`) and go through the node's one sink (section 1). `MemoryWatermark::noteDaemonAppend` (`durable-log.c++:3361`) is an atomic store and stays. The event loop trace has one writer (`event-loop-trace.h:80-85`) and gets one buffer for each thread: the log's file has the suffix `.durable-log`.
 
 ## 3. The six points
 
@@ -183,7 +183,7 @@ Only (c) is new work. `releaseAll` is the only code that writes a release marker
 2. The control loop asks *stop*. The log sets `stopped` in the turn that runs it. From then on it confirms nothing.
 3. The log seals what is left, flushes its files and answers (`durable-log.c++:2443-2485`).
 4. The control loop writes the markers and the hints, and sends *shard gone* for each shard.
-5. If no answer comes in time, no marker is written. The node goes on to leave: membership closes the lease and then removes the heartbeat, and the shards fall to others with it. This bound is new. Today only the sealing inside `stop` has one (`durable-log.c++:2448`), not the wait for it.
+5. If no answer comes in time, no marker is written. The node goes on to leave: membership closes the lease and then removes the heartbeat, and the shards fall to others with it. This bound is new. Today only the sealing inside `stop` has one (`durable-log.c++:2448`), not the wait for it. It is 10 s after the limit of the sealing, and it is the one bound for everything that the end of a node waits for from its log: the log answers *stop* after it has read the last words of every process whose end it was told before.
 
 For (b): a peer refuses an append as fenced and the store confirms it (`:3714-3735`, `:10669`), or this node gives a complete tail to a newer owner (`:10749`, `:10760`). The log raises its fence, refuses what waits, marks the objects as gone, and sends the event "shard lost through epoch e". The control loop takes the shard out of its map (`durable-shards.c++:790-797`) when the event arrives. A request routed in between is refused by *reserve*.
 
@@ -195,7 +195,7 @@ For (b): a peer refuses an append as fenced and the store confirms it (`:3714-37
 - `shardTaken` has no part in this. It only reads alarm hints (`durable-log.c++:9230-9234`).
 - The commands and questions of the control loop arrive in the order it sent them. "Shards gone through e", "the node's epoch is n + 1", "open this object at e + 1" can therefore not overtake each other. A value that is replaced instead of queued (section 4) has no such order, so none of these three may become one. A published value is written before the question that relies on it is sent, and is therefore seen by it.
 
-`knownShardEpoch` becomes such a command too, "the shard is owned at epoch e", and may lag. This is safe, because for a peer's append it is only the faster of two sources. The floor that counts is raised after reading the epoch's object from the store and before a tail is answered (`durable-log.c++:10660-10672`, `durable-tail-rpc.c++:30-33`), on the log loop, in one place with the appends it must refuse.
+`knownShardEpoch` becomes such a command too, "the shard is owned at epoch e", and may lag. This is safe, because for a peer's append it is only the faster of two sources. The floor that counts is raised after reading the epoch's object from the store and before a tail is answered (`durable-log.c++:10660-10672`, `durable-tail-rpc.c++:30-33`), on the log loop, in one place with the appends it must refuse. The log keeps what it has learned of a shard also when the shard map forgets the shard, because what it refuses as a peer may rest on it. It goes with the namespace: one entry for each shard of the namespaces in the catalog.
 
 ### 3.3 Answers that age
 
@@ -237,11 +237,11 @@ The registration reaches the log before the request can reach the process. This 
 
 1. The pool reaps the process and reads its event pipe, as today.
 2. It asks *process ended* with the channel's id (today the synchronous call at `:3961`).
-3. The log stops its reader, reads the socket without waiting until it is empty or at its end, and handles every complete frame.
+3. The log stops its reader, asks how much is in the socket, reads that, and handles every complete frame.
 4. It ends the channel and marks the objects that were open for repair (`durable-log.c++:9366-9394`), removes the channel and answers.
 5. The pool fulfils the exit signal (today `process-pool.c++:3963`).
 
-Step 3 reads until the socket is *empty*, not until its end, so a descriptor that was inherited further cannot hold it open. What can be there is bounded by the socket's buffer.
+Step 3 does not read until the socket's end, so a descriptor that was inherited further cannot hold it open. It does not read until the socket is empty either, so another holder that goes on writing cannot keep it busy. What was there when it began is all that the process has written, and the socket's buffer bounds it.
 
 **Why this order is needed.** A rebuild replaces the files only after the processes are gone: it asks `closeObjects`, which waits for these exit signals (`durable-log.c++:6742-6745`, `process-pool.c++:4668-4680`). If an exit were announced before the last bytes are handled, a record of the dead process could be taken after its object was rebuilt.
 
@@ -284,7 +284,7 @@ Step 3 reads until the socket is *empty*, not until its end, so a descriptor tha
 
 *The emergency exit* skips steps 1 to 4: all processes are killed first (`main.c++:11473-11479`), so no confirmation reaches anybody. It writes no marker. With the drain turned off, the node leaves its main scope at once (`:11448-11454`); this is the same path as the next one.
 
-*An exception in the node* unwinds the scope that holds the log, and only then calls `membership->stop()` (`main.c++:12710-12714`). The log's owner will join the thread in its destructor, so the thread has ended before the heartbeat goes.
+*An exception in the node* unwinds the scope that holds the log, and only then calls `membership->stop()` (`main.c++:12710-12714`). The log's owner joins the thread in its destructor, so the thread has ended before the heartbeat goes.
 
 The join is the only place where the control loop stands still for the log. Therefore the log loop must never wait synchronously for the control loop, and the two may not use `kj::Executor::executeAsync` with each other: giving up such a call blocks until the other thread has acknowledged it. Commands that arrive after the mailbox closed are dropped with their holds. This happens, because requests that end during the unwinding still give theirs up.
 
@@ -301,7 +301,7 @@ There is one mailbox for each direction. Its wake is coalesced, and one turn han
 | What happened to one object: its alarm changed, it was reset, a facet was deleted | one entry for each object and kind, kept with the object | the object | a later one is merged into the one that waits: the newest alarm of each facet, the last reset, the set of deleted facets |
 | Questions of the control loop: *open*, *reserve*, sockets, state | at most one or two for each admitted request or socket; one for the state endpoint at a time | the request's own admission | the request is refused with `OVERLOADED` before it is sent to a process; nothing has run |
 | Records to a peer, in transit | 8 MiB for each peer, as today | the log; the bytes are those of its send window | the log stops sending to this peer; the records stay in its queue |
-| Calls from peers: records, *tail*, drops, trims | 4,096 calls in all and 1,024 for one node, the limits the persistent path has today (`durable-log.h:1511-1512`), and 8 MiB for each stream, which is the sender's window | the node, as a peer | an append is refused as "full" and the owner sends it again (`durable-log.c++:3655-3669`); it was never counted as held. A refused tail is asked again, a refused drop ends the stream and the next one begins with all exclusions (`:4114`), a refused trim is covered by the next |
+| Calls from peers: records, *tail*, drops, trims | 4,096 calls in all and 1,024 for one node, the limits the persistent path has today (`durable-log.h:1511-1512`), and 8 MiB for one node, which is the window of its stream | the node, as a peer | an append is refused as "full" and the owner sends it again (`durable-log.c++:3655-3669`); it was never counted as held. The log hears of the gap with the next piece of the stream, so that it does not join the pieces it has to another record. A refused tail is asked again, and a refused trim is covered by the next. A drop is counted and never refused: the next stream would begin with the same drop (`:4114`), so a node that stays loaded would take no stream of that owner again. It is 8 bytes for each record, and the owner's isolated records bound how many there are |
 
 **Queues that exist already** stay on the log loop:
 
@@ -316,15 +316,15 @@ A record is counted once, by the log that took it. The bytes that cross are a co
 | What happens | What the node does | What durable processes see | What peers see |
 | --- | --- | --- | --- |
 | **An exception ends the log loop** | The thread closes its mailbox and reports; the node ends, as it does today when `durableLog.run()` fails (`main.c++:12701`, `:12710-12713`). A failed task alone still writes only a line (`durable-log.c++:1423-1425`) | No more answers, then the end. Waiting writes are uncertain | The heartbeat is removed at once. Others take the shards and read the tails |
-| **The log loop stands still** | The control loop keeps answering, and **stops renewing the lease** (below) | Writes wait and then fail by the process's own limit, `confirmTimeoutMs` (`process-pool.c++:3291`, `durable-log.c++:2950-2965`). New requests to objects get 503 when *open* or *reserve* has no answer in time. The exit of a process is not announced, so a rebuild does not go on | Appends to this node get no receipt; their owners go on without it by today's rules. After the TTL plus the grace the shards move |
+| **The log loop stands still** | The control loop keeps answering, and **stops renewing the lease** (below) | Writes wait and then fail by the process's own limit, `confirmTimeoutMs` (`process-pool.c++:3291`, `durable-log.c++:2950-2965`). Requests to objects get 503 once the loop has been silent for `confirmTimeoutMs`, and for one second at least, also those that wait for *open* or *reserve* already. The exit of a process is not announced, so a rebuild does not go on | Appends to this node get no receipt; their owners go on without it by today's rules. After the TTL plus the grace the shards move |
 | **The control loop stands still** | No heartbeat goes out. The log goes on confirming until the lease ends by the clock, then refuses everything. This is right: until then nobody else may own the shards | Writes of running requests without peers are confirmed until the lease ends | In the first version no receipts, since the sessions stand still |
 | **The process is gone** | Everything ends together, as today | Their parent is gone; they end | As today |
 
-**A standing log loop needs a rule of its own.** Today one stall stops everything: the heartbeat too, so a node that cannot confirm loses its shards 25 s after its last heartbeat, with the default settings. With two threads the heartbeat would go on, and the node would keep shards that it can no longer write for as long as the stall lasts. So the log loop will publish the time of its last turn, at least every 100 ms. Membership will send no heartbeat, and register no epoch, while that time is older than one heartbeat interval. This gives today's behaviour back: the same cause, the same 25 s, the same takeover. No new limit appears and the node does not end itself; when the loop runs again, the node registers a new epoch, as after any long stall.
+**A standing log loop needs a rule of its own.** Today one stall stops everything: the heartbeat too, so a node that cannot confirm loses its shards 25 s after its last heartbeat, with the default settings. With two threads the heartbeat would go on, and the node would keep shards that it can no longer write for as long as the stall lasts. So the log loop counts its turns, at least one every 100 ms, and the control loop watches the count. Membership sends no heartbeat, and registers no epoch, while the count has stood still for longer than one heartbeat interval and one second at least. The second is a floor for every judgement of a silence: both loops look every 100 ms by timers of their own, which drift against each other, so a log that turns as usual now and then looks silent for one or two of those intervals. The control loop adds up only the time in which it ran itself, so a node that was paused as a whole has no standing log loop. This gives today's behaviour back: the same cause, the same 25 s, the same takeover. No new limit appears and the node does not end itself; when the loop runs again, the node registers a new epoch, as after any long stall.
 
-Both moments, the first heartbeat withheld and the first one sent again, write a line that names the silent log loop, so that nobody has to look for the cause in the network or the store.
+Both moments, the first heartbeat withheld and the first one sent again, write a line that names the silent log loop (`heartbeat-withheld`, `heartbeat-resumed`), so that nobody has to look for the cause in the network or the store.
 
-The state endpoint will not hang with the log: it waits up to one second for the log's section and then writes how long the loop has been silent. That is the moment somebody will look at it.
+The state endpoint does not hang with the log: it waits up to one second for the log's section and then writes how long the loop has been silent (`silentMs`). That is the moment somebody will look at it.
 
 ## 6. The order of the work
 
@@ -340,11 +340,11 @@ Each pull request is correct by itself and leaves one way of confirming. None ad
 | two threads judging at the same time | the clock read inside the lock |
 | a receipt against a shard that leaves; a marker against the last confirmation | `stopped` and the fence at the confirmation; the wait for the answer |
 | a late receipt of an earlier session, and of an earlier node epoch | the comparison of the session |
-| a process that ends with unread records; a rebuild that waits for this end | reading the socket until it is empty; the answer before the exit signal |
+| a process that ends with unread records; a rebuild that waits for this end | reading what the socket holds; the answer before the exit signal |
 | a reservation against the end of its process, a fence, a rebuild, a drain; one given back unused | the second check in the turn of the send; the undo |
 | a stop with an outstanding confirmation | `stopped` |
 
-**3. The thread.** The log, its network, timer and store client move to the log loop; the delivery becomes a delivery between threads, and the version inside one loop is deleted. It adds the rule for a standing log loop. Before it is ready: the log's tests under ThreadSanitizer, the repeats under a CPU limit, all default cluster cases, and the readings before and after: latency and rate of confirmed writes with 1 and 32 clients, with and without peers, and the CPU of both loops.
+**3. The thread.** The log, its network, timer and store client move to the log loop, and the delivery becomes a delivery between threads; there is no version inside one loop any more. It adds the rule for a standing log loop. Before it is ready: the log's tests under ThreadSanitizer, the repeats under a CPU limit, all default cluster cases, and the readings before and after: latency and rate of confirmed writes with 1 and 32 clients, with and without peers, and the CPU of both loops.
 
 **4. The log's own session to each peer.** After #437. It deletes the crossing of records and receipts and the sinks on the control loop. From here on a confirmation with peers needs no other loop. The readings with peers are repeated.
 
