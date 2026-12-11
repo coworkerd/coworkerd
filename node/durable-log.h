@@ -381,18 +381,13 @@ public:
   };
   void setCatalog(Catalog applied) { catalog = std::move(applied); }
   // The shard is owned at this epoch, by whichever node. As a peer the log refuses the records of every earlier one.
-  void shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch) {
-    auto& known = learnedShardEpochs[{namespaceId, shard}];
-    known = std::max(known, shardEpoch);
-  }
+  // `predecessor`, if this node has taken it: the object of the epoch before, which a recovery need not read again.
+  void shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+      std::shared_ptr<const ObjectResponse> predecessor = {});
   // Called with every epoch this node's records carry from then on.
   void setNodeEpochHook(std::function<void(uint64_t nodeEpoch)> hook) { nodeEpochHook = std::move(hook); }
   void setOwnerFenceHook(std::function<void(const std::string&, uint32_t, uint64_t)> hook) {
     ownerFenceHook = std::move(hook);
-  }
-  void setPredecessorEpochHook(std::function<std::shared_ptr<const ObjectResponse>(
-      const std::string&, uint32_t, uint64_t, uint64_t)> hook) {
-    predecessorEpochHook = std::move(hook);
   }
   // The membership lease of this log's epoch. Every record is judged as it is taken and again just before its
   // confirmation is answered, after any local flush, with nothing that waits in between. `ended` is called once for an
@@ -1395,6 +1390,12 @@ private:
   std::function<void(const ObjectIdentity&, std::string_view)> actorResetHook;
   std::function<void(const ObjectIdentity&, uint32_t)> facetDeletedHook;
   uint64_t ownerFenceEvents = 0;
+  // For a shard that this node holds: the epoch at which it took it, and what it read of the one before.
+  struct PredecessorEpoch {
+    uint64_t heldEpoch = 0;
+    std::shared_ptr<const ObjectResponse> response;
+  };
+  std::map<std::pair<std::string, uint32_t>, PredecessorEpoch> predecessorEpochs;
   std::shared_ptr<NodeLease> lease;
   std::function<void(uint64_t epoch)> leaseEnded;
   // The log epoch whose lease was lost (its records are refused), and the pending wake of a WAIT.
@@ -1409,7 +1410,6 @@ private:
   uint64_t threadedHomeCheckpointMaxWalBytes = 0;
   RecoveryGate recoveryMetadata{timer, 2, 16, 4};
   RecoveryGate waitingRecoveryPublication{timer, 1, 64, 4};
-  std::function<std::shared_ptr<const ObjectResponse>(const std::string&, uint32_t, uint64_t, uint64_t)> predecessorEpochHook;
   uint64_t reusedPredecessorEpochs = 0;
   RecoveryGate tailPages{timer, settings.config.recoverParallelism};
   // Disk-backed inbound RPC replies stage at most one page on this node.

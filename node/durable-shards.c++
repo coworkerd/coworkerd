@@ -676,10 +676,9 @@ kj::Promise<ShardRoute> DurableShards::acquireNow(std::string namespaceId, uint3
             ? ShardRoute::refuse(503, "DO_OWNER_EXPIRED", "this node's membership expired while it took the shard")
             : ShardRoute::refuse(503, "DO_OWNER_DRAINING", "this node began draining while it took the shard");
       }
-      held[key] = {record.epoch, record.dataEpoch, record.nodeEpoch, record.acquiredAtUnixMs, reason,
-        std::move(latest.evidence)};
+      held[key] = {record.epoch, record.dataEpoch, record.nodeEpoch, record.acquiredAtUnixMs, reason};
       cache.erase(key);
-      if (epochLearned) epochLearned(namespaceId, shard, record.epoch);
+      if (epochLearned) epochLearned(namespaceId, shard, record.epoch, std::move(latest.evidence));
       ++takeovers[reason];
       if (created.readBack) ++acquiredAfterReadBack;
       std::ostringstream fields;
@@ -769,17 +768,9 @@ void DurableShards::forwarded(bool designated, const std::string& outcome) {
 
 void DurableShards::countRefusal(const std::string& code) { ++refusals[code]; }
 
-std::shared_ptr<const ObjectResponse> DurableShards::heldPredecessor(const std::string& ns, uint32_t shard,
-    uint64_t heldEpoch, uint64_t sourceEpoch) const {
-  auto found = held.find({ns, shard});
-  if (found == held.end() || found->second.epoch != heldEpoch || heldEpoch <= 1 || sourceEpoch != heldEpoch - 1)
-    return {};
-  return found->second.predecessor;
-}
-
 void DurableShards::remember(const Key& key, const Latest& latest) {
   cache[key] = {*latest.record, false, latest.source, timer.now()};
-  if (epochLearned) epochLearned(key.first, key.second, latest.record->epoch);
+  if (epochLearned) epochLearned(key.first, key.second, latest.record->epoch, {});
 }
 
 uint64_t DurableShards::knownShardEpoch(const std::string& namespaceId, uint32_t shard) const {

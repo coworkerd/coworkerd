@@ -72,7 +72,8 @@ public:
   void setCatalog(DurableLog::Catalog applied) { catalog.set(std::move(applied)); }
 
   // The node learned at which epoch a shard is owned (DurableShards::onEpochLearned).
-  void shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch);
+  void shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+      std::shared_ptr<const ObjectResponse> predecessor);
 
   // The node holds the shard no longer; `shardEpoch` is the epoch that ended (DurableLog::shardGone). Before anybody
   // else can see it, the log has to refuse already: by the lease, by its own fence or because it has stopped.

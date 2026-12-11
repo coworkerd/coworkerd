@@ -982,8 +982,9 @@ struct DurableLogChannelTest {
       gone.emplace_back(shard, shardEpoch, reason);
       port.shardGone(ns, shard, shardEpoch, reason, schedule.shardGone(ns, shard));
     });
-    shards->onEpochLearned([&](const std::string& ns, uint32_t shard, uint64_t shardEpoch) {
-      port.shardEpochLearned(ns, shard, shardEpoch);
+    shards->onEpochLearned([&](const std::string& ns, uint32_t shard, uint64_t shardEpoch,
+        std::shared_ptr<const ObjectResponse> predecessor) {
+      port.shardEpochLearned(ns, shard, shardEpoch, std::move(predecessor));
     });
     const auto settle = [&] { io.waitScope.poll(); };
 
@@ -3899,11 +3900,6 @@ struct DurableLogChannelTest {
     store.unreadable.erase(DO_ROOT_FORMAT_KEY);
     const auto acquired = shards.accept(reusedNs, 0, 0, "peer").wait(io.waitScope);
     KJ_REQUIRE(acquired.kind == ShardRoute::Kind::LOCAL && acquired.epoch == 2);
-    KJ_REQUIRE(!shards.heldPredecessor(reusedNs, 0, 2, 2) && !shards.heldPredecessor(reusedNs, 0, 3, 1) &&
-        !shards.heldPredecessor(reusedNs, 1, 2, 1));
-    log.setPredecessorEpochHook([&](const std::string& ns, uint32_t shard, uint64_t held, uint64_t source) {
-      return shards.heldPredecessor(ns, shard, held, source);
-    });
     const DurableLog::ObjectIdentity reused{reusedNs, std::string(64, '1'), "", 2, 2, 0};
     store.unreadable.insert(predecessorKey);
     const auto started = log.recoveryMetadata.started();
@@ -3925,8 +3921,12 @@ struct DurableLogChannelTest {
     }
     store.unreadable.erase(DO_ROOT_FORMAT_KEY);
     KJ_REQUIRE(log.writeManifest(object, false, 0).wait(io.waitScope));
-    shards.dropAll("fixture");
-    KJ_REQUIRE(!shards.heldPredecessor(reusedNs, 0, 2, 1));
+    log.shardEpochLearned(reusedNs, 0, 2);
+    KJ_REQUIRE(log.predecessorEpochs.size() == 1, "the owner's epoch is learnt more than once");
+    log.fenceOwner(reusedNs, 0, 1, "fixture", false);
+    KJ_REQUIRE(log.predecessorEpochs.size() == 1);
+    log.shardGone(reusedNs, 0, 2, "fixture", 0);
+    KJ_REQUIRE(log.predecessorEpochs.empty());
   }
 
   static std::vector<LogRecord> recoveryWal(const std::string& name,
@@ -4176,6 +4176,10 @@ struct DurableLogChannelTest {
     }
     auto badCrc = tail;
     badCrc.back() ^= 1;
+    shards.onEpochLearned([&](const std::string& ns, uint32_t shard, uint64_t shardEpoch,
+        std::shared_ptr<const ObjectResponse> predecessor) {
+      log.shardEpochLearned(ns, shard, shardEpoch, std::move(predecessor));
+    });
     KJ_REQUIRE(reload(badCrc)->recoveryStates.at(host).exclusions.size() == 1);
     auto reopened = reload(tail);
     const auto& restored = reopened->recoveryStates.at(host);
@@ -4193,6 +4197,16 @@ struct DurableLogChannelTest {
     ++wrongFacet.facetId;
     auto error = kj::runCatchingExceptions([&] {
       reopened->recoveryExcluded(wrongFacet, TransactionPart{2, 2, true});
+    // It stands for this shard, this ownership and the epoch before it, and for nothing else.
+    for (const auto& [ns, shard, held, source] : std::vector<std::tuple<std::string, uint32_t, uint64_t, uint64_t>>{
+        {reusedNs, 0, 2, 2}, {reusedNs, 0, 3, 1}, {reusedNs, 0, 3, 2}, {reusedNs, 1, 2, 1}, {std::string(64, 'e'), 0, 2, 1}}) {
+      auto other = reused;
+      other.namespaceId = ns;
+      other.shard = shard;
+      other.shardEpoch = held;
+      (void)kj::runCatchingExceptions([&] { log.readSourceEpoch(other, source, false).wait(io.waitScope); });
+      KJ_REQUIRE(log.reusedPredecessorEpochs == 1, shard, held, source);
+    }
     });
     KJ_REQUIRE(error != kj::none, "a different identity cannot use an excluded position");
     wal.back().nodeSeq = 6;

@@ -13038,8 +13038,9 @@ int run(Launch launch) {
          return peerForwarder.connectDurableTail(std::move(target), round);
        }});
   auto& durableLog = logPort.log();
-  shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch) {
-    logPort.shardEpochLearned(namespaceId, shard, shardEpoch);
+  shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+      std::shared_ptr<const coworkerd::ObjectResponse> predecessor) {
+    logPort.shardEpochLearned(namespaceId, shard, shardEpoch, std::move(predecessor));
   });
   // The alarms of the objects whose shards this node holds (node/alarm-schedule.h).
   coworkerd::AlarmSchedule alarmSchedule({server.placementConfig().serverId, launch.stackDirectory,
@@ -13064,9 +13065,6 @@ int run(Launch launch) {
         if (news.alarmAtUnixMs) alarmSchedule.alarmReported(news.object, 0, *news.alarmAtUnixMs);
         if (news.local) alarmSchedule.objectLocal(news.object, *news.local);
       }});
-  durableLog.setPredecessorEpochHook([&shards](const std::string& ns, uint32_t shard, uint64_t held, uint64_t source) {
-    return shards.heldPredecessor(ns, shard, held, source);
-  });
   kj::Maybe<coworkerd::ProcessPool::DurableChannel> durableChannel;
   if (durableLog.enabled()) {
     durableChannel = coworkerd::ProcessPool::DurableChannel{

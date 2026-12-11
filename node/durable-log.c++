@@ -7358,12 +7358,10 @@ kj::Promise<ObjectResponse> DurableLog::readRecoveryMetadata(std::string key, ui
 
 kj::Promise<std::shared_ptr<const ObjectResponse>> DurableLog::readSourceEpoch(const ObjectIdentity& identity,
     uint64_t epoch, bool preparingLocally) {
-  if (predecessorEpochHook) {
-    auto response = predecessorEpochHook(identity.namespaceId, identity.shard, identity.shardEpoch, epoch);
-    if (response) {
-      ++reusedPredecessorEpochs;
-      return kj::mv(response);
-    }
+  if (const auto held = predecessorEpochs.find({identity.namespaceId, identity.shard});
+      held != predecessorEpochs.end() && held->second.heldEpoch == identity.shardEpoch && epoch + 1 == identity.shardEpoch) {
+    ++reusedPredecessorEpochs;
+    return held->second.response;
   }
   return readRecoveryEpoch(shardEpochKey(identity.namespaceId, identity.shard, epoch), preparingLocally);
 }
@@ -9146,9 +9144,19 @@ uint32_t DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, 
   }
   // A shard a peer's fenced refusal made this node check is lost once the fence covers the refused record.
   if (!lostShardChecks.empty()) {
+void DurableLog::shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+    std::shared_ptr<const ObjectResponse> predecessor) {
+  const std::pair key{namespaceId, shard};
+  auto& known = learnedShardEpochs[key];
+  known = std::max(known, shardEpoch);
+  if (predecessor) predecessorEpochs[key] = {shardEpoch, std::move(predecessor)};
+}
+
     if (const auto watched = lostShardChecks.find({namespaceId, shard});
         watched != lostShardChecks.end() && watched->second <= boundary) {
       ++fencedShardsLost;
+  if (const auto held = predecessorEpochs.find({namespaceId, shard});
+      held != predecessorEpochs.end() && held->second.heldEpoch <= through) predecessorEpochs.erase(held);
       log("shard-lost-fenced", "\"namespaceId\":" + quote(namespaceId) + ",\"shard\":" + std::to_string(shard) +
           ",\"shardEpoch\":\"" + std::to_string(watched->second) + "\"");
       lostShardChecks.erase(watched);
