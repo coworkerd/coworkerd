@@ -77,6 +77,7 @@ LogSide::LogSide(Start start, Shared& shared, kj::AsyncIoContext& io)
     tell(object, [facet](ObjectNews& news) { news.deletedFacets.insert(facet); });
   });
   commands.add(countTurns());
+  commands.add(eventLoopTrace::runTimer(timer));
 }
 
 kj::Promise<void> LogSide::countTurns() {
@@ -261,6 +262,7 @@ void DurableLogPort::runLog(Shared& shared, Start start) {
   KJ_IF_SOME(reason, kj::runCatchingExceptions([&]() {
     auto io = kj::setupAsyncIo();
     configureNodeEventLoop(io.waitScope);
+    eventLoopTrace::openTrace(".durable-log");
     LogSide side(std::move(start), shared, io);
     // The reason goes out before this side ends and refuses what it was asked.
     KJ_IF_SOME(reason, kj::runCatchingExceptions([&]() { side.run().wait(io.waitScope); })) lost(kj::mv(reason));

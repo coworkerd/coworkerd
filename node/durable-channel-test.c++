@@ -1,5 +1,6 @@
 #include "durable-log.h"
 #include "durable-log-port.h"
+#include "event-loop-trace.h"
 #include "alarm-schedule.h"
 #include "durable-root-guard.h"
 #include "peer-auth.h"
@@ -2886,6 +2887,44 @@ struct DurableLogChannelTest {
       timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
       KJ_REQUIRE(port->silentMs() < 1500, "the log is blamed for what stopped the node", port->silentMs());
     }
+  }
+
+  // The event loop trace has a file for each of the two loops, and each loop writes to its own.
+  static void logLoopTrace() {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-log-trace-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    const auto path = temp + "/trace";
+    KJ_SYSCALL(::setenv("COWORKERD_EVENT_LOOP_TRACE", path.c_str(), 1));
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    eventLoopTrace::openTrace();
+    auto sampling = eventLoopTrace::runTimer(timer);
+    std::atomic<uint32_t> held = 0;
+    {
+      auto port = busyPort(temp, timer, held);
+      port->start(1).wait(io.waitScope);
+      port->stateJson("null").wait(io.waitScope);
+      timer.afterDelay(20 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+    // By kind: how many, and when the last one began.
+    const auto kinds = [](const std::string& path) {
+      auto content = std::make_unique<eventLoopTrace::Trace>();
+      std::ifstream in(path, std::ios::binary);
+      KJ_REQUIRE(in.read(reinterpret_cast<char*>(content.get()), sizeof(*content)).good(), path.c_str());
+      std::map<uint64_t, std::pair<uint32_t, uint64_t>> found;
+      for (uint64_t i = 0; i < content->count; ++i) {
+        auto& kind = found[content->data[i].kind];
+        ++kind.first;
+        kind.second = std::max(kind.second, content->data[i].beganNs);
+      }
+      return found;
+    };
+    auto control = kinds(path), log = kinds(path + ".durable-log");
+    KJ_REQUIRE(log[eventLoopTrace::STATE_JSON].first == 1 && log[eventLoopTrace::TIMER].first > 0);
+    KJ_REQUIRE(!control.contains(eventLoopTrace::STATE_JSON) && control[eventLoopTrace::TIMER].first > 0);
+    KJ_REQUIRE(control[eventLoopTrace::TIMER].second > log[eventLoopTrace::STATE_JSON].second,
+        "the control loop's samples after the log's start went elsewhere");
   }
 
   // What a process wrote before it ended is read and handled before its end is answered, and nobody hears of the end
@@ -7850,6 +7889,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "log-cannot-go-on") coworkerd::DurableLogChannelTest::logCannotGoOn();
   else if (mode == "log-short-silences") coworkerd::DurableLogChannelTest::logShortSilences();
   else if (mode == "log-stands-still") coworkerd::DurableLogChannelTest::logStandsStill();
+  else if (mode == "log-loop-trace") coworkerd::DurableLogChannelTest::logLoopTrace();
   else if (mode == "process-end") coworkerd::DurableLogChannelTest::processEnd();
   else if (mode == "threaded-channel-eof") coworkerd::DurableLogChannelTest::threadedChannelEof();
   else if (mode == "parked-websocket") coworkerd::DurableLogChannelTest::parkedWebSocket();
