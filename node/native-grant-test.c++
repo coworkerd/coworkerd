@@ -2,6 +2,7 @@
 #include "native-execution-owner.h"
 #include "request-lease.h"
 #include "execution-http.h"
+#include "ingress-execution-http.h"
 #include "execution-grant-handoff.h"
 #include <capnp/compat/http-over-capnp.h>
 #include <cstring>
@@ -287,6 +288,27 @@ private:
   HttpBytes& bytes;
 };
 
+// A local stand-in for the policy capability in this native transport fixture.
+// The separate ingress policy tests exercise the actual TwoParty CONTROL RPC.
+struct PolicyState { unsigned watches = 0, ended = 0, completions = 0; };
+class FixturePolicy final: public rpc::IngressExecutionControl::Server {
+public:
+  explicit FixturePolicy(PolicyState& state): state(state) {}
+  kj::Promise<void> watchExit(WatchExitContext) override {
+    KJ_REQUIRE(state.watches++ == 0);
+    return kj::Promise<void>(kj::NEVER_DONE).attach(kj::defer([this] { ++state.ended; }));
+  }
+  kj::Promise<void> failure(FailureContext) override { KJ_FAIL_REQUIRE("unexpected native fixture failure"); }
+  kj::Promise<void> responseDone(ResponseDoneContext context) override {
+    KJ_REQUIRE(state.completions++ == 0 && context.getParams().getObservedAtNanos() >= 0 &&
+        context.getParams().getCompletedAtUnixMs() != 0);
+    context.getResults().setAccepted(true); return kj::READY_NOW;
+  }
+  kj::Promise<void> lateFailure(LateFailureContext) override { KJ_FAIL_REQUIRE("unexpected native fixture late failure"); }
+private:
+  PolicyState& state;
+};
+
 void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http = false) {
   auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
   auto sockets = std::make_shared<InvocationSocketBudget>(64);
@@ -327,10 +349,16 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
         if (http) { child.factory = &factory; child.headers = headers.get(); }
         auto serving = serve(*listener, child, owner).eagerlyEvaluate(nullptr);
         auto lease = std::make_shared<RequestLease>(timer);
+        PolicyState policyState;
+        kj::TaskSet background(errors);
+        std::shared_ptr<IngressExecutionHttp> policy;
+        if (http) policy = std::make_shared<IngressExecutionHttp>(
+            kj::heap<FixturePolicy>(policyState), factory, timer, background, memory);
         {
           // No ProcessPool, ProcessCall, control callback or foreign KJ object
           // is available to this owner. The grant alone authorizes the open.
           auto opened = transport->openGranted(std::move(grant), {}, lease);
+          if (http) opened.ready = policy->watchOpening(kj::mv(opened.ready));
           if (retire) {
             bool denied = false;
             try { timer.timeoutAfter(3 * kj::SECONDS, kj::mv(opened.ready)).wait(io.waitScope); }
@@ -343,11 +371,11 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
               auto service = factory.capnpToKj(request.getHttp()).attach(kj::mv(request));
               const std::string payload(64 * 1024, static_cast<char>('a' + owner));
               HttpInput input(payload); HttpBytes received; HttpResponse response(received);
-              kj::TaskSet background(errors);
+              service = policy->wrapNative(kj::mv(service), opened, lease);
               timer.timeoutAfter(3 * kj::SECONDS, relayExecutionHttp(background, kj::mv(service),
                   std::move(opened), lease, timer,
                   owner == 2 ? kj::HttpMethod::HEAD : kj::HttpMethod::POST,
-                  kj::str("http://fixture/native"), kj::HttpHeaders(*headers), input, response)).wait(io.waitScope);
+                  kj::str("http://fixture/native"), kj::HttpHeaders(*headers), input, response, policy->hooks())).wait(io.waitScope);
               KJ_REQUIRE(child.httpCalls == 1 && child.upload == payload && received.closed == 1 &&
                   received.value == (owner == 2 ? "" : payload), "native HTTP bytes stay on their accepting owner");
               KJ_REQUIRE(child.httpFinished.get() != nullptr && !background.isEmpty(),
@@ -355,6 +383,12 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
               KJ_REQUIRE(lease->remainingMs() <= 30000 && !lease->wasAbandoned() && !lease->isClosed());
               child.httpFinished->fulfill();
               timer.timeoutAfter(3 * kj::SECONDS, background.onEmpty()).wait(io.waitScope);
+              KJ_REQUIRE(policyState.watches == 1 && policyState.completions == 1);
+              policy.reset();
+              const auto policyEnd = timer.now() + 3 * kj::SECONDS;
+              while (policyState.ended == 0 && timer.now() < policyEnd)
+                timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+              KJ_REQUIRE(policyState.ended == 1, "finished native HTTP must release its policy watch");
             } else {
               timer.timeoutAfter(3 * kj::SECONDS, opened.dispatcher.getHttpServiceRequest().send())
                   .wait(io.waitScope);

@@ -1,4 +1,5 @@
 #include "ingress-execution-control.h"
+#include "ingress-execution-http.h"
 #include <capnp/rpc-twoparty.h>
 #include <kj/async-io.h>
 #include <thread>
@@ -156,9 +157,159 @@ void run(unsigned mode) {
   }
   KJ_REQUIRE(state.destroyed == 1 && memory->snapshot() == NativeExecutionByteBudget::Totals{});
 }
+struct HttpState {
+  unsigned calls = 0, ended = 0, responses = 0, status = 0, closed = 0;
+  unsigned nativeStarted = 0, nativeFinished = 0;
+  std::string bytes;
+  kj::Own<kj::PromiseFulfiller<void>> gate;
+};
+class TestBackend final: public kj::HttpService {
+public:
+  TestBackend(HttpState& state, unsigned mode): state(state), mode(mode) {}
+  kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream&, Response& response) override {
+    ++state.calls; KJ_DEFER(++state.ended);
+    if (mode == 1) KJ_FAIL_REQUIRE("fixture failed before headers");
+    if (mode == 7) {
+      const std::string text(INGRESS_FAILURE_BYTES + 1, 'x');
+      throw KJ_EXCEPTION(FAILED, text.c_str());
+    }
+    if (mode != 4 && mode != 5) {
+      auto output = response.send(200, "OK", headers, uint64_t(mode == 2 ? 4 : 3));
+      co_await output->write(kj::StringPtr("abc").asBytes());
+      if (mode == 2) KJ_FAIL_REQUIRE("fixture failed after partial body");
+    }
+    auto signal = kj::newPromiseAndFulfiller<void>(); state.gate = kj::mv(signal.fulfiller);
+    co_await signal.promise;
+  }
+private:
+  HttpState& state;
+  unsigned mode;
+};
+class TestResponse final: public kj::HttpService::Response {
+public:
+  explicit TestResponse(HttpState& state): state(state) {}
+  class Output final: public kj::AsyncOutputStream {
+  public:
+    explicit Output(HttpState& state): state(state) {}
+    ~Output() noexcept(false) { ++state.closed; }
+    kj::Promise<void> write(kj::ArrayPtr<const kj::byte> bytes) override {
+      state.bytes.append(reinterpret_cast<const char*>(bytes.begin()), bytes.size()); return kj::READY_NOW;
+    }
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+      for (auto bytes: pieces) state.bytes.append(reinterpret_cast<const char*>(bytes.begin()), bytes.size());
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
+  private:
+    HttpState& state;
+  };
+  kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr, const kj::HttpHeaders&,
+      kj::Maybe<uint64_t>) override {
+    KJ_REQUIRE(state.responses++ == 0, "client received a second response");
+    state.status = status; return kj::heap<Output>(state);
+  }
+  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override { KJ_FAIL_REQUIRE("unexpected upgrade"); }
+private:
+  HttpState& state;
+};
+class TaskErrors final: public kj::TaskSet::ErrorHandler {
+public:
+  void taskFailed(kj::Exception&& error) override { ++count; detail = error.getDescription().cStr(); }
+  unsigned count = 0;
+  std::string detail;
+};
+void runHttp(unsigned mode) {
+  auto memory = std::make_shared<NativeExecutionByteBudget>(
+      INGRESS_CONTROL_BYTES + IngressExecutionHttp::CLIENT_BYTES);
+  State state; state.chargedMemory = memory;
+  {
+    auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
+    capnp::ByteStreamFactory bytes; kj::HttpHeaderTable::Builder builder;
+    capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+    auto headers = builder.build();
+    auto control = newIngressExecutionControl(kj::heap<Policy>(state, *headers), factory, memory);
+    capnp::TwoPartyServer server(kj::mv(*control)); control.reset();
+    auto pipe = io.provider->newTwoWayPipe(); server.accept(kj::mv(pipe.ends[0]));
+    capnp::TwoPartyClient client(*pipe.ends[1]);
+    TaskErrors errors; kj::TaskSet background(errors);
+    auto exhausted = std::make_shared<NativeExecutionByteBudget>(IngressExecutionHttp::CLIENT_BYTES - 1);
+    KJ_REQUIRE(kj::runCatchingExceptions([&] {
+      auto denied = std::make_shared<IngressExecutionHttp>(
+          client.bootstrap().castAs<Rpc>(), factory, timer, background, exhausted);
+    }) != kj::none);
+    KJ_REQUIRE(exhausted->snapshot() == NativeExecutionByteBudget::Totals{} && state.watched == 0,
+        "owner memory denial must precede CONTROL watch or execution");
+    auto owner = std::make_shared<IngressExecutionHttp>(client.bootstrap().castAs<Rpc>(), factory, timer, background, memory);
+    auto pumpUntil = [&](auto condition) {
+      const auto end = timer.now() + 3 * kj::SECONDS;
+      while (!condition() && timer.now() < end) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(condition(), "HTTP control condition timed out");
+    };
+    pumpUntil([&] { return state.watched == 1; });
+    if (mode == 6) {
+      auto ready = owner->watchOpening(kj::NEVER_DONE);
+      state.watchGate->reject(KJ_EXCEPTION(DISCONNECTED, "fixture exited before admission"));
+      auto error = kj::runCatchingExceptions([&] { ready.wait(io.waitScope); });
+      KJ_REQUIRE(error != kj::none);
+      auto resolution = owner->openingFailure(KJ_ASSERT_NONNULL(error)).wait(io.waitScope);
+      KJ_REQUIRE(resolution.refusal.get() != nullptr && state.failures == 1 && state.failure->opening);
+    } else {
+      HttpState http; TestResponse response(http); kj::NullStream input;
+      OpenEvent opened{nullptr, kj::READY_NOW};
+      opened.httpEvents.responseStarted = [&] { ++http.nativeStarted; };
+      opened.httpEvents.requestFinished = [&] { ++http.nativeFinished; };
+      auto service = owner->wrapNative(kj::heap<TestBackend>(http, mode), opened, {});
+      KJ_REQUIRE(!opened.httpEvents.requestFinished, "native accounting must have a single owner");
+      auto relay = relayHttp(background, kj::mv(service), kj::HttpMethod::GET,
+          kj::str("http://fixture/"), kj::HttpHeaders(*headers), input, response, owner->hooks()).eagerlyEvaluate(nullptr);
+      if (mode == 4 || mode == 5) {
+        pumpUntil([&] { return http.gate.get() != nullptr; });
+        if (mode == 4) state.watchGate->reject(KJ_EXCEPTION(DISCONNECTED, "fixture exited during request"));
+      }
+      if (mode == 5) {
+        relay = nullptr;
+        KJ_REQUIRE(http.ended == 1 && http.responses == 0 && state.failures == 0 && state.completed == 0);
+      } else if (mode == 2) {
+        KJ_REQUIRE(kj::runCatchingExceptions([&] { relay.wait(io.waitScope); }) != kj::none);
+        KJ_REQUIRE(http.responses == 1 && http.status == 200 && http.bytes == "abc" && http.closed == 1);
+        KJ_REQUIRE(state.failures == 1 && state.failure->responseStatus == 200 && state.completed == 0);
+      } else {
+        timer.timeoutAfter(3 * kj::SECONDS, kj::mv(relay)).wait(io.waitScope);
+        if (mode == 0 || mode == 3) {
+          pumpUntil([&] { return http.gate.get() != nullptr && state.completed == 1; });
+          KJ_REQUIRE(http.bytes == "abc" && http.closed == 1 && !background.isEmpty() && http.ended == 0,
+              "response completion must release the writer before backend completion");
+          if (mode == 3) http.gate->reject(KJ_EXCEPTION(FAILED, "fixture late failure"));
+          else http.gate->fulfill();
+        } else {
+          KJ_REQUIRE(http.responses == 1 && http.status == 503 && http.bytes == "refused");
+          KJ_REQUIRE(state.failures == 1 && !state.failure->opening);
+          if (mode == 7) { KJ_REQUIRE(state.failure->detail == "execution failure detail exceeded metadata limit"); }
+        }
+        timer.timeoutAfter(3 * kj::SECONDS, background.onEmpty()).wait(io.waitScope);
+        KJ_REQUIRE(state.completed == 1 && state.at >= 0 && state.wall != 0);
+        KJ_REQUIRE(state.late == (mode == 3 ? 1 : 0));
+        if (mode == 0 || mode == 3) { KJ_REQUIRE(state.failures == 0); }
+        KJ_REQUIRE(http.calls == 1 && http.ended == 1);
+      }
+      KJ_REQUIRE(http.nativeFinished == 1);
+      KJ_REQUIRE(http.nativeStarted == (mode == 0 || mode == 2 || mode == 3 ? 1 : 0),
+          "a CONTROL refusal is not a native execution response");
+    }
+    owner.reset();
+    pumpUntil([&] { return state.watchEnded == 1; });
+    KJ_REQUIRE(errors.count == 0, errors.detail.c_str());
+  }
+  KJ_REQUIRE(state.destroyed == 1 && memory->snapshot() == NativeExecutionByteBudget::Totals{});
+}
 }  // namespace
 
-int main() {
+int main(int argc, char**) {
+  if (argc > 1) {
+    for (unsigned mode = 0; mode < 8; ++mode) runHttp(mode);
+    return 0;
+  }
   for (unsigned mode = 0; mode < 6; ++mode) run(mode);
   State state;
   auto memory = std::make_shared<NativeExecutionByteBudget>(INGRESS_CONTROL_BYTES - 1);
