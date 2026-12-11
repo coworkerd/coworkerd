@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { closeSync, openSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { chmod, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -378,11 +378,16 @@ export class Cluster {
     return { name, path, token };
   }
 
-  async deploy(tenant, name, source, { version = 'v1', wrangler = {}, activate = true } = {}) {
+  async deploy(tenant, name, source, { version = 'v1', wrangler = {}, activate = true, files = {} } = {}) {
     const cwd = join(this.directory, `${tenant.name}-${name}`);
     await mkdir(cwd, { recursive: true });
     await Promise.all([
       writeFile(join(cwd, 'index.js'), source),
+      ...Object.entries(files).map(async ([relative, content]) => {
+        const target = join(cwd, relative);
+        await mkdir(dirname(target), { recursive: true });
+        await writeFile(target, content);
+      }),
       writeFile(join(cwd, 'wrangler.json'), JSON.stringify({
         name, main: 'index.js', compatibility_date: '2026-10-01', ...wrangler,
       })),
