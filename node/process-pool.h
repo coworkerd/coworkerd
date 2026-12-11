@@ -163,13 +163,17 @@ public:
   // shards go: no durable generation starts from then on. Resolves with the record once they exited.
   kj::Promise<std::string> closeDurable(double deadlineMonotonicMs);
   // The Durable Object log channel (node/durable-log.h): a durable process inherits one end of a socket under
-  // descriptor 9 and ships its objects' WAL frames over it. `open` gives the descriptor the child is to inherit
-  // (-1: this node ships nothing), `close` is called when a generation is gone, and the settings the processes read
-  // come from the same block.
-  void setDurableChannel(std::function<int(const std::string&, uint64_t)> open,
-      std::function<void(const std::string&)> close,
-      std::function<bool(const std::string&)> drain,
-      const DurableLogConfig& settings);
+  // descriptor 9 and ships its objects' WAL frames over it. The settings the processes read come from the same block.
+  struct DurableChannel {
+    // A generation was started, and this is the node's end of its socket.
+    std::function<void(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd)> opened;
+    // The generation has exited. Resolves when the log has handled everything that it wrote; only then is the exit
+    // told to anybody who waits for it.
+    std::function<kj::Promise<void>(const std::string& processId)> ended;
+    // Asked once for a generation that is to end: resolves when it holds no files any more.
+    std::function<kj::Promise<void>(const std::string& processId)> drain;
+  };
+  void setDurableChannel(kj::Maybe<DurableChannel> channel, const DurableLogConfig& settings);
   // Usage: the CPU nanoseconds of each tenant's executions since the last call (from the `completed` rows),
   // and how many isolates of each tenant are resident now (the lifecycle snapshots).
   std::map<std::string, uint64_t> takeCpuUsage();

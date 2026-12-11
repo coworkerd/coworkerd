@@ -13102,12 +13102,16 @@ int run(Launch launch) {
   durableLog.setPredecessorEpochHook([&shards](const std::string& ns, uint32_t shard, uint64_t held, uint64_t source) {
     return shards.heldPredecessor(ns, shard, held, source);
   });
-  runtime.setDurableChannel([&durableLog](const std::string& processId, uint64_t threadedGeneration) {
-        return durableLog.openChannel(processId, threadedGeneration);
+  kj::Maybe<coworkerd::ProcessPool::DurableChannel> durableChannel;
+  if (durableLog.enabled()) {
+    durableChannel = coworkerd::ProcessPool::DurableChannel{
+      .opened = [&logPort](const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd) {
+        logPort.channelOpened(processId, generation, kj::mv(nodeEnd));
       },
-      [&durableLog](const std::string& processId) { durableLog.closeChannel(processId); },
-      [&durableLog](const std::string& processId) { return durableLog.drainChannel(processId); },
-      server.placementConfig().durableLog);
+      .ended = [&logPort](const std::string& processId) { return logPort.processEnded(processId); },
+      .drain = [&logPort](const std::string& processId) { return logPort.drainChannel(processId); }};
+  }
+  runtime.setDurableChannel(kj::mv(durableChannel), server.placementConfig().durableLog);
   shards.onShardGone([&server, &logPort, &alarmSchedule](const std::string& namespaceId, uint32_t shard,
                          uint64_t shardEpoch, const std::string& reason) {
     server.webSockets().goAwayShard(namespaceId, shard);

@@ -38,7 +38,7 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
 DurableLog::Hooks DurableLogPort::asked(DurableLog::Hooks hooks) {
   if (hooks.closeObjects) {
     hooks.closeObjects = [this, closeObjects = std::move(hooks.closeObjects)](std::string reason) {
-      return askThrough<void>(toControl, toLog, [&closeObjects, reason = std::move(reason)]() mutable {
+      return askThrough<void>(toControl, toLog, [closeObjects, reason = std::move(reason)]() mutable {
         return closeObjects(std::move(reason));
       });
     };
@@ -95,6 +95,20 @@ void DurableLogPort::shardGone(const std::string& namespaceId, uint32_t shard, u
   toLog->send([this, namespaceId, shard, shardEpoch, reason, droppedAlarms]() {
     durableLog.shardGone(namespaceId, shard, shardEpoch, reason, droppedAlarms);
   });
+}
+
+void DurableLogPort::channelOpened(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd) {
+  toLog->send([this, processId, generation, nodeEnd = kj::mv(nodeEnd)]() mutable {
+    durableLog.openChannel(processId, generation, kj::mv(nodeEnd));
+  });
+}
+
+kj::Promise<void> DurableLogPort::processEnded(const std::string& processId) {
+  return askThrough<void>(toLog, toControl, [this, processId]() { return durableLog.processEnded(processId); });
+}
+
+kj::Promise<void> DurableLogPort::drainChannel(const std::string& processId) {
+  return askThrough<void>(toLog, toControl, [this, processId]() { return durableLog.drainChannel(processId); });
 }
 
 void DurableLogPort::taskFailed(kj::Exception&& error) {

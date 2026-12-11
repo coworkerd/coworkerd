@@ -2434,56 +2434,69 @@ kj::Promise<void> DurableLog::stop(double deadlineMonotonicMs) {
 
 // ---- The channel to a durable process ----
 
-int DurableLog::openChannel(const std::string& processId, uint64_t threadedGeneration) {
+void DurableLog::openChannel(const std::string& processId, uint64_t threadedGeneration, kj::OwnFd nodeEnd) {
   KJ_REQUIRE(threadedGeneration > 0, "the WAL channel requires a process generation");
-  if (!enabled()) return -1;
-  int fds[2];
-  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
-    log("channel-failed", "\"processId\":" + quote(processId) + ",\"errno\":" + std::to_string(errno));
-    return -1;
-  }
-  closeChannel(processId);
+  KJ_REQUIRE(!channels.contains(processId), "a generation of a process has one WAL channel");
   auto& channel = channels[processId];
   channel.processId = processId;
   channel.threadedGeneration = threadedGeneration;
-  ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-  channel.stream = lowLevel.wrapSocketFd(fds[0], kj::LowLevelAsyncIoProvider::TAKE_OWNERSHIP |
-          kj::LowLevelAsyncIoProvider::ALREADY_CLOEXEC);
+  channel.stream = lowLevel.wrapSocketFd(kj::mv(nodeEnd), kj::LowLevelAsyncIoProvider::ALREADY_CLOEXEC);
   channel.open = true;
   channel.writeChain = kj::READY_NOW;
   channel.reader = readChannel(channel).eagerlyEvaluate([this, processId](kj::Exception&& error) {
     auto found = channels.find(processId);
     if (found != channels.end()) {
       // A failing frame handler is not retried on the close path.
+      found->second.failed = true;
       found->second.inbox.clear();
       channelEnded(found->second, "the durable channel failed");
     }
     log("channel-ended", "\"processId\":" + quote(processId) + ",\"reason\":" +
             quote(std::string(error.getDescription().cStr())));
   });
-  return fds[1];
+}
+
+kj::Promise<void> DurableLog::processEnded(const std::string& processId) {
+  // A read that has just finished took its bytes from the socket, and the reader gets them before the queue is empty.
+  return kj::evalLast([this, processId]() { closeChannel(processId); });
 }
 
 void DurableLog::closeChannel(const std::string& processId) {
   auto found = channels.find(processId);
   if (found == channels.end()) return;
-  // The coroutine borrows this Channel and its stream. Cancel it before the
-  // map entry is destroyed or the same process id gets a replacement channel.
-  found->second.reader = nullptr;
-  channelEnded(found->second, "the durable process was closed");
-  channels.erase(found);
+  auto& channel = found->second;
+  // The coroutine borrows this Channel and its stream. Cancel it before the map entry is destroyed.
+  channel.reader = nullptr;
+  if (!channel.failed && channel.stream.get() != nullptr) {  // none: a test has cut the channel
+    // Not until the end of the stream: somebody else may have inherited the process's end and hold it open.
+    const int fd = KJ_ASSERT_NONNULL(channel.stream->getFd());
+    char bytes[65536];
+    for (ssize_t read; (read = ::recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT)) > 0 || (read < 0 && errno == EINTR);)
+      if (read > 0) channel.inbox.append(bytes, size_t(read));
+  }
+  channelEnded(channel, "the durable process was closed");
+  auto ended = channels.extract(found);
+  for (auto& waiter : ended.mapped().drainWaiters) waiter->fulfill();
 }
 
-bool DurableLog::drainChannel(const std::string& processId) {
+kj::Promise<void> DurableLog::drainChannel(const std::string& processId) {
   const auto found = channels.find(processId);
-  if (found == channels.end()) return true;
+  if (found == channels.end()) return kj::READY_NOW;
   auto& channel = found->second;
-  if (!channel.open) return false;
-  channel.draining = true;
-  for (const auto& [key, registration] : channel.openFacets) {
-    if (key.ends_with("/0")) askClose(channel, registration.id);
+  if (!std::exchange(channel.draining, true)) {
+    for (const auto& [key, registration] : channel.openFacets)
+      if (key.ends_with("/0")) askClose(channel, registration.id);
   }
-  return channel.openFacets.empty();
+  auto drained = kj::newPromiseAndFulfiller<void>();
+  channel.drainWaiters.push_back(kj::mv(drained.fulfiller));
+  checkDrained(channel);
+  return kj::mv(drained.promise);
+}
+
+void DurableLog::checkDrained(Channel& channel) {
+  // A channel that broke says nothing about the files any more. The end of the process answers then.
+  if (!channel.draining || !channel.open || !channel.openFacets.empty() || channel.requests != 0) return;
+  for (auto& waiter : std::exchange(channel.drainWaiters, {})) waiter->fulfill();
 }
 
 kj::Promise<void> DurableLog::readChannel(Channel& channel) {
@@ -2735,6 +2748,8 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
         } else {
           askClose(channel, openId);
         }
+      } else if (channel.draining && facetId == 0) {
+        askClose(channel, openId);
       }
       return;
     }
@@ -2844,6 +2859,7 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
         const auto generation = association->second.position;
         channel.openFacets.erase(association);
         channel.closeAsked.erase(openId);
+        checkDrained(channel);
         auto& facet = object->facets[facetId];
         if (generation != std::make_pair(object->openEpoch, object->openGeneration) ||
             facet.processId != channel.processId || facet.openEpoch != generation.first ||
@@ -6161,8 +6177,10 @@ DurableLog::ObjectReservation DurableLog::reserveObject(
   scheduleIdleCheckpoint(*object);
   const bool closed = !hasLiveOpenFacets(*object);
   auto bound = target;
+  auto& channel = channels.at(target);
   auto& holder = object->holders[target];
   ++holder.requests;
+  ++channel.requests;
   if (object->dispatchedChannel != bound) {
     object->dispatchedChannel.swap(bound);
     object->dispatchSent = false;
@@ -6222,6 +6240,7 @@ std::vector<std::string> DurableLog::drainThreadedNamespaces(const std::vector<s
 
 void DurableLog::objectNeverSent(
     const std::string& objectName, const std::string& channel, std::optional<uint64_t> expectedOpen) {
+  channelRequestEnded(channel);
   auto* object = objectOf(objectName);
   if (object == nullptr) return;
   finishObjectHolder(*object, channel, false);
@@ -6234,6 +6253,7 @@ void DurableLog::objectNeverSent(
 }
 
 void DurableLog::objectRequestFinished(const std::string& objectName, const std::string& channel) {
+  channelRequestEnded(channel);
   auto* object = objectOf(objectName);
   if (object == nullptr) return;
   finishObjectHolder(*object, channel, false);
@@ -6250,6 +6270,13 @@ void DurableLog::objectConnectionOpened(const ObjectIdentity& identity, const st
 void DurableLog::objectConnectionClosed(const ObjectIdentity& identity, const std::string& processId, uint64_t generation) {
   if (auto* object = objectOf(durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch)))
     finishObjectHolder(*object, processId + "-" + std::to_string(generation), true);
+}
+
+void DurableLog::channelRequestEnded(const std::string& processId) {
+  const auto found = channels.find(processId);
+  if (found == channels.end()) return;
+  if (found->second.requests != 0) --found->second.requests;
+  checkDrained(found->second);
 }
 
 void DurableLog::finishObjectHolder(Object& object, const std::string& channel, bool connection) {

@@ -89,6 +89,14 @@ extern "C" int __wrap_fsync(int fd) {
 namespace coworkerd {
 
 struct DurableLogChannelTest {
+  // Returns the process's end of its channel, which the caller owns.
+  static int attachChannel(DurableLog& log, const std::string& processId, uint64_t generation) {
+    int ends[2];
+    KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
+    log.openChannel(processId, generation, kj::OwnFd(ends[0]));
+    return ends[1];
+  }
+
   static void recoveryCompletion() {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-completed-rebuild-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -1396,8 +1404,7 @@ struct DurableLogChannelTest {
     };
     KJ_DEFER(Clock::read = {});
     log.setLease(lease, [&](uint64_t epoch) { ++lost; lostEpoch = epoch; });
-    const int peer = log.openChannel("d0", 1);
-    KJ_REQUIRE(peer >= 0);
+    const int peer = attachChannel(log, "d0", 1);
     auto& channel = log.channels.at("d0");
     const auto ns = std::string(64, '1'), id = std::string(64, '3');
     const auto host = durableHostName(ns, id, 1);
@@ -1891,8 +1898,7 @@ struct DurableLogChannelTest {
     log.settings.config.peers = 1;
     log.setNodeEpoch(1).wait(io.waitScope);
     KJ_REQUIRE(!log.logAppendFailed);
-    const int process = log.openChannel("d0", 1);
-    KJ_REQUIRE(process >= 0);
+    const int process = attachChannel(log, "d0", 1);
     auto& channel = log.channels.at("d0");
     std::vector<std::string> hosts;
     for (char c : {'3', '4', '5'}) {
@@ -2201,8 +2207,7 @@ struct DurableLogChannelTest {
     const auto appendLe = [](std::string& out, uint64_t value, int bytes) {
       for (int i = 0; i < bytes; ++i) out.push_back(char(value >> (8 * i)));
     };
-    const int peer = log.openChannel("d0-1", 1);
-    KJ_REQUIRE(peer >= 0);
+    const int peer = attachChannel(log, "d0-1", 1);
     auto& channel = log.channels.at("d0-1");
     channel.pid = 321;  // The child has completed the separately tested readiness handshake.
     for (int i = 0; i < COUNT; ++i) {
@@ -2267,6 +2272,78 @@ struct DurableLogChannelTest {
     }
   }
 
+  // What a process wrote before it ended is read and handled before its end is answered, and nobody hears of the end
+  // before that: an image of the object that is made after the end holds all of it.
+  static void processEnd() {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-process-end-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    ObjectStoreConfig store;
+    store.backend = "directory"; store.directory = temp; store.endpoint = "unused";
+    MembershipView membership;
+    DurableLogPort port({"node", "instance", temp, {}}, store, io.provider->getNetwork(), io.provider->getTimer(),
+        *io.lowLevelProvider, membership, {}, {});
+    auto& log = port.log();
+    log.setNodeEpoch(1).wait(io.waitScope);
+
+    int ends[2];
+    KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
+    kj::OwnFd process(ends[1]);
+    port.channelOpened("d0-1", 1, kj::OwnFd(ends[0]));
+    KJ_REQUIRE(!log.channels.contains("d0-1"));
+    io.waitScope.poll();
+    auto& channel = log.channels.at("d0-1");
+    channel.pid = 321;
+
+    const std::string ns(64, '1'), id(64, '2');
+    const auto name = durableHostName(ns, id, 1);
+    const auto key = name + "/0";
+    auto& object = log.objects[name];
+    log.locate(object, ns, id, 1);
+    std::filesystem::create_directories(object.positionPath(temp).parent_path());
+    object.objectName = name;
+    object.state = DurableLog::ObjectState::LOCAL;
+    object.cacheOpen = true;
+    object.openEpoch = object.openGeneration = 1;
+    auto& facet = object.facets[0];
+    facet.open = true;
+    facet.processId = channel.processId;
+    facet.openEpoch = facet.openGeneration = 1;
+    channel.openFacets.emplace(key, DurableLog::Channel::Open{{1, 1}, 9});
+
+    const auto append = [](std::string& out, uint64_t value, int bytes) {
+      for (int i = 0; i < bytes; ++i) out.push_back(char(value >> (8 * i)));
+    };
+    std::string written;
+    const auto closed = [&](uint64_t openId, uint64_t databaseBytes) {
+      append(written, 1 + 8 + 2 + key.size() + 8 + 8, 4);
+      written.push_back('\x07');
+      append(written, openId, 8);
+      append(written, key.size(), 2);
+      written += key;
+      append(written, 1, 8);
+      append(written, databaseBytes, 8);
+    };
+    // More than one read takes, and the one that counts is the last.
+    while (written.size() <= 65536) closed(1, 4096);
+    closed(9, 8192);
+    int sendBuffer = 128 * 1024;
+    KJ_SYSCALL(::setsockopt(process.get(), SOL_SOCKET, SO_SNDBUF, &sendBuffer, sizeof sendBuffer));
+    KJ_REQUIRE(::send(process.get(), written.data(), written.size(), MSG_DONTWAIT) == ssize_t(written.size()));
+
+    // The process's end of the socket stays open: another process may have inherited it.
+    auto drained = port.drainChannel("d0-1");
+    port.processEnded("d0-1").wait(io.waitScope);
+    KJ_REQUIRE(!log.channels.contains("d0-1"));
+    KJ_REQUIRE(!facet.open && facet.databaseBytes == 8192 && object.state == DurableLog::ObjectState::LOCAL,
+        "the last words of the process were lost", facet.databaseBytes);
+    drained.wait(io.waitScope);
+    // It is asked for a process that has no channel, too.
+    port.processEnded("d0-1").wait(io.waitScope);
+    port.drainChannel("d0-1").wait(io.waitScope);
+  }
+
   static void threadedChannelEof() {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-threaded-eof-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -2305,8 +2382,7 @@ struct DurableLogChannelTest {
     object.state = DurableLog::ObjectState::LOCAL;
     object.shardEpoch = object.openEpoch = object.openGeneration = 1;
 
-    const int peer = log.openChannel("d0-7", 7);
-    KJ_REQUIRE(peer >= 0);
+    const int peer = attachChannel(log, "d0-7", 7);
     auto& channel = log.channels.at("d0-7");
     object.dispatchedChannel = channel.processId;
     auto& facet = object.facets[0];
@@ -2338,8 +2414,7 @@ struct DurableLogChannelTest {
     DurableLog log({"node", "instance", temp, {}}, store, io.provider->getNetwork(), clock,
         *io.lowLevelProvider, membership, {});
     log.setNodeEpoch(1).wait(io.waitScope);
-    const int peer = log.openChannel("d0-7", 7);
-    KJ_REQUIRE(peer >= 0);
+    const int peer = attachChannel(log, "d0-7", 7);
     auto child = io.lowLevelProvider->wrapSocketFd(peer, kj::LowLevelAsyncIoProvider::TAKE_OWNERSHIP);
     auto& channel = log.channels.at("d0-7");
     const auto integer = [](std::string& out, uint64_t value, int size) {
@@ -2458,17 +2533,38 @@ struct DurableLogChannelTest {
     close(11, 2);
     KJ_REQUIRE(channel.openFacets.at(key).id == 21 && object.facets.at(0).open && object.cacheOpen);
     KJ_REQUIRE(object.facets.at(0).databaseBytes == 12288 && log.checkpoints == 1);
-    KJ_REQUIRE(!log.drainChannel("d0-7") && channel.draining,
-        "drain must wait for the current SQLite open");
+    auto drained = log.drainChannel("d0-7");
+    KJ_REQUIRE(!drained.poll(io.waitScope) && channel.draining, "drain must wait for the current SQLite open");
     expectReply(6, 21);
     close(21, 16384);
     KJ_REQUIRE(!channel.openFacets.contains(key) && !object.facets.at(0).open && !object.cacheOpen);
     KJ_REQUIRE(object.facets.at(0).databaseBytes == 16384);
-    KJ_REQUIRE(log.drainChannel("d0-7"), "the current database close completes the drain");
+    KJ_REQUIRE(drained.poll(io.waitScope), "the current database close completes the drain");
 
     channel.draining = false;
     const DurableLog::ObjectIdentity identity{ns, id, "tenant", 1, 1, 0};
     object.shardEpoch = 1;
+    {
+      // A request that was given to the process before the drain can still open files there.
+      auto given = log.reserveObject(identity, "d0", 7);
+      KJ_REQUIRE(given.ready);
+      given.hold.sent();
+      auto unsent = log.reserveObject(identity, "d0", 7);
+      KJ_REQUIRE(unsent.ready);
+      auto waits = log.drainChannel("d0-7");
+      KJ_REQUIRE(!log.reserveObject(identity, "d0", 7).ready, "a draining process gets no request");
+      KJ_REQUIRE(!waits.poll(io.waitScope));
+      open(23);
+      expectReply(7, 23, 0);
+      expectReply(6, 23);
+      close(23, 16384);
+      KJ_REQUIRE(!waits.poll(io.waitScope), "a request of the process is still running");
+      unsent.hold.neverSent();
+      KJ_REQUIRE(!waits.poll(io.waitScope));
+      given.hold.finish();
+      KJ_REQUIRE(waits.poll(io.waitScope));
+      channel.draining = false;
+    }
     const auto send = [&](std::string_view definition) {
       auto reserved = log.reserveObject(identity, "d0", 7, definition);
       KJ_REQUIRE(reserved.ready);
@@ -2615,8 +2711,7 @@ struct DurableLogChannelTest {
     // Model a ready image and replacement generation. Even then, EOF cannot
     // authorize dispatch while the process pool still tracks the old owner.
     object.state = DurableLog::ObjectState::LOCAL;
-    const int replacement = log.openChannel("d0-8", 8);
-    KJ_REQUIRE(replacement >= 0);
+    const int replacement = attachChannel(log, "d0-8", 8);
     KJ_DEFER(::close(replacement));
     log.onMessage(log.channels.at("d0-8"), hello(8));
     KJ_REQUIRE(log.reserveObject(identity, "d0", 8).code == "DO_UNAVAILABLE");
@@ -2650,8 +2745,7 @@ struct DurableLogChannelTest {
     std::map<std::string, kj::AutoCloseFd> children;
     const auto attach = [&](uint64_t generation) {
       const auto channel = "d0-" + std::to_string(generation);
-      const int child = log.openChannel(channel, generation);
-      KJ_REQUIRE(child >= 0);
+      const int child = attachChannel(log, channel, generation);
       children.emplace(channel, kj::AutoCloseFd(child));
       std::string hello(1, '\x01');
       integer(hello, 321, 4);
@@ -6557,6 +6651,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "earlier-segment") coworkerd::DurableLogChannelTest::earlierSegment();
   else if (mode == "threaded-channel") coworkerd::DurableLogChannelTest::threadedChannel();
   else if (mode == "object-holds") coworkerd::DurableLogChannelTest::objectHolds();
+  else if (mode == "process-end") coworkerd::DurableLogChannelTest::processEnd();
   else if (mode == "threaded-channel-eof") coworkerd::DurableLogChannelTest::threadedChannelEof();
   else if (mode == "parked-websocket") coworkerd::DurableLogChannelTest::parkedWebSocket();
   else if (mode == "websocket-handoff-progress") coworkerd::DurableLogChannelTest::webSocketHandoffProgress();

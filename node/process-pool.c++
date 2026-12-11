@@ -968,6 +968,8 @@ struct ProcessGeneration {
   kj::Own<kj::HttpClient> probeClient;
   kj::Own<kj::PromiseFulfiller<void>> exited;
   kj::Maybe<kj::ForkedPromise<void>> exitSignal;
+  bool logged = false;  // the durable log reads this generation's channel
+  bool storageDrainAsked = false, storageDrained = false;
   ~ProcessGeneration() {
     retireExecution();
     if (parentWrite >= 0) ::close(parentWrite);
@@ -1523,9 +1525,9 @@ public:
   Suspects& suspects;
   uint64_t quarantineDispatches = 0, trialDispatches = 0, durableDispatches = 0;
   // The Durable Object log channel of each durable generation (node/durable-log.h).
-  std::function<int(const std::string&, uint64_t)> durableChannelOpen;
-  std::function<void(const std::string&)> durableChannelClose;
-  std::function<bool(const std::string&)> durableChannelDrain;
+  kj::Maybe<ProcessPool::DurableChannel> durableChannel;
+  // The generations that have exited while the durable log still handles what they wrote. Their exit signals wait for it.
+  std::vector<std::shared_ptr<ProcessGeneration>> ending;
   DurableLogConfig durableLog;
   std::shared_ptr<TenantCpu> cpuUsage = std::make_shared<TenantCpu>();
   std::vector<Slot> slots;
@@ -2387,12 +2389,14 @@ public:
     // The Durable Object log channel: the node keeps its own end and reads the frames the process ships.
     int durableLogFd = -1;
     auto closeDurableLog = kj::defer([&durableLogFd] { if (durableLogFd >= 0) ::close(durableLogFd); });
-    if (p->durable && !p->durableTestStorage && durableChannelOpen) {
-      durableLogFd = raised(durableChannelOpen(p->id + "-" + std::to_string(p->generation),
-          p->generation));
-      if (durableLogFd >= 0) {
-        inherit<DURABLE_LOG_FD>(actions, durableLogFd);
-      }
+    kj::OwnFd durableLogNodeEnd;
+    if (p->durable && !p->durableTestStorage && durableChannel != kj::none) {
+      int ends[2];
+      KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
+      durableLogNodeEnd = kj::OwnFd(ends[0]);
+      durableLogFd = raised(ends[1]);
+      for (int fd : {ends[0], durableLogFd}) KJ_SYSCALL(::fcntl(fd, F_SETFD, FD_CLOEXEC));
+      inherit<DURABLE_LOG_FD>(actions, durableLogFd);
     }
     // The workerd file this generation runs, opened by the Server itself: the generation's identity is
     // this descriptor's (no /proc/<pid>/exe, whose path differs in the launcher's mount namespace), and the
@@ -2556,6 +2560,13 @@ public:
     auto error = posix_spawn(&p->pid, file.c_str(), &actions, &attr, argv.data(), childEnv.data());
     if (error != 0) ::unlink(p->socketPath.c_str());
     KJ_REQUIRE(error == 0, "cannot spawn workerd", error);
+    // Not before: a generation that did not start has no channel that anybody would have to end.
+    KJ_IF_SOME(channel, durableChannel) {
+      if (durableLogFd >= 0) {
+        channel.opened(durableChannelId(*p), p->generation, kj::mv(durableLogNodeEnd));
+        p->logged = true;
+      }
+    }
     sandbox.thpResetViaLauncher = thpResetViaLauncher;
     p->spawnPid = p->pid;
     p->nextEventSync = mono() + LIMIT_EVENT_SYNC_MS;
@@ -3144,9 +3155,19 @@ public:
     event(*p, "exit", reason);
     p->pid = 0; p->state = "exited"; p->lastReason = reason;
     if (summaryChangeCallback) summaryChangeCallback();
-    if (p->durable && durableChannelClose) durableChannelClose(p->id + "-" + std::to_string(p->generation));
     p->exitedAt = mono(); p->exitedAtUnixMs = wall();
-    p->exited->fulfill();
+    if (p->logged) {
+      ending.push_back(p);
+      tasks.add(KJ_ASSERT_NONNULL(durableChannel).ended(durableChannelId(*p)).then([this, p]() {
+        std::erase(ending, p);
+        p->exited->fulfill();
+      }, [this, p](kj::Exception&& error) {
+        std::erase(ending, p);
+        p->exited->reject(kj::mv(error));
+      }));
+    } else {
+      p->exited->fulfill();
+    }
     if (rotation && rotation->old == p) {
       // The last resident set workerd published before the exit (workerd exits without tearing
       // isolates down, so the generation's lifecycle record ends here).
@@ -3370,9 +3391,18 @@ public:
   // after the termination grace (closeAll(), closeDurable()); resolves with the record once all exited.
   kj::Promise<std::string> closeGenerations(std::function<bool(const Slot&)> which, double deadline = 0);
 
-  bool durableStorageDrained(const ProcessGeneration& process) {
-    return !process.durable || process.durableTestStorage || !durableChannelDrain ||
-        durableChannelDrain(process.id + "-" + std::to_string(process.generation));
+  static std::string durableChannelId(const ProcessGeneration& process) {
+    return process.id + "-" + std::to_string(process.generation);
+  }
+  bool durableStorageDrained(const std::shared_ptr<ProcessGeneration>& process) {
+    if (!process->logged) return true;
+    if (!std::exchange(process->storageDrainAsked, true)) {
+      // Without an answer the generation ends at the limit of its drain.
+      tasks.add(KJ_ASSERT_NONNULL(durableChannel).drain(durableChannelId(*process)).then([process]() {
+        process->storageDrained = true;
+      }));
+    }
+    return process->storageDrained;
   }
   void abortRotation(double now, const std::string& why = "the Server is shutting down") {
     auto& r = *rotation;
@@ -3535,7 +3565,7 @@ public:
         finish(now, "completed");
         return;
       }
-      if (drained(r, now) && durableStorageDrained(*r.old)) {
+      if (drained(r, now) && durableStorageDrained(r.old)) {
         r.drainOutcome = r.old->contextsVisible ? "drained" : "waited";
         r.drainedAt = now; r.drainedAtUnixMs = wall();
         r.old->closing = true; r.old->plannedExit = true;
@@ -3864,17 +3894,14 @@ kj::Promise<uint32_t> ProcessPool::resetDurableAndWait(const std::string& reason
       if (generation->pid != 0) exits.add(KJ_ASSERT_NONNULL(generation->exitSignal).addBranch());
     });
   }
+  for (const auto& generation : impl->ending) exits.add(KJ_ASSERT_NONNULL(generation->exitSignal).addBranch());
   const auto killed = resetDurable(reason);
   co_await impl->provider.getTimer().timeoutAfter(timeout, kj::joinPromises(exits.releaseAsArray()));
   co_return killed;
 }
 
-void ProcessPool::setDurableChannel(std::function<int(const std::string&, uint64_t)> open,
-    std::function<void(const std::string&)> close, std::function<bool(const std::string&)> drain,
-    const DurableLogConfig& settings) {
-  impl->durableChannelOpen = std::move(open);
-  impl->durableChannelClose = std::move(close);
-  impl->durableChannelDrain = std::move(drain);
+void ProcessPool::setDurableChannel(kj::Maybe<DurableChannel> channel, const DurableLogConfig& settings) {
+  impl->durableChannel = kj::mv(channel);
   impl->durableLog = settings;
 }
 void ProcessPool::setRetiring(std::function<uint32_t(const std::string&, uint64_t)> callback) {
@@ -4698,13 +4725,13 @@ kj::Promise<std::string> ProcessPool::Impl::closeGenerations(std::function<bool(
   while (true) {
     impl->refresh();
     const auto now = mono();
-    bool exited = true;
+    bool exited = impl->ending.empty();
     for (auto& c : closing) {
       if (c.p->pid == 0) continue;
       exited = false;
       if (c.terminatedAt == 0) {
         if (c.p->probePending) continue;
-        if (now < deadline && !impl->durableStorageDrained(*c.p)) continue;
+        if (now < deadline && !impl->durableStorageDrained(c.p)) continue;
         // A generation that never became ready is still in its startup probe, which owns
         // the probe client: it only gets the signal (its startup then ends with the exit).
         if (c.p->readyAt > 0) impl->closeConnections(*c.p);

@@ -78,6 +78,13 @@ public:
   void shardGone(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, const std::string& reason,
       uint32_t droppedAlarms);
 
+  // ---- The durable processes (DurableLog) ----
+  // Told before the process is started, and before anything is asked about it.
+  void channelOpened(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd);
+  // The end of the process may be made known when this is answered, and not before.
+  kj::Promise<void> processEnded(const std::string& processId);
+  kj::Promise<void> drainChannel(const std::string& processId);
+
   // A heartbeat of the current epoch settled: confirmations that waited for it are judged again.
   void leaseSettled() { heartbeatSettled.raise(); }
 

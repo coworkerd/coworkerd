@@ -409,11 +409,14 @@ public:
   kj::Promise<void> stop(double deadlineMonotonicMs);
 
   // ---- The durable processes ----
-  // The node's end of a durable process's channel is kept and read; the descriptor returned is the one the process
-  // inherits, or -1 when this node ships nothing.
-  int openChannel(const std::string& processId, uint64_t threadedGeneration);
-  void closeChannel(const std::string& processId);
-  bool drainChannel(const std::string& processId);
+  // The node's end of a durable process's channel. It is kept and read until processEnded().
+  void openChannel(const std::string& processId, uint64_t threadedGeneration, kj::OwnFd nodeEnd);
+  // The process is gone, or was never started. Resolves when everything that it wrote has been handled and the objects
+  // it left open are marked for repair: only then may their files be replaced.
+  kj::Promise<void> processEnded(const std::string& processId);
+  // No request is given to the process any more. Resolves when it has closed its files and no request that was given to
+  // it is left to open any, and also when it ends.
+  kj::Promise<void> drainChannel(const std::string& processId);
 
   // ---- The objects ----
   struct ObjectIdentity {
@@ -677,7 +680,10 @@ private:
     uint64_t threadedGeneration = 0;
     bool draining = false;
     bool open = false;
+    bool failed = false;  // a message could not be handled, and nothing that came after it counts
     std::map<std::string, Open, std::less<>> openFacets;
+    uint32_t requests = 0;  // the requests that hold an object for this process
+    std::vector<kj::Own<kj::PromiseFulfiller<void>>> drainWaiters;
     std::set<uint64_t> closeAsked;
     kj::Promise<void> writeChain = nullptr;
     kj::Promise<void> reader = nullptr;
@@ -885,6 +891,9 @@ private:
   friend struct DurableTailTest;
   friend void runPeerJournalCreditTests();
   kj::Promise<void> readChannel(Channel& channel);
+  void closeChannel(const std::string& processId);
+  void channelRequestEnded(const std::string& processId);
+  void checkDrained(Channel& channel);
   bool consumeChannelInbox(Channel& channel, bool sliced);
   void onMessage(Channel& channel, std::string_view message);
   void sendToChannel(Channel& channel, std::string message);
