@@ -551,6 +551,7 @@ try {
     replies: replies.map(({ id, status }) => ({ id, status })) });
   await sample('drained', 0, 1, mayReplace);
 } catch (error) {
+  await cluster.diagnostics(`waiting-${route}`, error);
   await record('failure', { error: String(error), offered, unexpected, probeCloses, replies });
   try {
     const failure = await Promise.all((forwarded ? [ingress, execution] : [ingress])
