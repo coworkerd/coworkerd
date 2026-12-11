@@ -27,6 +27,13 @@ fixture sets a four-core **node container** quota, not a four-core host quota.
 The client and object store are outside that node quota. Do not run builds or
 other test workloads during the timed windows.
 
+On a shared cgroup-v2 host, `COWORKERD_CPU_GUARD_IDLE=1` also samples CPU usage
+of other running containers before and after each driver run. It rejects a
+window if the container set changes or their combined CPU exceeds 0.5% of one
+core over that observation. A rejected window is recorded as
+`contaminated-window`, not a successful measurement. This guard does not detect
+non-container host work; retain the host CPU/pressure observations too.
+
 ```sh
 # Positional arguments: fixture checkout, kernel directory, binary directory,
 # output JSONL, loop setting (unset/0/1/2/4), round, Worker count (1/8).

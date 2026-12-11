@@ -33,6 +33,22 @@ const cluster = new Cluster(directory, kernel, abort.signal, {
   nodeEnvironment: () => loops === null ? {} : { COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) },
 });
 const record = row => appendFile(output, JSON.stringify({ loops, round, workers, ...row }) + '\n');
+// An idle development container may intentionally keep PID 1 alive. Optional
+// shared-host validation uses actual cgroup CPU rather than its running flag.
+async function outsideCpu() {
+  if (process.env.COWORKERD_CPU_GUARD_IDLE !== '1') return null;
+  const rows = await cluster.command('docker', ['ps', '--format', '{{.ID}} {{.Names}}']);
+  const samples = {};
+  for (const row of rows.split('\n').filter(Boolean)) {
+    const [id, name] = row.split(/\s+/);
+    if (name.startsWith(cluster.project)) continue;
+    const stat = await cluster.command('docker', ['exec', id, 'cat', '/sys/fs/cgroup/cpu.stat']);
+    const match = stat.match(/^usage_usec\s+(\d+)$/m);
+    assert.ok(match, 'external container needs cgroup v2 CPU accounting');
+    samples[id] = Number(match[1]);
+  }
+  return samples;
+}
 const clientImage = 'node:22-trixie@sha256:f92a4668ece057eff6b83ed531b5f6277892b5c8fa8c1df4ea4ef470bf92b91e';
 try {
   await cluster.start();
@@ -67,10 +83,29 @@ try {
     const args = { operation: 'worker-only', clients, targets, ids: targets.map(() => 0),
       warmMs, measureMs, pids, clockWindow: true, threadDetails: true };
     const quotaBefore = await cluster.compose(['exec', '-T', node, 'cat', '/sys/fs/cgroup/cpu.stat']);
-    const drive = async () => JSON.parse(await cluster.command('docker', ['run', '--rm', '--network', cluster.project + '_frontend',
+    const drive = async () => {
+      const outsideBefore = await outsideCpu();
+      const observedAt = performance.now();
+      const result = JSON.parse(await cluster.command('docker', ['run', '--rm', '--name', cluster.project + '-cpu-client',
+      '--network', cluster.project + '_frontend',
       '--pid', 'container:' + container, '--mount', 'type=bind,src=' + source + ',dst=/client.mjs,readonly',
       clientImage, 'node', '/client.mjs', 'http://' + node + ':8930/' + tenant.name, JSON.stringify(args)],
-    { timeout: warmMs + measureMs + 30000 }));
+      { timeout: warmMs + measureMs + 30000 }));
+      const outsideAfter = await outsideCpu();
+      if (outsideBefore !== null) {
+        const elapsedMs = performance.now() - observedAt;
+        const sameContainers = Object.keys(outsideBefore).sort().join(',') === Object.keys(outsideAfter).sort().join(',');
+        const cpuMs = sameContainers ? Object.keys(outsideBefore)
+          .reduce((sum, id) => sum + outsideAfter[id] - outsideBefore[id], 0) / 1000 : null;
+        const accepted = sameContainers && cpuMs >= 0 && cpuMs / elapsedMs <= 0.005;
+        result.externalActivity = { containers: Object.keys(outsideBefore).length, sameContainers, cpuMs, elapsedMs, accepted };
+        if (!accepted) {
+          await record({ type: 'contaminated-window', ...result });
+          throw new Error('external container activity invalidated the CPU window');
+        }
+      }
+      return result;
+    };
     const result = perfImage ? await recordNodePerf({ cluster, container, pid: pids.node, image: perfImage,
       directory: output + '.clients-' + clients + '.perf', seconds: Math.ceil((warmMs + measureMs) / 1000) + 10, drive }) : await drive();
     const quotaAfter = await cluster.compose(['exec', '-T', node, 'cat', '/sys/fs/cgroup/cpu.stat']);
