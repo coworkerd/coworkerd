@@ -110,7 +110,12 @@ export async function webSocketResourceAdmission(cluster, resource) {
 
   try {
     await plain();
-    warmed = await cluster.state(node);
+    warmed = await eventually('the warm HTTP request releases its ingress memory', async () => {
+      const state = await cluster.state(node);
+      assert.equal(state.webSockets.inUse, 0);
+      assert.equal(state.processes.nativeExecutionMemory.ingressBytes, 0);
+      return state;
+    }, { timeout: 5000 });
     const { socket } = await upgrade();
     assert.ok(socket);
     const full = await checkPlaces(1);

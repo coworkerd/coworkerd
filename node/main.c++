@@ -6447,6 +6447,12 @@ private:
       KJ_IF_SOME(socket, tracked->releaseForwardedHandoff()) {
         // The peer's HTTP response still anchors its WebSocket. Its
         // lifetime is now independent from the ordinary attempt.
+        // Settle and drop the ordinary report producer before retaining the
+        // peer socket; otherwise its reserved attempt bytes live until close.
+        {
+          auto completed = std::exchange(httpEvents, {});
+          if (completed.requestFinished) completed.requestFinished();
+        }
         tracked = nullptr;
         slot->memory = nullptr;
         slot->requestLease.reset();
@@ -6526,7 +6532,8 @@ private:
       });
     }
     auto service = kj::heap<AdmissionHttpService>(
-        factory.capnpToKj(call.getHttp(), {}, kj::mv(onResponseComplete)), slot, headers, localIngressAt, httpEvents);
+        factory.capnpToKj(call.getHttp(), {}, kj::mv(onResponseComplete)), slot, headers, localIngressAt,
+        std::exchange(httpEvents, {}));
     phaseTiming("in-flight-wrapper", started, slot->process);
     return service;
   }

@@ -1414,7 +1414,15 @@ public:
       // The tree lease can outlive its ProcessCall. Preserve the producer's
       // deadline even if CONTROL did not consume until after call destruction.
       if (requestLease) update->report.leaseEvents.apply(*requestLease, priorLeaseEvents);
-      if (call) {
+      // A preparation may be withdrawn before trackExecution(), including a
+      // reservation whose later allocation failed. Its terminal report only
+      // releases reserved storage; it is not a native execution refusal.
+      if (call && !call->executionTracked) {
+        KJ_ASSERT(update->terminal && !update->report.submitted && !update->report.admitted &&
+            update->report.refusal == PreExecutionRefusal::NONE,
+            "untracked preparation published native execution facts");
+      }
+      if (call && call->executionTracked) {
         KJ_ASSERT(call->invocationSequence == update->id.invocationSequence &&
             call->generation == update->id.processGeneration);
         if (update->report.submitted && !submitted) call->noteNativeSubmitted();
