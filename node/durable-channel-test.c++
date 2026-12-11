@@ -836,6 +836,8 @@ struct DurableLogChannelTest {
     auto ifNoneMatch = builder.add("If-None-Match");
     auto table = builder.build();
     HeldStore held(*table, ifNoneMatch);
+    const std::string ownMarkers = "alarm-wake/by-owner/node/";
+    held.unreadable.insert(ownMarkers);
     auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
     kj::HttpServer server(clock, *table, held);
     auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
@@ -862,7 +864,9 @@ struct DurableLogChannelTest {
     const auto tick = [&] {
       for (uint32_t i = 0; i < 3; ++i) {
         clock.advanceTo(clock.now() + 200 * kj::MILLISECONDS);
+        schedule.alarmPublication->tick();
         KJ_REQUIRE(io.waitScope.poll(1000) < 1000);
+        io.provider->getTimer().afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
       }
     };
     const auto take = [](std::string, uint32_t, uint32_t) -> kj::Promise<ShardRoute> {
@@ -879,8 +883,16 @@ struct DurableLogChannelTest {
     }, {});
     tick();
     KJ_REQUIRE(asked != 0, "the discovery starts once it can ask for everything it needs");
+    // The store's client repeats a request on its own; from then on the schedule waits, by the machine's clock.
+    tick();
+    const auto listed = held.listCalls[ownMarkers];
+    for (uint32_t i = 0; i < 4; ++i) tick();
+    KJ_REQUIRE(listed != 0 && held.listCalls[ownMarkers] == listed,
+        "a listing of the own markers that failed is repeated after a pause", listed, held.listCalls[ownMarkers]);
     log.setNodeEpoch(6).wait(io.waitScope);
     KJ_REQUIRE(schedule.nodeEpoch == 6);
+    for (uint32_t i = 0; i < 4; ++i) tick();
+    KJ_REQUIRE(held.listCalls[ownMarkers] > listed, "the first listing of another epoch does not wait for that pause");
   }
 
   // The lease of a membership epoch, by the tracker alone. TTL 5 s, interval 1 s.
