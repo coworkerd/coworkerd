@@ -843,11 +843,25 @@ void deleteReplacement() {
 // and the next request reads its own answer.
 void timeoutDiscard() {
   auto io = kj::setupAsyncIo();
-  FakeStore fake(io);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  FakeStore fake(io, timer);
   auto config = fake.config();
   config.readTimeoutMs = 100;
-  ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
+  ObjectStore store(config, io.provider->getNetwork(), timer);
   const auto& c = store.stats().connections;
+  // Real loopback scheduling must not consume the 100ms budget used to inject
+  // the timeout. Advance only after the request and its answer timer exist.
+  auto expireAnswer = [&](size_t requests, std::string_view key) {
+    const auto deadline = timer.now() + config.readTimeoutMs * kj::MILLISECONDS;
+    within(io, [&]() -> kj::Promise<void> {
+      for (;;) {
+        if (fake.seen.size() == requests && fake.seen.back().key() == key &&
+            timer.nextEvent().orDefault(timer.now()) == deadline) co_return;
+        co_await io.provider->getTimer().afterDelay(kj::MILLISECONDS);
+      }
+    }());
+    timer.advanceTo(deadline);
+  };
   within(io, store.get("do/warm"));
   bool late = true;
   fake.decide = [&](const Seen& s) {
@@ -855,7 +869,9 @@ void timeoutDiscard() {
     return FakeStore::Act::ANSWER;
   };
   // The read times out on the kept connection and is sent once more on a new one.
-  KJ_REQUIRE(within(io, store.get("do/late")).bytes == "do/late");
+  auto read = store.get("do/late");
+  expireAnswer(2, "do/late");
+  KJ_REQUIRE(within(io, kj::mv(read)).bytes == "do/late");
   // Two overwrites at once: were the timed-out connection kept, one would go on it behind the late answer and fail
   // (an overwrite is not sent twice).
   {
@@ -867,14 +883,17 @@ void timeoutDiscard() {
   KJ_REQUIRE(store.stats().readTimeouts == 1 && store.stats().retries == 1 && c.discardedOnError == 1, store.stats().json().c_str());
   // An overwrite that times out: not sent again, its connection closed.
   fake.decide = [](const Seen& s) { return s.method == "PUT" ? FakeStore::Act::LATE : FakeStore::Act::ANSWER; };
-  KJ_REQUIRE(fails(io, store.put("do/slow-write", "x")));
+  auto write = store.put("do/slow-write", "x");
+  expireAnswer(6, "do/slow-write");
+  KJ_REQUIRE(fails(io, kj::mv(write)));
   KJ_REQUIRE(fake.count("PUT") == 3 && c.discardedOnError == 2, c.json().c_str());
   fake.decide = nullptr;
   // The late answers arrive meanwhile on the closed connections; every next request reads its own.
   for (int i = 0; i < 10; ++i) {
     const auto key = "do/next/" + std::to_string(i);
     KJ_REQUIRE(within(io, store.get(key)).bytes == key);
-    pause(io, 40);
+    timer.advanceTo(timer.now() + 40 * kj::MILLISECONDS);
+    pause(io, 1);
   }
   KJ_REQUIRE(c.discardedOnError == 2 && c.reusedReadFailures == 0, c.json().c_str());
 }
