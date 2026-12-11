@@ -120,6 +120,7 @@ public:
     idleState.enable(std::move(budget), std::move(evict));
   }
   void disableIdleCache() { idleState.disable(); }
+  uint64_t activeUses() const { return idleState.activeUses(); }
 
   class PreparedOpen {
   public:

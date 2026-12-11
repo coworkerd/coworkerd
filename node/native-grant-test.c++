@@ -224,7 +224,9 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false) {
         auto grant = deliver.get_future().get();
         NativeExecutionOwner runtimes(network, timer, deletes, owner, sockets, memory);
         auto transport = runtimes.get(grant.destination, grant.nodeIncarnation).wait(io.waitScope);
-        if (!retire) KJ_REQUIRE(runtimes.get(grant.destination, grant.nodeIncarnation).wait(io.waitScope) == transport);
+        if (!retire) {
+          KJ_REQUIRE(runtimes.get(grant.destination, grant.nodeIncarnation).wait(io.waitScope) == transport);
+        }
         ChildState child;
         auto serving = serve(*listener, child, owner).eagerlyEvaluate(nullptr);
         auto lease = std::make_shared<RequestLease>(timer);
@@ -258,9 +260,21 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false) {
           release.get_future().get();
         }
         // The child's budget/lease exports survive the caller's dispatcher.
-        child.budget = nullptr; child.lease = nullptr;
-        timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+        auto retained = std::weak_ptr<NativeExecutionTransport>(transport);
         transport.reset();
+        runtimes.collectRetired();
+        if (!retire) {
+          KJ_REQUIRE(runtimes.size() == 1 && !retained.expired(),
+              "retirement must retain runtime tasks through exported child lifetimes");
+        }
+        child.budget = nullptr; child.lease = nullptr;
+        const auto deadline = timer.now() + 3 * kj::SECONDS;
+        while (runtimes.size() != 0 && timer.now() < deadline) {
+          timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+          runtimes.collectRetired();
+        }
+        KJ_REQUIRE(runtimes.size() == 0 && retained.expired(),
+            "retired idle runtime should release its cache and accounting");
       }
       timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
     } catch (...) {
@@ -302,6 +316,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false) {
         report->report.httpEvents.finishBeforeResponse == releaseFirst && report->report.httpEvents.status == 204);
     KJ_REQUIRE(!budgets.take(), "HTTP response completion cannot return the retained child budget");
   }
+  if (!retire) destination->retire();
   release.set_value(); worker.get();
   bool terminal = false;
   while (auto next = reports.take()) { KJ_REQUIRE(next->id == id); terminal |= next->terminal; }

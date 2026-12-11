@@ -46,6 +46,21 @@ public:
     co_return kj::mv(socket);
   }
   bool awaitingSharedDrain() const { return !sharedExecutions.empty(); }
+  // An accepting-owner cache must retain this runtime's receipt/cancellation
+  // tasks while any session has active/exported uses. Evict only idle sessions.
+  bool releaseRetiredIdleSessions() {
+    KJ_REQUIRE(destination->isRetired());
+    for (auto it = sharedExecutions.begin(); it != sharedExecutions.end();) {
+      const auto id = it->first;
+      auto session = it->second.socket;
+      ++it;
+      if (session->activeUses() == 0) {
+        session->disableIdleCache();
+        forgetSharedExecution(id, session);
+      }
+    }
+    return sharedExecutions.empty() && pendingSharedSessions.empty();
+  }
   void retireSharedSessions() {
     // The control owner already retired the shared destination. This only
     // releases this loop's references, after its session drain or forced close.

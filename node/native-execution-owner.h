@@ -73,11 +73,12 @@ public:
         [transport = entry->transport] { return transport; });
   }
 
-  // Dropping this owner's cache reference is not a forced session close. Busy
-  // RPCs/receipts retain their transport and keep their original outcome rules.
+  // A busy retired entry still owns receipt/cancellation tasks. Keep it until
+  // all registered sessions are idle; only then remove this cache reference.
   void collectRetired() {
     std::erase_if(entries, [](const auto& pair) {
-      return pair.second->failed || pair.first.first->isRetired();
+      return pair.second->failed || (pair.first.first->isRetired() &&
+          pair.second->transport->releaseRetiredIdleSessions());
     });
   }
   size_t size() const { return entries.size(); }
