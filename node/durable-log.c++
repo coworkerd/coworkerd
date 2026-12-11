@@ -2733,7 +2733,9 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
             ",\"objectId\":" + quote(object->objectId) + ",\"dataEpoch\":\"" + std::to_string(object->dataEpoch) +
             "\",\"uniqueKey\":" + quote(object->uniqueKey) + ",\"storageId\":" + quote(object->storageId) +
             ",\"reportedStorageId\":" + quote(storageId) + ",\"facetId\":" + std::to_string(facetId));
-      object->dispatchPending = Object::DispatchPending::NO;
+      object->dispatchPending = 0;
+      object->dispatchSent = true;
+      ++object->opens;
       auto& facet = object->facets[facetId];
       facet.open = true;facet.processId = channel.processId;
       scheduleIdleCheckpoint(*object);
@@ -6174,8 +6176,7 @@ DurableLog::ObjectReady DurableLog::prepareObjectDispatch(
       if (auto open = old->second.openFacets.find(object->objectName + "/0"); open != old->second.openFacets.end())
         askClose(old->second, open->second.id);
       const bool closeUnacknowledged =
-          !old->second.open || hasLiveOpenFacets(*object) ||
-          object->dispatchPending != Object::DispatchPending::NO;
+          !old->second.open || hasLiveOpenFacets(*object) || object->dispatchPending != 0;
       if (closeUnacknowledged || hasLiveHolders(*object)) {
         if (object->definitionDrainDeadline == kj::none) {
           auto deadline = timer.now() + settings.config.versionDrainTimeoutMs * kj::MILLISECONDS;
@@ -6206,39 +6207,47 @@ DurableLog::ObjectReservation DurableLog::reserveObject(
   auto* object = objectOf(name);
   ObjectReservation reservation{prepareObjectDispatch(object, identity, target, definition), {}};
   if (!reservation.ready) return reservation;
+  // What can fail comes first. The registration itself cannot, so there is nothing to take back.
+  object->lastAccessMs = monotonicTimeMs();
+  scheduleIdleCheckpoint(*object);
+  const bool closed = !hasLiveOpenFacets(*object);
+  auto bound = target;
   auto& holder = object->holders[target];
   ++holder.requests;
-  ++holder.unsentRequests;
-  object->dispatchedChannel = target;
-  if (!hasLiveOpenFacets(*object) && object->dispatchPending == Object::DispatchPending::NO)
-    object->dispatchPending = Object::DispatchPending::HELD;
-  reservation.hold = ObjectHold(*this, kj::mv(name), kj::mv(target));
+  if (object->dispatchedChannel != bound) {
+    object->dispatchedChannel.swap(bound);
+    object->dispatchSent = false;
+  }
+  if (closed) ++object->dispatchPending;
+  reservation.hold = ObjectHold(*this, std::move(name), std::move(target),
+      closed ? std::optional(object->opens) : std::nullopt);
   return reservation;
 }
 
-DurableLog::ObjectHold::ObjectHold(DurableLog& log, std::string objectName, std::string channel)
-    : log(&log), objectName(kj::mv(objectName)), channel(kj::mv(channel)) {}
-
 DurableLog::ObjectHold::ObjectHold(ObjectHold&& other) noexcept
-    : log(std::exchange(other.log, nullptr)), objectName(kj::mv(other.objectName)), channel(kj::mv(other.channel)),
-      unsent(other.unsent) {}
+    : log(std::exchange(other.log, nullptr)), objectName(std::move(other.objectName)), channel(std::move(other.channel)),
+      expectedOpen(other.expectedOpen), unsent(other.unsent) {}
 
 DurableLog::ObjectHold& DurableLog::ObjectHold::operator=(ObjectHold&& other) noexcept {
   if (this == &other) return *this;
   finish();
   log = std::exchange(other.log, nullptr);
-  objectName = kj::mv(other.objectName);
-  channel = kj::mv(other.channel);
+  objectName = std::move(other.objectName);
+  channel = std::move(other.channel);
+  expectedOpen = other.expectedOpen;
   unsent = other.unsent;
   return *this;
 }
 
-void DurableLog::ObjectHold::sent() {
-  if (log != nullptr && std::exchange(unsent, false)) log->objectHoldSent(objectName, channel);
+void DurableLog::ObjectHold::sent() { unsent = false; }
+
+void DurableLog::ObjectHold::neverSent() {
+  if (auto* held = std::exchange(log, nullptr)) held->objectNeverSent(objectName, channel, expectedOpen);
 }
 
 void DurableLog::ObjectHold::finish() {
-  if (auto* held = std::exchange(log, nullptr)) held->objectHoldFinished(objectName, channel, unsent);
+  if (unsent) return neverSent();
+  if (auto* held = std::exchange(log, nullptr)) held->objectRequestFinished(objectName, channel);
 }
 
 std::vector<std::string> DurableLog::drainThreadedNamespaces(const std::vector<std::string>& namespaces) {
@@ -6262,35 +6271,26 @@ std::vector<std::string> DurableLog::drainThreadedNamespaces(const std::vector<s
   return drained;
 }
 
-void DurableLog::objectHoldSent(const std::string& objectName, const std::string& channel) {
+void DurableLog::objectNeverSent(
+    const std::string& objectName, const std::string& channel, std::optional<uint64_t> expectedOpen) {
   auto* object = objectOf(objectName);
   if (object == nullptr) return;
-  object->lastAccessMs = monotonicTimeMs();
-  scheduleIdleCheckpoint(*object);
-  if (auto holder = object->holders.find(channel); holder != object->holders.end() && holder->second.unsentRequests != 0)
-    --holder->second.unsentRequests;
+  finishObjectHolder(*object, channel, false);
   // The generation ended in the meantime and the object has gone on to another one.
   if (object->dispatchedChannel != channel) return;
-  object->sentChannel = channel;
-  // Also when they were open at the reservation: the generation may have closed them since.
-  if (!hasLiveOpenFacets(*object)) object->dispatchPending = Object::DispatchPending::SENT;
+  // An open that came after the reservation was made for another request and has cleared the count for all of them.
+  if (expectedOpen == object->opens && object->dispatchPending != 0) --object->dispatchPending;
+  if (!object->dispatchSent && !object->holders.contains(channel)) object->dispatchedChannel.clear();
+  if (object->dispatchPending == 0) maybeCloseMarker(*object);
 }
 
-void DurableLog::objectHoldFinished(const std::string& objectName, const std::string& channel, bool unsent) {
+void DurableLog::objectRequestFinished(const std::string& objectName, const std::string& channel) {
   auto* object = objectOf(objectName);
   if (object == nullptr) return;
-  auto holder = object->holders.find(channel);
-  if (holder == object->holders.end()) return;
-  if (unsent && holder->second.unsentRequests != 0) --holder->second.unsentRequests;
-  const bool othersUnsent = holder->second.unsentRequests != 0;
   finishObjectHolder(*object, channel, false);
-  // What is left was registered by requests that were sent, or by nobody. A request that was sent keeps the binding
-  // after its end: its open can still be on the way, and an open without the binding ends the channel.
-  if (!unsent || othersUnsent || object->dispatchedChannel != channel) return;
-  if (object->dispatchPending == Object::DispatchPending::HELD)
-    object->dispatchPending = Object::DispatchPending::NO;
-  if (object->sentChannel != channel) object->dispatchedChannel.clear();
-  if (object->dispatchPending == Object::DispatchPending::NO) maybeCloseMarker(*object);
+  // The object stays bound: the open for this request can still be on the way, and one without the binding ends the
+  // channel.
+  if (object->dispatchedChannel == channel) object->dispatchSent = true;
 }
 
 void DurableLog::objectConnectionOpened(const ObjectIdentity& identity, const std::string& processId, uint64_t generation) {
@@ -6717,7 +6717,7 @@ kj::Promise<bool> DurableLog::closeThreadedObject(const std::string& objectName)
     if (owner == channels.end()) co_return true;  // the pool reaped the generation
     if (!owner->second.open) co_return false;  // EOF alone cannot prove the child closed SQLite
     if (!hasLiveOpenFacets(*current) && !hasLiveHolders(*current) &&
-        current->dispatchPending == Object::DispatchPending::NO) {
+        current->dispatchPending == 0) {
       log("object-closed", "\"object\":" + quote(objectName) + ",\"processId\":" + quote(processId) +
           ",\"openId\":\"" + std::to_string(openId) + "\"");
       co_return true;
@@ -6788,7 +6788,7 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
     const bool threadedChannelLost = dispatched != channels.end() &&
         !dispatched->second.open;
     const bool closeLive = threadedChannelLost || hasLiveOpenFacets(*object) ||
-        (hasLiveDispatch(*object) && object->dispatchPending != Object::DispatchPending::NO) || hasLiveHolders(*object);
+        (hasLiveDispatch(*object) && object->dispatchPending != 0) || hasLiveHolders(*object);
     object->rebuildGeneration = {nodeEpoch, ++recoverySerial};
     KJ_REQUIRE(appendRecovery({recoveryEvent(RecoveryKind::REBUILD_BEGIN, *object, object->rebuildGeneration)}, false),
         "the rebuild begin marker could not be written");
@@ -9386,7 +9386,7 @@ std::optional<std::string> DurableLog::prepareOpen(Object& object, const std::st
   if (dispatched && object.cacheOpen) return std::nullopt;
   if (!dispatched) {
     object.dispatchedChannel.clear();
-    object.dispatchPending = Object::DispatchPending::NO;
+    object.dispatchPending = 0;
     for (const auto& [facetId, facet] : object.facets)
       if (!facet.deleted && !facet.loggedCheckpointCovered) {
         if (facet.loggedNodeEpoch == nodeEpoch && facet.loggedSeq > appendedSeq)

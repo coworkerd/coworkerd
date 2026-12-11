@@ -38,6 +38,16 @@
 #include <random>
 #include <thread>
 
+// The allocation that fails, counted from where it is set. 0: none.
+static thread_local uint32_t failAllocation = 0;
+void* operator new(std::size_t size) {
+  if (failAllocation != 0 && --failAllocation == 0) throw std::bad_alloc();
+  if (void* memory = std::malloc(size == 0 ? 1 : size)) return memory;
+  throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+
 #ifdef __linux__
 namespace {
 std::function<void(int)> observeFsync;
@@ -2193,8 +2203,8 @@ struct DurableLogChannelTest {
         "generation exit can release the old image without a CLOSED record");
   }
 
-  // A request reserves its object before it is sent. A hold that is given back unused leaves no trace: the object can
-  // be opened by another process, and nothing waits for an open that nobody will make.
+  // A request registers with its object before it is handed over. One that never left leaves no trace: the object can be
+  // opened by another process, and nothing waits for an open that nobody will make.
   static void objectHolds() {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-object-holds-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -2232,7 +2242,6 @@ struct DurableLogChannelTest {
     attach(8);
 
     const std::string ns(64, '1');
-    using Pending = DurableLog::Object::DispatchPending;
     using Hold = DurableLog::ObjectHold;
     struct Subject {
       DurableLog::ObjectIdentity identity;
@@ -2258,11 +2267,16 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(reserved.ready, reserved.code.c_str(), reserved.reason.c_str());
       return kj::mv(reserved.hold);
     };
+    const auto send = [&](const Subject& on, uint64_t generation, std::string_view definition = {}) {
+      auto hold = reserve(on, generation, definition);
+      hold.sent();
+      return hold;
+    };
     const auto refused = [&](const Subject& on, uint64_t generation) {
       return log.reserveObject(on.identity, "d0", generation).code == "DO_UNAVAILABLE";
     };
     const auto untouched = [&](const DurableLog::Object& object) {
-      return object.holders.empty() && object.dispatchedChannel.empty() && object.dispatchPending == Pending::NO &&
+      return object.holders.empty() && object.dispatchedChannel.empty() && object.dispatchPending == 0 &&
           !object.cacheOpen;
     };
     // FROM_OPEN and FROM_CLOSED of the object's root. An open that does not match the dispatch throws here, and ends
@@ -2296,40 +2310,39 @@ struct DurableLogChannelTest {
     { // A request that is sent.
       const auto one = subject();
       auto& object = one.object;
-      auto call = reserve(one, 7);
-      KJ_REQUIRE(object.holders.at("d0-7").requests == 1 && object.dispatchedChannel == "d0-7" && object.cacheOpen);
-      KJ_REQUIRE(object.dispatchPending == Pending::HELD && object.lastAccessMs == 0);
-      KJ_REQUIRE(refused(one, 8), "the object belongs to the reserved generation before the request is sent");
-      call.sent();
-      KJ_REQUIRE(object.dispatchPending == Pending::SENT && object.lastAccessMs != 0);
+      auto call = send(one, 7);
+      KJ_REQUIRE(object.holders.at("d0-7").requests == 1 && object.dispatchedChannel == "d0-7" && object.cacheOpen &&
+          object.dispatchPending == 1 && object.lastAccessMs != 0);
+      KJ_REQUIRE(refused(one, 8));
       call.finish();
-      KJ_REQUIRE(object.holders.empty() && object.dispatchPending == Pending::SENT && object.cacheOpen);
+      call.neverSent();
+      KJ_REQUIRE(object.holders.empty() && object.dispatchPending == 1 && object.cacheOpen);
       KJ_REQUIRE(refused(one, 8), "the generation may still open the files for the request that ended");
       open(object, "d0-7");
-      KJ_REQUIRE(object.dispatchPending == Pending::NO);
+      KJ_REQUIRE(object.dispatchPending == 0);
       close(object, "d0-7");
-      KJ_REQUIRE(!object.cacheOpen && object.dispatchedChannel == "d0-7");
+      KJ_REQUIRE(!object.cacheOpen && object.dispatchedChannel == "d0-7" && refused(one, 8));
     }
-    { // A request that is not sent.
+    { // A request that never left: refused after it was handed over, or given up before that.
       const auto one = subject();
-      auto& object = one.object;
-      {
-        auto call = reserve(one, 7);
-        KJ_REQUIRE(refused(one, 8));
-      }
-      KJ_REQUIRE(untouched(object));
-      auto elsewhere = reserve(one, 8);
-      elsewhere.sent();
-      open(object, "d0-8");
-      KJ_REQUIRE(object.dispatchedChannel == "d0-8");
-    }
-    { // The definition of a request that was not sent does not drain anything.
-      const auto one = subject();
-      auto call = reserve(one, 7, "old-definition");
-      KJ_REQUIRE(log.reserveObject(one.identity, "d0", 7, "new-definition").code == "DO_VERSION_DRAINING");
+      auto call = send(one, 7);
+      KJ_REQUIRE(refused(one, 8));
+      call.neverSent();
+      KJ_REQUIRE(untouched(one.object));
       call.finish();
-      reserve(one, 7, "new-definition").finish();
-      reserve(one, 7, "old-definition").finish();
+      { auto dropped = reserve(one, 7); }
+      KJ_REQUIRE(untouched(one.object));
+      call = send(one, 8);
+      open(one.object, "d0-8");
+      KJ_REQUIRE(one.object.dispatchedChannel == "d0-8");
+    }
+    { // The definition of a request that never left does not drain anything.
+      const auto one = subject();
+      auto call = send(one, 7, "old-definition");
+      KJ_REQUIRE(log.reserveObject(one.identity, "d0", 7, "new-definition").code == "DO_VERSION_DRAINING");
+      call.neverSent();
+      send(one, 7, "new-definition").neverSent();
+      send(one, 7, "old-definition").neverSent();
       KJ_REQUIRE(untouched(one.object));
     }
     { // Moves. Only the last owner gives the place back, and only once.
@@ -2337,113 +2350,107 @@ struct DurableLogChannelTest {
       const auto two = subject();
       auto first = reserve(one, 7);
       Hold call = kj::mv(first);
-      first.sent();
+      first.neverSent();
       first.finish();
-      KJ_REQUIRE(one.object.holders.at("d0-7").requests == 1 && one.object.dispatchPending == Pending::HELD);
+      KJ_REQUIRE(one.object.holders.at("d0-7").requests == 1 && one.object.dispatchPending == 1);
       call = reserve(two, 7);
       KJ_REQUIRE(untouched(one.object) && two.object.holders.at("d0-7").requests == 1);
       auto other = reserve(two, 7);
-      call.finish();
-      call.finish();
-      KJ_REQUIRE(two.object.holders.at("d0-7").requests == 1);
-      other.finish();
+      call.neverSent();
+      call.neverSent();
+      KJ_REQUIRE(two.object.holders.at("d0-7").requests == 1 && two.object.dispatchPending == 1);
+      other.neverSent();
       KJ_REQUIRE(untouched(two.object));
     }
-    { // Two requests that are not sent.
+    { // Two requests that never left.
       const auto one = subject();
       auto& object = one.object;
-      auto first = reserve(one, 7);
-      auto second = reserve(one, 7);
-      first.finish();
-      KJ_REQUIRE(object.dispatchedChannel == "d0-7" && object.dispatchPending == Pending::HELD && object.cacheOpen);
+      auto first = send(one, 7);
+      auto second = send(one, 7);
+      first.neverSent();
+      KJ_REQUIRE(object.dispatchedChannel == "d0-7" && object.dispatchPending == 1 && object.cacheOpen);
       KJ_REQUIRE(refused(one, 8), "the other request still holds the object");
-      second.finish();
+      second.neverSent();
       KJ_REQUIRE(untouched(object));
     }
-    { // A request that was sent and has not opened the files yet, and one that is not sent.
+    { // One that never left, before and after one that did.
       const auto one = subject();
       auto& object = one.object;
-      auto first = reserve(one, 7);
-      auto unused = reserve(one, 7);
-      first.sent();
-      unused.finish();
-      KJ_REQUIRE(object.holders.at("d0-7").requests == 1 && object.dispatchPending == Pending::SENT);
-      first.finish();
-      reserve(one, 7).finish();
-      KJ_REQUIRE(object.holders.empty() && object.dispatchPending == Pending::SENT && object.cacheOpen,
-          "the open of the first request is still on its way");
+      auto before = send(one, 7);
+      auto call = send(one, 7);
+      auto after = send(one, 7);
+      before.neverSent();
+      KJ_REQUIRE(object.holders.at("d0-7").requests == 2 && object.dispatchPending == 2);
+      call.finish();
+      after.neverSent();
+      KJ_REQUIRE(object.holders.empty() && object.dispatchPending == 1 && object.cacheOpen && refused(one, 8),
+          "the open of the request that left is still on its way");
       open(object, "d0-7");
     }
-    { // The files are open, and then closed while the request that opened them goes on.
+    { // The generation opens and closes the files for others before the request is known never to have left.
       const auto one = subject();
       auto& object = one.object;
-      auto first = reserve(one, 7);
-      first.sent();
+      auto unused = send(one, 7, "old-definition");
+      auto first = send(one, 7, "old-definition");
       open(object, "d0-7");
-      reserve(one, 7).finish();
-      KJ_REQUIRE(object.dispatchedChannel == "d0-7" && object.cacheOpen && object.facets.at(0).open);
-      auto second = reserve(one, 7);
-      second.sent();
-      KJ_REQUIRE(object.dispatchPending == Pending::NO, "the files are open already");
+      first.finish();
+      close(object, "d0-7");
+      auto second = send(one, 7, "old-definition");
+      unused.neverSent();
       second.finish();
+      KJ_REQUIRE(object.holders.empty() && object.dispatchPending == 1);
+      KJ_REQUIRE(log.reserveObject(one.identity, "d0", 7, "new-definition").code == "DO_VERSION_DRAINING",
+          "the open of the second request is still on its way");
+      open(object, "d0-7");
+    }
+    { // The files are open, and then closed.
+      const auto one = subject();
+      auto& object = one.object;
+      auto first = send(one, 7);
+      open(object, "d0-7");
+      auto unused = send(one, 7);
+      KJ_REQUIRE(object.dispatchPending == 0, "the files are open already");
+      unused.neverSent();
+      KJ_REQUIRE(object.dispatchedChannel == "d0-7" && object.cacheOpen && object.facets.at(0).open);
+      first.finish();
       close(object, "d0-7");
       KJ_REQUIRE(!object.cacheOpen);
-      auto unused = reserve(one, 7);
-      KJ_REQUIRE(object.dispatchPending == Pending::HELD && object.cacheOpen);
-      unused.finish();
-      KJ_REQUIRE(object.dispatchPending == Pending::NO && !object.cacheOpen && object.dispatchedChannel == "d0-7");
+      unused = send(one, 7);
+      KJ_REQUIRE(object.dispatchPending == 1 && object.cacheOpen);
+      unused.neverSent();
+      KJ_REQUIRE(object.dispatchPending == 0 && !object.cacheOpen && object.dispatchedChannel == "d0-7");
       open(object, "d0-7"); // The generation knows the object and may open the files again by itself.
     }
-    { // The files are open at the reservation, and the generation closes them before the request is sent.
+    { // A rebuild waits for a request that may arrive, and for nothing after it is known never to have left.
       const auto one = subject();
       auto& object = one.object;
-      auto first = reserve(one, 7, "old-definition");
-      first.sent();
+      auto first = send(one, 7);
       open(object, "d0-7");
       first.finish();
-      auto call = reserve(one, 7, "old-definition");
-      close(object, "d0-7");
-      KJ_REQUIRE(object.dispatchPending == Pending::NO && refused(one, 8));
-      call.sent();
-      KJ_REQUIRE(object.dispatchPending == Pending::SENT, "the request has to open the files again");
-      call.finish();
-      KJ_REQUIRE(object.holders.empty() && object.dispatchPending == Pending::SENT);
-      KJ_REQUIRE(log.reserveObject(one.identity, "d0", 7, "new-definition").code == "DO_VERSION_DRAINING",
-          "the open of the request that ended is still on its way");
-      open(object, "d0-7");
-      KJ_REQUIRE(object.dispatchPending == Pending::NO && object.cacheOpen);
-    }
-    { // A rebuild waits for a request that may be sent, and for nothing after it was given back.
-      const auto one = subject();
-      auto& object = one.object;
-      auto first = reserve(one, 7);
-      first.sent();
-      open(object, "d0-7");
-      first.finish();
-      auto unused = reserve(one, 7);
+      auto unused = send(one, 7);
       object.state = DurableLog::ObjectState::REBUILDING;
       auto closing = log.closeThreadedObject(object.objectName);
       KJ_REQUIRE(!closing.poll(io.waitScope));
       close(object, "d0-7");
       clock.advanceTo(clock.now() + 10 * kj::MILLISECONDS);
-      KJ_REQUIRE(!closing.poll(io.waitScope), "the reserved request may still reach the generation");
-      unused.finish();
+      KJ_REQUIRE(!closing.poll(io.waitScope), "the request may still reach the generation");
+      unused.neverSent();
       clock.advanceTo(clock.now() + 10 * kj::MILLISECONDS);
       KJ_REQUIRE(closing.poll(io.waitScope) && closing.wait(io.waitScope));
     }
-    { // The shard is lost before the request is sent.
+    { // The shard is lost in the meantime.
       const auto one = subject();
       const auto two = subject();
-      auto call = reserve(one, 7);
-      auto late = reserve(two, 7);
+      auto call = send(one, 7);
+      auto late = send(two, 7);
       for (const auto* each : {&one, &two}) {
         log.fenceOwner(ns, each->identity.shard, 1, "test", false);
         KJ_REQUIRE(log.reserveObject(each->identity, "d0", 7).code == "DO_SHARD_EPOCH_MISMATCH");
       }
       const auto writes = log.positionWrites;
-      call.finish();
+      call.neverSent();
       KJ_REQUIRE(one.object.holders.empty() && one.object.dispatchedChannel.empty() &&
-          one.object.dispatchPending == Pending::NO && log.positionWrites == writes,
+          one.object.dispatchPending == 0 && log.positionWrites == writes,
           "the files of an object that is not this node's any more are left alone");
       // The node takes the shard again. One hold of the first epoch is still out.
       Subject again[] = {one, two};
@@ -2452,41 +2459,38 @@ struct DurableLogChannelTest {
         each.object.state = DurableLog::ObjectState::LOCAL;
         each.object.cacheOpen = false;
       }
-      reserve(again[0], 8).finish();
-      auto next = reserve(again[1], 7);
-      next.sent();
-      late.finish();
-      KJ_REQUIRE(two.object.holders.at("d0-7").requests == 1 && two.object.dispatchPending == Pending::SENT);
+      send(again[0], 8).neverSent();
+      auto next = send(again[1], 7);
+      late.neverSent();
+      KJ_REQUIRE(two.object.holders.at("d0-7").requests == 1 && two.object.dispatchPending == 1);
       open(two.object, "d0-7");
     }
-    { // The process ends before the request is sent.
+    { // The process ends in the meantime.
       attach(9);
       const auto one = subject();
       const auto two = subject();
       const auto three = subject();
-      auto call = reserve(one, 9);
-      auto late = reserve(two, 9);
-      auto lateSent = reserve(three, 9);
+      auto call = send(one, 9);
+      auto late = send(two, 9);
+      auto lateSent = send(three, 9);
       log.channelEnded(log.channels.at("d0-9"), "test channel EOF");
       KJ_REQUIRE(log.reserveObject(one.identity, "d0", 9).channelMissing);
-      KJ_REQUIRE(refused(one, 8), "the hold keeps the object until it is given back");
-      call.finish();
+      KJ_REQUIRE(refused(one, 8), "the request keeps the object until its end is known");
+      call.neverSent();
       KJ_REQUIRE(untouched(one.object));
-      reserve(one, 8).finish();
-      // The process pool reaps the generation; the objects go on to the next one before the other holds come back.
+      send(one, 8).neverSent();
+      // The process pool reaps the generation; the objects go on to the next one before the other holds end.
       log.closeChannel("d0-9");
       children.erase("d0-9");
-      auto next = reserve(two, 8);
-      late.finish();
-      KJ_REQUIRE(two.object.dispatchedChannel == "d0-8" && two.object.dispatchPending == Pending::HELD &&
+      auto next = send(two, 8);
+      late.neverSent();
+      KJ_REQUIRE(two.object.dispatchedChannel == "d0-8" && two.object.dispatchPending == 1 &&
           two.object.holders.size() == 1 && two.object.cacheOpen);
-      next.sent();
       open(two.object, "d0-8");
-      auto other = reserve(three, 8);
-      lateSent.sent();
-      KJ_REQUIRE(three.object.dispatchPending == Pending::HELD);
+      auto other = send(three, 8);
       lateSent.finish();
-      other.finish();
+      KJ_REQUIRE(three.object.dispatchPending == 1);
+      other.neverSent();
       KJ_REQUIRE(untouched(three.object));
     }
     { // A refusal registers nothing.
@@ -2497,6 +2501,28 @@ struct DurableLogChannelTest {
       answer.hold.sent();
       answer.hold.finish();
       KJ_REQUIRE(untouched(one.object) && one.object.lastAccessMs == 0);
+    }
+    { // Neither does a reservation that fails half-way.
+      const auto one = subject();
+      auto& object = one.object;
+      auto call = send(one, 7);
+      uint32_t failures = 0;
+      for (bool done = false; !done;) {
+        std::optional<DurableLog::ObjectReservation> answer;
+        failAllocation = failures + 1;
+        try {
+          answer.emplace(log.reserveObject(one.identity, "d0", 7));
+        } catch (const std::bad_alloc&) {
+          ++failures;
+        }
+        done = std::exchange(failAllocation, 0) != 0;
+        KJ_REQUIRE(done == answer.has_value());
+        KJ_REQUIRE(object.holders.at("d0-7").requests == 1 + done && object.dispatchPending == 1u + done, failures);
+      }
+      KJ_REQUIRE(failures >= 3, "the check, the registration and the hold all need memory", failures);
+      KJ_REQUIRE(object.holders.at("d0-7").requests == 1);
+      call.neverSent();
+      KJ_REQUIRE(untouched(object));
     }
   }
 

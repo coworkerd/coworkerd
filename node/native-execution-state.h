@@ -68,10 +68,11 @@ struct NativeExecutionState {
   NativeExecutionState(std::string invocationId, uint64_t generation,
       std::shared_ptr<NativeInvocationOutcomes> outcomes, bool ordinaryCpuHeadroom,
       std::shared_ptr<NativeExecutionLifetime> lifetime, std::function<void()> admitted,
-      std::function<void(const NativeOpenSnapshot&)> outcomesChanged = {})
+      std::function<void(const NativeOpenSnapshot&)> outcomesChanged = {},
+      std::function<void()> neverSent = {})
       : invocationId(std::move(invocationId)), generation(generation), nativeOutcomes(std::move(outcomes)),
         ordinaryCpuHeadroom(ordinaryCpuHeadroom), lifetime(std::move(lifetime)),
-        admitted(std::move(admitted)), outcomesChanged(std::move(outcomesChanged)) {}
+        admitted(std::move(admitted)), outcomesChanged(std::move(outcomesChanged)), neverSent(std::move(neverSent)) {}
 
   const std::string invocationId;
   const uint64_t generation;
@@ -79,6 +80,7 @@ struct NativeExecutionState {
   const bool ordinaryCpuHeadroom;
   const std::shared_ptr<NativeExecutionLifetime> lifetime;
   void noteNativeAdmitted() const { if (admitted) admitted(); }
+  void noteNeverSent() const { if (neverSent) neverSent(); }
   // Receipt observation may outlive the waiting request/operation. Retain only
   // owner-local diagnostic storage and its value publisher, not lifecycle state
   // or a ProcessCall. Both creation and use remain on the transport owner.
@@ -90,6 +92,7 @@ struct NativeExecutionState {
 private:
   const std::function<void()> admitted;
   const std::function<void(const NativeOpenSnapshot&)> outcomesChanged;
+  const std::function<void()> neverSent;
 };
 
 }  // namespace coworkerd
