@@ -336,6 +336,8 @@ export class Cluster {
     this.built = true;
     console.log(`Starting Compose project ${this.project}`);
     this.started = true;
+    // The time limit of the start covers the containers, not the download of their images.
+    await this.compose(['pull', '--quiet', '--policy', 'missing'], { timeout: 600000 });
     this.startedAt = Date.now();
     await this.compose(['up', '-d', '--wait', '--wait-timeout', '120'], { timeout: 180000 });
     await Promise.all([...this.nodes, 'apiserver'].map(service => this.refreshUrl(service)));
