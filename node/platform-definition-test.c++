@@ -13,6 +13,8 @@ int main() {
   setenv("COWORKERD_TEST_ABANDON_PREPARATION", "alpha/test", 1);
   setenv("COWORKERD_TEST_ABANDON_TRACKED_PREPARATION", "alpha/test", 1);
   setenv("COWORKERD_TEST_ABANDON_RELEASED_PREPARATION", "alpha/test", 1);
+  setenv("COWORKERD_TEST_CONTROL_GATE", "/unused-control-gate", 1);
+  KJ_REQUIRE(!pauseControlForTest(), "the release executable cannot pause its CONTROL thread");
   const auto installed = loadPlatformDefinitions();
   KJ_REQUIRE(installed.dispatchGenerationWorkerForTest.empty(),
       "the release executable ignores the dispatch-generation fixture");

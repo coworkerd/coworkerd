@@ -11494,6 +11494,10 @@ private:
       server.managementRefused("ingress", method, url, refused);
       co_return co_await sendUnauthorized(response, headerTable);
     }
+    if (method == kj::HttpMethod::POST && url == "/__coworkerd/test-control-pause" &&
+        coworkerd::pauseControlForTest()) {
+      co_return co_await sendText(response, 200, "OK", "resumed\n", "text/plain");
+    }
     if (url == "/__coworkerd/probe") {
       // Liveness: the process serves, whatever its readiness or drain.
       co_return co_await sendText(response, 200, "OK", "alive\n", "text/plain");

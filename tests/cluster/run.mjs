@@ -36,6 +36,7 @@ import { forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWe
   from './parked-websocket.mjs';
 import { acceptingNativeHttp } from './accepting-native-http.mjs';
 import { acceptingNativeExit } from './accepting-native-exit.mjs';
+import { acceptingControlStall } from './accepting-control-stall.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
@@ -179,6 +180,16 @@ function defaultSuites() {
       nodeEnvironment: node => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
         COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: node === 'node-1' || node === 'node-2' ? 950 : 949 }),
     } },
+    ...[0, 1, 2, 4].map(loops => ({
+      selected: [[`accepting-control-stall-${loops}`, cluster => acceptingControlStall(cluster, loops)]],
+      options: {
+        singleNode: true, platformFixture: () => [],
+        configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,
+          processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops),
+          COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
+      },
+    })),
     { selected: [['accepting-placement-exit', acceptingNativeExit]], options: {
       singleNode: true,
       configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,
