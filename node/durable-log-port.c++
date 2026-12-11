@@ -1,5 +1,6 @@
 #include "durable-log-port.h"
 
+#include "event-loop-trace.h"
 #include "support.h"
 
 #include <iostream>
@@ -300,6 +301,12 @@ kj::Promise<std::optional<DurableLog::SocketOpenAuthority>> DurableLogPort::auth
   });
 }
 
+kj::Promise<std::vector<std::string>> DurableLogPort::closeNamespaces(std::vector<std::string> namespaces) {
+  return askThrough<std::vector<std::string>>(toLog, toControl, [this, namespaces = std::move(namespaces)]() {
+    return durableLog.drainThreadedNamespaces(namespaces);
+  });
+}
+
 void DurableLogPort::channelOpened(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd) {
   toLog->send([this, processId, generation, nodeEnd = kj::mv(nodeEnd)]() mutable {
     durableLog.openChannel(processId, generation, kj::mv(nodeEnd));
@@ -312,6 +319,21 @@ kj::Promise<void> DurableLogPort::processEnded(const std::string& processId) {
 
 kj::Promise<void> DurableLogPort::drainChannel(const std::string& processId) {
   return askThrough<void>(toLog, toControl, [this, processId]() { return durableLog.drainChannel(processId); });
+}
+
+kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {
+  return askThrough<std::string>(toLog, toControl, [this, alarms = std::move(alarms)]() {
+    eventLoopTrace::Span trace(eventLoopTrace::STATE_JSON);
+    auto section = durableLog.json(alarms);
+    trace.finish(section.size());
+    return section;
+  });
+}
+
+kj::Promise<std::string> DurableLogPort::memoryJson(size_t reportedAlarms, size_t scheduledAlarms) {
+  return askThrough<std::string>(toLog, toControl, [this, reportedAlarms, scheduledAlarms]() {
+    return durableLog.memoryJson(reportedAlarms, scheduledAlarms);
+  });
 }
 
 void DurableLogPort::taskFailed(kj::Exception&& error) {

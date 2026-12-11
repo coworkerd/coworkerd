@@ -1577,7 +1577,8 @@ public:
   // process writes -- each row carries the limit it was measured against -- and the largest memory limit to
   // size a new generation's process-wide WebAssembly memory cap.
   ProcessPool::WorkerLimitsView workerLimits;
-  std::function<void()> rootMaintenance;
+  std::function<kj::Promise<void>()> rootMaintenance;
+  bool maintainingRoots = false;
   std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnation;
   std::function<void()> summaryChangeCallback;
   double nextRootMaintenance = 0;
@@ -2900,7 +2901,9 @@ public:
     // In particular consume terminal reports from grants abandoned before open,
     // even when no subsequent request or state query arrives.
     nativeStarts->drain();
-    if (rootMaintenance) rootMaintenance();
+    if (!rootMaintenance || maintainingRoots) return;
+    maintainingRoots = true;
+    tasks.add(rootMaintenance().attach(kj::defer([this]() { maintainingRoots = false; })));
   }
   // Applies the generation's newly read limit events to the counters.
   void applyEvents(Slot& s, ProcessGeneration& p) {
@@ -3950,7 +3953,7 @@ std::string ProcessPool::quarantineReadinessJson() const {
 uint32_t ProcessPool::cpuLimitMs() const { return impl->config.cpuLimitMs; }
 uint32_t ProcessPool::memoryLimitMiB() const { return impl->config.memoryLimitMiB; }
 void ProcessPool::setWorkerLimits(WorkerLimitsView view) { impl->workerLimits = std::move(view); }
-void ProcessPool::setRootMaintenance(std::function<void()> maintain) {
+void ProcessPool::setRootMaintenance(std::function<kj::Promise<void>()> maintain) {
   impl->rootMaintenance = std::move(maintain);
 }
 void ProcessPool::setExecutionIncarnation(std::shared_ptr<const ExecutionIncarnationPublication> incarnation) {

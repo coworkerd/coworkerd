@@ -3425,6 +3425,41 @@ struct DurableLogChannelTest {
       log.rebuilding.erase(name);
       port.waitForAlarmRebuild(identity).wait(io.waitScope);
     }
+    { // A namespace that is being deleted. What the answer says holds from the catalog on that was set before.
+      const auto catalog = [&](const char* status) {
+        port.setCatalog({std::make_shared<const DeploymentState::NamespaceOwners>(DeploymentState::NamespaceOwners{
+            {ns, {.tenant = "tenant", .className = "Room", .status = status}}}), {}});
+      };
+      // Whether the process may write to what it opened last, by the replies to it since the last look.
+      const auto mayWrite = [&] {
+        settle();
+        std::string replies(4096, '\0');
+        const auto size = ::recv(processes.at(0), replies.data(), replies.size(), MSG_DONTWAIT);
+        KJ_REQUIRE(size > 0 && size_t(size) < replies.size());
+        std::optional<bool> answer;
+        for (size_t at = 0; at < size_t(size); at += 4 + uint8_t(replies[at]) + (uint8_t(replies[at + 1]) << 8))
+          if (replies[at + 4] == '\x07') answer = replies[at + 13] == '\0';
+        KJ_REQUIRE(answer.has_value());
+        return *answer;
+      };
+      auto hold = reserve(7);
+      open("d0-7");
+      KJ_REQUIRE(mayWrite());
+      catalog("deleting");
+      KJ_REQUIRE(port.closeNamespaces({ns}).wait(io.waitScope).empty());
+      close("d0-7");
+      hold = {};
+      KJ_REQUIRE(port.closeNamespaces({ns, std::string(64, '9')}).wait(io.waitScope).size() == 2);
+      open("d0-7");
+      KJ_REQUIRE(!mayWrite(), "what is opened after the answer is closed again unused");
+      close("d0-7");
+      catalog("active");
+      const auto closed = port.closeNamespaces({ns}).wait(io.waitScope);
+      open("d0-7");
+      KJ_REQUIRE(mayWrite() && closed == std::vector<std::string>{ns}, "the answer held for the earlier catalog only");
+      close("d0-7");
+      fresh();
+    }
     { // A shard that leaves.
       auto hold = reserve(7);
       port.shardGone(ns, 0, 1, "test", 0);

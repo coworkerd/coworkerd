@@ -4130,8 +4130,10 @@ public:
     uint64_t index = 0;
     for (const auto& [name, section] : stateSections) {
       const auto partStart = coworkerd::eventLoopTrace::trace ? output.tellp() : std::streampos{};
+      // The durable log answers in a later turn: its span holds whatever ran until then (STATE_JSON is its own).
       coworkerd::eventLoopTrace::Span partTrace(coworkerd::eventLoopTrace::STATE_SECTION_BASE + index++);
-      output << ",\"" << name << "\":" << section();
+      const auto part = co_await section();
+      output << ",\"" << name << "\":" << part;
       if (coworkerd::eventLoopTrace::trace) partTrace.finish(static_cast<uint64_t>(output.tellp() - partStart));
       co_await timer.afterDelay(1 * kj::MICROSECONDS);
     }
@@ -4145,11 +4147,12 @@ public:
   }
 
   // Sections the state endpoint appends after the ones above, each from its own part of the node (egress,
-  // peerAuth, storage).
-  void addStateSection(std::string name, std::function<std::string()> section) {
+  // peerAuth, storage). The durable log is asked for its one.
+  using StateSection = std::function<kj::Promise<std::string>()>;
+  void addStateSection(std::string name, StateSection section) {
     stateSections.emplace_back(std::move(name), std::move(section));
   }
-  std::vector<std::pair<std::string, std::function<std::string()>>> stateSections;
+  std::vector<std::pair<std::string, StateSection>> stateSections;
   void setDaemonMemory(std::function<kj::Promise<std::string>()> section) { daemonMemory = std::move(section); }
   bool buildingState = false;
   std::function<kj::Promise<std::string>()> daemonMemory;
@@ -13182,13 +13185,13 @@ int run(Launch launch) {
   auto publishCatalog = [&logPort, &desiredState, &tenantView,
       published = std::optional<std::pair<uint64_t, uint64_t>>()]() mutable {
     const std::pair current{desiredState->state().namespaceEpoch(), tenantView.epoch()};
-    if (published == current) return;
-    logPort.setCatalog({desiredState->state().namespaceOwners(), tenantView.storageQuotas()});
+    if (published != current) logPort.setCatalog({desiredState->state().namespaceOwners(), tenantView.storageQuotas()});
     published = current;
+    return current;
   };
   publishCatalog();
   server.addStateSection("durableShards", [&shards]() { return shards.json(); });
-  server.addStateSection("durableLog", [&durableLog, &alarmSchedule]() { return durableLog.json(alarmSchedule.json()); });
+  server.addStateSection("durableLog", [&logPort, &alarmSchedule]() { return logPort.stateJson(alarmSchedule.json()); });
   // Control-plane addresses read alongside members/ in the object store, beside the members' and this node's own.
   coworkerd::EgressService egress(egressConfig, server.placementConfig().serverId, io.provider->getNetwork(), timer, *headerTable,
       [&membership, &ownEndpoints]() {
@@ -13225,13 +13228,12 @@ int run(Launch launch) {
   server.addStateSection("controlPlane", [&membership]() { return membership->view().controlPlanes.json(monotonicTimeMs()); });
   server.addStateSection("peerAuth", [&peerAuth]() { return peerAuth.json(); });
   server.addStateSection("peerTransport", [&peerForwarder]() { return peerForwarder.messageCountsJson(); });
-  server.setDaemonMemory([&durableLog, &alarmSchedule, &membership, &tenantUsage, &peerAuth, &runtime, &server, &timer, &memory]()
+  server.setDaemonMemory([&logPort, &alarmSchedule, &membership, &tenantUsage, &peerAuth, &runtime, &server, &timer, &memory]()
       -> kj::Promise<std::string> {
-    std::string containers;
+    auto containers = "{\"durableLog\":" + co_await logPort.memoryJson(alarmSchedule.reportedCount(), alarmSchedule.scheduledCount());
     {
       coworkerd::eventLoopTrace::Span trace(coworkerd::eventLoopTrace::STATE_MEMORY);
-      containers = "{\"durableLog\":" + durableLog.memoryJson(alarmSchedule.reportedCount(), alarmSchedule.scheduledCount()) +
-          ",\"membership\":{\"members\":{\"entries\":" + std::to_string(membership->view().members.size()) + "}}" +
+      containers += ",\"membership\":{\"members\":{\"entries\":" + std::to_string(membership->view().members.size()) + "}}" +
           ",\"usage\":" + tenantUsage.memoryJson() + ",\"peerAuth\":" + peerAuth.memoryJson();
     }
     co_await timer.afterDelay(1 * kj::MICROSECONDS);
@@ -13261,14 +13263,14 @@ int run(Launch launch) {
   runtime.setRetiring([&server](const std::string& processId, uint64_t generation) {
     return server.webSockets().goAwayGeneration(processId, generation, "rotation");
   });
-  runtime.setRootMaintenance([&server, &durableLog, &publishCatalog]() {
-    auto pending = server.rootMaintenanceRequest();
-    if (pending && !pending->empty()) {
-      // The answer relies on the log refusing every further open of these.
-      publishCatalog();
-      server.webSockets().goAwayNamespaces(*pending);
-      server.rootsMaintained(durableLog.drainThreadedNamespaces(*pending));
-    }
+  runtime.setRootMaintenance([&server, &logPort, &publishCatalog]() -> kj::Promise<void> {
+    const auto pending = server.rootMaintenanceRequest();
+    if (!pending || pending->empty()) co_return;
+    // The answer relies on the log refusing every further open of these: it holds for the catalog that the log had.
+    const auto asked = publishCatalog();
+    server.webSockets().goAwayNamespaces(*pending);
+    const auto closed = co_await logPort.closeNamespaces(*pending);
+    if (publishCatalog() == asked) server.rootsMaintained(closed);
   });
   server.addStateSection("webSockets", [&server]() { return server.webSockets().json(); });
   server.addStateSection("readiness", [&server, &runtime]() {

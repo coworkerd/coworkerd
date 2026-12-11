@@ -143,6 +143,9 @@ public:
   void objectFailed(std::string namespaceId, std::string objectId, uint64_t shardEpoch, std::string kind, std::string reason);
   kj::Promise<std::optional<DurableLog::SocketOpenAuthority>> authorizeSocketOpen(DurableLog::ObjectIdentity object,
       uint64_t generation, uint64_t openId);
+  // Asks the processes to close the objects of these namespaces, and answers which of them are closed everywhere.
+  // While the catalog that was set before the question does not name them as active, nothing more is written there.
+  kj::Promise<std::vector<std::string>> closeNamespaces(std::vector<std::string> namespaces);
 
   // ---- The durable processes (DurableLog) ----
   // Told in the turn in which the process is started, before anything is asked about it.
@@ -153,6 +156,10 @@ public:
 
   // A heartbeat of the current epoch settled: confirmations that waited for it are judged again.
   void leaseSettled() { heartbeatSettled.raise(); }
+
+  // ---- The node's state (DurableLog::json, DurableLog::memoryJson) ----
+  kj::Promise<std::string> stateJson(std::string alarms);
+  kj::Promise<std::string> memoryJson(size_t reportedAlarms, size_t scheduledAlarms);
 
 private:
   friend struct DurableLogChannelTest;
