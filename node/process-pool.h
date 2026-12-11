@@ -84,6 +84,7 @@ private:
   bool durableResponseComplete = false;
   NativeExecutionLifetime nativeLifetime;
   std::shared_ptr<ExecutionClientState> clientState;
+  std::weak_ptr<ControlNativeExecution<ProcessCall>> direct;
 };
 
 // The Server and its workerd processes talk only over descriptors the Server creates. Each
@@ -189,10 +190,14 @@ public:
   std::string quarantineShard(const std::string& tenant) const;
   // Control-only accounting before an owned grant leaves this owner. This does
   // not create a socket/capability or mark an attempt as submitted.
-  void trackExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant);
+  void trackExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant,
+      const std::string* localDefinition = nullptr);
   std::optional<NativeStartReports::Sender> reserveNativeStart(
       const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration);
-  void bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks);
+  std::shared_ptr<ControlNativeExecution<ProcessCall>> prepareDirectExecution(
+      const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration);
+  void bindExecutionHttp(const ExecutionGrant& grant, ExecutionHttpCallbacks callbacks);
+  void cancelDirectExecution(std::shared_ptr<ControlNativeExecution<ProcessCall>> owner) noexcept;
   // CONTROL-only: consume already-published native facts before interpreting a
   // transport failure. Does not poll the transport or create retry authority.
   void drainExecutionReports();
@@ -201,7 +206,7 @@ public:
   // it neither creates a capability nor submits a native attempt.
   void claimTrackedExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant,
       std::shared_ptr<RequestLease> requestLease);
-  // Existing CONTROL-local consumer after the same claim used by handoff.
+  // CONTROL fallback for a mailbox grant after the same claim used by handoff.
   OpenEvent openClaimedExecution(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps = {},
       std::shared_ptr<RequestLease> requestLease = {});

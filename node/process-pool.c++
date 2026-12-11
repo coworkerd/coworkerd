@@ -1,3 +1,4 @@
+#include "control-native-execution.h"
 #include "process-culprit.h"
 #include "process-pool.h"
 #include "native-resource-plan.h"
@@ -1241,6 +1242,7 @@ std::shared_ptr<const ExecutionDestination> ProcessCall::executionDestination() 
 }
 void ProcessCall::setWebSocketUpgraded(bool upgraded) {
   if (clientState) clientState->setWebSocketUpgraded(upgraded);
+  else if (auto local = direct.lock()) local->lifetime.upgradedToWebSocket = upgraded;
   else nativeLifetime.upgradedToWebSocket = upgraded;
 }
 void ProcessCall::noteNativeAdmitted() const {
@@ -1356,105 +1358,42 @@ template <typename T> uint32_t processClassCode(const T& p) { return p.durable ?
 // This receiver and its weak ProcessCalls remain on CONTROL. Transport sources
 // know only their reserved identities/values, not this map or its callbacks.
 class ControlNativeStarts {
-  struct Pending {
-    ExecutionReturnId id;
-    std::weak_ptr<ProcessCall> call;
-    std::weak_ptr<NativeInvocationOutcomes> outcomes;
-    bool submitted = false, admitted = false, refused = false;
-    RequestLeaseEvents leaseEvents;
-    std::shared_ptr<RequestLease> requestLease;
-    ExecutionHttpEvents httpEvents;
-    ExecutionHttpCallbacks httpCallbacks;
-    bool httpBound = false;
-  };
+  using Owner = ControlNativeExecution<ProcessCall>;
 public:
   explicit ControlNativeStarts(std::shared_ptr<NativeExecutionByteBudget> memory): reports(std::move(memory)) {}
   std::optional<NativeStartReports::Sender> reserve(const std::shared_ptr<ProcessCall>& call, uint64_t lease) {
-    auto sender = reports.reserve(call->invocationSequence, lease, call->generation, sizeof(Pending) + 256);
+    auto sender = reports.reserve(call->invocationSequence, lease, call->generation, sizeof(Owner) + 256);
     if (!sender) return {};
     const auto id = sender->identity();
-    // If allocation throws, sender destruction still queues a terminal record;
-    // drain discards the unbound report and releases its reservation.
-    pending.emplace(id.ticket, Pending{id, call, call->nativeOutcomes});
+    pending.emplace(id.ticket, std::make_shared<Owner>(id, call));
     return sender;
   }
-  void bindRequestLease(ExecutionReturnId id, std::shared_ptr<RequestLease> lease) {
+  std::shared_ptr<Owner> find(ExecutionReturnId id) {
     auto found = pending.find(id.ticket);
-    KJ_REQUIRE(found != pending.end() && found->second.id == id && !found->second.requestLease,
-        "request lease must bind to its reserved operation before native open");
-    found->second.requestLease = std::move(lease);
+    KJ_REQUIRE(found != pending.end() && found->second->id == id,
+        "native callback must bind to its reserved operation");
+    return found->second;
+  }
+  void bindRequestLease(ExecutionReturnId id, std::shared_ptr<RequestLease> lease) {
+    find(id)->bindRequestLease(std::move(lease));
   }
   void bindHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks) {
-    auto found = pending.find(id.ticket);
-    KJ_REQUIRE(found != pending.end() && found->second.id == id && !found->second.httpBound,
-        "HTTP admission must bind once to its exact reserved execution");
-    found->second.httpBound = true;
-    found->second.httpCallbacks = std::move(callbacks);
+    find(id)->bindHttp(std::move(callbacks));
   }
   void drain() {
     while (auto update = reports.take()) {
       auto found = pending.find(update->id.ticket);
       if (found == pending.end()) continue;
-      KJ_ASSERT(found->second.id == update->id);
-      const bool submitted = found->second.submitted, admitted = found->second.admitted;
-      const bool refused = found->second.refused;
-      const auto priorLeaseEvents = found->second.leaseEvents;
-      const auto priorHttpEvents = found->second.httpEvents;
-      auto httpCallbacks = found->second.httpCallbacks;
-      auto requestLease = found->second.requestLease;
-      auto call = found->second.call.lock();
-      auto outcomes = found->second.outcomes.lock();
-      found->second.submitted = update->report.submitted;
-      found->second.admitted = update->report.admitted;
-      found->second.refused = update->report.refusal != PreExecutionRefusal::NONE;
-      found->second.leaseEvents = update->report.leaseEvents;
-      found->second.httpEvents = update->report.httpEvents;
-      // After HTTP release there can still be a child-held budget or a late
-      // receipt. Neither needs to pin the CONTROL admission slot/ProcessCall.
-      // Retain only the weak diagnostics above for subsequent HTTP outcomes.
-      if (update->report.httpEvents.requestFinished) found->second.httpCallbacks = {};
+      auto owner = found->second;
+      KJ_ASSERT(owner->id == update->id);
       if (update->terminal) pending.erase(found);
-      // Execution diagnostics can outlive ProcessCall (for example, a receipt
-      // arriving after its caller timed out). Never overwrite response-owned
-      // httpStatus/resultUncertain with transport defaults or a delayed reply.
-      if (outcomes && update->report.hasOutcomes)
-        static_cast<NativeOpenSnapshot&>(*outcomes) = update->report.outcomes;
-      // The tree lease can outlive its ProcessCall. Preserve the producer's
-      // deadline even if CONTROL did not consume until after call destruction.
-      if (requestLease) update->report.leaseEvents.apply(*requestLease, priorLeaseEvents);
-      // A preparation may be withdrawn before trackExecution(), including a
-      // reservation whose later allocation failed. Its terminal report only
-      // releases reserved storage; it is not a native execution refusal.
-      if (call && !call->hasExecutionTracking()) {
-        KJ_ASSERT(update->terminal && !update->report.submitted && !update->report.admitted &&
-            update->report.refusal == PreExecutionRefusal::NONE,
-            "untracked preparation published native execution facts");
-        call->discardUntrackedPreparation();
-      }
-      if (call && call->hasExecutionTracking()) {
-        KJ_ASSERT(call->invocationSequence == update->id.invocationSequence &&
-            call->generation == update->id.processGeneration);
-        if (update->report.submitted && !submitted) call->noteNativeSubmitted();
-        if (update->report.admitted && !admitted) call->noteNativeAdmitted();
-        if (update->report.refusal != PreExecutionRefusal::NONE && !refused)
-          call->noteNativeRefused(update->report.refusal, update->report.refusalMessage());
-        else if (update->terminal && !update->report.submitted && !refused)
-          call->noteNativeRefused(PreExecutionRefusal::CAPACITY, "node execution preparation capacity");
-      }
-      // Apply submission/refusal before releasing admission, including when a
-      // slow CONTROL consumes all facts together. These callbacks never leave
-      // CONTROL; the transport holds only the precharged value publisher.
-      update->report.httpEvents.apply(priorHttpEvents, httpCallbacks);
-      if (outcomes && outcomes->httpStatus == 0 && update->report.httpEvents.status != 0) {
-        outcomes->httpStatus = update->report.httpEvents.status;
-        outcomes->resultUncertain = update->report.httpEvents.platformCode() == "RESULT_UNCERTAIN";
-      }
+      owner->consume(update->report, update->terminal);
     }
   }
   size_t size() const { return pending.size(); }
 private:
   NativeStartReports reports;
-  std::map<uint64_t, Pending> pending;
+  std::map<uint64_t, std::shared_ptr<Owner>> pending;
 };
 
 class ProcessPool::Impl final: public kj::TaskSet::ErrorHandler {
@@ -1657,6 +1596,7 @@ public:
   std::deque<std::string> recentLaunchFailures;
   kj::TaskSet tasks{*this};
   kj::TaskSet pendingAdmissions{*this};
+  std::shared_ptr<int> directCloseLifetime = std::make_shared<int>(0);
   bool stopping = false;
   // Server exit: no rotation starts once shutting down; nothing is started,
   // restarted or rotated once closing.
@@ -1757,6 +1697,7 @@ public:
         << ",\"ignored\":{\"processPool.basePort\":" << this->config.basePort << "}}" << std::endl;
   }
   ~Impl() noexcept(false) {
+    directCloseLifetime.reset();
     stopping = true;
     // SIGKILL is deterministic even when a child is stuck in native or tenant code.
     for (auto& s : slots) eachGeneration(s, [](const auto& p) {
@@ -4133,16 +4074,21 @@ std::vector<SecretDictionary::Residents> ProcessPool::residentPlans() const {
 }
 void ProcessPool::validateExecutionGrant(const std::shared_ptr<ProcessCall>& call,
     const ExecutionGrant& grant) const {
-  KJ_REQUIRE(call != nullptr && grant.matches(call->invocationId, call->invocationSequence, call->processId, call->generation),
+  KJ_REQUIRE(call != nullptr && (grant.direct
+      ? grant.direct->matches(call) && grant.invocationSequence == call->invocationSequence &&
+          grant.processGeneration == call->generation && grant.direct->id.leaseGeneration == grant.leaseGeneration
+      : grant.matches(call->invocationId, call->invocationSequence, call->processId, call->generation)),
       "execution grant does not match its control-loop operation");
   KJ_REQUIRE(grant.destinationMatches() && grant.destination == call->executionDestination(),
       "execution grant names another native destination");
   KJ_REQUIRE(grant.nodeIncarnation != nullptr && grant.nodeIncarnation == impl->executionIncarnation,
       "execution grant names another node incarnation publication");
 }
-void ProcessPool::trackExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant) {
+void ProcessPool::trackExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant,
+    const std::string* localDefinition) {
   validateExecutionGrant(call, grant);
-  beginExecutionTracking(call, grant.definitionHash);
+  KJ_REQUIRE(bool(grant.direct) == (localDefinition != nullptr));
+  beginExecutionTracking(call, localDefinition ? *localDefinition : grant.definitionHash);
   call->trackedLeaseGeneration = grant.leaseGeneration;
 }
 std::optional<NativeStartReports::Sender> ProcessPool::reserveNativeStart(
@@ -4158,8 +4104,25 @@ std::optional<NativeStartReports::Sender> ProcessPool::reserveNativeStart(
 }
 void ProcessPool::drainExecutionReports() { impl->nativeStarts->drain(); }
 size_t ProcessPool::pendingExecutionReports() const { return impl->nativeStarts->size(); }
-void ProcessPool::bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks) {
-  impl->nativeStarts->bindHttp(id, std::move(callbacks));
+std::shared_ptr<ControlNativeExecution<ProcessCall>> ProcessPool::prepareDirectExecution(
+    const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration) {
+  KJ_REQUIRE(call != nullptr && !call->finished && !call->executionTracked && call->direct.expired() && !call->clientState);
+  using Owner = ControlNativeExecution<ProcessCall>;
+  auto memory = std::make_unique<NativeExecutionByteCredit>(impl->sharedMemory,
+      NativeExecutionBytes::ATTEMPT, sizeof(Owner) + 64);
+  if (!memory->isAcquired()) return {};
+  auto owner = std::make_shared<Owner>(ExecutionReturnId{0, call->invocationSequence,
+      leaseGeneration, call->generation}, call);
+  owner->memory = std::move(memory);
+  call->direct = owner;
+  return owner;
+}
+void ProcessPool::cancelDirectExecution(std::shared_ptr<ControlNativeExecution<ProcessCall>> owner) noexcept {
+  ControlNativeExecution<ProcessCall>::cancel(impl->tasks, std::move(owner));
+}
+void ProcessPool::bindExecutionHttp(const ExecutionGrant& grant, ExecutionHttpCallbacks callbacks) {
+  if (grant.direct) grant.direct->bindHttp(std::move(callbacks));
+  else impl->nativeStarts->bindHttp(grant.nativeStart->identity(), std::move(callbacks));
 }
 void ProcessPool::claimTrackedExecution(const std::shared_ptr<ProcessCall>& call,
     const ExecutionGrant& grant, std::shared_ptr<RequestLease> requestLease) {
@@ -4192,9 +4155,42 @@ OpenEvent ProcessPool::openClaimedExecution(std::shared_ptr<ProcessCall> call, E
 OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
+  auto direct = grant.direct;
+  KJ_ON_SCOPE_FAILURE(cancelDirectExecution(direct));
   validateExecutionGrant(call, grant);
   KJ_REQUIRE(call->executionTracked && call->trackedLeaseGeneration == grant.leaseGeneration,
       "execution grant has no matching tracked lease");
+  if (grant.direct) {
+    KJ_REQUIRE(!grant.nativeStart && !grant.budgetReturn && !grant.clientState &&
+        !call->threadedDurableRole() && !call->nativeOpened && !call->finished &&
+        grant.direct->matches(call) && budgetLifetime != kj::none && !pendingDurableAdmission,
+        "direct execution must consume its CONTROL-owned preparation once");
+    call->nativeOpened = true;
+    auto owner = std::move(grant.direct);
+    owner->bindRequestLease(requestLease);
+    auto operation = std::make_shared<NativeExecutionState>(call->invocationId, call->generation,
+        call->nativeOutcomes, call->ordinaryCpuHeadroom,
+        std::shared_ptr<NativeExecutionLifetime>(owner, &owner->lifetime),
+        [owner] { owner->admitted(); });
+    operation->openFinished = [owner, tasks = &impl->tasks,
+        live = std::weak_ptr<int>(impl->directCloseLifetime)](bool finished) {
+      if (finished) owner->close();
+      else if (!live.expired()) ControlNativeExecution<ProcessCall>::cancel(*tasks, owner);
+    };
+    auto result = call->process->runtime->open(std::move(grant.descriptor), std::move(nativeProps),
+        kj::mv(budgetLifetime), [owner] { owner->submitted(); },
+        [owner](PreExecutionRefusal reason, kj::StringPtr message) { owner->refused(reason, message); },
+        false, std::move(requestLease), std::move(operation), {});
+    result.httpEvents = {[owner] { owner->httpResponseStarted(); },
+        [owner] { owner->httpRequestFinished(); },
+        [owner](uint status, kj::StringPtr code) { owner->httpOutcome(status, code); }};
+    result.responseCompleted = [owner](int64_t at) { owner->responseEnded(at); };
+    result.requestReleased = [owner](int64_t at) { owner->requestReleased(at); };
+    result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_(
+        [call](kj::Exception&& error) -> kj::Promise<void> { return call->rejectAfterCrash(kj::mv(error)); })
+        .attach(std::shared_ptr<ProcessCall>(call));
+    return result;
+  }
   if (grant.nativeStart) {
     KJ_REQUIRE(budgetLifetime == kj::none && !pendingDurableAdmission,
         "ordinary grant cannot carry a control-owned durable admission");

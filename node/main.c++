@@ -1219,6 +1219,7 @@ class ServerCore final {
     ServerCore* owner;
     std::weak_ptr<int> lifetime;
     coworkerd::ExecutionGrant grant;
+    std::shared_ptr<const VersionDefinition> localDefinition;
     const uint64_t leaseGeneration;
     std::shared_ptr<coworkerd::ProcessCall> process;
     std::shared_ptr<AdmissionSlot> slot;
@@ -1231,15 +1232,16 @@ class ServerCore final {
     PreparedExecution(ServerCore& owner, coworkerd::ExecutionGrant grant,
         std::shared_ptr<coworkerd::ProcessCall> process, std::shared_ptr<AdmissionSlot> slot,
         kj::Maybe<capnp::Capability::Client> durableBudget, bool threadedDurable,
-        double started, SharedPathTiming timing, std::function<void(bool)> deferredDecision)
-        : owner(&owner), lifetime(owner.executionLifetime), grant(std::move(grant)),
+        double started, SharedPathTiming timing, std::function<void(bool)> deferredDecision,
+        std::shared_ptr<const VersionDefinition> localDefinition = {})
+        : owner(&owner), lifetime(owner.executionLifetime), grant(std::move(grant)), localDefinition(std::move(localDefinition)),
           leaseGeneration(this->grant.leaseGeneration),
           process(std::move(process)), slot(std::move(slot)), durableBudget(kj::mv(durableBudget)),
           threadedDurable(threadedDurable), started(started), timing(std::move(timing)),
           deferredDecision(std::move(deferredDecision)) {}
     PreparedExecution(PreparedExecution&& other) noexcept
         : owner(std::exchange(other.owner, nullptr)), lifetime(std::move(other.lifetime)),
-          grant(std::move(other.grant)), leaseGeneration(other.leaseGeneration), process(std::move(other.process)), slot(std::move(other.slot)),
+          grant(std::move(other.grant)), localDefinition(std::move(other.localDefinition)), leaseGeneration(other.leaseGeneration), process(std::move(other.process)), slot(std::move(other.slot)),
           durableBudget(kj::mv(other.durableBudget)), threadedDurable(other.threadedDurable),
           started(other.started), timing(std::move(other.timing)), deferredDecision(std::move(other.deferredDecision)) {}
     PreparedExecution(const PreparedExecution&) = delete;
@@ -2780,7 +2782,7 @@ public:
 
   RootPreparation prepareRequest(std::shared_ptr<const VersionDefinition> version, std::string kind,
       SharedVersionPins pins, double deadline = 0, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
-      std::shared_ptr<coworkerd::RequestLease> requestLease = {}) {
+      std::shared_ptr<coworkerd::RequestLease> requestLease = {}, bool mailbox = false) {
     const bool abandonForTest = !abandonedPreparationForTest && kind == "ingress" &&
         version->workerId == platformDefinitions.abandonPreparationWorkerForTest;
     // Exclude already queued terminal reports from this fixture's baseline.
@@ -2789,7 +2791,7 @@ public:
     const auto attemptBytesBefore = abandonForTest ? runtime.invocationMemoryBudget()->snapshot()[
         static_cast<size_t>(coworkerd::NativeExecutionBytes::ATTEMPT)] : 0;
     auto preparation = prepareRoot(std::move(version), std::move(kind), std::move(pins),
-        deadline, std::move(slot), check, std::move(requestLease));
+        deadline, std::move(slot), check, std::move(requestLease), mailbox);
     if (abandonForTest) {
       abandonedPreparationForTest = true;
       // Only the fixture executable installs this target. Retain the actual
@@ -2839,7 +2841,7 @@ public:
   // until its owned grant and reserved returns are delivered to a transport.
   ExecutionPreparation prepareRoot(std::shared_ptr<const VersionDefinition> version, std::string kind,
       SharedVersionPins pins, double deadline = 0, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
-      std::shared_ptr<coworkerd::RequestLease> requestLease = {}) {
+      std::shared_ptr<coworkerd::RequestLease> requestLease = {}, bool mailbox = false) {
     auto process = selectProcess(version->workerId);
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
@@ -2864,7 +2866,7 @@ public:
     leases.add(id, std::move(lease));
     return prepareExecution(std::move(version), sequence, id, id, std::move(kind), {}, 0, 0,
         budget.subrequestLimit, 0, expires, pins, std::move(slot), std::move(process), serverConfig.serverId,
-        check.coldLoaded);
+        check.coldLoaded, nullptr, nullptr, mailbox);
   }
 
   // ---- Durable Objects ----
@@ -3233,7 +3235,7 @@ public:
       std::shared_ptr<const VersionDefinition> version,
       std::string kind,
       ChildAllocation allocation, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
-      const coworkerd::ProcessCall* retired = nullptr) {
+      const coworkerd::ProcessCall* retired = nullptr, bool mailbox = false) {
     if (slot) { slot->timing = allocation.timing; slot->entrypoint = allocation.entrypoint; slot->nativeProps = allocation.nativeProps; }
     KJ_REQUIRE(!allocation.nativeProps || slot, "loopback props require an invocation admission slot");
     auto process = selectProcess(version->workerId, retired);
@@ -3263,7 +3265,7 @@ public:
         budget.subrequestLimit,
         allocation.depth,
         allocation.expiresAtMonotonicMs,
-        allocation.pins, std::move(slot), std::move(process), allocation.ingressServerId, check.coldLoaded);
+        allocation.pins, std::move(slot), std::move(process), allocation.ingressServerId, check.coldLoaded, nullptr, nullptr, mailbox);
   }
 
   OpenEvent openForwarded(
@@ -3401,10 +3403,17 @@ private:
 
   void trackPreparedExecution(PreparedExecution& prepared) {
     KJ_REQUIRE(prepared.owner == this, "execution preparation belongs to another control owner");
-    runtime.trackExecution(prepared.process, prepared.grant);
+    runtime.trackExecution(prepared.process, prepared.grant,
+        prepared.localDefinition ? &prepared.localDefinition->definitionHash : nullptr);
     if (!abandonedTrackedPreparationForTest && prepared.process->workerId ==
         platformDefinitions.abandonTrackedPreparationWorkerForTest) {
       abandonedTrackedPreparationForTest = true;
+      // Direct terminalization is immediate. Perform the same preparation
+      // rollback that precedes consumption of an abandoned mailbox grant.
+      if (prepared.grant.direct) {
+        cancelPreparedExecution(prepared);
+        prepared.owner = nullptr;
+      }
       auto withdrawnGrant = std::move(prepared.grant);
       throw ProcessUnavailable{false, "tracked execution abandoned before submission"};
     }
@@ -3413,7 +3422,7 @@ private:
   void bindPreparedHttp(PreparedExecution& prepared) {
     auto slot = prepared.slot;
     KJ_REQUIRE(slot != nullptr && slot->root && !slot->durable && !slot->threadedSql);
-    runtime.bindExecutionHttp(prepared.grant.nativeStart->identity(), {
+    runtime.bindExecutionHttp(prepared.grant, {
       [slot] { slot->decide(true); },
       [slot] { slot->finish(); },
       {} // Weak diagnostics consume status without retaining the control slot.
@@ -3446,13 +3455,17 @@ private:
   }
 
   OpenEvent startPreparedExecution(PreparedExecution prepared) {
+    auto direct = prepared.grant.direct;
+    // Includes exceptions after registration but before transport construction.
+    // Only cancellation enqueues cleanup; the successful local path stays direct.
+    KJ_ON_SCOPE_FAILURE(runtime.cancelDirectExecution(direct));
     const auto invocationId = prepared.process->invocationId;
     const auto generation = InvocationLeaseGeneration(prepared.leaseGeneration);
     const bool transfer = transferableIngress(prepared);
     // The legacy adapters retain their existing rollback. Released ingress
     // grants settle by reserved returns even when no transport consumes them.
     KJ_ON_SCOPE_FAILURE(if (!transfer) leases.discard(invocationId, generation));
-    const bool reportHttp = prepared.grant.nativeStart.has_value() && prepared.slot &&
+    const bool reportHttp = (prepared.grant.nativeStart.has_value() || prepared.grant.direct) && prepared.slot &&
         prepared.slot->root && !prepared.slot->durable;
     auto grant = [&] {
       if (transfer) return releasePreparedIngress(prepared);
@@ -3513,7 +3526,7 @@ private:
       double expiresAtMonotonicMs,
       SharedVersionPins pins, std::shared_ptr<AdmissionSlot> slot, std::shared_ptr<coworkerd::ProcessCall> process,
       std::string ingressServerId = {}, bool coldLoaded = false, const DurableTarget* durable = nullptr,
-      const coworkerd::RootDispatch* root = nullptr) {
+      const coworkerd::RootDispatch* root = nullptr, bool mailbox = false) {
 
     auto* lease = leases.find(invocationId);
     KJ_ASSERT(lease != nullptr, "execution requires a published invocation lease");
@@ -3521,7 +3534,10 @@ private:
     KJ_ON_SCOPE_FAILURE(leases.discard(invocationId, generation));
     std::optional<coworkerd::ExecutionBudgetReturns::Token> budgetReturn;
     std::optional<coworkerd::NativeStartReports::Sender> nativeStart;
-    if (durable == nullptr) {
+    std::shared_ptr<coworkerd::ControlNativeExecution<coworkerd::ProcessCall>> direct;
+    // This fixture explicitly exercises a grant abandoned on another owner.
+    mailbox |= version->workerId == platformDefinitions.abandonReleasedPreparationWorkerForTest;
+    if (durable == nullptr && mailbox) {
       budgetReturn = executionBudgetReturns.reserve(invocationId, sequence,
           static_cast<uint64_t>(generation), process->generation);
       if (!budgetReturn) {
@@ -3573,8 +3589,9 @@ private:
     process->invocationDeadlineMonotonicMs = expiresAtMonotonicMs;
     process->nativeOutcomes = std::make_shared<coworkerd::NativeInvocationOutcomes>();
     if (durable == nullptr) {
-      nativeStart = runtime.reserveNativeStart(process, static_cast<uint64_t>(generation));
-      if (!nativeStart) {
+      if (mailbox) nativeStart = runtime.reserveNativeStart(process, static_cast<uint64_t>(generation));
+      else direct = runtime.prepareDirectExecution(process, static_cast<uint64_t>(generation));
+      if (!nativeStart && !direct) {
         if (slot) slot->notExecuted = true;
         throw ProcessUnavailable{false, {}, false, true};
       }
@@ -3693,16 +3710,17 @@ private:
     if (!durable) process->ordinaryCpuHeadroom = !nodeCpu.full(monotonicTimeMs());
     if (slot) slot->threadedSql = threadedSql;
     kj::Maybe<capnp::Capability::Client> token;
-    if (durable != nullptr) {
-      // Durable parent-channel accounting stays on its existing control owner.
+    if (durable != nullptr || direct) {
+      // The actual budget capability remains on CONTROL; no return mailbox.
       token = capnp::Capability::Client(kj::heap<InvocationBudgetLifetime>(
           [this, lifetime = std::weak_ptr<int>(executionLifetime), invocationId, generation] {
-        if (!lifetime.expired() && leases.releaseBudget(invocationId, generation, monotonicTimeMs())) ++expiredLeases;
+        if (!lifetime.expired()) releaseExecutionBudget(invocationId, generation, monotonicTimeMs());
       }));
     }
     leases.holdBudget(invocationId, generation);
-    coworkerd::ExecutionGrant grant(invocationId, sequence, static_cast<uint64_t>(generation),
-        process->processId, process->generation, version->definitionHash,
+    coworkerd::ExecutionGrant grant(direct ? std::string() : invocationId, sequence, static_cast<uint64_t>(generation),
+        direct ? std::string() : process->processId, process->generation,
+        direct ? std::string() : version->definitionHash,
         std::string(descriptor.cStr(), descriptor.size()), threadedSql);
     if (slot) slot->objectHold.sent();
     grant.ordinaryCpuHeadroom = process->ordinaryCpuHeadroom;
@@ -3711,8 +3729,10 @@ private:
     grant.budgetReturn = std::move(budgetReturn);
     grant.nativeStart = std::move(nativeStart);
     grant.clientState = process->executionClientState();
+    const bool local = bool(direct);
+    grant.direct = std::move(direct);
     return PreparedExecution(*this, std::move(grant), std::move(process), std::move(slot),
-        kj::mv(token), threadedDurable, started, std::move(timing), std::move(deferredDecision));
+        kj::mv(token), threadedDurable, started, std::move(timing), std::move(deferredDecision), local ? version : nullptr);
   }
 
   // The fixture defers a real node decision before sending anything to the
@@ -4501,12 +4521,16 @@ private:
     }
   }
 
+  void releaseExecutionBudget(const std::string& invocation, InvocationLeaseGeneration generation, double now) {
+    if (leases.releaseBudget(invocation, generation, now)) ++expiredLeases;
+  }
+
   void expireLeases(double nowMonotonicMs) {
-    // Native callbacks publish bounded values only. This is the sole lease
-    // consumer, on control, including while no new requests are arriving.
+    // Foreign native callbacks publish bounded values. Both entrances use the
+    // same CONTROL budget release, including while no requests are arriving.
     while (auto returned = executionBudgetReturns.take()) {
-      if (leases.releaseBudget(returned->invocation,
-          InvocationLeaseGeneration(returned->id.leaseGeneration), nowMonotonicMs)) ++expiredLeases;
+      releaseExecutionBudget(returned->invocation,
+          InvocationLeaseGeneration(returned->id.leaseGeneration), nowMonotonicMs);
     }
     expiredLeases += leases.expire(nowMonotonicMs);
   }
@@ -7600,7 +7624,7 @@ public:
           }
           try {
             auto preparation = server.prepareAllocated(version, allocation.ingressRoot ? "ingress" : "binding",
-                allocation, slot, check, retired.get());
+                allocation, slot, check, retired.get(), bool(localOpen));
             auto opened = localOpen ? co_await localOpen(kj::mv(preparation), slot)
                 : server.startExecutionPreparation(kj::mv(preparation));
             // Commit placement only after the native admission decision.
@@ -11561,7 +11585,7 @@ private:
   // enters this coroutine and it does not open the native execution transport.
   // Re-admission after each asynchronous preparation retains the same slot.
   kj::Promise<LocalRootPreparation> prepareLocalRoot(coworkerd::DeploymentState::Selection selected,
-      double deadline, std::shared_ptr<coworkerd::RequestLease> requestLease, SharedPathTiming timing) {
+      double deadline, std::shared_ptr<coworkerd::RequestLease> requestLease, SharedPathTiming timing, bool mailbox = false) {
     auto admitted = co_await server.admit(selected.version->workerId, true, deadline);
     pathMark(timing, "admission-end");
     if (admitted.refused) co_return localFailure(*admitted.refused, deadline);
@@ -11601,7 +11625,7 @@ private:
     try {
       auto targetKey = selected.version->key();
       auto execution = server.prepareRequest(std::move(selected.version), "ingress", std::move(selected.pins),
-          deadline, slot, check, std::move(requestLease));
+          deadline, slot, check, std::move(requestLease), mailbox);
       co_return LocalRootExecution{kj::mv(execution), std::move(slot), std::move(targetKey)};
     } catch (const ProcessUnavailable& error) {
       auto failure = server.processRefusal(error, true);
@@ -11764,7 +11788,7 @@ private:
           kj::heap<PreparedPlacedHttp>(*this, std::move(dispatcher), life, selected->host,
               selection.version->key(), proxy)});
     }
-    auto localResult = co_await prepareLocalRoot(std::move(selection), deadline, life->lease, life->timing);
+    auto localResult = co_await prepareLocalRoot(std::move(selection), deadline, life->lease, life->timing, true);
     if (localResult.is<LocalRootFailure>()) {
       auto& failure = localResult.get<LocalRootFailure>();
       co_return preparedResponse(failure.status, std::move(failure.body), life);
