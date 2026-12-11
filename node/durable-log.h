@@ -258,6 +258,8 @@ struct DurableTailAnswer {
   std::string refusal;
   // Local metadata, negotiated by the authenticated CONNECT response, never a wire field.
   bool ownerConfirmed = false;
+  // The session had failed before this page was asked for. Nothing was sent, and another session can be asked.
+  bool sessionGone = false;
 };
 
 // A recovery destination may have expired out of live membership. Its old epoch
@@ -276,6 +278,7 @@ struct DurableTailConnection {
   uint64_t generation = 0;
   std::function<kj::Promise<DurableTailAnswer>(DurableTailAsk)> page;
   std::function<void()> failed;
+  // For whoever keeps the connection for the next caller. A page finds it out by itself (DurableTailAnswer::sessionGone).
   std::function<bool()> usable;
 };
 
@@ -288,7 +291,12 @@ std::shared_ptr<DurableTailConnection> bindDurableTailConnection(DurableTailTarg
   const auto generation = (*transport)->getGeneration();
   handle->target = std::move(target);
   handle->generation = generation;
-  handle->page = [transport, epoch, fetch = std::move(fetch)](DurableTailAsk ask) {
+  handle->page = [transport, epoch, fetch = std::move(fetch)](DurableTailAsk ask) -> kj::Promise<DurableTailAnswer> {
+    if (!(*transport)->canFetchTails()) {
+      DurableTailAnswer answer;
+      answer.sessionGone = true;
+      return kj::mv(answer);
+    }
     return fetch(transport, std::move(ask), epoch);
   };
   handle->failed = [transport, generation, report = std::move(reportFailure)]() {
@@ -411,7 +419,7 @@ public:
   // ---- The durable processes ----
   // The node's end of a durable process's channel. It is kept and read until processEnded().
   void openChannel(const std::string& processId, uint64_t threadedGeneration, kj::OwnFd nodeEnd);
-  // The process is gone, or was never started. Resolves when everything that it wrote has been handled and the objects
+  // The process is gone. Resolves when everything that it wrote has been handled and the objects
   // it left open are marked for repair: only then may their files be replaced.
   kj::Promise<void> processEnded(const std::string& processId);
   // No request is given to the process any more. Resolves when it has closed its files and no request that was given to
@@ -563,9 +571,8 @@ public:
   static constexpr uint32_t FENCE_REREADS = 5;
   bool canAnswerRestoredTail(const DurableTailAsk& ask, const std::string& destinationEpoch,
       std::string* refusal = nullptr);
-  void setTailConnectHook(decltype(Hooks::connectTail) hook) {
-    hooks.connectTail = std::move(hook);
-  }
+  // Whether the node holds the epoch that a peer addresses, as far as the log knows.
+  bool holdsEpoch(const std::string& epoch) const { return membership.heldEpochs.contains(epoch); }
   void objectFailed(const std::string& namespaceId, const std::string& objectId, uint64_t shardEpoch,
       const std::string& step, const std::string& reason);
 

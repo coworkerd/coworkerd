@@ -1,6 +1,7 @@
 #pragma once
 
 #include "durable-log.h"
+#include "durable-tail-rpc.h"
 #include "loop-mailbox.h"
 
 #include <map>
@@ -78,8 +79,22 @@ public:
   void shardGone(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, const std::string& reason,
       uint32_t droppedAlarms);
 
+  // ---- As a peer (DurableLog) ----
+  struct IncomingSession {
+    std::string nodeId, instance, destinationEpoch;
+    uint64_t nodeEpoch = 0, firstSeq = 0;
+    bool persistent = false;  // every append is on this node's disk before it is answered
+  };
+  // Another node's log stream: its number, for the calls below, which the log handles in the order they are made.
+  kj::Promise<uint64_t> openIncoming(IncomingSession session);
+  kj::Promise<DurableLog::AppendResult> appendIncoming(uint64_t stream, bool persistent, std::string records,
+      bool partial, uint32_t recordOffset);
+  kj::Promise<void> trimIncoming(uint64_t stream, bool persistent, uint64_t through);
+  kj::Promise<void> dropIncoming(uint64_t stream, bool persistent, std::vector<uint64_t> sequences);
+  kj::Promise<DurableTailReply> answerTail(DurableTailAsk ask, std::string destinationEpoch);
+
   // ---- The durable processes (DurableLog) ----
-  // Told before the process is started, and before anything is asked about it.
+  // Told in the turn in which the process is started, before anything is asked about it.
   void channelOpened(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd);
   // The end of the process may be made known when this is answered, and not before.
   kj::Promise<void> processEnded(const std::string& processId);
@@ -93,6 +108,8 @@ private:
   void taskFailed(kj::Exception&& error) override;
   // The log's questions to the node, each answered from a turn of the control loop.
   DurableLog::Hooks asked(DurableLog::Hooks hooks);
+  // On the log's side: an answer to an append while the fixture holds answers back (DurableLog::waitForPeerAckGateForTest).
+  kj::Promise<DurableLog::AppendResult> holdAckForTest(uint64_t stream, DurableLog::AppendResult result, bool holdsRecord);
   // On the log's side: what the node will hear of the object next. A later word replaces an earlier one that waits.
   ObjectNews& newsOf(const DurableLog::ObjectIdentity& object);
 
@@ -103,6 +120,11 @@ private:
   // By namespace, object, data epoch and shard epoch.
   std::map<std::tuple<std::string, std::string, uint64_t, uint64_t>, ObjectNews> news;
   DurableLog durableLog;
+  struct HeldAcks {
+    kj::ForkedPromise<void> last = nullptr;
+    std::shared_ptr<size_t> pending = std::make_shared<size_t>(0);
+  };
+  std::map<uint64_t, HeldAcks> heldAcksForTest;  // by stream
   // What the commands started on the log's side.
   kj::TaskSet commands;
   kj::Maybe<kj::ForkedPromise<void>> stopping;

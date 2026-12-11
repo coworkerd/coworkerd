@@ -333,6 +333,7 @@ add_test(NAME durable-epoch-command COMMAND coworkerd-durable-channel-test epoch
 add_test(NAME durable-bounded-stop COMMAND coworkerd-durable-channel-test bounded-stop)
 add_test(NAME durable-object-news COMMAND coworkerd-durable-channel-test object-news)
 add_test(NAME durable-process-end COMMAND coworkerd-durable-channel-test process-end)
+add_test(NAME durable-peer-boundary COMMAND coworkerd-durable-channel-test peer-boundary)
 add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)

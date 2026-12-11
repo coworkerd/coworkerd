@@ -129,12 +129,12 @@ const PeerJournalSource SOURCE{"source-a", 2, "first-process", 3};
 #ifdef __linux__
 class HeldTailRpcFixture final: public v1::rpc::PeerServer::Server {
 public:
-  HeldTailRpcFixture(DurableLog& log, MembershipView& member, PeerReceiveLiveness* liveness = nullptr)
-      : log(log), member(member), liveness(liveness) {}
+  explicit HeldTailRpcFixture(DurableLog& log, PeerReceiveLiveness* liveness = nullptr): log(log), liveness(liveness) {}
 
   kj::Promise<void> fetchDurableTail(FetchDurableTailContext context) override {
-    return serveDurableTail(log, kj::mv(context),
-        [this](const std::string& destination) { return member.heldEpochs.contains(destination); });
+    return serveDurableTail([this](DurableTailAsk ask, std::string destinationEpoch) {
+      return answerDurableTail(log, std::move(ask), std::move(destinationEpoch));
+    }, kj::mv(context));
   }
 
   kj::Promise<void> keepAlive(KeepAliveContext) override {
@@ -144,7 +144,6 @@ public:
 
 private:
   DurableLog& log;
-  MembershipView& member;
   PeerReceiveLiveness* liveness;
 };
 
@@ -1915,8 +1914,8 @@ void runPeerJournalCreditTests() {
         };
         PauseTailReply outbound(*slow.ends[0]);
         CoarseTwoPartyServer slowServer(
-            v1::rpc::PeerServer::Client(kj::heap<HeldTailRpcFixture>(holder, member, &watchdog)));
-        CoarseTwoPartyServer healthyServer(v1::rpc::PeerServer::Client(kj::heap<HeldTailRpcFixture>(holder, member)));
+            v1::rpc::PeerServer::Client(kj::heap<HeldTailRpcFixture>(holder, &watchdog)));
+        CoarseTwoPartyServer healthyServer(v1::rpc::PeerServer::Client(kj::heap<HeldTailRpcFixture>(holder)));
         auto session = slowServer.accept(outbound).exclusiveJoin(watchdog.whenExpired());
         auto healthySession = healthyServer.accept(*healthy.ends[0]);
         CoarseTwoPartyClient slowClient(*slow.ends[1]), healthyClient(*healthy.ends[1]);

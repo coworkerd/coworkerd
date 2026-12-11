@@ -6,6 +6,55 @@
 
 namespace coworkerd {
 
+namespace {
+// The log's end of a stream to a peer. The sink belongs to the session, and so to the control loop.
+class PeerSinkHandle final: public DurableLog::PeerSink {
+public:
+  PeerSinkHandle(std::shared_ptr<LoopMailbox> toControl, std::shared_ptr<LoopMailbox> toLog, kj::Own<PeerSink> opened)
+      : toLog(kj::mv(toLog)), persistent(opened->usesPersistentAppend()), multipart(opened->supportsMultipartAppend()),
+        sink(kj::mv(toControl), std::make_shared<kj::Own<PeerSink>>(kj::mv(opened))) {}
+
+  bool usesPersistentAppend() const override { return persistent; }
+  bool supportsMultipartAppend() const override { return multipart; }
+  kj::Promise<Accepted> append(std::string records, bool partial, uint32_t recordOffset) override {
+    return sink.ask<Accepted>(toLog, [records = std::move(records), partial, recordOffset](kj::Own<PeerSink>& sink) mutable {
+      return sink->append(std::move(records), partial, recordOffset);
+    });
+  }
+  kj::Promise<void> trim(uint64_t upTo) override {
+    return sink.ask<void>(toLog, [upTo](kj::Own<PeerSink>& sink) { return sink->trim(upTo); });
+  }
+  kj::Promise<void> drop(std::vector<uint64_t> sequences) override {
+    return sink.ask<void>(toLog, [sequences = std::move(sequences)](kj::Own<PeerSink>& sink) mutable {
+      return sink->drop(std::move(sequences));
+    });
+  }
+
+private:
+  std::shared_ptr<LoopMailbox> toLog;
+  const bool persistent, multipart;
+  RemoteObject<kj::Own<PeerSink>> sink;
+};
+
+std::shared_ptr<DurableTailConnection> tailHandle(const std::shared_ptr<LoopMailbox>& toControl,
+    const std::shared_ptr<LoopMailbox>& toLog, std::shared_ptr<DurableTailConnection> opened) {
+  if (!opened) return {};
+  auto handle = std::make_shared<DurableTailConnection>();
+  handle->target = opened->target;
+  handle->generation = opened->generation;
+  auto connection = std::make_shared<RemoteObject<DurableTailConnection>>(toControl, std::move(opened));
+  handle->page = [connection, toLog](DurableTailAsk ask) {
+    return connection->ask<DurableTailAnswer>(toLog, [ask = std::move(ask)](DurableTailConnection& connection) mutable {
+      return connection.page(std::move(ask));
+    });
+  };
+  handle->failed = [connection]() {
+    connection->send([](DurableTailConnection& connection) { if (connection.failed) connection.failed(); });
+  };
+  return handle;
+}
+}  // namespace
+
 DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Network& network,
     kj::Timer& timer, kj::LowLevelAsyncIoProvider& lowLevel, const MembershipView& membership,
     std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooks)
@@ -36,6 +85,26 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
 }
 
 DurableLog::Hooks DurableLogPort::asked(DurableLog::Hooks hooks) {
+  if (hooks.openStream) {
+    hooks.openStream = [this, open = std::move(hooks.openStream)](std::string node, uint64_t ownerEpoch, uint64_t firstSeq) {
+      using Sink = kj::Own<DurableLog::PeerSink>;
+      return askThrough<Sink>(toControl, toLog, [this, open, node = std::move(node), ownerEpoch, firstSeq]() mutable {
+        return open(std::move(node), ownerEpoch, firstSeq).then([this](Sink sink) -> Sink {
+          return kj::heap<PeerSinkHandle>(toControl, toLog, kj::mv(sink));
+        });
+      });
+    };
+  }
+  if (hooks.connectTail) {
+    hooks.connectTail = [this, connect = std::move(hooks.connectTail)](DurableTailTarget target, DurableTailRound round) {
+      using Connection = std::shared_ptr<DurableTailConnection>;
+      return askThrough<Connection>(toControl, toLog, [this, connect, target = std::move(target), round]() mutable {
+        return connect(std::move(target), round).then([this](Connection connection) {
+          return tailHandle(toControl, toLog, std::move(connection));
+        });
+      });
+    };
+  }
   if (hooks.closeObjects) {
     hooks.closeObjects = [this, closeObjects = std::move(hooks.closeObjects)](std::string reason) {
       return askThrough<void>(toControl, toLog, [closeObjects, reason = std::move(reason)]() mutable {
@@ -94,6 +163,75 @@ void DurableLogPort::shardGone(const std::string& namespaceId, uint32_t shard, u
     const std::string& reason, uint32_t droppedAlarms) {
   toLog->send([this, namespaceId, shard, shardEpoch, reason, droppedAlarms]() {
     durableLog.shardGone(namespaceId, shard, shardEpoch, reason, droppedAlarms);
+  });
+}
+
+kj::Promise<uint64_t> DurableLogPort::openIncoming(IncomingSession session) {
+  return askThrough<uint64_t>(toLog, toControl, [this, session = std::move(session)]() -> kj::Promise<uint64_t> {
+    KJ_REQUIRE(!session.persistent || durableLog.persistentPeerControlsEnabled(),
+        "protected peer streams need a persistent control lane");
+    uint64_t stream = 0;
+    const auto refusal = durableLog.openIncoming(session.nodeId, session.nodeEpoch, session.instance,
+        session.destinationEpoch, session.firstSeq, stream, session.persistent);
+    KJ_REQUIRE(refusal.empty(), "this node does not take that Durable Object log stream", refusal.c_str());
+    return stream;
+  });
+}
+
+kj::Promise<DurableLog::AppendResult> DurableLogPort::appendIncoming(uint64_t stream, bool persistent,
+    std::string records, bool partial, uint32_t recordOffset) {
+  using Result = DurableLog::AppendResult;
+  return askThrough<Result>(toLog, toControl,
+      [this, stream, persistent, records = std::move(records), partial, recordOffset]() mutable -> kj::Promise<Result> {
+    const auto bytes = std::move(records);  // not kept until the answer
+    if (persistent) return durableLog.appendPersistentIncoming(stream, bytes, partial, recordOffset);
+    auto result = durableLog.appendIncoming(stream, bytes, partial);
+    const bool holdsRecord = !partial && result.refusal.empty() && result.accepted != 0;
+    return holdAckForTest(stream, std::move(result), holdsRecord);
+  });
+}
+
+kj::Promise<DurableLog::AppendResult> DurableLogPort::holdAckForTest(uint64_t stream, DurableLog::AppendResult result,
+    bool holdsRecord) {
+  const auto earlier = heldAcksForTest.find(stream);
+  const bool earlierPending = earlier != heldAcksForTest.end() && *earlier->second.pending != 0;
+  if (!earlierPending && (!holdsRecord || !durableLog.peerAckGateClosedForTest())) return kj::mv(result);
+  // Only the answer is held back: the records are taken already. The answers of a stream keep their order, also when
+  // a later append arrives while the gate is closed.
+  auto& held = heldAcksForTest[stream];
+  kj::Promise<void> previous = kj::READY_NOW;
+  if (earlierPending) previous = held.last.addBranch();
+  ++*held.pending;
+  held.last = previous.then([this, holdsRecord]() -> kj::Promise<void> {
+    if (holdsRecord) return durableLog.waitForPeerAckGateForTest();
+    return kj::READY_NOW;
+  }).attach(kj::defer([pending = held.pending]() { --*pending; })).fork();
+  return held.last.addBranch().then([result = kj::mv(result)]() mutable { return kj::mv(result); });
+}
+
+kj::Promise<void> DurableLogPort::trimIncoming(uint64_t stream, bool persistent, uint64_t through) {
+  return askThrough<void>(toLog, toControl, [this, stream, persistent, through]() -> kj::Promise<void> {
+    if (persistent) return durableLog.trimPersistentIncoming(stream, through);
+    durableLog.trimIncoming(stream, through);
+    return kj::READY_NOW;
+  });
+}
+
+kj::Promise<void> DurableLogPort::dropIncoming(uint64_t stream, bool persistent, std::vector<uint64_t> sequences) {
+  return askThrough<void>(toLog, toControl,
+      [this, stream, persistent, sequences = std::move(sequences)]() -> kj::Promise<void> {
+    if (persistent) {
+      return durableLog.dropPersistentIncoming(stream, sequences.size(), [&](size_t index) { return sequences[index]; });
+    }
+    durableLog.dropIncoming(stream, sequences);
+    return kj::READY_NOW;
+  });
+}
+
+kj::Promise<DurableTailReply> DurableLogPort::answerTail(DurableTailAsk ask, std::string destinationEpoch) {
+  return askThrough<DurableTailReply>(toLog, toControl,
+      [this, ask = std::move(ask), destinationEpoch = std::move(destinationEpoch)]() mutable {
+    return answerDurableTail(durableLog, std::move(ask), std::move(destinationEpoch));
   });
 }
 

@@ -7739,13 +7739,6 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
           }
           auto permit = co_await withinRetry(tailPages.acquire(probe.target.key()));
           checkIdentity();
-          if (connection && connection->usable && !connection->usable()) {
-            if (!round.final) KJ_FAIL_REQUIRE("the tail connection failed earlier in this round");
-            // A different object's failure says nothing about this object's
-            // history. Return the page slot and join a replacement connection.
-            connection.reset();
-            continue;
-          }
           KJ_REQUIRE(bool(connection) || bool(hooks.fetchTail), "tail transport is not installed");
           transferAt = timer.now();
           if (owner && run.owner == probe.target.nodeId) run.probeAtMs = monotonicTimeMs();
@@ -7757,6 +7750,14 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
             if (connection && connection->failed && error.getType() == kj::Exception::Type::DISCONNECTED)
               connection->failed();
             throw;
+          }
+          if (answer.sessionGone) {
+            --tailFetches;
+            if (!round.final) KJ_FAIL_REQUIRE("the tail connection failed earlier in this round");
+            // A different object's failure says nothing about this object's
+            // history. Return the page slot and join a replacement connection.
+            connection.reset();
+            continue;
           }
           transferring += timer.now() - transferAt;
         }

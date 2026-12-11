@@ -243,4 +243,34 @@ kj::Promise<T> askThrough(std::shared_ptr<LoopMailbox> there, std::shared_ptr<Lo
   return paf.promise.attach(kj::heap<Asker>(kj::mv(there), kj::mv(state), kj::mv(stop)));
 }
 
+// An object that belongs to the side that reads `home`, held by the other side: it is used in turns of its own side
+// only, and it is given back there, after everything that was asked of it here.
+template <typename Object>
+class RemoteObject {
+public:
+  RemoteObject(std::shared_ptr<LoopMailbox> home, std::shared_ptr<Object> value)
+      : home(kj::mv(home)), object(kj::mv(value)), giveBack(mailboxEntry([object = object]() {})) {}
+  ~RemoteObject() noexcept(false) {
+    object = nullptr;
+    home->send(kj::mv(giveBack));
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(RemoteObject);
+
+  template <typename T, typename Func>
+  kj::Promise<T> ask(std::shared_ptr<LoopMailbox> here, Func question) const {
+    return askThrough<T>(home, kj::mv(here), [object = object, question = kj::mv(question)]() mutable {
+      return question(*object);
+    });
+  }
+  template <typename Func>
+  void send(Func func) const {
+    home->send([object = object, func = kj::mv(func)]() mutable { func(*object); });
+  }
+
+private:
+  std::shared_ptr<LoopMailbox> home;
+  std::shared_ptr<Object> object;
+  kj::Own<MailboxEntry> giveBack;
+};
+
 }  // namespace coworkerd

@@ -7888,72 +7888,35 @@ class DurableDispatch;
 // its shards over.
 class DurableLogSinkServer final: public rpc::DurableLogSink::Server {
 public:
-  DurableLogSinkServer(coworkerd::DurableLog& log, uint64_t streamId, bool persistent)
+  DurableLogSinkServer(coworkerd::DurableLogPort& log, uint64_t streamId, bool persistent)
       : log(log), streamId(streamId), persistent(persistent) {}
 
   // Admitted persistent calls reply in request order. Queue saturation can
   // refuse immediately. The persistent owner accounts for replies in send order.
   kj::Promise<void> append(AppendContext context) override {
-    auto records = context.getParams().getRecords();
-    const bool partial = context.getParams().getPartial();
-    const std::string_view bytes(reinterpret_cast<const char*>(records.begin()), records.size());
-    if (persistent) {
-      auto receipt = log.appendPersistentIncoming(streamId, bytes, partial, context.getParams().getRecordOffset());
-      context.releaseParams();
-      return receipt.then(
-          [context = kj::mv(context)](coworkerd::DurableLog::AppendResult result) mutable {
-        context.getResults().setAccepted(result.accepted);
-        if (!result.refusal.empty()) context.getResults().setRefused(result.refusal.c_str());
-      });
-    }
-    auto result = log.appendIncoming(streamId, bytes, partial);
+    const auto records = context.getParams().getRecords();
+    auto answer = log.appendIncoming(streamId, persistent,
+        std::string(reinterpret_cast<const char*>(records.begin()), records.size()),
+        context.getParams().getPartial(), context.getParams().getRecordOffset());
+    context.releaseParams();
+    const auto result = co_await answer;
     context.getResults().setAccepted(result.accepted);
     if (!result.refusal.empty()) context.getResults().setRefused(result.refusal.c_str());
-    const bool acceptedRecord = !partial && result.refusal.empty() && result.accepted != 0;
-    const bool earlierReplyPending = pendingTestAcks && *pendingTestAcks != 0;
-    if (!earlierReplyPending && (!acceptedRecord || !log.peerAckGateClosedForTest())) {
-      return kj::READY_NOW;
-    }
-    // Gate only the reply. The peer has already applied this append. Maintain reply order
-    // on this stream even when a later append arrives while the fixture has the gate closed.
-    kj::Promise<void> previous = kj::READY_NOW;
-    if (earlierReplyPending) previous = KJ_ASSERT_NONNULL(testAckTail).addBranch();
-    if (!pendingTestAcks) pendingTestAcks = std::make_shared<size_t>(0);
-    ++*pendingTestAcks;
-    testAckTail = previous.then([&log = log, acceptedRecord]() -> kj::Promise<void> {
-      if (acceptedRecord) return log.waitForPeerAckGateForTest();
-      return kj::READY_NOW;
-    }).attach(kj::defer([count = pendingTestAcks]() { --*count; })).fork();
-    return KJ_ASSERT_NONNULL(testAckTail).addBranch();
   }
   kj::Promise<void> trim(TrimContext context) override {
-    const auto through = context.getParams().getUpTo();
-    if (persistent) {
-      context.releaseParams();
-      return log.trimPersistentIncoming(streamId, through);
-    }
-    log.trimIncoming(streamId, through);
-    return kj::READY_NOW;
+    return log.trimIncoming(streamId, persistent, context.getParams().getUpTo());
   }
   kj::Promise<void> drop(DropContext context) override {
-    const auto input = context.getParams().getSequences();
-    if (persistent) {
-      auto receipt = log.dropPersistentIncoming(streamId, input.size(), [&](size_t index) { return input[index]; });
-      context.releaseParams();
-      return receipt;
-    }
     std::vector<uint64_t> sequences;
-    for (auto sequence : input) sequences.push_back(sequence);
-    log.dropIncoming(streamId, sequences);
-    return kj::READY_NOW;
+    for (auto sequence : context.getParams().getSequences()) sequences.push_back(sequence);
+    context.releaseParams();
+    return log.dropIncoming(streamId, persistent, std::move(sequences));
   }
 
 private:
-  coworkerd::DurableLog& log;
+  coworkerd::DurableLogPort& log;
   uint64_t streamId;
   bool persistent;
-  kj::Maybe<kj::ForkedPromise<void>> testAckTail;
-  std::shared_ptr<size_t> pendingTestAcks;
 };
 
 class PeerBootstrap final: public rpc::PeerServer::Server {
@@ -7962,7 +7925,7 @@ public:
       ServerCore& server,
       PeerForwarder& peerForwarder,
       DurableDispatch& durable,
-      coworkerd::DurableLog& durableLog,
+      coworkerd::DurableLogPort& logPort,
       capnp::HttpOverCapnpFactory& factory,
       const kj::HttpHeaderTable& headerTable,
       std::shared_ptr<coworkerd::PeerReceiveLiveness> liveness, bool authenticated,
@@ -7970,7 +7933,7 @@ public:
       : server(server),
         peerForwarder(peerForwarder),
         durable(durable),
-        durableLog(durableLog),
+        logPort(logPort),
         factory(factory),
         headerTable(headerTable), liveness(std::move(liveness)), authenticated(authenticated),
         peerCapabilities(peerCapabilities) {}
@@ -7985,20 +7948,17 @@ public:
     auto session = context.getParams().getSession();
     const bool persistent = session.getRequirePersistentAppend();
     KJ_REQUIRE(!persistent || authenticated, "protected peer streams need an authenticated CONNECT");
-    KJ_REQUIRE(!persistent || durableLog.persistentPeerControlsEnabled(),
-        "protected peer streams need a persistent control lane");
-    uint64_t streamId = 0;
-    auto refusal = durableLog.openIncoming(session.getNodeId().cStr(), session.getNodeEpoch(),
-        session.getInstance().cStr(), session.getDestinationEpoch().cStr(), session.getFirstSeq(), streamId, persistent);
-    KJ_REQUIRE(refusal.empty(), "this node does not take that Durable Object log stream", refusal.c_str());
-    context.getResults().setSink(kj::heap<DurableLogSinkServer>(durableLog, streamId, persistent));
+    const auto streamId = co_await logPort.openIncoming({.nodeId = session.getNodeId().cStr(),
+        .instance = session.getInstance().cStr(), .destinationEpoch = session.getDestinationEpoch().cStr(),
+        .nodeEpoch = session.getNodeEpoch(), .firstSeq = session.getFirstSeq(), .persistent = persistent});
+    context.getResults().setSink(kj::heap<DurableLogSinkServer>(logPort, streamId, persistent));
     context.getResults().setPersistentAppend(persistent);
-    return kj::READY_NOW;
   }
 
   kj::Promise<void> fetchDurableTail(FetchDurableTailContext context) override {
-    return coworkerd::serveDurableTail(durableLog, kj::mv(context),
-        [this](const std::string& destination) { return server.holdsEpoch(destination); });
+    return coworkerd::serveDurableTail([this](coworkerd::DurableTailAsk ask, std::string destinationEpoch) {
+      return logPort.answerTail(std::move(ask), std::move(destinationEpoch));
+    }, kj::mv(context));
   }
 
   // A request to a Durable Object whose shard this node is expected to own (DurableDispatch::receive).
@@ -8192,7 +8152,7 @@ private:
   ServerCore& server;
   PeerForwarder& peerForwarder;
   DurableDispatch& durable;
-  coworkerd::DurableLog& durableLog;
+  coworkerd::DurableLogPort& logPort;
   capnp::HttpOverCapnpFactory& factory;
   const kj::HttpHeaderTable& headerTable;
   std::shared_ptr<coworkerd::PeerReceiveLiveness> liveness;
@@ -8327,14 +8287,14 @@ public:
       ServerCore& server,
       PeerForwarder& peerForwarder,
       DurableDispatch& durable,
-      coworkerd::DurableLog& durableLog,
+      coworkerd::DurableLogPort& logPort,
       capnp::HttpOverCapnpFactory& factory,
       const kj::HttpHeaderTable& headerTable,
       kj::Function<kj::Promise<void>(kj::HttpMethod, kj::AsyncInputStream&, Response&)> trial,
       WorkerLogsEndpoint& logs, kj::Function<kj::Promise<std::string>()> state, coworkerd::PeerAuth& peerAuth)
       : server(server), headerTable(headerTable),
         trial(kj::mv(trial)), logs(logs), state(kj::mv(state)), peerAuth(peerAuth),
-        durable(durable), factory(factory), peerForwarder(peerForwarder), durableLog(durableLog) {}
+        durable(durable), factory(factory), peerForwarder(peerForwarder), logPort(logPort) {}
 
   // Besides the Cap'n Proto CONNECT, the peer listener (the address a member
   // advertises) answers the deployment tool's trial loads, and the control
@@ -8488,7 +8448,7 @@ public:
     response.accept(200, "OK", accepted);
     auto liveness = std::make_shared<coworkerd::PeerReceiveLiveness>(peerForwarder.livenessClock());
     coworkerd::CoarseTwoPartyServer rpcServer(rpc::PeerServer::Client(kj::heap<PeerBootstrap>(
-        server, peerForwarder, durable, durableLog, factory, headerTable, liveness, !verdict.keyTag.empty(),
+        server, peerForwarder, durable, logPort, factory, headerTable, liveness, !verdict.keyTag.empty(),
         local & remote)));
     auto session = rpcServer.accept(connection, &peerForwarder.messageCounts()).exclusiveJoin(liveness->whenExpired());
     if (verdict.keyTag.empty()) return kj::mv(session).attach(std::move(liveness));
@@ -8507,7 +8467,7 @@ private:
   DurableDispatch& durable;
   capnp::HttpOverCapnpFactory& factory;
   PeerForwarder& peerForwarder;
-  coworkerd::DurableLog& durableLog;
+  coworkerd::DurableLogPort& logPort;
 };
 
 // The path of a request target, origin-form ("/a?b") or absolute
@@ -13068,6 +13028,9 @@ int run(Launch launch) {
                    << jsonEscape(server.placementConfig().serverId) << "\",\"processesReset\":" << killed
                    << ",\"reason\":\"" << jsonEscape(reason) << "\"}" << std::endl;
          co_return;
+       },
+       [&peerForwarder](coworkerd::DurableTailTarget target, coworkerd::DurableTailRound round) {
+         return peerForwarder.connectDurableTail(std::move(target), round);
        }});
   auto& durableLog = logPort.log();
   shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch) {
@@ -13096,9 +13059,6 @@ int run(Launch launch) {
         if (news.alarmAtUnixMs) alarmSchedule.alarmReported(news.object, 0, *news.alarmAtUnixMs);
         if (news.local) alarmSchedule.objectLocal(news.object, *news.local);
       }});
-  durableLog.setTailConnectHook([&peerForwarder](coworkerd::DurableTailTarget target, coworkerd::DurableTailRound round) {
-    return peerForwarder.connectDurableTail(std::move(target), round);
-  });
   durableLog.setPredecessorEpochHook([&shards](const std::string& ns, uint32_t shard, uint64_t held, uint64_t source) {
     return shards.heldPredecessor(ns, shard, held, source);
   });
@@ -13264,7 +13224,7 @@ int run(Launch launch) {
   BindingRpcService bindingRpc(
       server, peerForwarder, durable, httpOverCapnpFactory, *headerTable);
   PeerRpcService peerRpc(
-      server, peerForwarder, durable, durableLog, httpOverCapnpFactory, *headerTable,
+      server, peerForwarder, durable, logPort, httpOverCapnpFactory, *headerTable,
       [&trials](kj::HttpMethod method, kj::AsyncInputStream& body, kj::HttpService::Response& response) {
         return trials.serve(method, body, response);
       },
