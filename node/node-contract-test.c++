@@ -699,6 +699,26 @@ void nativeRefusalReports() {
 }
 
 void nativeStartReports() {
+  // A failed registration can be uncertain while the transport still proves
+  // that no Open left it. Receipt uncertainty after submission never can.
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    auto budget = std::make_shared<NativeExecutionByteBudget>(NativeStartReports::RECORD_BYTES);
+    NativeStartReports events(budget);
+    auto sender = events.reserve(1, 1, 1);
+    KJ_REQUIRE(sender.has_value());
+    {
+      auto source = std::move(*sender).activate();
+      NativeOpenSnapshot snapshot;
+      snapshot.openCount = 1;
+      snapshot.opens[0].outcome = NativeOpenAttempt::Outcome::UNCERTAIN;
+      source->outcomes(snapshot);
+      if (mode != 0) source->neverSubmitted();
+      if (mode == 2) source->submitted(); // Submission wins over a stale proof.
+    }
+    auto end = events.take();
+    KJ_REQUIRE(end.has_value() && end->terminal && end->report.provesNeverSent() == (mode == 1),
+        "registration uncertainty needs positive non-send proof; submission always wins");
+  }
   constexpr size_t count = 4;
   auto memory = std::make_shared<NativeExecutionByteBudget>(NativeStartReports::RECORD_BYTES * count);
   NativeStartReports reports(memory);

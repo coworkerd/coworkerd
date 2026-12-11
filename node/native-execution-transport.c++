@@ -84,7 +84,8 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
   auto operation = std::make_shared<NativeExecutionState>(std::move(grant.invocationId),
       grant.processGeneration, std::make_shared<NativeInvocationOutcomes>(), grant.ordinaryCpuHeadroom,
       std::make_shared<NativeExecutionLifetime>(std::move(grant.clientState)),
-      std::move(admitted), std::move(outcomes));
+      std::move(admitted), std::move(outcomes),
+      [source, flush] { source->neverSubmitted(); flush(); });
   kj::Maybe<capnp::Capability::Client> budget;
   std::shared_ptr<ExecutionBudgetReturns::Token> transferred;
   if (threadedDurable) transferred = std::make_shared<ExecutionBudgetReturns::Token>(std::move(*grant.budgetReturn));
@@ -408,6 +409,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
   KJ_DEFER({
     if (attemptRecord && attemptRecord->outcome == Outcome::QUEUED)
       attemptRecord->outcome = Outcome::NOT_SENT;
+    if (!everSubmitted) operation->noteNeverSent();
     publishOutcomes();
   });
   try {
@@ -886,7 +888,6 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       co_return kj::mv(prepared.dispatcher);
     }
   } catch (const kj::Exception& error) {
-    if (!everSubmitted) operation->noteNeverSent();
     if (refused.get() != nullptr && refused->isWaiting()) refused->fulfill(PreExecutionRefusal::NONE);
     if (ready->isWaiting()) ready->reject(error.clone());
     throw;

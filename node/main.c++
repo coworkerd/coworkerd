@@ -2661,8 +2661,8 @@ public:
     if (!preparation.is<PreparedExecution>()) return {};
     auto& prepared = preparation.get<PreparedExecution>();
     KJ_REQUIRE(prepared.owner == this, "binding preparation was already released or has another owner");
-    if (!transferableOrdinary(prepared) || prepared.slot->root) return {};
-    auto grant = releasePreparedIngress(prepared);
+    if ((!transferableOrdinary(prepared) && !transferableDurable(prepared)) || prepared.slot->root) return {};
+    auto grant = releasePreparedBinding(prepared);
     // A subcall owns its transport lease, not the parent's request deadline.
     grant.reportRequestLease = false;
     return grant;
@@ -3191,6 +3191,7 @@ private:
       prepared.slot->rejectionReason = "execution preparation abandoned before submission";
       prepared.slot->decide(false);
     }
+    if (prepared.slot) prepared.slot->objectHold.neverSent();
     if (prepared.deferredDecision) prepared.deferredDecision(false);
     leases.discard(prepared.process->invocationId, InvocationLeaseGeneration(prepared.leaseGeneration));
   }
@@ -3199,6 +3200,13 @@ private:
     return prepared.owner == this && prepared.grant.nativeStart.has_value() &&
         prepared.slot && !prepared.slot->durable && !prepared.slot->threadedSql &&
         !prepared.slot->nativeProps && !prepared.threadedDurable && prepared.durableBudget == kj::none;
+  }
+
+  bool transferableDurable(const PreparedExecution& prepared) const {
+    return prepared.owner == this && prepared.grant.nativeStart.has_value() &&
+        prepared.grant.budgetReturn.has_value() && prepared.slot && prepared.slot->durable &&
+        !prepared.slot->nativeProps && prepared.threadedDurable && prepared.durableBudget == kj::none &&
+        prepared.grant.destination && prepared.grant.destination->durableControl;
   }
 
   bool transferableIngress(const PreparedExecution& prepared) const {
@@ -3218,17 +3226,33 @@ private:
 
   void bindPreparedHttp(PreparedExecution& prepared) {
     auto slot = prepared.slot;
-    KJ_REQUIRE(slot != nullptr && !slot->durable && !slot->threadedSql);
+    KJ_REQUIRE(slot != nullptr);
     runtime.bindExecutionHttp(prepared.grant.nativeStart->identity(), {
       [slot] { slot->decide(true); },
       [slot] { slot->finish(); },
-      {} // Weak diagnostics consume status without retaining the control slot.
+      [weak = std::weak_ptr<AdmissionSlot>(slot)](uint status, kj::StringPtr code) {
+        if (auto value = weak.lock()) value->report(status, std::string(code.cStr(), code.size()));
+      } // Weak diagnostics do not retain a completed admission.
     });
   }
 
   coworkerd::ExecutionGrant releasePreparedIngress(PreparedExecution& prepared) {
     KJ_REQUIRE(transferableOrdinary(prepared), "ordinary preparation is not transferable");
+    return releasePreparedBinding(prepared);
+  }
+
+  coworkerd::ExecutionGrant releasePreparedBinding(PreparedExecution& prepared) {
+    KJ_REQUIRE(transferableOrdinary(prepared) || transferableDurable(prepared),
+        "native preparation is not transferable");
     trackPreparedExecution(prepared);
+    if (prepared.slot->durable) {
+      // #442: raw holds stay on CONTROL; only terminal facts cross the loop.
+      // sent() already ran in the reservation turn, before any handoff.
+      auto hold = std::make_shared<coworkerd::DurableLog::ObjectHold>(std::move(prepared.slot->objectHold));
+      runtime.bindExecutionTerminal(prepared.grant.nativeStart->identity(), [hold](bool neverSent) {
+        if (neverSent) hold->neverSent(); else hold->finish();
+      });
+    }
     bindPreparedHttp(prepared);
     runtime.claimTrackedExecution(prepared.process, prepared.grant, prepared.slot->requestLease);
     // All CONTROL registration is complete before handing over the owned value.
@@ -8887,6 +8911,7 @@ public:
     // An object's call: the calling object. Both empty for a node's SQL or alarm request.
     std::string callerNamespaceId, callerObjectId;
     std::optional<PeerSocketHandoffOffer> peerSocketHandoff;
+    BindingDispatch::LocalOpen localOpen;
   };
 
   // A request from a caller on this node -- a stateless Worker's Binding call, or an object's call. The object's shard
@@ -9236,7 +9261,10 @@ private:
           }
         }
       }
-      auto opened = server.openDurable(version, target, request.allocation, slot, durableLog, retired.get());
+      auto preparation = server.prepareDurable(version, target, request.allocation, slot, durableLog,
+          retired.get(), bool(request.localOpen));
+      auto opened = request.localOpen ? co_await request.localOpen(kj::mv(preparation), slot)
+          : server.startExecutionPreparation(kj::mv(preparation));
       // A durable HTTP response can return admission before this activity ends.
       slot->beginObjectActivity(target.key(), target.hops);
       slot->outcome = [this, line, target, process = slot->process, started](uint status, const std::string& code) {
@@ -9994,7 +10022,10 @@ public:
     co_return coworkerd::IngressFailureResolution{kj::heap<LeaseRejectionHttpService>(
         headers, result.status, statusText(result.status), rejectionJson(result.code, result.reason, 0))};
   }
-  void responseDone(int64_t, uint64_t) override { server.drainExecutionReports(); }
+  void responseDone(int64_t, uint64_t) override {
+    server.drainExecutionReports();
+    if (slot->durable && !slot->threadedSql) slot->markDurableResponseComplete();
+  }
   void lateFailure(coworkerd::IngressExecutionFailure value, uint64_t at) override {
     auto error = coworkerd::tagRpcError(
         kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str())), value.code.c_str());
@@ -10044,7 +10075,7 @@ public:
     auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
         -> kj::Promise<OpenEvent> {
       auto grant = server.releaseBindingExecution(preparation);
-      KJ_REQUIRE(grant.has_value(), "local Binding preparation requires an ordinary grant");
+      KJ_REQUIRE(grant.has_value(), "local Binding preparation requires an owned native grant");
       auto policy = kj::heap<LocalBindingExecutionPolicy>(server, headerTable, slot, target);
       kj::Maybe<kj::Exception> failure;
       try { co_await opener.open({std::move(*grant), kj::mv(policy)}); }
@@ -10054,6 +10085,8 @@ public:
         try { co_await slot->process->rejectAfterCrash(error.clone()); }
         catch (const kj::Exception&) {}
         server.drainExecutionReports();
+        if (slot->durable && slot->process->preExecutionRefusal != coworkerd::PreExecutionRefusal::NONE)
+          co_return OpenEvent{nullptr, kj::READY_NOW, slot->process->preExecutionRefusal};
         co_return co_await kj::Promise<OpenEvent>(error.clone());
       }
       nativeOpened = true;
@@ -10127,6 +10160,7 @@ public:
       DurableDispatch::Request request;
       request.workerId = workerId;
       request.timing = timing;
+      request.localOpen = std::move(localOpen);
       request.target = {call.getNamespaceId().cStr(), call.getObjectId().cStr(), call.getClassName().cStr(), 0};
       // A d1_databases Binding's call: the database is the tenant's, and its class is the platform's own -- the
       // calling Worker's version declares nothing for it, so the dispatch takes its own path (databaseVersion).

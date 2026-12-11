@@ -1458,6 +1458,14 @@ public:
       }
     }
   }
+  void dropAdmissions() {
+    // Forwarding owners may release their final source after server teardown.
+    // Drop CONTROL callbacks/holds while the server and its log still exist.
+    for (auto& [id, value]: pending) {
+      value.httpCallbacks = {};
+      value.terminal = {};
+    }
+  }
   size_t size() const { return pending.size(); }
 private:
   NativeStartReports reports;
@@ -3752,7 +3760,10 @@ ProcessPool::ProcessPool(ProcessPoolConfig config,
     : impl(std::make_unique<Impl>(std::move(config), std::move(directory),
         std::move(bindingAddress), std::move(sourceAddress), provider, eventPort, headers, suspects, configuredNodeMemory, std::move(bindingAddresses))) {}
 ProcessPool::~ProcessPool() noexcept(false) = default;
-void ProcessPool::dropPendingAdmissions() { impl->pendingAdmissions.clear(); }
+void ProcessPool::dropPendingAdmissions() {
+  impl->pendingAdmissions.clear();
+  impl->nativeStarts->dropAdmissions();
+}
 kj::Promise<void> ProcessPool::run() {
   impl->tasks.add(impl->watchProcessRss());
   if (impl->config.durableProcesses > 0 && !impl->config.threadedDurableTestStorage) impl->tasks.add(impl->watchUnconfirmedCloses());
@@ -4150,8 +4161,9 @@ void ProcessPool::claimTrackedExecution(const std::shared_ptr<ProcessCall>& call
   validateExecutionGrant(call, grant);
   KJ_REQUIRE(grant.nativeStart.has_value() && grant.budgetReturn.has_value() && call->executionTracked &&
       call->trackedLeaseGeneration == grant.leaseGeneration && !call->finished &&
-      !call->nativeOpened && !call->threadedDurableRole(),
-      "ordinary native grant must claim a live tracked operation exactly once");
+      !call->nativeOpened &&
+      call->threadedDurableRole() == (grant.destination->durableControl != nullptr),
+      "native grant must claim a live tracked operation exactly once");
   KJ_REQUIRE(grant.clientState == call->clientState && call->nativeOutcomes &&
       call->nativeOutcomes->openCount == 0, "ordinary grant has another or already opened control record");
   impl->nativeStarts->bindRequestLease(grant.nativeStart->identity(), std::move(requestLease));

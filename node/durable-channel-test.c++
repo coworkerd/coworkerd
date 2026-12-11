@@ -1,4 +1,6 @@
 #include "durable-log.h"
+#include "execution-grant-handoff.h"
+#include "native-start-reports.h"
 #include "durable-root-guard.h"
 #include "peer-auth.h"
 #include "peer-journal-worker.h"
@@ -2492,6 +2494,78 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(three.object.dispatchPending == 1);
       other.neverSent();
       KJ_REQUIRE(untouched(three.object));
+    }
+    { // The real grant/report queues can cross loops; the raw object hold cannot.
+      // Delay consumption until after open+close, or process/shard loss on either
+      // side of ticket take. A new process must then be able to open the object.
+      for (unsigned mode = 0; mode < 5; ++mode) {
+        const auto one = subject();
+        const uint64_t generation = 20 + mode;
+        attach(generation);
+        const auto channel = "d0-" + std::to_string(generation);
+        auto held = send(one, generation);
+        auto memory = std::make_shared<NativeExecutionByteBudget>(1 << 20);
+        NativeStartReports reports(memory);
+        auto source = reports.reserve(1, 1, generation);
+        auto receiver = ExecutionGrantHandoff::reserve(memory);
+        KJ_REQUIRE(source.has_value() && receiver.has_value());
+        ExecutionGrant grant("object-call", 1, 1, "d0", generation, "definition", "{}", false);
+        grant.nativeStart = std::move(source);
+        KJ_REQUIRE(receiver->sender().publish(std::move(grant)) == ExecutionGrantHandoff::Published::ACCEPTED);
+        const bool taken = mode == 0 || mode == 2 || mode == 4;
+        std::promise<void> reached, release;
+        auto released = release.get_future();
+        std::thread transport([receiver = std::move(*receiver), taken, &reached,
+            released = std::move(released)]() mutable {
+          if (taken) {
+            auto delivery = receiver.take();
+            KJ_REQUIRE(delivery.has_value());
+            auto report = std::move(*delivery->grant.nativeStart).activate();
+            report->submitted();
+            reached.set_value(); released.wait();
+          } else {
+            reached.set_value(); released.wait();
+            receiver.cancel();
+          }
+        });
+        reached.get_future().wait();
+        if (mode == 0) {
+          open(one.object, channel);
+          close(one.object, channel);
+        } else if (mode <= 2) {
+          log.channelEnded(log.channels.at(channel), "held grant process loss");
+          log.closeChannel(channel); // Reaped, not merely EOF.
+          children.erase(channel);
+        } else {
+          log.fenceOwner(ns, one.identity.shard, 1, "held grant shard loss", false);
+        }
+        release.set_value(); transport.join();
+        auto end = reports.take();
+        KJ_REQUIRE(end.has_value() && end->terminal && end->report.provesNeverSent() == !taken);
+        if (end->report.provesNeverSent()) held.neverSent(); else held.finish();
+        KJ_REQUIRE(reports.size() == 0 && one.object.holders.empty());
+        if (mode == 0) {
+          KJ_REQUIRE(one.object.dispatchPending == 0,
+              "late terminal report must not wait for a second file open");
+          log.closeChannel(channel);
+          children.erase(channel);
+        } else if (mode >= 3) {
+          // The fenced generation is reaped before this node takes the shard again.
+          log.closeChannel(channel);
+          children.erase(channel);
+          one.object.shardEpoch = 2;
+          one.object.state = DurableLog::ObjectState::LOCAL;
+          one.object.cacheOpen = false;
+        }
+        Subject next = one;
+        next.identity.shardEpoch = next.object.shardEpoch;
+        auto replacement = send(next, 8);
+        open(next.object, "d0-8");
+        close(next.object, "d0-8");
+        replacement.finish();
+        KJ_REQUIRE(next.object.dispatchPending == 0 && next.object.holders.empty(),
+            "grant loss must not strand the next process's object");
+      }
     }
     { // A refusal registers nothing.
       const auto one = subject();
