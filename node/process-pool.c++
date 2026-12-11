@@ -4730,7 +4730,7 @@ kj::Promise<std::string> ProcessPool::Impl::closeGenerations(std::function<bool(
   while (true) {
     impl->refresh();
     const auto now = mono();
-    bool exited = impl->ending.empty();
+    bool exited = true;
     for (auto& c : closing) {
       if (c.p->pid == 0) continue;
       exited = false;

@@ -86,7 +86,8 @@ public:
   kj::Promise<void> run() { return kj::mv(lost.promise); }
   // Ends the confirming: once the log runs this, it takes and confirms nothing. Then it puts what it holds into
   // segments until `sealUntilMs`, on the clock of monotonicTimeMs(), and flushes its files. False: it has not answered
-  // FLUSH_LIMIT_MS after that, so nobody may rely on its having stopped. It goes on with it all the same.
+  // FLUSH_LIMIT_MS after that, so nobody may rely on its having stopped. It goes on with it all the same. The ends of
+  // processes that were told before come first: this is the one answer that the end of a node waits for.
   kj::Promise<bool> stop(double sealUntilMs);
   // A flush has no limit of its own. It is given as long as the drain gives the sealing and the release markers.
   static constexpr double FLUSH_LIMIT_MS = 10000;
@@ -264,6 +265,7 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> start(uint64_t nodeEpoch);
   kj::Promise<void> stop(double sealUntilMs);
+  kj::Promise<void> processEnded(const std::string& processId);
   kj::Promise<AnsweredTail> answerTail(DurableTailAsk ask, std::string destinationEpoch);
   // While the fixture holds answers back (DurableLog::waitForPeerAckGateForTest).
   kj::Promise<DurableLog::AppendResult> holdAckForTest(uint64_t stream, DurableLog::AppendResult result, bool holdsRecord);
@@ -282,6 +284,9 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   kj::TaskSet commands;
   kj::PromiseFulfillerPair<void> started = kj::newPromiseAndFulfiller<void>();
   kj::PromiseFulfillerPair<void> failed = kj::newPromiseAndFulfiller<void>();
+  // The processes whose last words are being read, and the stop that waits for them.
+  uint32_t ending = 0;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> allEnded;
   kj::Maybe<kj::ForkedPromise<void>> stopping;
   struct HeldAcks {
     kj::ForkedPromise<void> last = nullptr;

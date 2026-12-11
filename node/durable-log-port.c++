@@ -160,8 +160,24 @@ kj::Promise<void> LogSide::start(uint64_t nodeEpoch) {
 }
 
 kj::Promise<void> LogSide::stop(double sealUntilMs) {
-  auto& stop = stopping.emplace(log.stop(sealUntilMs).fork());
+  // A second stop waits for the first one.
+  KJ_IF_SOME(running, stopping) return running.addBranch();
+  auto& stop = stopping.emplace([](LogSide& side, double sealUntilMs) -> kj::Promise<void> {
+    if (side.ending != 0) {
+      auto ended = kj::newPromiseAndFulfiller<void>();
+      side.allEnded = kj::mv(ended.fulfiller);
+      co_await ended.promise;
+    }
+    co_await side.log.stop(sealUntilMs);
+  }(*this, sealUntilMs).fork());
   return stop.addBranch();
+}
+
+kj::Promise<void> LogSide::processEnded(const std::string& processId) {
+  ++ending;
+  return log.processEnded(processId).attach(kj::defer([this]() {
+    if (--ending == 0) KJ_IF_SOME(waiting, allEnded) waiting->fulfill();
+  }));
 }
 
 LoopHandle<LogSide> LogSide::keepReservation(kj::Own<void> reservation) {
@@ -471,7 +487,7 @@ void DurableLogPort::channelOpened(const std::string& processId, uint64_t genera
 
 kj::Promise<void> DurableLogPort::processEnded(const std::string& processId) {
   return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId) {
-    return side.log.processEnded(processId);
+    return side.processEnded(processId);
   }, processId);
 }
 

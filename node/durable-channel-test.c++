@@ -1243,6 +1243,25 @@ struct DurableLogChannelTest {
       return KJ_ASSERT_NONNULL(side.stopping).addBranch();
     }).wait(io.waitScope);
     KJ_REQUIRE(onLog(*busy, [](DurableLog& log) { return log.sealDrainDeadlineMs; }) > 0);
+
+    // The end of a process that the log does not come to the end of.
+    auto reading = port("reading");
+    reading->shared.toLog->send([](LogSide& side) { ++side.ending; });
+    stop = reading->stop(monotonicTimeMs());
+    advance(9000);
+    KJ_REQUIRE(!stop.poll(io.waitScope));
+    advance(1001);
+    KJ_REQUIRE(!stop.wait(io.waitScope) && !onLog(*reading, stopped), "the stop went past the end of a process");
+
+    // A second stop waits for the first one, which waits for the end of a process.
+    auto twice = port("twice");
+    twice->shared.toLog->send([](LogSide& side) { ++side.ending; });
+    auto once = twice->stop(monotonicTimeMs() + 60000), again = twice->stop(monotonicTimeMs() + 60000);
+    KJ_REQUIRE(!once.poll(io.waitScope) && !again.poll(io.waitScope) && !onLog(*twice, stopped));
+    twice->shared.toLog->send([](LogSide& side) {
+      if (--side.ending == 0) KJ_IF_SOME(waiting, side.allEnded) waiting->fulfill();
+    });
+    KJ_REQUIRE(once.wait(io.waitScope) && again.wait(io.waitScope) && onLog(*twice, stopped));
   }
 
   // The lease of a membership epoch, by the tracker alone. TTL 5 s, interval 1 s.
@@ -2857,7 +2876,20 @@ struct DurableLogChannelTest {
       closed(9, 32768 + generation);
       KJ_REQUIRE(::send(process.get(), written.data(), written.size(), MSG_DONTWAIT) == ssize_t(written.size()));
       drained = port.drainChannel(next);
-      port.processEnded(next).wait(io.waitScope);
+      if (generation < 20) {
+        port.processEnded(next).wait(io.waitScope);
+      } else {
+        // The node's own end does not wait for this answer: the stop, which reaches the log with it, does.
+        std::promise<void> together;
+        auto held = laterOnLog(port, [&](DurableLog&) { together.get_future().wait(); });
+        auto ended = port.processEnded(next);
+        auto stopping = port.stop(monotonicTimeMs() + 1000);
+        auto between = laterOnLog(port, [&](DurableLog& log) { return log.stopped && log.channels.contains(next); });
+        together.set_value();
+        KJ_REQUIRE(!between.get(), "the log refuses already what the process has yet to say");
+        KJ_REQUIRE(stopping.wait(io.waitScope) && onLog(port, [](DurableLog& log) { return log.stopped; }));
+        ended.wait(io.waitScope);
+      }
       drained.wait(io.waitScope);
       KJ_REQUIRE(onLog(port, [&](DurableLog& log) {
         return !log.channels.contains(next) && !object.facets.at(0).open && object.facets.at(0).databaseBytes == 32768 + generation;
