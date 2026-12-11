@@ -3,6 +3,7 @@
 #include "native-start-reports.h"
 #include <cstdio>
 #include <exception>
+#include <utility>
 
 namespace coworkerd {
 
@@ -110,7 +111,10 @@ public:
     // A cancelled durable caller cannot decide execution before its receipt.
     if (awaitReceipt && !terminal && !report.admitted && report.refusal == PreExecutionRefusal::NONE)
       httpEvents.requestFinished = false;
-    auto settle = report.settlesDispatchHold(terminal) ? std::move(dispatchTerminal) : std::function<void(bool)>();
+    // A moved-from std::function may remain callable (for example in libc++).
+    // Clear the owner explicitly before applying a one-shot settlement.
+    auto settle = report.settlesDispatchHold(terminal)
+        ? std::exchange(dispatchTerminal, {}) : std::function<void(bool)>();
     if (settle) settle(terminal && report.provesNeverSent());
     // Preserve callbacks for all facts in this single report, including a
     // response observed after finish. Later reports must not pin admission.

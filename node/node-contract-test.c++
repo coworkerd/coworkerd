@@ -477,6 +477,7 @@ void controlExecutionDurableReports() {
     if (mode == 3) { KJ_REQUIRE(settled == 0 && finished == 0); }
     else {
       KJ_REQUIRE(settled == 1 && neverSent == (mode == 2),
+          mode, settled, neverSent.value_or(false),
           "terminal reports settle each hold once and only positive non-send can undo it");
       KJ_REQUIRE(finished == (mode == 2 ? 0 : 1));
     }
