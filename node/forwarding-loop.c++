@@ -1,4 +1,5 @@
 #include "forwarding-loop.h"
+#include "caller-lease.h"
 #include "event-loop.h"
 #include "rpc-clock.h"
 #include "binding-rpc.h"
@@ -306,6 +307,7 @@ public:
   kj::Promise<void> open(PreparedIngressExecution execution) override {
     KJ_REQUIRE(selected->grantReturn->isWaiting(), "ingress placement caller cancelled");
     auto receiver = ExecutionGrantHandoff::reserve(memory);
+    auto callerLease = execution.policy->callerLease();
     auto control = newIngressExecutionControl(kj::mv(execution.policy), factory, memory);
     KJ_REQUIRE(receiver.has_value() && control.has_value(), "node ingress attempt memory");
     auto sender = receiver->sender();
@@ -315,6 +317,7 @@ public:
     KJ_DEFER(selected->attempts->cancel(ticket));
     auto request = transport.openAttemptRequest();
     request.setTicket(ticket); request.setControl(kj::mv(*control));
+    request.setCallerLease(kj::mv(callerLease));
     co_await request.send();
   }
 private:
@@ -337,6 +340,7 @@ public:
   ~AcceptingIngressAttempt() noexcept(false) { releaseRequest(); }
   void releaseRequest() {
     if (std::exchange(withdrawn, true)) return;
+    if (opening) openingCancel.cancel(KJ_EXCEPTION(DISCONNECTED, "Binding caller withdrew its open"));
     if (clientState && clientState->withdrawReceivingHttp() == ExecutionClientState::HttpOwner::CONTROL) {
       // CONTROL won the atomic handoff. No receiving-owner release, lease
       // event or SQL cancellation may settle the execution from this point.
@@ -351,7 +355,8 @@ public:
     if (opened.httpEvents.requestFinished) opened.httpEvents.requestFinished();
     opened.httpEvents = {};
   }
-  kj::Promise<void> open(uint64_t ticket, v1::rpc::IngressExecutionControl::Client control) {
+  kj::Promise<void> open(uint64_t ticket, v1::rpc::IngressExecutionControl::Client control,
+      v1::rpc::CallerLease::Client callerLease = nullptr, bool followsCaller = false) {
     KJ_REQUIRE(!withdrawn && !opening && !accepted, "ingress attempt cancelled, overlapping or already accepted");
     opening = true;
     KJ_DEFER(opening = false);
@@ -360,8 +365,8 @@ public:
     if (!reserved) reserved = IngressExecutionHttp::tryReserve(memory);
     KJ_REQUIRE(reserved != nullptr, "node ingress attempt client memory");
     policy = std::make_shared<IngressExecutionHttp>(kj::mv(control), factory, timer, background, std::move(reserved));
-    lease = std::make_shared<RequestLease>(timer);
-    if (selected->binding) {
+    lease = followsCaller ? watchCallerLease(timer, kj::mv(callerLease)) : std::make_shared<RequestLease>(timer);
+    if (selected->binding && !followsCaller) {
       std::weak_ptr<RequestLease> weak = lease;
       lease->watchCaller(policy->whenExited().then([weak] { if (auto value = weak.lock()) value->close(); },
           [weak](kj::Exception&&) { if (auto value = weak.lock()) value->close(); }));
@@ -374,14 +379,14 @@ public:
       release = std::exchange(opened.requestReleased, {});
       co_await kj::mv(opened.ready);
     };
-    try { co_await policy->watchOpening(run()); }
+    try { co_await policy->watchOpening(openingCancel.wrap(run())); }
     catch (const kj::Exception& error) {
       // A rejected candidate is not a released client request. Finish only
       // this attempt; CONTROL may retry with the same root request lease.
       release = {};
       // End this candidate's owner-local lease even for an uncertain open,
       // without publishing a release of the shared ingress root lease.
-      lease->abandonAt(timer.now());
+      if (!selected->binding) lease->abandonAt(timer.now());
       if (opened.sqlClientDisconnected) opened.sqlClientDisconnected();
       if (opened.httpEvents.requestFinished) opened.httpEvents.requestFinished();
       opened = OpenEvent{nullptr, kj::READY_NOW};
@@ -446,6 +451,7 @@ private:
   std::shared_ptr<const ExecutionClientState> clientState;
   OpenEvent opened{nullptr, kj::READY_NOW};
   std::function<void(int64_t)> release;
+  kj::Canceler openingCancel;
   bool opening = false, accepted = false, consumed = false, withdrawn = false;
 };
 
@@ -454,7 +460,9 @@ public:
   explicit AcceptingIngressTransport(std::shared_ptr<AcceptingIngressAttempt> attempt): attempt(std::move(attempt)) {}
   kj::Promise<void> openAttempt(OpenAttemptContext context) override {
     KJ_REQUIRE(context.getParams().hasControl(), "ingress attempt requires its CONTROL policy");
-    return attempt->open(context.getParams().getTicket(), context.getParams().getControl()).attach(kj::mv(context));
+    auto params = context.getParams();
+    return attempt->open(params.getTicket(), params.getControl(), params.getCallerLease(), params.hasCallerLease())
+        .attach(kj::mv(context));
   }
   kj::Promise<void> fallbackProps(FallbackPropsContext context) override {
     auto props = attempt->fallbackProps();
@@ -470,6 +478,7 @@ public:
   BindingHttpDispatcher(std::shared_ptr<AcceptingIngressAttempt> attempt, capnp::HttpOverCapnpFactory& factory)
       : attempt(std::move(attempt)), factory(factory) {}
   kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
+    KJ_REQUIRE(attempt != nullptr, "Binding HTTP service already consumed");
     class Service final: public kj::HttpService {
     public:
       explicit Service(std::shared_ptr<AcceptingIngressAttempt> attempt): attempt(std::move(attempt)) {}
@@ -578,7 +587,7 @@ private:
   kj::Promise<v1::rpc::EventDispatcher::Client> prepare(std::string metadata, BindingPreparationOwner::Props props,
       std::shared_ptr<AcceptingIngressAttempt>* rpcAttempt = nullptr) {
     KJ_REQUIRE(metadata.size() <= 65536, "Binding descriptor exceeds metadata limit");
-    auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::INGRESS, 4096 + metadata.size());
+    auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::BINDING, 4096 + metadata.size());
     auto receiver = ExecutionGrantHandoff::reserve(memory);
     auto reservation = IngressExecutionHttp::tryReserve(memory);
     KJ_REQUIRE(credit->isAcquired() && receiver.has_value() && reservation != nullptr, "node Binding preparation memory");
@@ -589,6 +598,7 @@ private:
     selected->grantReturn = receiver->sender();
     auto attempt = std::make_shared<AcceptingIngressAttempt>(selected, native, factory, timer, background,
         memory, std::move(reservation), std::move(props));
+    KJ_DEFER(if (attempt) attempt->releaseRequest());
     const auto ticket = mailbox->put(selected);
     KJ_DEFER(mailbox->cancel(ticket));
     auto request = gateway.bindingRequest();

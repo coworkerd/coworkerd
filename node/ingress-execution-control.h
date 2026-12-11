@@ -33,6 +33,7 @@ class IngressExecutionPolicy {
 public:
   virtual ~IngressExecutionPolicy() noexcept(false) = default;
   virtual kj::Promise<void> watchExit() = 0;
+  virtual v1::rpc::CallerLease::Client callerLease() { return nullptr; }
   // The returned service emits a platform refusal, not a retry of execution.
   // Once responseStatus is nonzero, only accounting is permitted; leave refusal empty.
   virtual kj::Promise<IngressFailureResolution> failure(IngressExecutionFailure value) = 0;

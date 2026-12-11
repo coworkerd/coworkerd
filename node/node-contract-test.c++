@@ -19,6 +19,7 @@
 #include "tenant-manifest.h"
 #include "peer-liveness.h"
 #include "request-lease.h"
+#include "caller-lease.h"
 #include "native-resource-plan.h"
 #include "memory-watermark.h"
 #include "event-loop.h"
@@ -1888,6 +1889,34 @@ void peerSessionLiveness() {
     KJ_REQUIRE(timedOut && !unanswered.fulfiller->isWaiting());
     KJ_REQUIRE(kj::runCatchingExceptions([&]() { receiver.receivedPing(); }) != kj::none,
         "a late ping cannot reopen a session");
+  }
+}
+
+void callerLeaseTransitions() {
+  auto io = kj::setupAsyncIo();
+  for (bool abandoned: {false, true}) {
+    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+    auto parent = std::make_shared<RequestLease>(clock);
+    auto child = watchCallerLease(clock, kj::heap<CallerLeaseServer>(parent));
+    io.waitScope.poll();
+    clock.advanceTo(clock.now() + 31 * kj::SECONDS);
+    io.waitScope.poll();
+    KJ_REQUIRE(!child->isClosed() && std::isinf(child->remainingMs()),
+        "a streaming parent grants no independent child drain deadline");
+    auto unsent = child->whenPendingCallInterrupted();
+    if (abandoned) parent->abandon(20 * kj::MILLISECONDS);
+    else parent->beginDrain(20 * kj::MILLISECONDS);
+    io.waitScope.poll();
+    KJ_REQUIRE(child->wasAbandoned() == abandoned && child->remainingMs() <= 20 &&
+        unsent.poll(io.waitScope) == abandoned, "caller cancellation withdraws a preexisting unsent call");
+    clock.advanceTo(clock.now() + 10 * kj::MILLISECONDS);
+    auto duringDrain = watchCallerLease(clock, kj::heap<CallerLeaseServer>(parent));
+    io.waitScope.poll();
+    KJ_REQUIRE(duringDrain->remainingMs() <= 10 && !duringDrain->isClosed(),
+        "a later child gets only the remaining parent drain");
+    clock.advanceTo(clock.now() + 11 * kj::MILLISECONDS);
+    io.waitScope.poll();
+    KJ_REQUIRE(parent->isClosed() && child->isClosed() && duringDrain->isClosed());
   }
 }
 
@@ -3907,6 +3936,7 @@ int main(int argc, char* argv[]) {
   else if (name == "admission-credit-lifetime") admissionCreditLifetime();
   else if (name == "peer-half-close") { peerHalfClose(); httpReadBeforeFin(); }
   else if (name == "peer-session-liveness") peerSessionLiveness();
+  else if (name == "caller-lease-transitions") callerLeaseTransitions();
   else if (name == "live-request-lease") liveRequestLease();
   else if (name == "invocation-lease-lifecycle") invocationLeaseLifecycle();
   else if (name == "invocation-lease-websocket-log-event") invocationLeaseSocketLogEvent();

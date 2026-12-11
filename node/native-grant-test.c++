@@ -394,7 +394,8 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
         ChildState child; child.durable = durable;
         if (http) { child.factory = &factory; child.headers = headers.get(); }
         auto serving = serve(*listener, child, owner).eagerlyEvaluate(nullptr);
-        auto lease = std::make_shared<RequestLease>(timer);
+        kj::TimerImpl leaseClock(timer.now());
+        auto lease = std::make_shared<RequestLease>(binding ? static_cast<kj::Timer&>(leaseClock) : timer);
         PolicyState policyState;
         kj::TaskSet background(errors);
         std::shared_ptr<IngressExecutionHttp> policy;
@@ -450,8 +451,15 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
             if (releaseFirst) opened.requestReleased(nanos);
             opened.responseCompleted(nanos);
             opened.requestReleased(nanos);
-            KJ_REQUIRE(lease->remainingMs() <= 30000 && lease->wasAbandoned() == releaseFirst && !lease->isClosed(),
-                "local lease must advance while CONTROL consumption is paused");
+            if (binding) {
+              leaseClock.advanceTo(leaseClock.now() + 31 * kj::SECONDS);
+              io.waitScope.poll();
+              KJ_REQUIRE(!lease->isClosed() && !lease->wasAbandoned() && std::isinf(lease->remainingMs()),
+                  "a child response cannot start a drain while its parent still streams");
+            } else {
+              KJ_REQUIRE(lease->remainingMs() <= 30000 && lease->wasAbandoned() == releaseFirst && !lease->isClosed(),
+                  "local lease must advance while CONTROL consumption is paused");
+            }
             }
           }
           parentTicket.set_value(child.budgetTicket);
