@@ -257,6 +257,10 @@ add_executable(coworkerd-native-rpc-session-test EXCLUDE_FROM_ALL node/native-rp
 target_link_libraries(coworkerd-native-rpc-session-test PRIVATE common)
 add_test(NAME node-native-rpc-session COMMAND coworkerd-native-rpc-session-test)
 set_tests_properties(node-native-rpc-session PROPERTIES TIMEOUT 30)
+add_executable(coworkerd-binding-rpc-test EXCLUDE_FROM_ALL node/binding-rpc-test.c++)
+target_link_libraries(coworkerd-binding-rpc-test PRIVATE common)
+add_test(NAME node-binding-rpc-lifetime COMMAND coworkerd-binding-rpc-test)
+set_tests_properties(node-binding-rpc-lifetime PROPERTIES TIMEOUT 30)
 add_executable(coworkerd-native-grant-test EXCLUDE_FROM_ALL
   node/native-grant-test.c++ node/native-execution-transport.c++)
 target_link_libraries(coworkerd-native-grant-test PRIVATE common)
@@ -502,7 +506,7 @@ add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-egress-outbound-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
     coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
-    coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-ingress-control-test coworkerd-native-rpc-session-test coworkerd-native-grant-test
+    coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-ingress-control-test coworkerd-native-rpc-session-test coworkerd-binding-rpc-test coworkerd-native-grant-test
   USES_TERMINAL)
 
 # The CLI tests use the Wrangler and Miniflare versions pinned in cli/package-lock.json.
