@@ -197,6 +197,17 @@ public:
       kj::Maybe<capnp::Capability::Client> budgetLifetime = kj::none, bool threadedSql = false,
       std::shared_ptr<RequestLease> requestLease = {}, std::shared_ptr<void> pendingDurableAdmission = {});
   kj::Promise<std::string> stateJson(uint32_t idleMs, kj::Timer& timer) const;
+  // Lightweight bounded summary for members/<nodeId>/<epoch>.summary: structural fingerprint (synchronous, excluding
+  // moving residentBytes / inFlight) and off-loop RSS snapshot of slot processes plus configuration, sandbox, rotation.
+  struct SummarySnapshot {
+    std::string processesJson;
+    std::string configurationJson;
+    std::string sandboxJson;
+    std::string rotationJson;
+  };
+  std::string summaryFingerprint() const;
+  kj::Promise<SummarySnapshot> summarySnapshot() const;
+  void onSummaryChange(std::function<void()> callback);
   std::string culpritRecordsJson() const;
   std::string placementJson(const std::vector<std::string>& workers);
   // A rotation's switch from a generation: `callback(processId, generation)` tells that generation's WebSocket

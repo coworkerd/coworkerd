@@ -151,9 +151,26 @@ public:
 
   void onSuspects(SuspectsCallback callback) override { suspectsCallback = std::move(callback); }
   void ownSuspects(std::function<std::string()> callback) override { ownSuspectsCallback = std::move(callback); }
+  void onEpochChange(std::function<void()> callback) override { epochCallback = std::move(callback); }
 
   void setDurableProcesses(uint32_t count) override { state.durableProcesses = count; }
   void setPeerCapabilities(PeerCapabilities capabilities) override { peerCapabilities = capabilities; }
+
+  kj::Promise<void> writeSummary(std::string bytes) override {
+    KJ_REQUIRE(epoch && !stopping && !state.identityTaken && !state.selfExpired, "no live epoch to write the summary object for",
+        serverId.c_str());
+    const auto number = epoch;
+    ++writing;
+    KJ_DEFER(--writing);
+    try {
+      co_await bounded(store.put(memberSummaryKey(serverId, number), std::move(bytes)));
+      ++state.summariesWritten;
+    } catch (const kj::Exception&) {
+      ++state.summaryWriteFailures;
+      throw;
+    }
+    if (number == epoch) state.summaryObject = true;
+  }
 
   kj::Promise<void> writeSuspects(std::string bytes) override {
     KJ_REQUIRE(epoch && !stopping && !state.identityTaken && !state.selfExpired, "no live epoch to write the suspects object for",
@@ -234,6 +251,8 @@ public:
       try {
         co_await bounded(store.remove(memberHeartbeatKey(serverId, epoch)));
         co_await bounded(store.remove(memberDrainKey(serverId, epoch)));
+        co_await bounded(store.remove(memberSummaryKey(serverId, epoch)));
+        state.summaryObject = false;
         if (ownSuspectsCallback) {
           const auto body = ownSuspectsCallback();
           if (body.empty() && state.suspectsObject) {
@@ -315,6 +334,7 @@ private:
   kj::Maybe<kj::Promise<void>> cadence;
   bool serving = false;
   std::function<void(std::string)> identityCallback;
+  std::function<void()> epochCallback;
   SuspectsCallback suspectsCallback;
   std::function<std::string()> ownSuspectsCallback;
   // (node, epoch) -> the ETag of its suspects object as this membership last read it.
@@ -562,10 +582,12 @@ private:
     // Beside the epochs this process held before: a stateless call addressed to an expired one is still served (an
     // expired epoch is never renewed; re-registration takes a new one).
     state.heldEpochs.insert(state.epoch);
+    state.summaryObject = false;
     ++state.registrations;
     state.storeClient = store.stats().json();
     std::cout << "[membership] registered node=" << serverId << " epoch=" << epoch << " address=" << config.advertisedAddress
               << " ttl-seconds=" << config.ttlSeconds << " attempts=" << attempt << std::endl;
+    if (epochCallback) epochCallback();
   }
 
   // `due`: the heartbeat's time on the cadence (start()'s and a re-registration's first heartbeat: when it is sent).
@@ -668,6 +690,7 @@ private:
         if (number >= epoch) continue;
         if (listed.heartbeat) { co_await bounded(store.remove(memberHeartbeatKey(serverId, number))); ++state.oldObjectsRemoved; }
         if (listed.draining) { co_await bounded(store.remove(memberDrainKey(serverId, number))); ++state.oldObjectsRemoved; }
+        if (listed.summary) { co_await bounded(store.remove(memberSummaryKey(serverId, number))); ++state.oldObjectsRemoved; }
         if (listed.suspects) {
           if (!ownSuspectsCallback || !co_await readSuspects(serverId, number, listed.suspectsEtag)) continue;
           // Do not delete the only durable copy on a failed read, decode, or write. Startup may be retried, and
@@ -1120,7 +1143,11 @@ std::string MembershipView::json() const {
            << ",\"oldObjectsRemoved\":" << oldObjectsRemoved << ",\"suspectsObject\":" << (suspectsObject ? "true" : "false")
            << ",\"suspectsWritten\":" << suspectsWritten << ",\"suspectsRemoved\":" << suspectsRemoved
            << ",\"suspectsWriteFailures\":" << suspectsWriteFailures << ",\"suspectsReads\":" << suspectsReads
-           << ",\"suspectsReadFailures\":" << suspectsReadFailures << ",\"lastError\":" << quote(lastError)
+           << ",\"suspectsReadFailures\":" << suspectsReadFailures
+           << ",\"summaryObject\":" << (summaryObject ? "true" : "false")
+           << ",\"summariesWritten\":" << summariesWritten
+           << ",\"summaryWriteFailures\":" << summaryWriteFailures
+           << ",\"lastError\":" << quote(lastError)
            << ",\"draining\":" << (draining ? "true" : "false") << ",\"drainAnnounce\":" << quote(drainAnnounce)
            << ",\"drainAnnouncedAtUnixMs\":" << drainAnnouncedAtUnixMs << ",\"drainAnnounceAttempts\":" << drainAnnounceAttempts
            << ",\"revokeStatus\":" << quote(revokeStatus) << ",\"revokedAtUnixMs\":" << revokedAtUnixMs

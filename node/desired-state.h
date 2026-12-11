@@ -50,6 +50,8 @@ public:
   virtual kj::Promise<AssetRead> assetBytes(const CodeAsset& asset, double remainingMs) = 0;
   // Full status (`full`) or the deployment summary without per-Worker maps.
   virtual std::string json(bool full = true) const = 0;
+  virtual bool watchConnected() const { return true; }
+  virtual void onApplied(std::function<void()>) {}
   virtual const DesiredStateConfig& config() const = 0;
   // A read of the desired state now (the object store's: the index's hint, and what changed), shared with a poll
   // already running -- one that started after this call, so that a write made before it is seen. A trial load that names

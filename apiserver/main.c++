@@ -192,7 +192,7 @@ int runDrainTool(int argc, char** argv) {
 // nodes, at the addresses their heartbeats advertise, when it is asked.
 //
 //   GET    /v1/status                                        any: the cluster's nodes, versions, this instance
-//   GET    /v1/nodes, /v1/nodes/{node}                       admin: each node's state endpoint, summarized
+//   GET    /v1/nodes, /v1/nodes/{node}                       admin: each node's stored state summary and suspects
 //   GET    /v1/usage?from&to&by=hour                         admin: every tenant's hourly usage
 //   POST   /v1/tenants, GET /v1/tenants                      admin
 //   GET    /v1/tenants/{t}                                   admin, t: quotas, hostnames, counts, a day's usage
@@ -379,7 +379,8 @@ public:
       coworkerd::ManifestStore& state, kj::Timer& timer, kj::Network& network, const kj::HttpHeaderTable& headerTable)
       : settings(settings), storage(storage), state(state), timer(timer), network(network), headerTable(headerTable),
         context{storage, state, timer, network, headerTable, settings.token, settings.memberTtlSeconds, settings.memberGraceMs,
-            settings.cleanupGraceMs}, timeTravel(context) {}
+            settings.cleanupGraceMs}, timeTravel(context),
+        memberDirectory(settings.memberTtlSeconds, settings.memberGraceMs) {}
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
@@ -873,20 +874,21 @@ private:
     co_return co_await methodNotAllowed(response, "PUT, GET, DELETE");
   }
 
-  // The members (the live heartbeats under members/, each one's address read once per epoch) and what each one's state
-  // endpoint says, in parallel.
+  // The members (the live heartbeats under members/, each one's address read once per epoch) and each member's
+  // ETag-cached .summary and .suspects objects.
   struct Member { std::string id, address, state, epoch; uint64_t startedAtUnixMs = 0; int64_t heartbeatAgeMs = -1; };
-  coworkerd::StoreMemberCache memberRecords;
+  coworkerd::MemberStateDirectory memberDirectory;
   // The usage objects this process read, by ETag (a past hour's object is read once).
   coworkerd::UsageCache usageCache;
-  // The members last listed: while the object store cannot be listed they stand in (the nodes' own state endpoints
-  // still answer for themselves).
+  // The members last listed: while the object store cannot be listed they stand in for one-off node calls
+  // (live logs, SQL statements, namespace inspection).
   std::optional<std::vector<Member>> listedMembers;
   kj::Promise<std::vector<Member>> members() {
     std::vector<Member> result;
     std::optional<std::string> failure;
     try {
-      for (auto& member : co_await coworkerd::readStoreMembers(storage, settings.memberTtlSeconds, settings.memberGraceMs, &memberRecords)) {
+      for (auto& member : co_await coworkerd::readStoreMembers(storage, settings.memberTtlSeconds, settings.memberGraceMs,
+          &memberDirectory.recordsCache())) {
         if (!controlName(member.id)) continue;
         result.push_back({member.id, member.address, member.state, std::to_string(member.epoch), member.startedAtUnixMs,
             member.heartbeatAgeMs});
@@ -978,76 +980,9 @@ private:
     co_return result;
   }
 
-  static std::string pick(capnp::JsonValue::Reader object, std::initializer_list<const char*> names,
-      bool includeNull = false) {
-    std::string picked = "{";
-    if (object.isObject()) for (auto name : names) {
-      auto value = coworkerd::json::field(object, name);
-      if (value.isNull() && !includeNull) continue;
-      picked += std::string(picked.size() > 1 ? "," : "") + "\"" + name + "\":" + capnp::JsonCodec().encodeRaw(value).cStr();
-    }
-    return picked + "}";
-  }
-
-  // One node's summary from its state endpoint: what an operator reads first, in the node's own words. `detail`
-  // (GET /v1/nodes) adds its sandbox, rotation, quarantine and suspects, usage and tenants.
-  std::string nodeSummary(const Member& member, const Fetched& state, bool detail, bool tenantView) {
-    std::string out = "{\"nodeId\":\"" + jsonEscape(member.id) + "\",\"state\":\"" + jsonEscape(member.state) + "\",\"reachable\":" +
-        (state.ok ? "true" : "false");
-    if (!tenantView) out += ",\"address\":\"" + jsonEscape(member.address) + "\",\"epoch\":\"" + jsonEscape(member.epoch) +
-        "\",\"startedAtUnixMs\":" + std::to_string(member.startedAtUnixMs) + ",\"backend\":\"objectStore\",\"lastHeartbeatAgeMs\":" +
-        (member.heartbeatAgeMs >= 0 ? std::to_string(member.heartbeatAgeMs) : std::string("null"));
-    if (!state.ok) return out + (tenantView ? "}" : ",\"problem\":\"" + jsonEscape(state.error) + "\"}");
-    try {
-      capnp::MallocMessageBuilder message;
-      auto json = message.initRoot<capnp::JsonValue>();
-      capnp::JsonCodec().decodeRaw(kj::arrayPtr(state.body.data(), state.body.size()), json);
-      auto reader = json.asReader();
-      using coworkerd::json::field;
-      auto version = field(reader, "version");
-      // Keep the retired version fields in /v1, including the nulls reported by current nodes.
-      out += ",\"version\":" + (tenantView ? pick(version, {"server"})
-          : pick(version, {"server", "source", "workerdCommit", "workerdUpstream", "patchSeriesSha256"}, true));
-      // The tenant index's revision the node has applied (what cowctl waits for after a deployment), for every caller.
-      out += ",\"storage\":" + pick(field(reader, "storage"), {"appliedTenantsRevision"});
-      if (tenantView) return out + "}";
-      out += ",\"server\":" + pick(field(reader, "server"), {"binarySha256", "pid", "startedAtUnixMs"});
-      out += ",\"drain\":" + pick(field(reader, "drain"), {"draining", "phase"});
-      out += ",\"deployment\":" + pick(field(reader, "deployment"), {"revision", "generation", "workerCount",
-          "validWorkerCount", "invalidWorkerCount", "routeCount", "effectiveRouteCount", "watchConnected"});
-      out += ",\"processes\":[";
-      auto processes = field(reader, "processes");
-      auto entries = field(processes, "entries");
-      if (entries.isArray()) {
-        size_t index = 0;
-        for (auto entry : entries.getArray()) {
-          out += std::string(index++ ? "," : "") + pick(entry, {"processId", "processClass", "generation", "pid", "state",
-              "residentBytes", "inFlight", "restartCount", "rotationCount", "spawnedAtUnixMs", "binarySha256"});
-        }
-      }
-      out += "]";
-      if (detail) {
-        out += ",\"configuration\":" + pick(field(processes, "configuration"), {"count", "quarantineProcesses", "cpuLimitMs", "memoryLimitMiB"});
-        out += ",\"sandbox\":" + pick(field(processes, "sandbox"), {"mode", "active", "reason"});
-        out += ",\"rotation\":" + pick(field(processes, "rotation"), {"maxAgeMs", "maxRequests", "residentBytes", "pending", "completed"});
-        auto suspects = field(field(processes, "suspects"), "entries");
-        out += ",\"suspects\":" + std::string(suspects.isArray() ? capnp::JsonCodec().encodeRaw(suspects).cStr() : "[]");
-        auto usage = field(reader, "usage");
-        out += ",\"usage\":" + std::string(usage.isObject() ? capnp::JsonCodec().encodeRaw(usage).cStr() : "null");
-        auto tenants = field(reader, "tenants");
-        out += ",\"tenants\":" + std::string(tenants.isObject() ? capnp::JsonCodec().encodeRaw(tenants).cStr() : "null");
-      }
-    } catch (const kj::Exception& error) {
-      out += ",\"problem\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"";
-    }
-    return out + '}';
-  }
-
   kj::Promise<std::string> status(const Caller& caller) {
-    auto list = co_await members();
-    kj::Vector<kj::Promise<Fetched>> pending;
-    for (const auto& member : list) pending.add(fetch("http://" + member.address + "/__coworkerd/state"));
-    auto states = co_await kj::joinPromises(pending.releaseAsArray());
+    const auto nowUnixMs = wallTimeMsForTest();
+    auto list = co_await memberDirectory.refresh(storage, monotonicTimeMs(), nowUnixMs, controlName);
     std::string out = "{\"apiserver\":{\"version\":" + versionJson() + ",\"instance\":\"" + jsonEscape(settings.instance) +
         "\",\"startedAtUnixMs\":" + std::to_string(settings.startedAtUnixMs);
     // Two fields of 0.3 stay, null: /v1 only adds fields (the endpoint and the revision of a store 0.4 does not have).
@@ -1058,21 +993,21 @@ private:
         ",\"etcdRevision\":null,\"storage\":{\"tenantsRevision\":\"" + std::to_string(state.index().revision) +
         "\",\"credentialsRevision\":\"" + std::to_string(state.credentials().revision) + "\",\"client\":" +
         state.objects().stats().json() + "},\"nodes\":[";
-    for (size_t i = 0; i < list.size(); ++i) out += (i ? "," : "") + nodeSummary(list[i], states[i], false, !caller.admin);
+    for (size_t i = 0; i < list.size(); ++i)
+      out += (i ? "," : "") + coworkerd::renderNodeSummaryJson(list[i], false, !caller.admin, nowUnixMs);
     co_return out + "]}";
   }
 
   kj::Promise<void> nodes(std::optional<std::string> only, ControlResponse& response) {
-    auto list = co_await members();
+    const auto nowUnixMs = wallTimeMsForTest();
+    auto list = co_await memberDirectory.refresh(storage, monotonicTimeMs(), nowUnixMs, controlName);
     if (only) {
-      std::erase_if(list, [&](const Member& member) { return member.id != *only; });
+      std::erase_if(list, [&](const coworkerd::EvaluatedMember& item) { return item.member.id != *only; });
       if (list.empty()) co_return co_await fail(response, 404, "NODE_NOT_FOUND", "node " + *only + " is not a member (no live member key)");
     }
-    kj::Vector<kj::Promise<Fetched>> pending;
-    for (const auto& member : list) pending.add(fetch("http://" + member.address + "/__coworkerd/state"));
-    auto states = co_await kj::joinPromises(pending.releaseAsArray());
     std::string out = only ? std::string() : "{\"nodes\":[";
-    for (size_t i = 0; i < list.size(); ++i) out += (i ? "," : "") + nodeSummary(list[i], states[i], true, false);
+    for (size_t i = 0; i < list.size(); ++i)
+      out += (i ? "," : "") + coworkerd::renderNodeSummaryJson(list[i], true, false, nowUnixMs);
     co_return co_await sendJson(response, 200, only ? out : out + "]}");
   }
 
