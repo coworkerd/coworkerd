@@ -313,6 +313,22 @@ async function readProcessResources(pid) {
   };
 }
 
+// One reading can be too high: the child answers a status probe before it closes the probe's own descriptor,
+// and Linux still counts a joined thread for a moment. Wait until the descriptors and the threads are the
+// expected ones or, without an expectation, until two readings agree. Returns the last reading.
+async function settledProcessResources(pid, expected) {
+  const same = (a, b) => a.descriptors === b.descriptors && a.threads === b.threads;
+  let last = await readProcessResources(pid);
+  for (const until = performance.now() + 2000; performance.now() < until;) {
+    if (expected && same(last, expected)) return last;
+    await delay(20);
+    const next = await readProcessResources(pid);
+    if (!expected && same(next, last)) return next;
+    last = next;
+  }
+  return last;
+}
+
 function durablePreface(objectId, invocationId, queuedBytes, expiry = process.hrtime.bigint() + 5_000_000_000n, definition = 'fixture') {
   return 'D' + JSON.stringify({
     namespaceId: 'a'.repeat(64), objectId, invocationId, className: 'Counter', definition,
@@ -2021,14 +2037,15 @@ fixtureRun: try {
   if (homeReservation || homeResource) {
     const homeThreads = async () => {
       const tasks = join('/proc', String(processInfo.pid), 'task');
+      // A thread that ends between the listing and the reading has no name any more.
       const rows = await Promise.all((await readdir(tasks)).map(async tid =>
-        [(await readFile(join(tasks, tid, 'comm'), 'utf8')).trim(), Number(tid)]));
+        [(await readFile(join(tasks, tid, 'comm'), 'utf8').catch(() => '')).trim(), Number(tid)]));
       return rows.filter(([name]) => name === 'cwkd-home').map(([, tid]) => tid).sort((a, b) => a - b);
     };
     const homes = homeResource ? 6 : 2;
     await waitForAdmission(socketPath, 0, 0, { workerThreads: 0 });
     assert.deepEqual(await homeThreads(), []);
-    const baseline = await readProcessResources(processInfo.pid);
+    const baseline = await settledProcessResources(processInfo.pid);
     const keep = [];
     const claim = async id => {
       const connection = await sendPreface(socketPath,
@@ -2074,7 +2091,7 @@ fixtureRun: try {
     for (const field of ['reservedBytes', 'reservedDescriptors', 'homeReservedBytes', 'homeReservedDescriptors']) {
       assert.equal(drained[field], 0);
     }
-    const emptyResources = await readProcessResources(processInfo.pid);
+    const emptyResources = await settledProcessResources(processInfo.pid, baseline);
     assert.equal(emptyResources.descriptors, baseline.descriptors);
     assert.equal(emptyResources.threads, baseline.threads);
     const retry = await claim(homes + 1);
@@ -2686,7 +2703,7 @@ fixtureRun: try {
       for (const socket of keep.splice(0)) socket.destroy();
     }
     await waitForAdmission(socketPath, 0, 0, { workerThreads: 0 });
-    const baseline = await readProcessResources(processInfo.pid);
+    const baseline = await settledProcessResources(processInfo.pid);
     const start = performance.now();
     let full, reserved;
     let accepted = 0, refused = false;
@@ -2733,12 +2750,7 @@ fixtureRun: try {
     assert.equal(released.trees, 0);
     assert.equal(released.reservedDescriptors, 0);
     assert.equal(released.reservedBytes, 0);
-    let drained;
-    for (const until = performance.now() + 2000; performance.now() < until;) {
-      drained = await readProcessResources(processInfo.pid);
-      if (drained.descriptors === baseline.descriptors) break;
-      await delay(20);
-    }
+    const drained = await settledProcessResources(processInfo.pid, baseline);
     assert.equal(drained.descriptors, baseline.descriptors);
     assert.equal(drained.threads, baseline.threads);
     const current = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
