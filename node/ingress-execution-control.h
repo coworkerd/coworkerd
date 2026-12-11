@@ -38,6 +38,12 @@ public:
   virtual kj::Promise<IngressFailureResolution> failure(IngressExecutionFailure value) = 0;
   virtual void responseDone(int64_t observedAtNanos, uint64_t completedAtUnixMs) = 0;
   virtual void lateFailure(IngressExecutionFailure value, uint64_t completedAtUnixMs) = 0;
+  // #435 compatibility until #438 moves socket ownership. Only a GET upgrade
+  // uses this, carrying the existing HTTP capability rather than a new grant.
+  virtual kj::Own<kj::HttpService> handoffUpgrade(kj::Own<kj::HttpService>) {
+    KJ_FAIL_REQUIRE("this preparation does not support an upgrade handoff");
+  }
+  virtual void withdrawUpgrade() { KJ_FAIL_REQUIRE("this preparation has no upgrade handoff"); }
   virtual void rpcEvent(ExecutionRpcEvent, const std::string&) {
     KJ_FAIL_REQUIRE("this preparation does not support JS RPC");
   }

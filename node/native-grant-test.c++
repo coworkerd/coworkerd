@@ -598,7 +598,7 @@ void durableSqlGrant(unsigned mode) {
         opened.sqlClientDisconnected();
       }
       if (mode == 4) {
-        std::shared_ptr<DurableParentControl::SqlFrame> canceled;
+        std::shared_ptr<const DurableParentControl::SqlFrame> canceled;
         while (!(canceled = parent->takeSql()) && timer.now() < until)
           timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
         KJ_REQUIRE(canceled != nullptr && canceled->ticket == child.budgetTicket && !parent->takeSql(),

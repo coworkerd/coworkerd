@@ -1464,6 +1464,13 @@ public:
       }
     }
   }
+  void detachHttp(ExecutionReturnId id) {
+    auto found = pending.find(id.ticket);
+    KJ_REQUIRE(found != pending.end() && found->second.id == id, "unknown execution HTTP handoff");
+    auto& value = found->second;
+    value.httpCallbacks = {}; value.terminal = {}; value.requestLease = {};
+    value.call.reset(); value.outcomes.reset();
+  }
   void dropAdmissions() {
     // Forwarding owners may release their final source after server teardown.
     // Drop CONTROL callbacks/holds while the server and its log still exist.
@@ -4162,6 +4169,7 @@ void ProcessPool::bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks
 void ProcessPool::bindExecutionTerminal(ExecutionReturnId id, std::function<void(bool)> callback) {
   impl->nativeStarts->bindTerminal(id, std::move(callback));
 }
+void ProcessPool::detachExecutionHttp(ExecutionReturnId id) { impl->nativeStarts->detachHttp(id); }
 void ProcessPool::claimTrackedExecution(const std::shared_ptr<ProcessCall>& call,
     const ExecutionGrant& grant, std::shared_ptr<RequestLease> requestLease) {
   validateExecutionGrant(call, grant);

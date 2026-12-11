@@ -205,7 +205,7 @@ public:
     return policy->watchExit();
   }
   kj::Promise<void> failure(FailureContext context) override {
-    KJ_REQUIRE(!failed && !completed, "execution failure already handled or response completed");
+    KJ_REQUIRE(!failed && !completed && !upgradeHandedOff, "execution failure already handled or ownership transferred");
     auto input = context.getParams();
     const auto status = input.getResponseStatus();
     KJ_REQUIRE(status == 0 || (status >= 100 && status <= 599), "invalid response status");
@@ -220,6 +220,7 @@ public:
     }
   }
   kj::Promise<void> responseDone(ResponseDoneContext context) override {
+    KJ_REQUIRE(!upgradeHandedOff, "receiving owner cannot complete a handed-off execution");
     if (completed) { context.getResults().setAccepted(false); return kj::READY_NOW; }
     auto input = context.getParams();
     KJ_REQUIRE(input.getObservedAtNanos() >= 0, "negative response completion timestamp");
@@ -229,7 +230,21 @@ public:
     context.getResults().setAccepted(true);
     return kj::READY_NOW;
   }
+  kj::Promise<void> handoffUpgrade(HandoffUpgradeContext context) override {
+    KJ_REQUIRE(!failed && !completed && !upgradeHandedOff && context.getParams().hasHttp(),
+        "execution cannot hand off HTTP ownership twice");
+    auto service = policy->handoffUpgrade(factory.capnpToKj(context.getParams().getHttp()));
+    upgradeHandedOff = true;
+    context.getResults().setHttp(factory.kjToCapnp(kj::mv(service)));
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> withdrawUpgrade(WithdrawUpgradeContext) override {
+    KJ_REQUIRE(upgradeHandedOff, "upgrade withdrawal precedes ownership transfer");
+    policy->withdrawUpgrade();
+    return kj::READY_NOW;
+  }
   kj::Promise<void> rpcEvent(RpcEventContext context) override {
+    KJ_REQUIRE(!upgradeHandedOff, "receiving owner cannot report a handed-off execution");
     auto params = context.getParams();
     using Event = v1::rpc::IngressExecutionControl::RpcEvent;
     ExecutionRpcEvent event;
@@ -244,6 +259,7 @@ public:
     return kj::READY_NOW;
   }
   kj::Promise<void> lateFailure(LateFailureContext context) override {
+    KJ_REQUIRE(!upgradeHandedOff, "receiving owner cannot report a handed-off execution");
     if (lateReported) { context.getResults().setAccepted(false); return kj::READY_NOW; }
     auto input = context.getParams();
     KJ_REQUIRE(completed && input.getCompletedAtUnixMs() == completedAt,
@@ -277,7 +293,7 @@ private:
   std::unique_ptr<NativeExecutionByteCredit> memory;
   kj::Own<IngressExecutionPolicy> policy;
   capnp::HttpOverCapnpFactory& factory;
-  bool watchStarted = false, failed = false, completed = false, lateReported = false;
+  bool watchStarted = false, failed = false, completed = false, lateReported = false, upgradeHandedOff = false;
   uint64_t completedAt = 0;
 };
 
@@ -320,7 +336,15 @@ public:
         memory(std::move(memory)), reserved(std::move(reserved)), props(std::move(props)) {}
   ~AcceptingIngressAttempt() noexcept(false) { releaseRequest(); }
   void releaseRequest() {
-    withdrawn = true;
+    if (std::exchange(withdrawn, true)) return;
+    if (clientState && clientState->withdrawReceivingHttp() == ExecutionClientState::HttpOwner::CONTROL) {
+      // CONTROL won the atomic handoff. No receiving-owner release, lease
+      // event or SQL cancellation may settle the execution from this point.
+      release = {}; opened.httpEvents = {}; opened.responseCompleted = {};
+      opened.sqlClientDisconnected = {};
+      policy->withdrawUpgrade();
+      return;
+    }
     if (auto cancel = std::exchange(opened.sqlClientDisconnected, {})) cancel();
     auto callback = std::exchange(release, {});
     if (callback) callback((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
@@ -345,6 +369,7 @@ public:
     auto run = [&]() -> kj::Promise<void> {
       auto transport = co_await native.get(delivery->grant.destination, delivery->grant.nodeIncarnation);
       KJ_REQUIRE(!withdrawn, "ingress attempt caller cancelled during address resolution");
+      clientState = delivery->grant.clientState;
       opened = transport->openGranted(std::move(delivery->grant), props, lease);
       release = std::exchange(opened.requestReleased, {});
       co_await kj::mv(opened.ready);
@@ -370,8 +395,19 @@ public:
       kj::AsyncInputStream& body, kj::HttpService::Response& response) {
     KJ_REQUIRE(accepted && !consumed, "no accepted ingress execution or already consumed"); consumed = true;
     auto http = opened.dispatcher.getHttpServiceRequest().send();
+    if (selected->binding && method == kj::HttpMethod::GET && headers.isWebSocket()) {
+      KJ_DEFER(releaseRequest());
+      // #438 replaces this compatibility round trip with its socket owner.
+      // The native event is already open: pass its HTTP capability exactly once.
+      auto compatibility = co_await policy->handoffUpgrade(
+          factory.capnpToKj(http.getHttp()).attach(kj::mv(http)));
+      KJ_REQUIRE(clientState && clientState->controlOwnsHttp(), "upgrade has no CONTROL ownership");
+      release = {}; opened.httpEvents = {}; opened.responseCompleted = {};
+      opened.sqlClientDisconnected = {};
+      co_return co_await compatibility->request(method, url, headers, body, response);
+    }
     auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease);
-    return relayExecutionHttp(background, kj::mv(service), std::move(opened), lease, timer,
+    co_return co_await relayExecutionHttp(background, kj::mv(service), std::move(opened), lease, timer,
         method, selected->binding ? kj::str(url) : kj::str("http://", selected->host.c_str(), url),
         headers.clone(), body, response, policy->hooks());
   }
@@ -407,6 +443,7 @@ private:
   std::shared_ptr<IngressExecutionHttp> policy;
   BindingPreparationOwner::Props props;
   std::shared_ptr<RequestLease> lease;
+  std::shared_ptr<const ExecutionClientState> clientState;
   OpenEvent opened{nullptr, kj::READY_NOW};
   std::function<void(int64_t)> release;
   bool opening = false, accepted = false, consumed = false, withdrawn = false;

@@ -189,6 +189,7 @@ public:
   // CONTROL-only hold settlement. The callback stays here; the grant carries
   // its existing reserved terminal publisher. True means positive non-send.
   void bindExecutionTerminal(ExecutionReturnId id, std::function<void(bool)> callback);
+  void detachExecutionHttp(ExecutionReturnId id);
   // CONTROL-only: consume already-published native facts before interpreting a
   // transport failure. Does not poll the transport or create retry authority.
   void drainExecutionReports();

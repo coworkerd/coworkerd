@@ -44,6 +44,20 @@ public:
   }
 
   kj::Promise<void> whenExited() { return exit.addBranch(); }
+  kj::Promise<kj::Own<kj::HttpService>> handoffUpgrade(kj::Own<kj::HttpService> native) {
+    KJ_REQUIRE(!wrapped && !classified && !completed, "execution HTTP ownership already consumed");
+    wrapped = true;
+    auto request = control.handoffUpgradeRequest();
+    request.setHttp(factory.kjToCapnp(kj::mv(native)));
+    auto reply = co_await request.send();
+    KJ_REQUIRE(reply.hasHttp(), "upgrade handoff did not return its HTTP service");
+    co_return factory.capnpToKj(reply.getHttp());
+  }
+  void withdrawUpgrade() {
+    if (std::exchange(upgradeWithdrawn, true)) return;
+    background.add(control.withdrawUpgradeRequest().send().ignoreResult()
+        .catch_([](kj::Exception&&) {}).attach(shared_from_this()));
+  }
   kj::Promise<void> startRpc() {
     auto request = control.rpcEventRequest();
     request.setEvent(v1::rpc::IngressExecutionControl::RpcEvent::STARTED);
@@ -194,7 +208,7 @@ private:
   kj::TaskSet& background;
   kj::ForkedPromise<void> exit;
   uint64_t completedAt = 0;
-  bool openingWatched = false, wrapped = false, classified = false, completed = false;
+  bool openingWatched = false, wrapped = false, classified = false, completed = false, upgradeWithdrawn = false;
 };
 
 }  // namespace coworkerd

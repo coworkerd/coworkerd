@@ -237,6 +237,25 @@ void executionIncarnationPublication() {
 }
 
 void executionClientState() {
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    auto budget = std::make_shared<NativeExecutionByteBudget>(ExecutionClientState::recordBytes());
+    auto state = ExecutionClientState::reserve(budget, {1, 1, 1, 1});
+    KJ_REQUIRE(state != nullptr);
+    if (mode == 0) state->withdrawReceivingHttp();
+    if (mode == 1) KJ_REQUIRE(state->handoffHttpToControl());
+    bool taken = false;
+    ExecutionClientState::HttpOwner ended = ExecutionClientState::HttpOwner::RECEIVING;
+    std::latch begin(1);
+    std::thread control([&] { begin.wait(); taken = state->handoffHttpToControl(); });
+    std::thread receiver([&] { begin.wait(); ended = state->withdrawReceivingHttp(); });
+    begin.count_down(); control.join(); receiver.join();
+    KJ_REQUIRE(state->controlOwnsHttp() == (mode == 1 || taken));
+    KJ_REQUIRE((ended == ExecutionClientState::HttpOwner::CONTROL) == state->controlOwnsHttp(),
+        "withdrawal must settle on exactly the owner that won the handoff");
+    KJ_REQUIRE(!state->handoffHttpToControl(), "a cancelled or transferred HTTP execution cannot move again");
+    state.reset(); KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+  }
+
   constexpr size_t readers = 4, transitions = 128;
   auto memory = std::make_shared<NativeExecutionByteBudget>(2 * ExecutionClientState::recordBytes());
   const ExecutionReturnId id{1, 7, 80, 9}, nextId{2, 8, 81, 10};
