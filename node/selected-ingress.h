@@ -35,6 +35,40 @@ inline std::string ingressHost(std::string host) {
 
 inline std::string ingressPath(const std::string& url) { return url.substr(0, url.find('?')); }
 
+// One in-flight placement attempt. Each retry gets a fresh one-shot receiver
+// and ticket; delayed replies cannot consume a later candidate's grant. The
+// selected request's ingress credit covers this fixed-size mailbox.
+class IngressAttemptMailbox {
+public:
+  uint64_t put(ExecutionGrantHandoff::Receiver receiver) {
+    std::lock_guard lock(mutex);
+    KJ_REQUIRE(!pending && next != UINT64_MAX, "overlapping ingress placement attempts");
+    pending.emplace(std::move(receiver));
+    return ++next;
+  }
+  std::optional<ExecutionGrantHandoff::Delivery> take(uint64_t ticket) {
+    std::optional<ExecutionGrantHandoff::Receiver> receiver;
+    {
+      std::lock_guard lock(mutex);
+      if (ticket != next || !pending) return {};
+      receiver = std::move(pending); pending.reset();
+    }
+    return receiver->take();
+  }
+  void cancel(uint64_t ticket) {
+    std::optional<ExecutionGrantHandoff::Receiver> receiver;
+    {
+      std::lock_guard lock(mutex);
+      if (ticket != next) return;
+      receiver = std::move(pending); pending.reset();
+    }
+  }
+private:
+  std::mutex mutex;
+  uint64_t next = 0;
+  std::optional<ExecutionGrantHandoff::Receiver> pending;
+};
+
 // The credit is acquired before retaining a version and survives owner handoff.
 // No event-loop objects or mutable deployment state cross this boundary.
 struct SelectedIngressRequest {
@@ -43,6 +77,10 @@ struct SelectedIngressRequest {
   std::unique_ptr<NativeExecutionByteCredit> memory;
   std::optional<IngressHttpMetadata> http;
   std::optional<ExecutionGrantHandoff::Sender> grantReturn;
+  // Producer timestamp for cancellation while CONTROL is still placing a
+  // remote candidate. No CONTROL timer/lease crosses to the accepting owner.
+  std::shared_ptr<std::atomic<int64_t>> releasedAtNanos = std::make_shared<std::atomic<int64_t>>(-1);
+  std::shared_ptr<IngressAttemptMailbox> attempts = std::make_shared<IngressAttemptMailbox>();
 };
 
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
@@ -133,7 +171,17 @@ struct PreparedIngressExecution {
 struct PreparedIngressHttp {
   kj::Own<kj::HttpService> service;
 };
-using PreparedIngressResult = std::variant<PreparedIngressExecution, PreparedIngressHttp>;
+// The accepting owner already opened the winning placement candidate.
+struct PreparedIngressOpened {};
+using PreparedIngressResult = std::variant<PreparedIngressExecution, PreparedIngressHttp, PreparedIngressOpened>;
+
+// CONTROL invokes this once per local candidate and awaits native acceptance
+// before its existing placement policy commits, retries or replaces a process.
+class IngressAttemptOpener {
+public:
+  virtual ~IngressAttemptOpener() noexcept(false) = default;
+  virtual kj::Promise<void> open(PreparedIngressExecution execution) = 0;
+};
 
 // Read only on the control owner; a snapshot selection is not live authority.
 inline std::pair<std::string, std::string> selectedIngressRefusal(
@@ -163,6 +211,10 @@ public:
   // cancellation of this promise must release any unfinished preparation.
   virtual kj::Promise<std::optional<PreparedIngressResult>> prepareSelected(
       std::shared_ptr<const SelectedIngressRequest>) { return std::optional<PreparedIngressResult>{}; }
+  virtual kj::Promise<std::optional<PreparedIngressResult>> prepareSelectedWithTransport(
+      std::shared_ptr<const SelectedIngressRequest> selected, IngressAttemptOpener&) {
+    return prepareSelected(std::move(selected));
+  }
   // Called only on the control owner, including the final drain flush.
   virtual void observeForwardingRefusals(uint64_t count) = 0;
   virtual kj::Promise<void> requestSelected(std::shared_ptr<const SelectedIngressRequest> selected,

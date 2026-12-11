@@ -1387,6 +1387,12 @@ interface IngressExecutionControl {
   }
 }
 
+# Private accepting-owner callback. CONTROL retains candidate policy and waits
+# for native acceptance; the grant itself travels in the bounded local mailbox.
+interface IngressExecutionTransport {
+  openAttempt @0 (ticket :UInt64, control :IngressExecutionControl) -> () $Cxx.allowCancellation;
+}
+
 interface SelectedIngress {
   take @0 (ticket :UInt64) -> (http :HttpService);
   control @1 () -> (http :HttpService);
@@ -1395,7 +1401,7 @@ interface SelectedIngress {
   # or a public-client authorization. A native result also exports the policy
   # for that grant; the receiver waits for both before opening it. Compatibility
   # does no execution work and does not export a policy.
-  prepare @2 (ticket :UInt64) -> (result :Preparation, http :HttpService, control :IngressExecutionControl) $Cxx.allowCancellation;
+  prepare @2 (ticket :UInt64, transport :IngressExecutionTransport) -> (result :Preparation, http :HttpService, control :IngressExecutionControl) $Cxx.allowCancellation;
   enum Preparation {
     compatibility @0;
     native @1;
@@ -1404,5 +1410,6 @@ interface SelectedIngress {
     # A one-shot HTTP result from preparation (refusal or an existing remote
     # execution). It does not call compatibility routing/admission again.
     preparedHttp @4;
+    openedNative @5;
   }
 }

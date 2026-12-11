@@ -161,6 +161,23 @@ function defaultSuites() {
         nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),
       },
     })),
+    ...[1, 2, 4].map(loops => ({
+      selected: [[`accepting-placement-http-${loops}`, cluster => acceptingNativeHttp(cluster, loops)]],
+      options: {
+        singleNode: true,
+        configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),
+      },
+    })),
+    { selected: [['accepting-placement-candidates', ingressPlacementEnabled]], options: {
+      configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+    } },
+    { selected: [['accepting-placement-saturation', ingressPlacementSaturation]], options: {
+      configureNode: () => ({ ingressPlacement: true, peerTimeoutMs: 1200, placement: { homeProbability: 1 } }),
+      nodeEnvironment: node => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
+        COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: node === 'node-1' || node === 'node-2' ? 950 : 949 }),
+    } },
     { selected: [['accepting-native-http-lifecycle', cluster => localHttpRelay(cluster, { acceptingNative: true })]], options: {
       singleNode: true, configureNode: () => ({ ...configureLocalHttpRelay(), ingressPlacement: false }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
@@ -170,7 +187,7 @@ function defaultSuites() {
       configureNode: () => ({ ...configureLocalHttpRelay(), ingressPlacement: false, quarantineProcesses: 0, drainTimeoutMs: 15000 }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
     } },
-    { selected: [['forwarding-loop-http', localHttpRelay], ['forwarding-loop-websocket', forwardingLoopWebSocket]],
+    { selected: [['forwarding-loop-http', cluster => localHttpRelay(cluster, { acceptingNative: true })], ['forwarding-loop-websocket', forwardingLoopWebSocket]],
       options: {
         singleNode: true, configureNode: configureLocalHttpRelay,
         nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),

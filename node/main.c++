@@ -2983,6 +2983,14 @@ public:
   }
 
   OpenEvent executeAllocated(
+      std::shared_ptr<const VersionDefinition> version, std::string kind,
+      ChildAllocation allocation, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
+      const coworkerd::ProcessCall* retired = nullptr) {
+    return startExecutionPreparation(prepareAllocated(std::move(version), std::move(kind),
+        std::move(allocation), std::move(slot), check, retired));
+  }
+
+  ExecutionPreparation prepareAllocated(
       std::shared_ptr<const VersionDefinition> version,
       std::string kind,
       ChildAllocation allocation, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
@@ -3003,7 +3011,7 @@ public:
     };
     lease.requestLease = allocation.requestLease;
     leases.add(invocationId, std::move(lease));
-    return execute(
+    return prepareExecution(
         std::move(version),
         sequence,
         std::move(invocationId),
@@ -7211,7 +7219,8 @@ public:
 
   // `forwarded`: the call went to another node; `placedOn`: the node it went to.
   kj::Promise<rpc::EventDispatcher::Client> place(std::shared_ptr<const VersionDefinition> version,
-      ChildAllocation allocation, bool* forwarded = nullptr, std::string* placedOn = nullptr) {
+      ChildAllocation allocation, bool* forwarded = nullptr, std::string* placedOn = nullptr,
+      std::function<kj::Promise<OpenEvent>(ServerCore::RootPreparation, std::shared_ptr<AdmissionSlot>)> localOpen = {}) {
     if (allocation.timing) allocation.timing->treeId = allocation.treeId;
     pathMark(allocation.timing, "placement-start");
     const auto& config = server.placementConfig();
@@ -7309,8 +7318,10 @@ public:
             co_return InvocationAttempt{nullptr, server.refusal("LEASE_EXPIRED", "lease expired before execution", 410), true};
           }
           try {
-            auto opened = server.executeAllocated(version, allocation.ingressRoot ? "ingress" : "binding",
+            auto preparation = server.prepareAllocated(version, allocation.ingressRoot ? "ingress" : "binding",
                 allocation, slot, check, retired.get());
+            auto opened = localOpen ? co_await localOpen(kj::mv(preparation), slot)
+                : server.startExecutionPreparation(kj::mv(preparation));
             // Commit placement only after the native admission decision.
             co_await kj::mv(opened.ready);
             result = {std::move(opened.dispatcher), std::nullopt, false};
@@ -11013,7 +11024,15 @@ struct PreparedIngressLifetime {
   explicit PreparedIngressLifetime(ServerCore& server): server(server), timing(pathTiming("ingress")) {
     server.ingressBegin();
   }
-  ~PreparedIngressLifetime() { end(); }
+  ~PreparedIngressLifetime() {
+    releaseLegacyLease();
+    end();
+  }
+  void releaseLegacyLease() {
+    if (!lease || nativeLeaseReports) return;
+    const auto at = releasedAtNanos ? releasedAtNanos->load(std::memory_order_acquire) : -1;
+    lease->abandonAt(at >= 0 ? kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS : server.clock().now());
+  }
   void end() {
     if (ended) return;
     ended = true;
@@ -11024,7 +11043,8 @@ struct PreparedIngressLifetime {
   ServerCore& server;
   SharedPathTiming timing;
   std::shared_ptr<coworkerd::RequestLease> lease;
-  bool ended = false;
+  std::shared_ptr<std::atomic<int64_t>> releasedAtNanos;
+  bool nativeLeaseReports = false, ended = false;
 };
 
 class PreparedIngressResponseService final: public kj::HttpService {
@@ -11146,21 +11166,32 @@ public:
 
   kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareSelected(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected) override {
+    return prepareIngress(std::move(selected), nullptr);
+  }
+  kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareSelectedWithTransport(
+      std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
+      coworkerd::IngressAttemptOpener& opener) override {
+    return prepareIngress(std::move(selected), &opener);
+  }
+  kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareIngress(
+      std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
+      coworkerd::IngressAttemptOpener* opener) {
     KJ_REQUIRE(selected != nullptr && selected->http.has_value());
     // Compatibility must be decided before any live admission/preparation.
-    // Placement still owns its per-candidate open/accept/retry handshake; until
-    // that handshake is transported it must not be bypassed by a final grant.
+    // Default placement needs the accepting owner's per-candidate callback.
+    // Compatibility without that callback must precede admission side effects.
     const auto& selection = selected->selection;
     if (selection.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED ||
         selection.version->assets || selected->path.starts_with("/__coworkerd/") ||
-        (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selection.version->workerId)))
+        (!opener && server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selection.version->workerId)))
       co_return std::nullopt;
     kj::HttpHeaders headers(headerTable);
     for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
     if (headers.isWebSocket()) co_return std::nullopt;
     auto life = std::make_shared<PreparedIngressLifetime>(server);
+    life->releasedAtNanos = selected->releasedAtNanos;
     try {
-      co_return co_await prepareLocalIngress(std::move(selected), life).exclusiveJoin(
+      co_return co_await prepareLocalIngress(std::move(selected), life, opener).exclusiveJoin(
           server.ingressCutoff().then([]() -> std::optional<coworkerd::PreparedIngressResult> {
         KJ_FAIL_REQUIRE("drain cutoff resolved without rejection");
       }));
@@ -11285,7 +11316,7 @@ private:
         std::shared_ptr<PreparedIngressLifetime> life, std::string host)
         : owner(owner), local(kj::mv(local)), life(std::move(life)), host(std::move(host)) {}
     ~PreparedLocalHttp() noexcept(false) {
-      life->lease->abandonAt(owner.server.clock().now());
+      life->releaseLegacyLease();
     }
     kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
         kj::AsyncInputStream& body, Response& response) override {
@@ -11330,9 +11361,40 @@ private:
     std::string host;
   };
 
+  class PreparedPlacedHttp final: public kj::HttpService {
+  public:
+    PreparedPlacedHttp(GatewayService& owner, rpc::EventDispatcher::Client dispatcher,
+        std::shared_ptr<PreparedIngressLifetime> life, std::string host, std::string target, bool proxy)
+        : owner(owner), dispatcher(std::move(dispatcher)), life(std::move(life)), host(std::move(host)),
+          target(std::move(target)), proxy(proxy) {
+      if (proxy) owner.server.proxyIngress(true);
+    }
+    ~PreparedPlacedHttp() noexcept(false) {
+      life->releaseLegacyLease();
+      if (proxy) owner.server.proxyIngress(false);
+    }
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream& body, Response& response) override {
+      KJ_REQUIRE(!used, "prepared placement already consumed"); used = true;
+      auto tracked = kj::heap<TrackingHttpResponse>(response);
+      auto exchange = owner.forwarder.forward({std::move(dispatcher), kj::READY_NOW}, method,
+          kj::str("http://", host.c_str(), url), headers.clone(), body, *tracked, life->lease,
+          life->timing, target, {}).exclusiveJoin(owner.server.ingressCutoff());
+      return exchange.catch_([this, ptr = tracked.get()](kj::Exception&& error) {
+        return owner.requestFailure(*ptr, kj::mv(error));
+      }).attach(kj::mv(tracked), kj::defer([life = life] { life->end(); }));
+    }
+  private:
+    GatewayService& owner;
+    rpc::EventDispatcher::Client dispatcher;
+    std::shared_ptr<PreparedIngressLifetime> life;
+    std::string host, target;
+    bool proxy, used = false;
+  };
+
   kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareLocalIngress(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
-      std::shared_ptr<PreparedIngressLifetime> life) {
+      std::shared_ptr<PreparedIngressLifetime> life, coworkerd::IngressAttemptOpener* opener) {
     const auto deadline = server.rootDeadline();
     const auto reject = [&](const InvocationRejection& failure) {
       server.observeLocalRefusal(failure, "localIngress");
@@ -11360,6 +11422,42 @@ private:
     pathMark(life->timing, "route");
     if (auto refused = server.nodeDaemonMemoryRefusal(true, false)) co_return reject(*refused);
     life->lease = std::make_shared<coworkerd::RequestLease>(server.clock());
+    if (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selection.version->workerId)) {
+      KJ_REQUIRE(opener != nullptr);
+      auto allocation = server.allocateRoot(selection.pins, deadline);
+      allocation.requestLease = life->lease; allocation.timing = life->timing;
+      pathMark(life->timing, "allocate-root");
+      bool proxy = false, nativeOpened = false;
+      auto open = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
+          -> kj::Promise<OpenEvent> {
+        auto grant = server.releaseIngressExecution(preparation);
+        if (!grant) co_return server.startExecutionPreparation(kj::mv(preparation));
+        auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, slot, life, selection.version->key());
+        life->nativeLeaseReports = true;
+        kj::Maybe<kj::Exception> failure;
+        try { co_await opener->open({std::move(*grant), kj::mv(policy)}); }
+        catch (const kj::Exception& error) { failure = error.clone(); }
+        server.drainExecutionReports();
+        KJ_IF_SOME(error, failure) {
+          life->nativeLeaseReports = false;
+          try { co_await slot->process->rejectAfterCrash(error.clone()); }
+          catch (const kj::Exception&) {}
+          server.drainExecutionReports();
+          co_return co_await kj::Promise<OpenEvent>(error.clone());
+        }
+        nativeOpened = true;
+        co_return OpenEvent{nullptr, kj::READY_NOW};
+      };
+      auto dispatcher = co_await peerForwarder.place(selection.version, allocation, &proxy, nullptr, open);
+      if (nativeOpened) {
+        KJ_REQUIRE(!proxy);
+        server.recordHttpForward(true);
+        co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressOpened{});
+      }
+      co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressHttp{
+          kj::heap<PreparedPlacedHttp>(*this, std::move(dispatcher), life, selected->host,
+              selection.version->key(), proxy)});
+    }
     auto localResult = co_await prepareLocalRoot(std::move(selection), deadline, life->lease, life->timing);
     if (localResult.is<LocalRootFailure>()) {
       auto& failure = localResult.get<LocalRootFailure>();
@@ -11369,6 +11467,7 @@ private:
     try {
       auto grant = server.releaseIngressExecution(local.preparation);
       if (grant) {
+        life->nativeLeaseReports = true;
         auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, local.slot, life, local.targetKey);
         server.recordHttpForward(true);
         co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressExecution{std::move(*grant), kj::mv(policy)});
