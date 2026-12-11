@@ -10077,6 +10077,59 @@ private:
   DurableDispatch& durable;
 };
 
+// CONTROL policy for one local Binding candidate. No pointer to this state is
+// carried by the grant or captured by a forwarding-loop callback.
+class LocalBindingExecutionPolicy final: public coworkerd::IngressExecutionPolicy {
+public:
+  LocalBindingExecutionPolicy(ServerCore& server, const kj::HttpHeaderTable& headers,
+      std::shared_ptr<AdmissionSlot> slot, std::string target)
+      : server(server), headers(headers), slot(std::move(slot)), target(std::move(target)) {}
+  kj::Promise<void> watchExit() override {
+    return slot->process->onExit().exclusiveJoin(server.whenLeaseExpires(slot->deadline, slot->requestLease));
+  }
+  kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure value) override {
+    server.drainExecutionReports();
+    auto error = coworkerd::tagRpcError(
+        kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str())), value.code.c_str());
+    try { co_await slot->process->rejectAfterCrash(error.clone()); }
+    catch (const kj::Exception&) {}
+    server.drainExecutionReports();
+    if (value.opening) {
+      auto result = server.ordinaryOpenFailure(*slot, error);
+      server.observeLocalRefusal(result, "localBinding");
+      co_return coworkerd::IngressFailureResolution{kj::heap<LeaseRejectionHttpService>(
+          headers, result.status, statusText(result.status), refusalBody(result, slot->deadline))};
+    }
+    auto code = limitCode();
+    if (value.responseStatus != 0) {
+      slot->report(value.responseStatus, code);
+      co_return coworkerd::IngressFailureResolution{};
+    }
+    auto result = executionFailureResponse(std::move(code), rpcFailureCode(error), value.detail,
+        slot->threadedSql, slot->outboundPolicy);
+    slot->report(result.status, result.code);
+    co_return coworkerd::IngressFailureResolution{kj::heap<LeaseRejectionHttpService>(
+        headers, result.status, statusText(result.status), rejectionJson(result.code, result.reason, 0))};
+  }
+  void responseDone(int64_t, uint64_t) override { server.drainExecutionReports(); }
+  void lateFailure(coworkerd::IngressExecutionFailure value, uint64_t at) override {
+    auto error = coworkerd::tagRpcError(
+        kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str())), value.code.c_str());
+    server.lateBackendFailure(target, error, at);
+  }
+private:
+  std::string limitCode() const {
+    if (slot->process->processMemoryPressure()) return "PROCESS_MEMORY_PRESSURE";
+    if (slot->process->memoryLimitExceeded()) return "MEMORY_LIMIT_EXCEEDED";
+    if (slot->process->cpuLimitExceeded()) return "CPU_LIMIT_EXCEEDED";
+    return {};
+  }
+  ServerCore& server;
+  const kj::HttpHeaderTable& headers;
+  std::shared_ptr<AdmissionSlot> slot;
+  std::string target;
+};
+
 class BindingBootstrap final: public rpc::ThreadedBootstrap::Server {
 public:
   BindingBootstrap(
@@ -10092,6 +10145,42 @@ public:
         dispatcher(server, peerForwarder, factory, headerTable),
         durable(durable) {}
 
+  kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
+      std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
+      coworkerd::IngressAttemptOpener& opener, coworkerd::BindingPreparationOwner::FallbackProps fallbackProps) {
+    KJ_REQUIRE(selected->binding && selected->binding->size() <= 65536, "invalid owned Binding descriptor");
+    capnp::MallocMessageBuilder message;
+    auto descriptor = message.initRoot<rpc::BindingDescriptor>();
+    capnp::JsonCodec json; json.setRejectUnknownFields(true);
+    json.decode(selected->binding->c_str(), descriptor);
+    const auto target = std::string(descriptor.getWorkerId().cStr()) + "@" + descriptor.getVersionId().cStr();
+    auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
+        -> kj::Promise<OpenEvent> {
+      auto grant = server.releaseBindingExecution(preparation);
+      KJ_REQUIRE(grant.has_value(), "local Binding preparation requires an ordinary grant");
+      auto policy = kj::heap<LocalBindingExecutionPolicy>(server, headerTable, slot, target);
+      kj::Maybe<kj::Exception> failure;
+      try { co_await opener.open({std::move(*grant), kj::mv(policy)}); }
+      catch (const kj::Exception& error) { failure = error.clone(); }
+      server.drainExecutionReports();
+      KJ_IF_SOME(error, failure) {
+        try { co_await slot->process->rejectAfterCrash(error.clone()); }
+        catch (const kj::Exception&) {}
+        server.drainExecutionReports();
+        co_return co_await kj::Promise<OpenEvent>(error.clone());
+      }
+      co_return OpenEvent{nullptr, kj::READY_NOW};
+    };
+    BindingDispatch::Dispatched result;
+    if (server.perCallForTest()) {
+      auto props = co_await fallbackProps();
+      co_await openBinding(descriptor.asReader(), pathTiming("binding"), result, true, std::move(props));
+    } else {
+      co_await openBinding(descriptor.asReader(), pathTiming("binding"), result, true, {}, localOpen, std::move(fallbackProps));
+    }
+    co_return kj::mv(result.dispatcher);
+  }
+
   kj::Promise<void> socketControl(SocketControlContext context) override {
     context.getResults().setControl(kj::heap<DurableSocketControl>(server, durable));
     return kj::READY_NOW;
@@ -10104,7 +10193,8 @@ public:
   // the opened event, as `startEvent` always did; a session does not, because its answer is the target's own
   // capability and the open travels with it.
   kj::Promise<void> openBinding(rpc::BindingDescriptor::Reader descriptor, SharedPathTiming timing,
-      BindingDispatch::Dispatched& out, bool awaitReady, NativeProps nativeProps = {}) {
+      BindingDispatch::Dispatched& out, bool awaitReady, NativeProps nativeProps = {},
+      BindingDispatch::LocalOpen localOpen = {}, coworkerd::BindingPreparationOwner::FallbackProps fallbackProps = {}) {
     // `context` below is this one, not the RPC call's: the body is what `startEvent` has always been, and it names
     // the dispatcher it chose in the one way it always has, so that the `fetch` path's behaviour is unchanged while a
     // method call opens its event through the very same code.
@@ -10286,6 +10376,7 @@ public:
       allocation.timing = timing;
       allocation.entrypoint = entrypoint;
       allocation.nativeProps = std::move(nativeProps);
+      allocation.fallbackProps = std::move(fallbackProps);
       pathMark(timing, "allocate-child");
       if (!server.perCallForTest() && !server.pinMatches(allocation.pins,
           {workerId, versionId, contentHash, definitionHash})) {
@@ -10307,6 +10398,10 @@ public:
         co_return;
       }
       if (version->assets && (entrypoint.empty() || entrypoint == "default")) {
+        if (allocation.fallbackProps) {
+          allocation.nativeProps = co_await allocation.fallbackProps();
+          allocation.fallbackProps = {};
+        }
         // As at the ingress, the target's asset layer runs before its Worker
         // (wrangler routes a Binding without a named entrypoint through it).
         context.initResults().setDispatcher(rpc::EventDispatcher::Client(kj::heap<AssetFirstDispatcher>(factory,
@@ -10314,7 +10409,7 @@ public:
                 expiresAtMonotonicMs))));
         co_return;
       }
-      auto dispatched = co_await dispatcher.dispatch(std::move(version), std::move(allocation), workerId);
+      auto dispatched = co_await dispatcher.dispatch(std::move(version), std::move(allocation), workerId, std::move(localOpen));
       context.initResults().setDispatcher(std::move(dispatched.dispatcher));
       if (awaitReady) co_return co_await std::move(dispatched.ready);
       out.ready = std::move(dispatched.ready);
@@ -10490,7 +10585,7 @@ kj::Promise<void> RpcBindTarget::bind(uint64_t interfaceId, uint16_t methodId,
   }
 }
 
-class BindingRpcService final: public kj::HttpService {
+class BindingRpcService final: public kj::HttpService, public coworkerd::BindingPreparationOwner {
 public:
   BindingRpcService(
       ServerCore& server,
@@ -10498,10 +10593,18 @@ public:
       DurableDispatch& durable,
       capnp::HttpOverCapnpFactory& factory,
       const kj::HttpHeaderTable& headerTable)
-      : headerTable(headerTable),
-        rpcServer(rpc::WorkerdBootstrap::Client(
-            kj::heap<BindingBootstrap>(
-                server, peerForwarder, durable, factory, headerTable))) {}
+      : headerTable(headerTable), bootstrap([&] {
+          auto owned = kj::heap<BindingBootstrap>(server, peerForwarder, durable, factory, headerTable);
+          preparation = owned.get();
+          return rpc::ThreadedBootstrap::Client(kj::mv(owned));
+        }()), rpcServer(kj::cp(bootstrap)) {}
+
+  rpc::ThreadedBootstrap::Client compatibility() override { return kj::cp(bootstrap); }
+  kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
+      std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
+      coworkerd::IngressAttemptOpener& opener, FallbackProps props) override {
+    return preparation->prepareBinding(std::move(selected), opener, std::move(props));
+  }
 
   kj::Promise<void> request(
       kj::HttpMethod,
@@ -10525,6 +10628,8 @@ public:
 
 private:
   const kj::HttpHeaderTable& headerTable;
+  BindingBootstrap* preparation = nullptr;
+  rpc::ThreadedBootstrap::Client bootstrap;
   coworkerd::CoarseTwoPartyServer rpcServer;
 };
 
@@ -12962,12 +13067,20 @@ int run(Launch launch) {
   fs::create_directories(runDirectory);
   fs::permissions(runDirectory, fs::perms::owner_all, fs::perm_options::replace);
   const auto bindingSocket = (runDirectory / "binding.sock").string(), sourceSocket = (runDirectory / "source.sock").string();
+  const auto forwardingCount = environmentUnsigned("COWORKERD_FORWARDING_LOOPS_FOR_TEST", 0, 4);
+  std::vector<std::string> bindingLoopSockets, bindingLoopAddresses;
+  for (unsigned i = 0; i < forwardingCount; ++i) {
+    bindingLoopSockets.push_back((runDirectory / ("binding-" + std::to_string(i + 1) + ".sock")).string());
+    bindingLoopAddresses.push_back("unix:" + bindingLoopSockets.back());
+  }
   // The tenant Workers' outbound requests arrive here (egress.h).
   const auto egressSocket = (runDirectory / "egress.sock").string();
   const bool egressOn = serverConfig.egress.on();
   // Left behind by an earlier Server in this stack: removed only when nothing listens on them (main()
   // refused to start while a process did, and this checks again).
-  for (const auto& socket : {bindingSocket, sourceSocket, egressSocket}) {
+  auto callbackSockets = bindingLoopSockets;
+  callbackSockets.insert(callbackSockets.end(), {bindingSocket, sourceSocket, egressSocket});
+  for (const auto& socket : callbackSockets) {
     const int error = probeUnixSocket(socket);
     KJ_REQUIRE(error == ENOENT || error == ECONNREFUSED, "another Server runs in this stack", socket.c_str(),
                error ? strerror(error) : "the socket accepts connections");
@@ -12978,9 +13091,11 @@ int run(Launch launch) {
             << "\",\"source\":\"" << jsonEscape(sourceSocketAddress) << "\",\"ignoredBindingAddress\":\""
             << jsonEscape(launch.ignoredBindingAddress) << "\",\"ignoredSourceAddress\":\"" << jsonEscape(launch.ignoredSourceAddress)
             << "\"}" << std::endl;
+  auto bindingAddresses = bindingLoopAddresses;
+  if (!bindingAddresses.empty()) bindingAddresses.insert(bindingAddresses.begin(), bindingSocketAddress);
   coworkerd::ProcessPool runtime(serverConfig.processPool,
       stackDirectory.string(), bindingSocketAddress, sourceSocketAddress, *io.provider, io.unixEventPort,
-      *headerTable, suspects, serverConfig.memoryBudgetBytes);
+      *headerTable, suspects, serverConfig.memoryBudgetBytes, std::move(bindingAddresses));
   runtime.setHostCheckOomGuard([&hostCheck]() { return hostCheck.takeOomExposure(); });
   runtime.setExecutionIncarnation(membership->executionIncarnation());
   if (egressOn) runtime.enableEgress("unix:" + egressSocket);
@@ -13276,7 +13391,6 @@ int run(Launch launch) {
   kj::HttpServer egressServer(timer, *headerTable, egress);
 
   auto invocationSockets = runtime.invocationSocketBudget();
-  const auto forwardingCount = environmentUnsigned("COWORKERD_FORWARDING_LOOPS_FOR_TEST", 0, 4);
   kj::Own<kj::ConnectionReceiver> httpListener;
   if (forwardingCount == 0) {
     auto address = io.provider->getNetwork().parseAddress(launch.listenAddress.c_str()).wait(waitScope);
@@ -13364,7 +13478,7 @@ int run(Launch launch) {
     forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
         httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
         launch.listenAddress, forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
-        runtime.invocationMemoryBudget());
+        runtime.invocationMemoryBudget(), &bindingRpc, bindingLoopAddresses);
   }
   std::cout << "[server] ready http=" << launch.listenAddress
             << " binding-rpc=" << bindingSocketAddress

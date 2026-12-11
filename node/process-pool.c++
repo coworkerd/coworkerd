@@ -1499,7 +1499,7 @@ public:
   std::shared_ptr<InvocationSocketBudget> ordinaryBudget;
   std::shared_ptr<NativeExecutionByteBudget> sharedMemory;
   std::shared_ptr<ControlNativeStarts> nativeStarts;
-  std::string directory, runDirectory, bindingAddress, sourceAddress;
+  std::string directory, runDirectory, bindingAddress, sourceAddress, bindingAddressesJson;
   std::string egressAddress;  // empty while tenant Workers have no network
   kj::AsyncIoProvider& provider;
   kj::UnixEventPort& eventPort;
@@ -1648,7 +1648,7 @@ public:
   Impl(ProcessPoolConfig config,
       std::string directory, std::string bindingAddress, std::string sourceAddress,
       kj::AsyncIoProvider& provider, kj::UnixEventPort& eventPort, const kj::HttpHeaderTable& headers,
-      Suspects& suspects, uint64_t configuredNodeMemory)
+      Suspects& suspects, uint64_t configuredNodeMemory, std::vector<std::string> bindingAddresses)
       : config(std::move(config)),
         ordinaryBudget(std::make_shared<InvocationSocketBudget>(this->config.ordinaryNodeDescriptors,
             OTHER_ACCEPTED_STREAM_DESCRIPTORS)),
@@ -1659,6 +1659,16 @@ public:
         nativeStarts(std::make_shared<ControlNativeStarts>(sharedMemory)),
         directory(std::move(directory)), runDirectory(this->directory + "/run"), bindingAddress(std::move(bindingAddress)),
         sourceAddress(std::move(sourceAddress)), provider(provider), eventPort(eventPort), headers(headers), suspects(suspects) {
+    if (!bindingAddresses.empty()) {
+      KJ_REQUIRE(bindingAddresses.front() == this->bindingAddress, "first Binding address must belong to CONTROL");
+      bindingAddressesJson = "[";
+      for (const auto& address : bindingAddresses) {
+        KJ_REQUIRE(!address.empty(), "empty Binding address");
+        if (bindingAddressesJson.size() > 1) bindingAddressesJson += ',';
+        bindingAddressesJson += "\"" + escape(address) + "\"";
+      }
+      bindingAddressesJson += ']';
+    }
     if (auto* text = std::getenv("COWORKERD_MEMORY_LIMIT_MIB")) {
       char* end = nullptr; auto value = std::strtoull(text, &end, 10);
       KJ_REQUIRE(*text && *text != '-' && end && !*end && value <= UINT32_MAX, "invalid memory limit override");
@@ -2497,6 +2507,8 @@ public:
     childEnvironment.push_back("COWORKERD_THREADED_WASM_MAX_MIB=" + std::to_string(p->wasmMemoryCapMiB));
     childEnvironment.push_back("COWORKERD_THREADED_IDLE_EVICT_MS=" + std::to_string(config.idleEvictMs));
     childEnvironment.push_back("COWORKERD_THREADED_BINDING_ADDRESS=" + bindingAddress);
+    if (!bindingAddressesJson.empty())
+      childEnvironment.push_back("COWORKERD_THREADED_BINDING_ADDRESSES=" + bindingAddressesJson);
     childEnvironment.push_back("COWORKERD_THREADED_EGRESS_ADDRESS=" + egressAddress);
     childEnvironment.push_back("COWORKERD_THREADED_EGRESS_TOKEN=" + p->egressToken);
     std::vector<char*> childEnv;
@@ -3713,9 +3725,9 @@ public:
 ProcessPool::ProcessPool(ProcessPoolConfig config,
     std::string directory, std::string bindingAddress, std::string sourceAddress,
     kj::AsyncIoProvider& provider, kj::UnixEventPort& eventPort, const kj::HttpHeaderTable& headers,
-    Suspects& suspects, uint64_t configuredNodeMemory)
+    Suspects& suspects, uint64_t configuredNodeMemory, std::vector<std::string> bindingAddresses)
     : impl(std::make_unique<Impl>(std::move(config), std::move(directory),
-        std::move(bindingAddress), std::move(sourceAddress), provider, eventPort, headers, suspects, configuredNodeMemory)) {}
+        std::move(bindingAddress), std::move(sourceAddress), provider, eventPort, headers, suspects, configuredNodeMemory, std::move(bindingAddresses))) {}
 ProcessPool::~ProcessPool() noexcept(false) = default;
 kj::Promise<void> ProcessPool::run() {
   impl->tasks.add(impl->watchProcessRss());

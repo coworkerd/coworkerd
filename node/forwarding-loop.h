@@ -21,7 +21,7 @@ namespace coworkerd {
 // on CONTROL; the shared mailbox contains owned values only.
 v1::rpc::SelectedIngress::Client newSelectedIngressGateway(SelectedIngressOwner& gateway,
     capnp::HttpOverCapnpFactory& factory, std::shared_ptr<SelectedIngressMailbox> mailbox,
-    std::shared_ptr<NativeExecutionByteBudget> memory);
+    std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner = nullptr);
 
 kj::Own<kj::ConnectionReceiver> newInvocationListener(kj::Own<kj::ConnectionReceiver> listener,
     std::optional<ServerConfig::TcpKeepalive> keepalive, kj::Timer& timer,
@@ -35,7 +35,8 @@ public:
       capnp::HttpOverCapnpFactory& factory, const IngressRoutingPublication& routing,
       const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive,
       std::shared_ptr<InvocationSocketBudget> sockets,
-      std::shared_ptr<NativeExecutionByteBudget> memory);
+      std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner = nullptr,
+      std::vector<std::string> bindingAddresses = {});
   ~ForwardingLoops() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);
 

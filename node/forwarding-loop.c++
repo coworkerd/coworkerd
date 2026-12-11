@@ -1,5 +1,6 @@
 #include "forwarding-loop.h"
 #include "event-loop.h"
+#include "rpc-clock.h"
 #include "ingress-execution-control.h"
 #include "ingress-execution-http.h"
 #include "native-execution-owner.h"
@@ -298,9 +299,9 @@ public:
   AcceptingIngressAttempt(std::shared_ptr<const SelectedIngressRequest> selected,
       NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer,
       kj::TaskSet& background, std::shared_ptr<NativeExecutionByteBudget> memory,
-      std::unique_ptr<IngressExecutionHttp::Reservation> reserved)
+      std::unique_ptr<IngressExecutionHttp::Reservation> reserved, BindingPreparationOwner::Props props = {})
       : selected(std::move(selected)), native(native), factory(factory), timer(timer), background(background),
-        memory(std::move(memory)), reserved(std::move(reserved)) {}
+        memory(std::move(memory)), reserved(std::move(reserved)), props(std::move(props)) {}
   ~AcceptingIngressAttempt() noexcept(false) { releaseRequest(); }
   void releaseRequest() {
     withdrawn = true;
@@ -322,7 +323,7 @@ public:
     auto run = [&]() -> kj::Promise<void> {
       auto transport = co_await native.get(delivery->grant.destination, delivery->grant.nodeIncarnation);
       KJ_REQUIRE(!withdrawn, "ingress attempt caller cancelled during address resolution");
-      opened = transport->openGranted(std::move(delivery->grant), {}, lease);
+      opened = transport->openGranted(std::move(delivery->grant), props, lease);
       release = std::exchange(opened.requestReleased, {});
       co_await kj::mv(opened.ready);
     };
@@ -348,8 +349,10 @@ public:
     auto http = opened.dispatcher.getHttpServiceRequest().send();
     auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease);
     return relayExecutionHttp(background, kj::mv(service), std::move(opened), lease, timer,
-        method, kj::str("http://", selected->host.c_str(), url), headers.clone(), body, response, policy->hooks());
+        method, selected->binding ? kj::str(url) : kj::str("http://", selected->host.c_str(), url),
+        headers.clone(), body, response, policy->hooks());
   }
+  BindingPreparationOwner::Props fallbackProps() const { return props; }
   bool hasAccepted() const { return accepted; }
   std::unique_ptr<IngressExecutionHttp::Reservation> takeReservation() { return std::move(reserved); }
 private:
@@ -361,6 +364,7 @@ private:
   std::shared_ptr<NativeExecutionByteBudget> memory;
   std::unique_ptr<IngressExecutionHttp::Reservation> reserved;
   std::shared_ptr<IngressExecutionHttp> policy;
+  BindingPreparationOwner::Props props;
   std::shared_ptr<RequestLease> lease;
   OpenEvent opened{nullptr, kj::READY_NOW};
   std::function<void(int64_t)> release;
@@ -374,15 +378,134 @@ public:
     KJ_REQUIRE(context.getParams().hasControl(), "ingress attempt requires its CONTROL policy");
     return attempt->open(context.getParams().getTicket(), context.getParams().getControl()).attach(kj::mv(context));
   }
+  kj::Promise<void> fallbackProps(FallbackPropsContext context) override {
+    auto props = attempt->fallbackProps();
+    if (props) context.getResults().setProps(props->getRoot<capnp::AnyPointer>().asReader());
+    return kj::READY_NOW;
+  }
 private:
   std::shared_ptr<AcceptingIngressAttempt> attempt;
+};
+
+class BindingHttpDispatcher final: public v1::rpc::EventDispatcher::Server {
+public:
+  BindingHttpDispatcher(std::shared_ptr<AcceptingIngressAttempt> attempt, capnp::HttpOverCapnpFactory& factory)
+      : attempt(std::move(attempt)), factory(factory) {}
+  kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
+    class Service final: public kj::HttpService {
+    public:
+      explicit Service(std::shared_ptr<AcceptingIngressAttempt> attempt): attempt(std::move(attempt)) {}
+      kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+          kj::AsyncInputStream& body, Response& response) override {
+        return attempt->forward(method, url, headers, body, response);
+      }
+    private:
+      std::shared_ptr<AcceptingIngressAttempt> attempt;
+    };
+    context.getResults().setHttp(factory.kjToCapnp(kj::heap<Service>(std::move(attempt))));
+    return kj::READY_NOW;
+  }
+private:
+  std::shared_ptr<AcceptingIngressAttempt> attempt;
+  capnp::HttpOverCapnpFactory& factory;
+};
+
+// The public Binding connection and native props are owned by this loop.
+// CONTROL sees only the owned descriptor and per-attempt control messages.
+class LoopBindingBootstrap final: public v1::rpc::ThreadedBootstrap::Server {
+public:
+  LoopBindingBootstrap(v1::rpc::SelectedIngress::Client gateway,
+      std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
+      NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background)
+      : gateway(kj::mv(gateway)), mailbox(std::move(mailbox)), memory(std::move(memory)),
+        native(native), factory(factory), timer(timer), background(background) {}
+  kj::Promise<void> startEvent(StartEventContext context) override {
+    const auto metadata = context.getParams().getCfBlobJson();
+    if (metadata.size() == 0) {
+      // JS RPC is connected in the next increment; this existing adapter owns
+      // its one preparation, so falling back cannot repeat allocation.
+      auto control = gateway.bindingBootstrapRequest().send();
+      auto request = control.getBootstrap().startEventRequest();
+      request.setCfBlobJson(metadata);
+      auto response = co_await request.send();
+      context.getResults().setDispatcher(response.getDispatcher());
+    } else {
+      context.getResults().setDispatcher(co_await prepare(std::string(metadata.cStr(), metadata.size()), {}));
+    }
+  }
+  kj::Promise<void> startNativeEvent(StartNativeEventContext context) override {
+    auto params = context.getParams();
+    auto metadata = params.getCfBlobJson();
+    if (metadata.size() == 0) {
+      auto control = gateway.bindingBootstrapRequest().send();
+      auto request = control.getBootstrap().startNativeEventRequest();
+      request.setCfBlobJson(metadata); request.setCoworkerdProps(params.getCoworkerdProps());
+      auto response = co_await request.send();
+      context.getResults().setDispatcher(response.getDispatcher());
+    } else {
+      BindingPreparationOwner::Props props;
+      if (!params.getCoworkerdProps().isNull()) {
+        props = std::make_shared<capnp::MallocMessageBuilder>();
+        props->initRoot<capnp::AnyPointer>().set(params.getCoworkerdProps());
+      }
+      context.getResults().setDispatcher(co_await prepare(std::string(metadata.cStr(), metadata.size()), std::move(props)));
+    }
+  }
+private:
+  kj::Promise<v1::rpc::EventDispatcher::Client> prepare(std::string metadata, BindingPreparationOwner::Props props) {
+    KJ_REQUIRE(metadata.size() <= 65536, "Binding descriptor exceeds metadata limit");
+    auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::INGRESS, 4096 + metadata.size());
+    auto receiver = ExecutionGrantHandoff::reserve(memory);
+    auto reservation = IngressExecutionHttp::tryReserve(memory);
+    KJ_REQUIRE(credit->isAcquired() && receiver && reservation, "node Binding preparation memory");
+    auto selected = std::make_shared<SelectedIngressRequest>();
+    selected->memory = std::move(credit);
+    selected->binding = std::move(metadata);
+    selected->grantReturn = receiver->sender();
+    auto attempt = std::make_shared<AcceptingIngressAttempt>(selected, native, factory, timer, background,
+        memory, std::move(reservation), std::move(props));
+    const auto ticket = mailbox->put(selected);
+    KJ_DEFER(mailbox->cancel(ticket));
+    auto request = gateway.bindingRequest();
+    request.setTicket(ticket); request.setTransport(kj::heap<AcceptingIngressTransport>(attempt));
+    auto response = co_await request.send();
+    if (attempt->hasAccepted()) co_return kj::heap<BindingHttpDispatcher>(std::move(attempt), factory);
+    co_return response.getDispatcher();
+  }
+  v1::rpc::SelectedIngress::Client gateway;
+  std::shared_ptr<SelectedIngressMailbox> mailbox;
+  std::shared_ptr<NativeExecutionByteBudget> memory;
+  NativeExecutionOwner& native;
+  capnp::HttpOverCapnpFactory& factory;
+  kj::Timer& timer;
+  kj::TaskSet& background;
+};
+
+class LoopBindingService final: public kj::HttpService {
+public:
+  LoopBindingService(v1::rpc::ThreadedBootstrap::Client bootstrap, const kj::HttpHeaderTable& headers)
+      : headers(headers), rpc(kj::mv(bootstrap)) {}
+  kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+      kj::AsyncInputStream&, Response& response) override {
+    return response.sendError(404, "Cap'n Proto CONNECT required", headers);
+  }
+  kj::Promise<void> connect(kj::StringPtr host, const kj::HttpHeaders&, kj::AsyncIoStream& connection,
+      ConnectResponse& response, kj::HttpConnectSettings) override {
+    KJ_REQUIRE(host == "coworkerd-server", "invalid Cap'n Proto CONNECT host");
+    response.accept(200, "OK", kj::HttpHeaders(headers));
+    return rpc.accept(connection);
+  }
+private:
+  const kj::HttpHeaderTable& headers;
+  CoarseTwoPartyServer rpc;
 };
 
 class SelectedGateway final: public v1::rpc::SelectedIngress::Server {
 public:
   SelectedGateway(SelectedIngressOwner& owner, capnp::HttpOverCapnpFactory& factory,
-      std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory)
-      : owner(owner), factory(factory), mailbox(std::move(mailbox)), memory(std::move(memory)) {}
+      std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
+      BindingPreparationOwner* bindingOwner)
+      : owner(owner), factory(factory), mailbox(std::move(mailbox)), memory(std::move(memory)), bindingOwner(bindingOwner) {}
   kj::Promise<void> take(TakeContext context) override {
     auto selected = mailbox->take(context.getParams().getTicket());
     KJ_REQUIRE(selected != nullptr, "selected ingress request cancelled or already consumed");
@@ -394,6 +517,27 @@ public:
     context.getResults().setHttp(factory.kjToCapnp(
         kj::Own<kj::HttpService>(&owner, kj::NullDisposer::instance)));
     return kj::READY_NOW;
+  }
+  kj::Promise<void> bindingBootstrap(BindingBootstrapContext context) override {
+    KJ_REQUIRE(bindingOwner != nullptr, "Binding owner is not configured");
+    context.getResults().setBootstrap(bindingOwner->compatibility());
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> binding(BindingContext context) override {
+    KJ_REQUIRE(bindingOwner != nullptr && context.getParams().hasTransport(), "Binding preparation requires its owners");
+    auto selected = mailbox->take(context.getParams().getTicket());
+    KJ_REQUIRE(selected && selected->binding && selected->grantReturn && selected->grantReturn->isWaiting(),
+        "Binding preparation cancelled or missing metadata");
+    auto transport = context.getParams().getTransport();
+    ControlIngressAttemptOpener opener(kj::cp(transport), selected, factory, memory);
+    auto props = [&]() -> kj::Promise<BindingPreparationOwner::Props> {
+      auto response = co_await transport.fallbackPropsRequest().send();
+      if (response.getProps().isNull()) co_return BindingPreparationOwner::Props{};
+      auto result = std::make_shared<capnp::MallocMessageBuilder>();
+      result->initRoot<capnp::AnyPointer>().set(response.getProps());
+      co_return result;
+    };
+    context.getResults().setDispatcher(co_await bindingOwner->prepareBinding(selected, opener, props));
   }
   kj::Promise<void> prepare(PrepareContext context) override {
     using Result = v1::rpc::SelectedIngress::Preparation;
@@ -464,6 +608,7 @@ private:
   capnp::HttpOverCapnpFactory& factory;
   std::shared_ptr<SelectedIngressMailbox> mailbox;
   std::shared_ptr<NativeExecutionByteBudget> memory;
+  BindingPreparationOwner* bindingOwner;
 };
 
 class ForwardingService final: public kj::HttpService, public kj::HttpServerCallbacks, public kj::HttpServerErrorHandler {
@@ -669,8 +814,8 @@ std::array<kj::OwnFd, 2> ownerChannel() {
 
 v1::rpc::SelectedIngress::Client newSelectedIngressGateway(SelectedIngressOwner& gateway,
     capnp::HttpOverCapnpFactory& factory, std::shared_ptr<SelectedIngressMailbox> mailbox,
-    std::shared_ptr<NativeExecutionByteBudget> memory) {
-  return kj::heap<SelectedGateway>(gateway, factory, std::move(mailbox), std::move(memory));
+    std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner) {
+  return kj::heap<SelectedGateway>(gateway, factory, std::move(mailbox), std::move(memory), bindingOwner);
 }
 
 std::optional<v1::rpc::IngressExecutionControl::Client> newIngressExecutionControl(
@@ -694,7 +839,8 @@ public:
   Loop(kj::OwnFd socket, kj::OwnFd channel, unsigned id, ServerConfig::TcpKeepalive keepalive,
       const std::atomic<bool>& draining, std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, const IngressRoutingPublication& routing,
-      std::shared_ptr<SelectedIngressMailbox> mailbox, bool preparesNative, unsigned loopCount) {
+      std::shared_ptr<SelectedIngressMailbox> mailbox, bool preparesNative, unsigned loopCount,
+      std::string bindingAddress) {
     auto exit = kj::newPromiseAndCrossThreadFulfiller<void>();
     auto drained = kj::newPromiseAndCrossThreadFulfiller<void>();
     exited = kj::mv(exit.promise);
@@ -702,7 +848,7 @@ public:
     auto handoff = std::make_unique<Handoff>(Handoff{
         kj::mv(socket), kj::mv(channel), {}, kj::mv(exit.fulfiller), kj::mv(drained.fulfiller)});
     auto ready = handoff->started.get_future();
-    thread = std::thread([this, handoff = std::move(handoff), id, keepalive, preparesNative, loopCount, &draining, &routing, sockets = std::move(sockets), memory = std::move(memory), mailbox = std::move(mailbox)] {
+    thread = std::thread([this, handoff = std::move(handoff), bindingAddress = std::move(bindingAddress), id, keepalive, preparesNative, loopCount, &draining, &routing, sockets = std::move(sockets), memory = std::move(memory), mailbox = std::move(mailbox)] {
       ForwardingLogCallback logCallback;
       bool startedServing = false;
       try {
@@ -737,6 +883,17 @@ public:
         kj::HttpServer server(timer, *headers, service,
             {.errorHandler = service, .callbacks = service, .cancelHttpOnClientDisconnect = true});
 
+        LoopBindingService bindingService(kj::heap<LoopBindingBootstrap>(
+            client.bootstrap().castAs<v1::rpc::SelectedIngress>(), mailbox, memory, native, factory, timer, background), *headers);
+        kj::HttpServer bindingServer(timer, *headers, bindingService);
+        kj::Own<kj::ConnectionReceiver> bindingListener;
+        kj::Promise<void> bindingServing = kj::NEVER_DONE;
+        if (!bindingAddress.empty()) {
+          auto address = io.provider->getNetwork().parseAddress(bindingAddress.c_str()).wait(io.waitScope);
+          bindingListener = newInvocationListener(address->listen(), std::nullopt, timer, sockets, InvocationSocket::BINDING);
+          bindingServing = bindingServer.listenHttp(*bindingListener);
+        }
+
         auto close = kj::newPromiseAndCrossThreadFulfiller<void>();
         auto drain = kj::newPromiseAndCrossThreadFulfiller<void>();
         auto stop = kj::newPromiseAndCrossThreadFulfiller<void>();
@@ -752,7 +909,7 @@ public:
         startedServing = true;
         accepting.addBranch().then([]() -> kj::Promise<void> { return kj::NEVER_DONE; })
             .exclusiveJoin(kj::mv(disconnect)).exclusiveJoin(kj::mv(drainingConnections))
-            .exclusiveJoin(kj::mv(stop.promise)).wait(io.waitScope);
+            .exclusiveJoin(kj::mv(bindingServing)).exclusiveJoin(kj::mv(stop.promise)).wait(io.waitScope);
         handoff->exit->fulfill();
       } catch (...) {
         if (startedServing) handoff->exit->reject(kj::getCaughtExceptionAsKj());
@@ -794,16 +951,20 @@ private:
 ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, SelectedIngressOwner& gateway,
     capnp::HttpOverCapnpFactory& factory, const IngressRoutingPublication& routing,
     const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive,
-    std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory)
+    std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory,
+    BindingPreparationOwner* bindingOwner, std::vector<std::string> bindingAddresses)
     : gateway(gateway), mailbox(std::make_shared<SelectedIngressMailbox>()),
-      owner(newSelectedIngressGateway(gateway, factory, mailbox, memory)) {
+      owner(newSelectedIngressGateway(gateway, factory, mailbox, memory, bindingOwner)) {
+  KJ_REQUIRE(bindingAddresses.empty() || (bindingOwner != nullptr && bindingAddresses.size() == count),
+      "each forwarding owner requires one Binding address and a CONTROL preparation owner");
   auto listeners = listenSockets(address, count);
   boundPort = listeners.port;
   for (unsigned i = 0; i < count; ++i) {
     auto channel = ownerChannel();
     owner.accept(provider.wrapSocketFd(kj::mv(channel[0])));
     loops.push_back(std::make_unique<Loop>(
-        kj::mv(listeners.sockets[i]), kj::mv(channel[1]), i, keepalive, draining, sockets, memory, routing, mailbox, gateway.usesNativeIngressPreparation(), count));
+        kj::mv(listeners.sockets[i]), kj::mv(channel[1]), i, keepalive, draining, sockets, memory, routing, mailbox, gateway.usesNativeIngressPreparation(), count,
+        bindingAddresses.empty() ? std::string() : std::move(bindingAddresses[i])));
   }
 }
 

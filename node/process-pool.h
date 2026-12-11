@@ -99,7 +99,7 @@ public:
   ProcessPool(ProcessPoolConfig config,
       std::string directory, std::string bindingAddress, std::string sourceAddress,
       kj::AsyncIoProvider& provider, kj::UnixEventPort& eventPort, const kj::HttpHeaderTable& headers,
-      Suspects& suspects, uint64_t configuredNodeMemory = 0);
+      Suspects& suspects, uint64_t configuredNodeMemory = 0, std::vector<std::string> bindingAddresses = {});
   ~ProcessPool() noexcept(false);
   kj::Promise<void> run();
   bool available(const std::string& worker);

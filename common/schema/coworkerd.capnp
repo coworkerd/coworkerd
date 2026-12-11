@@ -1388,6 +1388,9 @@ interface IngressExecutionControl {
 # for native acceptance; the grant itself travels in the bounded local mailbox.
 interface IngressExecutionTransport {
   openAttempt @0 (ticket :UInt64, control :IngressExecutionControl) -> () $Cxx.allowCancellation;
+  # Only an existing remote/compatibility adapter consumes these capabilities.
+  # A local grant leaves props entirely on the accepting owner.
+  fallbackProps @1 () -> (props :AnyPointer);
 }
 
 interface SelectedIngress {
@@ -1399,6 +1402,8 @@ interface SelectedIngress {
   # for that grant; the receiver waits for both before opening it. Compatibility
   # does no execution work and does not export a policy.
   prepare @2 (ticket :UInt64, transport :IngressExecutionTransport) -> (result :Preparation, http :HttpService, control :IngressExecutionControl) $Cxx.allowCancellation;
+  binding @3 (ticket :UInt64, transport :IngressExecutionTransport) -> (dispatcher :EventDispatcher) $Cxx.allowCancellation;
+  bindingBootstrap @4 () -> (bootstrap :ThreadedBootstrap);
   enum Preparation {
     compatibility @0;
     native @1;

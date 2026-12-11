@@ -322,7 +322,7 @@ private:
   PolicyState& state;
 };
 
-void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http = false) {
+void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http = false, bool binding = false) {
   auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
   auto sockets = std::make_shared<InvocationSocketBudget>(64);
   NativeStartReports reports(memory);
@@ -465,6 +465,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
   ExecutionGrant grant("grant-test", 7, 80, "ordinary", 9, "hash", descriptor, false);
   grant.ordinaryCpuHeadroom = owner == 1; grant.destination = destination; grant.nodeIncarnation = epoch;
   grant.nativeStart = std::move(start); grant.clientState = client;
+  grant.reportRequestLease = !binding;
   grant.budgetReturn = budgets.reserve("grant-test", 7, 80, 9); KJ_REQUIRE(grant.budgetReturn.has_value());
   KJ_REQUIRE(receiver->sender().publish(std::move(grant)) == ExecutionGrantHandoff::Published::ACCEPTED);
   deliver.set_value();
@@ -479,8 +480,13 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
     const auto& attempt = report->report.outcomes.opens[0];
     KJ_REQUIRE(attempt.nodeOwner == owner && attempt.owner == 3 && attempt.ownerIncarnation == 4 && attempt.session == 5,
         "confirmed node transport and kernel execution owners must remain distinct in CONTROL reports");
-    KJ_REQUIRE(report->report.leaseEvents.responseEnded && report->report.leaseEvents.requestReleased &&
-        report->report.leaseEvents.releaseBeforeResponse == releaseFirst);
+    if (binding) {
+      KJ_REQUIRE(!report->report.leaseEvents.responseEnded && !report->report.leaseEvents.requestReleased,
+          "a completed or cancelled Binding must not end its parent's CONTROL lease");
+    } else {
+      KJ_REQUIRE(report->report.leaseEvents.responseEnded && report->report.leaseEvents.requestReleased &&
+          report->report.leaseEvents.releaseBeforeResponse == releaseFirst);
+    }
     KJ_REQUIRE(report->report.httpEvents.responseStarted && report->report.httpEvents.requestFinished &&
         report->report.httpEvents.finishBeforeResponse == releaseFirst && report->report.httpEvents.status == (http ? 200 : 204));
     KJ_REQUIRE(!budgets.take(), "HTTP response completion cannot return the retained child budget");
@@ -550,5 +556,7 @@ int main() {
   evictedRegistration();
   ownerCaches(1); ownerCaches(2); ownerCaches(4); ownerCacheBudget();
   runGrant(1, false); runGrant(2, false, true); runGrant(3, true);
+  runGrant(1, false, false, false, true); runGrant(2, false, true, false, true);
+  runGrant(1, false, false, true, true);
   runGrant(1, false, false, true); runGrant(2, false, false, true); runGrant(4, false, false, true);
 }

@@ -81,6 +81,8 @@ struct SelectedIngressRequest {
   // remote candidate. No CONTROL timer/lease crosses to the accepting owner.
   std::shared_ptr<std::atomic<int64_t>> releasedAtNanos = std::make_shared<std::atomic<int64_t>>(-1);
   std::shared_ptr<IngressAttemptMailbox> attempts = std::make_shared<IngressAttemptMailbox>();
+  // Binding descriptors are owned metadata; native props stay on their loop.
+  std::optional<std::string> binding;
 };
 
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
@@ -181,6 +183,19 @@ class IngressAttemptOpener {
 public:
   virtual ~IngressAttemptOpener() noexcept(false) = default;
   virtual kj::Promise<void> open(PreparedIngressExecution execution) = 0;
+};
+
+// The Binding preparation shares the same grant and per-candidate opener.
+// Only the remote/compatibility path requests native props across the private
+// control channel. Local execution constructs and retains them on its owner.
+class BindingPreparationOwner {
+public:
+  using Props = std::shared_ptr<capnp::MallocMessageBuilder>;
+  using FallbackProps = std::function<kj::Promise<Props>()>;
+  virtual ~BindingPreparationOwner() noexcept(false) = default;
+  virtual v1::rpc::ThreadedBootstrap::Client compatibility() = 0;
+  virtual kj::Promise<v1::rpc::EventDispatcher::Client> prepareBinding(
+      std::shared_ptr<const SelectedIngressRequest>, IngressAttemptOpener&, FallbackProps) = 0;
 };
 
 // Read only on the control owner; a snapshot selection is not live authority.
