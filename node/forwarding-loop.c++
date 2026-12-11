@@ -401,7 +401,7 @@ public:
       // The native event is already open: pass its HTTP capability exactly once.
       auto compatibility = co_await policy->handoffUpgrade(
           factory.capnpToKj(http.getHttp()).attach(kj::mv(http)));
-      KJ_REQUIRE(clientState && clientState->controlOwnsHttp(), "upgrade has no CONTROL ownership");
+      KJ_REQUIRE(clientState != nullptr && clientState->controlOwnsHttp(), "upgrade has no CONTROL ownership");
       release = {}; opened.httpEvents = {}; opened.responseCompleted = {};
       opened.sqlClientDisconnected = {};
       co_return co_await compatibility->request(method, url, headers, body, response);

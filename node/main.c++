@@ -2671,7 +2671,7 @@ public:
 
   void takeBindingHttpOwnership(const std::shared_ptr<AdmissionSlot>& slot) {
     auto state = slot->process->executionClientState();
-    KJ_REQUIRE(state && state->handoffHttpToControl(), "Binding HTTP already cancelled or handed off");
+    KJ_REQUIRE(state != nullptr && state->handoffHttpToControl(), "Binding HTTP already cancelled or handed off");
     // No await or new allocation between ownership and its CONTROL resources.
     if (slot->pendingObjectHold) {
       slot->objectHold = std::move(*slot->pendingObjectHold);
