@@ -570,6 +570,132 @@ void preparationRpc() {
       "channel teardown must release metadata, handoff and execution returns");
 }
 
+// Use the production Binding gateway and reverse opener. The peer holds the
+// actual ticket on either side of take, so cancellation must settle the owned
+// grant and CONTROL policy without a second preparation or a stale delivery.
+void bindingPreparationRpc() {
+  using namespace coworkerd;
+  namespace rpc = v1::rpc;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(1024 * 1024);
+  NativeStartReports starts(memory); ExecutionBudgetReturns budgets(memory);
+  {
+    auto io = kj::setupAsyncIo();
+    capnp::ByteStreamFactory bytes;
+    kj::HttpHeaderTable::Builder builder;
+    capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+    auto table = builder.build();
+    OwnerService ingress(*table);
+    struct State { unsigned prepared = 0, created = 0, destroyed = 0, transport = 0, props = 0; } state;
+    class Owner final: public BindingPreparationOwner {
+    public:
+      Owner(State& state, NativeStartReports& starts, ExecutionBudgetReturns& budgets)
+          : state(state), starts(starts), budgets(budgets) {}
+      kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
+          std::shared_ptr<const SelectedIngressRequest> selected, IngressAttemptOpener& opener,
+          FallbackProps) override {
+        KJ_REQUIRE(std::this_thread::get_id() == thread && selected->binding == "owned-envelope");
+        const auto sequence = ++state.prepared;
+        ExecutionGrant grant("binding", sequence, 11, "child", 17, "definition", "{}", false);
+        grant.reportRequestLease = false;
+        grant.nativeStart = starts.reserve(sequence, 11, 17);
+        grant.budgetReturn = budgets.reserve("binding", sequence, 11, 17);
+        KJ_REQUIRE(grant.nativeStart && grant.budgetReturn);
+        class Policy final: public IngressExecutionPolicy {
+        public:
+          explicit Policy(State& state): state(state) { ++state.created; }
+          ~Policy() noexcept(false) { KJ_REQUIRE(std::this_thread::get_id() == thread); ++state.destroyed; }
+          kj::Promise<void> watchExit() override { return kj::NEVER_DONE; }
+          kj::Promise<IngressFailureResolution> failure(IngressExecutionFailure) override {
+            KJ_FAIL_REQUIRE("unused Binding grant cannot report execution failure");
+          }
+          void responseDone(int64_t, uint64_t) override { KJ_FAIL_REQUIRE("unused Binding grant cannot finish HTTP"); }
+          void lateFailure(IngressExecutionFailure, uint64_t) override { KJ_FAIL_REQUIRE("unused Binding grant"); }
+        private:
+          State& state;
+          const std::thread::id thread = std::this_thread::get_id();
+        };
+        co_await opener.open({std::move(grant), kj::heap<Policy>(state)});
+        co_return rpc::EventDispatcher::Client(nullptr);
+      }
+      void observeRpcFailure(const std::string&) override { KJ_FAIL_REQUIRE("unexpected Binding failure"); }
+    private:
+      State& state; NativeStartReports& starts; ExecutionBudgetReturns& budgets;
+      const std::thread::id thread = std::this_thread::get_id();
+    } owner(state, starts, budgets);
+    auto mailbox = std::make_shared<SelectedIngressMailbox>();
+    capnp::TwoPartyServer server(newSelectedIngressGateway(ingress, factory, mailbox, memory, &owner));
+    auto pipe = io.provider->newTwoWayPipe(); server.accept(kj::mv(pipe.ends[0]));
+    capnp::TwoPartyClient client(*pipe.ends[1]);
+    auto gateway = client.bootstrap().castAs<rpc::SelectedIngress>();
+    auto pumpUntil = [&](auto predicate) {
+      auto& timer = io.provider->getTimer(); const auto end = timer.now() + 3 * kj::SECONDS;
+      while (!predicate() && timer.now() < end) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(predicate(), "Binding handoff barrier timed out");
+    };
+    // mode0 completes an unused grant; mode1 cancels before take; mode2 after
+    // take; mode3 cancels the caller before CONTROL can start preparation.
+    for (unsigned mode: {0u, 1u, 2u, 3u}) {
+      const auto priorPrepared = state.prepared, priorTransport = state.transport;
+      auto receiver = ExecutionGrantHandoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+      auto selected = std::make_shared<SelectedIngressRequest>();
+      selected->binding = "owned-envelope"; selected->bindingRpc = true;
+      selected->grantReturn = receiver->sender();
+      uint64_t attemptTicket = 0;
+      class Transport final: public rpc::IngressExecutionTransport::Server {
+      public:
+        Transport(std::shared_ptr<const SelectedIngressRequest> selected, State& state,
+            unsigned mode, uint64_t& ticket): selected(std::move(selected)), state(state), mode(mode), ticket(ticket) {}
+        kj::Promise<void> openAttempt(OpenAttemptContext context) override {
+          ++state.transport;
+          ticket = context.getParams().getTicket();
+          KJ_REQUIRE(context.getParams().hasControl());
+          if (mode == 1) co_await kj::Promise<void>(kj::NEVER_DONE);
+          auto grant = selected->attempts->take(ticket);
+          KJ_REQUIRE(grant.has_value() && !selected->attempts->take(ticket));
+          KJ_REQUIRE(grant->grant.matches("binding", state.prepared, "child", 17) &&
+              grant->grant.leaseGeneration == 11 && !grant->grant.reportRequestLease);
+          if (mode == 2) co_await kj::Promise<void>(kj::NEVER_DONE);
+        }
+        kj::Promise<void> fallbackProps(FallbackPropsContext) override {
+          ++state.props; KJ_FAIL_REQUIRE("local Binding props must not pass through CONTROL");
+        }
+      private:
+        std::shared_ptr<const SelectedIngressRequest> selected;
+        State& state; unsigned mode; uint64_t& ticket;
+      };
+      const auto outerTicket = mailbox->put(selected);
+      if (mode == 3) receiver.reset();
+      {
+        auto request = gateway.bindingRequest(); request.setTicket(outerTicket);
+        request.setTransport(kj::heap<Transport>(selected, state, mode, attemptTicket));
+        auto pending = request.send();
+        if (mode == 0) pending.wait(io.waitScope);
+        else if (mode == 3) {
+          KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(io.waitScope); }) != kj::none);
+        } else {
+          pumpUntil([&] { return state.transport == priorTransport + 1; });
+          KJ_REQUIRE(state.created == state.destroyed + 1 && starts.size() == 1 && budgets.size() == 1);
+        }
+      }
+      pumpUntil([&] { return state.created == state.destroyed; });
+      if (mode != 3) {
+        auto start = starts.take(); auto budget = budgets.take();
+        KJ_REQUIRE(start.has_value() && start->terminal && !start->report.submitted && budget.has_value());
+        KJ_REQUIRE(state.prepared == priorPrepared + 1 && state.transport == priorTransport + 1);
+        KJ_REQUIRE(!selected->attempts->take(attemptTicket), "cancellation must retire the attempt ticket");
+      } else KJ_REQUIRE(state.prepared == priorPrepared && state.transport == priorTransport);
+      KJ_REQUIRE(!starts.take() && !budgets.take() && state.props == 0);
+      auto stale = gateway.bindingRequest(); stale.setTicket(outerTicket);
+      stale.setTransport(kj::heap<Transport>(selected, state, mode, attemptTicket));
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { stale.send().wait(io.waitScope); }) != kj::none);
+      KJ_REQUIRE(state.prepared == priorPrepared + (mode != 3), "stale caller ticket cannot prepare twice");
+    }
+    KJ_REQUIRE(mailbox->size() == 0);
+  }
+  KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{},
+      "Binding cancellation returns all handoff, policy and grant reservations");
+}
+
 void mailboxLifetime() {
   using namespace coworkerd;
   DeploymentInput input;
@@ -1065,6 +1191,7 @@ void test(unsigned count) {
 
 int main(int argc, char** argv) {
   KJ_REQUIRE(argc == 2);
+  if (kj::StringPtr(argv[1]) == "binding") { bindingPreparationRpc(); return 0; }
   if (kj::StringPtr(argv[1]) == "prepare") { preparationRpc(); return 0; }
   const auto count = kj::StringPtr(argv[1]).parseAs<unsigned>();
   KJ_REQUIRE(count == 1 || count == 2 || count == 4);

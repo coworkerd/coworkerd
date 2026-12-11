@@ -85,6 +85,7 @@ void retainedCapability(bool revoke) {
     revoked.fulfiller->reject(coworkerd::tagRpcError(KJ_EXCEPTION(FAILED, "fixture lease ended"), "LEASE_EXPIRED"));
     auto error = kj::runCatchingExceptions([&] {
       auto request = retained.callRequest(); request.setMethodName("read");
+      request.getOperation().getCallWithArgs().setAs<capnp::Data>(kj::StringPtr("opaque-payload").asBytes());
       request.send().wait(io.waitScope);
     });
     KJ_REQUIRE(error != kj::none && coworkerd::rpcFailureCode(KJ_ASSERT_NONNULL(error)) == "LEASE_EXPIRED");

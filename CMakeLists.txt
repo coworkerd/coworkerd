@@ -427,6 +427,8 @@ add_test(NAME node-ingress-execution-http COMMAND coworkerd-ingress-control-test
 set_tests_properties(node-ingress-execution-http PROPERTIES TIMEOUT 30)
 set_tests_properties(node-ingress-execution-control PROPERTIES TIMEOUT 30)
 add_test(NAME node-ingress-preparation COMMAND coworkerd-forwarding-loop-test prepare)
+add_test(NAME node-binding-preparation COMMAND coworkerd-forwarding-loop-test binding)
+set_tests_properties(node-binding-preparation PROPERTIES TIMEOUT 30)
 set_tests_properties(node-ingress-preparation PROPERTIES TIMEOUT 30)
 function(add_forwarding_loop_case label count)
   add_test(NAME node-forwarding-loop-${label} COMMAND "${CMAKE_COMMAND}"
