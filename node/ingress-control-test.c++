@@ -52,6 +52,9 @@ public:
     state.upgrade = std::move(owner); ++state.upgrades;
     return service;
   }
+  kj::Maybe<kj::Function<void()>> upgradeResponseComplete() override {
+    return kj::Function<void()>([&state = state] { state.check(); ++state.completed; });
+  }
   void withdrawUpgrade() override { state.check(); KJ_REQUIRE(state.upgrade != nullptr); state.upgrade->withdraw(); }
   kj::Promise<void> watchExit() override {
     state.check(); ++state.watched;
@@ -229,7 +232,7 @@ void runUpgrade(unsigned mode) {
       "receiving-owner completion must stop at the ownership handoff");
   rpc.withdrawUpgradeRequest().send().wait(io.waitScope);
   rpc.withdrawUpgradeRequest().send().wait(io.waitScope);
-  KJ_REQUIRE(state.upgradeFinishes == 1 && state.completed == 0 && state.upgrades == 1,
+  KJ_REQUIRE(state.upgradeFinishes == 1 && state.completed == (mode == 1 ? 0 : 1) && state.upgrades == 1,
       "upgrade cancellation must finish once on CONTROL");
 }
 struct HttpState {

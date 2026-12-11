@@ -2560,14 +2560,21 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(one.object.holders.empty(), "a returned RPC capability must not retain the object's dispatch hold");
       KJ_REQUIRE(reports.size() == 1 && !reports.take().has_value(), "the retained capability still owns its session");
 
-      // This is the recovery close used before falling back to closeObjects().
-      one.object.state = DurableLog::ObjectState::REBUILDING;
-      auto closed = log.closeThreadedObject(one.object.objectName);
-      KJ_REQUIRE(!closed.poll(io.waitScope));
+      // Run the full recovery path, including its real fallback hook. The
+      // retained RPC capability must not force a reset of unrelated objects.
+      unsigned fallbacks = 0;
+      log.hooks.closeObjects = [&](std::string) -> kj::Promise<void> { ++fallbacks; co_return; };
+      KJ_DEFER(log.hooks.closeObjects = {});
+      membership.heldEpochs.insert("1");
+      log.store->put(shardEpochKey(ns, one.object.shard, 1), shardEpochJson(
+          {ns, "node", "first", "instance", "nonce", "", one.object.shard, 1, 1, 1, 1})).wait(io.waitScope);
+      auto recovering = log.rebuild(one.object.objectName, "retained RPC capability fixture", false);
+      KJ_REQUIRE(!recovering.poll(io.waitScope));
       close(one.object, "d0-7");
       clock.advanceTo(clock.now() + 10 * kj::MILLISECONDS);
-      KJ_REQUIRE(closed.poll(io.waitScope) && closed.wait(io.waitScope),
-          "targeted recovery close must finish without resetting the other durable processes");
+      io.provider->getTimer().timeoutAfter(5 * kj::SECONDS, kj::mv(recovering)).wait(io.waitScope);
+      KJ_REQUIRE(one.object.state == DurableLog::ObjectState::LOCAL && fallbacks == 0,
+          "targeted recovery must finish without resetting the other durable processes");
       KJ_REQUIRE(retained.callRequest().send().wait(io.waitScope).getResult().getAs<capnp::Text>() == "retained");
       retained = nullptr;
       io.waitScope.poll();

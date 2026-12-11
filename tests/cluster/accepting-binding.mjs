@@ -230,8 +230,9 @@ export async function acceptingBindingUpgrade(cluster) {
           const state = await cluster.state(node);
           const child = state.executions.find(row => row.sequence > before && row.kind === 'durable');
           assert.ok(child && child.httpStatus === 201, JSON.stringify(child));
-          for (const entry of state.processes.entries.filter(entry => entry.durable))
-            assert.equal(entry.admissionInFlight, 0, JSON.stringify(entry));
+          const durable = state.processes.entries.filter(entry => entry.processClass === 'durable');
+          assert.equal(durable.length, 1);
+          assert.equal(durable[0].admissionInFlight, 0, JSON.stringify(durable[0]));
           assert.equal(finished, false, 'the parent response must remain open during the admission check');
         }, { timeout: 3000, interval: 50 });
         assert.equal((await tail).done, true);
