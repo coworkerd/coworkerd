@@ -1592,6 +1592,7 @@ public:
   } sandbox;
   std::deque<std::string> recentLaunchFailures;
   kj::TaskSet tasks{*this};
+  std::shared_ptr<int> directCloseLifetime = std::make_shared<int>(0);
   bool stopping = false;
   // Server exit: no rotation starts once shutting down; nothing is started,
   // restarted or rotated once closing.
@@ -1692,6 +1693,7 @@ public:
         << ",\"ignored\":{\"processPool.basePort\":" << this->config.basePort << "}}" << std::endl;
   }
   ~Impl() noexcept(false) {
+    directCloseLifetime.reset();
     stopping = true;
     // SIGKILL is deterministic even when a child is stuck in native or tenant code.
     for (auto& s : slots) eachGeneration(s, [](const auto& p) {
@@ -4076,6 +4078,9 @@ std::shared_ptr<ControlNativeExecution<ProcessCall>> ProcessPool::prepareDirectE
   call->direct = owner;
   return owner;
 }
+void ProcessPool::cancelDirectExecution(std::shared_ptr<ControlNativeExecution<ProcessCall>> owner) noexcept {
+  ControlNativeExecution<ProcessCall>::cancel(impl->tasks, std::move(owner));
+}
 void ProcessPool::bindExecutionHttp(const ExecutionGrant& grant, ExecutionHttpCallbacks callbacks) {
   if (grant.direct) grant.direct->bindHttp(std::move(callbacks));
   else impl->nativeStarts->bindHttp(grant.nativeStart->identity(), std::move(callbacks));
@@ -4111,6 +4116,8 @@ OpenEvent ProcessPool::openClaimedExecution(std::shared_ptr<ProcessCall> call, E
 OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
+  auto direct = grant.direct;
+  KJ_ON_SCOPE_FAILURE(cancelDirectExecution(direct));
   validateExecutionGrant(call, grant);
   KJ_REQUIRE(call->executionTracked && call->trackedLeaseGeneration == grant.leaseGeneration,
       "execution grant has no matching tracked lease");
@@ -4126,6 +4133,11 @@ OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionG
         call->nativeOutcomes, call->ordinaryCpuHeadroom,
         std::shared_ptr<NativeExecutionLifetime>(owner, &owner->lifetime),
         [owner] { owner->admitted(); });
+    operation->openFinished = [owner, tasks = &impl->tasks,
+        live = std::weak_ptr<int>(impl->directCloseLifetime)](bool finished) {
+      if (finished) owner->close();
+      else if (!live.expired()) ControlNativeExecution<ProcessCall>::cancel(*tasks, owner);
+    };
     auto result = call->process->runtime->open(std::move(grant.descriptor), std::move(nativeProps),
         kj::mv(budgetLifetime), [owner] { owner->submitted(); },
         [owner](PreExecutionRefusal reason, kj::StringPtr message) { owner->refused(reason, message); },

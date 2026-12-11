@@ -78,6 +78,10 @@ struct NativeExecutionState {
   const std::shared_ptr<NativeInvocationOutcomes> nativeOutcomes;
   const bool ordinaryCpuHeadroom;
   const std::shared_ptr<NativeExecutionLifetime> lifetime;
+  // Only CONTROL adapters install this. true is an explicit coroutine
+  // completion/error boundary; false is frame cancellation and may only enqueue
+  // cleanup with an error handler, never invoke admission callbacks inline.
+  std::function<void(bool)> openFinished;
   void noteNativeAdmitted() const { if (admitted) admitted(); }
   // Receipt observation may outlive the waiting request/operation. Retain only
   // owner-local diagnostic storage and its value publisher, not lifecycle state

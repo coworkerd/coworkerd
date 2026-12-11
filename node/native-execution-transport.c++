@@ -375,6 +375,13 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
     std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
     kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
     bool threadedSql, std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionState> operation) {
+  auto cancelled = kj::defer([operation] {
+    if (operation->openFinished) operation->openFinished(false);
+  });
+  auto finish = [&] {
+    cancelled.cancel();
+    if (operation->openFinished) operation->openFinished(true);
+  };
   // The coroutine frame owns the payload. The view never outlives this send.
   const kj::StringPtr descriptor(ownedDescriptor.c_str(), ownedDescriptor.size());
   auto lifetime = shared_from_this();
@@ -857,10 +864,12 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       traceOpen("prepared");
       operation->noteNativeAdmitted();
       if (refused.get() != nullptr) refused->fulfill(PreExecutionRefusal::NONE);
+      finish();
       ready->fulfill();
       co_return kj::mv(prepared.dispatcher);
     }
   } catch (const kj::Exception& error) {
+    finish();
     if (refused.get() != nullptr && refused->isWaiting()) refused->fulfill(PreExecutionRefusal::NONE);
     if (ready->isWaiting()) ready->reject(error.clone());
     throw;

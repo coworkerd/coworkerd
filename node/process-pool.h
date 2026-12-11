@@ -185,6 +185,7 @@ public:
   std::shared_ptr<ControlNativeExecution<ProcessCall>> prepareDirectExecution(
       const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration);
   void bindExecutionHttp(const ExecutionGrant& grant, ExecutionHttpCallbacks callbacks);
+  void cancelDirectExecution(std::shared_ptr<ControlNativeExecution<ProcessCall>> owner) noexcept;
   // CONTROL-only: consume already-published native facts before interpreting a
   // transport failure. Does not poll the transport or create retry authority.
   void drainExecutionReports();

@@ -391,13 +391,13 @@ void nativeSessionIdleBudget() {
 
 // The real CONTROL owner, exercised without a child process. The fake call
 // records only ProcessCall's accounting effects; all ordering lives in owner.
-void controlExecutionEntrances(bool mailbox) {
-  struct Call {
+struct ControlExecutionTestCall {
     uint64_t invocationSequence = 7, generation = 9;
     bool tracked = true;
     unsigned submitted = 0, admitted = 0, refused = 0, discarded = 0;
     PreExecutionRefusal reason = PreExecutionRefusal::NONE;
     std::string reasonText;
+    std::function<void()> onRefused;
     std::shared_ptr<NativeInvocationOutcomes> nativeOutcomes = std::make_shared<NativeInvocationOutcomes>();
     bool hasExecutionTracking() const { return tracked; }
     void discardUntrackedPreparation() { ++discarded; }
@@ -405,8 +405,11 @@ void controlExecutionEntrances(bool mailbox) {
     void noteNativeAdmitted() { KJ_REQUIRE(tracked && submitted == 1); ++admitted; }
     void noteNativeRefused(PreExecutionRefusal value, kj::StringPtr message) {
       KJ_REQUIRE(tracked); ++refused; reason = value; reasonText.assign(message.begin(), message.size());
+      if (onRefused) onRefused();
     }
-  };
+};
+void controlExecutionEntrances(bool mailbox) {
+  using Call = ControlExecutionTestCall;
   auto io = kj::setupAsyncIo();
   auto memory = std::make_shared<NativeExecutionByteBudget>(1 << 20);
   NativeStartReports reports(memory);
@@ -489,6 +492,52 @@ void controlExecutionEntrances(bool mailbox) {
       KJ_REQUIRE(std::ranges::all_of(memory->snapshot(), [](auto n) { return n == 0; }),
           "direct entry must reserve no report storage");
     }
+  }
+}
+
+// A cancelled open drops its last owner before submission. Refusal must run in
+// a subsequent CONTROL task, not inside the cancellation/destruction stack.
+void controlExecutionCancellation() {
+  auto io = kj::setupAsyncIo();
+  struct Handler final: kj::TaskSet::ErrorHandler {
+    unsigned errors = 0;
+    void taskFailed(kj::Exception&& error) override {
+      KJ_REQUIRE(error.getDescription().contains("test admission failure"));
+      ++errors;
+    }
+  } handler;
+  kj::TaskSet tasks(handler);
+  using Owner = ControlNativeExecution<ControlExecutionTestCall>;
+  for (bool throws: {false, true}) {
+    auto call = std::make_shared<ControlExecutionTestCall>();
+    auto owner = std::make_shared<Owner>(ExecutionReturnId{0, 7, 80, 9}, call);
+    std::weak_ptr<Owner> weak = owner;
+    bool inCancellation = false;
+    call->onRefused = [&] {
+      KJ_REQUIRE(!inCancellation, "refusal re-entered the cancelling operation");
+      if (throws) KJ_FAIL_REQUIRE("test admission failure");
+    };
+    kj::Promise<void> pending = kj::Promise<void>(kj::NEVER_DONE).attach(
+        kj::defer([&tasks, owner = std::move(owner)] { Owner::cancel(tasks, owner); }));
+    inCancellation = true;
+    pending = nullptr;
+    KJ_REQUIRE(call->refused == 0 && !weak.expired());
+    inCancellation = false;
+    tasks.onEmpty().wait(io.waitScope);
+    KJ_REQUIRE(weak.expired() && call->refused == 1 && call->submitted == 0 && call->admitted == 0);
+    KJ_REQUIRE(call->reason == PreExecutionRefusal::CAPACITY);
+  }
+  KJ_REQUIRE(handler.errors == 1, "callback exception must reach the task handler exactly once");
+  // Shutdown/allocation-failure fallback also cannot leak a callback exception
+  // out of a noexcept owner destructor. The expected diagnostic is on stderr.
+  for (bool standard: {false, true}) {
+    auto call = std::make_shared<ControlExecutionTestCall>();
+    call->onRefused = [standard] {
+      if (standard) throw std::bad_alloc();
+      KJ_FAIL_REQUIRE("test destructor fallback");
+    };
+    { auto owner = std::make_shared<Owner>(ExecutionReturnId{0, 7, 80, 9}, call); }
+    KJ_REQUIRE(call->refused == 1);
   }
 }
 
@@ -3926,6 +3975,7 @@ int main(int argc, char* argv[]) {
   else if (name == "execution-incarnation-publication") executionIncarnationPublication();
   else if (name == "execution-client-state") executionClientState();
   else if (name == "native-open-reports") nativeOpenReports();
+  else if (name == "control-execution-cancellation") controlExecutionCancellation();
   else if (name == "control-execution-direct") controlExecutionEntrances(false);
   else if (name == "control-execution-mailbox") controlExecutionEntrances(true);
   else if (name == "native-start-reports") nativeStartReports();

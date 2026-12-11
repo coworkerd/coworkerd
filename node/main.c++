@@ -3402,6 +3402,10 @@ private:
   }
 
   OpenEvent startPreparedExecution(PreparedExecution prepared) {
+    auto direct = prepared.grant.direct;
+    // Includes exceptions after registration but before transport construction.
+    // Only cancellation enqueues cleanup; the successful local path stays direct.
+    KJ_ON_SCOPE_FAILURE(runtime.cancelDirectExecution(direct));
     const auto invocationId = prepared.process->invocationId;
     const auto generation = InvocationLeaseGeneration(prepared.leaseGeneration);
     const bool transfer = transferableIngress(prepared);

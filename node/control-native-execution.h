@@ -1,6 +1,8 @@
 #pragma once
 
 #include "native-start-reports.h"
+#include <cstdio>
+#include <exception>
 
 namespace coworkerd {
 
@@ -13,7 +15,29 @@ class ControlNativeExecution {
 public:
   ControlNativeExecution(ExecutionReturnId id, const std::shared_ptr<Call>& call)
       : id(id), call(call), outcomes(call->nativeOutcomes) {}
-  ~ControlNativeExecution() noexcept { close(); }
+  // Normal/error completion closes explicitly. Cancellation schedules close on
+  // CONTROL, outside the stack dropping capabilities or walking process calls.
+  // This net also covers shutdown/allocation failure; it must never terminate
+  // the process because an admission callback or its diagnostic allocation threw.
+  ~ControlNativeExecution() noexcept {
+    try { close(); }
+    catch (const kj::Exception& error) { logCloseFailure(error.getDescription().cStr()); }
+    catch (const std::exception& error) { logCloseFailure(error.what()); }
+    catch (...) { logCloseFailure("unknown exception"); }
+  }
+  static void cancel(kj::TaskSet& tasks, std::shared_ptr<ControlNativeExecution> owner) noexcept {
+    if (!owner || owner->closed || owner->closeScheduled) return;
+    auto call = owner->call.lock();
+    if (!call || !call->hasExecutionTracking()) return;
+    owner->closeScheduled = true;
+    try {
+      // Retain owner until the callback runs under TaskSet's exception handler.
+      // No report reservation, mutex or successful-request wake is introduced.
+      tasks.add(kj::evalLater([owner = std::move(owner)] { owner->close(); }));
+    } catch (const kj::Exception& error) { logCloseFailure(error.getDescription().cStr()); }
+    catch (const std::exception& error) { logCloseFailure(error.what()); }
+    catch (...) { logCloseFailure("unable to schedule cancellation close"); }
+  }
   const ExecutionReturnId id;
   NativeExecutionLifetime lifetime;
   std::unique_ptr<NativeExecutionByteCredit> memory;
@@ -82,6 +106,10 @@ public:
     outcomeHttp(httpEvents.status, httpEvents.platformCode(), callbacks.outcome);
   }
 private:
+  static void logCloseFailure(const char* message) noexcept {
+    // Avoid allocating another C++ diagnostic while handling allocation failure.
+    std::fprintf(stderr, "[control-execution] close failed: %s\n", message);
+  }
   void startHttp(std::function<void()> callback) {
     if (httpStarted) return;
     httpStarted = true;
@@ -134,7 +162,7 @@ private:
   uint16_t refusalSize = 0;
   kj::StringPtr refusalMessage() const { return kj::StringPtr(refusalText.data(), refusalSize); }
   PreExecutionRefusal refusal_ = PreExecutionRefusal::NONE;
-  bool submitted_ = false, admitted_ = false, closed = false;
+  bool submitted_ = false, admitted_ = false, closed = false, closeScheduled = false;
   bool leaseBound = false, httpBound = false, responseEnded_ = false, requestReleased_ = false;
   bool httpStarted = false, httpFinished = false;
   uint httpStatus = 0;
