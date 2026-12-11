@@ -1738,9 +1738,9 @@ public:
     ++rpcSessions;
     if (durableObject) ++rpcDurableSessions;
   }
-  void observeRpcCall(bool durableObject) {
-    ++rpcCalls;
-    if (durableObject) ++rpcDurableCalls;
+  void observeRpcCall(bool durableObject, uint64_t count = 1) {
+    rpcCalls += count;
+    if (durableObject) rpcDurableCalls += count;
   }
   void observeRpcFailure(const std::string& code) { ++rpcFailures[code]; }
   // A capability the node proxies for a caller: the target's entrypoint, and everything reached through it, which
@@ -9958,6 +9958,9 @@ public:
   LocalBindingExecutionPolicy(ServerCore& server, const kj::HttpHeaderTable& headers,
       std::shared_ptr<AdmissionSlot> slot, std::string target)
       : server(server), headers(headers), slot(std::move(slot)), target(std::move(target)) {}
+  ~LocalBindingExecutionPolicy() noexcept(false) {
+    if (rpcStarted && !rpcReleased) server.observeRpcReleased();
+  }
   kj::Own<kj::HttpService> handoffUpgrade(kj::Own<kj::HttpService> native) override {
     KJ_REQUIRE(!upgrade && !rpcStarted, "Binding execution already consumed");
     auto owner = std::make_shared<coworkerd::BindingUpgradeControl>(slot->process->executionClientState(),
@@ -9985,15 +9988,20 @@ public:
       return kj::mv(error);
     });
   }
-  void rpcEvent(coworkerd::ExecutionRpcEvent event, const std::string& code) override {
+  void rpcEvent(coworkerd::ExecutionRpcEvent event, const std::string& code, uint64_t calls) override {
     using Event = coworkerd::ExecutionRpcEvent;
+    if (event == Event::CALL || event == Event::RELEASED) {
+      KJ_REQUIRE(rpcStarted && !rpcReleased && calls >= rpcCallsReported);
+      server.observeRpcCall(slot->durable, calls - rpcCallsReported);
+      rpcCallsReported = calls;
+    }
     switch (event) {
       case Event::STARTED:
         KJ_REQUIRE(!rpcStarted && !rpcReleased, "RPC session was already started");
         KJ_IF_SOME(error, ended) { kj::throwFatalException(error.clone()); }
-        rpcStarted = true; server.observeRpcSession(false); server.observeRpcProxied(); break;
+        rpcStarted = true; server.observeRpcSession(slot->durable); server.observeRpcProxied(); break;
       case Event::CALL:
-        KJ_REQUIRE(rpcStarted && !rpcReleased); server.observeRpcCall(false); break;
+        break;
       case Event::RELEASED:
         KJ_REQUIRE(rpcStarted && !rpcReleased); rpcReleased = true; server.observeRpcReleased(); break;
       case Event::FAILED:
@@ -10046,6 +10054,7 @@ private:
   std::string target;
   kj::Maybe<kj::Exception> ended;
   bool rpcStarted = false, rpcReleased = false;
+  uint64_t rpcCallsReported = 0;
   std::shared_ptr<coworkerd::BindingUpgradeControl> upgrade;
 };
 
@@ -10104,7 +10113,8 @@ public:
     }
     if (selected->bindingRpc) {
       if (nativeOpened) {
-        recordRpcBinding(descriptor.asReader(), startedAt, descriptor.getExpiresAtMonotonicMs());
+        const auto deadline = descriptor.getExpiresAtMonotonicMs();
+        recordRpcBinding(descriptor.asReader(), startedAt, deadline > 0 ? deadline : server.rootDeadline());
       } else {
         auto done = kj::newPromiseAndFulfiller<void>();
         auto target = co_await finishRpcTarget(descriptor.asReader(), std::move(result), kj::mv(done.fulfiller), startedAt);

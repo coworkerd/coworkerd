@@ -64,6 +64,19 @@ public:
     return request.send().ignoreResult();
   }
   void rpcEvent(v1::rpc::IngressExecutionControl::RpcEvent event, const std::string& code = {}) {
+    using Event = v1::rpc::IngressExecutionControl::RpcEvent;
+    if (event == Event::CALL || event == Event::RELEASED) {
+      KJ_REQUIRE(!rpcReleased, "RPC observation after release");
+      if (event == Event::CALL) {
+        KJ_REQUIRE(rpcCalls != UINT64_MAX, "RPC call counter overflow");
+        ++rpcCalls;
+      } else rpcReleased = true;
+      if (!rpcReporting && !rpcReportFailed) {
+        rpcReporting = true;
+        background.add(flushRpcCalls().attach(shared_from_this()));
+      }
+      return;
+    }
     auto request = control.rpcEventRequest();
     request.setEvent(event); request.setCode(code.c_str());
     background.add(request.send().ignoreResult().attach(shared_from_this()));
@@ -121,6 +134,22 @@ public:
   }
 
 private:
+  // Calls accumulate on this owner while one update waits for CONTROL. The
+  // final release follows that acknowledgement and carries the complete count.
+  kj::Promise<void> flushRpcCalls() {
+    using Event = v1::rpc::IngressExecutionControl::RpcEvent;
+    KJ_DEFER(rpcReporting = false);
+    KJ_ON_SCOPE_FAILURE(rpcReportFailed = true);
+    for (;;) {
+      const auto count = rpcCalls;
+      const bool released = rpcReleased;
+      auto request = control.rpcEventRequest();
+      request.setEvent(released ? Event::RELEASED : Event::CALL);
+      request.setCalls(count);
+      co_await request.send();
+      if (released || (count == rpcCalls && !rpcReleased)) co_return;
+    }
+  }
   class Service final: public kj::HttpService {
   public:
     Service(std::shared_ptr<IngressExecutionHttp> owner, kj::Own<kj::HttpService> inner)
@@ -208,6 +237,8 @@ private:
   kj::TaskSet& background;
   kj::ForkedPromise<void> exit;
   uint64_t completedAt = 0;
+  uint64_t rpcCalls = 0;
+  bool rpcReleased = false, rpcReporting = false, rpcReportFailed = false;
   bool openingWatched = false, wrapped = false, classified = false, completed = false, upgradeWithdrawn = false;
 };
 

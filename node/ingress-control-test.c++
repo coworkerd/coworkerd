@@ -295,6 +295,70 @@ public:
   unsigned count = 0;
   std::string detail;
 };
+void rpcCallReports(bool releaseWhileHeld) {
+  struct Observations {
+    unsigned starts = 0, updates = 0, releases = 0, outstanding = 0, peak = 0;
+    uint64_t calls = 0;
+    kj::Own<kj::PromiseFulfiller<void>> ack;
+  } state;
+  class HeldControl final: public Rpc::Server {
+  public:
+    explicit HeldControl(Observations& state): state(state) {}
+    kj::Promise<void> watchExit(WatchExitContext) override { return kj::NEVER_DONE; }
+    kj::Promise<void> rpcEvent(RpcEventContext context) override {
+      const auto params = context.getParams();
+      if (params.getEvent() == Rpc::RpcEvent::STARTED) { ++state.starts; co_return; }
+      KJ_REQUIRE(params.getEvent() == Rpc::RpcEvent::CALL || params.getEvent() == Rpc::RpcEvent::RELEASED);
+      ++state.outstanding; state.peak = std::max(state.peak, state.outstanding);
+      KJ_DEFER(--state.outstanding);
+      ++state.updates;
+      KJ_REQUIRE(params.getCalls() >= state.calls);
+      state.calls = params.getCalls();
+      if (params.getEvent() == Rpc::RpcEvent::RELEASED) { ++state.releases; co_return; }
+      auto gate = kj::newPromiseAndFulfiller<void>(); state.ack = kj::mv(gate.fulfiller);
+      co_await gate.promise;
+    }
+  private:
+    Observations& state;
+  };
+  auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
+  capnp::ByteStreamFactory bytes; kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+  auto headers = builder.build();
+  capnp::TwoPartyServer server(kj::heap<HeldControl>(state));
+  auto pipe = io.provider->newTwoWayPipe(); server.accept(kj::mv(pipe.ends[0]));
+  capnp::TwoPartyClient client(*pipe.ends[1]);
+  TaskErrors errors; kj::TaskSet background(errors);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(IngressExecutionHttp::CLIENT_BYTES);
+  auto owner = std::make_shared<IngressExecutionHttp>(client.bootstrap().castAs<Rpc>(), factory, timer, background, memory);
+  auto pumpUntil = [&](auto condition) {
+    const auto end = timer.now() + 3 * kj::SECONDS;
+    while (!condition() && timer.now() < end) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+    KJ_REQUIRE(condition(), "RPC count report timed out");
+  };
+  owner->startRpc().wait(io.waitScope);
+  owner->rpcEvent(Rpc::RpcEvent::CALL);
+  pumpUntil([&] { return state.updates == 1; });
+  KJ_REQUIRE(state.calls == 1 && state.starts == 1);
+  for (unsigned i = 0; i < 10000; ++i) owner->rpcEvent(Rpc::RpcEvent::CALL);
+  if (releaseWhileHeld) owner->rpcEvent(Rpc::RpcEvent::RELEASED);
+  timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(state.updates == 1 && state.outstanding == 1 && state.releases == 0,
+      "unacknowledged RPC counts must occupy only one CONTROL request");
+  auto ack = kj::mv(state.ack); ack->fulfill();
+  pumpUntil([&] { return state.updates == 2; });
+  KJ_REQUIRE(state.calls == 10001 && state.peak == 1);
+  if (!releaseWhileHeld) {
+    owner->rpcEvent(Rpc::RpcEvent::RELEASED);
+    auto finalAck = kj::mv(state.ack); finalAck->fulfill();
+  }
+  pumpUntil([&] { return state.releases == 1; });
+  timer.timeoutAfter(3 * kj::SECONDS, background.onEmpty()).wait(io.waitScope);
+  KJ_REQUIRE(state.calls == 10001 && state.updates == (releaseWhileHeld ? 2 : 3) && state.peak == 1 && errors.count == 0);
+  owner.reset();
+  KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
+}
+
 void runHttp(unsigned mode, const std::string& code = "OUTBOUND_UNAVAILABLE") {
   auto memory = std::make_shared<NativeExecutionByteBudget>(
       INGRESS_CONTROL_BYTES + IngressExecutionHttp::CLIENT_BYTES);
@@ -383,6 +447,9 @@ void runHttp(unsigned mode, const std::string& code = "OUTBOUND_UNAVAILABLE") {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc > 1 && kj::StringPtr(argv[1]) == "rpc-counts") {
+    rpcCallReports(false); rpcCallReports(true); return 0;
+  }
   if (argc > 1 && kj::StringPtr(argv[1]) == "upgrade") {
     runUpgrade(0); runUpgrade(1); runUpgrade(2); return 0;
   }
