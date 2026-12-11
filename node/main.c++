@@ -3233,7 +3233,7 @@ private:
       [weak = std::weak_ptr<AdmissionSlot>(slot)](uint status, kj::StringPtr code) {
         if (auto value = weak.lock()) value->report(status, std::string(code.cStr(), code.size()));
       } // Weak diagnostics do not retain a completed admission.
-    });
+    }, slot->durable);
   }
 
   coworkerd::ExecutionGrant releasePreparedIngress(PreparedExecution& prepared) {

@@ -103,16 +103,18 @@ public:
     auto ready = kj::newPromiseAndFulfiller<void>();
     auto refusal = threadedDurable ? kj::newPromiseAndFulfiller<PreExecutionRefusal>()
         : kj::PromiseFulfillerPair<PreExecutionRefusal>{PreExecutionRefusal::NONE, {}};
+    const bool retainReceipt = pendingDurableAdmission || transferredBudget != nullptr;
     v1::rpc::EventDispatcher::Client dispatcher(openThreaded(std::move(descriptor), std::move(nativeProps),
         kj::mv(budgetLifetime), std::move(onDispatched), std::move(onRefused), kj::mv(ready.fulfiller),
         kj::mv(refusal.fulfiller), threadedSql, std::move(lease), std::move(operation), std::move(transferredBudget)));
-    if (pendingDurableAdmission) {
+    if (retainReceipt) {
       // The application can drop its dispatcher before the child's cancel or
       // refusal arrives. Keep the charged preparation and its decision alive
       // through the receipt, then leave the prepared event to its own owner.
       auto observed = kj::mv(refusal.promise).fork();
-      KJ_REQUIRE(pendingAdmissions != nullptr);
-      pendingAdmissions->add(observed.addBranch().ignoreResult()
+      KJ_REQUIRE(!pendingDurableAdmission || pendingAdmissions != nullptr);
+      auto& receiptTasks = pendingDurableAdmission ? *pendingAdmissions : tasks;
+      receiptTasks.add(observed.addBranch().ignoreResult()
           .attach(kj::cp(dispatcher), std::move(pendingDurableAdmission)).catch_([](kj::Exception&&) {}));
       refusal.promise = observed.addBranch();
     }

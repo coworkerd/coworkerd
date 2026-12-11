@@ -1363,7 +1363,7 @@ class ControlNativeStarts {
     std::shared_ptr<RequestLease> requestLease;
     ExecutionHttpEvents httpEvents;
     ExecutionHttpCallbacks httpCallbacks;
-    bool httpBound = false;
+    bool httpBound = false, awaitReceipt = false;
     std::function<void(bool)> terminal;
   };
 public:
@@ -1383,11 +1383,12 @@ public:
         "request lease must bind to its reserved operation before native open");
     found->second.requestLease = std::move(lease);
   }
-  void bindHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks) {
+  void bindHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks, bool awaitReceipt) {
     auto found = pending.find(id.ticket);
     KJ_REQUIRE(found != pending.end() && found->second.id == id && !found->second.httpBound,
         "HTTP admission must bind once to its exact reserved execution");
     found->second.httpBound = true;
+    found->second.awaitReceipt = awaitReceipt;
     found->second.httpCallbacks = std::move(callbacks);
   }
   void bindTerminal(ExecutionReturnId id, std::function<void(bool)> callback) {
@@ -1405,6 +1406,11 @@ public:
       const bool refused = found->second.refused;
       const auto priorLeaseEvents = found->second.leaseEvents;
       const auto priorHttpEvents = found->second.httpEvents;
+      auto httpEvents = update->report.httpEvents;
+      // A cancelled durable caller cannot decide execution before its receipt.
+      // The receiving transport retains that observation independently.
+      if (found->second.awaitReceipt && !update->terminal && !update->report.admitted &&
+          update->report.refusal == PreExecutionRefusal::NONE) httpEvents.requestFinished = false;
       auto httpCallbacks = found->second.httpCallbacks;
       auto requestLease = found->second.requestLease;
       auto call = found->second.call.lock();
@@ -1414,11 +1420,11 @@ public:
       found->second.admitted = update->report.admitted;
       found->second.refused = update->report.refusal != PreExecutionRefusal::NONE;
       found->second.leaseEvents = update->report.leaseEvents;
-      found->second.httpEvents = update->report.httpEvents;
+      found->second.httpEvents = httpEvents;
       // After HTTP release there can still be a child-held budget or a late
       // receipt. Neither needs to pin the CONTROL admission slot/ProcessCall.
       // Retain only the weak diagnostics above for subsequent HTTP outcomes.
-      if (update->report.httpEvents.requestFinished) found->second.httpCallbacks = {};
+      if (httpEvents.requestFinished) found->second.httpCallbacks = {};
       if (update->terminal) pending.erase(found);
       // Execution diagnostics can outlive ProcessCall (for example, a receipt
       // arriving after its caller timed out). Never overwrite response-owned
@@ -1451,7 +1457,7 @@ public:
       // slow CONTROL consumes all facts together. These callbacks never leave
       // CONTROL; the transport holds only the precharged value publisher.
       if (terminal) terminal(update->report.provesNeverSent());
-      update->report.httpEvents.apply(priorHttpEvents, httpCallbacks);
+      httpEvents.apply(priorHttpEvents, httpCallbacks);
       if (outcomes && outcomes->httpStatus == 0 && update->report.httpEvents.status != 0) {
         outcomes->httpStatus = update->report.httpEvents.status;
         outcomes->resultUncertain = update->report.httpEvents.platformCode() == "RESULT_UNCERTAIN";
@@ -4150,8 +4156,8 @@ std::optional<NativeStartReports::Sender> ProcessPool::reserveNativeStart(
 }
 void ProcessPool::drainExecutionReports() { impl->nativeStarts->drain(); }
 size_t ProcessPool::pendingExecutionReports() const { return impl->nativeStarts->size(); }
-void ProcessPool::bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks) {
-  impl->nativeStarts->bindHttp(id, std::move(callbacks));
+void ProcessPool::bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks, bool awaitReceipt) {
+  impl->nativeStarts->bindHttp(id, std::move(callbacks), awaitReceipt);
 }
 void ProcessPool::bindExecutionTerminal(ExecutionReturnId id, std::function<void(bool)> callback) {
   impl->nativeStarts->bindTerminal(id, std::move(callback));

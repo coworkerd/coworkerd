@@ -185,7 +185,7 @@ public:
   void trackExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant);
   std::optional<NativeStartReports::Sender> reserveNativeStart(
       const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration);
-  void bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks);
+  void bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks, bool awaitReceipt = false);
   // CONTROL-only hold settlement. The callback stays here; the grant carries
   // its existing reserved terminal publisher. True means positive non-send.
   void bindExecutionTerminal(ExecutionReturnId id, std::function<void(bool)> callback);
