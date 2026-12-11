@@ -141,6 +141,8 @@ void ownerCacheBudget() {
 struct ChildState {
   unsigned registrations = 0, opens = 0, calls = 0;
   bool staleReuse = false;
+  bool holdRegistration = false;
+  kj::Own<kj::PromiseFulfiller<void>> registrationGate;
   capnp::Capability::Client budget = nullptr;
   rpc::NativeLeaseControl::Client lease = nullptr;
   capnp::HttpOverCapnpFactory* factory = nullptr;
@@ -233,6 +235,10 @@ kj::Promise<void> serve(kj::ConnectionReceiver& listener, ChildState& state, uin
   if (state.staleReuse) {
     KJ_REQUIRE(offer.getReuseRegisteredSession() == (state.registrations != 3));
     if (state.registrations == 3) endpoint.sessionIncarnation = 6;
+  }
+  if (state.holdRegistration) {
+    auto gate = kj::newPromiseAndFulfiller<void>(); state.registrationGate = kj::mv(gate.fulfiller);
+    co_await gate.promise;
   }
   capnp::MallocMessageBuilder reply;
   endpoint.write(reply.initRoot<rpc::NativeExecutionEndpoint>());
@@ -503,6 +509,64 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
   KJ_REQUIRE(std::ranges::all_of(memory->snapshot(), [](uint64_t bytes) { return bytes == 0; }) && sockets->snapshot().owned(InvocationSocket::NATIVE) == 0,
       "owner teardown must return all grant, invocation and socket credits");
 }
+void bindingDrainDuringOpen() {
+  auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
+  Errors errors; kj::TaskSet deletes(errors);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
+  auto sockets = std::make_shared<InvocationSocketBudget>(64);
+  NativeStartReports reports(memory); ExecutionBudgetReturns budgets(memory);
+  {
+    auto epoch = std::make_shared<ExecutionIncarnationPublication>(); epoch->publish("epoch");
+    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+    auto destination = std::make_shared<ExecutionDestination>("ordinary", 9,
+        "127.0.0.1:" + std::to_string(listener->getPort()));
+    auto transport = std::make_shared<NativeExecutionTransport>();
+    transport->destination = destination; transport->executionIncarnation = epoch;
+    transport->nodeOwner = 1; transport->nativeSockets = sockets; transport->sharedMemory = memory;
+    transport->timer = &timer; transport->deferredDeletes = &deletes;
+    transport->address = io.provider->getNetwork().parseAddress(destination->address.c_str()).wait(io.waitScope);
+    ChildState child; child.holdRegistration = true;
+    auto serving = serve(*listener, child, 1).eagerlyEvaluate(nullptr);
+    const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const auto descriptor = "{\"workerId\":\"tenant/app\",\"versionId\":\"v1\",\"definitionHash\":\"hash\","
+        "\"invocationId\":\"grant-test\",\"rootSelection\":{},\"rootPlan\":{\"versionFingerprint\":\"revision\"},"
+        "\"lease\":{\"expiresAtMonotonicMs\":" + std::to_string(ms + 30000) + "}}";
+    {
+      ExecutionGrant grant("grant-test", 7, 80, "ordinary", 9, "hash", descriptor, false);
+      grant.reportRequestLease = false; grant.ordinaryCpuHeadroom = true;
+      grant.destination = destination; grant.nodeIncarnation = epoch;
+      grant.nativeStart = reports.reserve(7, 80, 9);
+      grant.clientState = ExecutionClientState::reserve(memory, grant.nativeStart->identity());
+      grant.budgetReturn = budgets.reserve("grant-test", 7, 80, 9);
+      auto opened = transport->openGranted(std::move(grant), {}, std::make_shared<RequestLease>(timer));
+      auto ready = kj::mv(opened.ready).eagerlyEvaluate(nullptr);
+      const auto end = timer.now() + 3 * kj::SECONDS;
+      while (child.registrationGate.get() == nullptr && timer.now() < end)
+        timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(child.registrationGate.get() != nullptr && child.registrations == 1 && child.opens == 0,
+          "hold an actual Binding registration before its reply");
+      destination->retire();
+      child.registrationGate->fulfill();
+      auto error = kj::runCatchingExceptions([&] {
+        timer.timeoutAfter(3 * kj::SECONDS, kj::mv(ready)).wait(io.waitScope);
+      });
+      KJ_REQUIRE(error != kj::none && child.opens == 0,
+          "drain during Binding open must not submit the handler");
+    }
+    child.budget = nullptr; child.lease = nullptr;
+    transport.reset();
+  }
+  timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
+  auto report = reports.take();
+  KJ_REQUIRE(report.has_value() && report->terminal && !report->report.submitted && !report->report.admitted &&
+      !report->report.leaseEvents.requestReleased && !report->report.leaseEvents.responseEnded);
+  KJ_REQUIRE(!reports.take());
+  auto budget = budgets.take(); KJ_REQUIRE(budget.has_value() && !budgets.take());
+  KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{} &&
+      sockets->snapshot().owned(InvocationSocket::NATIVE) == 0,
+      "a drained Binding open returns every reservation exactly once");
+}
+
 void evictedRegistration() {
   auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
@@ -552,7 +616,9 @@ void evictedRegistration() {
 }
 
 }  // namespace
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && kj::StringPtr(argv[1]) == "binding-drain") { bindingDrainDuringOpen(); return 0; }
+  KJ_REQUIRE(argc == 1);
   evictedRegistration();
   ownerCaches(1); ownerCaches(2); ownerCaches(4); ownerCacheBudget();
   runGrant(1, false); runGrant(2, false, true); runGrant(3, true);
