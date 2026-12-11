@@ -1370,7 +1370,12 @@ async function durableIdleSharedReopen(cluster) {
     export default { fetch(request, env) { return env.COUNTER.getByName('stable').fetch(request); } };
   `, { wrangler: { migrations: [{ tag: 'v1', new_sqlite_classes: ['Counter'] }],
     durable_objects: { bindings: [{ name: 'COUNTER', class_name: 'Counter' }] } } });
-  const call = async () => json(await request(cluster.urls[node], path), 200, 'durable idle reopen');
+  const call = async () => {
+    const response = await fetch(cluster.urls[node] + path, {
+      headers: { connection: 'close' }, signal: AbortSignal.timeout(5000),
+    });
+    return json({ status: response.status, text: await response.text() }, 200, 'durable idle reopen');
+  };
   const executionRows = async () => (await cluster.state(node)).executions.filter(row =>
     row.target.startsWith(`${tenant.name}/counter@`) && row.kind === 'durable');
   const prepared = async count => eventually(`${count} durable opens prepared exactly once`, async () => {
