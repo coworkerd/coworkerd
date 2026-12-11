@@ -1415,7 +1415,8 @@ public:
       auto requestLease = found->second.requestLease;
       auto call = found->second.call.lock();
       auto outcomes = found->second.outcomes.lock();
-      auto terminal = update->terminal ? std::move(found->second.terminal) : std::function<void(bool)>();
+      auto terminal = update->report.settlesDispatchHold(update->terminal)
+          ? std::move(found->second.terminal) : std::function<void(bool)>();
       found->second.submitted = update->report.submitted;
       found->second.admitted = update->report.admitted;
       found->second.refused = update->report.refusal != PreExecutionRefusal::NONE;
@@ -1456,7 +1457,7 @@ public:
       // Apply submission/refusal before releasing admission, including when a
       // slow CONTROL consumes all facts together. These callbacks never leave
       // CONTROL; the transport holds only the precharged value publisher.
-      if (terminal) terminal(update->report.provesNeverSent());
+      if (terminal) terminal(update->terminal && update->report.provesNeverSent());
       httpEvents.apply(priorHttpEvents, httpCallbacks);
       if (outcomes && outcomes->httpStatus == 0 && update->report.httpEvents.status != 0) {
         outcomes->httpStatus = update->report.httpEvents.status;

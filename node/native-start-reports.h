@@ -27,6 +27,11 @@ struct NativeStartReport {
   std::array<char, REFUSAL_TEXT_BYTES> refusalText{};
   uint16_t refusalSize = 0;
   kj::StringPtr refusalMessage() const { return kj::StringPtr(refusalText.data(), refusalSize); }
+  // After admission the process owns the open object. A retained RPC result
+  // keeps its session alive, but must not keep a dispatch hold after bind ends.
+  bool settlesDispatchHold(bool terminal) const {
+    return terminal || (admitted && httpEvents.requestFinished);
+  }
   // Consult only on the terminal snapshot, once no producer can submit later.
   // Submission wins over every other fact. Registration can end uncertain
   // before Open; only the transport's explicit non-send proof settles that case.

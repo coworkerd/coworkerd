@@ -1,4 +1,5 @@
 #include "durable-log.h"
+#include "binding-rpc.h"
 #include "execution-grant-handoff.h"
 #include "native-start-reports.h"
 #include "durable-root-guard.h"
@@ -2509,6 +2510,71 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(three.object.dispatchPending == 1);
       other.neverSent();
       KJ_REQUIRE(untouched(three.object));
+    }
+    { // The production bind wrapper settles the dispatch hold even while a
+      // capability returned by that bind retains its native report source.
+      namespace rpc = v1::rpc;
+      const auto one = subject();
+      auto held = send(one, 7);
+      open(one.object, "d0-7");
+      auto memory = std::make_shared<NativeExecutionByteBudget>(1 << 20);
+      NativeStartReports reports(memory);
+      auto sender = reports.reserve(1, 1, 7);
+      KJ_REQUIRE(sender.has_value());
+      auto source = std::move(*sender).activate();
+      source->submitted(); source->admitted();
+      class Value final: public rpc::JsRpcTarget::Server {
+      public:
+        explicit Value(std::shared_ptr<NativeStartReports::Source> source): source(std::move(source)) {}
+        kj::Promise<void> call(CallContext context) override {
+          context.getResults().getResult().setAs<capnp::Text>("retained");
+          return kj::READY_NOW;
+        }
+      private:
+        std::shared_ptr<NativeStartReports::Source> source;
+      };
+      class Target final: public rpc::JsRpcTarget::Server {
+      public:
+        explicit Target(std::shared_ptr<NativeStartReports::Source> source): source(std::move(source)) {}
+        kj::Promise<void> call(CallContext context) override {
+          context.getResults().getResult().setAs<rpc::JsRpcTarget>(kj::heap<Value>(std::move(source)));
+          return kj::READY_NOW;
+        }
+      private:
+        std::shared_ptr<NativeStartReports::Source> source;
+      };
+      rpc::JsRpcTarget::Client bound = kj::heap<binding_rpc::RpcDescriptorTarget>(
+          rpc::JsRpcTarget::Client(kj::heap<Target>(source)), [source] {
+        source->httpResponseStarted(); source->httpRequestFinished();
+      });
+      source.reset();
+      auto request = bound.callRequest();
+      request.setMethodName(binding_rpc::JS_RPC_BIND_METHOD);
+      request.getOperation().setGetProperty();
+      rpc::JsRpcTarget::Client retained = request.send().wait(io.waitScope).getResult().getAs<rpc::JsRpcTarget>();
+      bound = nullptr;
+      auto update = reports.take();
+      KJ_REQUIRE(update.has_value() && !update->terminal && update->report.admitted &&
+          update->report.httpEvents.requestFinished, "bind must settle before the retained capability ends");
+      if (update->report.settlesDispatchHold(update->terminal)) held.finish();
+      KJ_REQUIRE(one.object.holders.empty(), "a returned RPC capability must not retain the object's dispatch hold");
+      KJ_REQUIRE(reports.size() == 1 && !reports.take().has_value(), "the retained capability still owns its session");
+
+      // This is the recovery close used before falling back to closeObjects().
+      one.object.state = DurableLog::ObjectState::REBUILDING;
+      auto closed = log.closeThreadedObject(one.object.objectName);
+      KJ_REQUIRE(!closed.poll(io.waitScope));
+      close(one.object, "d0-7");
+      clock.advanceTo(clock.now() + 10 * kj::MILLISECONDS);
+      KJ_REQUIRE(closed.poll(io.waitScope) && closed.wait(io.waitScope),
+          "targeted recovery close must finish without resetting the other durable processes");
+      KJ_REQUIRE(retained.callRequest().send().wait(io.waitScope).getResult().getAs<capnp::Text>() == "retained");
+      retained = nullptr;
+      io.waitScope.poll();
+      auto end = reports.take();
+      KJ_REQUIRE(end.has_value() && end->terminal && reports.size() == 0);
+      held.finish(); // A later terminal record cannot finish a second hold.
+      KJ_REQUIRE(one.object.holders.empty());
     }
     { // The real grant/report queues can cross loops; the raw object hold cannot.
       // Delay consumption until after open+close, or process/shard loss on either
