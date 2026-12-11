@@ -390,6 +390,11 @@ void fallbackPropsMemoryRefusals() {
       co_return v1::rpc::EventDispatcher::Client(nullptr);
     }
     void observeRpcFailure(const std::string&) override {}
+    void observeForwardingRefusals(uint64_t) override { KJ_FAIL_REQUIRE("unused forwarding refusal"); }
+    kj::Promise<void> requestSelected(std::shared_ptr<const SelectedIngressRequest>, kj::HttpMethod,
+        kj::StringPtr, const kj::HttpHeaders&, kj::AsyncInputStream&, Response&) override {
+      KJ_FAIL_REQUIRE("unused selected ingress");
+    }
     kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
         kj::AsyncInputStream&, Response&) override { KJ_FAIL_REQUIRE("unused ingress"); }
   } owner;
