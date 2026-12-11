@@ -9,6 +9,15 @@ export async function heldSocketDrain(cluster, lost) {
   const mode = lost ? 'lost' : 'normal';
   const tenant = await cluster.tenant('socket-drain-' + mode);
   const node = cluster.nodes[0];
+  const platform = await cluster.tenant('socket-drain-policy-' + mode);
+  await cluster.deploy(platform, 'policy', `export default {fetch(request, env) {
+    const source = env.COWORKERD_OUTBOUND_SOURCE;
+    if (source?.tenant !== '${tenant.name}' || source.worker !== '${tenant.name}/caller' ||
+        new URL(request.url).pathname !== '/after-close') {
+      return new Response('unexpected outbound source', {status: 500});
+    }
+    return new Response('outbound-drain-ok');
+  }};`);
   await cluster.deploy(tenant, 'service', `export default {
     fetch() {return new Response('binding-drain-ok');}
   };`);
@@ -29,11 +38,12 @@ export async function heldSocketDrain(cluster, lost) {
           // The close reply must not be the lifetime of registered work.
           await scheduler.wait(100);
           const results = {};
-          for (const kind of ['binding', 'durable']) {
+          for (const kind of ['binding', 'durable', 'outbound']) {
             try {
               const reply = kind === 'binding'
                 ? await env.SERVICE.fetch('https://service.test/drain')
-                : await env.OBJECT.getByName('drain').fetch('https://object.test/drain');
+                : kind === 'durable' ? await env.OBJECT.getByName('drain').fetch('https://object.test/drain')
+                : await fetch('http://unresolved.invalid/after-close');
               results[kind] = {status: reply.status, body: await reply.text()};
             } catch (error) {results[kind] = {error: error.message};}
           }
@@ -47,6 +57,11 @@ export async function heldSocketDrain(cluster, lost) {
     durable_objects: {bindings: [{name: 'OBJECT', class_name: 'Target'}]},
     migrations: [{tag: 'v1', new_sqlite_classes: ['Target']}],
   }});
+  await cluster.api(tenant.path, {method: 'PATCH', body: {outbound: {worker: `${platform.name}/policy`}}});
+  const {storage: {tenantsRevision}} = await cluster.api('/v1/status');
+  await eventually('the close fixture has its outbound attachment', async () => {
+    assert.ok(BigInt((await cluster.state(node)).storage.appliedTenantsRevision) >= BigInt(tenantsRevision));
+  });
   const signal = AbortSignal.any([cluster.signal, AbortSignal.timeout(15_000)]);
   const url = new URL(`/${tenant.name}/caller`, cluster.urls[node]);
   url.protocol = 'ws:';
@@ -64,7 +79,7 @@ export async function heldSocketDrain(cluster, lost) {
   } finally {
     socket.terminate();
   }
-  const result = await eventually('close-handler waitUntil work produced both replies after ' + mode, async () => {
+  const result = await eventually('close-handler waitUntil work produced all three replies after ' + mode, async () => {
     const logs = await cluster.api(`${tenant.path}/workers/caller/logs`, {token: tenant.token});
     const entry = logs.lines.find(line => line.message?.startsWith('socket-drain-results:'));
     assert.ok(entry, JSON.stringify(logs.lines));
@@ -81,5 +96,6 @@ export async function heldSocketDrain(cluster, lost) {
   assert.deepEqual(result.results, {
     binding: {status: 200, body: 'binding-drain-ok'},
     durable: {status: 200, body: 'durable-drain-ok'},
+    outbound: {status: 200, body: 'outbound-drain-ok'},
   });
 }

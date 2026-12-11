@@ -169,12 +169,8 @@ struct DesiredStateConfig {
   std::string secretsKeyFile;
 };
 
-// Tenant Workers' outbound requests (ServerConfig.egress, the schema's comments). The rules are kept as written
-// here; the node's egress service parses and checks them when it starts.
-struct EgressTenantPolicy {
-  std::vector<std::string> allow, deny, allowInternal;
-  uint32_t concurrency = 0, requestsPerSecond = 0;  // 0: the cluster's
-};
+// Node defaults for tenant Workers' outbound requests. Tenant attachments and
+// private-network grants are administrator-controlled tenant records.
 struct EgressConfig {
   std::string mode = "on";
   std::string defaultPolicy = "public";
@@ -186,7 +182,6 @@ struct EgressConfig {
   std::string caFile;
   bool systemTrustStore = true;
   std::vector<std::string> clusterAddresses;
-  std::map<std::string, EgressTenantPolicy> tenants;
   bool on() const { return mode == "on"; }
 };
 

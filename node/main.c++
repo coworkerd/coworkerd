@@ -42,6 +42,7 @@
 #include "host-check.h"
 #include "memory-observation.h"
 #include "egress.h"
+#include "egress-lease.h"
 #include "json.h"
 #include "peer-auth.h"
 #include "peer-liveness.h"
@@ -421,6 +422,7 @@ struct ChildAllocation {
   NativeProps nativeProps;
   std::shared_ptr<coworkerd::RequestLease> requestLease;
   bool webSocketUpgrade = false;
+  std::shared_ptr<const coworkerd::OutboundPolicyInvocation> outboundPolicy;
 };
 
 // A request to a Durable Object (docs/compatibility.md, section 7): the object's namespace, id and class, and how many
@@ -548,6 +550,7 @@ struct AdmissionSlot {
   std::shared_ptr<coworkerd::ProcessCall> process;
   std::shared_ptr<coworkerd::RequestLease> requestLease;
   bool closeLeaseOnFinish = false;
+  bool outboundPolicy = false;
   SharedPathTiming timing;
   std::string entrypoint;
   // An ingress root's (here or forwarded from another ingress), and that ingress: its response may become a WebSocket
@@ -1281,20 +1284,147 @@ public:
       tenant && tenant->defaultLimits.d1Queries ? tenant->defaultLimits.d1Queries : coworkerd::DEFAULT_D1_QUERY_LIMIT,
     };
   }
-  coworkerd::EgressDebit chargeEgress(const std::string& invocationId, bool fromDurableProcess) {
-    auto* lease = leases.find(invocationId);
-    if (!lease || !lease->hasActiveBudget(monotonicTimeMs())) {
-      // Actor work between incoming events still uses the node's egress policy.
-      if (fromDurableProcess) return coworkerd::EgressDebit::charged;
-      ++expiredLeaseRejections;
-      return coworkerd::EgressDebit::expired;
+  coworkerd::EgressCharge chargeEgress(const coworkerd::EgressInvocation& invocation) {
+    const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
+    const bool attached = tenants && (tenants->outbound(tenant) || tenants->outboundUnavailable(tenant));
+    if (invocation.actorOwned) {
+      std::optional<coworkerd::InvocationBudget> rootBudget;
+      if (attached) {
+        auto source = desiredState.state().definition(
+            invocation.execution.worker + "@" + invocation.execution.version);
+        if (source) rootBudget = invocationBudget(*source);
+      }
+      auto result = coworkerd::debitEgressActor(invocation, leases.find(invocation.invocationId),
+          attached, !tenantUnavailable(tenant).empty() || (tenants && tenants->outboundUnavailable(tenant)),
+          monotonicTimeMs(), rootBudget);
+      if (result.result == coworkerd::EgressDebit::exhausted) ++budgetRejections;
+      return result;
     }
-    if (lease->budget.debit(false) == coworkerd::BudgetDebit::subrequestsExhausted) {
-      ++budgetRejections;
-      return coworkerd::EgressDebit::exhausted;
-    }
-    return coworkerd::EgressDebit::charged;
+    const auto result = coworkerd::debitEgressEvent(invocation, leases.find(invocation.invocationId),
+        attached, tenants && tenants->outboundUnavailable(tenant), monotonicTimeMs());
+    if (result == coworkerd::EgressDebit::expired) ++expiredLeaseRejections;
+    if (result == coworkerd::EgressDebit::exhausted) ++budgetRejections;
+    return result;
   }
+  struct OutboundContext {
+    std::shared_ptr<const coworkerd::OutboundPolicyAttachment> attachment;
+    std::shared_ptr<const coworkerd::OutboundPolicyInvocation> role;
+    bool privateNetwork = false;
+  };
+  OutboundContext outboundContext(const coworkerd::EgressInvocation& invocation) const {
+    const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
+    const auto* record = tenants ? tenants->tenant(tenant) : nullptr;
+    OutboundContext result;
+    result.privateNetwork = record && record->privateNetwork;
+    const auto* lease = leases.find(invocation.invocationId);
+    if (lease && lease->matchesExecution(invocation.execution) &&
+        lease->hasActiveBudget(monotonicTimeMs()) &&
+        (!lease->requestLease || !lease->requestLease->isClosed())) result.role = lease->outboundPolicy;
+    if (!result.role && tenants) result.attachment = tenants->outbound(tenant);
+    return result;
+  }
+
+  struct OutboundActorRoot {
+    std::shared_ptr<AdmissionSlot> slot;
+    std::function<void()> release;
+    ~OutboundActorRoot() { if (release) release(); }
+  };
+  struct OutboundSelection {
+    std::shared_ptr<const VersionDefinition> version;
+    ChildAllocation allocation;
+    std::shared_ptr<OutboundActorRoot> actorRoot;
+    double headerDeadline;
+  };
+  OutboundSelection allocateOutbound(const coworkerd::EgressInvocation& invocation,
+      std::shared_ptr<const coworkerd::OutboundPolicyAttachment> attachment,
+      std::shared_ptr<coworkerd::OutboundEgressOperation> operation, double deadline,
+      const coworkerd::EgressCharge& charged) {
+    auto unavailable = [](const char* reason) -> void {
+      kj::throwFatalException(coworkerd::tagRpcError(KJ_EXCEPTION(FAILED, reason), "OUTBOUND_UNAVAILABLE"));
+    };
+    const auto now = monotonicTimeMs();
+    const auto egressDeadline = deadline;
+    auto parentId = invocation.invocationId;
+    std::shared_ptr<OutboundActorRoot> actorRoot;
+    if (invocation.actorOwned) {
+      if (!invocation.durable || !charged.actorBudget) unavailable("invalid actor-owned outbound source");
+      const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
+      if (!tenantUnavailable(tenant).empty()) unavailable("the outbound source tenant is unavailable");
+      auto source = desiredState.state().definition(
+          invocation.execution.worker + "@" + invocation.execution.version);
+      if (!source) unavailable("the outbound source version is unavailable");
+      // Do not inspect or debit the named event again: it may have ended since
+      // admission, and it never owns or cancels this actor operation.
+      auto budget = *charged.actorBudget;
+      auto reserved = reserve(true, invocation.execution.worker);
+      if (reserved.refused) kj::throwFatalException(coworkerd::tagRpcError(
+          KJ_EXCEPTION(OVERLOADED, reserved.refused->reason.c_str()), "OUTBOUND_LIMIT"));
+      actorRoot = std::make_shared<OutboundActorRoot>();
+      actorRoot->slot = std::move(reserved.slot);
+      deadline = std::min(deadline, now + leaseConfig.ttlMs);
+      auto sourcePins = std::make_shared<const VersionPins>(
+          VersionPins{{source->workerId, coworkerd::versionPin(*source)}});
+      auto root = allocateRoot(std::move(sourcePins), deadline);
+      parentId = invocationId(nextSequence++);
+      InvocationLeaseState lease{root.treeId, budget, 0, deadline, root.pins, root.ingressServerId};
+      lease.executionSource = invocation.execution;
+      lease.requestLease = std::make_shared<coworkerd::RequestLease>(timer);
+      const auto generation = leases.add(parentId, std::move(lease));
+      KJ_ON_SCOPE_FAILURE(leases.discard(parentId, generation));
+      actorRoot->release = [this, lifetime = std::weak_ptr<int>(executionLifetime), parentId, generation] {
+        if (!lifetime.expired()) leases.discard(parentId, generation);
+      };
+    }
+    const auto* parent = leases.find(parentId);
+    if (!parent || !parent->matchesExecution(invocation.execution) || !parent->hasActiveBudget(now) ||
+        (parent->requestLease && parent->requestLease->isClosed())) unavailable("the outbound caller has ended");
+    if (parent->depth >= MAX_BINDING_DEPTH) {
+      kj::throwFatalException(coworkerd::tagRpcError(
+          KJ_EXCEPTION(FAILED, "outbound policy exceeds the invocation depth"), "BINDING_HOP_LIMIT"));
+    }
+    const auto* target = desiredState.state().worker(attachment->config.worker);
+    if (!target || !target->valid || !target->version || !target->closure ||
+        !tenantUnavailable(coworkerd::tenantOf(attachment->config.worker)).empty())
+      unavailable("the active outbound policy is unavailable");
+    if (coworkerd::outboundBindingCollision(attachment->environmentNames, *target->version))
+      unavailable("the active outbound policy bindings conflict with its parameters");
+    // A policy begins a fresh version-pinned subtree. The caller already paid
+    // its fetch debit, so this allocation never debits the parent again.
+    auto version = target->version;
+    auto pins = target->closure;
+    const auto depth = static_cast<uint16_t>(parent->depth + 1);
+    const auto parentRequest = invocation.actorOwned ? nullptr : parent->requestLease;
+    const auto ingress = parent->ingressServerId;
+    const auto deadlines = coworkerd::outboundDeadlines(invocation, *parent, now, leaseConfig.ttlMs, egressDeadline);
+    deadline = deadlines.preparation;
+    auto allocation = allocateRoot(std::move(pins), deadline);
+    allocation.ingressRoot = false;
+    allocation.parentInvocationId = parentId;
+    allocation.depth = depth;
+    allocation.ingressServerId = ingress;
+    allocation.entrypoint = attachment->config.entrypoint;
+    allocation.outboundPolicy = std::make_shared<const coworkerd::OutboundPolicyInvocation>(
+        coworkerd::OutboundPolicyInvocation{std::move(attachment),
+          {coworkerd::tenantOf(invocation.execution.worker), invocation.execution.worker, invocation.execution.version},
+          std::move(operation)});
+    auto childRequest = std::make_shared<coworkerd::RequestLease>(timer);
+    if (parentRequest) {
+      std::weak_ptr<coworkerd::RequestLease> weak = childRequest;
+      auto closing = parentRequest->whenClosing().then([parentRequest, weak] {
+        if (auto child = weak.lock()) child->abandon(
+            static_cast<int64_t>(std::min(30'000.0, parentRequest->remainingMs())) * kj::MILLISECONDS);
+      });
+      auto closed = parentRequest->whenClosed().then([weak] {
+        if (auto child = weak.lock()) child->close();
+      });
+      childRequest->watchCaller(kj::joinPromises(kj::arr(kj::mv(closing), kj::mv(closed))));
+    }
+    // A fixed event's deadline bounds admission and response headers. Once
+    // answered, this operation's body or socket owns the child request lease.
+    allocation.requestLease = std::move(childRequest);
+    return {std::move(version), std::move(allocation), std::move(actorRoot), deadlines.headers};
+  }
+
   // Each tenant this node knows of: its record's status and log quota, its Workers here (valid of all), whether it
   // is a suspect and which quarantine process is its shard, and the limits its Workers name (their own, else the
   // tenant's default, else this node's).
@@ -2914,6 +3044,7 @@ public:
       allocation.ingressServerId,
     };
     lease.requestLease = allocation.requestLease;
+    lease.outboundPolicy = std::move(allocation.outboundPolicy);
     leases.add(invocationId, std::move(lease));
     return execute(
         std::move(version),
@@ -3061,6 +3192,8 @@ private:
     KJ_ASSERT(lease != nullptr, "execution requires a published invocation lease");
     const auto generation = lease->generation;
     KJ_ON_SCOPE_FAILURE(leases.discard(invocationId, generation));
+    lease->executionSource = coworkerd::InvocationExecutionSource{
+        version->workerId, version->versionId, process->processId, process->generation};
     if (!parentInvocationId.empty() && version->workerId == platformDefinitions.failChildOpenForTest) {
       KJ_FAIL_REQUIRE("child-open fixture stopped dispatch");
     }
@@ -3068,6 +3201,7 @@ private:
     if (slot) {
       slot->leaseGeneration = generation;
       slot->requestLease = lease->requestLease;
+      slot->outboundPolicy = lease->outboundPolicy != nullptr;
     }
     if (timing) { timing->invocationId = invocationId; timing->treeId = treeId; timing->target = version->key(); }
     pathMark(timing, "open-execution");
@@ -3837,6 +3971,19 @@ private:
     descriptor.setDefinitionHash(version.definitionHash.c_str());
     descriptor.setFormat(version.format.c_str());
     descriptor.setEntrypoint(entrypoint.c_str());
+    if (const auto* owned = leases.find(invocationId); owned && owned->outboundPolicy) {
+      KJ_REQUIRE(!trial && !loadCheck && durable == nullptr,
+          "outbound policy values belong to a stateless fetch invocation");
+      const auto& call = *owned->outboundPolicy;
+      KJ_REQUIRE(call.attachment != nullptr && call.attachment->config.worker == version.workerId,
+          "outbound policy descriptor names a different Worker");
+      auto policy = descriptor.initOutboundPolicy();
+      policy.setParamsJson(call.attachment->config.params.c_str());
+      auto source = policy.initSource();
+      source.setTenant(call.source.tenant.c_str());
+      source.setWorker(call.source.worker.c_str());
+      source.setVersion(call.source.version.c_str());
+    }
     auto flags = descriptor.initCompatibilityFlags(version.compatibilityFlags.size());
     for (size_t i = 0; i < version.compatibilityFlags.size(); ++i) flags.set(i, version.compatibilityFlags[i].c_str());
     auto variables = descriptor.initVariables(version.variables.size());
@@ -5996,6 +6143,7 @@ private:
     const bool sqlReset = slot->threadedSql && isQueuedSqlReset(platformCode, failure);
     if (platformCode == "NOT_SUPPORTED" || platformCode == "PROCESS_MEMORY_PRESSURE" ||
         platformCode == "DO_CODE_UPDATED" || sqlReset ||
+        (slot->outboundPolicy && platformCode == "OUTBOUND_UNAVAILABLE") ||
         (slot->threadedSql && platformCode == "SQL_LIMIT_EXCEEDED")) code = platformCode;
     const bool unsupported = code == "NOT_SUPPORTED";
     slot->report(unsupported ? 501 : 503, code.empty() ? "RESULT_UNCERTAIN" : code);
@@ -8347,6 +8495,142 @@ private:
   PeerForwarder& peerForwarder;
   capnp::HttpOverCapnpFactory& factory;
   const kj::HttpHeaderTable& headerTable;
+};
+
+// A policy has exactly one local admission path. Its Service Bindings use the
+// ordinary dispatcher, but this entrypoint never selects a peer or retries a
+// second placement candidate.
+class OutboundPolicyHttpService final: public kj::HttpService {
+public:
+  OutboundPolicyHttpService(ServerCore& server, capnp::HttpOverCapnpFactory& factory,
+      ServerCore::OutboundSelection selected)
+      : server(server), factory(factory), selected(std::move(selected)) {}
+
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& body, Response& response) override {
+    KJ_REQUIRE(!used, "an outbound policy service carries one fetch");
+    used = true;
+    auto lease = selected.allocation.requestLease;
+    bool completed = false;
+    KJ_DEFER(if (completed) lease->beginDrain(); else lease->abandon());
+    const auto deadline = selected.allocation.expiresAtMonotonicMs;
+    auto remaining = static_cast<int64_t>(std::max(0.0, deadline - monotonicTimeMs())) * kj::MILLISECONDS;
+    auto opening = open().exclusiveJoin(lease->whenPendingCallInterrupted().then([]() -> kj::Promise<OpenEvent> {
+      return coworkerd::tagRpcError(KJ_EXCEPTION(DISCONNECTED, "outbound caller ended before dispatch"),
+          "OUTBOUND_UNAVAILABLE");
+    }));
+    auto opened = co_await server.clock().timeoutAfter(remaining, kj::mv(opening));
+    auto http = opened.dispatcher.getHttpServiceRequest().send();
+    auto service = factory.capnpToKj(http.getHttp());
+    PolicyResponse tracked(response, outcome, lease);
+    auto call = service->request(method, url, headers, body, tracked).catch_(
+        [result = outcome](kj::Exception&& error) -> kj::Promise<void> {
+      const auto code = result->code.empty() ? rpcFailureCode(error) : result->code;
+      return coworkerd::tagRpcError(kj::mv(error), mappedCode(code));
+    });
+    // This timer stops constraining the exchange once response headers arrive;
+    // the body and WebSocket retain their own invocation lease.
+    remaining = static_cast<int64_t>(std::max(0.0, selected.headerDeadline - monotonicTimeMs())) * kj::MILLISECONDS;
+    auto headerLimit = server.clock().afterDelay(remaining).then([&tracked]() -> kj::Promise<void> {
+      if (tracked.started) return kj::NEVER_DONE;
+      return coworkerd::tagRpcError(KJ_EXCEPTION(OVERLOADED, "outbound policy response headers timed out"),
+          "OUTBOUND_TIMEOUT");
+    });
+    auto ended = lease->whenClosed().then([]() -> kj::Promise<void> {
+      return coworkerd::tagRpcError(KJ_EXCEPTION(DISCONNECTED, "outbound invocation lifetime ended"),
+          "OUTBOUND_UNAVAILABLE");
+    });
+    co_await kj::mv(call).exclusiveJoin(kj::mv(headerLimit)).exclusiveJoin(kj::mv(ended));
+    completed = true;
+  }
+
+private:
+  struct Outcome { std::string code; };
+  static kj::StringPtr mappedCode(const std::string& code) {
+    if (code == "OUTBOUND_UNAVAILABLE" || code == "VERSION_UNAVAILABLE" || code == "LOAD_FAILED" ||
+        code == "NOT_SUPPORTED" || code == "LEASE_EXPIRED") return "OUTBOUND_UNAVAILABLE";
+    if (code == "CPU_LIMIT_EXCEEDED" || code == "MEMORY_LIMIT_EXCEEDED" ||
+        code == "SUBREQUEST_BUDGET_EXHAUSTED" || code == "PROCESS_MEMORY_PRESSURE" ||
+        code == "OUTBOUND_LIMIT") return "OUTBOUND_LIMIT";
+    return "OUTBOUND_ERROR";
+  }
+  class PolicyResponse final: public Response {
+  public:
+    PolicyResponse(Response& inner, std::shared_ptr<Outcome> outcome,
+        std::shared_ptr<coworkerd::RequestLease> lease)
+        : inner(inner), outcome(std::move(outcome)), lease(std::move(lease)) {}
+    kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
+        kj::Maybe<uint64_t> length) override {
+      check();
+      return inner.send(status, text, headers, length);
+    }
+    kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+      check();
+      return inner.acceptWebSocket(headers);
+    }
+    bool started = false;
+  private:
+    void check() {
+      if (!outcome->code.empty()) kj::throwFatalException(coworkerd::tagRpcError(
+          KJ_EXCEPTION(FAILED, "outbound policy execution failed"), mappedCode(outcome->code)));
+      started = true;
+      // The accepted body/socket now owns this operation. In particular, the
+      // ingress starts its ordinary request drain at a WebSocket upgrade;
+      // that deadline must not close the independently retained connection.
+      // Transport cancellation still abandons the operation in request().
+      lease->stopWatchingCaller();
+    }
+    Response& inner;
+    std::shared_ptr<Outcome> outcome;
+    std::shared_ptr<coworkerd::RequestLease> lease;
+  };
+
+  kj::Promise<OpenEvent> open() {
+    const auto deadline = selected.allocation.expiresAtMonotonicMs;
+    auto refused = [&](const InvocationRejection& failure, bool capacity) -> void {
+      server.observeLocalRefusal(failure, "outboundPolicy");
+      const bool limited = failure.category == "limit" ||
+          (capacity && (failure.code == "OVERLOADED" || failure.code == "PROCESS_MEMORY_PRESSURE" ||
+                       failure.code == "WORKER_QUARANTINED"));
+      auto code = limited ? "OUTBOUND_LIMIT" : "OUTBOUND_UNAVAILABLE";
+      kj::throwFatalException(coworkerd::tagRpcError(KJ_EXCEPTION(FAILED, failure.reason.c_str()), code));
+    };
+    try {
+      auto admitted = co_await server.admit(selected.version->workerId, false, deadline);
+      if (admitted.refused) refused(*admitted.refused, true);
+      auto slot = std::move(admitted.slot);
+      auto unavailable = co_await server.ensureCode(*selected.version, deadline);
+      if (!unavailable.empty()) refused(server.refusal("VERSION_UNAVAILABLE", unavailable, 409), false);
+      if (auto missing = server.secretRefusal(*selected.version, false)) refused(*missing, false);
+      auto current = co_await server.admit(selected.version->workerId, false, deadline, true, false, nullptr, slot);
+      if (current.refused) refused(*current.refused, true);
+      auto check = co_await server.loadCheck(selected.version, selected.allocation.entrypoint, deadline, false);
+      if (check.refusal) refused(*check.refusal, false);
+      current = co_await server.admit(selected.version->workerId, false, deadline, true, false, nullptr, slot);
+      if (current.refused) refused(*current.refused, true);
+      if (requestLeaseEnded(selected.allocation.requestLease))
+        refused(server.refusal("LEASE_EXPIRED", "outbound caller ended before execution", 410), false);
+      slot->outcome = [result = outcome](uint, const std::string& code) { result->code = code; };
+      auto opened = server.executeAllocated(selected.version, "outboundPolicy", std::move(selected.allocation), slot, check);
+      try {
+        co_await kj::mv(opened.ready);
+      } catch (const kj::Exception& error) {
+        auto failure = server.ordinaryOpenFailure(*slot, error);
+        refused(failure, slot->capacityRejected);
+      }
+      opened.ready = kj::READY_NOW;
+      co_return std::move(opened);
+    } catch (const ProcessUnavailable& error) {
+      refused(server.processRefusal(error), true);
+    }
+    KJ_UNREACHABLE;
+  }
+
+  ServerCore& server;
+  capnp::HttpOverCapnpFactory& factory;
+  ServerCore::OutboundSelection selected;
+  std::shared_ptr<Outcome> outcome = std::make_shared<Outcome>();
+  bool used = false;
 };
 
 // Accept a peer open before preparing the object. Only the first event asks for recovery or opens workerd;
@@ -11888,7 +12172,7 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
       << "],\"timeoutMs\":" << c.egress.timeoutMs << ",\"concurrency\":" << c.egress.concurrency
       << ",\"requestsPerSecond\":" << c.egress.requestsPerSecond << ",\"dnsCacheMs\":" << c.egress.dnsCacheMs
       << ",\"caFile\":" << q(c.egress.caFile) << ",\"systemTrustStore\":" << b(c.egress.systemTrustStore)
-      << ",\"clusterAddresses\":" << c.egress.clusterAddresses.size() << ",\"tenants\":" << c.egress.tenants.size()
+      << ",\"clusterAddresses\":" << c.egress.clusterAddresses.size()
       << "},\"peerAuth\":{\"keyFile\":" << q(c.peerAuth.keyFile) << ",\"windowMs\":" << c.peerAuth.windowMs
       << "},\"forTest\":{\"clockOffsetMs\":" << c.clockOffsetMsForTest << ",\"disableAlreadyPlaced\":" << b(c.disableAlreadyPlacedForTest)
       << ",\"versionResolution\":" << q(d.versionResolutionForTest) << ",\"deploymentApplyDelayMs\":" << d.deploymentApplyDelayMsForTest
@@ -12224,12 +12508,29 @@ int run(Launch launch) {
         return endpoints;
       },
       [&runtime](const std::string& token) { return runtime.egressSource(token); },
-      [&server](const std::string& invocationId, bool fromDurableProcess) {
-        return server.chargeEgress(invocationId, fromDurableProcess);
-      },
+      [&server](const coworkerd::EgressInvocation& invocation) { return server.chargeEgress(invocation); },
       // The tenant's hourly usage rows: egressBytes.
       [&tenantUsage](const std::string& tenant, uint64_t bytes) { tenantUsage.egress(tenant, bytes); },
-      runtime.invocationMemoryBudget(), runtime.invocationSocketBudget());
+      runtime.invocationMemoryBudget(), runtime.invocationSocketBudget(),
+      [&server, &httpOverCapnpFactory](const coworkerd::EgressInvocation& invocation) {
+        const auto context = server.outboundContext(invocation);
+        coworkerd::EgressRoute route;
+        route.privateNetwork = context.privateNetwork;
+        if (context.role) {
+          route.operation = context.role->operation;
+        } else if (context.attachment) {
+          route.policyWorker = context.attachment->config.worker;
+          route.attachmentRevision = context.attachment->revision;
+          route.policy = [&server, &httpOverCapnpFactory, invocation, attachment = context.attachment](
+              std::shared_ptr<coworkerd::OutboundEgressOperation> operation, double deadline,
+              const coworkerd::EgressCharge& charged) -> coworkerd::EgressPolicyDispatch {
+            auto selected = server.allocateOutbound(invocation, attachment, std::move(operation), deadline, charged);
+            auto version = selected.version->versionId;
+            return {kj::heap<OutboundPolicyHttpService>(server, httpOverCapnpFactory, std::move(selected)), std::move(version)};
+          };
+        }
+        return route;
+      });
   server.addStateSection("egress", [&egress]() { return egress.json(); });
   server.addStateSection("controlPlane", [&controlPlane]() { return controlPlane.json(); });
   server.addStateSection("peerAuth", [&peerAuth]() { return peerAuth.json(); });
@@ -12485,8 +12786,8 @@ int runSelfCheck(const std::vector<std::string>& args) {
     KJ_REQUIRE(c.egress.mode == "on" || c.egress.mode == "off", "egress.mode must be on or off");
     KJ_REQUIRE(c.egress.defaultPolicy == "public" || c.egress.defaultPolicy == "deny", "egress.defaultPolicy must be public or deny");
     coworkerd::EgressService::check(c.egress);
-    report("egress", true, ",\"mode\":\"" + jsonEscape(c.egress.mode) + "\",\"defaultPolicy\":\"" + jsonEscape(c.egress.defaultPolicy) +
-        "\",\"tenants\":" + std::to_string(c.egress.tenants.size()));
+    report("egress", true, ",\"mode\":\"" + jsonEscape(c.egress.mode) + "\",\"defaultPolicy\":\"" +
+        jsonEscape(c.egress.defaultPolicy) + "\"");
   } catch (const kj::Exception& error) {
     report("egress", false, ",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
   }

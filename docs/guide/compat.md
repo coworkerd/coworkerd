@@ -1,6 +1,6 @@
 # Coworkerd compatibility scope: which features of a wrangler project work
 
-> For release 0.6.3. Compiled from [compatibility with Cloudflare Workers](https://github.com/coworkerd/coworkerd/blob/main/docs/compatibility.md).
+> For the current checkout; see release notes for changes from 0.6.3. Compiled from [compatibility with Cloudflare Workers](https://github.com/coworkerd/coworkerd/blob/main/docs/compatibility.md).
 > `cowctl deploy` uses wrangler to read the configuration and build the project, then converts it into a Coworkerd code bundle; unsupported configuration keys are listed together at conversion and refused -- rule files in the asset directory after the build, compatibility dates and flags at upload --, never silently ignored.
 
 ## 1. What works
@@ -18,6 +18,7 @@
 | `d1_databases` | `binding` and `database_name` select a database created with `cowctl d1 create`; `database_id` is accepted and ignored. [Database guide](databases.md) |
 | Build-related: `build` (`command`, `cwd`, `watch_dir`), `base_dir`, `rules`, `no_bundle`, `find_additional_modules`, `preserve_file_names`, `minify`, `tsconfig`, `jsx_factory`, `jsx_fragment`, `alias`, `define`, `keep_names`, `upload_source_maps`, `send_metrics`, `$schema` | Take part in the build as wrangler means them, except that `send_metrics` and `$schema` change nothing (`cowctl` runs wrangler with metrics off) and source maps are never uploaded (`upload_source_maps` has no effect: the adapter drops wrangler's `.map` output) |
 | Module types | ES modules, CommonJS, text, binary data and WebAssembly (wrangler's module rules); JSON a Worker imports is bundled into its JavaScript by wrangler |
+| Tenant outbound policy | Administrator-attached Worker around ordinary and Durable Object global `fetch()`, including WebSockets. Parameters are per invocation; existing Service Bindings and database channels stay separate. This does not add Cloudflare dispatch namespaces or caller-selected outbound arguments |
 | Entry points | A default export of an object with `fetch`, or a class extending `WorkerEntrypoint`; a named entry point (the `entrypoint` of a Service Binding) serves `fetch` and the class's methods. A plain object entry point has `fetch` only |
 | HTTP event duration | A connected HTTP client can receive a streamed response of any duration. The Worker's CPU limit still applies. A TCP write-side shutdown ends the exchange once the Worker has read the body. A client that still needs the response must keep both sides open. If an unread body hides the shutdown, a reset or TCP keepalive detects the disconnect. |
 | `ctx.waitUntil` | After the response completes or ingress observes a disconnect, registered work and its Binding calls share one 30-second drain. After a client leaves, code that ignores `request.signal` can keep running for up to 30 seconds while `waitUntil` work is alive. |

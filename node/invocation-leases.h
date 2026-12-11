@@ -2,6 +2,7 @@
 
 #include "deployment.h"
 #include "invocation-contract.h"
+#include "outbound-policy.h"
 #include "request-lease.h"
 
 #include <algorithm>
@@ -45,6 +46,12 @@ struct InvocationLeaseState {
   InvocationLeaseGeneration generation{};
   bool webSocketUpgrade = false;
   bool socketDraining = false;
+  std::shared_ptr<const OutboundPolicyInvocation> outboundPolicy;
+  std::optional<InvocationExecutionSource> executionSource;
+
+  bool matchesExecution(const InvocationExecutionSource& source) const {
+    return executionSource && *executionSource == source;
+  }
 
   bool presents(double value) const {
     return presentsLease(value, expiresAtMonotonicMs, presentedExpiresAtMonotonicMs);

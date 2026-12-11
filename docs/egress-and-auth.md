@@ -1,6 +1,6 @@
 # Egress and authentication
 
-This document is for operators and security reviewers. It describes how tenant code reaches the network -- through one policy point per node, with built-in refusals, pinned resolution, per-tenant rules, limits and metering -- and how the components authenticate each other: the signed peer connection, an object storage identity for every node and one for the control plane, the secrets key, the management token and the `/v1` credentials. The last section lists what is not done yet. The configuration keys and their defaults are in the [installation guide](guide/install.md), section 5, and its sections 11 and 12 describe egress and the cluster key; the errors tenant code sees are in [error codes](guide/errors.md), section 5.
+This document is for operators and security reviewers. It describes how tenant code reaches the network -- through one policy point per node, with built-in refusals, pinned resolution, tenant outbound Workers, limits and metering -- and how the components authenticate each other: the signed peer connection, an object storage identity for every node and one for the control plane, the secrets key, the management token and the `/v1` credentials. Section 10 describes tenant outbound Workers and migration. The configuration keys and their defaults are in the [installation guide](guide/install.md), section 5, and its sections 11 and 12 describe egress and the cluster key; the errors tenant code sees are in [error codes](guide/errors.md), section 5.
 
 ## 1. What has to hold
 
@@ -27,11 +27,19 @@ The threaded kernel binds an isolate's global outbound to the Worker's full name
 
 **The cluster's own addresses** are every interface address of the node, its listen, peer and advertised addresses, every member's advertised address, the object storage endpoint, the addresses every control plane announces to the nodes (`POST /__coworkerd/control-plane`, every 10 s, forgotten after 10 minutes without an announcement), and `egress.clusterAddresses` -- addresses, CIDRs or names, for the control plane, load balancers and networks a node cannot see by itself. The set is rebuilt every 5 seconds and whenever the membership changes, in the background: the names in it are resolved in parallel, each for at most 2 s, and a tenant's request is checked against the set as it stands, never waiting for a rebuild.
 
-**Private networks** (RFC 1918, 100.64.0.0/10, 198.18.0.0/15, IPv6 ULA and site-local) are refused unless the administrator lists the destination in the tenant's `allowInternal`: the platform's own database or services, a decision tenants cannot make. An address of the local-use NAT64 prefix is judged by the IPv4 addresses it can carry, so an `allowInternal` entry that covers the prefix opens only those that are private ones, never a loopback, metadata, cluster or reserved one; one that carries no IPv4 address at all is reserved.
+**Private networks** (RFC 1918, 100.64.0.0/10, 198.18.0.0/15, IPv6 ULA and site-local)
+require the administrator-set tenant record `egress.privateNetwork: true`. A grant also permits public
+addresses on other ports regardless of the direct default policy. It never opens the unconditional
+refusals above, including IPv4 addresses carried inside IPv6. Without a grant, `defaultPolicy: public`
+allows only `publicPorts` of public addresses; `deny` allows no physical destination.
 
-**The rules**, per address: the tenant's `deny` first; then a private address needs `allowInternal`; a public address passes when `allow` names it -- `allowInternal` opens internal destinations only --; otherwise the default policy decides -- `public` (the default) allows the ports in `egress.publicPorts` (80 and 443), `deny` nothing. An entry is a name, a wildcard name, an address or a CIDR, with an optional port. A name matches a URL that names that host, and a URL that is an IP address through the addresses the name resolves to (a wildcard through the names below it this node resolved within `egress.dnsCacheMs`); an address or a CIDR matches each resolved address both as it is and as the IPv4 address it carries, so a `deny` entry for an IPv4 address also stops that address in its IPv4-mapped, NAT64 or 6to4 form. Rules and limits are per tenant (`egress.tenants[]`, in the node's configuration), shared by all its Workers.
+**Tenant policies** are outbound Workers attached through the administrator API. The policy can answer,
+refuse, transform or forward a request. Its own network fetch uses the policy tenant's grant and the
+node's built-in checks. Customer rate/concurrency and byte accounting stay attributed to the customer.
+There are no node-configured tenant allow/deny lists or per-tenant rate overrides. See section 10 and
+[the runnable example](../examples/outbound-allowlist/README.md).
 
-**Resolution and pinning.** The node resolves names itself and checks **every** address of the answer; it connects only to checked addresses, never resolving the name again for the connection. A resolution is reused for at most `egress.dnsCacheMs` (10 s) -- a fixed bound, since the system resolver reports no TTL -- so a name later pointed at a private address is refused at the next resolution. At most 16 resolutions run at once; one whose request's deadline passed holds its place until the resolver answers. The node follows no redirect: tenant code's `fetch` follows each hop as a new request through the policy point, checked again.
+**Resolution and pinning.** The node resolves names itself and checks **every** address of the answer; it connects only to checked addresses, never resolving the name again for the connection. A resolution is reused for at most `egress.dnsCacheMs` (10 s) -- a fixed bound, since the system resolver reports no TTL -- so a name later pointed at an ungranted private address is refused at the next resolution. At most 16 resolutions run at once; one whose request's deadline passed holds its place until the resolver answers. The node follows no redirect: tenant code's `fetch` follows each hop as a new request through the policy point, checked again.
 
 **Protocols.** HTTP and HTTPS, each request on a connection of its own, and WebSocket, relayed message by message. The node verifies HTTPS destinations against the system's root certificates (unless `egress.systemTrustStore` is false) and the PEM file `egress.caFile`.
 
@@ -40,7 +48,7 @@ The threaded kernel binds an isolate's global outbound to the Worker's full name
 - `egress.concurrency` limits requests in flight per tenant and node. A request counts as in flight until its body or WebSocket session ends.
   `egress.requestsPerSecond` limits request starts per tenant and node with a token bucket. Both are off at their default of `0`.
   A positive value enables that limit independently and exceeding it returns `EGRESS_DENIED: concurrency-limit` or `EGRESS_DENIED: rate-limit`.
-  In `egress.tenants[]`, a positive value overrides the corresponding node setting, while an omitted or zero value inherits it.
+  The node settings apply independently to every tenant; there are no per-tenant configuration overrides.
 - `egress.timeoutMs` (30 s) bounds resolution, connecting, TLS and the response headers together, and then each read of either body; WebSocket messages have no timeout.
 - The bytes of request and response bodies, and of WebSocket messages, count into the tenant's usage as egress bytes.
 - Every request has an `[egress]` line in the node's log -- tenant, Worker, host, port, address, result, rule, status, bytes, duration -- outside the tenant's log; refusals for concurrency and rate are logged at most once per second per tenant, while the counters miss none.
@@ -88,7 +96,6 @@ Secrets' values are sealed before they are stored: AES-256-GCM under the cluster
 - **mTLS between nodes and a procedure for a node to join**: today a node is a member when it holds the cluster key and an object storage identity of its own.
 - **Secrets per node**: every node holds the secrets key and opens every tenant's secrets, whatever Workers it runs.
 - **TLS to object storage**, between the control plane and the nodes, and for `/v1` itself, which is plain HTTP unless something in front of the control plane terminates TLS.
-- **Per-tenant egress rules from the control plane**: the rules are part of each node's configuration.
 
 ## 9. RPC trust boundary
 
@@ -96,11 +103,10 @@ Service Binding and Durable Object method calls use workerd's `jsRpcSession()`. 
 
 Application arguments and return values are serialized by the calling isolate and decoded by the target isolate; nodes do not deserialize them as application data. Returned capabilities are held only for the tree's lease. The peer HMAC authenticates the session, not each argument, and all nodes share that key: this boundary trusts the nodes. A tenant controls neither the bound target nor the envelope used to attribute its call. See [compatibility](compatibility.md), section 7, for limits and failure shapes.
 
-## 10. Proposed tenant outbound Workers
+## 10. Tenant outbound Workers
 
-This section is the design proposed for [#415](https://github.com/coworkerd/coworkerd/issues/415).
-It is not implemented yet; sections 2 and 3 describe the running system. The change replaces
-node-local tenant lists with an administrator-selected Worker, while retaining the node's
+This section describes tenant outbound Workers ([#415](https://github.com/coworkerd/coworkerd/issues/415)).
+An administrator-selected Worker replaces node-local tenant lists, while retaining the node's
 unconditional destination refusals, resolution pinning and resource accounting.
 
 ### Tenant record and publication
@@ -191,39 +197,49 @@ The policy itself has no second placement candidate: insufficient local capacity
 `EGRESS_FAILED: outbound-limit`. Its Service Bindings retain normal placement. The cost is one
 loaded copy of the policy on each node that runs a tenant to which it is attached.
 
-Durable Object work still associated with an incoming event retains that event's depth, budget
-and lifetime, including its asynchronous continuations. An expired event is not promoted to a
-new root. Truly actor-owned work between events needs a separate protocol, delivered after the
-ordinary/event-associated path:
+Durable Object outgoing ownership and budget accounting are separate:
 
-- On actor activation, the kernel registers a revocable actor context with the owning node over
-  its authenticated process channel. Its identity includes the Worker/version, object/home,
-  owner epoch, process generation and actor incarnation. The native actor lifetime owns it;
-  application fields and a stale invocation ID cannot select it.
-- Each outgoing operation started from that context asks the node for one new root lease, at
-  depth zero, so its policy starts at depth one. The root has the source Worker's normal
-  subrequest budget and pays the outgoing request's one debit. The admission deadline is
-  `now + min(leaseConfig.ttlMs, egress.timeoutMs)` (30 seconds at the defaults), including policy
-  selection and response headers. It is not refreshed by retries or descendants.
-- Before admission, the node verifies the live process token and generation, registered actor
-  incarnation and current owner epoch, active tenant, explicit actor-owned operation kind,
-  depth/budget and deadline, then reserves the ordinary egress and invocation resources. The
-  operation kind is attached by the kernel to actor work when that work is created; a missing
-  or expired event lease does not manufacture it. The existing `fromDurableProcess` fallback
-  in `chargeEgress()` is insufficient and cannot admit a policy dispatch.
-- After headers, the operation's specific body or WebSocket retains the root `RequestLease`,
-  rather than granting an actor an indefinitely reusable invocation. Body reads keep the
-  existing egress timeout; a live WebSocket has the existing no-message-timeout behavior.
-  Completion or cancellation ends that operation's lease; any policy cleanup has at most the
-  existing 30-second drain interval, without renewal. Actor shutdown/reset, owner replacement,
-  process death or loss of the owning channel revokes the context and all its operations.
-  The node charges each retained lease, descriptor and byte; no unowned or unbounded task queue
-  is introduced.
+1. The kernel names the event governing the work in its async context, if that incoming request
+   still exists. It marks the operation `actorOwned` when that event has been answered, or when
+   there is no governing event. It never selects a newer, unrelated event. An HTTP/RPC result,
+   alarm result, or socket handler returning its promise answers the event for this purpose.
+2. Without the mark, the operation belongs to the named event, with its depth, budget and deadline.
+   An expired or closed lease refuses the operation when a policy is attached.
+3. With the mark, the object owns the operation, including constructor work, intervals and later
+   socket callbacks. An attached operation gets a new source root at depth zero and an independent
+   admission deadline, so its policy starts at depth one. If the named event's lease is still live,
+   that event pays the fetch debit and its exhausted budget refuses the operation. Otherwise the
+   fresh root's normal source-Worker budget pays one debit. The node records this choice once at
+   debit; an event ending before allocation cannot switch the payer or cancel the operation.
+   Without an attachment, a live named lease pays in the same way; with no live lease, direct
+   egress proceeds without an invocation debit, as before.
+4. A missing or expired lease without the native mark never authorizes a new root.
 
-Until that second step is present, a between-events fetch with an attachment rejects with
-`EGRESS_FAILED: outbound-unavailable`. It never takes the direct-egress fallback. This boundary
-is tested explicitly; ordinary expired leases also remain rejected. The completed feature tests
-event completion, retained I/O, stale actor incarnations, owner replacement and cancellation.
+The node validates the private source header's process token, generation and durable-process
+identity. The event ID and actor-owned mark may appear together. Application request fields cannot
+select the kind. This ownership choice does not change the runtime's CPU attribution. An unrelated
+request polling the same object cannot give the background call its deadline or cancel it when
+that request's client disconnects.
+
+Each attached actor-owned operation charges the ordinary source invocation/admission metadata,
+source-tenant egress slot and request-start token. Preparation and dispatch are bounded by
+`now + min(leaseConfig.ttlMs, egress.timeoutMs)` (30 seconds at the defaults). Response headers
+have the full `egress.timeoutMs` counted from the operation's start, for both event-owned and
+actor-owned work. A fixed event's own deadline still bounds its work. Neither retries nor
+descendants renew these deadlines. An ordinary Worker's open WebSocket retains its active
+budget between messages; a new outbound operation receives a fresh preparation deadline even
+after the previous message's deadline. The policy still gets its own normal invocation budget
+and a fresh version-pinned routing subtree.
+
+The authenticated operation connection owns the root; there is no separate actor-registration
+protocol. After headers, that operation's body or WebSocket retains its lease and charged
+resources. Body reads retain the existing egress timeout, and an open WebSocket has no message
+timeout. Completion or cancellation releases the source root and reservation; policy cleanup
+has at most the existing 30-second drain, without renewal. Actor reset/shutdown and owner
+replacement cancel its retained I/O and close these connections. Process death or connection
+loss likewise ends the operation at the node, before headers, during a body or during a
+WebSocket. The node accounts for retained descriptors and bytes, and no actor receives an
+indefinitely reusable root or unbounded operation queue.
 
 ### Parameters and the Worker environment
 
@@ -356,51 +372,35 @@ message directing the operator to outbound Workers and `egress.privateNetwork`. 
 
 Migration deploys the policy Worker and its secrets, translates each tenant's allow/deny decisions
 into its code/parameters, grants private access to the policy tenant where required, and attaches it
-to customer tenants. The guide must explain that a host-name allowlist in policy code is not a
+to customer tenants. A host-name allowlist in policy code is not a
 replacement for DNS-pinned address classification at the node. The old per-tenant rate overrides
 have no direct replacement in this change; retain the cluster limits or implement application policy.
 
 An old node ignores the new tenant-record fields. An old control plane also decodes them leniently
 and drops them when it next rewrites the record. Migration therefore upgrades **all control-plane
 writers first**, with tenant mutations paused during their replacement; no old writer may remain
-or be brought back after the new fields are used. Then upgrade nodes while retaining the old lists,
-withdraw all old serving nodes, deploy the policies and set grants/attachments, and verify every
-node's observed revision. Only then remove the node lists with the final implementation step.
-The final release's node rejects any remaining `egress.tenants` key; deployments upgrading straight
-from the old release withdraw old nodes and translate configuration during that maintenance window.
+or be brought back after the new fields are used. During a maintenance window, withdraw the old
+serving nodes, translate their configuration and remove the `egress.tenants` key. Start the new
+nodes, deploy the policies, set grants/attachments and verify every node's observed revision
+before returning customer traffic. The new node rejects any remaining `egress.tenants` key,
+including an empty list; it cannot be started with the old lists as a transitional fallback.
 
 A rollback pauses tenant mutations, removes the new fields through the new control plane, restores
 the old node rules, and only then returns old control-plane writers and old nodes to service. A
 mixed old/new serving fleet cannot enforce attachments safely. The release procedure describes this
 breaking transition, rather than claiming rolling compatibility from tolerant record decoding.
 
-### Implementation and acceptance
+### Integration and acceptance
 
-The design lands first. Implementation is split in this order; the kernel work is opened early
-and all its changes are validated and published in **one** kernel archive:
+The tenant API, node routing and pinned kernel form one runtime feature. Enabling the attachment
+API requires the matching runtime; an older kernel does not support the trusted outbound role or
+actor-owned operation descriptors. The legacy-list removal depends on that integration and needs
+no further kernel archive. There is no legacy per-tenant list fallback in this source tree.
 
-1. Product record/API/CLI PR: codec bounds, administrator writes, tenant response projection and
-   active-target collision checks. It preserves the old node lists. The runtime cannot claim support
-   yet: this PR is reviewed first but is not merged as a standalone attachment-writing API. It
-   joins the routing/pin integration in step 3, so `main` cannot accept an attachment and ignore it.
-2. Kernel PR, with the corresponding product routing PR reviewed alongside it: invocation-scoped
-   outbound role, trusted source/operation descriptor, environment overlay, ordinary and event-associated
-   Durable Object dispatch, accounting and cancellation. Product routing requires this kernel; its
-   interim between-events case rejects as specified above. The new field must not be activated on
-   an old runtime. Old lists remain for tenants without an attachment during this transition.
-3. Add the actor registration and per-operation context to that **same open kernel PR**, with its
-   product-side validation, revocation and background cases in the routing PR. This is a second
-   implementation step, not a second kernel publication. Complete the paired local gate and publish
-   one archive; land the product record/API/CLI, routing and pin together through the usual
-   publication process. The record tests themselves do not need the new kernel; enabling the API does.
-4. Final product PR: remove `egress.tenants[]` and all its parsing/enforcement/overrides, add the
-   startup migration error, and complete the example and control-plane/install/compatibility/error
-   guides and release notes. It depends on the already pinned kernel; it needs no new archive.
-   The feature is complete only after this step. `main` always has the old lists or the working
-   replacement, and the final source retains no legacy per-tenant list fallback.
-
-Each PR includes its focused tests. No record-only or interim routing state is advertised as the
-finished feature, and the unsupported between-events path is never silently sent directly.
+The [example](../examples/outbound-allowlist/README.md) and
+[installation guide](guide/install.md#11-egress-tenant-code-reaching-the-network) show the public
+commands and the coordinated fleet migration. Historical implementation ordering remains in #415;
+it is not an alternative upgrade procedure.
 
 Tests use local fixture services and cover:
 
@@ -423,8 +423,10 @@ Tests use local fixture services and cover:
   and the policy retains its own CPU/request/subrequest accounting. Assert that policy dispatch stays
   on the admitting node, local capacity refusal never tries a peer, and the policy's Service Bindings
   retain their normal placement. Include request/depth accounting and bounded streaming/cancellation.
-- Durable Object background work, the interim closed failure, owner replacement and activation during
-  an already admitted stream; no stale event continuation receives a new root or renewed deadline.
+- Durable Object background work, owner replacement and activation during an already admitted stream.
+  An unanswered event whose lease expired is refused. Answered-event work has actor ownership,
+  retains the live governing event's debit, and ignores newer unrelated requests. A missing lease
+  alone never authorizes a root.
 - Startup rejects the removed node configuration, and the example and migration instructions are
   exercised with the public API and `cowctl` commands.
 - Report outgoing-request latency and CPU with no attachment versus an attached policy that only

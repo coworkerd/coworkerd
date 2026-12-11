@@ -83,6 +83,14 @@ The node serves them itself, without workerd or placement -- and, for a request 
 | Assets | No `html_handling` redirects (content is served directly), no compression, no `Range`, the route's prefix is not stripped from asset paths | Kept simple; the content is the same |
 | Logs | `cowctl logs` from each node's per-tenant buffer, with quotas per tenant; lines arrive as they are written, at most 256 KiB an event -- a request, or a message of a WebSocket connection; an object's events are its requests and its connections' messages together --, past which the event's lines are cut, with one warning line in their place | No Workers Logs or Tail Workers |
 
+### Tenant outbound Workers
+
+The administrator attaches a policy Worker to a tenant. Parameters become the policy call's environment,
+and the node supplies trusted source metadata. Ordinary and Durable Object global `fetch()` use the policy;
+existing Service Bindings and database channels retain their own dispatch. Coworkerd does not add Cloudflare
+dispatch namespaces or caller-selected outbound arguments. Missing policies fail closed. See the
+[outbound contract and migration](egress-and-auth.md#10-tenant-outbound-workers).
+
 ## 8. How compatibility is checked
 
 The stateless compatibility baseline deployed real projects without changing their code, through the wrangler adapter `cowctl` uses, and compared their answers with `wrangler dev` (local workerd) for the same requests; The pre-0.5 template baseline converted Cloudflare's official templates: 3 of 41 convert with their configuration unchanged, and 11 in all when the templates' own build runs first; the others fail on entries this document lists as refused -- stateful and cloud services most of all -- or on their own build, not on the converter. The release package's `examples/` holds two of them as they are, `email-routing-template` (static assets and the `ASSETS` Binding) and `x402-proxy-template` (a secret).
