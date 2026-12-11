@@ -9309,8 +9309,11 @@ private:
       co_return refused(server.refusal(failure.result.code, failure.result.reason, failure.result.status));
     } catch (const ProcessUnavailable& error) {
       // Nothing was sent: the durable process is not ready, or the secret dictionary could not take the values.
-      co_return refused(server.refusal(coworkerd::durableNotSentCode(error.secretDictionary), !error.reason.empty() ? error.reason : "the durable process of this object (" +
-          server.durableProcessFor(target.key()) + ") is not ready", 503));
+      const auto contract = coworkerd::durablePreparationRefusal(error.completionMemory, error.secretDictionary,
+          error.reason, server.durableProcessFor(target.key()));
+      auto result = server.refusal(contract.code, contract.reason, contract.status);
+      result.notExecuted = contract.notExecuted; result.retryable = contract.retryable;
+      co_return refused(result);
     }
   }
 
@@ -10053,7 +10056,9 @@ public:
       slot->report(value.responseStatus, code);
       co_return coworkerd::IngressFailureResolution{};
     }
-    auto result = executionFailureResponse(std::move(code), rpcFailureCode(error), value.detail,
+    const auto detail = rpcFailureCode(error) == "LEASE_EXPIRED"
+        ? "caller lease ended during execution" : value.detail;
+    auto result = executionFailureResponse(std::move(code), rpcFailureCode(error), detail,
         slot->threadedSql, slot->outboundPolicy);
     slot->report(result.status, result.code);
     co_return coworkerd::IngressFailureResolution{kj::heap<LeaseRejectionHttpService>(

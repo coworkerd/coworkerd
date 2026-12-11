@@ -1,6 +1,9 @@
 #include "ingress-execution-control.h"
 #include "binding-upgrade.h"
 #include "binding-rpc.h"
+#include "binding-memory.h"
+#include "native-execution-owner.h"
+#include "forwarding-loop.h"
 #include "ingress-execution-http.h"
 #include <capnp/rpc-twoparty.h>
 #include <kj/async-io.h>
@@ -299,6 +302,74 @@ public:
   unsigned count = 0;
   std::string detail;
 };
+void bindingMemoryRefusals() {
+  class Gateway final: public v1::rpc::SelectedIngress::Server {
+  public:
+    unsigned opens = 0, failures = 0;
+    kj::Promise<void> binding(BindingContext) override {
+      ++opens; KJ_FAIL_REQUIRE("an exhausted receiving loop must not submit an event");
+    }
+    kj::Promise<void> bindingFailure(BindingFailureContext context) override {
+      KJ_REQUIRE(context.getParams().getCode() == "OVERLOADED"); ++failures; return kj::READY_NOW;
+    }
+  };
+  auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
+  capnp::ByteStreamFactory bytes; kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+  auto headers = builder.build();
+  TaskErrors errors; kj::TaskSet background(errors);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(4096);
+  auto sockets = std::make_shared<InvocationSocketBudget>(128);
+  NativeExecutionOwner native(io.provider->getNetwork(), timer, background, 1, sockets, memory);
+  auto gateway = kj::heap<Gateway>(); auto& observed = *gateway;
+  auto bootstrap = newLoopBindingBootstrap(kj::mv(gateway), std::make_shared<SelectedIngressMailbox>(),
+      memory, native, factory, timer, background);
+  auto assertRefusal = [&](const HttpState& state) {
+    KJ_REQUIRE(state.responses == 1 && state.status == 503 &&
+        state.bytes.find("\"code\":\"OVERLOADED\"") != std::string::npos &&
+        state.bytes.find("\"dispatched\":false,\"retryable\":true") != std::string::npos,
+        "Binding memory denial must be a retryable HTTP 503 before dispatch");
+  };
+  for (bool withProps: {false, true}) {
+    v1::rpc::EventDispatcher::Client dispatcher = nullptr;
+    if (withProps) {
+      auto request = bootstrap.startNativeEventRequest(); request.setCfBlobJson("owned-envelope");
+      dispatcher = request.send().wait(io.waitScope).getDispatcher();
+    } else {
+      auto request = bootstrap.startEventRequest(); request.setCfBlobJson("owned-envelope");
+      dispatcher = request.send().wait(io.waitScope).getDispatcher();
+    }
+    auto request = dispatcher.getHttpServiceRequest().send();
+    auto service = factory.capnpToKj(request.getHttp());
+    HttpState state; TestResponse response(state); kj::NullStream input;
+    service->request(kj::HttpMethod::GET, "https://binding.test/", kj::HttpHeaders(*headers), input, response)
+        .wait(io.waitScope);
+    assertRefusal(state);
+    KJ_REQUIRE(observed.opens == 0 && memory->snapshot() == NativeExecutionByteBudget::Totals{});
+  }
+  {
+    auto prepared = bootstrap.startEventRequest().send().wait(io.waitScope);
+    auto started = prepared.getDispatcher().jsRpcSessionRequest().send().wait(io.waitScope);
+    auto call = started.getTopLevel().callRequest(); call.setMethodName("owned-envelope");
+    call.getOperation().setGetProperty();
+    auto error = kj::runCatchingExceptions([&] { call.send().wait(io.waitScope); });
+    KJ_REQUIRE(error != kj::none && rpcFailureCode(KJ_ASSERT_NONNULL(error)) == "OVERLOADED",
+        "Binding RPC preparation memory denial must preserve its platform code");
+  }
+  {
+    kj::HttpHeaders inputHeaders(*headers); inputHeaders.add("X-Metadata", "owned-value");
+    std::optional<BindingMemoryRefused> failure;
+    try { reserveBindingHttpMetadata(memory, "https://binding.test/", inputHeaders); }
+    catch (const BindingMemoryRefused& error) { failure = error; }
+    KJ_REQUIRE(failure.has_value());
+    HttpState state; TestResponse response(state);
+    sendBindingMemoryRefusal(*failure, kj::HttpMethod::GET, inputHeaders, response).wait(io.waitScope);
+    assertRefusal(state);
+  }
+  timer.timeoutAfter(3 * kj::SECONDS, background.onEmpty()).wait(io.waitScope);
+  KJ_REQUIRE(observed.opens == 0 && observed.failures == 1 && errors.count == 0);
+  KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{}, "denied Binding returns every reservation");
+}
 void rpcCallReports(bool releaseWhileHeld) {
   struct Observations {
     unsigned starts = 0, updates = 0, releases = 0, outstanding = 0, peak = 0;
@@ -508,6 +579,7 @@ void runHttp(unsigned mode, const std::string& code = "OUTBOUND_UNAVAILABLE") {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc > 1 && kj::StringPtr(argv[1]) == "binding-memory") { bindingMemoryRefusals(); return 0; }
   if (argc > 1 && kj::StringPtr(argv[1]) == "rpc-counts") {
     rpcCallReports(false); rpcCallReports(true); return 0;
   }

@@ -409,7 +409,14 @@ public:
       kj::AsyncInputStream& body, kj::HttpService::Response& response) {
     KJ_REQUIRE(accepted && !consumed, "no accepted ingress execution or already consumed"); consumed = true;
     std::shared_ptr<NativeExecutionByteCredit> bindingMetadata;
-    if (selected->binding) bindingMetadata = reserveBindingHttpMetadata(memory, url, headers);
+    std::optional<BindingMemoryRefused> memoryFailure;
+    try {
+      if (selected->binding) bindingMetadata = reserveBindingHttpMetadata(memory, url, headers);
+    } catch (const BindingMemoryRefused& error) { memoryFailure = error; }
+    if (memoryFailure) {
+      releaseRequest();
+      co_return co_await sendBindingMemoryRefusal(*memoryFailure, method, headers, response);
+    }
     auto http = opened.dispatcher.getHttpServiceRequest().send();
     if (selected->binding && method == kj::HttpMethod::GET && headers.isWebSocket()) {
       KJ_DEFER(releaseRequest());
@@ -511,6 +518,30 @@ private:
 };
 
 class LoopBindingBootstrap;
+
+class BindingMemoryRefusalDispatcher final: public v1::rpc::EventDispatcher::Server {
+public:
+  BindingMemoryRefusalDispatcher(capnp::HttpOverCapnpFactory& factory, BindingMemoryRefused failure)
+      : factory(factory), failure(failure) {}
+  kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
+    class Service final: public kj::HttpService {
+    public:
+      explicit Service(BindingMemoryRefused failure): failure(failure) {}
+      kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr, const kj::HttpHeaders& headers,
+          kj::AsyncInputStream&, Response& response) override {
+        return sendBindingMemoryRefusal(failure, method, headers, response);
+      }
+    private:
+      BindingMemoryRefused failure;
+    };
+    context.getResults().setHttp(factory.kjToCapnp(kj::heap<Service>(failure)));
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> jsRpcSession(JsRpcSessionContext) override { return failure.rpcError(); }
+private:
+  capnp::HttpOverCapnpFactory& factory;
+  BindingMemoryRefused failure;
+};
 class LoopRpcTarget final: public v1::rpc::JsRpcTarget::Server {
 public:
   LoopRpcTarget(LoopBindingBootstrap& bootstrap, BindingPreparationOwner::Props props,
@@ -562,21 +593,31 @@ public:
   kj::Promise<void> startEvent(StartEventContext context) override {
     const auto metadata = context.getParams().getCfBlobJson();
     KJ_REQUIRE(metadata.size() <= 65536, "Binding descriptor exceeds metadata limit");
-    if (metadata.size() == 0) {
-      context.getResults().setDispatcher(kj::heap<LoopRpcDispatcher>(*this, BindingPreparationOwner::Props{}, reserveBindingMemory(memory)));
-    } else {
-      context.getResults().setDispatcher(co_await prepare(std::string(metadata.cStr(), metadata.size()), {}));
+    try {
+      if (metadata.size() == 0) {
+        context.getResults().setDispatcher(kj::heap<LoopRpcDispatcher>(*this, BindingPreparationOwner::Props{}, reserveBindingMemory(memory)));
+      } else {
+        context.getResults().setDispatcher(co_await prepare(std::string(metadata.cStr(), metadata.size()), {}));
+      }
+    } catch (const BindingMemoryRefused& error) {
+      if (metadata.size() == 0) kj::throwFatalException(error.rpcError());
+      context.getResults().setDispatcher(kj::heap<BindingMemoryRefusalDispatcher>(factory, error));
     }
   }
   kj::Promise<void> startNativeEvent(StartNativeEventContext context) override {
     auto params = context.getParams();
     auto metadata = params.getCfBlobJson();
     KJ_REQUIRE(metadata.size() <= 65536, "Binding descriptor exceeds metadata limit");
-    auto props = copyBindingProps(params.getCoworkerdProps(), memory);
-    if (metadata.size() == 0) {
-      context.getResults().setDispatcher(kj::heap<LoopRpcDispatcher>(*this, std::move(props), reserveBindingMemory(memory)));
-    } else {
-      context.getResults().setDispatcher(co_await prepare(std::string(metadata.cStr(), metadata.size()), std::move(props)));
+    try {
+      auto props = copyBindingProps(params.getCoworkerdProps(), memory);
+      if (metadata.size() == 0) {
+        context.getResults().setDispatcher(kj::heap<LoopRpcDispatcher>(*this, std::move(props), reserveBindingMemory(memory)));
+      } else {
+        context.getResults().setDispatcher(co_await prepare(std::string(metadata.cStr(), metadata.size()), std::move(props)));
+      }
+    } catch (const BindingMemoryRefused& error) {
+      if (metadata.size() == 0) kj::throwFatalException(error.rpcError());
+      context.getResults().setDispatcher(kj::heap<BindingMemoryRefusalDispatcher>(factory, error));
     }
   }
   void observeRpcFailure(const std::string& code) {
@@ -603,7 +644,8 @@ private:
     auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::BINDING, 4096 + metadata.size());
     auto receiver = ExecutionGrantHandoff::reserve(memory);
     auto reservation = IngressExecutionHttp::tryReserve(memory);
-    KJ_REQUIRE(credit->isAcquired() && receiver.has_value() && reservation != nullptr, "node Binding preparation memory");
+    if (!credit->isAcquired() || !receiver || !reservation)
+      throw BindingMemoryRefused{"node Binding preparation memory"};
     auto selected = std::make_shared<SelectedIngressRequest>();
     selected->memory = std::move(credit);
     selected->binding = std::move(metadata);
@@ -649,6 +691,9 @@ kj::Promise<void> LoopRpcTarget::bind(uint64_t interfaceId, uint16_t methodId,
   } catch (const kj::Exception& error) {
     bootstrap.observeRpcFailure(rpcFailureCode(error));
     throw;
+  } catch (const BindingMemoryRefused& error) {
+    bootstrap.observeRpcFailure("OVERLOADED");
+    kj::throwFatalException(error.rpcError());
   }
 }
 
@@ -980,6 +1025,13 @@ std::array<kj::OwnFd, 2> ownerChannel() {
 
 }  // namespace
 
+v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngress::Client gateway,
+    std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
+    NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background) {
+  return kj::heap<LoopBindingBootstrap>(kj::mv(gateway), std::move(mailbox), std::move(memory),
+      native, factory, timer, background);
+}
+
 v1::rpc::SelectedIngress::Client newSelectedIngressGateway(SelectedIngressOwner& gateway,
     capnp::HttpOverCapnpFactory& factory, std::shared_ptr<SelectedIngressMailbox> mailbox,
     std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner) {
@@ -1051,7 +1103,7 @@ public:
         kj::HttpServer server(timer, *headers, service,
             {.errorHandler = service, .callbacks = service, .cancelHttpOnClientDisconnect = true});
 
-        LoopBindingService bindingService(kj::heap<LoopBindingBootstrap>(
+        LoopBindingService bindingService(newLoopBindingBootstrap(
             client.bootstrap().castAs<v1::rpc::SelectedIngress>(), mailbox, memory, native, factory, timer, background), *headers);
         kj::HttpServer bindingServer(timer, *headers, bindingService);
         kj::Own<kj::ConnectionReceiver> bindingListener;

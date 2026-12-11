@@ -1,6 +1,8 @@
 #pragma once
 
 #include "native-resource-plan.h"
+#include "invocation-rejection.h"
+#include "rpc-error.h"
 #include <capnp/message.h>
 #include <kj/compat/http.h>
 #include <memory>
@@ -8,10 +10,29 @@
 
 namespace coworkerd {
 
+struct BindingMemoryRefused {
+  const char* reason;
+  kj::Exception rpcError() const {
+    return tagRpcError(KJ_EXCEPTION(OVERLOADED, kj::str("jsg.Error: OVERLOADED: ", reason)), "OVERLOADED");
+  }
+};
+
+inline kj::Promise<void> sendBindingMemoryRefusal(const BindingMemoryRefused& failure,
+    kj::HttpMethod method, const kj::HttpHeaders& headers, kj::HttpService::Response& response) {
+  InvocationRejection refusal{503, "OVERLOADED", failure.reason};
+  refusal.notExecuted = refusal.retryable = true;
+  auto out = headers.cloneShallow(); out.clear();
+  out.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
+  const auto body = invocationRefusalBody(refusal, monotonicTimeMs(), refusal.reason);
+  auto stream = response.send(503, "Service Unavailable", out, body.size());
+  if (method != kj::HttpMethod::HEAD)
+    co_await stream->write(kj::arrayPtr(body.data(), body.size()).asBytes());
+}
+
 inline std::shared_ptr<NativeExecutionByteCredit> reserveBindingMemory(
     std::shared_ptr<NativeExecutionByteBudget> budget, uint64_t bytes = 4096) {
   auto credit = std::make_shared<NativeExecutionByteCredit>(std::move(budget), NativeExecutionBytes::BINDING, bytes);
-  KJ_REQUIRE(credit->isAcquired(), "node Binding capability memory");
+  if (!credit->isAcquired()) throw BindingMemoryRefused{"node Binding capability memory"};
   return credit;
 }
 

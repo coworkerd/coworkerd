@@ -4,6 +4,7 @@
 #include "config.h"
 #include "code-package.h"
 #include "invocation-contract.h"
+#include "invocation-rejection.h"
 #include "invocation-leases.h"
 #include "admission-credits.h"
 #include "admission-finish.h"
@@ -2907,6 +2908,14 @@ void tenantLineTruncation() {
 // A Durable Object call its node's secret dictionary could not take is SECRET_UNAVAILABLE, as at its admission,
 // whether admission or the descriptor finds it; a durable process not ready stays DO_UNAVAILABLE.
 void durableNotSent() {
+  const auto completion = durablePreparationRefusal(true, false, {}, "ready-process");
+  KJ_REQUIRE(completion.status == 503 && completion.code == "OVERLOADED" &&
+      completion.reason == "node completion memory" && completion.notExecuted && completion.retryable,
+      "a denied durable completion reservation must not report an unavailable process");
+  const auto secret = durablePreparationRefusal(false, true, "secret capacity", "ready-process");
+  KJ_REQUIRE(secret.code == "SECRET_UNAVAILABLE" && secret.reason == "secret capacity");
+  const auto process = durablePreparationRefusal(false, false, {}, "unready-process");
+  KJ_REQUIRE(process.code == "DO_UNAVAILABLE" && process.reason.find("unready-process") != std::string::npos);
   KJ_REQUIRE(std::string_view(durableNotSentCode(true)) == "SECRET_UNAVAILABLE");
   KJ_REQUIRE(std::string_view(durableNotSentCode(false)) == "DO_UNAVAILABLE");
   KJ_REQUIRE(acceptsForwardedAlarm(0));

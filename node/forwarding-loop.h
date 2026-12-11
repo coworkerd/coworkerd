@@ -17,6 +17,11 @@
 
 namespace coworkerd {
 
+class NativeExecutionOwner;
+v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngress::Client gateway,
+    std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
+    NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background);
+
 // Bootstrap for a private node-internal channel. Its server and factory stay
 // on CONTROL; the shared mailbox contains owned values only.
 v1::rpc::SelectedIngress::Client newSelectedIngressGateway(SelectedIngressOwner& gateway,

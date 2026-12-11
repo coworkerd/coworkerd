@@ -2,6 +2,7 @@
 
 #include "support.h"
 #include "log-cleaning.h"
+#include "invocation-contract.h"
 #include <sstream>
 
 namespace coworkerd {
@@ -32,6 +33,17 @@ struct InvocationRejection {
     return out.str();
   }
 };
+
+inline InvocationRejection durablePreparationRefusal(bool completionMemory, bool secretDictionary,
+    const std::string& reason, const std::string& process) {
+  if (completionMemory) {
+    InvocationRejection result{503, "OVERLOADED", "node completion memory"};
+    result.notExecuted = result.retryable = true;
+    return result;
+  }
+  return {503, durableNotSentCode(secretDictionary), !reason.empty() ? reason :
+      "the durable process of this object (" + process + ") is not ready"};
+}
 
 inline std::string invocationRefusalBody(const InvocationRejection& refusal, double deadline,
     const std::string& cleanedReason, bool d1Error = false) {

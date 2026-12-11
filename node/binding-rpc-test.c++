@@ -104,10 +104,13 @@ void propsReservation() {
     auto bytes = source.initRoot<capnp::AnyPointer>().initAs<capnp::Data>(16384);
     std::fill(bytes.begin(), bytes.end(), 0x5a);
     auto small = std::make_shared<coworkerd::NativeExecutionByteBudget>(4096);
-    auto error = kj::runCatchingExceptions([&] {
+    bool refused = false;
+    try {
       (void)coworkerd::copyBindingProps(source.getRoot<capnp::AnyPointer>().asReader(), small);
-    });
-    KJ_REQUIRE(error != kj::none && small->snapshot() == coworkerd::NativeExecutionByteBudget::Totals{},
+    } catch (const coworkerd::BindingMemoryRefused& error) {
+      refused = coworkerd::rpcFailureCode(error.rpcError()) == "OVERLOADED";
+    }
+    KJ_REQUIRE(refused && small->snapshot() == coworkerd::NativeExecutionByteBudget::Totals{},
         "failed props reservation must retain neither bytes nor capabilities");
     copied = coworkerd::copyBindingProps(source.getRoot<capnp::AnyPointer>().asReader(), memory);
   }
@@ -125,9 +128,11 @@ void httpMetadataReservation() {
   headers.add("X-Fixture", "owned-value");
   auto memory = std::make_shared<NativeExecutionByteBudget>(8192);
   auto denied = std::make_shared<NativeExecutionByteBudget>(4096);
-  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+  bool refused = false;
+  try {
     reserveBindingHttpMetadata(denied, "https://binding.test/path", headers);
-  }) != kj::none);
+  } catch (const BindingMemoryRefused& error) { refused = rpcFailureCode(error.rpcError()) == "OVERLOADED"; }
+  KJ_REQUIRE(refused);
   KJ_REQUIRE(denied->snapshot() == NativeExecutionByteBudget::Totals{});
   {
     auto credit = reserveBindingHttpMetadata(memory, "https://binding.test/path", headers);

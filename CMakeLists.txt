@@ -438,6 +438,8 @@ add_executable(coworkerd-ingress-control-test EXCLUDE_FROM_ALL
 target_link_libraries(coworkerd-ingress-control-test PRIVATE common)
 add_test(NAME node-binding-upgrade-handoff COMMAND coworkerd-ingress-control-test upgrade)
 add_test(NAME node-binding-rpc-counts COMMAND coworkerd-ingress-control-test rpc-counts)
+add_test(NAME node-binding-memory-refusals COMMAND coworkerd-ingress-control-test binding-memory)
+set_tests_properties(node-binding-memory-refusals PROPERTIES TIMEOUT 30)
 set_tests_properties(node-binding-rpc-counts PROPERTIES TIMEOUT 30)
 add_test(NAME node-ingress-execution-control COMMAND coworkerd-ingress-control-test)
 add_test(NAME node-ingress-execution-http COMMAND coworkerd-ingress-control-test http)
