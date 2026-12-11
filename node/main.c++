@@ -13100,8 +13100,7 @@ int run(Launch launch) {
       membership->view().backend == "objectStore" && runtime.durableProcesses() > 0,
       uint32_t(uint64_t(server.placementConfig().membership.ttlSeconds) * 1000 +
           server.placementConfig().membership.livenessGraceMs), server.placementConfig().peerTimeoutMs},
-      server.placementConfig().desiredState.objectStore, io.provider->getNetwork(), timer, *io.lowLevelProvider,
-      membership->view(), membership->lease(),
+      server.placementConfig().desiredState.objectStore, timer, membership->view(), membership->lease(),
       {[&peerForwarder, &membership](std::string nodeId, uint64_t ownerEpoch, uint64_t firstSeq) {
          return peerForwarder.openDurableLog(std::move(nodeId),
              ownerEpoch, membership->view().instance, firstSeq);

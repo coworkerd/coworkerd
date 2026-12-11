@@ -3,18 +3,39 @@
 #include "database-seed.h"
 #include "durable-log.h"
 #include "durable-tail-rpc.h"
+#include "loop-lines.h"
 #include "loop-mailbox.h"
 
 #include <map>
 #include <optional>
 #include <set>
+#include <thread>
 #include <tuple>
 
 namespace coworkerd {
 
-// The control loop's end of the durable log (docs/durable-log-loop.md). The log will run on an event loop of its own.
-// Until then both ends run on the control loop, but whatever passes here is already handled in a later turn: neither
-// side may rely on an effect or an answer at once.
+// What a struct of these holds is a value, or nobody changes it any more.
+template <> inline constexpr bool crossesLoops<ObjectResponse> = plainStruct<ObjectResponse>;
+template <> inline constexpr bool crossesLoops<MemberTable> = plainStruct<MemberTable>;
+template <> inline constexpr bool crossesLoops<ShardRoute> = plainStruct<ShardRoute>;
+template <> inline constexpr bool crossesLoops<DatabaseSeedInput> = plainStruct<DatabaseSeedInput>;
+template <> inline constexpr bool crossesLoops<DurableTailAsk> = plainStruct<DurableTailAsk>;
+template <> inline constexpr bool crossesLoops<DurableTailAnswer> = plainStruct<DurableTailAnswer>;
+template <> inline constexpr bool crossesLoops<DurableTailTarget> = plainStruct<DurableTailTarget>;
+template <> inline constexpr bool crossesLoops<DurableTailRound> = plainStruct<DurableTailRound>;
+template <> inline constexpr bool crossesLoops<DurableTailRecords> = plainStruct<DurableTailRecords>;
+template <> inline constexpr bool crossesLoops<DurableLog::Catalog> = plainStruct<DurableLog::Catalog>;
+template <> inline constexpr bool crossesLoops<DurableLog::ObjectIdentity> = plainStruct<DurableLog::ObjectIdentity>;
+template <> inline constexpr bool crossesLoops<DurableLog::ObjectReady> = plainStruct<DurableLog::ObjectReady>;
+template <> inline constexpr bool crossesLoops<DurableLog::AppendResult> = plainStruct<DurableLog::AppendResult>;
+template <> inline constexpr bool crossesLoops<DurableLog::PeerSink::Accepted> = plainStruct<DurableLog::PeerSink::Accepted>;
+// Of the log it has the pointer alone: only the control loop reads and writes what it points to, and any thread may
+// drop it.
+template <> inline constexpr bool crossesLoops<DurableLog::SocketOpenAuthority> = plainStruct<DurableLog::SocketOpenAuthority>;
+
+// The durable log on an event loop of its own, and the control loop's end of it (docs/durable-log-loop.md). The port
+// belongs to the control loop, its LogSide to the thread of the log. They share nothing but `Shared`; everything else
+// goes through the two mailboxes, and neither loop ever waits for the other, except at the end for the thread.
 class DurableLogPort final: private kj::TaskSet::ErrorHandler {
 public:
   // What happened to one object since the node heard of it last.
@@ -40,10 +61,12 @@ public:
     std::function<void()> rootChanged = []() {};
   };
 
-  DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
-      kj::LowLevelAsyncIoProvider& lowLevel, const MembershipView& membership, std::shared_ptr<NodeLease> lease,
-      DurableLog::Hooks hooks);
-  // From here on nothing is delivered in either direction. What is still sent is dropped with what it holds.
+  // Starts the thread. Of the hooks, which are called on the control loop, it takes the ones that reach other nodes and
+  // the durable processes; the others belong to a log that a test builds alone.
+  DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Timer& timer,
+      const MemberTable& members, std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooks);
+  // From here on nothing is delivered in either direction. What is still sent is dropped with what it holds. Waits for
+  // the thread, which ends without waiting for anything that only this one could do.
   ~DurableLogPort() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(DurableLogPort);
 
@@ -53,16 +76,14 @@ public:
   // The store's format marker as the node accepted it. The log guards its manifests with a guard of its own.
   void guardRoot(ObjectResponse accepted);
 
-  // What is not yet behind this boundary.
-  DurableLog& log() { return durableLog; }
-  // Whether the node keeps a log at all. It follows from the settings.
-  bool enabled() const { return durableLog.enabled(); }
+  // Whether the node keeps a log at all.
+  bool enabled() const { return logEnabled; }
 
   // Reads this node's own log and judges its files, before anything is served. The epoch is the one the node is
   // registered with.
   kj::Promise<void> start(uint64_t nodeEpoch);
-  // The log's own tasks. Ends only when the log cannot go on, and the node must then end too.
-  kj::Promise<void> run();
+  // Ends only when the log cannot go on, with the reason, and the node must then end too.
+  kj::Promise<void> run() { return kj::mv(lost.promise); }
   // Ends the confirming: once the log runs this, it takes and confirms nothing. Then it puts what it holds into
   // segments until `sealUntilMs`, on the clock of monotonicTimeMs(), and flushes its files. False: it has not answered
   // FLUSH_LIMIT_MS after that, so nobody may rely on its having stopped. It goes on with it all the same.
@@ -111,6 +132,7 @@ public:
   kj::Promise<DurableLog::ObjectReady> openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
       bool background = false, bool waitForRebuild = true);
   kj::Promise<void> waitForAlarmRebuild(DurableLog::ObjectIdentity object);
+  struct LogSide;
   // One request's place in the registration of its object (DurableLog::ObjectHold). The log learns at the end of the
   // hold whether the request left, and until then takes it for one that may arrive. A hold whose answer nobody waits
   // for any more gives itself back.
@@ -118,25 +140,19 @@ public:
   public:
     ObjectHold() = default;
     // In the turn in which the request is handed to whoever sends it, before that.
-    void sent() { if (place.get() != nullptr) *left = true; }
+    void sent() { if (place) place.last<0>() = true; }
     // Proof that the request did not leave and never will.
     void neverSent() {
-      if (place.get() != nullptr) *left = false;
+      if (place) place.last<0>() = false;
       finish();
     }
     // Ends the hold. One that was not sent() never left.
-    void finish() { place = nullptr; }
+    void finish() { place.end(); }
 
   private:
     friend class DurableLogPort;
-    struct Place {
-      ~Place() { if (left) hold.sent(); }
-      DurableLog::ObjectHold hold;
-      bool left = false;
-    };
-    ObjectHold(std::shared_ptr<LoopMailbox> toLog, DurableLog::ObjectHold hold);
-    bool* left = nullptr;  // in the place: written here, and read by the log after the place was given back
-    kj::Own<RemoteObject<Place>> place;
+    explicit ObjectHold(LoopHandle<LogSide, bool> place): place(kj::mv(place)) {}
+    LoopHandle<LogSide, bool> place;
   };
   struct ObjectReservation: DurableLog::ObjectReady { ObjectHold hold; };
   // The check and the registration of one request for this generation of a process (DurableLog::reserveObject).
@@ -178,36 +194,117 @@ public:
 
 private:
   friend struct DurableLogChannelTest;
+  using ObjectKey = std::tuple<std::string, std::string, uint64_t, uint64_t>;  // namespace, object, data and shard epoch
+  // What both threads use.
+  struct Shared {
+    const std::shared_ptr<LoopMailbox<DurableLogPort>> toControl = std::make_shared<LoopMailbox<DurableLogPort>>();
+    const std::shared_ptr<LoopMailbox<LogSide>> toLog = std::make_shared<LoopMailbox<LogSide>>();
+    // What the node has not heard yet. A later word about an object replaces an earlier one that waits.
+    std::mutex newsMutex;
+    std::map<ObjectKey, ObjectNews> news;
+    LoopLines lines;
+    LoopSignal<DurableLogPort> linesAdded{toControl, [](DurableLogPort& port) { port.shared.lines.write(); }};
+  };
+  // What the thread is started with.
+  struct Start {
+    DurableLog::Settings settings;
+    ObjectStoreConfig store;
+    MemberTable members;
+    std::shared_ptr<NodeLease> lease;
+    bool opensStreams, connectsTails, closesObjects;  // the hooks that the node has
+  };
+  // The thread of the log, from its first to its last turn.
+  static void runLog(Shared& shared, Start start);
   void taskFailed(kj::Exception&& error) override;
-  // The log's questions to the node, each answered from a turn of the control loop.
-  DurableLog::Hooks asked(DurableLog::Hooks hooks);
-  // On the log's side: an answer to an append while the fixture holds answers back (DurableLog::waitForPeerAckGateForTest).
-  kj::Promise<DurableLog::AppendResult> holdAckForTest(uint64_t stream, DurableLog::AppendResult result, bool holdsRecord);
-  // On the log's side: what the node will hear of the object next. A later word replaces an earlier one that waits.
-  ObjectNews& newsOf(const DurableLog::ObjectIdentity& object);
+
+  // What the log gets of the control loop's, by the number that it has there.
+  struct OpenedSink {
+    bool persistent, multipart;
+    LoopHandle<DurableLogPort> sink;
+  };
+  struct OpenedTail {
+    DurableTailTarget target;
+    uint64_t generation = 0;
+    LoopHandle<DurableLogPort> connection;  // none: the node knows no such peer
+  };
+  // What the control loop gets with a page (DurableTailReply).
+  struct AnsweredTail {
+    DurableTailRecords page;
+    LoopHandle<LogSide> staging, outbound;
+  };
+  kj::Promise<OpenedSink> openSink(std::string node, uint64_t ownerEpoch, uint64_t firstSeq);
+  kj::Promise<OpenedTail> openTail(DurableTailTarget target, DurableTailRound round);
 
   const std::string nodeId;
   const DurableLogConfig config;
+  const bool logEnabled;
   kj::Timer& timer;
-  std::shared_ptr<LoopMailbox> toControl, toLog;
+  DurableLog::Hooks hooks;
   Events events;
-  // By namespace, object, data epoch and shard epoch.
-  std::map<std::tuple<std::string, std::string, uint64_t, uint64_t>, ObjectNews> news;
-  DurableLog durableLog;
+  Shared shared;
+  // What the log holds of the control loop's. A call that is under way keeps its own reference.
+  uint64_t lastOpened = 0, lastConnectionHold = 0;
+  std::map<uint64_t, std::shared_ptr<kj::Own<DurableLog::PeerSink>>> sinks;
+  std::map<uint64_t, std::shared_ptr<DurableTailConnection>> tails;
+  // Why the log cannot go on.
+  kj::PromiseFulfillerPair<void> lost = kj::newPromiseAndFulfiller<void>();
+  LoopSignal<LogSide> heartbeatSettled;
+  LoopValue<LogSide, MemberTable> table;
+  LoopValue<LogSide, DurableLog::Catalog> catalog;
+  LoopEnd<DurableLogPort> end;
+  std::thread thread;
+};
+
+// The log's side: the log, what it needs of its own loop, and what the control loop holds of it.
+struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
+  LogSide(Start start, Shared& shared, kj::AsyncIoContext& io);
+
+  // Ends when the mailbox was closed. Fails when the log cannot go on.
+  kj::Promise<void> run();
+
+  kj::Promise<void> start(uint64_t nodeEpoch);
+  kj::Promise<void> stop(double sealUntilMs);
+  kj::Promise<AnsweredTail> answerTail(DurableTailAsk ask, std::string destinationEpoch);
+  // While the fixture holds answers back (DurableLog::waitForPeerAckGateForTest).
+  kj::Promise<DurableLog::AppendResult> holdAckForTest(uint64_t stream, DurableLog::AppendResult result, bool holdsRecord);
+
+  const std::string nodeId;
+  Shared& shared;
+  kj::Timer& timer;
+  // What the control loop holds, by the number that it has there. The log goes before them, and then they end without it.
+  uint64_t lastObjectHold = 0, lastReservation = 0;
+  std::map<uint64_t, DurableLog::ObjectHold> objectHolds;
+  std::map<uint64_t, kj::Own<void>> connectionHolds;   // numbered by the control loop
+  std::map<uint64_t, kj::Own<void>> tailReservations;  // for tail pages from the disk (DurableTailReply)
+  DurableLog log;
   DatabaseSeed seeds;
+  // What the commands started.
+  kj::TaskSet commands;
+  kj::PromiseFulfillerPair<void> started = kj::newPromiseAndFulfiller<void>();
+  kj::PromiseFulfillerPair<void> failed = kj::newPromiseAndFulfiller<void>();
+  kj::Maybe<kj::ForkedPromise<void>> stopping;
   struct HeldAcks {
     kj::ForkedPromise<void> last = nullptr;
     std::shared_ptr<size_t> pending = std::make_shared<size_t>(0);
   };
   std::map<uint64_t, HeldAcks> heldAcksForTest;  // by stream
-  // What the commands started on the log's side.
-  kj::TaskSet commands;
-  kj::Maybe<kj::ForkedPromise<void>> stopping;
-  MailboxSignal heartbeatSettled;
-  MailboxValue<MemberTable> table;
-  MailboxValue<DurableLog::Catalog> catalog;
-  // Why the log cannot go on.
-  kj::PromiseFulfillerPair<void> failed = kj::newPromiseAndFulfiller<void>();
+  LoopEnd<LogSide> end;
+
+private:
+  class Sink;
+  LoopHandle<LogSide> keepReservation(kj::Own<void> reservation);
+  DurableLog::Hooks asking(const Start& start);
+  // Changes what the node will hear of the object next.
+  template <typename Change>
+  void tell(const DurableLog::ObjectIdentity& object, Change change);
+  void taskFailed(kj::Exception&& error) override;
 };
+
+template <> inline constexpr bool crossesLoops<DurableLogPort::IncomingSession> = plainStruct<DurableLogPort::IncomingSession>;
+// The others have a handle.
+template <> inline constexpr bool crossesLoops<DurableLogPort::OpenedSink> = true;
+template <> inline constexpr bool crossesLoops<DurableLogPort::OpenedTail> = crossesLoops<DurableTailTarget>;
+template <> inline constexpr bool crossesLoops<DurableLogPort::AnsweredTail> = crossesLoops<DurableTailRecords>;
+template <> inline constexpr bool crossesLoops<DurableLogPort::ObjectReservation> = crossesLoops<DurableLog::ObjectReady>;
 
 }  // namespace coworkerd
