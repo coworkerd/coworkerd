@@ -2415,8 +2415,8 @@ public:
       KJ_REQUIRE(posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, spawnTarget<STDERR_FILENO>()) == 0);
     }
     const bool returnsBudgets = p->durable;
-    auto parent = parentPipe(returnsBudgets);
     if (returnsBudgets) p->durableBudgets = std::make_shared<DurableBudgetRegistry>();
+    auto parent = parentPipe(returnsBudgets);
     const int parentRead = parent.first;
     p->parentWrite = parent.second;
     auto closeParentRead = kj::defer([parentRead] { ::close(parentRead); });

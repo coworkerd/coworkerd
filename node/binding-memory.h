@@ -2,6 +2,7 @@
 
 #include "native-resource-plan.h"
 #include <capnp/message.h>
+#include <kj/compat/http.h>
 #include <memory>
 #include <limits>
 
@@ -9,9 +10,23 @@ namespace coworkerd {
 
 inline std::shared_ptr<NativeExecutionByteCredit> reserveBindingMemory(
     std::shared_ptr<NativeExecutionByteBudget> budget, uint64_t bytes = 4096) {
-  auto credit = std::make_shared<NativeExecutionByteCredit>(std::move(budget), NativeExecutionBytes::INGRESS, bytes);
+  auto credit = std::make_shared<NativeExecutionByteCredit>(std::move(budget), NativeExecutionBytes::BINDING, bytes);
   KJ_REQUIRE(credit->isAcquired(), "node Binding capability memory");
   return credit;
+}
+
+inline std::shared_ptr<NativeExecutionByteCredit> reserveBindingHttpMetadata(
+    std::shared_ptr<NativeExecutionByteBudget> budget, kj::StringPtr url, const kj::HttpHeaders& headers) {
+  uint64_t bytes = 4096;
+  const auto add = [&](uint64_t value) {
+    KJ_REQUIRE(value <= UINT64_MAX - bytes, "Binding HTTP metadata size overflow");
+    bytes += value;
+  };
+  add(url.size());
+  headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+    add(name.size()); add(value.size()); add(256);
+  });
+  return reserveBindingMemory(std::move(budget), bytes);
 }
 
 // The copied props may outlive the preparation RPC. Attach their reservation

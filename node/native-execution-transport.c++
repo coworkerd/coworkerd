@@ -624,7 +624,14 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       capnp::Capability::Client budgetToken = nullptr;
       if (transferredBudget) {
         KJ_REQUIRE(threadedDurable && durableControl != nullptr);
-        budgetTicket = durableControl->retain(transferredBudget, sharedMemory);
+        try { budgetTicket = durableControl->retain(transferredBudget, sharedMemory); }
+        catch (const kj::Exception& error) {
+          if (error.getType() == kj::Exception::Type::OVERLOADED) {
+            recordAdmissionRefusal("node-budget-transfer-memory");
+            confirmRefusal(PreExecutionRefusal::CAPACITY, error.getDescription());
+          }
+          throw;
+        }
       }
       KJ_IF_SOME(token, budgetLifetime) {
         if (threadedDurable) {

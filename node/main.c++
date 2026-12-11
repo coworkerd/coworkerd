@@ -9976,6 +9976,12 @@ public:
     KJ_REQUIRE(upgrade != nullptr, "Binding upgrade was not handed off");
     upgrade->withdraw();
   }
+  kj::Maybe<kj::Function<void()>> upgradeResponseComplete() override {
+    if (slot->durable && !slot->threadedSql) {
+      return kj::Function<void()>([slot = slot] { slot->markDurableResponseComplete(); });
+    }
+    return kj::none;
+  }
   rpc::CallerLease::Client callerLease() override {
     return slot->requestLease ? rpc::CallerLease::Client(kj::heap<CallerLeaseServer>(slot->requestLease))
                               : rpc::CallerLease::Client(nullptr);

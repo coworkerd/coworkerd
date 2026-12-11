@@ -428,7 +428,12 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
                   received.value == (owner == 2 ? "" : payload), "native HTTP bytes stay on their accepting owner");
               KJ_REQUIRE(child.httpFinished.get() != nullptr && !background.isEmpty(),
                   "complete response must retain unfinished backend work");
-              KJ_REQUIRE(lease->remainingMs() <= 30000 && !lease->wasAbandoned() && !lease->isClosed());
+              if (binding) {
+                leaseClock.advanceTo(leaseClock.now() + 31 * kj::SECONDS);
+                io.waitScope.poll();
+                KJ_REQUIRE(std::isinf(lease->remainingMs()) && !lease->wasAbandoned() && !lease->isClosed(),
+                    "Binding background work follows the still-streaming parent");
+              } else KJ_REQUIRE(lease->remainingMs() <= 30000 && !lease->wasAbandoned() && !lease->isClosed());
               child.httpFinished->fulfill();
               timer.timeoutAfter(3 * kj::SECONDS, background.onEmpty()).wait(io.waitScope);
               KJ_REQUIRE(policyState.watches == 1 && policyState.completions == 1);
@@ -563,6 +568,7 @@ void durableSqlGrant(unsigned mode) {
   auto sockets = std::make_shared<InvocationSocketBudget>(64);
   NativeStartReports reports(memory); ExecutionBudgetReturns budgets(memory);
   auto parent = std::make_shared<DurableParentControl>();
+  std::weak_ptr<NativeExecutionTransport> retained;
   {
     auto epoch = std::make_shared<ExecutionIncarnationPublication>(); epoch->publish("epoch");
     auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
@@ -570,6 +576,7 @@ void durableSqlGrant(unsigned mode) {
         "127.0.0.1:" + std::to_string(listener->getPort()), parent);
     NativeExecutionOwner owner(io.provider->getNetwork(), timer, deletes, 2, sockets, memory);
     auto transport = owner.get(destination, epoch).wait(io.waitScope);
+    retained = transport;
     ChildState child; child.durable = true; child.holdOpen = true; child.failOpen = mode == 2;
     auto serving = serve(*listener, child, 2).eagerlyEvaluate(nullptr);
     {
@@ -596,6 +603,12 @@ void durableSqlGrant(unsigned mode) {
         opened = OpenEvent{nullptr, kj::READY_NOW};
         KJ_REQUIRE(child.openGate->isWaiting());
       }
+      if (mode == 5) {
+        ready = kj::READY_NOW;
+        opened = OpenEvent{nullptr, kj::READY_NOW};
+        KJ_REQUIRE(child.openGate->isWaiting());
+        owner.stop();
+      } else {
       if (mode == 3) parent->returned(child.budgetTicket);
       child.openGate->fulfill();
       auto error = kj::runCatchingExceptions([&] {
@@ -622,10 +635,12 @@ void durableSqlGrant(unsigned mode) {
       if (mode != 3) { KJ_REQUIRE(!budgets.take(), "neither cancellation nor lost reply proves child budget release"); }
       else { KJ_REQUIRE(!parent->takeSql() && child.cancels == 0, "a parent return before ACK proves cancellation is unnecessary"); }
     }
+    }
     destination->retire();
     transport.reset();
   }
   timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
+  KJ_REQUIRE(retained.expired(), "owner shutdown must release a transport with an unacknowledged durable receipt");
   if (mode == 3) {
     auto returned = budgets.take(); KJ_REQUIRE(returned.has_value() && !budgets.take());
     parent->disconnect(); KJ_REQUIRE(!budgets.take());

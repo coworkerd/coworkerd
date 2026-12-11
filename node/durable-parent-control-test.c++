@@ -92,6 +92,11 @@ void budgetReturns() {
   auto reserved = returns.reserve("retained-across-retry", 1, 2, 3);
   KJ_REQUIRE(reserved.has_value());
   auto token = std::make_shared<ExecutionBudgetReturns::Token>(std::move(*reserved));
+  auto denied = std::make_shared<NativeExecutionByteBudget>(1);
+  auto shortage = kj::runCatchingExceptions([&] { parent.retain(token, denied); });
+  KJ_REQUIRE(shortage != kj::none && KJ_ASSERT_NONNULL(shortage).getType() == kj::Exception::Type::OVERLOADED);
+  empty(denied);
+  KJ_REQUIRE(!returns.take(), "capacity refusal must not prematurely return the caller's budget");
   const auto legacy = parent.allocateTicket();
   auto ids = std::async(std::launch::async, [&] {
     const auto a = parent.retain(token, memory), b = parent.retain(token, memory);

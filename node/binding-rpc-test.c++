@@ -111,12 +111,32 @@ void propsReservation() {
         "failed props reservation must retain neither bytes nor capabilities");
     copied = coworkerd::copyBindingProps(source.getRoot<capnp::AnyPointer>().asReader(), memory);
   }
-  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(coworkerd::NativeExecutionBytes::INGRESS)] >= 16384);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(coworkerd::NativeExecutionBytes::BINDING)] >= 16384);
   auto bytes = copied->getRoot<capnp::AnyPointer>().getAs<capnp::Data>();
   KJ_REQUIRE(bytes.size() == 16384 && std::all_of(bytes.begin(), bytes.end(), [](auto byte) { return byte == 0x5a; }));
   copied.reset();
   KJ_REQUIRE(memory->snapshot() == coworkerd::NativeExecutionByteBudget::Totals{},
       "props message lifetime must return its byte reservation exactly once");
 }
+void httpMetadataReservation() {
+  using namespace coworkerd;
+  auto table = kj::HttpHeaderTable::Builder().build();
+  kj::HttpHeaders headers(*table);
+  headers.add("X-Fixture", "owned-value");
+  auto memory = std::make_shared<NativeExecutionByteBudget>(8192);
+  auto denied = std::make_shared<NativeExecutionByteBudget>(4096);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    reserveBindingHttpMetadata(denied, "https://binding.test/path", headers);
+  }) != kj::none);
+  KJ_REQUIRE(denied->snapshot() == NativeExecutionByteBudget::Totals{});
+  {
+    auto credit = reserveBindingHttpMetadata(memory, "https://binding.test/path", headers);
+    const auto totals = memory->snapshot();
+    KJ_REQUIRE(totals[static_cast<size_t>(NativeExecutionBytes::BINDING)] ==
+        4096 + kj::StringPtr("https://binding.test/path").size() + 9 + 11 + 256);
+    KJ_REQUIRE(totals[static_cast<size_t>(NativeExecutionBytes::INGRESS)] == 0);
+  }
+  KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
+}
 }  // namespace
-int main() { propsReservation(); retainedCapability(false); retainedCapability(true); }
+int main() { httpMetadataReservation(); propsReservation(); retainedCapability(false); retainedCapability(true); }

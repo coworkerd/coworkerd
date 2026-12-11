@@ -8,7 +8,7 @@ namespace coworkerd {
 // Construct on an accepting event loop. KJ networks, parse promises, transports
 // and their caches never cross owners. CONTROL publishes only destination and
 // incarnation values. Zero remains reserved for the existing CONTROL adapter.
-class NativeExecutionOwner final {
+class NativeExecutionOwner final: private kj::TaskSet::ErrorHandler {
   struct Entry {
     std::shared_ptr<NativeExecutionTransport> transport;
     kj::Maybe<kj::ForkedPromise<void>> parsed;
@@ -22,17 +22,25 @@ public:
       uint64_t owner, std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, unsigned loopCount = 1)
       : network(network), timer(timer), deferredDeletes(deferredDeletes), owner(owner),
-        sockets(std::move(sockets)), memory(std::move(memory)) {
+        sockets(std::move(sockets)), memory(std::move(memory)), pendingAdmissions(*this) {
     KJ_REQUIRE(loopCount > 0);
     idleSessions = std::make_shared<NativeSessionIdleBudget>(this->sockets->limit / (2ull * loopCount));
     KJ_REQUIRE(owner != 0, "accepting execution owner must not alias CONTROL");
   }
   KJ_DISALLOW_COPY_AND_MOVE(NativeExecutionOwner);
+  ~NativeExecutionOwner() noexcept(false) { stop(); }
+  void stop() {
+    stopped = true;
+    pendingAdmissions.clear();
+    for (auto& [key, entry]: entries) entry->transport->retireSharedSessions();
+    entries.clear();
+  }
 
   kj::Promise<std::shared_ptr<NativeExecutionTransport>> get(
       std::shared_ptr<const ExecutionDestination> destination,
       std::shared_ptr<const ExecutionIncarnationPublication> incarnation) {
     KJ_REQUIRE(destination != nullptr && incarnation != nullptr);
+    KJ_REQUIRE(!stopped, "native execution owner stopped");
     collectRetired();
     const Key key{destination, incarnation};
     auto found = entries.find(key);
@@ -57,6 +65,7 @@ public:
       transport->sharedMemory = memory;
       transport->timer = &timer;
       transport->deferredDeletes = &deferredDeletes;
+      transport->pendingAdmissions = &pendingAdmissions;
       entry = std::make_shared<Entry>();
       entry->transport = transport;
       // No callback borrows this registry. A waiter can finish after its cache
@@ -88,6 +97,7 @@ public:
   }
   size_t size() const { return entries.size(); }
 private:
+  void taskFailed(kj::Exception&&) override {}
   kj::Network& network;
   kj::Timer& timer;
   kj::TaskSet& deferredDeletes;
@@ -96,6 +106,10 @@ private:
   const std::shared_ptr<NativeExecutionByteBudget> memory;
   std::shared_ptr<NativeSessionIdleBudget> idleSessions;
   std::map<Key, std::shared_ptr<Entry>> entries;
+  // Destroy receipt waiters before the cached transports. A transport cannot
+  // own a task that retains that same transport after the owner loop stops.
+  kj::TaskSet pendingAdmissions;
+  bool stopped = false;
 };
 
 }  // namespace coworkerd

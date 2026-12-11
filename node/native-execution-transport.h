@@ -113,7 +113,7 @@ public:
       // through the receipt, then leave the prepared event to its own owner.
       auto observed = kj::mv(refusal.promise).fork();
       KJ_REQUIRE(!pendingDurableAdmission || pendingAdmissions != nullptr);
-      auto& receiptTasks = pendingDurableAdmission ? *pendingAdmissions : tasks;
+      auto& receiptTasks = pendingAdmissions != nullptr ? *pendingAdmissions : tasks;
       receiptTasks.add(observed.addBranch().ignoreResult()
           .attach(kj::cp(dispatcher), std::move(pendingDurableAdmission)).catch_([](kj::Exception&&) {}));
       refusal.promise = observed.addBranch();

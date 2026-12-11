@@ -45,6 +45,7 @@ public:
     KJ_FAIL_REQUIRE("this preparation does not support an upgrade handoff");
   }
   virtual void withdrawUpgrade() { KJ_FAIL_REQUIRE("this preparation has no upgrade handoff"); }
+  virtual kj::Maybe<kj::Function<void()>> upgradeResponseComplete() { return kj::none; }
   virtual void rpcEvent(ExecutionRpcEvent, const std::string&, uint64_t) {
     KJ_FAIL_REQUIRE("this preparation does not support JS RPC");
   }

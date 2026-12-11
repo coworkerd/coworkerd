@@ -234,7 +234,8 @@ public:
   kj::Promise<void> handoffUpgrade(HandoffUpgradeContext context) override {
     KJ_REQUIRE(!failed && !completed && !upgradeHandedOff && context.getParams().hasHttp(),
         "execution cannot hand off HTTP ownership twice");
-    auto service = policy->handoffUpgrade(factory.capnpToKj(context.getParams().getHttp()));
+    auto service = policy->handoffUpgrade(factory.capnpToKj(
+        context.getParams().getHttp(), {}, policy->upgradeResponseComplete()));
     upgradeHandedOff = true;
     context.getResults().setHttp(factory.kjToCapnp(kj::mv(service)));
     return kj::READY_NOW;
@@ -399,6 +400,8 @@ public:
   kj::Promise<void> forward(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, kj::HttpService::Response& response) {
     KJ_REQUIRE(accepted && !consumed, "no accepted ingress execution or already consumed"); consumed = true;
+    std::shared_ptr<NativeExecutionByteCredit> bindingMetadata;
+    if (selected->binding) bindingMetadata = reserveBindingHttpMetadata(memory, url, headers);
     auto http = opened.dispatcher.getHttpServiceRequest().send();
     if (selected->binding && method == kj::HttpMethod::GET && headers.isWebSocket()) {
       KJ_DEFER(releaseRequest());
@@ -411,7 +414,8 @@ public:
       opened.sqlClientDisconnected = {};
       co_return co_await compatibility->request(method, url, headers, body, response);
     }
-    auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease);
+    auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease)
+        .attach(std::move(bindingMetadata));
     co_return co_await relayExecutionHttp(background, kj::mv(service), std::move(opened), lease, timer,
         method, selected->binding ? kj::str(url) : kj::str("http://", selected->host.c_str(), url),
         headers.clone(), body, response, policy->hooks());

@@ -61,7 +61,8 @@ public:
     KJ_REQUIRE(budget != nullptr);
     auto charge = std::make_unique<NativeExecutionByteCredit>(std::move(memory),
         NativeExecutionBytes::ATTEMPT, sizeof(Returned) + 256);
-    KJ_REQUIRE(charge->isAcquired(), "durable budget transfer memory");
+    if (!charge->isAcquired())
+      kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "durable budget transfer memory"));
     std::lock_guard lock(mutex);
     KJ_REQUIRE(connected && nextTicket != 0, "durable budget channel disconnected or ticket overflow");
     const auto ticket = nextTicket++;
