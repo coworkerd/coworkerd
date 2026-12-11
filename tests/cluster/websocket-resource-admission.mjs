@@ -86,8 +86,11 @@ export async function webSocketResourceAdmission(cluster, resource) {
       const accepted = descriptors.ingress + descriptors.binding + descriptors.egressClient;
       const fromReserve = Math.min(accepted, descriptors.acceptedStreamReserve);
       assert.equal(descriptors.acceptedFromReserve, fromReserve);
+      const peerSockets = (descriptors.peerInbound ?? 0) + (descriptors.peerOutbound ?? 0);
+      const peerFromReserve = Math.min(peerSockets, descriptors.peerSessionReserve ?? 0);
+      assert.equal(descriptors.peerFromReserve, peerFromReserve);
       assert.equal(descriptors.remaining,
-        Math.max(0, descriptors.limit - descriptors.native - accepted + fromReserve - descriptors.egressUpstream));
+        Math.max(0, descriptors.limit - descriptors.native - accepted + fromReserve - descriptors.egressUpstream - peerSockets + peerFromReserve));
       return state;
     }, { timeout: 5000 });
   }

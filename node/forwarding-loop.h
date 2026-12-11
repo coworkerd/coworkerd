@@ -1,7 +1,13 @@
 #pragma once
 
 #include "config.h"
+#include "member-directory.h"
 #include "native-resource-plan.h"
+#include "peer-auth.h"
+#include "peer-capabilities.h"
+#include "peer-execution.h"
+#include "peer-purpose-router.h"
+#include "peer-session-budget.h"
 #include "selected-ingress.h"
 #include "coworkerd.capnp.h"
 #include <capnp/compat/http-over-capnp.h>
@@ -11,7 +17,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,11 +30,25 @@ v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngr
     std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
     NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background);
 
+// Optional peer listener & outbound peer-session configuration for
+// ForwardingLoops. When omitted, ForwardingLoops handles only public ingress.
+struct ForwardingPeerConfig {
+  std::string peerListenAddress;
+  const MemberDirectoryPublication* memberDirectory = nullptr;
+  const PeerAuth* peerAuth = nullptr;
+  std::shared_ptr<PeerInboundSessionBudget> inboundBudget;
+  std::shared_ptr<PeerPurposeRouter> purposeRouter;
+  std::shared_ptr<PeerInvocationMailbox> peerInvocationMailbox;
+  std::function<v1::rpc::PeerControl::Client()> createPeerControl;
+  PeerCapabilities advertisedCapabilities = 0;
+};
+
 // Bootstrap for a private node-internal channel. Its server and factory stay
 // on CONTROL; the shared mailbox contains owned values only.
 v1::rpc::SelectedIngress::Client newSelectedIngressGateway(SelectedIngressOwner& gateway,
     capnp::HttpOverCapnpFactory& factory, std::shared_ptr<SelectedIngressMailbox> mailbox,
-    std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner = nullptr);
+    std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner = nullptr,
+    std::function<v1::rpc::PeerControl::Client()> createPeerControl = {});
 
 kj::Own<kj::ConnectionReceiver> newInvocationListener(kj::Own<kj::ConnectionReceiver> listener,
     std::optional<ServerConfig::TcpKeepalive> keepalive, kj::Timer& timer,
@@ -41,11 +63,15 @@ public:
       const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive,
       std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner = nullptr,
-      std::vector<std::string> bindingAddresses = {});
+      std::vector<std::string> bindingAddresses = {},
+      std::optional<ForwardingPeerConfig> peerConfig = std::nullopt);
   ~ForwardingLoops() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);
 
   uint16_t port() const { return boundPort; }
+  uint16_t peerPort() const { return boundPeerPort; }
+  uint64_t peerMessagesSent() const;
+  uint64_t peerMessagesReceived() const;
   kj::Promise<void> run(kj::Timer& timer);
   void beginDrain();
   void stopAccepting();
@@ -59,6 +85,7 @@ private:
   std::shared_ptr<SelectedIngressMailbox> mailbox;
   capnp::TwoPartyServer owner;
   uint16_t boundPort = 0;
+  uint16_t boundPeerPort = 0;
   std::atomic<bool> draining{false};
   std::vector<std::unique_ptr<Loop>> loops;
 };

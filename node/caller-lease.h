@@ -4,6 +4,7 @@
 #include <kj/debug.h>
 #include "request-lease.h"
 #include <cmath>
+#include <algorithm>
 #include <memory>
 
 namespace coworkerd {
@@ -19,7 +20,7 @@ struct CallerLeaseSnapshot {
 inline CallerLeaseSnapshot snapshotCallerLease(kj::Timer& timer, const RequestLease& lease) {
   if (!lease.isClosing()) return {};
   return {true, lease.wasAbandoned(), (timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS +
-      static_cast<int64_t>(lease.remainingMs() * 1000000)};
+      static_cast<int64_t>(std::clamp(lease.remainingMs(), 0.0, 30000.0) * 1000000)};
 }
 
 class CallerLeaseServer final: public v1::rpc::CallerLease::Server {
@@ -27,7 +28,7 @@ public:
   explicit CallerLeaseServer(std::shared_ptr<coworkerd::RequestLease> lease): lease(std::move(lease)) {}
   kj::Promise<void> waitForDrain(WaitForDrainContext context) override {
     return lease->whenClosing().then([context = kj::mv(context), lease = lease]() mutable {
-      context.getResults().setRemainingMs(lease->remainingMs());
+      context.getResults().setRemainingMs(std::clamp(lease->remainingMs(), 0.0, 30000.0));
       context.getResults().setAbandoned(lease->wasAbandoned());
     });
   }

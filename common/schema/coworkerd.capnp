@@ -1405,7 +1405,60 @@ interface IngressExecutionTransport {
       callerClosing :Bool, callerAbandoned :Bool, callerDeadlineNanos :Int64) -> () $Cxx.allowCancellation;
   # Only an existing remote/compatibility adapter consumes these capabilities.
   # A local grant leaves props entirely on the accepting owner.
-  fallbackProps @1 () -> (props :AnyPointer);
+  fallbackProps @2 () -> (props :AnyPointer);
+  openPeerAttempt @1 (ticket :UInt64, control :IngressExecutionControl) -> () $Cxx.allowCancellation;
+}
+
+struct PeerHeader {
+  name @0 :Text;
+  value @1 :Text;
+}
+
+struct PeerConnectChallenge {
+  keyTag @0 :Text;
+  target @1 :Text;
+  nonce @2 :Text;
+}
+
+interface PeerSessionFence $Cxx.allowCancellation {
+  # Resolves windowMs after the authenticating key leaves the key file.
+  # Registered synchronously on CONTROL during authorizeConnect so key
+  # retirement during handshake transit is never missed.
+  waitRetired @0 () -> ();
+}
+
+interface PeerExecutionControl {
+  watchExit @0 () -> () $Cxx.allowCancellation;
+  openFailure @1 (type :IngressExecutionControl.FailureType, detail :Text, code :Text)
+      -> (rejection :InvocationRejection);
+  runtimeFailure @2 (responseStatus :UInt16, type :IngressExecutionControl.FailureType,
+                     detail :Text, code :Text)
+      -> (http :HttpService);
+  finishHttp @3 () -> ();
+  cancelBeforeOpen @4 () -> (rejection :InvocationRejection);
+}
+
+# Node-internal only: on a private socket pair between a non-control loop and
+# CONTROL. Auth secrets, nonce replay state, and admission remain on CONTROL.
+interface PeerControl {
+  signConnect @0 (targetServerId :Text, capabilities :UInt64)
+      -> (signingGeneration :UInt64, headers :List(PeerHeader), challenge :PeerConnectChallenge);
+  verifyConnectResponse @1 (challenge :PeerConnectChallenge, headers :List(PeerHeader))
+      -> (capabilities :UInt64);
+  authorizeConnect @2 (host :Text, headers :List(PeerHeader))
+      -> (status :UInt16, authenticated :Bool, capabilities :UInt64,
+          responseHeaders :List(PeerHeader), fence :PeerSessionFence);
+  managementHttp @3 () -> (http :HttpService);
+  legacyPeer @4 (authenticated :Bool, capabilities :UInt64) -> (peer :PeerServer);
+  preparePeerInvocation @5 (ticket :UInt64, callerLease :CallerLease)
+      -> (outcome :PeerPreparationOutcome, rejection :InvocationRejection,
+          control :PeerExecutionControl) $Cxx.allowCancellation;
+  enum PeerPreparationOutcome {
+    rejected @0;
+    nativeGrant @1;
+    legacy @2;
+    capacity @3;
+  }
 }
 
 interface SelectedIngress {
@@ -1417,8 +1470,9 @@ interface SelectedIngress {
   # for that grant; the receiver waits for both before opening it. Compatibility
   # does no execution work and does not export a policy.
   prepare @2 (ticket :UInt64, transport :IngressExecutionTransport) -> (result :Preparation, http :HttpService, control :IngressExecutionControl) $Cxx.allowCancellation;
-  binding @3 (ticket :UInt64, transport :IngressExecutionTransport) -> (dispatcher :EventDispatcher) $Cxx.allowCancellation;
-  bindingFailure @4 (code :Text) -> ();
+  peerControl @3 () -> (peer :PeerControl);
+  binding @4 (ticket :UInt64, transport :IngressExecutionTransport) -> (dispatcher :EventDispatcher) $Cxx.allowCancellation;
+  bindingFailure @5 (code :Text) -> ();
   enum Preparation {
     compatibility @0;
     native @1;

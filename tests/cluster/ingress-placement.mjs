@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, json, request } from './cluster.mjs';
 
-async function checkIngressPlacement(cluster, enabled) {
+async function checkIngressPlacement(cluster, enabled, { acceptingLoops = 0 } = {}) {
   for (const node of cluster.nodes) {
     const state = await cluster.state(node);
     assert.ok(!('loadBand' in state.placement), 'retired band is absent from placement state');
@@ -42,10 +42,30 @@ async function checkIngressPlacement(cluster, enabled) {
   console.log(`Worker execution by ingress: ${JSON.stringify(executed)}`);
   const expected = Object.fromEntries(cluster.nodes.map(ingress => [ingress, home || ingress]));
   assert.deepEqual(executed, expected);
+  if (enabled && acceptingLoops > 0) {
+    const remoteCount = cluster.nodes.length - 1;
+    const homeState = await cluster.state(home);
+    assert.ok(homeState.processes.invocationDescriptors.peerInbound >= remoteCount,
+      `${home} must hold inbound peer sessions from forwarding ingresses: ${JSON.stringify(homeState.processes.invocationDescriptors)}`);
+    assert.ok(homeState.peerInbound.activeSessions >= remoteCount,
+      `${home} must report active inbound peer sessions: ${JSON.stringify(homeState.peerInbound)}`);
+    assert.equal(homeState.peerInbound.nativeGrants, remoteCount,
+      `${home} must deliver every plain forwarded request as a loop native grant: ${JSON.stringify(homeState.peerInbound)}`);
+    assert.equal(homeState.peerInbound.legacyFallbacks, 0,
+      `${home} must not fall back to CONTROL LEGACY for plain forwarded requests: ${JSON.stringify(homeState.peerInbound)}`);
+    assert.equal(homeState.receivedPeerInvocations, remoteCount,
+      `${home} must not handle plain forwarded requests via CONTROL directly: receivedPeerInvocations=${homeState.receivedPeerInvocations}`);
+    for (const ingress of cluster.nodes) {
+      if (ingress === home) continue;
+      const ingressState = await cluster.state(ingress);
+      assert.ok(ingressState.processes.invocationDescriptors.peerOutbound >= 1,
+        `${ingress} must hold an outbound loop peer session: ${JSON.stringify(ingressState.processes.invocationDescriptors)}`);
+    }
+  }
 }
 
 export const ingressPlacementDefault = cluster => checkIngressPlacement(cluster, false);
-export const ingressPlacementEnabled = cluster => checkIngressPlacement(cluster, true);
+export const ingressPlacementEnabled = (cluster, options) => checkIngressPlacement(cluster, true, options);
 
 async function placementWorker(cluster, { tenantName = 'ingress-saturation', source } = {}) {
   const tenant = await cluster.tenant(tenantName);

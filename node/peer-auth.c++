@@ -85,7 +85,7 @@ std::string connectCapabilitiesMessage(const PeerAuth::ConnectChallenge& challen
 std::string PeerAuth::Key::tag() const { return id + "@" + sha256Hex(secret).substr(0, 16); }
 
 PeerAuth::PeerAuth(const PeerAuthConfig& config, std::string serverId, kj::Timer& timer)
-    : config(config), serverId(std::move(serverId)), timer(timer) {
+    : config(config), serverId(std::move(serverId)), timer(timer), authEnabled(!config.keyFile.empty()) {
   if (config.keyFile.empty()) return;
   keys = load();
   signature = fileSignature();
@@ -168,7 +168,10 @@ void PeerAuth::apply(std::vector<Key> next) {
     if (found != retirements.end()) found->second.at = 0;
   }
   keys = std::move(next);
-  if (keys.front().tag() != previousSigning) ++generation;
+  if (keys.front().tag() != previousSigning) {
+    ++generation;
+    atomicGeneration.store(generation, std::memory_order_release);
+  }
 }
 
 PeerAuth::Verdict PeerAuth::verify(const kj::HttpHeaders& headers, kj::StringPtr method, kj::StringPtr path, std::string_view body) {
@@ -301,37 +304,48 @@ void PeerAuth::sessionRetired(const std::string& keyTag) {
             << jsonEscape(keyTag) << "\",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
 }
 
+bool PeerAuth::checkReload() {
+  if (!enabled()) return false;
+  if (auto current = fileSignature(); current != signature) {
+    signature = current;
+    try {
+      auto next = load();
+      apply(std::move(next));
+      ++reloads;
+      lastReloadError.clear();
+      std::cout << "[peer-auth] {\"serverId\":\"" << jsonEscape(serverId) << "\",\"event\":\"keys-reloaded\",\"keys\":[";
+      for (size_t i = 0; i < keys.size(); ++i) std::cout << (i ? "," : "") << "\"" << jsonEscape(keys[i].id) << "\"";
+      std::cout << "],\"signing\":\"" << jsonEscape(keys.front().id) << "\",\"signingGeneration\":" << generation
+                << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
+      return true;
+    } catch (const kj::Exception& error) {
+      // A bad edit keeps the keys in use: the cluster keeps working while the file is fixed.
+      ++reloadFailures;
+      lastReloadError = error.getDescription().cStr();
+      std::cout << "[peer-auth] {\"serverId\":\"" << jsonEscape(serverId) << "\",\"event\":\"reload-failed\",\"error\":\""
+                << jsonEscape(lastReloadError.substr(0, 400)) << "\",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
+    }
+  }
+  return false;
+}
+
+void PeerAuth::advanceRetirements() {
+  const double now = monotonicTimeMs();
+  for (auto it = retirements.begin(); it != retirements.end();) {
+    auto& retirement = it->second;
+    if (retirement.at != 0 && retirement.at <= now) {
+      if (retirement.fulfiller) retirement.fulfiller->fulfill();
+      it = retirements.erase(it);
+    } else ++it;
+  }
+}
+
 kj::Promise<void> PeerAuth::run() {
   if (!enabled()) co_await kj::Promise<void>(kj::NEVER_DONE);
   while (true) {
     co_await timer.afterDelay(RELOAD_CHECK_MS * kj::MILLISECONDS);
-    if (auto current = fileSignature(); current != signature) {
-      signature = current;
-      try {
-        auto next = load();
-        apply(std::move(next));
-        ++reloads;
-        lastReloadError.clear();
-        std::cout << "[peer-auth] {\"serverId\":\"" << jsonEscape(serverId) << "\",\"event\":\"keys-reloaded\",\"keys\":[";
-        for (size_t i = 0; i < keys.size(); ++i) std::cout << (i ? "," : "") << "\"" << jsonEscape(keys[i].id) << "\"";
-        std::cout << "],\"signing\":\"" << jsonEscape(keys.front().id) << "\",\"signingGeneration\":" << generation
-                  << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
-      } catch (const kj::Exception& error) {
-        // A bad edit keeps the keys in use: the cluster keeps working while the file is fixed.
-        ++reloadFailures;
-        lastReloadError = error.getDescription().cStr();
-        std::cout << "[peer-auth] {\"serverId\":\"" << jsonEscape(serverId) << "\",\"event\":\"reload-failed\",\"error\":\""
-                  << jsonEscape(lastReloadError.substr(0, 400)) << "\",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
-      }
-    }
-    const double now = monotonicTimeMs();
-    for (auto it = retirements.begin(); it != retirements.end();) {
-      auto& retirement = it->second;
-      if (retirement.at != 0 && retirement.at <= now) {
-        if (retirement.fulfiller) retirement.fulfiller->fulfill();
-        it = retirements.erase(it);
-      } else ++it;
-    }
+    checkReload();
+    advanceRetirements();
   }
 }
 

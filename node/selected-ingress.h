@@ -5,6 +5,7 @@
 #include "native-resource-plan.h"
 #include "execution-grant-handoff.h"
 #include "ingress-execution-control.h"
+#include "peer-execution.h"
 
 #include <kj/compat/http.h>
 #include <capnp/message.h>
@@ -85,6 +86,7 @@ struct SelectedIngressRequest {
   // Binding descriptors are owned metadata; native props stay on their loop.
   std::optional<std::string> binding;
   bool bindingRpc = false;
+  std::shared_ptr<RemotePeerAttemptMailbox> peerAttempts = std::make_shared<RemotePeerAttemptMailbox>();
 };
 
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
@@ -179,12 +181,17 @@ struct PreparedIngressHttp {
 struct PreparedIngressOpened {};
 using PreparedIngressResult = std::variant<PreparedIngressExecution, PreparedIngressHttp, PreparedIngressOpened>;
 
-// CONTROL invokes this once per local candidate and awaits native acceptance
-// before its existing placement policy commits, retries or replaces a process.
+// CONTROL invokes this once per candidate and awaits acceptance before its
+// placement policy commits, retries or replaces a process.
 class IngressAttemptOpener {
 public:
   virtual ~IngressAttemptOpener() noexcept(false) = default;
   virtual kj::Promise<void> open(PreparedIngressExecution execution) = 0;
+  virtual bool supportsPeerAttempts() const { return false; }
+  virtual kj::Promise<RemotePeerAttemptResult> openPeer(
+      RemotePeerAttempt, kj::Own<IngressExecutionPolicy>) {
+    KJ_UNIMPLEMENTED("peer attempts not supported by this opener");
+  }
 };
 
 // The Binding preparation shares the same grant and per-candidate opener.
@@ -234,6 +241,10 @@ public:
   }
   // Called only on the control owner, including the final drain flush.
   virtual void observeForwardingRefusals(uint64_t count) = 0;
+  virtual void observePeerForwardingRefusals(uint64_t ingressCount, uint64_t bindingCount) {
+    (void)ingressCount;
+    (void)bindingCount;
+  }
   virtual kj::Promise<void> requestSelected(std::shared_ptr<const SelectedIngressRequest> selected,
       kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) = 0;

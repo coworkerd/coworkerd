@@ -2,6 +2,7 @@
 
 #include "peer-capabilities.h"
 #include "execution-incarnation.h"
+#include "member-directory.h"
 
 #include "config.h"
 #include "object-state.h"
@@ -257,6 +258,7 @@ public:
   Membership& operator=(const Membership&) = delete;
   virtual ~Membership() noexcept(false) { incarnation->clear(); }
   std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnation() const { return incarnation; }
+  const MemberDirectoryPublication& memberDirectoryPublication() const { return directory; }
   virtual const MembershipView& view() const = 0;
   virtual kj::Promise<void> start() = 0;
   virtual kj::Promise<void> run() = 0;
@@ -300,9 +302,11 @@ public:
   virtual void onLease(std::function<void(uint64_t epoch, bool lost)> callback) {}
 protected:
   void publishExecutionIncarnation(std::string epoch) { incarnation->publish(std::move(epoch)); }
+  void publishMemberDirectory(const MembershipView& view) { directory.publishView(view); }
 private:
   const std::shared_ptr<ExecutionIncarnationPublication> incarnation =
       std::make_shared<ExecutionIncarnationPublication>();
+  MemberDirectoryPublication directory;
 };
 
 kj::Own<Membership> newMembership(
