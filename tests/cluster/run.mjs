@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
   webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
+import { configureControlPlaneAddresses, controlPlaneAddresses } from './control-plane-addresses.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementHopLimit, ingressPlacementSaturation, ingressPlacementAllBusy,
   ingressPlacementUnrelatedStreams, placementHoldBudget, placementHoldWorker,
@@ -187,6 +188,11 @@ function defaultSuites() {
     { selected: [['egress-shared-resources', cluster => egressLimits(cluster, true)]],
       options: { configureNode: configureEgressLimits,
         nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
+    { selected: [['control-plane-addresses', controlPlaneAddresses]], options: {
+      publishPeerPorts: true,
+      membership: { ttlSeconds: 15, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 1000 },
+      configureNode: configureControlPlaneAddresses,
+    } },
     { selected: [['dispatch-generation', dispatchGeneration]], options: {
       singleNode: true, platformFixture: () => [],
       nodeEnvironment: () => ({ COWORKERD_TEST_DISPATCH_GENERATION: dispatchGenerationWorker }),

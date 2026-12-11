@@ -21,6 +21,7 @@
 #include <kj/async-io.h>
 #include <kj/async-unix.h>
 #include <kj/compat/http.h>
+#include <openssl/rand.h>
 #include <openssl/sha.h>
 
 #include <algorithm>
@@ -930,17 +931,6 @@ public:
   // The deletions' deferred cleanups that are due (deployment-tool.c++ controlSweepCleanup): "" when none was.
   kj::Promise<std::string> sweep() { return coworkerd::controlSweepCleanup(context); }
 
-  // This control plane's own addresses for every member's cluster set (POST /__coworkerd/control-plane: node/main.c++,
-  // ControlPlaneAddresses), so that tenant code on no node can reach this API whatever its egress rules allow. A
-  // member that does not answer gets the next announcement.
-  kj::Promise<void> announce(std::string body) {
-    std::vector<Member> list;
-    try { list = co_await members(); } catch (const kj::Exception&) { co_return; }
-    kj::Vector<kj::Promise<void>> pending;
-    for (const auto& member : list) pending.add(post("http://" + member.address + "/__coworkerd/control-plane", body));
-    co_await kj::joinPromises(pending.releaseAsArray());
-  }
-
 private:
   // A POST whose answer the caller reads (the SQL statements): the status and the body, or why it did not answer.
   kj::Promise<Fetched> ask(std::string address, std::string path, std::string body,
@@ -986,24 +976,6 @@ private:
       result.error = cleanReason(error.getDescription().cStr());
     }
     co_return result;
-  }
-
-  kj::Promise<void> post(std::string url, std::string body) {
-    try {
-      auto client = kj::newHttpClient(timer, headerTable, network, kj::none);
-      kj::HttpHeaders headers(headerTable);
-      headers.setPtr(kj::HttpHeaderId::CONNECTION, "close");
-      headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
-      if (!settings.token.empty()) headers.addPtr("Authorization", kj::str("Bearer ", settings.token.c_str()));
-      auto call = client->request(kj::HttpMethod::POST, url.c_str(), headers, body.size());
-      auto work = [&]() -> kj::Promise<void> {
-        co_await call.body->write(kj::arrayPtr(body.data(), body.size()).asBytes());
-        call.body = nullptr;
-        auto answer = co_await call.response;
-        co_await answer.body->readAllText(64 * 1024);
-      };
-      co_await timer.timeoutAfter(settings.serverTimeoutMs * kj::MILLISECONDS, work());
-    } catch (const kj::Exception&) {}
   }
 
   static std::string pick(capnp::JsonValue::Reader object, std::initializer_list<const char*> names,
@@ -1536,8 +1508,8 @@ private:
   coworkerd::DatabaseTimeTravel timeTravel;
 };
 
-// What this control plane announces as its own addresses (ControlService::announce): its listen address's host, or
-// every address of this host when it listens on all of them.
+// What this control plane registers as its own addresses in the object store (members/control-plane-<id>): its listen
+// address's host, or every address of this host when it listens on all of them.
 std::vector<std::string> controlAddresses(const std::string& listenAddress) {
   auto host = listenAddress.substr(0, listenAddress.rfind(':'));
   if (host.starts_with('[') && host.ends_with(']')) host = host.substr(1, host.size() - 2);
@@ -1614,12 +1586,56 @@ kj::Promise<void> usageCleanupForever(coworkerd::ObjectStore& storage, kj::Timer
   }
 }
 
-// Every member hears this control plane's addresses at startup and every ANNOUNCE_MS after.
-constexpr uint32_t ANNOUNCE_MS = 10000;
-kj::Promise<void> announceForever(ControlService& service, kj::Timer& timer, std::string body) {
+// This control plane renews its own address registration in the object store (members/control-plane-<id>) every
+// CONTROL_PLANE_RENEW_MS so nodes keep its addresses in their cluster egress deny set.
+constexpr uint32_t CONTROL_PLANE_RENEW_MS = 10000;
+kj::Promise<void> renewControlPlaneForever(coworkerd::ObjectStore& storage, kj::Timer& timer, std::string key,
+    std::string body) {
+  uint64_t failures = 0;
   for (;;) {
-    co_await service.announce(body);
-    co_await timer.afterDelay(ANNOUNCE_MS * kj::MILLISECONDS);
+    co_await timer.afterDelay(CONTROL_PLANE_RENEW_MS * kj::MILLISECONDS);
+    std::string failure;
+    try {
+      co_await timer.timeoutAfter(CONTROL_PLANE_RENEW_MS * kj::MILLISECONDS, storage.put(key, body));
+      failures = 0;
+      continue;
+    } catch (const kj::Exception& error) {
+      failure = cleanReason(error.getDescription().cStr());
+    }
+    ++failures;
+    if (failures == 1 || failures % 60 == 0)
+      std::cout << "[control] {\"event\":\"registration-renew-failed\",\"key\":\"" << jsonEscape(key)
+                << "\",\"failures\":" << failures << ",\"reason\":\"" << jsonEscape(failure) << "\"}" << std::endl;
+  }
+}
+
+// Stale control-plane address registrations left by crashed instances are removed once far past expiry (24 hours by
+// the store's clock), at startup and once an hour after.
+constexpr uint64_t CONTROL_PLANE_PRUNE_INTERVAL_MS = 3600000;
+kj::Promise<void> pruneControlPlanesForever(coworkerd::ObjectStore& storage, kj::Timer& timer, std::string ownKey) {
+  for (;;) {
+    uint64_t pruned = 0;
+    std::string failure;
+    try {
+      auto listing = co_await timer.timeoutAfter(10 * kj::SECONDS,
+          storage.list(coworkerd::CONTROL_PLANE_KEY_PREFIX));
+      for (const auto& listed : coworkerd::readControlPlaneListing(listing)) {
+        if (listed.key == ownKey || listed.pageDateUnixMs == 0 || listed.lastModifiedUnixMs == 0) continue;
+        const int64_t ageMs = static_cast<int64_t>(listed.pageDateUnixMs) -
+            static_cast<int64_t>(listed.lastModifiedUnixMs);
+        if (ageMs <= static_cast<int64_t>(coworkerd::CONTROL_PLANE_PRUNE_AGE_MS)) continue;
+        co_await timer.timeoutAfter(5 * kj::SECONDS, storage.remove(listed.key));
+        ++pruned;
+      }
+    } catch (const kj::Exception& error) {
+      failure = cleanReason(error.getDescription().cStr());
+    }
+    if (pruned > 0 || !failure.empty()) {
+      std::cout << "[control] {\"event\":\"control-plane-prune\",\"pruned\":" << pruned
+                << (failure.empty() ? std::string() : ",\"reason\":\"" + jsonEscape(failure) + "\"")
+                << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
+    }
+    co_await timer.afterDelay(CONTROL_PLANE_PRUNE_INTERVAL_MS * kj::MILLISECONDS);
   }
 }
 
@@ -1750,18 +1766,50 @@ int runControlPlane(const std::vector<std::string>& args) {
             << settings.pollIntervalMs << ",\"secretsKeyFile\":\"" << jsonEscape(settings.secretsKeyFile) << "\",\"secretsKeySource\":\""
             << settings.secretsKeySource << "\",\"secretsKey\":\"" << state.secretsKey()->fingerprint() << "\",\"state\":" << state.json()
             << "}}" << std::endl;
+  std::string registrationId;
+  {
+    std::array<unsigned char, 16> random{};
+    KJ_REQUIRE(RAND_bytes(random.data(), random.size()) == 1, "cannot name this control plane's registration");
+    constexpr const char* HEX = "0123456789abcdef";
+    registrationId.reserve(32);
+    for (auto byte : random) { registrationId += HEX[byte >> 4]; registrationId += HEX[byte & 15]; }
+  }
+  const auto announced = controlAddresses(settings.listenAddress);
+  const auto registrationKey = coworkerd::controlPlaneRegistrationKey(registrationId);
+  const auto registrationBody = coworkerd::controlPlaneRecordJson({settings.instance, announced});
+  {
+    const auto started = monotonicTimeMs();
+    for (;;) {
+      std::string reason;
+      try {
+        timer.timeoutAfter(std::min<uint32_t>(settings.startupTimeoutMs, 5000) * kj::MILLISECONDS,
+            storage.put(registrationKey, registrationBody)).wait(io.waitScope);
+        break;
+      } catch (const kj::Exception& error) {
+        reason = error.getDescription().cStr();
+      }
+      KJ_REQUIRE(monotonicTimeMs() - started < settings.startupTimeoutMs,
+          "the control plane's addresses cannot be registered in the object store",
+          settings.storage.endpoint.c_str(), cleanReason(reason).c_str());
+      timer.afterDelay(250 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+  }
+  std::cout << "[control] {\"event\":\"register\",\"key\":\"" << jsonEscape(registrationKey) << "\",\"addresses\":[";
+  for (size_t i = 0; i < announced.size(); ++i) std::cout << (i ? ",\"" : "\"") << jsonEscape(announced[i]) << "\"";
+  std::cout << "]}" << std::endl;
   std::cout << "[control] ready http=" << settings.listenAddress << std::endl;
   auto stop = shutdown.next(io.unixEventPort);
-  const auto announced = controlAddresses(settings.listenAddress);
-  std::string body = "{\"instance\":\"" + jsonEscape(settings.instance) + "\",\"addresses\":[";
-  for (size_t i = 0; i < announced.size(); ++i) body += (i ? ",\"" : "\"") + jsonEscape(announced[i]) + "\"";
-  body += "]}";
-  std::cout << "[control] {\"event\":\"announce\",\"addresses\":" << body.substr(body.find('[')) << std::endl;
   server.listenHttp(*listener).exclusiveJoin(stop.ignoreResult()).exclusiveJoin(runLogClock(timer))
-      .exclusiveJoin(announceForever(service, timer, std::move(body)))
+      .exclusiveJoin(renewControlPlaneForever(storage, timer, registrationKey, registrationBody))
+      .exclusiveJoin(pruneControlPlanesForever(storage, timer, registrationKey))
       .exclusiveJoin(pollForever(state, timer, settings.pollIntervalMs))
       .exclusiveJoin(usageCleanupForever(storage, timer, settings.usageRetentionHours))
       .exclusiveJoin(sweepForever(service, timer, settings.cleanupGraceMs)).wait(io.waitScope);
+  try {
+    timer.timeoutAfter(2 * kj::SECONDS, storage.remove(registrationKey)).wait(io.waitScope);
+  } catch (const kj::Exception& error) {
+    std::cerr << "[control] registration removal failed: " << cleanReason(error.getDescription().cStr()) << std::endl;
+  }
   std::cout << "[control] {\"event\":\"stopped\"}" << std::endl;
   return 0;
 }

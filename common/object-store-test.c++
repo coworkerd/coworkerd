@@ -1,5 +1,6 @@
 // The object store client's kept-alive connections against a store of the test's own: a loopback HTTP/1.1 server that
 // numbers its connections and answers, drops, holds, delays or closes each request as the case says.
+#include "object-state.h"
 #include "object-store.h"
 
 #include <kj/debug.h>
@@ -1021,6 +1022,190 @@ void heartbeat() {
   KJ_REQUIRE(json.find("\"heartbeatConnections\":{\"inUse\":0,\"idle\":2,\"created\":2,") != std::string::npos, json.c_str());
 }
 
+void controlPlaneAddresses() {
+  auto io = kj::setupAsyncIo();
+  auto run = [&](kj::Promise<void> p) { p.wait(io.waitScope); };
+
+  // Key parsing and member listing separation: control-plane keys are single-segment under members/ and do not count
+  // as ignored member keys.
+  KJ_REQUIRE(controlPlaneRegistrationKey("abc123") == "members/control-plane-abc123");
+  KJ_REQUIRE(parseControlPlaneKey("members/control-plane-abc123") == std::optional<std::string>("abc123"));
+  KJ_REQUIRE(!parseControlPlaneKey("members/control-plane-"));
+  KJ_REQUIRE(!parseControlPlaneKey("members/control-plane-a/b"));
+  KJ_REQUIRE(!parseControlPlaneKey("members/control-plane-.."));
+  KJ_REQUIRE(!parseControlPlaneKey("members/node-1/00000000000000000001"));
+  {
+    ObjectListing mixed;
+    mixed.dateUnixMs = 1000000;
+    mixed.objects.push_back({"members/control-plane-cp1", 1000000, "\"e1\"", 40, 1000000});
+    mixed.objects.push_back({"members/node-1/00000000000000000001", 1000000, "\"m1\"", 100, 1000000});
+    mixed.objects.push_back({"members/unknown", 1000000, "\"u1\"", 10, 1000000});
+    uint64_t ignored = 0;
+    auto nodes = readMemberListing(mixed, &ignored);
+    KJ_REQUIRE(nodes.size() == 1 && nodes.contains("node-1") && ignored == 1, ignored);
+    auto cps = readControlPlaneListing(mixed);
+    KJ_REQUIRE(cps.size() == 1 && cps[0].id == "cp1");
+  }
+
+  // Record encoding/parsing, IPv6 bracketing, and malformed-body rejection.
+  {
+    const auto encoded = controlPlaneRecordJson({"apiserver:1", {"10.0.0.5", "2001:db8::1", "[2001:db8::2]"}});
+    KJ_REQUIRE(encoded == "{\"instance\":\"apiserver:1\",\"addresses\":[\"10.0.0.5\",\"2001:db8::1\",\"[2001:db8::2]\"]}",
+        encoded.c_str());
+    auto parsed = parseControlPlaneRecord(encoded);
+    KJ_REQUIRE(parsed.has_value() && parsed->instance == "apiserver:1" && parsed->addresses.size() == 3);
+    KJ_REQUIRE(parsed->addresses[0] == "10.0.0.5" && parsed->addresses[1] == "[2001:db8::1]" &&
+        parsed->addresses[2] == "[2001:db8::2]");
+    KJ_REQUIRE(!parseControlPlaneRecord("not-json"));
+    KJ_REQUIRE(!parseControlPlaneRecord("{\"instance\":\"\",\"addresses\":[]}"));
+    KJ_REQUIRE(!parseControlPlaneRecord("{\"instance\":\"ok\",\"addresses\":[\"bad host\"]}"));
+    KJ_REQUIRE(!parseControlPlaneRecord("{\"instance\":\"ok\",\"addresses\":\"10.0.0.1\"}"));
+    std::vector<std::string> tooMany(CONTROL_PLANE_MAX_ADDRESSES + 1, "10.0.0.1");
+    KJ_REQUIRE(!parseControlPlaneRecord(controlPlaneRecordJson({"ok", tooMany})));
+    KJ_REQUIRE(!parseControlPlaneRecord(std::string(16 * 1024 + 1, ' ')));
+  }
+
+  // Controlled-clock outage > 10-minute expiry: addresses are never missing from the set during the outage or on the
+  // first listings back; expired entries are dropped only after listings succeed continuously for 30 s.
+  {
+    ControlPlaneDirectory dir;
+    std::map<std::string, std::string> bodies = {
+      {controlPlaneRegistrationKey("cp-live"), controlPlaneRecordJson({"cp-live:1", {"10.0.0.10"}})},
+      {controlPlaneRegistrationKey("cp-dead"), controlPlaneRecordJson({"cp-dead:2", {"10.0.0.11"}})},
+    };
+    auto fetcher = [&](const std::string& key) -> kj::Promise<ControlPlaneFetchResult> {
+      auto found = bodies.find(key);
+      if (found == bodies.end()) return ControlPlaneFetchResult{false, true, {}, "404"};
+      return ControlPlaneFetchResult{true, false, found->second, {}};
+    };
+    auto makeListing = [](uint64_t dateMs, std::vector<ListedObject> objs) {
+      ObjectListing l;
+      l.dateUnixMs = dateMs;
+      for (auto& o : objs) { o.pageDateUnixMs = dateMs; l.objects.push_back(std::move(o)); }
+      return l;
+    };
+    auto hasEndpoint = [](const std::vector<std::string>& eps, const std::string& target) {
+      return std::find(eps.begin(), eps.end(), target) != eps.end();
+    };
+
+    const uint64_t t0 = 1'000'000;
+    run(dir.apply(makeListing(t0, {
+      {controlPlaneRegistrationKey("cp-live"), t0, "\"e-live\"", 40, 0},
+      {controlPlaneRegistrationKey("cp-dead"), t0, "\"e-dead\"", 40, 0},
+    }), 0.0, fetcher));
+    KJ_REQUIRE(dir.readsCount() == 2 && dir.entries().size() == 2);
+    KJ_REQUIRE(hasEndpoint(dir.endpoints(), "10.0.0.10") && hasEndpoint(dir.endpoints(), "10.0.0.11"));
+
+    // Repeated listing with unchanged ETags performs 0 extra GETs.
+    run(dir.apply(makeListing(t0 + 35'000, {
+      {controlPlaneRegistrationKey("cp-live"), t0 + 30'000, "\"e-live\"", 40, 0},
+      {controlPlaneRegistrationKey("cp-dead"), t0 + 30'000, "\"e-dead\"", 40, 0},
+    }), 35'000.0, fetcher));
+    KJ_REQUIRE(dir.readsCount() == 2 && dir.canDropExpired(35'000.0));
+
+    // Store outage lasting 15 minutes (> 10 min expiry): listing failures keep the set intact and advance age in json().
+    dir.noteListingFailure();
+    KJ_REQUIRE(dir.entries().size() == 2 && !dir.canDropExpired(935'000.0));
+    KJ_REQUIRE(hasEndpoint(dir.endpoints(), "10.0.0.10") && hasEndpoint(dir.endpoints(), "10.0.0.11"));
+    const auto outageJson = dir.json(935'000.0);
+    KJ_REQUIRE(outageJson.find("\"ageMs\":905000") != std::string::npos, outageJson.c_str());
+
+    // Store returns after 15 minutes (age = 905 s > 600 s expiry): both registrations look expired, but neither is
+    // dropped on the first listing back because continuous listing grace (30 s) has just restarted.
+    const uint64_t tBack = t0 + 935'000;
+    run(dir.apply(makeListing(tBack, {
+      {controlPlaneRegistrationKey("cp-live"), t0 + 30'000, "\"e-live\"", 40, 0},
+      {controlPlaneRegistrationKey("cp-dead"), t0 + 30'000, "\"e-dead\"", 40, 0},
+    }), 935'000.0, fetcher));
+    KJ_REQUIRE(dir.readsCount() == 2);
+    KJ_REQUIRE(hasEndpoint(dir.endpoints(), "10.0.0.10") && hasEndpoint(dir.endpoints(), "10.0.0.11"));
+
+    // 10 s after recovery: cp-live renews, cp-dead does not. Still within 30 s grace so both stay.
+    run(dir.apply(makeListing(tBack + 10'000, {
+      {controlPlaneRegistrationKey("cp-live"), tBack + 8'000, "\"e-live\"", 40, 0},
+      {controlPlaneRegistrationKey("cp-dead"), t0 + 30'000, "\"e-dead\"", 40, 0},
+    }), 945'000.0, fetcher));
+    KJ_REQUIRE(hasEndpoint(dir.endpoints(), "10.0.0.10") && hasEndpoint(dir.endpoints(), "10.0.0.11"));
+
+    // 29.9 s after recovery: still within grace.
+    run(dir.apply(makeListing(tBack + 29'900, {
+      {controlPlaneRegistrationKey("cp-live"), tBack + 28'000, "\"e-live\"", 40, 0},
+      {controlPlaneRegistrationKey("cp-dead"), t0 + 30'000, "\"e-dead\"", 40, 0},
+    }), 964'900.0, fetcher));
+    KJ_REQUIRE(hasEndpoint(dir.endpoints(), "10.0.0.10") && hasEndpoint(dir.endpoints(), "10.0.0.11"));
+
+    // 30 s after recovery: continuous grace elapsed -> cp-live stays (renewed), cp-dead is dropped (still expired).
+    run(dir.apply(makeListing(tBack + 30'000, {
+      {controlPlaneRegistrationKey("cp-live"), tBack + 28'000, "\"e-live\"", 40, 0},
+      {controlPlaneRegistrationKey("cp-dead"), t0 + 30'000, "\"e-dead\"", 40, 0},
+    }), 965'000.0, fetcher));
+    KJ_REQUIRE(dir.entries().size() == 1);
+    KJ_REQUIRE(hasEndpoint(dir.endpoints(), "10.0.0.10") && !hasEndpoint(dir.endpoints(), "10.0.0.11"));
+
+    // Fresh node starting immediately after a >10 min outage also keeps expired entries for its first 30 s.
+    ControlPlaneDirectory fresh;
+    run(fresh.apply(makeListing(tBack, {
+      {controlPlaneRegistrationKey("cp-live"), t0 + 30'000, "\"e-live\"", 40, 0},
+      {controlPlaneRegistrationKey("cp-dead"), t0 + 30'000, "\"e-dead\"", 40, 0},
+    }), 1'000.0, fetcher));
+    KJ_REQUIRE(fresh.entries().size() == 2);
+    run(fresh.apply(makeListing(tBack + 30'000, {
+      {controlPlaneRegistrationKey("cp-live"), tBack + 28'000, "\"e-live\"", 40, 0},
+      {controlPlaneRegistrationKey("cp-dead"), t0 + 30'000, "\"e-dead\"", 40, 0},
+    }), 31'000.0, fetcher));
+    KJ_REQUIRE(fresh.entries().size() == 1 && hasEndpoint(fresh.endpoints(), "10.0.0.10"));
+
+    // Failed GET on a changed registration keeps the existing entry and retries on the next listing.
+    bool failGet = true;
+    bodies[controlPlaneRegistrationKey("cp-live")] = controlPlaneRecordJson({"cp-live:1", {"10.0.0.99"}});
+    auto flakyFetch = [&](const std::string& key) -> kj::Promise<ControlPlaneFetchResult> {
+      if (failGet) return ControlPlaneFetchResult{false, false, {}, "HTTP 503"};
+      return fetcher(key);
+    };
+    run(dir.apply(makeListing(tBack + 40'000, {
+      {controlPlaneRegistrationKey("cp-live"), tBack + 39'000, "\"e-live-2\"", 40, 0},
+    }), 975'000.0, flakyFetch));
+    KJ_REQUIRE(dir.readFailuresCount() == 1 && dir.entries().size() == 1);
+    KJ_REQUIRE(hasEndpoint(dir.endpoints(), "10.0.0.10") && !hasEndpoint(dir.endpoints(), "10.0.0.99"));
+    failGet = false;
+    run(dir.apply(makeListing(tBack + 50'000, {
+      {controlPlaneRegistrationKey("cp-live"), tBack + 49'000, "\"e-live-2\"", 40, 0},
+    }), 985'000.0, flakyFetch));
+    KJ_REQUIRE(hasEndpoint(dir.endpoints(), "10.0.0.99") && !hasEndpoint(dir.endpoints(), "10.0.0.10"));
+  }
+
+  // 16-entry bound (most recently renewed win) and malformed-body refusal without consuming a slot.
+  {
+    ControlPlaneDirectory bounded;
+    std::map<std::string, std::string> bodies;
+    ObjectListing listing;
+    listing.dateUnixMs = 5'000'000;
+    for (int i = 1; i <= 20; ++i) {
+      const auto id = std::string("cp") + (i < 10 ? "0" : "") + std::to_string(i);
+      const auto key = controlPlaneRegistrationKey(id);
+      bodies[key] = controlPlaneRecordJson({id + ":1", {"10.1.0." + std::to_string(i)}});
+      listing.objects.push_back({key, 5'000'000 - uint64_t(21 - i) * 1000, "\"e" + id + "\"", 40, 5'000'000});
+    }
+    const auto badKey = controlPlaneRegistrationKey("cp99-bad");
+    bodies[badKey] = "{malformed";
+    listing.objects.push_back({badKey, 5'000'000, "\"ebad\"", 10, 5'000'000});
+    run(bounded.apply(listing, 0.0, [&](const std::string& key) -> kj::Promise<ControlPlaneFetchResult> {
+      return ControlPlaneFetchResult{true, false, bodies.at(key), {}};
+    }));
+    KJ_REQUIRE(bounded.refusedCount() == 1, bounded.refusedCount());
+    KJ_REQUIRE(bounded.entries().size() == CONTROL_PLANE_MAX_INSTANCES, bounded.entries().size());
+    // cp05..cp20 are the 16 most recently renewed valid entries; cp01..cp04 are excluded.
+    for (int i = 1; i <= 4; ++i) {
+      const auto id = std::string("cp0") + std::to_string(i);
+      KJ_REQUIRE(!bounded.entries().contains(id), id.c_str());
+    }
+    for (int i = 5; i <= 20; ++i) {
+      const auto id = std::string("cp") + (i < 10 ? "0" : "") + std::to_string(i);
+      KJ_REQUIRE(bounded.entries().contains(id), id.c_str());
+    }
+  }
+}
+
 }  // namespace
 }  // namespace coworkerd
 
@@ -1043,6 +1228,7 @@ int main(int argc, char** argv) {
     else if (label == "limits") limits();
     else if (label == "heartbeat") heartbeat();
     else if (label == "extra-answer") extraAnswer();
+    else if (label == "control-plane-addresses") controlPlaneAddresses();
     else KJ_FAIL_REQUIRE("unknown object store test case", argv[1]);
   } catch (const kj::Exception& error) {
     std::cerr << error.getDescription().cStr() << '\n';

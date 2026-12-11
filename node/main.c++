@@ -7691,80 +7691,6 @@ private:
   const coworkerd::PeerCapabilities peerCapabilities;  // negotiated for this incoming session
 };
 
-// The control plane's own addresses, as every control plane announces them to every member (POST
-// /__coworkerd/control-plane on the peer listener, with the management token, every few seconds): they join the
-// cluster's addresses, which tenant code cannot reach whatever its egress rules allow -- with nothing to configure
-// (egress.clusterAddresses remains for what no one announces). At most 16 instances of 64 addresses each; an instance
-// that stopped announcing is forgotten after ten minutes.
-class ControlPlaneAddresses final {
-public:
-  // {"instance":"<host:pid>","addresses":["<IP address or host name>",...]}; the answer for the control plane.
-  std::string announce(const std::string& body) {
-    std::string instance;
-    std::vector<std::string> addresses;
-    try {
-      capnp::MallocMessageBuilder message;
-      auto json = message.initRoot<capnp::JsonValue>();
-      capnp::JsonCodec().decodeRaw(kj::arrayPtr(body.data(), body.size()), json);
-      instance = coworkerd::json::text(json, "instance");
-      auto list = coworkerd::json::field(json, "addresses");
-      KJ_REQUIRE(list.isArray() && list.getArray().size() <= 64, "addresses");
-      for (auto entry : list.getArray()) {
-        KJ_REQUIRE(entry.isString(), "address");
-        auto value = std::string(entry.getString().cStr());
-        KJ_REQUIRE(!value.empty() && value.size() <= 255 && std::all_of(value.begin(), value.end(), [](char c) {
-          return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':' ||
-              c == '[' || c == ']';
-        }), "address");
-        // An IPv6 address in brackets, as the egress policy reads HOST[:PORT] entries.
-        if (value.find(':') != std::string::npos && !value.starts_with('[')) value = "[" + value + "]";
-        addresses.push_back(std::move(value));
-      }
-      KJ_REQUIRE(!instance.empty() && instance.size() <= 128, "instance");
-    } catch (const kj::Exception&) {
-      ++refused;
-      return "{\"ok\":false,\"reason\":\"the body is {\\\"instance\\\",\\\"addresses\\\":[...]} of at most 64 addresses\"}";
-    }
-    expire();
-    if (!instances.contains(instance) && instances.size() >= 16) instances.erase(oldest());
-    instances[instance] = {std::move(addresses), monotonicTimeMs()};
-    ++announcements;
-    return "{\"ok\":true,\"addresses\":" + std::to_string(instances[instance].addresses.size()) + "}";
-  }
-  std::vector<std::string> endpoints() {
-    expire();
-    std::vector<std::string> out;
-    for (const auto& [instance, entry] : instances) out.insert(out.end(), entry.addresses.begin(), entry.addresses.end());
-    return out;
-  }
-  std::string json() {
-    expire();
-    std::string out = "{\"announcements\":" + std::to_string(announcements) + ",\"refused\":" + std::to_string(refused) + ",\"instances\":[";
-    size_t index = 0;
-    for (const auto& [instance, entry] : instances) {
-      out += std::string(index++ ? "," : "") + "{\"instance\":\"" + jsonEscape(instance) + "\",\"addresses\":[";
-      for (size_t i = 0; i < entry.addresses.size(); ++i) out += (i ? ",\"" : "\"") + jsonEscape(entry.addresses[i]) + "\"";
-      out += "],\"seenMsAgo\":" + std::to_string(static_cast<uint64_t>(monotonicTimeMs() - entry.seenAtMs)) + "}";
-    }
-    return out + "]}";
-  }
-
-private:
-  struct Entry { std::vector<std::string> addresses; double seenAtMs = 0; };
-  static constexpr double FORGET_MS = 10 * 60 * 1000;
-  void expire() {
-    const auto now = monotonicTimeMs();
-    std::erase_if(instances, [&](const auto& entry) { return now - entry.second.seenAtMs > FORGET_MS; });
-  }
-  std::string oldest() const {
-    auto found = std::min_element(instances.begin(), instances.end(),
-        [](const auto& a, const auto& b) { return a.second.seenAtMs < b.second.seenAtMs; });
-    return found->first;
-  }
-  std::map<std::string, Entry> instances;
-  uint64_t announcements = 0, refused = 0;
-};
-
 // GET /__coworkerd/logs?worker=<id>[&after=<seq>][&since=<unixMs>][&limit=<n>], on the ingress and the
 // peer listener (the control plane reads every member at its advertised address): one Worker's lines as
 // this Server's workerd output reader keeps them (WorkerdOutput::workerLogs), with this Server's id.
@@ -7896,16 +7822,15 @@ public:
       capnp::HttpOverCapnpFactory& factory,
       const kj::HttpHeaderTable& headerTable,
       kj::Function<kj::Promise<void>(kj::HttpMethod, kj::AsyncInputStream&, Response&)> trial,
-      WorkerLogsEndpoint& logs, kj::Function<kj::Promise<std::string>()> state, coworkerd::PeerAuth& peerAuth,
-      ControlPlaneAddresses& controlPlane)
+      WorkerLogsEndpoint& logs, kj::Function<kj::Promise<std::string>()> state, coworkerd::PeerAuth& peerAuth)
       : server(server), headerTable(headerTable),
-        trial(kj::mv(trial)), logs(logs), state(kj::mv(state)), peerAuth(peerAuth), controlPlane(controlPlane),
+        trial(kj::mv(trial)), logs(logs), state(kj::mv(state)), peerAuth(peerAuth),
         durable(durable), factory(factory), peerForwarder(peerForwarder), durableLog(durableLog) {}
 
   // Besides the Cap'n Proto CONNECT, the peer listener (the address a member
   // advertises) answers the deployment tool's trial loads, and the control
-  // plane's reads of the state and the Workers' logs and its announcements of its
-  // own addresses, with the management token when one is set. A handler's failure is answered as JSON, its reason
+  // plane's reads of the state and the Workers' logs, with the management token
+  // when one is set. A handler's failure is answered as JSON, its reason
   // cleaned: 400, or 413 for a body over its limit.
   kj::Promise<void> request(
       kj::HttpMethod method,
@@ -7944,19 +7869,6 @@ public:
     }
     if (url == "/__coworkerd/trial-load") return trial(method, body, response);
     if (WorkerLogsEndpoint::matches(url)) return logs.serve(method, url, response);
-    if (url == "/__coworkerd/control-plane" && method == kj::HttpMethod::POST) {
-      // At most 16 KiB (read with one byte more: KJ's limit fails once it is reached).
-      constexpr uint64_t LIMIT = 16 * 1024;
-      return body.readAllText(LIMIT + 1).then([this, &response](kj::String text) -> kj::Promise<void> {
-        if (text.size() > LIMIT)
-          return sendJson(response, 413, "Payload Too Large", "{\"ok\":false,\"reason\":\"an announcement is at most 16 KiB\"}");
-        auto answer = controlPlane.announce(std::string(text.cStr(), text.size()));
-        const bool ok = answer.starts_with("{\"ok\":true");
-        return sendJson(response, ok ? 200 : 400, ok ? "OK" : "Bad Request", std::move(answer));
-      }, [this, &response](kj::Exception&&) -> kj::Promise<void> {
-        return sendJson(response, 413, "Payload Too Large", "{\"ok\":false,\"reason\":\"an announcement is at most 16 KiB\"}");
-      });
-    }
     // One SQL statement on a tenant's database, as the control plane forwards it (POST
     // /v1/tenants/{t}/databases/{d}/query): sent on to the shard's owner like any request to an object.
     if (std::string_view(url.cStr()).starts_with("/__coworkerd/databases/") && method == kj::HttpMethod::POST) {
@@ -8083,7 +7995,6 @@ private:
   WorkerLogsEndpoint& logs;
   kj::Function<kj::Promise<std::string>()> state;
   coworkerd::PeerAuth& peerAuth;
-  ControlPlaneAddresses& controlPlane;
   DurableDispatch& durable;
   capnp::HttpOverCapnpFactory& factory;
   PeerForwarder& peerForwarder;
@@ -12211,13 +12122,12 @@ int run(Launch launch) {
   });
   server.addStateSection("durableShards", [&shards]() { return shards.json(); });
   server.addStateSection("durableLog", [&durableLog]() { return durableLog.json(); });
-  // The control plane's addresses as it announces them (ControlPlaneAddresses), beside the members' and this node's own.
-  ControlPlaneAddresses controlPlane;
+  // Control-plane addresses read alongside members/ in the object store, beside the members' and this node's own.
   coworkerd::EgressService egress(egressConfig, server.placementConfig().serverId, io.provider->getNetwork(), timer, *headerTable,
-      [&membership, &ownEndpoints, &controlPlane]() {
+      [&membership, &ownEndpoints]() {
         auto endpoints = ownEndpoints;
         for (const auto& [id, member] : membership->view().members) endpoints.push_back(member.address);
-        for (auto& address : controlPlane.endpoints()) endpoints.push_back(std::move(address));
+        for (auto& address : membership->view().controlPlanes.endpoints()) endpoints.push_back(std::move(address));
         return endpoints;
       },
       [&runtime](const std::string& token) { return runtime.egressSource(token); },
@@ -12228,7 +12138,7 @@ int run(Launch launch) {
       [&tenantUsage](const std::string& tenant, uint64_t bytes) { tenantUsage.egress(tenant, bytes); },
       runtime.invocationMemoryBudget(), runtime.invocationSocketBudget());
   server.addStateSection("egress", [&egress]() { return egress.json(); });
-  server.addStateSection("controlPlane", [&controlPlane]() { return controlPlane.json(); });
+  server.addStateSection("controlPlane", [&membership]() { return membership->view().controlPlanes.json(monotonicTimeMs()); });
   server.addStateSection("peerAuth", [&peerAuth]() { return peerAuth.json(); });
   server.addStateSection("peerTransport", [&peerForwarder]() { return peerForwarder.messageCountsJson(); });
   server.setDaemonMemory([&durableLog, &membership, &tenantUsage, &peerAuth, &runtime, &server, &timer, &memory]()
@@ -12291,7 +12201,7 @@ int run(Launch launch) {
         return trials.serve(method, body, response);
       },
       workerLogs, [&server, &peerForwarder]() { return server.stateJson(peerForwarder.stateJson(), peerForwarder.avoidanceJson(), peerForwarder.connectBudgetJson()); },
-      peerAuth, controlPlane);
+      peerAuth);
   coworkerd::DatabaseSeed databaseSeed(durableLog, shards,
       [&server](const std::string& ns) { return server.namespaceOwner(ns).has_value(); });
   coworkerd::DatabaseSeedService seedPeer(peerRpc, databaseSeed, io.provider->getNetwork(), timer, *headerTable,

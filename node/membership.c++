@@ -195,6 +195,7 @@ public:
         state.leaseStatus = "active";
         co_return;
       } catch (const kj::Exception& error) {
+        state.controlPlanes.noteListingFailure();
         if (fatal) throw;
         if (timer.now() >= startupDeadline) {
           KJ_FAIL_REQUIRE("object store membership startup failed before serving", state.storeEndpoint.c_str(),
@@ -813,6 +814,22 @@ private:
       co_await readSuspects(id, number, listed.suspectsEtag);
     }
     std::erase_if(suspectsEtags, [&](const auto& entry) { return !seen.contains(entry.first); });
+    // Control-plane address registrations ride the same members/ listing.
+    co_await state.controlPlanes.apply(listing, monotonicTimeMs(),
+        [this](const std::string& key) -> kj::Promise<ControlPlaneFetchResult> {
+          ControlPlaneFetchResult result;
+          try {
+            auto response = co_await bounded(store.get(key));
+            result.ok = response.status == 200;
+            result.notFound = response.status == 404;
+            if (result.ok) result.bytes = std::move(response.bytes);
+            else if (!result.notFound) result.error = "HTTP " + std::to_string(response.status);
+          } catch (const kj::Exception& error) {
+            result.error = error.getDescription().cStr();
+            failed("control plane read", error);
+          }
+          co_return result;
+        });
     if (epoch && !state.identityTaken) next[serverId] = selfMember();
     state.lastListMembers = next.size();
     logMemberChanges(serverId, state.members, next, state.lists, state);
@@ -883,10 +900,11 @@ private:
       try {
         co_await listMembers();
       } catch (const kj::Exception& error) {
-        // Static stability: the last member table stays in use.
+        // Static stability: the last member table and control-plane addresses stay in use.
         ++state.listFailures;
         listFailedSinceOk = true;
         state.watchConnected = false;
+        state.controlPlanes.noteListingFailure();
         failed("listing", error);
       }
     }

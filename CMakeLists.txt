@@ -424,7 +424,7 @@ endforeach()
 add_executable(coworkerd-object-store-test EXCLUDE_FROM_ALL common/object-store-test.c++)
 target_link_libraries(coworkerd-object-store-test PRIVATE common)
 foreach(case reuse broken retry-rules backoff backoff-safety backoff-deadline slow-upload legacy-budgets
-    delete-replacement timeout create-failure limits heartbeat extra-answer)
+    delete-replacement timeout create-failure limits heartbeat extra-answer control-plane-addresses)
   add_test(NAME object-store-${case} COMMAND coworkerd-object-store-test ${case})
   set_tests_properties(object-store-${case} PROPERTIES TIMEOUT 60)
 endforeach()
@@ -474,6 +474,9 @@ endforeach()
 add_test(NAME apiserver-deployment-outcome COMMAND "${COWORKERD_TEST_NODE}"
   "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/deployment-outcome.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
 set_tests_properties(apiserver-deployment-outcome PROPERTIES TIMEOUT 65)
+add_test(NAME apiserver-control-plane-registration COMMAND "${COWORKERD_TEST_NODE}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/control-plane-registration.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
+set_tests_properties(apiserver-control-plane-registration PROPERTIES TIMEOUT 45)
 
 # A configured patched Workerd is external to the CMake targets. This component
 # starts a single process on a loopback port, with no node, control plane, or storage.
@@ -493,6 +496,10 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
       "${CMAKE_CURRENT_SOURCE_DIR}/node/node-child-memory.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}")
     set_tests_properties(node-child-memory PROPERTIES TIMEOUT 15)
+    add_test(NAME node-control-plane-addresses COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/control-plane-registration.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>"
+      "$<TARGET_FILE:coworkerd>" "${COWORKERD_TEST_THREADED_PATH}")
+    set_tests_properties(node-control-plane-addresses PROPERTIES TIMEOUT 45)
     add_test(NAME node-threaded-durable-storage-lifecycle COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-storage-lifecycle.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}")

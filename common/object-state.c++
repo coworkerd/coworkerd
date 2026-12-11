@@ -159,12 +159,24 @@ std::string memberHeartbeatKey(const std::string& nodeId, uint64_t epoch) { retu
 std::string memberDrainKey(const std::string& nodeId, uint64_t epoch) { return memberHeartbeatKey(nodeId, epoch) + ".draining"; }
 std::string memberSuspectsKey(const std::string& nodeId, uint64_t epoch) { return memberHeartbeatKey(nodeId, epoch) + ".suspects"; }
 std::string memberProbePrefix(const std::string& nodeId) { return memberPrefix(nodeId) + "probe/"; }
+std::string controlPlaneRegistrationKey(const std::string& id) { return std::string(CONTROL_PLANE_KEY_PREFIX) + id; }
+
+std::optional<std::string> parseControlPlaneKey(std::string_view key) {
+  const std::string_view prefix(CONTROL_PLANE_KEY_PREFIX);
+  if (!key.starts_with(prefix)) return std::nullopt;
+  const auto id = key.substr(prefix.size());
+  if (id.empty() || id.size() > 128 || id.find('/') != std::string_view::npos) return std::nullopt;
+  std::string text(id);
+  if (!safeName(text) || text == "." || text == "..") return std::nullopt;
+  return text;
+}
 
 std::map<std::string, ListedNode> readMemberListing(const ObjectListing& listing, uint64_t* ignored) {
   std::map<std::string, ListedNode> nodes;
   const std::string_view root(MEMBERS_PREFIX);
   for (const auto& object : listing.objects) {
     const std::string_view key(object.key);
+    if (parseControlPlaneKey(key).has_value()) continue;
     const auto slash = key.find('/', root.size());
     const bool rooted = key.starts_with(root) && slash != std::string_view::npos;
     const std::string id(rooted ? key.substr(root.size(), slash - root.size()) : std::string_view());
@@ -307,6 +319,154 @@ kj::Promise<std::vector<StoreMember>> readStoreMembers(ObjectStore& store, uint3
   }
   if (cache) std::erase_if(*cache, [&](const auto& entry) { return !seen.contains(entry.first); });
   co_return members;
+}
+
+std::vector<ListedControlPlane> readControlPlaneListing(const ObjectListing& listing) {
+  std::vector<ListedControlPlane> result;
+  for (const auto& object : listing.objects) {
+    auto id = parseControlPlaneKey(object.key);
+    if (!id) continue;
+    result.push_back({std::move(*id), object.key, object.etag, object.lastModifiedUnixMs, object.pageDateUnixMs});
+  }
+  return result;
+}
+
+std::string controlPlaneRecordJson(const ControlPlaneRecord& record) {
+  using json::quote;
+  std::string out = "{\"instance\":" + quote(record.instance) + ",\"addresses\":[";
+  for (size_t i = 0; i < record.addresses.size(); ++i) out += (i ? "," : "") + quote(record.addresses[i]);
+  return out + "]}";
+}
+
+std::optional<ControlPlaneRecord> parseControlPlaneRecord(const std::string& bytes, std::string* error) {
+  try {
+    constexpr size_t LIMIT = 16 * 1024;
+    KJ_REQUIRE(bytes.size() <= LIMIT, "a control plane registration is at most 16 KiB");
+    capnp::MallocMessageBuilder message;
+    auto json = message.initRoot<capnp::JsonValue>();
+    capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), json);
+    auto reader = json.asReader();
+    ControlPlaneRecord record;
+    record.instance = json::text(reader, "instance");
+    KJ_REQUIRE(!record.instance.empty() && record.instance.size() <= 128, "invalid control plane instance");
+    auto list = json::field(reader, "addresses");
+    KJ_REQUIRE(list.isArray() && list.getArray().size() <= CONTROL_PLANE_MAX_ADDRESSES, "invalid control plane addresses");
+    for (auto entry : list.getArray()) {
+      KJ_REQUIRE(entry.isString(), "invalid control plane address");
+      std::string value(entry.getString().cStr());
+      KJ_REQUIRE(!value.empty() && value.size() <= 255 && std::all_of(value.begin(), value.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+            c == ':' || c == '[' || c == ']';
+      }), "invalid control plane address");
+      // An IPv6 address in brackets, as the egress policy reads HOST[:PORT] entries.
+      if (value.find(':') != std::string::npos && !value.starts_with('[')) value = "[" + value + "]";
+      record.addresses.push_back(std::move(value));
+    }
+    return record;
+  } catch (const kj::Exception& exception) {
+    if (error) *error = exception.getDescription().cStr();
+    return std::nullopt;
+  }
+}
+
+kj::Promise<void> ControlPlaneDirectory::apply(const ObjectListing& listing, double nowMonotonicMs,
+    std::function<kj::Promise<ControlPlaneFetchResult>(const std::string& key)> fetch) {
+  if (!listingsSucceededSinceMs) listingsSucceededSinceMs = nowMonotonicMs;
+  const bool dropExpired = canDropExpired(nowMonotonicMs);
+  auto listed = readControlPlaneListing(listing);
+  struct Candidate {
+    ListedControlPlane item;
+    uint64_t ageMs = 0;
+  };
+  std::vector<Candidate> candidates;
+  candidates.reserve(listed.size());
+  for (auto& item : listed) {
+    const int64_t rawAge = item.pageDateUnixMs > 0
+        ? static_cast<int64_t>(item.pageDateUnixMs) - static_cast<int64_t>(item.lastModifiedUnixMs)
+        : 0;
+    const bool expired = item.pageDateUnixMs > 0 && rawAge > static_cast<int64_t>(expiryMs);
+    if (expired && dropExpired) continue;
+    candidates.push_back({std::move(item), rawAge > 0 ? static_cast<uint64_t>(rawAge) : 0});
+  }
+  std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+    if (a.item.lastModifiedUnixMs != b.item.lastModifiedUnixMs)
+      return a.item.lastModifiedUnixMs > b.item.lastModifiedUnixMs;
+    return a.item.key < b.item.key;
+  });
+  std::map<std::string, ControlPlaneEntry> next;
+  for (const auto& candidate : candidates) {
+    if (next.size() >= maxInstances) break;
+    const auto& item = candidate.item;
+    auto existing = current.find(item.id);
+    if (existing != current.end() && !item.etag.empty() && existing->second.etag == item.etag) {
+      auto kept = existing->second;
+      kept.lastModifiedUnixMs = item.lastModifiedUnixMs;
+      kept.ageAtListMs = candidate.ageMs;
+      kept.listedAtMonotonicMs = nowMonotonicMs;
+      next.emplace(item.id, std::move(kept));
+      continue;
+    }
+    ++reads;
+    ControlPlaneFetchResult fetched;
+    try {
+      fetched = co_await fetch(item.key);
+    } catch (const kj::Exception& error) {
+      fetched.error = error.getDescription().cStr();
+    }
+    if (!fetched.ok) {
+      if (!fetched.notFound) {
+        ++readFailures;
+        if (existing != current.end()) {
+          auto kept = existing->second;
+          kept.lastModifiedUnixMs = item.lastModifiedUnixMs;
+          kept.ageAtListMs = candidate.ageMs;
+          kept.listedAtMonotonicMs = nowMonotonicMs;
+          next.emplace(item.id, std::move(kept));
+        }
+      }
+      continue;
+    }
+    auto record = parseControlPlaneRecord(fetched.bytes);
+    if (!record) {
+      ++refused;
+      if (existing != current.end()) {
+        auto kept = existing->second;
+        kept.lastModifiedUnixMs = item.lastModifiedUnixMs;
+        kept.ageAtListMs = candidate.ageMs;
+        kept.listedAtMonotonicMs = nowMonotonicMs;
+        next.emplace(item.id, std::move(kept));
+      }
+      continue;
+    }
+    next.emplace(item.id, ControlPlaneEntry{
+        item.id, item.key, item.etag, std::move(record->instance), std::move(record->addresses),
+        item.lastModifiedUnixMs, candidate.ageMs, nowMonotonicMs});
+  }
+  current.swap(next);
+}
+
+std::vector<std::string> ControlPlaneDirectory::endpoints() const {
+  std::vector<std::string> out;
+  for (const auto& [id, entry] : current) out.insert(out.end(), entry.addresses.begin(), entry.addresses.end());
+  return out;
+}
+
+std::string ControlPlaneDirectory::json(double nowMonotonicMs) const {
+  using json::quote;
+  std::ostringstream out;
+  out << "{\"reads\":" << reads << ",\"readFailures\":" << readFailures << ",\"refused\":" << refused
+      << ",\"expiryMs\":" << expiryMs << ",\"dropGraceMs\":" << dropGraceMs << ",\"instances\":[";
+  size_t index = 0;
+  for (const auto& [id, entry] : current) {
+    const uint64_t elapsed = nowMonotonicMs > entry.listedAtMonotonicMs
+        ? static_cast<uint64_t>(nowMonotonicMs - entry.listedAtMonotonicMs) : 0;
+    out << (index++ ? "," : "") << "{\"id\":" << quote(entry.id) << ",\"instance\":" << quote(entry.instance)
+        << ",\"addresses\":[";
+    for (size_t i = 0; i < entry.addresses.size(); ++i) out << (i ? "," : "") << quote(entry.addresses[i]);
+    out << "],\"ageMs\":" << (entry.ageAtListMs + elapsed) << "}";
+  }
+  out << "]}";
+  return out.str();
 }
 
 std::string ConditionalPutMeasurement::json() const {
