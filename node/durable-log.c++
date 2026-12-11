@@ -6272,8 +6272,8 @@ void DurableLog::objectHoldSent(const std::string& objectName, const std::string
   // The generation ended in the meantime and the object has gone on to another one.
   if (object->dispatchedChannel != channel) return;
   object->sentChannel = channel;
-  if (object->dispatchPending == Object::DispatchPending::HELD)
-    object->dispatchPending = Object::DispatchPending::SENT;
+  // Also when they were open at the reservation: the generation may have closed them since.
+  if (!hasLiveOpenFacets(*object)) object->dispatchPending = Object::DispatchPending::SENT;
 }
 
 void DurableLog::objectHoldFinished(const std::string& objectName, const std::string& channel, bool unsent) {

@@ -2394,6 +2394,25 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(object.dispatchPending == Pending::NO && !object.cacheOpen && object.dispatchedChannel == "d0-7");
       open(object, "d0-7"); // The generation knows the object and may open the files again by itself.
     }
+    { // The files are open at the reservation, and the generation closes them before the request is sent.
+      const auto one = subject();
+      auto& object = one.object;
+      auto first = reserve(one, 7, "old-definition");
+      first.sent();
+      open(object, "d0-7");
+      first.finish();
+      auto call = reserve(one, 7, "old-definition");
+      close(object, "d0-7");
+      KJ_REQUIRE(object.dispatchPending == Pending::NO && refused(one, 8));
+      call.sent();
+      KJ_REQUIRE(object.dispatchPending == Pending::SENT, "the request has to open the files again");
+      call.finish();
+      KJ_REQUIRE(object.holders.empty() && object.dispatchPending == Pending::SENT);
+      KJ_REQUIRE(log.reserveObject(one.identity, "d0", 7, "new-definition").code == "DO_VERSION_DRAINING",
+          "the open of the request that ended is still on its way");
+      open(object, "d0-7");
+      KJ_REQUIRE(object.dispatchPending == Pending::NO && object.cacheOpen);
+    }
     { // A rebuild waits for a request that may be sent, and for nothing after it was given back.
       const auto one = subject();
       auto& object = one.object;
