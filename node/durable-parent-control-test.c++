@@ -86,7 +86,7 @@ void budgetReturns() {
   KJ_REQUIRE(!returns.take());
   std::async(std::launch::async, [&] { parent.finish(ids.second); }).get();
   auto returned = returns.take();
-  KJ_REQUIRE(returned && returned->invocation == "retained-across-retry" && !returns.take());
+  KJ_REQUIRE(returned.has_value() && returned->invocation == "retained-across-retry" && !returns.take());
   parent.finish(ids.second); empty(memory);
 
   reserved = returns.reserve("disconnected", 4, 5, 6);
@@ -94,7 +94,7 @@ void budgetReturns() {
   parent.retain(token, memory); token.reset();
   std::async(std::launch::async, [&] { parent.disconnect(); }).get();
   returned = returns.take();
-  KJ_REQUIRE(returned && returned->invocation == "disconnected" && !returns.take());
+  KJ_REQUIRE(returned.has_value() && returned->invocation == "disconnected" && !returns.take());
   empty(memory);
 }
 
