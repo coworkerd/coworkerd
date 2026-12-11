@@ -1,8 +1,5 @@
 #pragma once
 
-#include "alarm-publication.h"
-#include "alarm-discovery.h"
-
 #include "config.h"
 #include "coworkerd.capnp.h"
 #include "membership.h"
@@ -15,7 +12,6 @@
 #include <kj/refcount.h>
 
 #include <cstdint>
-#include <array>
 #include <chrono>
 #include <deque>
 #include <filesystem>
@@ -237,48 +233,9 @@ private:
   uint64_t nextFrame = 0;
 };
 
-// ---- Alarms ----
-//   do/<ns>/shards/<s>/alarms/<objectId>   a hint: the next alarm of that object, so the node that takes the shard
-//                                          over knows which objects to wake. The time itself is in the object's own
-//                                          database (SQLite's _cf_METADATA), replicated and recovered with it, so
-//                                          this object is only ever a hint -- it is never read for correctness.
-std::string shardAlarmPrefix(const std::string& namespaceId, uint32_t shard);
-std::string shardAlarmKey(const std::string& namespaceId, uint32_t shard, const std::string& objectId,
-    uint32_t facetId = 1);
 // What one node's objects hold, by tenant (nodes/<id>/durable-usage, overwritable): every node publishes its own
 // every hour and reads the others' for the durableObjectBytes quota.
 std::string nodeDurableUsageKey(const std::string& nodeId);
-
-// One database's alarm, as the durable process reports it.
-struct DurableAlarm {
-  std::string namespaceId, objectId, tenant;
-  uint32_t shard = 0, facetId = 0;
-  uint64_t dataEpoch = 0, shardEpoch = 0, atUnixMs = 0;
-  // How many times the handler has already been tried, for alarmInfo.retryCount.
-  uint32_t retryCount = 0;
-  uint64_t fireToken = 0;
-  bool clear = false;
-};
-// What firing one came to. FIRED: the handler ran and the object cleared its own alarm. NOT_DUE: the object's own
-// database holds another time (`atUnixMs`), which is the truth. FAILED: the handler threw or the Worker's code cannot
-// be loaded, so it is tried again with Cloudflare's backoff. UNAVAILABLE: the object could not be reached at all (this
-// node no longer owns the shard, the store is down), so nothing is counted against the retry limit. DEFERRED is
-// ordinary admission capacity, rechecked through a destination gate without changing retry state. STOP requests a
-// conditional clear.
-enum class AlarmOutcome : uint8_t { FIRED, NOT_DUE, FAILED, UNAVAILABLE, DEFERRED, DELETED, NAMESPACE_WAIT, REBUILDING, CLEARED, STOP };
-struct AlarmResult {
-  AlarmOutcome outcome = AlarmOutcome::FIRED;
-  uint64_t atUnixMs = 0;
-  std::string reason;
-  std::string capacityKey;
-  double capacityObservedMs = 0;
-  kj::Maybe<kj::Promise<void>> resume = nullptr;
-};
-struct AlarmNamespace {
-  enum class Status { ACTIVE, UNKNOWN, PAUSED, DELETED };
-  Status status = Status::ACTIVE;
-  std::string tenant;
-};
 
 // ---- The replicator ----
 // What a node asks another for when it rebuilds an object of a shard it took over.
@@ -383,9 +340,6 @@ public:
     std::function<kj::Promise<DurableTailAnswer>(std::string nodeId, DurableTailAsk ask)> fetchTail;
     std::function<uint64_t(const std::string& namespaceId, uint32_t shard)> knownShardEpoch;
     std::function<kj::Promise<void>(std::string reason)> closeObjects;
-    // Runs one object's alarm handler as an event of its Worker (its CPU topped up, its lease renewed, its lines
-    // kept): the firing of an alarm is a request to the object like any other, so only the node can do it.
-    std::function<kj::Promise<AlarmResult>(DurableAlarm alarm)> fireAlarm;
     // The tenant's durableObjectBytes quota (0: none), as this node's deployment state holds it.
     std::function<uint64_t(const std::string& tenant)> tenantQuotaBytes;
     // Whether the namespace is still a tenant's active one: a deleted class's or a deleted database's objects are
@@ -405,25 +359,17 @@ public:
 
   // The node's membership epoch, as its records carry it; set at registration and at every new epoch.
   kj::Promise<void> setNodeEpoch(uint64_t nodeEpoch);
-  // The two hooks that need the dispatcher, which is built after this: firing an object's alarm as a request of its
-  // Worker, and the tenant's durableObjectBytes quota.
   void setRootGuard(DurableRootGuard& guard) { rootGuard = &guard; }
-  void setAlarmHook(std::function<kj::Promise<AlarmResult>(DurableAlarm alarm)> hook) {
-    hooks.fireAlarm = std::move(hook);
-  }
-  void setAlarmTakeoverHook(AlarmDiscovery::Take take, AlarmDiscovery::Tenant tenant, AlarmDiscovery::Rank rank, AlarmDiscovery::Valid valid, AlarmDiscovery::Held held) {
-    alarmTake = std::move(take);alarmTenant = std::move(tenant);alarmRank = std::move(rank);alarmValid = std::move(valid);alarmHeld = std::move(held);
-  }
   void setQuotaHook(std::function<uint64_t(const std::string& tenant)> hook) {
     hooks.tenantQuotaBytes = std::move(hook);
   }
-  void setAlarmSchedulingHooks(std::function<AlarmNamespace(const std::string&)> ns,
-      std::function<std::string(const DurableAlarm&)> destination) {
-    alarmNamespace = std::move(ns);alarmDestination = std::move(destination);
-  }
-  void alarmCapacityAvailable(const std::string& destination);
   void setNamespaceHook(std::function<bool(const std::string& namespaceId)> hook) {
     hooks.namespaceActive = std::move(hook);
+  }
+  // The membership epoch this node's records carry: the present one at once, if there is one, and then every other.
+  void setNodeEpochHook(std::function<void(uint64_t nodeEpoch)> hook) {
+    nodeEpochHook = std::move(hook);
+    if (nodeEpochHook && nodeEpoch) nodeEpochHook(nodeEpoch);
   }
   void setOwnerFenceHook(std::function<void(const std::string&, uint32_t, uint64_t)> hook) {
     ownerFenceHook = std::move(hook);
@@ -472,6 +418,11 @@ public:
   void setActorResetHook(std::function<void(const ObjectIdentity&, std::string_view)> hook) {
     actorResetHook = std::move(hook);
   }
+  // An object's durable process has reported the alarm its database holds (0: none), at the report's own place in the
+  // process's stream.
+  void setAlarmReportedHook(std::function<void(const ObjectIdentity&, uint32_t facetId, uint64_t atUnixMs)> hook) {
+    alarmReportedHook = std::move(hook);
+  }
   void setFacetDeletedHook(std::function<void(const ObjectIdentity&, uint32_t)> hook) {
     facetDeletedHook = std::move(hook);
   }
@@ -490,8 +441,8 @@ public:
   // A dispatch caller may defer the open marker to reserveObject(), after catalog/admission checks.
   kj::Promise<ObjectReady> openObject(ObjectIdentity identity, bool prepareDispatch = true,
       bool background = false, bool waitForRebuild = true);
+  // Done when the rebuild of the object that is under way has ended, and at once when there is none.
   kj::Promise<void> waitForAlarmRebuild(const ObjectIdentity&);
-  kj::Promise<void> waitForAlarmRebuild(const std::string& ns, const std::string& object);
   // One request's place in the registration of its object. While it exists the object stays with the generation it
   // was reserved for. It belongs to the event loop of this log.
   class ObjectHold {
@@ -544,11 +495,8 @@ public:
   void objectConnectionOpened(const ObjectIdentity& identity, const std::string& processId, uint64_t generation);
   void objectConnectionClosed(const ObjectIdentity& identity, const std::string& processId, uint64_t generation);
   // The shard is this node's no longer (released, lost or dropped): its objects' records stop going out.
-  void shardGone(const std::string& namespaceId, uint32_t shard, const std::string& reason);
-  // This node has taken the shard: the alarm hints of its objects are read, so the alarms the node before it had
-  // scheduled go on being fired here. Each one is checked against the object's own database when it fires.
-  void shardTaken(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, const std::string& tenant);
-  bool alarmFireIsCurrent(const DurableAlarm& alarm) const;
+  // `droppedAlarms` is what the alarm schedule dropped with it, for the same line.
+  void shardGone(const std::string& namespaceId, uint32_t shard, const std::string& reason, uint32_t droppedAlarms);
 
   // ---- Durable Object storage per tenant (the durableObjectBytes quota) ----
   // What this node's objects of the tenant hold, and what the cluster holds as the nodes last published it.
@@ -605,10 +553,17 @@ public:
   void objectFailed(const std::string& namespaceId, const std::string& objectId, uint64_t shardEpoch,
       const std::string& step, const std::string& reason);
 
-  // The state endpoint's "durableLog" section.
-  std::string json() const;
-  std::string memoryJson() const;
+  // The state endpoint's "durableLog" section. The alarm schedule's part of it is shown there too: `alarms`, and the
+  // two counts of its tables among the memory's.
+  std::string json(const std::string& alarms) const;
+  std::string memoryJson(size_t reportedAlarms, size_t scheduledAlarms) const;
   bool enabled() const { return settings.objectStore && store.has_value(); }
+  // What was on this machine's disk is judged, and this node's own log read.
+  bool startupComplete() const { return startupReady; }
+  // A complete proof of a newer owner has ended this epoch of the shard here.
+  bool ownerFenced(const std::string& namespaceId, uint32_t shard, uint64_t epoch) const;
+  // The object's files are here and serve this epoch of its shard.
+  bool objectLocal(const std::string& objectName, uint64_t shardEpoch) const;
 
 private:
   DurableRootGuard* rootGuard = nullptr;
@@ -688,28 +643,6 @@ private:
     std::map<std::pair<uint64_t, uint64_t>, RetainedTail> recoveryTails;
     std::optional<uint64_t> recoveryManifestRevision;
     bool recoveryRevisionChanged = false;
-    // What each of its databases holds as its alarm (0: none), as the durable process reports it.
-    std::map<uint32_t, uint64_t> alarms;
-  };
-  // One alarm this node has to fire, with its retries. Cloudflare's backoff: the first retry two seconds later,
-  // doubling, a quarter of jitter, and once the counted retries run out the delay doubles to about seventeen
-  // minutes. The time itself is the object's; this is only the schedule.
-  struct AlarmState {
-    std::string objectName, namespaceId, objectId, tenant;
-    uint32_t shard = 0, facetId = 0;
-    uint64_t dataEpoch = 0, shardEpoch = 0, atUnixMs = 0;
-    double notBeforeMs = 0;   // monotonic: a retry waits for it
-    uint32_t retries = 0;
-    bool firing = false;
-    bool clearing = false;
-    // Read from the hint in the store rather than reported by the object: the object's own database decides when it
-    // is opened, and a hint that turns out to be stale is dropped.
-    bool fromHint = false;
-    bool indexed = false;
-    bool retryIndexed = false, dueObserved = false, namespaceWaiting = false;
-    bool preparationWaiting = false, rebuildWaiting = false;
-    uint64_t wakeUnixMs = 0, fireToken = 0;
-    std::string destination;
   };
   // A record this node sent and is waiting for its peers on.
   struct InFlight {
@@ -1060,7 +993,6 @@ private:
       Object* recoveryTarget = nullptr);
   void isolateObjectPending(Object& object, const std::string& reason);
   void markRepair(Object& object, const std::string& reason);
-  bool ownerFenced(const std::string& namespaceId, uint32_t shard, uint64_t epoch) const;
   // The newest epoch of the shard this node knows: the shards' view (hooks.knownShardEpoch) and this log's own fence.
   uint64_t knownEpoch(const std::string& namespaceId, uint32_t shard) const;
   void fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through,
@@ -1171,37 +1103,7 @@ private:
   void sized(Object& object);
   bool namespaceCounts(const std::string& namespaceId) const;
 
-  // ---- alarms ----
   void alarmReported(const std::string& objectName, uint32_t facetId, uint64_t atUnixMs);
-  void writeAlarmHint(std::string namespaceId, std::string objectId, uint32_t shard, uint64_t atUnixMs,
-      uint32_t facetId, uint64_t shardEpoch, std::string tenant);
-  kj::Promise<void> readAlarmHints(std::string namespaceId, uint32_t shard, uint64_t shardEpoch, std::string tenant);
-  kj::Promise<void> alarmLoop();
-  kj::Promise<void> fireAlarm(std::string key, uint64_t token);
-  void unindexAlarm(const std::string&, AlarmState&);
-  void indexAlarm(const std::string&, AlarmState&);
-  bool eraseAlarm(const std::string&);
-  using AlarmBucketKey = std::pair<std::string, std::string>; // tenant, durable process
-  void refreshAlarmBucket(const AlarmBucketKey&);
-  void suspendAlarmBucket(const AlarmBucketKey&);
-  void armAlarmTimer(double atMs);
-  void probeAlarmNamespace(const std::string&);
-  void closeAlarmCapacity(const std::string&, double observedMs);
-  void openAlarmCapacity(const std::string&);
-  void wakeAlarmPreparations();
-  bool alarmLocallyReady(const AlarmState&) const;
-  kj::Promise<void> alarmRebuilt(std::string key, uint64_t token, kj::Promise<void>);
-  void pumpAlarmFires();
-  double alarmMonotonicMs() const;
-  uint64_t alarmWallMs() const;
-  void scheduleAlarmPump();
-  struct AlarmCpuScope { DurableLog& owner;uint64_t started = 0;explicit AlarmCpuScope(DurableLog&);~AlarmCpuScope(); };
-  struct AlarmDispatchLease {
-    DurableLog& owner;std::string key, process;uint64_t token;bool cold;
-    std::vector<std::string> probes;
-    AlarmDispatchLease(DurableLog&, std::string key, std::string process, uint64_t token, bool cold, std::vector<std::string> probes);
-    ~AlarmDispatchLease() noexcept(false);
-  };
 
   // ---- what this machine's files are at, so the same boot reuses them ----
   std::string encodePosition(const Object& object) const;
@@ -1453,34 +1355,11 @@ private:
   // process. Keep the boundary even when no object of an epoch is resident.
   std::map<std::pair<std::string, uint32_t>, uint64_t> ownerFenceThrough;
   std::function<void(const std::string&, uint32_t, uint64_t)> ownerFenceHook;
+  std::function<void(const ObjectIdentity&, uint32_t, uint64_t)> alarmReportedHook;
+  std::function<void(uint64_t)> nodeEpochHook;
   std::function<void(const ObjectIdentity&, std::string_view)> actorResetHook;
   std::function<void(const ObjectIdentity&, uint32_t)> facetDeletedHook;
   uint64_t ownerFenceEvents = 0;
-  std::map<std::string, AlarmState> alarms;      // "<objectName>/<facetId>" -> the alarm to fire
-  std::set<std::string> activeThreadedAlarms;     // held even if the running handler deletes its schedule
-  using AlarmOrder = std::tuple<uint64_t, uint64_t, std::string>; // eligible time, due time, key
-  struct AlarmBucket {
-    std::set<AlarmOrder> queue, retryReady;AlarmOrder head;bool ready = false, timed = false;
-    uint64_t futureWake = 0;
-    std::string gate;
-  };
-  using AlarmHead = std::tuple<uint64_t, std::string, std::string>; // due time, key, destination
-  std::map<AlarmBucketKey, AlarmBucket> alarmBuckets;
-  std::map<std::string, std::set<AlarmHead>> alarmReadyTenants;
-  std::set<std::tuple<uint64_t, std::string, std::string>> alarmDeadlines;
-  std::set<std::pair<double, std::string>> alarmRetryDeadlines, alarmNamespaceDeadlines;
-  struct AlarmGate { bool open = true, probing = false;uint64_t probeToken = 0;double next = 0, opened = 0;std::set<AlarmBucketKey> blocked; };
-  std::map<std::string, AlarmGate> alarmCapacityGates;
-  struct AlarmPausedNamespace { std::set<std::string> keys;uint32_t misses = 0;double next = 0;bool draining = false; };
-  std::map<std::string, AlarmPausedNamespace> alarmPausedNamespaces;
-  std::deque<std::string> alarmActiveNamespaces;
-  double alarmNamespaceBatchAt = 0;
-  std::map<std::string, std::set<std::pair<uint64_t, std::string>>> alarmPreparationQueue;
-  uint64_t alarmPreparationCount = 0;
-  static constexpr uint32_t ALARM_REBUILD_WAIT_LIMIT = 256;
-  uint32_t alarmRebuildWaiting = 0, peakAlarmRebuildWaiting = 0;
-  uint64_t alarmAttempts = 0, alarmPumpCpuNs = 0;
-  unsigned alarmCpuDepth = 0;bool measureAlarmCpu = false;
   std::function<LeaseTracker::Judgment(uint64_t epoch, double nowMs)> leaseCheck;
   std::function<void(std::string reason)> leaseLostHook;
   // The log epoch whose lease was lost (its records are refused), and the pending wake of a WAIT.
@@ -1520,19 +1399,6 @@ private:
   std::optional<kj::ForkedPromise<void>> recoveryWakeTick;
   kj::TimePoint recoveryWakeAt = kj::origin<kj::TimePoint>();
   uint64_t recoveryRound = 0;
-  std::function<AlarmNamespace(const std::string&)> alarmNamespace;
-  std::function<std::string(const DurableAlarm&)> alarmDestination;
-  kj::Promise<void> alarmTimer = nullptr;double alarmTimerAt = 0;
-  std::string lastAlarmTenant, lastAlarmPreparationTenant;
-  uint32_t activeAlarmFires = 0, peakAlarmFires = 0, activeAlarmPreparations = 0, alarmReadyBucketCount = 0;
-  std::map<std::string, std::pair<uint32_t, uint32_t>> alarmProcessFires; // active, peak by durable process
-  uint64_t alarmFireSerial = 0, alarmDeferred = 0, alarmInactive = 0;
-  bool alarmPumpScheduled = false;
-  std::function<double()> alarmMonotonicForTest;
-  std::function<uint64_t()> alarmWallForTest;
-  uint64_t alarmTickSamples = 0, alarmTickMaxNs = 0, alarmTickCpuNs = 0;
-  std::array<uint64_t, 1024> alarmTickUs{};
-  double alarmLoopMaxLagMs = 0;
   // What each node published of its tenants' Durable Object bytes, and what this node published last.
   std::map<std::string, std::map<std::string, uint64_t>> publishedBytes;  // nodeId -> tenant -> bytes
   double lastUsagePublishMs = 0, lastUsageReadMs = 0;
@@ -1608,16 +1474,6 @@ private:
   uint64_t peerFenceChecks = 0, peerFenceRaises = 0, peerFenceUnverified = 0, fullRetriesSent = 0;
   uint64_t fencedShardChecks = 0, fencedShardsLost = 0;
   uint64_t walCutBacks = 0, walCutBackFailures = 0, positionMismatches = 0, manifestFences = 0, replayStops = 0, diskUsedBytes = 0;
-  uint64_t alarmsSet = 0, alarmsCleared = 0, alarmsFired = 0, alarmFailures = 0, alarmRetries = 0;
-  uint64_t alarmsNotDue = 0, alarmsAdopted = 0, alarmHintWrites = 0, alarmHintFailures = 0, alarmsDropped = 0;
-  std::unique_ptr<AlarmPublication> alarmPublication;
-  AlarmPublication::ReadBudget alarmReads;
-  std::unique_ptr<AlarmDiscovery> alarmDiscovery;
-  AlarmDiscovery::Take alarmTake;
-  AlarmDiscovery::Tenant alarmTenant;
-  AlarmDiscovery::Rank alarmRank;
-  AlarmDiscovery::Valid alarmValid;
-  AlarmDiscovery::Held alarmHeld;
   uint64_t positionWrites = 0, quotaRefusals = 0;
   std::optional<double> sealDrainDeadlineMs;
   bool sealing = false, noPeerWarned = false;

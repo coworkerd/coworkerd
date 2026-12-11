@@ -148,6 +148,7 @@ add_library(coworkerd-node OBJECT
   node/peer-journal-worker.c++
   node/alarm-publication.c++
   node/alarm-discovery.c++
+  node/alarm-schedule.c++
   node/recovery-history.c++
   node/database-seed.c++
   node/root-objects.c++
@@ -236,6 +237,7 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   node/peer-journal-worker.c++
   node/alarm-publication.c++
   node/alarm-discovery.c++
+  node/alarm-schedule.c++
   node/recovery-history.c++
   node/root-objects.c++
   node/durable-shards.c++
@@ -323,6 +325,7 @@ add_test(NAME durable-websocket-handoff-position COMMAND coworkerd-durable-chann
 add_test(NAME durable-websocket-frame-budget COMMAND coworkerd-durable-channel-test websocket-frame-budget)
 add_test(NAME durable-websocket-upload-budget COMMAND coworkerd-durable-channel-test websocket-upload-budget)
 add_test(NAME durable-threaded-alarms COMMAND coworkerd-durable-channel-test threaded-alarms)
+add_test(NAME durable-alarm-hooks COMMAND coworkerd-durable-channel-test alarm-hooks)
 add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)

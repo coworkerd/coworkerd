@@ -1,4 +1,5 @@
 #include "durable-log.h"
+#include "alarm-schedule.h"
 #include "durable-root-guard.h"
 #include "peer-auth.h"
 #include "peer-journal-worker.h"
@@ -672,23 +673,25 @@ struct DurableLogChannelTest {
     MembershipView membership;
     DurableLog log({.config = {}, .objectStore = false},
         {}, io.provider->getNetwork(), io.provider->getTimer(), *io.lowLevelProvider, membership, {});
+    AlarmSchedule schedule({.config = {}, .objectStore = false},
+        {}, io.provider->getNetwork(), io.provider->getTimer(), membership, log, {});
     double now = 1000;
     uint64_t wall = 500000;
-    log.alarmMonotonicForTest = [&] { return now; };
-    log.alarmWallForTest = [&] { return wall; };
+    schedule.alarmMonotonicForTest = [&] { return now; };
+    schedule.alarmWallForTest = [&] { return wall; };
     struct Attempt {
       DurableAlarm alarm;
       kj::Own<kj::PromiseFulfiller<AlarmResult>> result;
     };
     std::vector<Attempt> attempts;
-    log.setAlarmHook([&](DurableAlarm alarm) {
-      KJ_REQUIRE(log.alarmFireIsCurrent(alarm));
+    schedule.setAlarmHook([&](DurableAlarm alarm) {
+      KJ_REQUIRE(schedule.alarmFireIsCurrent(alarm));
       auto pending = kj::newPromiseAndFulfiller<AlarmResult>();
       attempts.push_back({std::move(alarm), kj::mv(pending.fulfiller)});
       return kj::mv(pending.promise);
     });
     auto flush = [&] {
-      log.pumpAlarmFires();
+      schedule.pumpAlarmFires();
       KJ_REQUIRE(io.waitScope.poll(1000) < 1000, "alarm scheduler did not become idle");
     };
     auto opened = [&](std::string objectId) {
@@ -717,14 +720,14 @@ struct DurableLogChannelTest {
     flush();
     KJ_REQUIRE(attempts.size() == 1 && attempts.back().alarm.retryCount == 0);
     complete(AlarmOutcome::UNAVAILABLE);
-    KJ_REQUIRE(log.alarms.at(key).retries == 0);
+    KJ_REQUIRE(schedule.alarms.at(key).retries == 0);
     now += 1000;
     flush();
     KJ_REQUIRE(attempts.size() == 2 && attempts.back().alarm.retryCount == 0);
     for (uint32_t retry = 1; retry <= 6; ++retry) {
       const auto count = attempts.size();
       complete(AlarmOutcome::FAILED);
-      const auto due = log.alarms.at(key).notBeforeMs;
+      const auto due = schedule.alarms.at(key).notBeforeMs;
       const double nominal = 2000u << (retry - 1);
       KJ_REQUIRE(due - now >= nominal * 0.875 && due - now < nominal * 1.125);
       now = due - 1;
@@ -736,19 +739,19 @@ struct DurableLogChannelTest {
           !attempts.back().alarm.clear);
       if (retry == 1) {
         complete(AlarmOutcome::DEFERRED);
-        KJ_REQUIRE(log.alarms.at(key).retries == 1 && attempts.size() == count + 1);
-        log.alarmCapacityAvailable("node");
+        KJ_REQUIRE(schedule.alarms.at(key).retries == 1 && attempts.size() == count + 1);
+        schedule.alarmCapacityAvailable("node");
         flush();
         KJ_REQUIRE(attempts.size() == count + 2 && attempts.back().alarm.retryCount == 1);
       }
     }
     const auto count = attempts.size();
     complete(AlarmOutcome::FAILED);
-    KJ_REQUIRE(attempts.size() == count + 1 && attempts.back().alarm.clear && log.alarmRetries == 6);
+    KJ_REQUIRE(attempts.size() == count + 1 && attempts.back().alarm.clear && schedule.alarmRetries == 6);
     // A failed clear request (its Worker does not load) stays clearing and is sent again after the last backoff step.
     complete(AlarmOutcome::FAILED);
-    const auto clearDue = log.alarms.at(key).notBeforeMs;
-    KJ_REQUIRE(log.alarms.at(key).clearing && log.alarms.at(key).retries == 7 && log.alarmRetries == 6);
+    const auto clearDue = schedule.alarms.at(key).notBeforeMs;
+    KJ_REQUIRE(schedule.alarms.at(key).clearing && schedule.alarms.at(key).retries == 7 && schedule.alarmRetries == 6);
     KJ_REQUIRE(clearDue - now >= 64000 * 0.875 && clearDue - now < 64000 * 1.125);
     now = clearDue - 1;
     flush();
@@ -759,29 +762,29 @@ struct DurableLogChannelTest {
     const auto exhausted = attempts.back().alarm;
     log.alarmReported(name, 0, ++wall);
     flush();
-    KJ_REQUIRE(attempts.size() == count + 2 && !log.alarmFireIsCurrent(exhausted),
+    KJ_REQUIRE(attempts.size() == count + 2 && !schedule.alarmFireIsCurrent(exhausted),
         "a replacement schedule must wait for the old dispatch, whose token was invalidated");
     complete(AlarmOutcome::CLEARED);
     KJ_REQUIRE(attempts.size() == count + 3 && attempts.back().alarm.retryCount == 0 &&
-        !attempts.back().alarm.clear && log.alarmFireIsCurrent(attempts.back().alarm));
+        !attempts.back().alarm.clear && schedule.alarmFireIsCurrent(attempts.back().alarm));
 
     complete(AlarmOutcome::FAILED);
-    now = log.alarms.at(key).notBeforeMs;
+    now = schedule.alarms.at(key).notBeforeMs;
     flush();
     KJ_REQUIRE(attempts.back().alarm.retryCount == 1);
     complete(AlarmOutcome::FIRED);
-    now = log.alarms.at(key).notBeforeMs;
+    now = schedule.alarms.at(key).notBeforeMs;
     flush();
-    KJ_REQUIRE(attempts.back().alarm.retryCount == 0 && log.alarms.at(key).retries == 0);
+    KJ_REQUIRE(attempts.back().alarm.retryCount == 0 && schedule.alarms.at(key).retries == 0);
 
     complete(AlarmOutcome::NOT_DUE, wall + 50);
-    KJ_REQUIRE(log.alarms.at(key).atUnixMs == wall + 50);
-    KJ_REQUIRE(log.objects.at(name).alarms.at(0) == wall + 50);
+    KJ_REQUIRE(schedule.alarms.at(key).atUnixMs == wall + 50);
+    KJ_REQUIRE(schedule.reportedAlarms.at(name) == wall + 50);
     wall += 50;
     flush();
     KJ_REQUIRE(attempts.back().alarm.atUnixMs == wall);
     complete(AlarmOutcome::NOT_DUE);
-    KJ_REQUIRE(!log.alarms.contains(key) && log.objects.at(name).alarms.at(0) == 0);
+    KJ_REQUIRE(!schedule.alarms.contains(key) && !schedule.reportedAlarms.contains(name));
     log.alarmReported(name, 0, wall);
     flush();
     const auto beforeStop = attempts.size();
@@ -793,21 +796,118 @@ struct DurableLogChannelTest {
     flush();
     KJ_REQUIRE(attempts.size() == beforeStop + 2 && attempts.back().alarm.clear);
     complete(AlarmOutcome::CLEARED);
-    KJ_REQUIRE(!log.alarms.contains(key));
+    KJ_REQUIRE(!schedule.alarms.contains(key));
     log.alarmReported(name, 0, wall);
     flush();
     const auto beforeParallel = attempts.size();
 
     for (const auto* objectId : {"first", "second", "third"}) log.alarmReported(opened(objectId), 0, wall);
     flush();
-    KJ_REQUIRE(log.activeAlarmFires == 4 && attempts.size() == beforeParallel + 3);
-    log.shardGone("namespace", 0, "test ownership change");
-    KJ_REQUIRE(log.alarms.empty() && !log.alarmFireIsCurrent(attempts.back().alarm));
+    KJ_REQUIRE(schedule.activeAlarmFires == 4 && attempts.size() == beforeParallel + 3);
+    log.shardGone("namespace", 0, "test ownership change", schedule.shardGone("namespace", 0));
+    KJ_REQUIRE(schedule.alarms.empty() && !schedule.alarmFireIsCurrent(attempts.back().alarm));
     for (auto& attempt : attempts) {
       if (attempt.result->isWaiting()) attempt.result->fulfill(AlarmResult{AlarmOutcome::UNAVAILABLE});
     }
     flush();
-    KJ_REQUIRE(log.activeAlarmFires == 0 && log.alarms.empty());
+    KJ_REQUIRE(schedule.activeAlarmFires == 0 && schedule.alarms.empty());
+
+    // What the schedule knows of an object comes from the log's reports, or from the dispatch that opens the object.
+    log.alarmReported(durableHostName("namespace", "unknown", 3), 0, wall);
+    log.alarmReported(name, 1, wall);
+    KJ_REQUIRE(schedule.alarms.empty() && schedule.reportedAlarms.size() == 4);
+    const auto hintedName = opened("hinted");
+    const auto hintedKey = "namespace/hinted/0";
+    const DurableLog::ObjectIdentity identity{"namespace", "hinted", "tenant", 3, 7, 0};
+    auto& hinted = schedule.alarms[hintedKey];
+    hinted.namespaceId = identity.namespaceId;
+    hinted.objectId = identity.objectId;
+    hinted.tenant = identity.tenant;
+    hinted.shardEpoch = identity.shardEpoch;
+    hinted.atUnixMs = wall;
+    hinted.fromHint = true;
+    schedule.indexAlarm(hintedKey, hinted);
+    KJ_REQUIRE(!schedule.alarmLocallyReady(hinted));
+    flush();
+    KJ_REQUIRE(attempts.back().alarm.objectId == "hinted" && attempts.back().alarm.dataEpoch == 0);
+    schedule.alarmOpening(identity);
+    KJ_REQUIRE(hinted.objectName == hintedName && hinted.dataEpoch == 3 && schedule.alarmLocallyReady(hinted));
+    KJ_REQUIRE(schedule.alarmFireIsCurrent(attempts.back().alarm));
+    log.objects.at(hintedName).shardEpoch = 8;
+    KJ_REQUIRE(!schedule.alarmLocallyReady(hinted));
+    complete(AlarmOutcome::CLEARED);
+    schedule.alarmOpening(identity);
+    KJ_REQUIRE(schedule.alarms.empty());
+  }
+
+  // What the schedule needs of the node may be there before the schedule is, or come later and in parts.
+  static void alarmHooks() {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-alarm-hooks-test-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+    kj::HttpHeaderTable::Builder builder;
+    auto ifNoneMatch = builder.add("If-None-Match");
+    auto table = builder.build();
+    HeldStore held(*table, ifNoneMatch);
+    const std::string ownMarkers = "alarm-wake/by-owner/node/";
+    held.unreadable.insert(ownMarkers);
+    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+    kj::HttpServer server(clock, *table, held);
+    auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
+    ObjectStoreConfig store;
+    store.bucket = "b";
+    store.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
+    store.accessKey = "test-only";
+    store.secretKey = "test-only";
+    MembershipView membership;
+    membership.backend = "objectStore";
+    membership.epoch = "5";
+    membership.durableProcesses = 1;
+    DurableLog log({"node", "instance", temp, {}}, store, io.provider->getNetwork(), clock, *io.lowLevelProvider,
+        membership, {});
+    log.settings.config.peers = 0;
+    log.setNodeEpoch(5).wait(io.waitScope);
+    log.startupReady = true;
+    const std::string ns(64, 'a');
+    std::filesystem::create_directories(std::filesystem::path(temp) / "alarm-pending");
+    std::ofstream(std::filesystem::path(temp) / "alarm-pending" / (ns + "-3.pending")) << "\n";
+
+    AlarmSchedule schedule({"node", temp, {}, true}, store, io.provider->getNetwork(), clock, membership, log, {});
+    KJ_REQUIRE(schedule.nodeEpoch == 5, "the epoch was set before the schedule was there");
+    const auto tick = [&] {
+      for (uint32_t i = 0; i < 3; ++i) {
+        clock.advanceTo(clock.now() + 200 * kj::MILLISECONDS);
+        schedule.alarmPublication->tick();
+        KJ_REQUIRE(io.waitScope.poll(1000) < 1000);
+        io.provider->getTimer().afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+    };
+    const auto take = [](std::string, uint32_t, uint32_t) -> kj::Promise<ShardRoute> {
+      return ShardRoute::refuse(503, "DO_UNAVAILABLE", "test");
+    };
+    uint32_t asked = 0;
+    tick();
+    schedule.setAlarmTakeoverHook(take, {}, {}, {}, {});
+    tick();
+    schedule.setAlarmTakeoverHook(take, {}, {}, [&](const std::string& name, uint32_t shard) {
+      KJ_REQUIRE(name == ns && shard == 3);
+      ++asked;
+      return false;
+    }, {});
+    tick();
+    KJ_REQUIRE(asked != 0, "the discovery starts once it can ask for everything it needs");
+    // The store's client repeats a request on its own; from then on the schedule waits, by the machine's clock.
+    tick();
+    const auto listed = held.listCalls[ownMarkers];
+    for (uint32_t i = 0; i < 4; ++i) tick();
+    KJ_REQUIRE(listed != 0 && held.listCalls[ownMarkers] == listed,
+        "a listing of the own markers that failed is repeated after a pause", listed, held.listCalls[ownMarkers]);
+    log.setNodeEpoch(6).wait(io.waitScope);
+    KJ_REQUIRE(schedule.nodeEpoch == 6);
+    for (uint32_t i = 0; i < 4; ++i) tick();
+    KJ_REQUIRE(held.listCalls[ownMarkers] > listed, "the first listing of another epoch does not wait for that pause");
   }
 
   // The lease of a membership epoch, by the tracker alone. TTL 5 s, interval 1 s.
@@ -3103,7 +3203,7 @@ struct DurableLogChannelTest {
     auto until = [&](const char* phase, auto predicate) {
       auto end = timer.now() + 4 * kj::SECONDS;
       while (!predicate() && timer.now() < end) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
-      KJ_REQUIRE(predicate(), "rebuild did not reach the expected phase", phase, ownerCalls, log.json().c_str());
+      KJ_REQUIRE(predicate(), "rebuild did not reach the expected phase", phase, ownerCalls, log.json("{}").c_str());
     };
     auto id = [&](char digit) { return DurableLog::ObjectIdentity{ns, std::string(64, digit), "", 2, 2, 1}; };
     auto name = [&](char digit) { return durableHostName(ns, id(digit).objectId, 2); };
@@ -3692,7 +3792,7 @@ struct DurableLogChannelTest {
     auto memoryBytes = [](const DurableLog& source, const char* table) {
       capnp::MallocMessageBuilder result;
       auto root = result.initRoot<json::Json>();
-      const auto bytes = source.memoryJson();
+      const auto bytes = source.memoryJson(0, 0);
       capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);
       return uint64_t(json::field(json::field(root, table), "bytes").getNumber());
     };
@@ -3713,7 +3813,7 @@ struct DurableLogChannelTest {
     auto unconfirmedBytes = [&] {
       capnp::MallocMessageBuilder result;
       auto root = result.initRoot<json::Json>();
-      const auto bytes = log.json();
+      const auto bytes = log.json("{}");
       capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);
       return json::integer(json::field(root, "confirm"), "unconfirmedBytes");
     };
@@ -6159,6 +6259,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "websocket-frame-budget") coworkerd::DurableLogChannelTest::webSocketFrameBudget();
   else if (mode == "websocket-upload-budget") coworkerd::DurableLogChannelTest::webSocketUploadBudget();
   else if (mode == "threaded-alarms") coworkerd::DurableLogChannelTest::threadedAlarms();
+  else if (mode == "alarm-hooks") coworkerd::DurableLogChannelTest::alarmHooks();
   else if (mode == "publish-gate") coworkerd::DurableLogChannelTest::publishGate();
   else if (mode == "recovery-admission") coworkerd::DurableLogChannelTest::recoveryAdmission();
   else if (mode == "recovery-local-tail-slice") coworkerd::DurableLogChannelTest::recoveryLocalTailSlice();
